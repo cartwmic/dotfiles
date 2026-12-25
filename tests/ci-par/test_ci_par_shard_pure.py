@@ -104,7 +104,7 @@ class ShardJobsTest(unittest.TestCase):
 
     def test_crash_seconds_removed_and_weight_tables_are_valid(self):
         self.assertFalse(hasattr(CP, "CRASH_SECONDS"))
-        self.assertEqual(CRASH_WEIGHT, 35.175)
+        self.assertEqual(CRASH_WEIGHT, 11.8)
         self.assertTrue(all(isinstance(k, str) and k and math.isfinite(v) and v > 0 for k, v in SHARD_SECONDS.items()))
 
     def test_empty_input_is_only_the_crash_job(self):
@@ -132,13 +132,16 @@ class ShardJobsTest(unittest.TestCase):
 
     def test_land_work_is_split_across_both_legs_without_losing_or_repeating_an_id(self):
         ids = [f"test_land_workflow.Land.test_{i}" for i in range(25)]
-        jobs = CP.shard_jobs({"test_land_workflow.py": ids})
+        other = ["test_land_workflow.ReviewRecord.test_a", "test_land_workflow.ReviewRecord.test_b", "test_land_workflow.CausedBy.test_c"]
+        jobs = CP.shard_jobs({"test_land_workflow.py": [*ids, *other]})
+        self.assertEqual(jobs[f"{DIR}:test_land_workflow.py#ReviewRecord"][1], other[:2])
+        self.assertEqual(jobs[f"{DIR}:test_land_workflow.py#CausedBy"][1], other[2:])
         _, order = CP.shard_assign(jobs)
         legs = [[t for name in names for t in jobs[name][1] if t != CP.CRASH_ID] for names in order.values()]
         self.assertTrue(all(legs))
-        self.assertCountEqual(legs[0] + legs[1], ids)
+        self.assertCountEqual(legs[0] + legs[1], [*ids, *other])
         for names in order.values():
-            parts = [name for name in names if name != CP.SHARD_CRASH_JOB]
+            parts = [name for name in names if "#Land/" in name]
             self.assertEqual(len(parts), 8)
             for name in parts:
                 self.assertEqual(jobs[name][0], SHARD_SECONDS[name.split(":", 1)[1]])
@@ -268,12 +271,38 @@ class ShardAssignTest(unittest.TestCase):
                 self.assertEqual(order, want_order)
                 self.assertEqual(sorted(order[1] + order[2]), sorted(jobs), "every job is in exactly one shard")
 
+    def test_four_shards_and_base_loads_balance_across_all_shards(self):
+        jobs = {CRASH_JOB: (10.0, []), "A": (40.0, []), "B": (35.0, []), "C": (30.0, []), "D": (25.0, []), "E": (20.0, [])}
+        where, order = CP.shard_assign(jobs, shards=4)
+        self.assertEqual(where[CRASH_JOB], 2)
+        self.assertEqual(order[2][0], CRASH_JOB)
+        self.assertEqual(sorted(n for names in order.values() for n in names), sorted(jobs))
+        self.assertEqual(set(order), {1, 2, 3, 4})
+        self.assertEqual(where, {CRASH_JOB: 2, "A": 1, "B": 3, "C": 4, "D": 2, "E": 4})
+
+        where_b, order_b = CP.shard_assign(jobs, shards=4, base_loads={1: 0.0, 2: 0.0, 3: 100.0, 4: 50.0})
+        self.assertEqual(where_b[CRASH_JOB], 2)
+        self.assertEqual(order_b[2][0], CRASH_JOB)
+        self.assertEqual(order_b[3], [])
+        self.assertEqual(where_b["A"], 1)
+        self.assertEqual(where_b["B"], 2)
+        with self.assertRaises(ValueError):
+            CP.shard_assign(jobs, shards=1)
+        with self.assertRaises(ValueError):
+            CP.shard_assign(jobs, shards=4, base_loads={5: 1.0})
+        with self.assertRaises(ValueError):
+            CP.shard_assign(jobs, shards=4, base_loads={1: -1.0})
+
 
 class WorkloadReplayTest(unittest.TestCase):
     @staticmethod
     def _main_files():
         files = {
-            "test_land_workflow.py": [f"test_land_workflow.Land.test_{i}" for i in range(26)],
+            "test_land_workflow.py": [
+                *[f"test_land_workflow.Land.test_{i}" for i in range(26)],
+                "test_land_workflow.ReviewRecord.test_0",
+                "test_land_workflow.CausedBy.test_0",
+            ],
             GATE: [
                 CP.CRASH_ID,
                 *[f"{GATE_CLASS}.test_m_{i}" for i in range(4)],
@@ -322,10 +351,23 @@ class WorkloadReplayTest(unittest.TestCase):
         where, order = CP.shard_assign(jobs)
         self._assert_workload_invariants(files, jobs, where, order)
         for names in order.values():
-            self.assertEqual(sum("test_land_workflow.py" in name for name in names), 8)
+            self.assertEqual(sum("#Land/" in name for name in names), 8)
         self.assertEqual({name.split(":", 1)[1] for name in jobs}, set(SHARD_SECONDS))
         loads = [sum(jobs[n][0] for n in order[s]) for s in (1, 2)]
         self.assertLess(abs(loads[0] - loads[1]), 1)
+
+        shards = len(CP.WORKFLOW_LEGS)
+        where4, order4 = CP.shard_assign(jobs, shards=shards, base_loads=CP.WORKFLOW_BASE_LOADS)
+        self.assertEqual(where4[CRASH_JOB], 2)
+        self.assertEqual(order4[2][0], CRASH_JOB)
+        self.assertEqual(sorted(n for names in order4.values() for n in names), sorted(jobs))
+        expected_ids = [tid for ids in files.values() for tid in ids]
+        actual_ids = [tid for s in range(1, shards + 1) for name in order4[s] for tid in jobs[name][1]]
+        self.assertEqual(sorted(actual_ids), sorted(expected_ids))
+        for s in range(1, shards + 1):
+            self.assertTrue(order4[s], f"shard {s} must have work")
+        effective = [CP.WORKFLOW_BASE_LOADS[s] + sum(jobs[n][0] for n in order4[s]) for s in range(1, shards + 1)]
+        self.assertLess(max(effective) - min(effective), 5.0)
 
 
 class PackClassGroupsTest(unittest.TestCase):
