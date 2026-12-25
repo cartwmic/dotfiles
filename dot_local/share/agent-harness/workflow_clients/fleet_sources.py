@@ -621,7 +621,12 @@ def read_talk(db_path, thread_id, now, *, connect=connect_ro):
         con.close()
     # The first "catch me up" of this moment is the question, also when they wrote it twice.
     asking = max((n for n, m in enumerate(owners[:moment]) if CATCH_UP.search(m["text"])), default=0)
-    since = owners[asking + 1]["at"] if len(owners) > asking + 1 else None
+    prev = asking + 1
+    while prev + 1 < len(owners) and owners[prev]["at"] - owners[prev + 1]["at"] <= SAME_MOMENT:
+        if any(not m["owner"] and owners[prev + 1]["at"] < m["at"] < owners[prev]["at"] for m in said):
+            break
+        prev += 1
+    since = owners[prev]["at"] if len(owners) > prev else None
     return {"since": since, "said": [m for m in reversed(said) if m["text"] and (since is None or m["at"] >= since)]}
 
 
