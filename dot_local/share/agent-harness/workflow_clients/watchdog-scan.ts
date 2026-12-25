@@ -414,7 +414,7 @@ interface Alerted {
 }
 export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
 export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number; lastModelRoom: Record<string, boolean>; lastPickKey: string; pendingTrigger: string }
-export interface MemoryLimitState { lastHigh: number | null; streak: number; alerted: boolean }
+export interface MemoryLimitState { lastHigh: number | null; streak: number }
 
 function readAlerted(file: string): Alerted {
   const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
@@ -433,7 +433,6 @@ function readAlerted(file: string): Alerted {
       ? {
           lastHigh: typeof raw.memoryLimit.lastHigh === "number" && Number.isFinite(raw.memoryLimit.lastHigh) && raw.memoryLimit.lastHigh >= 0 ? raw.memoryLimit.lastHigh : null,
           streak: Number.isInteger(raw.memoryLimit.streak) && raw.memoryLimit.streak >= 0 ? raw.memoryLimit.streak : 0,
-          alerted: raw.memoryLimit.alerted === true,
         }
       : undefined;
     return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(raw.slotWake ? { slotWake: raw.slotWake } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), leads: leadMarks(raw.leads)};
@@ -1575,32 +1574,37 @@ function memoryEventsPath(): string {
   return `/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/app.slice/app-t3code.slice/memory.events`;
 }
 
-// Reads `high <N>` from app-t3code.slice's cgroup memory.events (AGENT-506). Logs the delta on every scan and notifies Coordinator (never Main) when 3 scans in a row exceed 1,000.
+// Reads `high <N>` from app-t3code.slice's cgroup memory.events (AGENT-506). Logs the delta on every scan and notifies Coordinator (never Main) once when 3 consecutive scans exceed 1,000.
 function scanMemoryLimit(alerted: Alerted, found: Candidates): void {
   const eventsFile = memoryEventsPath();
-  if (!eventsFile || !fs.existsSync(eventsFile)) return;
+  if (!eventsFile) return;
   let text = "";
   try {
     text = fs.readFileSync(eventsFile, "utf8");
   } catch {
+    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
     return;
   }
   const match = /^high\s+(\d+)\s*$/m.exec(text);
-  if (!match) return;
+  if (!match) {
+    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
+    return;
+  }
   const currentHigh = Number(match[1]);
-  if (!Number.isFinite(currentHigh) || currentHigh < 0) return;
-  const prev = alerted.memoryLimit ?? { lastHigh: null, streak: 0, alerted: false };
+  if (!Number.isFinite(currentHigh) || currentHigh < 0) {
+    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
+    return;
+  }
+  const prev = alerted.memoryLimit ?? { lastHigh: null, streak: 0 };
   const delta = prev.lastHigh === null || currentHigh < prev.lastHigh ? 0 : currentHigh - prev.lastHigh;
   const streak = delta > MEMORY_LIMIT_THRESHOLD ? prev.streak + 1 : 0;
-  let wasAlerted = streak === 0 ? false : prev.alerted;
   found.memoryLimitHits = delta;
   found.memoryLimitStreak = streak;
-  if (streak >= MEMORY_LIMIT_STREAK && !wasAlerted) {
-    wasAlerted = true;
+  if (streak === MEMORY_LIMIT_STREAK) {
     found.memoryLimitAlerts += 1;
-    noteStuck(found, `agents hit their memory limit (app-t3code.slice) above ${MEMORY_LIMIT_THRESHOLD.toLocaleString("en-US")} times for ${streak} scans in a row (last 10m: ${delta.toLocaleString("en-US")})`);
+    noteStuck(found, `agents hit their memory limit (app-t3code.slice) above ${MEMORY_LIMIT_THRESHOLD.toLocaleString("en-US")} times for ${streak} scans in a row (since the previous scan: ${delta.toLocaleString("en-US")})`);
   }
-  alerted.memoryLimit = { lastHigh: currentHigh, streak, alerted: wasAlerted };
+  alerted.memoryLimit = { lastHigh: currentHigh, streak };
 }
 
 // How many faults a scan found. Diagnostics and faults told before never enter it.

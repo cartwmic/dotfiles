@@ -139,7 +139,7 @@ def render(path, case, home=None):
     text = re.sub(r"(?m)^AUTO_COMPACT_WINDOWS=.*$", "AUTO_COMPACT_WINDOWS='{}'", text)
     text = re.sub(r"(?m)^ENV_VARS=.*$", "ENV_VARS='{}'", text)  # the CLAUDE_CODE_FIZZY_GROVE environment entry is tests/t3-hub's too
     text = text.replace("\n  | .workflowsEnabled = true", "")  # the personal merge's workflows switch is tests/t3-hub's too
-    text = text.replace("\n  | .backgroundCompactionEnabled = false", "")  # AGENT-506: tests/t3-hub covers it
+    text = text.replace("\n  | del(.backgroundCompactionEnabled)", "")  # AGENT-506: tests/t3-hub covers it
     out = re.sub(r"(?m)^IDLE_COMPACTION=.*$", "IDLE_COMPACTION=''", text)
     if os.environ.get("CI_OLD_SUITE") != "1":
         _RENDER_CACHE[key] = out
@@ -540,7 +540,6 @@ class ApplyPathTest(unittest.TestCase):
         settled["idleCompaction"] = "beforeCacheExpires"
         settled["worktreesDirectory"] = "/Volumes/Workshop/macbook/t3-worktrees" if sys.platform == "darwin" else "%s/t3-worktrees" % self.home
         settled["workflowsEnabled"] = True  # the personal merge turns T3's workflows switch on (tests/t3-hub covers it)
-        settled["backgroundCompactionEnabled"] = False  # AGENT-506: personal merge keeps background compaction off (tests/t3-hub covers it)
         no_seats = json.loads(baseline[".t3/userdata/settings.json"])
         no_seats.pop("autoResumeLimitedThreads", None)  # only on the one desktop that may run this test (tests/t3-hub covers it)
         if sys.platform == "linux":

@@ -80,6 +80,7 @@ A message that was not sent goes out at the next scan, ten minutes later, after 
 
 All of them run inside the 10-minute scan (`scanCandidates` in `watchdog-scan.ts`), count once per fault, and clear when it clears. State is in `~/.local/state/agent-ops/watchdog-alerted.json`.
 
+- Agent memory limit (omarchy only, `AGENT-506`): reads `high <N>` from `app-t3code.slice`'s cgroup `memory.events`, logs `memoryLimitHits` and `memoryLimitStreak` on each `watchdog-scan` row, and alerts the Coordinator once when three consecutive scans exceed `1,000` (missing readings reset the baseline).
 - Plane sync: a source (`github`, `ticktick`) whose newest real attempt in `~/.local/state/agent-ops/plane-sync.jsonl` shows `consecutive_failures >= 2` (read directly; no copy), or a log
   whose newest row is older than 6 hours. Only on a host that runs the `plane-sync` timer (its approval row, today `omarchy`).
 - T3 links: any link in `t3 environment list --json` within 5 days of `expiresAt`, whatever `t3-links.json` says. It runs on every host that runs the watchdog.
