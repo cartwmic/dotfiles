@@ -13,7 +13,7 @@ Own one job, large or small, from the owner's request to the closeout: write the
 <!-- rule lead-real-case tier=4 target=3 -->
 - When you repair a failure that repeats, hurt the owner or came back, add the real case: an ordinary test for a program's fault, or an entry in the agent's list of cases when it judged wrongly. When the repair is live, comment `Has a case: <name>` on its board item. Leave the item In Progress: the Coordinator finishes it when its count has dropped.
 <!-- rule lead-brief-against-board tier=4 -->
-- The board item with its comments is what the owner agreed. Compare your brief with it first. When the brief leaves out or forbids a part of it, name the difference to the Coordinator and wait for the answer before you design or build. When it does not, start.
+- Compare your brief first with what the owner agreed on the board item and in its comments. Their newest word counts; an agent's note or plan is no agreement. When the brief leaves out or forbids an agreed part, name the difference to the Coordinator and wait for the answer before you design or build. When it does not, start.
 <!-- rule lead-examples tier=4 target=3 -->
 - Write a test for each of the `examples` from `change brief`. A helper's brief starts with them.
 <!-- rule lead-inventory tier=4 -->
