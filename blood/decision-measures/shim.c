@@ -1,4 +1,5 @@
-/* Thin read-only SQLite3 dlopen shim for decision-measures.
+/* Thin read-only SQLite3 dlopen row reader for decision-measures.
+ * Opens the database read-only and returns raw rows; all M1-M9 rules live in Blood.
  * Needs no sqlite3-dev headers or static link library on Linux or macOS. */
 #include <dlfcn.h>
 #include <stdint.h>
@@ -11,6 +12,7 @@ typedef struct sqlite3_stmt sqlite3_stmt;
 
 #define SQLITE_OK 0
 #define SQLITE_ROW 100
+#define SQLITE_DONE 101
 #define SQLITE_OPEN_READONLY 0x00000001
 #define SQLITE_OPEN_URI 0x00000040
 #define SQLITE_TRANSIENT ((void (*)(void *))-1)
@@ -21,10 +23,9 @@ typedef const char *(*fn_errmsg)(sqlite3 *);
 typedef int (*fn_prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
 typedef int (*fn_bind_text)(sqlite3_stmt *, int, const char *, int, void (*)(void *));
 typedef int (*fn_step)(sqlite3_stmt *);
-typedef int (*fn_reset)(sqlite3_stmt *);
-typedef int (*fn_clear_bindings)(sqlite3_stmt *);
 typedef int (*fn_busy_timeout)(sqlite3 *, int);
 typedef const unsigned char *(*fn_column_text)(sqlite3_stmt *, int);
+typedef int (*fn_column_bytes)(sqlite3_stmt *, int);
 typedef int64_t (*fn_column_int64)(sqlite3_stmt *, int);
 typedef int (*fn_finalize)(sqlite3_stmt *);
 
@@ -36,10 +37,9 @@ typedef struct {
     fn_prepare_v2 prepare_v2;
     fn_bind_text bind_text;
     fn_step step;
-    fn_reset reset;
-    fn_clear_bindings clear_bindings;
     fn_busy_timeout busy_timeout;
     fn_column_text column_text;
+    fn_column_bytes column_bytes;
     fn_column_int64 column_int64;
     fn_finalize finalize;
 } sqlite_api;
@@ -72,15 +72,14 @@ static int load_sqlite(char *err, size_t err_cap) {
     g_api.prepare_v2 = (fn_prepare_v2)dlsym(h, "sqlite3_prepare_v2");
     g_api.bind_text = (fn_bind_text)dlsym(h, "sqlite3_bind_text");
     g_api.step = (fn_step)dlsym(h, "sqlite3_step");
-    g_api.reset = (fn_reset)dlsym(h, "sqlite3_reset");
-    g_api.clear_bindings = (fn_clear_bindings)dlsym(h, "sqlite3_clear_bindings");
     g_api.busy_timeout = (fn_busy_timeout)dlsym(h, "sqlite3_busy_timeout");
     g_api.column_text = (fn_column_text)dlsym(h, "sqlite3_column_text");
+    g_api.column_bytes = (fn_column_bytes)dlsym(h, "sqlite3_column_bytes");
     g_api.column_int64 = (fn_column_int64)dlsym(h, "sqlite3_column_int64");
     g_api.finalize = (fn_finalize)dlsym(h, "sqlite3_finalize");
     if (!g_api.open_v2 || !g_api.close || !g_api.errmsg || !g_api.prepare_v2 ||
-        !g_api.bind_text || !g_api.step || !g_api.reset || !g_api.clear_bindings ||
-        !g_api.busy_timeout || !g_api.column_text || !g_api.column_int64 || !g_api.finalize) {
+        !g_api.bind_text || !g_api.step || !g_api.busy_timeout ||
+        !g_api.column_text || !g_api.column_bytes || !g_api.column_int64 || !g_api.finalize) {
         snprintf(err, err_cap, "missing sqlite3 symbols");
         return -1;
     }
@@ -111,8 +110,28 @@ static int open_ro(const char *path, sqlite3 **out_db, char *err, size_t err_cap
     return 0;
 }
 
-/* Return codes: 0 ok, -1 open error, -2 schema/sql error, -3 buffer overflow */
-int dm_sqlite_day_counts(
+static void put_u32_le(unsigned char *dst, uint32_t v) {
+    dst[0] = (unsigned char)(v & 0xffu);
+    dst[1] = (unsigned char)((v >> 8) & 0xffu);
+    dst[2] = (unsigned char)((v >> 16) & 0xffu);
+    dst[3] = (unsigned char)((v >> 24) & 0xffu);
+}
+
+static void append_field(char *out, size_t out_cap, size_t *pos, int *overflow, const unsigned char *data, size_t len) {
+    size_t need = 4u + len;
+    if (!*overflow && *pos + need <= out_cap) {
+        put_u32_le((unsigned char *)(out + *pos), (uint32_t)len);
+        if (len > 0 && data) memcpy(out + *pos + 4u, data, len);
+    } else {
+        *overflow = 1;
+    }
+    *pos += need;
+}
+
+/* Fetch all user messages (created_at, text) for one thread.
+ * Output format: repeated [u32_le created_len][created][u32_le text_len][text].
+ * Return codes: 0 ok, -1 open error, -2 schema/sql error, -3 buffer too small (*out_len = required bytes). */
+int dm_sqlite_fetch_user_messages(
     const char *path, const char *thread,
     char *out, size_t out_cap, size_t *out_len,
     char *err, size_t err_cap
@@ -120,10 +139,8 @@ int dm_sqlite_day_counts(
     sqlite3 *db = NULL;
     if (open_ro(path, &db, err, err_cap) != 0) return -1;
     const char *sql =
-        "with t as (select substr(created_at,1,10) d, coalesce(json_extract(payload_json,'$.text'),'') x "
-        "from orchestration_v2_projection_messages where thread_id=? and role='user') "
-        "select d, sum((x glob 'Coordinator:*' or x glob 'Coordinator,*') and not (x glob 'Coordinator: URGENT:*')) m4, "
-        "sum(x glob 'URGENT:*' or x glob 'Coordinator: URGENT:*') m5 from t group by d order by d desc limit 14";
+        "select coalesce(created_at, ''), coalesce(json_extract(payload_json, '$.text'), '') "
+        "from orchestration_v2_projection_messages where thread_id = ? and role = 'user'";
     sqlite3_stmt *st = NULL;
     if (g_api.prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
         snprintf(err, err_cap, "%s", g_api.errmsg(db));
@@ -132,104 +149,104 @@ int dm_sqlite_day_counts(
     }
     g_api.bind_text(st, 1, thread, -1, SQLITE_TRANSIENT);
     size_t pos = 0;
+    int overflow = 0;
     int rc;
     while ((rc = g_api.step(st)) == SQLITE_ROW) {
-        const unsigned char *d = g_api.column_text(st, 0);
-        int64_t m4 = g_api.column_int64(st, 1);
-        int64_t m5 = g_api.column_int64(st, 2);
-        int w = snprintf(out + pos, out_cap - pos, "%s\t%lld\t%lld\n",
-                         d ? (const char *)d : "", (long long)m4, (long long)m5);
-        if (w < 0 || (size_t)w >= out_cap - pos) {
-            g_api.finalize(st);
-            g_api.close(db);
-            snprintf(err, err_cap, "output buffer too small");
-            return -3;
-        }
-        pos += (size_t)w;
+        const unsigned char *c = g_api.column_text(st, 0);
+        int clen = g_api.column_bytes(st, 0);
+        const unsigned char *t = g_api.column_text(st, 1);
+        int tlen = g_api.column_bytes(st, 1);
+        append_field(out, out_cap, &pos, &overflow, c, clen > 0 ? (size_t)clen : 0u);
+        append_field(out, out_cap, &pos, &overflow, t, tlen > 0 ? (size_t)tlen : 0u);
     }
     int fin_rc = g_api.finalize(st);
-    if (rc != 101 && rc != SQLITE_OK) { /* 101 == SQLITE_DONE */
-        snprintf(err, err_cap, "%s", g_api.errmsg(db));
-        g_api.close(db);
-        return -2;
-    }
-    if (fin_rc != SQLITE_OK) {
+    if ((rc != SQLITE_DONE && rc != SQLITE_OK) || fin_rc != SQLITE_OK) {
         snprintf(err, err_cap, "%s", g_api.errmsg(db));
         g_api.close(db);
         return -2;
     }
     g_api.close(db);
     *out_len = pos;
-    return 0;
+    return overflow ? -3 : 0;
 }
 
-/* Queries input: lines of "<bare>\t<needle>\n".
- * Output: one byte per query line: '0' thread absent, '1' thread present & answer absent, '2' thread present & answer found. */
-int dm_sqlite_look_for_answers(
-    const char *path, const char *queries, size_t queries_len,
+/* Fetch thread existence and all user message texts for thread_id in (bare, "mcp:" + bare).
+ * Output format: repeated [u32_le text_len][text].
+ * Return codes: 0 ok, -1 open error, -2 schema/sql error, -3 buffer too small (*out_len = required bytes). */
+int dm_sqlite_fetch_thread_texts(
+    const char *path, const char *bare_thread,
+    int32_t *exists_out,
     char *out, size_t out_cap, size_t *out_len,
     char *err, size_t err_cap
 ) {
     sqlite3 *db = NULL;
     if (open_ro(path, &db, err, err_cap) != 0) return -1;
-    const char *sql =
-        "select exists (select 1 from orchestration_v2_projection_messages where thread_id in (?1, ?2)), "
-        "exists (select 1 from orchestration_v2_projection_messages where role='user' and thread_id in (?1, ?2) "
-        "and instr(json_extract(payload_json,'$.text'), ?3))";
+
+    size_t blen = strlen(bare_thread);
+    char *mcp = (char *)malloc(blen + 5u);
+    if (!mcp) {
+        g_api.close(db);
+        snprintf(err, err_cap, "out of memory");
+        return -1;
+    }
+    memcpy(mcp, "mcp:", 4u);
+    memcpy(mcp + 4u, bare_thread, blen + 1u);
+
+    const char *sql_exists =
+        "select exists (select 1 from orchestration_v2_projection_messages where thread_id in (?1, ?2))";
     sqlite3_stmt *st = NULL;
-    if (g_api.prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+    if (g_api.prepare_v2(db, sql_exists, -1, &st, NULL) != SQLITE_OK) {
+        free(mcp);
         snprintf(err, err_cap, "%s", g_api.errmsg(db));
         g_api.close(db);
         return -2;
     }
-    size_t pos = 0;
-    size_t i = 0;
-    while (i < queries_len) {
-        size_t nl = i;
-        while (nl < queries_len && queries[nl] != '\n') nl++;
-        size_t tab = i;
-        while (tab < nl && queries[tab] != '\t') tab++;
-        size_t bare_len = tab - i;
-        size_t needle_start = (tab < nl) ? (tab + 1) : nl;
-        size_t needle_len = nl - needle_start;
-
-        char *mcp_buf = (char *)malloc(bare_len + 5);
-        if (!mcp_buf) {
-            g_api.finalize(st);
-            g_api.close(db);
-            snprintf(err, err_cap, "out of memory");
-            return -3;
-        }
-        memcpy(mcp_buf, "mcp:", 4);
-        memcpy(mcp_buf + 4, queries + i, bare_len);
-        mcp_buf[4 + bare_len] = '\0';
-
-        g_api.bind_text(st, 1, queries + i, (int)bare_len, SQLITE_TRANSIENT);
-        g_api.bind_text(st, 2, mcp_buf, (int)(bare_len + 4), SQLITE_TRANSIENT);
-        g_api.bind_text(st, 3, queries + needle_start, (int)needle_len, SQLITE_TRANSIENT);
-        int rc = g_api.step(st);
-        free(mcp_buf);
-        if (rc != SQLITE_ROW) {
-            snprintf(err, err_cap, "%s", g_api.errmsg(db));
-            g_api.finalize(st);
-            g_api.close(db);
-            return -2;
-        }
-        int64_t has_thread = g_api.column_int64(st, 0);
-        int64_t has_ans = g_api.column_int64(st, 1);
-        if (pos >= out_cap) {
-            g_api.finalize(st);
-            g_api.close(db);
-            snprintf(err, err_cap, "output buffer too small");
-            return -3;
-        }
-        out[pos++] = has_thread ? (has_ans ? '2' : '1') : '0';
-        g_api.reset(st);
-        g_api.clear_bindings(st);
-        i = (nl < queries_len) ? (nl + 1) : queries_len;
+    g_api.bind_text(st, 1, bare_thread, (int)blen, SQLITE_TRANSIENT);
+    g_api.bind_text(st, 2, mcp, (int)(blen + 4u), SQLITE_TRANSIENT);
+    int rc = g_api.step(st);
+    if (rc != SQLITE_ROW) {
+        snprintf(err, err_cap, "%s", g_api.errmsg(db));
+        g_api.finalize(st);
+        free(mcp);
+        g_api.close(db);
+        return -2;
     }
+    int64_t has_thread = g_api.column_int64(st, 0);
     g_api.finalize(st);
+    *exists_out = has_thread ? 1 : 0;
+    if (!has_thread) {
+        free(mcp);
+        g_api.close(db);
+        *out_len = 0;
+        return 0;
+    }
+
+    const char *sql_texts =
+        "select coalesce(json_extract(payload_json, '$.text'), '') "
+        "from orchestration_v2_projection_messages where role = 'user' and thread_id in (?1, ?2)";
+    if (g_api.prepare_v2(db, sql_texts, -1, &st, NULL) != SQLITE_OK) {
+        free(mcp);
+        snprintf(err, err_cap, "%s", g_api.errmsg(db));
+        g_api.close(db);
+        return -2;
+    }
+    g_api.bind_text(st, 1, bare_thread, (int)blen, SQLITE_TRANSIENT);
+    g_api.bind_text(st, 2, mcp, (int)(blen + 4u), SQLITE_TRANSIENT);
+    size_t pos = 0;
+    int overflow = 0;
+    while ((rc = g_api.step(st)) == SQLITE_ROW) {
+        const unsigned char *t = g_api.column_text(st, 0);
+        int tlen = g_api.column_bytes(st, 0);
+        append_field(out, out_cap, &pos, &overflow, t, tlen > 0 ? (size_t)tlen : 0u);
+    }
+    int fin_rc = g_api.finalize(st);
+    free(mcp);
+    if ((rc != SQLITE_DONE && rc != SQLITE_OK) || fin_rc != SQLITE_OK) {
+        snprintf(err, err_cap, "%s", g_api.errmsg(db));
+        g_api.close(db);
+        return -2;
+    }
     g_api.close(db);
     *out_len = pos;
-    return 0;
+    return overflow ? -3 : 0;
 }

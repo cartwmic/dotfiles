@@ -47,6 +47,81 @@ pub struct DayCount {
     pub m5: i64,
 }
 
+pub struct ThreadMessage {
+    pub created_at: str,
+    pub text: str,
+}
+
+/// M4 rule: Coordinator messages in Main start with `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.
+pub fn is_m4_coordinator(text: str) -> bool {
+    (text.starts_with("Coordinator:") || text.starts_with("Coordinator,")) && !text.starts_with("Coordinator: URGENT:")
+}
+
+/// M5 rule: urgent messages in Main start with `URGENT:` or `Coordinator: URGENT:` (exact case).
+pub fn is_m5_urgent(text: str) -> bool {
+    text.starts_with("URGENT:") || text.starts_with("Coordinator: URGENT:")
+}
+
+/// Count M4 and M5 per UTC day (`created_at[0..10]`), ordered by day descending, at most 14 days.
+pub fn count_m4_m5_per_day(messages: [ThreadMessage]) -> Vec<DayCount> {
+    let m4_by_day = Map.new<str, i64>()
+    let m5_by_day = Map.new<str, i64>()
+    let days: Vec<str> = []
+    for msg in messages {
+        let bv = std.bytes.of_str(msg.created_at)
+        let b = bv.view_of()
+        let dlen = if b.len() < 10u64 { b.len() } else { 10u64 }
+        let day = try { std.text.from_utf8_slice(b[0u64..dlen])? } catch { _ => msg.created_at.clone() }
+        if m4_by_day.lookup(day).is_none() {
+            days.push(day.clone())
+            m4_by_day.insert(day.clone(), 0)
+            m5_by_day.insert(day.clone(), 0)
+        }
+        if is_m4_coordinator(msg.text) {
+            let prev = m4_by_day.lookup(day) ?? 0
+            m4_by_day.insert(day.clone(), prev + 1)
+        }
+        if is_m5_urgent(msg.text) {
+            let prev = m5_by_day.lookup(day) ?? 0
+            m5_by_day.insert(day.clone(), prev + 1)
+        }
+    }
+    days.sort_by() { a, b =>
+        if a > b { std.Ordering.Less }
+        else if a < b { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    let out: Vec<DayCount> = []
+    let limit = if days.len() < 14u64 { days.len() } else { 14u64 }
+    for i in 0u64..limit {
+        let d = days[i]
+        out.push(DayCount {
+            day: d.clone(),
+            m4: m4_by_day.lookup(d) ?? 0,
+            m5: m5_by_day.lookup(d) ?? 0,
+        })
+    }
+    out
+}
+
+/// The substring that proves an answer or gate forward arrived in a thread's user messages.
+pub fn answer_needle(row: Row) -> str {
+    if row.outcome == FORWARD_FAILED {
+        "Card ${row.run} answers gate "
+    } else {
+        "Decision ${row.key}: "
+    }
+}
+
+/// M8 answer-matching rule: does any user message in the thread contain this failure's answer needle?
+pub fn thread_has_answer(row: Row, user_texts: [str]) -> bool {
+    let needle = answer_needle(row)
+    for t in user_texts {
+        if t.contains(needle) { return true }
+    }
+    false
+}
+
 pub struct Measures {
     pub opened: u64,
     pub answered: u64,

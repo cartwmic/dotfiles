@@ -2,21 +2,22 @@
 namespace dm
 
 extern service SqlShim {
-    fn day_counts(
+    fn fetch_user_messages(
         path: std.ffi.CStr,
         thread: std.ffi.CStr,
         mut out: [u8],
         mut out_len: std.ffi.CSize,
         mut err: [u8],
-    ) -> i32 = "dm_sqlite_day_counts"
+    ) -> i32 = "dm_sqlite_fetch_user_messages"
 
-    fn look_for_answers(
+    fn fetch_thread_texts(
         path: std.ffi.CStr,
-        queries: [u8],
+        bare_thread: std.ffi.CStr,
+        mut exists_out: i32,
         mut out: [u8],
         mut out_len: std.ffi.CSize,
         mut err: [u8],
-    ) -> i32 = "dm_sqlite_look_for_answers"
+    ) -> i32 = "dm_sqlite_fetch_thread_texts"
 }
 
 priv fn c_err_str(buf: [u8]) -> str {
@@ -95,74 +96,120 @@ priv fn strip_mcp(t: str) -> str {
     }
 }
 
+priv fn read_u32_le(b: [u8], pos: u64) -> u64 {
+    b[pos].to_u64()
+        + (b[pos + 1u64].to_u64() << 8u64)
+        + (b[pos + 2u64].to_u64() << 16u64)
+        + (b[pos + 3u64].to_u64() << 24u64)
+}
+
+priv fn alloc_zero_vec(n: u64) -> std.Vec<u8> {
+    let cap = if n == 0u64 { 1u64 } else { n }
+    let v = std.Vec.with_capacity<u8>(cap)
+    for _ in 0u64..cap { v.push(0u8) }
+    v
+}
+
 priv fn query_answers(db_path: str, rows: [Row]) -> Map<u64, bool> needs { SqlShim, std.sys.Stdio } fails { std.Malformed } {
     let found = Map.new<u64, bool>()
     let failed_indices: Vec<u64> = []
-    let qbuf = std.bytes.Bytes.with_capacity(256u64)
     for i in 0u64..rows.len() {
-        let r = rows[i]
-        if is_answer_failed(r.outcome) {
-            failed_indices.push(i)
-            qbuf.push_str(strip_mcp(r.thread))
-            qbuf.push_byte(9u8)
-            if r.outcome == FORWARD_FAILED {
-                qbuf.push_str("Card ${r.run} answers gate ")
-            } else {
-                qbuf.push_str("Decision ${r.key}: ")
-            }
-            qbuf.push_byte(10u8)
-        }
+        if is_answer_failed(rows[i].outcome) { failed_indices.push(i) }
     }
     if failed_indices.is_empty() { return found }
+
+    // Cache fetched user message texts per bare thread so repeated failures on one thread query SQLite once.
+    let cache_exists = Map.new<str, bool>()
+    let cache_texts = Map.new<str, Vec<str>>()
+
     provide { std.mem.Arena } {
         let p = std.ffi.CStr.from_str(db_path)?
-        let out = std.Vec.with_capacity<u8>(failed_indices.len() + 16u64)
-        for _ in 0u64..(failed_indices.len() + 16u64) { out.push(0u8) }
-        let err = std.Vec.with_capacity<u8>(512u64)
-        for _ in 0u64..512u64 { err.push(0u8) }
-        let out_len = std.ffi.CSize.from_u64(0u64)
-        let rc = SqlShim.look_for_answers(
-            p,
-            qbuf.view_of(),
-            mut out.slice_mut(0u64, out.len()),
-            mut out_len,
-            mut err.slice_mut(0u64, err.len()),
-        )
-        if rc == -1 {
-            std.sys.Stdio.eprintln("cannot open ${db_path}: ${c_err_str(err.view_of())}")
-            fail std.Malformed { at: 0u64 }
-        }
-        if rc != 0 {
-            std.sys.Stdio.eprintln("schema changed: ${c_err_str(err.view_of())}")
-            fail std.Malformed { at: 0u64 }
-        }
-        let n = out_len.to_u64()
-        for k in 0u64..failed_indices.len() {
-            if k >= n { break }
-            let code = out[k]
-            if code == 49u8 { found.insert(failed_indices[k], false) }
-            else if code == 50u8 { found.insert(failed_indices[k], true) }
+        for idx in failed_indices.view_of() {
+            let r = rows[idx]
+            let bare = strip_mcp(r.thread)
+            if cache_exists.lookup(bare).is_none() {
+                let bt = std.ffi.CStr.from_str(bare)?
+                let out = alloc_zero_vec(65536u64)
+                let err = alloc_zero_vec(512u64)
+                let out_len = std.ffi.CSize.from_u64(0u64)
+                let exists: i32 = 0
+                let rc = SqlShim.fetch_thread_texts(
+                    p, bt, mut exists,
+                    mut out.slice_mut(0u64, out.len()),
+                    mut out_len,
+                    mut err.slice_mut(0u64, err.len()),
+                )
+                if rc == -3 {
+                    let need = out_len.to_u64()
+                    out = alloc_zero_vec(need + 16u64)
+                    out_len = std.ffi.CSize.from_u64(0u64)
+                    rc = SqlShim.fetch_thread_texts(
+                        p, bt, mut exists,
+                        mut out.slice_mut(0u64, out.len()),
+                        mut out_len,
+                        mut err.slice_mut(0u64, err.len()),
+                    )
+                }
+                if rc == -1 {
+                    std.sys.Stdio.eprintln("cannot open ${db_path}: ${c_err_str(err.view_of())}")
+                    fail std.Malformed { at: 0u64 }
+                }
+                if rc != 0 {
+                    std.sys.Stdio.eprintln("schema changed: ${c_err_str(err.view_of())}")
+                    fail std.Malformed { at: 0u64 }
+                }
+                let has_thread = exists != 0
+                cache_exists.insert(bare.clone(), has_thread)
+                let texts: Vec<str> = []
+                if has_thread {
+                    let n = out_len.to_u64()
+                    let bv = out.view_of()
+                    let pos = 0u64
+                    while pos + 4u64 <= n {
+                        let tlen = read_u32_le(bv, pos)
+                        pos = pos + 4u64
+                        if pos + tlen > n { break }
+                        let s = try { std.text.from_utf8_slice(bv[pos..(pos + tlen)])? } catch { _ => "" }
+                        texts.push(move s)
+                        pos = pos + tlen
+                    }
+                }
+                cache_texts.insert(bare.clone(), move texts)
+            }
+            if cache_exists.lookup(bare) ?? false {
+                let .Some(texts) = cache_texts.get_view(bare) else { continue }
+                found.insert(idx, thread_has_answer(r, texts.view_of()))
+            }
         }
     }
     found
 }
 
 priv fn query_day_counts(db_path: str, thread: str) -> Vec<DayCount> needs { SqlShim, std.sys.Stdio } fails { std.Malformed } {
-    let days: Vec<DayCount> = []
+    let messages: Vec<ThreadMessage> = []
     provide { std.mem.Arena } {
         let p = std.ffi.CStr.from_str(db_path)?
         let t = std.ffi.CStr.from_str(thread)?
-        let out = std.Vec.with_capacity<u8>(4096u64)
-        for _ in 0u64..4096u64 { out.push(0u8) }
-        let err = std.Vec.with_capacity<u8>(512u64)
-        for _ in 0u64..512u64 { err.push(0u8) }
+        let out = alloc_zero_vec(262144u64)
+        let err = alloc_zero_vec(512u64)
         let out_len = std.ffi.CSize.from_u64(0u64)
-        let rc = SqlShim.day_counts(
+        let rc = SqlShim.fetch_user_messages(
             p, t,
             mut out.slice_mut(0u64, out.len()),
             mut out_len,
             mut err.slice_mut(0u64, err.len()),
         )
+        if rc == -3 {
+            let need = out_len.to_u64()
+            out = alloc_zero_vec(need + 16u64)
+            out_len = std.ffi.CSize.from_u64(0u64)
+            rc = SqlShim.fetch_user_messages(
+                p, t,
+                mut out.slice_mut(0u64, out.len()),
+                mut out_len,
+                mut err.slice_mut(0u64, err.len()),
+            )
+        }
         if rc == -1 {
             std.sys.Stdio.eprintln("cannot open ${db_path}: ${c_err_str(err.view_of())}")
             fail std.Malformed { at: 0u64 }
@@ -172,18 +219,23 @@ priv fn query_day_counts(db_path: str, thread: str) -> Vec<DayCount> needs { Sql
             fail std.Malformed { at: 0u64 }
         }
         let n = out_len.to_u64()
-        let text = std.text.from_utf8_slice(out.view_of()[0u64..n])?
-        for line in text.lines() {
-            if line.is_empty() { continue }
-            let parts = line.split("\t")
-            if parts.len() == 3u64 {
-                let m4 = try { std.num.parse_i64(parts[1])? } catch { _ => 0 }
-                let m5 = try { std.num.parse_i64(parts[2])? } catch { _ => 0 }
-                days.push(DayCount { day: parts[0].clone(), m4, m5 })
-            }
+        let bv = out.view_of()
+        let pos = 0u64
+        while pos + 4u64 <= n {
+            let clen = read_u32_le(bv, pos)
+            pos = pos + 4u64
+            if pos + clen + 4u64 > n { break }
+            let created = try { std.text.from_utf8_slice(bv[pos..(pos + clen)])? } catch { _ => "" }
+            pos = pos + clen
+            let tlen = read_u32_le(bv, pos)
+            pos = pos + 4u64
+            if pos + tlen > n { break }
+            let text = try { std.text.from_utf8_slice(bv[pos..(pos + tlen)])? } catch { _ => "" }
+            pos = pos + tlen
+            messages.push(ThreadMessage { created_at: move created, text: move text })
         }
     }
-    days
+    count_m4_m5_per_day(messages.view_of())
 }
 
 priv const HELP_TEXT: str = "usage: decision-measures [-h] [--log LOG] [--db DB] [--main-thread MAIN_THREAD] [--first FIRST] [--since SINCE]\n\nM1  wait per decision: stage `decision` rows `answered` (waitMs, per key).\nM2  share of answers that are `other` (a listed `other`, not a bad choice): the most in any 20 answers in a row (all of them when fewer than 20). Above 8: the cards are the wrong shape.\nM3  answers by `answeredBy` (the title of the signalling thread, stamped by T3). 0 page answers of the first 20: drop the page from the instructions.\nM4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.\nM5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case). Above 3 a day: tighten the urgent rule.\nM6  bad answers that got past T3: `answered` rows with choiceValid:false or reasonMissing:true (0 expected by design).\nM7  cards the owner merely dismissed: `answered` rows with choice `dismissed`. Above 1 in 5 of answered cards: change course.\nM8  lost answers: a failed reply or failed gate forward more than an hour old whose thread is in T3's record without the answer (or whose warning reached nobody). One is enough to change course. `m8_check` lists unjudgeable failures to inspect.\nM9  cards whose message T3 did not confirm in the Coordinator's thread (`postedIn` `main` or `nowhere`).\n"
