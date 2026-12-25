@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tests/guard-deadline"), str(ROOT / "tests/fleet-view"), str(ROOT / "tests/t3-workflows")]
 import apps  # noqa: E402  (the rendered hook files)
 import test_watchdog_lost_notices as watchdog  # noqa: E402  (a scan of the real watchdog)
-from sqlite_fixture import add_thread, make_db  # noqa: E402
+from sqlite_fixture import add_provider_thread, add_thread, make_db  # noqa: E402
 
 HARNESS = ".local/share/agent-harness"
 SOURCE = ROOT / "dot_local/share/agent-harness"
@@ -67,23 +67,7 @@ class Home(unittest.TestCase):
         self.models(builder="builder-model")
         self.db = self.home / ".t3/userdata/statev2.sqlite"
         self.db.parent.mkdir(parents=True)
-        with contextlib.closing(make_db(self.db)) as db, db:
-            db.executescript("""
-                CREATE TABLE orchestration_v2_projection_provider_threads (
-                    provider_thread_id TEXT PRIMARY KEY,
-                    thread_id TEXT NOT NULL,
-                    driver TEXT NOT NULL,
-                    provider_instance_id TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
-                );
-                CREATE INDEX orchestration_v2_projection_provider_threads_native_id_idx
-                ON orchestration_v2_projection_provider_threads(
-                    driver, provider_instance_id,
-                    CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END,
-                    thread_id
-                ) WHERE (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END) IS NOT NULL;
-            """)
+        make_db(self.db).close()
 
     def in_scratch(self, text):
         """The check or its command with the homelab chat's file in the scratch home. The real path is fixed, so only a changed copy can name another."""
@@ -112,11 +96,8 @@ class Home(unittest.TestCase):
         return thread_id
 
     def provider_thread(self, thread_id, native_id, driver="codex", instance_id="codex", updated_at="1"):
-        payload = json.dumps({"driver": driver, "providerInstanceId": instance_id, "appThreadId": thread_id,
-                              "nativeThreadRef": {"driver": driver, "nativeId": native_id, "strength": "strong"}})
         with contextlib.closing(sqlite3.connect(self.db)) as db, db:
-            db.execute("INSERT OR REPLACE INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?, ?, ?)",
-                       ("provider-thread:" + native_id, thread_id, driver, instance_id, updated_at, payload))
+            add_provider_thread(db, thread_id, native_id, driver=driver, instance_id=instance_id, updated_at=updated_at)
 
     def run_command(self, text, thread_id, stdin="", **env):
         env = {"HOME": str(self.home), "PATH": os.environ["PATH"], **({"T3CODE_THREAD_ID": thread_id} if thread_id else {}), **env}
@@ -605,10 +586,11 @@ class Reminder(Home):
         self.assertIn("Seat: Builder · a model\nRead ~/brief.md", builder_out.stdout)
         self.assertEqual(self.run_command(codex_cmd, "", payload("01a2aa95-plain")).stdout.strip(), "")
         self.assertEqual(self.run_command(codex_cmd, "", payload("01a2aa95-standalone")).stdout.strip(), "")
+        self.assertTrue(any(row.get("reason") == "codex-session-unmatched" for row in self.lines("agent-harness/guard.jsonl")))
         self.assertEqual(self.run_command(codex_cmd, "codex-builder", "{}").stdout.strip(), claude_out.stdout.strip())
 
     def test_pi_role_reminder_reminds_builder_and_is_silent_without_role(self):
-        """Card cf73a3f0 examples for Pi: the role-reminder extension injects the exact caller_limits.py --remind text after compaction, and nothing without a role."""
+        """Card cf73a3f0 examples for Pi: the role-reminder extension injects the exact caller_limits.py --remind text after compaction without duplicating it, and stays silent without a role."""
         ext = ROOT / "dot_pi/private_agent/extensions/role-reminder/index.ts"
         self.assertTrue(ext.is_file(), "missing Pi role-reminder extension: %s" % ext)
         self.thread("pi-builder", "Seat: Builder · a model\nRead ~/brief.md")
@@ -616,36 +598,41 @@ class Reminder(Home):
         claude_text = self.run_command(command("claude", "SessionStart"), "pi-builder", "{}").stdout.strip()
         driver = """
 import { pathToFileURL } from "node:url";
-const [extPath, scriptPath, idleStr] = process.argv.slice(1);
+const [extPath, persistStr] = process.argv.slice(1);
+const persist = persistStr === "true";
 const mod = await import(pathToFileURL(extPath).href);
 const sent = [];
+const history = [{ role: "compactionSummary", summary: "s" }];
 const handlers = {};
 const pi = {
   on(event, fn) { (handlers[event] ||= []).push(fn); },
-  sendMessage(msg, opts) { sent.push({ msg, opts }); },
+  sendMessage(msg, opts) {
+    sent.push({ msg, opts });
+    if (persist) history.push({ role: "custom", ...msg, timestamp: 1 });
+  },
 };
-mod.registerRoleReminder(pi, { script: scriptPath });
-const ctx = { isIdle: () => idleStr === "true" };
-for (const fn of handlers.session_compact || []) await fn({ type: "session_compact", reason: "threshold", willRetry: false }, ctx);
+mod.default(pi);
+for (const fn of handlers.session_compact || []) await fn({ type: "session_compact", reason: "manual", willRetry: false }, { isIdle: () => false });
 let ctxOut = null;
 for (const fn of handlers.context || []) {
-  const res = await fn({ type: "context", messages: [{ role: "compactionSummary", summary: "s" }] }, ctx);
+  const res = await fn({ type: "context", messages: history });
   if (res) ctxOut = res;
 }
 console.log(JSON.stringify({ sent, ctxOut }));
 """
-        for tid, idle, want in (("pi-builder", "true", claude_text), ("pi-builder", "false", claude_text), ("pi-plain", "true", ""), ("", "true", "")):
-            with self.subTest(tid=tid, idle=idle):
-                done = self.run_command("node --input-type=module -e %s %s %s %s" % tuple(map(shlex.quote, (driver, str(ext), str(self.home / CHECK), idle))), tid)
+        for tid, persist, want in (("pi-builder", "true", claude_text), ("pi-builder", "false", claude_text), ("pi-plain", "true", ""), ("", "true", "")):
+            with self.subTest(tid=tid, persist=persist):
+                done = self.run_command("node --input-type=module -e %s %s %s" % tuple(map(shlex.quote, (driver, str(ext), persist))), tid)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 out = json.loads(done.stdout)
                 if not want:
                     self.assertEqual(out["sent"], [])
                     self.assertIsNone(out["ctxOut"])
-                elif idle == "true":
+                elif persist == "true":
                     self.assertEqual(len(out["sent"]), 1)
                     self.assertEqual(out["sent"][0]["msg"]["content"], want)
                     self.assertEqual(out["sent"][0]["opts"], {"triggerTurn": False})
+                    self.assertIsNone(out["ctxOut"])
                 else:
                     self.assertIsNotNone(out["ctxOut"])
                     self.assertEqual(out["ctxOut"]["messages"][-1]["content"], want)

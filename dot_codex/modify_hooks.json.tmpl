@@ -72,7 +72,7 @@ if [ -z "${CODEX_HOOKS_GUARD_ONLY:-}" ]; then
           else .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [$vouch]) end)
        | .hooks.PreToolUse |= (map(if ((.hooks // []) | length == 1 and (.[0].command // "" | contains("hooks/t3_text_gate.py"))) then $t3text else . end)
          | if any(. == $t3text) then . else . + [$t3text] end)
-       | .hooks.SessionStart = ((.hooks.SessionStart // []) | map(if ((.hooks // []) | length == 1 and (.[0].command // "" | contains("hooks/caller_limits.py"))) then $remind else . end)
+       | .hooks.SessionStart = ((.hooks.SessionStart // []) | map(if ((.hooks // []) | length == 1 and .[0].command == $remind.hooks[0].command) then $remind else . end)
          | if any(. == $remind) then . else . + [$remind] end)' 2>/dev/null) \
     || { echo "[modify_hooks.json] WARN: ~/.codex/hooks.json has an unexpected shape; the agent-check Stop hook, the artifact gate, the T3 text gate and the role reminder were not added" >&2; printf '%s' "$out"; exit 0; }
   printf '%s' "$res"

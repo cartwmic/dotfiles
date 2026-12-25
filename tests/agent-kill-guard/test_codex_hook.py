@@ -177,10 +177,13 @@ class HooksJson(unittest.TestCase):
 
     def test_an_owner_stop_hook_is_kept_and_ours_is_found_by_command_equality_not_position(self):
         loose = {"hooks": [{"type": "command", "command": "echo agent-check stop"}]}  # mentions agent-check but is not our command
-        out = json.loads(modify(self.scripts["personal"], json.dumps({"hooks": {"Stop": [loose]}})))
+        loose_ss = {"matcher": "startup", "hooks": [{"type": "command", "command": "python3 $HOME/.local/share/agent-harness/hooks/caller_limits.py --check-record"}]}
+        out = json.loads(modify(self.scripts["personal"], json.dumps({"hooks": {"Stop": [loose], "SessionStart": [loose_ss]}})))
         self.assertEqual(out["hooks"]["Stop"], [loose, STOP_GROUP])
+        self.assertEqual(out["hooks"]["SessionStart"], [loose_ss, REMIND_GROUP])
         again = modify(self.scripts["personal"], json.dumps(out))
         self.assertEqual(json.loads(again)["hooks"]["Stop"], [loose, STOP_GROUP])  # present: not added twice
+        self.assertEqual(json.loads(again)["hooks"]["SessionStart"], [loose_ss, REMIND_GROUP])
 
     def test_the_stop_command_passes_exit_2_through_and_lets_everything_else_go(self):
         # The command Codex runs, with a stand-in agent-check: exit 2 keeps Codex going (its refusal on stderr), anything else lets the turn end.

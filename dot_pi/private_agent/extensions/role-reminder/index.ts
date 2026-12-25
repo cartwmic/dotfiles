@@ -2,18 +2,19 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 /** Shared role-reminder script: reuses the exact reminder text Claude Code and Codex use. */
 export const PYTHON = "/usr/bin/python3";
-export const REMIND_SCRIPT = join(homedir(), ".local/share/agent-harness/hooks/caller_limits.py");
 export const REMIND_TIMEOUT_MS = 15_000;
 export const CUSTOM_TYPE = "role-reminder";
 
-export type FetchReminder = (script: string, threadId: string) => string;
+export function defaultScript(): string {
+	return join(homedir(), ".local/share/agent-harness/hooks/caller_limits.py");
+}
 
 /** Run caller_limits.py --remind and return its trimmed reminder text, or "" on any error or empty answer. */
-export function fetchReminder(script: string = REMIND_SCRIPT, threadId: string = process.env.T3CODE_THREAD_ID ?? ""): string {
+export function fetchReminder(script: string = defaultScript(), threadId: string = process.env.T3CODE_THREAD_ID ?? ""): string {
 	if (!threadId || !existsSync(script) || !existsSync(PYTHON)) return "";
 	const run = spawnSync(PYTHON, ["-I", script, "--remind"], {
 		encoding: "utf8",
@@ -25,23 +26,14 @@ export function fetchReminder(script: string = REMIND_SCRIPT, threadId: string =
 	return (run.stdout ?? "").trim();
 }
 
-export interface RoleReminderOptions {
-	script?: string;
-	fetch?: FetchReminder;
-	threadId?: () => string;
-}
-
 /**
  * After a Pi session is compacted, remind the agent of its role and files using caller_limits.py --remind.
- * When idle (manual /compact or auto-compact's ctx.compact()), append a hidden custom message immediately so it is
- * persisted right after the compaction summary. When compaction runs during an active run (Pi's built-in threshold
- * or overflow compaction), inject it on the next `context` event and also persist it via sendMessage without
- * triggering a spurious turn.
+ * Always calls sendMessage(..., { triggerTurn: false }). During manual /compact or auto-compact (not streaming),
+ * Pi appends the hidden custom message to session history immediately; the context handler checks whether it is
+ * already present in event.messages so it is never duplicated, while still injecting once if sendMessage was
+ * deferred during a mid-run compaction.
  */
-export function registerRoleReminder(pi: ExtensionAPI, options: RoleReminderOptions = {}): void {
-	const script = options.script ?? REMIND_SCRIPT;
-	const load = options.fetch ?? fetchReminder;
-	const getThreadId = options.threadId ?? (() => process.env.T3CODE_THREAD_ID ?? "");
+export default function (pi: ExtensionAPI): void {
 	let pending: string | undefined;
 
 	const clear = () => {
@@ -51,27 +43,16 @@ export function registerRoleReminder(pi: ExtensionAPI, options: RoleReminderOpti
 	pi.on("session_start", clear);
 	pi.on("session_shutdown", clear);
 
-	pi.on("session_compact", (_event, ctx: Partial<ExtensionContext> = {}) => {
-		const threadId = getThreadId();
+	pi.on("session_compact", () => {
+		const threadId = process.env.T3CODE_THREAD_ID ?? "";
 		if (!threadId) return;
-		const text = load(script, threadId).trim();
+		const text = fetchReminder(defaultScript(), threadId).trim();
 		if (!text) return;
-		const message = { customType: CUSTOM_TYPE, content: text, display: false };
-		const idle = typeof ctx.isIdle === "function" ? ctx.isIdle() : true;
-		if (idle) {
-			pending = undefined;
-			try {
-				pi.sendMessage(message, { triggerTurn: false });
-			} catch {
-				// stale runtime after session teardown
-			}
-			return;
-		}
 		pending = text;
 		try {
-			pi.sendMessage(message, { triggerTurn: false });
+			pi.sendMessage({ customType: CUSTOM_TYPE, content: text, display: false }, { triggerTurn: false });
 		} catch {
-			// context handler still delivers pending on the immediate turn
+			// context handler still delivers pending if sendMessage could not persist it
 		}
 	});
 
@@ -79,6 +60,10 @@ export function registerRoleReminder(pi: ExtensionAPI, options: RoleReminderOpti
 		if (!pending) return;
 		const text = pending;
 		pending = undefined;
+		const already = event.messages.some(
+			(m: any) => m && m.role === "custom" && m.customType === CUSTOM_TYPE && m.content === text,
+		);
+		if (already) return;
 		return {
 			messages: [
 				...event.messages,
@@ -86,8 +71,4 @@ export function registerRoleReminder(pi: ExtensionAPI, options: RoleReminderOpti
 			],
 		};
 	});
-}
-
-export default function (pi: ExtensionAPI): void {
-	registerRoleReminder(pi);
 }

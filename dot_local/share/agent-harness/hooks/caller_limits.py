@@ -272,9 +272,13 @@ def codex_thread_id(raw):
         if row:
             return row[0]
         fallback = ("SELECT thread_id FROM orchestration_v2_projection_provider_threads "
-                    "WHERE driver = 'codex' AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ? ORDER BY updated_at DESC LIMIT 1")
+                    "WHERE driver = 'codex' AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END) = ? "
+                    "ORDER BY updated_at DESC LIMIT 1")
         row = db.execute(fallback, (session_id,)).fetchone()
-        return row[0] if row else ""
+        if row:
+            return row[0]
+        log("no-reminder", reason="codex-session-unmatched", session=session_id)
+        return ""
     finally:
         db.close()
 
@@ -307,6 +311,10 @@ def check_record():
         for like in ("workflow:%", "%"):
             for (thread_id,) in db.execute(newest, (like,)).fetchall():
                 classify(db, thread_id)
+        for (raw,) in db.execute("SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE driver = 'codex' ORDER BY updated_at DESC LIMIT 5").fetchall():
+            native_id = json.loads(raw)["nativeThreadRef"]["nativeId"]
+            if not isinstance(native_id, str) or not native_id:
+                raise ValueError("codex provider thread has no nativeThreadRef.nativeId")
     finally:
         db.close()
 
