@@ -103,9 +103,9 @@ class SkillFolderTest(unittest.TestCase):
     def test_a_finished_result_counts_only_when_it_was_named_to_the_owner(self):
         """Four trials were finished and on a page; the answer in chat named two, and an open item held the whole request."""
         personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
-        self.assertIn("Then find for each one the sentence in an answer to the owner that says what came out of it, if only in a few words or in part.", personal)
+        self.assertIn("Then find for each one the sentence in an answer to the owner that says what came out of it; a few words are enough.", personal)
         self.assertIn("A page is not an answer to the owner: a link, a sentence on what a page is about, or a plan to do it later tells nothing of what came out.", personal)
-        self.assertIn("What is not finished yet is no gap, because the item holds it.", personal)
+        self.assertIn("A list, an opinion, advice or a plan on the page is neither", personal)
         example = re.search(r"such as `(On the board: [^`]+)`", personal).group(1)
         self.assertEqual(load("standing").COVERED_BY.match(example).group(1), "AGENT-12, AGENT-15", "the ledger finds the items in the evidence that the question asks for")
 
