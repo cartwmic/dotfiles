@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, phoneNoticeBin, phoneNoticePendingPath, readThreadId } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, hasPhoneNoticePending, phoneNoticeBin, readThreadId } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { gateSendsOn, processOpenItems } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
 import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, appendWorkflowLog, checkPath, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
@@ -285,8 +285,8 @@ workflow(
       );
     }
 
-    // If an earlier phone-notice arm or switch-on failed while T3 was unavailable, recover it on the next hourly scan.
-    if (fs.existsSync(phoneNoticePendingPath()) && fs.existsSync(phoneNoticeBin())) {
+    // If an earlier phone-notice arm or switch-on failed while T3 was unavailable, recover it on the next watchdog scan.
+    if (hasPhoneNoticePending() && fs.existsSync(phoneNoticeBin())) {
       yield* step(
         "recover-phone-notice",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },

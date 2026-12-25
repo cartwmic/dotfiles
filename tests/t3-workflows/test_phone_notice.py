@@ -1076,20 +1076,20 @@ runScenario(async () => {{
         self.f.set_items([make_card("r1", "k1", "Opened during T3 restart?", self.t0)])
 
         self.assertEqual(self.f.run("arm", "--run", "r1", now_ms=self.t0).returncode, 1)
-        pending = self.f.state_dir / "agent-ops/phone-notice.pending"
-        self.assertTrue(pending.exists(), "failed arm must leave pending marker for watchdog recovery")
+        pending_dir = self.f.state_dir / "agent-ops/phone-notice-pending"
+        self.assertTrue(any(pending_dir.iterdir()), "failed arm must leave pending marker for watchdog recovery")
 
         # Switching on while T3 is down must also exit non-zero and leave pending marker
         self.f.run("off", now_ms=self.t0 + 1000)
         r_on = self.f.run("on", now_ms=self.t0 + 2000)
         self.assertEqual(r_on.returncode, 1, "on must fail when catch-up timer cannot start")
-        self.assertTrue(pending.exists(), "failed on must leave pending marker")
+        self.assertTrue(any(pending_dir.iterdir()), "failed on must leave pending marker")
 
         # Recovery check (invoked by watchdog on next scan) delivers the waiting card and clears pending marker
         r_rec = self.f.run("check", "--json", "--run", "watchdog-recover", now_ms=self.t0 + 15 * 60_000)
         self.assertEqual(r_rec.returncode, 0)
         self.assertEqual(json.loads(r_rec.stdout)["outcome"], "sent")
-        self.assertFalse(pending.exists(), "clean recovery check must clear pending marker")
+        self.assertFalse(any(pending_dir.iterdir()), "clean recovery check must clear pending marker")
         self.assertEqual(len(self.f.ntfy.requests), 1)
 
     # 3-astra-1: a sibling question crossing 10m during a slow read is rechecked and batched into the send
@@ -1152,7 +1152,7 @@ runScenario(async () => {{
         folded = oi.fold(entries, set(), None)
         attached = oi.attach_folds(entries, folded)
         self.assertEqual(len(attached), 1)
-        self.assertTrue(attached[0]["urgent"], "urgent flag from folded card must propagate onto gate")
+        self.assertEqual(attached[0]["urgent_folded_runs"], ["run-u"], "urgent folded card runId must be recorded on gate")
 
         # Part B: an active urgent run still running at attempt 6 keeps retrying until it opens or ends
         self.f.fake_t3.write_text(
@@ -1199,6 +1199,166 @@ runScenario(async () => {{
         )
         st = json.loads(self.f.run("status", "--json", now_ms=now_real).stdout)
         self.assertEqual(st["last24h"]["arm-failed"], 1, "same attempt logged twice on timeout race must count once")
+
+    # 4-astra-1 / 4-opus-1: an older check whose read started before a new failed arm must NOT erase the pending marker
+    def test_regression_older_check_does_not_erase_newer_pending_marker(self):
+        started_fifo = self.f.root / "pend-started.fifo"
+        release_fifo = self.f.root / "pend-release.fifo"
+        os.mkfifo(started_fifo)
+        os.mkfifo(release_fifo)
+        self.f.fake_open_items.write_text(
+            f"#!/bin/sh\necho ready > '{started_fifo}'\ncat '{release_fifo}' > /dev/null\necho '[]'\n",
+            encoding="utf-8",
+        )
+        self.f.fake_open_items.chmod(0o755)
+        self.f.fake_t3.write_text("#!/bin/sh\necho 't3 down' >&2\nexit 1\n", encoding="utf-8")
+        self.f.fake_t3.chmod(0o755)
+
+        chk = subprocess.Popen(
+            [sys.executable, str(PHONE_NOTICE_BIN), "check", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=self.f.env(now_ms=self.t0),
+        )
+        try:
+            with started_fifo.open("r", encoding="utf-8") as sf:
+                self.assertEqual(sf.read().strip(), "ready")
+            # A newer question fails to arm at t0 + 5000 while older check (read started at t0) is still running
+            r_arm = self.f.run("arm", "--run", "r-new-fail", now_ms=self.t0 + 5_000)
+            self.assertEqual(r_arm.returncode, 1)
+        finally:
+            with release_fifo.open("w", encoding="utf-8") as rf:
+                rf.write("go\n")
+            chk.communicate(timeout=5)
+
+        pending_dir = self.f.state_dir / "agent-ops/phone-notice-pending"
+        self.assertTrue(any(pending_dir.iterdir()), "older check erased a pending marker written after its read started")
+
+    # 4-astra-2 / 4-opus-2: 3 questions across 2 consecutive slow reads all get batched, and failed re-read does not send stale batch
+    def test_regression_multi_slow_reads_batch_all_three_and_failed_reread_aborts_stale_send(self):
+        pn = load_module(PHONE_NOTICE_BIN, "phone_notice_multi_reread_test")
+        c1 = make_card("r1", "k1", "First?", self.t0)
+        c2 = make_card("r2", "k2", "Second?", self.t0 + 16_000)
+        c3 = make_card("r3", "k3", "Third?", self.t0 + 46_000)
+        # Read 1: 10:10 -> 10:28 (c2 crossed); Read 2: 10:28 -> 10:51 (c3 crossed); Read 3: 10:51 -> 10:52 (all 3 due!)
+        clock_box = [self.t0 + 610_000]
+        read_calls = [0]
+        sent_batches = []
+        orig_now, orig_read, orig_sched, orig_send = pn.now_ms, pn.read_open_items, pn.schedule_wake, pn.send_ntfy
+        env_backup = {k: os.environ.get(k) for k in ("PHONE_NOTICE_CONFIG", "XDG_STATE_HOME", "PHONE_NOTICE_NOW_MS")}
+
+        def slow_reads():
+            read_calls[0] += 1
+            if read_calls[0] == 1:
+                clock_box[0] = self.t0 + 628_000
+            elif read_calls[0] == 2:
+                clock_box[0] = self.t0 + 651_000
+            else:
+                clock_box[0] = self.t0 + 652_000
+            return ([c1, c2, c3], "", 0)
+
+        try:
+            os.environ["PHONE_NOTICE_CONFIG"] = str(self.f.cfg_file)
+            os.environ["XDG_STATE_HOME"] = str(self.f.state_dir)
+            os.environ.pop("PHONE_NOTICE_NOW_MS", None)
+            pn.now_ms = lambda: clock_box[0]
+            pn.read_open_items = slow_reads
+            pn.schedule_wake = lambda wake_at_ms, **kw: (True, f"wake-{wake_at_ms // 1000}", "started", wake_at_ms)
+            pn.send_ntfy = lambda cfg, title, body, urgent: (sent_batches.append((title, body)) or (True, "http 200"))
+            rc = pn.cmd_check(as_json=False, run_tag="wake-3")
+        finally:
+            pn.now_ms, pn.read_open_items, pn.schedule_wake, pn.send_ntfy = orig_now, orig_read, orig_sched, orig_send
+            for k, v in env_backup.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(read_calls[0], 3, "must re-read whenever another question crosses 10m during a slow read")
+        self.assertEqual(sent_batches, [("3 questions wait for you in Main", "First?")])
+
+        # Part B: if the re-read fails, check MUST fail and retry instead of sending the stale 10:10 partial batch
+        f2 = PhoneNoticeFixture()
+        self.addCleanup(f2.close)
+        clock_box2 = [self.t0 + 610_000]
+        read_calls2 = [0]
+        sent_batches2 = []
+
+        def slow_then_fail():
+            read_calls2[0] += 1
+            if read_calls2[0] == 1:
+                clock_box2[0] = self.t0 + 628_000
+                return ([c1, c2], "", 0)
+            return (None, "open-items failed on re-read", 1)
+
+        try:
+            os.environ["PHONE_NOTICE_CONFIG"] = str(f2.cfg_file)
+            os.environ["XDG_STATE_HOME"] = str(f2.state_dir)
+            os.environ.pop("PHONE_NOTICE_NOW_MS", None)
+            pn.now_ms = lambda: clock_box2[0]
+            pn.read_open_items = slow_then_fail
+            pn.schedule_wake = lambda wake_at_ms, **kw: (True, f"retry-{wake_at_ms // 1000}", "started", wake_at_ms)
+            pn.send_ntfy = lambda cfg, title, body, urgent: (sent_batches2.append((title, body)) or (True, "http 200"))
+            rc2 = pn.cmd_check(as_json=False, run_tag="wake-fail-reread")
+        finally:
+            pn.now_ms, pn.read_open_items, pn.schedule_wake, pn.send_ntfy = orig_now, orig_read, orig_sched, orig_send
+            for k, v in env_backup.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        self.assertEqual(rc2, 1, "failed re-read must return check-failed (1)")
+        self.assertEqual(sent_batches2, [], "failed re-read must not send stale partial batch")
+
+    # 4-astra-3: check-failed retry must preserve expectRun so a paused urgent workflow is still tracked
+    def test_regression_check_failed_retry_preserves_expect_run(self):
+        self.f.set_items([], exit_code=1)  # open-items fails during T3 interruption
+        r = self.f.run("check", "--json", "--run", "urgent-r-u9", "--expect-run", "r-u9", "--expect-attempt", "0", now_ms=self.t0)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(json.loads(r.stdout)["outcome"], "check-failed")
+        starts = [c for c in self.f.t3_calls() if "--key" in c]
+        self.assertEqual(len(starts), 1)
+        _, payload = parse_t3_start(starts[0])
+        self.assertEqual(payload.get("expectRun"), "r-u9", "check-failed retry dropped expectRun")
+
+    # 4-astra-4 / 4-opus-3: urgent decision notified while folded under a gate must not ring again when shown alone,
+    # and an already-notified urgent decision folded under a new ordinary gate must not make that gate urgent.
+    def test_regression_folded_urgent_decision_shares_identity_with_standalone_card(self):
+        oi = load_module(OPEN_ITEMS_BIN, "open_items_fold_identity_test")
+        table = oi.load_gate_movers(str(GATE_MOVERS_PATH))
+        gate_q = {
+            "runId": "run-g1", "name": "approve-plan", "askedAt": iso_at(self.t0),
+            "request": {"title": "Approve plan?", "links": [{"label": "PR", "url": "https://example.test/pr/9"}], "data": {}},
+        }
+        urg_q = {
+            "runId": "run-u1", "name": "decision", "kind": "decision", "askedAt": iso_at(self.t0 + 1000),
+            "request": {"title": "u: Urgent fix?", "kind": "decision", "links": [{"label": "PR", "url": "https://example.test/pr/9"}], "data": {"urgent": True, "recommendation": "Yes."}},
+        }
+        entries = [oi.entry(gate_q, table), oi.entry(urg_q, table)]
+        attached = oi.attach_folds(entries, oi.fold(entries, set(), None))
+        self.f.set_items(attached)
+        r1 = self.f.run("check", "--json", now_ms=self.t0 + 5_000)
+        self.assertEqual(json.loads(r1.stdout)["outcome"], "sent")
+        self.assertEqual(len(self.f.ntfy.requests), 1)
+
+        # Gate is answered, urgent decision remains open alone -> must NOT ring a second time!
+        self.f.set_items([oi.entry(urg_q, table)])
+        r2 = self.f.run("check", "--json", now_ms=self.t0 + 60_000)
+        self.assertEqual(json.loads(r2.stdout)["outcome"], "none", "urgent card rang twice after gate closed")
+        self.assertEqual(len(self.f.ntfy.requests), 1)
+
+        # New ordinary gate opens and folds the ALREADY-NOTIFIED urgent decision -> must NOT bypass quiet window!
+        gate2_q = {
+            "runId": "run-g2", "name": "approve-plan", "askedAt": iso_at(self.t0 + 120_000),
+            "request": {"title": "Second ordinary gate?", "links": [{"label": "PR", "url": "https://example.test/pr/9"}], "data": {}},
+        }
+        entries2 = [oi.entry(gate2_q, table), oi.entry(urg_q, table)]
+        attached2 = oi.attach_folds(entries2, oi.fold(entries2, set(), None))
+        self.f.set_items(attached2)
+        r3 = self.f.run("check", "--json", now_ms=self.t0 + 130_000)
+        self.assertEqual(json.loads(r3.stdout)["outcome"], "waiting", "already-notified folded urgent card broke quiet for new ordinary gate")
+        self.assertEqual(len(self.f.ntfy.requests), 1)
 
 
 def tearDownModule():

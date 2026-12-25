@@ -551,17 +551,28 @@ export function phoneNoticeBin(): string {
   return path.join(home, ".local/bin/phone-notice");
 }
 
-/** Marker file left when arming or switching on phone notices could not start a timer; cleared by a clean check. */
-export function phoneNoticePendingPath(): string {
-  return path.join(stateDir(), "phone-notice.pending");
+/** Directory holding per-event pending recovery files when arming or switching on could not start a timer. */
+export function phoneNoticePendingDir(): string {
+  return path.join(stateDir(), "phone-notice-pending");
 }
 
-/** Records that a phone-notice timer failed to start so the hourly watchdog runs a recovery check. Never throws. */
-export function markPhoneNoticePending(): void {
+/** True when at least one pending phone-notice recovery entry awaits a watchdog scan. */
+export function hasPhoneNoticePending(): boolean {
   try {
-    const file = phoneNoticePendingPath();
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, `${new Date().toISOString()}\n`, "utf8");
+    return fs.readdirSync(phoneNoticePendingDir()).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Records a lock-free pending recovery entry so the watchdog runs a recovery check on its next scan. Never throws. */
+export function markPhoneNoticePending(runId: string): void {
+  try {
+    const dir = phoneNoticePendingDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const ts = Date.now();
+    const file = path.join(dir, `${ts}-${process.pid}-${randomBytes(4).toString("hex")}.json`);
+    fs.writeFileSync(file, `${JSON.stringify({ run: runId, ts })}\n`, "utf8");
   } catch {
     // best-effort marker
   }
@@ -667,7 +678,7 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
               // phone-notice arm logs its own arm-failed row on non-zero exit; only log here if it timed out or could not start,
               // and share `attempt` so a shutdown race is never counted twice.
               if (armRes.code === null || armRes.timedOut) {
-                markPhoneNoticePending();
+                markPhoneNoticePending(ctx.run);
                 const alreadyLogged = stageRows("phone-notice", "phone-notice").some(
                   (r) => r.outcome === "arm-failed" && r.attempt === armAttempt,
                 );
