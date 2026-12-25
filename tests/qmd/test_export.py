@@ -65,9 +65,11 @@ class Fx:
         self.recaps = self.root / "recaps"
         self.claude = self.root / "claude"
         self.codex = self.root / "codex"
+        self.cursor = self.root / "cursor"
+        self.antigravity = self.root / "antigravity"
         self.out = self.root / "corpus"
         self.t3db = self.root / "no-t3.sqlite"          # the T3 db the exporter reads; missing unless a test sets one
-        for d in (self.sessions, self.recaps, self.claude, self.codex):
+        for d in (self.sessions, self.recaps, self.claude, self.codex, self.cursor, self.antigravity):
             d.mkdir()
 
     def put(self, path, text, age_days=0):
@@ -92,10 +94,24 @@ class Fx:
     def cx(self, rows, rel="2026/10/20/rollout-2026-10-20T10-00-00-cx1.jsonl", age_days=0):
         return self.put(self.codex / rel, jl(*rows), age_days)
 
+    def cur(self, rows, rel="proj/agent-transcripts/agent-cur1/agent-cur1.jsonl", age_days=0):
+        return self.put(self.cursor / rel, jl(*rows), age_days)
+
+    def ag(self, rows, sid="ag1", name="transcript_full.jsonl", age_days=0, root=None, acp_acct=None):
+        base = root or self.antigravity
+        if acp_acct:
+            p = base / acp_acct / "antigravity-acp" / "brain" / sid / ".system_generated" / "logs" / name
+        else:
+            p = base / sid / ".system_generated" / "logs" / name
+        return self.put(p, jl(*rows), age_days)
+
     def run(self, *args, check=0, real=False):
         """The exporter on this tree. In this process (tests/support/inproc.py) unless `real`: a test of two starts at once starts a process."""
         argv = ["--out", str(self.out), "--sessions-root", str(self.sessions), "--claude-root", str(self.claude), "--codex-root", str(self.codex),
-                "--recaps-root", str(self.recaps), *args]
+                "--cursor-root", str(self.cursor), "--recaps-root", str(self.recaps)]
+        if "--antigravity-root" not in args:
+            argv += ["--antigravity-root", str(self.antigravity)]
+        argv += list(args)
         env = dict(os.environ, QMD_EXPORT_T3_DB=str(self.t3db))
         if real:
             p = subprocess.run([sys.executable, str(SCRIPT), *argv], capture_output=True, text=True, timeout=120, env=env)
@@ -316,14 +332,169 @@ class CodexTest(Base):
         self.assertEqual(f.files("codex-sessions"), [])
 
 
+class CursorTest(Base):
+    def test_layout_frontmatter_and_filters(self):
+        f = self.f
+        long_inst = "<t3_code_orchestration_instructions>\n" + ("boiler " * 700) + "\n</t3_code_orchestration_instructions>"
+        user_wrapped = (
+            "<timestamp>Tuesday, Dec 22, 2026, 2:30 PM (UTC-8)</timestamp>\n"
+            "<user_query>\n" + long_inst + "\n\n"
+            "<user_request>\nfind the cursor parser bug\n</user_request>"
+            "<runtime_info>runtime</runtime_info>\n"
+            "<workspace_folders>\n- Your working directory: /w/cur\n</workspace_folders>\n"
+            "</user_query>"
+        )
+        fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+        fake_sk = "sk-ant-" + "fake1234567890123456789012345678901234"
+        f.cur([
+            {"role": "user", "message": {"content": [{"type": "text", "text": user_wrapped}]}},
+            {"role": "assistant", "message": {"content": [
+                {"type": "thinking", "thinking": "HIDDEN-THINK"},
+                {"type": "tool_use", "name": "Shell", "input": {"command": "echo " + fake_aws}},
+                {"type": "text", "text": "# heading\nit is in cursor line 7"},
+            ]}},
+            {"role": "user", "message": {"content": [
+                {"type": "tool_result", "content": fake_sk},
+            ]}},
+            {"role": "tool", "message": {"content": [{"type": "text", "text": "TOOL-ROLE-KEY-" + fake_aws}]}},
+            {"role": "system", "message": {"content": [{"type": "text", "text": "SYSTEM-ROLE"}]}},
+            {"role": "user", "message": {"content": [{"type": "text", "text": "<system-reminder>INJECTED</system-reminder>"}]}},
+        ])
+        f.run()
+        self.assertEqual(f.files("cursor-sessions"), ["cursor-sessions/2026-12-22/agent-cur1.md"])
+        s = (f.out / "cursor-sessions/2026-12-22/agent-cur1.md").read_text()
+        self.assertTrue(s.startswith('---\nsession: agent-cur1\ncwd: "/w/cur"\nstarted: "2026-12-22T22:30:00Z"\n---\n# find the cursor parser bug\n'), s[:260])
+        self.assertIn("## user 2026-12-22T22:30:00Z\n\nfind the cursor parser bug", s)
+        self.assertIn("## assistant \n\n\\# heading\nit is in cursor line 7", s)
+        for bad in ("boiler", "HIDDEN-THINK", fake_aws, fake_sk, "TOOL-ROLE", "SYSTEM-ROLE", "INJECTED", "runtime_info"):
+            self.assertNotIn(bad, s)
+
+    def test_plain_cursor_transcript_without_wrappers_uses_mtime_and_ignores_non_jsonl(self):
+        f = self.f
+        f.cur([
+            {"role": "user", "message": {"content": [{"type": "text", "text": "plain cursor question"}]}},
+            {"role": "assistant", "message": {"content": [{"type": "text", "text": "plain cursor answer"}]}},
+        ], rel="proj/agent-transcripts/agent-plain/agent-plain.jsonl")
+        f.put(f.cursor / "proj/mcp-auth.json", '{"token": "DO-NOT-EXPORT"}')
+        f.put(f.cursor / "proj/sdk-agent-store/store.db", "DO-NOT-EXPORT-DB")
+        f.run()
+        files = f.files("cursor-sessions")
+        self.assertEqual(len(files), 1, files)
+        s = (f.out / files[0]).read_text()
+        self.assertIn("plain cursor question", s)
+        self.assertIn("plain cursor answer", s)
+        self.assertNotIn("DO-NOT-EXPORT", s)
+
+    def test_nothing_to_index_and_incremental(self):
+        f = self.f
+        f.cur([{"role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Shell", "input": {}}]}}],
+              rel="proj/agent-transcripts/empty/empty.jsonl")
+        f.cur([{"role": "user", "message": {"content": [{"type": "text", "text": "hi cursor"}]}}])
+        f.run()
+        self.assertEqual(len(f.files("cursor-sessions")), 1)
+        self.assertIn("cursor-sessions: 0 written, 1 unchanged", f.run().stdout)
+
+
+class AntigravityTest(Base):
+    def test_layout_frontmatter_and_filters_preferring_full_over_compact(self):
+        f = self.f
+        long_inst = "<t3_code_instructions>\n" + ("instruction " * 450) + "\n</t3_code_instructions>"
+        user_full = (
+            "<USER_REQUEST>\n" + long_inst + "\n\n"
+            "<user_request>\nwe decided to use keyword search\n</user_request>"
+            "<runtime_info>rt</runtime_info>\n"
+            "<workspace_folders>\n- Your working directory: /w/ag\n</workspace_folders>\n"
+            "</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-07\n</ADDITIONAL_METADATA>"
+        )
+        # Compact transcript.jsonl truncates before <user_request>; exporter must prefer transcript_full.jsonl and write once.
+        f.ag([
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-07T00:31:59Z",
+             "content": user_full[:4096], "truncated_fields": ["content"]},
+        ], sid="ag-main", name="transcript.jsonl")
+        fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+        fake_sk = "sk-ant-" + "fake1234567890123456789012345678901234"
+        f.ag([
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-07T00:31:59Z", "content": user_full},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": "2026-12-07T00:32:10Z",
+             "thinking": "PRIVATE-THINK", "tool_calls": [{"name": "run_command", "args": {"cmd": "echo " + fake_aws}}]},
+            {"step_index": 2, "type": "GENERIC", "source": "MODEL", "created_at": "2026-12-07T00:32:12Z",
+             "exit_code": 0, "content": "TOOL-OUTPUT-KEY " + fake_sk},
+            {"step_index": 3, "type": "SYSTEM_MESSAGE", "source": "SYSTEM", "created_at": "2026-12-07T00:32:13Z", "content": "SYS-MSG"},
+            {"step_index": 4, "type": "ERROR_MESSAGE", "source": "SYSTEM", "created_at": "2026-12-07T00:32:14Z", "error": "ERR-MSG"},
+            {"step_index": 5, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": "2026-12-07T00:32:20Z",
+             "thinking": "MORE-THINK", "content": "# Decision\nkeyword search is the default"},
+            {"step_index": 6, "type": "CHECKPOINT", "source": "SYSTEM", "created_at": "2026-12-07T01:00:00Z",
+             "content": "COMPACT-AG " + "z" * 9000},
+        ], sid="ag-main", name="transcript_full.jsonl")
+        f.run()
+        self.assertEqual(f.files("antigravity-sessions"), ["antigravity-sessions/2026-12-07/ag-main.md"])
+        s = (f.out / "antigravity-sessions/2026-12-07/ag-main.md").read_text()
+        self.assertTrue(s.startswith('---\nsession: ag-main\ncwd: "/w/ag"\nstarted: "2026-12-07T00:31:59Z"\n---\n# we decided to use keyword search\n'), s[:260])
+        self.assertIn("## user 2026-12-07T00:31:59Z\n\nwe decided to use keyword search", s)
+        self.assertIn("## assistant 2026-12-07T00:32:20Z\n\n\\# Decision\nkeyword search is the default", s)
+        self.assertIn("## compaction 2026-12-07T01:00:00Z\n\nCOMPACT-AG", s)
+        self.assertNotIn("z" * 8000, s)
+        for bad in ("instruction instruction", "PRIVATE-THINK", "MORE-THINK", fake_aws, "TOOL-OUTPUT-KEY",
+                    fake_sk, "SYS-MSG", "ERR-MSG", "ADDITIONAL_METADATA"):
+            self.assertNotIn(bad, s)
+
+    def test_cli_and_t3_acp_roots_both_export_and_never_open_login_files(self):
+        f = self.f
+        cli_root = f.root / "ag-cli"
+        acp_root = f.root / "ag-acp"
+        cli_root.mkdir()
+        acp_root.mkdir()
+        f.ag([
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-08T10:00:00Z",
+             "content": "<USER_REQUEST>\ncli prompt\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": "2026-12-08T10:00:05Z", "content": "cli reply"},
+        ], sid="cli1", root=cli_root)
+        f.ag([
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-07T09:00:00Z",
+             "content": "<USER_REQUEST>\nacp prompt\n</USER_REQUEST>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": "2026-12-07T09:00:05Z", "content": "acp reply"},
+        ], sid="acp1", root=acp_root, acp_acct="acct-hash")
+        # Unreadable login files beside the brain trees: exporter must never open or stat them.
+        login1 = f.put(cli_root / "oauth_creds.json", '{"refresh_token": "SECRET-LOGIN"}')
+        login2 = f.put(acp_root / "acct-hash" / "antigravity-acp" / "oauth_creds.json", '{"refresh_token": "SECRET-LOGIN-2"}')
+        login1.chmod(0)
+        login2.chmod(0)
+        self.addCleanup(lambda: (login1.chmod(0o644), login2.chmod(0o644)))
+        f.run("--antigravity-root", str(cli_root), "--antigravity-root", str(acp_root))
+        self.assertEqual(f.files("antigravity-sessions"),
+                         ["antigravity-sessions/2026-12-07/acp1.md", "antigravity-sessions/2026-12-08/cli1.md"])
+        self.assertIn("cli prompt", (f.out / "antigravity-sessions/2026-12-08/cli1.md").read_text())
+        self.assertIn("acp prompt", (f.out / "antigravity-sessions/2026-12-07/acp1.md").read_text())
+
+    def test_falls_back_to_transcript_jsonl_when_full_is_absent(self):
+        f = self.f
+        f.ag([
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-09T10:00:00Z", "content": "short only"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": "2026-12-09T10:00:05Z", "content": "short reply"},
+        ], sid="short1", name="transcript.jsonl")
+        f.run()
+        self.assertEqual(f.files("antigravity-sessions"), ["antigravity-sessions/2026-12-09/short1.md"])
+        self.assertIn("short only", (f.out / "antigravity-sessions/2026-12-09/short1.md").read_text())
+
+    def test_one_missing_antigravity_root_still_exports_the_other(self):
+        f = self.f
+        f.ag([
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-10T10:00:00Z", "content": "from existing root"},
+        ], sid="ok1")
+        f.run("--antigravity-root", str(f.root / "missing-ag"), "--antigravity-root", str(f.antigravity))
+        self.assertEqual(f.files("antigravity-sessions"), ["antigravity-sessions/2026-12-10/ok1.md"])
+
+
 class SourcesTest(Base):
     def test_every_collection_folder_exists_even_without_sources(self):
         f = self.f
-        for d in (f.claude, f.codex):
+        for d in (f.claude, f.codex, f.cursor, f.antigravity):
             d.rmdir()
         p = f.run()
         self.assertIn("claude-sessions: source", p.stderr)
-        for kind in ("sessions", "claude-sessions", "codex-sessions", "recaps"):
+        self.assertIn("cursor-sessions: source", p.stderr)
+        self.assertIn("antigravity-sessions: source", p.stderr)
+        for kind in ("sessions", "claude-sessions", "codex-sessions", "cursor-sessions", "antigravity-sessions", "recaps"):
             self.assertTrue((f.out / kind).is_dir(), kind)
 
     def test_one_missing_root_does_not_prune_another_kind(self):
@@ -534,6 +705,8 @@ class ArgsTest(Base):
         self.assertTrue((home / ".local/share/qmd-corpus/recaps/2026-10-26/rr.md").exists())
         self.assertIn("claude-sessions: source %s/.claude/projects does not exist" % home, p.stderr)
         self.assertIn("codex-sessions: source %s/.codex/sessions does not exist" % home, p.stderr)
+        self.assertIn("cursor-sessions: source %s/.cursor/projects does not exist" % home, p.stderr)
+        self.assertIn("antigravity-sessions: source", p.stderr)
 
 
 def ts_at(s):
@@ -562,7 +735,7 @@ def t3_db(path, threads, projects=(("p1", "widgets"),)):
         lineage = {"lineage": {"parentThreadId": t["parent"]}} if t.get("parent") else {}
         db.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, NULL, ?)",
                    (t["id"], t.get("project", "p1"), t["title"], last, t.get("updated", last), json.dumps({"id": t["id"], **lineage})))
-        for driver, key in (("claudeAgent", "claude"), ("codex", "codex")):
+        for driver, key in (("claudeAgent", "claude"), ("codex", "codex"), ("cursor", "cursor"), ("antigravity", "antigravity")):
             if t.get(key):
                 db.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)",
                            ("pt-%s-%s" % (t["id"], driver), t["id"], driver,
@@ -733,6 +906,35 @@ class T3Test(Base):
         self.assertEqual(f.files("codex-sessions"), ["codex-sessions/2026-10-20/cx1.md"])
         self.assertNotIn("t3_", (f.out / "codex-sessions/2026-10-20/cx1.md").read_text())
         self.assertEqual(f.files("claude-sessions"), [])
+
+    def test_antigravity_main_early_december_and_cursor_threads_carry_t3_context_and_marks(self):
+        f = self.f
+        f.ag([
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-07T10:00:00Z",
+             "content": "<USER_REQUEST>\n<user_request>\nlet us switch search to keyword only\n</user_request></USER_REQUEST>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": "2026-12-07T10:00:10Z",
+             "content": "Agreed: keyword only."},
+        ], sid="main-ag", acp_acct="acct1")
+        f.cur([
+            {"role": "user", "message": {"content": [{"type": "text", "text":
+                "<timestamp>Tuesday, Dec 22, 2026, 2:00 PM (UTC-8)</timestamp>\n<user_query>\n<user_request>\ncheck cursor delivery\n</user_request></user_query>"}]}},
+            {"role": "assistant", "message": {"content": [{"type": "text", "text": "Cursor delivery ok."}]}},
+        ], rel="proj/agent-transcripts/agent-c1/agent-c1.jsonl")
+        self.use([
+            {"id": "T-MAIN", "title": "Main", "antigravity": "main-ag",
+             "messages": [("2026-12-07T09:59:59.500Z", "let us switch search to keyword only", "user")]},
+            {"id": "T-CUR", "title": "Cursor delivery check", "cursor": "agent-c1",
+             "messages": [("2026-12-22T22:00:00.000Z", "check cursor delivery", "agent")]},
+        ])
+        f.run()
+        ag_md = (f.out / "antigravity-sessions/2026-12-07/main-ag.md").read_text()
+        self.assertIn('t3_title: "Main"\n', ag_md)
+        self.assertIn("\n# Main\n", ag_md)
+        self.assertIn("## ownerturn 2026-12-07T10:00:00Z\n\nlet us switch search to keyword only", ag_md)
+        cur_md = (f.out / "cursor-sessions/2026-12-22/agent-c1.md").read_text()
+        self.assertIn('t3_title: "Cursor delivery check"\n', cur_md)
+        self.assertIn("\n# Cursor delivery check\n", cur_md)
+        self.assertIn("## agentturn 2026-12-22T22:00:00Z\n\ncheck cursor delivery", cur_md)
 
 
 def load_script():

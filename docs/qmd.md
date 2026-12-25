@@ -18,7 +18,7 @@ describe embedding, hybrid queries and costs still describe how that code works 
 | Collections | `dot_config/qmd/index.yml.tmpl` | `~/.config/qmd/index.yml` |
 | Skill | `dot_local/share/agent-harness/canonical/skills/searching-with-qmd` | skill sync links it into Claude, Codex, Pi, Cursor and agy (below); keyword-only |
 | Refresh wrapper | `dot_local/bin/executable_qmd-refresh` | `~/.local/bin/qmd-refresh` |
-| Exporter | `dot_local/bin/executable_qmd-export` | `~/.local/bin/qmd-export`; writes `~/.local/share/qmd-corpus/{sessions,claude-sessions,codex-sessions,recaps}` |
+| Exporter | `dot_local/bin/executable_qmd-export` | `~/.local/bin/qmd-export`; writes `~/.local/share/qmd-corpus/{sessions,claude-sessions,codex-sessions,cursor-sessions,antigravity-sessions,recaps}` |
 | `qmd` on PATH | `dot_local/bin/executable_qmd` | `~/.local/bin/qmd`, a wrapper around the mise shim that also appends one line per call to the search log ([qmd on PATH](#qmd-on-path), [Search log](#search-log)) |
 | Search log stats | `dot_local/bin/executable_qmd-search-stats` | `~/.local/bin/qmd-search-stats` (manual; [Search log](#search-log)) |
 | Search check | `dot_local/bin/executable_qmd-search-check`, `tests/qmd/search-check/queries.json` | `~/.local/bin/qmd-search-check` (manual; [Search check](#search-check)); the 25 questions stay in the checkout |
@@ -50,11 +50,11 @@ Pattern: `**/README.md,**/AGENTS.md,docs/**/*.md`. Add a repo by adding its name
 
 ## Default scope
 
-`sessions`, `claude-sessions` and `codex-sessions` carry `includeByDefault: false` in `index.yml.tmpl`, as the last key of their block, where qmd
+`sessions`, `claude-sessions`, `codex-sessions`, `cursor-sessions` and `antigravity-sessions` (the last two personal only) carry `includeByDefault: false` in `index.yml.tmpl`, as the last key of their block, where qmd
 writes it itself (checked on a scratch index with qmd 2.8.3: `qmd collection list`, `exclude` and `include` rewrote the rendered file byte for byte). A plain
 `qmd search "words"` then searches `notes`, `notes-internal`, `repo-*` and `recaps` only. The transcripts are one `-c` away:
-`qmd search "words" -c sessions -c claude-sessions -c codex-sessions`. `qmd collection list` prints ` [excluded]` after those three collections;
-the collection check reads that ([Linux timer](#linux-timer)). Way back: delete the three `includeByDefault: false` lines and apply `~/.config/qmd/index.yml`.
+`qmd search "words" -c sessions -c claude-sessions -c codex-sessions -c cursor-sessions -c antigravity-sessions`. `qmd collection list` prints ` [excluded]` after those collections;
+the collection check reads that ([Linux timer](#linux-timer)). Way back: delete the `includeByDefault: false` lines and apply `~/.config/qmd/index.yml`.
 
 ## First use on a machine
 
@@ -480,7 +480,7 @@ Two ways, both Michael's call:
 
 ## The session corpus: `qmd-export`
 
-QMD indexes markdown files, so the Pi, Claude Code and Codex sessions and the session-recap records are exported to markdown first (`qmd-refresh` does
+QMD indexes markdown files, so the Pi, Claude Code, Codex, Cursor and Antigravity sessions and the session-recap records are exported to markdown first (`qmd-refresh` does
 this as the first step of its job; `qmd-export` also runs alone). Stdlib Python 3.9+, no network.
 
 | Reads | Writes |
@@ -488,6 +488,8 @@ this as the first step of its job; `qmd-export` also runs alone). Stdlib Python 
 | `~/.pi/agent/sessions/**/*.jsonl` | `~/.local/share/qmd-corpus/sessions/<day>/<session-id>.md` |
 | `~/.claude/projects/**/*.jsonl` | `~/.local/share/qmd-corpus/claude-sessions/<day>/<session-id>.md` (sub-agent: `<session-id>-agent-<id>.md`) |
 | `~/.codex/sessions/**/*.jsonl` | `~/.local/share/qmd-corpus/codex-sessions/<day>/<session-id>.md` |
+| `~/.cursor/projects/**/*.jsonl` | `~/.local/share/qmd-corpus/cursor-sessions/<day>/<session-id>.md` |
+| `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript[_full].jsonl` and `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/<id>/.system_generated/logs/transcript[_full].jsonl` | `~/.local/share/qmd-corpus/antigravity-sessions/<day>/<session-id>.md` |
 | `~/.local/share/session-recap/records/<day>/<record>.json` | `~/.local/share/qmd-corpus/recaps/<day>/<record-id>.md` |
 
 Everything is relative to the machine's own home directory, so it is identical on every profile (a work Mac exports its own
@@ -502,7 +504,7 @@ sessions and recaps; nothing is copied between machines).
   the session's custom title, else its AI title, else the first prompt. Sub-agent transcripts (`<id>/subagents/agent-*.jsonl`)
   are included; their frontmatter `session` is the parent's id. Claude has no header line, so the id and day come from the
   first entry that has a `sessionId` and `timestamp`.
-- **T3 context** (`claude-sessions`, for a session T3 ran): the T3 thread's title heads the file (the title above is the fallback),
+- **T3 context** (`claude-sessions`, `cursor-sessions` and `antigravity-sessions`, for a session T3 ran): the T3 thread's title heads the file (the title above is the fallback),
   and the frontmatter gets `t3_thread`, `t3_title`, `t3_project` and, for a fork or a sub-agent thread, `t3_parent` and
   `t3_parent_title`. Each user turn that T3 matches is headed `## ownerturn` (Michael typed it) or `## agentturn` (a coordinator or a lead
   talking); the other user turns stay `## user`. A turn is matched by its text, then by its place in T3's order and its time, with
@@ -514,6 +516,17 @@ sessions and recaps; nothing is copied between machines).
 - **Codex** (`codex-sessions`): user and assistant `response_item` messages and `compacted` summaries. Developer messages,
   reasoning, tool calls and output and the duplicate `event_msg` copies stay out. The id, cwd and day come from the first
   line (`session_meta`).
+- **Cursor** (`cursor-sessions`, personal `index.yml` only): user and assistant `text` blocks from `.jsonl` agent transcripts.
+  Tool calls (`tool_use`), tool results (`tool_result`), `thinking`, non-user/assistant roles and harness envelopes
+  (`<timestamp>`, `<user_query>`, `<t3_code_orchestration_instructions>`, `<user_request>`) stay out. Non-`.jsonl` files
+  such as `mcp-auth.json` and `sdk-agent-store/*.db` are never read.
+- **Antigravity** (`antigravity-sessions`, personal `index.yml` only): `USER_INPUT` text (unwrapped from `<USER_REQUEST>` /
+  `<user_request>`), `PLANNER_RESPONSE` text and `CHECKPOINT` compaction summaries. `GENERIC` tool outputs, `PLANNER_RESPONSE`
+  `thinking` and `tool_calls`, `SYSTEM_MESSAGE` and `ERROR_MESSAGE` stay out. Reads only `transcript_full.jsonl` (falling back
+  to `transcript.jsonl`) inside `<id>/.system_generated/logs/` under `~/.gemini/antigravity-cli/brain` and
+  `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain`; login or sibling files are never opened.
+- **What is not filtered:** none of the five session exporters scrubs passwords or keys out of user or assistant prose; they
+  omit tool calls, tool results, thinking, system/meta entries and injected context blocks. The corpus stays on this machine.
 - **Injected context is dropped** for Claude and Codex: a user text that starts with `# AGENTS.md instructions`, or is one
   `<tag>...</tag>` block (`<environment_context>`, `<system-reminder>`, `<local-command-caveat>`), is not something the person typed.
 - **Every collection folder exists** even when its source does not (no `~/.codex` yet), because `qmd-refresh` skips the daily
@@ -634,5 +647,6 @@ models (upstream issue tobi/qmd#942); the skill forbids `qmd query` and `qmd vse
 The skill is canonical, so Claude, Codex, Pi, Cursor and agy (Antigravity) list it too (one name and description line each, a fixed text; it does not change
 between sessions, so it does not affect prompt caching). None gets a QMD MCP entry or hook.
 
-Cursor and agy read the skill, but **neither has indexed transcripts on this host**: `qmd-export` writes Pi, Claude Code and Codex sessions only, so a
-search finds no Cursor or agy session however it is worded. The skill's search steps are the same for all five harnesses.
+Cursor and agy read the skill, and on the personal profile `qmd-export` and `index.yml.tmpl` now also index `cursor-sessions`
+and `antigravity-sessions` (excluded from a plain search like the other session collections; pass `-c cursor-sessions -c antigravity-sessions`).
+The work profile keeps `sessions`, `claude-sessions` and `codex-sessions` only. The skill's search steps are the same for all five harnesses.
