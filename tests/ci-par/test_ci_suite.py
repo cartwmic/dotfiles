@@ -54,7 +54,7 @@ class TestCiSuiteSetup(unittest.TestCase):
         self.assertIn("XDG_RUNTIME_DIR", ci_suite)
         self.assertIn("PATH", ci_suite)
         self.assertIn("CI_OFFLINE_REAL_CHEZMOI", ci_suite)
-        self.assertIn("CI_OFFLINE_REAL_GIT", ci_suite)
+        self.assertIn("GIT_CONFIG_SYSTEM", ci_suite)
 
 
 class TestCiSuiteRun(unittest.TestCase):
@@ -76,7 +76,7 @@ class TestCiSuiteRun(unittest.TestCase):
         (root / "scripts/ci-par.py").write_text(
             "import json, os, sys\n"
             "print(json.dumps({'argv': sys.argv[1:], 'xdg': os.environ.get('XDG_RUNTIME_DIR'), 'path': os.environ['PATH'].split(':')[0],\n"
-            "  'real': os.environ.get('CI_OFFLINE_REAL_CHEZMOI'), 'real_git': os.environ.get('CI_OFFLINE_REAL_GIT'), 'cache': os.environ.get('PYTHONPYCACHEPREFIX')}))\n")
+            "  'real': os.environ.get('CI_OFFLINE_REAL_CHEZMOI'), 'git_cfg': os.environ.get('GIT_CONFIG_SYSTEM'), 'cache': os.environ.get('PYTHONPYCACHEPREFIX')}))\n")
         bin_dir = Path(cls.tmp.name) / "bin"
         bin_dir.mkdir()
         (bin_dir / "chezmoi").write_text("#!/bin/sh\nexit 0\n")
@@ -101,7 +101,7 @@ class TestCiSuiteRun(unittest.TestCase):
         self.assertEqual(oct(os.stat(seen["xdg"]).st_mode & 0o777), "0o700")
         self.assertTrue(seen["path"].endswith("scripts/ci-offline"), seen["path"])
         self.assertEqual(seen["real"], str(self.bin / "chezmoi"))
-        self.assertTrue(seen["real_git"] and not seen["real_git"].endswith("scripts/ci-offline/git"), seen["real_git"])
+        self.assertTrue((seen["git_cfg"] or "").endswith("scripts/ci-offline/gitconfig"), seen["git_cfg"])
         self.assertTrue(seen["cache"])
 
     def test_missing_chezmoi_refuses(self):

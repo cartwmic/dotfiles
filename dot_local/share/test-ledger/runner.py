@@ -149,19 +149,9 @@ def node_command(clone, run_id, node, commit, run_list, suites, js_list=()):
     body = ["sh scripts/ci-linux.sh"] if suites == "all" else [
         "python3 -m unittest discover -s %s -p %s" % (shlex.quote(folder), shlex.quote(pattern)) for folder, pattern in run_list] + [
         js_command(runner_name, files) for _folder, runner_name, files in js_list]
-    offline = (
-        'if [ -x "$(pwd)/scripts/ci-offline/git" ]; then '
-        'ci_offline_git=$(command -v git 2>/dev/null || true); '
-        'case "$ci_offline_git" in ""|*/scripts/ci-offline/git) ;; *) CI_OFFLINE_REAL_GIT=$ci_offline_git; export CI_OFFLINE_REAL_GIT ;; esac; '
-        'ci_offline_ch=$(command -v chezmoi 2>/dev/null || true); '
-        'case "$ci_offline_ch" in ""|*/scripts/ci-offline/chezmoi) ;; *) CI_OFFLINE_REAL_CHEZMOI=$ci_offline_ch; export CI_OFFLINE_REAL_CHEZMOI ;; esac; '
-        'PATH="$(pwd)/scripts/ci-offline:$PATH"; '
-        'fi'
-    )
     lines = ["NOSKIP_ROOT=\"$(pwd)\"", "export NOSKIP_ROOT", "NOSKIP_RUN_ID=%s" % run_id, "export NOSKIP_RUN_ID",
              "NOSKIP_COMMIT=%s" % commit, "export NOSKIP_COMMIT", "NOSKIP_NODE=%s" % node, "export NOSKIP_NODE",
              "PYTHONPATH=\"$(pwd)/.no-skip-hook\"", "export PYTHONPATH",
-             offline,
              "PATH=\"$(pwd)/.no-skip-hook/bin:$PATH\"", "export PATH",
              "python3 .no-skip-hook/node_line.py -- sh -c '%s'" % "; ".join(body).replace("'", "'\\''")]
     return "\n".join(lines) + "\n"

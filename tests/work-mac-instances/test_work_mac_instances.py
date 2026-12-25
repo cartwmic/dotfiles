@@ -65,7 +65,8 @@ def prototype():
     base = Path(os.path.realpath(tempfile.mkdtemp(prefix="wmi-proto.")))
     atexit.register(shutil.rmtree, base, True)
     (base / "gitconfig").write_text("")
-    env = dict(os.environ, GIT_CONFIG_GLOBAL=str(base / "gitconfig"), GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+    sys_cfg = {"GIT_CONFIG_SYSTEM": os.environ["GIT_CONFIG_SYSTEM"]} if os.environ.get("GIT_CONFIG_SYSTEM") else {"GIT_CONFIG_NOSYSTEM": "1"}
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=str(base / "gitconfig"), **sys_cfg, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com", GIT_TERMINAL_PROMPT="0")
 
     def git(*args, cwd):
@@ -117,7 +118,8 @@ class WorkMacTestCase(unittest.TestCase):
         for name in ("node", "git", "op"):
             write_exec(self.tools / name, "#!/bin/sh\nexit 0\n")
         (self.base / "gitconfig").write_text("")
-        self.genv = dict(os.environ, GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+        sys_cfg = {"GIT_CONFIG_SYSTEM": os.environ["GIT_CONFIG_SYSTEM"]} if os.environ.get("GIT_CONFIG_SYSTEM") else {"GIT_CONFIG_NOSYSTEM": "1"}
+        self.genv = dict(os.environ, GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), **sys_cfg, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                          GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com", GIT_TERMINAL_PROMPT="0")
         self.source = self.home / ".local/share/chezmoi"
         self.make_source()
@@ -197,7 +199,7 @@ class WorkMacTestCase(unittest.TestCase):
         env.pop("GIT_CONFIG_NOSYSTEM", None)
         faults = any(k.startswith("STUB_") for k in extra)
         env.update(HOME=str(self.home), PATH="%s%s:%s" % (str(self.faults) + ":" if faults else "", self.bin, SYSTEM_PATH), STUB_DIR=str(self.stub), REAL_CHEZMOI=REAL_CHEZMOI, TMPDIR=str(self.base / "tmp"),
-                   INSTANCES_TOOL_PATH=str(self.tools), GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_SYSTEM=str(ROOT / "scripts/ci-offline/gitconfig"),
+                   INSTANCES_TOOL_PATH=str(self.tools), GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), **({"GIT_CONFIG_SYSTEM": os.environ["GIT_CONFIG_SYSTEM"]} if os.environ.get("GIT_CONFIG_SYSTEM") else {"GIT_CONFIG_NOSYSTEM": "1"}),
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
         env.update({k: str(v) for k, v in extra.items()})
         return env

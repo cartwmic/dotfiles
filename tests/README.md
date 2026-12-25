@@ -30,6 +30,8 @@ run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/c
 
 The suites a change can affect (`scripts/test-changed --list` prints the choice and runs nothing):
 
+All tests run through the cluster runner (`kgate`) or the CI scripts (`scripts/ci-suite`, `scripts/ci-linux.sh`, `scripts/test-changed`), which set `GIT_CONFIG_SYSTEM` to `scripts/ci-offline/gitconfig` so Git's background maintenance stays off; direct `python3 -m unittest` on the host is not our normal use.
+
 ```sh
 run-and-wake -- kgate -- scripts/test-changed
 ```
@@ -37,7 +39,7 @@ run-and-wake -- kgate -- scripts/test-changed
 One suite:
 
 ```sh
-run-and-wake -- kgate -- scripts/ci-suite tests/profiles
+run-and-wake -- kgate -- python3 -m unittest discover -s tests/profiles
 ```
 
 On the personal Mac, `tests/heavy-gate` and `tests/workstream-rank` also go through kgate (profile `kgate.toml`; see `AGENTS.md`):

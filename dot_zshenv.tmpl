@@ -68,17 +68,6 @@ if [ -n "${CLAUDECODE-}${CLAUDE_CODE_ENTRYPOINT-}${T3CODE_THREAD_ID-}${CODEX_SAN
   agent_desktop_session
 fi
 
-{{ if eq .profile "personal" -}}
-# Keep Git background maintenance off for direct `python3 -m unittest` / `pytest` runs in any checkout of dotfiles.
-# sitecustomize.py imports only os/sys at start-up, activates only when unittest/pytest loads inside a repo carrying
-# scripts/ci-offline/git-bin/git, and chains any later sitecustomize.py on sys.path.
-if [ -d "$HOME/.local/share/chezmoi/scripts/ci-offline/python" ]; then
-  case ":${PYTHONPATH:-}:" in
-    *":$HOME/.local/share/chezmoi/scripts/ci-offline/python:"*) ;;
-    *) export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$HOME/.local/share/chezmoi/scripts/ci-offline/python" ;;
-  esac
-fi
-{{ end -}}
 # Source machine-local overrides (not managed by chezmoi)
 [ -f "$HOME/.zshenv.local" ] && . "$HOME/.zshenv.local"
 

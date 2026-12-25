@@ -1241,10 +1241,6 @@ def job_sh(job):
         lines.append("CACHE_CAP_KIB=%d" % (job["cache_cap"] // 1024))
     if job.get("install_dir"):   # [install] npm = true and a cache that outlives the pod: the pod side puts INSTALL_SH first on PATH as `npm`
         lines.append("INSTALL_DIR=" + q(job["install_dir"]))
-{{- if eq .profile "personal" }}
-    if job.get("ci_offline"):   # only `kgate test` puts scripts/ci-offline on PATH; non-test `kgate -- CMD` runs untouched
-        lines.append("CI_OFFLINE=1")
-{{- end }}
     lines.append("kg_tools() {")
     lines += ["  kg_check %s %s %s || return" % (q(name), q(version), q(cmd or name + " --version")) for name, (version, cmd) in job["tools"].items()]
     lines += ["  :", "}", "set -- " + " ".join(q(a) for a in job["argv"])]
@@ -1472,22 +1468,7 @@ cg=${KGATE_CGROUP:-/sys/fs/cgroup}
 up0=; { read up0 _ < /proc/uptime; } 2>/dev/null
 say "running $*"
 {{- if eq .profile "personal" }}
-if [ -f "$ROOT/scripts/ci-offline/python/sitecustomize.py" ]; then
-  case ":${PYTHONPATH:-}:" in
-    *":$ROOT/scripts/ci-offline/python:"*) ;;
-    *) PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$ROOT/scripts/ci-offline/python"; export PYTHONPATH ;;
-  esac
-fi
-if [ "${CI_OFFLINE:-0}" = 1 ] && [ -x "$ROOT/scripts/ci-offline/git-bin/git" ]; then
-  case ":$PATH:" in
-    *":$ROOT/scripts/ci-offline/git-bin:"*|*":$ROOT/scripts/ci-offline:"*) ;;
-    *)
-      [ -n "${CI_OFFLINE_REAL_GIT:-}" ] || CI_OFFLINE_REAL_GIT=$(command -v git 2>/dev/null || true)
-      PATH="$ROOT/scripts/ci-offline/git-bin:$PATH"
-      export PATH CI_OFFLINE_REAL_GIT
-      ;;
-  esac
-fi
+[ -f "$ROOT/scripts/ci-offline/gitconfig" ] && { GIT_CONFIG_SYSTEM="$ROOT/scripts/ci-offline/gitconfig"; export GIT_CONFIG_SYSTEM; }
 {{- end }}
 ( cd "$CWD" && exec "$@" )
 code=$?
@@ -1872,42 +1853,6 @@ def fetch_languages(languages, node, mise, folder, env, as_user, out):
                 os.symlink(at, link)
     # .../installs/go/1.23.12: the version that go@1.23 became
     return env, ["%s@%s" % (name.partition("@")[0], os.path.basename(at) or "?") for name, at in zip(languages, where)]
-{{- if eq .profile "personal" }}
-
-
-def ci_offline_python_env(root, base_env):
-    """Append scripts/ci-offline/python to PYTHONPATH when present so Python tests activate quiet git automatically without touching non-test commands."""
-    if not root:
-        return base_env
-    py_dir = os.path.join(root, "scripts", "ci-offline", "python")
-    if not os.path.isfile(os.path.join(py_dir, "sitecustomize.py")):
-        return base_env
-    env = dict(base_env)
-    parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
-    if py_dir not in parts:
-        env["PYTHONPATH"] = os.pathsep.join(parts + [py_dir])
-    return env
-
-
-def ci_offline_env(root, base_env):
-    """For `kgate test` (local and cluster), wire scripts/ci-offline/python on PYTHONPATH and scripts/ci-offline/git-bin on PATH (wrapping git only)."""
-    env = ci_offline_python_env(root, base_env)
-    if not root:
-        return env
-    git_bin = os.path.join(root, "scripts", "ci-offline", "git-bin")
-    if not (os.path.isfile(os.path.join(git_bin, "git")) and os.access(os.path.join(git_bin, "git"), os.X_OK)):
-        return env
-    env = dict(env)
-    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-    if not any(p.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin")) for p in parts):
-        clean_path = os.pathsep.join(p for p in parts if not p.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin")))
-        if not env.get("CI_OFFLINE_REAL_GIT"):
-            found = shutil.which("git", path=clean_path)
-            if found:
-                env["CI_OFFLINE_REAL_GIT"] = found
-        env["PATH"] = git_bin + (os.pathsep + env["PATH"] if env.get("PATH") else "")
-    return env
-{{- end }}
 
 
 def pod_main(jobfile):
@@ -1966,7 +1911,9 @@ def pod_main(jobfile):
         extra, result = install_setup(os.path.dirname(os.path.abspath(jobfile)), job["root"], "%s/u%d/nm/%s" % (os.environ.get("KGATE_CACHE_ROOT") or CACHE_ROOT, job["uid"], job["install"]["repo"]), env.get("PATH", ""))   # KGATE_CACHE_ROOT: the tests only, as in POD_SH
         env.update(extra)
 {{- if eq .profile "personal" }}
-    env = ci_offline_env(job["root"], env) if job.get("ci_offline") else ci_offline_python_env(job["root"], env)
+    gitconfig = os.path.join(job["root"], "scripts", "ci-offline", "gitconfig")
+    if os.path.isfile(gitconfig):
+        env["GIT_CONFIG_SYSTEM"] = gitconfig
 {{- end }}
     meter = PeakMeter()
     meter.start()
@@ -3577,10 +3524,6 @@ class Job:
                "cache": None if self.unknown else {"root": CACHE_ROOT, "cap": CACHE_CAP}}   # an unknown repository's own cache is empty: nothing to trim or to share
         if self.unknown:
             job["rule"] = RULE_WAIT_S, RULE_TRY_S
-{{- if eq .profile "personal" }}
-        if isinstance(self, TestJob):
-            job["ci_offline"] = True
-{{- end }}
         if self.languages or self.node:
             job["languages"], job["node"], job["mise"] = self.languages, self.node, MISE
         memory_files = {"size": prof["files_in_memory"], "own": job["own"]} if prof["files_in_memory"] else None
@@ -4159,7 +4102,10 @@ def run_child(cmd, over, show):
     """Run cmd at low priority until it ends or over() is true, give its output to show(), and leave no process of it behind. Its exit code, or None when it was stopped."""
     adopt_orphans(True)
     before = processes_below_me()
-    env = ci_offline_env(nearest(os.getcwd(), "/", ".git") or os.getcwd(), os.environ)
+    env = dict(os.environ)
+    gitconfig = os.path.join(nearest(os.getcwd(), "/", ".git") or os.getcwd(), "scripts", "ci-offline", "gitconfig")
+    if os.path.isfile(gitconfig):
+        env["GIT_CONFIG_SYSTEM"] = gitconfig
     child = subprocess.Popen(["nice", "-n", "19", *cmd], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         pipes = [child.stdout.fileno()]

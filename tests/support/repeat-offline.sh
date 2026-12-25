@@ -6,10 +6,10 @@ RUNS=$1; JOBS=$2
 SUITES=${SUITES:-"agent-host agent-kit qmd cost-reports-retired coordinator-helper-gate agent-kill-guard agent-desktop tmp-on-disk chromium-wrapper container-mode session-keepalive homelab-chat lead-turn-end schedules-check shx initramfs-ssh-unlock computer-use-seat support"}
 OUT=${TMPDIR:-/tmp}/repeat-offline
 rm -rf "$OUT"; mkdir -p "$OUT"
-CI_OFFLINE_REAL_CHEZMOI="${CI_OFFLINE_REAL_CHEZMOI:-$(command -v chezmoi)}"
-CI_OFFLINE_REAL_GIT="${CI_OFFLINE_REAL_GIT:-$(command -v git)}"
-export CI_OFFLINE_REAL_CHEZMOI CI_OFFLINE_REAL_GIT
+CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)
+export CI_OFFLINE_REAL_CHEZMOI
 export PATH="$PWD/scripts/ci-offline:$PATH"
+export GIT_CONFIG_SYSTEM="$PWD/scripts/ci-offline/gitconfig"
 export OUT
 i=1
 while [ "$i" -le "$RUNS" ]; do
