@@ -35,7 +35,7 @@ It is empty by default, and then the page says "not set up". The template `mista
 |---|---|
 | `Counted by: guard RULE` | The refusals of that rule in `guard.jsonl`: the number that the guardrail tables show. |
 | `Counted by: agent-check CHECK` | The refusals of that small-model check, likewise. |
-| `Counted by: seen` | The lines that start with `Seen again:`, by the time of the comment. `Seen again (3):` counts as three. |
+| `Counted by: seen` | The lines that start with `Seen again:`, by the time of the comment. `Seen again (3):` counts as three. Before the first such line nobody counted, so that time reads "not counted yet", not 0. |
 | `. Harm: high` after any of these | The failure is ranked before the others that happened this week. |
 | `Given to: THREAD` | An agent repairs it from now on. The newest one counts. |
 | `Has a case: NAME` | An agent case tests for this failure. The name does not reach the page. |

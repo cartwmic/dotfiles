@@ -64,7 +64,7 @@ def read_board(key, ask=call, pause=time.sleep, clock=time.monotonic):
             try:
                 return ask(["plane-item", "show", *args])
             except Unread as e:
-                if "answered 429" not in str(e) or not pauses:
+                if "answered 429" not in str(e) or not pauses or clock() > stop:
                     raise
                 pauses -= 1
                 pause(BUSY_SECONDS)
@@ -143,6 +143,8 @@ def tally(f, logs, rails, name, w):
         return pw.cell(gap="not counted yet")
     kind, rule = f.how
     if kind == "seen":
+        if not f.bad and (not f.seen or w[1] <= min(f.seen)):          # nobody had begun to count it: that is no week without it
+            return pw.cell(gap="not counted yet")
         n = sum(pw.inside(t, w) for t in f.seen)
         note = "%d of its comments or lines could not be read" % f.bad if f.bad else ""
         return pw.cell(gap="nothing found, but " + note) if note and not n else pw.cell(n, note=note)
@@ -163,6 +165,8 @@ def in_work(f, this, before, now):
     name = "“%s” (%s%s)" % (f.title, f.key, ", high harm" if f.harm else "")
     if f.bad is None:
         return name + " is in work, and its item could not be read.", None
+    if f.bad and not (f.given and f.case and f.case >= f.given):       # the line that seems to be missing can stand in what could not be read
+        return name + " is in work. %d of its comments or lines could not be read." % f.bad, None
     if not f.given:
         return name + " is in work, and no “Given to:” line says since when.", None
     n, was = this["value"], before["value"]
@@ -176,7 +180,7 @@ def board(items, logs, wins, now):
     """items: as read_board() gives them."""
     failures = [pick_failure(*item) for item in items]
     # Cancelling closes no counted failure: it stands here as one that nobody has.
-    failures = [f if f.group != "cancelled" else f._replace(group="unstarted") for f in failures if f.group != "cancelled" or f.how]
+    failures = [f if f.group != "cancelled" else f._replace(group="unstarted") for f in failures if f.group != "cancelled" or f.how or f.bad is None]
     since = {f.done: (max(f.done, wins["this"][0]), now + timedelta(seconds=1)) for f in failures if f.done and f.group == "completed"}
     windows = {**wins, **{("given", f.given): (f.given - pw.WEEK, f.given) for f in failures if f.given}, **{("done", t): w for t, w in since.items()}, **{("before", t): (t - pw.WEEK, t) for t in since}}
     kinds = {id(logs["guard"]): "guard", id(logs["models"]): "agent-check"}

@@ -102,7 +102,7 @@ class BoardTest(unittest.TestCase):
 
     def test_a_failure_with_no_line_is_not_counted_yet_and_never_zero(self):
         b = board([item("quiet", (20, "Counted by: seen")), item("new", (1, "I will say how later"))])
-        self.assertEqual(shown(b), [("quiet", 0, 0), ("new", None, None)])
+        self.assertEqual(shown(b), [("new", None, None), ("quiet", None, None)])
         self.assertIn("new not counted yet not counted yet", page(b))
 
     def test_a_number_that_a_source_cannot_give_is_not_measured(self):
@@ -158,6 +158,19 @@ class BoardTest(unittest.TestCase):
         self.assertIn("no “Given to:” line", self.work(case)[0])
         self.assertEqual(self.work(given, (3, "Has a case: x"), before=(21, 22, 23), this=(1,))[1], None, "live for three days only")
 
+    def test_a_failure_that_nobody_counted_yet_is_not_measured(self):
+        cells = lambda *lines: [(c["this"]["value"], c["last"]["value"]) for _, c in board([item("a", (3, "Counted by: seen"), *lines)])["ranked"]]  # noqa: E731
+        self.assertEqual(cells(), [(None, None)], "put on the board, and no “Seen again:” yet")
+        self.assertEqual(cells((2, "Seen again (2): x")), [(2, None)], "the counting began this week")
+        self.assertEqual(cells((9, "Seen again: x")), [(0, 1)])
+
+    def test_what_could_not_be_read_is_not_called_missing(self):
+        broken = {"id": "c", "created_at": None, "text": "Given to: a"}
+        child, comments = item("mine", (20, "Counted by: guard r"), group="started")
+        self.assertIn("is in work. 1 of its comments or lines could not be read.", board([(child, [*comments, broken])])["todo"][0])
+        gone = board([({"key": "WORK-9", "title": "gone", "group": "cancelled"}, None)])
+        self.assertEqual((shown(gone), gone["unknown"]), ([("gone", None, None)], ["gone"]))
+
     def test_a_cancelled_failure_stays_on_the_page(self):
         left = board([item("hidden", (20, "Counted by: guard r"), group="cancelled"), item("no failure", group="cancelled")], guard=refusals("r", 1))
         self.assertEqual((shown(left), left["todo"]), ([("hidden", 1, None)], ["The first that nobody has: “hidden” (WORK-9), once this week."]))
@@ -200,7 +213,7 @@ class BoardTest(unittest.TestCase):
         self.assertIn("could not be read", board([({"key": "WORK-9", "title": "a", "group": "started"}, None)])["todo"][0])
 
     def test_one_comment_can_say_that_it_happened_several_times(self):
-        self.assertEqual(shown(board([item("one comment", (1, "Counted by: seen. Harm: high\nSeen again (3): in one day"))])), [("one comment", 3, 0)])
+        self.assertEqual(shown(board([item("one comment", (1, "Counted by: seen. Harm: high\nSeen again (3): in one day"))])), [("one comment", 3, None)])
         b = board([item("new", (1, "Counted by: seen"), (1, "Seen again (3): in one day"), (2, "Seen again: once"), (9, "Seen again (5): before"))])
         self.assertEqual(shown(b), [("new", 4, 5)])
 

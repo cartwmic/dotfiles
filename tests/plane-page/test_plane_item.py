@@ -85,6 +85,8 @@ class FakePlane(BaseHTTPRequestHandler):
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and method == "PATCH":
             item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].strip("/")
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            if state.pop("busy", None):
+                return self.reply(429, {"error": "too many requests"})
             state["patches"].append((item_id, body))
             for item in state["items"]:
                 if item["id"] == item_id:
@@ -370,6 +372,18 @@ class PlaneItemTests(unittest.TestCase):
         r = done(fell, {"published": False, "failures": {"fell": {}}})
         self.assertEqual((r.returncode, self.state["patches"]), (0, [("item-1", {"state": "s-done"})]), r.stderr)
         self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Happened 2 times in the week it was finished.</p>"))
+
+    def test_a_second_try_goes_through_when_plane_took_the_comment_and_refused_the_state(self):
+        runs = Path(self.tmp.name) / ".local/state/mistakes-report/runs.jsonl"
+        runs.parent.mkdir(parents=True)
+        self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Counted by: seen").returncode, 0)
+        runs.write_text(json.dumps({"published": True, "at": "2026-12-06T10:01:00Z", "failures": {"fell": {"WORK-1": [9, 2]}}}) + "\n")
+        self.state["busy"] = True
+        done = lambda: self.run_script("transition", "WORK-1", "--state", "Done", *HAS).returncode  # noqa: E731
+        self.assertNotEqual(done(), 0)
+        self.assertEqual((len(self.state["comments"]["item-1"]), self.state["patches"]), (2, []))
+        self.state["comments"]["item-1"][-1]["created_at"] = "2026-12-06T11:00:00Z"          # newer than the page
+        self.assertEqual((done(), len(self.state["comments"]["item-1"]), len(self.state["patches"])), (0, 2, 1))
 
     def test_a_counted_failure_that_was_not_measured_closes_only_by_the_owners_word(self):
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Counted by: seen").returncode, 0)

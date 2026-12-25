@@ -313,8 +313,12 @@ def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_o
         return "unchanged"
     if done:
         check_finished(item_ref, parts, owner_has)
-        proof = SIGNED + " " + signed_off.strip() if signed_off else measured_fall(item_ref, plane.comments(project_id, item["id"]))
-        plane.add_comment(project_id, item["id"], comment_to_html("\n".join(filter(None, [FINISHED + " " + owner_has.strip(), proof]))))
+        comments, said = plane.comments(project_id, item["id"]), FINISHED + " " + owner_has.strip()
+        # The same words as the newest comment: Plane took them the last time and refused the state after them.
+        again = bool(comments) and plain_text(comments[-1].get("comment_html")).startswith(plain_text(comment_to_html(said)))
+        proof = SIGNED + " " + signed_off.strip() if signed_off else measured_fall(item_ref, comments[:-1] if again else comments)
+        if not again:
+            plane.add_comment(project_id, item["id"], comment_to_html("\n".join(filter(None, [said, proof]))))
     plane.set_state(project_id, item["id"], state["id"])
     return "moved"
 
