@@ -313,6 +313,8 @@ class PlaneItemTests(unittest.TestCase):
         self.assertNotIn("refund", self.log.read_text(), "the log never holds an item's text")
         self.assertEqual(self.run_script("comment", "WORK-6", "--text", "Said: t3:thread-1/msg-2, t3:thread-1/msg-1").returncode, 0)
         child = json.loads(self.run_script("show", "WORK-6").stdout)
+        self.assertEqual((child["title"], child["text"]), ("Refunds by text", "let me text <you> for a refund\nSaid: t3:thread-1/msg-1\n"
+                                                           "Finished when: a text gets the money back\nWho does it: the refund lead"), "a reader sees what the item covers")
         self.assertEqual(child["parent"], {"key": "WORK-2", "title": "secret item title 2", "state": "Todo", "group": "unstarted"})
         self.assertEqual(child["messages"], [{"thread_id": "thread-1", "message_id": "msg-1"}, {"thread_id": "thread-1", "message_id": "msg-2"}])
         self.assertFalse(child["off_t3"])

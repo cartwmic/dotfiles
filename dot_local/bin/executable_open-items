@@ -265,7 +265,6 @@ def entry(question, table):
         "runId": run_id, "name": name, "askedAt": question.get("askedAt"), "thread": question.get("thread"),
         "complete": bool(question_text) and (not page or bool(link_urls(links))),
         "urgent": bool(data.get("urgent") is True),
-        "urgent_folded_runs": [],
         **({"missing": missing_text} if missing_text else {}),
         **({"status_unknown": True} if question.get("status_unknown") else {}),
     }
@@ -375,7 +374,6 @@ def attach_folds(entries, folded):
                 }
                 for run_id, (key, rule) in folded.items() if key == item["key"]
             ]
-            item["urgent_folded_runs"] = [fc["runId"] for fc in item["folded_cards"] if by_run[fc["runId"]].get("urgent")]
     return [item for item in entries if not (item["kind"] == "card" and item["runId"] in folded)]
 
 

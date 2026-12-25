@@ -133,6 +133,12 @@ data:
   # workEnv:
   #   mcpTool: "mcp__example_tracker__get_issue"
   #   humanReviewGate: "Placeholder Review Gate"
+  # Optional on any profile: per-machine settings for ~/.local/bin/phone-notice (writes ~/.config/agent-harness/phone-notice.json, mode 600).
+  # Omit the key and no file is written (phone-notice stays silent). Real server addresses and thread ids stay here, never in the repo.
+  # phoneNotice:
+  #   ntfyUrl: "https://ntfy.example"
+  #   topic: "t3-questions"
+  #   mainThreadId: "<main-thread-id>"
 
 hooks:
   read-source-state:

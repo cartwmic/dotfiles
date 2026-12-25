@@ -226,6 +226,11 @@ bin/**
 .local/bin/gate-park
 # cluster-builder: hands a task to a helper in a throwaway container on the cluster (personal only: the work computer has no such cluster; docs/cluster-builder.md).
 .local/bin/cluster-builder
+# agent-cases: tries an agent's instructions on situations it once got wrong (personal only, like the T3 workflows and seat models it uses; docs/agent-cases.md).
+.local/bin/agent-cases
+.local/share/agent-harness/agent_cases
+.local/share/agent-harness/agent_cases/**
+.config/agent-harness/agent-cases.json
 # decision-close: withdraws the open decision cards about one item (gate-mover run B, B5; personal only, like decision-open).
 .local/bin/decision-close
 .local/share/agent-harness/canonical/skills/main-inbox

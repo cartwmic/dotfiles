@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests for phone-notice (dot_local/bin/executable_phone-notice, ask-owner.ts urgent hook,
-open-items urgent flag, and watchdog check-phone-notice step).
+open-items urgent flag, watchdog check-phone-notice step, and chezmoi phoneNotice template).
 
     python3 tests/t3-workflows/test_phone_notice.py
 """
@@ -75,9 +75,11 @@ class Fixture:
         self.root = Path(tempfile.mkdtemp(prefix="phone-notice-test-"))
         self.cfg_dir = self.root / "cfg"
         self.state_dir = self.root / "state"
+        self.t3_home = self.root / "t3"
         self.bin_dir = self.root / "bin"
-        for d in (self.cfg_dir / "agent-harness", self.state_dir / "agent-ops", self.bin_dir):
+        for d in (self.cfg_dir / "agent-harness", self.state_dir / "agent-ops", self.t3_home / "userdata", self.bin_dir):
             d.mkdir(parents=True, exist_ok=True)
+        (self.t3_home / "userdata/environment-id").write_text("env-1\n", encoding="utf-8")
         self.ntfy = RecordingNtfyServer()
         self.main_url = "https://app.t3.codes/threads/env-1/main-thread-1"
         self.cfg_file = self.cfg_dir / "agent-harness/phone-notice.json"
@@ -91,7 +93,7 @@ class Fixture:
         self.fake_open_items.chmod(0o755)
 
     def write_config(self, **overrides):
-        cfg = {"ntfyUrl": self.ntfy.url, "topic": "t3-questions", "mainUrl": self.main_url, "delaySec": 600, "quietSec": 18000, **overrides}
+        cfg = {"ntfyUrl": self.ntfy.url, "topic": "t3-questions", "mainThreadId": "main-thread-1", **overrides}
         self.cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
 
     def set_items(self, items: list[dict], exit_code: int = 0):
@@ -101,8 +103,8 @@ class Fixture:
     def run(self, *args: str, now_ms: int | None = None, **extra) -> subprocess.CompletedProcess:
         env = {
             **os.environ, "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.cfg_dir),
-            "XDG_STATE_HOME": str(self.state_dir), "PHONE_NOTICE_CONFIG": str(self.cfg_file),
-            "OPEN_ITEMS_BIN": str(self.fake_open_items), **extra,
+            "XDG_STATE_HOME": str(self.state_dir), "T3CODE_HOME": str(self.t3_home),
+            "PHONE_NOTICE_CONFIG": str(self.cfg_file), "OPEN_ITEMS_BIN": str(self.fake_open_items), **extra,
         }
         if now_ms is not None:
             env["PHONE_NOTICE_NOW_MS"] = str(now_ms)
@@ -122,7 +124,7 @@ def make_card(run_id: str, key: str, question: str, asked_ms: int, urgent: bool 
 
 
 class PhoneNoticeTests(unittest.TestCase):
-    """Covers all eight intent examples plus lock, failure, folding, and config checks."""
+    """Covers all eight intent examples plus help text, missing gate table, lock, and failure handling."""
 
     def setUp(self):
         self.f = Fixture()
@@ -173,7 +175,7 @@ class PhoneNoticeTests(unittest.TestCase):
         self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_later + 6 * 3600_000).stdout)["outcome"], "none")
         self.assertEqual(len(self.f.ntfy.requests), 2)
 
-    # Example 4: After a notice, another non-urgent question waits for the five-hour quiet window.
+    # Example 4: After a notice, another non-urgent question waits for the fixed five-hour quiet window.
     def test_non_urgent_question_waits_for_five_hour_quiet_window(self):
         c1 = make_card("r1", "k1", "First?", self.t0)
         t_send1 = self.t0 + 10 * 60_000
@@ -188,14 +190,13 @@ class PhoneNoticeTests(unittest.TestCase):
         self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_send1 + 5 * 3600_000).stdout)["outcome"], "sent")
         self.assertEqual(self.f.ntfy.requests[1]["body"], "Second?")
 
-    # Example 5: An urgent question sends immediately even during quiet (direct or via watchdog check).
+    # Example 5: An urgent question sends immediately even during quiet and batches already-overdue cards.
     def test_urgent_question_sends_immediately_during_quiet_window(self):
         c1 = make_card("r1", "k1", "First?", self.t0)
         t_send1 = self.t0 + 10 * 60_000
         self.f.set_items([c1])
         self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_send1).stdout)["outcome"], "sent")
 
-        # Direct urgent call (from ask-owner) ALSO batches an already-overdue ordinary card so none waits 5 more hours
         t_urg = t_send1 + 30 * 60_000
         c_ord = make_card("r-ord", "ord", "Overdue ordinary question?", t_urg - 15 * 60_000)
         self.f.set_items([c1, c_ord])
@@ -206,19 +207,25 @@ class PhoneNoticeTests(unittest.TestCase):
         self.assertEqual(self.f.ntfy.requests[1]["headers"]["priority"], "high")
         self.assertEqual(self.f.ntfy.requests[1]["body"], "Approve rollback?")
 
-        # Later watchdog check sees both cards already notified -> never repeated
         c_urg = make_card("r-urg", "outage", "Approve rollback? Service down.", t_urg, urgent=True)
         self.f.set_items([c1, c_ord, c_urg])
         self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_urg + 600_000).stdout)["outcome"], "none")
         self.assertEqual(len(self.f.ntfy.requests), 2)
 
-    # Example 6: Agent gates, unknown-table gates, merge messages, reports, and lead steps never notify.
+    # Example 6: Agent gates and unknown-table gates never notify; decision cards still send when gate table is missing.
     def test_agent_gates_and_non_owner_events_never_trigger_notice(self):
         agent_gate = {"key": "r-a:repair", "kind": "gate", "mover": "agent", "question": "Agent gate?", "askedAt": iso_at(self.t0), "urgent": True}
-        unknown_gate = {"key": "r-u:repair", "kind": "gate", "mover": "unknown", "question": "Unknown?", "askedAt": iso_at(self.t0), "urgent": False}
+        unknown_gate = {"key": "r-u:repair", "kind": "gate", "mover": "unknown", "question": "Unknown gate?", "askedAt": iso_at(self.t0), "urgent": True}
         self.f.set_items([agent_gate, unknown_gate], exit_code=2)
         self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=self.t0 + 30 * 60_000).stdout)["outcome"], "none")
         self.assertEqual(self.f.ntfy.requests, [])
+
+        # Decision card still notifies under exit 2 while unknown gate stays excluded
+        card = make_card("r-c", "k-c", "Approve change?", self.t0)
+        self.f.set_items([agent_gate, unknown_gate, card], exit_code=2)
+        out = json.loads(self.f.run("check", "--json", now_ms=self.t0 + 30 * 60_000).stdout)
+        self.assertEqual((out["outcome"], out["count"]), ("sent", 1))
+        self.assertEqual(self.f.ntfy.requests[0]["body"], "Approve change?")
 
     # Example 7: Switching phone notices off stops all sends immediately without restarting T3.
     def test_switch_off_stops_all_sends_immediately(self):
@@ -229,7 +236,7 @@ class PhoneNoticeTests(unittest.TestCase):
         self.assertEqual(self.f.run("on").returncode, 0)
         self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=self.t0 + 16 * 60_000).stdout)["outcome"], "sent")
 
-    # Example 8: A second T3 environment works with only its own config file and no code change.
+    # Example 8: A second T3 environment works with only its own three-key config file and no code change.
     def test_second_t3_environment_settings_work_without_code_change(self):
         second_ntfy = RecordingNtfyServer()
         self.addCleanup(second_ntfy.close)
@@ -239,7 +246,7 @@ class PhoneNoticeTests(unittest.TestCase):
         second_cfg = self.f.root / "second.json"
         second_cfg.write_text(json.dumps({
             "ntfyUrl": second_ntfy.url, "topic": "work-questions",
-            "mainThreadId": "99999999-aaaa-bbbb-cccc-dddddddddddd", "delaySec": 600, "quietSec": 18000,
+            "mainThreadId": "99999999-aaaa-bbbb-cccc-dddddddddddd",
         }), encoding="utf-8")
 
         self.f.set_items([make_card("rw1", "kw1", "Approve release?", self.t0)])
@@ -250,8 +257,14 @@ class PhoneNoticeTests(unittest.TestCase):
         self.assertEqual(req["path"], "/work-questions")
         self.assertEqual(req["headers"]["click"], "https://app.t3.codes/threads/22222222-3333-4444-5555-666666666666/99999999-aaaa-bbbb-cccc-dddddddddddd")
 
-    def test_non_blocking_lock_private_reasons_failure_and_status(self):
-        # Second caller exits immediately as busy when lock is held
+    def test_help_names_settings_file_and_three_keys_without_private_names(self):
+        r = self.f.run("--help")
+        self.assertEqual(r.returncode, 0)
+        for token in ("phone-notice.json", "ntfyUrl", "topic", "mainThreadId", "https://ntfy.example"):
+            self.assertIn(token, r.stdout)
+        self.assertNotRegex(r.stdout, r"\.internal\.|\bomarchy\b|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+    def test_non_blocking_lock_private_reasons_failure_status_and_open_items_urgent(self):
         lock_file = self.f.state_dir / "agent-ops/phone-notice.lock"
         with lock_file.open("a+", encoding="utf-8") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
@@ -261,7 +274,6 @@ class PhoneNoticeTests(unittest.TestCase):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         self.assertEqual((r_busy.returncode, json.loads(r_busy.stdout)["outcome"]), (0, "busy"))
 
-        # Private reasons stripped; send failure leaves card unnotified for next check; status counts both
         self.f.set_items([make_card("r-s", "ks", "Pick A?\n--- private reasons (not for notices) ---\nSecret.", self.t0)])
         self.f.ntfy.status = 502
         self.assertEqual(self.f.run("check", "--json", now_ms=self.t0 + 12 * 60_000).returncode, 1)
@@ -272,22 +284,11 @@ class PhoneNoticeTests(unittest.TestCase):
         st = json.loads(self.f.run("status", "--json", now_ms=now_real).stdout)
         self.assertEqual((st["last24h"]["sent"], st["last24h"]["send-failed"]), (1, 1))
 
-    def test_folded_urgent_card_and_no_hardcoded_host_or_ids(self):
         oi = load_module(OPEN_ITEMS_BIN, "open_items_urgent_test")
         table = oi.load_gate_movers(str(GATE_MOVERS_PATH))
-        gate_q = {"runId": "rg", "name": "approve-plan", "askedAt": iso_at(self.t0),
-                  "request": {"title": "Approve plan?", "links": [{"label": "PR", "url": "https://example.test/pr/1"}], "data": {}}}
-        urg_q = {"runId": "ru", "name": "decision", "kind": "decision", "askedAt": iso_at(self.t0 + 1000),
-                 "request": {"title": "u: Urgent?", "kind": "decision", "links": [{"label": "PR", "url": "https://example.test/pr/1"}], "data": {"urgent": True, "recommendation": "Yes."}}}
-        entries = [oi.entry(gate_q, table), oi.entry(urg_q, table)]
-        attached = oi.attach_folds(entries, oi.fold(entries, set(), None))
-        self.assertEqual(attached[0]["urgent_folded_runs"], ["ru"])
-        self.f.set_items(attached)
-        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=self.t0 + 5_000).stdout)["outcome"], "sent")
-        # Standalone card after gate closes does not repeat
-        self.f.set_items([oi.entry(urg_q, table)])
-        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=self.t0 + 60_000).stdout)["outcome"], "none")
-
+        urg_q = {"runId": "ru", "name": "decision", "kind": "decision", "askedAt": iso_at(self.t0),
+                 "request": {"title": "u: Urgent?", "kind": "decision", "data": {"urgent": True, "recommendation": "Yes."}}}
+        self.assertTrue(oi.entry(urg_q, table)["urgent"])
         text = PHONE_NOTICE_BIN.read_text(encoding="utf-8")
         self.assertNotRegex(text, r"\.internal\.|\bomarchy\b|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -309,7 +310,6 @@ const { runCommand } = globals.__loadHarnessFile('agent_check/intent-check.ts');
 const { askOwner, notifyRunEnd, noteRow } = makeAskOwner(T3, { Effect, Schema, runCommand }, { workflow: 'decision' });
 const owner = { run: 'r-test', threadId: '', threadSource: 'none' };
 
-// Merge notice, report, lead step, normal card, and urgent agent gate must NOT trigger phone-notice
 seenSteps = new Set();
 await runEffectSync(Effect.gen(function* () { return yield* notifyRunEnd(owner, { outcome: 'merged', summary: 'Merged.' }); }));
 await sendToThread(async () => ({ code: 0, stdout: '', stderr: '' }), 'thread-1', 'Report.');
@@ -320,7 +320,6 @@ seenSteps = new Set();
 await runEffectSync(askOwner('repair-stop-review-r1', { title: 'Agent gate?', data: { urgent: true }, notify: false }, owner));
 same(fs.existsSync(callsFile), false, 'non-urgent cards, agent gates, merge notices, reports, and lead steps never call phone-notice');
 
-// Urgent decision card calls phone-notice check --urgent immediately
 seenSteps = new Set();
 await runEffectSync(askOwner('decision', { title: 'k: Urgent?\n--- private reasons (not for notices) ---\nHidden', kind: 'decision', data: { urgent: true }, notify: false }, owner));
 const calls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
@@ -348,6 +347,7 @@ runScenario(async () => {{
   process.env.PHONE_NOTICE_CONFIG = {json.dumps(str(f.cfg_file))};
   process.env.OPEN_ITEMS_BIN = {json.dumps(str(f.fake_open_items))};
   process.env.XDG_STATE_HOME = {json.dumps(str(f.state_dir))};
+  process.env.T3CODE_HOME = {json.dumps(str(f.t3_home))};
   process.env.PHONE_NOTICE_NOW_MS = {json.dumps(str(t0 + 15 * 60_000))};
   const zero = Object.fromEntries(['errorsLastHour','workflowFailures','crashedRuns','notifyFailures','traceErrors','planeSyncFailures','planeSyncStale','linksExpiring','missedWakes','incompleteApprovals','stalledThreads','sourceErrors','readbackFailures','cardReadbackFailures','cardNoticeFailures'].map(k => [k, 0]));
   script.replayJournal = {{
@@ -362,6 +362,25 @@ runScenario(async () => {{
         self.assertEqual(len(f.ntfy.requests), 1, "watchdog-hourly must invoke phone-notice check")
         self.assertEqual(f.ntfy.requests[0]["headers"]["title"], "2 questions wait for you in Main")
         self.assertEqual(f.ntfy.requests[0]["body"], "First waiting?")
+
+    def test_chezmoi_template_renders_phone_notice_json_only_when_data_key_present(self):
+        if not shutil.which("chezmoi"):
+            self.skipTest("chezmoi not installed")
+        tmpl = REPO / "dot_config/private_agent-harness/private_phone-notice.json.tmpl"
+        with tempfile.TemporaryDirectory(prefix="pn-chezmoi-") as td:
+            cfg = Path(td) / "chezmoi.yaml"
+            cfg.write_text(
+                "data:\n  profile: personal\n  phoneNotice:\n"
+                "    ntfyUrl: https://ntfy.example\n    topic: t3-questions\n    mainThreadId: thread-123\n",
+                encoding="utf-8",
+            )
+            r = subprocess.run(
+                ["chezmoi", "execute-template", "--config", str(cfg), "--source", str(REPO)],
+                input=tmpl.read_text(encoding="utf-8"), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            parsed = json.loads(r.stdout)
+            self.assertEqual(parsed, {"mainThreadId": "thread-123", "ntfyUrl": "https://ntfy.example", "topic": "t3-questions"})
 
 
 def tearDownModule():

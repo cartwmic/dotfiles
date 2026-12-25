@@ -6,7 +6,6 @@
 
 Config: ${XDG_CONFIG_HOME:-~/.config}/agent-harness/phone-notice.json (or PHONE_NOTICE_CONFIG):
     {"ntfyUrl": "https://ntfy.example", "topic": "t3-questions", "mainThreadId": "<thread-id>"}
-Optional keys: mainUrl (overrides mainThreadId + local T3 environment-id), mainBaseUrl, envId, tokenFile.
 """
 from __future__ import annotations
 
@@ -14,14 +13,28 @@ import argparse, datetime, fcntl, json, os, re, subprocess, sys, tempfile, time
 import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
-PROG, DEFAULT_TOPIC, DEFAULT_DELAY_SEC, DEFAULT_QUIET_SEC = "phone-notice", "t3-questions", 600, 18000
+PROG, DEFAULT_TOPIC = "phone-notice", "t3-questions"
+DELAY_SEC, QUIET_SEC = 600, 18000  # 10 minutes wait; 5 hours quiet
 PRUNE_AFTER_MS, HTTP_TIMEOUT_SEC = 14 * 86400 * 1000, 10
 OWNER_GATE_MOVERS = ("owner", None)
 TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 CARD_KEY_RE = re.compile(r"^\S+:\s+")
 LAND_REQUEST_RE = re.compile(r"^(?:land-intent-[0-9a-f]{64}:\s+)?Approve this intent\?\s+")
 PRIVATE_MARKER = "\n--- private reasons (not for notices) ---\n"
-DEFAULT_MAIN_BASE, DEFAULT_SENTENCE = "https://app.t3.codes", "Open Main to answer."
+MAIN_BASE, DEFAULT_SENTENCE = "https://app.t3.codes", "Open Main to answer."
+
+HELP_EPILOG = """settings file:
+  ${XDG_CONFIG_HOME:-~/.config}/agent-harness/phone-notice.json
+  (override path with PHONE_NOTICE_CONFIG)
+
+example:
+  {
+    "ntfyUrl": "https://ntfy.example",
+    "topic": "t3-questions",
+    "mainThreadId": "<main-thread-id>"
+  }
+
+Wait is fixed at 10 minutes and quiet time at 5 hours. Without this file no notice is sent."""
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
 from plain_sentence import first_sentence as _first_sentence  # noqa: E402
@@ -72,22 +85,17 @@ def valid_url(url: object) -> str:
 
 
 def resolve_main_url(raw: dict) -> str:
-    if direct := valid_url(raw.get("mainUrl")):
-        return direct
     tid = str(raw.get("mainThreadId") or "").strip()
     if not tid:
         return ""
-    eid = str(raw.get("envId") or "").strip()
-    if not eid:
-        t3_home = os.environ.get("T3CODE_HOME") or os.path.join(os.path.expanduser("~"), ".t3")
-        try:
-            eid = (Path(t3_home) / "userdata/environment-id").read_text(encoding="utf-8").strip()
-        except OSError:
-            return ""
+    t3_home = os.environ.get("T3CODE_HOME") or os.path.join(os.path.expanduser("~"), ".t3")
+    try:
+        eid = (Path(t3_home) / "userdata/environment-id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
     if not eid:
         return ""
-    base = valid_url(raw.get("mainBaseUrl") or DEFAULT_MAIN_BASE) or DEFAULT_MAIN_BASE
-    return f"{base.rstrip('/')}/threads/{urllib.parse.quote(eid, safe='')}/{urllib.parse.quote(tid, safe='')}"
+    return f"{MAIN_BASE}/threads/{urllib.parse.quote(eid, safe='')}/{urllib.parse.quote(tid, safe='')}"
 
 
 def load_config() -> dict:
@@ -104,9 +112,6 @@ def load_config() -> dict:
         "ntfyUrl": valid_url(raw.get("ntfyUrl")),
         "topic": topic if TOPIC_RE.fullmatch(topic) else "",
         "mainUrl": resolve_main_url(raw),
-        "delaySec": nonneg_int(raw.get("delaySec"), DEFAULT_DELAY_SEC),
-        "quietSec": nonneg_int(raw.get("quietSec"), DEFAULT_QUIET_SEC),
-        "tokenFile": str(raw.get("tokenFile") or "").strip(),
     }
 
 
@@ -156,6 +161,7 @@ def save_state(st: dict) -> None:
 
 
 def is_owner_item(item: object) -> bool:
+    """True for decision cards and known owner gates; excludes agent gates and unknown-table gates."""
     return (isinstance(item, dict) and isinstance(item.get("key"), str) and bool(item["key"].strip())
             and item.get("mover") != "agent"
             and (item.get("kind") == "card" or item.get("mover") in OWNER_GATE_MOVERS))
@@ -194,27 +200,18 @@ def format_notice(items: list[dict]) -> tuple[str, str]:
     return title, question_first_sentence(items[0]) if items else DEFAULT_SENTENCE
 
 
-def folded_keys(item: dict) -> list[str]:
-    return [f"{fc['runId'].strip()}:decision" for fc in (item.get("folded_cards") or [])
-            if isinstance(fc, dict) and isinstance(fc.get("runId"), str) and fc["runId"].strip()]
-
-
-def evaluate(items: list[dict], state: dict, now: int, cfg: dict) -> dict:
-    delay_ms, quiet_until = nonneg_int(cfg.get("delaySec"), DEFAULT_DELAY_SEC) * 1000, nonneg_int(state.get("quietUntilMs"), 0)
+def evaluate(items: list[dict], state: dict, now: int) -> dict:
+    delay_ms, quiet_until = DELAY_SEC * 1000, nonneg_int(state.get("quietUntilMs"), 0)
     owners = [it for it in items if is_owner_item(it)]
-    live = {str(it["key"]) for it in owners} | {fk for it in owners for fk in folded_keys(it)}
+    live = {str(it["key"]) for it in owners}
     notified = {k: v for k, v in (state.get("notifiedKeys") or {}).items() if k in live or (now - nonneg_int(v, 0)) < PRUNE_AFTER_MS}
     next_st = {"version": 1, "quietUntilMs": quiet_until, "notifiedKeys": notified}
     urgent, ready, young = [], [], []
     for it in owners:
-        key = str(it["key"])
-        is_new = key not in notified
-        urg_folds = [f"{r.strip()}:decision" for r in (it.get("urgent_folded_runs") or [])
-                     if isinstance(r, str) and r.strip() and f"{r.strip()}:decision" not in notified]
-        if not is_new and not urg_folds:
+        if str(it["key"]) in notified:
             continue
         asked = parse_iso_ms(it.get("askedAt"))
-        if (is_new and it.get("urgent") is True) or urg_folds:
+        if it.get("urgent") is True:
             urgent.append((asked if asked is not None else now, it))
         elif asked is not None and (now - asked) >= delay_ms:
             ready.append((asked, it))
@@ -223,8 +220,7 @@ def evaluate(items: list[dict], state: dict, now: int, cfg: dict) -> dict:
     urgent.sort(key=lambda p: (p[0], str(p[1]["key"])))
     ready.sort(key=lambda p: (p[0], str(p[1]["key"])))
     if urgent:
-        batch = [it for _, it in urgent] + [it for _, it in ready]
-        return {"action": "send", "batch": batch, "urgent": True, "state": next_st}
+        return {"action": "send", "batch": [it for _, it in urgent] + [it for _, it in ready], "urgent": True, "state": next_st}
     if ready:
         return {"action": "quiet" if now < quiet_until else "send", "batch": [] if now < quiet_until else [it for _, it in ready], "urgent": False, "state": next_st}
     return {"action": "waiting" if young else "none", "batch": [], "urgent": False, "state": next_st}
@@ -250,12 +246,6 @@ def send_ntfy(cfg: dict, title: str, body: str, urgent: bool) -> tuple[bool, str
     url = f"{cfg['ntfyUrl'].rstrip('/')}/{urllib.parse.quote(cfg['topic'], safe='')}"
     headers = {"Title": title.encode("ascii", "replace").decode("ascii"), "Priority": "high" if urgent else "default",
                "Content-Type": "text/plain; charset=utf-8", "Click": cfg["mainUrl"]}
-    if cfg.get("tokenFile"):
-        try:
-            if tok := Path(cfg["tokenFile"]).expanduser().read_text(encoding="utf-8").strip():
-                headers["Authorization"] = f"Bearer {tok}"
-        except OSError:
-            pass
     try:
         with urllib.request.urlopen(urllib.request.Request(url, data=body.encode("utf-8"), headers=headers, method="POST"), timeout=HTTP_TIMEOUT_SEC) as r:
             r.read()
@@ -284,8 +274,7 @@ def cmd_check(as_json: bool, urgent_direct: bool, direct_key: str, direct_questi
     state_dir().mkdir(parents=True, exist_ok=True)
     with (state_dir() / "phone-notice.lock").open("a+", encoding="utf-8") as lh:
         try:
-            lock_flags = fcntl.LOCK_EX if urgent_direct else (fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(lh.fileno(), lock_flags)
+            fcntl.flock(lh.fileno(), fcntl.LOCK_EX if urgent_direct else (fcntl.LOCK_EX | fcntl.LOCK_NB))
         except BlockingIOError:
             append_row("busy")
             return out(0, {"outcome": "busy"})
@@ -293,8 +282,7 @@ def cmd_check(as_json: bool, urgent_direct: bool, direct_key: str, direct_questi
             if off_flag.exists():
                 append_row("suppressed-off")
                 return out(0, {"outcome": "suppressed-off"})
-            now, st = now_ms(), load_state()
-            extend_quiet = True
+            now, st, extend_quiet = now_ms(), load_state(), True
             if urgent_direct and direct_key:
                 if direct_key in st["notifiedKeys"]:
                     return out(0, {"outcome": "none"})
@@ -302,19 +290,17 @@ def cmd_check(as_json: bool, urgent_direct: bool, direct_key: str, direct_questi
                 items, _ = read_open_items()
                 if items is not None:
                     merged = [direct_item] + [it for it in items if isinstance(it, dict) and str(it.get("key") or "") != direct_key]
-                    plan = evaluate(merged, st, now, cfg)
-                    # Keep the newly-opened urgent card first so its sentence is the body.
+                    plan = evaluate(merged, st, now)
                     batch = [direct_item] + [it for it in plan["batch"] if str(it.get("key") or "") != direct_key]
                     action, is_urgent, next_st = "send", True, plan["state"]
                 else:
-                    # Inbox read failed during urgent open: still send the urgent card, without extending quiet over unread items.
                     action, batch, is_urgent, next_st, extend_quiet = "send", [direct_item], True, st, False
             else:
                 items, err = read_open_items()
                 if items is None:
                     append_row("check-failed", detail=err)
                     return out(1, {"outcome": "check-failed", "detail": err})
-                plan = evaluate(items, st, now, cfg)
+                plan = evaluate(items, st, now)
                 action, batch, is_urgent, next_st = plan["action"], plan["batch"], plan["urgent"], plan["state"]
 
             if action == "send":
@@ -325,10 +311,8 @@ def cmd_check(as_json: bool, urgent_direct: bool, direct_key: str, direct_questi
                     return out(1, {"outcome": "send-failed", "detail": detail})
                 for it in batch:
                     next_st["notifiedKeys"][str(it["key"])] = now
-                    for fk in folded_keys(it):
-                        next_st["notifiedKeys"][fk] = now
                 if extend_quiet:
-                    next_st["quietUntilMs"] = now + cfg["quietSec"] * 1000
+                    next_st["quietUntilMs"] = now + QUIET_SEC * 1000
                 save_state(next_st)
                 append_row("sent", count=len(batch), urgent=is_urgent, topic=cfg["topic"], keys=[str(it["key"]) for it in batch])
                 return out(0, {"outcome": "sent", "count": len(batch), "urgent": is_urgent, "title": title})
@@ -377,29 +361,34 @@ def cmd_status(as_json: bool) -> int:
             if row.get("stage") == PROG and ts is not None and ts >= cutoff and row.get("outcome") in counts:
                 counts[row["outcome"]] += 1
     quiet_rem = max(0, (st["quietUntilMs"] - now) // 1000)
-    info = {"enabled": not off, "configured": configured, "topic": cfg["topic"] or None, "delaySec": cfg["delaySec"],
-            "quietSec": cfg["quietSec"], "quietRemainingSec": quiet_rem, "notifiedCount": len(st["notifiedKeys"]), "last24h": counts}
+    info = {"enabled": not off, "configured": configured, "topic": cfg["topic"] or None, "delaySec": DELAY_SEC,
+            "quietSec": QUIET_SEC, "quietRemainingSec": quiet_rem, "notifiedCount": len(st["notifiedKeys"]), "last24h": counts}
     if as_json:
         print(json.dumps(info, sort_keys=True))
     else:
         cfg_note = "yes" if configured else f"no (write {config_path()} with ntfyUrl, topic, mainThreadId)"
         print(f"Phone notices: {'on' if not off else 'off'} | configured: {cfg_note} | topic: {info['topic'] or 'unset'}")
-        print(f"Delay: {cfg['delaySec']}s | Quiet: {cfg['quietSec']}s (remaining: {quiet_rem}s) | Notified: {info['notifiedCount']}")
+        print(f"Delay: {DELAY_SEC}s | Quiet: {QUIET_SEC}s (remaining: {quiet_rem}s) | Notified: {info['notifiedCount']}")
         print(f"Last 24h: sent={counts['sent']}, quiet={counts['suppressed-quiet']}, off={counts['suppressed-off']}, failed={counts['send-failed'] + counts['check-failed']}")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog=PROG, description="Send one ntfy phone notice when owner questions wait in Main.")
+    p = argparse.ArgumentParser(
+        prog=PROG,
+        description="Send one ntfy phone notice when owner questions wait in Main.",
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
-    pc = sub.add_parser("check")
+    pc = sub.add_parser("check", help="Check waiting questions once and send at most one notice.")
     pc.add_argument("--json", action="store_true")
     pc.add_argument("--urgent", action="store_true")
     pc.add_argument("--key", default="")
     pc.add_argument("--question", default="")
-    sub.add_parser("off")
-    sub.add_parser("on")
-    ps = sub.add_parser("status")
+    sub.add_parser("off", help="Turn phone notices off immediately without restarting T3.")
+    sub.add_parser("on", help="Turn phone notices back on.")
+    ps = sub.add_parser("status", help="Show switch state, config status, quiet time, and last 24h counts.")
     ps.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
     if args.cmd == "check":

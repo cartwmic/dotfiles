@@ -16,6 +16,7 @@
 .local/share/agent-harness/agent_check/gold/unlinked-report.jsonl
 .local/share/agent-harness/agent_check/gold/unvouched-artifact.jsonl
 .local/share/agent-harness/agent_check/gold/intent-preservation-plan.jsonl
+.local/share/agent-harness/agent_check/gold/intent-preservation.jsonl
 .local/share/agent-harness/obligation_kernel
 .local/share/agent-harness/seats/seat_bind.py
 .local/share/agent-harness/workflow_clients/github-checks-cli.ts

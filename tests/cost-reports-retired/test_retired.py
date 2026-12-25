@@ -36,7 +36,7 @@ DATA = (".local/state/token-efficiency/usage.sqlite", CODE + "baseline-linux-era
 NAMES = re.compile(r"session-cost|session_cost|share/token-efficiency|audit-1116|retro-token-audit|token[-_]refresh|sessionCost|standing-cost|STANDING_SESSION_COST")
 # The places that may still name them: what retires them, this test, and records of the past.
 MAY_NAME = {".chezmoiignore", ".chezmoiremove", RETIRE.name, "docs/profiles.md", "tests/README.md", "tests/cost-reports-retired/test_retired.py",
-            "tests/auditing-obligations/test_standing.py", "tests/golden-effects/work-mac.jsonl", "dot_local/share/agent-harness/agent_check/gold/intent-preservation.jsonl",
+            "tests/auditing-obligations/test_standing.py", "tests/golden-effects/work-mac.jsonl",
             # In a comment only: an edit would make the next apply load these timers again for nothing.
             "run_onchange_after_93_qmd_refresh_systemd.sh.tmpl", "run_onchange_after_94_plane_sync_systemd.sh.tmpl"}
 

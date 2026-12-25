@@ -65,9 +65,14 @@ class SeatRules(unittest.TestCase):
         # In the playbook, not in the main-inbox skill: Main asks questions in chats that never load the skill.
         self.need("main", ("Every question you ask Michael needs a card", "ask the Coordinator for a card in the same turn"))
 
-    def test_main_names_no_cause_or_saving_as_a_fact_before_it_is_compared(self):
-        # Word for word: this exact text was tried on Main with and without the rule.
-        self.need("main", ('- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Not compared: say "not tested" in the same sentence, name what else could explain the numbers, and order only the test. Once it is compared, say the result plainly.\n',))
+    def test_nobody_names_a_cause_or_a_saving_as_a_fact_before_it_is_compared(self):
+        # Word for word: this exact text was tried on each of them with and without the rule.
+        for seat in ("main", "lead", "coordinator"):
+            self.need(seat, ('- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Not compared: say "not tested" in the same sentence, name what else could explain the numbers, and order only the test. Once it is compared, say the result plainly.\n',))
+
+    def test_a_lead_compares_its_brief_with_the_board(self):
+        # Word for word: this exact text was tried with and without the rule.
+        self.need("lead", ("- Compare your brief first with what the owner agreed on the board item and in its comments. Their newest word counts; an agent's note or plan is no agreement. When the brief leaves out or forbids an agreed part, name the difference to the Coordinator and wait for the answer before you design or build. When it does not, start.\n",))
 
     def test_main_answers_a_card_with_a_yes_from_before_it_opened(self):
         text = (SEATS.parent / "canonical/skills/main-inbox/SKILL.md").read_text(encoding="utf-8")
