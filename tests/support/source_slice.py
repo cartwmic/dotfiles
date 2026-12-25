@@ -134,7 +134,11 @@ def _build(files):
         return source_tree.build_once(shared / ("slice-" + hashlib.sha256("\n".join(sorted(files)).encode()).hexdigest()[:16]), lambda part, final: _fill(part, files))
     out = _slice_root() / ("slice-%d" % len(_slices))
     out.mkdir()
-    _fill(out, files)
+    try:
+        _fill(out, files)
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        raise
     return out
 
 
@@ -170,14 +174,22 @@ _RUN_GLOB = re.compile(r'joinPath\s+[$\w.]*\bchezmoi\.sourceDir\s+"run_\*"')
 
 def apply_source(*keep):
     """A minimal no-network source slice for targeted `chezmoi apply PATH` / `chezmoi cat PATH` or `.chezmoiignore` renders on `keep`:
-    keeps root `.chezmoi*` specials, stand-in externals, `keep`, and every template/include reachable from `keep` and `.chezmoiignore`.
-    Falls back to the full copy when CI_OLD_SUITE=1 or any kept template walks the source tree."""
+    keeps root `.chezmoi*` specials, stand-in externals, `keep` (files or whole subdirectories), and every template/include reachable
+    from `keep` and `.chezmoiignore`. Falls back to the full copy when CI_OLD_SUITE=1 or any kept template walks the source tree."""
     if os.environ.get("CI_OLD_SUITE") == "1":
         return source_tree.source()
     ignore_text = _RUN_GLOB.sub('""', (REPO / ".chezmoiignore").read_text(errors="replace"))
     texts = [ignore_text]
+    expanded = []
     for rel in keep:
         p = REPO / rel
-        if p.is_file():
-            texts.append(p.read_text(errors="replace"))
-    return source_for(*texts, keep=keep)
+        if p.is_dir() and not p.is_symlink():
+            for sub in sorted(_folder(rel) or ()):
+                expanded.append(sub)
+                if sub.endswith(".tmpl"):
+                    texts.append((REPO / sub).read_text(errors="replace"))
+        else:
+            expanded.append(str(rel))
+            if p.is_file():
+                texts.append(p.read_text(errors="replace"))
+    return source_for(*texts, keep=expanded)

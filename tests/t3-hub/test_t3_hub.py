@@ -429,7 +429,7 @@ class ProfileGateTest(unittest.TestCase):
         env.cfg.write_text("data:\n  profile: personal\n  t3Hub:\n    enabled: maybe\n")
         try:
             with self.assertRaises(AssertionError):
-                env.chezmoi("managed")
+                env.chezmoi("managed", source=source_slice.apply_source())
         finally:
             env.close()
 
@@ -1427,13 +1427,14 @@ class SeatFilesFirstApplyTest(unittest.TestCase):
                     (root / skill).mkdir(parents=True)
                     (root / skill / "SKILL.md").write_text("---\nname: %s\n---\n" % skill)
                 targets = [str(home / (".claude/fleet/seat-%s.json" % seat)) for seat in KEEP] + [str(home / ".local/share/agent-harness/canonical"), str(home / ".local/share/agent-harness/external-skills/coordinator")]
-                env.chezmoi("apply", "--no-tty", "--exclude", "scripts,externals", *targets)
+                src = source_slice.apply_source("dot_claude/fleet", "dot_local/share/agent-harness/canonical", "dot_local/share/agent-harness/seats", "dot_local/share/agent-harness/external-skills")
+                env.chezmoi("apply", "--no-tty", "--exclude", "scripts,externals", *targets, source=src)
                 link = subprocess.run(["sh", str(REPO / "dot_local/user_scripts/executable_apply_harness_config.sh"), "skills"],
                                       capture_output=True, text=True, env=dict(os.environ, HOME=str(home)))
                 self.assertEqual(link.returncode, 0, link.stderr)
                 linked = {p.name for p in (home / ".claude/skills").iterdir()}
                 self.assertTrue({"review-map", "model-fit"} <= linked, linked)
-                self.assertEqual(env.chezmoi("status", "--no-tty", *targets[:len(KEEP)]), "", profile)
+                self.assertEqual(env.chezmoi("status", "--no-tty", *targets[:len(KEEP)], source=src), "", profile)
             finally:
                 env.close()
 
@@ -1442,6 +1443,8 @@ class SeatFilesRefreshTest(unittest.TestCase):
     """A skill that only arrives in this apply, and that the template cannot name from the source (a git-repo external's clone or pull: the work
     profile's private playbook), still reaches every seat file in the same apply. chezmoi writes the files first, script 20 links the skills, and
     refresh_seat_files.sh (run by script 20 last) renders the files again. The skill is staged where a clone puts it, after the files are written."""
+
+    REFRESH_KEEP = ("dot_claude/fleet", "dot_local/share/agent-harness/canonical", "dot_local/share/agent-harness/seats")
 
     def apply_and_link(self, env):
         home = env.home
@@ -1461,7 +1464,8 @@ class SeatFilesRefreshTest(unittest.TestCase):
         return seats
 
     def refresh(self, env):
-        run_env = source_tree.chezmoi_env(env.home, CHEZMOI_SOURCE_DIR=str(source_tree.source()), CHEZMOI_CONFIG_FILE=str(env.cfg), CHEZMOI_DEST_DIR=str(env.home))
+        src = source_slice.apply_source(*self.REFRESH_KEEP)
+        run_env = source_tree.chezmoi_env(env.home, CHEZMOI_SOURCE_DIR=str(src), CHEZMOI_CONFIG_FILE=str(env.cfg), CHEZMOI_DEST_DIR=str(env.home))
         # the config file is YAML but chezmoi infers the format from the name, which here is chezmoi.yaml
         return subprocess.run(["sh", str(REPO / "dot_local/user_scripts/executable_refresh_seat_files.sh")], capture_output=True, text=True, env=run_env, timeout=120)
 
@@ -1704,14 +1708,16 @@ class FleetFilesTest(unittest.TestCase):
                 shutil.rmtree(skills)  # a machine that has not linked the new skills yet
                 for d in (".claude", ".local/share/agent-harness", ".local/user_scripts"):
                     (env.home / d).mkdir(parents=True, exist_ok=True)
+                src = source_slice.apply_source("dot_claude/fleet", "dot_local/share/agent-harness/canonical", "dot_local/share/agent-harness/seats",
+                                                "dot_local/user_scripts/executable_apply_harness_config.sh")
                 env.chezmoi("apply", "--include=dirs,files,symlinks", str(env.home / ".claude/fleet"), str(env.home / ".local/share/agent-harness/canonical"),
-                            str(env.home / ".local/user_scripts/apply_harness_config.sh"))
+                            str(env.home / ".local/user_scripts/apply_harness_config.sh"), source=src)
                 self.assertFalse(skills.exists(), "the skills are not linked yet when the seat files are written")
                 r = subprocess.run(["sh", str(env.home / ".local/user_scripts/apply_harness_config.sh"), "claude"], capture_output=True, text=True, timeout=120,
                                    env=dict(os.environ, HOME=str(env.home), AGENT_HARNESS_APPLY_CLAUDE_MCP="0"))
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertTrue((skills / "hill-climb/SKILL.md").exists())
-                self.assertEqual(env.chezmoi("diff", "--recursive", str(env.home / ".claude/fleet")), "", profile)
+                self.assertEqual(env.chezmoi("diff", "--recursive", str(env.home / ".claude/fleet"), source=src), "", profile)
             finally:
                 env.close()
 
@@ -1830,10 +1836,15 @@ class HindsightSkillLinkTest(unittest.TestCase):
     def test_one_apply_and_the_link_step_link_the_rendered_skill_in_every_harness(self):
         env = fleet_env("personal")
         try:
+            src = source_slice.apply_source(
+                "dot_local/share/agent-harness/canonical/skills/hindsight-memory",
+                "dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md",
+                "dot_local/share/agent-harness/canonical/mcp/antigravity-exclude.txt",
+            )
             (env.home / self.SKILL).parent.mkdir(parents=True)  # a scoped apply makes the folder itself, not its parents
-            env.chezmoi("apply", str(env.home / self.SKILL))
+            env.chezmoi("apply", str(env.home / self.SKILL), source=src)
             (env.home / ".local/share/agent-harness/canonical/mcp").mkdir(parents=True)
-            env.chezmoi("apply", str(env.home / ".local/share/agent-harness/canonical/mcp/antigravity-exclude.txt"))  # the file that turns the Antigravity link step on
+            env.chezmoi("apply", str(env.home / ".local/share/agent-harness/canonical/mcp/antigravity-exclude.txt"), source=src)  # the file that turns the Antigravity link step on
             shutil.rmtree(env.home / ".claude/skills/hindsight-memory")  # fleet_env installs a stand-in for every kept skill; this test wants the link
             self.assertTrue((env.home / self.SKILL / "SKILL.md").is_file())
             self.assertFalse((env.home / self.SKILL / "SKILL.md.tmpl").exists())

@@ -668,7 +668,21 @@ class QuotingTests(unittest.TestCase):
 def _build_instances_source(dest):
     (dest / "dot_local" / "user_scripts").mkdir(parents=True)
     shutil.copytree(UNIT_DIR, dest / "dot_local" / "share" / "instances" / "launchd")
-    shutil.copytree(ROOT / ".chezmoitemplates", dest / ".chezmoitemplates")
+    if os.environ.get("CI_OLD_SUITE") == "1":
+        shutil.copytree(ROOT / ".chezmoitemplates", dest / ".chezmoitemplates")
+    else:
+        ignore_text = source_slice._RUN_GLOB.sub('""', IGNORE.read_text(errors="replace"))
+        texts = [ignore_text, WRAPPER.read_text(errors="replace"), *(p.read_text(errors="replace") for p in UNIT_DIR.rglob("*") if p.is_file())]
+        needed = source_slice.closure(*texts)
+        if needed is None:
+            shutil.copytree(ROOT / ".chezmoitemplates", dest / ".chezmoitemplates")
+        else:
+            for rel in sorted(needed):
+                src = ROOT / rel
+                dst = dest / rel
+                if src.is_file() and not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(src, dst)
     shutil.copytree(ROOT / ".texts", dest / ".texts")
     shutil.copy(SCRIPT, dest / "dot_local" / "user_scripts" / "executable_instances_reconcile.sh")
     shutil.copy(WRAPPER, dest / WRAPPER.name)
