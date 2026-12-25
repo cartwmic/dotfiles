@@ -338,6 +338,7 @@ class PlaneItemTests(unittest.TestCase):
         runner.write_text("import sys,json,pathlib\npathlib.Path(sys.argv[1]).write_text(sys.stdin.read())\nprint(" +
                           repr(json.dumps({"result": result, "total_cost_usd": 0.02})) + ")")
         prompt = home / "input"
+        prompt.unlink(missing_ok=True)
         r = inproc.run(SCRIPT, "add", "WORK", "--title", "Compare", "--finished-when", "Options compared", "--who", "lead", *extra,
                        input=stdin, env=self.env(SEAT_MODELS_BIN=str(seat), WORDS_CHECK_RUNNER=f"{sys.executable} {runner} {prompt}"))
         self.assertEqual(r.returncode, status, r.stderr)
@@ -368,6 +369,31 @@ class PlaneItemTests(unittest.TestCase):
         self.assertNotIn("risks", self.log.read_text())
         self.assertEqual(self.rows()[-1]["comparison"], "missing")
         self.assertIn("Options compared", json.loads(prompt.read_text())["accepted_or_answered"])
+
+    def test_reply_uses_the_question_privately_and_only_for_the_whole_reply(self):
+        question = "1. Compare options? 2. Book a train?"
+        t3_store.make(Path(self.tmp.name) / ".t3", [
+            ("t", "2026-12-25T01:00:00.000Z", "agent", question),
+            ("t", "2026-12-25T01:01:00.000Z", "user", "Yes"),
+            ("t", "2026-12-25T01:02:00.000Z", "agent", question),
+            ("t", "2026-12-25T01:03:00.000Z", "user", "Yes to 1, not 2"),
+            ("t", "2026-12-25T01:04:00.000Z", "agent", question),
+            ("t", "2026-12-25T01:05:00.000Z", "user", "Yes to both"),
+        ])
+        for mid, reply, verdict in (("m1", "Yes", '{"untaken":["Book a train"]}'),
+                                    ("m5", "Yes to both", '{"untaken":["Book a train"]}'),
+                                    ("m3", "Yes to 1, not 2", '{"untaken":[]}')):
+            r, prompt = self.comparison(verdict, "--said", "t3:t/" + mid)
+            original = json.loads(prompt.read_text())["original"]
+            self.assertIn(question, original)
+            self.assertTrue(original.endswith(reply))
+            self.assertEqual("Book a train" in r.stderr, mid != "m3")
+            saved = self.state["items"][-1]["description_html"]
+            self.assertIn(reply, saved)
+            self.assertNotIn(question, saved)
+            self.assertNotIn(question, self.log.read_text())
+        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m1", "--said", "t3:t/m3", "--words", "Yes to 1")
+        self.assertEqual(json.loads(prompt.read_text())["original"], "Yes to 1")
 
     def test_whole_message_or_only_the_exact_passage(self):
         original = "Compare both and explain risks. Also book a train."
