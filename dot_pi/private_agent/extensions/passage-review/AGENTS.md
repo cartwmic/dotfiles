@@ -37,7 +37,7 @@ From the chezmoi source root:
 
 ```sh
 node --test dot_pi/private_agent/extensions/passage-review/index.test.ts
-kgate test dot_local/share/passage-review
+kgate test dot_local/share/passage-review      # personal Linux; on macOS or work use: scripts/ci-suite dot_local/share/passage-review
 chezmoi apply --dry-run --verbose ~/.pi/agent/extensions/passage-review
 ```
 

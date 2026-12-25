@@ -302,28 +302,43 @@ class InstructionProfileTests(unittest.TestCase):
                     text = render(template, profile)
                     self.assertEqual(text.count(PERSONAL_TESTS), int(profile == "personal"))
         self.assertEqual(render(GEMINI, "personal").count(PERSONAL_TESTS), 1)
-        # Non-guide references that legitimately mention `python3 -m unittest discover`:
-        # CI/guard descriptions, historical proof receipts, commands already wrapped in `kgate --`, and external-repo skills.
+        # Profile-gated guides/skills render kgate test on personal and keep the original command on work.
+        for rel in (
+            "dot_local/share/agent-harness/canonical/skills/minimizing-prompt-compat-edits/SKILL.md.tmpl",
+            "dot_pi/private_agent/extensions/README.md.tmpl",
+            "dot_local/share/agent-harness/README.md.tmpl",
+        ):
+            with self.subTest(profile_gated=rel):
+                personal_text = render(ROOT / rel, "personal")
+                self.assertIn("kgate test", personal_text)
+        # Non-guide references that legitimately mention `python3 -m unittest discover` on personal:
+        # CI/guard descriptions, historical proof receipts, and commands already wrapped in `kgate --`.
         allowed_mentions = {
             "AGENTS.md": 2,
             "docs/no-skip-gate.md": 2,
             "dot_local/share/agent-harness/README.md.tmpl": 1,
-            "dot_local/share/agent-harness/canonical/skills/minimizing-prompt-compat-edits/SKILL.md": 1,
             "tests/README.md": 2,
         }
-        tracked = subprocess.check_output(
-            ["git", "ls-files", "*.md", "*.md.tmpl"], cwd=ROOT, text=True
-        ).splitlines()
+        profile_gated = {
+            "dot_local/share/agent-harness/canonical/skills/minimizing-prompt-compat-edits/SKILL.md.tmpl",
+            "dot_pi/private_agent/extensions/README.md.tmpl",
+            "dot_local/share/agent-harness/README.md.tmpl",
+        }
         found = {}
-        for rel in tracked:
-            content = (ROOT / rel).read_text(encoding="utf-8")
+        for path in sorted(ROOT.rglob("*.md*")):
+            if path.suffix not in (".md", ".tmpl") or not (path.name.endswith(".md") or path.name.endswith(".md.tmpl")):
+                continue
+            if any(part in (".git", "node_modules", "__pycache__") for part in path.parts):
+                continue
+            rel = path.relative_to(ROOT).as_posix()
+            content = render(path, "personal") if rel in profile_gated else path.read_text(encoding="utf-8")
             hits = [line.strip() for line in content.splitlines() if "python3 -m unittest discover" in line]
             if hits:
                 found[rel] = len(hits)
         self.assertEqual(
             found,
             allowed_mentions,
-            "Repo guides should name `kgate test <folder>` rather than bare `python3 -m unittest discover`",
+            "Repo guides should name `kgate test <folder>` on personal rather than bare `python3 -m unittest discover`",
         )
 
     def test_catch_me_up_is_written_from_the_collected_material_and_stands_alone(self):

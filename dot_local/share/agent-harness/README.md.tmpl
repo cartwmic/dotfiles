@@ -476,7 +476,7 @@ There is one Claude set-up here, `claudeAgent`. What this file says about seat f
 
 On personal hosts, chezmoi creates `~/.config/agent-harness/seat-models.json` once. Use `seat-models show` to list the configured seats and reviewers, and `seat-models check` to validate the table. Workflows read it through `seats/load-seat-models.ts`. The work profile has no seat model table.
 
-`seat-models` logs each action to `$XDG_STATE_HOME/agent-harness/seat-models.jsonl`, defaulting to `~/.local/state/agent-harness/seat-models.jsonl`. Run `kgate test tests/seat-models` to check both readers.
+`seat-models` logs each action to `$XDG_STATE_HOME/agent-harness/seat-models.jsonl`, defaulting to `~/.local/state/agent-harness/seat-models.jsonl`. Run {{ if eq .profile "personal" }}`kgate test tests/seat-models`{{ else }}`python3 -m unittest discover -s tests/seat-models -v`{{ end }} to check both readers.
 
 ## Workflow notices (personal profile)
 

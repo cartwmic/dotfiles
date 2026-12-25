@@ -170,7 +170,7 @@ python3 scripts/verify_pi.py /private/run/oracle.json \
   --sha256 RESULT_SHA256 --remaining-inferences REMAINING_BUDGET
 ```
 
-Run fixture tests with `python3 -m unittest discover -s tests -v`; set
+Run fixture tests with {{ if eq .profile "personal" }}`kgate test dot_local/share/agent-harness/canonical/skills/minimizing-prompt-compat-edits/tests`{{ else }}`python3 -m unittest discover -s tests -v`{{ end }}; set
 `PROMPT_COMPAT_TEST_EXTENSION` to the candidate extension for the real CLI
 scripted-transport check. Fixture checks use no real credits.
 

@@ -211,7 +211,7 @@ identity/membership belong to the adapters that publish them, not this CLI.
 From the source root:
 
 ```sh
-kgate test dot_local/share/session-recap
+kgate test dot_local/share/session-recap       # personal Linux; on macOS or work use: scripts/ci-suite dot_local/share/session-recap
 python3 tests/recap-proof/proof.py recap
 # test_requests.py drives the public CLI for fences, retry, recursion,
 # storage faults, owned descendants, broken pipes and detached host exit.

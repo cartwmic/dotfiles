@@ -170,7 +170,7 @@ import subprocess
 import sys
 from collections import namedtuple
 
-from refuse_pattern_kill import ASSIGN, HOME_SEARCH, LAND_REVIEW_LOOKUP_S, SHELLS, SKIP, WRAPPERS, Scan, _base, _command_words, home_search_refused, shell_script, unwrap
+from refuse_pattern_kill import ASSIGN, HOME_SEARCH, LAND_REVIEW_LOOKUP_S, SHELLS, SKIP, WRAPPERS, Scan, _base, _command_words, heredoc_substitutions, home_search_refused, shell_script, unwrap
 import gh_surface as gs
 
 HOMELAB = "kubernetes-admin@kubernetes"
@@ -470,17 +470,30 @@ def _strip_redirects(words):
 PLACEHOLDER = re.compile(r"^\{(/|//|\.|/\.)?\}$")
 
 
-def _exec_words(name, rest, k):
-    """The command a `find -exec` or `fd -x` runs: the words after the flag up to its terminator (`;`, `\\;`, or `+` after `{}`), with each `{}` placeholder standing for the first root the
-    search names (`.` when it names none), so `find sub -exec rg foo {} \\;` reads as `rg foo sub` and the terminator is not taken for a root."""
+def _exec_words_with_raw(name, rest, k, rest_raw=None):
+    """(words, raw_words) for the command a `find -exec` or `fd -x` runs: the words after the flag up to its terminator (`;`, `\\;`, or `+` after `{}`), with each `{}` placeholder standing for
+    the first root the search names (`.` when it names none), so `find sub -exec rg foo {} \\;` reads as `rg foo sub` and the terminator is not taken for a root."""
     roots = _search_read("find" if name == "find" else "fd", [name] + _strip_redirects(rest[:k])[0]).roots
     stand = roots[0] if roots else "."
-    words = []
+    have_raw = rest_raw is not None and len(rest_raw) == len(rest)
+    words, raw_words = [], []
     for j, w in enumerate(rest[k + 1:]):
         if w in (";", "\\;") or (w == "+" and j and rest[k + j] == "{}"):
             break
-        words.append(stand if PLACEHOLDER.match(w) else w)
-    return words
+        if PLACEHOLDER.match(w):
+            words.append(stand)
+            if have_raw:
+                raw_words.append(shlex.quote(stand))
+        else:
+            words.append(w)
+            if have_raw:
+                raw_words.append(rest_raw[k + 1 + j])
+    return words, (raw_words if have_raw else None)
+
+
+def _exec_words(name, rest, k):
+    """The command words a `find -exec` or `fd -x` runs: see `_exec_words_with_raw`."""
+    return _exec_words_with_raw(name, rest, k)[0]
 
 
 def _sets_cwd(argv):
@@ -848,16 +861,21 @@ class Walk:
         if name not in WRAPPERS and name not in SHELLS and name not in HOME_SEARCHERS and name not in INERT and name not in LOCAL_ONLY_NOT and name not in ("mise", "eval", "cd", "pushd", "popd", "find", "fd"):
             self._embedded(argv, cwd, depth, raw=words)
         if name == "mise":
-            self._mise(rest, assigns, under, gated, cwd, depth)
+            self._mise(rest, assigns, under, gated, cwd, depth, rest_raw, raw_assigns)
         if name in ("find", "fd"):
             for k, w in enumerate(rest):
                 if w in ("-exec", "-execdir", "-ok", "-okdir", "-x", "--exec") and k + 1 < len(rest):
                     inherits = name == "find"  # find runs the command with find's own stdin (a pipe or a file it was given); fd's is not known, so it proves nothing
-                    self._command(_exec_words(name, rest, k), assigns, under, gated, cwd, depth + 1, piped=piped and inherits, stdin=stdin if inherits else None)
-        if name in SHELLS and not _shell_noexec(argv):
-            self._text(shell_script(words), cwd, under, gated, depth + 1)
-            if scan is not None and index in scan.bodies:  # heredoc fed to a shell
-                self._text(scan.bodies[index], cwd, under, gated, depth + 1)
+                    exec_words, exec_raw = _exec_words_with_raw(name, rest, k, rest_raw)
+                    self._command(exec_words, assigns, under, gated, cwd, depth + 1, piped=piped and inherits, stdin=stdin if inherits else None, raw_words=exec_raw, raw_assigns=raw_assigns)
+        if name in SHELLS:
+            if not _shell_noexec(argv):
+                self._text(shell_script(words), cwd, under, gated, depth + 1)
+                if scan is not None and index in scan.bodies:  # heredoc fed to a shell
+                    self._text(scan.bodies[index], cwd, under, gated, depth + 1)
+            elif scan is not None and index in scan.unquoted_bodies:  # outer shell still expands $(...) and `...` in an unquoted heredoc before running `bash -n`
+                for inner in heredoc_substitutions(scan.unquoted_bodies[index]):
+                    self._text(inner, cwd, under, gated, depth + 1)
         if name == "eval":
             self._text(" ".join(rest), cwd, under, gated, depth + 1)
 
@@ -880,7 +898,7 @@ class Walk:
         sub = Walk(text, cwd, self.home, self.is_dir, depth + 1)
         self.embedded.extend(sub.cmds + sub.embedded)
 
-    def _mise(self, rest, assigns, under, gated, cwd, depth):
+    def _mise(self, rest, assigns, under, gated, cwd, depth, rest_raw=None, raw_assigns=()):
         """`mise exec [TOOL@VERSION]... -- COMMAND` and `mise exec -c 'SHELL TEXT'` (also `mise x`) run the command that follows: read it like a wrapper's."""
         top = normalise([("mise", "")], rest, until_positional=True)
         if not top.positional or top.positional[0] not in ("exec", "x"):
@@ -890,7 +908,9 @@ class Walk:
         if text:
             self._text(text, cwd, under, gated, depth + 1)
         if top.tail[split + 1:]:
-            self._command(top.tail[split + 1:], assigns, under, gated, cwd, depth + 1)
+            tail_start = top.consumed + 1 + split + 1
+            inner_raw = rest_raw[tail_start:] if rest_raw is not None and len(rest_raw) == len(rest) else None
+            self._command(top.tail[split + 1:], assigns, under, gated, cwd, depth + 1, raw_words=inner_raw, raw_assigns=raw_assigns)
 
 
 MKTEMP_ASSIGN = re.compile(r"(?<![\w$])([A-Za-z_]\w*)=[\"']?(?:\$\(|`)\s*mktemp\b([^)`]*)")
@@ -1015,11 +1035,11 @@ FLAG_ROWS = {
     ("unittest", ""): "v:verbose,q:quiet,f:failfast,c:catch,b:buffer,k:=,durations=,locals,color,h:help",  # `python -m unittest`: every option it has; the rest are test names or `discover`
     ("unittest", "discover"): "s:start-directory=,p:pattern=,t:top-level-directory=",  # `python -m unittest discover`: its own options in addition to `unittest`
     ("pytest", ""): "k:=,m:=,p:=,c:=,o:=,W:=,n:=,r:=,deselect=,ignore=,ignore-glob=,maxfail=,rootdir=,confcutdir=,tb=,basetemp=,junitxml=,import-mode=,capture=,durations=,h:help,V:version",
-    ("vitest", ""): "r:root=,c:config=,t:testNamePattern=,reporter=,outputFile=,environment=,mode=,dir=,project=,pool=,maxWorkers=,minWorkers=,shard=,bail=,testTimeout=,hookTimeout=,retry=,sequence=,api=,browser=,coverage=,h:help,v:version",
+    ("vitest", ""): "r:root=,c:config=,t:testNamePattern=,reporter=,outputFile=,environment=,mode=,dir=,project=,pool=,maxWorkers=,minWorkers=,shard=,bail=,testTimeout=,hookTimeout=,retry=,sequence?,api?,browser?,coverage?,h:help,v:version",
     ("ci-par", ""): "per-test=,split==,shards==,hold=,hold-file=,change-path=,change-shard==,h:help",  # scripts/ci-par.py; --help prints usage and runs nothing
     ("test-changed", ""): "list,slow,plain,commands,h:help",  # scripts/test-changed in this repo; --plain and --commands only print (see _suite_driver)
     ("jobs", ""): "j:jobs=",  # any command's parallelism flag, read to catch `--jobs 6` over a test folder
-    ("sh", ""): "c:=,o:=,O:=,n:noexec",  # sh, bash, zsh: options before the script (`-n`/`--noexec` syntax-checks only)
+    ("sh", ""): "c:,o:=,O:=,n:noexec",  # sh, bash, zsh: options before the script or `-c` command string (`-n`/`--noexec` syntax-checks only)
     ("find", ""): "H:,L:,P:,x:,s:,E:,X:,D:=,O:=",  # find and bfs: the options that may come before the roots (the rest are expression primaries)
     # fd and rg are listed in full, value flags and the others, from `rg --help` (ripgrep 14.1.1) and fd's src/cli.rs (v10.5.2), because the home-search rule fails closed on a flag it does not
     # know: a value flag it did not know would hand its value to the pattern or the root slot. `-x`/`-X` run a command and take the rest of the words (the walker reads that command).
@@ -1852,20 +1872,19 @@ def _suite_driver(script, args):
 
 
 def _shell_noexec(words):
-    """True when a shell invocation (`sh`, `bash`, `zsh`) has `-n`, `--noexec` or `-o noexec` before `-c` or its script, so it only syntax-checks and runs nothing."""
+    """True when a shell invocation (`sh`, `bash`, `zsh`) has `-n`, `--noexec` or `-o noexec` before its script or command string, so it only syntax-checks and runs nothing."""
     read = normalise([("sh", "")], words[1:], until_positional=True)
-    for flag, value, _ in read.flags:
-        if flag == "c":
-            return False
-        if flag == "noexec" or (flag == "o" and value == "noexec"):
-            return True
-    return False
+    return read.has("noexec") or "noexec" in read.values("o")
 
 
 def _vitest_spelling(spelling, args):
-    """`spelling` for a vitest run; `--help`/`-h` and `--version`/`-v` print and run no test."""
+    """`spelling` for a vitest run; `--help`/`-h` prints help everywhere, while `--version`/`-v` prints the version only when no subcommand or positional argument is given (`vitest run -v` runs tests)."""
     read = normalise([("vitest", "")], args)
-    return None if read.has("help") or read.has("version") else spelling
+    if read.has("help"):
+        return None
+    if read.has("version") and not read.positional:
+        return None
+    return spelling
 
 
 def _python_spelling(python, run, has_redirect=False):
@@ -1927,6 +1946,8 @@ def _heavy_spelling(words, has_redirect=False):
         if _shell_noexec(words):
             return None
         script = normalise([("sh", "")], words[1:], until_positional=True)
+        if script.has("c"):
+            return None  # `-c TEXT` is walked by Walk._command via shell_script(words), not a script path
         return _suite_driver(script.positional[0], script.tail) if script.positional else None
     if name.startswith("python"):
         run = _python_command(words)
@@ -1964,6 +1985,22 @@ def _shell_token(word, raw):
     return raw if raw and "\n" not in raw and "`" not in raw else shlex.quote(word)
 
 
+def _env_assign_token(assign, raw):
+    """Format a leading `NAME=VALUE` assignment for `env`: keep expansions working while quoting unquoted values with `$` or globs so `env` receives one argument even if a variable expands to multiple words."""
+    if not raw or "\n" in raw or "`" in raw:
+        return shlex.quote(assign)
+    name, eq, rhs = raw.partition("=")
+    if not eq or not rhs:
+        return raw
+    if (rhs.startswith('"') and rhs.endswith('"') and len(rhs) >= 2) or (rhs.startswith("'") and rhs.endswith("'") and len(rhs) >= 2):
+        return raw
+    if any(ch in rhs for ch in "$*?["):
+        if '"' not in rhs and "'" not in rhs:
+            return '%s="%s"' % (name, rhs)
+        return shlex.quote(assign)
+    return raw
+
+
 class Matched(str):
     """A refusal message that also carries the command name the rule matched (`npx vitest`), for the guard log."""
     def __new__(cls, message, matched):
@@ -1984,8 +2021,14 @@ def heavy_rule(walk, ctx):
             continue
         raw_assigns = cmd.raw_assigns if len(cmd.raw_assigns) == len(cmd.assigns) else (None,) * len(cmd.assigns)
         raw_argv = cmd.raw_argv if len(cmd.raw_argv) == len(cmd.argv) else (None,) * len(cmd.argv)
-        prefix = ["env"] + [_shell_token(a, r) for a, r in zip(cmd.assigns, raw_assigns)] if cmd.assigns else []
+        prefix = ["env"] + [_env_assign_token(a, r) for a, r in zip(cmd.assigns, raw_assigns)] if cmd.assigns else []
         gated = " ".join(["run-and-wake -- kgate --"] + prefix + [_shell_token(w, r) for w, r in zip(cmd.argv, raw_argv)])
+        if cmd.cwd is not None and not getattr(cmd.cwd, "also", None):
+            dest = os.path.normpath(str(cmd.cwd))
+            base = os.path.normpath(ctx.cwd) if ctx.cwd else None
+            if base is None or dest != base:
+                target = os.path.relpath(dest, base) if base and (dest == base or dest.startswith(base.rstrip("/") + "/")) else dest
+                gated = "cd %s && %s" % (shlex.quote(target), gated)
         if in_pod:
             return Matched(HEAVY % (spelling, gated), spelling)
         return Matched(HEAVY_UNGATED % (spelling, gated), spelling)

@@ -29,4 +29,4 @@ The extension returns `{ block: true, reason }` when that gives a reason. Every 
 - **Restart Pi** after an apply so it loads the extension.
 
 Tests: `node --experimental-strip-types --disable-warning=ExperimentalWarning --test dot_pi/private_agent/extensions/coordinator-helper-gate/index.test.ts`
-(a stub `helper-gate.ts`, not the coordinator checkout; the coordinator repo tests its own) and `kgate test tests/coordinator-helper-gate` (renders `config.json` for both profiles).
+(a stub `helper-gate.ts`, not the coordinator checkout; the coordinator repo tests its own) and `kgate test tests/coordinator-helper-gate` on personal Linux (or `scripts/ci-suite tests/coordinator-helper-gate` on macOS and work; renders `config.json` for both profiles).

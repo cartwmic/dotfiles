@@ -76,6 +76,7 @@ class Scan:
         self.nested_at = []  # for each nested text, the index of the command it sits in (len(commands) when that command is last)
         self.heredocs = []   # (delimiter, strip_tabs, index of the command that owns it, delimiter was quoted)
         self.bodies = {}     # command index -> heredoc body text
+        self.unquoted_bodies = {}  # command index -> unquoted heredoc body text (outer shell expands $(...) and `...` here)
         self.documents = []  # (delimiter was quoted, body text) of every heredoc, in order
         self.joins = []      # for each command, the operators between it and the one before (`&&`, `;`, `|`, ...)
         self._run()
@@ -269,9 +270,43 @@ class Scan:
                 if (line.lstrip("\t") if strip_tabs else line) == delim:
                     break
                 lines.append(line)
-            self.bodies[owner] = self.bodies.get(owner, "") + "\n".join(lines) + "\n"
-            self.documents.append((quoted, "\n".join(lines) + "\n"))
+            body = "\n".join(lines) + "\n"
+            self.bodies[owner] = self.bodies.get(owner, "") + body
+            if not quoted:
+                self.unquoted_bodies[owner] = self.unquoted_bodies.get(owner, "") + body
+            self.documents.append((quoted, body))
         return i
+
+
+def heredoc_substitutions(text):
+    """Command-substitution texts (`$(...)` and `` `...` ``) that the outer shell runs inside an unquoted heredoc body.
+    Single and double quotes do not suppress expansion in an unquoted heredoc; only `\\` escapes `$`, `` ` `` or `\\`."""
+    found, i, n = [], 0, len(text)
+    scanner = Scan.__new__(Scan)
+    scanner.text = text
+    while i < n:
+        c = text[i]
+        if c == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if c == "$" and text[i + 1:i + 2] == "(":
+            inner, i = scanner._balanced(i + 2, "(", ")")
+            found.append(inner)
+            continue
+        if c == "`":
+            j, buf = i + 1, []
+            while j < n and text[j] != "`":
+                if text[j] == "\\" and j + 1 < n and text[j + 1] in "$`\\":
+                    buf.append(text[j + 1])
+                    j += 2
+                else:
+                    buf.append(text[j])
+                    j += 1
+            found.append("".join(buf))
+            i = j + 1 if j < n else n
+            continue
+        i += 1
+    return found
 
 
 def _base(word):
