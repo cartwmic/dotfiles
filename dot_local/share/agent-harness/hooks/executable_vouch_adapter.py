@@ -138,6 +138,28 @@ def _timeout_refusal(limit_s, limit_who):
     return fallback
 
 
+def _note_if_slow(limit_s, started):
+    prev_handler = signal.getsignal(signal.SIGALRM)
+    prev_timer = signal.getitimer(signal.ITIMER_REAL)
+
+    def _on_alarm(signum, frame):
+        raise _GateTimedOut()
+
+    try:
+        signal.signal(signal.SIGALRM, _on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, 2)
+        gd = _load_guard_deadline()
+        if gd and "note_if_slow" in gd:
+            gd["note_if_slow"]("page check", limit_s, started)
+    except (_GateTimedOut, Exception):
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, prev_handler)
+        if prev_timer[0] > 0:
+            signal.setitimer(signal.ITIMER_REAL, prev_timer[0], prev_timer[1])
+
+
 def _inner_deadline(source_bytes):
     found = re.search(rb"(?m)^DEADLINE_S\s*=\s*([0-9]+(?:\.[0-9]+)?)\b", source_bytes)
     return float(found.group(1)) if found else None
@@ -215,12 +237,7 @@ def run_gate(harness, payload):
                 os.chdir(old_cwd)
             except OSError:
                 pass
-    try:
-        gd = _load_guard_deadline()
-        if gd and "note_if_slow" in gd:
-            gd["note_if_slow"]("page check", inner_s if inner_s is not None else GATE_TIMEOUT_S, started)
-    except Exception:
-        pass
+    _note_if_slow(inner_s if inner_s is not None else GATE_TIMEOUT_S, started)
     if rc == 2:
         return err_buf.getvalue().strip() or "refused by %s" % name
     if rc != 0 and payload.get("tool_name") in ARTIFACT_TOOLS:

@@ -83,6 +83,28 @@ def _timeout_refusal(here, limit_s, limit_who):
     return deny(fallback)
 
 
+def _note_if_slow(here, limit_s, started):
+    prev_handler = signal.getsignal(signal.SIGALRM)
+    prev_timer = signal.getitimer(signal.ITIMER_REAL)
+
+    def _on_alarm(signum, frame):
+        raise _GuardTimedOut()
+
+    try:
+        signal.signal(signal.SIGALRM, _on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, 2)
+        gd = _load_guard_deadline(here)
+        if gd and "note_if_slow" in gd:
+            gd["note_if_slow"]("browse-only check", limit_s, started)
+    except (_GuardTimedOut, Exception):
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, prev_handler)
+        if prev_timer[0] > 0:
+            signal.setitimer(signal.ITIMER_REAL, prev_timer[0], prev_timer[1])
+
+
 def decide(raw):
     data = json.loads(raw)
     payload = core_payload(data)
@@ -148,12 +170,7 @@ def decide(raw):
                 os.chdir(old_cwd)
             except OSError:
                 pass
-    try:
-        gd = _load_guard_deadline(here)
-        if gd and "note_if_slow" in gd:
-            gd["note_if_slow"]("browse-only check", inner_s if inner_s is not None else GUARD_LIMIT_S, started)
-    except Exception:
-        pass
+    _note_if_slow(here, inner_s if inner_s is not None else GUARD_LIMIT_S, started)
     return deny(err_buf.getvalue().strip()) if rc == 2 else None
 
 
