@@ -521,10 +521,16 @@ sessions and recaps; nothing is copied between machines).
   (`<timestamp>`, `<user_query>`, `<t3_code_orchestration_instructions>`, `<user_request>`) stay out. Non-`.jsonl` files
   such as `mcp-auth.json` and `sdk-agent-store/*.db` are never read.
 - **Antigravity** (`antigravity-sessions`, personal `index.yml` only): `USER_INPUT` text (unwrapped from `<USER_REQUEST>` /
-  `<user_request>`), `PLANNER_RESPONSE` text and `CHECKPOINT` compaction summaries. `GENERIC` tool outputs, `PLANNER_RESPONSE`
-  `thinking` and `tool_calls`, `SYSTEM_MESSAGE` and `ERROR_MESSAGE` stay out. Reads only `transcript_full.jsonl` (falling back
-  to `transcript.jsonl`) inside `<id>/.system_generated/logs/` under `~/.gemini/antigravity-cli/brain` and
-  `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain`; login or sibling files are never opened.
+  `<user_request>`) and `PLANNER_RESPONSE` text. `GENERIC` tool outputs, `PLANNER_RESPONSE`
+  `thinking` and `tool_calls`, `CHECKPOINT` compaction summaries (redundant with full turns and full of T3 setup text),
+  `SYSTEM_MESSAGE`, `ERROR_MESSAGE` and truncated boilerplate stay out. Multi-day sessions are split into one markdown file
+  per UTC day (`<day>/<session-id>.md`) so long conversations keep normal keyword rank. Reads only `transcript_full.jsonl`
+  (falling back to `transcript.jsonl`) inside `<id>/.system_generated/logs/` under `~/.gemini/antigravity-cli/brain` and
+  `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain`; login or sibling files are never opened. If one of the two
+  Antigravity roots is missing, prior exports from that root are kept rather than pruned.
+- **Work-profile guard:** when `~/.config/qmd/index.yml` exists and does not declare `cursor-sessions` or `antigravity-sessions`
+  (the work profile), `qmd-export` skips those two kinds completely unless `--cursor-root` / `--antigravity-root` is passed
+  explicitly — it creates neither folder and copies no Cursor or Antigravity chats there.
 - **What is not filtered:** none of the five session exporters scrubs passwords or keys out of user or assistant prose; they
   omit tool calls, tool results, thinking, system/meta entries and injected context blocks. The corpus stays on this machine.
 - **Injected context is dropped** for Claude and Codex: a user text that starts with `# AGENTS.md instructions`, or is one
@@ -564,8 +570,8 @@ The config is the same in every state, so nothing needs re-applying when more su
 
 ## The work profile (axon-work-computer)
 
-The same files land on the work Mac as on the personal one (the pin, `qmd-refresh`, `qmd-export`, the skill, the same models, the `qmd` wrapper and the scheduled refresh). Only `index.yml.tmpl` renders differently:
-`notes` only if `~/tmp` exists there, and the repo collections are the checkouts that exist under `~/git` (`coordinator`, `retro`) instead of `/Volumes/Workshop/macbook/git`. `repo-dotfiles`, `sessions`, `claude-sessions`, `codex-sessions`, `recaps` are on both. The sessions and
+The same files land on the work Mac as on the personal one (the pin, `qmd-refresh`, `qmd-export`, the skill, the same models, the `qmd` wrapper and the scheduled refresh). Only `index.yml.tmpl` and `searching-with-qmd/SKILL.md.tmpl` render differently:
+`notes` only if `~/tmp` exists there, and the repo collections are the checkouts that exist under `~/git` (`coordinator`, `retro`) instead of `/Volumes/Workshop/macbook/git`. `repo-dotfiles`, `sessions`, `claude-sessions`, `codex-sessions`, `recaps` are on both; `cursor-sessions` and `antigravity-sessions` stay personal-only (omitted from work's `index.yml`, work's rendered `SKILL.md`, and skipped by `qmd-export` when absent from `index.yml`). The sessions and
 recaps are the work Mac's own; nothing moves between machines. Termux gets none of it.
 
 **What leaves the machine.** Checked in the pinned `@tobilu/qmd@2.8.3` package (the unpacked `dist/`), on 2026-10-27:

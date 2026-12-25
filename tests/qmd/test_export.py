@@ -5,6 +5,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -17,8 +19,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
 import inproc  # noqa: E402
+import source_slice  # noqa: E402
+import source_tree  # noqa: E402
 
-SCRIPT = Path(os.environ.get("QMD_EXPORT_SCRIPT") or Path(__file__).resolve().parents[2] / "dot_local/bin/executable_qmd-export")
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = Path(os.environ.get("QMD_EXPORT_SCRIPT") or REPO / "dot_local/bin/executable_qmd-export")
 DAY = 86400
 
 
@@ -112,7 +117,7 @@ class Fx:
         if "--antigravity-root" not in args:
             argv += ["--antigravity-root", str(self.antigravity)]
         argv += list(args)
-        env = dict(os.environ, QMD_EXPORT_T3_DB=str(self.t3db))
+        env = dict(os.environ, QMD_EXPORT_T3_DB=str(self.t3db), QMD_CONFIG_DIR=str(self.root / "no-qmd-cfg"))
         if real:
             p = subprocess.run([sys.executable, str(SCRIPT), *argv], capture_output=True, text=True, timeout=120, env=env)
         else:
@@ -432,11 +437,73 @@ class AntigravityTest(Base):
         self.assertTrue(s.startswith('---\nsession: ag-main\ncwd: "/w/ag"\nstarted: "2026-12-07T00:31:59Z"\n---\n# we decided to use keyword search\n'), s[:260])
         self.assertIn("## user 2026-12-07T00:31:59Z\n\nwe decided to use keyword search", s)
         self.assertIn("## assistant 2026-12-07T00:32:20Z\n\n\\# Decision\nkeyword search is the default", s)
-        self.assertIn("## compaction 2026-12-07T01:00:00Z\n\nCOMPACT-AG", s)
-        self.assertNotIn("z" * 8000, s)
         for bad in ("instruction instruction", "PRIVATE-THINK", "MORE-THINK", fake_aws, "TOOL-OUTPUT-KEY",
-                    fake_sk, "SYS-MSG", "ERR-MSG", "ADDITIONAL_METADATA"):
+                    fake_sk, "SYS-MSG", "ERR-MSG", "ADDITIONAL_METADATA", "COMPACT-AG"):
             self.assertNotIn(bad, s)
+
+    def test_multi_day_antigravity_session_splits_one_file_per_day_and_is_incremental(self):
+        f = self.f
+        f.ag([
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-07T10:00:00Z",
+             "content": "<USER_REQUEST>\n<user_request>\nday one chromium policy decision\n</user_request></USER_REQUEST>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": "2026-12-07T10:00:05Z",
+             "content": "day one reply"},
+            {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-08T11:00:00Z",
+             "content": "<USER_REQUEST>\n<user_request>\nday two truenas ssh notes\n</user_request></USER_REQUEST>"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": "2026-12-08T11:00:05Z",
+             "content": "day two reply"},
+        ], sid="multi-ag")
+        f.run()
+        self.assertEqual(f.files("antigravity-sessions"), [
+            "antigravity-sessions/2026-12-07/multi-ag.md",
+            "antigravity-sessions/2026-12-08/multi-ag.md",
+        ])
+        d1 = (f.out / "antigravity-sessions/2026-12-07/multi-ag.md").read_text()
+        d2 = (f.out / "antigravity-sessions/2026-12-08/multi-ag.md").read_text()
+        self.assertIn("day one chromium policy decision", d1)
+        self.assertNotIn("day two truenas ssh notes", d1)
+        self.assertIn("day two truenas ssh notes", d2)
+        self.assertNotIn("day one chromium policy decision", d2)
+        self.assertIn('started: "2026-12-08T11:00:00Z"\n', d2)
+        self.assertIn("antigravity-sessions: 0 written, 2 unchanged", f.run().stdout)
+
+    def test_truncated_compact_transcript_boilerplate_is_dropped(self):
+        f = self.f
+        cut = "<USER_REQUEST>\n<t3_code_instructions>\n" + ("setup " * 700)
+        f.ag([
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-09T10:00:00Z",
+             "content": cut[:4096], "truncated_fields": ["content"]},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": "2026-12-09T10:00:05Z",
+             "content": "assistant real reply"},
+        ], sid="trunc1", name="transcript.jsonl")
+        f.run()
+        s = (f.out / "antigravity-sessions/2026-12-09/trunc1.md").read_text()
+        self.assertIn("assistant real reply", s)
+        self.assertNotIn("t3_code_instructions", s)
+        self.assertNotIn("setup setup", s)
+
+    def test_partial_missing_antigravity_root_keeps_prior_exports_from_missing_root(self):
+        f = self.f
+        cli_root = f.root / "ag-cli"
+        acp_root = f.root / "ag-acp"
+        cli_root.mkdir()
+        acp_root.mkdir()
+        f.ag([{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-08T10:00:00Z", "content": "cli chat"}],
+             sid="cli1", root=cli_root)
+        f.ag([{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-07T10:00:00Z", "content": "main acp chat"}],
+             sid="main1", root=acp_root, acp_acct="acct1")
+        f.run("--antigravity-root", str(cli_root), "--antigravity-root", str(acp_root))
+        self.assertEqual(f.files("antigravity-sessions"), [
+            "antigravity-sessions/2026-12-07/main1.md",
+            "antigravity-sessions/2026-12-08/cli1.md",
+        ])
+        shutil.rmtree(acp_root)
+        p = f.run("--antigravity-root", str(cli_root), "--antigravity-root", str(acp_root))
+        self.assertIn("prior exports are kept", p.stderr)
+        self.assertEqual(f.files("antigravity-sessions"), [
+            "antigravity-sessions/2026-12-07/main1.md",
+            "antigravity-sessions/2026-12-08/cli1.md",
+        ])
 
     def test_cli_and_t3_acp_roots_both_export_and_never_open_login_files(self):
         f = self.f
@@ -699,7 +766,8 @@ class ArgsTest(Base):
         self.f.put(home / ".pi/agent/sessions/--x--/a.jsonl", session("hs"))
         self.f.put(home / ".local/share/session-recap/records/2026-10-26/rr.json",
                    json.dumps({"record_id": "rr", "created_at": "2026-10-26T00:00:00Z", "summary": "s"}))
-        p = subprocess.run([sys.executable, str(SCRIPT)], env=dict(os.environ, HOME=str(home)), capture_output=True, text=True)
+        env = dict(os.environ, HOME=str(home), QMD_CONFIG_DIR=str(home / ".config/qmd"))
+        p = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue((home / ".local/share/qmd-corpus/sessions/2026-10-20/hs.md").exists())
         self.assertTrue((home / ".local/share/qmd-corpus/recaps/2026-10-26/rr.md").exists())
@@ -707,6 +775,32 @@ class ArgsTest(Base):
         self.assertIn("codex-sessions: source %s/.codex/sessions does not exist" % home, p.stderr)
         self.assertIn("cursor-sessions: source %s/.cursor/projects does not exist" % home, p.stderr)
         self.assertIn("antigravity-sessions: source", p.stderr)
+
+    def test_work_index_yml_skips_cursor_and_antigravity_completely(self):
+        home = self.f.root / "work-home"
+        (home / ".pi/agent/sessions/--x--").mkdir(parents=True)
+        self.f.put(home / ".pi/agent/sessions/--x--/a.jsonl", session("ws"))
+        self.f.put(home / ".cursor/projects/p/agent-transcripts/c1/c1.jsonl",
+                   jl({"role": "user", "message": {"content": [{"type": "text", "text": "WORK-CURSOR-SECRET"}]}}))
+        self.f.put(home / ".gemini/antigravity-cli/brain/a1/.system_generated/logs/transcript_full.jsonl",
+                   jl({"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-10T10:00:00Z", "content": "WORK-AG-SECRET"}))
+        cfg = self.f.root / "work-chezmoi.yaml"
+        cfg.write_text("data:\n  profile: axon-work-computer\n")
+        idx_tmpl = (REPO / "dot_config/qmd/index.yml.tmpl").read_text()
+        r = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(idx_tmpl)), "--config", str(cfg),
+                            "--config-format", "yaml", "--destination", str(home), "execute-template"],
+                           input=idx_tmpl, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (home / ".config/qmd").mkdir(parents=True)
+        (home / ".config/qmd/index.yml").write_text(r.stdout)
+        env = dict(os.environ, HOME=str(home), QMD_CONFIG_DIR=str(home / ".config/qmd"), QMD_EXPORT_T3_DB=str(self.f.t3db))
+        p = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue((home / ".local/share/qmd-corpus/sessions/2026-10-20/ws.md").exists())
+        self.assertFalse((home / ".local/share/qmd-corpus/cursor-sessions").exists())
+        self.assertFalse((home / ".local/share/qmd-corpus/antigravity-sessions").exists())
+        self.assertNotIn("cursor-sessions", p.stdout + p.stderr)
+        self.assertNotIn("antigravity-sessions", p.stdout + p.stderr)
 
 
 def ts_at(s):
@@ -984,6 +1078,164 @@ class MarkTest(unittest.TestCase):
         self.assertEqual(self.m.ms_of("2026-10-20T10:00:00.050Z") - self.m.ms_of("2026-10-20T10:00:00.000Z"), 50)
         self.assertEqual(self.m.ms_of("2026-10-20T11:00:00.000+01:00"), self.m.ms_of("2026-10-20T10:00:00.000Z"))
         self.assertIsNone(self.m.ms_of("yesterday"))
+
+
+class ParseHelpersTest(unittest.TestCase):
+    """Direct pure tests for Cursor and Antigravity parsing helpers."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.m = load_script()
+
+    def test_unwrap_user_plain_and_wrapped(self):
+        self.assertEqual(self.m.unwrap_user("  plain prompt  "), "plain prompt")
+        self.assertEqual(self.m.unwrap_user("<USER_REQUEST>\nhello\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"), "hello")
+        self.assertEqual(self.m.unwrap_user(
+            "<USER_REQUEST>\n<t3_code_instructions>long</t3_code_instructions>\n<user_request>\nreal ask\n</user_request><runtime_info>r</runtime_info></USER_REQUEST>"),
+            "real ask")
+        self.assertEqual(self.m.unwrap_user(
+            "<timestamp>Tuesday, Dec 22, 2026, 2:30 PM (UTC-8)</timestamp>\n<user_query>\n<user_request>\ncursor ask\n</user_request></user_query>"),
+            "cursor ask")
+        self.assertEqual(self.m.unwrap_user("<USER_REQUEST>\n<t3_code_instructions>\ncut off before closing"), "")
+        self.assertEqual(self.m.unwrap_user("<user_query><t3_code_orchestration_instructions>only setup</user_query>"), "")
+
+    def test_extract_cwd(self):
+        self.assertEqual(self.m.extract_cwd("<workspace_folders>\n- Your working directory: /w/proj\n</workspace_folders>"), "/w/proj")
+        self.assertIsNone(self.m.extract_cwd("- Your working directory: /not/wrapped"))
+
+    def test_cursor_timestamp(self):
+        self.assertEqual(self.m.cursor_timestamp("<timestamp>Tuesday, Dec 22, 2026, 2:30 PM (UTC-8)</timestamp>"), "2026-12-22T22:30:00Z")
+        self.assertEqual(self.m.cursor_timestamp("<timestamp>Dec 7, 2026, 9:05 AM (UTC+5:30)</timestamp>"), "2026-12-07T03:35:00Z")
+        self.assertIsNone(self.m.cursor_timestamp("no timestamp here"))
+        self.assertIsNone(self.m.cursor_timestamp("<timestamp>not a date</timestamp>"))
+
+
+def find_qmd():
+    for cand in (os.environ.get("QMD_BIN"), shutil.which("qmd"), os.path.expanduser("~/.local/share/mise/shims/qmd")):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+class EndToEndSearchJourneyTest(unittest.TestCase):
+    """End-to-end proof of both promised sentences and work-profile safety against rendered index.yml and SKILL.md."""
+
+    def render_template(self, tmpl_path, profile, home):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "chezmoi.yaml"
+            cfg.write_text("data:\n  profile: %s\n" % profile)
+            text = tmpl_path.read_text()
+            r = subprocess.run(["chezmoi", "--source", str(source_slice.source_for(text)), "--config", str(cfg),
+                                "--config-format", "yaml", "--destination", str(home), "execute-template"],
+                               input=text, capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+
+    def test_both_promised_searches_and_work_profile_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            # Render personal index.yml and SKILL.md into scratch home
+            idx_yml = self.render_template(REPO / "dot_config/qmd/index.yml.tmpl", "personal", home)
+            skill_md = self.render_template(REPO / "dot_local/share/agent-harness/canonical/skills/searching-with-qmd/SKILL.md.tmpl", "personal", home)
+            (home / ".config/qmd").mkdir(parents=True)
+            (home / ".config/qmd/index.yml").write_text(idx_yml)
+            # Extract the exact -c collection flags from the rendered personal skill
+            m = re.search(r"`((?:-c [a-z-]+\s*)+)`", skill_md)
+            self.assertIsNotNone(m, skill_md)
+            skill_c_flags = m.group(1).split()
+            self.assertEqual(skill_c_flags, ["-c", "sessions", "-c", "claude-sessions", "-c", "codex-sessions", "-c", "cursor-sessions", "-c", "antigravity-sessions"])
+
+            # Populate realistic multi-day Main Antigravity session (15 days) + Cursor + Pi + Claude + Codex
+            main_rows = []
+            step = 0
+            for day in range(7, 22):
+                dstr = "2026-12-%02d" % day
+                if day == 7:
+                    prompt = "we decided on chromium policy for the desktop browser"
+                    reply = "Recorded: chromium policy decision from early December."
+                else:
+                    prompt = "routine status check for day %d " % day + ("status " * 200)
+                    reply = "all quiet on day %d " % day + ("normal " * 200)
+                main_rows.append({"step_index": step, "type": "USER_INPUT", "source": "USER_EXPLICIT",
+                                  "created_at": dstr + "T10:00:00Z", "content": "<USER_REQUEST>\n<user_request>\n" + prompt + "\n</user_request></USER_REQUEST>"})
+                main_rows.append({"step_index": step + 1, "type": "PLANNER_RESPONSE", "source": "MODEL",
+                                  "created_at": dstr + "T10:00:05Z", "content": reply})
+                step += 2
+            ag_path = home / ".t3/userdata/providers/antigravity/acct/antigravity-acp/brain/main-dec/.system_generated/logs/transcript_full.jsonl"
+            ag_path.parent.mkdir(parents=True)
+            ag_path.write_text(jl(*main_rows))
+            cur_path = home / ".cursor/projects/p/agent-transcripts/agent-cur99/agent-cur99.jsonl"
+            cur_path.parent.mkdir(parents=True)
+            cur_path.write_text(jl(
+                {"role": "user", "message": {"content": [{"type": "text", "text":
+                    "<timestamp>Tuesday, Dec 22, 2026, 2:00 PM (UTC-8)</timestamp>\n<user_query>\n<user_request>\nverify zebra cursor transcript\n</user_request></user_query>"}]}},
+                {"role": "assistant", "message": {"content": [{"type": "text", "text": "zebra cursor transcript verified"}]}},
+            ))
+            pi_path = home / ".pi/agent/sessions/--p--/p1.jsonl"
+            pi_path.parent.mkdir(parents=True)
+            pi_path.write_text(session("pi1", msgs=(("user", "pi zebra note"), ("assistant", "ok"))))
+            t3db = root / "statev2.sqlite"
+            t3_db(t3db, [{"id": "T-MAIN", "title": "Main", "antigravity": "main-dec",
+                          "messages": [("2026-12-07T09:59:59.500Z", "we decided on chromium policy for the desktop browser", "user")]}])
+
+            env = dict(os.environ, HOME=str(home), QMD_CONFIG_DIR=str(home / ".config/qmd"), QMD_EXPORT_T3_DB=str(t3db))
+            p = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+
+            # Verify exported files match rendered index.yml paths and rank in SQLite FTS5 BM25 (always runs, even without qmd binary)
+            db = sqlite3.connect(":memory:")
+            db.execute("CREATE VIRTUAL TABLE docs USING fts5(collection, relpath, body)")
+            for col in ("sessions", "claude-sessions", "codex-sessions", "cursor-sessions", "antigravity-sessions"):
+                cdir = home / ".local/share/qmd-corpus" / col
+                self.assertIn("    path: %s\n" % cdir, idx_yml)
+                for md in sorted(cdir.rglob("*.md")):
+                    db.execute("INSERT INTO docs VALUES (?, ?, ?)", (col, str(md.relative_to(cdir)), md.read_text()))
+            # Example 1: early-December Main decision ranks #1 in FTS5 BM25
+            hits1 = db.execute("SELECT collection, relpath FROM docs WHERE docs MATCH 'chromium policy' ORDER BY bm25(docs) LIMIT 5").fetchall()
+            self.assertEqual(hits1[0], ("antigravity-sessions", "2026-12-07/main-dec.md"), hits1)
+            # Example 2: search across all past chats finds the Cursor conversation
+            hits2 = db.execute("SELECT collection, relpath FROM docs WHERE docs MATCH 'zebra' ORDER BY bm25(docs) LIMIT 5").fetchall()
+            self.assertIn(("cursor-sessions", "2026-12-22/agent-cur99.md"), hits2)
+            db.close()
+
+            # When real qmd is installed, also run real `qmd update` + `qmd search` with the skill's exact commands on both profiles
+            qmd = find_qmd()
+            if qmd:
+                qenv = dict(env, INDEX_PATH=str(root / "personal.sqlite"), XDG_STATE_HOME=str(root / "state"))
+                subprocess.run([qmd, "update"], env=qenv, capture_output=True, text=True, check=True)
+                s1 = subprocess.run([qmd, "search", "chromium policy", *skill_c_flags, "-n", "5", "--format", "json"],
+                                    env=qenv, capture_output=True, text=True, check=True)
+                files1 = [x.get("file") for x in json.loads(s1.stdout)]
+                self.assertIn("qmd://antigravity-sessions/2026-12-07/main-dec.md", files1)
+                s2 = subprocess.run([qmd, "search", "zebra", *skill_c_flags, "-n", "5", "--format", "json"],
+                                    env=qenv, capture_output=True, text=True, check=True)
+                files2 = [x.get("file") for x in json.loads(s2.stdout)]
+                self.assertIn("qmd://cursor-sessions/2026-12-22/agent-cur99.md", files2)
+
+                # Work profile: rendered work skill's commands succeed against rendered work index.yml
+                whome = root / "work-home"
+                whome.mkdir()
+                widx = self.render_template(REPO / "dot_config/qmd/index.yml.tmpl", "axon-work-computer", whome)
+                wskill = self.render_template(REPO / "dot_local/share/agent-harness/canonical/skills/searching-with-qmd/SKILL.md.tmpl", "axon-work-computer", whome)
+                wm = re.search(r"`((?:-c [a-z-]+\s*)+)`", wskill)
+                self.assertIsNotNone(wm, wskill)
+                wflags = wm.group(1).split()
+                (whome / ".config/qmd").mkdir(parents=True)
+                (whome / ".config/qmd/index.yml").write_text(widx)
+                wpi = whome / ".pi/agent/sessions/--w--/w1.jsonl"
+                wpi.parent.mkdir(parents=True)
+                wpi.write_text(session("wpi1", msgs=(("user", "work zebra note"), ("assistant", "ok"))))
+                wenv = dict(os.environ, HOME=str(whome), QMD_CONFIG_DIR=str(whome / ".config/qmd"),
+                            QMD_EXPORT_T3_DB=str(root / "no-t3.sqlite"), INDEX_PATH=str(root / "work.sqlite"),
+                            XDG_STATE_HOME=str(root / "wstate"))
+                subprocess.run([sys.executable, str(SCRIPT)], env=wenv, capture_output=True, text=True, check=True)
+                subprocess.run([qmd, "update"], env=wenv, capture_output=True, text=True, check=True)
+                ws = subprocess.run([qmd, "search", "work zebra", *wflags, "-n", "5", "--format", "json"],
+                                    env=wenv, capture_output=True, text=True, check=True)
+                wfiles = [x.get("file") for x in json.loads(ws.stdout)]
+                self.assertIn("qmd://sessions/2026-10-20/wpi1.md", wfiles)
 
 
 if __name__ == "__main__":

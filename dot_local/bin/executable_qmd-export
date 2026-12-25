@@ -37,6 +37,9 @@ T3: a Claude, Cursor or Antigravity session that T3 ran is headed with its T3 th
 matches is headed "## ownerturn" (Michael typed it) or "## agentturn"; other user turns stay "## user". The words are not
 ordinary text on purpose: qmd search cannot filter on "owner", which is common in prose. Without a T3 db, or with one
 that is unreadable or from another T3 version, the output is what it is without T3, and nothing is said.
+Multi-day Antigravity sessions are split into one markdown file per UTC day so long threads stay searchable by keyword rank.
+When ~/.config/qmd/index.yml exists and omits cursor-sessions or antigravity-sessions (as on the work profile), those kinds are
+skipped unless their --*-root flag is passed explicitly.
 """
 import argparse
 import fcntl
@@ -94,7 +97,11 @@ def extract_cwd(x):
 
 
 def unwrap_user(x):
-    """Strip Antigravity/Cursor/T3 harness envelopes around a user turn so the prompt survives MAXMSG truncation."""
+    """Strip Antigravity/Cursor/T3 harness envelopes around a user turn so the prompt survives MAXMSG truncation.
+    Returns '' when a truncated compact transcript cuts off inside the boilerplate before the actual request."""
+    stripped = x.lstrip()
+    if stripped.startswith("<USER_REQUEST>") and "</USER_REQUEST>" not in stripped:
+        return ""
     wrapped = False
     m = USER_REQUEST_OUTER.match(x)
     if m:
@@ -108,9 +115,26 @@ def unwrap_user(x):
         m = USER_REQUEST_INNER.search(x)
         if m:
             x = m.group(1)
+        elif "<t3_code_instructions>" in x or "<t3_code_orchestration_instructions>" in x:
+            return ""
         else:
             x = TRAILING_META_RE.sub("", x)
     return x.strip()
+
+
+def configured_collections():
+    """Collection names declared in QMD's index.yml, or None if no index.yml exists or cannot be read."""
+    cfg_dir = os.environ.get("QMD_CONFIG_DIR") or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "qmd")
+    path = os.path.join(cfg_dir, "index.yml")
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    head = text.split("\nmodels:")[0]
+    names = set(re.findall(r"^  ([a-z0-9-]+):$", head, re.M))
+    return names if names else None
 
 
 def cursor_timestamp(x):
@@ -494,10 +518,7 @@ def cursor_header(path):
     seen = False
     started = None
     with open(path, "rb") as f:
-        for _ in range(200):
-            line = f.readline()
-            if not line:
-                break
+        for line in f:
             try:
                 o = json.loads(line.decode("utf-8", "replace"))
             except ValueError:
@@ -564,32 +585,34 @@ def antigravity_header(path):
     -> (file name, day, session id)."""
     sid = antigravity_sid(path)
     with open(path, "rb") as f:
-        for _ in range(200):
-            line = f.readline()
-            if not line:
-                break
+        for line in f:
+            s = line.decode("utf-8", "replace")
+            if '"USER_INPUT"' not in s and '"PLANNER_RESPONSE"' not in s:
+                continue
             try:
-                o = json.loads(line.decode("utf-8", "replace"))
+                o = json.loads(s)
             except ValueError:
                 continue
-            if (isinstance(o, dict) and o.get("type") in ("USER_INPUT", "PLANNER_RESPONSE", "CHECKPOINT")
+            if (isinstance(o, dict) and o.get("type") in ("USER_INPUT", "PLANNER_RESPONSE")
                     and isinstance(o.get("created_at"), str) and o["created_at"]):
                 return sid, o["created_at"][:10], sid
     return None
 
 
 def render_antigravity(path, info=None):
-    """Antigravity: USER_INPUT text, PLANNER_RESPONSE text and CHECKPOINT summaries; GENERIC tool output,
-    PLANNER_RESPONSE thinking and tool_calls, SYSTEM_MESSAGE, ERROR_MESSAGE and harness wrappers stay out."""
+    """Antigravity: USER_INPUT text and PLANNER_RESPONSE text; GENERIC tool output, PLANNER_RESPONSE thinking and
+    tool_calls, CHECKPOINT summaries (mostly repeated T3 instructions; full turns stay in transcript_full.jsonl),
+    SYSTEM_MESSAGE, ERROR_MESSAGE and harness wrappers stay out. Multi-day sessions emit one (day, markdown) per UTC day
+    so long threads (such as Main) are not penalised by BM25 document-length normalisation."""
     sid = antigravity_sid(path)
     cwd = started = first = None
-    parts = []
-    turns = []
+    entries = []   # (day, ts, part_text)
+    turns = []     # (index in entries, ts, text)
+    day_first = {}
     with open(path, "rb") as f:
         for line in f:
             s = line.decode("utf-8", "replace")
-            head = s[:200]
-            if '"USER_INPUT"' not in head and '"PLANNER_RESPONSE"' not in head and '"CHECKPOINT"' not in head:
+            if '"USER_INPUT"' not in s and '"PLANNER_RESPONSE"' not in s:
                 continue
             try:
                 o = json.loads(s)
@@ -598,11 +621,14 @@ def render_antigravity(path, info=None):
             if not isinstance(o, dict):
                 continue
             tp, ts = o.get("type"), o.get("created_at") or ""
+            if tp not in ("USER_INPUT", "PLANNER_RESPONSE"):
+                continue
             if started is None and ts:
                 started = ts
             raw = o.get("content")
             if not isinstance(raw, str) or not raw.strip():
                 continue
+            day = ts[:10] if len(ts) >= 10 else ((started or "0000-00-00")[:10])
             if tp == "USER_INPUT":
                 cwd = cwd or extract_cwd(raw)
                 x = unwrap_user(raw)
@@ -610,25 +636,35 @@ def render_antigravity(path, info=None):
                     continue
                 if not first:
                     first = x[:80]
-                turns.append((len(parts), ts, x))
-                parts.append(message("user", ts, x))
+                if day not in day_first:
+                    day_first[day] = x[:80]
+                turns.append((len(entries), ts, x))
+                entries.append((day, ts, message("user", ts, x)))
             elif tp == "PLANNER_RESPONSE":
-                parts.append(message("assistant", ts, raw.strip()))
-            elif tp == "CHECKPOINT":
-                parts.append(compaction(ts, raw.strip()))
-    if not started or not parts:
+                entries.append((day, ts, message("assistant", ts, raw.strip())))
+    if not started or not entries:
         return None
-    title, extra = apply_t3(first, parts, turns, info)
-    return transcript(sid, cwd or "", started, title, parts, extra)
+    parts = [p for _, _, p in entries]
+    t3_title = norm(info["title"]) if info and info.get("title") else None
+    _, extra = apply_t3(first, parts, turns, info)
+    by_day = {}
+    day_started = {}
+    for (day, ts, _), part in zip(entries, parts):
+        by_day.setdefault(day, []).append(part)
+        if day not in day_started and ts:
+            day_started[day] = ts
+    return [transcript(sid, cwd or "", day_started.get(day, started), t3_title or day_first.get(day) or first, day_parts, extra)
+            for day, day_parts in by_day.items()]
 
 
-def antigravity_logs(brain_dir):
+def antigravity_logs(brain_dir, entries=None):
     """Sorted transcript files under one brain/<id>/.system_generated/logs tree, preferring transcript_full.jsonl.
     Never opens or stats login or other sibling files. Returns None if brain_dir could not be listed."""
-    try:
-        entries = sorted(os.listdir(brain_dir))
-    except OSError:
-        return None
+    if entries is None:
+        try:
+            entries = sorted(os.listdir(brain_dir))
+        except OSError:
+            return None
     found = []
     for sid in entries:
         if sid.startswith("."):
@@ -647,30 +683,28 @@ def antigravity_logs(brain_dir):
 
 def walk_antigravity(roots):
     """Collect transcript files from Antigravity CLI brain dirs and T3 ACP provider dirs without touching login files.
-    Returns (files, missing_all): files is None on a read error (suppresses pruning)."""
+    Returns (files, missing_roots, had_error): each root is listed once."""
+    missing = [r for r in roots if not os.path.isdir(r)]
     existing = [r for r in roots if os.path.isdir(r)]
     if not existing:
-        return [], True
+        return [], missing, False
     found = []
     for root in existing:
-        direct = antigravity_logs(root)
-        if direct is None:
-            return None, False
-        found.extend(direct)
         try:
-            children = sorted(os.listdir(root))
+            entries = sorted(os.listdir(root))
         except OSError:
-            return None, False
-        for child in children:
+            return None, missing, True
+        found.extend(antigravity_logs(root, entries))
+        for child in entries:
             if child.startswith("."):
                 continue
             acp_brain = os.path.join(root, child, "antigravity-acp", "brain")
             if os.path.isdir(acp_brain):
                 sub = antigravity_logs(acp_brain)
                 if sub is None:
-                    return None, False
+                    return None, missing, True
                 found.extend(sub)
-    return sorted(found), False
+    return sorted(found), missing, False
 
 
 def render_recap(path, info=None):
@@ -718,21 +752,33 @@ KINDS = {
 }
 
 
+def under_any(path, roots):
+    ap = os.path.abspath(path)
+    for r in roots:
+        ar = os.path.abspath(r)
+        if ap == ar or ap.startswith(ar + os.sep):
+            return True
+    return False
+
+
 def export_kind(kind, root, out_dir, cutoff, state, dry, log, t3=None):
     suffix, header, render = KINDS[kind]
     stats = dict(written=0, unchanged=0, skipped=0, pruned=0, errors=0)
     if not dry:
         os.makedirs(out_dir, exist_ok=True)   # the collection folder exists even with no source (qmd-refresh's cleanup needs it)
+    missing_roots = []
     if kind == "antigravity-sessions":
         roots = root if isinstance(root, list) else [root]
-        files, missing_all = walk_antigravity(roots)
-        if missing_all:
+        files, missing_roots, had_error = walk_antigravity(roots)
+        if len(missing_roots) == len(roots):
             log("%s: source %s does not exist: nothing exported, nothing pruned" % (kind, ", ".join(roots)))
             return stats
-        if files is None:
+        if had_error or files is None:
             log("%s: could not read all of %s: nothing exported, nothing pruned" % (kind, ", ".join(roots)))
             stats["errors"] += 1
             return stats
+        if missing_roots:
+            log("%s: source %s does not exist: its prior exports are kept, not pruned" % (kind, ", ".join(missing_roots)))
     else:
         if not os.path.isdir(root):
             log("%s: source %s does not exist: nothing exported, nothing pruned" % (kind, root))
@@ -745,11 +791,22 @@ def export_kind(kind, root, out_dir, cutoff, state, dry, log, t3=None):
     skip = state.setdefault(kind, {})        # source path -> mtime of a source that has nothing to export
     owners_old = (state.get("owners") or {}).get(kind) or {}      # output path -> the source it was rendered from
     sigs_old = (state.get("signatures") or {}).get(kind) or {}    # output path -> the T3 facts it was rendered with
+    by_src_old = {}
+    for dest, src in owners_old.items():
+        by_src_old.setdefault(src, []).append(dest)
     owners = {}
     sigs = {}
     wanted = set()
     taken = {}
     seen_src = set()
+    # Keep outputs whose root is temporarily missing (e.g. one of two Antigravity roots unavailable).
+    if missing_roots:
+        for dest, src in owners_old.items():
+            if under_any(src, missing_roots) and os.path.exists(dest):
+                wanted.add(dest)
+                owners[dest] = src
+                if dest in sigs_old:
+                    sigs[dest] = sigs_old[dest]
     for src in files:
         try:
             mtime = os.stat(src).st_mtime
@@ -779,36 +836,51 @@ def export_kind(kind, root, out_dir, cutoff, state, dry, log, t3=None):
                 if taken.get(sid, src) != src:                       # two files claim one session id
                     name = "%s-%s" % (sid, hashlib.sha1(src.encode()).hexdigest()[:6])
                 taken[sid] = taken.get(sid, src)
-                dest = os.path.join(out_dir, day, name + ".md")
+                expected_base = name + ".md"
+                prev = by_src_old.get(src) or []
             else:
-                dest = os.path.join(out_dir, os.path.basename(os.path.dirname(src)), os.path.basename(src)[: -len(suffix)] + ".md")
-            # Reuse an output only if it was rendered from this very source (a duplicate-id file may have changed owner) and from
-            # the same T3 facts (a T3 title, project or message change re-renders it without touching the source).
-            if owners_old.get(dest) == src and os.path.exists(dest) and os.stat(dest).st_mtime >= mtime and sigs_old.get(dest) == sig:
-                wanted.add(dest)
-                owners[dest] = src
-                if sig is not None:
-                    sigs[dest] = sig
-                stats["unchanged"] += 1
+                expected_base = os.path.basename(src)[: -len(suffix)] + ".md"
+                dest = os.path.join(out_dir, os.path.basename(os.path.dirname(src)), expected_base)
+                prev = [dest] if owners_old.get(dest) == src else []
+            # Reuse prior output(s) only if every one was rendered from this very source under the expected file name and
+            # from the same T3 facts (a T3 title, project or message change re-renders without touching the source).
+            if prev and all(
+                os.path.basename(d) == expected_base and os.path.exists(d)
+                and os.stat(d).st_mtime >= mtime and sigs_old.get(d) == sig
+                for d in prev
+            ):
+                for d in prev:
+                    wanted.add(d)
+                    owners[d] = src
+                    if sig is not None:
+                        sigs[d] = sig
+                stats["unchanged"] += len(prev)
                 continue
             r = render(src, info)
             if r is None:
                 skip[src] = mtime
                 continue
-            body = r[1] if header else r
             if header:
-                dest = os.path.join(out_dir, r[0], os.path.basename(dest))
-            wanted.add(dest)
+                outputs = [r] if isinstance(r, tuple) else list(r)
+                if not outputs:
+                    skip[src] = mtime
+                    continue
+                batch = [(os.path.join(out_dir, rday, expected_base), body) for rday, body in outputs]
+            else:
+                batch = [(dest, r)]
             if not dry:
-                write_atomic(dest, body)
-            owners[dest] = src                    # only once the file is really there: a failed write keeps the old owner
-            if sig is not None:
-                sigs[dest] = sig
-            stats["written"] += 1
+                for d, body in batch:
+                    write_atomic(d, body)
+            for d, _ in batch:
+                wanted.add(d)
+                owners[d] = src               # only once every output of src is really there
+                if sig is not None:
+                    sigs[d] = sig
+            stats["written"] += len(batch)
         except (OSError, ValueError) as e:
             stats["errors"] += 1
             log("%s: %s: %s" % (kind, src, e))
-    for src in [s for s in skip if s not in seen_src]:
+    for src in [s for s in skip if s not in seen_src and not (missing_roots and under_any(s, missing_roots))]:
         del skip[src]
     # (after an error the prune below is off, so keep what we knew about outputs we did not get to)
     state.setdefault("owners", {})[kind] = dict(owners_old, **owners) if stats["errors"] else owners
@@ -838,7 +910,7 @@ def main(argv=None):
     ap.add_argument("--sessions-root", default=os.path.join(home, ".pi/agent/sessions"))
     ap.add_argument("--claude-root", default=os.path.join(home, ".claude/projects"))
     ap.add_argument("--codex-root", default=os.path.join(home, ".codex/sessions"))
-    ap.add_argument("--cursor-root", default=os.path.join(home, ".cursor/projects"))
+    ap.add_argument("--cursor-root", default=None, help="Cursor projects root (default ~/.cursor/projects when configured)")
     ap.add_argument("--antigravity-root", action="append", default=None,
                     help="Antigravity brain or T3 ACP provider root (repeatable)")
     ap.add_argument("--recaps-root", default=os.path.join(home, ".local/share/session-recap/records"))
@@ -847,6 +919,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.days < 1:
         ap.error("--days must be at least 1")
+    configured = configured_collections()
+    include_cursor = a.cursor_root is not None or configured is None or "cursor-sessions" in configured
+    include_ag = a.antigravity_root is not None or configured is None or "antigravity-sessions" in configured
+    cursor_root = a.cursor_root if a.cursor_root is not None else os.path.join(home, ".cursor/projects")
     ag_roots = a.antigravity_root or [
         os.path.join(home, ".gemini/antigravity-cli/brain"),
         os.path.join(home, ".t3/userdata/providers/antigravity"),
@@ -887,10 +963,12 @@ def main(argv=None):
         "sessions": a.sessions_root,
         "claude-sessions": a.claude_root,
         "codex-sessions": a.codex_root,
-        "cursor-sessions": a.cursor_root,
-        "antigravity-sessions": ag_roots,
-        "recaps": a.recaps_root,
     }
+    if include_cursor:
+        roots["cursor-sessions"] = cursor_root
+    if include_ag:
+        roots["antigravity-sessions"] = ag_roots
+    roots["recaps"] = a.recaps_root
     for kind, root in roots.items():
         driver = T3_DRIVERS.get(kind)
         res[kind] = export_kind(kind, root, os.path.join(out, kind), cutoff, state, a.dry_run, log,

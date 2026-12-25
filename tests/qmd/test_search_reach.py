@@ -12,14 +12,34 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import source_slice  # noqa: E402
+import source_tree  # noqa: E402
 APPLY = REPO / "dot_local/user_scripts/executable_apply_harness_config.sh"
 CANONICAL = REPO / "dot_local/share/agent-harness/canonical"
 SKILL = "searching-with-qmd"
+SKILL_TMPL = CANONICAL / "skills" / SKILL / "SKILL.md.tmpl"
+
+
+def render_skill(profile):
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp) / "home"
+        home.mkdir()
+        cfg = Path(tmp) / "chezmoi.yaml"
+        cfg.write_text("data:\n  profile: %s\n" % profile)
+        src = source_slice.source_for(SKILL_TMPL.read_text())
+        r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml",
+                            "--destination", str(home), "execute-template"],
+                           input=SKILL_TMPL.read_text(), capture_output=True, text=True,
+                           env=source_tree.chezmoi_env(home), timeout=60)
+        assert r.returncode == 0, r.stderr
+        return r.stdout
 FOLDERS = {
     "Pi": ".pi/agent/skills",
     "Claude Code": ".claude/skills",
@@ -48,8 +68,13 @@ class ReachTest(unittest.TestCase):
         cls.tmp = Path(tempfile.mkdtemp())
         cls.addClassCleanup(shutil.rmtree, cls.tmp)
         cls.home = cls.tmp / "home"
+        cls.canonical = cls.tmp / "canonical"
+        shutil.copytree(CANONICAL, cls.canonical)
+        skill_dir = cls.canonical / "skills" / SKILL
+        (skill_dir / "SKILL.md").write_text(render_skill("personal"))
+        (skill_dir / "SKILL.md.tmpl").unlink()
         (cls.tmp / "external").mkdir()
-        env = {"PATH": os.environ["PATH"], "HOME": str(cls.home), "AGENT_HARNESS_CANONICAL_ROOT": str(CANONICAL),
+        env = {"PATH": os.environ["PATH"], "HOME": str(cls.home), "AGENT_HARNESS_CANONICAL_ROOT": str(cls.canonical),
                "AGENT_HARNESS_EXTERNAL_ROOT": str(cls.tmp / "external"), "AGENT_HARNESS_GENERATED_ROOT": str(cls.tmp / "gen")}
         r = subprocess.run(["sh", str(APPLY), "skills"], env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         assert r.returncode == 0, r.stdout + r.stderr
@@ -59,7 +84,7 @@ class ReachTest(unittest.TestCase):
             with self.subTest(harness):
                 link = self.home / folder / SKILL
                 self.assertTrue(link.is_symlink(), str(link))
-                self.assertEqual(link.resolve(), (CANONICAL / "skills" / SKILL).resolve())
+                self.assertEqual(link.resolve(), (self.canonical / "skills" / SKILL).resolve())
 
     def test_cursor_has_no_second_folder_that_would_list_the_skill_twice(self):
         self.assertFalse((self.home / ".cursor/skills").exists())
@@ -74,7 +99,9 @@ class TextCheckControlTest(unittest.TestCase):
     """The text check fails on the texts it exists for."""
 
     def test_the_real_skill_text_passes(self):
-        self.assertEqual(text_problems((CANONICAL / "skills" / SKILL / "SKILL.md").read_text()), [])
+        for profile in ("personal", "axon-work-computer"):
+            with self.subTest(profile=profile):
+                self.assertEqual(text_problems(render_skill(profile)), [])
 
     def test_fails_on_an_instruction_to_run_qmd_query(self):
         self.assertTrue(text_problems('Use ~/.local/bin/qmd search.\n- Run ~/.local/bin/qmd query "x"\n'))

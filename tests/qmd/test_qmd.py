@@ -17,7 +17,7 @@ import source_slice  # noqa: E402  (execute-template reads a slice of the source
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 PIN = REPO / "dot_config/mise/conf.d/qmd.toml"
 INDEX = REPO / "dot_config/qmd/index.yml.tmpl"
-SKILL = REPO / "dot_local/share/agent-harness/canonical/skills/searching-with-qmd/SKILL.md"
+SKILL = REPO / "dot_local/share/agent-harness/canonical/skills/searching-with-qmd/SKILL.md.tmpl"
 BOOTSTRAP = REPO / "run_onchange_after_10_mise_bootstrap.sh.tmpl"
 
 DESKTOP = [  # personal and axon-work-computer; Termux gets none
@@ -260,24 +260,37 @@ class WorkIndexTemplateTest(unittest.TestCase):
 
 
 class SkillTest(unittest.TestCase):
-    text = SKILL.read_text()
+    @classmethod
+    def setUpClass(cls):
+        cls.rendered = {}
+        for profile in ("personal", "axon-work-computer"):
+            c = Chezmoi(profile)
+            try:
+                cls.rendered[profile] = c.run("execute-template", stdin=SKILL.read_text())
+            finally:
+                c.close()
+        cls.text = cls.rendered["personal"]
 
     def test_frontmatter(self):
-        m = re.match(r"---\nname: (.+)\ndescription: (.+)\n---\n", self.text)
-        self.assertTrue(m)
-        self.assertEqual(m.group(1), SKILL.parent.name)
-        self.assertRegex(m.group(1), r"^[a-z0-9]+(-[a-z0-9]+)*$")
-        self.assertLessEqual(len(m.group(2)), 1024)
+        for profile, text in self.rendered.items():
+            with self.subTest(profile=profile):
+                m = re.match(r"---\nname: (.+)\ndescription: (.+)\n---\n", text)
+                self.assertTrue(m)
+                self.assertEqual(m.group(1), SKILL.parent.name)
+                self.assertRegex(m.group(1), r"^[a-z0-9]+(-[a-z0-9]+)*$")
+                self.assertLessEqual(len(m.group(2)), 1024)
 
     def test_it_stays_short_and_static(self):
-        self.assertLessEqual(len(self.text.splitlines()), 30)
-        self.assertLessEqual(len(self.text), 2600)
-        # No dates, versions or counts that would go stale.
-        self.assertNotRegex(self.text, r"2\d{3}-\d\d-\d\d(?!/<)")
+        for profile, text in self.rendered.items():
+            with self.subTest(profile=profile):
+                self.assertLessEqual(len(text.splitlines()), 30)
+                self.assertLessEqual(len(text), 2600)
+                # No dates, versions or counts that would go stale.
+                self.assertNotRegex(text, r"2\d{3}-\d\d-\d\d(?!/<)")
 
     def test_it_is_keyword_only_and_names_the_full_path_and_the_fallback(self):
-        # ask #1452: keyword-only. Run by full path; reword; then add the three transcript collections; never query or vsearch.
-        t = self.text
+        # ask #1452: keyword-only. Run by full path; reword; then add the transcript collections; never query or vsearch.
+        t = self.rendered["personal"]
         self.assertIn('~/.local/bin/qmd search "', t)
         self.assertRegex(t, r"(?i)reword")
         self.assertIn("-c sessions -c claude-sessions -c codex-sessions -c cursor-sessions -c antigravity-sessions", t)
@@ -287,18 +300,29 @@ class SkillTest(unittest.TestCase):
         self.assertNotIn('qmd query "', t)
         self.assertNotIn('qmd vsearch "', t)
 
+    def test_work_profile_skill_keeps_only_the_three_work_collections(self):
+        # qmd 2.8.3 exits 1 on the first unknown -c collection, so work's rendered skill must never name cursor/antigravity.
+        w = self.rendered["axon-work-computer"]
+        self.assertIn("-c sessions -c claude-sessions -c codex-sessions", w)
+        self.assertNotIn("cursor-sessions", w)
+        self.assertNotIn("antigravity-sessions", w)
+        self.assertIn("ownerturn -c claude-sessions -c codex-sessions", w)
+
     def test_the_description_says_keyword_only_and_not_semantic(self):
-        desc = re.match(r"---\nname: .+\ndescription: (.+)\n---\n", self.text).group(1)
-        self.assertRegex(desc, r"(?i)keyword")
-        self.assertRegex(desc, r"(?i)no semantic search")
-        self.assertNotRegex(desc, r"(?i)keyword plus semantic")
+        for profile, text in self.rendered.items():
+            with self.subTest(profile=profile):
+                desc = re.match(r"---\nname: .+\ndescription: (.+)\n---\n", text).group(1)
+                self.assertRegex(desc, r"(?i)keyword")
+                self.assertRegex(desc, r"(?i)no semantic search")
+                self.assertNotRegex(desc, r"(?i)keyword plus semantic")
 
     def test_it_does_not_hand_out_heavy_or_unbuilt_commands(self):
-        t = self.text
-        self.assertRegex(t, r"Do not run `qmd update`, `qmd embed`, `qmd pull` or `qmd mcp`")
-        self.assertIn("run `qmd-refresh` only if they ask", t)
-        self.assertNotRegex(t, r"(?i)qmd-refresh (--|\n)")  # no flags handed out; only the bare name and `status`
-        self.assertNotRegex(t, r"(?i)primer|inject")
+        for profile, text in self.rendered.items():
+            with self.subTest(profile=profile):
+                self.assertRegex(text, r"Do not run `qmd update`, `qmd embed`, `qmd pull` or `qmd mcp`")
+                self.assertIn("run `qmd-refresh` only if they ask", text)
+                self.assertNotRegex(text, r"(?i)qmd-refresh (--|\n)")  # no flags handed out; only the bare name and `status`
+                self.assertNotRegex(text, r"(?i)primer|inject")
 
 
 class DocTest(unittest.TestCase):
