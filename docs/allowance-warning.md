@@ -1,10 +1,10 @@
 # allowance-warning
 
-One message in Main before a weekly or monthly allowance that T3 shows (Claude, Codex, Antigravity, Cursor) runs out. The watchdog on omarchy reads the numbers once an hour. No model runs.
+One message in Main and the Coordinator before a weekly or monthly allowance that T3 shows (Claude, Codex, Antigravity, Cursor) runs out. The watchdog on omarchy reads the numbers once an hour. No model runs.
 
 You get a message when an allowance
 
-- would run out before its reset at the pace of the last day, or
+- would run out before its reset at its recent pace (from two hours of readings after a reset, up to the last day), naming both the current hourly burn rate and the allowed hourly rate (`uses X points an hour, may use Y`), or
 - has less than 10% left with more than a day to go, or
 - is used up.
 
@@ -34,13 +34,13 @@ t3 workflow start watchdog-hourly --key allowance-test-1 --input '{"allowanceTes
 jq -c 'select(.action=="allowances") | .utc as $utc | .allowances[]? | select((.name|startswith("Claude")) and .perDay!=null) | {$utc,name,left,perDay,runsOutAt,resetsAt}' ~/.local/state/agent-ops/workflows.jsonl | tail -n 1
 ```
 
-Switch the old checks off only after both show something. A pace needs 18 hours of readings since the last reset, so until then only the "less than 10%" and "used up" messages can come.
+Switch the old checks off only after both show something. A pace needs 2 hours of readings since the last reset, so until then only the "less than 10%" and "used up" messages can come. To inspect the latest hourly burn rates and headroom on demand (`% left / hours to reset - pts/h used`), run `fleet-view --allowances`.
 
 ## How it works
 
-- `workflow_clients/allowance-warning.ts` is the part in the watchdog: once an hour, only on omarchy, it runs the check, sends to Main and remembers what was sent (`allowances` in `watchdog-alerted.json`). A failure is a log row and never a fault of the watchdog.
-- `steward-checks/allowance-check.ts` reads `t3 usage limits` and keeps the readings in `~/.local/state/steward-checks/allowances/history.jsonl` (14 days, no account names). `allowances.ts` holds the rules; the pace is the one of the old check (`burn-rate.ts`) over 24 hours.
-- T3 refreshes its numbers only while somebody has it open. A number older than two hours, or from before its reset, is not used. Claude and Codex then come from our own account hub; the others are `not known` in the log.
+- `workflow_clients/allowance-warning.ts` is the part in the watchdog: once an hour, only on omarchy, it runs the check, sends to Main and the Coordinator, and remembers what was sent (`allowances` in `watchdog-alerted.json`; a partial failure retries only the missed thread an hour later). A failure is a log row and never a fault of the watchdog.
+- `steward-checks/allowance-check.ts` reads `t3 usage limits` and keeps the readings in `~/.local/state/steward-checks/allowances/history.jsonl` (14 days, no account names). `allowances.ts` holds the rules; the pace is the one of the old check (`burn-rate.ts`) over up to 24 hours (at least 2 hours after a reset, tolerating sub-1-point reading dips). Each run logs `perHour`, `mayUsePerHour`, and `headroomPerHour` into `workflows.jsonl`, and `fleet-view --allowances` prints the last reading.
+- T3 refreshes its numbers only while somebody has it open. For Claude and Codex, a T3 copy older than 10 minutes asks our own account hub first, falling back to T3 (up to two hours old) if the hub does not answer. A number older than two hours, from before its reset, or a repeated old reading (same `checkedAt` past 10 minutes) is `not known` in the log and not counted as new.
 - A reset can come early, when a free one is used. The used share falls, and that starts a new period: no pace across the fall, and the next warning comes again.
 - Each message ends with the mark every watchdog message has. A message that could not be sent is tried again an hour later.
 
