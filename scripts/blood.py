@@ -121,23 +121,89 @@ def save_installed(path: Path, data: dict[str, dict]) -> None:
     os.replace(tmp, path)
 
 
-def reconcile_removed(installed_path: Path, out_bin: Path, present_names: set[str]) -> list[str]:
+def _blood_source_files(source_dir: Path) -> list[tuple[str, Path]]:
+    blood_root = source_dir / "blood"
+    if not blood_root.is_dir():
+        return []
+    files: list[tuple[str, Path]] = []
+    for p in blood_root.rglob("*"):
+        if p.is_dir():
+            continue
+        rel = p.relative_to(source_dir).as_posix()
+        if "/.blood/" in f"/{rel}" or rel.endswith("/.blood"):
+            continue
+        files.append((rel, p))
+    files.sort(key=lambda item: item[0])
+    return files
+
+
+def expected_source_hashes(source_dir: Path) -> dict[str, str]:
+    pins_path = source_dir / "scripts/ci-tool-pins.txt"
+    pins = ""
+    if pins_path.is_file():
+        for line in pins_path.read_text(encoding="utf-8").split("\n"):
+            if line.startswith("blood "):
+                pins += f"pin:{line}\n"
+    all_files = _blood_source_files(source_dir)
+    shared = "".join(
+        f"{rel}:{sha256_file(p)}\n"
+        for rel, p in all_files
+        if rel in ("blood/package.blood", "blood/package.lock") or rel.startswith("blood/common/")
+    )
+    out: dict[str, str] = {}
+    for pkg in find_packages(source_dir):
+        if not has_entry(pkg):
+            continue
+        prefix = f"blood/{pkg.name}/"
+        pkg_lines = "".join(f"{rel}:{sha256_file(p)}\n" for rel, p in all_files if rel.startswith(prefix))
+        out[pkg.name] = hashlib.sha256((pins + shared + pkg_lines).encode("utf-8")).hexdigest()
+    return out
+
+
+def _write_stamp(out_bin: Path, name: str, src_hash: str) -> None:
+    stamp = out_bin / f".{name}.stamp"
+    tmp = out_bin / f".{name}.stamp.tmp.{os.getpid()}"
+    tmp.write_text(f"{src_hash}\n", encoding="utf-8")
+    os.replace(tmp, stamp)
+
+
+def _unlink_stamp(out_bin: Path, name: str) -> None:
+    stamp = out_bin / f".{name}.stamp"
+    try:
+        stamp.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def reconcile_installed(
+    installed_path: Path,
+    out_bin: Path,
+    expected: dict[str, str],
+    *,
+    remove_stale: bool = False,
+) -> list[str]:
     prev = load_installed(installed_path)
     if not prev:
         return []
     removed: list[str] = []
     kept = dict(prev)
     for name, meta in sorted(prev.items()):
-        if name in present_names:
+        in_source = name in expected
+        meta_dict = meta if isinstance(meta, dict) else {}
+        is_stale = in_source and remove_stale and meta_dict.get("src_sha256") != expected[name]
+        if in_source and not is_stale:
             continue
         target = out_bin / name
-        want = meta.get("bin_sha256") if isinstance(meta, dict) else None
+        want = meta_dict.get("bin_sha256")
         if target.is_file() and not target.is_symlink():
             if want and sha256_file(target) == want:
                 target.unlink()
+                _unlink_stamp(out_bin, name)
                 removed.append(name)
             else:
                 print(f"[blood] WARN: leaving {target} untouched (checksum differs from installed.json)", file=sys.stderr)
+        else:
+            _unlink_stamp(out_bin, name)
         kept.pop(name, None)
     if kept != prev:
         save_installed(installed_path, kept)
@@ -164,14 +230,14 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
             return inst.returncode
 
     pkgs = [p for p in find_packages(source_dir) if has_entry(p)]
-    present_names = {p.name for p in pkgs}
+    expected = expected_source_hashes(source_dir)
 
     blood_bin = os.environ.get("BLOOD_BIN") or ""
     if not blood_bin:
         cand = Path.home() / ".local/bin/blood"
         blood_bin = str(cand) if cand.is_file() and os.access(cand, os.X_OK) else (shutil.which("blood") or "")
     if not blood_bin or not os.access(blood_bin, os.X_OK):
-        removed = reconcile_removed(installed_path, out_bin, present_names) if not pkgs else []
+        removed = reconcile_installed(installed_path, out_bin, expected, remove_stale=not pkgs) if not pkgs else []
         msg = "blood executable not found"
         print(f"[blood] ERROR: {msg}", file=sys.stderr)
         log_jsonl("install.jsonl", "blood_apply", "failed", start_ms, removed=removed, error=msg)
@@ -180,8 +246,8 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     ver = blood_version(blood_bin)
     cc_ok, _, cc_detail = check_clang()
     if not cc_ok:
-        # Still clean up reverted binaries when clang is absent.
-        removed = reconcile_removed(installed_path, out_bin, present_names)
+        # Clean up removed packages and any stale binaries whose source changed since they were built.
+        removed = reconcile_installed(installed_path, out_bin, expected, remove_stale=True)
         skipped = [p.name for p in pkgs]
         skip_note = f" ({', '.join(skipped)})" if skipped else ""
         print(
@@ -192,7 +258,7 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
         return 0
 
     if not pkgs:
-        removed = reconcile_removed(installed_path, out_bin, present_names)
+        removed = reconcile_installed(installed_path, out_bin, expected)
         log_jsonl("install.jsonl", "blood_apply", "ok", start_ms, blood_version=ver, built=[], removed=removed)
         print(f"[blood] ok: built=[] removed={removed} ({ver})")
         return 0
@@ -228,10 +294,12 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
             dest_tmp = out_bin / f".{name}.tmp.{os.getpid()}"
             shutil.copy2(out_tmp, dest_tmp)
             os.replace(dest_tmp, out_bin / name)
-            installed[name] = {"bin_sha256": digest, "blood_version": ver}
+            src_hash = expected[name]
+            _write_stamp(out_bin, name, src_hash)
+            installed[name] = {"bin_sha256": digest, "blood_version": ver, "src_sha256": src_hash}
             save_installed(installed_path, installed)
 
-    removed = reconcile_removed(installed_path, out_bin, present_names)
+    removed = reconcile_installed(installed_path, out_bin, expected)
     built = [name for name, _, _ in staged]
     log_jsonl("install.jsonl", "blood_apply", "ok", start_ms, blood_version=ver, built=built, removed=removed)
     print(f"[blood] ok: built={built} removed={removed} ({ver})")

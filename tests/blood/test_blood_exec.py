@@ -62,9 +62,26 @@ class BloodExecDispatchTests(unittest.TestCase):
         }
         return subprocess.run(["/bin/bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=30)
 
+    def _install_blood_binary(self, name: str, body: str, *, expected_hash: str = "abc123", stamp_hash: str | None = "abc123") -> Path:
+        exe = make_exe(self.blood_bin / name, body)
+        expected_file = self.home / ".local/share/blood/expected.txt"
+        expected_file.parent.mkdir(parents=True, exist_ok=True)
+        existing = [
+            line for line in (expected_file.read_text(encoding="utf-8").splitlines() if expected_file.exists() else [])
+            if not line.endswith(f" {name}")
+        ]
+        existing.append(f"{expected_hash} {name}")
+        expected_file.write_text("\n".join(existing) + "\n", encoding="utf-8")
+        stamp_file = self.blood_bin / f".{name}.stamp"
+        if stamp_hash is not None:
+            stamp_file.write_text(f"{stamp_hash}\n", encoding="utf-8")
+        elif stamp_file.exists():
+            stamp_file.unlink()
+        return exe
+
     def test_blood_binary_wins_regardless_of_path_order(self) -> None:
-        make_exe(
-            self.blood_bin / "demo-tool",
+        self._install_blood_binary(
+            "demo-tool",
             'printf "BLOOD|%d" "$#"; for a in "$@"; do printf "|%s" "$a"; done; printf "\\n"\n',
         )
         # Case 1: ~/.local/bin BEFORE ~/.local/share/blood/bin (Claude Code / bash -lc order)
@@ -130,6 +147,45 @@ class BloodExecDispatchTests(unittest.TestCase):
         self.assertEqual(r4.returncode, 0, r4.stderr)
         self.assertEqual(r4.stdout, "FALLBACK|2|--fb-flag|nohome\n")
 
+    def test_stale_or_unstamped_blood_binary_falls_back_to_python(self) -> None:
+        # Stale stamp (built from old source hash, expected.txt moved to new source hash) -> fallback runs.
+        self._install_blood_binary("demo-tool", 'echo "STALE-BLOOD"\n', expected_hash="new-hash", stamp_hash="old-hash")
+        r_stale = self._run_bash("demo-tool arg1", [str(self.local_bin)])
+        self.assertEqual(r_stale.returncode, 0, r_stale.stderr)
+        self.assertEqual(r_stale.stdout, "FALLBACK|2|--fb-flag|arg1\n")
+
+        # Missing .stamp file -> fallback runs.
+        self._install_blood_binary("demo-tool", 'echo "UNSTAMPED-BLOOD"\n', expected_hash="new-hash", stamp_hash=None)
+        r_nostamp = self._run_bash("demo-tool arg2", [str(self.local_bin)])
+        self.assertEqual(r_nostamp.returncode, 0, r_nostamp.stderr)
+        self.assertEqual(r_nostamp.stdout, "FALLBACK|2|--fb-flag|arg2\n")
+
+        # Missing expected.txt -> fallback runs even if .stamp exists.
+        self._install_blood_binary("demo-tool", 'echo "NO-MANIFEST-BLOOD"\n', expected_hash="h1", stamp_hash="h1")
+        (self.home / ".local/share/blood/expected.txt").unlink()
+        r_noexp = self._run_bash("demo-tool arg3", [str(self.local_bin)])
+        self.assertEqual(r_noexp.returncode, 0, r_noexp.stderr)
+        self.assertEqual(r_noexp.stdout, "FALLBACK|2|--fb-flag|arg3\n")
+
+        # Matching stamp without trailing newline -> Blood binary runs.
+        self._install_blood_binary("demo-tool", 'echo "FRESH-BLOOD"\n', expected_hash="h2", stamp_hash="h2")
+        (self.blood_bin / ".demo-tool.stamp").write_text("h2", encoding="utf-8")
+        r_fresh = self._run_bash("demo-tool", [str(self.local_bin)])
+        self.assertEqual(r_fresh.returncode, 0, r_fresh.stderr)
+        self.assertEqual(r_fresh.stdout, "FRESH-BLOOD\n")
+
+        # Pointing BLOOD_INSTALL_BIN at ~/.local/bin (wrapper dir) breaks recursion via BLOOD_EXEC_SEEN.
+        (self.local_bin / ".demo-tool.stamp").write_text("h2\n", encoding="utf-8")
+        env = {
+            "HOME": str(self.home),
+            "PATH": f"{self.local_bin}:/usr/bin:/bin",
+            "TMPDIR": str(self.tmp),
+            "BLOOD_INSTALL_BIN": str(self.local_bin),
+        }
+        r_loop = subprocess.run(["/bin/bash", "-c", "demo-tool loop"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r_loop.returncode, 0, r_loop.stderr)
+        self.assertEqual(r_loop.stdout, "FALLBACK|2|--fb-flag|loop\n")
+
     def test_rejects_bad_usage_and_path_traversal(self) -> None:
         # Install sibling agent-refuse next to blood-exec and omit ~/.local/bin from PATH to prove
         # full-path invocation still logs and exits 2 without AGENT_REFUSE set.
@@ -152,7 +208,7 @@ class BloodExecDispatchTests(unittest.TestCase):
     def test_design_matrix_wrapper_uses_blood_when_present_and_python_when_absent(self) -> None:
         shutil.copy2(DMAT_SHIM, self.local_bin / "design-matrix")
         (self.local_bin / "design-matrix").chmod(0o755)
-        make_exe(self.blood_bin / "design-matrix", 'echo "BLOOD-DMAT-HELP"\n')
+        self._install_blood_binary("design-matrix", 'echo "BLOOD-DMAT-HELP"\n')
         r_bl = self._run_bash("design-matrix --help", [str(self.local_bin)])
         self.assertEqual(r_bl.returncode, 0, r_bl.stderr)
         self.assertEqual(r_bl.stdout, "BLOOD-DMAT-HELP\n")
@@ -186,8 +242,10 @@ class BloodExecProfileIsolationTests(unittest.TestCase):
             managed = set(cm.run("managed", "--override-data", json.dumps(data), "--path-style=relative", text=True, check=True).stdout.splitlines())
             if want:
                 self.assertIn(".local/bin/blood-exec", managed, label)
+                self.assertIn(".local/share/blood/expected.txt", managed, label)
             else:
                 self.assertNotIn(".local/bin/blood-exec", managed, label)
+                self.assertNotIn(".local/share/blood/expected.txt", managed, label)
 
 
 if __name__ == "__main__":

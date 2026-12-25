@@ -78,6 +78,7 @@ class PinAndChangedTests(unittest.TestCase):
             "dot_local/bin/executable_blood-exec",
             "dot_local/bin/executable_decision-measures",
             "dot_local/bin/executable_design-matrix",
+            "dot_local/share/blood/expected.txt.tmpl",
         ):
             with self.subTest(path=path):
                 self.assertTrue(BLOOD_CHANGED.paths_touch_blood([path]))
@@ -379,6 +380,126 @@ exit 2
         )
         self.assertEqual(r_cmd.returncode, 0, r_cmd.stderr)
         self.assertEqual(json.loads(r_cmd.stdout)["answered"], 0)
+
+    def test_losing_clang_after_source_update_drops_stale_binary_and_runs_python(self):
+        # 1. Build v1 of decision-measures with Clang present; blood.py writes .decision-measures.stamp.
+        pkg = self.src / "blood/decision-measures"
+        pkg.mkdir(parents=True)
+        (pkg / "package.blood").write_text(
+            'Package {\n    name: "decision_measures"\n    entry: "dm.main"\n}\n',
+            encoding="utf-8",
+        )
+        (pkg / "main.blood").write_text("// v1\n", encoding="utf-8")
+        r1 = subprocess.run(
+            [sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)],
+            env=self.env(cc=self.fake_clang),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        bin_path = self.home / ".local/share/blood/bin/decision-measures"
+        stamp_path = self.home / ".local/share/blood/bin/.decision-measures.stamp"
+        self.assertTrue(bin_path.is_file())
+        self.assertTrue(stamp_path.is_file())
+        v1_hash = stamp_path.read_text(encoding="utf-8").strip()
+
+        local_bin = self.home / ".local/bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        for src_name, dst_name in (("executable_blood-exec", "blood-exec"), ("executable_decision-measures", "decision-measures")):
+            dst = local_bin / dst_name
+            shutil.copy2(ROOT / "dot_local/bin" / src_name, dst)
+            dst.chmod(0o755)
+        expected_file = self.home / ".local/share/blood/expected.txt"
+        expected_file.write_text(f"{v1_hash} decision-measures\n", encoding="utf-8")
+
+        log = self.tmp / "empty.jsonl"
+        log.write_text("", encoding="utf-8")
+        run_env = {
+            "HOME": str(self.home),
+            "PATH": f"{local_bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
+            "TMPDIR": str(self.tmp),
+            "XDG_STATE_HOME": str(self.tmp / "dm-state"),
+            "CHEZMOI_SOURCE_DIR": str(ROOT),
+        }
+        # While v1 matches expected.txt, blood-exec runs the built v1 binary.
+        r_v1 = subprocess.run(["/bin/bash", "-c", "decision-measures"], env=run_env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r_v1.returncode, 0, r_v1.stderr)
+        self.assertEqual(r_v1.stdout.strip(), "blood-smoke ok")
+
+        # 2. Source updates to v2 and expected.txt updates, while Clang is lost:
+        #    even before blood.py runs, blood-exec refuses the stale v1 binary and runs Python.
+        (pkg / "main.blood").write_text("// v2\n", encoding="utf-8")
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("blood_cli_mod", BLOOD_SCRIPT)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        v2_hash = mod.expected_source_hashes(self.src)["decision-measures"]
+        self.assertNotEqual(v1_hash, v2_hash)
+        expected_file.write_text(f"{v2_hash} decision-measures\n", encoding="utf-8")
+
+        r_pre = subprocess.run(
+            ["/bin/bash", "-c", f'decision-measures --log "{log}" --db /dev/null'],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
+        self.assertEqual(json.loads(r_pre.stdout)["answered"], 0)
+
+        # 3. Running blood.py without Clang also deletes the stale v1 binary and its stamp,
+        #    so shells with ~/.local/share/blood/bin ahead of ~/.local/bin also run Python.
+        r2 = subprocess.run(
+            [sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)],
+            env=self.env(cc=self.tmp / "no-clang"),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertFalse(bin_path.exists())
+        self.assertFalse(stamp_path.exists())
+        blood_first_env = {**run_env, "PATH": f"{bin_path.parent}:{run_env['PATH']}"}
+        r_post = subprocess.run(
+            ["/bin/bash", "-c", f'decision-measures --log "{log}" --db /dev/null'],
+            env=blood_first_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(r_post.returncode, 0, r_post.stderr)
+        self.assertEqual(json.loads(r_post.stdout)["answered"], 0)
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
+    def test_expected_txt_template_matches_blood_py_hashes(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("blood_cli_mod", BLOOD_SCRIPT)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        want = mod.expected_source_hashes(ROOT)
+        self.assertIn("decision-measures", want)
+        self.assertIn("design-matrix", want)
+
+        rendered = subprocess.run(
+            ["chezmoi", "execute-template", "--source", str(ROOT)],
+            input=(ROOT / "dot_local/share/blood/expected.txt.tmpl").read_text(encoding="utf-8"),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        ).stdout
+        got = {}
+        for line in rendered.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            h, name = line.split(" ", 1)
+            got[name] = h
+        self.assertEqual(got, want)
 
     def test_failed_second_package_installs_neither_binary(self):
         # First install `my tool`, then rename it to a broken package: the failed build must keep `my tool` intact.
