@@ -1909,7 +1909,64 @@ assert.equal(partial.outcome,'incomplete',JSON.stringify(partial));
 assert.deepEqual(circles(partial).map(r=>[r.outcome,r.source]),[['churn','links']],JSON.stringify(partial.trace));
 assert.match(partial.sends[0].body,/found 1 serious so far.*going in circles: reviewer linked unfixed 6-/);
 assert.match(partial.sends[1].body,/going in circles: reviewer linked unfixed 6-/);
+// 3 reviewers: first reports an unrelated serious fault (using tellFirst), second links a fixed finding while third still reads; lead gets immediate circles alert and source=links log.
+const third={...second,name:'third'};
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second,third]);
+const baseCalls=asked.length;
+const prevReply=script.reply; script.together=true;
+const waitSend=pred=>new Promise(done=>{ let w; const look=()=>{ if(threadSends().some(pred)) { w?.close(); done(); } }; w=fs.watch(path.dirname(t3SendLog),look); look(); });
+let sawEarlyLog=false;
+script.reply=(name,opts)=>{
+ if(name==='review-'+first.name) return prevReply(name,opts);
+ if(name==='review-'+second.name) return waitSend(s=>/found 1 serious so far/.test(s.body)&&!s.body.includes('circles')).then(()=>prevReply(name,opts));
+ return waitSend(s=>/says a repair failed: reviewer linked unfixed 6-/.test(s.body)).then(()=>{
+  sawEarlyLog=log().some(r=>r.stage==='circles'&&r.outcome==='churn'&&r.source==='links'&&r.round===8);
+  return prevReply(name,opts);
+ });
+};
+says=name=>name===first.name?{findings:[note({breaks:'Unrelated serious bug.',serious:true})]}:name===second.name?{findings:[note({key:'6-'+first.name+'-1',breaks:'Second reviewer links failed fix.',serious:true})]}:{fault:'wrong-model'};
+change("print('abcde')\n");
+const threeWay=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+script.reply=prevReply; script.together=false;
+assert.equal(threeWay.outcome,'incomplete',JSON.stringify(threeWay));
+assert.equal(sawEarlyLog,true,'source=links row was already written before the third reviewer ended');
+assert.equal(asked.length,baseCalls,'links hit never calls the model');
+assert.deepEqual(circles(threeWay).map(r=>[r.outcome,r.source,r.round]),[['churn','links',8]],JSON.stringify(threeWay.trace));
+assert.equal(threeWay.sends.length,3,JSON.stringify(threeWay.sends));
+assert.match(threeWay.sends[0].body,/found 1 serious so far/);
+assert(!threeWay.sends[0].body.includes('circles'));
+assert.match(threeWay.sends[1].body,/says a repair failed: reviewer linked unfixed 6-.*going in circles: reviewer linked unfixed 6-/);
+assert.match(threeWay.sends[2].body,/going in circles: reviewer linked unfixed 6-/);
+// Empty round where every reviewer fails before saving any answer does not re-judge the previous round or call the model.
+says=()=>({fault:'wrong-model'});
+change("print('abcdef')\n");
+const emptyRound=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(emptyRound.outcome,'incomplete');
+assert.deepEqual(circles(emptyRound),[],'empty round emits no circles alert or model call');
+assert.equal(asked.length,baseCalls,'empty round makes zero model calls');
 """)
+
+    def test_personal_non_serious_linked_fit_doubt_alerts_early_and_logs_source_links(self):
+        self.journey(r"""
+const circles=id=>log().filter(r=>r.change_id===id&&r.stage==='circles'&&r.outcome!=='ok');
+const change=text=>{ git('switch','-q','price'); fs.writeFileSync(file('price.py'),text); git('commit','-qam','again'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD')); };
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+says=name=>name===first.name?{findings:[note({serious:true})]}:{findings:[]};
+flush();
+const r1=await going('review',{project:'p',projectPath,repo,pr:7,change_id:'p1',notifyThreadId:'lead-thread'},'p1');
+assert.equal(r1.result.outcome,'reviewed',JSON.stringify(r1.result));
+saveRecord(R.addMark(readRecord(repo,7),'1-'+first.name+'-1',mark('fixed')));
+says=name=>name===first.name?{findings:[],fits:false,fitsReason:'1-'+first.name+'-1: still does not fit'}:{fault:'wrong-model'};
+change("print('ab')\n");
+flush(); fs.rmSync(t3SendLog,{force:true});
+const r2=await going('review',{project:'p',projectPath,repo,pr:7,change_id:'p2',notifyThreadId:'lead-thread'},'p2');
+const sent=threadSends();
+assert.equal(r2.result.outcome,'incomplete',JSON.stringify(r2.result));
+assert.deepEqual(circles('p2').map(r=>[r.outcome,r.source]),[['churn','links']],JSON.stringify(circles('p2')));
+assert.equal(sent.length,2,JSON.stringify(sent));
+assert.match(sent[0].body,/says a repair failed: reviewer linked unfixed 1-.*going in circles: reviewer linked unfixed 1-/);
+assert.match(sent[1].body,/going in circles: reviewer linked unfixed 1-/);
+""",repo='cartwmic/scratch')
 
     def test_a_changed_request_does_not_reset_the_comparison_and_a_lost_version_does_not_stop_it(self):
         self.journey(r"""
@@ -3024,15 +3081,53 @@ const preReset = R.circles(mk([
   {findings: [{...risk, key: '1-astra-1', breaks: 'Old ref.'}]},
 ]));
 same(preReset?.kind, 'check-model');
+// Small (non-serious) and pre-existing parents marked fixed in the current episode still trigger links (both direct key and fit-reason ref).
+const smallParentDirect = R.circles(mk([
+  {findings: [risk, found], marks: {'1-astra-2': 'fixed'}},
+  {findings: [{...risk, key: '1-astra-2', breaks: 'Small finding still broken.'}]},
+]));
+same(smallParentDirect, {kind: 'churn', source: 'links', reason: 'reviewer linked unfixed 1-astra-2', links: ['1-astra-2']});
+const smallParentFit = R.circles(mk([
+  {findings: [risk, {...risk, already: true}], marks: {'1-astra-2': 'fixed'}},
+  {findings: [], fits: false, fitsReason: '1-astra-2: still broken'},
+]));
+same(smallParentFit, {kind: 'churn', source: 'links', reason: 'reviewer linked unfixed 1-astra-2', links: ['1-astra-2']});
+// Empty latest round (no reviewer saved an answer) returns null instead of re-judging the previous round.
+let withEmptyLatest = mk([{findings: [risk]}, {findings: [{...risk, breaks: 'Still broken.'}]}]);
+withEmptyLatest = R.newRound(withEmptyLatest, at('c'));
+same(R.circles(withEmptyLatest, [a]), null, 'empty latest round must not re-judge round 2');
+// Changing a reviewer or model after a complete clean round does not undo that clean round (both with required seats recorded and on legacy records).
+const b2 = {name: 'nova', model: 'm2'};
+const c = {name: 'echo', model: 'm3'};
+let changedSeats = R.newRound(empty, {...at('a'), required: [a, b]});
+changedSeats = R.addReview(changedSeats, 1, done(a), [risk]);
+changedSeats = R.addReview(changedSeats, 1, done(b), []);
+changedSeats = R.newRound(changedSeats, {...at('b'), required: [a, b]});
+changedSeats = R.addReview(changedSeats, 2, done(a, {kind: 'fixes'}), []);
+changedSeats = R.addReview(changedSeats, 2, done(b, {kind: 'fixes'}), []);
+changedSeats = R.newRound(changedSeats, {...at('c'), required: [a, c]});
+changedSeats = R.addReview(changedSeats, 3, done(a, {kind: 'fixes'}), []);
+changedSeats = R.addReview(changedSeats, 3, done(c, {kind: 'full'}), [risk]);
+same(R.circles(changedSeats, [a, c]), {kind: 'progress', reason: 'first failing round after a clean round'}, 'replacing reviewer does not undo clean round 2');
+let upgradedModel = R.newRound(empty, at('a'));
+upgradedModel = R.addReview(upgradedModel, 1, done(a), [risk]);
+upgradedModel = R.addReview(upgradedModel, 1, done(b), []);
+upgradedModel = R.newRound(upgradedModel, at('b'));
+upgradedModel = R.addReview(upgradedModel, 2, done(a, {kind: 'fixes'}), []);
+upgradedModel = R.addReview(upgradedModel, 2, done(b, {kind: 'fixes'}), []);
+upgradedModel = R.newRound(upgradedModel, at('c'));
+upgradedModel = R.addReview(upgradedModel, 3, done(a, {kind: 'fixes'}), []);
+upgradedModel = R.addReview(upgradedModel, 3, done(b2, {kind: 'full'}), [risk]);
+same(R.circles(upgradedModel, [a, b2]), {kind: 'progress', reason: 'first failing round after a clean round'}, 'upgrading reviewer model on legacy record does not undo clean round 2');
 // Incomplete round (reviewer b never finished) does not reset the cycle, and a link from reviewer a alerts even while b is missing.
-let twoSeat = R.newRound(empty, at('a'));
+let twoSeat = R.newRound(empty, {...at('a'), required: [a, b]});
 twoSeat = R.addReview(twoSeat, 1, done(a), []);
 twoSeat = R.addReview(twoSeat, 1, done(b), [risk]);
 twoSeat = R.addMark(twoSeat, '1-nova-1', mark('fixed'));
-twoSeat = R.newRound(twoSeat, at('b'));
+twoSeat = R.newRound(twoSeat, {...at('b'), required: [a, b]});
 twoSeat = R.addReview(twoSeat, 2, done(a, {kind: 'fixes'}), []);
 same(R.circles(twoSeat, [a, b]), null, 'incomplete round with no link returns null instead of resetting');
-twoSeat = R.newRound(twoSeat, at('c'));
+twoSeat = R.newRound(twoSeat, {...at('c'), required: [a, b]});
 twoSeat = R.addReview(twoSeat, 3, done(b, {kind: 'fixes'}), [{...risk, key: '1-nova-1', breaks: 'Still broken.'}]);
 same(R.circles(twoSeat, [a, b]), {kind: 'churn', source: 'links', reason: 'reviewer linked unfixed 1-nova-1', links: ['1-nova-1']}, 'incomplete round 2 did not reset cycle and linked finding alerts even before reviewer a finishes');
 """)

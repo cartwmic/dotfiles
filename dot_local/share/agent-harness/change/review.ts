@@ -18,7 +18,7 @@ export type Reviewed = {
   name: string; model: string; executedModel: string; kind: "full" | "fixes" | "unchanged";
   covered: string[]; skipped: string[]; fits: boolean; fitsReason: string;
 };
-export type Round = { head: string; fork: string; intent: string; run: string; reviewers: Reviewed[] };
+export type Round = { head: string; fork: string; intent: string; run: string; required?: Seat[]; reviewers: Reviewed[] };
 export type ReviewRecord = {
   repo: string; pr: number; rounds: Round[]; findings: Finding[]; marks: Record<string, Mark>;
   // The T3 run that last took the PR. A mark clears it, so a run that stood still while the lead marked starts again.
@@ -30,7 +30,7 @@ export type Seat = { name: string; model: string };
 type Found = Omit<Finding, "id" | "round" | "reviewer">;
 export type Entry =
   | { type: "lock"; run: string }
-  | { type: "round"; head: string; fork: string; intent: string; run: string }
+  | { type: "round"; head: string; fork: string; intent: string; run: string; required?: Seat[] }
   | { type: "answer"; round: number; reviewer: Reviewed; findings: Found[] }
   | { type: "mark"; id: string; mark: Omit<Mark, "round"> };
 
@@ -93,8 +93,8 @@ function fixesBetween(record: ReviewRecord, from: number, to: number): Finding[]
   });
 }
 
-function openRound(record: ReviewRecord, { head, fork, intent, run }: Omit<Round, "reviewers">): ReviewRecord {
-  return { ...record, rounds: [...record.rounds, { head, fork, intent, run, reviewers: [] }] };
+function openRound(record: ReviewRecord, { head, fork, intent, run, required }: Omit<Round, "reviewers">): ReviewRecord {
+  return { ...record, rounds: [...record.rounds, { head, fork, intent, run, ...(required?.length ? { required } : {}), reviewers: [] }] };
 }
 
 // Stay in the last round when it is for this head and intent and no fix is waiting for a recheck.
@@ -322,17 +322,26 @@ export type CirclesDecision =
   | { kind: "check-model"; rounds: CirclesFinding[][] };
 
 export function circles(record: ReviewRecord, reviewers?: Seat[]): CirclesDecision | null {
-  const isComplete = (round: Round): boolean =>
-    reviewers?.length
-      ? reviewers.every(seat => !!finished(round, seat))
-      : round.reviewers.length > 0 && round.reviewers.every(r => !r.skipped.length);
+  const latestRaw = record.rounds.at(-1);
+  if (!latestRaw || !latestRaw.reviewers.some(({ kind }) => kind !== "unchanged")) return null;
+  const isComplete = (round: Round, isLatest: boolean): boolean => {
+    if (isLatest) {
+      return reviewers?.length
+        ? reviewers.every(seat => !!finished(round, seat))
+        : round.reviewers.length > 0 && round.reviewers.every(r => !r.skipped.length);
+    }
+    if (round.required?.length) {
+      return round.required.every(seat => !!finished(round, seat)) || (!!reviewers?.length && reviewers.every(seat => !!finished(round, seat)));
+    }
+    return round.reviewers.length > 0 && round.reviewers.every(r => !r.skipped.length) && (!reviewers?.length || round.reviewers.length >= reviewers.length);
+  };
   const readRounds: { round: number; complete: boolean; findings: Finding[] }[] = [];
   record.rounds.forEach((round, i) => {
     if (!round.reviewers.some(({ kind }) => kind !== "unchanged")) return;
     const number = i + 1;
     readRounds.push({
       round: number,
-      complete: isComplete(round),
+      complete: isComplete(round, i === record.rounds.length - 1),
       findings: record.findings.filter(f => f.round === number && needsAnswer(f, record.marks[f.id])),
     });
   });
@@ -343,13 +352,10 @@ export function circles(record: ReviewRecord, reviewers?: Seat[]): CirclesDecisi
   const episode = lastClean >= 0 ? readRounds.slice(lastClean + 1) : readRounds;
   const episodeStart = episode[0]!.round;
 
-  const priorFixed = episode
-    .slice(0, -1)
-    .flatMap(r => r.findings)
-    .filter(parent => {
-      const mark = record.marks[parent.id];
-      return parent.round >= episodeStart && parent.round < latest.round && mark?.mark === "fixed" && mark.round < latest.round;
-    });
+  const priorFixed = record.findings.filter(parent => {
+    const mark = record.marks[parent.id];
+    return parent.round >= episodeStart && parent.round < latest.round && mark?.mark === "fixed" && mark.round < latest.round;
+  });
   const linkedIds: string[] = [];
   for (const f of latest.findings) {
     for (const parent of priorFixed) {

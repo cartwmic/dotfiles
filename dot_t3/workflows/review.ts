@@ -171,7 +171,7 @@ workflow("review", {
     const covers = claimedLines(item.body, item.intent.lines.length);
     const { reviewers } = loadSeatModels();
     // The round opens before git runs, so a fix marked from here on waits for the next round.
-    const at = { head: item.head, fork: item.fork, intent: item.intent.sha256, run: run.id };
+    const at = { head: item.head, fork: item.fork, intent: item.intent.sha256, run: run.id, required: reviewers.map(({ name, model }) => ({ name, model })) };
     const record = addEntry(p.repo, p.pr, now => {
       mustHold(now, p.pr, run.id);
       return newRound(now, at) === now ? null : { type: "round", ...at };
@@ -264,16 +264,26 @@ workflow("review", {
   // The lead hears of the first serious finding at once, while others still read. The end notice names them all.
   // One step with one name, so a run that T3 starts again does not send it twice.
   let told = false;
+  let toldCircles = false;
+  let circlesLogged = false;
+  let earlyCircles = "";
   const reading = new Set(jobs.map(job => job.seat.name));
-  const tellFirst = (seat: Reviewer, count: number) => attempt("first-serious", "notice", async () => {
+  const tellFirst = (seat: Reviewer, count: number, linkReason: string) => attempt("first-serious", "notice", async () => {
     const { threadId } = readThreadId(p.notifyThreadId);
     if (!threadId) return false;
-    const earlyRecord = readRecord(p.repo, p.pr);
-    const earlyLink = round > 1 && earlyRecord ? judgeCircles(earlyRecord, reviewers) : null;
-    const linkNote = earlyLink?.kind === "churn" ? " This looks like it is going in circles: " + earlyLink.reason + "." : "";
+    const linkNote = linkReason ? " This looks like it is going in circles: " + linkReason + "." : "";
     const sent = await sendToThread((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), threadId, p.repo + "#" + p.pr + ": " + seat.name +
       " found " + count + " serious so far." + linkNote + " Read it with change settle " + p.pr + " and start the repair. The other reviewers still read " + item.head.slice(0, 9) +
       ". Mark nothing until the notice that the review ended.");
+    if (!sent.ok) throw Error("The notice was not sent: " + sent.detail);
+    return true;
+  });
+  const tellCircles = (seat: Reviewer, linkReason: string) => attempt("first-circles", "notice", async () => {
+    const { threadId } = readThreadId(p.notifyThreadId);
+    if (!threadId) return false;
+    const sent = await sendToThread((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), threadId, p.repo + "#" + p.pr + ": " + seat.name +
+      " says a repair failed: " + linkReason + ". This looks like it is going in circles: " + linkReason + ". Read it with change settle " + p.pr +
+      " and start the repair. The other reviewers still read " + item.head.slice(0, 9) + ". Mark nothing until the notice that the review ended.");
     if (!sent.ok) throw Error("The notice was not sent: " + sent.detail);
     return true;
   });
@@ -305,10 +315,30 @@ workflow("review", {
     });
     const save = (...args: Parameters<typeof store>) => Effect.gen(function* () {
       const { value, reason } = yield* store(...args);
-      if (value?.serious && !told && reading.size > 1) {
-        told = true;
-        yield* tellFirst(seat, value.serious);
+      const currentRecord = value ? readRecord(p.repo, p.pr) : null;
+      const earlyLink = round > 1 && currentRecord ? judgeCircles(currentRecord, reviewers) : null;
+      const linkReason = earlyLink?.kind === "churn" ? earlyLink.reason : "";
+      const logLinksNow = earlyLink?.kind === "churn" && !circlesLogged;
+      if (earlyLink?.kind === "churn") {
+        earlyCircles = earlyLink.reason;
+        if (logLinksNow) circlesLogged = true;
       }
+      const sendFirst = Boolean(value?.serious && !told && reading.size > 1);
+      const sendCircles = Boolean(!sendFirst && linkReason && !toldCircles && reading.size > 1);
+      if (sendFirst) {
+        told = true;
+        if (linkReason) toldCircles = true;
+      } else if (sendCircles) {
+        toldCircles = true;
+      }
+      if (logLinksNow && earlyLink?.kind === "churn") {
+        yield* attempt("circles-links", "circles", async () => {
+          log("circles", "churn", start, { round, source: earlyLink.source, links: earlyLink.links, reason: earlyLink.reason });
+          return true;
+        });
+      }
+      if (sendFirst) yield* tellFirst(seat, value!.serious, linkReason);
+      else if (sendCircles) yield* tellCircles(seat, linkReason);
       return { value: value?.left, reason };
     });
     // Saved before it is asked again, so a run that stops there keeps what it said.
@@ -344,7 +374,11 @@ workflow("review", {
   })), cases], { concurrency: "unbounded" });
 
   let circles = "";
-  if (jobs.length && round > 1) {
+  if (circlesLogged) {
+    const finalRecord = readRecord(p.repo, p.pr);
+    const finalVerdict = finalRecord ? judgeCircles(finalRecord, reviewers) : null;
+    circles = finalVerdict?.kind === "churn" ? finalVerdict.reason : earlyCircles;
+  } else if (jobs.length && round > 1) {
     const judged = yield* attempt("circles", "circles", async () => {
       const record = readRecord(p.repo, p.pr)!;
       const verdict = judgeCircles(record, reviewers);
