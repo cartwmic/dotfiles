@@ -10,14 +10,9 @@ import os
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
-import git_quiet  # noqa: E402
-git_quiet.install()
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ["You can ask for a refund by text.", "You see the refund date."]

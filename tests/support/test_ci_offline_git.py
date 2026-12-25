@@ -367,30 +367,76 @@ class CiOfflineGitTest(unittest.TestCase):
         self.assertIn('echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"', job)
 
 
-    def test_direct_unittest_run_via_support_gets_maintenance_off(self):
-        """A direct `python3 -m unittest` run without scripts/ci-offline on PATH still turns git maintenance off via tests/support/git_quiet.py."""
+    def test_sitecustomize_activates_only_on_unittest_without_test_opt_in(self):
+        """Direct `python3 -m unittest` runs (with zero tests/support imports) turn git maintenance off via sitecustomize.py,
+        while non-test Python scripts and repos outside dotfiles stay completely untouched."""
         base_path = os.pathsep.join(
             d for d in os.environ.get("PATH", "").split(os.pathsep)
-            if not d.rstrip("/").endswith("scripts/ci-offline")
+            if not d.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin"))
         )
-        for mod in ("old_suite", "source_tree", "golden_effects"):
-            env = {
-                k: v for k, v in os.environ.items()
-                if k not in ("CI_OFFLINE_REAL_GIT", "CI_OFFLINE_REAL_CHEZMOI", "GIT_CONFIG_SYSTEM")
-            }
-            env["PATH"] = base_path
-            code = (
-                f"import os, subprocess, sys; "
-                f"sys.path.insert(0, {str(REPO / 'tests/support')!r}); "
-                f"import {mod}; "
-                f"env = dict(os.environ, GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1'); "
-                f"print(subprocess.check_output(['git', 'config', '--get', '--type=bool', 'maintenance.auto'], env=env, text=True).strip()); "
-                f"print(subprocess.check_output(['git', 'config', '--get', 'gc.auto'], env=env, text=True).strip()); "
-                f"print(subprocess.check_output(['git', 'config', '--get', '--type=bool', 'receive.autogc'], env=env, text=True).strip())"
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("CI_OFFLINE_REAL_GIT", "CI_OFFLINE_REAL_CHEZMOI", "GIT_CONFIG_SYSTEM", "CI_OFFLINE_ROOT")
+        }
+        base_env["PATH"] = base_path
+        base_env["PYTHONPATH"] = str(OFFLINE / "python")
+
+        # 1. Non-test Python script: imports no extra modules and leaves PATH untouched.
+        non_test = subprocess.run(
+            [
+                sys.executable, "-c",
+                "import os, sys; "
+                "print([m for m in ('traceback', 'unittest', 'importlib.util', 'importlib.abc') if m in sys.modules]); "
+                "print('ci-offline' in os.environ.get('PATH', ''))",
+            ],
+            cwd=REPO,
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(non_test.returncode, 0, non_test.stderr)
+        self.assertEqual(non_test.stdout.splitlines(), ["[]", "False"])
+
+        # 2. Brand-new plain unittest with zero tests/support imports, run directly via `python3 -m unittest`.
+        with tempfile.TemporaryDirectory(prefix="ci-offline-direct-") as tmp:
+            tfile = Path(tmp) / "test_plain.py"
+            tfile.write_text(
+                "import os, subprocess, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_quiet(self):\n"
+                "        env = dict(os.environ, GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')\n"
+                "        self.assertEqual(subprocess.check_output(['git', 'config', '--get', '--type=bool', 'maintenance.auto'], env=env, text=True).strip(), 'false')\n"
+                "        self.assertEqual(subprocess.check_output(['git', 'config', '--get', 'gc.auto'], env=env, text=True).strip(), '0')\n"
+                "        self.assertEqual(subprocess.check_output(['git', 'config', '--get', '--type=bool', 'receive.autogc'], env=env, text=True).strip(), 'false')\n"
             )
-            r = subprocess.run([sys.executable, "-c", code], cwd=REPO, env=env, capture_output=True, text=True, timeout=30)
-            self.assertEqual(r.returncode, 0, f"{mod}: {r.stderr}")
-            self.assertEqual(r.stdout.splitlines(), ["false", "0", "false"], f"{mod}: {r.stdout}")
+            direct = subprocess.run(
+                [sys.executable, "-m", "unittest", "discover", "-s", tmp],
+                cwd=REPO,
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(direct.returncode, 0, direct.stdout + direct.stderr)
+
+            # 3. Running unittest outside a repo with scripts/ci-offline is a no-op.
+            outside = subprocess.run(
+                [
+                    sys.executable, "-c",
+                    "import os, unittest; print('ci-offline' in os.environ.get('PATH', ''))",
+                ],
+                cwd=tmp,
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(outside.returncode, 0, outside.stderr)
+            self.assertEqual(outside.stdout.strip(), "False")
+
+        # 4. Personal dot_zshenv wires scripts/ci-offline/python onto PYTHONPATH.
+        self.assertIn("scripts/ci-offline/python", (REPO / "dot_zshenv.tmpl").read_text())
 
 
 if __name__ == "__main__":

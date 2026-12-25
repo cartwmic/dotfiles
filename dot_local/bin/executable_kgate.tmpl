@@ -1472,14 +1472,19 @@ cg=${KGATE_CGROUP:-/sys/fs/cgroup}
 up0=; { read up0 _ < /proc/uptime; } 2>/dev/null
 say "running $*"
 {{- if eq .profile "personal" }}
-if [ "${CI_OFFLINE:-0}" = 1 ] && [ -x "$ROOT/scripts/ci-offline/git" ]; then
+if [ -f "$ROOT/scripts/ci-offline/python/sitecustomize.py" ]; then
+  case ":${PYTHONPATH:-}:" in
+    *":$ROOT/scripts/ci-offline/python:"*) ;;
+    *) PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$ROOT/scripts/ci-offline/python"; export PYTHONPATH ;;
+  esac
+fi
+if [ "${CI_OFFLINE:-0}" = 1 ] && [ -x "$ROOT/scripts/ci-offline/git-bin/git" ]; then
   case ":$PATH:" in
-    *":$ROOT/scripts/ci-offline:"*) ;;
+    *":$ROOT/scripts/ci-offline/git-bin:"*|*":$ROOT/scripts/ci-offline:"*) ;;
     *)
       [ -n "${CI_OFFLINE_REAL_GIT:-}" ] || CI_OFFLINE_REAL_GIT=$(command -v git 2>/dev/null || true)
-      [ -n "${CI_OFFLINE_REAL_CHEZMOI:-}" ] || CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi 2>/dev/null || true)
-      PATH="$ROOT/scripts/ci-offline:$PATH"
-      export PATH CI_OFFLINE_REAL_GIT CI_OFFLINE_REAL_CHEZMOI
+      PATH="$ROOT/scripts/ci-offline/git-bin:$PATH"
+      export PATH CI_OFFLINE_REAL_GIT
       ;;
   esac
 fi
@@ -1870,35 +1875,37 @@ def fetch_languages(languages, node, mise, folder, env, as_user, out):
 {{- if eq .profile "personal" }}
 
 
-TEST_CMD = re.compile(
-    r"(?:^|[\s/;&|'\"(])(?:unittest|pytest|vitest|ci-suite|ci-linux\.sh|ci-par\.py|test-changed|repeat-offline\.sh|\.no-skip-cmd/[^\s;&|'\"]+|test_[^/\s]+\.py|[^/\s]+_test\.py)(?:$|[\s;&|'\")])"
-    r"|(?:^|[\s;&|'\"(])(?:node|bun)\b[^\n]*\b(?:--test|test)\b"
-)
-
-
-def is_test_command(argv):
-    """Does a `kgate -- CMD` invocation run tests? Non-test cluster commands (`kgate -- git ...`, `kgate -- chezmoi ...`) return False."""
-    return bool(TEST_CMD.search(" ".join(argv)))
+def ci_offline_python_env(root, base_env):
+    """Append scripts/ci-offline/python to PYTHONPATH when present so Python tests activate quiet git automatically without touching non-test commands."""
+    if not root:
+        return base_env
+    py_dir = os.path.join(root, "scripts", "ci-offline", "python")
+    if not os.path.isfile(os.path.join(py_dir, "sitecustomize.py")):
+        return base_env
+    env = dict(base_env)
+    parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    if py_dir not in parts:
+        env["PYTHONPATH"] = os.pathsep.join(parts + [py_dir])
+    return env
 
 
 def ci_offline_env(root, base_env):
-    """When the repo carries scripts/ci-offline/git, prepend scripts/ci-offline to PATH (and record real git/chezmoi) so
-    `kgate test` and cluster jobs get the repo's offline/quiet wrappers automatically."""
+    """For `kgate test` (local and cluster), wire scripts/ci-offline/python on PYTHONPATH and scripts/ci-offline/git-bin on PATH (wrapping git only)."""
+    env = ci_offline_python_env(root, base_env)
     if not root:
-        return base_env
-    offline = os.path.join(root, "scripts", "ci-offline")
-    if not (os.path.isfile(os.path.join(offline, "git")) and os.access(os.path.join(offline, "git"), os.X_OK)):
-        return base_env
-    env = dict(base_env)
+        return env
+    git_bin = os.path.join(root, "scripts", "ci-offline", "git-bin")
+    if not (os.path.isfile(os.path.join(git_bin, "git")) and os.access(os.path.join(git_bin, "git"), os.X_OK)):
+        return env
+    env = dict(env)
     parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-    if offline not in parts:
-        clean_path = os.pathsep.join(p for p in parts if not p.rstrip("/").endswith("scripts/ci-offline"))
-        for var, tool in (("CI_OFFLINE_REAL_GIT", "git"), ("CI_OFFLINE_REAL_CHEZMOI", "chezmoi")):
-            if not env.get(var):
-                found = shutil.which(tool, path=clean_path)
-                if found:
-                    env[var] = found
-        env["PATH"] = offline + os.pathsep + env.get("PATH", "")
+    if not any(p.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin")) for p in parts):
+        clean_path = os.pathsep.join(p for p in parts if not p.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin")))
+        if not env.get("CI_OFFLINE_REAL_GIT"):
+            found = shutil.which("git", path=clean_path)
+            if found:
+                env["CI_OFFLINE_REAL_GIT"] = found
+        env["PATH"] = git_bin + (os.pathsep + env["PATH"] if env.get("PATH") else "")
     return env
 {{- end }}
 
@@ -1959,8 +1966,7 @@ def pod_main(jobfile):
         extra, result = install_setup(os.path.dirname(os.path.abspath(jobfile)), job["root"], "%s/u%d/nm/%s" % (os.environ.get("KGATE_CACHE_ROOT") or CACHE_ROOT, job["uid"], job["install"]["repo"]), env.get("PATH", ""))   # KGATE_CACHE_ROOT: the tests only, as in POD_SH
         env.update(extra)
 {{- if eq .profile "personal" }}
-    if job.get("ci_offline"):
-        env = ci_offline_env(job["root"], env)
+    env = ci_offline_env(job["root"], env) if job.get("ci_offline") else ci_offline_python_env(job["root"], env)
 {{- end }}
     meter = PeakMeter()
     meter.start()
@@ -3572,7 +3578,7 @@ class Job:
         if self.unknown:
             job["rule"] = RULE_WAIT_S, RULE_TRY_S
 {{- if eq .profile "personal" }}
-        if isinstance(self, TestJob) or is_test_command(o.command):
+        if isinstance(self, TestJob):
             job["ci_offline"] = True
 {{- end }}
         if self.languages or self.node:

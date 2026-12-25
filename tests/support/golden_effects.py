@@ -17,14 +17,9 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import git_quiet  # noqa: E402
-git_quiet.install()
 
 DIR = os.environ.get("GOLDEN_EFFECTS_DIR")
 _real_run = subprocess.run

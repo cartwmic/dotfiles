@@ -478,56 +478,55 @@ class Command(unittest.TestCase):
 
 
 class CiOfflineGit(unittest.TestCase):
-    def test_ci_offline_env_prepends_scripts_ci_offline_for_repos_that_ship_it(self):
-        """A repository carrying scripts/ci-offline/git gets it first on PATH in `kgate test` (local and cluster)."""
+    def test_ci_offline_env_wires_git_bin_and_python_for_kgate_test(self):
+        """`kgate test` wires scripts/ci-offline/git-bin on PATH (wrapping git only) and scripts/ci-offline/python on PYTHONPATH."""
         repo = Path(tempfile.mkdtemp(prefix="kt-ci-offline-")).resolve()
         self.addCleanup(shutil.rmtree, repo, True)
-        shutil.copytree(Path(__file__).resolve().parents[2] / "scripts/ci-offline", repo / "scripts/ci-offline")
+        shutil.copytree(Path(__file__).resolve().parents[2] / "scripts/ci-offline", repo / "scripts/ci-offline", symlinks=True)
         clean_path = os.pathsep.join(
             p for p in os.environ.get("PATH", "").split(os.pathsep)
-            if not p.rstrip("/").endswith("scripts/ci-offline")
+            if not p.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin"))
         )
         env = K.ci_offline_env(str(repo), {"PATH": clean_path, "HOME": str(repo)})
-        self.assertEqual(env["PATH"].split(os.pathsep)[0], str(repo / "scripts/ci-offline"))
+        self.assertEqual(env["PATH"].split(os.pathsep)[0], str(repo / "scripts/ci-offline/git-bin"))
+        self.assertIn(str(repo / "scripts/ci-offline/python"), env["PYTHONPATH"].split(os.pathsep))
         self.assertTrue(env.get("CI_OFFLINE_REAL_GIT") and not env["CI_OFFLINE_REAL_GIT"].endswith("scripts/ci-offline/git"))
+        self.assertFalse((repo / "scripts/ci-offline/git-bin/chezmoi").exists())
         maint = subprocess.check_output(
             ["git", "config", "--get", "--type=bool", "maintenance.auto"],
             env={**env, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"},
             text=True,
         ).strip()
         self.assertEqual(maint, "false")
-        # A repo without scripts/ci-offline/git keeps the caller's environment untouched.
+        # A repo without scripts/ci-offline keeps the caller's environment untouched.
         plain = Path(tempfile.mkdtemp(prefix="kt-plain-")).resolve()
         self.addCleanup(shutil.rmtree, plain, True)
         base = {"PATH": clean_path}
         self.assertEqual(K.ci_offline_env(str(plain), base), base)
 
-    def test_ci_offline_flag_is_emitted_only_for_test_commands_not_plain_cluster_commands(self):
-        """Test commands (`kgate test` and `kgate -- python3 -m unittest ...`) get CI_OFFLINE=1; non-test `kgate -- git/chezmoi` commands do not."""
+    def test_plain_cluster_commands_keep_path_untouched_while_python_tests_activate_quiet_git(self):
+        """Non-test `kgate -- CMD` jobs do not get CI_OFFLINE=1 or a modified PATH; PYTHONPATH activates quiet git only when unittest/pytest loads."""
         base_job = {"id": "j1", "root": "/r", "cwd": "/r", "tree": "abc", "head": "def", "tools": {}, "argv": ["git", "status"]}
-        plain_sh = K.job_sh(base_job)
-        self.assertNotIn("CI_OFFLINE=1", plain_sh)
-        test_sh = K.job_sh({**base_job, "ci_offline": True})
-        self.assertIn("CI_OFFLINE=1\n", test_sh)
+        self.assertNotIn("CI_OFFLINE=1", K.job_sh(base_job))
+        self.assertIn("CI_OFFLINE=1\n", K.job_sh({**base_job, "ci_offline": True}))
         self.assertIn('[ "${CI_OFFLINE:-0}" = 1 ]', K.POD_SH)
-        for cmd in (
-            ["python3", "-m", "unittest", "discover", "-s", "tests/check-proof-shape"],
-            ["sh", "-c", "python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank"],
-            ["sh", ".no-skip-cmd/node1.sh"],
-            ["scripts/ci-suite", "tests/profiles"],
-            ["node", "--experimental-strip-types", "--test", "foo.test.ts"],
-            ["bun", "test", "foo.test.ts"],
-            ["python3", "tests/check-proof-shape/test_calibration.py"],
-        ):
-            self.assertTrue(K.is_test_command(cmd), f"expected test command: {cmd}")
-        for cmd in (
-            ["git", "config", "--show-origin", "--list"],
-            ["git", "status"],
-            ["chezmoi", "managed"],
-            ["sh", "-c", "git config --list"],
-            ["python3", "scripts/rules.py", "check"],
-        ):
-            self.assertFalse(K.is_test_command(cmd), f"expected non-test command: {cmd}")
+
+        repo = Path(__file__).resolve().parents[2]
+        clean_path = os.pathsep.join(
+            p for p in os.environ.get("PATH", "").split(os.pathsep)
+            if not p.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin"))
+        )
+        plain_env = K.ci_offline_python_env(str(repo), {"PATH": clean_path, "HOME": str(repo)})
+        self.assertEqual(plain_env["PATH"], clean_path)
+        self.assertNotIn("GIT_CONFIG_SYSTEM", plain_env)
+        # Non-test shell command mentioning pytest still sees ordinary git, not the wrapper.
+        which_git = subprocess.check_output(
+            ["sh", "-c", "command -v pytest >/dev/null 2>&1 || true; command -v git"],
+            cwd=repo,
+            env=plain_env,
+            text=True,
+        ).strip()
+        self.assertNotIn("scripts/ci-offline", which_git)
 
 
 class WorkProfile(unittest.TestCase):
