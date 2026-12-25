@@ -30,6 +30,7 @@ HAS_CASE = re.compile(r"Has a case: \S.*")
 GIVEN = "Given to:"
 SEEN = re.compile(r"Seen again(?: \((\d{1,4})\))?:")
 DONE = "What the owner now has, checked against their words:"      # plane-item writes this comment when it finishes an item; `show` gives no other date for that
+SIGNED = "Closed by the owner:"
 DECIDES = "The owner decides whether this goes on."
 
 
@@ -54,7 +55,7 @@ def call(cmd):
 
 
 def read_board(key, ask=call, pause=time.sleep, clock=time.monotonic):
-    """-> [(child, its comments, or None when they could not be read)] without the cancelled ones, open ones first, then the newest finished ones, and what went wrong. Raises Unread when the parent cannot be read."""
+    """-> [(child, its comments, or None when they could not be read)] open ones first, then the newest closed ones, and what went wrong. Raises Unread when the parent cannot be read."""
     pauses, hung, faults, stop = PAUSES, False, [], clock() + BOARD_SECONDS
 
     def show(*args):
@@ -70,12 +71,12 @@ def read_board(key, ask=call, pause=time.sleep, clock=time.monotonic):
 
     parent = show(key, "--no-comments")
     try:
-        children = [{k: c[k] for k in ("key", "title", "group")} for c in parent["children"] if c["group"] != "cancelled"]
+        children = [{k: c[k] for k in ("key", "title", "group")} for c in parent["children"]]
     except (TypeError, KeyError) as e:
         raise Unread("plane-item printed something else than an item") from e
     out = []
     number = lambda c: int(c["key"].rsplit("-", 1)[1])  # noqa: E731
-    for child in sorted(children, key=lambda c: (1, -number(c)) if c["group"] == "completed" else (0, number(c))):
+    for child in sorted(children, key=lambda c: (1, -number(c)) if c["group"] in ("completed", "cancelled") else (0, number(c))):
         comments = None
         if not hung and clock() > stop:
             faults.append("the board took longer than %d seconds" % BOARD_SECONDS)
@@ -106,12 +107,12 @@ def read_cases(where, now, lines=pw.file_lines):
 
 # ---------- the board (pure) ----------
 
-Failure = namedtuple("Failure", "key title group how harm seen case given done low bad")
-# how: (kind, rule), or None. seen: the times of `Seen again:`, a time stands as often as its comment says. case: when the newest case was named. given: when it was last given to an agent. done: when it was last finished. low: its count in that week. bad: lines and comments that could not be read; None: the item itself
+Failure = namedtuple("Failure", "key title group how harm seen case given done low signed bad")
+# how: (kind, rule), or None. seen: the times of `Seen again:`, a time stands as often as its comment says. case: when the newest case was named. given: when it was last given to an agent. done: when it was last finished. low: its count in that week. signed: the owner closed it. bad: lines and comments that could not be read; None: the item itself
 
 
 def pick_failure(child, comments):
-    how, harm, seen, case, given, done, low, bad, odd, rows = None, False, [], None, None, None, 0, 0, 0, []
+    how, harm, seen, case, given, done, low, signed, bad, odd, rows = None, False, [], None, None, None, 0, False, 0, 0, []
     for c in comments or ():
         try:
             rows.append((pw.when(c["created_at"]), c["text"].strip()))
@@ -131,7 +132,8 @@ def pick_failure(child, comments):
             case = t if HAS_CASE.fullmatch(line) else case
             m = FINISHED_AT.fullmatch(line)
             low = int(m[1]) if m else low
-    return Failure(child["key"], str(child["title"]), child["group"], how, harm, seen, case, given, done, low, None if comments is None else bad + odd)
+            signed |= line.startswith(SIGNED)
+    return Failure(child["key"], str(child["title"]), child["group"], how, harm, seen, case, given, done, low, signed, None if comments is None else bad + odd)
 
 
 def tally(f, logs, rails, name, w):
@@ -174,6 +176,8 @@ def in_work(f, this, before, now):
 def board(items, logs, wins, now):
     """items: as read_board() gives them."""
     failures = [pick_failure(*item) for item in items]
+    # Cancelling closes no counted failure: only the owner does (plane-item --signed-off). One that was cancelled in another way stands here as one that nobody has.
+    failures = [f if f.group != "cancelled" else f._replace(group="unstarted") for f in failures if f.group != "cancelled" or f.how and not f.signed]
     since = {f.done: (max(f.done, wins["this"][0]), now + timedelta(seconds=1)) for f in failures if f.done and f.group == "completed"}
     windows = {**wins, **{("given", f.given): (f.given - pw.WEEK, f.given) for f in failures if f.given}, **{("done", t): w for t, w in since.items()}}
     kinds = {id(logs["guard"]): "guard", id(logs["models"]): "agent-check"}
