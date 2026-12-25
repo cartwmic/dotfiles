@@ -33,6 +33,7 @@ EXPECTED_FILES = (
     "decision.ts",
     "land.ts",
     "review.ts",
+    "agent-cases.ts",
     "coordinator-clear.ts",
 )
 
@@ -412,6 +413,8 @@ process.env.STEWARD_SKILLS_DIR = skillsDir;
 const mistakesMode = path.join(tmpRoot, 'mistakes.mode');
 fs.writeFileSync(mistakesMode, 'url');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('mistakes-report', `m=$(cat '${mistakesMode}')\ncase "$m" in url) echo "building"; echo "https://shartifacts.example/a/mistakes-1";; nourl) echo "done";; fail) echo "report broke" >&2; exit 1;; esac`);
+fs.mkdirSync(path.join(os.homedir(), '.local/share/chezmoi'), { recursive: true }); // where the Monday job starts the cases
+process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases', 'exit 0');
 const setMistakes = (m) => fs.writeFileSync(mistakesMode, m);
 // `t3-link-renew --json` as link-renew-daily runs it: the mode file holds its stdout (or \`exit:N\`: no output, that exit code).
 const linkMode = path.join(tmpRoot, 'link-mode');
@@ -1525,6 +1528,7 @@ loadScenarioTs(path.join(wfDir, 'vouch.ts'));
 loadScenarioTs(path.join(wfDir, 'decision.ts'));
 loadScenarioTs(path.join(wfDir, 'land.ts'));
 loadScenarioTs(path.join(wfDir, 'review.ts'));
+loadScenarioTs(path.join(wfDir, 'agent-cases.ts'));
 // coordinator-clear reads its retry and poll delays when it loads (5 minutes and 5 seconds in the workflow). Zero here, so its loops run at once in the tests.
 process.env.COORDINATOR_CLEAR_RETRY_MS = '0';
 process.env.COORDINATOR_CLEAR_VERIFY_POLL_MS = '0';

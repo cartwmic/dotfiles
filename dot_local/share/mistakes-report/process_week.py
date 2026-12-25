@@ -83,7 +83,7 @@ REPAIR = "caused-by/after-merge"                                    # what a mer
 LANDED = {"land/load": (*STEP, "started"), "land/flag": (*STEP, "checked", "abstain"), "land/review": (*STEP, "written", "cache-miss", "reused"), "land/adjudication": STEP,
           "land/compose": (*STEP, "tested"), "land/merge": (*STEP, "sending"), "land/cleanup": (*STEP, "deleted", "failed"), "land/land": STEP, "land/after-merge": STEP,
           "land/result": ("merged", "refused"), "owner-override/result": ("approved",), "flag-ruling/review": ("confirmed-new", "duplicate", "dismissed"),
-          "review/load": STEP, "review/hint": (*STEP, "checked", "abstain"), "review/review": (*STEP, "recorded", "incomplete", "unchanged"), "review/finish": STEP, "review/circles": (*STEP, "progress", "churn", "uncertain"),
+          "review/load": STEP, "review/hint": (*STEP, "checked", "abstain"), "review/review": (*STEP, "recorded", "incomplete", "unchanged"), "review/finish": STEP, "review/agent-cases": (*STEP, "started", "nothing"), "review/circles": (*STEP, "progress", "churn", "uncertain"),
           "review/result": ("reviewed", "incomplete", "refused", "failed", "cancelled"), REPAIR: ("fault", "not-recent", "missing")}
 HINTS = (("land/flag", "checked"), ("review/hint", "checked"))       # the rows in which the flagger answered
 
