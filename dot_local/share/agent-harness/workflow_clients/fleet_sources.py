@@ -452,12 +452,12 @@ def _thread_dict(thread_id, title, updated_at, payload, workspace_root, status, 
 LAND_INTENT = re.compile(r"land-intent-([0-9a-f]{64})")
 
 
-def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_ids=frozenset(), until=None, connect=connect_ro):
+def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator_id=None, steward_ids=frozenset(), until=None, connect=connect_ro):
     """Read leads, runs and answered decisions from statev2.sqlite in read-only mode.
 
-    Closed leads and ended decisions are those with cutoff <= time < until; without `until` there is no upper bound.
+    Ended decisions start at cutoff, closed leads at closed_since or cutoff. Both exclude until.
     `approved_intents` holds the sha256 of every request whose card ended with "approve", whenever that was.
-    `last_messages` holds the last message of each open lead.
+    `last_messages` holds the last message of each returned lead.
     An ended decision holds in `asked` what it was opened with: the question, its recommendation, choices and links, and the thread that asked.
     `unreadable_thread_ids` lists every live thread whose data could not be decoded, for the log; they are in no other list.
     `threads_error` is one short line about them, or None.
@@ -482,10 +482,10 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
             LEFT JOIN projection_projects p ON p.project_id = t.project_id
             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
         """
-        cutoff_iso = cutoff.astimezone(timezone.utc).isoformat()
+        closed_since = closed_since or cutoff
         unsettled_rows = con.execute(f"{thread_query} AND ({settled_at}) IS NULL").fetchall()
         settled_rows = con.execute(
-            f"{thread_query} AND julianday({settled_at}) >= julianday(?) ORDER BY julianday({settled_at}) DESC", (cutoff_iso,)
+            f"{thread_query} AND julianday({settled_at}) >= julianday(?) ORDER BY julianday({settled_at}) DESC", (closed_since.isoformat(),)
         ).fetchall()
         unreadable = set(_unreadable_thread_ids(con))
 
@@ -505,17 +505,19 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         threads = leads(unsettled_rows, True)
         # SQLite's dates stop at milliseconds: filter again on the exact time.
         closed_leads = [t for t in leads(settled_rows, False)
-                        if (dt := parse_time(t["settledAt"])) is not None and in_window(dt, cutoff, until)]
+                        if (dt := parse_time(t["settledAt"])) is not None and in_window(dt, closed_since, until)]
 
         active_runs = [
-            {"runId": rid, "workflow": wf, "title": title or rid, "status": status, "detail": detail, "startedAt": started_at}
-            for rid, wf, title, status, detail, started_at in con.execute(
+            {"runId": rid, "workflow": wf, "title": title or rid, "status": status, "detail": detail, "startedAt": started_at,
+             "repo": request.get("repo"), "prs": request.get("prs") or [request.get("pr")]}
+            for rid, wf, title, status, detail, started_at, raw in con.execute(
                 """
-                SELECT run_id, workflow, title, status, detail, started_at
+                SELECT run_id, workflow, title, status, detail, started_at, input_json
                 FROM workflow_runs
                 WHERE status IN ('running', 'waiting', 'paused') AND ended_at IS NULL
                 ORDER BY started_at DESC
                 """)
+            for request in (json_object(raw),)
         ]
         decisions_ended, approved_intents = [], set()
         for rid, title, status, input_json, result_json, ended_at in con.execute(
@@ -536,7 +538,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 decisions_ended.append({"runId": rid, "title": title or rid, "status": status, "key": key, "outcome": outcome,
                                         "choice": choice, "endedAt": ended_at, "asked": json_object(input_json)})
 
-        last_messages = {thread["threadId"]: _last_message_text(con, thread["threadId"]) for thread in threads}
+        last_messages = {thread["threadId"]: _last_message_text(con, thread["threadId"]) for thread in threads + closed_leads}
 
         unreadable_ids = sorted(unreadable)
         return {

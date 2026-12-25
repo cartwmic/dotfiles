@@ -474,11 +474,11 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(second["threads"], [])
         self.assertEqual([t["threadId"] for t in second["closed_leads"]], ["lead"])
 
-    def test_the_last_words_are_read_for_every_open_lead_however_old_and_for_no_closed_one(self):
+    def test_last_words_cover_open_leads_and_recent_closures(self):
         db = fs.read_threads_db(self.db, NOW)
-        self.assertEqual(set(db["last_messages"]), {t["threadId"] for t in db["threads"]})
+        self.assertEqual(set(db["last_messages"]), {t["threadId"] for t in db["threads"] + db["closed_leads"]})
         self.assertEqual((db["last_messages"]["mcp:run-lead"], db["last_messages"]["mcp:parked-lead"]), ("Waiting on run.", "Parked."))
-        self.assertNotIn("mcp:closed-lead", db["last_messages"])
+        self.assertEqual(db["last_messages"]["mcp:closed-lead"], "Done.")
 
     def test_an_ended_question_keeps_what_it_was_opened_with(self):
         decision, = fs.read_threads_db(self.db, NOW)["decisions_ended"]

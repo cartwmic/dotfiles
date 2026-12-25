@@ -183,9 +183,11 @@ def link(label, url):
 
 
 def run_name(run):
-    title = str(run.get("title") or run.get("runId") or "")
-    workflow = str(run.get("workflow") or "")
-    return title[len(workflow) + 1 :] if workflow and title.startswith(workflow + " ") else title
+    repo, numbers = run.get("repo"), run.get("prs")
+    name = run["title"]
+    if isinstance(repo, str) and isinstance(numbers, list) and numbers and all(isinstance(n, int) for n in numbers):
+        name = " ".join([run["workflow"], repo, *("#%s" % n for n in numbers)])
+    return flat("%s %s %s" % (name, run["status"], run.get("detail") or ""))
 
 
 def parse_open_items(raw):
@@ -529,15 +531,16 @@ def sort_opened(opened, approved, request_line, now):
 
 
 def sort_threads(db):
-    out = {"working": [], "held": [], "idle": []}
-    for thread in db["threads"]:
+    out = {"working": [], "held": [], "idle": [], "closed": []}
+    for thread in db["threads"] + db["closed_leads"]:
         item = link(thread["title"], thread["link"])
         message = db["last_messages"].get(thread["threadId"], "").strip()
-        reasons = re.findall(r"^Idle:[ \t]*(.+)$", message, re.M)
-        key = "working" if not fs.is_idle_thread(thread) else "held" if reasons else "idle"
-        detail = reasons[-1] if key == "held" else message.rpartition("\n")[2]
-        if key == "idle" and thread["status"] != "completed":
-            detail = thread["status"] + " " + detail
+        key, detail = "working", message.rpartition("\n")[2]
+        if thread.get("settledAt"):
+            key, detail = "closed", clock(fs.parse_time(thread["settledAt"])) + " " + detail
+        elif fs.is_idle_thread(thread):
+            reasons = re.findall(r"^Idle:[ \t]*(.+)$", message, re.M)
+            key, detail = ("held", reasons[-1]) if reasons else ("idle", flat(thread["status"] + " " + detail))
         out[key].append(item + (": " + detail if detail else ""))
     return out
 
@@ -553,19 +556,17 @@ def stuck_lines(rows, ready, now):
     """What is stuck, one line per kind; a pull request that does not move has a line of its own."""
     out = []
 
-    def add(things, items, one, more):
-        if things:
-            out.append({"text": one if len(things) == 1 else more % len(things), "n": len(things), "items": items})
-
-    stuck = [row for row in rows if row["section"] == "stuck"]
-    agents = [r for r in stuck if r["kind"] == "gate"]
-    age = oldest(map(entry_ts, agents), now)
-    add(agents, [row_item(r, now) for r in agents], "One agent has not answered%s." % (" for " + age if age else ""),
-        "%%d questions wait for an agent%s." % (", the first for " + age if age else ""))
-    paused = [r for r in stuck if r["kind"] == "paused"]
-    age = oldest(map(entry_ts, paused), now)
-    add(paused, [row_item(r, now) for r in paused], "One paused job still waits%s." % (" after " + age if age else ""),
-        "%%d paused jobs still wait%s." % (", the first after " + age if age else ""))
+    for kind, one, many, preposition in (
+        ("gate", "One agent has not answered", "%d questions wait for an agent", " for "),
+        ("paused", "One paused job still waits", "%d paused jobs still wait", " after "),
+    ):
+        waiting = [r for r in rows if r["section"] == "stuck" and r["kind"] == kind]
+        if waiting:
+            n, age = len(waiting), oldest(map(entry_ts, waiting), now)
+            text = one if n == 1 else many % n
+            if age:
+                text += ("" if n == 1 else ", the first") + preposition + age
+            out.append({"text": text + ".", "n": n, "items": [row_item(r, now) for r in waiting]})
     return out + ready
 
 
@@ -612,8 +613,8 @@ def gather_view(data, now):
             group("working", "thread working", "threads working", threads["working"]),
             group("idle", "idle thread", "idle threads", threads["idle"]),
             group("held", "thread waiting on purpose", "threads waiting on purpose", threads["held"]),
-            group("closed", "thread closed", "threads closed", [link(t["title"], t["link"]) + " " + clock(fs.parse_time(t["settledAt"])) for t in db["closed_leads"]]),
-            group("jobs", "job running now", "jobs running now", [flat(run["title"] or run["workflow"]) for run in jobs]),
+            group("closed", "thread closed", "threads closed", threads["closed"]),
+            group("jobs", "active job", "active jobs", [run_name(run) for run in jobs]),
             group("waiting", "agent or paused job waiting, not yet late", "agents and paused jobs waiting, not yet late",
                   [row_item(row, now) for row in rows if row["section"] == "waiting"]),
             group("answered", "question or request closed", "questions and requests closed", [answered_item(d) for d in answered]),
@@ -884,7 +885,7 @@ NO_DB = {"threads": [], "closed_leads": [], "active_runs": [], "decisions_ended"
          "threads_error": None, "elapsed_ms": None}
 
 
-def read_t3(now, errors):
+def read_t3(now, errors, closed_since=None):
     """T3's leads, runs and decisions. What could not be read goes into `errors`."""
     coordinator_id, coordinator_error = fs.coordinator_thread_id(state_dir())
     steward_ids, stewards_error = fs.load_steward_ids(state_dir())
@@ -893,7 +894,7 @@ def read_t3(now, errors):
     cutoff, until = last_day(now)
     try:
         db = fs.read_threads_db(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), now, cutoff,
-                                coordinator_id=coordinator_id or None, steward_ids=steward_ids, until=until)
+                                coordinator_id=coordinator_id or None, steward_ids=steward_ids, until=until, closed_since=closed_since)
     except Exception as error:  # a missing file, a locked or changed database: all mean the same to the reader
         errors["threads"] = "statev2.sqlite: %s" % one_line(error, 200)
         return NO_DB
@@ -926,7 +927,7 @@ def gather(now, merged_since=None):
         entries = pool.submit(read_entries)
         merged = pool.submit(prs, "merged", "--merged", "--merged-at", ">=" + since, "--json", "number,title,repository,body,closedAt")
         opened = pool.submit(prs, "opened", "--state", "open", "--archived=false", "--json", "number,title,repository,body,isDraft,updatedAt")
-        db = pool.submit(read_t3, now, errors)
+        db = pool.submit(read_t3, now, errors, merged_since)
     read = entries.result()
     if read["entries"] is None:
         errors["open_items"] = read["json_error"]
@@ -1429,12 +1430,12 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--more", nargs="*", metavar="NAME", help="screen two; with a name or a number of the shown check-in, all of that")
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
-    mode.add_argument("--catch-up", dest="material", action="store_const", const="catch-up", help="live work, recent chat and numbered questions")
-    mode.add_argument("--status", dest="material", action="store_const", const="status", help="same material without changing the numbered inbox")
-    mode.add_argument("--gate-measures", action="store_true", help="the live counts about gates and cards")
-    mode.add_argument("--allowances", action="store_true", help="the last hourly allowance reading: headroom, burn rate and reset time")
+    mode.add_argument("--catch-up", dest="mode", action="store_const", const="catch-up", help="live work, recent chat and numbered questions")
+    mode.add_argument("--status", dest="mode", action="store_const", const="status", help="same material without changing the numbered inbox")
+    mode.add_argument("--gate-measures", dest="mode", action="store_const", const="gate-measures", help="the live counts about gates and cards")
+    mode.add_argument("--allowances", dest="mode", action="store_const", const="allowances", help="the last hourly allowance reading: headroom, burn rate and reset time")
     args = parser.parse_args(argv)
-    row["action"] = "allowances" if args.allowances else "gate-measures" if args.gate_measures else "item" if args.item is not None else "more" if args.more is not None else args.material or "check-in"
+    row["action"] = "item" if args.item is not None else "more" if args.more is not None else args.mode or "check-in"
     try:
         if fs is None:
             raise Failure("could not load fleet_sources: %s" % SOURCE_ERROR)
@@ -1443,15 +1444,12 @@ def main(argv=None):
         now = fs.parse_time(fixed) if fixed else datetime.now(timezone.utc)
         if now is None:
             raise Failure("invalid FLEET_VIEW_NOW")
-        if args.allowances:
-            return finish(allowances_view(now, row))
-        if args.gate_measures:
-            return finish(gate_measures(now, row))
         if args.item is not None:
             return finish(item(now, row, args.item))
-        if args.material:
-            return finish(catch_up(now, row))
-        return finish(more(now, row, args.more) if args.more is not None else check_in(now, row))
+        if args.more is not None:
+            return finish(more(now, row, args.more))
+        handler = {None: check_in, "status": catch_up, "catch-up": catch_up, "allowances": allowances_view, "gate-measures": gate_measures}
+        return finish(handler[args.mode](now, row))
     except Failure as error:
         print("fleet-view: %s" % error, file=sys.stderr)
         return finish(1, outcome="failed", error=str(error)[:300])

@@ -549,7 +549,7 @@ Not shown: 12, 3 with no plain description. Say “more”.
     def test_naming_a_line_or_a_number_shows_all_of_it(self):
         self.busy_day()
         self.view()
-        self.assertEqual(self.view("--more", "closed"), "**1 thread closed**\n- [Fence lead](t3-thread://v2/env-test/mcp:lead-done) 8 December 10:00\n")
+        self.assertEqual(self.view("--more", "closed"), "**1 thread closed**\n- [Fence lead](t3-thread://v2/env-test/mcp:lead-done): 8 December 10:00 Done.\n")
         self.assertIn("- [Pond lead](t3-thread://v2/env-test/mcp:lead-c): waits for fish\n", self.view("--more", "waiting", "on", "purpose"))
         self.assertEqual(self.view("--more", "stuck").count("\n- "), 2)
         self.assertEqual(self.view("--more", "3"), "**3. Request, 2 hours old**\n1. The beds are watered at seven.\n\nNot included:\n- No new pipes.\n\n"
@@ -728,8 +728,9 @@ class CatchUp(FleetCase):
 
     def test_status_material_includes_work_changes_finishes_and_waits(self):
         self.say("19:59", "so whats currently in flight?", "owner")
-        self.add_run("active", "review", "roof", status="running")
-        self.add_run("parked", "change", "sprinkler", status="paused")
+        self.add_run("active", "review", "opaque", status="waiting", detail="agent proof", asked={"repo": "someone/garden", "pr": 1})
+        self.add_run("batch", "land", "opaque", status="running", detail="tests", asked={"repo": "someone/garden", "prs": [2, 3]})
+        self.add_run("parked", "change", "sprinkler", status="paused", detail="no water")
         self.add_thread("mcp:done", "Survey", "Measured.", settled_at=hours_ago(1))
         self.oi["json"]["stdout"] = json.dumps([gate_entry("agent", "ask", "Which hose?", mover="agent", asked=hours_ago(8))])
         self.add_thread("mcp:garden", "Garden", "Digging.\nPlanting next.", run_status="running")
@@ -739,7 +740,8 @@ class CatchUp(FleetCase):
         self.gh["opened"]["stdout"] = json.dumps([open_pr(1, "Repair roof"), open_pr(2, "Paint fence", draft=False)])
         self.gh["merged"]["stdout"] = json.dumps([merged_pr(3, "Replace gate")])
         text = self.material()
-        for words in ("Survey", "sprinkler", "Which hose?", "review roof", "Garden", "Planting next.", "waiting for rain", "Shed", "until spring", "Repair roof", "Paint fence", "Replace gate", "New hose."):
+        for words in ("Measured.", "sprinkler paused no water", "Which hose?", "review someone/garden #1 waiting agent proof",
+                      "land someone/garden #2 #3 running tests", "Garden", "Planting next.", "waiting for rain", "Shed", "until spring", "Repair roof", "Paint fence", "Replace gate", "New hose."):
             self.assertIn(words, text)
         self.assertNotIn("Private notes.", text)
         self.assertNotIn("Digging.", text)
@@ -938,12 +940,16 @@ The owner, 8 December 19:59:
     def test_merged_changes_go_back_to_the_last_message_also_past_a_day(self):
         add_message(self.con, "thread-main", "m-old", "user", "2026-12-06T09:00:00.000Z", "Good night.", "user")
         self.say("19:59", "catch me up", "owner")
+        self.add_thread("survey", "Survey", "First line.\nThe pond is dry.", settled_at=hours_ago(50))
+        self.add_thread("old", "Old survey", "Outside window.", settled_at=hours_ago(80))
         self.gh["merged"]["stdout"] = json.dumps([
             merged_pr(1, body="New for you: The gate closes by itself.", hours=50), merged_pr(2, body="New for you: nothing new"), merged_pr(3, title="Oil the hinge"),
             merged_pr(4, title="Land #3", hours=1), merged_pr(5, body="New for you: Too old.", hours=80)])
         text = self.material()
         self.assertIn("--merged-at >=2026-12-06T09:00:00Z", "\n".join(self.calls("gh")))
-        merged = text.split("# Merged since then")[1]
+        self.assertIn("The pond is dry.", text)
+        self.assertNotIn("Outside window.", text)
+        merged = text.split("# Merged since then")[1].split("# Open changes")[0]
         self.assertIn("- The gate closes by itself. (", merged)
         self.assertIn("- Does not say what is new: Oil the hinge (", merged)
         self.assertEqual(merged.count("\n- "), 2)
