@@ -58,7 +58,7 @@ def write_exec(path, text):
     path.chmod(0o755)
 
 
-_PROTO = []
+_PROTO_MAP = {}
 
 
 def _needed_templates(seed):
@@ -77,7 +77,7 @@ def _needed_templates(seed):
     return sorted(needed)
 
 
-def _build_prototype(base, final):
+def _build_prototype(base, final, full=False):
     (base / "gitconfig").write_text("")
     env = dict(os.environ, GIT_CONFIG_GLOBAL=str(base / "gitconfig"), GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com", GIT_TERMINAL_PROMPT="0")
@@ -92,7 +92,7 @@ def _build_prototype(base, final):
     shutil.copy(DOTFILES / "dot_local/user_scripts/executable_instances_reconcile.sh", seed / "dot_local/user_scripts/")
     shutil.copy(DOTFILES / "run_after_75_instances_reconcile.sh.tmpl", seed)
     shutil.copy(DOTFILES / ".chezmoiignore", seed)
-    if old_suite.OLD:
+    if full or old_suite.OLD:
         shutil.copytree(DOTFILES / ".chezmoitemplates", seed / ".chezmoitemplates")
         # The seat policy the seat templates (.chezmoitemplates/fleet_seat, pi_settings_desired) `include` by this source path: without it they fail to render on work-mac.
         (seed / "dot_local/share/agent-harness/seats").mkdir(parents=True)
@@ -119,24 +119,28 @@ def _build_prototype(base, final):
         cfg.write_text(cfg.read_text().replace(str(base / "remote.git"), str(final / "remote.git")))
 
 
-def prototype():
+def prototype(full=False):
     """Build the seed repository, its bare remote and a clone of it once (shared across processes via DOTFILES_TEST_SOURCE_DIR when set); every test copies them (see make_source)."""
-    if _PROTO:
-        return _PROTO[0]
+    use_full = bool(full or old_suite.OLD)
+    if use_full in _PROTO_MAP:
+        return _PROTO_MAP[use_full]
     shared = source_tree.shared_root()
     if shared is not None and not old_suite.OLD:
         key = hashlib.sha256(os.path.realpath(str(DOTFILES)).encode()).hexdigest()[:16]
-        base = source_tree.build_once(Path(os.path.realpath(str(shared))) / ("wmi-proto-" + key), _build_prototype)
+        prefix = "wmi-proto-full-" if use_full else "wmi-proto-"
+        base = source_tree.build_once(Path(os.path.realpath(str(shared))) / (prefix + key), lambda part, final: _build_prototype(part, final, full=use_full))
     else:
         base = Path(os.path.realpath(tempfile.mkdtemp(prefix="wmi-proto.")))
         atexit.register(shutil.rmtree, base, True)
-        _build_prototype(base, base)
-    _PROTO.append(base)
+        _build_prototype(base, base, full=use_full)
+    _PROTO_MAP[use_full] = base
     return base
 
 
 @unittest.skipUnless(sys.platform == "darwin" and REAL_CHEZMOI and shutil.which("git"), "needs macOS, chezmoi and git")
 class WorkMacTestCase(unittest.TestCase):
+    full_seed = False
+
     def setUp(self):
         self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix="wmi.")))
         self.addCleanup(shutil.rmtree, self.base, True)
@@ -173,7 +177,7 @@ class WorkMacTestCase(unittest.TestCase):
     def make_source(self):
         """The dotfiles source (a clone of a bare remote that holds one seed commit). Built once per process, then copied for each test: the copy
         is byte for byte what `git init`, `add`, `commit`, `push` and `clone` made, and costs a file copy instead of seven git processes."""
-        proto = prototype()
+        proto = prototype(full=self.full_seed)
         shutil.copytree(proto / "remote.git", self.remote, symlinks=True)
         self.source.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(proto / "source", self.source, symlinks=True)
@@ -305,6 +309,8 @@ class WorkMacTestCase(unittest.TestCase):
 
 
 class SeedTests(WorkMacTestCase):
+    full_seed = True
+
     def render(self, template):
         cfg = self.base / "render-config.json"
         cfg.write_text("{}")
