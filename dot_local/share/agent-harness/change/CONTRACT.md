@@ -45,12 +45,13 @@ without the field.
 A request with `design: reviewed <id>` asks the owner to approve a plan, so
 `--ask` also needs `planRecord`: the path of a plan record, from the intent
 file's folder, that `plan-record check` passes. Without one that passes, no
-card opens. The card shows what the record says: what became of each owner
-message, what the plan deletes and what it leaves out. The field is not
-hashed, so it changes no intent that is already approved, and only `--ask`
-reads it. The same request text always gets the same card, so `--ask` with a
-corrected record is refused while the card with the older one is open. The
-message says how to withdraw that card and ask again.
+card opens. The checked record is published to shartifacts and attached to the
+card as a `Plan record` link, leaving only the short advice in
+`recommendation`. The field is not hashed, so it changes no intent that is
+already approved, and only `--ask` reads it. The same request text always gets
+the same card, so `--ask` with a corrected record is refused while the card
+with the older one is open. The message says how to withdraw that card and ask
+again.
 
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
 rewrites the owner's words. The card shows the exact record, and the
@@ -382,10 +383,11 @@ happens in two rare cases:
 1. Load pins open, same-repository PRs targeting main. Each must still have
    the head it had when `land` was started. It then takes the PRs and checks their
    hashes, approvals and protected paths. A match in `shared_paths` raises
-   the bar to shared. A declared `spend`, `protected-paths` or `one-way-door`
+   the bar to shared. A declared `spend` or `one-way-door`
    needs an owner decision for the intent, PR and exact head. `work-machine`
-   needs none: the owner's yes to the request covers it, and a merge puts
-   nothing on the work computer. The owner's comments must be answered:
+   and `protected-paths` need none: the owner's yes to the request covers them
+   (merging puts nothing on the work computer, and review and tests already check
+   edits to safety-check files). The owner's comments must be answered:
    run `comment-sync check --pr OWNER/REPO#42 --from OWNER`, respond, then
    run `comment-sync ack --pr OWNER/REPO#42` and resolve the owner's
    threads. Comments from bots and other people do not block.
