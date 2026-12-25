@@ -555,6 +555,7 @@ python3 scripts/ci-par.py \
   tests/chromium-wrapper \
   tests/ci-main-status-gitea \
   tests/ci-install-tool \
+  tests/blood \
   tests/mise:test_install_rust.py \
   tests/mise:test_install_pi_mise_copy.py \
   tests/mise:test_setup_record_real_mise.py \
