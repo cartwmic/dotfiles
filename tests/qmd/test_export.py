@@ -1034,6 +1034,31 @@ class T3Test(Base):
         self.assertIn("claude-sessions: 1 written", f.run().stdout)
         self.assertIn("## ownerturn 2026-10-20T10:00:00.050Z", self.claude_out())
 
+    def test_incremental_message_changes_and_daily_sweep_match_a_clean_export(self):
+        f = self.f
+        f.cc([cc_user("plan the work", ts="2026-10-20T10:00:00.050Z")])
+        self.use([{"id": "T1", "title": "Fix", "claude": "cc1", "messages": [(ts_at(0), "plan the work", "agent")]}])
+        self.db_exec("CREATE TABLE orchestration_events (sequence INTEGER PRIMARY KEY, stream_id TEXT)")
+        self.db_exec("INSERT INTO orchestration_events VALUES (1, 'T1')")
+        f.run()
+        original = self.claude_out()
+        self.assertIn("## agentturn ", original)
+        self.assertIn("claude-sessions: 0 written, 1 unchanged", f.run().stdout)
+        # No change to either timestamp. The event identifies which digest to refresh.
+        self.db_exec("UPDATE orchestration_v2_projection_messages SET payload_json = ?",
+                     (json.dumps({"text": "plan the work", "createdBy": "user"}),))
+        self.db_exec("INSERT INTO orchestration_events VALUES (2, 'T1')")
+        f.run()
+        self.assertIn("## ownerturn ", self.claude_out())
+        self.db_exec("UPDATE orchestration_v2_projection_messages SET payload_json = ?",
+                     (json.dumps({"text": "plan the work", "createdBy": "agent"}),))
+        path = f.out / ".qmd-export-state.json"
+        state = json.loads(path.read_text())
+        state["t3_digests"]["full"] -= DAY
+        path.write_text(json.dumps(state))
+        f.run()
+        self.assertEqual(self.claude_out(), original)
+
     def test_removing_the_db_re_renders_without_t3_fields(self):
         f = self.f
         f.cc([cc_user("plan the work", ts="2026-10-20T10:00:00.050Z")])
