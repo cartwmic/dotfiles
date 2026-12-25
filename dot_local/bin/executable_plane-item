@@ -5,6 +5,7 @@ usage: plane-item add PROJECT --title TITLE (--words WORDS | --words -) --said R
        plane-item transition PROJECT-SEQ --state STATE [--group GROUP] [--owner-has TEXT] [--signed-off WORDS]
        plane-item exists PROJECT-SEQ
        plane-item show PROJECT-SEQ [--no-comments]
+       plane-item list PROJECT
        plane-item comment PROJECT-SEQ (--text TEXT | --text - | --text-file FILE)
 
 PROJECT-SEQ is the item's short id as Plane shows it (WORK-12: the project's identifier, a dash, the item's sequence number). STATE is the exact
@@ -24,6 +25,8 @@ refused until the newest page "Failures that repeat" has seen it fall since its 
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
 paragraphs, `http(s)://` links made clickable); `--text -` reads stdin and `--text-file` a file, so text that starts with `-` or is long never meets argv.
 
+`list` prints every item of the project, newest first, one line each: key, state, title and text, with a tab between them and " / " for a line break. It is for searching the board with one read. Exit as `show`.
+
 `exists` reads only: exit 0 and `KEY exists` when the project and the item are there; exit 1 when the project, the item or the key is missing or Plane could not be reached (the
 message says which; nothing is retried and nothing passes on an error). The pr-body-check Plane gate calls it.
 
@@ -35,10 +38,10 @@ Credentials: the 1Password item "Plane API token" (field credential) through ~/.
 Environment (the tests use these): PLANE_BASE_URL, PLANE_WORKSPACE_SLUG (default personal), PLANE_API_KEY (skips 1Password),
 PLANE_ITEM_OP_HELPER (another helper), PLANE_ITEM_LOG (another log file).
 Log: one JSON line per run in $XDG_STATE_HOME/agent-harness/plane-item.jsonl (default ~/.local/state/agent-harness/): time, command, item, state, outcome
-(`moved`, `unchanged`, `exists`, `shown`, `commented`, `added` or `failed`), duration in milliseconds and the error (for an HTTP refusal only the method, path and status, never what Plane sent
+(`moved`, `unchanged`, `exists`, `shown`, `listed`, `commented`, `added` or `failed`), duration in milliseconds and the error (for an HTTP refusal only the method, path and status, never what Plane sent
 back; that goes to stderr). Never the key or an item's text. A failure to write the log never changes the outcome.
 Exit 0 done (`exists`: the item is there), 1 Plane or the key could not be had or reached, or `exists` found no such item (nothing is retried), 2 bad arguments,
-3 (`show` only) no such project or item. The log never holds comment text, titles or the key: the command, the item, the state asked for and the outcome.
+3 (`show` and `list` only) no such project or item. The log never holds comment text, titles or the key: the command, the item, the state asked for and the outcome.
 """
 import argparse
 import html
@@ -442,6 +445,15 @@ def show(plane, item_ref, with_comments=True):
             "messages": messages, "off_t3": off_t3, "comments": comments}
 
 
+def board(plane, project):
+    """Every item of the project, newest first, one line each: key, state, title and text. For searching: one read instead of one for each item."""
+    project_id = plane.project(project)
+    states = {s.get("id"): s.get("name") for s in plane.states(project_id)}
+    for entry in sorted(plane.pages(project_id, "issues"), key=lambda e: -(e.get("sequence_id") or 0)):
+        yield "\t".join(" / ".join(str(part or "").split("\n")).replace("\t", " ") for part in (
+            "%s-%s" % (project.upper(), entry.get("sequence_id")), states.get(entry.get("state")), entry.get("name"), plain_text(entry.get("description_html"))))
+
+
 def comment(plane, item_ref, text):
     match = ITEM.fullmatch(item_ref)
     project_id = plane.project(match.group(1))
@@ -496,6 +508,8 @@ def parser():
     p = sub.add_parser("show", help="print the item's title, text, state, group and comments as JSON; exit 3 when the project or item is not there")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p.add_argument("--no-comments", action="store_true", help="leave the comments out (one fewer read)")
+    p = sub.add_parser("list", help="print every item of a project, newest first, one line each: key, state, title and text; exit 3 when the project is not there")
+    p.add_argument("item", metavar="project", help="the project's identifier, for example WORK")
     p = sub.add_parser("comment", help="add one comment to the item")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     source = p.add_mutually_exclusive_group(required=True)
@@ -508,14 +522,14 @@ def main(argv=None):
     args = parser().parse_args(argv)
     started, error, logged = time.monotonic(), None, None
     try:
+        if args.command in ("add", "list") and not re.fullmatch(PROJECT, args.item):
+            raise Usage("project must be an identifier such as WORK, not %r" % args.item)
         if args.command == "add":
-            if not re.fullmatch(PROJECT, args.item):
-                raise Usage("project must be an identifier such as WORK, not %r" % args.item)
             args.words = sys.stdin.read() if args.words == "-" else args.words
             args.said = normalize_said(args.said)
             if not all(text.strip() for text in (args.title, args.words, args.said, args.finished_when, args.who)):
                 raise Usage("the title, the words, where they were said, when it is finished and who does it must all say something")
-        elif not ITEM.fullmatch(args.item):
+        elif args.command != "list" and not ITEM.fullmatch(args.item):
             raise Usage("item must look like PROJECT-12 (the project's identifier, a dash, the sequence number), not %r" % args.item)
         if args.command == "transition" and not args.state.strip():
             raise Usage("--state must name a state")
@@ -526,6 +540,9 @@ def main(argv=None):
         elif args.command == "show":
             outcome = "shown"
             print(json.dumps(show(plane, args.item, not args.no_comments)))
+        elif args.command == "list":
+            outcome = "listed"
+            print("\n".join(board(plane, args.item)))
         elif args.command == "comment":
             text = read_text(args)
             if not text.strip():
@@ -543,7 +560,7 @@ def main(argv=None):
     except Usage as exc:
         error, code = str(exc), 2
     except NotFound as exc:
-        error, code = str(exc), 3 if args.command == "show" else 1
+        error, code = str(exc), 3 if args.command in ("show", "list") else 1
     except Failure as exc:
         error, code = str(exc), 1
         logged = exc.logged
