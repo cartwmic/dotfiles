@@ -297,6 +297,20 @@ def check_finished(item_ref, parts, owner_has):
         raise Failure("%s is not done until you say what the owner now has. Read their words in the item, check them against what is there, and add --owner-has TEXT" % item_ref, "no --owner-has")
 
 
+def really_moved(plane, project_id, item, state_id, comment_id):
+    """After an error, which can also be a lost answer: whether the item is finished all the same. If it is not, nothing may say so, because a second try would take the comment for an earlier finish."""
+    for pause in (0, 60):           # Plane answers 60 requests a minute
+        time.sleep(pause)
+        try:
+            if plane.item(project_id, item["sequence_id"]).get("state") == state_id:
+                return True
+            plane.delete_comment(project_id, item["id"], comment_id)
+            return False
+        except Failure:
+            pass
+    return False
+
+
 def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_off=None):
     """Moves the item; returns `moved` or `unchanged`."""
     match = ITEM.fullmatch(item_ref)
@@ -321,15 +335,8 @@ def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_o
     try:
         plane.set_state(project_id, item["id"], state["id"])
     except Failure:
-        if done:                  # the item is not finished, so nothing may say so: a second try would take the comment for an earlier finish
-            for pause in (0, 60):       # Plane answers 60 requests a minute
-                time.sleep(pause)
-                try:
-                    plane.delete_comment(project_id, item["id"], said["id"])
-                    break
-                except Failure:
-                    pass
-        raise
+        if not (done and really_moved(plane, project_id, item, state["id"], said["id"])):
+            raise
     return "moved"
 
 

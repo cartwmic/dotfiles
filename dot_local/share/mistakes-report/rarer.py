@@ -171,9 +171,9 @@ def in_work(f, this, before, now):
         return name + " is in work, and no “Given to:” line says since when.", None, "no date"
     n, was = this["value"], before["value"]
     live = f.case and f.case >= f.given
-    waited, known = live and now - f.case >= pw.WEEK, n is not None and was is not None
-    free = waited and known and n < was
-    step = "no case" if not live else "live" if not waited else "?" if not known else "can be finished" if free else "not rarer"
+    waited = live and now - f.case >= pw.WEEK
+    free = waited and n is not None and was is not None and n < was
+    step = "no case" if not live else "live" if not waited else "?" if n is None else "no week to compare" if was is None else "can be finished" if free else "not rarer"
     said = "%s was given out on %s: %s in the week before, %s this week. %s." % (
         name, pw.day(f.given), *("not measured" if x is None else times(x) for x in (was, n)), "It can be finished" if free else "It cannot be finished yet" + ("; the next repair can start" if live else ": no “Has a case:” line since then"))
     return said, [was, n] if free else None, step
@@ -198,12 +198,12 @@ def board(items, logs, wins, now):
     most = [r for r in ranked if count(r[1]) == max(count(c) for _, c in ranked)]          # the first of the list can be a rare one with high harm: it does not hide the most frequent one
     stuck = next((r for r in (*most, *ranked[:1]) if 0 < count(r[1], "last") <= count(r[1])), None)
     work = {f.key: in_work(f, cells["this"], tally(f, logs, rails, ("given", f.given), (f.given - pw.WEEK, f.given)) if f.given else None, now) for f, cells in ranked if taken(f)}
-    first = next(((f, count(cells)) for f, cells in ranked if count(cells) and not taken(f)), None)
+    unread = any(f.bad is None for f in failures)      # then another one could be the first: nobody is sent to a substitute
+    first = None if unread else next(((f, count(cells)) for f, cells in ranked if count(cells) and not taken(f)), None)
     return {"ranked": ranked, "back": back, "undated": [f.title for f, c in rows if f.group == "completed" and not f.done and count(c)], "stuck": stuck, "most": stuck in most,
             "todo": [said for said, _, _ in work.values()] + (["The first that nobody has: “%s” (%s), %s this week%s." % (first[0].title, first[0].key, times(first[1]), ", high harm" if first[0].harm else "")] if first else []),
             "finished": sorted((r for r in rows if r[0].group == "completed" and r[0] not in open_again), key=lambda r: (-count(r[1]), -count(r[1], "last"), r[0].title)),
-            # The first that nobody has can be another one only because an item could not be read.
-            "state": {**{key: step for key, (_, _, step) in work.items()}, "nobody has": "?" if any(f.bad is None for f in failures) else first[0].key if first else None},
+            "state": {**{key: step for key, (_, _, step) in work.items()}, "nobody has": "?" if unread else first[0].key if first else None},
             "fell": {key: counts for key, (_, counts, _) in work.items() if counts},
             "returned": [f.title for f in open_again if f.case],
             "unknown": [f.title for f, cells in rows if f.group == "completed" and f.case and cells["this"]["gap"] and f.bad is not None] + [f.title for f in failures if f.bad is None], "bad": sum(f.bad or 0 for f in failures)}

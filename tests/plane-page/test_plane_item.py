@@ -96,6 +96,8 @@ class FakePlane(BaseHTTPRequestHandler):
             for item in state["items"]:
                 if item["id"] == item_id:
                     item.update(body)
+                    if state.pop("answer lost", None):
+                        return self.reply(502, {"error": "bad gateway"})
                     return self.reply(200, item)
         return self.reply(404, {"error": "no such route"})
 
@@ -394,6 +396,9 @@ class PlaneItemTests(unittest.TestCase):
         self.state["comments"]["item-1"][-1]["created_at"] = "2026-12-06T11:00:00Z"
         self.state["items"][0]["state"] = "s-todo"
         self.assertEqual((done(), len(self.state["comments"]["item-1"])), (1, 2), "opened again: the page from before measured the earlier repair")
+        self.state["answer lost"] = True
+        r = self.run_script("transition", "WORK-2", "--state", "Done", *HAS)
+        self.assertEqual((r.returncode, len(self.state["comments"]["item-2"]), self.state["items"][1]["state"]), (0, 1, "s-done"), "Plane did it and its answer got lost: the comment stays")
 
     def test_a_counted_failure_that_was_not_measured_closes_only_by_the_owners_word(self):
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Counted by: seen").returncode, 0)

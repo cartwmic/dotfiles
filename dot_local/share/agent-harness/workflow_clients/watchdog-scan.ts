@@ -578,7 +578,7 @@ function scanPlaneSync(file: string, now: number, alerted: Alerted, found: Candi
 
 // The page of repeated failures, which comes every day. A job that runs and makes no page is no missed wake. The report's own record has every page, also one that somebody made by hand.
 const MISTAKES_PAGE_JOB = "steward-retro-mistakes-report";
-const MISTAKES_PAGE_MAX_AGE_MS = 2 * DAY_MS + 3_600_000; // the hour in which the third day's page is being made
+const MISTAKES_PAGE_MAX_AGE_MS = 2 * DAY_MS + 3 * 3_600_000; // the third day's page may still be in the making, also when the clocks went back
 // One gap is told once: `mistakesPage` is the page it was told for, and a newer page starts a new two days. Only the host of the job looks, also while the job is switched off: a page that nobody switched on again is the gap that nobody saw from 16 November to 23 December 2026.
 function scanMistakesPage(file: string, now: number, alerted: Alerted, found: Candidates): void {
   const { ok, reason } = scheduleApprovalNow(MISTAKES_PAGE_JOB);
@@ -591,7 +591,7 @@ function scanMistakesPage(file: string, now: number, alerted: Alerted, found: Ca
   else if (alerted.mistakesPage !== last) {
     alerted.mistakesPage = last;
     found.mistakesPageStale += 1;
-    noteStuck(found, `the page of repeated failures (${MISTAKES_PAGE_JOB}) has not come for more than 2 days: ${pages.length ? "the last one came on" : "none came from this computer since"} ${last.slice(0, 10)}${ok ? "" : ", and its schedule is switched off"}`);
+    noteStuck(found, `the page of repeated failures (${MISTAKES_PAGE_JOB}) has not come for more than 2 days: ${pages.length ? "the last one came on" : "none came from this computer since"} ${last.slice(0, 10)}${ok ? "; its rows in ~/.local/state/agent-ops/workflows.jsonl say why" : ", and its schedule is switched off"}`);
   }
 }
 

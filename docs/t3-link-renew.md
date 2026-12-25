@@ -86,7 +86,7 @@ All of them run inside the 10-minute scan (`scanCandidates` in `watchdog-scan.ts
 - T3's record: the check of what a thread may use (`caller_limits.py`) cannot read it (`record-read-failed`).
 - Missed wakes: a schedule approved and enabled on this host that shows no sign of life. A daily one is missed 40 minutes after its time when it has no `workflows.jsonl` row and T3 lists no run that
   its schedule started since then (one started by hand counts only through its row), so it is told within the hour. (With T3's list unreadable: 26 h after its last row.) An `every` one is missed 1.5 periods after its last row.
-- The page of repeated failures: on the host of `steward-retro-mistakes-report`, also while its schedule is switched off, no page for more than 2 days. The message has the date of the last page.
+- The page of repeated failures: on the host of `steward-retro-mistakes-report`, also while its schedule is switched off, no page for more than 2 days (and three hours, for a page that is being made). A day on which the page could not be made is only logged. The message has the date of the last page.
   The pages are the published runs in the report's own record (`~/.local/state/mistakes-report/runs.jsonl`), so one made by hand counts and a try-out does not. On a computer that has made none, the two days start when the watchdog first looks. The gap is told once, and again only after a page came in between. The scan row counts it as `mistakesPageStale`.
 
 Measures and where they are logged: `workflows.jsonl` (every steward, link and watchdog row), `plane-sync.jsonl`, `t3-link-renew.jsonl`, and the bridge's `/var/lib/bridge/bridge.jsonl`.

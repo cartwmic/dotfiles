@@ -311,7 +311,7 @@ const pages = (...rows) => { fs.mkdirSync(path.dirname(record), {recursive: true
 const page = (days, more = {}) => ({at: iso(days * DAY), published: true, ...more});
 const day = (days) => iso(days * DAY).slice(0, 10);
 const notice = (end) => ['told', [`Watchdog: the page of repeated failures (${PAGE_JOB}) ${end}`, needs(STUCK_NEEDS)].join('\n')];
-const gap = (days) => `has not come for more than 2 days: the last one came on ${day(days)}`;
+const gap = (days) => `has not come for more than 2 days: the last one came on ${day(days)}; its rows in ~/.local/state/agent-ops/workflows.jsonl say why`;
 """
 
 
@@ -322,13 +322,13 @@ pages(page(5), page(3), page(1, {published: false}));
 same(await look(), notice(gap(3)), 'three days, and a try-out is no page');
 same([scans().at(-1).mistakesPageStale, scans().at(-1).candidateCount], [1, 1], 'the row of the look');
 same(await look(), ['healthy'], 'the same gap');
-pages(page(3), page(1.9));
+pages(page(3), page(2.1));
 same(await look(), ['healthy'], 'a page came, also when somebody made it by hand');
 same(saved().mistakesPage, '', 'the memory is cleared');
-pages(page(2.1));
-same(await look(), notice(gap(2.1)), 'the next gap');
-pages(page(2.1), page(2.05));
-same(await look(), notice(gap(2.05)), 'a newer page that no look saw while it was fresh: a new gap');
+pages(page(2.3));
+same(await look(), notice(gap(2.3)), 'the next gap');
+pages(page(2.3), page(2.2));
+same(await look(), notice(gap(2.2)), 'a newer page that no look saw while it was fresh: a new gap');
 """)
 
     def test_only_the_host_of_the_job_is_told_also_while_it_is_switched_off(self):
@@ -336,7 +336,7 @@ same(await look(), notice(gap(2.05)), 'a newer page that no look saw while it wa
 same(await look(), ['healthy'], 'no page yet');
 const first = saved();
 fs.writeFileSync(stateFile, JSON.stringify({...first, mistakesFirst: iso(9 * DAY)}));
-same(await look(), notice(`has not come for more than 2 days: none came from this computer since ${day(9)}`), 'nine days without a first page');
+same(await look(), notice(`has not come for more than 2 days: none came from this computer since ${day(9)}; its rows in ~/.local/state/agent-ops/workflows.jsonl say why`), 'nine days without a first page');
 same(await look(), ['healthy'], 'told once');
 pages(page(9));
 process.env.STEWARD_HOSTNAME = 'agent-host';
@@ -348,7 +348,7 @@ if (off === on) fail('the schedule is still on');
 fs.writeFileSync(file, off);
 same(await look(), ['healthy'], 'switched off on another host');
 process.env.STEWARD_HOSTNAME = 'omarchy';
-same(await look(), notice(`${gap(9)}, and its schedule is switched off`), 'switched off');
+same(await look(), notice(`${gap(9).split(";")[0]}, and its schedule is switched off`), 'switched off');
 fs.writeFileSync(file, on);
 same(await look(), ['healthy'], 'the same gap, switched on');
 """)

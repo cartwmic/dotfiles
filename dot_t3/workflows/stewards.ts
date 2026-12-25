@@ -653,33 +653,33 @@ async function startAgentCases(): Promise<string> {
   return r.code === 0 ? "" : `Some agents' cases were not tried: ${lastLineOf(r.stderr) || `agent-cases exited ${r.code}`}`;
 }
 
-const TOLD = "told already"; // the page fails for the same reason as the day before
-
-// What the Coordinator was last told of the daily page: the step of every repair, what was wrong with the page, and why none could be made. A message that got lost told nothing.
-type Told = { state: Record<string, string | null>; wrong: string[]; failed: string };
+// What the Coordinator was last told of the daily page: the step of every repair, and what was wrong with the page. A row with `tells` counts only once its message was sent.
+type Told = { state: Record<string, string | null>; untried: string; notRead: string[] };
+const SENT = ["run-end-notified", "relay-queued-timeout", "delivered"]; // the second one is on its way, and the watchdog follows it up
 function lastTold(name: string): Told {
-  let told: Told = { state: {}, wrong: [], failed: "" }, before = told;
+  let told: Told = { state: {}, untried: "", notRead: [] }, pending: Told | undefined;
   for (const line of fs.existsSync(LOG_PATH) ? readLines(LOG_PATH) : []) {
     if (!line.includes(`"${name}"`)) continue;
     let row: Record<string, unknown>;
     try { row = JSON.parse(line); } catch { continue; }
     if (row.workflow !== name) continue;
-    if (row.outcome === "precheck-quiet") [before, told] = [told, { ...told, ...(row.told as object), failed: "" }];
-    else if (row.outcome === "precheck-failed") [before, told] = [told, { ...told, failed: String(row.detail) }];
-    else if (row.outcome === "deliver-failed" || row.outcome === "notify-failed") told = before;
+    if (row.told) {
+      pending = row.told as Told;
+      if (!row.tells) told = pending;
+    } else if (pending && SENT.includes(String(row.outcome))) told = pending;
   }
   return told;
 }
 
 // The page comes every day, and the Coordinator hears only what is new since the last message. -> what to tell, and what is told then.
-function newsOf(r: PrecheckResult, notRead: string, before: Told): { text: string; told: Omit<Told, "failed"> } {
+function newsOf(r: PrecheckResult, finding: string, notRead: string[], before: Told): { text: string; told: Told } {
   // "?": it could not be read or measured this time, which is no change.
-  const state = r.state ? Object.fromEntries(Object.entries(r.state).map(([key, now]) => [key, now === "?" && key in before.state ? before.state[key] : now])) : before.state;
+  const state = r.state ? Object.fromEntries(Object.entries(r.state).map(([key, now]) => [key, now === "?" ? before.state[key] : now]).filter(([, now]) => now !== undefined)) : before.state;
   const same = Object.keys({ ...state, ...before.state }).every((key) => state[key] === before.state[key]);
-  const isNew = (line?: string) => line && !before.wrong.includes(line);
+  const untried = r.wrong ?? "";
   return {
-    text: [!same && r.text, isNew(r.wrong) && r.wrong, isNew(notRead) && `${notRead}\n${OWN_FINDING_NEEDS}`].filter(Boolean).join("\n"),
-    told: { state, wrong: [r.wrong, notRead].filter((line) => !!line) as string[] },
+    text: [!same && r.text, untried !== before.untried && untried, finding && notRead.some((name) => !before.notRead.includes(name)) && `${finding}\n${OWN_FINDING_NEEDS}`].filter(Boolean).join("\n"),
+    told: { state, untried, notRead },
   };
 }
 
@@ -810,6 +810,10 @@ for (const spec of STEWARDS) {
           }
           return result;
         });
+      // A day on which the page of repeated failures cannot be made is only logged: the watchdog tells once when it has not come for two days.
+      const noPage = function* (result: { outcome: string; summary: string }) {
+        return spec.precheck?.kind === "mistakes-report" ? result : yield* end(result);
+      };
       const gate = yield* step(
         "check-approval",
         { returns: Schema.Struct({ enabled: Schema.Boolean }) },
@@ -852,7 +856,7 @@ for (const spec of STEWARDS) {
       let readings: Reading[] = [];
       if (spec.reads) {
         const others = yield* readComputers(spec.name, spec.reads, isMonday, appendWorkflowLog);
-        if (others.failed) return yield* end({ outcome: "config-failed", summary: others.failed });
+        if (others.failed) return yield* noPage({ outcome: "config-failed", summary: others.failed });
         readings = others.readings;
         ownReport = computersReport(others.here, readings);
         runExtra = { read: [others.here, ...readings.filter((r) => r.counts).map((r) => r.name)], not_read: readings.filter((r) => !r.counts).map((r) => r.name) };
@@ -869,18 +873,16 @@ for (const spec of STEWARDS) {
           Effect.gen(function* () {
             const checked = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
             const daily = spec.precheck!.kind === "mistakes-report" && !tryOut;
-            const before = daily ? lastTold(spec.name) : undefined;
-            const news = before && checked.status === "quiet" ? newsOf(checked, ownReport?.finding ?? "", before) : undefined;
-            const r = news ? { ...checked, text: news.text } : before && checked.status === "failed" && checked.detail === before.failed ? { ...checked, text: TOLD } : checked;
-            const withRun = { ...runExtra, ...(r.runId && { run_id: r.runId }), ...(news && { told: news.told }) };
+            const news = daily && checked.status === "quiet" ? newsOf(checked, ownReport?.finding ?? "", readings.filter((x) => !x.counts).map((x) => x.name), lastTold(spec.name)) : undefined;
+            const r = news ? { ...checked, text: news.text } : checked;
+            const withRun = { ...runExtra, ...(r.runId && { run_id: r.runId }), ...(news && { told: news.told, ...(news.text && { tells: true }) }) };
             if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail, withRun);
             else if (r.status === "unavailable") appendWorkflowLog(spec.name, "precheck-unavailable", r.detail, withRun);
             else if (r.status === "quiet") appendWorkflowLog(spec.name, "precheck-quiet", r.detail, withRun);
             return r;
           }),
         );
-        if (pre.status === "failed" && pre.text === TOLD) return { outcome: "precheck-failed", summary: pre.detail };
-        if (pre.status === "failed") return yield* end({ outcome: "precheck-failed", summary: pre.detail });
+        if (pre.status === "failed") return yield* noPage({ outcome: "precheck-failed", summary: pre.detail });
         // A quiet check with something about the computers to tell: its own row (above) has its detail, and the finding says it too.
         if (pre.status === "quiet" && spec.precheck.kind === "mistakes-report" && pre.text) return yield* tellFinding([pre.text, pre.detail].filter(Boolean).join("\n"));
         if (pre.status === "quiet" && ownReport?.finding && spec.precheck.kind !== "mistakes-report") return yield* tellFinding(`${ownFinding(ownReport)}\n${pre.detail}`);

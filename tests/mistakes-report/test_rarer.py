@@ -187,6 +187,7 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(state(1, given), {"WORK-9": "no case", "nobody has": None})
         step = lambda *a, **k: state(*a, **k)["WORK-9"]  # noqa: E731
         self.assertEqual([step(1), step(1, given, (6, "Has a case: x")), step(1, given, (8, "Has a case: x")), step(9, given, (8, "Has a case: x"))], ["no date", "live", "can be finished", "not rarer"])
+        self.assertEqual(state(1, given, (8, "Has a case: x"), before=())["WORK-9"], "no week to compare", "the counting began with the repair")
         self.assertEqual(state(1, group="unstarted"), {"nobody has": "WORK-9"})
         unread = board([({"key": "WORK-9", "title": "a", "group": "started"}, None)])["state"]
         self.assertEqual(unread, {"WORK-9": "?", "nobody has": "?"})
