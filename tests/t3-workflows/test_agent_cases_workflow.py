@@ -199,6 +199,7 @@ const seen = [];
 script.reply = (name, opts) => {
   const dir = opts.workspace.worktreePath;
   assert.equal(opts.workspace.type, 'existing_worktree');
+  assert.match(opts.title + path.basename(dir), /^Work (\d+-\d)\1$/);
   has(opts.brief, 'Look in ' + dir + '\n');
   assert.equal(fs.readFileSync(path.join(dir, 'code'), 'utf8'), 'broken');
   assert.equal(git(dir, 'rev-parse', 'HEAD'), at);
@@ -218,7 +219,7 @@ for (const { args, prompt, cwd, code } of calls) {
   const option = name => args[args.indexOf(name) + 1];
   eq(['--tools', '--permission-mode', '--disallowedTools'].map(option), ['Read,Grep,Glob,Bash', 'dontAsk', 'Bash(*--output*)']);
   eq(option('--allowedTools').split(','), ['Read', 'Grep', 'Glob', ...['git', 'git -C ' + cwd, `git -C "${cwd}"`].flatMap(git => [`Bash(${git} diff *)`, `Bash(${git} show *)`, `Bash(${git} log *)`])]);
-  has(prompt, 'Look in ' + cwd + '\n'); assert.equal(code, 'broken');
+  has(prompt, 'Look in ' + cwd + '\n'); assert.equal(code, 'broken'); assert.match(path.basename(cwd), /^\d+-\d$/);
 }
 const folders = [...seen.map(call => call[4]), ...calls.map(call => call.cwd)];
 assert.equal(new Set(folders).size, 11);
@@ -233,7 +234,7 @@ eq((await planCases({})).jobs.map(job => [job.agent, job.id, job.runs]), [['othe
         self.scenario(r"""
 const at = commit('o/rules', { 'lead.md': 'x' });
 commit('o/lists', { 'agent-cases/a.json': list({ model: 'reviewers.neon', tools: 'read', cases: list().cases.map(item => ({ ...item, at })) }) });
-let copy; script.suspendAt = name => { copy = path.join(os.tmpdir(), 'work-t3run-1', name); return true; };
+let copy; script.suspendAt = () => { copy = path.join(os.tmpdir(), 'work-t3run-1', '1-1'); return true; };
 const stopped = await runUntilSuspended('agent-cases', { why: 'command', project: 'p', notifyThreadId: 'lead-thread' });
 assert(stopped.suspended && fs.existsSync(copy), copy);
 await endOfRun('agent-cases', { why: 'command', notifyThreadId: 'lead-thread' }, 'cancelled', stopped.runId);
@@ -249,7 +250,7 @@ const head = commit('o/rules', { 'render.cjs': 'const fs = require("fs"); if (fs
 const cases = list().cases.map(item => ({ ...item, given: { pr: 7 } }));
 commit('o/lists', { 'agent-cases/lead.json': list({ ...render, cases }) });
 const { jobs } = await planCases({ repo: 'o/rules', base, head });
-assert.equal(jobs[0].prompt, 'Say carry on\n'); assert.equal(jobs[1].prompt, 'Say compare\n' + JSON.stringify({ ...cases[0], right: undefined }));
+assert.equal(jobs[0].prompt, 'Say carry on\n'); assert.equal(jobs[1].prompt, 'Say compare\n' + JSON.stringify({ pr: 7 }));
 assert(cases[0].right);
 // It is code that nobody merged yet. A version that cannot be made is named and compared with nothing.
 const mark = path.join(tmpRoot, 'mark');

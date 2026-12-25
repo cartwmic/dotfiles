@@ -83,9 +83,8 @@ async function prompts(list: List, dir: string, version: string): Promise<string
     await output("tar", ["-xf", tar, "-C", tree]);
     return Promise.all(list.cases.map(async item => {
       // It is code of a change that nobody merged yet: it can read the export and nothing else, and it can write nothing, start nothing and reach no network.
-      // It gets neither the right answer nor the environment, where a sign-in can stand.
-      const { right: _, ...given } = item;
-      const prompt = await output("node", ["--permission", "--allow-fs-read=" + fs.realpathSync(tree), path.join(fs.realpathSync(tree), list.render!)], { cwd: tree, input: JSON.stringify(given), env: { PATH: process.env.PATH } });
+      // It gets the situation alone, so no prompt can hold the right answer, the source or the name, and not the environment, where a sign-in can stand.
+      const prompt = await output("node", ["--permission", "--allow-fs-read=" + fs.realpathSync(tree), path.join(fs.realpathSync(tree), list.render!)], { cwd: tree, input: JSON.stringify(item.given), env: { PATH: process.env.PATH } });
       if (!prompt.trim()) throw Error(list.render + " printed nothing for " + item.id);
       return prompt;
     }));

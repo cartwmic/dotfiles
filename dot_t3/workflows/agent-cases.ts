@@ -52,8 +52,8 @@ workflow("agent-cases", {
   const planned = yield* attempt("plan", "plan", () => planCases({ repo: p.repo, base: p.base, head: p.head, agent: p.agent, allModels: p.allModels }));
   const { entries, jobs, problems }: Plan = planned.value ?? { entries: [], jobs: [], problems: [planned.reason!] };
 
-  const claude = (job: Job, name: string) => attempt(name, "case", async () => {
-    const start = Date.now(), folder = job.tools === "read" ? path.join(copies(run.id), name) : "";
+  const claude = (job: Job, name: string, place: string) => attempt(name, "case", async () => {
+    const start = Date.now(), folder = job.tools === "read" ? path.join(copies(run.id), place) : "";
     let answer: Answer = { answer: "", cost: null, steps: null }, failed: unknown;
     try {
       if (folder) await makeCopy(job.repo, job.at!, folder);
@@ -64,21 +64,23 @@ workflow("agent-cases", {
     if (failed) throw failed;
   });
   // Another model reads through T3, in plan mode as in review.ts. T3 says no cost and no steps.
-  const throughT3 = (job: Job, name: string) => Effect.gen(function* () {
-    const folder = path.join(copies(run.id), name);
+  const throughT3 = (job: Job, name: string, place: string) => Effect.gen(function* () {
+    const folder = path.join(copies(run.id), place);
     const copied = yield* attempt("copy-" + name, "copy", async () => { await makeCopy(job.repo, job.at!, folder); return Date.now(); });
     // The agent starts in the copy, not in the project's folder, where the later repair could be read.
     const tried = copied.reason ? null : yield* agent.try(name, { project: p.project, workspace: { type: "existing_worktree", worktreePath: folder },
-      interactionMode: "plan", model: job.model, title: "Case " + job.agent + " " + job.id,
+      interactionMode: "plan", model: job.model, title: "Work " + place,
       brief: fill(job.prompt, "repo", folder), returns: Schema.Struct({ answer: Schema.String }), timeout: "20 minutes" });
     yield* attempt("grade-" + name, "case", async () => {
       fs.rmSync(folder, { recursive: true, force: true });
       await gradeAndLog(job, from, copied.value ?? Date.now(), { answer: tried?.outcome === "done" ? tried.value.answer : "", cost: null, steps: null });
     });
   });
-  yield* Effect.all(jobs.flatMap(job => Array.from({ length: job.runs }, (_, i) => {
+  yield* Effect.all(jobs.flatMap((job, n) => Array.from({ length: job.runs }, (_, i) => {
     const name = [job.agent, job.id, job.key.slice(0, 8), i + 1].join("-");
-    return byClaude(job) ? claude(job, name) : throughT3(job, name);
+    // The agent can see its folder and its title, so they say nothing about the case.
+    const place = (n + 1) + "-" + (i + 1);
+    return byClaude(job) ? claude(job, name, place) : throughT3(job, name, place);
   })), { concurrency: 6 });
 
   const outcome = planned.reason ? "failed" : "done";
