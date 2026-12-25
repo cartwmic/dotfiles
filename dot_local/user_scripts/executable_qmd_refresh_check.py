@@ -15,8 +15,7 @@
 `collections` runs `qmd collection list` ($QMD_BIN, default qmd), prints `collection=<name> files=<N>` for each, and appends one JSON line
 to $QMD_REFRESH_LOG_DIR/collection-counts.jsonl: {ts, action, outcome, total, empty (the names), counts, duration_ms}. outcome is pass | empty |
 unparseable | error. It exits 1 on any collection with 0 files, on output it cannot read, or when qmd fails. QMD_COLLECTIONS_ALLOW_EMPTY
-(comma-separated names) lists collections that may be empty; `cursor-sessions` and `antigravity-sessions` are also allowed to be empty while
-none of their local source directories exist on this host.
+(comma-separated names) lists collections that may be empty.
 
 QMD_REFRESH_LOG_DIR defaults to ~/.local/state/qmd-refresh.
 """
@@ -128,16 +127,6 @@ def cmd_enabled():
 
 COLLECTION = re.compile(r"^(\S+) \(qmd://[^)]*\)(?: \[excluded\])?\s*$")   # qmd prints " [excluded]" after a collection with includeByDefault: false
 FILES = re.compile(r"^\s+Files:\s+(\d+)\b")
-OPTIONAL_SOURCES = {
-    "cursor-sessions": (".cursor/projects",),
-    "antigravity-sessions": (".gemini/antigravity-cli/brain", ".t3/userdata/providers/antigravity"),
-}
-
-
-def absent_optional_collections(home=None):
-    """Optional session collections whose local source directories do not exist on this host."""
-    base = Path(home) if home is not None else Path(os.path.expanduser("~"))
-    return {name for name, rels in OPTIONAL_SOURCES.items() if not any((base / rel).is_dir() for rel in rels)}
 
 
 def parse_collections(text):
@@ -157,7 +146,6 @@ def parse_collections(text):
 def cmd_collections():
     t0 = time.monotonic()
     allow = {x.strip() for x in os.environ.get("QMD_COLLECTIONS_ALLOW_EMPTY", "").split(",") if x.strip()}
-    allow |= absent_optional_collections()
     counts, outcome, rc = {}, "error", 1
     try:
         p = subprocess.run([os.environ.get("QMD_BIN") or "qmd", "collection", "list"], capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
