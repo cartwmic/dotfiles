@@ -52,10 +52,10 @@ the request (`lines`, `exclusions`, `examples`, `exceptions`) against them.
 `decision-open` runs the same check whenever `item` names a Plane board item
 (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and `links`
 contains one or more shartifacts page URLs. The reader's model comes from
-`seat-models get words_reader --json`, falling back to `seat-models get lead --json`
-when `words_reader` is not yet set (never hardcoded in code); explicit `off-t3:`
+`seat-models get lead --json` (never hardcoded in code); explicit `off-t3:`
 items skip the reader. If the reader fails or takes over 60 seconds, the card
-still opens and the log records `outcome: "reader-error"`.
+still opens as before with nothing extra added, and the log records
+`outcome: "reader-error"`.
 
 What the reader finds goes to the author first (no card opens) so the author
 can repair the text and run again. If the author intentionally leaves something

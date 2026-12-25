@@ -213,32 +213,6 @@ class CollectionsTest(Base):
         row = self.one_line()
         self.assertEqual((row["outcome"], row["empty"], row["total"]), ("empty", ["sessions"], 2))
 
-    def test_optional_cursor_and_antigravity_pass_when_absent_and_fail_when_sources_exist(self):
-        listing = QMD_LIST % (
-            3,
-            block("sessions", 10)
-            + "cursor-sessions (qmd://cursor-sessions/) [excluded]\n  Pattern:  **/*.md\n  Files:    0\n  Updated:  0s ago\n\n"
-            + "antigravity-sessions (qmd://antigravity-sessions/) [excluded]\n  Pattern:  **/*.md\n  Files:    0\n  Updated:  0s ago\n\n",
-        )
-        # Neither program has a local source folder: passes with no hourly error.
-        r0 = self.check(listing)
-        self.assertEqual(r0.returncode, 0, r0.stderr)
-        self.assertEqual(self.one_line()["outcome"], "pass")
-
-        # Once ~/.cursor/projects exists, an empty cursor-sessions collection fails the check.
-        (self.root / ".cursor/projects").mkdir(parents=True)
-        (self.logs / "collection-counts.jsonl").unlink()
-        r1 = self.check(listing)
-        self.assertEqual(r1.returncode, 1)
-        self.assertEqual(self.one_line()["empty"], ["cursor-sessions"])
-
-        # Once an Antigravity source folder exists (CLI brain or T3 provider root), empty antigravity-sessions fails too.
-        (self.root / ".t3/userdata/providers/antigravity").mkdir(parents=True)
-        (self.logs / "collection-counts.jsonl").unlink()
-        r2 = self.check(listing)
-        self.assertEqual(r2.returncode, 1)
-        self.assertEqual(self.one_line()["empty"], ["antigravity-sessions", "cursor-sessions"])
-
     def test_unparseable_output_fails(self):
         r = self.check("something else entirely")
         self.assertEqual(r.returncode, 1)

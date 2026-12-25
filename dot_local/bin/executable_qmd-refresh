@@ -336,7 +336,8 @@ QMD_REFRESH_RUN=$rundir nice -n 10 perl -e "$locker" "$lockfile" "$gate" --wait 
 child=$!
 # Poll instead of a blocking wait: a signal may arrive at any moment, and a wait it has interrupted (or that it arrived
 # just before) must never leave us blocked on a job that ignores TERM.
-while [ "$stop" = 0 ] && running "$child"; do sleep 0.2 || :; done
+# Check the normal wait every two seconds. Keep the short shutdown checks below.
+while [ "$stop" = 0 ] && running "$child"; do sleep 2 || :; done
 if [ "$stop" = 1 ]; then
     collect
     killgroup "$child" TERM

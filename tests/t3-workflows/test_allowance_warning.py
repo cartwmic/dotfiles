@@ -31,14 +31,18 @@ const show = (...all) => {
 };
 const sends = () => calls(t3SendLog).map((l) => JSON.parse(l)).filter((s) => s.args.includes('send'));
 const row = () => logRows().filter((r) => r.action === 'allowances').at(-1);
-// One run at `hour`; gives the messages it sent, without the mark at its end.
+// One run at `hour`; gives the messages sent per target (each without its trailing mark), and `texts` for Main.
 async function scan(input = {}) {
   process.env.WATCHDOG_NOW = String(START + hour * HOUR);
   const before = sends().length;
   const { result } = await runAsync(WD, input);
   const sent = sends().slice(before);
-  for (const s of sent) if (!s.args.includes(MAIN_THREAD_ID)) fail(`sent to another thread: ${JSON.stringify(s)}`);
-  return { result, texts: sent.map((s) => s.stdin.replace(/\n\n\[wd-allowance-[^\]]+\]$/, '')) };
+  const strip = (s) => s.stdin.replace(/\n\n\[wd-allowance-[^\]]+\]$/, '');
+  const allowed = input.allowanceTest ? [MAIN_THREAD_ID] : [MAIN_THREAD_ID, process.env.AGENT_COORDINATOR_THREAD_ID];
+  for (const s of sent) if (!allowed.some((t) => s.args.includes(t))) fail(`sent to unexpected thread: ${JSON.stringify(s)}`);
+  const main = sent.filter((s) => s.args.includes(MAIN_THREAD_ID)).map(strip);
+  const coord = sent.filter((s) => s.args.includes(process.env.AGENT_COORDINATOR_THREAD_ID)).map(strip);
+  return { result, texts: main, coord };
 }
 """
 
@@ -48,23 +52,33 @@ def run(name, body):
 
 
 class AllowanceWarning(unittest.TestCase):
-    def test_a_pace_that_ends_before_the_reset_is_told_once_then_when_used_up_and_again_after_the_reset(self):
+    def test_a_pace_that_ends_before_the_reset_warns_on_pace_below_ten_percent_used_up_and_after_reset(self):
         run("pace", r"""
 const messages = [];
+const coordMessages = [];
 for (; hour <= 41; hour += 1) {   // 40% used at the start and 1.5 points an hour: empty at hour 40, and the reset is at hour 60
   show({ driver: 'claudeAgent', used: Math.min(100, 40 + 1.5 * hour), reset: 60 });
-  const { texts, result } = await scan();
+  const { texts, coord, result } = await scan();
   same([result.outcome, result.candidateCount], ['healthy', 0], 'an allowance is never a fault of the watchdog');
   for (const t of texts) messages.push([hour, t]);
+  for (const t of coord) coordMessages.push([hour, t]);
 }
-same(messages, [
-  [18, "At the pace of the last day, Claude's weekly allowance runs out on Tuesday 22 December at 04:00, before it resets on Wednesday 23 December at 00:00. It has 33% left."],
+const expected = [
+  [2, "At the pace of the last 2 hours, Claude's weekly allowance runs out on Tuesday 22 December at 04:00, before it resets on Wednesday 23 December at 00:00. It has 57% left; uses 1.5 points an hour, may use 1.0."],
+  [34, "At the pace of the last day, Claude's weekly allowance runs out on Tuesday 22 December at 04:00, before it resets on Wednesday 23 December at 00:00. It has 9% left; uses 1.5 points an hour, may use 0.3."],
   [40, "Claude's weekly allowance is used up. It comes back on Wednesday 23 December at 00:00."],
-], 'one message, then one when it is used up');
+];
+same(messages, expected, 'one pace message from two hours, one when below 10% with >24h left, then one when used up');
+same(coordMessages, expected, 'the Coordinator receives the exact same warnings');
+const warnedRow = logRows().filter((r) => r.action === 'allowances' && r.outcome === 'warned')[0];
+same([warnedRow.allowances[0].perHour, warnedRow.allowances[0].mayUsePerHour, warnedRow.allowances[0].headroomPerHour], [1.5, 0.98, -0.52], 'hourly pace, budget and headroom are logged on the warned row');
+const quietRow = logRows().filter((r) => r.action === 'allowances' && r.outcome === 'ok')[2];
+same([quietRow.allowances[0].perHour, quietRow.allowances[0].mayUsePerHour, quietRow.allowances[0].headroomPerHour], [1.5, 0.97, -0.53], 'hourly pace, budget and headroom are logged on non-warned hours too');
 hour = 100;
 show({ driver: 'claudeAgent', used: 95, reset: 60 + 168 });
-same((await scan()).texts.length, 1, 'a new message after the reset');
-same([row().outcome, row().warnings.length, row().allowances[0].left], ['warned', 1, 5], 'the warning and the reading are on the row');
+const afterReset = await scan();
+same([afterReset.texts.length, afterReset.coord.length], [1, 1], 'a new message to both after the reset');
+same([row().outcome, row().warnings.length, row().allowances[0].left, row().allowances[0].perHour, row().allowances[0].mayUsePerHour, row().allowances[0].headroomPerHour], ['warned', 1, 5, null, 0.04, null], 'the warning, left share and rate fields are on the row');
 """)
 
     def test_below_ten_percent_is_told_and_five_hours_old_or_short_allowances_are_not(self):
@@ -76,6 +90,29 @@ hour = 0.5;
 const rows = logRows().filter((r) => r.action === 'allowances').length;
 await scan();
 same(logRows().filter((r) => r.action === 'allowances').length, rows, 'one reading an hour, though the watchdog runs every ten minutes');
+""")
+
+    def test_quiet_hours_log_all_three_rates_for_claude_antigravity_and_codex(self):
+        run("quiet-rates", r"""
+for (; hour <= 2; hour += 1) {
+  show(
+    { driver: 'claudeAgent', used: 10 + 0.5 * hour, reset: 100 },
+    { driver: 'antigravity', used: 20 + 0.25 * hour, reset: 100 },
+    { driver: 'codex', used: 30 + 0.2 * hour, reset: 100 },
+  );
+  const { texts, coord } = await scan();
+  same([texts, coord], [[], []], `quiet hour ${hour}`);
+}
+same(row().outcome, 'ok', 'quiet hour logs ok');
+same(
+  row().allowances.map((a) => [a.name, a.state, a.perHour, a.mayUsePerHour, a.headroomPerHour]),
+  [
+    ['Claude weekly allowance', 'ok', 0.5, 0.91, 0.41],
+    ['Antigravity weekly allowance', 'ok', 0.25, 0.81, 0.56],
+    ['Codex weekly allowance', 'ok', 0.2, 0.71, 0.51],
+  ],
+  'quiet hour retains pace, budget and headroom for Claude, Antigravity and Codex',
+);
 """)
 
     def test_an_early_reset_starts_a_new_period(self):
@@ -127,19 +164,45 @@ same([(await scan()).texts, row().outcome], [[], 'off'], 'off');
 same([(await scan({ allowanceTest: true })).texts, row().outcome], [[], 'off'], 'off also holds the test back');
 fs.appendFileSync(watchdogEnv, 'STEWARD_WATCHDOG_ALLOWANCES=1\n');   // and back on
 hour = 1;
-setSendMode('fail');
-await scan();
-same(row().outcome, 'not-sent', 'the send failed');
+setSendMode('not coord-thread');
+const partial = await scan();
+same([row().outcome, partial.texts.length], ['not-sent', 1], 'Main got it, Coordinator failed -> not-sent');
+// Even if the Coordinator thread address is replaced AND the next reading is stale/unavailable,
+// the retry resolves the new Coordinator address and delivers without duplicating Main.
 hour = 2;
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread-v2';
+show({ driver: 'codex', used: 95, reset: 100, age: 3 });
 setSendMode('ok');
-same((await scan()).texts.length, 1, 'told in the next hour');
+const retried = await scan();
+same([row().outcome, retried.texts.length, retried.coord.length], ['warned', 0, 1], 'retry sends to new Coordinator address even when reading is stale');
 hour = 3;
-same((await scan()).texts, [], 'once');
+show({ driver: 'codex', used: 95, reset: 100 });
+const quiet = await scan();
+same([quiet.texts, quiet.coord], [[], []], 'once to each');
+// Partial failure followed by an early reset clears the partial mark, so a later shortage warns both Main and Coordinator.
+hour = 4;
+show({ driver: 'codex', used: 2, reset: 100 });
+await scan();
+hour = 5;
+show({ driver: 'codex', used: 92, reset: 100 });
+setSendMode('not coord-thread-v2');
+const partial2 = await scan();
+same([row().outcome, partial2.texts.length], ['not-sent', 1], 'second partial send');
+hour = 6;
+show({ driver: 'codex', used: 2, reset: 100 }); // free reset drops the pending mark
+await scan();
+hour = 7;
+show({ driver: 'codex', used: 94, reset: 100 });
+setSendMode('ok');
+const bothAgain = await scan();
+same([bothAgain.texts.length, bothAgain.coord.length], [1, 1], 'after free reset, both Main and Coordinator get the new warning');
 hour = 20;
 show({ driver: 'codex', used: 100, reset: 100 });
-same((await scan()).texts.length, 1, 'used up');
+const empty = await scan();
+same([empty.texts.length, empty.coord.length], [1, 1], 'used up to both');
 hour = 21;
-same((await scan()).texts, [], 'and that once');
+const after = await scan();
+same([after.texts, after.coord], [[], []], 'and that once');
 """)
 
     def test_the_forced_test_is_marked_and_hides_no_real_warning(self):
