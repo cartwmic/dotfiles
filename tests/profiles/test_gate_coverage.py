@@ -24,14 +24,23 @@ HOOK_SRC = REPO / "dot_local/share/agent-harness/hooks"
 CHEZMOI_DEST = ".local/share/agent-harness"
 
 
-def chezmoi(args, data, home, stdin=None):
+def chezmoi(args, data, home, stdin=None, source=None):
     cfg = Path(home).parent / ("chezmoi-%s.json" % abs(hash(json.dumps(data, sort_keys=True))))
     cfg.write_text(json.dumps({"data": data}))
-    source = source_slice.source_for(stdin) if (args and args[0] == "execute-template" and stdin is not None and os.environ.get("CI_OLD_SUITE") != "1") else source_tree.source()
+    if source is None:
+        source = source_slice.source_for(stdin) if (args and args[0] == "execute-template" and stdin is not None and os.environ.get("CI_OLD_SUITE") != "1") else source_tree.source()
     r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
                         "--no-tty", *args], input=stdin, capture_output=True, text=True, timeout=120, env=source_tree.chezmoi_env(home))
     assert r.returncode == 0, r.stderr
     return r.stdout
+
+
+_FILE_SOURCES = {
+    ".local/share/agent-harness/hooks/profile": "dot_local/share/agent-harness/hooks/profile.tmpl",
+    ".local/share/agent-harness/coordinator-instance": "dot_local/share/agent-harness/coordinator-instance.tmpl",
+}
+_RENDER_FILE_CACHE = {}
+_RENDER_TMPL_CACHE = {}
 
 
 def work_data(**extra):
@@ -52,10 +61,26 @@ class Base(unittest.TestCase):
 
     def render_file(self, target, data):
         """The rendered contents of a managed file (chezmoi cat), for the given chezmoi data."""
-        return chezmoi(["cat", str(self.home / target)], data, self.home)
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            return chezmoi(["cat", str(self.home / target)], data, self.home)
+        key = (target, json.dumps(data, sort_keys=True))
+        if key not in _RENDER_FILE_CACHE:
+            src = source_slice.apply_source(_FILE_SOURCES[target]) if target in _FILE_SOURCES else None
+            out = chezmoi(["cat", str(self.home / target)], data, self.home, source=src)
+            _RENDER_FILE_CACHE[key] = (str(self.home), out)
+        cached_home, cached_out = _RENDER_FILE_CACHE[key]
+        return cached_out.replace(cached_home, str(self.home))
 
     def render_template(self, source, data):
-        return chezmoi(["execute-template"], data, self.home, stdin=(REPO / source).read_text())
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            return chezmoi(["execute-template"], data, self.home, stdin=(REPO / source).read_text())
+        key = (source, json.dumps(data, sort_keys=True))
+        if key in _RENDER_TMPL_CACHE:
+            return _RENDER_TMPL_CACHE[key]
+        out = chezmoi(["execute-template"], data, self.home, stdin=(REPO / source).read_text())
+        if str(self.home) not in out:
+            _RENDER_TMPL_CACHE[key] = out
+        return out
 
 
 # The hook is installed on both desktops. Some rules only arm
@@ -194,6 +219,8 @@ CLEAN = ["git status", "ls -la", "gh pr list", GATED]
 class WorkHookTest(Base):
     """The real hook, as the work profile renders it: `profile` and `coordinator-instance` from chezmoi, the scripts from the source."""
 
+    _proved_subproc = False
+
     def setUp(self):
         super().setUp()
         self.hooks = self.home / ".local/share/agent-harness/hooks"
@@ -210,6 +237,9 @@ class WorkHookTest(Base):
         env = {k: v for k, v in os.environ.items() if k not in ("AGENT_HARNESS_PROFILE", "AGENT_HARNESS_CONTAINER", "KUBECONFIG")}
         env.update(HOME=str(self.home), AGENT_HARNESS_GUARD_LOG=os.devnull)
         payload = {"tool_name": tool, "cwd": str(self.home), "tool_input": {"command": command}}
+        if os.environ.get("CI_OLD_SUITE") != "1" and WorkHookTest._proved_subproc:
+            return inproc.run(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=env, cwd=self.home, timeout=30)
+        WorkHookTest._proved_subproc = True
         return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload),
                               capture_output=True, text=True, env=env, timeout=30)
 
@@ -221,7 +251,8 @@ class WorkHookTest(Base):
     def test_clean_commands_pass(self):
         for command in CLEAN:
             with self.subTest(command=command):
-                self.assertEqual(self.hook(command).returncode, 0, self.hook(command).stderr)
+                r = self.hook(command)
+                self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_the_work_checkout_from_local_data_is_protected_too(self):
         (self.hooks.parent / "coordinator-instance").write_text(

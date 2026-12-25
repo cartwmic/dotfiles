@@ -257,6 +257,14 @@ class SourceSliceTest(unittest.TestCase):
         files.add("dot_zshenv.tmpl")
         self.assertEqual(source_slice.closure(text), {"dot_config/mise/config.toml"})
 
+    def test_apply_source_includes_kept_files_and_ignore_templates_without_full_tree(self):
+        sliced = source_slice.apply_source("dot_codex/modify_private_config.toml.tmpl")
+        self.assertNotEqual(sliced, source_slice.source_tree.source())
+        self.assertTrue((sliced / "dot_codex/modify_private_config.toml.tmpl").is_file())
+        self.assertTrue((sliced / ".chezmoiignore").is_file())
+        self.assertTrue((sliced / ".chezmoitemplates/t3_hub").is_file())
+        self.assertFalse((sliced / "tests").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

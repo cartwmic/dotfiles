@@ -449,5 +449,42 @@ class CopyIntoTreeTest(unittest.TestCase):
         self.assertEqual(tree_of(self.tree), before, "the tree changed")
 
 
+class CloneTreeAndManagedTest(unittest.TestCase):
+    def test_clone_tree_isolates_edits_and_keeps_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            (src / "sub").mkdir(parents=True)
+            (src / "sub/file.txt").write_text("original\n")
+            (src / "link").symlink_to("sub/file.txt")
+            dst = root / "dst"
+            source_tree.clone_tree(src, dst)
+            self.assertEqual((dst / "sub/file.txt").read_text(), "original\n")
+            self.assertTrue((dst / "link").is_symlink())
+            self.assertEqual(os.readlink(dst / "link"), "sub/file.txt")
+            (dst / "sub/file.txt").write_text("changed\n")
+            self.assertEqual((src / "sub/file.txt").read_text(), "original\n")
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
+    def test_managed_shares_across_calls_under_shared_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_val = os.environ.get("DOTFILES_TEST_SOURCE_DIR")
+            os.environ["DOTFILES_TEST_SOURCE_DIR"] = tmp
+            try:
+                source_tree._managed_cache.clear()
+                first = source_tree.managed("termux")
+                self.assertTrue(first)
+                self.assertTrue(list(Path(tmp).glob("managed-*")))
+                source_tree._managed_cache.clear()
+                second = source_tree.managed("termux")
+                self.assertEqual(first, second)
+            finally:
+                source_tree._managed_cache.clear()
+                if old_val is None:
+                    os.environ.pop("DOTFILES_TEST_SOURCE_DIR", None)
+                else:
+                    os.environ["DOTFILES_TEST_SOURCE_DIR"] = old_val
+
+
 if __name__ == "__main__":
     unittest.main()
