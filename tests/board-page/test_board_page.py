@@ -356,8 +356,8 @@ class PureCoreTests(unittest.TestCase):
         self.assertEqual(plan2["actions"], [])
         self.assertEqual(plan2["skipped"][0]["reason"], "already-applied")
 
-        # Partial write recovery: even if owner changed Drop to Later on a later day, retry still finishes the
-        # original Drop comment with its saved date and skips Later as not-open (2-astra-5).
+        # Partial write recovery: even if owner changed Drop to Later on a later day, retry finishes the
+        # original 25 December Drop comment AND reopens the item back to Backlog for Later!
         half_applied = [{
             "key": "AGENT-1", "sent_at": "2026-12-25T01:00:00Z", "choice": "drop",
             "new_state": "Cancelled", "new_group": "cancelled", "new_priority": "low",
@@ -365,11 +365,19 @@ class PureCoreTests(unittest.TestCase):
             "commented": False,
         }]
         plan_recover = BP.plan_apply(baseline, {"schema": 2, "picks": {"AGENT-1": "later"}, "sentAt": "2026-12-26T02:00:00Z"}, half_applied, "26 December 2026")
-        self.assertEqual(len(plan_recover["actions"]), 1)
+        self.assertEqual(len(plan_recover["actions"]), 2)
         self.assertTrue(plan_recover["actions"][0]["comment_only"])
         self.assertEqual(plan_recover["actions"][0]["comment"], "Dropped by the owner, 25 December 2026, on the board page.")
         self.assertEqual(plan_recover["actions"][0]["expected_content_sha"], "aaa1111111111111")
-        self.assertEqual(plan_recover["skipped"][0]["reason"], "not-open")
+        self.assertFalse(plan_recover["actions"][1]["comment_only"])
+        self.assertEqual(plan_recover["actions"][1]["patch"], {"state_name": "Backlog"})
+        self.assertEqual(plan_recover["actions"][1]["new_group"], "backlog")
+
+        # An item already closed in the baseline (never dropped by this board) is still skipped as not-open.
+        closed_base = {"AGENT-9": {"tracker": "plane", "writable": True, "project": "AGENT", "uuid": "u9", "state": "Done", "group": "completed", "priority": "none", "content_sha": "ccc3333333333333"}}
+        plan_closed = BP.plan_apply(closed_base, {"schema": 2, "picks": {"AGENT-9": "later"}, "sentAt": "2026-12-25T02:00:00Z"}, [], "25 December 2026")
+        self.assertEqual(plan_closed["actions"], [])
+        self.assertEqual(plan_closed["skipped"][0]["reason"], "not-open")
 
         plan3 = BP.plan_apply(baseline, {"schema": 2, "picks": {"AGENT-1": "drop"}, "sentAt": "2026-12-25T02:00:00Z"}, applied, "25 December 2026")
         self.assertEqual(len(plan3["actions"]), 1)
@@ -758,6 +766,19 @@ class JourneyTests(unittest.TestCase):
         self.assertEqual(self.srv.plane_issues["p-agent"][0]["state"], "st-a-cancel")
         self.assertEqual(len(self.srv.plane_comments), 4)
 
+        # Changing a mistaken Drop back to Later (or Now) and pressing Send again reopens the item!
+        self.srv.storage[(aid, storage_key)] = json.dumps({
+            "schema": 2,
+            "picks": {"AGENT-1": "later"},
+            "sentAt": "2026-12-25T04:20:00Z",
+        })
+        reopen = self.run_cmd("apply", aid, "--go")
+        self.assertEqual(reopen.returncode, 0, reopen.stderr)
+        self.assertIn("APPLY AGENT-1 later {'state': 'Backlog', 'priority': 'low'}", reopen.stdout)
+        self.assertEqual(self.srv.plane_issues["p-agent"][0]["state"], "st-a-backlog")
+        self.assertEqual(self.srv.plane_issues["p-agent"][0]["priority"], "low")
+        self.assertEqual(len(self.srv.plane_comments), 5)
+
     def test_apply_retries_429_after_recheck(self):
         pub = self.run_cmd("publish")
         self.assertEqual(pub.returncode, 0, pub.stderr)
@@ -804,8 +825,8 @@ class JourneyTests(unittest.TestCase):
         rows = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(rows[-1]["pending_comments"], 1)
 
-        # Even if owner changes AGENT-1 from Drop to Later on the next day, retry still finishes the original
-        # 25 December Drop comment AND applies AGENT-2 cleanly (2-astra-5).
+        # Even if owner changes AGENT-1 from Drop to Later on the next day, retry finishes the original
+        # 25 December Drop comment, reopens AGENT-1 for Later, AND applies AGENT-2 cleanly.
         self.srv.storage[(aid, storage_key)] = json.dumps({
             "schema": 2,
             "picks": {"AGENT-1": "later", "AGENT-2": "drop"},
@@ -813,10 +834,13 @@ class JourneyTests(unittest.TestCase):
         })
         retry = self.run_cmd("apply", aid, "--go", BOARD_PAGE_NOW="2026-12-26T05:00:00Z")
         self.assertEqual(retry.returncode, 0, retry.stderr)
-        comments_by_uid = {uid: html_body for _, uid, html_body in self.srv.plane_comments}
-        self.assertEqual(set(comments_by_uid), {"uuid-a1", "uuid-a2"})
-        self.assertIn("Dropped by the owner, 25 December 2026", comments_by_uid["uuid-a1"])
-        self.assertIn("SKIP AGENT-1 (later): not-open", retry.stdout)
+        a1_comments = [html_body for _, uid, html_body in self.srv.plane_comments if uid == "uuid-a1"]
+        a2_comments = [html_body for _, uid, html_body in self.srv.plane_comments if uid == "uuid-a2"]
+        self.assertEqual(len(a1_comments), 2)
+        self.assertEqual(len(a2_comments), 1)
+        self.assertIn("Dropped by the owner, 25 December 2026", a1_comments[0])
+        self.assertIn("Later: owner's choice, 26 December 2026", a1_comments[1])
+        self.assertEqual(self.srv.plane_issues["p-agent"][0]["state"], "st-a-backlog")
         rows = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(rows[-1]["pending_comments"], 0)
 
