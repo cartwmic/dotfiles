@@ -691,8 +691,6 @@ def install_status(commit, source, entries=None, head=None):
         return None
     changed = changed_in_commit(commit, source)
     if entries:
-        if any(path.startswith(".chezmoi") for path in changed):
-            return None
         for _, dest in entries:
             found = chezmoi("source-path", dest, check=False)
             if found.returncode != 0 or os.path.relpath(found.stdout.strip(), source) in changed:
@@ -703,11 +701,13 @@ def install_status(commit, source, entries=None, head=None):
 
 
 def status_sentence(asked, commit, head, still, always):
-    base = "the files of %s (%s) are installed here (commit %s)" % (asked, commit[:12], head[:12])
-    items = [*still, *always]
-    if items:
-        return "%s; still pending: %s; scripts and templates that read other files are not checked." % (base, ", ".join(items))
-    return base + "; scripts and templates that read other files are not checked."
+    parts = ["the files of %s (%s) are installed here (commit %s)" % (asked, commit[:12], head[:12])]
+    if still:
+        parts.append("still pending: " + ", ".join(still))
+    if always:
+        parts.append("always-run script(s) touched (not known whether they ran): " + ", ".join(always))
+    parts.append("scripts and templates that read other files are not checked")
+    return "; ".join(parts) + "."
 
 
 def register_wait(raw, source, wake_record):

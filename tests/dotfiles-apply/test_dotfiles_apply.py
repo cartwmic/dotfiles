@@ -1246,8 +1246,9 @@ with open({str(sends_log)!r}, "a", encoding="utf-8") as handle:
         self.install_t3_send()
         self.write("dot_a", "v2\n")
         self.write("dot_b", "v2\n")
+        self.write(".chezmoiignore", "# note\n")
         self.write("run_after_20_always.sh", "#!/bin/sh\necho ran\n")
-        change = self.commit("edit a, b, and always script")
+        change = self.commit("edit a, b, ignore, and always script")
         self.write("dot_c", "unrelated\n")
         later = self.commit("unrelated file")
         self.set_green(later)
@@ -1255,13 +1256,15 @@ with open({str(sends_log)!r}, "a", encoding="utf-8") as handle:
         # Applying only .a leaves .b (from change) pending -> no wake yet.
         self.assertEqual(self.apply("--contains", later, "--leave-pending", ".b", "--leave-pending", ".c", ".a").returncode, 0)
         self.assertEqual(self.t3_sends(), [])
-        # Applying .b while unrelated .c stays pending -> wakes immediately and states what is still pending + what is not checked.
+        # Applying .b while unrelated .c stays pending -> wakes immediately (even though change touched .chezmoiignore),
+        # lists .c under still pending, and lists the always-run script separately as not checked.
         self.assertEqual(self.apply("--contains", later, "--leave-pending", ".c", ".b").returncode, 0)
         self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-p"])
-        self.assertIn("still pending:", self.t3_sends()[0]["text"])
-        self.assertIn(".c", self.t3_sends()[0]["text"])
-        self.assertIn("run_after_20_always.sh", self.t3_sends()[0]["text"])
-        self.assertIn("scripts and templates that read other files are not checked", self.t3_sends()[0]["text"])
+        msg = self.t3_sends()[0]["text"]
+        self.assertIn("still pending: " + str(self.home / ".c"), msg)
+        self.assertNotIn("still pending: run_after_20_always.sh", msg)
+        self.assertIn("always-run script(s) touched (not known whether they ran): run_after_20_always.sh", msg)
+        self.assertIn("scripts and templates that read other files are not checked", msg)
         self.assertEqual(self.waiters(), [])
 
     def test_deliver_wakes_skips_when_checkout_advances_during_status_scan(self):
