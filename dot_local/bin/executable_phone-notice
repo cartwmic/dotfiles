@@ -105,34 +105,46 @@ def workflow_log_path() -> Path:
 
 
 def mark_pending(run_id: str, ts_ms: int | None = None) -> None:
-    """Write a lock-free per-event pending recovery file so concurrent checks cannot clobber it."""
+    """Write a lock-free pending recovery file atomically via dotfile + replace so cleanup never reads a partial file."""
     stamp = now_ms() if ts_ms is None else int(ts_ms)
     try:
         d = pending_dir_path()
         d.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=f"{stamp}-{os.getpid()}-", suffix=".json", dir=str(d))
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps({"ts": stamp, "run": str(run_id or "")}, sort_keys=True) + "\n")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".tmp-{stamp}-{os.getpid()}-", dir=str(d))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"ts": stamp, "run": str(run_id or "")}, sort_keys=True) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            final_name = d / f"{stamp}-{os.getpid()}-{Path(tmp_name).name.lstrip('.')}.json"
+            os.replace(tmp_name, final_name)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
     except OSError:
         pass
 
 
-def list_pending_files() -> list[tuple[Path, int, str]]:
+def list_pending_files() -> list[tuple[Path, int, str, bool]]:
     d = pending_dir_path()
     if not d.is_dir():
         return []
-    out: list[tuple[Path, int, str]] = []
+    out: list[tuple[Path, int, str, bool]] = []
     try:
         for p in sorted(d.iterdir()):
-            if not p.is_file():
+            if p.name.startswith(".") or not p.is_file():
                 continue
             try:
                 raw = json.loads(p.read_text(encoding="utf-8"))
-                ts = parse_nonneg_int(raw.get("ts"), 0) if isinstance(raw, dict) else 0
-                run_id = str(raw.get("run") or "").strip() if isinstance(raw, dict) else ""
+                if not isinstance(raw, dict) or not isinstance(raw.get("ts"), int) or raw["ts"] <= 0:
+                    out.append((p, 0, "", False))
+                    continue
+                out.append((p, raw["ts"], str(raw.get("run") or "").strip(), True))
             except (OSError, ValueError):
-                ts, run_id = 0, ""
-            out.append((p, ts, run_id))
+                out.append((p, 0, "", False))
     except OSError:
         return []
     return out
@@ -143,19 +155,26 @@ def has_pending() -> bool:
 
 
 def clear_all_pending() -> None:
-    for p, _, _ in list_pending_files():
+    for p, _, _, _ in list_pending_files():
         try:
             p.unlink(missing_ok=True)
         except OSError:
             pass
 
 
-def prune_pending(snapshot_started_ms: int, items: list[dict], ended_runs: set[str]) -> None:
-    """Remove only pending entries strictly older than snapshot_started_ms whose question is accounted for or ended."""
-    for p, ts, run_id in list_pending_files():
-        if ts >= snapshot_started_ms:
+def prune_pending(snapshot_started_ms: int, items: list[dict]) -> None:
+    """Remove only readable pending entries strictly older than snapshot_started_ms whose question is accounted for or ended."""
+    ended_cache: dict[str, bool] = {}
+    for p, ts, run_id, readable in list_pending_files():
+        if not readable or ts >= snapshot_started_ms:
             continue
-        if not run_id or run_id == "switch-on" or _has_expected_run(items, run_id) or run_id in ended_runs:
+        if not run_id or run_id == "switch-on" or _has_expected_run(items, run_id):
+            should_clear = True
+        else:
+            if run_id not in ended_cache:
+                ended_cache[run_id] = run_has_ended(run_id)
+            should_clear = ended_cache[run_id]
+        if should_clear:
             try:
                 p.unlink(missing_ok=True)
             except OSError:
@@ -723,175 +742,164 @@ def cmd_check(as_json: bool, run_tag: str = "", expect_run: str = "", expect_att
 
     # Read open-items outside state_lock so arm and off never wait behind a 10-30s inbox read.
     # Snapshot age is measured at read start so a slow read never treats a 9:55 snapshot as 10:05 old.
-    read_started_ms = now_ms()
-    items, err, oi_code = read_open_items()
-    now = now_ms()
-
-    # Whenever a send is about to start a quiet window and another question crossed delaySec during
-    # the slow read, keep re-reading outside the lock until no new sibling crossed the threshold.
-    # A failed re-read fails the check (and retries) rather than sending a stale partial batch.
-    while items is not None and not is_switched_off():
-        st_peek = load_state()
-        peek = evaluate(items, st_peek, read_started_ms, cfg)
-        delay_ms = cfg["delaySec"] * 1000
-        quiet_until = parse_nonneg_int(st_peek.get("quietUntilMs"), 0)
-        if peek["action"] != "send" or now < quiet_until:
-            break
-        if not any((now - asked) >= delay_ms for asked, _ in peek["young"]):
-            break
-        read_started_ms2 = now_ms()
-        items2, err2, oi_code2 = read_open_items()
+    # If any read, status lookup, or lock wait causes a young sibling to cross delaySec right before a send,
+    # release the lock and re-read fresh so the sibling is batched instead of waiting out five hours of quiet.
+    delay_ms = cfg["delaySec"] * 1000
+    while True:
+        read_started_ms = now_ms()
+        items, err, oi_code = read_open_items()
         now = now_ms()
-        if items2 is None:
-            items, err, oi_code = None, err2, oi_code2
-            break
-        read_started_ms, items, err, oi_code = read_started_ms2, items2, err2, oi_code2
 
-    # Query T3 for missing expect_run and older pending recovery runs outside state_lock.
-    expect_missing = bool(items is not None and expect_run and not _has_expected_run(items, expect_run))
-    missing_expected = bool(expect_missing and not run_has_ended(expect_run))
-    ended_pending_runs: set[str] = set()
-    if items is not None:
-        checked_runs: set[str] = set()
-        for _, ts, p_run in list_pending_files():
-            if ts < read_started_ms and p_run and p_run != "switch-on" and p_run not in checked_runs:
-                checked_runs.add(p_run)
-                if not _has_expected_run(items, p_run) and run_has_ended(p_run):
-                    ended_pending_runs.add(p_run)
+        expect_missing = bool(items is not None and expect_run and not _has_expected_run(items, expect_run))
+        missing_expected = bool(expect_missing and not run_has_ended(expect_run))
 
-    with state_lock():
-        # Re-check switch inside lock so `phone-notice off` cannot race an in-flight check.
-        if is_switched_off():
-            append_row("suppressed-off", reason="flag-file", run=log_run, durationMs=elapsed_ms())
-            result = {"outcome": "suppressed-off", "reason": "flag-file"}
-            return finish(0)
+        prune_after_lock: tuple[int, list[dict]] | None = None
+        exit_code: int | None = None
 
-        st = load_state()
-        if items is None:
-            st["retryCount"] = st.get("retryCount", 0) + 1
-            backoff_s = retry_backoff_sec(st["retryCount"])
-            retry_at = now + backoff_s * 1000
-            sched_ok, sched_key, sched_detail, actual_retry = schedule_wake(
-                retry_at,
-                prefix="retry",
-                expect_run=expect_run,
-                expect_attempt=expect_attempt + 1 if expect_run else 0,
-                avoid_key=run_tag,
-            )
-            save_state(st)
-            dur = elapsed_ms()
-            append_row("check-failed", detail=err, retryCount=st["retryCount"], retryAtMs=actual_retry, wakeKey=sched_key, run=log_run, durationMs=dur)
-            result = {"outcome": "check-failed", "detail": err}
-            if not sched_ok:
-                append_row("schedule-failed", intendedAction="check-retry", wakeAtMs=actual_retry, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=dur)
-                result["scheduleFailed"] = True
-                result["retryAfterSec"] = backoff_s
-            return finish(1)
-
-        plan = evaluate(items, st, read_started_ms, cfg)
-        next_st = plan["state"]
-        action = plan["action"]
-        urg_backoff_s = urgent_retry_backoff_sec(expect_attempt)
-
-        # If an urgent arm fired before T3.ask committed (and run is still active), retry with bounded backoff.
-        if missing_expected and action != "send":
-            retry_at = now + urg_backoff_s * 1000
-            sched_ok, sched_key, sched_detail, actual_retry = schedule_wake(
-                retry_at, urgent_tag=expect_run, expect_run=expect_run, expect_attempt=expect_attempt + 1,
-            )
-            save_state(next_st)
-            dur = elapsed_ms()
-            if not sched_ok:
-                append_row("schedule-failed", intendedAction="urgent-commit-retry", wakeAtMs=actual_retry, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=dur)
-                result = {"outcome": "schedule-failed", "detail": sched_detail, "intendedAction": "urgent-commit-retry", "scheduleFailed": True, "retryAfterSec": urg_backoff_s}
-                return finish(1)
-            prune_pending(read_started_ms, items, ended_pending_runs)
-            append_row("waiting", nextWakeMs=actual_retry, wakeKey=sched_key, expectRun=expect_run, expectAttempt=expect_attempt + 1, run=log_run, durationMs=dur)
-            result = {"outcome": "waiting", "nextWakeMs": actual_retry}
-            return finish(0)
-
-        if action == "send":
-            batch = plan["batch"]
-            title, body = format_notice(batch)
-            ok, detail = send_ntfy(cfg, title, body, plan["urgent"])
-            if ok:
-                _record_batch_notified(next_st["notifiedKeys"], batch, now)
-                next_st["quietUntilMs"] = now + cfg["quietSec"] * 1000
-                next_st["retryCount"] = 0
-                save_state(next_st)
-                dur = elapsed_ms()
-                keys = [str(it["key"]) for it in batch]
-                extra: dict[str, object] = {"openItemsExit": oi_code} if oi_code == 2 else {}
-                append_row("sent", count=len(batch), urgent=plan["urgent"], topic=cfg["topic"], keys=keys, run=log_run, durationMs=dur, **extra)
-                result = {"outcome": "sent", "count": len(batch), "urgent": plan["urgent"], "title": title}
-                if missing_expected:
-                    urg_retry_at = now + urg_backoff_s * 1000
-                    u_ok, u_key, u_detail, u_actual = schedule_wake(
-                        urg_retry_at, urgent_tag=expect_run, expect_run=expect_run, expect_attempt=expect_attempt + 1,
-                    )
-                    if not u_ok:
-                        append_row("schedule-failed", intendedAction="urgent-commit-retry", wakeAtMs=u_actual, wakeKey=u_key, detail=u_detail, run=log_run, durationMs=elapsed_ms())
-                        result["scheduleFailed"] = True
-                        result["retryAfterSec"] = urg_backoff_s
-                if plan["nextWakeMs"] is not None:
-                    follow_ms = max(int(plan["nextWakeMs"]), now + 1000)
-                    sched_ok, sched_key, sched_detail, actual_ms = schedule_wake(follow_ms, prefix="wake", avoid_key=run_tag)
-                    if not sched_ok:
-                        append_row("schedule-failed", intendedAction="post-send-followup", wakeAtMs=actual_ms, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=elapsed_ms())
-                        result["scheduleFailed"] = True
-                        result.setdefault("retryAfterSec", retry_backoff_sec(1))
-                if not result.get("scheduleFailed"):
-                    prune_pending(read_started_ms, items, ended_pending_runs)
-                return finish(0)
-
-            next_st["retryCount"] = next_st.get("retryCount", 0) + 1
-            backoff_s = retry_backoff_sec(next_st["retryCount"])
-            retry_at = now + backoff_s * 1000
-            sched_ok, sched_key, sched_detail, actual_retry = schedule_wake(retry_at, prefix="retry", avoid_key=run_tag)
-            save_state(next_st)
-            dur = elapsed_ms()
-            append_row("send-failed", detail=detail, count=len(batch), urgent=plan["urgent"], retryCount=next_st["retryCount"], retryAtMs=actual_retry, wakeKey=sched_key, run=log_run, durationMs=dur)
-            result = {"outcome": "send-failed", "detail": detail}
-            if not sched_ok:
-                append_row("schedule-failed", intendedAction="send-retry", wakeAtMs=actual_retry, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=dur)
-                result["scheduleFailed"] = True
-                result["retryAfterSec"] = backoff_s
-            if missing_expected:
-                urg_retry_at = now + urg_backoff_s * 1000
-                u_ok, u_key, u_detail, u_actual = schedule_wake(
-                    urg_retry_at, urgent_tag=expect_run, expect_run=expect_run, expect_attempt=expect_attempt + 1,
-                )
-                if not u_ok:
-                    append_row("schedule-failed", intendedAction="urgent-commit-retry", wakeAtMs=u_actual, wakeKey=u_key, detail=u_detail, run=log_run, durationMs=elapsed_ms())
-                    result["scheduleFailed"] = True
-                    result["retryAfterSec"] = urg_backoff_s
-            return finish(1)
-
-        if action in ("quiet", "waiting"):
-            next_st["retryCount"] = 0
-            follow_ms = max(int(plan["nextWakeMs"]), now + 1000)
-            sched_ok, sched_key, sched_detail, actual_ms = schedule_wake(follow_ms, prefix="wake", avoid_key=run_tag)
-            save_state(next_st)
-            dur = elapsed_ms()
-            if not sched_ok:
-                append_row("schedule-failed", intendedAction=action, wakeAtMs=actual_ms, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=dur)
-                result = {"outcome": "schedule-failed", "detail": sched_detail, "intendedAction": action, "scheduleFailed": True, "retryAfterSec": retry_backoff_sec(1)}
-                return finish(1)
-            prune_pending(read_started_ms, items, ended_pending_runs)
-            if action == "quiet":
-                append_row("suppressed-quiet", quietUntilMs=next_st["quietUntilMs"], nextWakeMs=actual_ms, wakeKey=sched_key, run=log_run, durationMs=dur)
-                result = {"outcome": "suppressed-quiet", "nextWakeMs": actual_ms}
+        with state_lock():
+            # Re-check switch inside lock so `phone-notice off` cannot race an in-flight check.
+            if is_switched_off():
+                append_row("suppressed-off", reason="flag-file", run=log_run, durationMs=elapsed_ms())
+                result = {"outcome": "suppressed-off", "reason": "flag-file"}
+                exit_code = 0
             else:
-                append_row("waiting", nextWakeMs=actual_ms, wakeKey=sched_key, run=log_run, durationMs=dur)
-                result = {"outcome": "waiting", "nextWakeMs": actual_ms}
-            return finish(0)
+                st = load_state()
+                if items is None:
+                    st["retryCount"] = st.get("retryCount", 0) + 1
+                    backoff_s = retry_backoff_sec(st["retryCount"])
+                    retry_at = now + backoff_s * 1000
+                    sched_ok, sched_key, sched_detail, actual_retry = schedule_wake(
+                        retry_at,
+                        prefix="retry",
+                        expect_run=expect_run,
+                        expect_attempt=expect_attempt + 1 if expect_run else 0,
+                        avoid_key=run_tag,
+                    )
+                    save_state(st)
+                    dur = elapsed_ms()
+                    append_row("check-failed", detail=err, retryCount=st["retryCount"], retryAtMs=actual_retry, wakeKey=sched_key, run=log_run, durationMs=dur)
+                    result = {"outcome": "check-failed", "detail": err}
+                    if not sched_ok:
+                        append_row("schedule-failed", intendedAction="check-retry", wakeAtMs=actual_retry, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=dur)
+                        result["scheduleFailed"] = True
+                        result["retryAfterSec"] = backoff_s
+                    exit_code = 1
+                else:
+                    plan = evaluate(items, st, read_started_ms, cfg)
+                    next_st = plan["state"]
+                    action = plan["action"]
+                    urg_backoff_s = urgent_retry_backoff_sec(expect_attempt)
 
-        next_st["retryCount"] = 0
-        save_state(next_st)
-        prune_pending(read_started_ms, items, ended_pending_runs)
-        append_row("none", run=log_run, durationMs=elapsed_ms())
-        result = {"outcome": "none"}
-        return finish(0)
+                    # Re-check right before sending (after read, status lookup, and lock wait): if any young sibling
+                    # crossed delaySec by now and is not held back by quiet, release lock and do a fresh read.
+                    now_send = now_ms()
+                    quiet_until = parse_nonneg_int(st.get("quietUntilMs"), 0)
+                    if action == "send" and now_send >= quiet_until and any((now_send - asked) >= delay_ms for asked, _ in plan["young"]):
+                        continue
+
+                    if missing_expected and action != "send":
+                        retry_at = now_send + urg_backoff_s * 1000
+                        sched_ok, sched_key, sched_detail, actual_retry = schedule_wake(
+                            retry_at, urgent_tag=expect_run, expect_run=expect_run, expect_attempt=expect_attempt + 1,
+                        )
+                        save_state(next_st)
+                        dur = elapsed_ms()
+                        if not sched_ok:
+                            append_row("schedule-failed", intendedAction="urgent-commit-retry", wakeAtMs=actual_retry, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=dur)
+                            result = {"outcome": "schedule-failed", "detail": sched_detail, "intendedAction": "urgent-commit-retry", "scheduleFailed": True, "retryAfterSec": urg_backoff_s}
+                            exit_code = 1
+                        else:
+                            prune_after_lock = (read_started_ms, items)
+                            append_row("waiting", nextWakeMs=actual_retry, wakeKey=sched_key, expectRun=expect_run, expectAttempt=expect_attempt + 1, run=log_run, durationMs=dur)
+                            result = {"outcome": "waiting", "nextWakeMs": actual_retry}
+                            exit_code = 0
+                    elif action == "send":
+                        batch = plan["batch"]
+                        title, body = format_notice(batch)
+                        ok, detail = send_ntfy(cfg, title, body, plan["urgent"])
+                        if ok:
+                            _record_batch_notified(next_st["notifiedKeys"], batch, now_send)
+                            next_st["quietUntilMs"] = now_send + cfg["quietSec"] * 1000
+                            next_st["retryCount"] = 0
+                            save_state(next_st)
+                            dur = elapsed_ms()
+                            keys = [str(it["key"]) for it in batch]
+                            extra: dict[str, object] = {"openItemsExit": oi_code} if oi_code == 2 else {}
+                            append_row("sent", count=len(batch), urgent=plan["urgent"], topic=cfg["topic"], keys=keys, run=log_run, durationMs=dur, **extra)
+                            result = {"outcome": "sent", "count": len(batch), "urgent": plan["urgent"], "title": title}
+                            if missing_expected:
+                                urg_retry_at = now_send + urg_backoff_s * 1000
+                                u_ok, u_key, u_detail, u_actual = schedule_wake(
+                                    urg_retry_at, urgent_tag=expect_run, expect_run=expect_run, expect_attempt=expect_attempt + 1,
+                                )
+                                if not u_ok:
+                                    append_row("schedule-failed", intendedAction="urgent-commit-retry", wakeAtMs=u_actual, wakeKey=u_key, detail=u_detail, run=log_run, durationMs=elapsed_ms())
+                                    result["scheduleFailed"] = True
+                                    result["retryAfterSec"] = urg_backoff_s
+                            if plan["nextWakeMs"] is not None:
+                                follow_ms = max(int(plan["nextWakeMs"]), now_send + 1000)
+                                sched_ok, sched_key, sched_detail, actual_ms = schedule_wake(follow_ms, prefix="wake", avoid_key=run_tag)
+                                if not sched_ok:
+                                    append_row("schedule-failed", intendedAction="post-send-followup", wakeAtMs=actual_ms, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=elapsed_ms())
+                                    result["scheduleFailed"] = True
+                                    result.setdefault("retryAfterSec", retry_backoff_sec(1))
+                            if not result.get("scheduleFailed"):
+                                prune_after_lock = (read_started_ms, items)
+                            exit_code = 0
+                        else:
+                            next_st["retryCount"] = next_st.get("retryCount", 0) + 1
+                            backoff_s = retry_backoff_sec(next_st["retryCount"])
+                            retry_at = now_send + backoff_s * 1000
+                            sched_ok, sched_key, sched_detail, actual_retry = schedule_wake(retry_at, prefix="retry", avoid_key=run_tag)
+                            save_state(next_st)
+                            dur = elapsed_ms()
+                            append_row("send-failed", detail=detail, count=len(batch), urgent=plan["urgent"], retryCount=next_st["retryCount"], retryAtMs=actual_retry, wakeKey=sched_key, run=log_run, durationMs=dur)
+                            result = {"outcome": "send-failed", "detail": detail}
+                            if not sched_ok:
+                                append_row("schedule-failed", intendedAction="send-retry", wakeAtMs=actual_retry, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=dur)
+                                result["scheduleFailed"] = True
+                                result["retryAfterSec"] = backoff_s
+                            if missing_expected:
+                                urg_retry_at = now_send + urg_backoff_s * 1000
+                                u_ok, u_key, u_detail, u_actual = schedule_wake(
+                                    urg_retry_at, urgent_tag=expect_run, expect_run=expect_run, expect_attempt=expect_attempt + 1,
+                                )
+                                if not u_ok:
+                                    append_row("schedule-failed", intendedAction="urgent-commit-retry", wakeAtMs=u_actual, wakeKey=u_key, detail=u_detail, run=log_run, durationMs=elapsed_ms())
+                                    result["scheduleFailed"] = True
+                                    result["retryAfterSec"] = urg_backoff_s
+                            exit_code = 1
+                    elif action in ("quiet", "waiting"):
+                        next_st["retryCount"] = 0
+                        follow_ms = max(int(plan["nextWakeMs"]), now_send + 1000)
+                        sched_ok, sched_key, sched_detail, actual_ms = schedule_wake(follow_ms, prefix="wake", avoid_key=run_tag)
+                        save_state(next_st)
+                        dur = elapsed_ms()
+                        if not sched_ok:
+                            append_row("schedule-failed", intendedAction=action, wakeAtMs=actual_ms, wakeKey=sched_key, detail=sched_detail, run=log_run, durationMs=dur)
+                            result = {"outcome": "schedule-failed", "detail": sched_detail, "intendedAction": action, "scheduleFailed": True, "retryAfterSec": retry_backoff_sec(1)}
+                            exit_code = 1
+                        else:
+                            prune_after_lock = (read_started_ms, items)
+                            if action == "quiet":
+                                append_row("suppressed-quiet", quietUntilMs=next_st["quietUntilMs"], nextWakeMs=actual_ms, wakeKey=sched_key, run=log_run, durationMs=dur)
+                                result = {"outcome": "suppressed-quiet", "nextWakeMs": actual_ms}
+                            else:
+                                append_row("waiting", nextWakeMs=actual_ms, wakeKey=sched_key, run=log_run, durationMs=dur)
+                                result = {"outcome": "waiting", "nextWakeMs": actual_ms}
+                            exit_code = 0
+                    else:
+                        next_st["retryCount"] = 0
+                        save_state(next_st)
+                        prune_after_lock = (read_started_ms, items)
+                        append_row("none", run=log_run, durationMs=elapsed_ms())
+                        result = {"outcome": "none"}
+                        exit_code = 0
+
+        if prune_after_lock is not None:
+            prune_pending(prune_after_lock[0], prune_after_lock[1])
+        assert exit_code is not None
+        return finish(exit_code)
 
 
 def cmd_switch(turn_on: bool) -> int:

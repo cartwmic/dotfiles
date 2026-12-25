@@ -1360,6 +1360,70 @@ runScenario(async () => {{
         self.assertEqual(json.loads(r3.stdout)["outcome"], "waiting", "already-notified folded urgent card broke quiet for new ordinary gate")
         self.assertEqual(len(self.f.ntfy.requests), 1)
 
+    # 5-astra-1: an empty/unreadable pending file must never be treated as ts=0 and erased by cleanup
+    def test_regression_unreadable_pending_file_is_not_erased_by_check(self):
+        pending_dir = self.f.state_dir / "agent-ops/phone-notice-pending"
+        pending_dir.mkdir(parents=True, exist_ok=True)
+        partial = pending_dir / "in-flight.json"
+        partial.write_text("", encoding="utf-8")
+        self.f.set_items([])
+        r = self.f.run("check", "--json", now_ms=self.t0 + 10_000)
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(partial.exists(), "cleanup erased an empty/unreadable pending file")
+
+    # 5-astra-2 / 5-opus-1: a sibling crossing 10m during a lock wait or status lookup after read triggers fresh re-read before send
+    def test_regression_lock_wait_crossing_ten_minutes_triggers_fresh_reread_before_send(self):
+        pn = load_module(PHONE_NOTICE_BIN, "phone_notice_lock_wait_reread_test")
+        c1 = make_card("r1", "k1", "First?", self.t0)
+        c2 = make_card("r2", "k2", "Second?", self.t0 + 16_000)
+        # First read runs fast (10:10 -> 10:12, c2 still at 9:56), then lock acquisition takes 5s (to 10:17, c2 now 10:01)
+        clock_box = [self.t0 + 610_000]
+        read_calls = [0]
+        lock_calls = [0]
+        sent_batches = []
+        orig_now, orig_read, orig_lock, orig_sched, orig_send = (
+            pn.now_ms, pn.read_open_items, pn.state_lock, pn.schedule_wake, pn.send_ntfy,
+        )
+        env_backup = {k: os.environ.get(k) for k in ("PHONE_NOTICE_CONFIG", "XDG_STATE_HOME", "PHONE_NOTICE_NOW_MS")}
+
+        def fast_read():
+            read_calls[0] += 1
+            clock_box[0] += 2_000
+            return ([c1, c2], "", 0)
+
+        import contextlib
+
+        @contextlib.contextmanager
+        def delayed_lock():
+            lock_calls[0] += 1
+            if lock_calls[0] == 1:
+                clock_box[0] = self.t0 + 617_000  # c2 crosses 10m while waiting for lock
+            yield
+
+        try:
+            os.environ["PHONE_NOTICE_CONFIG"] = str(self.f.cfg_file)
+            os.environ["XDG_STATE_HOME"] = str(self.f.state_dir)
+            os.environ.pop("PHONE_NOTICE_NOW_MS", None)
+            pn.now_ms = lambda: clock_box[0]
+            pn.read_open_items = fast_read
+            pn.state_lock = delayed_lock
+            pn.schedule_wake = lambda wake_at_ms, **kw: (True, f"wake-{wake_at_ms // 1000}", "started", wake_at_ms)
+            pn.send_ntfy = lambda cfg, title, body, urgent: (sent_batches.append((title, body)) or (True, "http 200"))
+            rc = pn.cmd_check(as_json=False, run_tag="wake-lock")
+        finally:
+            pn.now_ms, pn.read_open_items, pn.state_lock, pn.schedule_wake, pn.send_ntfy = (
+                orig_now, orig_read, orig_lock, orig_sched, orig_send,
+            )
+            for k, v in env_backup.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(read_calls[0], 2, "must re-read when sibling crossed 10m during lock wait before send")
+        self.assertEqual(sent_batches, [("2 questions wait for you in Main", "First?")])
+
 
 def tearDownModule():
     node_worker.close()

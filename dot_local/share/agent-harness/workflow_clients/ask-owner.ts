@@ -556,23 +556,32 @@ export function phoneNoticePendingDir(): string {
   return path.join(stateDir(), "phone-notice-pending");
 }
 
-/** True when at least one pending phone-notice recovery entry awaits a watchdog scan. */
+/** True when at least one completed pending phone-notice recovery entry awaits a watchdog scan. */
 export function hasPhoneNoticePending(): boolean {
   try {
-    return fs.readdirSync(phoneNoticePendingDir()).length > 0;
+    return fs.readdirSync(phoneNoticePendingDir()).some((name) => !name.startsWith("."));
   } catch {
     return false;
   }
 }
 
-/** Records a lock-free pending recovery entry so the watchdog runs a recovery check on its next scan. Never throws. */
+/** Records a lock-free pending recovery entry atomically via dotfile + rename so cleanup never reads a partial file. Never throws. */
 export function markPhoneNoticePending(runId: string): void {
   try {
     const dir = phoneNoticePendingDir();
     fs.mkdirSync(dir, { recursive: true });
     const ts = Date.now();
-    const file = path.join(dir, `${ts}-${process.pid}-${randomBytes(4).toString("hex")}.json`);
-    fs.writeFileSync(file, `${JSON.stringify({ run: runId, ts })}\n`, "utf8");
+    const stem = `${ts}-${process.pid}-${randomBytes(4).toString("hex")}`;
+    const tmp = path.join(dir, `.tmp-${stem}`);
+    const file = path.join(dir, `${stem}.json`);
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, `${JSON.stringify({ run: runId, ts })}\n`, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
   } catch {
     // best-effort marker
   }
