@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 export type Model = { instanceId: string; model: string; options: { id: string; value: string | boolean }[] };
 export type Case = { id: string; from: string; given: unknown; at: string | null; right: string; control: boolean };
 export type List = {
-  agent: string; repo: string; instructions?: string[] | null; render?: string | null; model: string | { instanceId: string; model: string };
+  agent: string; repo: string; instructions?: string[] | null; render?: string | null; model: string | { instanceId: string; model: string; effort?: string };
   allModels?: List["model"][]; tools: "none" | "read"; cases: Case[];
 };
 // One line of the report: a case on one model. `old` and `now` are keys of results, and `old` is "" when there is no earlier version.
@@ -20,7 +20,7 @@ const RUNS = 3;
 
 const number = (value: unknown) => typeof value === "number" ? value : null;
 const text = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
-const ofModel = (value: any) => text(value) || (!!value && Object.keys(value).sort().join() === "instanceId,model" && text(value.instanceId) && text(value.model));
+const ofModel = (value: any) => text(value) || (!!value && Object.keys(value).every(key => ["instanceId", "model", "effort"].includes(key) && text(value[key])) && value.instanceId && value.model);
 
 function known(where: string, value: unknown, fields: string[]): any {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw Error(where + " must be an object");
@@ -37,7 +37,7 @@ export function parseList(json: string): List {
   const files = list.instructions ?? [];
   need(Array.isArray(files) && files.every(text), "instructions must be a list of files");
   need(files.length ? !list.render : /^(?!.*\.\.)[\w-][\w./-]*$/.test(list.render ?? ""), "Give either instructions or render, a script of the repository");
-  need(ofModel(list.model), "model must be a seat name or {instanceId, model}");
+  need(ofModel(list.model), "model must be a seat name or {instanceId, model, effort}");
   need(Array.isArray(list.allModels ?? []) && (list.allModels ?? []).every(ofModel), "allModels must be a list of models");
   need(["none", "read"].includes(list.tools), "tools must be none or read");
   need(Array.isArray(list.cases), "cases must be a list");
@@ -64,7 +64,7 @@ export function fill(prompt: string, mark: "instructions" | "repo", value: strin
 }
 
 export function seatModel(wanted: List["model"], seats: any): Model {
-  if (typeof wanted !== "string") return { ...wanted, options: [] };
+  if (typeof wanted !== "string") return { instanceId: wanted.instanceId, model: wanted.model, options: [] };
   const seat = wanted.startsWith("reviewers.") ? seats.reviewers.find((item: any) => "reviewers." + item.name === wanted) : seats[wanted];
   if (!seat?.model) throw Error("seat-models knows no seat " + wanted);
   return { instanceId: seat.instanceId, model: seat.model, options: seat.options };

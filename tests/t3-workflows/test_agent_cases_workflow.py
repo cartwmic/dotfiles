@@ -120,7 +120,7 @@ assert(!fs.existsSync(path.join(tmpRoot, 'started')));
     def test_another_model_runs_the_cases_without_naming_them(self):
         self.scenario(r"""
 commit('o/rules', { 'lead.md': 'Say compare' });
-commit('o/lists', { 'agent-cases/lead.json': list({ allModels: ['reviewers.opus', { instanceId: 'claudeAgent', model: 'claude-x' }] }) });
+commit('o/lists', { 'agent-cases/lead.json': list({ allModels: ['reviewers.opus', { instanceId: 'claudeAgent', model: 'claude-x', effort: 'max' }] }) });
 await start(); assert.equal(asked().length, 6);
 const efforts = () => asked().slice(-6).map(({ args }) => [args[args.indexOf('--model') + 1], args.includes('--effort') && args[args.indexOf('--effort') + 1]].join());
 eq([...new Set(efforts())], ['claude-sonnet-5-5,high']);
@@ -130,9 +130,9 @@ eq([...new Set(efforts())], ['claude-opus-5-6,low']);
 has(last().text, 'lead, board, claude-opus-5-6 low: 3 of 3 right on claude-sonnet-5-5 high before, 3 of 3 right now');
 // The other models of the list run only when they are asked for.
 const all = (await planCases({ allModels: true })).jobs;
-eq([...new Set(all.map(job => job.label))], ['claude-opus-5-6 medium', 'claude-x']);
+eq([...new Set(all.map(job => job.label))], ['claude-opus-5-6 medium', 'claude-x max']);
 await start({ allModels: true }); assert.equal(asked().length, 24);
-eq([...new Set(efforts())], ['claude-x,false']);
+eq([...new Set(efforts())], ['claude-x,max']);
 """)
 
     def test_a_case_about_a_decision_runs_without_any_tools(self):
