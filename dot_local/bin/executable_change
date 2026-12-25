@@ -131,8 +131,8 @@ function intentText(record) {
   ].join("\n");
 }
 /** Compare the request against the board item's T3 owner messages using a fresh reader.
- * Returns "" when nothing is missing (or off-t3), or one short line when --send-with-missing is set after a prior refusal.
- * Refuses (throws) when missing content is found for the first time or on any check error; never puts owner words in the action log. */
+ * Returns "" when nothing is missing (or off-t3, or reader error), or one short line when --send-with-missing is set after a prior refusal.
+ * Refuses (throws) when missing content is found for the first time or on unreadable item/pointers; never puts owner words in the action log. */
 function checkWords(record, sendWithMissing) {
   const itemKey = String(record.plane || "").replace(/^Plane:\s*/i, "").trim();
   const script = process.env.WORDS_CHECK_SCRIPT || path.join(root, "workflow_clients/words_check.py");

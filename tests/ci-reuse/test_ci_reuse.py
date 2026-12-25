@@ -264,21 +264,25 @@ class Workflow(unittest.TestCase):
         job = self.TEXT.split("\n  ci-ok:\n")[1]
         self.assertIn("if: ${{ always() }}", job)
         self.assertIn("NEEDS: ${{ toJSON(needs) }}", job)
-        suite = ["tests", "mise-tests"]
+        suite = ["tests", "mise-tests", "blood"]
         names = ["plan", "pr-checks", *suite]
         self.assertCountEqual(job.split("needs: [")[1].split("]")[0].split(", "), names)
         check = textwrap.dedent(job.rsplit("        run: |\n", 1)[1])
 
-        def verify(event, expected, run="", ref="refs/heads/main", **changes):
+        def verify(event, expected, run="", ref="refs/heads/main", blood_changed="true", **changes):
             results = dict.fromkeys(names, "success")
             results["plan" if event == "pull_request" else "pr-checks"] = "skipped"
+            if event == "pull_request" and blood_changed == "false" and "blood" not in changes:
+                results["blood"] = "skipped"
             results.update(changes)
             needs = {name: {"result": result} for name, result in results.items()}
             if run or results["plan"] == "success":
                 needs["plan"]["outputs"] = {"run": run}
+            if event == "pull_request" and blood_changed is not None:
+                needs["pr-checks"]["outputs"] = {"blood_changed": blood_changed}
             done = subprocess.run([sys.executable, "-c", check], capture_output=True, text=True,
                                   env={**os.environ, "NEEDS": json.dumps(needs), "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref})
-            self.assertEqual(done.returncode, expected, (event, results, run, done.stdout, done.stderr))
+            self.assertEqual(done.returncode, expected, (event, results, run, blood_changed, done.stdout, done.stderr))
             self.assertEqual(json.loads(done.stdout), {"event_name": event, "ref": ref, "plan.outputs.run": run, **results})
 
         for event in ("pull_request", "push", "workflow_dispatch"):
@@ -288,9 +292,16 @@ class Workflow(unittest.TestCase):
                     if result == "skipped" and ((name == "plan" and event == "pull_request") or (name == "pr-checks" and event != "pull_request")):
                         continue
                     verify(event, 1, **{name: result})
+        verify("pull_request", 0, ref="refs/pull/42/merge", blood_changed="false")
+        verify("pull_request", 1, ref="refs/pull/42/merge", blood_changed="false", blood="success")
+        verify("pull_request", 1, ref="refs/pull/42/merge", blood_changed="false", blood="failure")
+        verify("pull_request", 1, ref="refs/pull/42/merge", blood_changed="true", blood="skipped")
+        verify("pull_request", 1, ref="refs/pull/42/merge", blood_changed="")
+        verify("pull_request", 1, ref="refs/pull/42/merge", blood_changed=None)
         skipped = dict.fromkeys(suite, "skipped")
         verify("push", 0, "77", **skipped)
         verify("push", 1, "77", **{"mise-tests": "skipped"})
+        verify("push", 1, "77", tests="skipped", **{"mise-tests": "skipped"})
         verify("push", 1, plan="skipped")
         verify("workflow_dispatch", 1, plan="skipped")
         verify("workflow_dispatch", 0, ref="refs/heads/main")

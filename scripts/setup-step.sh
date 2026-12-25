@@ -63,18 +63,19 @@ run_recorded() {
     "$@" || status=$?
     return 0
   fi
-  err="$tmp/err"
-  if [ -t 1 ] && [ -t 2 ]; then err="$tmp/out"; fi # one pipe, so that lines keep their order on a terminal
-  {
-    tee -a "$tmp/log" < "$tmp/out" &
-    [ "$err" = "$tmp/out" ] || tee -a "$tmp/log" < "$tmp/err" >&2 &
-    wait
-    [ ! -d "$tmp" ] || : > "$tmp/ended"
-  } &
-  { "$@" > "$tmp/out" 2> "$err"; } 2>/dev/null || status=$? # the outer 2> hides bash's own "Terminated" line
+  # Open both ends of each pipe in this shell first (through a brief O_RDWR open) and unlink the pipe paths so neither tee nor the step can block in open().
+  exec 3<>"$tmp/out" 4<"$tmp/out" 5>"$tmp/out" 3>&-
+  exec 3<>"$tmp/err" 6<"$tmp/err" 7>"$tmp/err" 3>&-
+  rm -f "$tmp/out" "$tmp/err"
+  { tee -a "$tmp/log" <&4 4<&-; [ ! -d "$tmp" ] || : > "$tmp/d1"; } 5>&- 6<&- 7>&- &
+  { tee -a "$tmp/log" <&6 >&2 6<&-; [ ! -d "$tmp" ] || : > "$tmp/d2"; } 4<&- 5>&- 7>&- &
+  exec 4<&- 6<&-
+  if [ -t 1 ] && [ -t 2 ]; then exec 7>&5; fi # one pipe on a terminal so stdout and stderr keep their order
+  { "$@" >&5 2>&7 5>&- 7>&-; } 2>/dev/null || status=$? # the outer 2> hides bash's own "Terminated" line
+  exec 5>&- 7>&-
   # Up to 5 seconds for the last lines: a service the step started may keep the pipe open for good.
   tries=0
-  until [ -e "$tmp/ended" ] || [ "$tries" -ge 50 ]; do
+  until { [ -e "$tmp/d1" ] && [ -e "$tmp/d2" ]; } || [ "$tries" -ge 50 ]; do
     tries=$((tries + 1))
     sleep 0.1
   done
@@ -87,7 +88,8 @@ only_failures=no
 mode="$1"
 [ "$mode" = mise ] || shift
 
-tmp="$(mktemp -d 2>/dev/null)" && : > "$tmp/log" || tmp=""
+tmp_base="${TMPDIR:-/tmp}"
+tmp="$(mktemp -d "${tmp_base%/}/setup-step.XXXXXX" 2>/dev/null)" && : > "$tmp/log" || tmp=""
 trap '[ -z "$tmp" ] || rm -rf "$tmp"' EXIT
 # A signal reaches the step too; this script outlives it to write the line.
 trap : HUP INT TERM

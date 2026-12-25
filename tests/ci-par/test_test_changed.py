@@ -283,6 +283,14 @@ class TestChanged(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("could not write the run log", r.stderr)
 
+    def test_all_file_patterns_reach_the_pool(self):
+        text = (REPO / "scripts/ci-linux.sh").read_text()
+        suites, _ = load_module().ci_commands(text)
+        for folder in ("dot_local/share/agent-alert/tests", "tests/mise"):
+            with self.subTest(folder=folder):
+                expected = [word for word in text.split() if word.startswith(folder + ":")]
+                self.assertEqual(suites[folder].split(), expected)
+
     def test_every_suite_in_the_seconds_file_is_a_suite_the_ci_runner_runs(self):
         mod = load_module()
         suites, apart = mod.ci_commands((REPO / "scripts/ci-linux.sh").read_text())

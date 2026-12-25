@@ -1,0 +1,1401 @@
+#!/usr/bin/env python3
+"""board-page: one-command phone page for every open item across connected trackers, and applying your choices back to Plane.
+
+usage: board-page [publish] [--snapshot FILE] [--notes FILE|-] [--title TITLE]
+       board-page collect [--out FILE]
+       board-page apply ARTIFACT_ID [--choices FILE|-] [--go]
+
+No schedule, no daemon, no model call. Reads Plane (AGENT, GH, TT), live TickTick (via plane_sync_ticktick),
+GitHub open issues/PRs/drafts, and Gitea non-mirror repos in parallel, deduplicates mirrors (and hides closed
+mirrors), publishes a mobile HTML page on shartifacts (through `shartifact-publish --draft`), and applies saved
+Now / Later / Drop choices back to Plane with a state, priority, and content-hash concurrency check.
+Upstream trackers (GitHub, Gitea, TickTick) are never mutated by `apply`; non-Plane marks are printed for follow-up.
+
+Environment (and tests): PLANE_BASE_URL, PLANE_WORKSPACE_SLUG, PLANE_API_KEY, PLANE_ITEM_BIN, PLANE_SYNC_LIB,
+PLANE_SYNC_TICKTICK_BASE, PLANE_SYNC_TICKTICK_TOKEN, BOARD_PAGE_GH_BIN / PLANE_SYNC_GH_BIN, BOARD_PAGE_GITEA_URL,
+BOARD_PAGE_GITEA_TOKEN, BOARD_PAGE_GITEA_HELPER, SHARTIFACT_API_URL, SHARTIFACT_PUBLISH_BIN, SHARTIFACT_LIB,
+PUBLIC_TEXT_TERMS_FILE, BOARD_PAGE_STATE_DIR, BOARD_PAGE_LOG, BOARD_PAGE_NOW.
+
+Log: one JSON line per run in $XDG_STATE_HOME/agent-harness/board-page.jsonl (BOARD_PAGE_LOG), mode 0600.
+Fields: ts, run_id, script, command, outcome, exit, duration_ms, counts, warnings, missed_trackers, artifact_id,
+applied, pending_comments, skipped, readonly, error. Never logs titles, descriptions, private terms, URLs, raw args, or secrets.
+
+Exit codes: 0 ok (partial tracker failures are shown in a top banner), 1 fatal failure (all trackers failed, or
+publish/apply failed), 2 bad arguments, 3 choices not sent yet (`sentAt` missing on `apply`).
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import hashlib
+import html
+import http.client
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+PROG = "board-page"
+SCHEMA_VERSION = 2
+OPEN_GROUPS = ("backlog", "unstarted", "started")
+CLOSED_GROUPS = ("completed", "cancelled")
+CHOICES = ("now", "later", "drop")
+KNOWN_COMMANDS = ("collect", "publish", "apply")
+PRIORITY_RANK = {"urgent": 0, "high": 1, "medium": 2, "low": 3, "none": 4}
+TIMEOUT_S = 25
+PAGE_SIZE = 100
+MAX_429_WAIT_S = 60
+DEFAULT_CATS = {
+    "moving": "Already moving",
+    "board": "Plane board",
+    "ticktick": "TickTick",
+    "github": "GitHub issues",
+    "gitea": "Gitea",
+}
+WRITE_WORDS = ("mutation", "subscription")
+SAFE_URL = re.compile(r"^https?://", re.I)
+ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+REPO_PAGE, ISSUE_PAGE, PR_PAGE = 50, 50, 50
+Q_GH_REPOS = (
+    "query { viewer { repositories(ownerAffiliations: OWNER, isArchived: false, isFork: false, first: %d%%s) {"
+    " pageInfo { hasNextPage endCursor }"
+    " nodes { nameWithOwner isPrivate"
+    " issues(states: OPEN, first: %d) { pageInfo { hasNextPage endCursor } nodes { number title body url createdAt updatedAt labels(first: 20) { nodes { name } } } }"
+    " pullRequests(states: OPEN, first: %d) { pageInfo { hasNextPage endCursor } nodes { number title body url isDraft createdAt updatedAt } }"
+    " } } } }"
+) % (REPO_PAGE, ISSUE_PAGE, PR_PAGE)
+Q_GH_REPO_ISSUES = (
+    "query { repository(owner: %s, name: %s) { issues(states: OPEN, first: %d%s) {"
+    " pageInfo { hasNextPage endCursor } nodes { number title body url createdAt updatedAt labels(first: 20) { nodes { name } } } } } }"
+)
+Q_GH_REPO_PRS = (
+    "query { repository(owner: %s, name: %s) { pullRequests(states: OPEN, first: %d%s) {"
+    " pageInfo { hasNextPage endCursor } nodes { number title body url isDraft createdAt updatedAt } } } }"
+)
+Q_GH_PROJECTS = (
+    "query { viewer { projectsV2(first: 20%s) { pageInfo { hasNextPage endCursor }"
+    " nodes { id title url closed items(first: 50) { pageInfo { hasNextPage endCursor }"
+    " nodes { id isArchived content { __typename ... on DraftIssue { title body createdAt updatedAt } } } } } } } }"
+)
+Q_GH_PROJECT_ITEMS = (
+    "query { node(id: %s) { ... on ProjectV2 { items(first: 50%s) { pageInfo { hasNextPage endCursor }"
+    " nodes { id isArchived content { __typename ... on DraftIssue { title body createdAt updatedAt } } } } } } }"
+)
+
+
+class Failure(Exception):
+    """Fatal error: exit 1. `error_class` is a short safe label for the log; `status` is HTTP status if any."""
+
+    def __init__(self, message, error_class="failed", status=None, retry_after=0.0):
+        super().__init__(message)
+        self.error_class = error_class
+        self.status = status
+        self.retry_after = retry_after
+
+
+class NotSent(Exception):
+    """Owner has not pressed Send yet: exit 3."""
+
+
+# ---- pure core (no I/O, no subprocess, no network) ----
+
+def graphql_is_read(query):
+    text = str(query or "").strip().lower()
+    return text.startswith("query") and not any(word in text for word in WRITE_WORDS)
+
+
+def plain_text(raw_html):
+    text = re.sub(r"<br\s*/?>|</p>|</div>|</li>|</h[1-6]>", "\n", str(raw_html or ""), flags=re.I)
+    return html.unescape(re.sub(r"<[^>]*>", "", text)).strip()
+
+
+def content_sha(title, body):
+    raw = (str(title or "").strip() + "\n" + str(body or "").strip()).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def comment_to_html(text):
+    def link(match):
+        url = match.group(0)
+        return '<a href="%s">%s</a>' % (url, url)
+
+    paragraphs = [p for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+    return "".join(
+        "<p>%s</p>" % re.sub(r"https?://[^\s<>&\"']+", link, html.escape(p, quote=False)).replace("\n", "<br>")
+        for p in paragraphs
+    )
+
+
+def parse_private_terms(text):
+    terms = []
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        term = line.split("\t", 1)[1].strip() if "\t" in line else line
+        if term:
+            terms.append(term.lower())
+    return tuple(terms)
+
+
+def is_private_item(item, private_terms):
+    if item.get("tracker") in ("ticktick", "plane-tt") or item.get("project") == "TT":
+        return True
+    if not private_terms:
+        return False
+    haystack = (str(item.get("title") or "") + "\n" + str(item.get("body") or "")).lower()
+    return any(term in haystack for term in private_terms)
+
+
+def _strip_md(text):
+    text = re.sub(r"<!--.*?-->", " ", str(text or ""), flags=re.S)
+    text = re.sub(r"!\[[^\]]*\]\([^)]+\)", " ", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"[`*_~]+", "", text)
+    return " ".join(text.split()).strip()
+
+
+def _clip(text, limit=180):
+    text = " ".join(str(text or "").split()).strip()
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1].rsplit(" ", 1)[0]
+    return (cut if len(cut) >= 40 else text[: limit - 1]).rstrip(".,;:") + "\u2026"
+
+
+def _first_useful_line(body):
+    cleaned = re.sub(r"<!--.*?-->", "\n", str(body or ""), flags=re.S)
+    skip_prefix = re.compile(
+        r"^(?:plane:|intent:|builder:|covers:|remaining:|caused by:|said:|who does it:|source:|bar:|```|---|===|\||[-*]\s*\[[ xX]\])",
+        re.I,
+    )
+    in_code = False
+    for raw in cleaned.splitlines():
+        line = raw.strip()
+        if line.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code or not line or line.startswith("#") or skip_prefix.match(line):
+            continue
+        line = re.sub(r"^[-*+]\s+", "", line)
+        line = _strip_md(line)
+        if len(line) >= 8:
+            return line
+    return ""
+
+
+def summarize_item(item, private=False):
+    """Plain-English line of what an item gives the owner. Private tasks show only tracker metadata as he already sees them."""
+    if private:
+        if item.get("tracker") in ("ticktick", "plane-tt") or item.get("project") == "TT":
+            parts = ["TickTick"]
+            if item.get("list"):
+                parts.append(str(item["list"]))
+            if item.get("due"):
+                parts.append("due " + str(item["due"])[:10])
+            if item.get("repeat"):
+                parts.append("repeats")
+            if item.get("has_reminder"):
+                parts.append("reminder")
+            if item.get("filed"):
+                parts.append("filed in Plane")
+            return " \u00b7 ".join(parts)
+        return ""
+    body = str(item.get("body") or "")
+    for pat in (
+        r"(?im)^\s*(?:new for you)\s*:\s*(.+)$",
+        r"(?im)^\s*(?:finished when(?:\s*\([^)]*\))?)\s*:\s*(.+)$",
+        r"(?im)^\s*(?:what the owner gets|what you get)\s*:\s*(.+)$",
+    ):
+        m = re.search(pat, body)
+        if m:
+            found = _strip_md(m.group(1))
+            if found and found.lower() != "nothing new":
+                return _clip(found)
+    first = _first_useful_line(body)
+    if first:
+        return _clip(first)
+    if item.get("repo"):
+        kind = "Draft pull request" if item.get("draft") else ("Pull request" if item.get("is_pr") else "Issue")
+        return "%s in %s" % (kind, item["repo"])
+    return ""
+
+
+def _default_cat(item):
+    if item.get("moving"):
+        return "moving"
+    tracker = item.get("tracker")
+    if tracker in ("ticktick", "plane-tt"):
+        return "ticktick"
+    if tracker in ("github", "github-pr", "plane-gh"):
+        return "github"
+    if tracker in ("gitea", "gitea-pr"):
+        return "gitea"
+    return "board"
+
+
+def _make_item(item_id, tracker, tracker_label, title, private_terms=(), **kw):
+    url = str(kw.pop("url", "") or "")
+    item = {
+        "id": item_id, "tracker": tracker, "tracker_label": tracker_label,
+        "writable": False, "project": "", "uuid": "", "state": "Open", "group": "backlog",
+        "priority": "none", "moving": False, "is_pr": False, "draft": False,
+        "title": str(title or "").strip(), "body": "", "url": url if SAFE_URL.match(url) else "",
+        "repo": "", "list": None, "due": None, "repeat": False, "has_reminder": False,
+        "filed": False, "labels": [], "updated": "", "updated_raw": "", "content_sha": "", "suggested": "",
+    }
+    item.update(kw)
+    raw_up = str(item.get("updated_raw") or item["updated"] or "")
+    item["updated_raw"] = raw_up
+    item["updated"] = raw_up[:16]
+    item["priority"] = str(item["priority"] or "none").lower()
+    item["private"] = kw["private"] if "private" in kw else is_private_item(item, private_terms)
+    item["why"] = summarize_item(item, private=item["private"])
+    item["cat"] = kw.get("cat") or _default_cat(item)
+    if item["private"]:
+        item["body"] = ""
+    return item
+
+
+def dedupe_and_merge(plane_items, ticktick_tasks, gh_issues, gh_prs, gitea_items, private_terms=(), closed_external=()):
+    """Combine every connected tracker into one deduplicated list of open items, hiding already-closed Plane mirrors."""
+    out = []
+    closed_set = set(closed_external or ())
+    tt_by_id = {str(t["id"]): t for t in (ticktick_tasks or []) if t.get("id")}
+    gh_by_key = {str(g["external_id"]): g for g in (gh_issues or []) if g.get("external_id")}
+    matched_tt, matched_gh = set(), set()
+
+    for p in plane_items or []:
+        ident = str(p["project"]).upper()
+        ext_src, ext_id = str(p.get("external_source") or ""), str(p.get("external_id") or "")
+        labels = list(p.get("labels") or [])
+        tracker = {"AGENT": "plane", "GH": "plane-gh", "TT": "plane-tt"}.get(ident, "plane")
+        title = str(p.get("title") or "")
+        body, url = str(p.get("body") or ""), str(p.get("url") or "")
+        due, repeat, has_reminder, list_name, repo = None, False, False, None, ""
+
+        if ident == "TT" and ext_src == "ticktick" and ext_id in tt_by_id:
+            tt = tt_by_id[ext_id]
+            matched_tt.add(ext_id)
+            if tt.get("title"):
+                title = tt["title"]
+            due, repeat, has_reminder, list_name = tt.get("due"), bool(tt.get("repeat")), bool(tt.get("has_reminder")), tt.get("list")
+            url = tt.get("url") or url
+        elif ident == "TT":
+            list_name = next((lb[5:] for lb in labels if lb.startswith("list:")), None)
+
+        if ident == "GH" and ext_id in gh_by_key:
+            gh = gh_by_key[ext_id]
+            matched_gh.add(ext_id)
+            if gh.get("title"):
+                title = gh["title"]
+            body, url, repo = gh.get("body") or body, gh.get("url") or url, gh.get("repo") or ""
+        elif ident == "GH" and "#" in ext_id:
+            repo = ext_id.split("#", 1)[0]
+
+        out.append(_make_item(
+            "%s-%d" % (ident, int(p["sequence_id"])), tracker,
+            {"plane": "Plane", "plane-gh": "GitHub", "plane-tt": "TickTick"}.get(tracker, "Plane"),
+            title, private_terms,
+            writable=True, project=ident, uuid=str(p["uuid"]), state=str(p.get("state") or ""),
+            group=str(p.get("group") or "backlog"), priority=p.get("priority") or "none",
+            moving=str(p.get("group") or "") == "started", body=body, url=url, repo=repo,
+            list=list_name, due=due, repeat=repeat, has_reminder=has_reminder,
+            filed="ticktick-filed" in labels, labels=labels, updated_raw=p.get("updated") or "",
+            content_sha=str(p.get("content_sha") or content_sha(p.get("title") or "", p.get("body") or "")),
+        ))
+
+    for tid, tt in sorted(tt_by_id.items()):
+        if tid in matched_tt or ("ticktick", tid) in closed_set:
+            continue
+        out.append(_make_item(
+            "tt:" + tid, "ticktick", "TickTick", tt.get("title"), private_terms,
+            url=tt.get("url") or "", list=tt.get("list"), due=tt.get("due"),
+            repeat=bool(tt.get("repeat")), has_reminder=bool(tt.get("has_reminder")),
+            labels=list(tt.get("labels") or []), updated_raw=tt.get("updated") or "", private=True, cat="ticktick",
+        ))
+
+    for ext_id, gh in sorted(gh_by_key.items()):
+        if ext_id in matched_gh or ("github", ext_id) in closed_set or ("github-project-draft", ext_id) in closed_set:
+            continue
+        out.append(_make_item(
+            "gh:" + ext_id, "github", "GitHub", gh.get("title"), private_terms,
+            body=str(gh.get("body") or ""), url=gh.get("url") or "", repo=str(gh.get("repo") or ""),
+            labels=list(gh.get("labels") or []), updated_raw=gh.get("updated") or "", cat="github",
+        ))
+
+    for pr in gh_prs or []:
+        out.append(_make_item(
+            "gh-pr:" + str(pr["external_id"]), "github-pr", "GitHub PR", pr.get("title"), private_terms,
+            state="Draft PR" if pr.get("draft") else "Open PR", group="started", moving=True, is_pr=True,
+            draft=bool(pr.get("draft")), body=str(pr.get("body") or ""), url=pr.get("url") or "",
+            repo=str(pr.get("repo") or ""), updated_raw=pr.get("updated") or "", cat="moving",
+        ))
+
+    for gt in gitea_items or []:
+        is_pr = bool(gt.get("is_pr"))
+        out.append(_make_item(
+            ("gitea-pr:" if is_pr else "gitea:") + str(gt["external_id"]),
+            "gitea-pr" if is_pr else "gitea", "Gitea PR" if is_pr else "Gitea", gt.get("title"), private_terms,
+            state="Open PR" if is_pr else "Open", group="started" if is_pr else "backlog",
+            moving=is_pr, is_pr=is_pr, draft=bool(gt.get("draft")), body=str(gt.get("body") or ""),
+            url=gt.get("url") or "", repo=str(gt.get("repo") or ""), updated_raw=gt.get("updated") or "", cat="gitea",
+        ))
+
+    out.sort(key=lambda r: (PRIORITY_RANK.get(r["priority"], 4), "" if r["updated"] else "z", r["id"]))
+    return out
+
+
+def apply_notes(items, notes):
+    """Apply optional Main-authored plain-word overlay. Suggestions never pre-select marks; private items keep verbatim titles."""
+    cats = dict(DEFAULT_CATS)
+    if not isinstance(notes, dict):
+        return items, cats
+    if isinstance(notes.get("cats"), dict) and notes["cats"]:
+        cats = {str(k): str(v) for k, v in notes["cats"].items()}
+        for k, v in DEFAULT_CATS.items():
+            cats.setdefault(k, v)
+    overlay = notes.get("items") if isinstance(notes.get("items"), dict) else {}
+    out = []
+    for raw in items:
+        item = dict(raw)
+        ov = overlay.get(item["id"])
+        if isinstance(ov, dict):
+            if ov.get("cat") and str(ov["cat"]) in cats:
+                item["cat"] = str(ov["cat"])
+            if ov.get("pick") in CHOICES:
+                item["suggested"] = ov["pick"]
+            if not item.get("private"):
+                if isinstance(ov.get("title"), str) and ov["title"].strip():
+                    item["title"] = ov["title"].strip()
+                if isinstance(ov.get("why"), str) and ov["why"].strip():
+                    item["why"] = ov["why"].strip()
+        out.append(item)
+    return out, cats
+
+
+def _safe_json_for_script(obj):
+    raw = json.dumps(obj, ensure_ascii=False)
+    return raw.replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def render_html(items, cats, warnings, storage_key, generated_label, title="Board: now, later or drop"):
+    """Self-contained phone-first HTML page. Only choices the owner taps enter sentPicks on Send."""
+    rows = [{
+        "id": it["id"], "c": it["cat"], "tr": it["tracker_label"], "t": it["title"], "w": it["why"],
+        "sg": it.get("suggested") or "", "pr": it.get("priority") or "none", "m": bool(it.get("moving")),
+        "is_pr": bool(it.get("is_pr")), "dr": bool(it.get("draft")), "wr": bool(it.get("writable")),
+        "up": it.get("updated") or "", "u": it.get("url") or "",
+    } for it in items]
+    payload = {"key": storage_key, "cats": cats, "warnings": list(warnings or []), "rows": rows}
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        "<title>" + html.escape(title) + "</title><style>\n"
+        '@font-face{font-family:"Inter";src:url("/vendor/fonts/inter.woff2") format("woff2");font-weight:100 900;font-display:swap}\n'
+        '@font-face{font-family:"Cormorant Garamond";src:url("/vendor/fonts/cormorant-garamond-500.woff2") format("woff2");font-weight:400 600;font-display:swap}\n'
+        ":root{color-scheme:light dark;--canvas:light-dark(#f9f8f6,#1c1a19);--primary:#b5523b;--primary-active:#9c4330;"
+        "--surface-soft:light-dark(#f2efeb,#232120);--surface-card:light-dark(#ebe6e0,#2b2826);--strong:light-dark(#e3dcd4,#36322f);"
+        "--hairline:light-dark(#e6e0d9,#3c3734);--ink:light-dark(#1a1716,#f5f1ee);--body:light-dark(#403b38,#cec6c1);"
+        "--muted:light-dark(#6e6863,#a69e98);--ok:light-dark(#2f7d43,#7fcf92);--bad:light-dark(#b23b3b,#e88080);"
+        "--warn-bg:light-dark(#fffbeb,#3d2a08);--warn-fg:light-dark(#92400e,#fcd34d)}\n"
+        ':root[data-scheme="light"]{color-scheme:light}:root[data-scheme="dark"]{color-scheme:dark}\n'
+        '*{box-sizing:border-box}body{margin:0;font:16px/1.5 Inter,system-ui,sans-serif;color:var(--ink);background:var(--canvas)}\n'
+        "main{max-width:760px;margin:auto;padding:24px 16px 128px}\n"
+        'h1,h2{font-family:"Cormorant Garamond",Georgia,serif;font-weight:400;letter-spacing:-.02em;margin:0}\n'
+        "h1{font-size:34px;line-height:1.1}h2{font-size:26px;line-height:1.2;margin:32px 0 4px}\n"
+        "p{color:var(--body);margin:8px 0}.note{color:var(--muted);font-size:14px}\n"
+        ".warn{background:var(--warn-bg);color:var(--warn-fg);border:1px solid var(--hairline);border-radius:8px;padding:10px 12px;margin:12px 0;font-size:14px}\n"
+        ".controls{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 6px;align-items:center}\n"
+        "select,button{font:500 14px/1 Inter,system-ui,sans-serif;min-height:44px;border:1px solid var(--hairline);background:var(--canvas);color:var(--ink);border-radius:8px;cursor:pointer;padding:0 12px}\n"
+        ".tabs{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 0}.tabs button[aria-pressed=true]{background:var(--strong)}\n"
+        ".item{border-top:1px solid var(--hairline);padding:14px 0}\n"
+        ".item h3{font:500 16px/1.4 Inter,system-ui,sans-serif;margin:0}.item h3 a{color:inherit;text-decoration:none}.item h3 a:hover{text-decoration:underline}\n"
+        ".item p{font-size:15px;margin:4px 0 10px}\n"
+        ".meta{font-size:13px;color:var(--muted);margin-left:6px;font-weight:400}\n"
+        ".badge{display:inline-block;font-size:12px;padding:2px 7px;border-radius:999px;background:var(--surface-card);color:var(--muted);margin-right:6px;vertical-align:middle}\n"
+        ".seg{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}\n"
+        ".seg button[aria-pressed=true][data-v=now]{background:var(--primary);border-color:var(--primary);color:#fff}\n"
+        ".seg button[aria-pressed=true][data-v=later]{background:var(--strong);border-color:var(--muted)}\n"
+        ".seg button[aria-pressed=true][data-v=drop]{border-color:var(--bad);color:var(--bad);background:var(--surface-card)}\n"
+        ".bar{position:fixed;left:0;right:0;bottom:0;background:var(--surface-soft);border-top:1px solid var(--hairline);padding:10px 16px calc(10px + env(safe-area-inset-bottom))}\n"
+        ".bar div{max-width:728px;margin:auto;display:flex;align-items:center;gap:12px;justify-content:space-between}\n"
+        "#send{background:var(--primary);border-color:var(--primary);color:#fff;white-space:nowrap;padding:0 18px}#send:active{background:var(--primary-active)}\n"
+        "#count{font-size:14px}#state{font-size:13px;color:var(--muted)}#state.bad{color:var(--bad)}#state.ok{color:var(--ok)}\n"
+        ":focus-visible{outline:2px solid var(--primary);outline-offset:2px}\n"
+        "</style></head><body><main>\n"
+        "<h1>" + html.escape(title) + "</h1>\n"
+        "<p>Tap <b>Now</b>, <b>Later</b> or <b>Drop</b> on any item you want to act on (tap again to clear), press <b>Send</b>, then tell Main.</p>\n"
+        '<p class="note">Only items you tap are sent. Drop cancels a Plane item (it can be reopened); pull requests and outside trackers are never closed automatically. Board as of '
+        + html.escape(generated_label) + ".</p>\n"
+        '<div id="warnings"></div>\n'
+        '<div class="controls">'
+        '<label><span class="note">Group: </span><select id="groupBy" aria-label="Group by">'
+        '<option value="cat">Group</option><option value="tr">Tracker</option></select></label>'
+        '<label><span class="note">Sort: </span><select id="sortBy" aria-label="Sort by">'
+        '<option value="pick">Pick &amp; priority</option><option value="prio">Priority</option><option value="new">Newest</option><option value="title">Title</option></select></label>'
+        "</div>\n"
+        '<div class="tabs" id="tabs"></div><div id="list"></div></main>\n'
+        '<div class="bar"><div><span><span id="count"></span><br><span id="state" role="status">Not sent yet</span></span><button id="send" type="button">Send</button></div></div>\n'
+        '<script id="d" type="application/json">' + _safe_json_for_script(payload) + "</script>\n"
+        "<script>\n"
+        "const D=JSON.parse(document.getElementById('d').textContent),KEY=D.key,DRAFT_KEY=KEY+'-draft';\n"
+        "const pick={};let sentPicks={},sentAt=null,view='open',groupBy='cat',sortBy='pick';\n"
+        "const L={now:'Now',later:'Later',drop:'Drop'},PR={urgent:0,high:1,medium:2,low:3,none:4},PO={now:0,later:1,drop:2,'':3};\n"
+        "const V={open:['Not started',r=>!r.m],moving:['Moving',r=>r.m],prs:['Pull requests',r=>r.is_pr],now:['Now',r=>pick[r.id]==='now'],drop:['Drop',r=>pick[r.id]==='drop'],all:['Everything',()=>true]};\n"
+        "const el=(t,p={},...k)=>{const e=document.createElement(t);for(const a in p)a in e?e[a]=p[a]:e.setAttribute(a,p[a]);e.append(...k);return e};\n"
+        "const st=(t,c='')=>{const s=document.getElementById('state');s.textContent=t;s.className=c};\n"
+        "function samePicks(a,b){const ka=Object.keys(a),kb=Object.keys(b);return ka.length===kb.length&&ka.every(k=>a[k]===b[k])}\n"
+        "function showWarnings(){const w=document.getElementById('warnings');w.replaceChildren();if(!D.warnings.length)return;w.append(el('div',{className:'warn'},'Could not read: '+D.warnings.join('; ')))}\n"
+        "function count(){const c={now:0,later:0,drop:0};D.rows.forEach(r=>{const v=pick[r.id];if(v in c)c[v]++});document.getElementById('count').textContent=`Now ${c.now} \\u00b7 Later ${c.later} \\u00b7 Drop ${c.drop}`}\n"
+        "function tabs(){const t=document.getElementById('tabs');t.replaceChildren(...Object.entries(V).map(([k,[n,f]])=>{const b=el('button',{type:'button'},`${n} (${D.rows.filter(f).length})`);b.setAttribute('aria-pressed',String(k===view));b.onclick=()=>{view=k;draw()};return b}))}\n"
+        "function cmp(a,b){if(sortBy==='new')return (b.up||'').localeCompare(a.up||'')||a.id.localeCompare(b.id);if(sortBy==='title')return a.t.localeCompare(b.t);if(sortBy==='prio')return (PR[a.pr]??4)-(PR[b.pr]??4)||a.id.localeCompare(b.id);return (PO[pick[a.id]||'']??3)-(PO[pick[b.id]||'']??3)||(PR[a.pr]??4)-(PR[b.pr]??4)||a.id.localeCompare(b.id)}\n"
+        "function draw(){showWarnings();tabs();count();const box=document.getElementById('list');box.replaceChildren();\n"
+        "const shown=D.rows.filter(V[view][1]);\n"
+        "const groups=new Map();\n"
+        "if(groupBy==='cat'){for(const k in D.cats)groups.set(k,[D.cats[k],[]]);for(const r of shown){if(!groups.has(r.c))groups.set(r.c,[r.c,[]]);groups.get(r.c)[1].push(r)}}\n"
+        "else{for(const r of shown){if(!groups.has(r.tr))groups.set(r.tr,[r.tr,[]]);groups.get(r.tr)[1].push(r)}}\n"
+        "for(const [label,rs] of groups.values()){if(!rs.length)continue;rs.sort(cmp);box.append(el('h2',{},`${label} (${rs.length})`));\n"
+        "for(const r of rs){const seg=el('div',{className:'seg',role:'group'});seg.setAttribute('aria-label',r.t);\n"
+        "for(const v of ['now','later','drop']){const b=el('button',{type:'button'},L[v]+(r.sg===v?' \\u2022 suggested':''));b.dataset.v=v;b.setAttribute('aria-pressed',String(pick[r.id]===v));\n"
+        "b.onclick=()=>{if(pick[r.id]===v)delete pick[r.id];else pick[r.id]=v;seg.querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',String(pick[r.id]===x.dataset.v)));count();tabs();save(false)};seg.append(b)}\n"
+        "const bits=[r.id];if(r.pr&&r.pr!=='none')bits.push(r.pr);if(r.dr)bits.push('draft');else if(r.m&&!r.is_pr)bits.push('moving');if(!r.wr)bits.push('read-only');\n"
+        "const head=el('h3',{},el('span',{className:'badge'},r.tr),r.u&&/^https?:\\/\\//i.test(r.u)?el('a',{href:r.u,target:'_blank',rel:'noopener'},r.t):r.t,el('span',{className:'meta'},bits.join(' \\u00b7 ')));\n"
+        "const card=el('div',{className:'item'},head);if(r.w)card.append(el('p',{},r.w));card.append(seg);box.append(card)}}}\n"
+        "async function save(send){try{const now=new Date().toISOString();if(send){const snap={...pick};await window.storage.set(KEY,JSON.stringify({schema:2,picks:snap,sentAt:now}),true);sentPicks=snap;sentAt=now;const same=samePicks(pick,sentPicks);st(same?'Sent. Tell Main you sent the board so your marks reach Plane.':'Changed since you sent it. Press Send again.',same?'ok':'')}else{await window.storage.set(DRAFT_KEY,JSON.stringify({picks:{...pick},updatedAt:now}),true);st(sentAt&&!samePicks(pick,sentPicks)?'Changed since you sent it. Press Send again.':(sentAt?'Sent before. Change and send again any time.':'Saved, not sent yet'))}}catch(e){st('Could not save: '+(e&&e.message||e)+'. Tell me in the chat instead.','bad')}}\n"
+        "document.getElementById('send').onclick=()=>save(true);\n"
+        "document.getElementById('groupBy').onchange=e=>{groupBy=e.target.value;draw()};\n"
+        "document.getElementById('sortBy').onchange=e=>{sortBy=e.target.value;draw()};\n"
+        "(async()=>{draw();try{const [gs,gd]=await Promise.all([window.storage.get(KEY,true).catch(()=>null),window.storage.get(DRAFT_KEY,true).catch(()=>null)]);const clean=o=>{const out={};for(const id in o||{}){if(D.rows.some(r=>r.id===id)&&['now','later','drop'].includes(o[id]))out[id]=o[id]}return out};let draft=null,draftAt='';if(gs&&gs.value){const v=JSON.parse(gs.value);if(v&&v.sentAt){sentPicks=clean(v.picks);sentAt=v.sentAt}}if(gd&&gd.value){const v=JSON.parse(gd.value);if(v&&v.picks){draft=clean(v.picks);draftAt=String(v.updatedAt||'')}}const useDraft=draft&&(!sentAt||(draftAt>=sentAt&&!samePicks(draft,sentPicks)));const src=useDraft?draft:(sentAt?sentPicks:null);if(src){for(const k in pick)delete pick[k];Object.assign(pick,src);draw();st(sentAt?(useDraft?'Changed since you sent it. Press Send again.':'Sent before. Change and send again any time.'):'Your earlier choices are back, not sent yet')}}catch(e){}})();\n"
+        "</script></body></html>\n"
+    )
+
+
+def plan_apply(baseline_items, choices_payload, applied_rows, date_label):
+    """Pure planner for applying saved choices. Requires schema 2 submitted payload and item content hashes."""
+    if not isinstance(choices_payload, dict) or not choices_payload.get("sentAt"):
+        raise NotSent("choices have not been sent yet (missing sentAt)")
+    if choices_payload.get("schema") != SCHEMA_VERSION:
+        raise Failure("saved choices are from an older board format; publish a fresh board page first", "choices-legacy")
+    sent_at = str(choices_payload["sentAt"])
+    raw_picks = choices_payload.get("picks")
+    picks = raw_picks if isinstance(raw_picks, dict) else {}
+
+    last_applied = {}
+    for row in applied_rows or []:
+        if isinstance(row, dict) and row.get("key"):
+            last_applied[str(row["key"])] = row
+
+    actions, readonly, skipped, ignored = [], [], [], []
+    recovered = set()
+    for key in sorted(last_applied):
+        prev = last_applied[key]
+        if prev.get("commented", True) is not False:
+            continue
+        base = baseline_items.get(key)
+        if not isinstance(base, dict) or not base.get("writable"):
+            continue
+        expected_sha = str(prev.get("content_sha") or base.get("content_sha") or "")
+        if not expected_sha:
+            raise Failure("baseline missing item content version; publish a fresh board page first", "baseline-legacy")
+        actions.append({
+            "key": key, "choice": prev["choice"], "sent_at": prev.get("sent_at") or sent_at,
+            "project": base["project"], "uuid": base["uuid"],
+            "expected_state": prev["new_state"], "expected_priority": prev["new_priority"],
+            "expected_content_sha": expected_sha,
+            "patch": {}, "new_group": prev.get("new_group", base.get("group")),
+            "new_priority": prev["new_priority"],
+            "comment": prev.get("comment") or _choice_comment(prev["choice"], date_label),
+            "mirrored": base.get("project") in ("GH", "TT"), "comment_only": True,
+        })
+        recovered.add(key)
+
+    for key in sorted(picks):
+        choice = picks[key]
+        if choice not in CHOICES:
+            continue
+        base = baseline_items.get(key)
+        if not isinstance(base, dict):
+            ignored.append({"key": key, "choice": choice, "reason": "unknown-item"})
+            continue
+        if not base.get("writable"):
+            readonly.append({"key": key, "choice": choice, "tracker": base.get("tracker")})
+            continue
+        base_sha = str(base.get("content_sha") or "")
+        if not base_sha:
+            raise Failure("baseline missing item content version; publish a fresh board page first", "baseline-legacy")
+        prev = last_applied.get(key)
+        if key in recovered and prev and prev.get("choice") == choice:
+            continue
+        if prev and key not in recovered and (prev.get("sent_at") == sent_at or prev.get("choice") == choice):
+            skipped.append({"key": key, "choice": choice, "reason": "already-applied"})
+            continue
+
+        expected_state = prev["new_state"] if prev else base.get("state")
+        expected_prio = prev["new_priority"] if prev else (base.get("priority") or "none")
+        expected_sha = str(prev.get("content_sha") or base_sha) if prev else base_sha
+        group = prev.get("new_group", base.get("group")) if prev else base.get("group")
+
+        if group not in OPEN_GROUPS:
+            skipped.append({"key": key, "choice": choice, "reason": "not-open"})
+            continue
+
+        patch, new_group, new_prio = {}, group, expected_prio
+        if choice == "drop":
+            patch["state_group"] = "cancelled"
+            new_group = "cancelled"
+        elif choice == "later":
+            if expected_prio != "low":
+                patch["priority"] = "low"
+                new_prio = "low"
+        elif choice == "now":
+            if group == "started":
+                skipped.append({"key": key, "choice": choice, "reason": "already-started"})
+                continue
+            if expected_prio in ("low", "none"):
+                patch["priority"] = "medium"
+                new_prio = "medium"
+
+        actions.append({
+            "key": key, "choice": choice, "sent_at": sent_at,
+            "project": base["project"], "uuid": base["uuid"],
+            "expected_state": expected_state, "expected_priority": expected_prio,
+            "expected_content_sha": expected_sha,
+            "patch": patch, "new_group": new_group, "new_priority": new_prio,
+            "comment": _choice_comment(choice, date_label),
+            "mirrored": base.get("project") in ("GH", "TT"), "comment_only": False,
+        })
+    return {"sent_at": sent_at, "actions": actions, "readonly": readonly, "skipped": skipped, "ignored": ignored}
+
+
+def _choice_comment(choice, date_label):
+    if choice == "drop":
+        return "Dropped by the owner, %s, on the board page." % date_label
+    if choice == "later":
+        return "Later: owner's choice, %s, on the board page." % date_label
+    return "Now: owner's choice, %s, on the board page. That is a priority, not a start." % date_label
+
+
+# ---- adapters & environment helpers ----
+
+def _now():
+    raw = os.environ.get("BOARD_PAGE_NOW")
+    if raw:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
+    return datetime.now(timezone.utc)
+
+
+def _state_root():
+    if os.environ.get("BOARD_PAGE_STATE_DIR"):
+        return Path(os.environ["BOARD_PAGE_STATE_DIR"])
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return base / "agent-harness" / "board-page"
+
+
+def _log_path():
+    if os.environ.get("BOARD_PAGE_LOG"):
+        return Path(os.environ["BOARD_PAGE_LOG"])
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return base / "agent-harness" / "board-page.jsonl"
+
+
+def _write_private(path, text, append=False):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if append:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(text)
+    else:
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".")
+        try:
+            os.chmod(tmp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+
+def _load_module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _plane_config():
+    base = os.environ.get("PLANE_BASE_URL")
+    workspace = os.environ.get("PLANE_WORKSPACE_SLUG", "personal")
+    key = os.environ.get("PLANE_API_KEY")
+    if not base or not key:
+        path = Path(os.environ.get("PLANE_ITEM_BIN") or Path.home() / ".local/bin/plane-item")
+        if not path.is_file():
+            raise Failure("Plane configuration unavailable", "plane-config-missing")
+        try:
+            helper = _load_module("board_page_plane_item", path)
+            base = base or helper.DEFAULT_BASE
+            key = key or helper.api_key()
+        except Exception as exc:
+            raise Failure("could not read Plane credentials: %s" % exc, "plane-auth-failed")
+    return base.rstrip("/"), workspace, key
+
+
+def _retry_after_seconds(resp_hdrs):
+    after = resp_hdrs.get("Retry-After") if resp_hdrs else None
+    reset = resp_hdrs.get("X-RateLimit-Reset") if resp_hdrs else None
+    try:
+        wait = float(after) if after is not None else (float(reset) - time.time() + 1 if reset else 5.0)
+    except ValueError:
+        wait = 5.0
+    floor = 0.0 if after is not None else 1.0
+    return min(max(wait, floor), MAX_429_WAIT_S)
+
+
+def _http_json(method, url, headers=None, body=None, timeout=TIMEOUT_S, retry_429=False):
+    hdrs = {"Accept": "application/json", **(headers or {})}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    for attempt in (0, 1):
+        req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                return resp.status, json.loads(raw) if raw else None
+        except urllib.error.HTTPError as exc:
+            code, resp_hdrs = exc.code, exc.headers
+            try:
+                detail = exc.read(300).decode("utf-8", "replace")
+            finally:
+                exc.close()
+            wait = _retry_after_seconds(resp_hdrs) if code == 429 else 0.0
+            if retry_429 and code == 429 and attempt == 0:
+                time.sleep(wait)
+                continue
+            raise Failure("HTTP %d" % code + (": " + detail[:80] if detail else ""), "http-%d" % code, status=code, retry_after=wait)
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
+            raise Failure(type(exc).__name__, "network-error")
+
+
+class PlaneClient:
+    def __init__(self, base, workspace, key):
+        self.base = base.rstrip("/")
+        self.workspace = workspace
+        self.key = key
+
+    def call(self, method, path, body=None):
+        _, data = _http_json(method, self.base + path, headers={"X-API-Key": self.key}, body=body, retry_429=(method == "GET"))
+        return data
+
+    @staticmethod
+    def results(page):
+        if isinstance(page, dict):
+            page = page.get("results", [])
+        return page if isinstance(page, list) else []
+
+    def _paged(self, path, extra=None):
+        cursor, seen, out = None, set(), []
+        while True:
+            q = {"per_page": PAGE_SIZE, **(extra or {})}
+            if cursor:
+                q["cursor"] = cursor
+            page = self.call("GET", "%s?%s" % (path, urllib.parse.urlencode(q)))
+            out.extend(entry for entry in self.results(page) if isinstance(entry, dict))
+            cursor = page.get("next_cursor") if isinstance(page, dict) and page.get("next_page_results") else None
+            if not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+        return out
+
+    def _p(self, pid, suffix=""):
+        return "/api/v1/workspaces/%s/projects/%s/%s" % (urllib.parse.quote(self.workspace, safe=""), urllib.parse.quote(pid, safe=""), suffix)
+
+    def projects(self):
+        return self._paged("/api/v1/workspaces/%s/projects/" % urllib.parse.quote(self.workspace, safe=""))
+
+    def states(self, pid):
+        return self._paged(self._p(pid, "states/"))
+
+    def labels(self, pid):
+        return self._paged(self._p(pid, "labels/"))
+
+    def paged_issues(self, pid, fields):
+        return self._paged(self._p(pid, "issues/"), {"fields": fields})
+
+    def get_issue(self, pid, uid):
+        return self.call("GET", self._p(pid, "issues/%s/" % urllib.parse.quote(uid, safe="")))
+
+    def patch_issue(self, pid, uid, body):
+        return self.call("PATCH", self._p(pid, "issues/%s/" % urllib.parse.quote(uid, safe="")), body)
+
+    def add_comment(self, pid, uid, text_html):
+        return self.call("POST", self._p(pid, "issues/%s/comments/" % urllib.parse.quote(uid, safe="")), {"comment_html": text_html})
+
+
+def fetch_plane():
+    base, ws, key = _plane_config()
+    pl = PlaneClient(base, ws, key)
+    projs = pl.projects()
+
+    def one(p):
+        ident = str(p.get("identifier") or "").upper()
+        pid = p["id"]
+        states = {s["id"]: s for s in pl.states(pid)}
+        labels = {lb["id"]: lb["name"] for lb in pl.labels(pid)}
+        fields = "id,name,sequence_id,state,priority,updated_at,external_id,external_source,labels,description_html"
+        items, closed_ext = [], set()
+        for raw in pl.paged_issues(pid, fields):
+            st = states.get(raw.get("state"), {})
+            grp = st.get("group")
+            if grp in CLOSED_GROUPS:
+                if raw.get("external_source") and raw.get("external_id"):
+                    closed_ext.add((str(raw["external_source"]), str(raw["external_id"])))
+                continue
+            if grp not in OPEN_GROUPS:
+                continue
+            name = raw.get("name") or ""
+            raw_html = raw.get("description_html") or ""
+            body = "" if (ident == "GH" and raw.get("external_id")) else plain_text(raw_html)
+            items.append({
+                "project": ident, "uuid": raw["id"], "sequence_id": raw["sequence_id"],
+                "title": name, "body": body, "content_sha": content_sha(name, raw_html),
+                "state": st.get("name") or "", "group": grp or "backlog",
+                "priority": raw.get("priority") or "none",
+                "updated": raw.get("updated_at") or "", "external_source": raw.get("external_source") or "",
+                "external_id": raw.get("external_id") or "",
+                "labels": [labels.get(lb, lb) for lb in (raw.get("labels") or [])],
+                "url": "%s/%s/projects/%s/issues/%s" % (base, ws, pid, raw["id"]),
+            })
+        return items, closed_ext
+
+    out, closed_all = [], set()
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(projs)))) as ex:
+        for batch, closed_ext in ex.map(one, projs):
+            out.extend(batch)
+            closed_all.update(closed_ext)
+    return out, closed_all
+
+
+def fetch_ticktick():
+    """Read live open TickTick tasks through plane-sync's single TickTick adapter."""
+    for cand in (os.environ.get("PLANE_SYNC_LIB"), str(Path.home() / ".local/share/plane-sync")):
+        if cand and (Path(cand) / "plane_sync_ticktick.py").is_file():
+            if cand not in sys.path:
+                sys.path.insert(0, cand)
+            import plane_sync_ticktick as pst  # type: ignore
+
+            adapter = pst.TickTick()
+            try:
+                scope = adapter.fetch()
+            except pst.NotConfigured:
+                return [], ["TickTick not configured"], True
+            tasks = [{
+                "id": rec["key"],
+                "title": rec.get("title") or "",
+                "list": rec.get("list") or "",
+                "due": rec.get("due"),
+                "repeat": rec.get("tt_keep") == "repeat",
+                "has_reminder": rec.get("tt_keep") == "reminder",
+                "labels": list(rec.get("labels") or []),
+                "updated": rec.get("updated_at") or rec.get("created_at") or "",
+                "url": rec.get("url") or "",
+            } for rec in scope.records.values()]
+            skipped = list(scope.skipped or [])
+            return tasks, skipped, bool(skipped)
+    return [], ["TickTick adapter unavailable"], True
+
+
+def _gh_graphql(query):
+    if not graphql_is_read(query):
+        raise Failure("refused non-read GraphQL query", "gh-not-read")
+    gh = os.environ.get("BOARD_PAGE_GH_BIN") or os.environ.get("PLANE_SYNC_GH_BIN") or "gh"
+    try:
+        done = subprocess.run([gh, "api", "graphql", "-f", "query=" + query], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Failure("gh unavailable (%s)" % type(exc).__name__, "gh-unavailable")
+    if done.returncode == 75:
+        raise Failure("GitHub read budget exhausted", "gh-budget")
+    if done.returncode != 0:
+        raise Failure("gh failed (exit %d)" % done.returncode, "gh-failed")
+    try:
+        parsed = json.loads(done.stdout)
+    except ValueError:
+        raise Failure("gh returned invalid JSON", "gh-bad-json")
+    if isinstance(parsed, dict) and parsed.get("errors"):
+        kinds = {str(e.get("type")) for e in parsed["errors"] if isinstance(e, dict)}
+        if "INSUFFICIENT_SCOPES" in kinds:
+            raise Failure("gh-scope", "gh-scope")
+        raise Failure("GitHub GraphQL error", "gh-graphql-error")
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("data"), dict):
+        raise Failure("GitHub returned empty data", "gh-empty")
+    return parsed["data"]
+
+
+def _after(cursor):
+    return ", after: %s" % json.dumps(cursor) if cursor else ""
+
+
+def fetch_github():
+    issues, prs, warnings = [], [], []
+    cursor = None
+    while True:
+        block = _gh_graphql(Q_GH_REPOS % _after(cursor))["viewer"]["repositories"]
+        for repo in block.get("nodes") or []:
+            name = repo["nameWithOwner"]
+            owner, _, short = name.partition("/")
+            ib = repo.get("issues") or {}
+            while True:
+                for n in ib.get("nodes") or []:
+                    issues.append({
+                        "external_id": "%s#%d" % (name, int(n["number"])), "repo": name,
+                        "title": n.get("title") or "", "body": n.get("body") or "", "url": n.get("url") or "",
+                        "labels": [lb["name"] for lb in ((n.get("labels") or {}).get("nodes") or []) if lb.get("name")],
+                        "updated": n.get("updatedAt") or n.get("createdAt") or "",
+                    })
+                info = ib.get("pageInfo") or {}
+                if not info.get("hasNextPage"):
+                    break
+                ib = _gh_graphql(Q_GH_REPO_ISSUES % (json.dumps(owner), json.dumps(short), ISSUE_PAGE, _after(info.get("endCursor"))))["repository"]["issues"]
+            pb = repo.get("pullRequests") or {}
+            while True:
+                for n in pb.get("nodes") or []:
+                    prs.append({
+                        "external_id": "%s#%d" % (name, int(n["number"])), "repo": name,
+                        "title": n.get("title") or "", "body": n.get("body") or "", "url": n.get("url") or "",
+                        "draft": bool(n.get("isDraft")), "updated": n.get("updatedAt") or n.get("createdAt") or "",
+                    })
+                info = pb.get("pageInfo") or {}
+                if not info.get("hasNextPage"):
+                    break
+                pb = _gh_graphql(Q_GH_REPO_PRS % (json.dumps(owner), json.dumps(short), PR_PAGE, _after(info.get("endCursor"))))["repository"]["pullRequests"]
+        info = block.get("pageInfo") or {}
+        if not info.get("hasNextPage"):
+            break
+        cursor = info.get("endCursor")
+
+    pcursor = None
+    try:
+        while True:
+            pblock = _gh_graphql(Q_GH_PROJECTS % _after(pcursor))["viewer"]["projectsV2"]
+            for proj in pblock.get("nodes") or []:
+                if proj.get("closed"):
+                    continue
+                items_block = proj.get("items") or {}
+                while True:
+                    for item in items_block.get("nodes") or []:
+                        content = item.get("content") or {}
+                        if item.get("isArchived") or content.get("__typename") != "DraftIssue":
+                            continue
+                        issues.append({
+                            "external_id": "%s:%s" % (proj["id"], item["id"]),
+                            "repo": proj.get("title") or "GitHub Project",
+                            "title": content.get("title") or "", "body": content.get("body") or "",
+                            "url": proj.get("url") or "", "labels": [],
+                            "updated": content.get("updatedAt") or content.get("createdAt") or "",
+                        })
+                    iinfo = items_block.get("pageInfo") or {}
+                    if not iinfo.get("hasNextPage"):
+                        break
+                    items_block = _gh_graphql(Q_GH_PROJECT_ITEMS % (json.dumps(proj["id"]), _after(iinfo.get("endCursor"))))["node"]["items"]
+            pinfo = pblock.get("pageInfo") or {}
+            if not pinfo.get("hasNextPage"):
+                break
+            pcursor = pinfo.get("endCursor")
+    except Failure as exc:
+        if exc.error_class != "gh-scope":
+            warnings.append("GitHub project drafts: " + str(exc))
+    return issues, prs, warnings
+
+
+def _gitea_config():
+    url = (os.environ.get("BOARD_PAGE_GITEA_URL") or "").strip().rstrip("/")
+    token = (os.environ.get("BOARD_PAGE_GITEA_TOKEN") or "").strip()
+    helper = Path(os.environ.get("BOARD_PAGE_GITEA_HELPER") or Path.home() / ".local/bin/git-credential-gitea-op")
+    if not url and helper.is_file():
+        text = helper.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r'"\$host"\s*=\s*([A-Za-z0-9.-]+)', text)
+        if m:
+            url = "https://" + m.group(1)
+    if not url:
+        return "", ""
+    if not token and helper.is_file():
+        host = urllib.parse.urlparse(url).hostname or ""
+        try:
+            done = subprocess.run([str(helper), "get"], input="protocol=https\nhost=%s\n\n" % host, capture_output=True, text=True, timeout=30)
+            for line in done.stdout.splitlines():
+                if line.startswith("password="):
+                    token = line.split("=", 1)[1].strip()
+                    break
+        except (OSError, subprocess.TimeoutExpired):
+            return url, ""
+    return url, token
+
+
+def _gitea_paged(base_url, path, hdrs):
+    out, page = [], 1
+    sep = "&" if "?" in path else "?"
+    while True:
+        _, resp = _http_json("GET", "%s%s%slimit=50&page=%d" % (base_url, path, sep, page), headers=hdrs)
+        batch = resp.get("data", []) if isinstance(resp, dict) else (resp if isinstance(resp, list) else [])
+        out.extend(r for r in batch if isinstance(r, dict))
+        if len(batch) < 50:
+            break
+        page += 1
+    return out
+
+
+def fetch_gitea():
+    url, token = _gitea_config()
+    if not url:
+        return [], []
+    if not token:
+        return [], ["Gitea credentials unavailable"]
+    hdrs = {"Authorization": "token " + token, "User-Agent": PROG}
+    repos = _gitea_paged(url, "/api/v1/repos/search", hdrs)
+
+    items, warnings = [], []
+    for repo in repos:
+        if repo.get("mirror") or repo.get("archived"):
+            continue
+        full = str(repo.get("full_name") or "")
+        if not full:
+            continue
+        if int(repo.get("open_pr_counter") or 0) > 0:
+            for pr in _gitea_paged(url, "/api/v1/repos/%s/pulls?state=open" % full, hdrs):
+                items.append({
+                    "external_id": "%s#%d" % (full, int(pr["number"])), "repo": full,
+                    "title": pr.get("title") or "", "body": pr.get("body") or "",
+                    "url": pr.get("html_url") or "", "is_pr": True, "draft": bool(pr.get("draft")),
+                    "updated": pr.get("updated_at") or pr.get("created_at") or "",
+                })
+        open_issues = int(repo.get("open_issues_count") or 0)
+        if open_issues > 0:
+            try:
+                for it in _gitea_paged(url, "/api/v1/repos/%s/issues?state=open&type=issues" % full, hdrs):
+                    items.append({
+                        "external_id": "%s#%d" % (full, int(it["number"])), "repo": full,
+                        "title": it.get("title") or "", "body": it.get("body") or "",
+                        "url": it.get("html_url") or "", "is_pr": False, "draft": False,
+                        "updated": it.get("updated_at") or it.get("created_at") or "",
+                    })
+            except Failure as exc:
+                warnings.append("Gitea issues in %s (%d open): %s" % (full, open_issues, exc))
+    return items, warnings
+
+
+def _load_local_private_terms():
+    path = Path(os.environ.get("PUBLIC_TEXT_TERMS_FILE") or Path.home() / ".config/public-text-check/terms")
+    try:
+        return parse_private_terms(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return ()
+
+
+def collect_all(progress=None):
+    """Run all 4 tracker adapters concurrently; surface any partial failure as warnings and missed_trackers."""
+    results = {"plane": [], "closed_ext": set(), "ticktick": [], "gh_issues": [], "gh_prs": [], "gitea": []}
+    warnings, missed, ok_count = [], [], 0
+    tasks = [
+        ("Plane", lambda: ("plane", fetch_plane(), [], False)),
+        ("TickTick", lambda: (lambda t, w, p: ("ticktick", t, w, p))(*fetch_ticktick())),
+        ("GitHub", lambda: (lambda i, p, w: ("github", (i, p), w, bool(w)))(*fetch_github())),
+        ("Gitea", lambda: (lambda g, w: ("gitea", g, w, bool(w)))(*fetch_gitea())),
+    ]
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for label, fut in [(label, ex.submit(fn)) for label, fn in tasks]:
+            try:
+                kind, data, w, had_miss = fut.result()
+                warnings.extend(w)
+                if had_miss:
+                    missed.append(label)
+                if kind == "plane":
+                    results["plane"], results["closed_ext"] = data
+                elif kind == "github":
+                    results["gh_issues"], results["gh_prs"] = data
+                else:
+                    results[kind] = data
+                ok_count += 1
+            except Exception as exc:
+                warnings.append("%s (%s)" % (label, exc))
+                missed.append(label)
+    if progress is not None:
+        progress["warnings"], progress["missed_trackers"] = len(warnings), list(missed)
+    if ok_count == 0:
+        raise Failure("all trackers failed: " + "; ".join(warnings), "all-trackers-failed")
+    items = dedupe_and_merge(
+        results["plane"], results["ticktick"], results["gh_issues"], results["gh_prs"], results["gitea"],
+        _load_local_private_terms(), results["closed_ext"],
+    )
+    return {"generated_at": _now().strftime("%Y-%m-%dT%H:%M:%SZ"), "warnings": warnings, "missed_trackers": missed, "items": items}
+
+
+def _shartifact_api_url():
+    if os.environ.get("SHARTIFACT_API_URL"):
+        return os.environ["SHARTIFACT_API_URL"].rstrip("/")
+    for cand in (os.environ.get("SHARTIFACT_LIB"), str(Path.home() / ".local/share/agent-harness/hooks")):
+        if cand and (Path(cand) / "shartifact_vouch_gate.py").is_file():
+            mod = _load_module("board_page_sv", Path(cand) / "shartifact_vouch_gate.py")
+            return mod.api_url().rstrip("/")
+    raise Failure("SHARTIFACT_API_URL is not set", "shartifacts-config-missing")
+
+
+def publish_html(html_text, title):
+    pub_bin = os.environ.get("SHARTIFACT_PUBLISH_BIN") or "shartifact-publish"
+    fd, tmp = tempfile.mkstemp(prefix="board-page-", suffix=".html")
+    try:
+        os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(html_text)
+        done = subprocess.run([pub_bin, "--title", title, "--kind", "html", "--draft", tmp], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Failure("could not run %s (%s)" % (pub_bin, type(exc).__name__), "publish-exec-failed")
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    if done.returncode != 0:
+        raise Failure("shartifact-publish failed (exit %d)" % done.returncode, "publish-failed")
+    lines = [line.strip() for line in done.stdout.splitlines() if line.strip()]
+    if len(lines) < 2 or not ARTIFACT_ID_RE.fullmatch(lines[0]):
+        raise Failure("shartifact-publish returned unexpected output", "publish-bad-output")
+    return lines[0], lines[1]
+
+
+def fetch_storage_choices(artifact_id, storage_key):
+    api = _shartifact_api_url()
+    _, resp = _http_json("POST", "%s/%s/storage" % (api, artifact_id), body={"op": "get", "key": storage_key, "shared": True})
+    if not isinstance(resp, dict) or not resp.get("value"):
+        raise NotSent("no choices saved on shartifacts yet")
+    try:
+        return json.loads(resp["value"])
+    except ValueError:
+        raise Failure("saved choices on shartifacts are not valid JSON", "choices-bad-json")
+
+
+def _counts_by_tracker(items):
+    counts = {}
+    for it in items:
+        t = it.get("tracker") or "other"
+        counts[t] = counts.get(t, 0) + 1
+    return counts
+
+
+def _append_log(entry):
+    try:
+        _write_private(_log_path(), json.dumps(entry, sort_keys=True) + "\n", append=True)
+    except OSError:
+        pass
+
+
+def _read_json_arg(spec):
+    raw = sys.stdin.read() if spec == "-" else Path(spec).read_text(encoding="utf-8")
+    return json.loads(raw)
+
+
+def _baseline_path(artifact_id):
+    return _state_root() / ("%s.json" % artifact_id)
+
+
+def _applied_path(artifact_id):
+    return _state_root() / ("%s.applied.jsonl" % artifact_id)
+
+
+def _read_applied(artifact_id):
+    path = _applied_path(artifact_id)
+    if not path.is_file():
+        return []
+    rows = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return rows
+
+
+def cmd_collect(args, progress):
+    snap = collect_all(progress)
+    text = json.dumps(snap, indent=2, ensure_ascii=False) + "\n"
+    if args.out:
+        _write_private(args.out, text)
+    else:
+        sys.stdout.write(text)
+    progress.update(
+        outcome="partial" if snap["warnings"] else "ok",
+        counts=_counts_by_tracker(snap["items"]),
+        warnings=len(snap["warnings"]),
+        missed_trackers=snap["missed_trackers"],
+    )
+
+
+def cmd_publish(args, progress):
+    snap = _read_json_arg(args.snapshot) if args.snapshot else collect_all(progress)
+    if args.snapshot:
+        progress["warnings"] = len(snap.get("warnings") or [])
+        progress["missed_trackers"] = list(snap.get("missed_trackers") or [])
+    notes = _read_json_arg(args.notes) if args.notes else None
+    items, cats = apply_notes(snap.get("items") or [], notes)
+    now = _now()
+    storage_key = "board-choices-" + now.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    generated_label = now.strftime("%-d %B %Y, %H:%M UTC")
+    title = args.title or "Board: now, later or drop"
+    page_html = render_html(items, cats, snap.get("warnings") or [], storage_key, generated_label, title=title)
+    artifact_id, view_url = publish_html(page_html, title)
+
+    baseline = {
+        "schema": SCHEMA_VERSION,
+        "artifact_id": artifact_id,
+        "storage_key": storage_key,
+        "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "items": {
+            it["id"]: {
+                "tracker": it["tracker"], "writable": bool(it["writable"]),
+                "project": it.get("project") or "", "uuid": it.get("uuid") or "",
+                "state": it.get("state") or "", "group": it.get("group") or "",
+                "priority": it.get("priority") or "none",
+                "content_sha": it.get("content_sha") or "",
+            }
+            for it in items
+        },
+    }
+    _write_private(_baseline_path(artifact_id), json.dumps(baseline, indent=2, sort_keys=True) + "\n")
+    print(artifact_id)
+    print(view_url)
+    print(storage_key)
+    counts = _counts_by_tracker(items)
+    summary = ", ".join("%s=%d" % (k, v) for k, v in sorted(counts.items()))
+    print("board-page: published %d items (%s)" % (len(items), summary or "none"), file=sys.stderr)
+    if snap.get("warnings"):
+        print("board-page: warnings: " + "; ".join(snap["warnings"]), file=sys.stderr)
+    progress.update(
+        outcome="partial" if snap.get("warnings") else "ok",
+        counts=counts,
+        warnings=len(snap.get("warnings") or []),
+        missed_trackers=list(snap.get("missed_trackers") or []),
+        artifact_id=artifact_id,
+    )
+
+
+def cmd_apply(args, progress):
+    artifact_id = args.artifact_id
+    if not ARTIFACT_ID_RE.fullmatch(artifact_id):
+        raise Failure("invalid artifact id", "invalid-artifact-id")
+    bpath = _baseline_path(artifact_id)
+    if not bpath.is_file():
+        raise Failure("no baseline found for this artifact (publish the page with board-page first)", "baseline-missing")
+    progress["artifact_id"] = artifact_id
+    baseline = json.loads(bpath.read_text(encoding="utf-8"))
+    if baseline.get("schema") != SCHEMA_VERSION:
+        raise Failure("board was published with an older version; publish a fresh board page first", "baseline-legacy")
+    choices_payload = _read_json_arg(args.choices) if args.choices else fetch_storage_choices(artifact_id, baseline["storage_key"])
+
+    now = _now()
+    date_label = now.strftime("%-d %B %Y")
+    plan = plan_apply(baseline.get("items") or {}, choices_payload, _read_applied(artifact_id), date_label)
+
+    progress["skipped"] = len(plan["skipped"])
+    progress["readonly"] = len(plan["readonly"])
+    progress["pending_comments"] = sum(1 for a in plan["actions"] if a["comment_only"])
+    upstream_untouched = []
+
+    for row in plan["skipped"]:
+        print("SKIP %s (%s): %s" % (row["key"], row["choice"], row["reason"]))
+
+    if plan["actions"]:
+        base, ws, key = _plane_config()
+        pl = PlaneClient(base, ws, key)
+        projs = {str(p.get("identifier") or "").upper(): p["id"] for p in pl.projects()}
+        states_by_proj = {}
+        for act in plan["actions"]:
+            pid = projs.get(act["project"])
+            if not pid:
+                progress["skipped"] += 1
+                print("SKIP %s (%s): project missing" % (act["key"], act["choice"]))
+                continue
+            if pid not in states_by_proj:
+                sts = pl.states(pid)
+                states_by_proj[pid] = ({s["id"]: s for s in sts}, sts)
+            by_id, sts = states_by_proj[pid]
+            patched_done = False
+            exp_state, exp_prio = act["expected_state"], act["expected_priority"]
+            orig_shown = None
+            for attempt in (0, 1):
+                try:
+                    live = pl.get_issue(pid, act["uuid"])
+                except Failure as exc:
+                    if exc.status in (404, 410):
+                        progress["skipped"] += 1
+                        print("SKIP %s (%s): changed meanwhile (deleted or archived)" % (act["key"], act["choice"]))
+                        break
+                    raise
+                live_state = (by_id.get(live.get("state")) or {}).get("name") or ""
+                live_prio = (live.get("priority") or "none").lower()
+                live_sha = content_sha(live.get("name") or "", live.get("description_html") or "")
+                if live_state != exp_state or live_prio != exp_prio or live_sha != act["expected_content_sha"]:
+                    progress["skipped"] += 1
+                    print("SKIP %s (%s): changed meanwhile (now %s / %s)" % (act["key"], act["choice"], live_state, live_prio))
+                    break
+
+                patch_body, new_state_name = {}, live_state
+                if not patched_done:
+                    if "state_group" in act["patch"]:
+                        target = next((s for s in sts if s.get("group") == act["patch"]["state_group"]), None)
+                        if not target:
+                            raise Failure("no %s state in project %s" % (act["patch"]["state_group"], act["project"]), "state-missing")
+                        patch_body["state"] = target["id"]
+                        new_state_name = target["name"]
+                    if "priority" in act["patch"]:
+                        patch_body["priority"] = act["patch"]["priority"]
+                    orig_shown = {**patch_body, **({"state": new_state_name} if "state" in patch_body else {})}
+
+                if not args.go:
+                    print("DRY %s %s %s" % (act["key"], act["choice"], orig_shown or "{}"))
+                    if act["mirrored"] and act["choice"] == "drop" and not act["comment_only"]:
+                        upstream_untouched.append(act["key"])
+                    progress["applied"] += 1
+                    break
+
+                ledger_base = {
+                    "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "key": act["key"],
+                    "sent_at": act["sent_at"], "choice": act["choice"],
+                    "was_state": live_state, "was_priority": live_prio,
+                    "new_state": new_state_name, "new_group": act["new_group"],
+                    "new_priority": act["new_priority"], "content_sha": live_sha,
+                    "comment": act["comment"],
+                }
+                try:
+                    if patch_body and not patched_done:
+                        pl.patch_issue(pid, act["uuid"], patch_body)
+                        patched_done = True
+                        exp_state, exp_prio = new_state_name, act["new_priority"]
+                        progress["applied"] += 1
+                        progress["pending_comments"] += 1
+                        _write_private(_applied_path(artifact_id), json.dumps({**ledger_base, "commented": False}) + "\n", append=True)
+                    pl.add_comment(pid, act["uuid"], comment_to_html(act["comment"]))
+                except Failure as exc:
+                    if exc.status == 429 and attempt == 0:
+                        time.sleep(exc.retry_after)
+                        continue
+                    raise
+                if patched_done or act["comment_only"]:
+                    progress["pending_comments"] = max(0, progress["pending_comments"] - 1)
+                if not patched_done:
+                    progress["applied"] += 1
+                _write_private(_applied_path(artifact_id), json.dumps({**ledger_base, "commented": True}) + "\n", append=True)
+                print("APPLY %s %s %s" % (act["key"], act["choice"], orig_shown or "{}"))
+                if act["mirrored"] and act["choice"] == "drop" and not act["comment_only"]:
+                    upstream_untouched.append(act["key"])
+                break
+
+    if plan["readonly"]:
+        print("Outside Plane (not changed upstream):")
+        for row in plan["readonly"]:
+            print("  %s %s (%s)" % (row["key"], row["choice"], row["tracker"]))
+    if upstream_untouched:
+        print("Plane mirrors cancelled (upstream GitHub/TickTick untouched): " + ", ".join(upstream_untouched))
+    if plan["ignored"]:
+        print("Ignored unknown keys: %d" % len(plan["ignored"]))
+    if not args.go and progress["applied"]:
+        print("Dry run only: pass --go to write these %d Plane changes." % progress["applied"])
+
+    progress["outcome"] = "applied" if args.go else "dry-run"
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="command")
+
+    pc = sub.add_parser("collect", help="collect open items across every connected tracker as JSON")
+    pc.add_argument("--out", help="write snapshot JSON to FILE (mode 0600) instead of stdout")
+
+    pp = sub.add_parser("publish", help="build and publish the phone board page on shartifacts")
+    pp.add_argument("--snapshot", help="reuse JSON snapshot from `collect` instead of fetching live")
+    pp.add_argument("--notes", help="optional JSON overlay with plain-word summaries, categories or suggestions (`-` for stdin)")
+    pp.add_argument("--title", help="page title (default: Board: now, later or drop)")
+
+    pa = sub.add_parser("apply", help="read saved choices for ARTIFACT_ID and apply Plane marks")
+    pa.add_argument("artifact_id", help="shartifacts page id printed by `publish`")
+    pa.add_argument("--choices", help="read choices JSON from FILE or `-` instead of shartifacts storage")
+    pa.add_argument("--go", action="store_true", help="write to Plane (without --go, prints planned changes only)")
+    return p
+
+
+def main(argv=None):
+    started = time.monotonic()
+    run_id = uuid.uuid4().hex[:12]
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not raw_argv or (raw_argv[0].startswith("-") and raw_argv[0] not in ("-h", "--help")):
+        raw_argv = ["publish"] + raw_argv
+
+    safe_cmd = raw_argv[0] if raw_argv and raw_argv[0] in KNOWN_COMMANDS else "unknown"
+    entry = {
+        "ts": _now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "run_id": run_id,
+        "script": PROG,
+        "command": safe_cmd,
+        "outcome": "failed",
+        "exit": 1,
+        "duration_ms": 0,
+        "counts": None,
+        "warnings": 0,
+        "missed_trackers": [],
+        "artifact_id": None,
+        "applied": 0,
+        "pending_comments": 0,
+        "skipped": 0,
+        "readonly": 0,
+        "error": None,
+    }
+
+    def finish(code, **fields):
+        entry.update(fields, exit=code, duration_ms=round((time.monotonic() - started) * 1000))
+        _append_log(entry)
+        return code
+
+    parser = build_parser()
+    try:
+        args = parser.parse_args(raw_argv)
+    except SystemExit as exc:
+        code = 2 if exc.code else 0
+        return finish(code, outcome="usage-error" if code else "help", error="bad-arguments" if code else None)
+
+    entry["command"] = args.command if args.command in KNOWN_COMMANDS else "unknown"
+    try:
+        if args.command == "collect":
+            cmd_collect(args, entry)
+        elif args.command == "apply":
+            cmd_apply(args, entry)
+        else:
+            cmd_publish(args, entry)
+        return finish(0)
+    except NotSent as exc:
+        print("%s: %s" % (PROG, exc), file=sys.stderr)
+        return finish(3, outcome="not-sent", error="not-sent")
+    except Failure as exc:
+        print("%s: %s" % (PROG, exc), file=sys.stderr)
+        return finish(1, outcome="failed", error=exc.error_class)
+    except Exception as exc:
+        print("%s: %s" % (PROG, type(exc).__name__), file=sys.stderr)
+        return finish(1, outcome="failed", error=type(exc).__name__)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

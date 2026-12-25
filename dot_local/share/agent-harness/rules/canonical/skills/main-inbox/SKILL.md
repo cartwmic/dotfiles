@@ -1,6 +1,6 @@
 ---
 name: main-inbox
-description: Use only in Main (the Antigravity chat thread) for any inbox, status, or check-in question, or to answer a card or gate. In Main it loads on ANY general check-in or status question (not only listed phrases), including "anything new?", "what's up?", "status?", "how are things?", "what did I miss?", "catch me up", "what's open?", "what needs my focus?", "what's happened?", "what's currently moving?" and "what's moving?", on "more" and a line or number named after a check-in, on an answer such as "1 yes", and when the decision inbox is off and a decision must be forwarded. Runs fleet-view, whose short text Main posts unchanged (for "catch me up" Main writes one message from what fleet-view collects), and sends answers with decision-answer send.
+description: Use only in Main (the Antigravity chat thread) for any inbox, status, board, or check-in question, or to answer a card or gate. In Main it loads on ANY general check-in or status question (not only listed phrases), including "anything new?", "what's up?", "status?", "how are things?", "what did I miss?", "catch me up", "what's open?", "what needs my focus?", "what's happened?", "what's currently moving?", "what's moving?", and "show me the board", on "more" and a line or number named after a check-in, on an answer such as "1 yes", and when the decision inbox is off and a decision must be forwarded. Runs fleet-view, whose short text Main posts unchanged (for "catch me up" Main writes one message from what fleet-view collects), runs board-page for the board page, and sends answers with decision-answer send.
 ---
 
 # Main inbox
@@ -25,6 +25,9 @@ I read it on a phone, so cut it once more before you post it; when it has number
 
 <!-- rule main-new-card tier=4 -->
 A new decision card posts its message in the Coordinator's thread, not here. The Coordinator brings me the cards I must decide, together where possible. A message here that starts `New decision:` means the Coordinator could not be told about that card: do what its last paragraph says. If I only wave a card away, answer it with `dismissed`.
+
+<!-- rule main-board-page tier=4 -->
+When I ask to show the board ("show me the board", "backlog", or similar), run `board-page` (or `board-page collect`, then write plain-word `--notes` and run `board-page publish --notes -`), post the shartifacts link with the counts and any missed tracker, and tell me to reply once I press Send on the page; when I say I sent it, run `board-page apply <id> --go` and report what reached the board plus any skipped or non-Plane marks.
 
 <!-- rule main-inbox-off tier=4 -->
 When the decision inbox is switched off (`t3 workflow store set decision-inbox '"off"'`), a decision reaches Main as a message starting `Decision needed [<key>]` that names a reply thread. When I answer, forward it with `t3 thread send <reply-thread-id> - <<'DECISION_MSG_END'`, then the line `Decision <key>: <choice>. <reason>`, then the last line `(answered by Main)`, then `DECISION_MSG_END`, and say you did. The last line `(answered by Main)` is required: the Coordinator acts on no answer without it.

@@ -12,6 +12,9 @@ Do not add sandboxing or require it as a condition of work unless Michael explic
 <!-- rule personal-tests tier=4 -->
 On personal Linux, run tests with `kgate test FILE [Class.test_m]` or `kgate test FOLDER` (one named test runs here for up to a minute; the rest go to the cluster), and run other heavy test or build jobs with `run-and-wake -- kgate -- <cmd>`.
 
+<!-- rule personal-blood-default tier=4 -->
+New programs are written in Blood; name the reason when one is not.
+
 ## Parallel work
 
 <!-- rule personal-parallel tier=4 -->

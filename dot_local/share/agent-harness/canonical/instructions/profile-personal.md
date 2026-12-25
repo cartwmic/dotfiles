@@ -8,6 +8,8 @@ Do not add sandboxing or require it as a condition of work unless Michael explic
 
 On personal Linux, run tests with `kgate test FILE [Class.test_m]` or `kgate test FOLDER` (one named test runs here for up to a minute; the rest go to the cluster), and run other heavy test or build jobs with `run-and-wake -- kgate -- <cmd>`.
 
+New programs are written in Blood; name the reason when one is not.
+
 ## Parallel work
 
 Prefer safe parallel work at every level. Run independent slices at the same time, each in its own isolated worktree. Run reviewers in parallel. Fan out slices inside one run only when they are disjoint (no shared files or state). When slices overlap, serialize them.
