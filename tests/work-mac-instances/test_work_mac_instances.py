@@ -90,11 +90,8 @@ def prototype():
     git("add", "-A", cwd=seed)
     git("commit", "-q", "-m", "seed", cwd=seed)
     git("init", "-q", "--bare", "-b", "main", str(base / "remote.git"), cwd=base)
-    # A background repack after a push or fetch can race the dry-run snapshot, so keep maintenance in the foreground in every copy make_source makes.
-    git("config", "maintenance.autoDetach", "false", cwd=base / "remote.git")
     git("push", "-q", str(base / "remote.git"), "main", cwd=seed)
     git("clone", "-q", str(base / "remote.git"), str(base / "source"), cwd=base)
-    git("config", "maintenance.autoDetach", "false", cwd=base / "source")
     _PROTO.append(base)
     return base
 
