@@ -689,7 +689,7 @@ class HeavyGate(unittest.TestCase):
         self.assertIn("running jobs are not stopped", refused.stderr)
         self.assertIsNone(job.poll(), "the running job was left alone")
         self.assertTrue(self.lock.is_symlink(), "it still holds its slot")
-        release.write_text("")
+        release.release()
         job.wait(timeout=30)
         self.assertEqual(job.returncode, 0, "it ran to its own end")
 
@@ -1183,7 +1183,7 @@ class HeavyGate(unittest.TestCase):
 
     # --- the slot limit, in a file ---
     def end(self, job, release):
-        release.write_text("")
+        release.release()
         job.wait(timeout=20)
 
     def slots_out(self, **extra):
@@ -1492,7 +1492,7 @@ class HeavyGate(unittest.TestCase):
         old = self.gate("--", "true", script=OLD_SCRIPT)
         self.assertEqual(old.returncode, 75, old.stderr)
         self.assertIn("another heavy job holds the gate", old.stderr)
-        release.write_text("")
+        release.release()
         new.wait(timeout=20)
         self.assertEqual(self.gate("--", "true", script=OLD_SCRIPT).returncode, 0, "the old gate runs once slot 1 is free")
 
@@ -1739,6 +1739,15 @@ class HeavyGate(unittest.TestCase):
 
     def test_a_hanging_reader_does_not_hold_up_a_job_or_its_deadline(self):
         self.priorities.write_text("2  echo D\n")
+        # First run the real perl timeout + process-group kill once on a reader whose child holds stdout open, so default CI still catches
+        # broken alarm/setpgrp/kill code in rank_read (mutate.py: "the reader is never cut off", "only the reader's shell is killed").
+        self.stub_reader("sleep infinity & wait")
+        marker_real = Path(self.tmp.name) / "ran_real"
+        real_result = self.gate("--wait", "1", "--", "touch", str(marker_real), env={"HEAVY_GATE_RANK_TIMEOUT": "1"})
+        self.assertEqual(real_result.returncode, 0, real_result.stderr)
+        self.assertTrue(marker_real.exists())
+        self.assertNotIn("Killed", real_result.stderr, "the shell's report of the killed reader is not shown")
+        # Then verify timeout parsing (valid, bad, 0, 00, empty -> default 2) by recording the timeout passed to perl without waiting out 9 s.
         self.stub_reader("sleep infinity")
         timeouts = Path(self.tmp.name) / "rank_timeouts"
         real_perl = shutil.which("perl") or "/usr/bin/perl"

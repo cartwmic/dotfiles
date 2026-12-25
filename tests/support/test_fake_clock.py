@@ -1,5 +1,4 @@
 """Unit tests for tests/support/fake_clock.py (`FakeClock` and `Hold`)."""
-import os
 import subprocess
 import sys
 import tempfile
@@ -9,7 +8,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fake_clock import FakeClock, Hold  # noqa: E402
-
 
 SLEEP = "s" "leep"  # built as two parts so this test of FakeClock does not look like a raw shell sleep
 
@@ -33,37 +31,45 @@ class FakeClockTests(unittest.TestCase):
         self.assertEqual(clock.sleeps(), ["60", "0.5", "0.5"])
         self.assertEqual(clock.now(), 1061)
 
-    def test_paused_clock_steps_on_tick_and_unblocks_on_resume(self):
+    def test_paused_clock_steps_and_stays_paused_on_a_second_round(self):
         env = {"PATH": "/usr/bin:/bin"}
         clock = FakeClock(self.root, env, start=500, stepped=True)
         self.addCleanup(clock.close)
         self.addCleanup(clock.resume)
-        out = self.root / "marks"
-        proc = subprocess.Popen(
-            ["/bin/sh", "-c", f"echo a >> {out}; {SLEEP} 10; echo b >> {out}; {SLEEP} 20; echo c >> {out}"],
-            env=env,
-        )
-        end = time.monotonic() + 10
-        while clock.sleep_count() < 1 and time.monotonic() < end:  # safety-deadline: hang guard for paused child
-            time.sleep(0.005)
-        self.assertEqual(out.read_text().splitlines(), ["a"])
-        clock.step(1)
-        self.assertEqual(out.read_text().splitlines(), ["a", "b"])
-        clock.resume()
-        proc.communicate(timeout=10)
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(out.read_text().splitlines(), ["a", "b", "c"])
-        self.assertEqual(clock.now(), 530)
+        for rnd in (1, 2):
+            with self.subTest(round=rnd):
+                out = self.root / f"marks-{rnd}"
+                if rnd == 2:
+                    clock.pause()
+                before = clock.sleep_count()
+                proc = subprocess.Popen(
+                    ["/bin/sh", "-c", f"echo a >> {out}; {SLEEP} 10; echo b >> {out}; {SLEEP} 20; echo c >> {out}"],
+                    env=env,
+                )
+                end = time.monotonic() + 10
+                while clock.sleep_count() < before + 1 and time.monotonic() < end:  # safety-deadline: hang guard for paused child
+                    time.sleep(0.005)
+                self.assertEqual(out.read_text().splitlines(), ["a"], "child stayed paused even after prior resume()")
+                clock.step(1)
+                self.assertEqual(out.read_text().splitlines(), ["a", "b"])
+                clock.resume()
+                proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(out.read_text().splitlines(), ["a", "b", "c"])
+        self.assertEqual(clock.now(), 560)
 
-    def test_python_subprocess_sleep_uses_the_same_clock(self):
+    def test_concurrent_sleeps_preserve_every_advance(self):
         env = {"PATH": "/usr/bin:/bin"}
-        clock = FakeClock(self.root, env, start=2000, python=True)
+        clock = FakeClock(self.root, env, start=1000)
         self.addCleanup(clock.close)
-        code = "import time; time.s" "leep(30); time.s" "leep(1.5)"
-        r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=10)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(clock.now_ms(), 2031500)
-        self.assertEqual(clock.sleeps(), ["30", "1.5"])
+        procs = [
+            subprocess.Popen(["/bin/sh", "-c", f"i=0; while [ $i -lt 20 ]; do {SLEEP} 1; i=$((i+1)); done"], env=env)
+            for _ in range(3)
+        ]
+        for p in procs:
+            p.communicate(timeout=20)
+            self.assertEqual(p.returncode, 0)
+        self.assertEqual(clock.now(), 1060)
 
     def test_hold_blocks_a_shell_job_until_released(self):
         hold = Hold(self.root / "job.fifo")

@@ -321,9 +321,11 @@ class LoaderTest(unittest.TestCase):
 FAKE_REFRESH = r"""#!/bin/sh
 printf '%s\n' "$@" > "$FAKE/args"
 if [ -n "${FAKE_TERM_WAIT:-}" ]; then
-  trap 'echo term >> "$FAKE/signals"; exit 143' TERM
+  sleep infinity &
+  spid=$!
+  trap 'kill "$spid" 2>/dev/null || :; echo term >> "$FAKE/signals"; exit 143' TERM
   echo $$ > "$FAKE/pid.tmp"; mv "$FAKE/pid.tmp" "$FAKE/pid"
-  sleep infinity & wait
+  wait "$spid"
 else
   echo $$ > "$FAKE/pid"
 fi

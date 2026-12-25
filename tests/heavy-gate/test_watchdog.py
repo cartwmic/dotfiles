@@ -313,7 +313,7 @@ class Watchdog(WatchdogBase):
 
     @pruned
     def test_nothing_is_stopped_while_no_job_holds_the_gate(self):
-        bystander = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        bystander = subprocess.Popen(["sleep", "infinity"], start_new_session=True)
         self.procs.append(bystander)
         d = self.daemon()
         self.set(memory_pressure=self.LOW)

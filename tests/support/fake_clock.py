@@ -9,12 +9,14 @@ process's `PATH` without changing any installed product script:
   targets block until signalled.
 - Paused / stepped (`stepped=True` or `clock.pause()`): `sleep N` records `N`, waits for a
   newline on the tick FIFO (`clock.step()`), then advances the clock and returns. `clock.resume()`
-  switches back to auto-advancing and unblocks any waiting sleepers.
+  switches back to auto-advancing and unblocks any waiting sleepers; `pause()` and `reset()`
+  drain any unused ticks before pausing again.
 
 Test-owned jobs that need to stay alive until released should block on a `Hold` FIFO
 (`read _ < <fifo>`) instead of polling with `sleep`.
 """
 import os
+import select
 import shutil
 import time
 from pathlib import Path
@@ -55,9 +57,15 @@ if [ -f "$CLOCK_DIR/on_sleep" ]; then
     rm -f "$hook"
   fi
 fi
-read cur < "$CLOCK_DIR/clock_ms" 2>/dev/null || cur=0
-next=$((cur + ms))
-printf '%s\n' "$next" > "$CLOCK_DIR/clock_ms.tmp.$$" && mv "$CLOCK_DIR/clock_ms.tmp.$$" "$CLOCK_DIR/clock_ms"
+if [ "$ms" -gt 0 ]; then
+  while ! mkdir "$CLOCK_DIR/lock" 2>/dev/null; do :; done
+  trap 'rmdir "$CLOCK_DIR/lock" 2>/dev/null' EXIT INT TERM HUP
+  read cur < "$CLOCK_DIR/clock_ms" 2>/dev/null || cur=0
+  next=$((cur + ms))
+  printf '%s\n' "$next" > "$CLOCK_DIR/clock_ms.tmp.$$" && mv "$CLOCK_DIR/clock_ms.tmp.$$" "$CLOCK_DIR/clock_ms"
+  rmdir "$CLOCK_DIR/lock" 2>/dev/null
+  trap - EXIT INT TERM HUP
+fi
 '''
 
 _DATE_SHIM = r'''#!/bin/sh
@@ -69,36 +77,6 @@ if [ "$#" -eq 1 ] && [ "$1" = "+%s" ]; then
 else
   exec "$REAL_DATE" "$@"
 fi
-'''
-
-_PY_SITECUSTOMIZE = r'''import os as _os
-import time as _time
-from pathlib import Path as _Path
-
-_dir_env = _os.environ.get("FAKE_CLOCK_DIR")
-if _dir_env:
-    _clock_dir = _Path(_dir_env)
-    _clock_ms = _clock_dir / "clock_ms"
-    _sleeps = _clock_dir / "sleeps"
-    _paused = _clock_dir / "paused"
-    _tick = _clock_dir / "tick"
-
-    def _fake_sleep(secs):
-        ms = max(0, int(round(float(secs) * 1000)))
-        with _sleeps.open("a") as fh:
-            fh.write(f"{secs}\n")
-        if ms > 0 and _paused.exists():
-            with _tick.open("r") as fh:
-                fh.readline()
-        try:
-            cur = int(_clock_ms.read_text().strip())
-        except (OSError, ValueError):
-            cur = 0
-        tmp = _clock_dir / f"clock_ms.tmp.{_os.getpid()}"
-        tmp.write_text(f"{cur + ms}\n")
-        _os.replace(tmp, _clock_ms)
-
-    _time.sleep = _fake_sleep
 '''
 
 
@@ -114,7 +92,6 @@ class Hold:
         if not self.path.exists():
             os.mkfifo(self.path)
         self._fd = os.open(self.path, os.O_RDWR)
-        self._released = False
 
     @property
     def cmd(self):
@@ -123,12 +100,7 @@ class Hold:
     def release(self, count=1):
         if self._fd is None:
             return
-        self._released = True
         os.write(self._fd, b"\n" * count)
-
-    def write_text(self, _text=""):
-        """Drop-in alias for file-based release markers (`release.write_text("")`)."""
-        self.release()
 
     def close(self):
         if self._fd is not None:
@@ -141,11 +113,10 @@ class Hold:
 class FakeClock:
     """Shared PATH-based virtual clock (`sleep` + `date +%s`) for subprocess tests."""
 
-    def __init__(self, root, env=None, *, start=1_000_000, stepped=False, python=False, name="clock"):
+    def __init__(self, root, env=None, *, start=1_000_000, stepped=False, name="clock"):
         self.root = Path(root)
         self.bin_dir = self.root / f"{name}bin"
         self.state_dir = self.root / f"{name}state"
-        self.py_dir = self.root / f"{name}py"
         self.bin_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.clock_ms_file = self.state_dir / "clock_ms"
@@ -169,17 +140,14 @@ class FakeClock:
             (self.bin_dir / prog).chmod(0o755)
         if env is not None:
             env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '')}"
-        if python:
-            self.install_python(env)
 
-    def install_python(self, env=None):
-        """Also intercept `time.sleep` in Python subprocesses via `sitecustomize.py` on `PYTHONPATH`."""
-        self.py_dir.mkdir(parents=True, exist_ok=True)
-        (self.py_dir / "sitecustomize.py").write_text(_PY_SITECUSTOMIZE)
-        if env is not None:
-            prev = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = f"{self.py_dir}:{prev}" if prev else str(self.py_dir)
-            env["FAKE_CLOCK_DIR"] = str(self.state_dir)
+    def _drain_ticks(self):
+        """Discard unread newlines left in the tick FIFO by a prior `resume()`."""
+        if self._tick_fd is None:
+            return
+        while select.select([self._tick_fd], [], [], 0)[0]:
+            if not os.read(self._tick_fd, 4096):
+                break
 
     def close(self):
         if self._tick_fd is not None:
@@ -204,16 +172,18 @@ class FakeClock:
         return len(self.sleeps())
 
     def pause(self):
+        self._drain_ticks()
         self.paused_file.write_text("1\n")
 
     def is_paused(self):
         return self.paused_file.exists()
 
     def reset(self, start=1_000_000):
+        self.paused_file.unlink(missing_ok=True)
+        self._drain_ticks()
         self.clock_ms_file.write_text(f"{int(start) * 1000}\n")
         self.sleeps_file.unlink(missing_ok=True)
         self.on_sleep_file.unlink(missing_ok=True)
-        self.paused_file.unlink(missing_ok=True)
 
     def resume(self, unblock=32):
         self.paused_file.unlink(missing_ok=True)

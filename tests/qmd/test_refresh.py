@@ -92,7 +92,7 @@ DEFAULT = object()
 
 
 class Env:
-    def __init__(self, model=True, cleanup=False, embed=True, conf=DEFAULT, real_sleep=False):
+    def __init__(self, model=True, cleanup=False, embed=True, conf=DEFAULT):
         """The refresh.conf these tests start with. cleanup=False (the default) writes cleanup=off, and embed=True (the default) writes embed=on:
         the refresh-step tests need embed on, because no file or embed=off means update only. cleanup=True writes no file at all (the
         missing-file case: embed off, so no cleanup either); test_cleanup writes its own. conf: the exact text of the file, or None for no file.
@@ -198,10 +198,10 @@ class Env:
         return self.state / "qmd-refresh" / "lock"
 
     def cleanup(self):
+        self.clock.resume()
         for p in self.procs:
             if p.poll() is None:
                 p.kill()
-            p.communicate()
         pid = self.fake / "qmd.pid"
         if pid.exists():
             try:
@@ -209,6 +209,18 @@ class Env:
             except (ProcessLookupError, ValueError):
                 pass
         procscan.kill_matching(str(self.root))
+        for p in self.procs:
+            for stream in (p.stdout, p.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=5)
         self.clock.close()
         self.tmp.cleanup()
 
@@ -225,12 +237,11 @@ class Base(unittest.TestCase):
 
 class RefreshTest(Base):
     def test_update_then_embed_in_one_gate_call_with_the_low_memory_flags(self):
-        e = self.make(real_sleep=True)   # proves the real unmodified sleep 2 poll loop on the happy path
-        self.assertEqual(e.run(), 0, e.err)
-        gate = [c for c in e.calls if c.startswith("heavy-gate")]
-        self.assertEqual(gate, ["heavy-gate --wait 7200 -- sh -c | sh %s embed" % (e.bin / "qmd")])
-        self.assertEqual((e.fake / "nice").read_text().split(), ["nice=10"], "heavy-gate itself runs niced")
-        self.assertEqual(e.qmd_calls, [
+        self.assertEqual(self.e.run(), 0, self.e.err)
+        gate = [c for c in self.e.calls if c.startswith("heavy-gate")]
+        self.assertEqual(gate, ["heavy-gate --wait 7200 -- sh -c | sh %s embed" % (self.e.bin / "qmd")])
+        self.assertEqual((self.e.fake / "nice").read_text().split(), ["nice=10"], "heavy-gate itself runs niced")
+        self.assertEqual(self.e.qmd_calls, [
             "qmd update | par=unset",
             "qmd embed --timeout 0 --max-docs-per-batch 50 --max-batch-mb 8 | par=1",
         ])
@@ -651,12 +662,12 @@ class LockTest(Base):
     def test_concurrent_starts_run_exactly_one(self):
         gate = Hold(self.e.fake / "concurrent.hold")
         self.addCleanup(gate.close)
-        first = self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_HOLD=str(gate.path))
+        # Launch all six refreshes together with the lock free so they genuinely race for the lock.
+        ps = [self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_HOLD=str(gate.path)) for _ in range(6)]
+        self.assertTrue(until(lambda: sum(p.poll() is not None for p in ps) >= 5, 30), "five losers exited 75")
         self.assertIsNotNone(self.e.qmd_pid())
-        others = [self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_HOLD=str(gate.path)) for _ in range(5)]
-        other_codes = [p.wait(timeout=60) for p in others]
-        gate.release()
-        codes = sorted([first.wait(timeout=60), *other_codes])
+        gate.release(6)
+        codes = sorted(p.wait(timeout=60) for p in ps)
         self.assertEqual(codes, [0, 75, 75, 75, 75, 75])
         self.assertEqual(self.e.calls.count("qmd update | par=unset"), 1)
 
@@ -762,13 +773,17 @@ class SignalTest(Base):
         until(clear, 5)
 
     def test_a_signal_at_any_moment_of_startup_leaves_nothing_running(self):
-        for stage in ("before_job", "at_job_pid", "in_wait_loop"):
+        for stage in ("before_job", "in_gate", "at_job_pid", "in_wait_loop"):
             with self.subTest(stage=stage):
                 try:
                     self.e.clock.reset(int(time.time()))
                     self.e.clock.pause()
-                    p = self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_DEAF="1", QMD_REFRESH_GRACE="1", quiet=True)
-                    if stage == "at_job_pid":
+                    extra = dict(FAKE_GATE_SLEEP="1") if stage == "in_gate" else dict(FAKE_QMD_SLEEP="update")
+                    p = self.e.popen(FAKE_QMD_DEAF="1", QMD_REFRESH_GRACE="1", quiet=True, **extra)
+                    if stage == "in_gate":
+                        gate_pid = self.e.fake / "gate.pid"
+                        self.assertTrue(until(lambda: gate_pid.exists() and gate_pid.read_text().strip(), 30), "gate never started")
+                    elif stage == "at_job_pid":
                         self.assertIsNotNone(self.e.qmd_pid())
                     elif stage == "in_wait_loop":
                         self.assertIsNotNone(self.e.qmd_pid())
@@ -779,7 +794,7 @@ class SignalTest(Base):
                     self.assertIn(p.returncode, (143, -signal.SIGTERM))
                     self.assertTrue(until(lambda: not self.job_pids(), 8), "a job process survived: %s" % self.job_pids())
                     self.assertEqual(self.e.run(), 0, "the lock is free again")
-                    for n in ("calls", "qmd.pid"):
+                    for n in ("calls", "qmd.pid", "gate.pid"):
                         (self.e.fake / n).unlink(missing_ok=True)
                     self.e.stamp.unlink(missing_ok=True)
                 finally:

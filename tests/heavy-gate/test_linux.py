@@ -172,7 +172,7 @@ class LinuxGate(LinuxGateCase):
         job, release = self.hold("a")
         self.assertTrue(self.lock.is_symlink(), "the job holds slot 1")
         self.assertEqual(os.readlink(self.lock), str(job.pid))
-        release.write_text("")
+        release.release()
         job.wait(timeout=30)
         self.assertFalse(self.lock.is_symlink(), "the slot is released at exit")
 
@@ -322,7 +322,7 @@ class LinuxGateLog(LinuxGateCase):
     @pruned
     def test_an_unwritable_log_changes_nothing(self):
         blocker = self.root / "blocker"
-        blocker.write_text("")
+        blocker.release()
         result = self.gate("--", "sh", "-c", "exit 7", env={"HEAVY_GATE_LOG": str(blocker / "log.jsonl")})
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertEqual(result.stderr.count("could not write the log"), 1, result.stderr)

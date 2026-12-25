@@ -320,7 +320,11 @@ class Repo(unittest.TestCase):
         self.put("tests/a/test_uncontrolled.py",
                  'import subprocess\nfrom pathlib import Path\nSCRIPT = Path("bin/worker.sh")\nsubprocess.run(["sh", str(SCRIPT)])\n')
         self.put("tests/a/test_controlled.py",
+                 'import subprocess\nfrom pathlib import Path\nfrom fake_clock import FakeClock\nSCRIPT = Path("bin/worker.sh")\nclock = FakeClock(Path("."), env)\nsubprocess.run(["sh", str(SCRIPT)], env=env)\n')
+        self.put("tests/a/test_unused_import.py",
                  'import subprocess\nfrom pathlib import Path\nfrom fake_clock import FakeClock\nSCRIPT = Path("bin/worker.sh")\nsubprocess.run(["sh", str(SCRIPT)])\n')
+        self.put("tests/a/test_self_attr.py",
+                 'from subprocess import run\nfrom pathlib import Path\nclass T:\n    def f(self):\n        self.script = Path("bin/worker.sh")\n        run(["sh", str(self.script)])\n')
         self.put("tests/a/test_reasoned.py",
                  'import subprocess\nfrom pathlib import Path\nSCRIPT = Path("bin/worker.sh")\n# real-clock: tests --help without sleeping\nsubprocess.run(["sh", str(SCRIPT), "--help"])\n')
         self.put("tests/a/test_reader_only.py",
@@ -328,8 +332,10 @@ class Repo(unittest.TestCase):
         code, out, _ = self.lint()
         self.assertEqual(code, 1)
         self.assertEqual(out.splitlines(), [
+            'tests/a/test_self_attr.py:6 program-sleep run(["sh", str(self.script)]) [bin/worker.sh]',
             'tests/a/test_uncontrolled.py:4 program-sleep subprocess.run(["sh", str(SCRIPT)]) [bin/worker.sh]',
-            "TIMING-WAITS 1",
+            'tests/a/test_unused_import.py:5 program-sleep subprocess.run(["sh", str(SCRIPT)]) [bin/worker.sh]',
+            "TIMING-WAITS 3",
         ])
 
     def test_spawning_a_sleeping_product_script_imported_from_a_sibling_is_caught(self):
@@ -344,6 +350,28 @@ class Repo(unittest.TestCase):
             'tests/a/test_two.py:3 program-sleep subprocess.run(["sh", str(RUNNER)]) [bin/runner.sh]',
             "TIMING-WAITS 1",
         ])
+
+    def test_direct_sleep_argv_is_caught_and_real_clock_reason_allows_a_justified_wait(self):
+        self.put("tests/a/test_argv.py",
+                 'import subprocess\nsubprocess.run(["s" "leep", "1"])\nsubprocess.run(["s" "leep", "infinity"])\n')
+        self.put("tests/a/test_argv_raw.py",
+                 'import subprocess\nsubprocess.run(["' + 's' + 'leep", "1"])\nsubprocess.run(["' + 's' + 'leep", "infinity"])\n')
+        self.put("tests/a/test_justified.py",
+                 'import time\n# real-clock: probes kernel signal latency\n' + SLEEP + '(1)\n')
+        code, out, _ = self.lint()
+        self.assertEqual(code, 1)
+        self.assertEqual(out.splitlines(), [
+            'tests/a/test_argv_raw.py:2 fixed-sleep subprocess.run(["' + 's' + 'leep", "1"])',
+            "TIMING-WAITS 1",
+        ])
+
+    def test_write_baseline_preserves_comments_above_entries(self):
+        self.put("tests/a/test_a.py", SLEEPING)
+        bl = self.root / "waits.baseline"
+        bl.write_text("# Timing waits per file\n# kept reason\n2 tests/a/test_a.py\n")
+        code, _, _ = run("--root", str(self.root), "--baseline", str(bl), "--write-baseline")
+        self.assertEqual(code, 0)
+        self.assertIn("# kept reason\n1 tests/a/test_a.py\n", bl.read_text())
 
     def test_unittest_assert_methods_count_as_loud_for_safety_deadlines(self):
         self.put("tests/a/test_loud.py",
