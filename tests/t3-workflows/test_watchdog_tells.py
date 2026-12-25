@@ -327,8 +327,8 @@ same(await look(), ['healthy'], 'a page came, also when somebody made it by hand
 same(saved().mistakesPage, '', 'the memory is cleared');
 pages(page(2.1));
 same(await look(), notice(gap(2.1)), 'the next gap');
-pages(page(6), page(3));
-same(await look(), notice(gap(3)), 'a newer page that no look saw while it was fresh: a new gap');
+pages(page(2.1), page(2.05));
+same(await look(), notice(gap(2.05)), 'a newer page that no look saw while it was fresh: a new gap');
 """)
 
     def test_only_the_host_of_the_job_is_told_also_while_it_is_switched_off(self):
