@@ -404,7 +404,8 @@ interface Alerted {
   // The allowance warning (allowance-warning.ts): when it last read, in ms, and the warnings already sent. Optional, so a state file from before it still loads.
   allowances?: AllowanceState;
 }
-export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
+export interface AllowancePartial { stage: string; resetsAt: string; usedPercent: number; targets: string[] }
+export interface AllowanceState { checkedAt: number; marks: Record<string, unknown>; partial?: Record<string, AllowancePartial> }
 
 function readAlerted(file: string): Alerted {
   const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
@@ -439,8 +440,12 @@ function writeAlerted(file: string, alerted: Alerted): string {
 }
 
 export function readAllowanceState(): AllowanceState {
-  const { checkedAt, marks } = readAlerted(commonPaths().alertedPath).allowances ?? {};
-  return { checkedAt: Number(checkedAt) || 0, marks: marks !== null && typeof marks === "object" ? marks : {} };
+  const { checkedAt, marks, partial } = readAlerted(commonPaths().alertedPath).allowances ?? {};
+  return {
+    checkedAt: Number(checkedAt) || 0,
+    marks: marks !== null && typeof marks === "object" ? marks : {},
+    ...(partial !== null && typeof partial === "object" && !Array.isArray(partial) ? { partial } : {}),
+  };
 }
 export function saveAllowanceState(state: AllowanceState): void {
   updateAlerted((saved) => { saved.allowances = state; });

@@ -28,8 +28,8 @@ describe("when a message is due", () => {
   it("runs out before its reset at the pace of the last day", () => {
     const reading = t3(account("claudeAgent", [{ used: 60 }]));
     const r = run(reading, { history: earlier(reading, 24, 36, 1) }); // 1 point an hour, 40 left, 72 hours to go
-    assert.deepEqual(texts(r), ["At the pace of the last day, Claude's weekly allowance runs out on Friday 25 December at 04:00, before it resets on Saturday 26 December at 12:00. It has 40% left."]);
-    assert.deepEqual(r.allowances, [{ name: "Claude weekly allowance", state: "low", left: 40, perDay: 24, runsOutAt: at(40), resetsAt: RESET, ageMinutes: 0, source: "t3" }]);
+    assert.deepEqual(texts(r), ["At the pace of the last day, Claude's weekly allowance runs out on Friday 25 December at 04:00, before it resets on Saturday 26 December at 12:00. It has 40% left; uses 1.0 points an hour, may use 0.6."]);
+    assert.deepEqual(r.allowances, [{ name: "Claude weekly allowance", state: "low", left: 40, perDay: 24, perHour: 1, mayUsePerHour: 0.56, headroomPerHour: -0.44, runsOutAt: at(40), resetsAt: RESET, ageMinutes: 0, source: "t3" }]);
   });
 
   it("lasts until its reset: nothing", () => {
@@ -37,10 +37,48 @@ describe("when a message is due", () => {
     assert.deepEqual(texts(run(reading, { history: earlier(reading, 24, 48, 0.5) })), []); // 40 left at 0.5 an hour is 80 hours
   });
 
-  it("has too few readings for a pace: 17 hours give none, 18 do", () => {
+  it("has too few readings for a pace: 1 hour gives none, 2 hours do", () => {
     const reading = t3(account("claudeAgent", [{ used: 60 }]));
-    assert.equal(run(reading, { history: earlier(reading, 17, 43, 1) }).allowances[0]!.perDay, null);
-    assert.equal(run(reading, { history: earlier(reading, 18, 42, 1) }).allowances[0]!.perDay, 24);
+    assert.equal(run(reading, { history: earlier(reading, 1, 59, 1) }).allowances[0]!.perDay, null);
+    const two = run(reading, { history: earlier(reading, 2, 58, 1) });
+    assert.equal(two.allowances[0]!.perDay, 24);
+    assert.equal(two.allowances[0]!.perHour, 1);
+    assert.equal(two.allowances[0]!.mayUsePerHour, 0.56);
+    assert.equal(two.allowances[0]!.headroomPerHour, -0.44);
+    assert.deepEqual(texts(two), ["At the pace of the last 2 hours, Claude's weekly allowance runs out on Friday 25 December at 04:00, before it resets on Saturday 26 December at 12:00. It has 40% left; uses 1.0 points an hour, may use 0.6."]);
+  });
+
+  it("fast burn two hours after a reset warns with hourly rate and allowed rate; a quiet night or sub-1-point dips raise nothing", () => {
+    const hot = t3(account("antigravity", [{ used: 20, resetsAt: at(42) }]));
+    const afterHotReset: HistoryLine[] = [
+      { at: at(-4), account: hot!.allowances[0]!.key, usedPercent: 42, resetsAt: at(42) }, // before early reset
+      { at: at(-2), account: hot!.allowances[0]!.key, usedPercent: 3, resetsAt: at(42) },
+      { at: at(-1), account: hot!.allowances[0]!.key, usedPercent: 11.5, resetsAt: at(42) },
+    ];
+    const warned = run(hot, { history: afterHotReset });
+    assert.equal(warned.allowances[0]!.perHour, 8.5);
+    assert.equal(warned.allowances[0]!.mayUsePerHour, 1.9);
+    assert.equal(warned.allowances[0]!.headroomPerHour, -6.6);
+    assert.match(texts(warned)[0]!, /^At the pace of the last 2 hours, Antigravity's weekly allowance runs out .* It has 80% left; uses 8\.5 points an hour, may use 1\.9\.$/);
+
+    // Quiet night with sub-1-point dips: pace is computed across the dips, headroom is positive, no warning.
+    const quiet = t3(account("antigravity", [{ used: 2.0, resetsAt: at(42) }]));
+    const quietHistory: HistoryLine[] = [
+      { at: at(-6), account: quiet!.allowances[0]!.key, usedPercent: 42, resetsAt: at(42) }, // before early reset
+      { at: at(-5), account: quiet!.allowances[0]!.key, usedPercent: 0.4, resetsAt: at(42) },
+      { at: at(-3), account: quiet!.allowances[0]!.key, usedPercent: 1.5, resetsAt: at(42) },
+      { at: at(-2), account: quiet!.allowances[0]!.key, usedPercent: 1.1, resetsAt: at(42) }, // 0.4-point dip: jitter, not a reset
+    ];
+    const ok = run(quiet, { history: quietHistory });
+    assert.deepEqual(texts(ok), []);
+    assert.equal(ok.allowances[0]!.perHour, 0.32);
+    assert.equal(ok.allowances[0]!.mayUsePerHour, 2.33);
+    assert.equal(ok.allowances[0]!.headroomPerHour, 2.01);
+
+    // Close rates that would match at 1 decimal show 2 decimals so the cut stays clear.
+    const close = t3(account("codex", [{ used: 73, resetsAt: at(45) }])); // 27 / 45 = 0.60/h
+    const closeWarn = run(close, { history: [{ at: at(-24), account: close!.allowances[0]!.key, usedPercent: 57.88, resetsAt: at(45) }] }); // 0.63/h
+    assert.match(texts(closeWarn)[0]!, /uses 0\.63 points an hour, may use 0\.60\.$/);
   });
 
   it("below 10% with more than a day to go, and not with less", () => {
@@ -107,11 +145,13 @@ describe("one message until the reset", () => {
     assert.deepEqual(texts(run(reading(91.5), { marks: marksOf(first) })), []);
   });
 
-  it("no pace across an early reset", () => {
+  it("no pace across an early reset: under two hours gives none, two hours after gives the new pace", () => {
     const now = reading(20);
     const before = earlier(now, 24, 50, 1).slice(0, 20); // up to 69% four hours ago, then a free reset
-    const after = [3, 2, 1].map((h) => ({ at: at(-h), account: now!.allowances[0]!.key, usedPercent: 20 - h, resetsAt: RESET }));
-    assert.equal(run(now, { history: [...before, ...after] }).allowances[0]!.perDay, null);
+    const oneHourAfter = [{ at: at(-1), account: now!.allowances[0]!.key, usedPercent: 18, resetsAt: RESET }];
+    assert.equal(run(now, { history: [...before, ...oneHourAfter] }).allowances[0]!.perDay, null);
+    const threeHoursAfter = [3, 2, 1].map((h) => ({ at: at(-h), account: now!.allowances[0]!.key, usedPercent: 20 - h, resetsAt: RESET }));
+    assert.equal(run(now, { history: [...before, ...threeHoursAfter] }).allowances[0]!.perDay, 24);
   });
 
   it("a missing reading keeps the mark until its reset has passed", () => {
