@@ -647,6 +647,18 @@ class Fold(OpenItems):
         self.assertEqual(entries["run-miss:decision"]["missing"], "Drops the off switch.")
         self.assertEqual(entries["run-g:approve-plan"]["folded_cards"][0]["missing"], "Drops the cost log.")
 
+    def test_card_key_and_structured_intent_carry_through_json(self):
+        intent_obj = {"repo": "example/repo", "lines": ["1. Clean up titles."], "exclusions": ["No new checks."]}
+        c = card("land-intent-" + "a" * 64, "1. Clean up titles.", recommendation="Yes: cleaner.", run_id="run-int")
+        c["request"]["title"] = "1. Clean up titles. Recommendation: Yes: cleaner."
+        c["request"]["data"]["intent"] = intent_obj
+        self.fixture_with([c])
+        r = self.run_open_items(args=["--json"])
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stderr)
+        entry = json.loads(r.stdout)[0]
+        self.assertEqual(entry["card_key"], "land-intent-" + "a" * 64)
+        self.assertEqual(entry["intent"], intent_obj)
+
     def refused_row(self, text, by="t1"):
         """A gate-park row a refused card wrote for the gate run-p:approve-plan (decision-open's gate-recommended row)."""
         return {"utc": ago(1), "workflow": "gate-park", "run": "run-p", "stage": "gate-park", "outcome": "gate-recommended",
