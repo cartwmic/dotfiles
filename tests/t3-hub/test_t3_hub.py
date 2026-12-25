@@ -1446,18 +1446,14 @@ class SeatFilesRefreshTest(unittest.TestCase):
 
     REFRESH_KEEP = ("dot_claude/fleet", "dot_local/share/agent-harness/canonical", "dot_local/share/agent-harness/seats")
 
-    def refresh_source(self):
-        return source_slice.apply_source(*self.REFRESH_KEEP)
-
     def apply_and_link(self, env):
         home = env.home
         for d in (".claude/skills", ".claude/fleet", ".local/share/agent-harness"):
             (home / d).mkdir(parents=True)
-        src = self.refresh_source()
-        seats = [path for path in env.chezmoi("managed", "--include=files", "--path-style=absolute", source=src).splitlines()
+        seats = [path for path in env.chezmoi("managed", "--include=files", "--path-style=absolute").splitlines()
                  if "/.claude/fleet/seat-" in path and path.endswith(".json")]
         self.assertTrue(seats)
-        env.chezmoi("apply", "--no-tty", "--exclude", "scripts,externals", *seats, str(home / ".local/share/agent-harness/canonical"), source=src)
+        env.chezmoi("apply", "--no-tty", "--exclude", "scripts,externals", *seats, str(home / ".local/share/agent-harness/canonical"))
         skill = home / ".local/share/agent-harness/external-skills/stand-in-playbook/skills/stand-in-skill"  # <repo>/skills/<skill>, as the playbook repo has it
         skill.mkdir(parents=True)
         (skill / "SKILL.md").write_text("---\nname: stand-in-skill\n---\n")
@@ -1468,7 +1464,8 @@ class SeatFilesRefreshTest(unittest.TestCase):
         return seats
 
     def refresh(self, env):
-        run_env = source_tree.chezmoi_env(env.home, CHEZMOI_SOURCE_DIR=str(self.refresh_source()), CHEZMOI_CONFIG_FILE=str(env.cfg), CHEZMOI_DEST_DIR=str(env.home))
+        src = source_slice.apply_source(*self.REFRESH_KEEP)
+        run_env = source_tree.chezmoi_env(env.home, CHEZMOI_SOURCE_DIR=str(src), CHEZMOI_CONFIG_FILE=str(env.cfg), CHEZMOI_DEST_DIR=str(env.home))
         # the config file is YAML but chezmoi infers the format from the name, which here is chezmoi.yaml
         return subprocess.run(["sh", str(REPO / "dot_local/user_scripts/executable_refresh_seat_files.sh")], capture_output=True, text=True, env=run_env, timeout=120)
 
@@ -1478,20 +1475,19 @@ class SeatFilesRefreshTest(unittest.TestCase):
             env = Env(profile=profile, codex_active=False)
             env.cfg.write_text(env.cfg.read_text() + "".join("  %s: %s\n" % kv for kv in WORK_DATA.items()))
             try:
-                src = self.refresh_source()
                 seats = self.apply_and_link(env)
                 # without the refresh the files are one skill short: this is the gap, so the test fails if it stops being one
-                self.assertNotEqual(env.chezmoi("status", "--no-tty", *seats, source=src), "", profile)
+                self.assertNotEqual(env.chezmoi("status", "--no-tty", *seats), "", profile)
                 for seat in seats:
                     self.assertNotIn("stand-in-skill", json.loads(Path(seat).read_text())["skillOverrides"], profile)
                 r = self.refresh(env)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 for seat in seats:
                     self.assertEqual(json.loads(Path(seat).read_text())["skillOverrides"].get("stand-in-skill"), "off", (profile, seat))
-                self.assertEqual(env.chezmoi("status", "--no-tty", *seats, source=src), "", profile)
+                self.assertEqual(env.chezmoi("status", "--no-tty", *seats), "", profile)
                 # the next apply neither rewrites them nor stops to ask whether to overwrite a file "changed since chezmoi last wrote it"
                 before = [Path(s).read_bytes() for s in seats]
-                env.chezmoi("apply", "--no-tty", *seats, source=src)
+                env.chezmoi("apply", "--no-tty", *seats)
                 self.assertEqual([Path(s).read_bytes() for s in seats], before, profile)
                 again = self.refresh(env)
                 self.assertEqual((again.returncode, again.stdout), (0, ""), profile)  # nothing to update: no output

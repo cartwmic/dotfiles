@@ -16,7 +16,6 @@ INSTANCES_SCRIPT_UNDER_TEST points the suite at a mutated copy of the script (mu
 
 import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -666,33 +665,24 @@ class QuotingTests(unittest.TestCase):
         self.assertIn("/Users/te&st/Library/Logs/coordinator-work/coordinatord.log", strings)
 
 
-def _needed_templates():
-    """The .chezmoitemplates files reachable from the instances source (transitively), so chezmoi parses only needed templates."""
-    tmpl_dir = ROOT / ".chezmoitemplates"
-    all_names = {p.name for p in tmpl_dir.iterdir() if p.is_file()}
-    roots = [WRAPPER, IGNORE, *(p for p in UNIT_DIR.rglob("*") if p.is_file())]
-    needed, queue = set(), [p.read_text(errors="replace") for p in roots]
-    while queue:
-        text = queue.pop()
-        for name in all_names - needed:
-            if re.search(r"[\"'`]" + re.escape(name) + r"[\"'`]", text):
-                needed.add(name)
-                queue.append((tmpl_dir / name).read_text(errors="replace"))
-    return sorted(needed)
-
-
 def _build_instances_source(dest):
     (dest / "dot_local" / "user_scripts").mkdir(parents=True)
     shutil.copytree(UNIT_DIR, dest / "dot_local" / "share" / "instances" / "launchd")
     if os.environ.get("CI_OLD_SUITE") == "1":
         shutil.copytree(ROOT / ".chezmoitemplates", dest / ".chezmoitemplates")
     else:
-        (dest / ".chezmoitemplates").mkdir()
-        for name in _needed_templates():
-            shutil.copy(ROOT / ".chezmoitemplates" / name, dest / ".chezmoitemplates" / name)
-        if any("seats.json" in (dest / ".chezmoitemplates" / name).read_text(errors="replace") for name in os.listdir(dest / ".chezmoitemplates")):
-            (dest / "dot_local/share/agent-harness/seats").mkdir(parents=True, exist_ok=True)
-            shutil.copy(ROOT / "dot_local/share/agent-harness/seats/seats.json", dest / "dot_local/share/agent-harness/seats/")
+        ignore_text = source_slice._RUN_GLOB.sub('""', IGNORE.read_text(errors="replace"))
+        texts = [ignore_text, WRAPPER.read_text(errors="replace"), *(p.read_text(errors="replace") for p in UNIT_DIR.rglob("*") if p.is_file())]
+        needed = source_slice.closure(*texts)
+        if needed is None:
+            shutil.copytree(ROOT / ".chezmoitemplates", dest / ".chezmoitemplates")
+        else:
+            for rel in sorted(needed):
+                src = ROOT / rel
+                dst = dest / rel
+                if src.is_file() and not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(src, dst)
     shutil.copytree(ROOT / ".texts", dest / ".texts")
     shutil.copy(SCRIPT, dest / "dot_local" / "user_scripts" / "executable_instances_reconcile.sh")
     shutil.copy(WRAPPER, dest / WRAPPER.name)

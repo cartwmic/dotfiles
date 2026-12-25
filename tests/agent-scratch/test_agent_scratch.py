@@ -165,12 +165,7 @@ class MoveScriptTest(unittest.TestCase):
         self.src.mkdir()
         self.dst.mkdir(parents=True)
         self.repo = self.t / "repo"
-        if os.environ.get("CI_OLD_SUITE") == "1":
-            self.repo.mkdir()
-            git("init", "-q", cwd=self.repo)
-            git("commit", "-q", "--allow-empty", "-m", "i", cwd=self.repo)
-        else:
-            source_tree.clone_tree(self._proto_repo, self.repo)
+        source_tree.clone_tree(self._proto_repo, self.repo)
         self.holders = []
         self.addCleanup(self.stop_holders)
 
