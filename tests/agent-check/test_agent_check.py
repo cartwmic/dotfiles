@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import io
 import json
 import os
 import re
@@ -64,16 +66,6 @@ class _StubHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "500")
             self.end_headers()
             self.wfile.write(b'{"answers"')
-            return
-        if mode in ("always_slow", "slow_ok") or (mode == "hang_once" and nth == 1):
-            # Answers `pass`, but only after a delay the client's --timeout is shorter than (or, for slow_ok, close to).
-            time.sleep(1.0 if mode == "hang_once" else 0.8)
-            try:
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(pass_body)
-            except OSError:  # the client gave up and closed the socket
-                pass
             return
         if mode == "slow_positive":
             time.sleep(0.5)
@@ -191,6 +183,34 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
 
     def _run(self, *args, env=None, stdin_text=None):
         return inproc.run(CLI, *args, env=env or self.env, input=stdin_text, timeout=10, isolated=False)
+
+    def _run_with_fakes(self, *args, clock, transport, key_lookup=None, env=None):
+        sys.path.insert(0, str(PKG.parent))
+        saved_env = dict(os.environ)
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            from agent_check.adapters import cli as agent_check_cli
+
+            os.environ.clear()
+            os.environ.update(env or self.env)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = agent_check_cli.main(list(args), clock=clock, transport=transport, key_lookup=key_lookup)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+            sys.path.pop(0)
+        return subprocess.CompletedProcess(["agent-check", *args], rc, out.getvalue(), err.getvalue())
+
+    @staticmethod
+    def _pass_payload(req):
+        body = json.loads(req.data.decode("utf-8"))
+        return json.dumps(
+            {
+                "model": body["model"],
+                "answers": {k: {"type": "noul", "noul": 0.05} for k in body["questions"]},
+                "usage": {"input_tokens": 10, "output_tokens": 0},
+            }
+        ).encode("utf-8")
 
     def _action_logs(self):
         p = self.root / "state/agent-check.jsonl"
@@ -902,11 +922,21 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         return [r for r in self._action_logs() if r["action"] == "stop"]
 
     def test_retry_a_hung_first_request_is_retried_and_passes(self):
-        _StubHandler.behavior = "hang_once"
-        r = self._run("stop", "--message-file", str(self._clean_message()), "--rule", "unverified-assertion", "--timeout", "0.3", "--deadline", "3")
+        now = [100.0]
+        timeouts = []
+
+        def transport(req, timeout_s):
+            timeouts.append(timeout_s)
+            if len(timeouts) == 1:
+                now[0] += timeout_s
+                raise TimeoutError("timed out")
+            now[0] += 0.05
+            return self._pass_payload(req)
+
+        r = self._run_with_fakes("stop", "--message-file", str(self._clean_message()), "--rule", "unverified-assertion", "--timeout", "0.3", "--deadline", "3", clock=lambda: now[0], transport=transport)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([row["outcome"] for row in self._stop_rows()], ["pass"])
-        self.assertEqual(len(_StubHandler.requests_seen), 2)
+        self.assertEqual(timeouts, [0.3, 0.3])
 
     def test_retry_a_503_and_a_truncated_body_are_retried_but_a_4xx_and_bad_json_are_not(self):
         msg = self._clean_message()
@@ -928,50 +958,92 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertIn(cause, row["error"])
 
     def test_retry_deadline_clamps_the_attempt_so_the_run_ends_inside_it(self):
-        # Each answer takes 0.8 s. With batch_limit=1, --timeout 1 alone would let all rules finish; --deadline 1.2 leaves rule 2 about 0.4 s.
+        # With batch_limit=1, rule 1 uses 0.8 s of a 1.2 s deadline, clamping rule 2's attempt to the 0.4 s left (and leaving no time for a retry).
         routing_file = Path(self.env["AGENT_CHECK_ROUTING_FILE"])
         cfg = json.loads(routing_file.read_text(encoding="utf-8"))
         cfg["roles"]["stop"]["batch_limit"] = 1
         routing_file.write_text(json.dumps(cfg), encoding="utf-8")
-        _StubHandler.behavior = "slow_ok"
-        t0 = time.monotonic()
-        r = self._run("stop", "--message-file", str(self._clean_message()), "--timeout", "1", "--deadline", "1.2")
-        wall = time.monotonic() - t0
+        now = [100.0]
+        timeouts = []
+
+        def transport(req, timeout_s):
+            timeouts.append(timeout_s)
+            if len(timeouts) == 1:
+                now[0] += 0.8
+                return self._pass_payload(req)
+            now[0] += timeout_s
+            raise TimeoutError("timed out")
+
+        r = self._run_with_fakes("stop", "--message-file", str(self._clean_message()), "--timeout", "1", "--deadline", "1.2", clock=lambda: now[0], transport=transport)
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = self._stop_rows()
         self.assertEqual([row["outcome"] for row in rows], ["pass", "error-let-through"])
-        self.assertEqual(len(_StubHandler.requests_seen), 2)
-        self.assertLessEqual(wall, 2.2)
+        self.assertEqual(len(timeouts), 2)
+        self.assertAlmostEqual(timeouts[0], 1.0, places=6)
+        self.assertAlmostEqual(timeouts[1], 0.4, places=6)
+        self.assertAlmostEqual(now[0] - 100.0, 1.2, places=6)
 
     def test_retry_a_server_that_always_answers_late_gives_one_error_row_and_stops_the_run(self):
-        _StubHandler.behavior = "always_slow"
-        r = self._run("stop", "--message-file", str(self._clean_message()), "--timeout", "0.3", "--deadline", "5")
+        now = [100.0]
+        timeouts = []
+
+        def transport(req, timeout_s):
+            timeouts.append(timeout_s)
+            now[0] += timeout_s
+            raise TimeoutError("timed out")
+
+        r = self._run_with_fakes("stop", "--message-file", str(self._clean_message()), "--timeout", "0.3", "--deadline", "5", clock=lambda: now[0], transport=transport)
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = self._stop_rows()
         self.assertEqual([row["outcome"] for row in rows], ["error-let-through"])
-        self.assertEqual(len(_StubHandler.requests_seen), 2, "one try and one retry")
+        self.assertEqual(timeouts, [0.3, 0.3], "one try and one retry")
 
     def test_retry_the_key_lookup_counts_against_the_deadline(self):
-        op_stub = self.root / "slow_op.sh"
-        op_stub.write_text("#!/bin/sh\nsleep 1.2\necho sk-or-v1-test-from-slow-stub\n", encoding="utf-8")
-        op_stub.chmod(0o755)
-        env = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_OP_HELPER": str(op_stub)}
-        _StubHandler.behavior = "always_slow"  # an `ok` stub would pass in time and prove nothing
-        t0 = time.monotonic()
-        r = self._run("stop", "--message-file", str(self._clean_message()), "--rule", "unverified-assertion", "--timeout", "8", "--deadline", "1.5", env=env)
-        wall = time.monotonic() - t0
+        now = [100.0]
+        lookups = []
+        timeouts = []
+
+        def key_lookup(is_loopback):
+            lookups.append(is_loopback)
+            now[0] += 1.2
+            return "sk-or-v1-test-from-fake-lookup"
+
+        def transport(req, timeout_s):
+            timeouts.append(timeout_s)
+            now[0] += timeout_s
+            raise TimeoutError("timed out")
+
+        env = {**self.env, "OPENROUTER_API_KEY": ""}
+        r = self._run_with_fakes(
+            "stop", "--message-file", str(self._clean_message()), "--rule", "unverified-assertion", "--timeout", "8", "--deadline", "1.5",
+            clock=lambda: now[0], transport=transport, key_lookup=key_lookup, env=env,
+        )
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(lookups), 1)
         self.assertEqual(self._stop_rows()[-1]["outcome"], "error-let-through")
-        self.assertLess(wall, 2.5)
+        self.assertEqual(len(timeouts), 1)
+        self.assertAlmostEqual(timeouts[0], 0.3, places=6)
+        self.assertAlmostEqual(now[0] - 100.0, 1.5, places=6)
 
     def test_retry_bench_retries_a_hung_request_and_finishes_without_error(self):
-        _StubHandler.behavior = "hang_once"
+        now = [100.0]
+        timeouts = []
+
+        def transport(req, timeout_s):
+            timeouts.append(timeout_s)
+            if len(timeouts) == 1:
+                now[0] += timeout_s
+                raise TimeoutError("timed out")
+            now[0] += 0.05
+            return self._pass_payload(req)
+
         gold = self.root / "one.jsonl"
         gold.write_text(json.dumps({"text": "clean 42", "expected": False}) + "\n")
-        r = self._run("bench", "--rule", "quantitative-show-work", "--gold", str(gold), "--timeout", "0.3", "--deadline", "3")
+        r = self._run_with_fakes("bench", "--rule", "quantitative-show-work", "--gold", str(gold), "--timeout", "0.3", "--deadline", "3", clock=lambda: now[0], transport=transport)
+        self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("NOT_ELIGIBLE", r.stdout)  # one sample is too few: the point is that it ran
         self.assertEqual(self._action_logs()[-1]["outcome"], "not-eligible")
-        self.assertEqual(len(_StubHandler.requests_seen), 2)
+        self.assertEqual(timeouts, [0.3, 0.3])
 
     def test_retry_the_stop_defaults_are_a_20_s_deadline_and_an_8_s_attempt(self):
         r = self._run("stop", "--help")
