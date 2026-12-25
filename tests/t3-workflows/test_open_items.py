@@ -16,16 +16,11 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-SUPPORT = REPO / "tests/support"
-if str(SUPPORT) not in sys.path:
-    sys.path.insert(0, str(SUPPORT))
-import inproc  # noqa: E402
-
 OPEN_ITEMS = REPO / "dot_local/bin/executable_open-items"
 DECISION_ANSWER = REPO / "dot_local/bin/executable_decision-answer"
 MOVERS = str(REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json")
 
-# Keep read-only FAKE_T3 free of inproc._PROCESS_ONLY words (like workflow signal) so repeated listing runs in-process.
+# Concurrent CLI calls need independent stdout and environments.
 FAKE_T3 = r'''
 import json, os, sys
 args = sys.argv[1:]
@@ -131,7 +126,7 @@ class OpenItems(unittest.TestCase):
             doc["signal_reply"] = signal_reply
         self.fixture.write_text(json.dumps(doc), encoding="utf-8")
 
-    def run_open_items(self, env_extra=None, t3=None, args=(), stdin=None, real=False):
+    def run_open_items(self, env_extra=None, t3=None, args=(), stdin=None):
         env = dict(os.environ, DECISION_T3_BIN=str(t3 or self.t3), FAKE_T3_FIXTURE=str(self.fixture), FAKE_T3_LOG=str(self.t3_log),
                    DECISION_CLI_LOG=str(self.log), GATE_MOVERS_PATH=MOVERS)
         for key, value in (env_extra or {}).items():
@@ -139,9 +134,7 @@ class OpenItems(unittest.TestCase):
                 env.pop(key, None)
             else:
                 env[key] = value
-        if real:
-            return subprocess.run([sys.executable, str(self.script), *args], input=stdin, capture_output=True, text=True, env=env, timeout=120)
-        return inproc.run(self.script, *args, input=stdin, env=env, timeout=120, isolated=False, bytecode=False)
+        return subprocess.run([sys.executable, str(self.script), *args], input=stdin, capture_output=True, text=True, env=env, timeout=120)
 
     def log_rows(self):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -163,7 +156,7 @@ class Listing(OpenItems):
         t3_signal = self.tmp / "t3-signal"
         t3_signal.write_text(f"#!{sys.executable}\n" + FAKE_T3_SIGNAL, encoding="utf-8")
         t3_signal.chmod(0o755)
-        listed = json.loads(self.run_open_items(args=["--json"], real=True).stdout)
+        listed = json.loads(self.run_open_items(args=["--json"]).stdout)
         footers = [(e["runId"], e["name"]) for e in listed]
         self.assertEqual(footers, [("run-plan-7", "approve-plan-o1"), ("run-merge-9", "approve-merge")])
         cases = [(0, "approve", None), (0, "revise", "Tighten the plan."), (1, "merge", None), (1, "hold", "Wait for the tests.")]
@@ -196,7 +189,7 @@ class Faults(OpenItems):
 
     def test_t3_that_cannot_start_is_logged_with_no_exit_code(self):
         self.fixture_with()
-        r = self.run_open_items(args=["--json"], t3=self.tmp / "no-such-t3", real=True)
+        r = self.run_open_items(args=["--json"], t3=self.tmp / "no-such-t3")
         self.assertEqual((r.returncode, len(r.stderr.strip().splitlines())), (1, 1))
         row = self.log_rows()[-1]
         self.assertEqual((row["failed_step"], row["t3_exit"]), ("t3", None))
@@ -293,7 +286,7 @@ class Movers(OpenItems):
         revised = gate("approve-plan-o1", "run-p2", "Round two?", PLAN_CHOICES, links=[{"label": "Plan", "url": "https://example.test/plan2"}])
         agent = gate("repair-stop-review-r2", "run-a", "Review?", PLAN_CHOICES)
         self.fixture_with(all_items=[c, plan, revised, agent])
-        r = self.run_open_items(args=["--json"], real=True)
+        r = self.run_open_items(args=["--json"])
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         entries = {e["key"]: e for e in json.loads(r.stdout)}
         self.assertEqual(sorted(entries), ["run-a:repair-stop-review-r2", "run-p2:approve-plan-o1", "run-p:approve-plan"])
@@ -310,7 +303,7 @@ class Movers(OpenItems):
         plan["request"]["choices"] = ["approve", "reject", "other"]
         plan["request"]["choiceDetails"] = [{"value": "other", "description": "Something else.", "requireReason": True}]
         self.fixture_with(all_items=[plan])
-        r = self.run_open_items(args=["--json"], real=True)
+        r = self.run_open_items(args=["--json"])
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         entry = json.loads(r.stdout)[0]
         self.assertEqual(entry["choices"], [{"value": "approve"}, {"value": "reject"},

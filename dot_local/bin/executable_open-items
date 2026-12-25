@@ -36,6 +36,7 @@ step, and the first 200 characters of the one-line error.
 """
 import datetime
 import json
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import subprocess
@@ -322,12 +323,11 @@ def asked_after(item, cutoff):
 ENDED_STATUSES = ("completed", "stopped", "skipped", "cancelled")
 
 
-def ended_run_ids():
+def ended_run_ids(results):
     """(run ids T3 positively reports as ended, any_read_failed, the ended run rows). One `t3 workflow list --status <s> --json` per ended status: a status filter applies
     before T3's 500-start cut, so an old ended run is still found. A read that fails or does not print a JSON array sets any_read_failed and adds nothing."""
     ended, failed, rows_out = set(), False, []
-    for status in ENDED_STATUSES:
-        code, out, _ = run([t3_bin(), "workflow", "list", "--status", status, "--json"])
+    for code, out, _ in results:
         rows = parse_questions(out) if code == 0 else None
         if rows is None:
             failed = True
@@ -341,13 +341,16 @@ def read_questions(call, state=None, **counts):
     """(questions, None), or (None, exit code) after one `t3 workflow questions --json` failed: the failure is printed and logged.
     A question whose run T3 positively reports as ended is dropped. If any ended-status read failed, every question that is left is kept and marked status_unknown.
     state (optional dict) receives the ended run rows under "ended_rows" and the read failure under "ended_failed" (the baseline needs both)."""
-    code, out, err = run([t3_bin(), "workflow", "questions", "--json"])
+    commands = [[t3_bin(), "workflow", "questions", "--json"]]
+    commands.extend([t3_bin(), "workflow", "list", "--status", status, "--json"] for status in ENDED_STATUSES)
+    with ThreadPoolExecutor(len(commands)) as pool:
+        (code, out, err), *statuses = pool.map(run, commands)
     if code != 0:
         return None, fail(call, "t3", err or out or "t3 workflow questions failed with exit %s." % code, t3_exit=code, **counts)
     questions = parse_questions(out)
     if questions is None:
         return None, fail(call, "t3-parse", "t3 did not print workflow questions as a JSON array.", t3_exit=0, **counts)
-    ended, failed, ended_rows = ended_run_ids()
+    ended, failed, ended_rows = ended_run_ids(statuses)
     if state is not None:
         state.update(ended_rows=ended_rows, ended_failed=failed)
     kept = []
