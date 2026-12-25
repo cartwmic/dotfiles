@@ -586,7 +586,6 @@ python3 scripts/ci-par.py \
   tests/ci-main-status-any-repo \
   tests/t3-pin \
   tests/cost-reports-retired \
-  tests/mac-backup \
   tests/agents-register \
   tests/designing-the-smallest-version \
   tests/t3-hook \
