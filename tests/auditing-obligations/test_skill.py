@@ -75,7 +75,7 @@ class SkillFolderTest(unittest.TestCase):
         self.assertNotRegex(work, r"on the board|plane-item|AGENT")
         for each in (personal, work):
             self.assertIn("`end` is the time of the run", each)
-            self.assertIn("`GATED` when somebody is still working on it at this moment", each)
+            self.assertRegex(each, "`GATED` when somebody is still working (on it at this moment|at this moment on every part that is missing)")
             self.assertIn("write no script of your own that joins", each)
 
     def test_an_explanation_does_not_answer_a_complaint_and_a_study_of_the_subject_does_not_hold_it(self):
