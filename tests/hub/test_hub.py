@@ -526,8 +526,9 @@ class ApplyPathTest(unittest.TestCase):
         # t3Hub off: the two test instances and the Claude helper file are tests/t3-hub's; here only the default is under test
         self.cfg.write_text("data:\n  profile: personal\n  hub:\n    enabled: %s\n  t3Hub:\n    enabled: false\n" % ("true" if on else "false"))
 
-    def apply(self, *paths):
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(self.cfg), "--config-format", "yaml",
+    def apply(self, *paths, full=False):
+        src = source_tree.source() if full else source_slice.apply_source(CLAUDE, CODEX, T3)
+        r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(self.cfg), "--config-format", "yaml",
                             "--destination", str(self.home), "apply", *paths], capture_output=True, text=True,
                            env=source_tree.chezmoi_env(self.home), timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -589,7 +590,7 @@ class ApplyPathTest(unittest.TestCase):
         self.assertNotIn("apiKeyHelper", claude)
 
     def test_full_apply_of_t3_keeps_userdata_private(self):
-        self.apply(str(self.home / ".t3"))
+        self.apply(str(self.home / ".t3"), full=True)
         self.assertEqual(stat.S_IMODE((self.home / ".t3/userdata").stat().st_mode), 0o700)
         self.assertEqual(json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]["codex"]["config"]["setupMode"], "existing")
 
@@ -618,7 +619,7 @@ class CodexTablesInHubBlockTest(unittest.TestCase):
         self.cfg_yaml.write_text("data:\n  profile: personal\n  hub:\n    enabled: %s\n  t3Hub:\n    enabled: false\n" % ("true" if on else "false"))
 
     def apply(self):
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(self.cfg_yaml), "--config-format", "yaml",
+        r = subprocess.run(["chezmoi", "--source", str(source_slice.apply_source(CODEX)), "--config", str(self.cfg_yaml), "--config-format", "yaml",
                             "--destination", str(self.home), "apply", str(self.cfg)], capture_output=True, text=True,
                            env=source_tree.chezmoi_env(self.home), timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)

@@ -16,8 +16,9 @@ A text that names the source folder itself (`.chezmoi.sourceDir`, `.chezmoi.sour
 (no such template). tests/support/test_source_slice.py renders each template the converted suites use from the
 full copy and from its slice and requires the same output and exit code.
 
-Not for `managed`, a bare `apply` or `status`, or a test of `.chezmoiignore` across the tree: those read the whole source, so they stay on
-`source_tree.source()`. `keep=` adds source files by hand, for a call that reads a target (`cat`, `apply PATH`) and so needs its source file.
+Not for whole-tree `managed`, a bare `apply` or `status`, or a container-mode `.chezmoiignore` test that globs `run_*`: those stay on
+`source_tree.source()`. `keep=` adds source files by hand, and `apply_source(*keep)` builds a slice with `.chezmoiignore`'s templates and
+`keep` for targeted `apply PATH`, `cat PATH`, or non-container `.chezmoiignore` checks.
 """
 import atexit
 import hashlib
@@ -162,3 +163,21 @@ def source_for(*texts, keep=()):
         if key not in _slices:
             _slices[key] = _build(files)
     return _slices[key]
+
+
+_RUN_GLOB = re.compile(r'joinPath\s+[$\w.]*\bchezmoi\.sourceDir\s+"run_\*"')
+
+
+def apply_source(*keep):
+    """A minimal no-network source slice for targeted `chezmoi apply PATH` / `chezmoi cat PATH` or `.chezmoiignore` renders on `keep`:
+    keeps root `.chezmoi*` specials, stand-in externals, `keep`, and every template/include reachable from `keep` and `.chezmoiignore`.
+    Falls back to the full copy when CI_OLD_SUITE=1 or any kept template walks the source tree."""
+    if os.environ.get("CI_OLD_SUITE") == "1":
+        return source_tree.source()
+    ignore_text = _RUN_GLOB.sub('""', (REPO / ".chezmoiignore").read_text(errors="replace"))
+    texts = [ignore_text]
+    for rel in keep:
+        p = REPO / rel
+        if p.is_file():
+            texts.append(p.read_text(errors="replace"))
+    return source_for(*texts, keep=keep)

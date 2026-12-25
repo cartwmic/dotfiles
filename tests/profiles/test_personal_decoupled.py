@@ -24,6 +24,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_coverage  # noqa: E402,F401  (puts tests/support on the path)
 import hooks_render  # noqa: E402
+import inproc  # noqa: E402
 import source_slice  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
@@ -127,6 +128,8 @@ class Tripwire(unittest.TestCase):
 
     def hook(self, command, **env):
         payload = {"tool_name": "Bash", "cwd": str(self.home), "tool_input": {"command": command}}
+        if os.environ.get("CI_OLD_SUITE") != "1":
+            return inproc.run(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=self.env(**env), cwd=self.home, timeout=30, command="refuse_pattern_kill.py")
         return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload),
                               capture_output=True, text=True, env=self.env(**env), timeout=30)
 

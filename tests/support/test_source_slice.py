@@ -5,6 +5,7 @@ the output, the exit code and the error text (with the source paths made equal) 
 profile reaches (a `template "x"` inside an `if`) is rendered too. A template that needs a file the slice left out fails here, not in a suite.
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -256,6 +257,23 @@ class SourceSliceTest(unittest.TestCase):
         self.assertEqual(files, {"dot_config/mise/config.toml"})
         files.add("dot_zshenv.tmpl")
         self.assertEqual(source_slice.closure(text), {"dot_config/mise/config.toml"})
+
+    def test_apply_source_includes_kept_files_and_ignore_templates_without_full_tree(self):
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            self.assertEqual(source_slice.apply_source("dot_codex/modify_private_config.toml.tmpl"), source_slice.source_tree.source())
+        env = {k: v for k, v in os.environ.items() if k != "CI_OLD_SUITE"}
+        r = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, %r); import source_slice; "
+             "s = source_slice.apply_source('dot_codex/modify_private_config.toml.tmpl'); "
+             "assert s != source_slice.source_tree.source(); "
+             "assert (s / 'dot_codex/modify_private_config.toml.tmpl').is_file(); "
+             "assert (s / '.chezmoiignore').is_file(); "
+             "assert (s / '.chezmoitemplates/t3_hub').is_file(); "
+             "assert not (s / 'tests').exists()" % str(Path(__file__).resolve().parent)],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == "__main__":

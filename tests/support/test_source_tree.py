@@ -449,5 +449,36 @@ class CopyIntoTreeTest(unittest.TestCase):
         self.assertEqual(tree_of(self.tree), before, "the tree changed")
 
 
+class CloneTreeAndManagedTest(unittest.TestCase):
+    def test_clone_tree_isolates_edits_and_keeps_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            (src / "sub").mkdir(parents=True)
+            (src / "sub/file.txt").write_text("original\n")
+            (src / "link").symlink_to("sub/file.txt")
+            dst = root / "dst"
+            source_tree.clone_tree(src, dst)
+            self.assertEqual((dst / "sub/file.txt").read_text(), "original\n")
+            self.assertTrue((dst / "link").is_symlink())
+            self.assertEqual(os.readlink(dst / "link"), "sub/file.txt")
+            (dst / "sub/file.txt").write_text("changed\n")
+            self.assertEqual((src / "sub/file.txt").read_text(), "original\n")
+
+    @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
+    def test_managed_shares_across_calls_under_shared_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {k: v for k, v in os.environ.items() if k != "CI_OLD_SUITE"}
+            env["DOTFILES_TEST_SOURCE_DIR"] = tmp
+            code = "import json, sys; sys.path.insert(0, %r); import source_tree; print(json.dumps(list(source_tree.managed('termux'))))" % str(Path(__file__).resolve().parent)
+            first = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertTrue(list(Path(tmp).glob("managed-*")))
+            second = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(first.stdout, second.stdout)
+            self.assertTrue(json.loads(first.stdout))
+
+
 if __name__ == "__main__":
     unittest.main()
