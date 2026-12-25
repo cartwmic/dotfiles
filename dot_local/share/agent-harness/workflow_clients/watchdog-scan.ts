@@ -1121,10 +1121,10 @@ async function threadsWithJobs(): Promise<Set<unknown>> {
     if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) continue;
     try {
       // Match run-and-wake's process start stamp so a reused pid cannot silence a reminder.
+      if (boot && boot !== fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()) continue;
       if (pid_start == null) {
         process.kill(pid, 0);
       } else if (process.platform === "linux") {
-        if (boot && boot !== fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()) continue;
         const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
         const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
         if (fields[0] === "Z" || fields[19] !== pid_start) continue;

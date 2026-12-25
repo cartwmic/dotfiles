@@ -24,7 +24,7 @@
 # matches the warm keybind instance. Explicit --plugin target always; never a
 # broadcast pipe (harpoon pane-pipe-api "Targeted Pipe Delivery").
 pane="${1:-}"
-case "$pane" in
+case "${pane#terminal_}" in
   ""|*[!0-9]*) exit 0 ;;
 esac
 

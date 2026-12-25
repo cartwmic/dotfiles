@@ -151,6 +151,7 @@ await begin();
 const jobs = path.join(opsDir, '../run-and-wake/log.jsonl');
 fs.mkdirSync(path.dirname(jobs), {recursive: true});
 const cases = [{pid: 0}, {pid: null}, {}, {pid: -1}, {pid: process.pid, pid_start: 'old'}];
+if (process.platform === 'linux') cases.push({pid: process.pid, boot: 'earlier-boot'});
 chats = Object.fromEntries(cases.map((_, i) => ['lead' + i, lead()]));
 writeJsonl(jobs, cases.map((fields, i) => ({job: 'job' + i, event: 'start', thread: 'lead' + i, ...fields})));
 same((await who(300)).sort(), Object.keys(chats), 'invalid or reused process ids');
