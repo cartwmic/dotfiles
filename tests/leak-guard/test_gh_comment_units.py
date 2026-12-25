@@ -411,7 +411,7 @@ class PrivateWordHelpers(Units):
         fields, _, _ = K._sent_parts_multi([("raw-field", "input[threads][][body]=first"), ("raw-field", "input[threads][][body]=second"),
                                             ("field", "input[comments][][body]=@" + self.file("t", "third"))], "graphql")
         self.assertEqual(K._review_inline_texts([fields["input"]]), ["third", "first", "second"])
-        for ph in ("hi {repo}", "hi :repo", "HEAD:branch", ":owner"):
+        for ph in ("hi {repo}", "hi :repo", "HEAD:branch", ":owner", ":repoの変更"):
             ph_fields, _, _ = K._sent_parts_multi([("field", "body=" + ph)], "repos/o/r/issues/5/comments")
             self.assertIsInstance(ph_fields["body"], K.PlaceholderValue, ph)
             self.unreadable("unreadable-text", "api", K._text_value, "api", ph_fields["body"])

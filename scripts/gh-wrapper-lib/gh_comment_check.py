@@ -486,7 +486,7 @@ def advice(kind, api):
 # --- private-words: personal only (begin) ---
 UNKNOWN_REPO = "unknown.invalid/unknown"
 PLACEHOLDERS = {"{owner}", ":owner", "{repo}", ":repo", "{branch}", ":branch"}
-FIELD_PLACEHOLDER = re.compile(r":(?:owner|repo|branch)\b|\{(?:owner|repo|branch)\}")
+FIELD_PLACEHOLDER = re.compile(r":(?:owner|repo|branch)\b|\{(?:owner|repo|branch)\}", re.ASCII)
 NODE_ID_FIELDS = ("subjectId", "id", "pullRequestId", "pullRequestReviewId", "pullRequestReviewThreadId", "pullRequestReviewCommentId", "inReplyTo", "discussionId", "commentId")
 EXTRA_REST = tuple(re.compile(_REPO + path, re.I) for path in (r"commits/[^/]+/comments", r"comments/[^/]+"))
 EXTRA_MUTATIONS = {"addDiscussionComment", "updateDiscussionComment"}
@@ -574,7 +574,7 @@ def _sent_parts_multi(flags, endpoint):
             else:
                 _put_multi(fields, key, val)
     for key, val in parse_qsl(endpoint.partition("?")[2], keep_blank_values=True):
-        _put_multi(query, key, val)
+        _put_multi(query, key, PlaceholderValue(val) if FIELD_PLACEHOLDER.search(val) else val)
     documents = []
     for path in gh_policy.values(flags, "input"):
         try:
@@ -664,7 +664,7 @@ def _review_inline_texts(documents):
 
 
 def _parse_discussion_comment(args):
-    """(flags, positionals) if args is a `gh discussion comment` command (with optional leading -R/--repo), else None. Returns (None, None) on an unreadable flag."""
+    """(flags, positionals) if args is a `gh discussion comment` command (with optional leading -R/--repo), else None. Returns (None, None) when `discussion` and `comment` appear behind unreadable flags."""
     if not args:
         return None
     i, lead = 0, []
@@ -680,6 +680,11 @@ def _parse_discussion_comment(args):
             lead += [("repo", a[2:].lstrip("="))]
             i += 1
         else:
+            words = [w for w in args if w and not w.startswith("-")]
+            if "discussion" in words and "comment" in words[words.index("discussion") + 1:]:
+                if any(w in ("-h", "--help") for w in args) and not any(w.startswith(("--help=", "-h=")) for w in args):
+                    return None
+                return None, None
             return None
     if i >= len(args) or args[i] != "discussion":
         return None
@@ -956,7 +961,8 @@ def _graphql_groups(call, flags, endpoint, environ, extra_only=False):
     sent = _graphql_sent_multi(flags, endpoint)
     if not sent:
         return []
-    texts = [as_text("api", document["query"]) for document, _ in sent if document.get("query") is not None]
+    raw_queries = [document["query"] for document, _ in sent if document.get("query") is not None]
+    texts = [q.raw if isinstance(q, PlaceholderValue) else as_text("api", q) for q in raw_queries]
     if not texts or not any(re.search(r"\bmutation\b", t) for t in texts):
         return []
     if len(sent) > 1:
@@ -967,6 +973,8 @@ def _graphql_groups(call, flags, endpoint, environ, extra_only=False):
     except ValueError:
         raise no_call("the GraphQL operation cannot be told from its query text")
     allowed = EXTRA_MUTATIONS if extra_only else (set(MUTATIONS) | EXTRA_MUTATIONS)
+    if isinstance(raw_queries[0], PlaceholderValue) and any(name in allowed for name, _ in fields):
+        _text_value("api", raw_queries[0])
     host_args = _api_host_args(flags)
     same = _same_host(_endpoint_host(endpoint, flags, environ), environ)
     cache, by_repo = {}, {}
@@ -1067,7 +1075,7 @@ def private_words(call, rule, environ, extra_only=False):
             if switched_on(dflags, "help") or switched_on(dflags, "delete"):
                 return
             texts = body_flags("discussion", dflags)
-            if not texts:
+            if not texts or not any(t.strip() for t in texts):
                 raise no_text("discussion", "it has no text, or gh would ask for one")
             repo = _discussion_repo(call, dflags, dpos, environ)
             groups = [(repo, texts)] if repo else None

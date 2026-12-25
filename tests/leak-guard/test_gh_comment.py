@@ -219,6 +219,8 @@ class CommandLine(Comments):
                      ["discussion", "comment", "12", "-R", "o/r", "--body-file", path],
                      ["discussion", "comment", "https://github.com/o/r/discussions/12", "--body", "On zebra-host."],
                      ["discussion", "comment", "DC_PUBLIC", "--edit", "--body", "On zebra-host."],
+                     ["-F", path, "discussion", "comment", "12", "-R", "o/r"],      # leading flag before discussion
+                     ["discussion", "comment", "12", "-R", "o/r", "--body", ""],    # empty body would open editor
                      ["discussion", "comment", "12", "-R", "o/r"]):      # no body -> interactive editor refused
             with self.subTest(discussion_refused=args):
                 self.refused(self.run_gh(*args, env=env))
@@ -424,9 +426,10 @@ class Rest(Comments):
         clean_doc = self.doc({"event": "COMMENT", "body": GOOD, "comments": [{"path": "a.py", "line": 1, "body": "Clean inline note."}]})
         self.passed(self.run_gh("api", reviews, "--input", clean_doc, env=env), ["api", reviews, "--input", clean_doc])
         self.passed(self.run_gh("api", reviews, "--input", review_doc, env=dict(env, PUBLIC_TEXT_SKIP="made-up")), ["api", reviews, "--input", review_doc], allow_warn=True)
-        # Inline -F placeholders (brace and colon forms) in posted text are refused; non-text fields, -f and -F @file pass.
-        for bad_ph in (GOOD + " {repo}", GOOD + " :repo", GOOD + " HEAD:branch", GOOD + " :owner"):
+        # Inline -F placeholders (brace and colon forms, including ASCII boundaries before non-ASCII text) and query-string placeholders in posted text are refused; non-text fields, -f and -F @file pass.
+        for bad_ph in (GOOD + " {repo}", GOOD + " :repo", GOOD + " HEAD:branch", GOOD + " :owner", GOOD + " :repoの変更"):
             self.refused(self.run_gh("api", ISSUE_COMMENTS, "-F", "body=" + bad_ph, env=env), "placeholder")
+        self.refused(self.run_gh("api", ISSUE_COMMENTS + "?body=" + GOOD.replace("\n", "%0A") + "+:repo", "-X", "POST", env=env), "placeholder")
         self.passed(self.run_gh("api", ISSUE_COMMENTS, "-f", "body=" + GOOD + " {repo} :repo", env=env), ["api", ISSUE_COMMENTS, "-f", "body=" + GOOD + " {repo} :repo"])
         self.passed(self.run_gh("api", ISSUE_COMMENTS, "-F", "other={repo}", "-f", "body=" + GOOD, env=env), ["api", ISSUE_COMMENTS, "-F", "other={repo}", "-f", "body=" + GOOD])
         ph_file = self.body(GOOD + " {repo} :branch")
@@ -674,9 +677,11 @@ class GraphQL(Comments):
         multi_q = 'mutation($input: AddPullRequestReviewInput!) { addPullRequestReview(input: $input) { clientMutationId } }'
         self.refused(self.run_gh(*self.graphql(multi_q, "-f", "input[pullRequestId]=NODE_PUBLIC", "-f", "input[event]=COMMENT", "-f", "input[body]=" + GOOD,
                                                "-f", "input[threads][][body]=On zebra-host.", "-f", "input[threads][][body]=Clean second."), env=env), "host name")
-        # Inline -F placeholder in a GraphQL text variable is refused, while read queries and non-comment mutations using -F {owner}/{repo} pass.
+        # Inline -F placeholder in a GraphQL text variable or in -F query='...' is refused, while read queries and non-comment mutations pass.
         self.refused(self.run_gh(*self.graphql(mutation("addComment", args='subjectId: "NODE_PUBLIC", body: $b'), "-F", "b=" + GOOD + " {branch}"), env=env), "placeholder")
         self.refused(self.run_gh(*self.graphql(mutation("addComment", args='subjectId: "NODE_PUBLIC", body: $b'), "-F", "b=" + GOOD + " :repo"), env=env), "placeholder")
+        self.refused(self.run_gh("api", "graphql", "-F", "query=" + mutation("addComment", args='subjectId: "NODE_PUBLIC", body: %s' % json.dumps(GOOD + " :repo")), env=env), "placeholder")
+        self.refused(self.run_gh("api", "graphql", "-F", 'query=mutation { addDiscussionComment(input: {discussionId: "NODE_PUBLIC", body: "Project {repo}"}) { clientMutationId } }', env=env), "placeholder")
         read_ph = self.graphql("query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { name } }", "-F", "owner={owner}", "-F", "name={repo}")
         self.passed(self.run_gh(*read_ph, env=env), read_ph)
         non_comment_mut = self.graphql('mutation($t: ID!) { resolveReviewThread(input: {threadId: $t}) { thread { isResolved } } }', "-F", "t={repo}")
