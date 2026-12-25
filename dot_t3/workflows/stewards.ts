@@ -806,6 +806,10 @@ const STEWARDS: StewardSpec[] = [
     project: SCRATCH_PROJECT,
     task:
       "Review gaps, every third day: find work that is done (a merged PR or a closed Plane item) but has no review and no follow-up ask recorded, and say for each whether a review is needed or why none is. " +
+      "Before calling any merged PR unreviewed, check both review stores in addition to GitHub: " +
+      "(1) since 22 December 2026, reviews run as T3 `review` workflow runs on omarchy (`workflow_runs` where `workflow = 'review'` in `~/.t3/userdata/statev2.sqlite`; match `input_json` `repo` and `pr`, and count only runs whose `result_json` `outcome` is `reviewed`), and " +
+      "(2) homelab (and earlier) review results stand in `~/.local/share/agent-traces/emitted/review/<repo>#<N>/` on omarchy (for example `cartwmic-homelab-v2#<N>`), counting only folders that hold an actual review result (`findings.jsonl`, `report.json`, or a `round-*` review folder — not folders with only `body.src.md` or `pr-record.md`). " +
+      "If you cannot read either store from this host, state plainly which source was `not read` and do not report PRs covered by that source as unreviewed. " +
       `${ARCHIVED_RULE} ${SCOUT_RULE} If you keep your own notes, as before, save them with the shell in your working folder: you have no file tool. List each item with its link. ${REPLY_RULE}`,
   },
 ];
