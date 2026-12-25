@@ -127,6 +127,7 @@ OWNERSHIP = (
 )
 NO_SANDBOX = ("Do not add sandboxing or require it as a condition of work unless Michael explicitly asks for it. "
               "Respect existing access controls and task permissions.")
+BLOOD_DEFAULT = "New programs are written in Blood; name the reason when one is not."
 SCHEDULE_HEADING = "## Scheduled work"
 SCHEDULE_RULE = (
     "A schedule is agent work if a run starts or messages a model. On personal hosts, standing agent schedules run "
@@ -348,6 +349,31 @@ class InstructionProfileTests(unittest.TestCase):
                 with self.subTest(harness=name, profile=profile):
                     text = render(template, profile)
                     self.assertEqual(text.split("\n").count(NO_SANDBOX), int(profile == "personal"))
+
+    def test_the_blood_default_rule_is_in_every_personal_render_only(self):
+        # Nothing about Blood may reach axon-work-computer or termux without explicit word.
+        self.assertEqual(render(GEMINI, "personal").split("\n").count(BLOOD_DEFAULT), 1)
+        for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items():
+            for profile in ("personal", "axon-work-computer", "termux"):
+                with self.subTest(harness=name, profile=profile):
+                    text = render(template, profile)
+                    self.assertEqual(text.split("\n").count(BLOOD_DEFAULT), int(profile == "personal"))
+                    if profile != "personal":
+                        self.assertNotIn("blood", text.lower())
+        principles = (ROOT / "dot_local" / "share" / "agent-harness" / "design-principles.md").read_text(encoding="utf-8")
+        self.assertNotIn("blood", principles.lower())
+        # profile-personal.md itself is ignored outside personal so its copy never lands on work or termux.
+        with tempfile.TemporaryDirectory() as home:
+            cfg = Path(home) / "chezmoi.yaml"
+            cfg.write_text("{}\n")
+            for profile in ("axon-work-computer", "termux"):
+                res = subprocess.run(
+                    ["chezmoi", "--source", str(ROOT), "--destination", home, "--config", str(cfg),
+                     "managed", "-i", "files", "--override-data",
+                     json.dumps({"profile": profile, **(WORK_DATA if profile == "axon-work-computer" else {})})],
+                    capture_output=True, text=True, check=True, timeout=120,
+                )
+                self.assertNotIn(".local/share/agent-harness/canonical/instructions/profile-personal.md", res.stdout.splitlines(), profile)
 
     def test_personal_seat_section_points_at_the_file_and_has_no_table(self):
         for name, template in {**TEMPLATES, "cursor": CURSOR, "gemini": GEMINI, "worker": WORKER}.items():
