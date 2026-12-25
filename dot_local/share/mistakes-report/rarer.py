@@ -107,12 +107,12 @@ def read_cases(where, now, lines=pw.file_lines):
 
 # ---------- the board (pure) ----------
 
-Failure = namedtuple("Failure", "key title group how harm seen case given done low signed bad")
-# how: (kind, rule), or None. seen: the times of `Seen again:`, a time stands as often as its comment says. case: when the newest case was named. given: when it was last given to an agent. done: when it was last finished. low: its count in that week. signed: the owner closed it. bad: lines and comments that could not be read; None: the item itself
+Failure = namedtuple("Failure", "key title group how harm seen case given done low closed bad")
+# how: (kind, rule), or None. seen: the times of `Seen again:`, a time stands as often as its comment says. case: when the newest case was named. given: when it was last given to an agent. done: when it was last finished. low: its count in that week. closed: the owner closed it, or it was measured to fall, and it was not given out again. bad: lines and comments that could not be read; None: the item itself
 
 
 def pick_failure(child, comments):
-    how, harm, seen, case, given, done, low, signed, bad, odd, rows = None, False, [], None, None, None, 0, False, 0, 0, []
+    how, harm, seen, case, given, done, low, closed, bad, odd, rows = None, False, [], None, None, None, 0, False, 0, 0, []
     for c in comments or ():
         try:
             rows.append((pw.when(c["created_at"]), c["text"].strip()))
@@ -123,7 +123,7 @@ def pick_failure(child, comments):
         for line in map(str.strip, text.splitlines()):
             m = SEEN.match(line)
             seen += [t] * int(m[1] or 1) if m else []
-            given = t if line.startswith(GIVEN) else given
+            given, closed = (t, False) if line.startswith(GIVEN) else (given, closed)
             m = COUNTED.fullmatch(line)
             if m:
                 odd = 0                         # the line that was wrong is corrected
@@ -132,8 +132,8 @@ def pick_failure(child, comments):
             case = t if HAS_CASE.fullmatch(line) else case
             m = FINISHED_AT.fullmatch(line)
             low = int(m[1]) if m else low
-            signed |= line.startswith(SIGNED)
-    return Failure(child["key"], str(child["title"]), child["group"], how, harm, seen, case, given, done, low, signed, None if comments is None else bad + odd)
+            closed |= line.startswith(SIGNED) or bool(m)
+    return Failure(child["key"], str(child["title"]), child["group"], how, harm, seen, case, given, done, low, closed, None if comments is None else bad + odd)
 
 
 def tally(f, logs, rails, name, w):
@@ -176,8 +176,8 @@ def in_work(f, this, before, now):
 def board(items, logs, wins, now):
     """items: as read_board() gives them."""
     failures = [pick_failure(*item) for item in items]
-    # Cancelling closes no counted failure: only the owner does (plane-item --signed-off). One that was cancelled in another way stands here as one that nobody has.
-    failures = [f if f.group != "cancelled" else f._replace(group="unstarted") for f in failures if f.group != "cancelled" or f.how and not f.signed]
+    # plane-item closes a counted failure when it was measured to fall or the owner said so. One that was cancelled in another way stands here as one that nobody has.
+    failures = [f if f.group != "cancelled" else f._replace(group="unstarted") for f in failures if f.group != "cancelled" or f.how and not f.closed]
     since = {f.done: (max(f.done, wins["this"][0]), now + timedelta(seconds=1)) for f in failures if f.done and f.group == "completed"}
     windows = {**wins, **{("given", f.given): (f.given - pw.WEEK, f.given) for f in failures if f.given}, **{("done", t): w for t, w in since.items()}}
     kinds = {id(logs["guard"]): "guard", id(logs["models"]): "agent-check"}
