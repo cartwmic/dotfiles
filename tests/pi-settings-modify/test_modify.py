@@ -64,7 +64,10 @@ class ModifyScript(unittest.TestCase):
                 self.assertEqual(s["codemode"], {"mode": "only"})
                 self.assertEqual(s["defaultTools"], ["+codemode"])
                 self.assertEqual((s["theme"], s["hideThinkingBlock"]), ("dark", False))
-                self.assertIn("https://github.com/cartwmic/pi-sub", s["packages"])
+                self.assertEqual(profile == "axon-work-computer", "https://github.com/cartwmic/pi-sub" in s["packages"])
+                self.assertEqual(profile == "axon-work-computer", "https://github.com/cartwmic/pi-token-usage" in s["packages"])
+                self.assertEqual(profile == "axon-work-computer", "npm:@narumitw/pi-stamp" in s["packages"])
+                self.assertFalse(any("pi-auto-session-name" in (p["source"] if isinstance(p, dict) else p) for p in s["packages"]))
                 self.assertEqual(profile == "personal", any(isinstance(p, dict) and p["source"] == PINNED for p in s["packages"]))
                 # sub-agents default to Haiku 5.5 on personal and to the work builder's model on work (which also keeps its thinking switch)
                 self.assertEqual(s["subagents"], {"defaultModel": "claude-compat/claude-haiku-5-5"} if profile == "personal" else {"defaultModel": "work-glm/test-model", "disableThinking": True})
@@ -123,14 +126,15 @@ class ModifyScript(unittest.TestCase):
 
     def test_a_pin_bump_replaces_the_old_pin_and_a_missing_package_comes_back_in_our_order(self):
         live = {"packages": ["npm:mine", {"source": "git:github.com/cartwmic/pi-claude-request-compat@0000000000000000000000000000000000000000", "extensions": []},
-                             "https://github.com/cartwmic/pi-sub"]}
+                             "https://github.com/cartwmic/pi-rtk-optimizer"]}
         s = self.modify("personal", live)
         pins = [p for p in s["packages"] if isinstance(p, dict) and "pi-claude-request-compat" in p["source"]]
         self.assertEqual(len(pins), 1)
         self.assertEqual(pins[0]["source"], PINNED)
-        self.assertEqual(s["packages"].count("https://github.com/cartwmic/pi-sub"), 1)
+        self.assertEqual(s["packages"].count("https://github.com/cartwmic/pi-rtk-optimizer"), 1)
         self.assertEqual(s["packages"][-1], "npm:mine")  # ours first, then what the user added
-        self.assertIn("https://github.com/cartwmic/pi-token-usage", s["packages"])
+        self.assertIn("https://github.com/cartwmic/system-one-tools", s["packages"])
+        self.assertNotIn("https://github.com/cartwmic/pi-token-usage", s["packages"])
 
     def test_a_list_that_already_holds_our_entries_is_left_alone_with_its_order_and_a_dropped_package(self):
         for profile in self.scripts:
