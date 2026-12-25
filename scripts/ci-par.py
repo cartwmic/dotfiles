@@ -25,8 +25,7 @@ SUITE[:PATTERN]  `python3 -m unittest discover -s SUITE [-p PATTERN] -v`, one pe
                  root in CI). Each suite gets its own process, forked from one that has started Python and imported unittest
                  (scripts/ci-par-suites.py), so the interpreter start is paid once, not once per suite.
 A SUITE with a MEASURED_SECONDS entry (tests/t3-workflows) runs as one job per test*.py file, `SUITE:FILE` (a CLASS_SPLIT file: one job per group of its classes, `SUITE:FILE#A+B`; LAND_FILE: LAND_GROUPS round-robin parts for Land and one job per other class), heaviest first, in that same
-suite pool: its files share the pool's CPUs, and no second pool starts. A SUITE in POOLED_SHARDS (tests/t3-text-gate) splits round-robin into
-TEXT_GATE_PARTS (12) `--ids` jobs at the front of the suite pool (4 parts each on Linux legs 5, 9 and 10, or all 12 parts unsharded). Its counts
+suite pool: its files share the pool's CPUs, and no second pool starts. A SUITE in POOLED_SHARDS (tests/t3-text-gate, tests/plane-shared) splits round-robin into `--ids` jobs at the front of the suite pool (spread across assigned Linux legs, or all parts unsharded). Its counts
 are summed under the directory, and it prints its elapsed time from its first part or file to its last. A file its listing finds and no job runs,
 a spec named twice, or a file that runs a different number of tests from its listing fails the run. A class or module setup skip leaves its tests
 unrun and fails that check.
@@ -384,11 +383,13 @@ MISE_SUITES = ("tests/mise:test_install_rust.py", "tests/mise:test_install_pi_mi
 BROWSER_DIR = "tests/running-a-design-trial"
 TEXT_GATE_DIR = "tests/t3-text-gate"
 TEXT_GATE_PARTS = 12
+PLANE_SHARED_DIR = "tests/plane-shared"
+PLANE_SHARED_PARTS = 4
 DEDICATED = {
     2: ("tests/rules",),
     3: ("tests/shx",),
     4: ("tests/release-skills",),
-    5: ("tests/run-and-wake", "tests/agent-check"),
+    5: ("tests/run-and-wake", "tests/agent-check", PLANE_SHARED_DIR),
     6: ("tests/seat-models", "tests/ci-par", "tests/t3-hook"),
     PACKAGE_LEG: (*PACKAGE_SUITES, "tests/agent-kill-guard", *MISE_SUITES),
     8: (BROWSER_DIR, "tests/fleet-view"),
@@ -404,9 +405,11 @@ SHARDED = {
 }
 # Suites split round-robin into N --ids jobs at the front of the one suite pool (ci-par-suites.py), so their parts share the pool's CPU cap
 # with ordinary suites instead of starting a second CPU-bound pool. Each entry is (total parts, {leg: (1-based parts for that leg)});
-# unsharded runs run all N parts. TEXT_GATE_DIR spreads 4 parts each across legs 5 (heaviest four, lightest leg), 10 (middle four), and 9 (lightest four, heaviest ordinary pool).
+# unsharded runs run all N parts. TEXT_GATE_DIR places its four heaviest parts (measured post-#2673 in run 51797000309) on leg 5 (lightest leg)
+# and lighter parts on legs 9 and 10. PLANE_SHARED_DIR keeps both DoneRule parts (1 and 4) on leg 5 so its shared venv builds once, and puts parts 2 and 3 on leg 3.
 POOLED_SHARDS = {
-    TEXT_GATE_DIR: (TEXT_GATE_PARTS, {5: (1, 7, 9, 12), 9: (5, 6, 10, 11), 10: (2, 3, 4, 8)}),
+    TEXT_GATE_DIR: (TEXT_GATE_PARTS, {5: (3, 5, 6, 8), 9: (4, 9, 11, 12), 10: (1, 2, 7, 10)}),
+    PLANE_SHARED_DIR: (PLANE_SHARED_PARTS, {5: (1, 4), 3: (2, 3)}),
 }
 HOSTED_PARTS = {"tests/seat-models": 4}
 PAGE_LOAD_TEST = ("test_check_design.CheckDesignTest."
@@ -449,12 +452,11 @@ def linux_pools(specs, flagged=(), dedicated=DEDICATED, sharded=SHARDED, workflo
     pools = {n: list(dedicated.get(n, ())) for n in range(1, LINUX_LEGS + 1)}
     pinned = {s for group in pools.values() for s in group}
     rest = [s for s in specs if s not in pinned and s != SHARD_DIR]
-    # Deal the heaviest 48 ordinary suites across 9/10/11 first; leg 6 already carries
-    # seat-models (4 parts) and ci-par (3 shards) in separate pools,
-    # so sharing only the light tail avoids 3-pool CPU thrashing on 4 cores.
+    # Deal the heaviest 6 ordinary suites across 9/10/11 first, then share the rest across 9/10/11/6:
+    # with tests/plane-shared moved off leg 6 into POOLED_SHARDS, leg 6 has room to lighten legs 9/10/11.
     order = (9, 10, 11)
     shared = (9, 10, 11, 6)
-    heavy_first = 16 * len(order)
+    heavy_first = 2 * len(order)
     for i, spec in enumerate(rest):
         target = order[i % len(order)] if i < heavy_first else shared[(i - heavy_first) % len(shared)]
         pools[target].append(spec)

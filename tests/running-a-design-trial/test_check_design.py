@@ -6,7 +6,11 @@ pages the earlier fixes wrongly failed.
 Run: python3 tests/running-a-design-trial/test_check_design.py
 """
 import support  # first: keeps the run out of the real logs
+import concurrent.futures
 import itertools
+import os
+import subprocess
+import sys
 import unittest
 
 from test_shoot import setup
@@ -242,9 +246,21 @@ class CheckDesignTest(unittest.TestCase):
             valid[name] = folder / f"valid-{n}.html"
             valid[name].write_text(page(body), encoding="utf-8")
         # Seven pages a call: each call has its own limit, and all of them in one call came close to it.
+        # Run two independent subprocess batches at a time unless CI_OLD_SUITE is set (inproc is single-process).
+        batches = list(itertools.batched([*loads.values(), *valid.values()], 7))
         lines = {}
-        for pages in itertools.batched([*loads.values(), *valid.values()], 7):
-            r = support.run("check_design.py", *pages, "--idle-ms", "150", env=real)
+        if os.environ.get("CI_OLD_SUITE"):
+            runs = [support.run("check_design.py", *pages, "--idle-ms", "150", env=real) for pages in batches]
+        else:
+            env = {**os.environ, **real}
+            def run_batch(pages):
+                return subprocess.run(
+                    [sys.executable, "-I", str(support.SCRIPTS / "check_design.py"), *map(str, pages), "--idle-ms", "150"],
+                    capture_output=True, text=True, env=env, timeout=support.RUN_LIMIT,
+                )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                runs = list(pool.map(run_batch, batches))
+        for r in runs:
             lines |= {line.split()[1]: line for line in r.stdout.splitlines() if line.startswith(("PASS", "FAIL", "UNCHECKED"))}
         for name, path in loads.items():
             with self.subTest(f"fails: {name}"):

@@ -17,10 +17,13 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "tests/guard-deadline"), str(ROOT / "tests/fleet-view"), str(ROOT / "tests/t3-workflows")]
+sys.path[:0] = [str(ROOT / "tests/support"), str(ROOT / "tests/guard-deadline"), str(ROOT / "tests/fleet-view"), str(ROOT / "tests/t3-workflows")]
 import apps  # noqa: E402  (the rendered hook files)
+import inproc  # noqa: E402  (runs unmodified caller_limits.py in-process after first real sh -c check per harness)
 import test_watchdog_lost_notices as watchdog  # noqa: E402  (a scan of the real watchdog)
 from sqlite_fixture import add_provider_thread, add_thread, make_db  # noqa: E402
+
+_REAL_VERIFIED = set()  # harnesses whose rendered sh -c command has already been proven in this process
 
 HARNESS = ".local/share/agent-harness"
 SOURCE = ROOT / "dot_local/share/agent-harness"
@@ -63,6 +66,7 @@ class Home(unittest.TestCase):
             shutil.copy((RENDERED if source.startswith("hooks/") else SOURCE) / source, path)
         self.homelab = self.home / "homelab-chat.json"
         (self.home / CHECK).write_text(self.in_scratch((self.home / CHECK).read_text()))
+        self._base_files = {target: (self.home / HARNESS / target).read_text() for target in FILES.values()}
         self.models(builder="builder-model")
         self.db = self.home / ".t3/userdata/statev2.sqlite"
         self.db.parent.mkdir(parents=True)
@@ -102,10 +106,31 @@ class Home(unittest.TestCase):
         env = {"HOME": str(self.home), "PATH": os.environ["PATH"], **({"T3CODE_THREAD_ID": thread_id} if thread_id else {}), **env}
         return subprocess.run(["sh", "-c", text], input=stdin, capture_output=True, text=True, env=env, timeout=30)
 
+    def _can_run_inproc(self, app):
+        if os.environ.get("CI_OLD_SUITE") or app not in _REAL_VERIFIED:
+            return False
+        if (self.home / ".config/agent-harness/caller-limits.off").exists():
+            return False
+        for target, base_text in self._base_files.items():
+            path = self.home / HARNESS / target
+            if not path.exists() or path.read_text() != base_text:
+                return False
+        return True
+
     def ask(self, thread_id, tool, value, app="claude"):
         """(`allow`, `deny` or `` for no opinion, the reason)."""
         call = {"tool_name": tool, "tool_input": value} if app == "claude" else {"toolCall": {"name": tool, "args": value}, "cwd": "/"}
-        done = self.run_command(self.in_scratch(command(app)), thread_id, json.dumps(call))
+        payload = json.dumps(call)
+        done = None
+        if self._can_run_inproc(app):
+            env = {"HOME": str(self.home), "PATH": os.environ["PATH"], **({"T3CODE_THREAD_ID": thread_id} if thread_id else {})}
+            cand = inproc.run(self.home / CHECK, "--harness", app, input=payload, env=env)
+            if cand.returncode == 0 or (app == "claude" and cand.returncode == 2):
+                done = cand
+        if done is None:
+            done = self.run_command(self.in_scratch(command(app)), thread_id, payload)
+            if done.returncode == 0 or (app == "claude" and done.returncode == 2):
+                _REAL_VERIFIED.add(app)
         if done.returncode == 2 and app == "claude":
             return "deny", done.stderr
         self.assertEqual(done.returncode, 0, done.stderr)
