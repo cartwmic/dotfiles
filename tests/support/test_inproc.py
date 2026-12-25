@@ -90,14 +90,27 @@ class InprocTest(unittest.TestCase):
         sub.mkdir()
         self.assertEqual(inproc.run_script(self.dir / "where.py", cwd=sub).stdout.strip(), str(sub.resolve()))
         self.assertEqual(os.getcwd(), here)
+        (self.dir / "move.py").write_text("import os; os.chdir(%r); print(os.getcwd())\n" % str(sub))
+        self.assertEqual(inproc.run_script(self.dir / "move.py").stdout.strip(), str(sub.resolve()))
+        self.assertEqual(os.getcwd(), here)
 
     def test_a_timeout_ends_a_call_that_never_ends_in_either_form_and_the_script_cannot_catch_it(self):
-        (self.dir / "forever.py").write_text("while True:\n    try:\n        sum(range(1000))\n    except Exception:\n        pass\n")
+        marker = self.dir / "timeout-atexit.log"
+        (self.dir / "forever.py").write_text(
+            "import atexit, os\n"
+            "atexit.register(lambda: open(os.environ['MARKER'], 'w').write('ran'))\n"
+            "while True:\n"
+            "    try:\n"
+            "        sum(range(1000))\n"
+            "    except Exception:\n"
+            "        pass\n"
+        )
         command = "forever-" + self.id()
         path, cwd, env = list(sys.path), os.getcwd(), dict(os.environ)
         for form in ("real start", "in process"):
             with self.assertRaises(subprocess.TimeoutExpired, msg=form):
-                inproc.run(self.dir / "forever.py", command=command, timeout=0.5)
+                inproc.run(self.dir / "forever.py", command=command, env={**os.environ, "MARKER": str(marker)}, timeout=0.5)
+            self.assertFalse(marker.exists(), form)
         self.assertEqual((sys.path, os.getcwd(), dict(os.environ)), (path, cwd, env))
         for form in ("real start", "in process"):
             self.assertEqual(inproc.run(self.script, "seven", env=self.env, timeout=5).returncode, 7, "a call that ends in time is untouched: " + form)
@@ -165,21 +178,6 @@ class InprocTest(unittest.TestCase):
         self.assertEqual(parent.returncode, 0, parent.stderr)
         self.assertEqual(parent.stdout.strip(), repr("body\natexit-first\n"))
         self.assertEqual(log.read_text().splitlines(), ["second:scratch", "first:scratch"])
-
-    def test_atexit_handlers_do_not_run_when_a_call_times_out(self):
-        marker = self.dir / "timeout-atexit.log"
-        script = self.dir / "hang_exit.py"
-        script.write_text(
-            "import atexit, os\n"
-            "atexit.register(lambda: open(os.environ['MARKER'], 'w').write('ran'))\n"
-            "while True:\n"
-            "    sum(range(1000))\n"
-        )
-        command = "hang-exit-" + self.id()
-        for form in ("real start", "in process"):
-            with self.assertRaises(subprocess.TimeoutExpired, msg=form):
-                inproc.run(script, command=command, env={"MARKER": str(marker)}, timeout=0.5)
-            self.assertFalse(marker.exists(), form)
 
     def test_no_bytecode_is_python_dash_b_in_both_forms_and_the_flag_is_put_back(self):
         """`bytecode=False` is `python -B`: a module the script imports leaves no .pyc in either form, and this process's own flag is as it was."""

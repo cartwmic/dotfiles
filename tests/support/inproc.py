@@ -274,9 +274,9 @@ def _execute(script, args, stdin_bytes, env, cwd, argv0, isolated=True, merge=Fa
         stack.enter_context(_children())
         stack.enter_context(_own_alarm())
         stack.enter_context(compiled_imports())
+        stack.callback(os.chdir, before_cwd)
         if cwd is not None:
             os.chdir(cwd)
-            stack.callback(os.chdir, before_cwd)
         stack.enter_context(_own_atexit())
         time.tzset()
         stack.enter_context(warnings.catch_warnings())
