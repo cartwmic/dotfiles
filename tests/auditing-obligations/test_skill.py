@@ -78,6 +78,11 @@ class SkillFolderTest(unittest.TestCase):
             self.assertIn("`GATED` when somebody is still working on it at this moment", each)
             self.assertIn("write no script of your own that joins", each)
 
+    def test_probe_helpers_get_the_log_location_before_they_search(self):
+        question = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
+        self.assertIn("agent-ops/workflows.jsonl", question)
+        self.assertIn("whole home", question)
+
     def test_an_explanation_does_not_answer_a_complaint_and_a_study_of_the_subject_does_not_hold_it(self):
         """A request was lost because the reasons he was given counted as the answer, and an item that studied the subject as its place on the board."""
         personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
