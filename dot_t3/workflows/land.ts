@@ -410,7 +410,7 @@ workflow("land", {
         }
       }
     });
-    // What each repair says of the fault it repairs. The Monday page counts the rows here, and the words go to the review log.
+    // What each repair says of the fault it repairs. The page "Failures that repeat" counts the rows here, and the words go to the review log.
     yield* once("caused-by", async () => {
       const repairs = pins.flatMap(({ pr, caused }) => caused ? { pr, ...caused } : []);
       for (const { text, ...said } of repairs) {

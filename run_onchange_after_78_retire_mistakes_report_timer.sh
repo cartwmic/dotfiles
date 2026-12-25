@@ -1,6 +1,6 @@
 #!/bin/sh
-# Retires the weekly mistakes-report systemd timer (retired 2026-11-16): the coordinator's Retro lead keeper now runs `mistakes-report` on the
-# schedule "mistakes-weekly". Stops and disables mistakes-report.timer and removes both units on a host that still has them. The command
+# Retires the weekly mistakes-report systemd timer (retired 2026-11-16): the T3 workflow steward-retro-mistakes-report now runs
+# `mistakes-report`. Stops and disables mistakes-report.timer and removes both units on a host that still has them. The command
 # (~/.local/bin/mistakes-report), its code, ~/.local/state/mistakes-report and the published page stay. .chezmoiignore skips this script on
 # a host with no mistakes-report.timer left, so it does nothing there. Prune this script, its ignore line and its test once every machine has applied.
 #
