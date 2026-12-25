@@ -168,17 +168,20 @@ class DesignMatrixPythonParity(unittest.TestCase):
                     self.assertEqual(bl.returncode, py.returncode, bl.stderr)
                     self.assertEqual(bl.stdout, py.stdout)
 
-            # Equals-sign flags, --help table format, and Unicode NBSP whitespace parity.
+            # Equals-sign flags, --help table format, Unicode NBSP/LS/em-dash/arrow, no-space ##X, 7-# heading, and empty flags parity.
             nbsp_md = d / "nbsp.md"
             nbsp_md.write_text(
-                "##\u00a0FRs\n| id | text | dp |\n|---|---|---|\n| FR1 | a | DP1 |\n| FR2 | b | DP2 |\n\n"
+                "##FRs\n| id | text | dp |\n|---|---|---|\n| FR1 | a—b | DP1 |\u2028| FR2 | c→d | DP2 |\n\n"
                 "##\u00a0DPs\n| id | text | parts |\n|---|---|---|\n| DP1 | p1 | a.py |\n| DP2 | p2 | b.py |\n\n"
-                "##\u00a0X\n| fr | dp | reason | evidence |\n|---|---|---|---|\n| FR1 | DP2 | r1 | src/a.py:1\u00a0src/b.py:2 |\n| FR2 | DP1 | r2 | src/b.py:3 |\n",
+                "##X\n| fr | dp | reason | evidence |\n|---|---|---|---|\n| FR1 | DP2 | r1 — arrow → | src/a.py:1\u00a0src/b.py:2 |\n| FR2 | DP1 | r2 | src/b.py:3 |\n"
+                "####### trailing note\n| ignored | row |\n",
                 encoding="utf-8",
             )
-            py_nbsp, bl_nbsp = self._run_both(str(nbsp_md), "--json")
+            py_nbsp, bl_nbsp = self._run_both(str(nbsp_md), "--json", "--out=", "--as-found=")
             self.assertEqual(bl_nbsp.returncode, py_nbsp.returncode, bl_nbsp.stderr)
             self.assertEqual(bl_nbsp.stdout, py_nbsp.stdout)
+            self.assertIn("\\u2014", bl_nbsp.stdout)
+            self.assertIn("\\u2192", bl_nbsp.stdout)
 
             out_file = d / "out.md"
             bl_eq = ORIG_TESTS.cli(str(target), f"--as-found={as_found}", "--label=Target", f"--out={out_file}")
@@ -210,6 +213,7 @@ class DesignMatrixPythonParity(unittest.TestCase):
             self.assertEqual(r.returncode, 1)
             log_line = (state / "designing-the-smallest-version/log.jsonl").read_text(encoding="utf-8").splitlines()[-1]
             self.assertIn('"outcome": "failed"', log_line)
+            self.assertIn('"reason": "stdout write failed"', log_line)
 
 
 if __name__ == "__main__":

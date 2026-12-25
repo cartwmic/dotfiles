@@ -32,4 +32,8 @@ test "push_json_str and push_json_str_list format indented JSON arrays" {
     let out = std.bytes.Bytes.new()
     push_json_str_list(mut out, items.view_of(), 1u64)
     assert try { out.to_str()? } catch { _ => "" } == "[\n    \"a\",\n    \"b\\\"c\"\n  ]"
+
+    let uni = std.bytes.Bytes.new()
+    push_json_str(mut uni, "a—b→😀")
+    assert try { uni.to_str()? } catch { _ => "" } == "\"a\\u2014b\\u2192\\ud83d\\ude00\""
 }

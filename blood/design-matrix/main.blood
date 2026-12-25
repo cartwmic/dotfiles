@@ -13,7 +13,7 @@ priv fn write_run_log(
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let outcome = if exit_code == 0 {
         "ok"
-    } else if exit_code == 2 || reason.is_some() {
+    } else if exit_code == 2 || (reason.is_some() && !(reason ?? "").starts_with("stdout ")) {
         "refused"
     } else {
         "failed"
@@ -81,7 +81,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             let wrote = try { std.sys.Stdio.write_out(HELP_TEXT)?; true } catch { _ => false }
             if !wrote {
                 std.sys.Stdio.eprintln("design_matrix: failed to write output to stdout")
-                write_run_log(timer, 1, .None, .None, .None, 0u64, 0u64, 0u64)
+                write_run_log(timer, 1, .Some("stdout write failed"), .None, .None, 0u64, 0u64, 0u64)
                 return 1
             }
             write_run_log(timer, 0, .None, .None, .None, 0u64, 0u64, 0u64)
@@ -98,10 +98,11 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
                 write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
                 return 2
             }
-            as_found_path = .Some(args[i + 1u64].clone())
+            let v = args[i + 1u64]
+            as_found_path = if v.is_empty() { .None } else { .Some(v.clone()) }
             i = i + 2u64
         } else if after_prefix(a, "--as-found=") is .Some(v) {
-            as_found_path = .Some(v)
+            as_found_path = if v.is_empty() { .None } else { .Some(v) }
             i = i + 1u64
         } else if a == "--label" {
             if i + 1u64 >= args.len() {
@@ -120,10 +121,11 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
                 write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
                 return 2
             }
-            out_path = .Some(args[i + 1u64].clone())
+            let v = args[i + 1u64]
+            out_path = if v.is_empty() { .None } else { .Some(v.clone()) }
             i = i + 2u64
         } else if after_prefix(a, "--out=") is .Some(v) {
-            out_path = .Some(v)
+            out_path = if v.is_empty() { .None } else { .Some(v) }
             i = i + 1u64
         } else if a.starts_with("-") {
             std.sys.Stdio.eprintln("design-matrix: error: unrecognized arguments: ${a}")
@@ -232,7 +234,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             let wrote = try { std.sys.Stdio.write_out(text)?; true } catch { _ => false }
             if !wrote {
                 std.sys.Stdio.eprintln("design_matrix: failed to write output to stdout")
-                write_run_log(timer, 1, .None, .None, .None, 0u64, 0u64, 0u64)
+                write_run_log(timer, 1, .Some("stdout write failed"), .None, .None, 0u64, 0u64, 0u64)
                 return 1
             }
         }

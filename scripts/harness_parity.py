@@ -538,8 +538,20 @@ BARE_COLON = re.compile(r"""^[\w-]+: +[^\s"'|>\[{].*: """, re.M)
 def check_skill_files(source, home, profile, files, execute):
     """Render templates together, then compare each skill and its supporting files byte for byte."""
     excluded = HARNESS_MANIFEST["profiles"][profile]["excluded_skills"]
-    paths = [Path(name) for name in sorted(files) if name.partition("/")[0] not in excluded]
     folder = Path("canonical/skills")
+    ignored = set()
+    ignore_src = source / ".chezmoiignore"
+    if ignore_src.is_file():
+        prefix = f"{SHARE}/{folder}/"
+        for line in execute(ignore_src.read_text()).splitlines():
+            s = line.strip()
+            if s.startswith(prefix):
+                ignored.add(s[len(prefix):])
+    paths = [
+        Path(name) for name in sorted(files)
+        if name.partition("/")[0] not in excluded
+        and str(Path(name).with_name(Path(name).name.removeprefix("executable_").removesuffix(".tmpl"))) not in ignored
+    ]
     contents = render_files([SOURCE / folder / p for p in paths if p.suffix == ".tmpl"], execute)
     expected_files = set()
     for path in paths:
@@ -558,7 +570,7 @@ def check_skill_files(source, home, profile, files, execute):
 
     for name in sorted({p.parts[0] for p in paths if len(p.parts) > 1}):
         for file in sorted(bundle_files(home / SHARE / folder / name)):
-            if f"{name}/{file}" not in expected_files:
+            if f"{name}/{file}" not in expected_files and f"{name}/{file}" not in ignored:
                 yield failure("stale-file", profile, "canonical", f"{name}/{file}", "removed from skill source")
 
 

@@ -455,11 +455,9 @@ priv fn section_for_heading(stripped: str) -> Option<str> {
     let b = v.view_of()
     let n = b.len()
     let hashes = 0u64
-    while hashes < n && b[hashes] == 35u8 { hashes = hashes + 1u64 }
-    if hashes < 1u64 || hashes > 6u64 { return .None }
+    while hashes < n && hashes < 6u64 && b[hashes] == 35u8 { hashes = hashes + 1u64 }
+    if hashes == 0u64 { return .None }
     let pos = hashes
-    let first_ws = ws_len_at(b, pos)
-    if first_ws == 0u64 { return .None }
     while pos < n {
         let step = ws_len_at(b, pos)
         if step == 0u64 { break }
@@ -537,6 +535,24 @@ priv fn check_header(section: str, header: [str]) -> () fails { ParseErr } {
     }
 }
 
+/// Byte length of any Python str.splitlines() line break starting at b[pos].
+priv fn line_break_len_at(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    if pos >= n { return 0u64 }
+    let c0 = b[pos]
+    if c0 == 13u8 {
+        if pos + 1u64 < n && b[pos + 1u64] == 10u8 { return 2u64 }
+        return 1u64
+    }
+    if c0 == 10u8 || c0 == 11u8 || c0 == 12u8 || (c0 >= 28u8 && c0 <= 30u8) { return 1u64 }
+    if c0 == 0xc2u8 && pos + 1u64 < n && b[pos + 1u64] == 0x85u8 { return 2u64 }
+    if c0 == 0xe2u8 && pos + 2u64 < n && b[pos + 1u64] == 0x80u8 {
+        let c2 = b[pos + 2u64]
+        if c2 == 0xa8u8 || c2 == 0xa9u8 { return 3u64 }
+    }
+    0u64
+}
+
 pub fn parse_markdown(text: str) -> RawData fails { ParseErr } {
     let has_frs = false
     let has_dps = false
@@ -555,10 +571,14 @@ pub fn parse_markdown(text: str) -> RawData fails { ParseErr } {
     let pos = 0u64
     while pos < len {
         let end = pos
-        while end < len && tb[end] != 10u8 { end = end + 1u64 }
-        let le = if end > pos && tb[end - 1u64] == 13u8 { end - 1u64 } else { end }
-        let line = slice_str(tb, pos, le)
-        pos = if end < len { end + 1u64 } else { len }
+        let brk = 0u64
+        while end < len {
+            brk = line_break_len_at(tb, end)
+            if brk > 0u64 { break }
+            end = end + 1u64
+        }
+        let line = slice_str(tb, pos, end)
+        pos = end + brk
 
         let stripped = trim_str(line)
         match section_for_heading(stripped) {

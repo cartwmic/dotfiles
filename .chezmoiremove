@@ -1,4 +1,8 @@
 {{ if eq .profile "personal" -}}
+{{- if not (includeTemplate "container" . | fromJson).enabled }}
+# Replaced by ~/.local/share/blood/bin/design-matrix on personal non-container hosts (work and container keep scripts/design_matrix.py).
+.local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/design_matrix.py
+{{- end }}
 # Superseded by the read-only vouch workflow.
 .local/share/agent-harness/hooks/shartifact_vouch.py
 .local/share/agent-harness/workflow_clients/vouch-lineage.ts
