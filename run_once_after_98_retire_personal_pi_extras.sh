@@ -44,9 +44,16 @@ fail() {
   exit 1
 }
 
+# Never follow a symlinked ~/.pi or ~/.pi/agent (protects a separate Pi setup symlinked into HOME).
+if [ -L "$HOME/.pi" ] || [ -L "$agent" ]; then
+  log "skipping cleanup because ~/.pi or ~/.pi/agent is a symlink"
+  write_log "ok" "symlinked-agent-dir"
+  exit 0
+fi
+
 # Remove only managed regular code/doc files of the three retired local extensions; never follow symlinks
 # (protects local development checkouts symlinked under extensions/) and leave user-editable config.json intact.
-if [ ! -L "$agent" ] && [ ! -L "$agent/extensions" ]; then
+if [ ! -L "$agent/extensions" ]; then
   for dir in "extensions/goal" "extensions/inspect-prompt" "extensions/passage-review"; do
     if [ -L "$agent/$dir" ] || [ ! -d "$agent/$dir" ]; then
       continue

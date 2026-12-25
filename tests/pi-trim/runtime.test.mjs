@@ -112,14 +112,12 @@ function runPiRpcProbe(env, cwd) {
 			cwd,
 			env,
 			stdio: ["pipe", "pipe", "pipe"],
+			timeout: 30_000,
+			killSignal: "SIGKILL",
 		});
 		const responses = new Map();
 		let buf = "";
 		let stderr = "";
-		const timer = setTimeout(() => {
-			child.kill("SIGKILL");
-			reject(new Error(`Pi RPC probe timed out. stderr: ${stderr.slice(0, 500)}`));
-		}, 30_000);
 
 		child.stderr.setEncoding("utf8");
 		child.stderr.on("data", (d) => {
@@ -138,7 +136,6 @@ function runPiRpcProbe(env, cwd) {
 					if (msg.type === "response" && msg.id) {
 						responses.set(msg.id, msg);
 						if (responses.has("s1") && responses.has("c1")) {
-							clearTimeout(timer);
 							child.kill("SIGTERM");
 							resolve({ state: responses.get("s1"), commands: responses.get("c1"), stderr });
 						}
@@ -148,14 +145,10 @@ function runPiRpcProbe(env, cwd) {
 				}
 			}
 		});
-		child.on("error", (err) => {
-			clearTimeout(timer);
-			reject(err);
-		});
-		child.on("close", (code) => {
+		child.on("error", reject);
+		child.on("close", (code, signal) => {
 			if (!responses.has("s1") || !responses.has("c1")) {
-				clearTimeout(timer);
-				reject(new Error(`Pi RPC exited early (${code}). stderr: ${stderr.slice(0, 500)}`));
+				reject(new Error(`Pi RPC exited early (code=${code}, signal=${signal}). stderr: ${stderr.slice(0, 500)}`));
 			}
 		});
 		child.stdin.write(`${JSON.stringify({ type: "get_state", id: "s1" })}\n`);
@@ -213,6 +206,13 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 	writeFileSync(path.join(compatStubDir, "extension.js"), 'export function compatMode() { return "direct"; }\nexport default function () {}\n');
 
 	const hindsightServer = await startLoopbackHindsight();
+	const clearedEnvKeys = [
+		"PI_SUBAGENT_CHILD",
+		"HINDSIGHT_AUTO_RECALL",
+		"HINDSIGHT_AUTO_RETAIN",
+		"HINDSIGHT_API_TOKEN",
+		"HINDSIGHT_BANK_ID",
+	];
 	const childEnv = {
 		...process.env,
 		HOME: home,
@@ -225,6 +225,7 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 		PI_OFFLINE: "1",
 		HINDSIGHT_API_URL: hindsightServer.url,
 	};
+	for (const k of clearedEnvKeys) delete childEnv[k];
 
 	const envKeys = [
 		"HOME",
@@ -236,6 +237,7 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 		"PI_CLAUDE_COMPAT_MODE",
 		"PI_OFFLINE",
 		"HINDSIGHT_API_URL",
+		...clearedEnvKeys,
 	];
 	const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
 
@@ -262,7 +264,10 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 		);
 
 		// Keep isolated env across all in-process DefaultResourceLoader and handler calls so nothing leaks to the caller's HOME or guard logs.
-		for (const k of envKeys) process.env[k] = childEnv[k];
+		for (const k of envKeys) {
+			if (childEnv[k] === undefined) delete process.env[k];
+			else process.env[k] = childEnv[k];
+		}
 
 		// Measure pre-trim loaded extension count before script 98 removes the three retired local extensions.
 		const beforeLoader = new DefaultResourceLoader({

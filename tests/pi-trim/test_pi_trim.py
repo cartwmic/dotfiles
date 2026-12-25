@@ -227,6 +227,21 @@ class RetireScriptTests(unittest.TestCase):
             self.assertFalse(raw.endswith("\n"))
             self.assertEqual(json.loads(raw), {"packages": ["npm:keep-me"]})
 
+    def test_skips_when_dot_pi_is_symlinked(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            other_pi = Path(td) / "other-pi"
+            (other_pi / "agent/extensions/goal").mkdir(parents=True)
+            (other_pi / "agent/extensions/goal/index.ts").write_text("// separate\n")
+            (other_pi / "agent/settings.json").write_text(json.dumps({"packages": ["https://github.com/cartwmic/pi-sub"]}) + "\n")
+            (home / ".pi").symlink_to(other_pi)
+
+            r = self.run_script(home)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue((other_pi / "agent/extensions/goal/index.ts").is_file())
+            self.assertEqual(json.loads((other_pi / "agent/settings.json").read_text())["packages"], ["https://github.com/cartwmic/pi-sub"])
+
     def test_clean_noop_on_fresh_home_without_settings(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
