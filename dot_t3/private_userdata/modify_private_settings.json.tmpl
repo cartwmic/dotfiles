@@ -33,6 +33,8 @@
 #   workflows in ~/.t3/workflows (merge gate, change, the stewards and the watchdog) do not start while it is off. Set on every apply, so a fresh pod has it before anyone opens T3. A schedule
 #   in schedule-approvals.yaml that names `hosts:` runs only on the listed machines, which is how one approved schedule avoids running on both the desktop and the pod. The work profile's
 #   restricted work mode (below) never writes it: the work Mac has no workflows (.chezmoiignore).
+# backgroundCompactionEnabled: false (personal profile only, AGENT-506 / card 68cccbb1). T3's Settings -> Labs "Background compaction" beta switch: while on, prepared copies pin finished
+#   sessions in memory for up to 4 hours instead of closing them after ~2 minutes. Set on every personal apply so it cannot drift back; the work profile's T3 settings are not touched.
 # worktreesDirectory: new T3 worktrees go to <dir>/<repo>/<branch> on the Workshop SSD (/Volumes/Workshop exists only on the personal Mac,
 #   and personal mode writes this key only there; the work mode below writes no worktreesDirectory). It affects new worktrees only: T3 keeps managing the ones under ~/.t3/worktrees where they
 #   are, and nothing here moves them. Workshop unmounted: /Volumes is root-owned, so `git worktree add` fails with an error; there is
@@ -445,6 +447,7 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
     setCompact | setIdle | setEnvVars
   | .worktreesDirectory = $worktrees
   | .workflowsEnabled = true
+  | .backgroundCompactionEnabled = false
 {{- if or (includeTemplate "plane_shared" . | fromJson).host (eq (includeTemplate "on_agent_host" .) "true") }}
   | .autoResumeLimitedThreads = true
 {{- end }}

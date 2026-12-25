@@ -85,6 +85,7 @@ SETTLED = json.dumps(with_window(json.loads(FIXTURE)), indent=2, ensure_ascii=Fa
 def hub_off_settings():
     data = json.loads(SETTLED)
     data["workflowsEnabled"] = True  # the personal merge turns T3's workflows switch on, after the keys T3 wrote
+    data["backgroundCompactionEnabled"] = False  # AGENT-506: personal merge keeps background compaction off
     return json.dumps(data, indent=2, ensure_ascii=False)
 
 
@@ -209,7 +210,7 @@ class SettingsScriptTest(unittest.TestCase):
         self.assertEqual(json.loads(self.apply(FIXTURE, want="{}", idle=""))["idleCompaction"], "onReturn")
 
     def test_auto_compact_window_does_not_create_an_absent_instance(self):
-        self.assertEqual(json.loads(self.apply('{"a": 1}', want="{}")), {"a": 1, "idleCompaction": IDLE, "worktreesDirectory": WORKTREES, "workflowsEnabled": True})
+        self.assertEqual(json.loads(self.apply('{"a": 1}', want="{}")), {"a": 1, "idleCompaction": IDLE, "worktreesDirectory": WORKTREES, "workflowsEnabled": True, "backgroundCompactionEnabled": False})
 
     def test_empty_auto_compact_window_removes_only_our_key(self):
         data = json.loads(self.apply(FIXTURE))
@@ -230,7 +231,7 @@ class SettingsScriptTest(unittest.TestCase):
 
     def test_removing_the_definition_removes_only_these_two(self):
         with_ours = self.apply(FIXTURE)
-        self.assertEqual(json.loads(self.apply(with_ours, want="{}")), {**with_window(json.loads(FIXTURE)), "workflowsEnabled": True})
+        self.assertEqual(json.loads(self.apply(with_ours, want="{}")), {**with_window(json.loads(FIXTURE)), "workflowsEnabled": True, "backgroundCompactionEnabled": False})
         only_claude = json.loads(self.apply(with_ours, want=json.dumps({"claude-hub": {"driver": "claudeAgent"}})))
         self.assertEqual(list(only_claude["providerInstances"]), ["codex", "claudeAgent", "claude-hub"])
 
@@ -475,6 +476,15 @@ class LinuxSettingsTest(unittest.TestCase):
         off["workflowsEnabled"] = False
         self.assertIs(json.loads(run_script(script, json.dumps(off)))["workflowsEnabled"], True)
 
+    def test_background_compaction_is_turned_off_and_kept_off_on_personal_machines(self):
+        """AGENT-506: personal machines keep T3's Background compaction off so finished sessions close in ~2 minutes."""
+        for chezmoi_os in ("darwin", "linux"):
+            with self.subTest(chezmoi_os):
+                script, _ = self.render(chezmoi_os)
+                self.assertIs(json.loads(run_script(script, FIXTURE))["backgroundCompactionEnabled"], False)
+                on = {**json.loads(FIXTURE), "backgroundCompactionEnabled": True}
+                self.assertIs(json.loads(run_script(script, json.dumps(on)))["backgroundCompactionEnabled"], False)
+
     def test_a_chat_stopped_by_a_usage_limit_goes_on_by_itself_on_the_one_desktop_and_nowhere_else_here(self):   # the agent host and the stewards' pods: tests/container-mode
         for host, chezmoi_os, expected in (("omarchy", "linux", True), ("a-test-host", "linux", None), ("omarchy", "darwin", None)):
             with self.subTest((host, chezmoi_os)):
@@ -624,6 +634,13 @@ class WorkModeTest(unittest.TestCase):
             data = json.loads(FIXTURE)
             data["workflowsEnabled"] = value
             self.assertIs(json.loads(self.apply(json.dumps(data)))["workflowsEnabled"], value)
+
+    def test_background_compaction_is_never_written_or_changed_on_work_computer(self):
+        """AGENT-506 line 11: the work computer's T3 settings are not touched for backgroundCompactionEnabled."""
+        self.assertNotIn("backgroundCompactionEnabled", json.loads(self.apply(FIXTURE)))
+        for value in (True, False):
+            data = {**json.loads(FIXTURE), "backgroundCompactionEnabled": value}
+            self.assertIs(json.loads(self.apply(json.dumps(data)))["backgroundCompactionEnabled"], value)
 
     @pruned
     def test_a_present_claude_agent_keeps_its_other_config_fields(self):
@@ -1207,13 +1224,16 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
             for name in RETIRED_CLAUDE:
                 entries.pop(name, None)
             return match.group(1) + "='" + json.dumps(entries, separators=(",", ":")) + "'"
+        script = script.replace("\n  | .backgroundCompactionEnabled = false", "")
         return re.sub(r"(?m)^(WANT|NAMES|ENV_VARS|AUTO_COMPACT_WINDOWS)='(.*)'$", remove_retired, script)
 
     @staticmethod
     def outcome(done):
-        """Compare exit status, errors and all settings except the retired instances."""
+        """Compare exit status, errors and all settings except the retired instances (and AGENT-506's personal backgroundCompactionEnabled: false)."""
         try:
             out = json.loads(done.stdout)
+            if isinstance(out, dict) and out.get("backgroundCompactionEnabled") is False:
+                out.pop("backgroundCompactionEnabled", None)
             providers = out.get("providerInstances")
             if isinstance(providers, dict) and RETIRED_CLAUDE.intersection(providers):
                 for name in RETIRED_CLAUDE:
