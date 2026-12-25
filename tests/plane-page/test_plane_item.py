@@ -367,11 +367,13 @@ class PlaneItemTests(unittest.TestCase):
         shown_multi = json.loads(self.run_script("show", "WORK-8").stdout)
         self.assertEqual(shown_multi["messages"], [{"thread_id": "t-1", "message_id": "m-1"}, {"thread_id": "thread%3Achild", "message_id": "m-2"}])
 
-        # Every repeated --said value must carry a valid t3: pointer; a broken second flag is refused.
-        bad_second = self.run_script("add", "WORK", "--title", "Bad second", "--words", "do both", "--said", "t3:t-1/m-1", "--said", "t-2/m-2",
+        # Every repeated --said value must carry a valid t3: pointer; a broken second flag is refused without logging the value.
+        bad_second = self.run_script("add", "WORK", "--title", "Bad second", "--words", "do both", "--said", "t3:t-1/m-1", "--said", "secret-token-99/m-2",
                                      "--finished-when", "both work", "--who", "lead")
         self.assertEqual(bad_second.returncode, 2)
-        self.assertIn("t-2/m-2", bad_second.stderr)
+        self.assertIn("#2", bad_second.stderr)
+        self.assertNotIn("secret-token-99", bad_second.stderr)
+        self.assertNotIn("secret-token-99", self.log.read_text())
 
         bad = self.run_script("add", "WORK", "--title", "Bad said", "--words", "do thing", "--said", "in the chat, 24 December",
                               "--finished-when", "done", "--who", "lead")

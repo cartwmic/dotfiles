@@ -263,8 +263,6 @@ def read_t3_messages(pointers, home=None, limit=READ_SECONDS, sign_in=None):
                 except (ValueError, KeyError, TypeError):
                     pass
             found.append({"thread_id": tid, "message_id": mid, "at": at, "who": who, "text": parsed["text"], "context": ctx})
-    except CheckError:
-        raise
     except (sqlite3.OperationalError, sqlite3.DatabaseError) as exc:
         raise CheckError("T3 store could not be read: %s" % exc, code="t3-read-failed")
     finally:
