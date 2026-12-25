@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fill, gradeOf, keyOf, label, missing, parseList, readClaude, seatModel } from "../agent_cases/cases.ts";
-import type { Entry, List, Model, Row } from "../agent_cases/cases.ts";
+import type { Answer, Entry, List, Model, Row } from "../agent_cases/cases.ts";
 import { agentCheckBin, runCommand } from "../agent_check/intent-check.ts";
 import { effortOptionOf, harnessOfInstance, loadSeatModels } from "../seats/load-seat-models.ts";
 import { appendWorkflowRow, workflowLogPath } from "./ask-owner.ts";
@@ -17,7 +17,7 @@ export type Job = {
 };
 export type Plan = { entries: Entry[]; jobs: Job[]; problems: string[] };
 
-const MINUTE = 60_000;
+const MINUTE = 60_000, READ_TOOLS = "Read,Grep,Glob";
 
 async function output(bin: string, args: string[], opts: { timeout?: number; cwd?: string; input?: string } = {}): Promise<string> {
   const { code, stdout, stderr } = await runCommand(bin, args, { timeout: MINUTE, ...opts });
@@ -153,9 +153,9 @@ async function startCases({ checkout, key, project, ...rest }: CasesRequest & { 
   if (isOff()) throw Error("The cases are switched off. `agent-cases on` switches them on");
   const plan = await planCases({ ...rest, checkout });
   if (!(rest.base ? plan.entries : plan.jobs).length) return { plan, run: "" };
-  if (!project && plan.jobs.some(job => job.tools === "read")) {
+  if (!project && plan.jobs.some(job => job.tools === "read" && !byClaude(job))) {
     project = JSON.parse(await output("python3", ["-IB", path.join(os.homedir(), ".local/share/agent-harness/workflow_clients/land-evidence.py"), "project", checkout ?? process.cwd()])
-      .catch(() => { throw Error("A case with tools read needs a T3 project. Run this from the checkout of one"); }));
+      .catch(() => { throw Error("A case with tools read on a model that is not Claude needs a T3 project. Run this from the checkout of one"); }));
   }
   const started = JSON.parse(await output("t3", ["workflow", "start", "agent-cases", "--key", key, "--json", "--input", JSON.stringify({ ...rest, ...(project && { project }) })],
     checkout ? { cwd: checkout } : {}));
@@ -175,15 +175,19 @@ async function makeCopy(repo: string, at: string, folder: string): Promise<void>
   await git(folder, "checkout", "--quiet", "--detach", at);
 }
 
-// An agent without any tools, in an empty folder. The options and the environment are those of call_claude in mistakes_report.py.
-async function askClaude({ prompt, model, effort }: Job): Promise<{ answer: string; cost: number | null }> {
-  return inFolder(async cwd => readClaude((await runCommand("claude", ["-p", "--model", model.model, "--output-format", "json", "--no-session-persistence", "--tools", "",
+const byClaude = (job: Job) => harnessOfInstance(job.model.instanceId) === "claude";
+
+// Claude without any tools in an empty folder, or with tools that only read in this copy. The options and the environment are those of call_claude in mistakes_report.py.
+async function askClaude({ prompt, model, effort }: Pick<Job, "prompt" | "model" | "effort">, copy = ""): Promise<Answer> {
+  const ask = async (cwd: string) => readClaude((await runCommand("claude", ["-p", "--model", model.model, "--output-format", "json", "--no-session-persistence", "--tools", copy && READ_TOOLS,
+    ...(copy ? ["--allowedTools", READ_TOOLS] : []),
     "--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "user", "--settings", '{"disableAllHooks":true}', ...(effort ? ["--effort", effort] : [])],
-    { timeout: 4 * MINUTE, cwd, input: prompt })).stdout));
+    { timeout: (copy ? 20 : 4) * MINUTE, cwd, input: prompt })).stdout);
+  return copy ? ask(copy) : inFolder(ask);
 }
 
 // Grade one answer and log the run. An empty answer is no answer.
-async function gradeAndLog(job: Job, from: { run: string; why: string; pr?: number }, start: number, answer: string, cost: number | null): Promise<void> {
+async function gradeAndLog(job: Job, from: { run: string; why: string; pr?: number }, start: number, { answer, cost, steps }: Answer): Promise<void> {
   const seconds = Math.round((Date.now() - start) / 1000);
   const outcome = !answer.trim() ? "no-answer" : await inFolder(async folder => {
     const [claim, evidence] = ["claim", "evidence"].map(name => path.join(folder, name));
@@ -192,7 +196,7 @@ async function gradeAndLog(job: Job, from: { run: string; why: string; pr?: numb
     return gradeOf(await runCommand(agentCheckBin(undefined), ["claim-check", "--claim-file", claim, "--evidence-file", evidence, "--timeout", "20"], { timeout: MINUTE }));
   });
   appendWorkflowRow({ workflow: "agent-cases", action: "case", ...from, agent: job.agent, case: job.id, control: job.control, key: job.key, model: job.model.model,
-    effort: job.effort, version: job.version, outcome, seconds, cost_usd: cost, answer: answer.slice(0, 1500) });
+    effort: job.effort, version: job.version, outcome, seconds, cost_usd: cost, steps, answer: answer.slice(0, 1500) });
 }
 
-export { askClaude, gradeAndLog, isOff, makeCopy, planCases, startCases, switchCases };
+export { askClaude, byClaude, gradeAndLog, isOff, makeCopy, planCases, startCases, switchCases };

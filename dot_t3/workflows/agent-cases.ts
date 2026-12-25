@@ -5,8 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fill, report } from "../../.local/share/agent-harness/agent_cases/cases.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { harnessOfInstance } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
-import { askClaude, caseRows, gradeAndLog, makeCopy, planCases } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
+import { askClaude, byClaude, caseRows, gradeAndLog, makeCopy, planCases } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
 import type { Job, Plan } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
@@ -52,25 +51,28 @@ workflow("agent-cases", {
   const planned = yield* attempt("plan", "plan", () => planCases({ repo: p.repo, base: p.base, head: p.head, agent: p.agent, allModels: p.allModels }));
   const { entries, jobs, problems }: Plan = planned.value ?? { entries: [], jobs: [], problems: [planned.reason!] };
 
-  const without = (job: Job, name: string) => attempt(name, "case", async () => {
-    const start = Date.now(), { answer, cost } = await askClaude(job);
-    await gradeAndLog(job, from, start, answer, cost);
+  const claude = (job: Job, name: string) => attempt(name, "case", async () => {
+    const start = Date.now(), folder = job.tools === "read" ? path.join(copies(run.id), name) : "";
+    if (folder) await makeCopy(job.repo, job.at!, folder);
+    try { await gradeAndLog(job, from, start, await askClaude({ ...job, prompt: folder ? fill(job.prompt, "repo", folder) : job.prompt }, folder)); }
+    finally { if (folder) fs.rmSync(folder, { recursive: true, force: true }); }
   });
-  const reading = (job: Job, name: string) => Effect.gen(function* () {
+  // Another model reads through T3, in plan mode as in review.ts. T3 says no cost and no steps.
+  const throughT3 = (job: Job, name: string) => Effect.gen(function* () {
     const folder = path.join(copies(run.id), name);
     const copied = yield* attempt("copy-" + name, "copy", async () => { await makeCopy(job.repo, job.at!, folder); return Date.now(); });
-    // The agent starts in the copy, not in the project's folder, where the later repair could be read. Plan mode as in review.ts.
+    // The agent starts in the copy, not in the project's folder, where the later repair could be read.
     const tried = copied.reason ? null : yield* agent.try(name, { project: p.project, workspace: { type: "existing_worktree", worktreePath: folder },
-      interactionMode: harnessOfInstance(job.model.instanceId) === "claude" ? "default" : "plan", model: job.model, title: "Case " + job.agent + " " + job.id,
+      interactionMode: "plan", model: job.model, title: "Case " + job.agent + " " + job.id,
       brief: fill(job.prompt, "repo", folder), returns: Schema.Struct({ answer: Schema.String }), timeout: "20 minutes" });
     yield* attempt("grade-" + name, "case", async () => {
       fs.rmSync(folder, { recursive: true, force: true });
-      await gradeAndLog(job, from, copied.value ?? Date.now(), tried?.outcome === "done" ? tried.value.answer : "", null);
+      await gradeAndLog(job, from, copied.value ?? Date.now(), { answer: tried?.outcome === "done" ? tried.value.answer : "", cost: null, steps: null });
     });
   });
   yield* Effect.all(jobs.flatMap(job => Array.from({ length: job.runs }, (_, i) => {
     const name = [job.agent, job.id, job.key.slice(0, 8), i + 1].join("-");
-    return job.tools === "none" ? without(job, name) : reading(job, name);
+    return byClaude(job) ? claude(job, name) : throughT3(job, name);
   })), { concurrency: 6 });
 
   const outcome = planned.reason ? "failed" : "done";

@@ -13,8 +13,12 @@ export type Entry = { agent: string; id: string; control: boolean; label: string
 export type Row = { run: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null };
 type Tally = { right: number; graded: number; noAnswer: number; noGrade: number };
 
+// What one run gave. A step is one turn of the model. null: not known.
+export type Answer = { answer: string; cost: number | null; steps: number | null };
+
 const RUNS = 3;
 
+const number = (value: unknown) => typeof value === "number" ? value : null;
 const text = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
 const ofModel = (value: any) => text(value) || (!!value && Object.keys(value).sort().join() === "instanceId,model" && text(value.instanceId) && text(value.model));
 
@@ -122,10 +126,10 @@ export function report(entries: Entry[], rows: Row[], run: string, problems: str
 }
 
 // What `claude -p --output-format json` printed. A run that failed has no answer, but it can have a price.
-export function readClaude(stdout: string): { answer: string; cost: number | null } {
+export function readClaude(stdout: string): Answer {
   let data: any = {};
   try { data = JSON.parse(stdout.slice(stdout.indexOf("{"))) ?? {}; } catch { /* it was stopped, or it never started */ }
-  return { answer: !data.is_error && text(data.result) ? data.result : "", cost: typeof data.total_cost_usd === "number" ? data.total_cost_usd : null };
+  return { answer: !data.is_error && text(data.result) ? data.result : "", cost: number(data.total_cost_usd), steps: number(data.num_turns) };
 }
 
 // agent-check also exits 0 when its model cannot be reached or the check is switched off, and 2 on a file it cannot read. Neither is a grade.

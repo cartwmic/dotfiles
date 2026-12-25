@@ -35,9 +35,9 @@ const config = (...repos) => { const file = path.join(scratchHome, '.config/agen
 config('o/lists');
 // claude answers with the lines of the prompt that start with "Say". It keeps how it was called.
 const claudeLog = path.join(tmpRoot, 'claude.jsonl');
-const claude = (reply = '{ result: said, total_cost_usd: 0.01 }') => fs.writeFileSync(path.join(bin, 'claude'), `#!${process.execPath}
+const claude = (reply = '{ result: said, total_cost_usd: 0.01, num_turns: 2 }') => fs.writeFileSync(path.join(bin, 'claude'), `#!${process.execPath}
 const fs = require('fs'), prompt = fs.readFileSync(0, 'utf8'), log = ${JSON.stringify(claudeLog)};
-fs.appendFileSync(log, JSON.stringify({ args: process.argv.slice(2), prompt, files: fs.readdirSync('.') }) + '\\n');
+fs.appendFileSync(log, JSON.stringify({ args: process.argv.slice(2), prompt, files: fs.readdirSync('.'), cwd: process.cwd(), code: fs.existsSync('code') ? fs.readFileSync('code', 'utf8') : '' }) + '\\n');
 const said = prompt.split('\\n').filter(line => line.startsWith('Say ')).map(line => line.slice(4)).join(' ');
 const reply = ${reply};
 process.stdout.write(typeof reply === 'string' ? reply : JSON.stringify(reply));
@@ -87,7 +87,7 @@ assert.equal(rows.length, 12);
 const { utc, key, seconds, ...row } = rows.find(row => row.case === 'board' && row.version === now);
 assert.match(key, /^[a-f0-9]{64}$/); assert.equal(typeof seconds, 'number');
 eq(row, { workflow: 'agent-cases', action: 'case', run: runId, why: 'review', pr: 7, agent: 'lead', case: 'board', control: false, model: 'claude-sonnet-5-5', effort: 'high',
-  version: now, outcome: 'right', cost_usd: 0.01, answer: 'carry on compare $& them' });
+  version: now, outcome: 'right', cost_usd: 0.01, steps: 2, answer: 'carry on compare $& them' });
 eq(allCalls.at(-1), { n: 12, concurrency: 6 });
 // The same again asks nothing more and still tells.
 await start({ repo: 'o/rules', base: old, head: now });
@@ -177,7 +177,7 @@ has(last().text, '0 of 0 right, 3 no grade before');
 
     def test_an_agent_that_reads_gets_a_copy_without_the_later_repair(self):
         self.scenario(r"""
-const at = commit('o/rules', { 'lead.md': 'Look in {{repo}}', 'code': 'broken' });
+const at = commit('o/rules', { 'lead.md': 'Look in {{repo}}\nSay compare, or carry on', 'code': 'broken' });
 const repair = commit('o/rules', { 'code': 'repaired' });
 const cases = list().cases.map(item => ({ ...item, at }));
 commit('o/lists', { 'agent-cases/a.json': list({ agent: 'claude-reader', model: 'reviewers.opus', tools: 'read', cases }), 'agent-cases/b.json': list({ agent: 'other-reader', model: 'reviewers.neon', tools: 'read', cases }) });
@@ -190,17 +190,25 @@ script.reply = (name, opts) => {
   assert.equal(git(dir, 'rev-parse', 'HEAD'), at);
   assert.throws(() => git(dir, 'cat-file', '-e', repair)); assert.equal(git(dir, 'remote'), '');
   assert.throws(() => execFileSync('grep', ['-rqF', path.join(scratchHome, '.cache'), path.join(dir, '.git')]), 'the copy says where the clone is');
-  seen.push([name.split('-reader')[0], opts.model.model, opts.interactionMode, opts.timeout, opts.project, dir]);
+  seen.push([opts.model.model, opts.interactionMode, opts.timeout, opts.project, dir]);
   return { answer: 'compare, or carry on' };
 };
 script.fails = name => name.includes('quiet') && name.endsWith('-1') && name.startsWith('other') ? 'it timed out' : null;
 await start({ project: 'p' });
-assert.equal(seen.length, 11); assert.equal(asked().length, 0);
-eq([...new Set(seen.map(call => call.slice(0, 5).join()))], ['claude,claude-opus-5-6,default,20 minutes,p', 'other,gemini-4-neon,plan,20 minutes,p']);
-assert.equal(new Set(seen.map(call => call[5])).size, 11);
-for (const call of seen) assert(!fs.existsSync(call[5]));
-assert(!fs.existsSync(path.dirname(seen[0][5])));
-has(last().text, 'other-reader, quiet (control), gemini-4-neon medium: 2 of 2 right, 1 no answer', '12 runs, $0.00, 12 without a known price.');
+assert.equal(seen.length, 5);
+eq([...new Set(seen.map(call => call.slice(0, 4).join()))], ['gemini-4-neon,plan,20 minutes,p']);
+// Claude is called itself, in a copy of its own, with nothing but tools that read.
+const calls = asked();
+assert.equal(calls.length, 6);
+for (const { args, prompt, cwd, code } of calls) {
+  eq(args.slice(args.indexOf('--tools'), args.indexOf('--tools') + 4), ['--tools', 'Read,Grep,Glob', '--allowedTools', 'Read,Grep,Glob']);
+  has(prompt, 'Look in ' + cwd + '\n'); assert.equal(code, 'broken');
+}
+const folders = [...seen.map(call => call[4]), ...calls.map(call => call.cwd)];
+assert.equal(new Set(folders).size, 11);
+for (const folder of folders) assert(!fs.existsSync(folder));
+assert(!fs.existsSync(path.dirname(seen[0][4])));
+has(last().text, 'other-reader, quiet (control), gemini-4-neon medium: 2 of 2 right, 1 no answer', '12 runs, $0.06, 6 without a known price.');
 // The folder of the copy is not in the key: only the run that broke is left.
 eq((await planCases({})).jobs.map(job => [job.agent, job.id, job.runs]), [['other-reader', 'quiet', 1]]);
 """)
@@ -208,7 +216,7 @@ eq((await planCases({})).jobs.map(job => [job.agent, job.id, job.runs]), [['othe
     def test_a_cancelled_run_removes_its_copies_and_says_so(self):
         self.scenario(r"""
 const at = commit('o/rules', { 'lead.md': 'x' });
-commit('o/lists', { 'agent-cases/a.json': list({ tools: 'read', cases: list().cases.map(item => ({ ...item, at })) }) });
+commit('o/lists', { 'agent-cases/a.json': list({ model: 'reviewers.neon', tools: 'read', cases: list().cases.map(item => ({ ...item, at })) }) });
 let copy; script.suspendAt = name => { copy = path.join(os.tmpdir(), 'work-t3run-1', name); return true; };
 const stopped = await runUntilSuspended('agent-cases', { why: 'command', project: 'p', notifyThreadId: 'lead-thread' });
 assert(stopped.suspended && fs.existsSync(copy), copy);
