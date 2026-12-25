@@ -1341,9 +1341,15 @@ const approve=(name,exceptions)=>{
 approve('work',['work-machine']);
 const work=await land(); noCard();
 assert.equal(work.outcome,'merged',JSON.stringify(work));
-approve('both',['work-machine','spend']);
+approve('prot',['protected-paths']);
+const prot=await land(); noCard();
+assert.equal(prot.outcome,'merged',JSON.stringify(prot));
+approve('both',['work-machine','protected-paths','spend']);
 await reject('',/Await owner decision reserved/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Approve spend for /);
+approve('door',['one-way-door']);
+await reject('',/Await owner decision reserved/);
+assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Approve one-way-door for /);
 """)
 
     def test_two_reviewers_who_doubt_ask_the_owner_once(self):
