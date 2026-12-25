@@ -204,6 +204,29 @@ class RetireScriptTests(unittest.TestCase):
             self.assertEqual(rows[-1]["outcome"], "error")
             self.assertIn("not a valid JSON object", rows[-1]["reason"])
 
+    def test_skips_symlinked_extension_dir_and_preserves_settings_without_trailing_newline(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            agent = home / ".pi/agent"
+            dev_checkout = Path(td) / "dev-goal-checkout"
+            dev_checkout.mkdir(parents=True)
+            (dev_checkout / "index.ts").write_text("// local dev checkout\n")
+            (agent / "extensions").mkdir(parents=True)
+            (agent / "extensions/goal").symlink_to(dev_checkout)
+            settings = agent / "settings.json"
+            # No trailing newline:
+            settings.write_text(json.dumps({"packages": ["https://github.com/cartwmic/pi-sub", "npm:keep-me"]}))
+
+            r = self.run_script(home)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            # Symlinked dev checkout completely untouched:
+            self.assertTrue((agent / "extensions/goal").is_symlink())
+            self.assertEqual((dev_checkout / "index.ts").read_text(), "// local dev checkout\n")
+            # settings.json rewritten without trailing newline and intact:
+            raw = settings.read_text()
+            self.assertFalse(raw.endswith("\n"))
+            self.assertEqual(json.loads(raw), {"packages": ["npm:keep-me"]})
+
     def test_clean_noop_on_fresh_home_without_settings(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

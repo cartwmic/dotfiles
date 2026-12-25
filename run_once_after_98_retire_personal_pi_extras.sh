@@ -44,43 +44,41 @@ fail() {
   exit 1
 }
 
-# Remove only managed code/doc files of the three retired local extensions; leave user-editable config.json and other local files intact.
-for rel in \
-  "extensions/goal/index.ts" \
-  "extensions/goal/helpers.ts" \
-  "extensions/goal/helpers.test.ts" \
-  "extensions/goal/README.md" \
-  "extensions/inspect-prompt/index.ts" \
-  "extensions/inspect-prompt/helpers.ts" \
-  "extensions/inspect-prompt/index.test.ts" \
-  "extensions/inspect-prompt/profile.test.ts" \
-  "extensions/inspect-prompt/session.ts" \
-  "extensions/inspect-prompt/session.test.ts" \
-  "extensions/inspect-prompt/AGENTS.md" \
-  "extensions/inspect-prompt/README.md" \
-  "extensions/passage-review/index.ts" \
-  "extensions/passage-review/helpers.ts" \
-  "extensions/passage-review/index.test.ts" \
-  "extensions/passage-review/AGENTS.md" \
-  "extensions/passage-review/README.md"; do
-  target="$agent/$rel"
-  if [ -e "$target" ] || [ -L "$target" ]; then
-    rm -f "$target" || fail "could not remove $rel"
-    removed_paths=$((removed_paths + 1))
-    removed_names="${removed_names:+$removed_names,}$rel"
-  fi
-done
-
-# Remove extension directories only if empty (preserves e.g. extensions/goal/config.json if present).
-for dir in "extensions/goal" "extensions/inspect-prompt" "extensions/passage-review"; do
-  if [ -d "$agent/$dir" ]; then
+# Remove only managed regular code/doc files of the three retired local extensions; never follow symlinks
+# (protects local development checkouts symlinked under extensions/) and leave user-editable config.json intact.
+if [ ! -L "$agent" ] && [ ! -L "$agent/extensions" ]; then
+  for dir in "extensions/goal" "extensions/inspect-prompt" "extensions/passage-review"; do
+    if [ -L "$agent/$dir" ] || [ ! -d "$agent/$dir" ]; then
+      continue
+    fi
+    case "$dir" in
+      extensions/goal)
+        files="index.ts helpers.ts helpers.test.ts README.md"
+        ;;
+      extensions/inspect-prompt)
+        files="index.ts helpers.ts index.test.ts profile.test.ts session.ts session.test.ts AGENTS.md README.md"
+        ;;
+      extensions/passage-review)
+        files="index.ts helpers.ts index.test.ts AGENTS.md README.md"
+        ;;
+    esac
+    for name in $files; do
+      rel="$dir/$name"
+      target="$agent/$rel"
+      if [ -f "$target" ] && [ ! -L "$target" ]; then
+        rm -f "$target" || fail "could not remove $rel"
+        removed_paths=$((removed_paths + 1))
+        removed_names="${removed_names:+$removed_names,}$rel"
+      fi
+    done
+    # Remove extension directory only if empty (preserves e.g. extensions/goal/config.json if present).
     rmdir "$agent/$dir" 2>/dev/null || true
-  fi
-done
+  done
+fi
 
 # Drop the four retired packages from settings.json (modify_private_settings.json.tmpl only unions desired packages and never drops old ones).
 settings="$agent/settings.json"
-if [ -f "$settings" ]; then
+if [ -f "$settings" ] && [ ! -L "$settings" ]; then
   if ! command -v jq >/dev/null 2>&1; then
     fail "jq is required to update settings.json"
   fi
@@ -95,19 +93,22 @@ if [ -f "$settings" ]; then
     "npm:@narumitw/pi-stamp"
   ]'
   is_dropped='def is_dropped: ((if type == "object" then .source else . end) // "" | sub("@[^@/]+$"; "")) as $s | any($dropped[]; . == $s);'
-  removed_pkgs=$(jq -r --argjson dropped "$dropped" "$is_dropped"' [(.packages // [])[] | select(is_dropped)] | length' "$settings")
+  removed_pkgs=$(jq -r --argjson dropped "$dropped" "$is_dropped"' [(.packages // [])[] | select(is_dropped)] | length' "$settings") || fail "could not inspect settings.json packages"
   if [ "$removed_pkgs" -gt 0 ]; then
     tmp_file=$(mktemp "${settings}.retire.XXXXXX") || fail "could not create temporary file for settings.json"
     trap 'rm -f "$tmp_file"' EXIT
-    end_nl=0
-    [ "$(tail -c 1 "$settings" | wc -l)" -eq 1 ] && end_nl=1
-    (
-      umask 077
-      out=$(jq --argjson dropped "$dropped" "$is_dropped"' .packages |= map(select(is_dropped | not))' "$settings")
-      printf '%s' "$out" > "$tmp_file"
-      [ "$end_nl" -eq 0 ] || printf '\n' >> "$tmp_file"
-    ) || fail "could not rewrite settings.json"
     chmod 600 "$tmp_file" || fail "could not chmod temporary settings.json"
+    end_nl=0
+    if [ "$(tail -c 1 "$settings" | wc -l)" -eq 1 ]; then
+      end_nl=1
+    fi
+    out=$(jq --argjson dropped "$dropped" "$is_dropped"' .packages |= map(select(is_dropped | not))' "$settings") || fail "could not rewrite settings.json"
+    if [ "$end_nl" -eq 1 ]; then
+      printf '%s\n' "$out" > "$tmp_file" || fail "could not write temporary settings.json"
+    else
+      printf '%s' "$out" > "$tmp_file" || fail "could not write temporary settings.json"
+    fi
+    jq -s -e 'length == 1 and (.[0] | type) == "object"' "$tmp_file" >/dev/null 2>&1 || fail "rewritten settings.json failed validation"
     mv "$tmp_file" "$settings" || fail "could not replace settings.json"
     trap - EXIT
   fi

@@ -1,19 +1,23 @@
 /**
- * Real Pi DefaultResourceLoader runtime proof for the personal profile trim.
+ * Real Pi runtime proof for the personal profile trim.
  *
  * Applies the personal profile into a throwaway HOME (seeded with pre-existing retired terminal extras
- * and locally customized config files), runs run_once_after_98_retire_personal_pi_extras.sh, then loads
- * the resulting ~/.pi/agent through @earendil-works/pi-coding-agent's real DefaultResourceLoader.
- *
- * Proves both promised outcomes without mocks of Pi's extension loader:
- *  1. None of the retired terminal extras (goal, inspect-prompt, passage-review, pi-sub, pi-token-usage,
- *     pi-auto-session-name, pi-stamp) load, even when locally edited config.json files remain on disk.
- *  2. All kept extensions (safety hooks, hindsight memory, auto-compact, web-search, claude-compat-guard,
- *     role-reminder) load with zero errors, and the loaded safety hooks and tools act on real events.
+ * and locally customized config files), runs run_once_after_98_retire_personal_pi_extras.sh, then:
+ *  1. Spawns the real Pi CLI (`--mode rpc`, offline) against the rendered ~/.pi/agent and verifies
+ *     `get_state` and `get_commands` succeed with zero retired commands and kept `/hindsight` present.
+ *  2. Loads ~/.pi/agent through `@earendil-works/pi-coding-agent`'s real `DefaultResourceLoader` with
+ *     fully isolated HOME / XDG_STATE_HOME / AGENT_HARNESS_GUARD_LOG (never touching the caller's files)
+ *     and exercises real loaded handlers:
+ *     - Hindsight memory recall (`before_agent_start`) and retain (`agent_end` + `session_shutdown`)
+ *       against a local loopback HTTP stub server.
+ *     - Web search (`web_search` tool registered with parameters and execute function).
+ *     - Safety hooks (`refuse-pattern-kill`, `browse-only` logging into the isolated guard log,
+ *       `bash-default-timeout`, `t3-text-gate`, `shartifact-vouch`, `agent-check`, `role-reminder`).
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -23,10 +27,12 @@ const moduleRoots = [
 	...(process.env.NODE_PATH ?? "").split(path.delimiter).filter(Boolean),
 	path.resolve(path.dirname(process.execPath), "../lib/node_modules"),
 ];
-const sdkPath = moduleRoots
-	.map((root) => path.join(root, "@earendil-works/pi-coding-agent", "dist", "index.js"))
-	.find((filename) => existsSync(filename));
-if (!sdkPath) throw new Error("Set NODE_PATH to the node_modules directory containing @earendil-works/pi-coding-agent");
+const sdkDir = moduleRoots
+	.map((root) => path.join(root, "@earendil-works/pi-coding-agent"))
+	.find((dir) => existsSync(path.join(dir, "dist", "index.js")));
+if (!sdkDir) throw new Error("Set NODE_PATH to the node_modules directory containing @earendil-works/pi-coding-agent");
+const sdkPath = path.join(sdkDir, "dist", "index.js");
+const cliPath = path.join(sdkDir, "dist", "cli.js");
 const { DefaultResourceLoader, SettingsManager } = await import(pathToFileURL(sdkPath).href);
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -42,6 +48,17 @@ const RETIRED_NAMES = [
 	"pi-auto-session-name",
 	"pi-stamp",
 ];
+
+const RETIRED_COMMANDS = new Set([
+	"goal",
+	"inspect-prompt",
+	"inspect-session",
+	"review",
+	"stamp",
+	"auto-name",
+	"tokens",
+	"sub",
+]);
 
 const KEPT_EXTENSIONS = [
 	"agent-check",
@@ -59,12 +76,101 @@ const KEPT_EXTENSIONS = [
 	"web-search",
 ];
 
-test("rendered personal Pi loads kept extensions with zero errors, excludes retired terminal extras, and kept hooks act", async () => {
+function startLoopbackHindsight() {
+	const requests = [];
+	const server = http.createServer((req, res) => {
+		const chunks = [];
+		req.on("data", (c) => chunks.push(c));
+		req.on("end", () => {
+			const raw = Buffer.concat(chunks).toString("utf8");
+			const body = raw ? JSON.parse(raw) : {};
+			requests.push({ method: req.method, url: req.url, body });
+			res.writeHead(200, { "Content-Type": "application/json" });
+			if (req.url?.endsWith("/memories/recall")) {
+				res.end(JSON.stringify({ results: [{ id: "m1", text: "Remembered personal convention", type: "observation" }] }));
+			} else {
+				res.end(JSON.stringify({ ok: true }));
+			}
+		});
+	});
+	return new Promise((resolve, reject) => {
+		server.on("error", reject);
+		server.listen(0, "127.0.0.1", () => {
+			const addr = server.address();
+			resolve({
+				url: `http://127.0.0.1:${addr.port}`,
+				requests,
+				close: () => new Promise((done) => server.close(() => done())),
+			});
+		});
+	});
+}
+
+function runPiRpcProbe(env, cwd) {
+	return new Promise((resolve, reject) => {
+		const child = spawn(process.execPath, [cliPath, "--mode", "rpc", "--no-session"], {
+			cwd,
+			env,
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		const responses = new Map();
+		let buf = "";
+		let stderr = "";
+		const timer = setTimeout(() => {
+			child.kill("SIGKILL");
+			reject(new Error(`Pi RPC probe timed out. stderr: ${stderr.slice(0, 500)}`));
+		}, 30_000);
+
+		child.stderr.setEncoding("utf8");
+		child.stderr.on("data", (d) => {
+			stderr += d;
+		});
+		child.stdout.setEncoding("utf8");
+		child.stdout.on("data", (chunk) => {
+			buf += chunk;
+			let idx;
+			while ((idx = buf.indexOf("\n")) !== -1) {
+				const line = buf.slice(0, idx).trim();
+				buf = buf.slice(idx + 1);
+				if (!line) continue;
+				try {
+					const msg = JSON.parse(line);
+					if (msg.type === "response" && msg.id) {
+						responses.set(msg.id, msg);
+						if (responses.has("s1") && responses.has("c1")) {
+							clearTimeout(timer);
+							child.kill("SIGTERM");
+							resolve({ state: responses.get("s1"), commands: responses.get("c1"), stderr });
+						}
+					}
+				} catch {
+					/* ignore non-JSON startup lines */
+				}
+			}
+		});
+		child.on("error", (err) => {
+			clearTimeout(timer);
+			reject(err);
+		});
+		child.on("close", (code) => {
+			if (!responses.has("s1") || !responses.has("c1")) {
+				clearTimeout(timer);
+				reject(new Error(`Pi RPC exited early (${code}). stderr: ${stderr.slice(0, 500)}`));
+			}
+		});
+		child.stdin.write(`${JSON.stringify({ type: "get_state", id: "s1" })}\n`);
+		child.stdin.write(`${JSON.stringify({ type: "get_commands", id: "c1" })}\n`);
+	});
+}
+
+test("rendered personal Pi starts in RPC mode, loads kept extensions without retired extras, and kept memory/search/safety hooks act", async () => {
 	const tmp = mkdtempSync(path.join(tmpdir(), "pi-trim-runtime-"));
 	const home = path.join(tmp, "home");
 	const agentDir = path.join(home, ".pi/agent");
 	const cfgFile = path.join(tmp, "chezmoi.json");
 	const stateDir = path.join(home, ".local/state");
+	const guardLog = path.join(stateDir, "agent-harness/guard.jsonl");
+	const browseLog = path.join(stateDir, "agent-harness/browse-only.log");
 	mkdirSync(agentDir, { recursive: true });
 	mkdirSync(path.join(home, ".local/share/agent-harness"), { recursive: true });
 	writeFileSync(cfgFile, JSON.stringify({ data: { profile: "personal" } }));
@@ -106,15 +212,32 @@ test("rendered personal Pi loads kept extensions with zero errors, excludes reti
 	mkdirSync(compatStubDir, { recursive: true });
 	writeFileSync(path.join(compatStubDir, "extension.js"), 'export function compatMode() { return "direct"; }\nexport default function () {}\n');
 
-	const env = {
+	const hindsightServer = await startLoopbackHindsight();
+	const childEnv = {
 		...process.env,
 		HOME: home,
 		XDG_CONFIG_HOME: path.join(tmp, "config"),
 		XDG_CACHE_HOME: path.join(tmp, "cache"),
 		XDG_STATE_HOME: stateDir,
+		AGENT_HARNESS_GUARD_LOG: guardLog,
 		PI_CODING_AGENT_DIR: agentDir,
 		PI_CLAUDE_COMPAT_MODE: "direct",
+		PI_OFFLINE: "1",
+		HINDSIGHT_API_URL: hindsightServer.url,
 	};
+
+	const envKeys = [
+		"HOME",
+		"XDG_CONFIG_HOME",
+		"XDG_CACHE_HOME",
+		"XDG_STATE_HOME",
+		"AGENT_HARNESS_GUARD_LOG",
+		"PI_CODING_AGENT_DIR",
+		"PI_CLAUDE_COMPAT_MODE",
+		"PI_OFFLINE",
+		"HINDSIGHT_API_URL",
+	];
+	const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
 
 	try {
 		// Apply the real personal profile (files + hooks + Pi extensions) offline via source_tree.py.
@@ -135,11 +258,24 @@ test("rendered personal Pi loads kept extensions with zero errors, excludes reti
 				path.join(home, ".pi"),
 				path.join(home, ".local/share/agent-harness/hooks"),
 			],
-			{ env, encoding: "utf8", timeout: 120_000 },
+			{ env: childEnv, encoding: "utf8", timeout: 120_000 },
 		);
 
+		// Keep isolated env across all in-process DefaultResourceLoader and handler calls so nothing leaks to the caller's HOME or guard logs.
+		for (const k of envKeys) process.env[k] = childEnv[k];
+
+		// Measure pre-trim loaded extension count before script 98 removes the three retired local extensions.
+		const beforeLoader = new DefaultResourceLoader({
+			cwd: home,
+			agentDir,
+			settingsManager: SettingsManager.create(home, agentDir),
+			offline: true,
+		});
+		await beforeLoader.reload();
+		const beforeCount = beforeLoader.getExtensions().extensions.length;
+
 		// Run the one-time personal cleanup script against this HOME.
-		execFileSync("sh", [RETIRE_SCRIPT], { env, encoding: "utf8", timeout: 30_000 });
+		execFileSync("sh", [RETIRE_SCRIPT], { env: childEnv, encoding: "utf8", timeout: 30_000 });
 
 		// Verify user-editable configs were preserved on disk even though the extensions are retired.
 		assert.equal(JSON.parse(readFileSync(path.join(agentDir, "extensions/goal/config.json"), "utf8")).maxTurns, 9);
@@ -147,33 +283,28 @@ test("rendered personal Pi loads kept extensions with zero errors, excludes reti
 		assert.ok(existsSync(path.join(agentDir, "pi-stamp.json")));
 		assert.ok(existsSync(path.join(agentDir, "extensions/auto-session-name.json")));
 
-		// Load the rendered personal agent directory with Pi's real DefaultResourceLoader.
-		const origHome = process.env.HOME;
-		const origAgentDir = process.env.PI_CODING_AGENT_DIR;
-		const origCompatMode = process.env.PI_CLAUDE_COMPAT_MODE;
-		const origOffline = process.env.PI_OFFLINE;
-		process.env.HOME = home;
-		process.env.PI_CODING_AGENT_DIR = agentDir;
-		process.env.PI_CLAUDE_COMPAT_MODE = "direct";
-		process.env.PI_OFFLINE = "1";
-		let exts;
-		try {
-			const sm = SettingsManager.create(home, agentDir);
-			const loader = new DefaultResourceLoader({ cwd: home, agentDir, settingsManager: sm, offline: true });
-			await loader.reload();
-			exts = loader.getExtensions();
-		} finally {
-			if (origHome === undefined) delete process.env.HOME;
-			else process.env.HOME = origHome;
-			if (origAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-			else process.env.PI_CODING_AGENT_DIR = origAgentDir;
-			if (origCompatMode === undefined) delete process.env.PI_CLAUDE_COMPAT_MODE;
-			else process.env.PI_CLAUDE_COMPAT_MODE = origCompatMode;
-			if (origOffline === undefined) delete process.env.PI_OFFLINE;
-			else process.env.PI_OFFLINE = origOffline;
+		// 1. Start the real Pi CLI in RPC mode (the same mode T3 uses) and verify startup + registered commands.
+		const rpc = await runPiRpcProbe(childEnv, home);
+		assert.equal(rpc.state.success, true, `Pi RPC get_state failed: ${JSON.stringify(rpc.state)}`);
+		assert.equal(rpc.commands.success, true, `Pi RPC get_commands failed: ${JSON.stringify(rpc.commands)}`);
+		const cmdNames = (rpc.commands.data?.commands ?? []).map((c) => String(c.name ?? "").replace(/^\//, ""));
+		assert.ok(cmdNames.includes("hindsight"), `Expected /hindsight command in Pi RPC, got: ${cmdNames.join(", ")}`);
+		for (const retiredCmd of RETIRED_COMMANDS) {
+			assert.ok(!cmdNames.includes(retiredCmd), `Retired command should not be registered in Pi RPC: /${retiredCmd}`);
 		}
 
+		// 2. Load the trimmed personal agent directory with Pi's real DefaultResourceLoader and confirm extension count dropped.
+		const sm = SettingsManager.create(home, agentDir);
+		const loader = new DefaultResourceLoader({ cwd: home, agentDir, settingsManager: sm, offline: true });
+		await loader.reload();
+		const exts = loader.getExtensions();
+
 		assert.deepEqual(exts.errors, [], `Unexpected extension load errors: ${JSON.stringify(exts.errors)}`);
+		assert.equal(
+			exts.extensions.length,
+			beforeCount - 3,
+			`Expected 3 fewer loaded extensions after retiring goal, inspect-prompt, and passage-review (${beforeCount} -> ${exts.extensions.length})`,
+		);
 
 		const loadedPaths = exts.extensions.map((e) => e.path);
 		for (const retired of RETIRED_NAMES) {
@@ -189,10 +320,9 @@ test("rendered personal Pi loads kept extensions with zero errors, excludes reti
 			);
 		}
 
-		// Exercise real loaded extension handlers (memory, web search, safety checks).
 		const findExt = (name) => exts.extensions.find((e) => e.path.includes(`/extensions/${name}/`));
 
-		// 1. refuse-pattern-kill blocks pkill on a real tool_call event.
+		// 3. refuse-pattern-kill blocks pkill on a real tool_call event.
 		const rpk = findExt("refuse-pattern-kill");
 		let rpkBlock = null;
 		for (const h of rpk.handlers.get("tool_call") ?? []) {
@@ -201,7 +331,7 @@ test("rendered personal Pi loads kept extensions with zero errors, excludes reti
 		}
 		assert.ok(rpkBlock && rpkBlock.includes("kill-mine"), `refuse-pattern-kill did not block pkill: ${rpkBlock}`);
 
-		// 2. browse-only blocks launch_browser on a real tool_call event.
+		// 4. browse-only blocks launch_browser and logs into the isolated throwaway browse-only.log (not caller HOME).
 		const bo = findExt("browse-only");
 		let boBlock = null;
 		for (const h of bo.handlers.get("tool_call") ?? []) {
@@ -209,8 +339,10 @@ test("rendered personal Pi loads kept extensions with zero errors, excludes reti
 			if (res?.block) boBlock = res.reason;
 		}
 		assert.ok(boBlock, "browse-only did not block launch_browser");
+		assert.ok(existsSync(browseLog), `Expected isolated browse-only log at ${browseLog}`);
+		assert.match(readFileSync(browseLog, "utf8"), /"outcome":\s*"refused"/);
 
-		// 3. bash-default-timeout attaches a default timeout to bash calls without one.
+		// 5. bash-default-timeout attaches a default timeout to bash calls without one.
 		const bdt = findExt("bash-default-timeout");
 		const bashInput = { command: "echo hi" };
 		for (const h of bdt.handlers.get("tool_call") ?? []) {
@@ -218,22 +350,74 @@ test("rendered personal Pi loads kept extensions with zero errors, excludes reti
 		}
 		assert.equal(bashInput.timeout, 600);
 
-		// 4. web-search registers the web_search tool.
+		// 6. web-search registers an executable web_search tool.
 		const ws = findExt("web-search");
-		assert.ok(ws.tools.has("web_search"), "web-search did not register web_search tool");
+		const webSearchTool = ws.tools.get("web_search");
+		const webSearchExec = webSearchTool?.execute ?? webSearchTool?.definition?.execute;
+		assert.ok(typeof webSearchExec === "function", "web-search did not register executable web_search tool");
 
-		// 5. hindsight memory registers recall, retain, and shutdown hooks.
+		// 7. hindsight memory performs real recall (before_agent_start) and retain (agent_end + session_shutdown) against loopback HTTP.
 		const hs = findExt("hindsight");
-		for (const hook of ["before_agent_start", "agent_end", "session_shutdown"]) {
-			assert.ok((hs.handlers.get(hook) ?? []).length > 0, `hindsight missing ${hook} handler`);
+		const fakeSessionManager = {
+			getBranch: () => [],
+			getSessionId: () => "test-session-1",
+			getCwd: () => home,
+		};
+		const hsCtx = { hasUI: true, cwd: home, sessionManager: fakeSessionManager, ui: { notify: () => {} } };
+		let recallResult = null;
+		for (const h of hs.handlers.get("before_agent_start") ?? []) {
+			const res = await h({ prompt: "Check our personal Pi conventions" }, hsCtx);
+			if (res?.message) recallResult = res.message;
 		}
+		assert.ok(
+			recallResult && recallResult.customType === "hindsight_memories" && recallResult.content.includes("Remembered personal convention"),
+			`hindsight recall did not inject memory: ${JSON.stringify(recallResult)}`,
+		);
+		for (const h of hs.handlers.get("agent_end") ?? []) {
+			await h(
+				{
+					messages: [
+						{ role: "user", content: "Check our personal Pi conventions" },
+						{ role: "assistant", content: "Checked and confirmed." },
+					],
+				},
+				hsCtx,
+			);
+		}
+		for (const h of hs.handlers.get("session_shutdown") ?? []) {
+			await h({}, hsCtx);
+		}
+		assert.ok(
+			hindsightServer.requests.some((r) => r.url?.endsWith("/memories/recall")),
+			"hindsight did not call /memories/recall",
+		);
+		assert.ok(
+			hindsightServer.requests.some((r) => r.url?.endsWith("/memories") && r.body?.items?.[0]?.content?.includes("Checked and confirmed.")),
+			`hindsight did not retain session transcript: ${JSON.stringify(hindsightServer.requests)}`,
+		);
 
-		// 6. Other required safety/role checks register their hooks.
+		// 8. shartifact-vouch blocks an unvouched shartifacts publish through the deployed vouch_adapter.py.
+		const sv = findExt("shartifact-vouch");
+		let svBlock = null;
+		for (const h of sv.handlers.get("tool_call") ?? []) {
+			const res = await h(
+				{ toolName: "mcp__shartifacts__create_artifact", input: { title: "Unvouched report", html: "<h1>draft</h1>" } },
+				{ cwd: home },
+			);
+			if (res?.block) svBlock = res.reason;
+		}
+		assert.ok(svBlock, "shartifact-vouch did not block an unvouched shartifacts publish");
+
+		// 9. Other required safety/role checks register their hooks.
 		assert.ok((findExt("agent-check").handlers.get("agent_end") ?? []).length > 0);
-		assert.ok((findExt("shartifact-vouch").handlers.get("tool_call") ?? []).length > 0);
 		assert.ok((findExt("t3-text-gate").handlers.get("tool_call") ?? []).length > 0);
 		assert.ok((findExt("role-reminder").handlers.get("session_compact") ?? []).length > 0);
 	} finally {
+		for (const k of envKeys) {
+			if (savedEnv[k] === undefined) delete process.env[k];
+			else process.env[k] = savedEnv[k];
+		}
+		await hindsightServer.close();
 		rmSync(tmp, { recursive: true, force: true });
 	}
 });
