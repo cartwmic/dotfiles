@@ -29,7 +29,7 @@ mistakesReport:
 
 It is empty by default, and then the page says "not set up". The template `mistakes_report_config` checks it, and `settings.json` beside the code gets it.
 
-**What to write on the board.** Each child of that item is one failure; its title is what the page shows. A cancelled child is left out. These comments count, each on a line of its own, several in one comment if you like:
+**What to write on the board.** Each child of that item is one failure; its title is what the page shows. A cancelled child is left out, but for a counted one that the owner did not close. These comments count, each on a line of its own, several in one comment if you like:
 
 | Line | Meaning |
 |---|---|
@@ -46,7 +46,7 @@ The newest `Counted by:` line counts, and it corrects a wrong one before it. A f
 | Number | Meaning |
 |---|---|
 | Order | What happened this week comes before what did not; then high harm, then this week's count. A finished item is ranked only when it came back. |
-| Can be finished | The case of an item in work was named when it was given out or later, and at least a week ago (whoever repairs it writes that line when the repair is live, also for a second repair), and it happened less often this week than in the 7 days before it was given out. A failure that was quiet in both weeks stays open, until it is measured or the owner closes it with his own words (`plane-item transition --signed-off`). An open one never holds up the next repair. A week that was not measured is no drop: when the counting began with the repair, a new `Given to:` line a week later, and a new `Has a case:` line, give it a week to compare with. |
+| Can be finished | The case of an item in work was named when it was given out or later, and at least a week ago (whoever repairs it writes that line when the repair is live, also for a second repair), and it happened less often this week than in the 7 days before it was given out. A failure that was quiet in both weeks stays open, until it is measured or the owner says on a card that it may close (`plane-item transition --signed-off CARD`). An open one never holds up the next repair. A week that was not measured is no drop: when the counting began with the repair, a new `Given to:` line a week later, and a new `Has a case:` line, give it a week to compare with. |
 | The first that nobody has | The first in that order that happened this week and is not of the group `started`. One that was finished and only reopened, with no new `Given to:` line, is one that nobody has. The page says this, and the two counts of each item in work; the Coordinator decides what to do. The Monday job (`stewards.ts`) sends these sentences, which the command prints as `todo:` lines, to the Coordinator. |
 | "Has not moved for a week" | The most frequent failure, or else the first in that order, happened at least as often this week as the week before, also while it is being repaired. Nothing is said when it did not happen or was not measured the week before: a failure that is new this week had no week to move in. |
 | "Came back" (a finished item) | It happened this week after it was finished, more often than in the week it was finished. The date is that of the comment `plane-item transition` writes when it finishes an item. An item finished by hand in Plane has none: the page then lists it apart. |
