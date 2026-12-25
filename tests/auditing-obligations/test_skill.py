@@ -105,7 +105,7 @@ class SkillFolderTest(unittest.TestCase):
         personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
         self.assertIn("Then find for each one the sentence in an answer to the owner that says what came out of it; a few words are enough.", personal)
         self.assertIn("A page is not an answer to the owner: a link, a sentence on what a page is about, or a plan to do it later tells nothing of what came out.", personal)
-        self.assertIn("A list, an opinion, advice or a plan on the page is neither", personal)
+        self.assertIn("A list, an opinion, advice, a plan or a look that found nothing new is neither", personal)
         example = re.search(r"such as `(On the board: [^`]+)`", personal).group(1)
         self.assertEqual(load("standing").COVERED_BY.match(example).group(1), "AGENT-12, AGENT-15", "the ledger finds the items in the evidence that the question asks for")
 
