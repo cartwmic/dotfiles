@@ -53,7 +53,7 @@ LOOKBACK_JOBS = {
     "steward-retro-intent-replay": {"kind": "daily", "t": "08:00"},
 }
 # stewards pinned to omarchy (the T3 database, the session records and the logs are there), not to agent-host: a scenario starts them with runHome or under STEWARD_HOSTNAME=omarchy
-OMARCHY_STEWARDS = {"steward-obligations": [{"kind": "daily", "t": t} for t in ("04:00", "12:00", "20:00")], **LOOKBACK_JOBS}
+OMARCHY_STEWARDS = {"steward-obligations": {"kind": "every", "i": "1 hour"}, **LOOKBACK_JOBS}
 EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly", "coordinator-clear")   # coordinator-clear: S5, every 12 hours, omarchy only (ask 1515, 2026-12-09)
 EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "main-audit", "check-files", "t3-nightly")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
 EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that are system timers on another host (kind systemd-timer)
@@ -720,8 +720,19 @@ fs.writeFileSync(t3SendMode, 'ok');
 const setSendMode = (mode) => fs.writeFileSync(t3SendMode, mode);
 const t3Dir = path.join(tmpRoot, 't3-bin');
 fs.mkdirSync(t3Dir);
+// What `t3 workflow list` and `t3 usage limits` answer: { list: [...], limits: {...} }, or a missing key to fail.
+const t3Answers = path.join(tmpRoot, 't3-answers.json');
+const setT3Answers = (answers) => fs.writeFileSync(t3Answers, JSON.stringify(answers));
+setT3Answers({ list: [], limits: { accounts: [] } });
 const t3Text = `#!${process.execPath}
 const fs = require('fs');
+const asked = { 'workflow list': 'list', 'usage limits': 'limits' }[process.argv.slice(2, 4).join(' ')];
+if (asked) {
+  const answer = JSON.parse(fs.readFileSync(${JSON.stringify(t3Answers)}, 'utf8'))[asked];
+  if (answer) console.log(JSON.stringify(answer));
+  else console.error('no ' + asked);
+  process.exit(answer ? 0 : 1);
+}
 let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   fs.appendFileSync(${JSON.stringify(t3SendLog)}, JSON.stringify({ args: process.argv.slice(2), stdin: inp }) + '\\n');
@@ -2301,16 +2312,16 @@ same((await runAsync(WD, {})).result.outcome, 'healthy', 'the pod stewards are n
 reset();
 writeJsonl(wfLog, omarchyRows().map((r) => (r.workflow === 'steward-retro-mistakes-report' ? { ...r, outcome: 'skipped-weekday' } : r)));
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a weekday skip row is a wake');
-// steward-obligations runs every 8 hours: the pause between two runs is no miss, a run that did not come is told on the same day
+// steward-obligations runs every hour: one run that comes late is no miss, one that did not come is told within two hours
 const obligationsRow = (hours) => ({ utc: iso(hours * HOUR), workflow: 'steward-obligations', action: 'scheduled-run', outcome: 'healthy' });
 reset();
-writeJsonl(wfLog, [...omarchyRows('steward-obligations'), obligationsRow(11)]);
-same((await runAsync(WD, {})).result.outcome, 'healthy', 'steward-obligations silent for 11 hours, a long run after a quiet one');
+writeJsonl(wfLog, [...omarchyRows('steward-obligations'), obligationsRow(1.25)]);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'steward-obligations silent for 75 minutes');
 reset();
-writeJsonl(wfLog, [...omarchyRows('steward-obligations'), obligationsRow(13)]);
-alertsNow('steward-obligations silent for 13 hours on omarchy', await runAsync(WD, {}));
-told('steward-obligations silent for 13 hours on omarchy', 'missed wake: steward-obligations has not logged');
-told('the 8 hours in the alert', '(expected every 480 minutes)');
+writeJsonl(wfLog, [...omarchyRows('steward-obligations'), obligationsRow(2)]);
+alertsNow('steward-obligations silent for 2 hours on omarchy', await runAsync(WD, {}));
+told('steward-obligations silent for 2 hours on omarchy', 'missed wake: steward-obligations has not logged');
+told('the hour in the alert', '(expected every 60 minutes)');
 // the desktop was off at 08:00 on a Monday: Sunday's skip row is the last one, and the watchdog says so when the desktop is back at noon
 reset();
 writeJsonl(wfLog, [...omarchyRows('steward-retro-intent-replay'), { utc: iso(28 * HOUR), workflow: 'steward-retro-intent-replay', action: 'scheduled-run', outcome: 'skipped-weekday' }]);
