@@ -73,7 +73,6 @@ class PinAndChangedTests(unittest.TestCase):
             "scripts/blood-changed.py",
             "scripts/ci-install-tool.sh",
             "scripts/decision-measures.py",
-            "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/design_matrix.py",
             "run_onchange_after_68_blood.sh.tmpl",
             "dot_config/mise/conf.d/blood-bin.toml",
             "dot_local/bin/executable_blood-exec",

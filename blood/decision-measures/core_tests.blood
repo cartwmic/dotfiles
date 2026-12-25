@@ -173,6 +173,37 @@ test "exhaustive step-order check: all permutations of answer + reply retries + 
     }
 }
 
+test "utc_time rejects lowercase z matching Python fromisoformat" {
+    let bad = try { let _ = utc_time("20261222T1030z")?; false } catch { BadTime { .. } => true }
+    assert bad
+    let bad2 = try { let _ = utc_time("2026-12-22T10:30z")?; false } catch { BadTime { .. } => true }
+    assert bad2
+    let ok = try { utc_time("20261222T1030Z")? } catch { BadTime { .. } => "" }
+    assert ok == "2026-12-22T10:30:00"
+}
+
+test "compute_measures negative and zero --first match Python slice semantics" {
+    let rows: Vec<Row> = [
+        mk_row(0u64, "2026-12-22T09:00:00Z", "r1", "k1", "answered", "other", false, false, "Main", "", false),
+        mk_row(1u64, "2026-12-22T09:01:00Z", "r2", "k2", "answered", "other", true, false, "page", "", false),
+        mk_row(2u64, "2026-12-22T09:02:00Z", "r3", "k3", "answered", "pick", false, true, "Main", "", false),
+    ]
+    let m_neg1 = compute_measures(rows.view_of(), -1i64, Map.new<u64, bool>(), "2026-12-22T10:00:00")
+    assert m_neg1.window == 2u64
+    assert m_neg1.m6_bad_signals_of_window == 1u64
+    assert m_neg1.m2_other_of_window == 1u64
+
+    let m_neg99 = compute_measures(rows.view_of(), -99i64, Map.new<u64, bool>(), "2026-12-22T10:00:00")
+    assert m_neg99.window == 0u64
+    assert m_neg99.m6_bad_signals_of_window == 0u64
+    assert m_neg99.m2_other_of_window == 1u64
+
+    let m_zero = compute_measures(rows.view_of(), 0i64, Map.new<u64, bool>(), "2026-12-22T10:00:00")
+    assert m_zero.window == 0u64
+    assert m_zero.m6_bad_signals_of_window == 0u64
+    assert m_zero.m2_other_of_window == 1u64
+}
+
 test "M4 and M5 prefix rules match exact case and never double-count" {
     let msgs: Vec<ThreadMessage> = [
         ThreadMessage { created_at: "2026-12-07T10:00:00Z", text: "Coordinator: fyi one" },

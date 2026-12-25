@@ -168,7 +168,7 @@ pub fn utc_time(text: str) -> str fails { BadTime } {
     }
     let t_start = date_len + 1u64
     let tz_at = n
-    if b[n - 1u64] == 90u8 || b[n - 1u64] == 122u8 {
+    if b[n - 1u64] == 90u8 {
         tz_at = n - 1u64
     } else {
         for i in t_start..n {
@@ -213,7 +213,7 @@ pub fn utc_time(text: str) -> str fails { BadTime } {
     let tz_len = n - tz_at
     if tz_len == 0u64 {
         out.push_byte(90u8)
-    } else if tz_len == 1u64 && (b[tz_at] == 90u8 || b[tz_at] == 122u8) {
+    } else if tz_len == 1u64 && b[tz_at] == 90u8 {
         out.push_byte(90u8)
     } else if tz_len == 3u64 {
         // ±HH -> ±HH:00
@@ -359,16 +359,12 @@ pub fn format_share_3(num: u64, den: u64) -> str {
     let exp = ((bits >> 52u64) & 0x7FFu64).to_i64() - 1023
     let mant = (1u64 << 52u64) | (bits & ((1u64 << 52u64) - 1u64))
     let s = (52 - exp).to_u64()
-    if s > 64u64 { return "0.0" }
+    if s >= 64u64 { return "0.0" }
     let scaled = mant * 1000u64
-    let rounded = if s == 64u64 {
-        if scaled > (1u64 << 63u64) { 1u64 } else { 0u64 }
-    } else {
-        let q = scaled >> s
-        let rem = scaled & ((1u64 << s) - 1u64)
-        let half = 1u64 << (s - 1u64)
-        if rem > half || (rem == half && (q & 1u64) == 1u64) { q + 1u64 } else { q }
-    }
+    let q = scaled >> s
+    let rem = scaled & ((1u64 << s) - 1u64)
+    let half = 1u64 << (s - 1u64)
+    let rounded = if rem > half || (rem == half && (q & 1u64) == 1u64) { q + 1u64 } else { q }
     let whole = rounded / 1000u64
     let frac = rounded % 1000u64
     if frac == 0u64 { return "${whole}.0" }

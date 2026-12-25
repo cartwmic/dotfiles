@@ -208,7 +208,10 @@ class BloodPythonParityTests(unittest.TestCase):
             py_lines = (state_py / expect_log_rel).read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(bl_lines), 1, (name, label))
             self.assertEqual(len(py_lines), 1, (name, label))
-            self.assertEqual(json.loads(bl_lines[0])["outcome"], json.loads(py_lines[0])["outcome"], (name, label))
+            bl_row = json.loads(bl_lines[0])
+            py_row = json.loads(py_lines[0])
+            self.assertEqual(bl_row["outcome"], py_row["outcome"], (name, label))
+            self.assertEqual(bl_row["since"], py_row["since"], (name, label))
         return r_bl, r_py
 
     def test_decision_measures_matches_python_direct_and_via_wrapper(self) -> None:
@@ -218,6 +221,7 @@ class BloodPythonParityTests(unittest.TestCase):
             log = tmp / "workflows.jsonl"
             db = tmp / "statev2.sqlite"
             rows = [
+                {"utc": "2026-12-21T23:00:00Z", "workflow": "decision", "stage": "decision", "run": "r0", "key": "k0", "outcome": "answered", "choice": "yes", "waitMs": 500, "answeredBy": "Main", "choiceValid": True},
                 {"utc": "2026-12-22T09:00:00Z", "workflow": "decision", "stage": "decision", "run": "r1", "key": "k1", "outcome": "answered", "choice": "yes", "waitMs": 1200, "answeredBy": "Main", "choiceValid": True},
                 {"utc": "2026-12-22T09:05:00Z", "workflow": "decision", "stage": "decision", "run": "r2", "key": "k2", "outcome": "answered", "choice": "other", "waitMs": 2400, "answeredBy": "page", "choiceValid": True},
                 {"utc": "2026-12-22T09:10:00Z", "workflow": "decision", "stage": "decision", "run": "r3", "key": "k3", "outcome": "answered", "choice": "dismissed", "waitMs": 800, "answeredBy": "Main", "choiceValid": True},
@@ -271,6 +275,7 @@ class BloodPythonParityTests(unittest.TestCase):
                 ("since-compact", ["--log", str(log), "--db", str(db), "--since", "20261222"], True),
                 ("since-hour", ["--log", str(log), "--db", str(db), "--since", "2026-12-22T09"], False),
                 ("since-hour-tz", ["--log", str(log), "--db", str(db), "--since", "2026-12-22T10+01"], False),
+                ("since-lower-z", ["--log", str(log), "--db", "/dev/null", "--since", "20261222T1030z"], False),
                 ("first-2", ["--log", str(log), "--db", str(db), "--first=2"], False),
                 ("first-neg1", ["--log", str(log), "--db", str(db), "--first", "-1"], True),
                 ("first-neg99", ["--log", str(log), "--db", str(db), "--first", "-99"], False),
@@ -299,9 +304,11 @@ class BloodPythonParityTests(unittest.TestCase):
                         self.assertEqual(parsed["m9_coordinator_not_told"], ["k4"])
                     elif label == "share-1-of-80":
                         self.assertEqual(json.loads(r_bl.stdout)["m7_dismissed_share"], 0.013)
+                    elif label in ("since-compact", "since-hour", "since-hour-tz"):
+                        self.assertEqual(json.loads(r_bl.stdout)["answered"], 6)
                     elif label == "first-neg1":
                         parsed = json.loads(r_bl.stdout)
-                        self.assertEqual(parsed["window"], 5)
+                        self.assertEqual(parsed["window"], 6)
                         self.assertEqual(parsed["m6_bad_signals_of_window"], 1)
 
 
