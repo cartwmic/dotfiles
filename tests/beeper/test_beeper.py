@@ -309,7 +309,7 @@ class BeeperDotfilesTests(unittest.TestCase):
 
             launcher = subprocess.run(
                 ["bash", str(bin_dir / "beeper-desktop"), "--check"],
-                env={**env, "INVOCATION_ID": "test-unit"},
+                env={**env, "BEEPER_MANAGED_BY_SYSTEMD": "1"},
                 capture_output=True,
                 text=True,
                 check=False,
@@ -410,20 +410,23 @@ class BeeperDotfilesTests(unittest.TestCase):
                 ["chats", "list", "--target", "remote"],
                 ["chats", "list", "-t", "remote"],
                 ["messages", "list", "--chat", "1", "--debug"],
+                ["chats", "list", "--timeout", "--", "--debug"],
+                ["chats", "list", "--timeout", "--", "--base-url", "http://127.0.0.1:9999"],
                 ["chats", "PrivatePersonName"],
                 ["messages", "--chat", "PrivatePersonName"],
             ):
                 refused = subprocess.run([sys.executable, str(BEEPER_READ), *bad_argv], env=env, capture_output=True, text=True, check=False)
                 self.assertEqual(refused.returncode, 2, f"expected refusal for {bad_argv}")
 
-            bad_env = subprocess.run(
+            ignored_env = subprocess.run(
                 [sys.executable, str(BEEPER_READ), "chats", "list"],
-                env={**env, "BEEPER_DESKTOP_BASE_URL": "https://example.invalid"},
+                env={**env, "BEEPER_DESKTOP_BASE_URL": "http://127.0.0.1:9999"},
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(bad_env.returncode, 2)
+            self.assertEqual(ignored_env.returncode, 0, ignored_env.stderr)
+            self.assertEqual(json.loads(ignored_env.stdout)["base_url"], "http://127.0.0.1:23373")
 
             os.chmod(token_file, 0o644)
             bad_perm = subprocess.run([sys.executable, str(BEEPER_READ), "chats", "list"], env=env, capture_output=True, text=True, check=False)
@@ -445,7 +448,7 @@ class BeeperDotfilesTests(unittest.TestCase):
             with StubOAuthServer(scope="read") as ok_srv:
                 env = {
                     **os.environ,
-                    "BEEPER_DESKTOP_BASE_URL": ok_srv.base_url,
+                    "BEEPER_READ_CONNECT_URL": ok_srv.base_url,
                     "BEEPER_READ_TOKEN_FILE": str(token_file),
                     "BEEPER_STATE_DIR": str(state_dir),
                 }
@@ -459,7 +462,7 @@ class BeeperDotfilesTests(unittest.TestCase):
             with StubOAuthServer(scope="read write") as bad_srv:
                 env = {
                     **os.environ,
-                    "BEEPER_DESKTOP_BASE_URL": bad_srv.base_url,
+                    "BEEPER_READ_CONNECT_URL": bad_srv.base_url,
                     "BEEPER_READ_TOKEN_FILE": str(token_file2),
                     "BEEPER_STATE_DIR": str(state_dir),
                 }

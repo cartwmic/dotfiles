@@ -85,8 +85,6 @@ def positional_command(argv: list[str]) -> tuple[str, str]:
 
 def check_allowed_command(argv: list[str]) -> tuple[bool, str, str]:
     for arg in argv:
-        if arg == "--":
-            break
         flag = arg.split("=", 1)[0]
         if flag in BLOCKED_FLAGS:
             return False, "disallowed", f"read-only wrapper refuses flag '{flag}'"
@@ -238,22 +236,22 @@ def main(argv: list[str]) -> int:
     token_file = Path(os.environ.get("BEEPER_READ_TOKEN_FILE") or (home / ".config/beeper-read/token"))
     cli_bin = Path(os.environ.get("BEEPER_CLI_BIN") or (home / ".local/opt/beeper-cli/bin/beeper"))
 
-    try:
-        base_url = validate_loopback_base_url(os.environ.get("BEEPER_DESKTOP_BASE_URL") or DEFAULT_BASE_URL)
-    except ValueError as exc:
-        log_record(state_dir, {
-            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "id": run_id,
-            "action": "read",
-            "command": "disallowed",
-            "outcome": "refused",
-            "duration_ms": int((time.monotonic() - started) * 1000),
-        })
-        print(f"beeper-read: {exc}", file=sys.stderr)
-        return 2
-
     if argv == ["--connect"]:
-        return connect_read_only(base_url, token_file, state_dir, run_id, started)
+        try:
+            connect_url = validate_loopback_base_url(os.environ.get("BEEPER_READ_CONNECT_URL") or DEFAULT_BASE_URL)
+        except ValueError as exc:
+            log_record(state_dir, {
+                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "id": run_id,
+                "action": "connect",
+                "outcome": "refused",
+                "duration_ms": int((time.monotonic() - started) * 1000),
+            })
+            print(f"beeper-read: {exc}", file=sys.stderr)
+            return 2
+        return connect_read_only(connect_url, token_file, state_dir, run_id, started)
+
+    base_url = DEFAULT_BASE_URL
 
     allowed, cmd_label, reason = check_allowed_command(argv)
     if not allowed:

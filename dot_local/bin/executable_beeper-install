@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -42,7 +43,7 @@ def resolve_desktop_release(url: str) -> tuple[str, str]:
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             final_url = resp.geturl()
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
         raise ReleaseLookupError(str(exc)) from exc
     match = re.search(r"/Beeper-([0-9][0-9A-Za-z._-]*)-arm64\.AppImage(?:[?#].*)?$", final_url)
     if not match:
@@ -55,7 +56,7 @@ def resolve_cli_release(url: str) -> tuple[str, str]:
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+    except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, ValueError) as exc:
         raise ReleaseLookupError(str(exc)) from exc
     tag = str(data.get("tag_name") or "").lstrip("v")
     for asset in data.get("assets") or []:
@@ -162,7 +163,7 @@ def ensure_desktop(
         appimage = tmp_path / "Beeper.AppImage"
         try:
             download_file(final_url, appimage)
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
             if offline_ok and installed_ok:
                 tighten_mode(opt_dir, 0o700)
                 tighten_mode(opt_dir / "AppRun", 0o700)
@@ -209,7 +210,7 @@ def ensure_cli(cli_release_url: str, cli_opt_dir: Path, offline_ok: bool) -> tup
         archive = tmp_path / "beeper-cli.tar.gz"
         try:
             download_file(archive_url, archive)
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
             if offline_ok and installed_ok:
                 tighten_mode(cli_opt_dir, 0o700)
                 tighten_mode(cli_opt_dir / "bin/beeper", 0o700)

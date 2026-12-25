@@ -10,6 +10,7 @@ ExecStart=%h/.local/bin/beeper-desktop
 Restart=on-failure
 RestartSec=5
 Environment=ELECTRON_OZONE_PLATFORM_HINT=wayland
+Environment=BEEPER_MANAGED_BY_SYSTEMD=1
 
 [Install]
 WantedBy=graphical-session.target
