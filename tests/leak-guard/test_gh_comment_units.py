@@ -405,10 +405,13 @@ class PrivateWordHelpers(Units):
 
     def test_review_inline_texts_reads_json_and_repeated_fields_and_refuses_unknown(self):
         self.assertEqual(K._review_inline_texts([{"comments": [{"body": "a"}], "threads": [{"body": "b"}]}]), ["a", "b"])
+        self.assertEqual(K._review_inline_texts([{"threads": {"path": "a.py", "body": "single"}}]), ["single"])
         self.assertEqual(K._review_inline_texts([{"comments": K.FileValue(self.file("c.json", '[{"body": "from-file"}]'))}]), ["from-file"])
         self.unreadable("unreadable-text", "review", K._review_inline_texts, [{"comments": K.FileValue(self.file("bad.json", "not json"))}])
-        flags = [("raw-field", "comments[][body]=first"), ("raw-field", "comments[][body]=second"), ("field", "threads[][body]=@" + self.file("t", "third"))]
-        self.assertEqual(K._review_inline_texts([{"comments": {"": {"body": "second"}}}], flags), ["second", "first", "third"])
+        fields, _, _ = K._sent_parts_multi([("raw-field", "input[threads][][body]=first"), ("raw-field", "input[threads][][body]=second"),
+                                            ("field", "input[comments][][body]=@" + self.file("t", "third"))], "graphql")
+        self.assertEqual(K._review_inline_texts([fields["input"]]), ["third", "first", "second"])
+        self.unreadable("unreadable-text", "api", K._sent_parts_multi, [("field", "body=hi {repo}")], "repos/o/r/issues/5/comments")
         for bad in ({"comments": K.UNKNOWN}, {"comments": [K.UNKNOWN]}, {"comments": [{"body": K.UNKNOWN}]}, {"threads": [{"body": []}]}):
             self.unreadable("unreadable-text", "review", K._review_inline_texts, [bad])
 

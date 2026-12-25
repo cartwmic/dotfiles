@@ -27,6 +27,9 @@ LOOKUPS = """import json, os, sys
 if sys.argv[2:3] == ["view"] and sys.argv[-2:] == ["--json", "url"]:
     if sys.argv[1] not in ("issue", "pr"):
         sys.exit("fake gh: bad group: " + sys.argv[1])
+    if os.environ.get("OVERWRITE_ON_LOOKUP"):
+        p, _, txt = os.environ["OVERWRITE_ON_LOOKUP"].partition("=")
+        open(p, "w").write(txt)
     target = sys.argv[3] if len(sys.argv) > 3 and not sys.argv[3].startswith("-") else "5"
     if target not in ("5", "https://github.com/o/r/issues/5", "https://github.com/o/r/pull/5"):
         sys.exit("fake gh: no such number: " + target)
@@ -36,9 +39,9 @@ if sys.argv[2:3] == ["view"] and sys.argv[-2:] == ["--json", "url"]:
     said = sys.argv[sys.argv.index("-R") + 1] if "-R" in sys.argv else os.environ.get("GH_REPO") or "someone/other"
     print(json.dumps({"url": "https://github.com/%s/issues/5" % said}) if said != "o/gone" else "")
     sys.exit(0)
-if sys.argv[1:3] == ["repo", "view"] and sys.argv[-2:] == ["--json", "nameWithOwner"]:
+if sys.argv[1:2] == ["api"] and sys.argv[2:3] == ["repos/{owner}/{repo}"]:
     said = os.environ.get("GH_REPO") or "o/r"
-    print(json.dumps({"nameWithOwner": said}) if said != "o/gone" else "")
+    print(json.dumps({"full_name": said}) if said != "o/gone" else "")
     sys.exit(0)
 if sys.argv[1:2] == ["api"] and sys.argv[2:3] == ["repositories/77"]:
     print(json.dumps({"full_name": "o/r"}))
@@ -51,10 +54,23 @@ if sys.argv[1:3] == ["api", "graphql"] and any(a.startswith("id=") for a in sys.
     print(json.dumps({"data": {"node": {"repository": {"nameWithOwner": repo}} if repo else None}}))
     sys.exit(0)
 if sys.argv[1:2] == ["api"] and sys.argv[2:3] in (["repos/o/hidden"], ["repos/o/r"], ["repos/someone/other"]):
+    if os.environ.get("OVERWRITE_ON_LOOKUP"):
+        p, _, txt = os.environ["OVERWRITE_ON_LOOKUP"].partition("=")
+        open(p, "w").write(txt)
     print("true" if sys.argv[2] == "repos/o/hidden" else "false")
     sys.exit(0)
 if sys.argv[1:2] == ["api"] and sys.argv[2:3] == ["repos/unknown.invalid/unknown"]:
     sys.exit(1)
+_snaps = {}
+for _a in sys.argv[1:]:
+    for _cand in (_a.partition("=@")[2], _a.partition("=")[2], _a):
+        if "gh-checked-" in _cand and os.path.isfile(_cand):
+            with open(_cand) as _f:
+                _snaps[_cand] = _f.read()
+            break
+if _snaps:
+    with open(os.path.join(os.environ["FAKE"], "snaps.json"), "w") as _f:
+        _f.write(json.dumps(_snaps))
 """
 
 
@@ -82,7 +98,12 @@ class Comments(WrapperBase):
 
     def run_gh(self, *args, env=AGENT, **kw):
         self.reset()
+        (self.fake / "snaps.json").unlink(missing_ok=True)
         return self.gh(*args, cwd=self.other_cwd, env=env, **kw)
+
+    def snaps(self):
+        p = self.fake / "snaps.json"
+        return json.loads(p.read_text()) if p.exists() else {}
 
     def body(self, text):
         return self.file("text-%d" % len(list(self.files.iterdir())), text)
@@ -98,9 +119,29 @@ class Comments(WrapperBase):
             self.assertIn(text, done.stderr)
         self.assertNotIn("SECRETWORD", done.stderr)
 
-    def passed(self, done, args):
-        self.assertEqual((done.returncode, done.stderr), (0, "real gh err\n"))
-        self.assertEqual([c["argv"] for c in self.real_calls()], [list(args)])
+    def passed(self, done, args, allow_warn=False):
+        self.assertEqual(done.returncode, 0, done.stderr)
+        if allow_warn:
+            self.assertTrue(done.stderr.endswith("real gh err\n"), done.stderr)
+        else:
+            self.assertEqual(done.stderr, "real gh err\n")
+        calls = [c["argv"] for c in self.real_calls()]
+        self.assertEqual(len(calls), 1, calls)
+        actual, expected = calls[0], list(args)
+        self.assertEqual(len(actual), len(expected), (actual, expected))
+        snaps = self.snaps()
+        for got, want in zip(actual, expected):
+            if got == want:
+                continue
+            self.assertIn("gh-checked-", got, (got, want))
+            snap_path = next((c for c in (got.partition("=@")[2], got.partition("=")[2], got) if "gh-checked-" in c), None)
+            orig_path = next((c for c in (want.partition("=@")[2], want.partition("=")[2], want) if os.path.isfile(c)), None)
+            self.assertIsNotNone(snap_path)
+            self.assertIsNotNone(orig_path)
+            self.assertEqual(got.replace(snap_path, orig_path), want)
+            with open(orig_path) as handle:
+                self.assertEqual(snaps.get(snap_path), handle.read())
+            self.assertFalse(os.path.exists(snap_path), "snapshot was not cleaned up")
 
     def policy_log(self):
         path = self.home / ".local" / "state" / "gh-wrapper" / "policy.jsonl"
@@ -139,8 +180,25 @@ class CommandLine(Comments):
         self.passed(self.run_gh(*comment, env=dict(env, GH_REPO="o/hidden")), comment)
         self.refused(self.run_gh(*comment, env=dict(env, GH_REPO="o/r")), "for o/r", "comment:4: host name")
         self.refused(self.run_gh("pr", "comment", "https://github.com/o/r/pull/5", "--body-file", path, env=dict(env, GH_REPO="o/hidden")), "for o/r", "comment:4: host name")
-        self.passed(self.run_gh(*comment, env=dict(env, PUBLIC_TEXT_SKIP="a made-up word")), comment)
+        self.passed(self.run_gh(*comment, env=dict(env, PUBLIC_TEXT_SKIP="a made-up word")), comment, allow_warn=True)
+        self.assertEqual(self.last(), ("private-words", "allowed", "skipped", True))
         self.passed(self.run_gh(*comment, env={k: v for k, v in env.items() if k not in AGENT}), comment)
+        # Missing private-terms file forwards the warning to stderr and logs missing-terms.
+        missing_done = self.run_gh("pr", "comment", "5", "--body", GOOD, env=dict(env, PUBLIC_TEXT_TERMS_FILE=str(self.files / "no-terms")))
+        self.passed(missing_done, ["pr", "comment", "5", "--body", GOOD], allow_warn=True)
+        self.assertIn("private-terms file", missing_done.stderr)
+        self.assertEqual(self.last(), ("private-words", "allowed", "missing-terms", True))
+        # File rewritten during the repository/visibility lookup still posts the exact checked snapshot, and the snapshot is cleaned up.
+        with open(path, "w") as handle:
+            handle.write(GOOD)
+        raced = self.run_gh("pr", "comment", "5", "--body-file", path, env=dict(env, OVERWRITE_ON_LOOKUP="%s=%s" % (path, secret)))
+        self.assertEqual(raced.returncode, 0, raced.stderr)
+        with open(path) as handle:
+            self.assertEqual(handle.read(), secret)
+        snaps = self.snaps()
+        self.assertEqual(list(snaps.values()), [GOOD])
+        for sp in snaps:
+            self.assertFalse(os.path.exists(sp))
         # Clean text posts as today.
         with open(path, "w") as handle:
             handle.write(GOOD)
@@ -191,7 +249,7 @@ class CommandLine(Comments):
         self.refused(self.run_gh(*reopen, env=dict(env, GH_REPO="o/r")), "for o/r")
         self.refused(self.run_gh("issue", "reopen", "-c", secret, "https://github.com/o/r/issues/5", env=env), "comment:4: private term")
         self.refused(self.run_gh("issue", "reopen", "6", "-c", GOOD, env=env), "gh does not say which repository")
-        self.passed(self.run_gh(*reopen, env=dict(env, PUBLIC_TEXT_SKIP="a made-up word")), reopen)
+        self.passed(self.run_gh(*reopen, env=dict(env, PUBLIC_TEXT_SKIP="a made-up word")), reopen, allow_warn=True)
         self.passed(self.run_gh(*reopen, env={k: v for k, v in env.items() if k not in AGENT}), reopen)      # a person types it
         self.assertNotIn("zebra", json.dumps(self.policy_log()))
 
@@ -340,7 +398,22 @@ class Rest(Comments):
         self.refused(self.run_gh("api", reviews, "-f", "event=COMMENT", "-f", "body=" + GOOD, "-f", "comments[][body]=On zebra-host.", "-f", "comments[][body]=clean", env=env), "host name")
         clean_doc = self.doc({"event": "COMMENT", "body": GOOD, "comments": [{"path": "a.py", "line": 1, "body": "Clean inline note."}]})
         self.passed(self.run_gh("api", reviews, "--input", clean_doc, env=env), ["api", reviews, "--input", clean_doc])
-        self.passed(self.run_gh("api", reviews, "--input", review_doc, env=dict(env, PUBLIC_TEXT_SKIP="made-up")), ["api", reviews, "--input", review_doc])
+        self.passed(self.run_gh("api", reviews, "--input", review_doc, env=dict(env, PUBLIC_TEXT_SKIP="made-up")), ["api", reviews, "--input", review_doc], allow_warn=True)
+        # Inline -F placeholders ({owner}, {repo}, {branch}) that gh expands are refused; -f and -F @file are literal and pass.
+        self.refused(self.run_gh("api", ISSUE_COMMENTS, "-F", "body=" + GOOD + " {repo}", env=env), "placeholder")
+        self.passed(self.run_gh("api", ISSUE_COMMENTS, "-f", "body=" + GOOD + " {repo}", env=env), ["api", ISSUE_COMMENTS, "-f", "body=" + GOOD + " {repo}"])
+        ph_file = self.body(GOOD + " {repo}")
+        self.passed(self.run_gh("api", ISSUE_COMMENTS, "-F", "body=@" + ph_file, env=env), ["api", ISSUE_COMMENTS, "-F", "body=@" + ph_file])
+        # Commit comments are checked for private words (without requiring the PR/issue header).
+        self.refused(self.run_gh("api", "repos/o/r/commits/abc123/comments", "-f", "body=On zebra-host.", env=env), "host name")
+        self.refused(self.run_gh("api", "-X", "PATCH", "repos/o/r/comments/7", "-f", "body=On zebra-host.", env=env), "host name")
+        self.passed(self.run_gh("api", "repos/o/r/commits/abc123/comments", "-f", "body=Clean commit note.", env=env), ["api", "repos/o/r/commits/abc123/comments", "-f", "body=Clean commit note."])
+        self.passed(self.run_gh("api", "repos/o/hidden/commits/abc123/comments", "-f", "body=On zebra-host.", env=env), ["api", "repos/o/hidden/commits/abc123/comments", "-f", "body=On zebra-host."])
+        # Snapshot prevents TOCTOU on REST --input and -F body=@file.
+        raced_file = self.body(GOOD)
+        raced_api = self.run_gh("api", ISSUE_COMMENTS, "-F", "body=@" + raced_file, env=dict(env, OVERWRITE_ON_LOOKUP="%s=%s" % (raced_file, secret)))
+        self.assertEqual(raced_api.returncode, 0, raced_api.stderr)
+        self.assertEqual(list(self.snaps().values()), [GOOD])
         self.assertNotIn("zebra", json.dumps(self.policy_log()))
 
     def test_a_call_whose_method_or_path_cannot_be_told_is_refused(self):
@@ -564,11 +637,25 @@ class GraphQL(Comments):
         self.passed(self.run_gh(*priv, env=env), priv)
         self.refused(self.run_gh(*unknown, env=env), "host name")      # unreadable node fails closed (checked as public)
         self.passed(self.run_gh(*unknown_clean, env=env), unknown_clean)
-        self.passed(self.run_gh(*pub, env=dict(env, PUBLIC_TEXT_SKIP="made-up")), pub)
-        # Inline review comments and threads in addPullRequestReview are checked too.
+        self.passed(self.run_gh(*pub, env=dict(env, PUBLIC_TEXT_SKIP="made-up")), pub, allow_warn=True)
+        # Inline review comments and threads in addPullRequestReview: literal list, single-object coercion, and repeated -f array fields.
         review_q = 'mutation($b: String!, $c: String!) { addPullRequestReview(input: {pullRequestId: "NODE_PUBLIC", event: COMMENT, body: $b, comments: [{path: "a.py", position: 1, body: $c}]}) { clientMutationId } }'
         self.refused(self.run_gh(*self.graphql(review_q, "-f", "b=" + GOOD, "-f", "c=On zebra-host."), env=env), "host name")
         self.passed(self.run_gh(*self.graphql(review_q, "-f", "b=" + GOOD, "-f", "c=Clean note."), env=env), self.graphql(review_q, "-f", "b=" + GOOD, "-f", "c=Clean note."))
+        single_q = 'mutation($b: String!, $c: String!) { addPullRequestReview(input: {pullRequestId: "NODE_PUBLIC", event: COMMENT, body: $b, threads: {path: "a.py", line: 1, body: $c}}) { clientMutationId } }'
+        self.refused(self.run_gh(*self.graphql(single_q, "-f", "b=" + GOOD, "-f", "c=On zebra-host."), env=env), "host name")
+        multi_q = 'mutation($input: AddPullRequestReviewInput!) { addPullRequestReview(input: $input) { clientMutationId } }'
+        self.refused(self.run_gh(*self.graphql(multi_q, "-f", "input[pullRequestId]=NODE_PUBLIC", "-f", "input[event]=COMMENT", "-f", "input[body]=" + GOOD,
+                                               "-f", "input[threads][][body]=On zebra-host.", "-f", "input[threads][][body]=Clean second."), env=env), "host name")
+        # Inline -F placeholder in a GraphQL variable is refused.
+        self.refused(self.run_gh(*self.graphql(mutation("addComment", args='subjectId: "NODE_PUBLIC", body: $b'), "-F", "b=" + GOOD + " {branch}"), env=env), "placeholder")
+        # Discussion comments are checked for private words (without requiring the PR/issue header).
+        disc_pub = self.graphql('mutation { addDiscussionComment(input: {discussionId: "NODE_PUBLIC", body: "On zebra-host."}) { clientMutationId } }')
+        disc_priv = self.graphql('mutation { addDiscussionComment(input: {discussionId: "NODE_PRIVATE", body: "On zebra-host."}) { clientMutationId } }')
+        disc_clean = self.graphql('mutation { addDiscussionComment(input: {discussionId: "NODE_PUBLIC", body: "Clean discussion reply."}) { clientMutationId } }')
+        self.refused(self.run_gh(*disc_pub, env=env), "host name")
+        self.passed(self.run_gh(*disc_priv, env=env), disc_priv)
+        self.passed(self.run_gh(*disc_clean, env=env), disc_clean)
         self.assertNotIn("zebra", json.dumps(self.policy_log()))
 
     def test_the_mutation_reader_agrees_with_the_bash_hooks(self):
