@@ -605,6 +605,44 @@ priv fn sorted_wait_json(m: Map<str, WaitVal>) -> str {
     try { out.to_str()? } catch { _ => "{}" }
 }
 
+/// Normalize a POSIX path string like Python's str(pathlib.Path(p)):
+/// collapses redundant slashes and '.' segments while preserving leading '/' or '//'.
+pub fn normalize_py_path(raw: str) -> str {
+    if raw.is_empty() { return "." }
+    let bv = std.bytes.of_str(raw)
+    let b = bv.view_of()
+    let n = b.len()
+    let leading_slashes = 0u64
+    while leading_slashes < n && b[leading_slashes] == 47u8 { leading_slashes = leading_slashes + 1u64 }
+    let prefix = if leading_slashes == 0u64 {
+        ""
+    } else if leading_slashes == 2u64 {
+        "//"
+    } else {
+        "/"
+    }
+    let parts: Vec<str> = []
+    let i = leading_slashes
+    while i < n {
+        while i < n && b[i] == 47u8 { i = i + 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && b[i] != 47u8 { i = i + 1u64 }
+        let seg = raw[start..i].clone()
+        if seg != "." { parts.push(move seg) }
+    }
+    if parts.is_empty() {
+        return if prefix.is_empty() { "." } else { prefix }
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 2u64)
+    out.push_str(prefix)
+    for idx in 0u64..parts.len() {
+        if idx > 0u64 { out.push_byte(47u8) }
+        out.push_str(parts[idx])
+    }
+    try { out.to_str()? } catch { _ => raw.clone() }
+}
+
 /// Format Measures as sorted-key 2-space-indented JSON via std.json.encode_pretty_with.
 pub fn format_output_json(m: Measures, db_path: str, days: Option<Vec<DayCount>>) -> str {
     let by_sorted = Map.new<str, u64>()
@@ -613,8 +651,9 @@ pub fn format_output_json(m: Measures, db_path: str, days: Option<Vec<DayCount>>
     bkeys.sort()
     for k in bkeys.view_of() { by_sorted.insert(k.clone(), m.m3_answered_by.lookup(k) ?? 0u64) }
 
+    let norm_db = normalize_py_path(db_path)
     let days_json = match days {
-        .None => std.json.encode<str>("no T3 database at ${db_path}")
+        .None => std.json.encode<str>("no T3 database at ${norm_db}")
         .Some(list) => std.json.encode(list)
     }
     let report = OutputReport {

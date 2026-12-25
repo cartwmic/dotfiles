@@ -295,9 +295,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
     let i = 0u64
     while i < args.len() {
         if parse_opt_arg(args.view_of(), mut i, "--log", false) is .Some(v) {
-            log_path = v
+            log_path = normalize_py_path(v)
         } else if parse_opt_arg(args.view_of(), mut i, "--db", false) is .Some(v) {
-            db_path = v
+            db_path = normalize_py_path(v)
         } else if parse_opt_arg(args.view_of(), mut i, "--main-thread", false) is .Some(v) {
             main_thread = v
         } else if parse_opt_arg(args.view_of(), mut i, "--first", true) is .Some(v) {

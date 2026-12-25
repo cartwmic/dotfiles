@@ -314,6 +314,7 @@ class BloodPythonParityTests(unittest.TestCase):
                 ("first-zero", ["--log", str(log), "--db", str(db), "--first", "0"], False),
                 ("share-1-of-80", ["--log", str(log80), "--db", "/dev/null"], True),
                 ("no-db-devnull", ["--log", str(log), "--db", "/dev/null"], True),
+                ("rel-missing-db", ["--log", str(log), "--db", "./missing.sqlite"], False),
                 ("dir-paths", ["--log", str(tmp), "--db", str(tmp)], False),
                 ("bad-log-utf8", ["--log", str(bad_log), "--db", "/dev/null"], False),
                 ("bad-schema-db", ["--log", str(log), "--db", str(bad_schema_db)], False),
