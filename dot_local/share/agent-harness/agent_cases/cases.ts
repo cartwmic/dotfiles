@@ -32,7 +32,7 @@ export function parseList(json: string): List {
   need(/^[\w-]+\/[\w.-]+$/.test(list.repo), "repo must be OWNER/NAME");
   const files = list.instructions ?? [];
   need(Array.isArray(files) && files.every(text), "instructions must be a list of files");
-  need(files.length ? !list.render : text(list.render), "Give either instructions or render");
+  need(files.length ? !list.render : /^(?!.*\.\.)[\w-][\w./-]*$/.test(list.render ?? ""), "Give either instructions or render, a script of the repository");
   need(ofModel(list.model), "model must be a seat name or {instanceId, model}");
   need(Array.isArray(list.allModels ?? []) && (list.allModels ?? []).every(ofModel), "allModels must be a list of models");
   need(["none", "read"].includes(list.tools), "tools must be none or read");
@@ -47,7 +47,7 @@ export function parseList(json: string): List {
     need(typeof item.control === "boolean", where + "control must be true or false");
     need(item.at == null || /^[a-f0-9]{40}$/.test(item.at), where + "at must be a full commit SHA or null");
     need(list.tools === "none" || item.at, where + "tools read needs at, the commit where the copy of the repository ends");
-    // A render command reads what it likes from the case.
+    // A render script reads what it likes from the case.
     need(list.render || (text(item.given) && item.given.includes("{{instructions}}")), where + "given must hold {{instructions}}, or the case does not test them");
   }
   need(list.cases.some((item: Case) => item.control), "At least one case needs control: true, where doing nothing or carrying on is right");

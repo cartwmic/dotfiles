@@ -79,7 +79,8 @@ async function prompts(list: List, dir: string, version: string): Promise<string
     await git(dir, "archive", "--output=" + tar, version);
     await output("tar", ["-xf", tar, "-C", tree]);
     return Promise.all(list.cases.map(async item => {
-      const prompt = await output("sh", ["-c", list.render!], { cwd: tree, input: JSON.stringify(item) });
+      // It is code of a change that nobody merged yet: it can read the export and nothing else, and it can write nothing, start nothing and reach no network.
+      const prompt = await output("node", ["--permission", "--allow-fs-read=" + fs.realpathSync(tree), path.join(fs.realpathSync(tree), list.render!)], { cwd: tree, input: JSON.stringify(item) });
       if (!prompt.trim()) throw Error(list.render + " printed nothing for " + item.id);
       return prompt;
     }));
@@ -138,9 +139,18 @@ async function planCases(request: CasesRequest): Promise<Plan> {
   return plan;
 }
 
+// `agent-cases off` stops the whole loop: no case starts, by hand or by a review. The logs, the lists and the results stay.
+const offFile = () => path.join(path.dirname(workflowLogPath()), "agent-cases-off");
+const isOff = () => fs.existsSync(offFile());
+function switchCases(on: boolean): void {
+  if (on) fs.rmSync(offFile(), { force: true });
+  else { fs.mkdirSync(path.dirname(offFile()), { recursive: true }); fs.writeFileSync(offFile(), new Date().toISOString() + "\n"); }
+}
+
 // Start the workflow when there is something to compare or to run. The same key starts one run, however often it is asked for.
 // The commits are in the clone after the plan, so the run does not need the checkout they came from.
 async function startCases({ checkout, key, project, ...rest }: CasesRequest & { key: string; why: string; project?: string; pr?: number; notifyThreadId?: string }): Promise<{ plan: Plan; run: string }> {
+  if (isOff()) throw Error("The cases are switched off. `agent-cases on` switches them on");
   const plan = await planCases({ ...rest, checkout });
   if (!(rest.base ? plan.entries : plan.jobs).length) return { plan, run: "" };
   if (!project && plan.jobs.some(job => job.tools === "read")) {
@@ -185,4 +195,4 @@ async function gradeAndLog(job: Job, from: { run: string; why: string; pr?: numb
     effort: job.effort, version: job.version, outcome, seconds, cost_usd: cost, answer: answer.slice(0, 1500) });
 }
 
-export { askClaude, gradeAndLog, makeCopy, planCases, startCases };
+export { askClaude, gradeAndLog, isOff, makeCopy, planCases, startCases, switchCases };

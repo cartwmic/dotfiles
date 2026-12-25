@@ -37,7 +37,7 @@ The result comes as one message to the thread that started it: a line for each a
 | --- | --- |
 | `repo` | Where the instructions live. |
 | `instructions` | Files whose text replaces `{{instructions}}`. |
-| `render` | Instead of `instructions`: a command, run in an export of `repo` at the wanted commit with the case as JSON on stdin. What it prints is the prompt. `given` is then whatever the command reads. |
+| `render` | Instead of `instructions`: a script of `repo` for node, run in an export at the wanted commit with the case as JSON on stdin. What it prints is the prompt. `given` is then whatever the script reads. |
 | `model` | A seat that `seat-models` knows (`lead`, `reviewers.opus`), or `{"instanceId", "model"}`. With a seat, a change of model runs the cases again by itself. |
 | `allModels` | Optional: other models, for `--all-models`. |
 | `tools` | `none`: one answer of `claude -p` without any tools, so nothing can be changed. Claude models only, at most 4 minutes. `read`: a T3 agent for at most 20 minutes, in a copy of `repo` that ends at `at`; `{{repo}}` is its folder. |
@@ -46,7 +46,7 @@ The result comes as one message to the thread that started it: a line for each a
 
 For reviewers, `"render": "scripts/render-review-brief"` with this repository as `repo` prints the brief the review workflow would send. Its head comment lists what goes in `given`. The reviewer reads the diff in the copy, so `at` is the head of the reviewed change, and the change has to be one of this repository.
 
-A `render` command is code of the commit it runs in, so a review runs it from the pull request's head on this computer. Give a list a `render` only in a repository whose pull requests are your own.
+A `render` script is code of the commit it runs in, also of a pull request that nobody merged yet. So node runs it without any rights but to read that export: it cannot write, start a program or reach the network.
 
 ## What a result means
 
@@ -71,4 +71,6 @@ jq -s '[.[] | select(.workflow=="agent-cases" and .action=="case")] | group_by(.
 
 ## The way back
 
-Revert the commit and apply. Nothing else reads the results. `~/.cache/agent-cases` holds bare clones and can be deleted at any time. To stop the runs a review starts, empty `repos` in the configuration file.
+`agent-cases off` stops the whole loop: nothing starts a case, by hand or by a review. `agent-cases on` starts it again. The logs, the lists, the results and the tests stay.
+
+To remove it, revert the commit and apply. Nothing else reads the results. `~/.cache/agent-cases` holds bare clones and can be deleted at any time.

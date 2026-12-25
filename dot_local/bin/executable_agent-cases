@@ -5,13 +5,15 @@ const { parseArgs } = require("node:util");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { planLines } = require(root + "/agent_cases/cases.ts");
-const { caseRows, planCases, startCases } = require(root + "/workflow_clients/agent-cases.ts");
+const { caseRows, planCases, startCases, switchCases } = require(root + "/workflow_clients/agent-cases.ts");
 const { safeWorkflowRow } = require(root + "/workflow_clients/ask-owner.ts");
 
 const USAGE = `agent-cases run [--agent NAME] [--all-models] [--dry-run]
     every list, at main: runs what has no three answers yet
 agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH] [the options above]
     only the agents whose prompts differ between the two commits, the old and the new version
+agent-cases off | on
+    nothing starts a case any more, by hand or by a review | they start again; logs, lists and results stay
 --checkout PATH   take the commits from this checkout, when they are not on GitHub
 --all-models      also run the other models a list names
 --dry-run         print what would run and what is kept`;
@@ -20,6 +22,11 @@ async function main() {
   const text = { type: "string" }, flag = { type: "boolean" };
   const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });
   if (values.help) { console.log(USAGE); return { outcome: "help" }; }
+  if (["off", "on"].includes(positionals.join()) && !Object.keys(values).length) {
+    switchCases(positionals[0] === "on");
+    console.log(positionals[0] === "on" ? "The cases start again." : "Nothing starts a case any more. Logs, lists and results stay. A run that is under way goes on.");
+    return { outcome: "switched-" + positionals[0] };
+  }
   const { repo, base, head, checkout, agent } = values;
   const compare = [repo, base, head].filter(Boolean).length;
   if (positionals.join() !== "run" || (compare !== 0 && compare !== 3) || (checkout && !compare)) throw Error(USAGE);

@@ -9,7 +9,7 @@ runScenario(async () => {
 const assert = require('node:assert/strict');
 // What a workflow file made comes from another realm, so it is compared as JSON.
 const eq = (actual, expected) => assert.deepEqual(JSON.parse(JSON.stringify(actual)), expected);
-const { planCases, startCases, caseRows } = globals.__loadHarnessFile('workflow_clients/agent-cases.ts');
+const { planCases, startCases, switchCases, caseRows } = globals.__loadHarnessFile('workflow_clients/agent-cases.ts');
 // https://github.com/OWNER/NAME.git is a folder here.
 const remotes = path.join(tmpRoot, 'remotes'), gitConfig = path.join(tmpRoot, 'gitconfig');
 fs.writeFileSync(gitConfig, `[url "file://${remotes}/"]\n\tinsteadOf = https://github.com/\n[user]\n\tname = t\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n`);
@@ -217,21 +217,31 @@ assert(!fs.existsSync(path.dirname(copy)));
 has(last().text, '[agent-cases, main] cancelled', 'cancelled by the owner');
 """)
 
-    def test_a_render_command_makes_the_prompt_from_the_wanted_commit(self):
+    def test_a_render_script_makes_the_prompt_from_the_wanted_commit_and_can_do_nothing_else(self):
         self.scenario(r"""
-const render = { instructions: null, render: './render' };
-const old = commit('o/rules', { render: '#!/bin/sh\necho "Say carry on"\n' });
-fs.chmodSync(path.join(remotes, 'o/rules.git/render'), 0o755); commit('o/rules', { x: '1' });
-const base = git(path.join(remotes, 'o/rules.git'), 'rev-parse', 'HEAD');
-const head = commit('o/rules', { render: '#!/bin/sh\n[ -e .git ] && exit 1\necho "Say compare"; cat\n' });
-const gone = commit('o/rules', { render: '#!/bin/sh\nexit 3\n' });
+const render = { instructions: null, render: 'render.cjs' };
+const base = commit('o/rules', { 'render.cjs': 'console.log("Say carry on")', 'other.txt': 'compare' });
+const head = commit('o/rules', { 'render.cjs': 'const fs = require("fs"); if (fs.existsSync(".git")) process.exit(1); console.log("Say " + fs.readFileSync("other.txt", "utf8")); process.stdout.write(fs.readFileSync(0))' });
 const cases = list().cases.map(item => ({ ...item, given: { pr: 7 } }));
 commit('o/lists', { 'agent-cases/lead.json': list({ ...render, cases }) });
 const { jobs } = await planCases({ repo: 'o/rules', base, head });
 assert.equal(jobs[0].prompt, 'Say carry on\n'); assert.equal(jobs[1].prompt, 'Say compare\n' + JSON.stringify(cases[0]));
-// A version that cannot be made is named and compared with nothing.
-const broken = await planCases({ repo: 'o/rules', base, head: gone });
-eq(broken.jobs, []); has(broken.problems.join(), 'lead: sh -c ./render failed: exit 3');
+// It is code that nobody merged yet. A version that cannot be made is named and compared with nothing.
+const mark = path.join(tmpRoot, 'mark');
+for (const [code, why] of [['process.exit(3)', 'exit 3'], [`require("fs").writeFileSync(${JSON.stringify(mark)}, "x")`, 'failed'], [`require("child_process").execSync("touch ${mark}")`, 'failed'], [`console.log(require("fs").readFileSync("${tmpRoot}/gitconfig", "utf8"))`, 'failed']]) {
+  const broken = await planCases({ repo: 'o/rules', base, head: commit('o/rules', { 'render.cjs': code }) });
+  eq(broken.jobs, []); has(broken.problems.join(), why);
+}
+assert(!fs.existsSync(mark));
+""")
+
+    def test_off_stops_every_start_and_on_starts_them_again(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() }); commit('o/rules', { 'lead.md': 'Wait.' });
+switchCases(false);
+await assert.rejects(startCases({ key: 'k', why: 'review' }), /switched off/);
+switchCases(true);
+assert((await startCases({ key: 'k', why: 'review' }).catch(error => ({ plan: String(error) }))).plan);
 """)
 
     def test_a_commit_that_is_only_in_a_checkout_can_be_compared(self):

@@ -103,11 +103,21 @@ class Command(unittest.TestCase):
         self.assertFalse(self.started.exists())
 
 
+    def test_one_command_switches_the_whole_loop_off_and_on(self):
+        self.assertIn("Logs, lists and results stay", self.run_it("off"))
+        self.assertIn("switched off", self.run_it("run", code=1))
+        self.assertFalse(self.started.exists())
+        self.run_it("on")
+        self.run_it("run")
+        self.assertTrue(self.started.exists())
+        self.assertIn("switched-off", [row["outcome"] for row in self.log()])
+
+
 class ReviewBrief(unittest.TestCase):
     def render(self, **given):
         change = {"repo": "o/n", "pr": 7, "head": "h1", "fork": "f1", "bar": "shared", "lines": ["1. Keep spaces."], "exclusions": ["No renames."]}
         case = {**CASE, "id": "a", "control": False, "given": {**change, **given}}
-        return subprocess.run([ROOT / "scripts/render-review-brief"], input=json.dumps(case), capture_output=True, text=True, check=True, cwd="/").stdout
+        return subprocess.run(["node", "--permission", "--allow-fs-read=%s" % ROOT, ROOT / "scripts/render-review-brief"], input=json.dumps(case), capture_output=True, text=True, check=True, cwd="/").stdout
 
     def test_it_prints_what_a_reviewer_of_that_change_is_told(self):
         first = self.render(examples=["You see the price."], covers=[1])
