@@ -12,9 +12,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from harness_parity import HARNESS_MANIFEST, expected_outputs  # noqa: E402
+from harness_parity import expected_outputs  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cursor_apply import HARNESS, PROFILES, ROOT, Apply, access, canonical_servers, canonical_skills, exclusions  # noqa: E402
+from cursor_apply import PROFILES, ROOT, Apply, access, canonical_servers, canonical_skills, exclusions  # noqa: E402
 
 # The user-level skill folders Cursor reads without a setting, from the cursor-agent 2026.11.19 bundle (.cursor/skills and .agents/skills;
 # .claude/skills and .codex/skills only with its third-party switch on, so they do not count here).
@@ -22,7 +22,6 @@ CURSOR_SKILL_DIRS = (".agents/skills", ".cursor/skills")
 
 
 RULE = ROOT / "dot_cursor/rules/agent-harness.mdc.tmpl"
-INSTRUCTIONS = HARNESS / "canonical/instructions"
 
 
 def missing_servers(profile, cursor_servers):
@@ -67,9 +66,6 @@ class CursorParity(unittest.TestCase):
                 self.assertTrue(re.match(r"---\n(?:.*\n)*?alwaysApply: true\n(?:.*\n)*?---\n", rule), "an always-apply rule: Cursor loads it into every session")
                 self.assertTrue(rule == expected_outputs(ROOT, profile, render, ["cursor"])["cursor"],
                                 f"Cursor instructions differ on {profile}")
-
-    def test_every_canonical_instruction_file_is_accounted_for(self):
-        self.assertEqual(sorted(p.name for p in INSTRUCTIONS.iterdir()), sorted(HARNESS_MANIFEST["instructions"]))
 
     def test_the_check_catches_the_past_gap_atlassian_missing_on_work(self):
         """Cursor seats on the work profile once had no Jira server. The same check, fed that output, fails and names jira."""

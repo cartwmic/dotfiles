@@ -648,6 +648,7 @@ python3 scripts/ci-par.py \
   tests/schedules-check \
   tests/config-show \
   tests/ssh-probe \
+  tests/beeper \
   tests/op-install \
   tests/seed-op-connect-token \
   tests/seat-context \

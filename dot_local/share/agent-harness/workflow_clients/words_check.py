@@ -146,7 +146,7 @@ def build_prompt(owner_text, candidate_text, item_title=""):
     return USER_PROMPT.format(scope=scope, owner=owner_text, text=candidate_text)
 
 
-def parse_runner_output(stdout):
+def reader_result(stdout):
     try:
         outer = json.loads(str(stdout or "").strip())
     except ValueError as exc:
@@ -169,6 +169,11 @@ def parse_runner_output(stdout):
         raise ReaderError("fresh reader output has neither 'result' nor 'loss'", code="invalid-verdict")
     if not isinstance(verdict, dict):
         raise ReaderError("fresh reader verdict is not a JSON object", code="invalid-verdict")
+    return verdict, cost
+
+
+def parse_runner_output(stdout):
+    verdict, cost = reader_result(stdout)
     loss, words, how = verdict.get("loss"), verdict.get("words", ""), verdict.get("how", "")
     if not isinstance(loss, bool) or not isinstance(words, str) or not isinstance(how, str) or (loss and not flat(how)):
         raise ReaderError("fresh reader verdict fields invalid", code="invalid-verdict")
@@ -335,18 +340,18 @@ def load_plane_item(item_key):
     return data
 
 
-def load_reader_setting():
-    """Read the lead seat model from `seat-models get lead --json`. Never hardcode a model name."""
+def load_reader_setting(name="lead"):
+    """Read the configured reader model. Never hardcode a model name."""
     bin_path = resolve_bin("seat-models", "SEAT_MODELS_BIN")
     try:
-        done = subprocess.run(cmd_argv(bin_path, "get", "lead", "--json"), capture_output=True, text=True, timeout=20)
+        done = subprocess.run(cmd_argv(bin_path, "get", name, "--json"), capture_output=True, text=True, timeout=20)
         seat = json.loads(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
-        raise ReaderError("seat-models get lead failed (%s)" % type(exc).__name__, code="reader-setting-unavailable")
+        raise ReaderError("seat-models get %s failed (%s)" % (name, type(exc).__name__), code="reader-setting-unavailable")
     if not isinstance(seat, dict) or not isinstance(seat.get("model"), str) or not seat["model"].strip():
-        raise ReaderError("seat-models get lead returned no valid model", code="reader-setting-unavailable")
+        raise ReaderError(f"seat-models get {name} returned no valid model", code="reader-setting-unavailable")
     if seat.get("instanceId") != "claudeAgent":
-        raise ReaderError("lead seat must use claudeAgent for words_check", code="reader-instance-unsupported")
+        raise ReaderError(f"{name} seat must use claudeAgent for words_check", code="reader-instance-unsupported")
     return seat["model"].strip(), extract_effort(seat)
 
 
@@ -372,7 +377,7 @@ def load_shartifacts(urls):
     )
 
 
-def invoke_reader(model, effort, prompt):
+def invoke_reader(model, effort, prompt, system_prompt=SYSTEM_PROMPT):
     started = time.monotonic()
     runner = os.environ.get("WORDS_CHECK_RUNNER")
     timeout = float(os.environ.get("WORDS_CHECK_TIMEOUT") or RUNNER_SECONDS)
@@ -385,7 +390,7 @@ def invoke_reader(model, effort, prompt):
                 "claude", "-p", "--model", model, "--output-format", "json", "--tools", "",
                 "--setting-sources", "user", "--settings", '{"disableAllHooks":true}',
                 "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands",
-                "--system-prompt", SYSTEM_PROMPT,
+                "--system-prompt", system_prompt,
             ]
             if effort:
                 cmd += ["--effort", effort]

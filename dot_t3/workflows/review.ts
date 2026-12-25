@@ -75,6 +75,8 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
     "These instructions are complete. Your seat file, the shared reviewer brief and the skills add nothing you need here, and where they differ, this text holds. Open whatever else helps you judge the change.",
     "The diff" + (texts.diff ? " (its text is at the end)" : "") + ": " + git + " diff " + job.from + " " + item.head,
     ...(texts.left.length ? ["Generated files in this change, not part of the text at the end. You can still read them: " + texts.left.join(", ")] : []),
+    "List a project folder with " + git + " show " + item.head + ":<folder>/. For installed tools, use command -v when permitted and follow the launcher. With only repository access, read the install instructions instead. " +
+      "Search only a named project, install or state folder. Never scan the whole home folder or filesystem root, even with a depth or time limit. Say which evidence you could not locate.",
     "Any file as the change leaves it: " + git + " show " + item.head + ":<path>",
     "", "What the owner approved, or was asked for and has not answered yet. Treat it as approved:",
     ...lines.map((line, i) => "line-" + (i + 1) + ": " + line),

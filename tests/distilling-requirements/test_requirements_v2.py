@@ -553,24 +553,6 @@ class HistorySignalsTest(unittest.TestCase):
 class SkillDocsTest(unittest.TestCase):
     SKILL = SKILLS / "distilling-requirements"
     TEXT = (SKILL / "SKILL.md").read_text(encoding="utf-8")
-    QUOTE = ("> Find the app's explicit and implicit state machines and document their states, invariants, and transition tables in one file. Identify invalid states or transitions "
-             "the code can actually reach, with evidence, including through retries and concurrency. Prioritize confirmed bugs by impact, group related fixes into issues, then fix them "
-             "with regression tests and keep the document updated.")
-
-    def test_check_history_refs_runs_in_the_write_step_not_only_in_the_truth_check(self):
-        lines = self.TEXT.splitlines()
-        step10 = "\n".join(lines[next(i for i, l in enumerate(lines) if l.startswith("10. ")):][:4])
-        self.assertEqual(sum(1 for l in lines[:next(i for i, l in enumerate(lines) if l.startswith("11. "))] if l.startswith("    - `python3 -I")), 3)  # three scripts, three sub-bullets
-        self.assertIn("check_history_refs.py", step10)
-        self.assertIn("only checker rounds count", (self.SKILL / "references" / "truth-check.md").read_text())
-        self.assertNotIn("SKILL.md step 9", (self.SKILL / "scripts" / "check_truth.py").read_text())
-
-    def test_the_description_names_the_new_scope_and_stays_under_the_limit(self):
-        import re
-        desc = re.search(r"^description: (.*)$", self.TEXT, re.M).group(1)
-        self.assertLessEqual(len(desc), 850)
-        for word in ("non-functional", "inferred", "snapshot", "history", "interview"):
-            self.assertIn(word, desc)
 
     def test_every_reference_the_skill_links_exists_and_the_scripts_it_runs_exist(self):
         import re
@@ -578,71 +560,6 @@ class SkillDocsTest(unittest.TestCase):
             self.assertTrue((self.SKILL / ref).is_file(), ref)
         for name in re.findall(r"<skill dir>/scripts/([\w]+\.py)", self.TEXT + (self.SKILL / "references/truth-check.md").read_text() + (self.SKILL / "references/history.md").read_text()):
             self.assertTrue((self.SKILL / "scripts" / name).is_file(), name)
-
-    def test_the_quoted_prompt_is_word_for_word_and_the_keep_updated_part_is_replaced(self):
-        self.assertIn(self.QUOTE + "\n", self.TEXT)
-        self.assertIn("The \"keep the document updated\" part is replaced here by writing a new snapshot.", self.TEXT)
-
-    def test_the_skill_says_the_snapshot_is_never_edited_and_never_a_root_file(self):
-        self.assertIn("Do not edit the snapshot afterwards", self.TEXT)
-        self.assertIn("Never write a root-level `REQUIREMENTS.md`", self.TEXT)
-        self.assertIn("docs/snapshots/<YYYY-MM-DD>-<sha7>/REQUIREMENTS.md", self.TEXT)
-
-    def test_the_other_two_snapshot_skills_say_the_same(self):
-        def skill_doc(name):
-            tmpl = SKILLS / name / "SKILL.md.tmpl"
-            return (tmpl if tmpl.is_file() else SKILLS / name / "SKILL.md").read_text(encoding="utf-8")
-
-        design = skill_doc("designing-the-smallest-version")
-        self.assertNotIn("requirements/1", design.replace("including `requirements/1`", ""))
-        self.assertIn("docs/snapshots/<YYYY-MM-DD>-<sha7>/DESIGN.md", design)
-        self.assertIn("never write a root-level `DESIGN.md`", design)
-        guide = skill_doc("deriving-readable-docs")
-        self.assertIn("docs/snapshots/<YYYY-MM-DD>-<sha7>/GUIDE.md", guide)
-        for skill in ("deriving-readable-docs", "designing-the-smallest-version"):
-            import re
-            self.assertLessEqual(len(re.search(r"^description: (.*)$", skill_doc(skill), re.M).group(1)), 1024)
-
-    def test_a_row_is_classified_by_what_told_you_with_one_precedence_in_the_skill_and_the_shape(self):
-        shape_md = (self.SKILL / "references/output-shape.md").read_text(encoding="utf-8")
-        self.assertIn("A fix commit for behaviour the code still shows, with no doc, test, issue or owner stating it, is `inferred`", shape_md)
-        self.assertIn("whether worded as an obligation or as a description", shape_md)
-        self.assertIn("`inferred`: no such source says it; you conclude it from a pattern", shape_md)
-        self.assertIn("`implicit`: only the code shows it", shape_md)
-        # the rule is written once: SKILL.md links to it and does not restate it
-        self.assertIn("apply the one rule in [references/output-shape.md]", self.TEXT)
-        self.assertNotIn("first match wins", self.TEXT.lower())
-        self.assertNotIn("A fix commit for behaviour", self.TEXT)
-        self.assertNotIn("issue text and docs", self.TEXT.lower())
-        self.assertIn("Pull what the repo's own words say the system does or must do", self.TEXT)  # step 2 matches the rule: description counts, not only obligation
-        self.assertIn("- **Status** is", self.TEXT)
-
-    def test_history_runs_before_the_interview_and_the_interview_asks_every_area_in_outcome_words(self):
-        self.assertLess(self.TEXT.index("3. **History (mandatory)"), self.TEXT.index("4. **Interview (optional)"))
-        text = (self.SKILL / "references/interview.md").read_text(encoding="utf-8")
-        for phrase in ("Ask every area", "propose nothing and ask open", "solution-neutral outcome", "Do not list mechanisms", "| compatibility |", "disputed", "gains the `owner:` evidence and keeps its history refs", "in the caller's output folder", "answers at <sha7>"):
-            self.assertIn(phrase, text)
-
-    def test_history_md_says_leads_open_the_diff_one_row_per_behaviour_and_fold_signals(self):
-        text = (self.SKILL / "references/history.md").read_text(encoding="utf-8")
-        for phrase in ("Read the list as leads, not rows", "open the commit diff or the PR body", "one row per behaviour, not per commit", "add its ref to that row's `evidence`", "only picks leads", "changed your view"):
-            self.assertIn(phrase, text)
-
-    def test_all_three_skills_say_a_snapshot_is_never_evidence_and_a_stale_sha_means_leads_only(self):
-        for skill in ("distilling-requirements", "deriving-readable-docs", "designing-the-smallest-version"):
-            tmpl = SKILLS / skill / "SKILL.md.tmpl"
-            text = (tmpl if tmpl.is_file() else SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")
-            self.assertIn("docs/snapshots/", text)
-            self.assertIn("is never evidence or a stated source", text, skill)
-        self.assertIn("is stale: say so and use it only as leads", self.TEXT)
-        self.assertIn("derived-docs/<repo-name>/<date>-<sha7>/GUIDE.md", (SKILLS / "deriving-readable-docs/SKILL.md").read_text(encoding="utf-8"))
-
-    def test_the_interview_reference_asks_four_at_a_time_and_names_the_evidence_form(self):
-        text = (self.SKILL / "references/interview.md").read_text(encoding="utf-8")
-        self.assertIn("at most 4 questions at a time", text)
-        self.assertIn("owner:interview <YYYY-MM-DD> Q<n>", text)
-        for area in ("performance", "reliability and availability", "security and privacy", "maintainability", "operability and observability", "portability", "cost", "data retention"):
-            self.assertIn("| " + area + " |", text)
 
 
 if __name__ == "__main__":

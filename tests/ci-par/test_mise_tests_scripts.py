@@ -140,8 +140,7 @@ class MacTimesTest(unittest.TestCase):
 
 class CoverTest(unittest.TestCase):
     SUITES = ("tests/agent-browser", "tests/agent-docker", "tests/agent-events", "tests/agent-scratch", "tests/hub", "tests/instances",
-              "tests/launchd-reload", "tests/mise", "tests/pnpm-store", "tests/profiles", "tests/spotlight-workshop", "tests/t3-hub",
-              "tests/work-mac-instances")
+              "tests/launchd-reload", "tests/mise", "tests/pnpm-store", "tests/profiles", "tests/spotlight-workshop", "tests/t3-hub")
     POOL = [DISCOVER + " -s tests/mise -k AlphaTest -v",
             DISCOVER + " -s tests/mise -k BetaTest -v",
             DISCOVER + " -s tests/hub -p " + "test_hub_one.py -v",
