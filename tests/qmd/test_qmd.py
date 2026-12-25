@@ -301,12 +301,13 @@ class SkillTest(unittest.TestCase):
         self.assertNotIn('qmd vsearch "', t)
 
     def test_work_profile_skill_keeps_only_the_three_work_collections(self):
-        # qmd 2.8.3 exits 1 on the first unknown -c collection, so work's rendered skill must never name cursor/antigravity.
+        # qmd 2.8.3 exits 1 on the first unknown -c collection, and the work profile keeps its existing SKILL.md unchanged.
         w = self.rendered["axon-work-computer"]
         self.assertIn("-c sessions -c claude-sessions -c codex-sessions", w)
         self.assertNotIn("cursor-sessions", w)
         self.assertNotIn("antigravity-sessions", w)
-        self.assertIn('"ownerturn <words>" -c claude-sessions -c codex-sessions', w)
+        self.assertNotIn("Main", w)
+        self.assertIn("Find his: `~/.local/bin/qmd search ownerturn -c claude-sessions -c codex-sessions`.", w)
 
     def test_the_description_says_keyword_only_and_not_semantic(self):
         for profile, text in self.rendered.items():

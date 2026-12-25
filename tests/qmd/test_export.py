@@ -1202,8 +1202,9 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
         self.assertEqual(owner_c_flags, ["-c", "claude-sessions", "-c", "cursor-sessions", "-c", "antigravity-sessions"])
 
         # Busy multi-day Main thread: Dec 7 has early-December decisions alongside 8 noisy turns (>30 KB without chunking),
-        # plus 10 more days + 15 short, focused competing agentturn Claude chats discussing the same topic ("decision inbox")
-        # so un-narrowed searches face real competition while "ownerturn decision inbox" narrows directly to Main.
+        # plus 10 more days, plus 15 competing Claude chats discussing the same topic ("decision inbox"): 10 carry ownerturn
+        # (long enough ~6 KB that an unsplit 35 KB Main Dec 7 file would rank outside the top 5, while Main's focused ~4 KB
+        # chunk beats all 10 ownerturn competitors) and 5 carry agentturn (proving ownerturn excludes automated threads).
         main_rows = []
         step = 0
         for turn in range(8):
@@ -1238,12 +1239,25 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
             cp = home / (".claude/projects/-w/comp-%d.jsonl" % i)
             cp.parent.mkdir(parents=True, exist_ok=True)
             msg = "decision inbox worker %d: decision inbox update for main branch decision inbox" % i
-            cp.write_text(jl(
-                cc_user(msg, sid="comp-%d" % i, ts="2026-12-10T10:00:00.000Z"),
-                cc_asst([{"type": "text", "text": "decision inbox task %d done on main branch" % i}], sid="comp-%d" % i),
-            ))
-            t3_threads.append({"id": "T-COMP-%d" % i, "title": "Decision inbox %d" % i, "claude": "comp-%d" % i,
-                               "messages": [("2026-12-10T10:00:00.000Z", msg, "agent")]})
+            if i < 10:
+                # Realistic active ownerturn Claude session (~6 KB): matches "ownerturn decision inbox", beating an unsplit
+                # 35 KB Main day file in BM25 while losing to Main's focused ~4 KB chunk.
+                filler = "other session notes %d " % i + ("context " * 250)
+                cp.write_text(jl(
+                    cc_user(msg, sid="comp-%d" % i, ts="2026-12-10T10:00:00.000Z"),
+                    cc_asst([{"type": "text", "text": "decision inbox task %d done. " % i + filler}], sid="comp-%d" % i),
+                    cc_user("follow up %d " % i + filler, sid="comp-%d" % i, ts="2026-12-10T10:05:00.000Z"),
+                    cc_asst([{"type": "text", "text": "follow up reply %d " % i + filler}], sid="comp-%d" % i),
+                ))
+                t3_threads.append({"id": "T-COMP-%d" % i, "title": "Decision inbox %d" % i, "claude": "comp-%d" % i,
+                                   "messages": [("2026-12-10T10:00:00.000Z", msg, "user")]})
+            else:
+                cp.write_text(jl(
+                    cc_user(msg, sid="comp-%d" % i, ts="2026-12-10T10:00:00.000Z"),
+                    cc_asst([{"type": "text", "text": "decision inbox task %d done on main branch" % i}], sid="comp-%d" % i),
+                ))
+                t3_threads.append({"id": "T-COMP-%d" % i, "title": "Decision inbox %d" % i, "claude": "comp-%d" % i,
+                                   "messages": [("2026-12-10T10:00:00.000Z", msg, "agent")]})
 
         cur_path = home / ".cursor/projects/p/agent-transcripts/agent-cur99/agent-cur99.jsonl"
         cur_path.parent.mkdir(parents=True)
@@ -1279,10 +1293,13 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
                     m = re.search(r"(?m)^# (.+)$", text)
                     title = m.group(1) if m else ""
                     db.execute("INSERT INTO docs VALUES (?, ?, ?)", ("%s/%s" % (col, md.relative_to(cdir)), title, text))
-            # Example 1: adding ownerturn narrows past 15 short competing agent chats straight to early-December Main at #1
+            # Example 1: adding ownerturn narrows past 5 agentturn threads AND Main's ~4 KB chunk beats 10 competing
+            # ownerturn Claude chats to rank #1 (all 10 competing ownerturn chats match the query too).
             hits1 = [r[0] for r in db.execute(
                 "SELECT filepath FROM docs WHERE docs MATCH 'ownerturn decision inbox' ORDER BY bm25(docs, 1.5, 4.0, 1.0) LIMIT 5").fetchall()]
-            self.assertTrue(hits1 and hits1[0].startswith("antigravity-sessions/2026-12-07/main-dec"), hits1)
+            self.assertEqual(len(hits1), 5, hits1)
+            self.assertTrue(hits1[0].startswith("antigravity-sessions/2026-12-07/main-dec"), hits1)
+            self.assertTrue(all(h.startswith("claude-sessions/2026-12-10/comp-") for h in hits1[1:]), hits1)
             # Example 2: search across all past chats finds the Cursor conversation
             hits2 = [r[0] for r in db.execute(
                 "SELECT filepath FROM docs WHERE docs MATCH 'zebra' ORDER BY bm25(docs, 1.5, 4.0, 1.0) LIMIT 5").fetchall()]
@@ -1310,7 +1327,9 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
             s1 = subprocess.run([qmd, "search", "ownerturn decision inbox", *owner_c_flags, "-n", "5", "--format", "json"],
                                 env=qenv, capture_output=True, text=True, check=True)
             files1 = [x.get("file") for x in json.loads(s1.stdout)]
-            self.assertTrue(files1 and (files1[0] or "").startswith("qmd://antigravity-sessions/2026-12-07/main-dec"), files1)
+            self.assertEqual(len(files1), 5, files1)
+            self.assertTrue((files1[0] or "").startswith("qmd://antigravity-sessions/2026-12-07/main-dec"), files1)
+            self.assertTrue(all((f or "").startswith("qmd://claude-sessions/2026-12-10/comp-") for f in files1[1:]), files1)
             s2 = subprocess.run([qmd, "search", "zebra", *skill_c_flags, "-n", "5", "--format", "json"],
                                 env=qenv, capture_output=True, text=True, check=True)
             files2 = [x.get("file") for x in json.loads(s2.stdout)]
