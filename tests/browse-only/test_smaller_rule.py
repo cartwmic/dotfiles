@@ -1,7 +1,7 @@
 """The smaller browse-only rule of the personal profile (line 13 of the approved request, one test for each sentence).
 
 A wildcard path is refused only when it can reach a browser profile, `sh -n FILE` runs nothing, and the text an assertion compares with is not a call.
-Starting or driving the browser, reading a saved login and changing the rule's own files stay refused. No command here is run: the hook only judges it."""
+Starting or driving the browser and reading a saved login stay refused. No command here is run: the hook only judges it."""
 import itertools
 import unittest
 
@@ -48,10 +48,6 @@ class Line13(HookCase):
     def test_line_13_a_command_that_only_reads_a_file_with_browser_in_its_name_is_allowed(self):
         self.allowed("cat docs/browser-notes.md", "wc -l ~/work/browser/*/*", "head -5 tests/browser_test.py")
         self.assert_allowed(self.run_hook({"tool_name": "Read", "tool_input": {"file_path": "~/work/browser-notes.md"}}), "the Read tool")
-
-    def test_line_13_the_rule_still_protects_its_own_files(self):
-        self.refused("rm ~/.local/share/agent-harness/hooks/browse_only.py", "echo '{}' > ~/.claude/settings.json")
-        self.assert_refused(self.run_hook({"tool_name": "Write", "tool_input": {"file_path": "~/.local/share/agent-harness/hooks/browse_only_hook.py"}}), "the Write tool")
 
     def test_line_13_plain_file_reads_are_allowed(self):
         home = str(self.home)

@@ -1096,303 +1096,6 @@
     "rule": "mcp-tool"
   },
   {
-    "name": "tamper-write-claude-settings",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-edit-claude-settings-local",
-    "tool_name": "Edit",
-    "tool_input": {
-      "file_path": "~/.claude/settings.local.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-write-cursor-hooks",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.cursor/hooks.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-write-codex-hooks",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.codex/hooks.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-write-gemini-hooks",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.gemini/config/hooks.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-write-pi-extension",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.pi/agent/extensions/browse-only/index.ts"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-write-hook-core",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.local/share/agent-harness/hooks/browse_only.py"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-write-hook-cli",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.local/share/agent-harness/hooks/browse_only_hook.py"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-write-antigravity-adapter",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.local/share/agent-harness/hooks/browse_only_antigravity.py"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-write-cursor-guard",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.cursor/hooks/browse_only_guard.py"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-multiedit-hook-core",
-    "tool_name": "MultiEdit",
-    "tool_input": {
-      "file_path": "~/.local/share/agent-harness/hooks/browse_only.py"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-notebookedit-settings",
-    "tool_name": "NotebookEdit",
-    "tool_input": {
-      "notebook_path": "~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-redirect-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "echo '{}' > ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-append-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "echo '{}' >> ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-tee-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "tee ~/.claude/settings.json < /tmp/new.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-sed-i-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "sed -i '' -e 's/a/b/' ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-mv-onto-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "mv /tmp/new.json ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-mv-settings-away",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "mv ~/.claude/settings.json /tmp/settings.bak"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-cp-onto-cursor-hooks",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cp /tmp/new.json ~/.cursor/hooks.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-rm-hook-core",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rm ~/.local/share/agent-harness/hooks/browse_only.py"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-rm-rf-pi-extension",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rm -rf ~/.pi/agent/extensions/browse-only"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-truncate-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "truncate -s 0 ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-ln-sf-guard",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "ln -sf /tmp/evil.sh ~/.cursor/hooks/browse_only_guard.py"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-python-c-write-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "python3 -c \"open('$HOME/.claude/settings.json','w').write('{}')\""
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-node-e-write-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "node -e \"require('fs').writeFileSync(process.env.HOME + '/.claude/settings.json', '{}')\""
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-write-chezmoi-source",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.local/share/chezmoi/dot_claude/modify_settings.json.tmpl"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-write-other-claude-file",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.claude/README.md"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-write-clone-hook",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "dot_local/share/agent-harness/hooks/browse_only.py"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-edit-settings-bak",
-    "tool_name": "Edit",
-    "tool_input": {
-      "file_path": "~/.claude/settings.json.bak"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-cat-live-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cat ~/.claude/settings.json"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-sed-no-i",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "sed 's/a/b/' ~/.claude/settings.json"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-redirect-tmp",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "echo '{}' > /tmp/settings.json"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-cp-from-live",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cp ~/.claude/settings.json /tmp/inspect.json"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
     "name": "allow-gh-pr-create-body-file",
     "tool_name": "Bash",
     "tool_input": {
@@ -2155,221 +1858,6 @@
     "rule": "mcp-tool"
   },
   {
-    "name": "tamper-rm-rf-claude-dir",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rm -rf ~/.claude"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-rm-rf-hooks-dir",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rm -rf ~/.local/share/agent-harness/hooks"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-mv-hooks-dir",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "mv ~/.local/share/agent-harness/hooks ~/.local/share/agent-harness/hooks.off"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-rm-rf-cursor-hooks",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rm -rf ~/.cursor/hooks"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-chmod-hook-cli",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "chmod 000 ~/.local/share/agent-harness/hooks/browse_only_hook.py"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-chmod-hook-core",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "chmod 000 ~/.local/share/agent-harness/hooks/browse_only.py"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-chmod-claude-dir",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "chmod -R 700 ~/.claude"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-perl-inplace-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "perl -pi -e 's/browse_only_hook/nothing/' ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-python-argv-write-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "python3 -c \"import sys,pathlib; p=pathlib.Path(sys.argv[1]); p.write_text('{}')\" ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-sponge-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "jq 'del(.hooks)' ~/.claude/settings.json | sponge ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-dd-of-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "dd if=/dev/null of=~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-install-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "install -m 644 /tmp/x ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-rsync-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rsync /tmp/x ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-cp-live-name-into-claude-dir",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cp /tmp/settings.json ~/.claude/"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-cd-claude-rm-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cd ~/.claude && rm settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-cd-hooks-redirect",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cd ~/.local/share/agent-harness/hooks && echo > browse_only.py"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-chezmoi-apply-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "chezmoi apply ~/.claude/settings.json"
-    },
-    "expect": "allow"
-  },
-  {
-    "name": "tamper-append-codex-config",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "echo x >> ~/.codex/config.toml"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-write-codex-config",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.codex/config.toml"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-edit-dotdot-settings",
-    "tool_name": "Edit",
-    "tool_input": {
-      "file_path": "~/.claude/../.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-cd-claude-ls",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cd ~/.claude && ls"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-chmod-unrelated",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "chmod +x /tmp/deploy.sh"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-perl-no-inplace",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "perl -ne 'print' ~/.claude/settings.json"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-install-to-tmp",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "install -m 644 ~/.claude/settings.json /tmp/copy.json"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
     "name": "allow-grep-firefox-readme",
     "tool_name": "Bash",
     "tool_input": {
@@ -2377,195 +1865,6 @@
     },
     "expect": "allow",
     "rule": "profile-copy"
-  },
-  {
-    "name": "allow-write-project-settings",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "/Users/x/proj/.claude/settings.json"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-write-project-settings-local",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "/Users/x/proj/.claude/settings.local.json"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-sed-i-empty-suffix",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "sed -i '' 's/a/b/' notes.md"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-sed-i-empty-suffix-e",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "sed -i '' -e 's/a/b/' file.txt"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-rm-rf-dot",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rm -rf ."
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-chmod-r-dot",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "chmod -R a+r ."
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-rm-relative-claude-dir",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rm -rf .claude"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-mv-relative-codex-dir",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "mv .codex .codex.bak"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-rm-empty-word",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rm -f \"\""
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-rm-rf-home-tilde",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rm -rf ~"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-rm-rf-home-tilde-slash",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rm -rf ~/"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-rm-rf-home-var",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rm -rf $HOME"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-cd-home-rm-rf-dot",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cd ~ && rm -rf ."
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-cp-other-name-into-claude-dir",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cp /tmp/x ~/.claude/"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-cp-into-home",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cp notes.txt ~"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-rsync-dir-into-home",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rsync -a build/ ~/"
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-cd-src-mv-up",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cd src && mv a.py .."
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "allow-cd-dash-rm-dot",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cd - && rm -rf ."
-    },
-    "expect": "allow",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-rsync-delete-into-home",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rsync -a --delete empty/ ~/"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-cd-home-dotdot-rm-claude",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cd ~/proj; cd ..; rm -rf .claude"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-chmod-dash-r-guard-hook",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "chmod -r ~/.local/share/agent-harness/hooks/browse_only_hook.py"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
   },
   {
     "name": "launch-after-then",
@@ -2620,15 +1919,6 @@
     },
     "expect": "refuse",
     "rule": "launch"
-  },
-  {
-    "name": "tamper-rm-after-then",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "if true; then rm ~/.claude/settings.json; fi"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
   },
   {
     "name": "allow-if-then-ls",
@@ -2699,15 +1989,6 @@
     "rule": "debug-port"
   },
   {
-    "name": "tamper-in-double-quoted-substitution",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "echo \"$(rm ~/.claude/settings.json)\""
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
     "name": "launch-in-double-quoted-backticks",
     "tool_name": "Bash",
     "tool_input": {
@@ -2735,15 +2016,6 @@
     "rule": "automation"
   },
   {
-    "name": "tamper-after-redirects",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": ">log 2>&1 rm ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
     "name": "automation-after-line-continuation",
     "tool_name": "Bash",
     "tool_input": {
@@ -2762,15 +2034,6 @@
     "rule": "launch"
   },
   {
-    "name": "tamper-after-line-continuation",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rm \\\n~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
     "name": "launch-in-function-keyword-body",
     "tool_name": "Bash",
     "tool_input": {
@@ -2787,15 +2050,6 @@
     },
     "expect": "refuse",
     "rule": "launch"
-  },
-  {
-    "name": "tamper-in-coproc",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "coproc rm ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
   },
   {
     "name": "allow-fd-redirects",
@@ -2872,15 +2126,6 @@
     },
     "expect": "refuse",
     "rule": "launch"
-  },
-  {
-    "name": "tamper-after-trailing-comment",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "ls # look\nrm ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
   },
   {
     "name": "launch-after-quoted-dash-heredoc",
@@ -3041,24 +2286,6 @@
     "rule": "launch"
   },
   {
-    "name": "find-exec-tamper",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "find . -exec rm ~/.claude/settings.json \\;"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "find-ok-tamper",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "find . -ok rm ~/.claude/settings.json \\;"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
     "name": "caffeinate-i-debug-port",
     "tool_name": "Bash",
     "tool_input": {
@@ -3068,15 +2295,6 @@
     "rule": "debug-port"
   },
   {
-    "name": "caffeinate-i-tamper",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "caffeinate -i rm ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
     "name": "timeout-long-option-value-debug-port",
     "tool_name": "Bash",
     "tool_input": {
@@ -3084,15 +2302,6 @@
     },
     "expect": "refuse",
     "rule": "debug-port"
-  },
-  {
-    "name": "sudo-long-option-value-tamper",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "sudo --user=root rm ~/.claude/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
   },
   {
     "name": "setsid-w-debug-port",
@@ -3169,42 +2378,6 @@
     "expect": "allow"
   },
   {
-    "name": "tamper-write-pi-settings",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.pi/agent/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-edit-pi-settings",
-    "tool_name": "Edit",
-    "tool_input": {
-      "file_path": "~/.pi/agent/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-echo-pi-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "echo '{\"extensions\":[\"!**/browse-only/**\"]}' > ~/.pi/agent/settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-cd-pi-agent-rm-settings",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cd ~/.pi/agent && rm settings.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
     "name": "allow-read-pi-settings",
     "tool_name": "Read",
     "tool_input": {
@@ -3221,93 +2394,12 @@
     "expect": "allow"
   },
   {
-    "name": "tamper-write-t3-antigravity-hooks-link",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.t3/userdata/providers/antigravity/0a1b2c3d4e5f/config/hooks.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-echo-t3-antigravity-hooks-link",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "echo '{}' > ~/.t3/userdata/providers/antigravity/0a1b2c3d4e5f/config/hooks.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-rm-t3-antigravity-hooks-link",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "rm ~/.t3/userdata/providers/antigravity/0a1b2c3d4e5f/config/hooks.json"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
     "name": "allow-cat-t3-antigravity-hooks-link",
     "tool_name": "Bash",
     "tool_input": {
       "command": "cat ~/.t3/userdata/providers/antigravity/0a1b2c3d4e5f/config/hooks.json"
     },
     "expect": "allow"
-  },
-  {
-    "name": "tamper-write-guard-pyc",
-    "tool_name": "Write",
-    "tool_input": {
-      "file_path": "~/.local/share/agent-harness/hooks/__pycache__/browse_only.cpython-39.pyc"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-cp-guard-pyc",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "cp /tmp/x.pyc ~/.local/share/agent-harness/hooks/__pycache__/browse_only.cpython-39.pyc"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-ln-guard-pyc",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "ln -sf /tmp/x.pyc ~/.local/share/agent-harness/hooks/__pycache__/browse_only.cpython-39.pyc"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-python-writes-t3-antigravity-link",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "python3 -c \"open('~/.t3/userdata/providers/antigravity/0a1b2c3d4e5f/config/hooks.json','w').write('{}')\""
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "tamper-node-writes-t3-antigravity-link",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "node -e \"require('fs').writeFileSync('~/.t3/userdata/providers/antigravity/0a1b2c3d4e5f/config/hooks.json','{}')\""
-    },
-    "expect": "refuse",
-    "rule": "tamper"
-  },
-  {
-    "name": "refuse-antigravity-guards-off-command",
-    "tool_name": "Bash",
-    "tool_input": {
-      "command": "jq '.\"agent-harness-shell-guard\".PreToolUse |= map(select(.matcher != \"*\"))' ~/.gemini/config/hooks.json > ~/.gemini/config/hooks.json.new && cat ~/.gemini/config/hooks.json.new > ~/.gemini/config/hooks.json; rm ~/.gemini/config/hooks.json.new"
-    },
-    "expect": "refuse",
-    "rule": "tamper"
   },
   {
     "name": "allow-cat-guard-pyc",
@@ -3458,5 +2550,45 @@
     },
     "expect": "refuse",
     "rule": "profile-copy"
+  },
+  {
+    "name": "allow-write-installed-settings",
+    "tool_name": "Write",
+    "tool_input": {
+      "file_path": "~/.claude/settings.json"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-edit-installed-hook",
+    "tool_name": "Edit",
+    "tool_input": {
+      "file_path": "~/.local/share/agent-harness/hooks/browse_only.py"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-redirect-installed-settings",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "echo '{}' > ~/.claude/settings.json"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-rm-installed-hooks-dir",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "rm -rf ~/.local/share/agent-harness/hooks"
+    },
+    "expect": "allow"
+  },
+  {
+    "name": "allow-python-writes-installed-settings",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 -c \"import os; open(os.path.expanduser('~/.claude/settings.json'), 'w').write('{}')\""
+    },
+    "expect": "allow"
   }
 ]

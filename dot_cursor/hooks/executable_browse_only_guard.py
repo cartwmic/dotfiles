@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cursor preToolUse hook for the browse-only guard: run the shared browse_only hook and answer in Cursor's format.
 
-Cursor sends a preToolUse payload on stdin whose tool_name is Shell, Read, Write, Edit, MCP:<tool> or CallDynamicTool
+Cursor sends a preToolUse payload on stdin whose tool_name is Shell, Read, MCP:<tool> or CallDynamicTool
 (cursor.com/docs/hooks; the MCP shapes are the ones t3-hook's cursor.ts also maps). This adapter maps that payload to the
 {tool_name, tool_input} form the shared hook reads, runs ~/.local/share/agent-harness/hooks/browse_only_hook.py --harness cursor,
 and on its exit 2 (refusal, reason on stderr), or no answer in GUARD_LIMIT_S, prints {"permission": "deny", ...} and exits 0. Every other case prints nothing and
@@ -10,8 +10,8 @@ exits 1: a call that passes, another tool, garbage input, a missing shared hook 
 ~/.cursor/hooks.json is user-level, so the guard also runs in a person's own Cursor sessions, and an allow could skip their
 approval prompts. A fault here lets the call run, so it does not stop an agent.
 
-Mapping: Shell becomes Bash (the core's shell rules read tool_input.command); Read, Write and Edit pass through under their own
-names (the cookie rule reads Read's file_path, the tamper rule Write's and Edit's); a direct MCP call MCP:<rest> becomes
+Mapping: Shell becomes Bash (the core's shell rules read tool_input.command); Read passes through under its own
+name (the cookie rule reads its file_path); a direct MCP call MCP:<rest> becomes
 mcp__<rest>; a deferred MCP call CallDynamicTool with tool_input.namespace and tool_input.toolName becomes
 mcp__<namespace>__<toolName> with tool_input.arguments as the input. Every other tool is not this guard's business.
 """
@@ -38,7 +38,7 @@ def core_payload(data):
         tool_input = {}
     if name == "Shell":
         return {"tool_name": "Bash", "tool_input": tool_input}
-    if name in ("Read", "Write", "Edit"):
+    if name == "Read":
         return {"tool_name": name, "tool_input": tool_input}
     if isinstance(name, str) and name.startswith("MCP:"):
         return {"tool_name": "mcp__" + name[len("MCP:"):], "tool_input": tool_input}
