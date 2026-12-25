@@ -58,31 +58,35 @@ describe("when a message is due", () => {
   });
 
   it("tracks current concurrency after a slowdown or shift (Dec 25 replay: 05:20Z -> 06:58Z) instead of lagging behind a 24h average", () => {
+    const replayNow = Date.parse("2026-12-25T06:58:40.657Z");
+    const claudeReset = "2026-12-26T02:00:00.000Z";
+    const agyReset = "2026-12-26T22:04:19.000Z";
+    const codexReset = "2026-12-26T22:21:07.000Z";
     const reading = t3(
-      account("claudeAgent", [{ used: 84, resetsAt: at(19) }]), // 16 left / 19h = 0.84/h
-      account("antigravity", [{ kind: "session", label: "Session", used: 93, resetsAt: at(1) }, { used: 45.6, resetsAt: at(39) }]), // 54.4 left / 39h = 1.39/h
-      account("codex", [{ used: 87, resetsAt: at(39) }]), // 13 left / 39h = 0.33/h
+      account("claudeAgent", [{ used: 84, resetsAt: claudeReset }], { checkedAt: "2026-12-25T06:58:40.656Z" }),
+      account("antigravity", [{ kind: "session", label: "Session", used: 93, resetsAt: "2026-12-25T08:00:00.000Z" }, { used: 45.63584327697754, resetsAt: agyReset }], { checkedAt: "2026-12-25T06:57:49.446Z" }),
+      account("codex", [{ used: 87, resetsAt: codexReset }], { checkedAt: "2026-12-25T06:58:40.657Z" }),
     );
     const [claude, agy, codex] = reading!.allowances;
     const history: HistoryLine[] = [
-      // Earlier heavy Google & Claude burn, quiet Codex (5h ago)
-      { at: at(-5), account: claude!.key, usedPercent: 70, resetsAt: claude!.resetsAt },
-      { at: at(-5), account: agy!.key, usedPercent: 14, resetsAt: agy!.resetsAt },
-      { at: at(-5), account: codex!.key, usedPercent: 79, resetsAt: codex!.resetsAt },
-      // Concurrency shift 1.6h ago: Google & Claude paused, Codex ramped up
-      { at: at(-1.6), account: claude!.key, usedPercent: 83, resetsAt: claude!.resetsAt },
-      { at: at(-1.6), account: agy!.key, usedPercent: 44.6, resetsAt: agy!.resetsAt },
-      { at: at(-1.6), account: codex!.key, usedPercent: 80, resetsAt: codex!.resetsAt },
+      // Earlier heavy Google & Claude burn, quiet Codex (~3h earlier)
+      { at: "2026-12-25T04:35:22.619Z", account: claude!.key, usedPercent: 81, resetsAt: claudeReset },
+      { at: "2026-12-25T04:07:45.729Z", account: agy!.key, usedPercent: 33.464282751083374, resetsAt: agyReset },
+      { at: "2026-12-25T04:35:22.621Z", account: codex!.key, usedPercent: 79, resetsAt: codexReset },
+      // Concurrency shift (~95.04m Google, ~98.24m Claude & Codex): Google & Claude slowed, Codex ramped up
+      { at: "2026-12-25T05:20:26.093Z", account: claude!.key, usedPercent: 83, resetsAt: claudeReset },
+      { at: "2026-12-25T05:22:47.220Z", account: agy!.key, usedPercent: 44.59874629974365, resetsAt: agyReset },
+      { at: "2026-12-25T05:20:26.094Z", account: codex!.key, usedPercent: 80, resetsAt: codexReset },
     ];
-    const r = run(reading, { history });
+    const r = judge({ now: replayNow, t3: reading, history, marks: {} });
     const byDriver = Object.fromEntries(r.allowances.map((a) => [a.driver, a]));
-    // Exact Dec 25 06:58Z ranking: Google (+0.74) > Claude (+0.23) > 0 > Codex (-3.94), and no stale Google warning.
+    // Exact recorded Dec 25 06:58Z headroom figures: Google +0.74, Claude +0.23, Codex -3.94, and no stale Google warning.
     assert.equal(byDriver.antigravity!.state, "ok");
     assert.equal(byDriver.claudeAgent!.state, "ok");
     assert.equal(byDriver.codex!.state, "low");
-    assert.ok(byDriver.antigravity!.headroomPerHour! > byDriver.claudeAgent!.headroomPerHour!, "Google must outrank Claude");
-    assert.ok(byDriver.claudeAgent!.headroomPerHour! > 0, "Claude must be positive");
-    assert.ok(byDriver.codex!.headroomPerHour! < -3.5, "Codex must be strongly negative");
+    assert.equal(byDriver.antigravity!.headroomPerHour, 0.74);
+    assert.equal(byDriver.claudeAgent!.headroomPerHour, 0.23);
+    assert.equal(byDriver.codex!.headroomPerHour, -3.94);
     assert.equal(byDriver.antigravity!.sessionLeft, 7);
     assert.equal(r.notices.length, 1);
     assert.equal(r.notices[0]!.name, "Codex weekly allowance");

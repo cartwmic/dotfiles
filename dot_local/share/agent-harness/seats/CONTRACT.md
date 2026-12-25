@@ -24,9 +24,13 @@ optional model setting (seeded in `create_seat-models.json`; when absent on
 an existing host, `words_check.py` falls back to `lead`) for the fresh
 reader that compares approval requests against the owner's messages; when
 present it must use `claudeAgent` and is validated by the same rules, and
-`seat-models set words_reader` can create or update it. Each reviewer has a unique
-lowercase name made of letters, digits and dashes. Extra rows from older
-tables are ignored. The singular reviewer key is invalid.
+`seat-models set words_reader` can create or update it. `lead_rotation` is
+an optional array of named candidate models for picking the next lead; each
+entry follows the same name, instance, model and effort rules as a reviewer
+and may carry an optional `tags` array of non-empty strings (for example
+`["hard-build"]`). Each reviewer and lead-rotation entry has a unique
+lowercase name within its list, made of letters, digits and dashes. Extra
+rows from older tables are ignored. The singular reviewer key is invalid.
 
 Each entry has a label, instanceId, model and options. Each option has a
 text id and a text or boolean value. The instance determines the harness
@@ -34,9 +38,11 @@ and its effort option. Claude checks effort against the selected model.
 Codex checks its driver model list and reasoningEffort. Only builder may
 select ordinary Cursor, which takes an empty options array.
 
-- `seat-models show` lists the active seats and configured reviewers.
+- `seat-models show` lists the active seats, configured reviewers and
+  configured lead-rotation models.
 - `seat-models get SEAT [--json]` reads one entry. Use `reviewers.NAME`
-  for a reviewer listed by `show`.
+  for a reviewer or `lead_rotation.NAME` for a lead-rotation entry listed
+  by `show`.
 - `seat-models check` and `loadSeatModels()` in
   `load-seat-models.ts` reject missing or invalid tables. Workflows read
   the table at run time. Both readers use one policy revision per load.

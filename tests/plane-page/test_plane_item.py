@@ -546,11 +546,12 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.run_script("list", "NOPE", "--json").returncode, 1)
         self.assertEqual(self.run_script("list", "WORK-1", "--json").returncode, 2)
         self.assertEqual(self.run_script("list", "WORK", "--state", " ", "--json").returncode, 2)
-        # Log records command, outcome, and item count without titles.
+        # Log records command, outcome, format, count, and keys without titles.
         listed_rows = [r for r in self.rows() if r["command"] == "list" and r["outcome"] == "listed"]
         self.assertEqual(len(listed_rows), 3)
-        self.assertEqual((listed_rows[1]["item"], listed_rows[1]["state"], listed_rows[1]["count"]), ("WORK", "todo", 4))
-        self.assertEqual(listed_rows[2]["count"], 1)
+        self.assertEqual((listed_rows[1]["item"], listed_rows[1]["state"], listed_rows[1]["format"], listed_rows[1]["count"], listed_rows[1]["keys"]),
+                         ("WORK", "todo", "json", 4, ["WORK-1", "WORK-3", "WORK-4", "WORK-5"]))
+        self.assertEqual((listed_rows[2]["format"], listed_rows[2]["count"], listed_rows[2]["keys"]), ("text", 1, ["WORK-2"]))
         self.assertNotIn("secret item title", self.log.read_text())
 
     def test_the_record_survives_the_terminal_per_log_probe(self):
