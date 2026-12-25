@@ -1,4 +1,4 @@
-"""Do failures get rarer?: the first section of the weekly page. No model call. README.md, "Do failures get rarer?", has the definitions.
+"""Do failures get rarer?: the first section of the page. No model call. README.md, "Do failures get rarer?", has the definitions.
 
 section() reads the board (plane-item), the agents' case runs (a log) and GitHub (gh); everything between those reads and the html is pure.
 Refusals are counted by process_week.guardrails(), so a number here is the number in the guardrail tables, with the same "not measured".
@@ -64,7 +64,7 @@ def read_board(key, ask=call, pause=time.sleep, clock=time.monotonic):
             try:
                 return ask(["plane-item", "show", *args])
             except Unread as e:
-                if "answered 429" not in str(e) or not pauses:
+                if "answered 429" not in str(e) or not pauses or clock() > stop:
                     raise
                 pauses -= 1
                 pause(BUSY_SECONDS)
@@ -143,6 +143,8 @@ def tally(f, logs, rails, name, w):
         return pw.cell(gap="not counted yet")
     kind, rule = f.how
     if kind == "seen":
+        if not f.bad and (not f.seen or w[1] <= min(f.seen)):          # nobody had begun to count it: that is no week without it
+            return pw.cell(gap="not counted yet")
         n = sum(pw.inside(t, w) for t in f.seen)
         note = "%d of its comments or lines could not be read" % f.bad if f.bad else ""
         return pw.cell(gap="nothing found, but " + note) if note and not n else pw.cell(n, note=note)
@@ -158,25 +160,30 @@ def taken(f):
 
 
 def in_work(f, this, before, now):
-    """-> (a sentence for the Coordinator, who decides, and the two counts if plane-item may finish it). It may when its case was named when it was given out or later, at least a week ago, and
+    """-> (a sentence for the Coordinator, who decides; the two counts if plane-item may finish it; its step, or "?" when the item could not be read). It may when its case was named when it was given out or later, at least a week ago, and
     it happened less often this week than in the week before it was given out. A failure that was quiet in both weeks stays open: nothing shows that it is repaired."""
     name = "“%s” (%s%s)" % (f.title, f.key, ", high harm" if f.harm else "")
     if f.bad is None:
-        return name + " is in work, and its item could not be read.", None
+        return name + " is in work, and its item could not be read.", None, "?"
+    if f.bad and not (f.given and f.case and f.case >= f.given):       # the line that seems to be missing can stand in what could not be read
+        return name + " is in work. %d of its comments or lines could not be read." % f.bad, None, "?"
     if not f.given:
-        return name + " is in work, and no “Given to:” line says since when.", None
+        return name + " is in work, and no “Given to:” line says since when.", None, "no date"
     n, was = this["value"], before["value"]
-    free = f.case and f.case >= f.given and n is not None and now - f.case >= pw.WEEK and was is not None and n < was
+    live = f.case and f.case >= f.given
+    waited = live and now - f.case >= pw.WEEK
+    free = waited and n is not None and was is not None and n < was
+    step = "no case" if not live else "live" if not waited else "not measured" if n is None else "no week to compare" if was is None else "can be finished" if free else "not rarer"
     said = "%s was given out on %s: %s in the week before, %s this week. %s." % (
-        name, pw.day(f.given), *("not measured" if x is None else times(x) for x in (was, n)), "It can be finished" if free else "It cannot be finished yet" + ("" if f.case and f.case >= f.given else ": no “Has a case:” line since then"))
-    return said, [was, n] if free else None
+        name, pw.day(f.given), *("not measured" if x is None else times(x) for x in (was, n)), "It can be finished" if free else "It cannot be finished yet" + ("; the next repair can start" if live else ": no “Has a case:” line since then"))
+    return said, [was, n] if free else None, step
 
 
 def board(items, logs, wins, now):
     """items: as read_board() gives them."""
     failures = [pick_failure(*item) for item in items]
     # Cancelling closes no counted failure: it stands here as one that nobody has.
-    failures = [f if f.group != "cancelled" else f._replace(group="unstarted") for f in failures if f.group != "cancelled" or f.how]
+    failures = [f if f.group != "cancelled" else f._replace(group="unstarted") for f in failures if f.group != "cancelled" or f.how or f.bad is None]
     since = {f.done: (max(f.done, wins["this"][0]), now + timedelta(seconds=1)) for f in failures if f.done and f.group == "completed"}
     windows = {**wins, **{("given", f.given): (f.given - pw.WEEK, f.given) for f in failures if f.given}, **{("done", t): w for t, w in since.items()}, **{("before", t): (t - pw.WEEK, t) for t in since}}
     kinds = {id(logs["guard"]): "guard", id(logs["models"]): "agent-check"}
@@ -191,11 +198,13 @@ def board(items, logs, wins, now):
     most = [r for r in ranked if count(r[1]) == max(count(c) for _, c in ranked)]          # the first of the list can be a rare one with high harm: it does not hide the most frequent one
     stuck = next((r for r in (*most, *ranked[:1]) if 0 < count(r[1], "last") <= count(r[1])), None)
     work = {f.key: in_work(f, cells["this"], tally(f, logs, rails, ("given", f.given), (f.given - pw.WEEK, f.given)) if f.given else None, now) for f, cells in ranked if taken(f)}
-    first = next(((f, count(cells)) for f, cells in ranked if count(cells) and not taken(f)), None)
+    unread = any(f.bad is None for f in failures)      # then another one could be the first: nobody is sent to a substitute
+    first = None if unread else next(((f, count(cells)) for f, cells in ranked if count(cells) and not taken(f)), None)
     return {"ranked": ranked, "back": back, "undated": [f.title for f, c in rows if f.group == "completed" and not f.done and count(c)], "stuck": stuck, "most": stuck in most,
-            "todo": [said for said, _ in work.values()] + (["The first that nobody has: “%s” (%s), %s this week%s." % (first[0].title, first[0].key, times(first[1]), ", high harm" if first[0].harm else "")] if first else []),
+            "todo": [said for said, _, _ in work.values()] + (["The first that nobody has: “%s” (%s), %s this week%s." % (first[0].title, first[0].key, times(first[1]), ", high harm" if first[0].harm else "")] if first else []),
             "finished": sorted((r for r in rows if r[0].group == "completed" and r[0] not in open_again), key=lambda r: (-count(r[1]), -count(r[1], "last"), r[0].title)),
-            "fell": {key: counts for key, (_, counts) in work.items() if counts},
+            "state": {**{key: step for key, (_, _, step) in work.items()}, "nobody has": "?" if unread else first[0].key if first else None},
+            "fell": {key: counts for key, (_, counts, _) in work.items() if counts},
             "returned": [f.title for f in open_again if f.case],
             "unknown": [f.title for f, cells in rows if f.group == "completed" and f.case and cells["this"]["gap"] and f.bad is not None] + [f.title for f in failures if f.bad is None], "bad": sum(f.bad or 0 for f in failures)}
 
@@ -348,7 +357,7 @@ def render(b, why, a, added, since):
                 "<tr><td><strong>%s</strong>%s</td><td>%s</td><td>%s</td></tr>" % (h(f.title), '<br><span class="small">%s</span>' % note if note else "", show(c["this"]), show(c["last"]))
                 for rows, finished in ((b["ranked"], False), (b["finished"], True)) for f, c in rows for note in ["finished" if finished else "high harm" if f.harm else ""]))
             out.append('<p class="small">Those that happened this week come first: high harm, then the most frequent.</p>')
-            out += ["<p>%s</p>" % h(x) for x in b["todo"] or ["Nothing to repair: no open failure happened this week, and no finished one came back." if all(not c["this"]["gap"] for _, c in b["ranked"]) else "Nothing to give out: no failure that could be counted happened this week."]]
+            out += ["<p>%s</p>" % h(x) for x in b["todo"] or ["An item could not be read, so this page does not say which failure comes next." if b["state"]["nobody has"] == "?" else "Nothing to repair: no open failure happened this week, and no finished one came back." if all(not c["this"]["gap"] for _, c in b["ranked"]) else "Nothing to give out: no failure that could be counted happened this week."]]
         else:
             out.append("<p>No open failure is on the board.</p>")
         out += ["<p>“%s” came back: %s this week after it was finished on %s.</p>" % (h(f.title), times(c["value"]), pw.day(f.done)) for f, c in b["back"]]
@@ -398,4 +407,4 @@ def section(key, where, logs, wins, now):
     added, since, fault = added_tests(logs["land"], now)
     lines = first_lines(b, a)
     return lines, render(b, why, a, added, since), {"failures": {"board": "read" if b else "not read" if key else "not set up", "open": len(b["ranked"]) if b else None, "came_back": len(b["returned"]) if b else None,
-                                                                 "agent_changes": a["changes"], "added_tests": added["value"], "first_lines": lines, "todo": b["todo"] if b else [], "fell": b["fell"] if b else {}, "agents": a["table"], "faults": [*faults, *filter(None, [fault])]}}
+                                                                 "agent_changes": a["changes"], "added_tests": added["value"], "first_lines": lines, "todo": b["todo"] if b else [], "state": b["state"] if b else None, "fell": b["fell"] if b else {}, "agents": a["table"], "faults": [*faults, *filter(None, [fault])]}}

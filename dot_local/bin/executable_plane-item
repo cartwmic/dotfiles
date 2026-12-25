@@ -18,7 +18,7 @@ does it. `--parent` is the goal it belongs to, an item of the same project. It p
 A merge finishes nothing: `land` comments on the item and leaves it In Progress. An item is done when the owner has what they asked for. So a move to a state of the group `completed` is refused
 (exit 1) while a part of it, at any depth, is not completed or cancelled; without `--owner-has`, one text on what the owner now has, checked against their words, which becomes a comment; and while an approved or merged
 request of the item has no final report (`change closeout`). An approved request that was replaced later is closed by a closeout that says so. A counted failure (a comment `Counted by:`) is also
-refused until the newest Monday page has seen it fall since its case (mistakes-report/README.md). The owner alone can finish one without that: `--signed-off` takes their words and the id of their message, which become a line of the comment. Cancelled needs none of this.
+refused until the newest page "Failures that repeat" has seen it fall since its case (mistakes-report/README.md). The owner alone can finish one without that: `--signed-off` takes their words and the id of their message, which become a line of the comment. Cancelled needs none of this.
 
 `show` prints one JSON object, `{"key", "title", "text", "state", "group", "parent", "children", "comments": [{"id", "created_at", "text"}]}`, the item's own text with its "Finished when", the parent (or null) and each child as `{"key", "title", "state", "group"}`, comments oldest first and read page by page (`--no-comments` skips them;
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
@@ -127,7 +127,7 @@ class Plane:
         except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
             raise Failure("%s %s could not be reached: %s" % (method, path, getattr(exc, "reason", exc)))
         try:
-            return json.loads(raw)
+            return json.loads(raw) if raw else {}          # a deletion answers with nothing
         except ValueError:
             raise Failure("%s %s did not answer JSON" % (method, path))
 
@@ -191,7 +191,10 @@ class Plane:
         return self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/" % (quote(self.workspace), quote(project_id)), fields)
 
     def add_comment(self, project_id, item_id, comment_html):
-        self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"comment_html": comment_html})
+        return self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"comment_html": comment_html})
+
+    def delete_comment(self, project_id, item_id, comment_id):
+        self.call("DELETE", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/%s/" % tuple(quote(part) for part in (self.workspace, project_id, item_id, comment_id)))
 
     def set_state(self, project_id, item_id, state_id):
         self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (quote(self.workspace), quote(project_id), quote(item_id)), {"state": state_id})
@@ -266,7 +269,7 @@ SIGNED = "Closed by the owner:"
 
 
 def measured_fall(item_ref, comments):
-    """"" for an ordinary item. A failure that is counted (the comment `Counted by:`) is done when the newest published Monday report found that it may be: `fell` in its run record.
+    """"" for an ordinary item. A failure that is counted (the comment `Counted by:`) is done when the newest published page found that it may be: `fell` in its run record.
     -> a line with this week's count, against which the report later sees whether it came back. docs: mistakes-report/README.md."""
     if not any(line.strip().startswith("Counted by:") for c in comments for line in plain_text(c.get("comment_html")).splitlines()):
         return ""
@@ -275,7 +278,7 @@ def measured_fall(item_ref, comments):
     counts = ((published[-1].get("failures") or {}).get("fell") or {} if published else {}).get(item_ref.upper())
     begun = max((str(c.get("created_at") or "") for c in comments for line in plain_text(c.get("comment_html")).splitlines() if line.strip().startswith(("Given to:", "Has a case:", FINISHED))), default="")
     if not counts or begun[:19] > str(published[-1].get("at"))[:19]:            # both are UTC. A page from before it was last given out or finished measured an earlier repair
-        raise Failure("%s is not done: it is a failure that is counted, and the newest Monday page does not say that it can be finished. It needs a `Given to:` line, a `Has a case: NAME` line that is not older than the newest `Given to:` and at least a week old, "
+        raise Failure("%s is not done: it is a failure that is counted, and the newest page of repeated failures does not say that it can be finished. It needs a `Given to:` line, a `Has a case: NAME` line that is not older than the newest `Given to:` and at least a week old, "
                       "and a lower count than in the week before it was given out. Otherwise it stays open, or the owner says that it may be finished: --signed-off with their words and the id of their message" % item_ref, "a counted failure that has not fallen")
     return "Happened %d times in the week it was finished." % (counts[1] or 0)
 
@@ -292,6 +295,20 @@ def check_finished(item_ref, parts, owner_has):
             item_ref, "; ".join("change closeout %s (%s)" % (file, repo) for repo, file in owed)), "no final report: %s" % ", ".join(file.stem for _, file in owed))
     if not (owner_has or "").strip():
         raise Failure("%s is not done until you say what the owner now has. Read their words in the item, check them against what is there, and add --owner-has TEXT" % item_ref, "no --owner-has")
+
+
+def really_moved(plane, project_id, item, state_id, comment_id):
+    """After an error, which can also be a lost answer: whether the item is finished all the same. If it is not, nothing may say so, because a second try would take the comment for an earlier finish."""
+    for pause in (0, 60):           # Plane answers 60 requests a minute
+        time.sleep(pause)
+        try:
+            if plane.item(project_id, item["sequence_id"]).get("state") == state_id:
+                return True
+            plane.delete_comment(project_id, item["id"], comment_id)
+            return False
+        except Failure:
+            pass
+    return False
 
 
 def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_off=None):
@@ -314,8 +331,12 @@ def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_o
     if done:
         check_finished(item_ref, parts, owner_has)
         proof = SIGNED + " " + signed_off.strip() if signed_off else measured_fall(item_ref, plane.comments(project_id, item["id"]))
-        plane.add_comment(project_id, item["id"], comment_to_html("\n".join(filter(None, [FINISHED + " " + owner_has.strip(), proof]))))
-    plane.set_state(project_id, item["id"], state["id"])
+        said = plane.add_comment(project_id, item["id"], comment_to_html("\n".join(filter(None, [FINISHED + " " + owner_has.strip(), proof]))))
+    try:
+        plane.set_state(project_id, item["id"], state["id"])
+    except Failure:
+        if not (done and really_moved(plane, project_id, item, state["id"], said["id"])):
+            raise
     return "moved"
 
 
