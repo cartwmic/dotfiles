@@ -50,7 +50,7 @@ class AppliedHome(unittest.TestCase):
             chezmoi(tmp, home, dict(data_for("personal"), profile="personal"), "apply", "--exclude=scripts,externals")
             self.assertEqual([n for n in RETIRED if (home / n).exists()], [])
             self.assertEqual([n for n in LOGS if (home / n).read_text() == "x"], list(LOGS))
-            for name in ("browse_only_hook.py", "refuse_pattern_kill.py", "caller_limits.py"):
+            for name in ("refuse_pattern_kill.py", "caller_limits.py"):
                 self.assertTrue((home / HOOKS / name).is_file(), name)
 
     def test_every_profile_removes_them_the_work_computer_too(self):

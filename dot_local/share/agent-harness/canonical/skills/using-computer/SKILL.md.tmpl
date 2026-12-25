@@ -21,7 +21,7 @@ On a Mac, `agent-desktop` has no `save` or `restore`. Keep Chrome in the backgro
 {{- end }}
 
 ## Which tool
-Drive only Michael's daily browser, through Browse, and only with these tools. There is no debug port and no separate agent browser. Never start another browser or browser tool.
+Drive only Michael's daily browser, through Browse, and only with these tools. There is no debug port and no separate agent browser. Never start another browser or browser tool. Do not use T3's `preview_*` tools (only exception: `python3 ~/.local/share/agent-harness/canonical/skills/running-a-design-trial/scripts/shoot.py PAGE.html --out DIR` for trusted, self-contained local HTML drafts).
 - Browser tool: Browse, the `browse` MCP server; load the `using-browse` skill.
 - Downloads: `agent-download`.
 - Outside the page (a dialog, a prompt, a screenshot): `agent-desktop` (docs/agent-desktop.md). Use screen input only when the page needs it. `agent-desktop shot` needs no focus, so prefer it to anything that moves focus.

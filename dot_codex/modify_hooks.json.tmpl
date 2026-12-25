@@ -8,15 +8,16 @@
 # REPLACES the group holding a previous text in place with the new one - same position, so the other groups keep their positions and their
 # trust - instead of appending a second one (extra previous groups are dropped, so ours is never duplicated). Codex skips the changed hook
 # until it is trusted again; codex_trust_hooks.py (run_after_90_codex_hook_trust.sh.tmpl) grants that for the new command. Previous texts so
-# far: the pattern-kill-only command of 5fe97327 (refuse_pattern_kill.py alone), then three browse-only commands of this change (python3 and cat looked up on PATH; no compiled-copy guard).
+# far: the pattern-kill-only command of 5fe97327 (refuse_pattern_kill.py alone), plus five retired combined guard commands that also ran the
+# removed browse-only hook.
 #   no file or an empty one     a new document holding only our group
 #   a previous command present  that group is replaced in place with the new one; the other groups keep position and trust
 #   ours already present        the input, byte for byte
 #   our command, other settings our handler is replaced where it is (a changed timeout, for example); Codex then wants it trusted again, as for a new command
 #   otherwise                   our group is APPENDED (never inserted, so the groups the owner trusted keep their positions and their trust)
 #   not a JSON object, no jq    the input unchanged and a warning: the guard is then not installed, and codex_trust_hooks.py says so
-# Each handler carries `onFailure: "block"`: without it Codex runs the call when the timeout runs out. Each timeout is longer than the limits of the checks inside it: the
-# guard runs two, one after the other (agent-harness README, "When a check runs out of time").
+# Each handler carries `onFailure: "block"`: without it Codex runs the call when the timeout runs out. Each timeout is longer than the limit
+# of the check inside it (agent-harness README, "When a check runs out of time").
 # Codex keeps the trust of a hook in ~/.codex/config.toml (see modify_private_config.toml.tmpl); codex_trust_hooks.py grants it.
 set -eu
 {{- if eq .profile "personal" }}

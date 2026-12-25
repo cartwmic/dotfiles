@@ -32,7 +32,6 @@ KEPT_PERSONAL_EXTENSIONS = (
     ".pi/agent/extensions/agent-check/index.ts",
     ".pi/agent/extensions/auto-compact/index.ts",
     ".pi/agent/extensions/bash-default-timeout/index.ts",
-    ".pi/agent/extensions/browse-only/index.ts",
     ".pi/agent/extensions/claude-compat-guard/index.ts",
     ".pi/agent/extensions/coordinator-helper-gate/index.ts",
     ".pi/agent/extensions/hindsight/index.ts",

@@ -1,6 +1,6 @@
 """What happens when a check on an agent's tool call runs out of time: the call is refused, in the same words everywhere, and one line goes to the guard log.
 
-The three checks (refuse_pattern_kill.py, browse_only_hook.py, shartifact_vouch_gate.py) call `arm` before anything else. The adapters that run a check for another
+The checks (refuse_pattern_kill.py, shartifact_vouch_gate.py, caller_limits.py, t3_text_gate.py) call `arm` before anything else. The adapters that run a check for another
 harness (Cursor, Antigravity, vouch_adapter.py) have a longer limit of their own, for a check that is slow to start, and call `expired` when it runs out. Pi's
 extensions say and log the same in refuse-pattern-kill/timed-out.ts. Limits, inner to outer: agent-harness README, "When a check runs out of time".
 

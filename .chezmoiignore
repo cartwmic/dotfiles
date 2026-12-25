@@ -24,7 +24,6 @@
 .local/share/agent-harness/hooks/__pycache__/**
 .pi/agent/extensions/axon-playbook/*.test.*
 .pi/agent/extensions/agent-check/*.test.*
-.pi/agent/extensions/browse-only/*.test.*
 .pi/agent/extensions/shartifact-vouch/*.test.*
 .pi/agent/extensions/t3-text-gate/*.test.*
 .pi/agent/extensions/role-reminder/*.test.*
@@ -558,7 +557,7 @@ Library/**
 .gemini
 .gemini/**
 .local/share/agent-harness/hooks/antigravity_guard.py
-.local/share/agent-harness/hooks/browse_only_antigravity.py
+.local/share/agent-harness/hooks/antigravity_payload.py
 .local/share/agent-harness/hooks/antigravity_agent_check.py
 .local/share/agent-harness/canonical/mcp/antigravity-exclude.txt
 .local/user_scripts/antigravity_bridge.py
