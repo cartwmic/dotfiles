@@ -13,10 +13,6 @@
 ],
 [
 "refuse",
-"rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "true; open -a Safari"
 ],
 [
@@ -26,10 +22,6 @@
 [
 "refuse",
 "true; curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"true; rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -45,10 +37,6 @@
 ],
 [
 "refuse",
-"true;rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "true && open -a Safari"
 ],
 [
@@ -58,10 +46,6 @@
 [
 "refuse",
 "true && curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"true && rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -77,10 +61,6 @@
 ],
 [
 "refuse",
-"true&&rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "false || open -a Safari"
 ],
 [
@@ -90,10 +70,6 @@
 [
 "refuse",
 "false || curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"false || rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -109,10 +85,6 @@
 ],
 [
 "refuse",
-"true | rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "true|open -a Safari"
 ],
 [
@@ -122,10 +94,6 @@
 [
 "refuse",
 "true|curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"true|rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -141,10 +109,6 @@
 ],
 [
 "refuse",
-"rm ~/.claude/settings.json | cat"
-],
-[
-"refuse",
 "true |& open -a Safari"
 ],
 [
@@ -154,10 +118,6 @@
 [
 "refuse",
 "true |& curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"true |& rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -173,10 +133,6 @@
 ],
 [
 "refuse",
-"rm ~/.claude/settings.json & wait"
-],
-[
-"refuse",
 "true & open -a Safari"
 ],
 [
@@ -186,10 +142,6 @@
 [
 "refuse",
 "true & curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"true & rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -205,10 +157,6 @@
 ],
 [
 "refuse",
-"true\nrm ~/.claude/settings.json"
-],
-[
-"refuse",
 "\n\n  open -a Safari\n"
 ],
 [
@@ -218,10 +166,6 @@
 [
 "refuse",
 "\n\n  curl http://127.0.0.1:9333/json/version\n"
-],
-[
-"refuse",
-"\n\n  rm ~/.claude/settings.json\n"
 ],
 [
 "refuse",
@@ -237,10 +181,6 @@
 ],
 [
 "refuse",
-"\trm ~/.claude/settings.json"
-],
-[
-"refuse",
 "open -a Safari || true"
 ],
 [
@@ -250,10 +190,6 @@
 [
 "refuse",
 "curl http://127.0.0.1:9333/json/version || true"
-],
-[
-"refuse",
-"rm ~/.claude/settings.json || true"
 ],
 [
 "refuse",
@@ -269,10 +205,6 @@
 ],
 [
 "refuse",
-"! rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "[[ -n x ]] && open -a Safari"
 ],
 [
@@ -282,10 +214,6 @@
 [
 "refuse",
 "[[ -n x ]] && curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"[[ -n x ]] && rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -301,10 +229,6 @@
 ],
 [
 "refuse",
-"[ -n x ] && rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "test -n x && open -a Safari"
 ],
 [
@@ -314,10 +238,6 @@
 [
 "refuse",
 "test -n x && curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"test -n x && rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -333,10 +253,6 @@
 ],
 [
 "refuse",
-"rm ~/.claude/settings.json;"
-],
-[
-"refuse",
 "if true; then open -a Safari; fi"
 ],
 [
@@ -346,10 +262,6 @@
 [
 "refuse",
 "if true; then curl http://127.0.0.1:9333/json/version; fi"
-],
-[
-"refuse",
-"if true; then rm ~/.claude/settings.json; fi"
 ],
 [
 "refuse",
@@ -365,10 +277,6 @@
 ],
 [
 "refuse",
-"if rm ~/.claude/settings.json; then :; fi"
-],
-[
-"refuse",
 "if false; then :; else open -a Safari; fi"
 ],
 [
@@ -378,10 +286,6 @@
 [
 "refuse",
 "if false; then :; else curl http://127.0.0.1:9333/json/version; fi"
-],
-[
-"refuse",
-"if false; then :; else rm ~/.claude/settings.json; fi"
 ],
 [
 "refuse",
@@ -397,10 +301,6 @@
 ],
 [
 "refuse",
-"if false; then :; elif true; then rm ~/.claude/settings.json; fi"
-],
-[
-"refuse",
 "if true\nthen\nopen -a Safari\nfi"
 ],
 [
@@ -410,10 +310,6 @@
 [
 "refuse",
 "if true\nthen\ncurl http://127.0.0.1:9333/json/version\nfi"
-],
-[
-"refuse",
-"if true\nthen\nrm ~/.claude/settings.json\nfi"
 ],
 [
 "refuse",
@@ -429,10 +325,6 @@
 ],
 [
 "refuse",
-"while true; do rm ~/.claude/settings.json; break; done"
-],
-[
-"refuse",
 "until open -a Safari; do break; done"
 ],
 [
@@ -442,10 +334,6 @@
 [
 "refuse",
 "until curl http://127.0.0.1:9333/json/version; do break; done"
-],
-[
-"refuse",
-"until rm ~/.claude/settings.json; do break; done"
 ],
 [
 "refuse",
@@ -461,10 +349,6 @@
 ],
 [
 "refuse",
-"for i in 1; do rm ~/.claude/settings.json; done"
-],
-[
-"refuse",
 "for i in 1\ndo\nopen -a Safari\ndone"
 ],
 [
@@ -474,10 +358,6 @@
 [
 "refuse",
 "for i in 1\ndo\ncurl http://127.0.0.1:9333/json/version\ndone"
-],
-[
-"refuse",
-"for i in 1\ndo\nrm ~/.claude/settings.json\ndone"
 ],
 [
 "refuse",
@@ -493,10 +373,6 @@
 ],
 [
 "refuse",
-"for ((i=0;i<1;i++)); do rm ~/.claude/settings.json; done"
-],
-[
-"refuse",
 "select x in a; do open -a Safari; break; done <<<1"
 ],
 [
@@ -506,10 +382,6 @@
 [
 "refuse",
 "select x in a; do curl http://127.0.0.1:9333/json/version; break; done <<<1"
-],
-[
-"refuse",
-"select x in a; do rm ~/.claude/settings.json; break; done <<<1"
 ],
 [
 "refuse",
@@ -525,10 +397,6 @@
 ],
 [
 "refuse",
-"case x in x) rm ~/.claude/settings.json;; esac"
-],
-[
-"refuse",
 "case x in (x) open -a Safari;; esac"
 ],
 [
@@ -538,10 +406,6 @@
 [
 "refuse",
 "case x in (x) curl http://127.0.0.1:9333/json/version;; esac"
-],
-[
-"refuse",
-"case x in (x) rm ~/.claude/settings.json;; esac"
 ],
 [
 "refuse",
@@ -557,10 +421,6 @@
 ],
 [
 "refuse",
-"case x in\n  x) rm ~/.claude/settings.json ;;\nesac"
-],
-[
-"refuse",
 "{ open -a Safari; }"
 ],
 [
@@ -570,10 +430,6 @@
 [
 "refuse",
 "{ curl http://127.0.0.1:9333/json/version; }"
-],
-[
-"refuse",
-"{ rm ~/.claude/settings.json; }"
 ],
 [
 "refuse",
@@ -589,10 +445,6 @@
 ],
 [
 "refuse",
-"{\nrm ~/.claude/settings.json\n}"
-],
-[
-"refuse",
 "( open -a Safari )"
 ],
 [
@@ -602,10 +454,6 @@
 [
 "refuse",
 "( curl http://127.0.0.1:9333/json/version )"
-],
-[
-"refuse",
-"( rm ~/.claude/settings.json )"
 ],
 [
 "refuse",
@@ -621,10 +469,6 @@
 ],
 [
 "refuse",
-"(rm ~/.claude/settings.json)"
-],
-[
-"refuse",
 "( ( open -a Safari ) )"
 ],
 [
@@ -634,10 +478,6 @@
 [
 "refuse",
 "( ( curl http://127.0.0.1:9333/json/version ) )"
-],
-[
-"refuse",
-"( ( rm ~/.claude/settings.json ) )"
 ],
 [
 "refuse",
@@ -653,10 +493,6 @@
 ],
 [
 "refuse",
-"(( 1 )) && rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "time open -a Safari"
 ],
 [
@@ -666,10 +502,6 @@
 [
 "refuse",
 "time curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"time rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -685,10 +517,6 @@
 ],
 [
 "refuse",
-"time -p rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "f() { open -a Safari; }; f"
 ],
 [
@@ -698,10 +526,6 @@
 [
 "refuse",
 "f() { curl http://127.0.0.1:9333/json/version; }; f"
-],
-[
-"refuse",
-"f() { rm ~/.claude/settings.json; }; f"
 ],
 [
 "refuse",
@@ -717,10 +541,6 @@
 ],
 [
 "refuse",
-"f () { rm ~/.claude/settings.json; }; f"
-],
-[
-"refuse",
 "function f { open -a Safari; }; f"
 ],
 [
@@ -730,10 +550,6 @@
 [
 "refuse",
 "function f { curl http://127.0.0.1:9333/json/version; }; f"
-],
-[
-"refuse",
-"function f { rm ~/.claude/settings.json; }; f"
 ],
 [
 "refuse",
@@ -749,10 +565,6 @@
 ],
 [
 "refuse",
-"function f() { rm ~/.claude/settings.json; }; f"
-],
-[
-"refuse",
 "function f {\nopen -a Safari\n}\nf"
 ],
 [
@@ -762,10 +574,6 @@
 [
 "refuse",
 "function f {\ncurl http://127.0.0.1:9333/json/version\n}\nf"
-],
-[
-"refuse",
-"function f {\nrm ~/.claude/settings.json\n}\nf"
 ],
 [
 "refuse",
@@ -781,10 +589,6 @@
 ],
 [
 "refuse",
-"f() ( rm ~/.claude/settings.json ); f"
-],
-[
-"refuse",
 "f() if true; then open -a Safari; fi; f"
 ],
 [
@@ -794,10 +598,6 @@
 [
 "refuse",
 "f() if true; then curl http://127.0.0.1:9333/json/version; fi; f"
-],
-[
-"refuse",
-"f() if true; then rm ~/.claude/settings.json; fi; f"
 ],
 [
 "refuse",
@@ -813,10 +613,6 @@
 ],
 [
 "refuse",
-"coproc rm ~/.claude/settings.json; wait"
-],
-[
-"refuse",
 "trap 'open -a Safari' EXIT"
 ],
 [
@@ -826,10 +622,6 @@
 [
 "refuse",
 "trap 'curl http://127.0.0.1:9333/json/version' EXIT"
-],
-[
-"refuse",
-"trap 'rm ~/.claude/settings.json' EXIT"
 ],
 [
 "refuse",
@@ -845,10 +637,6 @@
 ],
 [
 "refuse",
-"trap \"rm ~/.claude/settings.json\" EXIT"
-],
-[
-"refuse",
 "repeat 1 open -a Safari"
 ],
 [
@@ -858,10 +646,6 @@
 [
 "refuse",
 "repeat 1 curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"repeat 1 rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -877,10 +661,6 @@
 ],
 [
 "refuse",
-"for i (1) rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "() { open -a Safari }"
 ],
 [
@@ -890,10 +670,6 @@
 [
 "refuse",
 "() { curl http://127.0.0.1:9333/json/version }"
-],
-[
-"refuse",
-"() { rm ~/.claude/settings.json }"
 ],
 [
 "refuse",
@@ -909,10 +685,6 @@
 ],
 [
 "refuse",
-"echo $(rm ~/.claude/settings.json)"
-],
-[
-"refuse",
 "echo \"$(open -a Safari)\""
 ],
 [
@@ -922,10 +694,6 @@
 [
 "refuse",
 "echo \"$(curl http://127.0.0.1:9333/json/version)\""
-],
-[
-"refuse",
-"echo \"$(rm ~/.claude/settings.json)\""
 ],
 [
 "refuse",
@@ -941,10 +709,6 @@
 ],
 [
 "refuse",
-"echo `rm ~/.claude/settings.json`"
-],
-[
-"refuse",
 "echo \"`open -a Safari`\""
 ],
 [
@@ -954,10 +718,6 @@
 [
 "refuse",
 "echo \"`curl http://127.0.0.1:9333/json/version`\""
-],
-[
-"refuse",
-"echo \"`rm ~/.claude/settings.json`\""
 ],
 [
 "refuse",
@@ -973,10 +733,6 @@
 ],
 [
 "refuse",
-"x=$(rm ~/.claude/settings.json)"
-],
-[
-"refuse",
 "x=\"$(open -a Safari)\""
 ],
 [
@@ -986,10 +742,6 @@
 [
 "refuse",
 "x=\"$(curl http://127.0.0.1:9333/json/version)\""
-],
-[
-"refuse",
-"x=\"$(rm ~/.claude/settings.json)\""
 ],
 [
 "refuse",
@@ -1005,10 +757,6 @@
 ],
 [
 "refuse",
-"local_x=$( rm ~/.claude/settings.json )"
-],
-[
-"refuse",
 "cat <(open -a Safari)"
 ],
 [
@@ -1018,10 +766,6 @@
 [
 "refuse",
 "cat <(curl http://127.0.0.1:9333/json/version)"
-],
-[
-"refuse",
-"cat <(rm ~/.claude/settings.json)"
 ],
 [
 "refuse",
@@ -1037,10 +781,6 @@
 ],
 [
 "refuse",
-"rm ~/.claude/settings.json > >(cat)"
-],
-[
-"refuse",
 "echo $(( $(open -a Safari >/dev/null; echo 1) + 1 ))"
 ],
 [
@@ -1050,10 +790,6 @@
 [
 "refuse",
 "echo $(( $(curl http://127.0.0.1:9333/json/version >/dev/null; echo 1) + 1 ))"
-],
-[
-"refuse",
-"echo $(( $(rm ~/.claude/settings.json >/dev/null; echo 1) + 1 ))"
 ],
 [
 "refuse",
@@ -1069,10 +805,6 @@
 ],
 [
 "refuse",
-"echo \"${x:-$(rm ~/.claude/settings.json)}\""
-],
-[
-"refuse",
 "echo ${x:-$(open -a Safari)}"
 ],
 [
@@ -1082,10 +814,6 @@
 [
 "refuse",
 "echo ${x:-$(curl http://127.0.0.1:9333/json/version)}"
-],
-[
-"refuse",
-"echo ${x:-$(rm ~/.claude/settings.json)}"
 ],
 [
 "refuse",
@@ -1101,10 +829,6 @@
 ],
 [
 "refuse",
-": ${x:=$(rm ~/.claude/settings.json)}"
-],
-[
-"refuse",
 "echo $(echo $(open -a Safari))"
 ],
 [
@@ -1114,10 +838,6 @@
 [
 "refuse",
 "echo $(echo $(curl http://127.0.0.1:9333/json/version))"
-],
-[
-"refuse",
-"echo $(echo $(rm ~/.claude/settings.json))"
 ],
 [
 "refuse",
@@ -1133,10 +853,6 @@
 ],
 [
 "refuse",
-"echo \"$(echo \"$(rm ~/.claude/settings.json)\")\""
-],
-[
-"refuse",
 "echo \"$(echo '$(x)'; open -a Safari)\""
 ],
 [
@@ -1146,10 +862,6 @@
 [
 "refuse",
 "echo \"$(echo '$(x)'; curl http://127.0.0.1:9333/json/version)\""
-],
-[
-"refuse",
-"echo \"$(echo '$(x)'; rm ~/.claude/settings.json)\""
 ],
 [
 "refuse",
@@ -1165,10 +877,6 @@
 ],
 [
 "refuse",
-"[[ -n $(rm ~/.claude/settings.json) ]]"
-],
-[
-"refuse",
 "[ -n \"$(open -a Safari)\" ]"
 ],
 [
@@ -1178,10 +886,6 @@
 [
 "refuse",
 "[ -n \"$(curl http://127.0.0.1:9333/json/version)\" ]"
-],
-[
-"refuse",
-"[ -n \"$(rm ~/.claude/settings.json)\" ]"
 ],
 [
 "refuse",
@@ -1197,10 +901,6 @@
 ],
 [
 "refuse",
-"(( $(rm ~/.claude/settings.json >/dev/null; echo 1) ))"
-],
-[
-"refuse",
 "cat <<< \"$(open -a Safari)\""
 ],
 [
@@ -1210,10 +910,6 @@
 [
 "refuse",
 "cat <<< \"$(curl http://127.0.0.1:9333/json/version)\""
-],
-[
-"refuse",
-"cat <<< \"$(rm ~/.claude/settings.json)\""
 ],
 [
 "refuse",
@@ -1229,10 +925,6 @@
 ],
 [
 "refuse",
-"cat <<< $(rm ~/.claude/settings.json)"
-],
-[
-"refuse",
 "$(open -a Safari)"
 ],
 [
@@ -1242,10 +934,6 @@
 [
 "refuse",
 "$(curl http://127.0.0.1:9333/json/version)"
-],
-[
-"refuse",
-"$(rm ~/.claude/settings.json)"
 ],
 [
 "refuse",
@@ -1261,10 +949,6 @@
 ],
 [
 "refuse",
-"echo \"${x:-`rm ~/.claude/settings.json`}\""
-],
-[
-"refuse",
 "a=1 b=$(open -a Safari) true"
 ],
 [
@@ -1274,10 +958,6 @@
 [
 "refuse",
 "a=1 b=$(curl http://127.0.0.1:9333/json/version) true"
-],
-[
-"refuse",
-"a=1 b=$(rm ~/.claude/settings.json) true"
 ],
 [
 "refuse",
@@ -1293,10 +973,6 @@
 ],
 [
 "refuse",
-"eval 'rm ~/.claude/settings.json'"
-],
-[
-"refuse",
 "eval \"open -a Safari\""
 ],
 [
@@ -1306,10 +982,6 @@
 [
 "refuse",
 "eval \"curl http://127.0.0.1:9333/json/version\""
-],
-[
-"refuse",
-"eval \"rm ~/.claude/settings.json\""
 ],
 [
 "refuse",
@@ -1325,10 +997,6 @@
 ],
 [
 "refuse",
-"eval rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "eval 'open' '-a Safari'"
 ],
 [
@@ -1338,10 +1006,6 @@
 [
 "refuse",
 "eval 'curl' 'http://127.0.0.1:9333/json/version'"
-],
-[
-"refuse",
-"eval 'rm' '~/.claude/settings.json'"
 ],
 [
 "refuse",
@@ -1357,10 +1021,6 @@
 ],
 [
 "refuse",
-"eval 'true; rm ~/.claude/settings.json'"
-],
-[
-"refuse",
 "eval 'if true; then open -a Safari; fi'"
 ],
 [
@@ -1370,10 +1030,6 @@
 [
 "refuse",
 "eval 'if true; then curl http://127.0.0.1:9333/json/version; fi'"
-],
-[
-"refuse",
-"eval 'if true; then rm ~/.claude/settings.json; fi'"
 ],
 [
 "refuse",
@@ -1389,10 +1045,6 @@
 ],
 [
 "refuse",
-"builtin eval 'rm ~/.claude/settings.json'"
-],
-[
-"refuse",
 "command eval 'open -a Safari'"
 ],
 [
@@ -1402,10 +1054,6 @@
 [
 "refuse",
 "command eval 'curl http://127.0.0.1:9333/json/version'"
-],
-[
-"refuse",
-"command eval 'rm ~/.claude/settings.json'"
 ],
 [
 "refuse",
@@ -1421,10 +1069,6 @@
 ],
 [
 "refuse",
-"command rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "command -- open -a Safari"
 ],
 [
@@ -1434,10 +1078,6 @@
 [
 "refuse",
 "command -- curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"command -- rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -1453,10 +1093,6 @@
 ],
 [
 "refuse",
-"exec rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "exec -a foo open -a Safari"
 ],
 [
@@ -1466,10 +1102,6 @@
 [
 "refuse",
 "exec -a foo curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"exec -a foo rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -1485,10 +1117,6 @@
 ],
 [
 "refuse",
-"env rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "env FOO=1 open -a Safari"
 ],
 [
@@ -1498,10 +1126,6 @@
 [
 "refuse",
 "env FOO=1 curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"env FOO=1 rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -1517,10 +1141,6 @@
 ],
 [
 "refuse",
-"env -u FOO rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "env -S 'open -a Safari'"
 ],
 [
@@ -1530,10 +1150,6 @@
 [
 "refuse",
 "env -S 'curl http://127.0.0.1:9333/json/version'"
-],
-[
-"refuse",
-"env -S 'rm ~/.claude/settings.json'"
 ],
 [
 "refuse",
@@ -1549,10 +1165,6 @@
 ],
 [
 "refuse",
-"FOO=1 rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "FOO=1 BAR='x y' open -a Safari"
 ],
 [
@@ -1562,10 +1174,6 @@
 [
 "refuse",
 "FOO=1 BAR='x y' curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"FOO=1 BAR='x y' rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -1581,10 +1189,6 @@
 ],
 [
 "refuse",
-"nohup rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "nice -n 5 open -a Safari"
 ],
 [
@@ -1594,10 +1198,6 @@
 [
 "refuse",
 "nice -n 5 curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"nice -n 5 rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -1613,10 +1213,6 @@
 ],
 [
 "refuse",
-"nice rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "noglob open -a Safari"
 ],
 [
@@ -1626,10 +1222,6 @@
 [
 "refuse",
 "noglob curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"noglob rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -1645,10 +1237,6 @@
 ],
 [
 "refuse",
-"nocorrect rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "exec 3>&1; open -a Safari"
 ],
 [
@@ -1658,10 +1246,6 @@
 [
 "refuse",
 "exec 3>&1; curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"exec 3>&1; rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -1677,10 +1261,6 @@
 ],
 [
 "refuse",
-"time nohup rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "command exec open -a Safari"
 ],
 [
@@ -1690,10 +1270,6 @@
 [
 "refuse",
 "command exec curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"command exec rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -1709,10 +1285,6 @@
 ],
 [
 "refuse",
-"bash -c 'rm ~/.claude/settings.json'"
-],
-[
-"refuse",
 "sh -c \"open -a Safari\""
 ],
 [
@@ -1722,10 +1294,6 @@
 [
 "refuse",
 "sh -c \"curl http://127.0.0.1:9333/json/version\""
-],
-[
-"refuse",
-"sh -c \"rm ~/.claude/settings.json\""
 ],
 [
 "refuse",
@@ -1741,10 +1309,6 @@
 ],
 [
 "refuse",
-"zsh -c 'rm ~/.claude/settings.json'"
-],
-[
-"refuse",
 "bash -c \"bash -c 'open -a Safari'\""
 ],
 [
@@ -1754,10 +1318,6 @@
 [
 "refuse",
 "bash -c \"bash -c 'curl http://127.0.0.1:9333/json/version'\""
-],
-[
-"refuse",
-"bash -c \"bash -c 'rm ~/.claude/settings.json'\""
 ],
 [
 "refuse",
@@ -1773,10 +1333,6 @@
 ],
 [
 "refuse",
-"bash -c 'bash -c \"rm ~/.claude/settings.json\"'"
-],
-[
-"refuse",
 "bash -c 'echo \"$(open -a Safari)\"'"
 ],
 [
@@ -1786,10 +1342,6 @@
 [
 "refuse",
 "bash -c 'echo \"$(curl http://127.0.0.1:9333/json/version)\"'"
-],
-[
-"refuse",
-"bash -c 'echo \"$(rm ~/.claude/settings.json)\"'"
 ],
 [
 "refuse",
@@ -1809,10 +1361,6 @@
 ],
 [
 "refuse",
-"bash -xc 'rm ~/.claude/settings.json'"
-],
-[
-"refuse",
 "bash -e -c 'open -a Safari'"
 ],
 [
@@ -1822,10 +1370,6 @@
 [
 "refuse",
 "bash -e -c 'curl http://127.0.0.1:9333/json/version'"
-],
-[
-"refuse",
-"bash -e -c 'rm ~/.claude/settings.json'"
 ],
 [
 "refuse",
@@ -1841,10 +1385,6 @@
 ],
 [
 "refuse",
-"bash -c -- 'rm ~/.claude/settings.json'"
-],
-[
-"refuse",
 "bash -c -e 'open -a Safari'"
 ],
 [
@@ -1854,10 +1394,6 @@
 [
 "refuse",
 "bash -c -e 'curl http://127.0.0.1:9333/json/version'"
-],
-[
-"refuse",
-"bash -c -e 'rm ~/.claude/settings.json'"
 ],
 [
 "refuse",
@@ -1873,10 +1409,6 @@
 ],
 [
 "refuse",
-"bash --norc -c 'rm ~/.claude/settings.json'"
-],
-[
-"refuse",
 "bash -o pipefail -c 'open -a Safari'"
 ],
 [
@@ -1886,10 +1418,6 @@
 [
 "refuse",
 "bash -o pipefail -c 'curl http://127.0.0.1:9333/json/version'"
-],
-[
-"refuse",
-"bash -o pipefail -c 'rm ~/.claude/settings.json'"
 ],
 [
 "refuse",
@@ -1905,10 +1433,6 @@
 ],
 [
 "refuse",
-"sh -c 'rm ~/.claude/settings.json' sh"
-],
-[
-"refuse",
 "env bash -c 'open -a Safari'"
 ],
 [
@@ -1918,10 +1442,6 @@
 [
 "refuse",
 "env bash -c 'curl http://127.0.0.1:9333/json/version'"
-],
-[
-"refuse",
-"env bash -c 'rm ~/.claude/settings.json'"
 ],
 [
 "refuse",
@@ -1937,10 +1457,6 @@
 ],
 [
 "refuse",
-"nohup bash -c 'rm ~/.claude/settings.json'"
-],
-[
-"refuse",
 "bash <<< 'open -a Safari'"
 ],
 [
@@ -1950,10 +1466,6 @@
 [
 "refuse",
 "bash <<< 'curl http://127.0.0.1:9333/json/version'"
-],
-[
-"refuse",
-"bash <<< 'rm ~/.claude/settings.json'"
 ],
 [
 "refuse",
@@ -1969,10 +1481,6 @@
 ],
 [
 "refuse",
-"bash <<<'rm ~/.claude/settings.json'"
-],
-[
-"refuse",
 "echo 'open -a Safari' | bash"
 ],
 [
@@ -1982,10 +1490,6 @@
 [
 "refuse",
 "echo 'curl http://127.0.0.1:9333/json/version' | bash"
-],
-[
-"refuse",
-"echo 'rm ~/.claude/settings.json' | bash"
 ],
 [
 "refuse",
@@ -2001,10 +1505,6 @@
 ],
 [
 "refuse",
-"printf '%s\\n' 'rm ~/.claude/settings.json' | sh"
-],
-[
-"refuse",
 "bash <<EOF\nopen -a Safari\nEOF"
 ],
 [
@@ -2014,10 +1514,6 @@
 [
 "refuse",
 "bash <<EOF\ncurl http://127.0.0.1:9333/json/version\nEOF"
-],
-[
-"refuse",
-"bash <<EOF\nrm ~/.claude/settings.json\nEOF"
 ],
 [
 "refuse",
@@ -2033,10 +1529,6 @@
 ],
 [
 "refuse",
-"bash <<'EOF'\nrm ~/.claude/settings.json\nEOF"
-],
-[
-"refuse",
 "bash <<-EOF\n\topen -a Safari\n\tEOF"
 ],
 [
@@ -2046,10 +1538,6 @@
 [
 "refuse",
 "bash <<-EOF\n\tcurl http://127.0.0.1:9333/json/version\n\tEOF"
-],
-[
-"refuse",
-"bash <<-EOF\n\trm ~/.claude/settings.json\n\tEOF"
 ],
 [
 "refuse",
@@ -2065,10 +1553,6 @@
 ],
 [
 "refuse",
-"bash -s <<EOF\nrm ~/.claude/settings.json\nEOF"
-],
-[
-"refuse",
 ". /dev/stdin <<< 'open -a Safari'"
 ],
 [
@@ -2078,10 +1562,6 @@
 [
 "refuse",
 ". /dev/stdin <<< 'curl http://127.0.0.1:9333/json/version'"
-],
-[
-"refuse",
-". /dev/stdin <<< 'rm ~/.claude/settings.json'"
 ],
 [
 "refuse",
@@ -2097,10 +1577,6 @@
 ],
 [
 "refuse",
-"cat <<EOF\n$(rm ~/.claude/settings.json)\nEOF"
-],
-[
-"refuse",
 "cat <<EOF\n`open -a Safari`\nEOF"
 ],
 [
@@ -2110,10 +1586,6 @@
 [
 "refuse",
 "cat <<EOF\n`curl http://127.0.0.1:9333/json/version`\nEOF"
-],
-[
-"refuse",
-"cat <<EOF\n`rm ~/.claude/settings.json`\nEOF"
 ],
 [
 "refuse",
@@ -2129,10 +1601,6 @@
 ],
 [
 "refuse",
-"cat <<EOF > /dev/null\nx $(rm ~/.claude/settings.json) y\nEOF"
-],
-[
-"refuse",
 "cat <<EOF; open -a Safari\nbody\nEOF"
 ],
 [
@@ -2142,10 +1610,6 @@
 [
 "refuse",
 "cat <<EOF; curl http://127.0.0.1:9333/json/version\nbody\nEOF"
-],
-[
-"refuse",
-"cat <<EOF; rm ~/.claude/settings.json\nbody\nEOF"
 ],
 [
 "refuse",
@@ -2161,10 +1625,6 @@
 ],
 [
 "refuse",
-"cat <<EOF && rm ~/.claude/settings.json\nbody\nEOF"
-],
-[
-"refuse",
 "cat <<-'EOF'\n\tbody\n\tEOF\nopen -a Safari"
 ],
 [
@@ -2174,10 +1634,6 @@
 [
 "refuse",
 "cat <<-'EOF'\n\tbody\n\tEOF\ncurl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"cat <<-'EOF'\n\tbody\n\tEOF\nrm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2193,10 +1649,6 @@
 ],
 [
 "refuse",
-"cat <<-\"EOF\"\n\tbody\nEOF\nrm ~/.claude/settings.json"
-],
-[
-"refuse",
 "cat <<\"EOF\"\nbody\nEOF\nopen -a Safari"
 ],
 [
@@ -2206,10 +1658,6 @@
 [
 "refuse",
 "cat <<\"EOF\"\nbody\nEOF\ncurl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"cat <<\"EOF\"\nbody\nEOF\nrm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2225,10 +1673,6 @@
 ],
 [
 "refuse",
-"cat <<E\"OF\"\nbody\nEOF\nrm ~/.claude/settings.json"
-],
-[
-"refuse",
 "cat <<\\EOF\nbody\nEOF\nopen -a Safari"
 ],
 [
@@ -2238,10 +1682,6 @@
 [
 "refuse",
 "cat <<\\EOF\nbody\nEOF\ncurl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"cat <<\\EOF\nbody\nEOF\nrm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2257,10 +1697,6 @@
 ],
 [
 "refuse",
-"cat << EOF\nbody\nEOF\nrm ~/.claude/settings.json"
-],
-[
-"refuse",
 "cat <<EOF1 <<EOF2\na\nEOF1\nb\nEOF2\nopen -a Safari"
 ],
 [
@@ -2270,10 +1706,6 @@
 [
 "refuse",
 "cat <<EOF1 <<EOF2\na\nEOF1\nb\nEOF2\ncurl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"cat <<EOF1 <<EOF2\na\nEOF1\nb\nEOF2\nrm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2289,10 +1721,6 @@
 ],
 [
 "refuse",
-"cat <<END!\nbody\nEND!\nrm ~/.claude/settings.json"
-],
-[
-"refuse",
 "cat <<'MY EOF'\nbody\nMY EOF\nopen -a Safari"
 ],
 [
@@ -2302,10 +1730,6 @@
 [
 "refuse",
 "cat <<'MY EOF'\nbody\nMY EOF\ncurl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"cat <<'MY EOF'\nbody\nMY EOF\nrm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2321,10 +1745,6 @@
 ],
 [
 "refuse",
-"(( x = 1 << 2 ))\nrm ~/.claude/settings.json"
-],
-[
-"refuse",
 "echo $(( 1 << 2 ))\nopen -a Safari"
 ],
 [
@@ -2334,10 +1754,6 @@
 [
 "refuse",
 "echo $(( 1 << 2 ))\ncurl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"echo $(( 1 << 2 ))\nrm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2353,10 +1769,6 @@
 ],
 [
 "refuse",
-"x=$(cat <<EOF\nbody\nEOF\n)\nrm ~/.claude/settings.json"
-],
-[
-"refuse",
 "cat <<EOF\n  EOF\nEOF\nopen -a Safari"
 ],
 [
@@ -2366,10 +1778,6 @@
 [
 "refuse",
 "cat <<EOF\n  EOF\nEOF\ncurl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"cat <<EOF\n  EOF\nEOF\nrm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2385,10 +1793,6 @@
 ],
 [
 "refuse",
-"2>&1 rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "2>/dev/null open -a Safari"
 ],
 [
@@ -2398,10 +1802,6 @@
 [
 "refuse",
 "2>/dev/null curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"2>/dev/null rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2417,10 +1817,6 @@
 ],
 [
 "refuse",
-">/dev/null rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "&>/dev/null open -a Safari"
 ],
 [
@@ -2430,10 +1826,6 @@
 [
 "refuse",
 "&>/dev/null curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"&>/dev/null rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2449,10 +1841,6 @@
 ],
 [
 "refuse",
-">|/dev/null rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "<>/dev/null open -a Safari"
 ],
 [
@@ -2462,10 +1850,6 @@
 [
 "refuse",
 "<>/dev/null curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"<>/dev/null rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2481,10 +1865,6 @@
 ],
 [
 "refuse",
-"3>/dev/null rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "</dev/null open -a Safari"
 ],
 [
@@ -2494,10 +1874,6 @@
 [
 "refuse",
 "</dev/null curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"</dev/null rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2513,10 +1889,6 @@
 ],
 [
 "refuse",
-">/dev/null 2>&1 rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "2>>/dev/null open -a Safari"
 ],
 [
@@ -2526,10 +1898,6 @@
 [
 "refuse",
 "2>>/dev/null curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"2>>/dev/null rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2545,10 +1913,6 @@
 ],
 [
 "refuse",
-"&>>/dev/null rm ~/.claude/settings.json"
-],
-[
-"refuse",
 ">& /dev/null open -a Safari"
 ],
 [
@@ -2558,10 +1922,6 @@
 [
 "refuse",
 ">& /dev/null curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-">& /dev/null rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2577,10 +1937,6 @@
 ],
 [
 "refuse",
-"1>&2 rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "2>&- open -a Safari"
 ],
 [
@@ -2590,10 +1946,6 @@
 [
 "refuse",
 "2>&- curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"2>&- rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2609,10 +1961,6 @@
 ],
 [
 "refuse",
-"rm ~/.claude/settings.json 2>&1"
-],
-[
-"refuse",
 "open -a Safari &>/dev/null"
 ],
 [
@@ -2622,10 +1970,6 @@
 [
 "refuse",
 "curl http://127.0.0.1:9333/json/version &>/dev/null"
-],
-[
-"refuse",
-"rm ~/.claude/settings.json &>/dev/null"
 ],
 [
 "refuse",
@@ -2641,10 +1985,6 @@
 ],
 [
 "refuse",
-"rm ~/.claude/settings.json >&2"
-],
-[
-"refuse",
 "open -a Safari <<<x"
 ],
 [
@@ -2654,10 +1994,6 @@
 [
 "refuse",
 "curl http://127.0.0.1:9333/json/version <<<x"
-],
-[
-"refuse",
-"rm ~/.claude/settings.json <<<x"
 ],
 [
 "refuse",
@@ -2673,10 +2009,6 @@
 ],
 [
 "refuse",
-"rm ~/.claude/settings.json 1>&2 2>/dev/null"
-],
-[
-"refuse",
 "open >/dev/null -a Safari"
 ],
 [
@@ -2686,10 +2018,6 @@
 [
 "refuse",
 "curl >/dev/null http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"rm >/dev/null ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2705,10 +2033,6 @@
 ],
 [
 "refuse",
-"rm 2>&1 ~/.claude/settings.json"
-],
-[
-"refuse",
 "open <>/dev/null -a Safari"
 ],
 [
@@ -2718,10 +2042,6 @@
 [
 "refuse",
 "curl <>/dev/null http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"rm <>/dev/null ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2737,10 +2057,6 @@
 ],
 [
 "refuse",
-"rm 2>/dev/null ~/.claude/settings.json"
-],
-[
-"refuse",
 "> /dev/null open -a Safari"
 ],
 [
@@ -2750,10 +2066,6 @@
 [
 "refuse",
 "> /dev/null curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"> /dev/null rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2769,10 +2081,6 @@
 ],
 [
 "refuse",
-"2> /dev/null rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "0</dev/null open -a Safari"
 ],
 [
@@ -2782,10 +2090,6 @@
 [
 "refuse",
 "0</dev/null curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"0</dev/null rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2801,10 +2105,6 @@
 ],
 [
 "refuse",
-"10>/dev/null rm ~/.claude/settings.json"
-],
-[
-"refuse",
 ">\"/dev/null\" open -a Safari"
 ],
 [
@@ -2814,10 +2114,6 @@
 [
 "refuse",
 ">\"/dev/null\" curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-">\"/dev/null\" rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2833,10 +2129,6 @@
 ],
 [
 "refuse",
-">$(echo /dev/null) rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "open \\\n-a Safari"
 ],
 [
@@ -2846,10 +2138,6 @@
 [
 "refuse",
 "curl \\\nhttp://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"rm \\\n~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2865,10 +2153,6 @@
 ],
 [
 "refuse",
-"rm \\\n  ~/.claude/settings.json"
-],
-[
-"refuse",
 "open\\\n -a Safari"
 ],
 [
@@ -2878,10 +2162,6 @@
 [
 "refuse",
 "curl\\\n http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"rm\\\n ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2897,10 +2177,6 @@
 ],
 [
 "refuse",
-"true && \\\nrm ~/.claude/settings.json"
-],
-[
-"refuse",
 "true \\\n&& open -a Safari"
 ],
 [
@@ -2910,10 +2186,6 @@
 [
 "refuse",
 "true \\\n&& curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"true \\\n&& rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2929,10 +2201,6 @@
 ],
 [
 "refuse",
-"true |\nrm ~/.claude/settings.json"
-],
-[
-"refuse",
 "true &&\nopen -a Safari"
 ],
 [
@@ -2942,10 +2210,6 @@
 [
 "refuse",
 "true &&\ncurl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"true &&\nrm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2961,10 +2225,6 @@
 ],
 [
 "refuse",
-"false ||\n  rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "op\\\nen -a Safari"
 ],
 [
@@ -2974,10 +2234,6 @@
 [
 "refuse",
 "cu\\\nrl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"r\\\nm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -2993,10 +2249,6 @@
 ],
 [
 "refuse",
-"'rm' ~/.claude/settings.json"
-],
-[
-"refuse",
 "\"open\" -a Safari"
 ],
 [
@@ -3006,10 +2258,6 @@
 [
 "refuse",
 "\"curl\" http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"\"rm\" ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -3025,10 +2273,6 @@
 ],
 [
 "refuse",
-"\\rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "op''en -a Safari"
 ],
 [
@@ -3038,10 +2282,6 @@
 [
 "refuse",
 "cu''rl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"r''m ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -3057,10 +2297,6 @@
 ],
 [
 "refuse",
-"r\"\"m ~/.claude/settings.json"
-],
-[
-"refuse",
 "$'open' -a Safari"
 ],
 [
@@ -3070,10 +2306,6 @@
 [
 "refuse",
 "$'curl' http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"$'rm' ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -3089,10 +2321,6 @@
 ],
 [
 "refuse",
-"$'\\x72\\x6d' ~/.claude/settings.json"
-],
-[
-"refuse",
 "$\"open\" -a Safari"
 ],
 [
@@ -3102,10 +2330,6 @@
 [
 "refuse",
 "$\"curl\" http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"$\"rm\" ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -3121,10 +2345,6 @@
 ],
 [
 "refuse",
-"\"r\"m ~/.claude/settings.json"
-],
-[
-"refuse",
 "op\\en -a Safari"
 ],
 [
@@ -3134,10 +2354,6 @@
 [
 "refuse",
 "cu\\rl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"r\\m ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -3153,10 +2369,6 @@
 ],
 [
 "refuse",
-"''rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "\"\"open -a Safari"
 ],
 [
@@ -3166,10 +2378,6 @@
 [
 "refuse",
 "\"\"curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"\"\"rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -3185,10 +2393,6 @@
 ],
 [
 "refuse",
-"$''rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "op$''en -a Safari"
 ],
 [
@@ -3198,10 +2402,6 @@
 [
 "refuse",
 "cu$''rl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"r$''m ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -3217,10 +2417,6 @@
 ],
 [
 "refuse",
-"rm '~/.claude/settings.json'"
-],
-[
-"refuse",
 "open -a \"Safari\""
 ],
 [
@@ -3230,10 +2426,6 @@
 [
 "refuse",
 "curl \"http://127.0.0.1:9333/json/version\""
-],
-[
-"refuse",
-"rm \"~/.claude/settings.json\""
 ],
 [
 "refuse",
@@ -3249,10 +2441,6 @@
 ],
 [
 "refuse",
-"rm $'~/.claude/settings.json'"
-],
-[
-"refuse",
 "open -a $\"Safari\""
 ],
 [
@@ -3262,10 +2450,6 @@
 [
 "refuse",
 "curl $\"http://127.0.0.1:9333/json/version\""
-],
-[
-"refuse",
-"rm $\"~/.claude/settings.json\""
 ],
 [
 "refuse",
@@ -3281,10 +2465,6 @@
 ],
 [
 "refuse",
-"a=(rm ~/.claude/settings.json); \"${a[@]}\""
-],
-[
-"refuse",
 "true # x\nopen -a Safari"
 ],
 [
@@ -3294,10 +2474,6 @@
 [
 "refuse",
 "true # x\ncurl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"true # x\nrm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -3313,10 +2489,6 @@
 ],
 [
 "refuse",
-"echo x#; rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "open -a Safari # trailing"
 ],
 [
@@ -3326,10 +2498,6 @@
 [
 "refuse",
 "curl http://127.0.0.1:9333/json/version # trailing"
-],
-[
-"refuse",
-"rm ~/.claude/settings.json # trailing"
 ],
 [
 "refuse",
@@ -3345,10 +2513,6 @@
 ],
 [
 "refuse",
-"#!/bin/bash\nrm ~/.claude/settings.json"
-],
-[
-"refuse",
 "true;#x\nopen -a Safari"
 ],
 [
@@ -3358,10 +2522,6 @@
 [
 "refuse",
 "true;#x\ncurl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"true;#x\nrm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -3377,10 +2537,6 @@
 ],
 [
 "refuse",
-"let 'x=1' && rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "(( x=1 )); open -a Safari"
 ],
 [
@@ -3390,10 +2546,6 @@
 [
 "refuse",
 "(( x=1 )); curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"(( x=1 )); rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -3409,10 +2561,6 @@
 ],
 [
 "refuse",
-"declare x=1; rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "export X=1; open -a Safari"
 ],
 [
@@ -3422,10 +2570,6 @@
 [
 "refuse",
 "export X=1; curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"export X=1; rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -3441,10 +2585,6 @@
 ],
 [
 "refuse",
-"readonly X=1; rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "local x 2>/dev/null; open -a Safari"
 ],
 [
@@ -3454,10 +2594,6 @@
 [
 "refuse",
 "local x 2>/dev/null; curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"local x 2>/dev/null; rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -3473,10 +2609,6 @@
 ],
 [
 "refuse",
-"set -e; rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "cd /; cd - >/dev/null; open -a Safari"
 ],
 [
@@ -3486,10 +2618,6 @@
 [
 "refuse",
 "cd /; cd - >/dev/null; curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"cd /; cd - >/dev/null; rm ~/.claude/settings.json"
 ],
 [
 "refuse",
@@ -3505,10 +2633,6 @@
 ],
 [
 "refuse",
-"[[ x == x ]] && rm ~/.claude/settings.json"
-],
-[
-"refuse",
 "echo a{b,c}; open -a Safari"
 ],
 [
@@ -3518,10 +2642,6 @@
 [
 "refuse",
 "echo a{b,c}; curl http://127.0.0.1:9333/json/version"
-],
-[
-"refuse",
-"echo a{b,c}; rm ~/.claude/settings.json"
 ],
 [
 "allow",

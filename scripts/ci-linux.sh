@@ -447,12 +447,11 @@ node_tests() {
     dot_pi/private_agent/extensions/inspect-prompt/profile.test.ts \
     dot_pi/private_agent/extensions/inspect-prompt/session.test.ts \
     dot_pi/private_agent/extensions/lead-turn-end/index.test.ts \
-    dot_pi/private_agent/extensions/openrouter-gate/index.test.ts \
     dot_pi/private_agent/extensions/passage-review/index.test.ts \
     dot_pi/private_agent/extensions/refuse-pattern-kill/index.test.ts \
     dot_pi/private_agent/extensions/role-reminder/index.test.ts \
-    dot_pi/private_agent/extensions/web-search/codex.test.ts \
-    dot_pi/private_agent/extensions/web-search/config.test.ts \
+    tests/web-search/codex.test.mjs \
+    tests/web-search/config.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/guard.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/hub-key.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/shared-auth.test.mjs \
@@ -546,7 +545,6 @@ python3 scripts/ci-par.py \
   tests/t3-workflows \
   tests/main-audit \
   tests/agent-host-sync \
-  tests/check-files \
   tests/t3-nightly \
   tests/check-proof-shape \
   tests/rustdesk \
@@ -593,6 +591,7 @@ python3 scripts/ci-par.py \
   tests/ci-main-status-any-repo \
   tests/t3-pin \
   tests/cost-reports-retired \
+  tests/check-files-retired \
   tests/agents-register \
   tests/designing-the-smallest-version \
   tests/t3-hook \

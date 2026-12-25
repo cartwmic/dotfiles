@@ -100,6 +100,32 @@ commit('o/rules', { 'lead.md': 'Say compare' });
 await start();
 has(last().text, '[agent-cases, main] done', 'lead, board, claude-sonnet-5-5 high: 3 of 3 right before, 3 of 3 right now', 'lead, quiet (control), claude-sonnet-5-5 high: 3 of 3 right before, 0 of 3 right now',
   'Worse: lead, quiet, claude-sonnet-5-5 high is a control case.');
+// A change that makes a known fault fail more often warns the lead with both scores and blocks nothing.
+const worseHead = commit('o/rules', { 'lead.md': 'Say carry on' });
+const warned = await start({ why: 'review', repo: 'o/rules', base: now, head: worseHead, pr: 8 });
+assert.equal(warned.result.outcome, 'done');
+has(last().text, '[agent-cases, o/rules#8] done',
+  'Warning: lead, board, claude-sonnet-5-5 high misses a known fault more often than before (3 of 3 right before, 0 of 3 right now).',
+  'This blocks nothing.');
+assert(!last().text.includes('Worse:'));
+// A change that leaves the rendered instructions unchanged starts nothing and sends no warning.
+const sameHead = commit('o/rules', { 'notes.md': 'unrelated' });
+eq((await planCases({ repo: 'o/rules', base: worseHead, head: sameHead })).entries, []);
+""")
+
+    def test_a_retry_still_warns_about_a_completed_control_that_got_worse(self):
+        self.scenario(r"""
+commit('o/rules', { 'lead.md': 'Say carry on\nSay compare' });
+commit('o/lists', { 'agent-cases/lead.json': list() });
+await start();
+// Next main breaks the control (0 of 3) while board misses one run; the retry must still warn about the control.
+commit('o/rules', { 'lead.md': 'Say compare' });
+const miss = path.join(tmpRoot, 'miss'); fs.writeFileSync(miss, '');
+claude(`(prompt.includes('two parts') && !fs.readFileSync(${JSON.stringify(miss)}, 'utf8') ? (fs.writeFileSync(${JSON.stringify(miss)}, '1'), { is_error: true, result: '' }) : { result: said, total_cost_usd: 0.01, num_turns: 2 })`);
+await start();
+has(last().text, 'Worse: lead, quiet, claude-sonnet-5-5 high is a control case.');
+await start();
+has(last().text, 'lead, quiet (control), claude-sonnet-5-5 high: 3 of 3 right before, 0 of 3 right now', 'Worse: lead, quiet, claude-sonnet-5-5 high is a control case.');
 """)
 
     def test_only_the_agents_whose_prompts_differ_are_compared(self):
@@ -249,7 +275,10 @@ const base = commit('o/rules', { 'render.cjs': 'console.log("Say carry on")', 'o
 const head = commit('o/rules', { 'render.cjs': 'const fs = require("fs"); if (fs.existsSync(".git")) process.exit(1); if (!process.env.HOME || Object.keys(process.env).some(name => !["PATH", "HOME", "PWD"].includes(name))) process.exit(2); console.log("Say " + fs.readFileSync("other.txt", "utf8")); process.stdout.write(fs.readFileSync(0))' });
 const cases = list().cases.map(item => ({ ...item, given: { pr: 7 } }));
 commit('o/lists', { 'agent-cases/lead.json': list({ ...render, cases }) });
+// Under Node, render scripts call this Node binary directly so a broken node shim in PATH cannot fail them.
+fs.writeFileSync(path.join(bin, 'node'), '#!/bin/sh\necho "mise ERROR" >&2; exit 99\n', { mode: 0o755 });
 const { jobs } = await planCases({ repo: 'o/rules', base, head });
+fs.rmSync(path.join(bin, 'node'));
 assert.equal(jobs[0].prompt, 'Say carry on\n'); assert.equal(jobs[1].prompt, 'Say compare\n' + JSON.stringify({ pr: 7 }));
 assert(cases[0].right);
 // It is code that nobody merged yet. A version that cannot be made is named and compared with nothing.
@@ -300,10 +329,22 @@ const { jobs, problems } = await planCases({});
 eq([...new Set(jobs.map(job => job.agent))], ['lead']);
 assert.equal(problems.length, 5);
 has(problems.join('\n'), 'o/lists agent-cases/a.json: At least one case needs control: true', 'b.json: The list has an unknown field: speed', 'c.json: A case has an unknown field: why', 'd: seat-models knows no seat reviewers.nobody', 'o/gone: git clone');
-await start(); has(last().text, 'Not tried: o/lists agent-cases/a.json');
+const { workflowLogPath } = globals.__loadHarnessFile('workflow_clients/ask-owner.ts');
+const resultRows = () => fs.readFileSync(workflowLogPath(), 'utf8').trim().split('\n').map(JSON.parse).filter(r => r.workflow === 'agent-cases' && r.stage === 'result');
+const partial = await start();
+assert.equal(partial.result.outcome, 'incomplete');
+assert.equal(resultRows().at(-1).outcome, 'incomplete');
+has(last().text, '[agent-cases, main] incomplete', 'Not tried: o/lists agent-cases/a.json');
+// When every list fails and no case is tried, the run ends failed, not done.
+commit('o/lists', { 'agent-cases/good.json': list({ render: 'broken.cjs', instructions: null, cases: list().cases.map(item => ({ ...item, given: {} })) }) });
+commit('o/rules', { 'broken.cjs': 'process.exit(4)' });
+const none = await start({ agent: 'lead' });
+assert.equal(none.result.outcome, 'failed');
+assert.equal(resultRows().at(-1).outcome, 'failed');
+has(last().text, '[agent-cases, main] failed', 'Not tried: lead:', 'exit 4');
 // The plan itself can fail. That is told too.
 fs.rmSync(path.join(scratchHome, '.config/agent-harness/agent-cases.json'));
-assert.equal((await start()).result.outcome, 'failed'); has(last().text, '[agent-cases, main] failed', 'ENOENT');
+assert.equal((await start()).result.outcome, 'failed'); assert.equal(resultRows().at(-1).outcome, 'failed'); has(last().text, '[agent-cases, main] failed', 'ENOENT');
 """)
 
 

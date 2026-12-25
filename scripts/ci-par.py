@@ -25,8 +25,7 @@ SUITE[:PATTERN]  `python3 -m unittest discover -s SUITE [-p PATTERN] -v`, one pe
                  root in CI). Each suite gets its own process, forked from one that has started Python and imported unittest
                  (scripts/ci-par-suites.py), so the interpreter start is paid once, not once per suite.
 A SUITE with a MEASURED_SECONDS entry (tests/t3-workflows) runs as one job per test*.py file, `SUITE:FILE` (a CLASS_SPLIT file: one job per group of its classes, `SUITE:FILE#A+B`; LAND_FILE: LAND_GROUPS round-robin parts for Land and one job per other class), heaviest first, in that same
-suite pool: its files share the pool's CPUs, and no second pool starts. A SUITE in POOLED_SHARDS (tests/t3-text-gate) splits round-robin into
-TEXT_GATE_PARTS (12) `--ids` jobs at the front of the suite pool (4 parts each on Linux legs 5, 9 and 10, or all 12 parts unsharded). Its counts
+suite pool: its files share the pool's CPUs, and no second pool starts. A SUITE in POOLED_SHARDS (tests/t3-text-gate, tests/plane-shared) splits round-robin into `--ids` jobs at the front of the suite pool (spread across assigned Linux legs, or all parts unsharded). Its counts
 are summed under the directory, and it prints its elapsed time from its first part or file to its last. A file its listing finds and no job runs,
 a spec named twice, or a file that runs a different number of tests from its listing fails the run. A class or module setup skip leaves its tests
 unrun and fails that check.
@@ -144,7 +143,7 @@ MEASURED_CLASS_SECONDS = {
 CLASS_SPLIT = ("test_vouch_workflow.py", "test_t3_workflows.py")   # each of these files runs as one job per group of its classes (change_path_jobs): one job per group, packed first-fit so no group's table weight exceeds the heaviest class weight; classes keep their listing order; each group's process pays its cold setup once
 LAND_FILE = "test_land_workflow.py"
 LAND_CLASS = "test_land_workflow.Land"
-LAND_GROUPS = 16   # 16 round-robin parts of Land: 8 per workflow leg (linux-4 and linux-2) so no single straggler leaves CPUs idle, and 16 in unsharded runs
+LAND_GROUPS = 16   # 16 round-robin parts of Land spread across the four workflow legs (linux-4, linux-2, linux-3 and linux-8), and 16 in unsharded runs
 
 
 def pack_class_groups(weights, cap):
@@ -309,52 +308,61 @@ SHARD_DIR = "tests/t3-workflows"
 SHARD_CRASH_JOB = "tests/t3-workflows:test_t3_workflows_gate_and_watchdog.py#crash"
 CRASH_ID = "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_watchdog_is_crash_aware_and_logs_every_scan_first"
 SHARD_GROUPS = 4
-# Measured local job durations (seconds, rounded to 3 decimals) from 418-evidence/bench/diagnose-base/jobs{1,2}.json
-# for the retained jobs. Checked in so sharding has no runtime
-# dependency on local evidence paths.
+# Measured GitHub Actions job durations (median seconds across green runs 51729890981, 51788914507, 51789708900).
+# Checked in so sharding has no runtime dependency on external logs.
 SHARD_JOB_SECONDS = {
-    "test_ask_owner.py": 6.936,
-    "test_bars.py": 1.348,
-    "test_coordinator_clear.py": 6.498,
-    "test_decision.py": 7.007,
-    "test_decision_cli.py": 7.946,
-    "test_decision_measures.py": 0.392,
-    "test_gate_park.py": 2.506,
-    "test_gate_tracking.py": 0.185,
-    # Sixteen-way split of Land from measured 8-way halves on the local cluster (job 20261225T010430Z-14ee11:
-    # 172.8, 218.3, 391.8, 271.7, 274.4, 207.7, 250.9, 219.1 s -> 8 parts per workflow leg).
-    "test_land_workflow.py#Land/1": 86.4,
-    "test_land_workflow.py#Land/2": 109.2,
-    "test_land_workflow.py#Land/3": 195.9,
-    "test_land_workflow.py#Land/4": 135.8,
-    "test_land_workflow.py#Land/5": 137.2,
-    "test_land_workflow.py#Land/6": 103.8,
-    "test_land_workflow.py#Land/7": 125.5,
-    "test_land_workflow.py#Land/8": 109.6,
-    "test_land_workflow.py#Land/9": 86.4,
-    "test_land_workflow.py#Land/10": 109.2,
-    "test_land_workflow.py#Land/11": 195.9,
-    "test_land_workflow.py#Land/12": 135.8,
-    "test_land_workflow.py#Land/13": 137.2,
-    "test_land_workflow.py#Land/14": 103.8,
-    "test_land_workflow.py#Land/15": 125.5,
-    "test_land_workflow.py#Land/16": 109.6,
-    "test_node_worker.py": 0.732,
-    "test_open_items.py": 4.399,
-    "test_schedule_approval.py": 0.442,
-    "test_t3_workflows.py#SuiteReceiptTests": 1.572,
-    "test_t3_workflows.py#T3WorkflowsTests/1": 9.307,
-    "test_t3_workflows.py#T3WorkflowsTests/2": 7.634,
-    "test_t3_workflows.py#T3WorkflowsTests/3": 13.063,
-    "test_t3_workflows.py#T3WorkflowsTests/4": 15.592,
-    "test_t3_workflows_gate_and_watchdog.py#T3WorkflowsTests/1": 9.953,
-    "test_t3_workflows_gate_and_watchdog.py#T3WorkflowsTests/2": 2.609,
-    "test_t3_workflows_gate_and_watchdog.py#T3WorkflowsTests/3": 1.995,
-    "test_t3_workflows_gate_and_watchdog.py#T3WorkflowsTests/4": 2.478,
-    "test_t3_workflows_gate_and_watchdog.py#crash": 35.175,
-    "test_t3_workflows_stewards.py": 3.782,
-    "test_vouch_workflow.py#VouchWorkflow": 3.872,
-    "test_watchdog_open_items.py": 0.247,
+    "test_agent_cases_workflow.py": 15.9,
+    "test_allowance_warning.py": 16.6,
+    "test_ask_owner.py": 11.3,
+    "test_bars.py": 1.8,
+    "test_coordinator_clear.py": 9.7,
+    "test_count_days.py": 0.5,
+    "test_decision.py": 26.1,
+    "test_decision_cli.py": 13.6,
+    "test_decision_measures.py": 0.9,
+    "test_gate_park.py": 2.9,
+    "test_gate_tracking.py": 0.3,
+    "test_land_workflow.py#CausedBy": 0.4,
+    "test_land_workflow.py#Land/1": 37.7,
+    "test_land_workflow.py#Land/2": 60.7,
+    "test_land_workflow.py#Land/3": 75.1,
+    "test_land_workflow.py#Land/4": 29.1,
+    "test_land_workflow.py#Land/5": 44.0,
+    "test_land_workflow.py#Land/6": 53.7,
+    "test_land_workflow.py#Land/7": 40.4,
+    "test_land_workflow.py#Land/8": 40.0,
+    "test_land_workflow.py#Land/9": 49.2,
+    "test_land_workflow.py#Land/10": 28.4,
+    "test_land_workflow.py#Land/11": 34.0,
+    "test_land_workflow.py#Land/12": 42.5,
+    "test_land_workflow.py#Land/13": 24.5,
+    "test_land_workflow.py#Land/14": 50.7,
+    "test_land_workflow.py#Land/15": 72.5,
+    "test_land_workflow.py#Land/16": 80.1,
+    "test_land_workflow.py#ReviewRecord": 5.4,
+    "test_late_relay_notice.py": 10.3,
+    "test_lookback_jobs.py": 6.6,
+    "test_node_worker.py": 2.2,
+    "test_open_items.py": 8.0,
+    "test_phone_notice.py": 10.0,
+    "test_schedule_approval.py": 0.9,
+    "test_t3_workflows.py#SuiteReceiptTests": 4.4,
+    "test_t3_workflows.py#T3WorkflowsTests/1": 0.5,
+    "test_t3_workflows.py#T3WorkflowsTests/2": 0.1,
+    "test_t3_workflows.py#T3WorkflowsTests/3": 0.7,
+    "test_t3_workflows.py#T3WorkflowsTests/4": 0.1,
+    "test_t3_workflows_gate_and_watchdog.py#T3WorkflowsTests/1": 1.9,
+    "test_t3_workflows_gate_and_watchdog.py#T3WorkflowsTests/2": 1.1,
+    "test_t3_workflows_gate_and_watchdog.py#T3WorkflowsTests/3": 1.0,
+    "test_t3_workflows_gate_and_watchdog.py#T3WorkflowsTests/4": 0.7,
+    "test_t3_workflows_gate_and_watchdog.py#crash": 11.8,
+    "test_t3_workflows_stewards.py": 25.9,
+    "test_vouch_workflow.py#VouchWorkflow": 22.8,
+    "test_watchdog_leads.py": 4.7,
+    "test_watchdog_lost_notices.py": 7.6,
+    "test_watchdog_open_items.py": 0.5,
+    "test_watchdog_relay_notice.py": 1.1,
+    "test_watchdog_tells.py": 5.6,
 }
 
 # Spread the seat-models tests across the existing fork pool.
@@ -362,7 +370,11 @@ SHARD_JOB_SECONDS = {
 # Leg 3 warms Chromium for shx. Leg 7 installs PowerShell for agent-desktop, mise for MISE_SUITES, and the system packages.
 # The count is written here, in ci.yml's matrix, in ci-reuse.py and in README.md; tests/ci-par fails when they differ.
 LINUX_LEGS = 11
-WORKFLOW_LEGS = {4: 1, 2: 2}
+# Four existing Linux legs share tests/t3-workflows. Legs 3 and 8 also run browser/shx work
+# (and leg 3 warms Chromium before ci-par starts), so WORKFLOW_BASE_LOADS offsets their
+# non-workflow load (core-second equivalents from GitHub runs 51729890981, 51788914507, 51789708900).
+WORKFLOW_LEGS = {4: 1, 2: 2, 3: 3, 8: 4}
+WORKFLOW_BASE_LOADS = {1: 14.0, 2: 5.0, 3: 162.0, 4: 78.0}
 PACKAGE_LEG = 7   # the one leg where ci.yml installs zsh, lsof, rsync, sshd and bwrap. A call on another leg fails it (scripts/ci-package-stand-ins.sh)
 PACKAGE_SUITES = ("tests/agent-desktop", "tests/agent-browser", "tests/agent-docker", "tests/agent-host", "tests/agent-scratch", "tests/le-verify-clean",
                   "tests/omarchy-remote-unlock", "tests/ssh-probe", "tests/worktree-reap", "tests/zshenv-op-token")
@@ -371,11 +383,13 @@ MISE_SUITES = ("tests/mise:test_install_rust.py", "tests/mise:test_install_pi_mi
 BROWSER_DIR = "tests/running-a-design-trial"
 TEXT_GATE_DIR = "tests/t3-text-gate"
 TEXT_GATE_PARTS = 12
+PLANE_SHARED_DIR = "tests/plane-shared"
+PLANE_SHARED_PARTS = 4
 DEDICATED = {
     2: ("tests/rules",),
     3: ("tests/shx",),
     4: ("tests/release-skills",),
-    5: ("tests/run-and-wake", "tests/agent-check"),
+    5: ("tests/run-and-wake", "tests/agent-check", PLANE_SHARED_DIR),
     6: ("tests/seat-models", "tests/ci-par", "tests/t3-hook"),
     PACKAGE_LEG: (*PACKAGE_SUITES, "tests/agent-kill-guard", *MISE_SUITES),
     8: (BROWSER_DIR, "tests/fleet-view"),
@@ -391,9 +405,11 @@ SHARDED = {
 }
 # Suites split round-robin into N --ids jobs at the front of the one suite pool (ci-par-suites.py), so their parts share the pool's CPU cap
 # with ordinary suites instead of starting a second CPU-bound pool. Each entry is (total parts, {leg: (1-based parts for that leg)});
-# unsharded runs run all N parts. TEXT_GATE_DIR spreads 4 parts each across legs 5 (heaviest four, lightest leg), 10 (middle four), and 9 (lightest four, heaviest ordinary pool).
+# unsharded runs run all N parts. TEXT_GATE_DIR places its four heaviest parts (measured post-#2673 in run 51797000309) on leg 5 (lightest leg)
+# and lighter parts on legs 9 and 10. PLANE_SHARED_DIR keeps both DoneRule parts (1 and 4) on leg 5 so its shared venv builds once, and puts parts 2 and 3 on leg 3.
 POOLED_SHARDS = {
-    TEXT_GATE_DIR: (TEXT_GATE_PARTS, {5: (1, 7, 9, 12), 9: (5, 6, 10, 11), 10: (2, 3, 4, 8)}),
+    TEXT_GATE_DIR: (TEXT_GATE_PARTS, {5: (3, 5, 6, 8), 9: (4, 9, 11, 12), 10: (1, 2, 7, 10)}),
+    PLANE_SHARED_DIR: (PLANE_SHARED_PARTS, {5: (1, 4), 3: (2, 3)}),
 }
 HOSTED_PARTS = {"tests/seat-models": 4}
 PAGE_LOAD_TEST = ("test_check_design.CheckDesignTest."
@@ -431,15 +447,16 @@ def linux_pools(specs, flagged=(), dedicated=DEDICATED, sharded=SHARDED, workflo
     for leg in (*dedicated, *sharded, *workflow, *pooled_legs):   # leg 1 and a leg that does not exist never read these tables
         if leg not in range(2, LINUX_LEGS + 1):
             raise ValueError(f"DEDICATED, SHARDED, WORKFLOW_LEGS and POOLED_SHARDS take legs 2 to {LINUX_LEGS}, not {leg}")
+    if len(workflow) < 2 or sorted(workflow.values()) != list(range(1, len(workflow) + 1)):
+        raise ValueError(f"WORKFLOW_LEGS must assign shards 1 to {len(workflow)} (at least 2) exactly once")
     pools = {n: list(dedicated.get(n, ())) for n in range(1, LINUX_LEGS + 1)}
     pinned = {s for group in pools.values() for s in group}
     rest = [s for s in specs if s not in pinned and s != SHARD_DIR]
-    # Deal the heaviest 48 ordinary suites across 9/10/11 first; leg 6 already carries
-    # seat-models (4 parts) and ci-par (3 shards) in separate pools,
-    # so sharing only the light tail avoids 3-pool CPU thrashing on 4 cores.
+    # Deal the heaviest 6 ordinary suites across 9/10/11 first, then share the rest across 9/10/11/6:
+    # with tests/plane-shared moved off leg 6 into POOLED_SHARDS, leg 6 has room to lighten legs 9/10/11.
     order = (9, 10, 11)
     shared = (9, 10, 11, 6)
-    heavy_first = 16 * len(order)
+    heavy_first = 2 * len(order)
     for i, spec in enumerate(rest):
         target = order[i % len(order)] if i < heavy_first else shared[(i - heavy_first) % len(shared)]
         pools[target].append(spec)
@@ -483,9 +500,11 @@ def shard_jobs(files):
             jobs[f"{SHARD_DIR}:{f}"] = (weight(f), ids)
             continue
         for cls, members in classes.items():
-            if split_file or cls == "test_t3_workflows.T3WorkflowsTests":
-                groups = LAND_GROUPS if cls == LAND_CLASS else SHARD_GROUPS
-                for suffix, part in round_robin_class_parts(f, cls, members, groups):
+            if cls == LAND_CLASS:
+                for suffix, part in round_robin_class_parts(f, cls, members, LAND_GROUPS):
+                    jobs[f"{SHARD_DIR}:{suffix}"] = (weight(suffix), part)
+            elif f == "test_t3_workflows_gate_and_watchdog.py" or cls == "test_t3_workflows.T3WorkflowsTests":
+                for suffix, part in round_robin_class_parts(f, cls, members, SHARD_GROUPS):
                     jobs[f"{SHARD_DIR}:{suffix}"] = (weight(suffix), part)
             else:
                 short = cls.split(".", 1)[1]
@@ -494,18 +513,31 @@ def shard_jobs(files):
     return jobs
 
 
-def shard_assign(jobs):
-    """({job name: shard 1 or 2}, {shard: [job names in launch order]}). The crash job is pinned to shard 2 and launches first there. The other jobs are
-    dealt longest first into the lighter shard, a tie going to shard 1. Each shard then launches its jobs by descending weight, ties by name."""
+def shard_assign(jobs, shards=2, base_loads=None):
+    """({job name: shard 1..shards}, {shard: [job names in launch order]}). The crash job is pinned to shard 2 and launches first there. The other jobs are
+    dealt longest first into the lightest shard (starting from base_loads, or 0.0), a tie going to the lowest shard number. Each shard then launches its jobs
+    by descending weight, ties by name."""
+    if shards < 2:
+        raise ValueError(f"shards must be at least 2, not {shards}")
+    load = {s: 0.0 for s in range(1, shards + 1)}
+    if base_loads:
+        bad = [k for k in base_loads if k not in load]
+        if bad:
+            raise ValueError(f"base_loads names unknown shard(s): {bad}")
+        for s, val in base_loads.items():
+            if val < 0:
+                raise ValueError(f"base_loads[{s}] must be non-negative, not {val}")
+            load[s] = float(val)
     where = {SHARD_CRASH_JOB: 2}
-    load = {1: 0.0, 2: jobs[SHARD_CRASH_JOB][0]}
+    load[2] += jobs[SHARD_CRASH_JOB][0]
     for name in sorted(jobs, key=lambda n: (-jobs[n][0], n)):
         if name in where:
             continue
-        where[name] = 2 if load[2] < load[1] else 1
-        load[where[name]] += jobs[name][0]
+        target = min(range(1, shards + 1), key=lambda s: (load[s], s))
+        where[name] = target
+        load[target] += jobs[name][0]
     order = {}
-    for s in (1, 2):
+    for s in range(1, shards + 1):
         names = sorted((n for n in jobs if where[n] == s and n != SHARD_CRASH_JOB), key=lambda n: (-jobs[n][0], n))
         order[s] = [SHARD_CRASH_JOB] + names if s == 2 else names
     return where, order
@@ -532,14 +564,16 @@ def _run_packed(names, ids_by_name, slots):
     return rc, text
 
 
-def run_workflow_shard(n, emit=print):
+def run_workflow_shard(n, emit=print, shards=None, base_loads=None):
     """Check the whole partition locally, then prove this leg ran precisely its share."""
+    shards = len(WORKFLOW_LEGS) if shards is None else shards
+    base_loads = WORKFLOW_BASE_LOADS if base_loads is None else base_loads
     files = module_ids(SHARD_DIR)
     discovered = [tid for ids in files.values() for tid in ids]
     if len(set(discovered)) != len(discovered):
         raise ShardFail("duplicate id in workflow discovery")
     jobs = shard_jobs(files)
-    _, order = shard_assign(jobs)
+    _, order = shard_assign(jobs, shards=shards, base_loads=base_loads)
     if sorted(t for names in order.values() for name in names for t in jobs[name][1]) != sorted(discovered):
         raise ShardFail("workflow jobs must cover discovery exactly once")
     names = order[n]
@@ -557,7 +591,7 @@ def run_workflow_shard(n, emit=print):
         if problem:
             raise ShardFail(f"{name}: failed or unexpected test outcomes ({problem}).\n{r['out']}")
         emit(f"ids run {name}: {' '.join(assigned[name])}")
-    emit(f"workflow shard {n}/2: {sum(map(len, assigned.values()))} of {len(discovered)} ids verified")
+    emit(f"workflow shard {n}/{shards}: {sum(map(len, assigned.values()))} of {len(discovered)} ids verified")
 
 
 def _change_record_problem(r, ids):

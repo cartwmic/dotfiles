@@ -1,7 +1,7 @@
 // The weekly and monthly allowances T3 shows, and which of them need a warning. Pure: no I/O, no clock. allowance-check.ts gives it the readings, the kept history and what was already told.
 //
 // - A reading counts while it is at most 2 hours old, its reset has not passed, and (past 10 minutes) it is not older than a reading already recorded. For Claude and Codex, T3 copies older than 10 minutes ask the account hub first, falling back to T3 if the hub does not answer. A repeated `checkedAt` is never stored again or counted as a new point for the pace, while keeping the latest reading visible with its age. Five-hour allowances are left out: they come back by themselves.
-// - An allowance is "low" when it would run out before its reset at its recent pace (from two hours of readings after a reset, up to the last day, via burn-rate.ts), or has less than 10% left with more than a day to go. It is "used up" at 0%. Both go by the exact number; only the number in the text is rounded.
+// - An allowance is "low" when it would run out before its reset at its recent pace (newest same-reset reading at least 1.5 hours old, up to 6 hours back, falling back to oldest >= 1 hour old, via burn-rate.ts), or has less than 10% left with more than a day to go. It is "used up" at 0%. Both go by the exact number; only the number in the text is rounded.
 // - At most one pace warning, one below-10% warning, and one used-up warning per allowance until its reset, so an early short busy spell cannot eat the below-10% warning later. A reset can come early (a free one was used): then the used share falls. That starts a new period, with no pace across the fall and no memory of the old message.
 import { createHash } from "node:crypto";
 import { burnRate, sameReset } from "./burn-rate.ts";
@@ -15,8 +15,8 @@ const HUB_REFRESH_AGE_MS = 10 * 60_000;
 const LOW_PERCENT = 10;
 /** A fall in the used share larger than this is a reset. A smaller one is rounding or jitter. */
 const RESET_FALL = 1;
-/** Look-back up to a day, with a pace starting from two hours of readings after a reset. */
-const PACE = { lookBackHours: 24, leastHistoryHours: 2, resetFall: RESET_FALL };
+/** Recent pace: newest same-reset reading >= 1.5h old (within 6h), falling back to oldest >= 1h old right after a reset. */
+const PACE = { lookBackHours: 6, recentTargetHours: 1.5, leastHistoryHours: 1, resetFall: RESET_FALL };
 
 const PROVIDERS: Record<string, string> = { claudeAgent: "Claude", codex: "Codex", cursor: "Cursor", antigravity: "Antigravity" };
 /** The providers our own account hub can read too, by the hub's name. */
@@ -35,6 +35,9 @@ export interface Allowance {
   scope: string;
   usedPercent: number;
   resetsAt: string | null;
+  /** Five-hour session share left for the same account (overall weekly only); never triggers warnings. */
+  sessionLeft?: number | null;
+  sessionResetsAt?: string | null;
   /** When it was read, in ms. */
   at: number;
   source: "t3" | "hub";
@@ -60,6 +63,11 @@ export type Marks = Record<string, Mark>;
 /** One allowance as the log shows it. */
 export interface Judged {
   name: string;
+  /** Hashed account-window key (never an email); present on known allowances. */
+  key?: string;
+  driver?: string;
+  kind?: "weekly" | "monthly";
+  scope?: string;
   state: "ok" | "low" | "used up" | "not known";
   why?: string;
   left?: number;
@@ -71,8 +79,14 @@ export interface Judged {
   mayUsePerHour?: number | null;
   /** `mayUsePerHour - perHour` (positive = room to spare, negative = over budget); null when either is unknown. */
   headroomPerHour?: number | null;
+  /** Hours spanned by the two readings behind `perHour`; null when `perHour` is null. */
+  basisHours?: number | null;
+  /** Five-hour session share left for the same account (overall weekly only); null when absent. */
+  sessionLeft?: number | null;
+  sessionResetsAt?: string | null;
   runsOutAt?: string | null;
   resetsAt?: string | null;
+  readingAt?: string;
   ageMinutes?: number;
   source?: "t3" | "hub";
 }
@@ -108,10 +122,14 @@ export function fromT3(text: string): { allowances: Allowance[]; unread: { drive
     }
     const id = textOf(account.id);
     const owner = textOf(account.email).toLowerCase() || id;
+    const sessionWin = windows.find((w) => w.kind === "session" && /^session$/i.test(textOf(w.label)) && typeof w.usedPercent === "number" && Number.isFinite(w.usedPercent));
+    const sessionLeft = sessionWin ? Math.max(0, Number((100 - (sessionWin.usedPercent as number)).toFixed(2))) : null;
+    const sessionResetsAt = sessionWin ? timeOf(sessionWin.resetsAt) : null;
     for (const w of windows) {
       if ((w.kind !== "weekly" && w.kind !== "monthly") || typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) continue;
       const scope = scopeOf(textOf(w.label));
-      allowances.push({ key: hash(driver, owner, w.kind, scope), driver, account: owner, provider, plan: textOf(account.plan).replace(/ (subscription|account)$/i, ""), kind: w.kind, scope, usedPercent: w.usedPercent, resetsAt: timeOf(w.resetsAt), at, source: "t3" });
+      const session = w.kind === "weekly" && scope === "" ? { sessionLeft, sessionResetsAt } : {};
+      allowances.push({ key: hash(driver, owner, w.kind, scope), driver, account: owner, provider, plan: textOf(account.plan).replace(/ (subscription|account)$/i, ""), kind: w.kind, scope, usedPercent: w.usedPercent, resetsAt: timeOf(w.resetsAt), ...session, at, source: "t3" });
       ids.push(id);
     }
   }
@@ -122,14 +140,20 @@ export function fromT3(text: string): { allowances: Allowance[]; unread: { drive
 
 /** The hub's reply as allowances. Two that cannot be told apart are left out: neither may get the other's history. */
 export function fromHub(accounts: readonly AccountLimits[], at: number): Allowance[] {
-  const found = accounts.flatMap((a) => a.windows.flatMap((w): Allowance[] => {
-    const kind = /^weekly/i.test(w.label) ? "weekly" : w.label === "Monthly" ? "monthly" : undefined;
-    if (kind === undefined) return [];
-    const driver = HUB_DRIVERS[a.provider]!;
-    const scope = scopeOf(w.label);
-    const owner = a.name.toLowerCase();
-    return [{ key: hash(driver, owner, kind, scope), driver, account: owner, provider: PROVIDERS[driver]!, plan: "", kind, scope, usedPercent: w.usedPercent, resetsAt: w.resetsAt, at, source: "hub" }];
-  }));
+  const found = accounts.flatMap((a) => {
+    const sessionWin = a.windows.find((w) => /^session$/i.test(w.label));
+    const sessionLeft = sessionWin ? Math.max(0, Number((100 - sessionWin.usedPercent).toFixed(2))) : null;
+    const sessionResetsAt = sessionWin ? sessionWin.resetsAt : null;
+    return a.windows.flatMap((w): Allowance[] => {
+      const kind = /^weekly/i.test(w.label) ? "weekly" : w.label === "Monthly" ? "monthly" : undefined;
+      if (kind === undefined) return [];
+      const driver = HUB_DRIVERS[a.provider]!;
+      const scope = scopeOf(w.label);
+      const owner = a.name.toLowerCase();
+      const session = kind === "weekly" && scope === "" ? { sessionLeft, sessionResetsAt } : {};
+      return [{ key: hash(driver, owner, kind, scope), driver, account: owner, provider: PROVIDERS[driver]!, plan: "", kind, scope, usedPercent: w.usedPercent, resetsAt: w.resetsAt, ...session, at, source: "hub" }];
+    });
+  });
   const shared = repeated(found);
   return found.filter((a) => !shared.has(a.key));
 }
@@ -225,15 +249,18 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
     const stage: WarningStage | undefined = a.resetsAt === null ? undefined : rest === 0 ? "used up" : belowTen ? "below-10" : early ? "pace" : undefined;
     const state: Judged["state"] = stage === undefined ? "ok" : stage === "used up" ? "used up" : "low";
     const log: Judged = {
-      name: `${owner} ${thing}`, state, left,
+      name: `${owner} ${thing}`, key: a.key, driver: a.driver, kind: a.kind, scope: a.scope, state, left,
       perDay: burn.rate === null ? null : Number((burn.rate * 24).toFixed(2)),
       perHour: burn.rate === null ? null : Number(burn.rate.toFixed(2)),
       mayUsePerHour: mayUse === null ? null : Number(mayUse.toFixed(2)),
       headroomPerHour: headroom === null ? null : Number(headroom.toFixed(2)),
-      runsOutAt: burn.runOutAt, resetsAt: a.resetsAt, ageMinutes: Math.round((now - a.at) / 60_000), source: a.source,
+      basisHours: burn.basis === null ? null : Number(burn.basis.hours.toFixed(2)),
+      ...(a.kind === "weekly" && a.scope === "" ? { sessionLeft: a.sessionLeft ?? null, sessionResetsAt: a.sessionResetsAt ?? null } : {}),
+      runsOutAt: burn.runOutAt, resetsAt: a.resetsAt, readingAt: new Date(a.at).toISOString(), ageMinutes: Math.round((now - a.at) / 60_000), source: a.source,
     };
     const name = `${owner}'s ${thing}`.replace(/^one /, "One ");
-    const period = burn.basis !== null && burn.basis.hours < 18 ? `the last ${Math.round(burn.basis.hours)} hours` : "the last day";
+    const spanHours = burn.basis !== null ? Math.round(burn.basis.hours) : 0;
+    const period = burn.basis !== null && burn.basis.hours < 18 ? (spanHours <= 1 ? "the last hour" : `the last ${spanHours} hours`) : "the last day";
     const amount = `${name} has ${left}% left${a.resetsAt === null ? "" : ` and resets on ${day(a.resetsAt)}`}.`;
     const cut = early && burn.rate !== null && mayUse !== null ? (() => { const [u, m] = fmtRates(burn.rate, mayUse); return `; uses ${u} points an hour, may use ${m}`; })() : "";
     const text = rest === 0 ? `${name} is used up. It comes back on ${day(a.resetsAt ?? now)}.`

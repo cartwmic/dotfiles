@@ -83,8 +83,10 @@ async function prompts(list: List, dir: string, version: string): Promise<string
     await output("tar", ["-xf", tar, "-C", tree]);
     return Promise.all(list.cases.map(async item => {
       // It is code of a change that nobody merged yet: it can read the export and nothing else, and it can write nothing, start nothing and reach no network.
-      // It gets the situation alone, so no prompt can hold the right answer, the source or the name, and not the environment, where a sign-in can stand. HOME stays: node starts through mise here, which needs it.
-      const prompt = await output("node", ["--permission", "--allow-fs-read=" + fs.realpathSync(tree), path.join(fs.realpathSync(tree), list.render!)], { cwd: tree, input: JSON.stringify(item.given), env: { PATH: process.env.PATH, HOME: process.env.HOME } });
+      // It gets the situation alone, so no prompt can hold the right answer, the source or the name, and not the environment, where a sign-in can stand.
+      // Call this Node binary directly when running under Node so a mise shim cannot fail; keep HOME for the fallback when another host calls "node".
+      const nodeBin = /^node(\.exe)?$/i.test(path.basename(process.execPath)) ? process.execPath : "node";
+      const prompt = await output(nodeBin, ["--permission", "--allow-fs-read=" + fs.realpathSync(tree), path.join(fs.realpathSync(tree), list.render!)], { cwd: tree, input: JSON.stringify(item.given), env: { PATH: process.env.PATH, HOME: process.env.HOME } });
       if (!prompt.trim()) throw Error(list.render + " printed nothing for " + item.id);
       return prompt;
     }));
@@ -130,16 +132,22 @@ async function planCases(request: CasesRequest): Promise<Plan> {
       }
       return { old: "", oldLabel: "" };
     };
-    for (const { model, effort, label } of models) for (const [i, item] of list.cases.entries()) {
-      const keys = made.map(all => keyOf(all[i], model.model, effort, item)), now = keys.at(-1)!;
-      const before = request.base ? { old: keys[0], oldLabel: label } : await earlier(item.id, now, model.model);
-      let runs = 0;
-      for (const [v, key] of keys.entries()) if (missing(rows, key) && !plan.jobs.some(job => job.key === key)) {
-        runs += missing(rows, key);
-        plan.jobs.push({ key, runs: missing(rows, key), agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
-          tools: list.tools, repo: list.repo, version: versions[v], prompt: made[v][i], model, effort, label });
+    for (const { model, effort, label } of models) {
+      const group: Entry[] = [];
+      let ranAny = false;
+      for (const [i, item] of list.cases.entries()) {
+        const keys = made.map(all => keyOf(all[i], model.model, effort, item)), now = keys.at(-1)!;
+        const before = request.base ? { old: keys[0], oldLabel: label } : await earlier(item.id, now, model.model);
+        let runs = 0;
+        for (const [v, key] of keys.entries()) if (missing(rows, key) && !plan.jobs.some(job => job.key === key)) {
+          runs += missing(rows, key);
+          plan.jobs.push({ key, runs: missing(rows, key), agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
+            tools: list.tools, repo: list.repo, version: versions[v], prompt: made[v][i], model, effort, label });
+        }
+        ranAny ||= runs > 0;
+        group.push({ agent: list.agent, id: item.id, control: item.control, label, now, ...before });
       }
-      if (request.base || runs) plan.entries.push({ agent: list.agent, id: item.id, control: item.control, label, now, ...before });
+      if (request.base || ranAny) plan.entries.push(...group);
     }
   });
   return plan;
@@ -157,7 +165,11 @@ function switchCases(on: boolean): void {
 // The commits are in the clone after the plan, so the run does not need the checkout they came from.
 async function startCases({ checkout, key, project, ...rest }: CasesRequest & { key: string; why: string; project?: string; pr?: number; notifyThreadId?: string }): Promise<{ plan: Plan; run: string }> {
   if (isOff()) throw Error("The cases are switched off. `agent-cases on` switches them on");
-  const plan = await planCases({ ...rest, checkout });
+  let plan: Plan;
+  try { plan = await planCases({ ...rest, checkout }); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw error;
+    return { plan: { entries: [], jobs: [], problems: [(error as Error).message] }, run: "" };
+  }
   if (!(rest.base ? plan.entries : plan.jobs).length) return { plan, run: "" };
   if (!project && plan.jobs.some(job => job.tools === "read" && !byClaude(job))) {
     project = JSON.parse(await output("python3", ["-IB", path.join(os.homedir(), ".local/share/agent-harness/workflow_clients/land-evidence.py"), "project", checkout ?? process.cwd()])

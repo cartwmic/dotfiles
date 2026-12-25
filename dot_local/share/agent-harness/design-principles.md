@@ -109,6 +109,8 @@ Every change should leave the system easier to understand and change than it fou
 
 §4 decides how much to build; §16 decides how well. A design that is smaller only because it takes a shortcut fails §16. §10's "good enough" is about scale and hardening, not code quality.
 
+Write no code comments. A comment you need is a smell: rename the code, split the function, or move the reason into a test or contract so the code explains itself. A review finding about a comment alone is a note and never blocks.
+
 **Test:** a reviewer who knows the repo finds nothing in the change that someone will have to clean up later.
 
 ## Enforcement (strongest first)

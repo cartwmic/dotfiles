@@ -162,9 +162,9 @@ Cache observability surfaces (used by every scenario below):
   `cache_creation_input_tokens` on the `result` and `assistant` messages
   (`message.modelUsage[modelName].cacheReadInputTokens` /
   `.cacheCreationInputTokens`).
-- Pi's TUI token-usage display (from the `pi-token-usage` package, already
+{{ if ne .profile "personal" }}- Pi's TUI token-usage display (from the `pi-token-usage` package, already
   installed) renders these per turn.
-- The bridge MUST log them per turn at INFO level so a scenario run can be
+{{ end }}- The bridge MUST log them per turn at INFO level so a scenario run can be
   graphed post-hoc.
 
 There is no documented way to introspect *why* a cache miss occurred —
@@ -393,7 +393,7 @@ alive, holds the CC session_id, and the next `query()` uses
 2. After response, send: *"What was my favorite color?"*
 
 **Pass:**
-- Mechanical: pi's token-usage display shows cache reads on turn 2 (warm
+- Mechanical: {{ if eq .profile "personal" }}the bridge log shows{{ else }}pi's token-usage display shows{{ end }} cache reads on turn 2 (warm
   resume). Only one Claude Code session_id observed in bridge logs across
   both turns.
 - **Coherence:** answer is "octarine".
@@ -478,8 +478,8 @@ the same claude-bridge model. This validates that nested `query()` instances
 in-flight handler" assumptions of the pre-refactor bridge.
 
 **Setup:** parent pi launched with claude-bridge/claude-opus-4-6. The
-`pi-subagents` package is already installed (verified in
-`dot_pi/agent/settings.json.tmpl`).
+{{ if eq .profile "personal" }}scenario requires a separate fixture with `pi-subagents` installed.{{ else }}`pi-subagents` package is already installed (verified in
+`dot_pi/agent/settings.json.tmpl`).{{ end }}
 
 **Steps:**
 1. Send: *"Use the subagent tool to dispatch a worker (also on claude-bridge/claude-opus-4-6) to count the number of TypeScript files under `src/`. Have it write the count to `/tmp/s14-result.txt` and return the count in its message."*

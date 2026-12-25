@@ -1,5 +1,5 @@
-"""dot_claude/modify_settings.json.tmpl wires the browse-only guard (a PreToolUse hook on Bash, Monitor, the file-editing
-tools, Read and every mcp__ tool) into ~/.claude/settings.json on both desktop profiles, replaces a stale copy of it, and
+"""dot_claude/modify_settings.json.tmpl wires the browse-only guard (a PreToolUse hook on Bash, Monitor,
+Read and every mcp__ tool) into ~/.claude/settings.json on both desktop profiles, replaces a stale copy of it, and
 is idempotent. The rendered hook command itself is run against the shared cases file with a scratch HOME and
 XDG_STATE_HOME: refuse exits 2, allow exits 0. Real chezmoi and jq, no real HOME, no browser.
 
@@ -31,10 +31,10 @@ import _runner  # noqa: E402
 import old_suite  # noqa: E402
 SETTINGS = ROOT / "dot_claude/modify_settings.json.tmpl"
 MARKER = 'g="$HOME/.local/share/agent-harness/hooks/browse_only_hook.py";'
-MATCHER = "Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*"
-MATCHED = ["Bash", "Monitor", "Write", "Edit", "MultiEdit", "NotebookEdit", "Read",
-           "mcp__t3-code__preview_open", "mcp__rea__inspect_web_page"]
-UNMATCHED = ["Glob"]
+MATCHER = "Bash|Monitor|Read|mcp__.*"
+MATCHER_BEFORE = "Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*"  # until 2026-12-24
+MATCHED = ["Bash", "Monitor", "Read", "mcp__t3-code__preview_open", "mcp__rea__inspect_web_page"]
+UNMATCHED = ["Glob", "Write", "Edit", "MultiEdit", "NotebookEdit"]
 
 
 def render(profile):
@@ -68,7 +68,7 @@ class ClaudeAdapterCases(unittest.TestCase):
             deployed = home / ".local/share/agent-harness/hooks"
             deployed.mkdir(parents=True, exist_ok=True)
             state.mkdir(parents=True, exist_ok=True)
-            for name in ("browse_only_hook.py", "browse_only.py", "check_files.py"):
+            for name in ("browse_only_hook.py", "browse_only.py"):
                 shutil.copy(_runner.hook_of(profile).with_name(name), deployed / name)
             cls.homes[profile] = home
             cls.states[profile] = state
@@ -130,6 +130,14 @@ class ClaudeAdapterCases(unittest.TestCase):
                 kept = [h["command"] for g in twice["hooks"]["PreToolUse"] for h in g["hooks"]]
                 self.assertIn("echo keep-me", kept)
                 self.assertIn("echo mentions browse_only_hook.py but is the owner's", kept)  # a mention is not ours
+
+    def test_settings_with_the_entry_for_file_edits_get_the_new_one_in_its_place(self):
+        for profile in self.scripts:
+            with self.subTest(profile=profile):
+                now = self.modify(profile, {})
+                before = json.loads(json.dumps(now).replace(json.dumps(MATCHER)[1:-1], MATCHER_BEFORE))
+                self.assertEqual([m for m, _ in browse_guards(before)], [MATCHER_BEFORE])
+                self.assertEqual(self.modify(profile, before), now)
 
     def test_the_rendered_hook_command_refuses_and_allows_the_shared_cases(self):
         for profile in self.scripts:

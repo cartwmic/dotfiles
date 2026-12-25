@@ -67,5 +67,15 @@ class AutomationCases(HookCase):
         self.assert_refused(self.run_command("safaridriver --port 4444"), "safaridriver")
 
 
+    def test_python_m_is_read_as_python_reads_it(self):
+        path = write_script(self.home, "t.py", "import playwright\n")
+        for run in ("-m pytest", "-mpytest", "-Im unittest", "-IBm unittest", "-Wignore -Im unittest", "-m json.tool", "-m pytest -mpy_compile", "-m pytest -m py_compile"):
+            with self.subTest(run=run):
+                self.assert_refused(self.run_command("python3 %s %s" % (run, path)), "it may run the file")
+        for run in ("-m py_compile", "-mpy_compile", "-Im py_compile", "-m compileall"):
+            with self.subTest(run=run):
+                self.assert_allowed(self.run_command("python3 %s %s" % (run, path)), "it only reads the file")
+
+
 if __name__ == "__main__":
     unittest.main()

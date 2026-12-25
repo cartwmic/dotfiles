@@ -323,9 +323,17 @@ def duplicate_counts(rows):
 
 # --- what needs the owner
 
-CARD_KEY = re.compile(r"^\S+:\s+")  # decision-open puts "<key>: " in front of the question
+CARD_KEY = re.compile(r"^[a-z0-9][a-z0-9._-]*:\s+")  # legacy cards put "<key>: " in front of the question
 LAND_REQUEST = re.compile(r"^land-intent-[0-9a-f]{64}:\s+Approve this intent\?\s+")  # and then the request as JSON
 GENERIC_RECOMMENDATION = "Check the numbered lines"  # the same words on every older request: no recommendation of its own
+
+
+def normalize_request(request):
+    if not isinstance(request, dict):
+        return None
+    texts = {key: [flat(line) for line in request.get(key) or []] if isinstance(request.get(key), list) else []
+             for key in ("lines", "exclusions", "examples", "exceptions")}
+    return dict(texts, repo=flat(request.get("repo") or ""))
 
 
 def request_of(question):
@@ -335,11 +343,14 @@ def request_of(question):
         request, _ = json.JSONDecoder().raw_decode(question[found.end() :]) if found else (None, 0)
     except ValueError:
         return None
-    if not isinstance(request, dict):
-        return None
-    texts = {key: [flat(line) for line in request.get(key) or []] if isinstance(request.get(key), list) else []
-             for key in ("lines", "exclusions", "examples", "exceptions")}
-    return dict(texts, repo=flat(request.get("repo") or ""))
+    return normalize_request(request)
+
+
+def strip_card_key(question, card_key=None):
+    if isinstance(card_key, str) and card_key.strip():
+        prefix = card_key.strip() + ": "
+        return question[len(prefix) :] if question.startswith(prefix) else question
+    return CARD_KEY.sub("", question)
 
 
 def need_of(row):
@@ -353,11 +364,14 @@ def need_of(row):
         recommendation = ""
     kind, request = "question", None
     if row["kind"] == "card":
-        if LAND_REQUEST.match(question):
+        if isinstance(row.get("intent"), dict):
+            kind, request = "request", normalize_request(row["intent"])
+            text = first_sentence((request["lines"] or [""])[0]) if request else ""
+        elif LAND_REQUEST.match(question):
             kind, request = "request", request_of(question)
             text = first_sentence((request["lines"] or [""])[0]) if request else ""
         else:
-            question = CARD_KEY.sub("", question)
+            question = strip_card_key(question, row.get("card_key"))
             if missing:
                 question = question.removesuffix(" Missing: " + missing)
             question = question.removesuffix(" Recommendation: " + str(row.get("recommendation") or "").strip())
@@ -365,7 +379,7 @@ def need_of(row):
     else:
         text = first_sentence((question.splitlines() or [""])[0])
         folded = [card for card in row.get("folded_cards") or [] if isinstance(card, dict)]
-        cards = [CARD_KEY.sub("", str(card.get("question") or "")) for card in folded]
+        cards = [strip_card_key(str(card.get("question") or ""), card.get("card_key")) for card in folded]
         text = next((s for s in [text] + [first_sentence(card) for card in cards] if is_plain(s)), text)
         if not missing:
             folded_missing = list(dict.fromkeys(flat(card.get("missing")) for card in folded if isinstance(card.get("missing"), str) and card.get("missing").strip()))
@@ -388,7 +402,9 @@ def undelivered_row(decision):
     asked = decision["asked"]
     return {"kind": "card", "runId": decision["runId"], "question": "%s: %s" % (decision["key"] or "question", asked.get("decision") or decision["title"]),
             "recommendation": asked.get("recommendation"), "missing": asked.get("missing"), "choices": asked.get("choices"), "links": asked.get("links"),
-            "askedAt": decision["endedAt"], "reply_to": asked.get("replyThreadId") or ""}
+            "askedAt": decision["endedAt"], "reply_to": asked.get("replyThreadId") or "",
+            **({"card_key": decision["key"]} if decision.get("key") else {}),
+            **({"intent": asked["intent"]} if isinstance(asked.get("intent"), dict) else {})}
 
 
 def showable(need):
@@ -537,8 +553,8 @@ def stuck_lines(silent, rows, ready, now):
     ages = sorted((now - fs.parse_time(t["updatedAt"]), link(t["title"], t["link"])) for t in silent)
     age, old = ago(ages[-1][0]) if ages else "", sum(1 for age, _ in ages if age > WINDOW)
     since = "the first %s ago" % age if not old else "all over a day ago" if old == len(ages) else "%d of them over a day ago" % old
-    add(ages, ["%s, quiet for %s" % (name, ago(age)) for age, name in ages], "One piece of work stopped %s ago and did not say why." % age,
-        "%%d pieces of work stopped and did not say why, %s." % since)
+    add(ages, ["%s, quiet for %s" % (name, ago(age)) for age, name in ages], "One task stopped %s ago and did not say why." % age,
+        "%%d tasks stopped and did not say why, %s." % since)
     stuck = [row for row in rows if row["section"] == "stuck"]
     agents = [r for r in stuck if r["kind"] == "gate"]
     age = oldest(map(entry_ts, agents), now)
@@ -1333,6 +1349,10 @@ def allowances_lines(entry, now):
             parts.append("uses %.2f/h" % item["perHour"])
         if is_num(item.get("mayUsePerHour")):
             parts.append("may use %.2f/h" % item["mayUsePerHour"])
+        if is_num(item.get("sessionLeft")) and item["sessionLeft"] < 15:
+            session_reset = fs.parse_time(item.get("sessionResetsAt"))
+            if session_reset is None or session_reset > now:
+                parts.append("5h: %g%% left" % item["sessionLeft"])
         resets = item.get("resetsAt")
         if isinstance(resets, str) and len(resets) >= 16:
             parts.append("resets %sZ" % resets[:16].replace("T", " "))

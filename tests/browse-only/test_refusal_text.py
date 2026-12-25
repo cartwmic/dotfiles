@@ -24,7 +24,7 @@ class RefusalTextCases(HookCase):
                 self.assertIn("Browse", result.stderr)
                 self.assertIn(RECOVERY, result.stderr)
         self.assertEqual(seen, {"launch", "automation", "debug-port", "profile-copy",
-                                "mcp-tool", "tamper"})
+                                "mcp-tool"})
 
     def test_a_refusal_does_not_echo_the_command(self):
         command = 'open -a "Google Chrome" /tmp/SECRET-TOKEN-42.txt'

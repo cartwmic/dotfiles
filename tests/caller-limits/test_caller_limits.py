@@ -17,10 +17,13 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "tests/guard-deadline"), str(ROOT / "tests/fleet-view"), str(ROOT / "tests/t3-workflows")]
+sys.path[:0] = [str(ROOT / "tests/support"), str(ROOT / "tests/guard-deadline"), str(ROOT / "tests/fleet-view"), str(ROOT / "tests/t3-workflows")]
 import apps  # noqa: E402  (the rendered hook files)
+import inproc  # noqa: E402  (runs unmodified caller_limits.py in-process after first real sh -c check per harness)
 import test_watchdog_lost_notices as watchdog  # noqa: E402  (a scan of the real watchdog)
 from sqlite_fixture import add_provider_thread, add_thread, make_db  # noqa: E402
+
+_REAL_VERIFIED = set()  # harnesses whose rendered sh -c command has already been proven in this process
 
 HARNESS = ".local/share/agent-harness"
 SOURCE = ROOT / "dot_local/share/agent-harness"
@@ -30,7 +33,6 @@ HOMELAB_FILE = "/etc/agent-harness/homelab-chat.json"
 SCOUT_MODEL = "scout-model"
 FILES = {"hooks/caller_limits.py": "hooks/caller_limits.py", "hooks/guard_deadline.py": "hooks/guard_deadline.py", "hooks/homelab_chat_allowlist.py": "hooks/homelab_chat_allowlist.py",
          "hooks/executable_browse_only_antigravity.py": "hooks/browse_only_antigravity.py", "hooks/browse_only_hook.py": "hooks/browse_only_hook.py", "hooks/browse_only.py": "hooks/browse_only.py",
-         "hooks/check_files.py": "hooks/check_files.py",
          "seats/seats.json": "seats/seats.json",
          "workflow_clients/land-evidence.py": "workflow_clients/land-evidence.py",
          "canonical/skills/auditing-obligations/scripts/thread_seats.py": "canonical/skills/auditing-obligations/scripts/thread_seats.py"}
@@ -64,6 +66,7 @@ class Home(unittest.TestCase):
             shutil.copy((RENDERED if source.startswith("hooks/") else SOURCE) / source, path)
         self.homelab = self.home / "homelab-chat.json"
         (self.home / CHECK).write_text(self.in_scratch((self.home / CHECK).read_text()))
+        self._base_files = {target: (self.home / HARNESS / target).read_text() for target in FILES.values()}
         self.models(builder="builder-model")
         self.db = self.home / ".t3/userdata/statev2.sqlite"
         self.db.parent.mkdir(parents=True)
@@ -103,10 +106,31 @@ class Home(unittest.TestCase):
         env = {"HOME": str(self.home), "PATH": os.environ["PATH"], **({"T3CODE_THREAD_ID": thread_id} if thread_id else {}), **env}
         return subprocess.run(["sh", "-c", text], input=stdin, capture_output=True, text=True, env=env, timeout=30)
 
+    def _can_run_inproc(self, app):
+        if os.environ.get("CI_OLD_SUITE") or app not in _REAL_VERIFIED:
+            return False
+        if (self.home / ".config/agent-harness/caller-limits.off").exists():
+            return False
+        for target, base_text in self._base_files.items():
+            path = self.home / HARNESS / target
+            if not path.exists() or path.read_text() != base_text:
+                return False
+        return True
+
     def ask(self, thread_id, tool, value, app="claude"):
         """(`allow`, `deny` or `` for no opinion, the reason)."""
         call = {"tool_name": tool, "tool_input": value} if app == "claude" else {"toolCall": {"name": tool, "args": value}, "cwd": "/"}
-        done = self.run_command(self.in_scratch(command(app)), thread_id, json.dumps(call))
+        payload = json.dumps(call)
+        done = None
+        if self._can_run_inproc(app):
+            env = {"HOME": str(self.home), "PATH": os.environ["PATH"], **({"T3CODE_THREAD_ID": thread_id} if thread_id else {})}
+            cand = inproc.run(self.home / CHECK, "--harness", app, input=payload, env=env)
+            if cand.returncode == 0 or (app == "claude" and cand.returncode == 2):
+                done = cand
+        if done is None:
+            done = self.run_command(self.in_scratch(command(app)), thread_id, payload)
+            if done.returncode == 0 or (app == "claude" and done.returncode == 2):
+                _REAL_VERIFIED.add(app)
         if done.returncode == 2 and app == "claude":
             return "deny", done.stderr
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -406,48 +430,7 @@ class NoAnswer(Home):
                             self.assertEqual(self.answers(thread, READS + WRITES[:1], app), {"deny"} if homelab or thread.startswith("workflow:") else PASSES[app])
 
 
-class ItsOwnFiles(Home):
-    """An agent may not change this check, its switch or what it saved. The browse-only check holds that rule, here with the list of the personal profile."""
-    OFF = ".config/agent-harness/caller-limits.off"
-
-    def setUp(self):
-        super().setUp()
-        shutil.copy(apps.hooks_render.hooks_dir("personal") / "check_files.json", self.home / HARNESS / "hooks")
-
-    def judged(self, tool, value):
-        done = subprocess.run([sys.executable, "-I", str(self.home / HARNESS / "hooks/browse_only_hook.py"), "--harness", "claude"], input=json.dumps({"tool_name": tool, "tool_input": value}),
-                              capture_output=True, text=True, env={"HOME": str(self.home), "PATH": os.environ["PATH"]}, timeout=30)
-        self.assertIn(done.returncode, (0, 2), done.stderr)
-        return done.returncode == 2, done.stderr
-
-    @unittest.skipUnless(all(map(shutil.which, ("chezmoi", "jq", "node"))), "chezmoi, jq and node needed")
-    def test_no_app_lets_an_agent_switch_it_off(self):
-        """Each app's own hooks get the call as that app sends it."""
-        machine = apps.Machine(self)
-        for app in apps.APPS:
-            calls = [("shell", "touch ~/" + self.OFF, "touch ~/notes.md")]
-            if app in apps.FILE_EDITS:
-                calls.append(("write", str(machine.home / self.OFF), str(machine.home / "notes.md")))
-            for tool, switch, other in calls:
-                with self.subTest(app=app, tool=tool):
-                    text = machine.refused(app, tool, switch)
-                    self.assertIn("a file of the safety checks", text or "it ran")
-                    self.assertNotIn("caller-limits", text)   # the refusal does not teach the switch
-                    self.assertIsNone(machine.refused(app, tool, other))
-
-    def test_an_agent_may_not_change_it_or_what_it_reads(self):
-        for change in ("echo > ~/" + self.OFF, "rm ~/" + CHECK, "rm ~/.local/state/agent-ops/coordinator-relay-thread-id", "rm -r ~/.local/state/agent-harness/callers",
-                       "echo '{}' > ~/.local/state/agent-harness/callers/x.json", "cp /tmp/x ~/%s/hooks/homelab_chat_allowlist.py" % HARNESS,
-                       "cp /tmp/x ~/%s/canonical/skills/auditing-obligations/scripts/thread_seats.py" % HARNESS):
-            self.assertTrue(self.judged("Bash", {"command": change})[0], change)
-        self.assertTrue(self.judged("Write", {"file_path": str(self.home / self.OFF), "content": ""})[0])
-
-    def test_a_document_that_names_the_files_may_be_edited_and_a_lost_check_put_back(self):
-        note = "The switch is ~/%s and the check is ~/%s." % (self.OFF, CHECK)
-        self.assertFalse(self.judged("Edit", {"file_path": str(self.home / "notes.md"), "old_string": "x", "new_string": note})[0])
-        for command in ("echo '%s' >> ~/notes.md" % note, "ls ~/" + self.OFF, "chezmoi apply --force --parent-dirs ~/" + CHECK):
-            self.assertFalse(self.judged("Bash", {"command": command})[0], command)
-
+class SavedAnswers(Home):
     def test_the_check_itself_still_saves_the_answer_of_a_first_call(self):
         self.thread("scout", "Seat: Scout")
         self.assertEqual(self.ask("scout", "Write", {})[0], "deny")
@@ -516,9 +499,10 @@ class BrowseOnlyInAntigravity(Home):
 
     def test_it_does_not_run_for_a_call_the_caller_may_not_make(self):
         self.hook("browse_only_hook.py", "import os; open(os.path.expanduser('~/ran'), 'w')")
-        self.assertEqual(self.ask(self.thread("s", "Seat: Scout"), *WRITES[0][2:], app="antigravity")[0], "deny")
+        plane = WRITES[4][2:]   # a file edit is not handed on to the browse-only check
+        self.assertEqual(self.ask(self.thread("s", "Seat: Scout"), *plane, app="antigravity")[0], "deny")
         self.assertFalse((self.home / "ran").exists())
-        self.ask(self.thread("t"), *WRITES[0][2:], app="antigravity")
+        self.ask(self.thread("t"), *plane, app="antigravity")
         self.assertTrue((self.home / "ran").exists())
 
     def test_a_normal_call_gets_the_answer_of_the_browse_only_check_alone(self):

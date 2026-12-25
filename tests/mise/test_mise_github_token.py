@@ -7,11 +7,14 @@ each call sees; the fake gh answers `auth token`. Run: python3 -m unittest disco
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import source_tree  # noqa: E402
 SCRIPT = REPO / "run_onchange_after_10_mise_bootstrap.sh.tmpl"
 
 FAKE_MISE = """#!/bin/sh
@@ -28,16 +31,33 @@ exit 1
 
 
 class MiseGithubTokenTest(unittest.TestCase):
+    _rendered = {}
+
+    @classmethod
+    def _render_script(cls, profile):
+        if os.environ.get("CI_OLD_SUITE") != "1" and profile in cls._rendered:
+            return cls._rendered[profile]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            cfg = root / "chezmoi.yaml"
+            cfg.write_text("data:\n  profile: %s\n" % profile)
+            src = REPO if os.environ.get("CI_OLD_SUITE") == "1" else source_tree.source()
+            env = dict(os.environ, HOME=str(home)) if os.environ.get("CI_OLD_SUITE") == "1" else source_tree.chezmoi_env(home)
+            out = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
+                                  "execute-template"], input=SCRIPT.read_text(), capture_output=True, text=True, env=env, check=True).stdout
+        if os.environ.get("CI_OLD_SUITE") != "1":
+            cls._rendered[profile] = out
+        return out
+
     def run_script(self, profile="personal", *, gh=True, env_extra=None, with_stderr=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home, bin_dir = root / "home", root / "bin"
             home.mkdir()
             bin_dir.mkdir()
-            cfg = root / "chezmoi.yaml"
-            cfg.write_text("data:\n  profile: %s\n" % profile)
-            rendered = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
-                                       "execute-template"], input=SCRIPT.read_text(), capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), check=True).stdout
+            rendered = self._render_script(profile)
             script = root / "script.sh"
             script.write_text(rendered)
             for name, text in (("mise", FAKE_MISE),) + ((("gh", FAKE_GH),) if gh else ()):

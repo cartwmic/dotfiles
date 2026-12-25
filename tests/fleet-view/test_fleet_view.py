@@ -203,11 +203,11 @@ class Text(unittest.TestCase):
                 self.assertEqual([key for key, value in found.items() if value], [place])
 
     def test_work_that_stopped_over_a_day_ago_stays_stuck_and_is_counted(self):
-        cases = {(5,): ["One piece of work stopped 5 hours ago and did not say why."], (24,): ["One piece of work stopped 24 hours ago and did not say why."],
-                 (300,): ["One piece of work stopped 12 days ago and did not say why."],
-                 (5, 9): ["2 pieces of work stopped and did not say why, the first 9 hours ago."],
-                 (50, 300): ["2 pieces of work stopped and did not say why, all over a day ago."],
-                 (5, 300, 9, 50): ["4 pieces of work stopped and did not say why, 2 of them over a day ago."]}
+        cases = {(5,): ["One task stopped 5 hours ago and did not say why."], (24,): ["One task stopped 24 hours ago and did not say why."],
+                 (300,): ["One task stopped 12 days ago and did not say why."],
+                 (5, 9): ["2 tasks stopped and did not say why, the first 9 hours ago."],
+                 (50, 300): ["2 tasks stopped and did not say why, all over a day ago."],
+                 (5, 300, 9, 50): ["4 tasks stopped and did not say why, 2 of them over a day ago."]}
         for hours, lines in cases.items():
             with self.subTest(hours=hours):
                 view = view_of(db={"threads": [lead("t%d" % h, hours=h) for h in hours]})
@@ -275,6 +275,22 @@ class Text(unittest.TestCase):
         self.assertEqual(shown(gate_entry("r", "watchdog-alert", "Watchdog [warn]: main is red."))[:2], ("question", "Watchdog [warn]: main is red."))
         folded = gate_entry("r", "plan", "approve-plan-r3 `x`", folded=[{"runId": "r-c", "question": "k: Build the shed?"}])
         self.assertEqual(shown(folded)[1], "Build the shed?")
+        structured_intent = {
+            **card_entry("r-si", "1. Water the beds at seven.\nRepository: example/repo (Plane: AGENT-1). Recommendation: Yes: simple.", recommendation="Yes: simple."),
+            "card_key": "land-intent-" + SHA_C,
+            "intent": {"repo": "example/repo", "lines": ["1. Water the beds at seven. Every day."], "exclusions": ["No sprinklers."], "examples": [], "exceptions": []},
+        }
+        self.assertEqual(shown(structured_intent), ("request", "Water the beds at seven.", "Yes: simple.", True))
+        colon_card = {
+            **card_entry("r-col", "Urgent: replace the battery? Recommendation: Yes: it is low.", recommendation="Yes: it is low."),
+            "card_key": "battery-20261225-1",
+        }
+        self.assertEqual(shown(colon_card)[:3], ("question", "Urgent: replace the battery?", "Yes: it is low."))
+        folded_colon = gate_entry("r-fc", "plan", "approve-plan-r4 `x`", folded=[{"runId": "r-c2", "question": "Payroll: approve rollback?"}])
+        self.assertEqual(fleet_view.strip_card_key("Payroll: approve rollback?"), "Payroll: approve rollback?")
+        self.assertNotEqual(fleet_view.need_of(folded_colon)["text"], "approve rollback?")
+        folded_plain = gate_entry("r-fp", "plan", "approve-plan-r5 `x`", folded=[{"runId": "r-c3", "question": "Catch me up on a phone: approve rollback?"}])
+        self.assertEqual(fleet_view.need_of(folded_plain)["text"], "Catch me up on a phone: approve rollback?")
 
     def test_a_request_that_does_not_read_is_still_counted(self):
         for question in ("land-intent-%s: Approve this intent? {bad" % SHA_C, "land-intent-%s: Approve this intent? {}" % SHA_C,
@@ -498,7 +514,7 @@ class CheckIn(FleetCase):
 - 3 finished changes do not say plainly what is new for you.
 
 **Stuck: 3**
-- One piece of work stopped 6 hours ago and did not say why.
+- One task stopped 6 hours ago and did not say why.
 - One agent has not answered for 10 hours.
 - “Clean the pond filter” is ready but has not moved for 2 days.
 
@@ -1096,9 +1112,9 @@ class Allowances(FleetCase):
             {"utc": "2026-12-08T18:00:00Z", "action": "allowances", "outcome": "ok", "allowances": [{"name": "Claude weekly allowance", "state": "ok", "left": 50, "perHour": 1.0, "mayUsePerHour": 2.0, "headroomPerHour": 1.0, "resetsAt": "2026-12-10T02:00:00.000Z"}]},
             {"utc": "2026-12-08T19:30:00Z", "action": "allowances", "outcome": "warned", "allowances": [
                 {"name": "Cursor monthly allowance", "state": "ok", "left": 85, "perHour": 0.2, "mayUsePerHour": 1.3, "headroomPerHour": 1.1, "resetsAt": "2026-12-27T22:17:00.000Z"},
-                {"name": "Codex weekly allowance", "state": "low", "left": 21, "perHour": 0.84, "mayUsePerHour": 0.50, "headroomPerHour": -0.34, "resetsAt": "2026-12-10T22:21:00.000Z", "ageMinutes": 64},
-                {"name": "Antigravity weekly allowance", "state": "low", "left": 67, "perHour": 8.28, "mayUsePerHour": 1.59, "headroomPerHour": -6.69, "resetsAt": "2026-12-10T22:04:00.000Z", "ageMinutes": 52},
-                {"name": "Claude weekly allowance", "state": "ok", "left": 45, "perHour": 1.10, "mayUsePerHour": 1.50, "headroomPerHour": 0.40, "resetsAt": "2026-12-10T02:00:00.000Z", "ageMinutes": 0},
+                {"name": "Codex weekly allowance", "state": "low", "left": 21, "perHour": 0.84, "mayUsePerHour": 0.50, "headroomPerHour": -0.34, "sessionLeft": 5, "sessionResetsAt": "2026-12-08T19:45:00.000Z", "resetsAt": "2026-12-10T22:21:00.000Z", "ageMinutes": 64},
+                {"name": "Antigravity weekly allowance", "state": "low", "left": 67, "perHour": 8.28, "mayUsePerHour": 1.59, "headroomPerHour": -6.69, "sessionLeft": 7, "sessionResetsAt": "2026-12-08T22:00:00.000Z", "resetsAt": "2026-12-10T22:04:00.000Z", "ageMinutes": 52},
+                {"name": "Claude weekly allowance", "state": "ok", "left": 45, "perHour": 1.10, "mayUsePerHour": 1.50, "headroomPerHour": 0.40, "sessionLeft": 82, "resetsAt": "2026-12-10T02:00:00.000Z", "ageMinutes": 0},
                 {"name": "Antigravity weekly Claude and GPT allowance", "state": "not known", "why": "the reading is 2.5 hours old"},
             ]},
             {"utc": "2026-12-08T19:45:00Z", "action": "allowances", "test": True, "outcome": "warned", "allowances": [{"name": "Claude weekly allowance", "state": "low", "left": 1}]},
@@ -1111,7 +1127,7 @@ class Allowances(FleetCase):
             "Claude weekly allowance", "Antigravity weekly allowance", "Codex weekly allowance",
         ])
         self.assertIn("headroom +0.40 pts/h (45% left, uses 1.10/h, may use 1.50/h, resets 2026-12-10 02:00Z)", lines[1])
-        self.assertIn("headroom -6.69 pts/h (67% left, uses 8.28/h, may use 1.59/h, resets 2026-12-10 22:04Z, reading 82m old, low)", lines[2])
+        self.assertIn("headroom -6.69 pts/h (67% left, uses 8.28/h, may use 1.59/h, 5h: 7% left, resets 2026-12-10 22:04Z, reading 82m old, low)", lines[2])
         self.assertIn("headroom -0.34 pts/h (21% left, uses 0.84/h, may use 0.50/h, resets 2026-12-10 22:21Z, reading 94m old, low)", lines[3])
         self.assertIn("not known (the reading is 2.5 hours old)", done.stdout)
         (row,) = self.rows()

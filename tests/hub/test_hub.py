@@ -98,24 +98,14 @@ EMPTY_HOME = SCRATCH / "home-without-active-json"
 EMPTY_HOME.mkdir()
 
 
-def source():
-    """A copy of the data and templates (a small source tree: chezmoi reads only what the tests need). The gates are the real ones."""
-    dest = SCRATCH / "src"
-    if not dest.exists():
-        shutil.copytree(ROOT / ".chezmoitemplates", dest / ".chezmoitemplates")
-        shutil.copytree(ROOT / ".texts", dest / ".texts")
-        shutil.copy(ROOT / ".chezmoidata.toml", dest / ".chezmoidata.toml")
-    return dest
-
-
 def chezmoi(src, data, *args, stdin=None, home=None, cwd=None):
-    if args[0] == "execute-template" and stdin is not None and src in (ROOT, source()):
+    if args[0] == "execute-template" and stdin is not None and src == ROOT:
         src = source_slice.source_for(stdin)  # only the templates this text reaches
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": data}))
         r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml", *args],
-                           input=stdin, capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home or HOME)))
+                           input=stdin, capture_output=True, text=True, timeout=120, env=source_tree.chezmoi_env(home or HOME))
     assert r.returncode == 0, r.stderr
     return r.stdout
 
@@ -133,7 +123,7 @@ def render(path, case, home=None):
     # a missing coordinator repo keeps the T3 hook out of the Claude settings
     data = dict({"profile": profile, "instances": {"coordinator": {"repo": "/nonexistent/coordinator"}}}, **extra)
     # the pretend OS reaches the gates (hub, t3_hub) and the template's own .chezmoi.os (the T3 script's worktrees directory depends on it)
-    text = chezmoi(source(), data, "execute-template", "--override-data", json.dumps({"chezmoi": {"os": os_name}}), stdin=(ROOT / path).read_text(), home=home)
+    text = chezmoi(ROOT, data, "execute-template", "--override-data", json.dumps({"chezmoi": {"os": os_name}}), stdin=(ROOT / path).read_text(), home=home)
     # These tests are about the hub and the names. The "Auto-compact after" values and the "Compact idle threads" mode the T3 script also sets
     # are tests/t3-hub's; blank them here (an empty value adds nothing) so the fixture comparisons stay about the hub.
     if path != T3:
@@ -149,6 +139,7 @@ def render(path, case, home=None):
     text = re.sub(r"(?m)^AUTO_COMPACT_WINDOWS=.*$", "AUTO_COMPACT_WINDOWS='{}'", text)
     text = re.sub(r"(?m)^ENV_VARS=.*$", "ENV_VARS='{}'", text)  # the CLAUDE_CODE_FIZZY_GROVE environment entry is tests/t3-hub's too
     text = text.replace("\n  | .workflowsEnabled = true", "")  # the personal merge's workflows switch is tests/t3-hub's too
+    text = text.replace("\n  | del(.backgroundCompactionEnabled)", "")  # AGENT-506: tests/t3-hub covers it
     out = re.sub(r"(?m)^IDLE_COMPACTION=.*$", "IDLE_COMPACTION=''", text)
     if os.environ.get("CI_OLD_SUITE") != "1":
         _RENDER_CACHE[key] = out
@@ -526,8 +517,9 @@ class ApplyPathTest(unittest.TestCase):
         # t3Hub off: the two test instances and the Claude helper file are tests/t3-hub's; here only the default is under test
         self.cfg.write_text("data:\n  profile: personal\n  hub:\n    enabled: %s\n  t3Hub:\n    enabled: false\n" % ("true" if on else "false"))
 
-    def apply(self, *paths):
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(self.cfg), "--config-format", "yaml",
+    def apply(self, *paths, full=False):
+        src = source_tree.source() if full else source_slice.apply_source(CLAUDE, CODEX, T3)
+        r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(self.cfg), "--config-format", "yaml",
                             "--destination", str(self.home), "apply", *paths], capture_output=True, text=True,
                            env=source_tree.chezmoi_env(self.home), timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -589,7 +581,7 @@ class ApplyPathTest(unittest.TestCase):
         self.assertNotIn("apiKeyHelper", claude)
 
     def test_full_apply_of_t3_keeps_userdata_private(self):
-        self.apply(str(self.home / ".t3"))
+        self.apply(str(self.home / ".t3"), full=True)
         self.assertEqual(stat.S_IMODE((self.home / ".t3/userdata").stat().st_mode), 0o700)
         self.assertEqual(json.loads((self.home / ".t3/userdata/settings.json").read_text())["providerInstances"]["codex"]["config"]["setupMode"], "existing")
 
@@ -618,7 +610,7 @@ class CodexTablesInHubBlockTest(unittest.TestCase):
         self.cfg_yaml.write_text("data:\n  profile: personal\n  hub:\n    enabled: %s\n  t3Hub:\n    enabled: false\n" % ("true" if on else "false"))
 
     def apply(self):
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(self.cfg_yaml), "--config-format", "yaml",
+        r = subprocess.run(["chezmoi", "--source", str(source_slice.apply_source(CODEX)), "--config", str(self.cfg_yaml), "--config-format", "yaml",
                             "--destination", str(self.home), "apply", str(self.cfg)], capture_output=True, text=True,
                            env=source_tree.chezmoi_env(self.home), timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -679,7 +671,7 @@ class GateTest(unittest.TestCase):
 
     def gate(self, profile, os_name, **extra):
         data = dict({"profile": profile}, **extra)
-        return chezmoi(source(), data, "execute-template", "--override-data", json.dumps({"chezmoi": {"os": os_name}}),
+        return chezmoi(ROOT, data, "execute-template", "--override-data", json.dumps({"chezmoi": {"os": os_name}}),
                        stdin='{{ includeTemplate "hub" . }}').strip()
 
     def test_personal_is_on_on_linux_and_darwin(self):

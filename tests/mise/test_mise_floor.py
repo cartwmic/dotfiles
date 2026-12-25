@@ -7,11 +7,14 @@ Run: python3 -m unittest discover -s tests/mise
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests/support"))
+import source_tree  # noqa: E402
 SCRIPT = REPO / "run_onchange_after_10_mise_bootstrap.sh.tmpl"
 FLOOR = "2026.11.8"
 
@@ -34,16 +37,30 @@ FAKE_UNAME = """#!/bin/sh
 
 
 class MiseFloorTest(unittest.TestCase):
+    @classmethod
+    def _render_script(cls):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            cfg = root / "chezmoi.yaml"
+            cfg.write_text("data:\n  profile: personal\n")
+            src = REPO if os.environ.get("CI_OLD_SUITE") == "1" else source_tree.source()
+            env = dict(os.environ, HOME=str(home)) if os.environ.get("CI_OLD_SUITE") == "1" else source_tree.chezmoi_env(home)
+            return subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
+                                   "execute-template"], input=SCRIPT.read_text(), capture_output=True, text=True, env=env, check=True).stdout
+
+    @classmethod
+    def setUpClass(cls):
+        cls._rendered = None if os.environ.get("CI_OLD_SUITE") == "1" else cls._render_script()
+
     def run_script(self, version, *, os_name="Darwin", brew=True, self_update="refused", new_version=FLOOR):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home, bin_dir, state = root / "home", root / "bin", root / "state"
             for d in (home, bin_dir, state):
                 d.mkdir()
-            cfg = root / "chezmoi.yaml"
-            cfg.write_text("data:\n  profile: personal\n")
-            rendered = subprocess.run(["chezmoi", "--source", str(REPO), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
-                                       "execute-template"], input=SCRIPT.read_text(), capture_output=True, text=True, env=dict(os.environ, HOME=str(home)), check=True).stdout
+            rendered = self._rendered if self._rendered is not None else self._render_script()
             script = root / "script.sh"
             script.write_text(rendered)
             for name, text in (("mise", FAKE_MISE), ("uname", FAKE_UNAME)) + ((("brew", FAKE_BREW),) if brew else ()):

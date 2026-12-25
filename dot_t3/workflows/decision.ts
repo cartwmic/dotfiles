@@ -4,10 +4,10 @@
 //
 // Payload: `key` (the same string as `--key`), `decision` (one sentence), `recommendation`, `choices` (strings or { value, description?, requireReason? }), `links`, `replyThreadId` (where the answer goes,
 // default the Coordinator thread), `urgent`, `mainThreadId` (default Main; gets the new-card message when the Coordinator cannot be told, or the question itself when the switch is off), `notifyThreadId` (the Coordinator thread, which gets the new-card message; when it is empty the thread is looked up), `timeout` (none by default).
-// The card title is `<key>: <decision> Recommendation: <recommendation>`; `request.data` carries key, decision, recommendation, replyThreadId, urgent and the choices, so Main can list the card from `t3 workflow questions --kind decision --json`.
+// The card title is `<decision> Recommendation: <recommendation>`; `request.data` carries key, decision, recommendation, replyThreadId, urgent, choices and optional intent, so Main can list the card from `t3 workflow questions --kind decision --json`.
 // Two doors answer one card: T3's Workflows page, and Main's chat turn (`t3 workflow signal --run <id> --wait decision --id <id> '{"choice":...,"reason":...}'`).
 //
-// The Coordinator hears about every new card: the `log-opened` step also posts one short message in its thread (`newCardText`). It brings the card to Main if the owner must decide, together with others where possible, so Main is not woken for each card.
+// The Coordinator hears about every new card: the `log-opened` step also posts one short message in its thread (`newCardText`). It pings Main right away only for urgent cards or material corrections to choices already shown in chat; other non-urgent cards wait in the inbox for catch-up.
 // When T3 does not confirm that message, or no Coordinator is known, the message goes to Main instead. The card stays the record, and the answer goes through it.
 // That post lives INSIDE `log-opened`, not in a step of its own, on purpose: T3 replays a waiting run on the current code, so a new step before the ask would run when an already waiting card is answered.
 // For the same reason the choice ids below must not change for a payload that is already on a card. Fix the input in decision-open instead.
@@ -220,7 +220,7 @@ export function newCardText(p: { key: string; runId: string; decision: string; r
     "",
     inMain
       ? `(For the agent in Main: the Coordinator could not be told about this card. Reply with this decision and its recommendation in one to three plain sentences, then ask which choice. This message is not an answer: never choose, and answer no card until Michael answers in this chat. Then answer the card with the main-inbox skill. If Michael only waves the card away, answer it "dismissed". ${card})`
-      : `(For the Coordinator: bring this card to Main if Michael must decide, together with others where possible. This message is not an answer: never choose for Michael. ${card})`,
+      : `(For the Coordinator: ping Main right away only if this card is urgent or materially corrects a choice or recommendation already shown in chat; leave other non-urgent cards in the inbox for catch-up. This message is not an answer: never choose for Michael. ${card})`,
   ].join("\n");
 }
 
@@ -264,6 +264,7 @@ workflow(
       timeout: Schema.optionalKey(Schema.String),
       item: Schema.optionalKey(Schema.String),
       missing: Schema.optionalKey(Schema.String),
+      intent: Schema.optionalKey(Schema.Unknown),
     }),
     returns: Schema.Struct({ outcome: Schema.String, key: Schema.String, choice: Schema.String }),
   },
@@ -281,6 +282,7 @@ workflow(
       timeout?: string;
       item?: string;
       missing?: string;
+      intent?: unknown;
     },
     run?: { id: string },
   ) {
@@ -353,7 +355,7 @@ workflow(
     );
 
     const askOpts: { title: string; kind: string; data: unknown; links?: Array<{ label: string; url: string }>; choices: DecisionChoice[]; timeout?: string; notify: boolean } = {
-      title: `${key}: ${payload.decision} Recommendation: ${payload.recommendation}${missing !== "" ? ` Missing: ${missing}` : ""}`,
+      title: `${payload.decision} Recommendation: ${payload.recommendation}${missing !== "" ? ` Missing: ${missing}` : ""}`,
       kind: "decision",
       data: {
         key,
@@ -364,6 +366,7 @@ workflow(
         choices: normChoices,
         ...(itemKey !== "" ? { item: itemKey } : {}),
         ...(missing !== "" ? { missing } : {}),
+        ...(payload.intent !== undefined ? { intent: payload.intent } : {}),
       },
       choices: normChoices,
       notify: false,

@@ -36,12 +36,6 @@ All tests run through the cluster runner (`kgate`) or the CI scripts (`scripts/c
 run-and-wake -- kgate -- scripts/test-changed
 ```
 
-One suite:
-
-```sh
-run-and-wake -- kgate -- python3 -m unittest discover -s tests/profiles
-```
-
 On the personal Mac, `tests/heavy-gate` and `tests/workstream-rank` also go through kgate (profile `kgate.toml`; see `AGENTS.md`):
 
 ```sh
@@ -84,10 +78,10 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/codex-merge/` | apply_harness_config.sh codex keeps what the Codex app wrote inside the harness markers. |
 | `tests/comment-sync/` | PR comment reader and acknowledgment, artifact gate adapters and hook migration. |
 | `tests/computer-use-seat/` | The work computer's settings and MCP file for its Computer use seat. |
-| `tests/check-files/` | Which file a command, a script or an edit writes, moves or deletes (`hooks/check_files.py`), and two kinds of script judged in all five apps: a speed test that only names a check runs, one that overwrites a check is refused. The ten-minute look at the files of the safety checks, with a stand-in `t3` and `systemctl`. |
 | `tests/t3-nightly/` | The nightly update of T3 and the agent programs (docs/t3-nightly.md): the order of the machines, the stop at the first failure, the two checks, and the requests themselves against a stand-in T3, also as the desktop app of the work computer. No test reaches a real T3. |
 | `tests/config-show/` | `config-show`: parses each config format and masks every value; nothing from the file leaks into an error. |
 | `tests/container-mode/` | Container mode (the agent host pod): which paths and tools are in the pod. |
+| `tests/check-files-retired/` | The retired lock on the files of the safety checks and its ten-minute timer: an apply takes their files off and leaves the logs, and a script stops the timer before its units go. |
 | `tests/coordinator-helper-gate/` | Render dot_pi/private_agent/extensions/coordinator-helper-gate/config.json.tmpl for both desktop profiles with the real chezmoi. |
 | `tests/coordinator-pull-main/` | The daily pull of the work coordinator checkout. |
 | `tests/cost-reports-retired/` | The retired `session-cost` command, timer and Monday token audit: a real apply takes their files off the desktop and the agent host and leaves the collected data, a script stops the timer before its units go, and no other file names them. |
@@ -146,7 +140,7 @@ A Pi extension's own tests run from its folder with `node --test`; its README sa
 | `tests/pi-op-shim/` | Black-box tests for .texts/op-shim-connect, the personal-profile op shim Pi's shells see (dot_pi/private_agent/bin/executable_op.tmpl picks it). |
 | `tests/pi-settings-modify/` | dot_pi/private_agent/modify_private_settings.json.tmpl merges the Pi settings this repository wants into the live ~/.pi/agent/settings.json and keeps everything Pi writes. |
 | `tests/pi-settings-render/` | Render dot_pi/private_agent/private_models.json.tmpl with the real chezmoi and a stand-in op. |
-| `tests/pi-trim/` | Profile gating, one-time personal cleanup (`98_retire_personal_pi_extras.sh`), and real Pi `DefaultResourceLoader` + hook runtime proof for retiring personal terminal-only Pi extras while keeping work unchanged. |
+| `tests/pi-trim/` | Personal Pi profile, terminal startup, saved chat access, retained hooks and work profile isolation. |
 | `tests/words-check/` | `words_check.py` (fresh reader replacing `plan-record`), against synthetic Plane/T3/shartifacts/seat-models fixtures: clean passes with nothing added, first loss refuses and guides repair, blind `--send-with-missing` refused, re-run with `--send-with-missing` after refusal adds one short `Missing:` line, off-t3 skips the reader, uses the `lead` seat model from `seat-models`, reader error/timeout logs `reader-error` and still opens cleanly, missing pointers/untrusted messages fail closed, no owner text in logs. The cards and requests it guards are in `tests/t3-workflows/test_decision_cli.py`. |
 | `tests/plane-page/` | The `plane` MCP server reaches every personal harness and no work, termux or container one. |
 | `tests/plane-shared/` | The shared copy of the Plane tools: switching it on and off on a scratch computer with the real chezmoi and list writer, who gets in, the key, the log, the rule for Done in the real Plane program, the watchdog's row, and that other computers keep their files. |

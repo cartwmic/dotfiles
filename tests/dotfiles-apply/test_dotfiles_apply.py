@@ -179,7 +179,7 @@ class DotfilesApply(unittest.TestCase):
         self.env = dict(os.environ, HOME=str(self.home), PATH="%s:%s" % (self.bin, os.environ["PATH"]), CHEZMOI_REAL=shutil.which("chezmoi"),
                         GATE_GREEN=str(self.green), GATE_CURATED=str(self.curated), GATE_TIP=str(self.tip), MAIN_BATCH_MEASURES=str(self.measures), GATE_LOG=str(self.gate_log), GATE_REMOTE=str(self.bare), XDG_STATE_HOME=str(self.home / ".local/state"),
                         DOTFILES_APPLY_CHEZMOI_ARGS="--config %s --config-format yaml --source %s --destination %s" % (self.cfg, self.src, self.home))
-        for name in ("T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
+        for name in ("T3CODE_HOME", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
             self.env.pop(name, None)
         self.set_green(self.base)
 
@@ -611,68 +611,6 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         r = self.apply("--contains", change, ".codex/hooks.json")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.read("trust-ran"), "trusted\n" * 6)
-
-    @unittest.skipUnless(sys.platform == "linux", "the script is empty off Linux")
-    def test_a_file_of_the_check_files_job_also_starts_its_timer(self):
-        """The real script 98, with a systemctl whose timer is a file."""
-        self.install("systemctl", """#!/bin/sh
-echo "$*" >> "$HOME/systemctl.calls"
-case $2 in
-  is-enabled|is-active) [ -e "$HOME/timer.on" ] ;;
-  restart) [ -e "$HOME/timer.broken" ] || touch "$HOME/timer.on" ;;
-  disable) rm "$HOME/timer.on" ;;
-esac
-""")
-        root = Path(__file__).resolve().parents[2]
-        script, rows = "run_after_98_check_files_systemd.sh.tmpl", "dot_config/private_agent-harness/schedule-approvals.yaml"
-        hooks, unit = "dot_local/share/agent-harness/hooks/check_files_watch.py", "dot_config/systemd/user/check-files.timer"
-        approvals = (root / rows).read_text()
-        head, mine = approvals.split("  check-files:\n")
-        self.assertIn("[omarchy]", mine)
-        texts = {script: (root / script).read_text(), hooks: "look\n", unit: "[Timer]\n", "dot_a": "two\n",
-                 rows: head + "  check-files:\n" + mine.replace("[omarchy]", "[%s]" % os.uname().nodename.split(".")[0], 1)}
-        for name, text in texts.items():
-            (self.author / name).parent.mkdir(parents=True, exist_ok=True)
-            self.write(name, text)
-        self.write(".chezmoiignore", ".config/agent-harness\n")
-        change = self.commit("the job")
-        self.set_green(change)
-        on = self.home / "timer.on"
-        rest = [word for path in (".local", ".config") for word in ("--leave-pending", path)]
-        skip = [word for path in (".local/share", ".local/share/agent-harness", ".local/share/agent-harness/hooks", ".config/systemd", ".config/systemd/user", ".config/systemd/user/check-files.timer",
-                                  ".local/share/agent-harness/hooks/check_files_watch.py") for word in ("--leave-pending", path)]
-        r = self.apply("--contains", change, ".a", *rest, *skip)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertFalse((self.home / "systemctl.calls").exists())   # none of the job's files
-        (self.home / "timer.broken").touch()
-        for _ in range(2):   # the timer does not come on: the install says so, and so does the same install again
-            r = self.apply("--contains", change, ".local/share/agent-harness/hooks", ".config/systemd/user/check-files.timer")
-            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-            self.assertIn("check-files.timer is not active after the restart", r.stdout + r.stderr)
-            self.assertEqual(self.log()[-1]["outcome"], "failed")
-        (self.home / "timer.broken").unlink()
-        for named in ([".local/share/agent-harness/hooks/check_files_watch.py"], [".local/share/agent-harness/hooks"], [".config/systemd/user/check-files.timer"], ["--whole-commit"],
-                      [".config/agent-harness/schedule-approvals.yaml"]):
-            on.unlink(missing_ok=True)
-            r = self.apply("--contains", change, *named)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertTrue(on.exists(), named)
-            r2 = self.apply("--contains", change, *named)   # the timer runs by then
-            self.assertIn("nothing to do", r2.stdout)
-            started, nothing = self.log()[-2:]
-            self.assertIn("loaded check-files.timer", r.stdout)
-            self.assertIn("loaded check-files.timer", " ".join(started["scripts"]))
-            self.assertNotIn("scripts", nothing)
-        self.assertIn("no file to apply, and a script ran (see above)", r.stdout)   # a repeat install that starts the timer
-        self.write(rows, texts[rows].replace("[%s]" % os.uname().nodename.split(".")[0], "[another-host]"))
-        change = self.commit("this host leaves the row")
-        self.set_green(change)
-        self.assertTrue(on.exists())
-        r = self.apply("--contains", change, ".config/agent-harness/schedule-approvals.yaml")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertFalse(on.exists())
-        self.assertIn("check-files.timer is stopped", r.stdout)
-        self.assertIn("check-files.timer is stopped", " ".join(self.log()[-1]["scripts"]))
 
     def test_a_file_of_the_shared_plane_copy_also_turns_it_on(self):
         """The real script 95, with a `plane-shared` that notes what it is asked."""
@@ -1130,17 +1068,77 @@ esac
         if shutil.which("t3", path="/usr/bin:/bin"):
             self.skipTest("a t3 is installed in /usr/bin or /bin, so it cannot be missing for this test")
         change = self.workflow_commit("change.ts")
-        cases = (("missing", None, {"PATH": "%s:/usr/bin:/bin" % self.bin}), ("exits non-zero", "fail", {}), ("prints what is not JSON", "garbage", {}),
+        cases = (("missing with T3 data", None, {"PATH": "%s:/usr/bin:/bin" % self.bin}), ("exits non-zero", "fail", {}), ("prints what is not JSON", "garbage", {}),
                  ("prints an object, not a list", "object", {}), ("lists one page and says more runs follow", "more", {}))
         for name, mode, env in cases:
             with self.subTest(name):
                 if mode is None:
                     (self.bin / "t3").unlink(missing_ok=True)
+                    (self.home / ".t3/userdata").mkdir(parents=True, exist_ok=True)
+                    (self.home / ".t3/userdata/statev2.sqlite").write_text("db\n")
                 else:
                     self.install_t3([("scratch-1", "change", "running", "scratch run")], mode=mode)
                 r = self.apply("--contains", change, self.WF, "--allow-open-run", "scratch-1", **env)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertEqual((self.log()[-1]["outcome"], self.checkout(), self.read_or_none(self.WF)), ("t3-error", self.base, None), r.stdout + r.stderr)
+
+    def test_a_workflow_apply_goes_ahead_when_t3_is_absent_and_userdata_is_missing_or_empty(self):
+        if shutil.which("t3", path="/usr/bin:/bin"):
+            self.skipTest("a t3 is installed in /usr/bin or /bin, so it cannot be missing for this test")
+        (self.bin / "t3").unlink(missing_ok=True)
+        change = self.workflow_commit("change.ts")
+        clean_path = "%s:/usr/bin:/bin" % self.bin
+        # Missing ~/.t3/userdata: dry run succeeds with note.
+        r = self.apply("--contains", change, self.WF, "--dry-run", PATH=clean_path)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("no t3 command and no T3 data in ~/.t3/userdata", r.stdout)
+        self.assertEqual((self.log()[-1]["outcome"], self.checkout()), ("dry-run", self.base))
+        # Empty ~/.t3/userdata with managed ~/.t3/workflows: real apply succeeds.
+        (self.home / ".t3/userdata").mkdir(parents=True, exist_ok=True)
+        (self.home / ".t3/workflows").mkdir(parents=True, exist_ok=True)
+        (self.home / ".t3/workflows/old.ts").write_text("v1\n")
+        r = self.apply("--contains", change, self.WF, PATH=clean_path)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.log()[-1]["outcome"], self.checkout(), self.read(self.WF)), ("applied", change, "v2\n"))
+
+    def test_a_workflow_apply_refuses_when_t3_data_or_bin_or_home_var_exists_without_command(self):
+        if shutil.which("t3", path="/usr/bin:/bin"):
+            self.skipTest("a t3 is installed in /usr/bin or /bin, so it cannot be missing for this test")
+        change = self.workflow_commit("change.ts")
+        clean_path = "%s:/usr/bin:/bin" % self.bin
+        cases = (
+            ("userdata file", lambda: (self.home / ".t3/userdata").mkdir(parents=True, exist_ok=True) or (self.home / ".t3/userdata/statev2.sqlite").write_text("db\n"), {}),
+            ("t3 at ~/.t3/bin/t3", lambda: (self.home / ".t3/bin").mkdir(parents=True, exist_ok=True) or (self.home / ".t3/bin/t3").write_text("#!/bin/sh\n"), {}),
+            ("T3CODE_HOME set", lambda: None, {"T3CODE_HOME": str(self.home / ".t3")}),
+        )
+        for name, setup, extra_env in cases:
+            with self.subTest(name):
+                shutil.rmtree(self.home / ".t3", ignore_errors=True)
+                (self.bin / "t3").unlink(missing_ok=True)
+                setup()
+                r = self.apply("--contains", change, self.WF, PATH=clean_path, **extra_env)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual((self.log()[-1]["outcome"], self.checkout(), self.read_or_none(self.WF)), ("t3-error", self.base, None), r.stdout + r.stderr)
+
+    def test_a_workflow_apply_refuses_when_t3_userdata_cannot_be_read(self):
+        if shutil.which("t3", path="/usr/bin:/bin"):
+            self.skipTest("a t3 is installed in /usr/bin or /bin, so it cannot be missing for this test")
+        change = self.workflow_commit("change.ts")
+        clean_path = "%s:/usr/bin:/bin" % self.bin
+        (self.bin / "t3").unlink(missing_ok=True)
+        (self.home / ".t3").mkdir(parents=True, exist_ok=True)
+        (self.home / ".t3/userdata").write_text("not a directory\n")
+        r = self.apply("--contains", change, self.WF, PATH=clean_path)
+        self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.checkout()), (1, "t3-error", self.base), r.stdout + r.stderr)
+        if os.geteuid() != 0:
+            shutil.rmtree(self.home / ".t3")
+            ud = self.home / ".t3/userdata"
+            ud.mkdir(parents=True)
+            ud.chmod(0o000)
+            self.addCleanup(lambda: ud.exists() and ud.chmod(0o700))
+            r = self.apply("--contains", change, self.WF, PATH=clean_path)
+            ud.chmod(0o700)
+            self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.checkout()), (1, "t3-error", self.base), r.stdout + r.stderr)
 
     def test_a_partial_override_names_the_run_still_open_and_a_run_that_is_not_open_is_noted_not_allowed(self):
         self.install_t3([("r1", "change", "running", "first"), ("r2", "merge-gate", "waiting", "second")])

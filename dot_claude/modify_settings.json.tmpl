@@ -50,7 +50,7 @@
 # cannot hit another agent's jobs (the script is dot_local/share/agent-harness/hooks/refuse_pattern_kill.py, agent-harness README,
 # "Pattern-kill guard"). The entry is found by that script's path in its command: each apply drops it and appends the current one.
 # A hook that cannot run (python3 missing) exits non-2, so it never blocks. Michael's own terminal is not an agent session.
-# Browse-only guard (both desktop profiles): a PreToolUse hook on Bash, Monitor, the file-editing tools, Read and every mcp__ tool that refuses
+# Browse-only guard (both desktop profiles): a PreToolUse hook on Bash, Monitor, Read and every mcp__ tool that refuses
 # every route to a web page except Browse (the browse MCP server and extension, which drive the daily browser): launching a browser from a shell,
 # browser automation tools, a Chrome DevTools debugging port, reading or copying browser cookies and profiles, and browser-driving MCP tools
 # (the script is dot_local/share/agent-harness/hooks/browse_only_hook.py over the pure core browse_only.py, agent-harness README,
@@ -274,9 +274,9 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
   # Pattern-kill guard: Bash, Monitor, Glob and Grep.
   def ensure_guard:
     strip("PreToolUse"; (.command? // "") | startswith($guardmarker)) | check("Bash|Monitor|Glob|Grep"; $guardcmd; 30);
-  # Browse-only guard: Bash, Monitor, the file tools, Read and every mcp__ tool.
+  # Browse-only guard: Bash, Monitor, Read and every mcp__ tool.
   def ensure_browse:
-    strip("PreToolUse"; (.command? // "") | startswith($browsemarker)) | check("Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*"; $browsecmd; 30);
+    strip("PreToolUse"; (.command? // "") | startswith($browsemarker)) | check("Bash|Monitor|Read|mcp__.*"; $browsecmd; 30);
   def ensure_lead_stop:
     strip("Stop"; holds($leadmarker) or holds($acmarker) or holds("hooks/stop_running_jobs.py"))  # the last one is retired
     | (if $leadwant then on_stop($leadcmd) else . end)

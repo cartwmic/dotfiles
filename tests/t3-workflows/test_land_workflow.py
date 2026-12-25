@@ -457,7 +457,7 @@ fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify
 data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
 await reject('',/Await owner decision/);
 const ask=JSON.parse(fs.readFileSync(file('decision')));
-assert.match(ask.decision,/spend/); assert(ask.decision.includes(head));
+assert.match(ask.decision,/spend/); assert(ask.key.includes(head)); assert(ask.decision.includes(head.slice(0,8)));
 decision('reserved',ask,'approve','approve');
 const approved=await land();
 assert.equal(approved.outcome,'merged',JSON.stringify(approved));
@@ -760,8 +760,7 @@ assert.equal(plain().at(-1),'Nothing is ready to merge.'); assert.equal(started(
 for(const args of [['--batch','7','8'],['7','8'],['--look','7'],['--override'],['x'],['']]) assert.throws(()=>plain(...args),/Use land to merge every change that is ready/);
 """)
 
-    def test_a_change_that_breaks_a_batch_comes_out_and_the_rest_merge(self):
-        self.journey(self.PLAIN + r"""
+    BATCH_MERGE = r"""
 const f=pr=>'file-'+pr;
 let all=[7,8,10];
 delete data[8]; add(8); add(10);
@@ -777,13 +776,36 @@ const merges=async(prs,out,why)=>{
  assert.equal(git('ls-remote','origin','refs/heads/land/*'),''); assert(!fs.existsSync(file('decision')));
 };
 const red='The tests fail when it is added to the others. Require successful GitHub Actions ci-ok';
-// Three are ready and only the second breaks the tests. GitHub cancelling another job hides no real failure.
+"""
+
+    def test_a_change_that_breaks_a_batch_comes_out_and_the_rest_merge(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
+// Three are ready and only the second breaks the tests.
 data.breaks=[f(8)]; await merges([7,10],[8],red);
-data.jobs={linux:'failure',mac:'cancelled'}; await merges([7,10],[8],red); delete data.jobs;
+""")
+
+    def test_a_cancelled_job_does_not_hide_a_real_batch_failure(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
+// GitHub cancelling another job hides no real failure.
+data.breaks=[f(8)]; data.jobs={linux:'failure',mac:'cancelled'}; await merges([7,10],[8],red);
+""")
+
+    def test_a_third_change_breaking_a_four_pr_batch_comes_out_alone(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
 all=[7,8,10,11]; add(11);
 data.breaks=[f(10)]; await merges([7,8,11],[10],red);
+""")
+
+    def test_two_changes_breaking_a_four_pr_batch_both_come_out(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
+all=[7,8,10,11]; add(11);
 data.breaks=[f(8),f(11)]; await merges([7,10],[8,11],red);
-delete data.breaks; await merges(all,[],'');
+""")
+
+    def test_a_clean_four_pr_batch_merges_together(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
+all=[7,8,10,11]; add(11);
+await merges(all,[],'');
 """)
 
     def test_cancelled_only_batch_failure_blames_nobody(self):
@@ -2688,6 +2710,27 @@ data[7]=pin(commit('told-2',base,{'README.md':'Do not wait.\n'})); fs.writeFileS
 const failed=await review();
 assert.equal(failed.outcome,'reviewed',failed.summary); same(noted(failed),['refused']); assert.equal(started().length,3);
 assert(!failed.summary.includes('agent-cases'));
+// A rendered brief that does not change starts nothing and sends no warning.
+fs.rmSync(file('no-cases'));
+fs.writeFileSync(path.join(lists,'agent-cases/lead.json'),JSON.stringify({agent:'lead',repo,instructions:null,render:'render.cjs',model:'lead',tools:'none',cases:[{...item,id:'a',control:true}]}));
+for(const args of [['add','.'],['commit','-qm','render list']]) execFileSync('git',['-C',lists,...args]);
+const renderBase=commit('render-base',base,{'render.cjs':'console.log("Same prompt")\n'});
+data.base=renderBase;
+data[7]=pin(commit('render-same',renderBase,{'README.md':'Unrelated.\n'}));
+const sameRender=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(sameRender.outcome,'reviewed',sameRender.summary); same(noted(sameRender),['nothing','ok']); assert.equal(started().length,3);
+assert(!sameRender.sends[0].body.includes('Agent cases were not tried'));
+// When planning problems prevent any start (a broken head render script or malformed config), the review tells the lead and still blocks nothing.
+data[7]=pin(commit('broken-render',renderBase,{'render.cjs':'process.exit(5)\n'}));
+const broken=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(broken.outcome,'reviewed',broken.summary); same(noted(broken),['refused']);
+assert.match(broken.sends[0].body,/Agent cases were not tried: lead:.*exit 5/);
+fs.writeFileSync(path.join(scratchHome,'.config/agent-harness/agent-cases.json'),'{');
+data[7]=pin(commit('bad-config',renderBase,{'README.md':'Still unrelated.\n'}));
+const badCfg=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(badCfg.outcome,'reviewed',badCfg.summary); same(noted(badCfg),['refused']);
+assert.match(badCfg.sends[0].body,/Agent cases were not tried:/);
+data.base=base;
 """)
 
     def test_a_reviewer_that_skips_a_line_has_not_finished(self):

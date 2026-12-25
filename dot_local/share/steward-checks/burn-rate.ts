@@ -33,6 +33,8 @@ export interface BurnInput {
   history: readonly HistoryLine[];
   /** How far back a rate looks; default 6. */
   lookBackHours?: number;
+  /** When set, pick the newest usable reading at least this many hours old (within `lookBackHours`), falling back to the oldest reading at least `leastHistoryHours` old. */
+  recentTargetHours?: number;
   /** The least hours of readings a rate needs; default 1. */
   leastHistoryHours?: number;
   /** A fall larger than this ends the look-back (a reset); default 1e-9. */
@@ -102,11 +104,12 @@ export const sameReset = (a: string | null | undefined, b: string | null | undef
   return Math.abs(x - y) < SAME_RESET_MS;
 };
 
-/** The rate of one account from its history and current reading: the points moved between the oldest usable reading in the look-back and now, over the hours between. */
-function rateOf(now: number, current: { usedPercent: number; resetsAt: string | null }, history: readonly HistoryLine[], lookBackMs: number, leastMs: number, resetFall: number): { rate: number | null; basis: RateBasis | null; note: string | null } {
+/** The rate of one account from its history and current reading. Without `recentTargetMs`, uses the oldest usable reading in the look-back; with `recentTargetMs`, uses the newest usable reading at least `recentTargetMs` old (falling back to the oldest reading at least `leastMs` old). */
+function rateOf(now: number, current: { usedPercent: number; resetsAt: string | null }, history: readonly HistoryLine[], lookBackMs: number, leastMs: number, resetFall: number, recentTargetMs?: number): { rate: number | null; basis: RateBasis | null; note: string | null } {
   const usable = history
     .filter((h) => typeof h.usedPercent === 'number' && ms(h.at) !== null && ms(h.at)! < now && ms(h.at)! >= now - lookBackMs)
     .sort((a, b) => ms(b.at)! - ms(a.at)!); // newest first
+  let anchor: HistoryLine | undefined;
   let oldest: HistoryLine | undefined;
   let later = current.usedPercent;
   for (const line of usable) {
@@ -114,13 +117,15 @@ function rateOf(now: number, current: { usedPercent: number; resetsAt: string | 
     if (!sameReset(line.resetsAt, current.resetsAt) || line.usedPercent! > later + resetFall) break;
     oldest = line;
     later = line.usedPercent!;
+    if (recentTargetMs !== undefined && anchor === undefined && now - ms(line.at)! >= recentTargetMs) anchor = line;
   }
-  if (oldest === undefined || now - ms(oldest.at)! < leastMs) return { rate: null, basis: null, note: 'not enough history' };
-  const hours = (now - ms(oldest.at)!) / HOUR_MS;
-  const points = Math.max(0, current.usedPercent - oldest.usedPercent!);
+  const picked = recentTargetMs !== undefined ? (anchor ?? oldest) : oldest;
+  if (picked === undefined || now - ms(picked.at)! < leastMs) return { rate: null, basis: null, note: 'not enough history' };
+  const hours = (now - ms(picked.at)!) / HOUR_MS;
+  const points = Math.max(0, current.usedPercent - picked.usedPercent!);
   return {
     rate: points / hours,
-    basis: { fromAt: iso(ms(oldest.at)!), fromLeft: 100 - oldest.usedPercent!, toAt: iso(now), toLeft: 100 - current.usedPercent, points, hours },
+    basis: { fromAt: iso(ms(picked.at)!), fromLeft: 100 - picked.usedPercent!, toAt: iso(now), toLeft: 100 - current.usedPercent, points, hours },
     note: null,
   };
 }
@@ -174,7 +179,15 @@ export function burnRate(input: BurnInput): BurnResult {
     const left = 100 - used;
     const resetMs = ms(reading.resetsAt);
     const resetsAt = resetMs === null ? null : iso(resetMs);
-    const { rate, basis, note } = rateOf(now, { usedPercent: used, resetsAt }, input.history.filter((h) => h.account === name), (input.lookBackHours ?? LOOK_BACK_HOURS) * HOUR_MS, (input.leastHistoryHours ?? LEAST_HISTORY_HOURS) * HOUR_MS, input.resetFall ?? 1e-9);
+    const { rate, basis, note } = rateOf(
+      now,
+      { usedPercent: used, resetsAt },
+      input.history.filter((h) => h.account === name),
+      (input.lookBackHours ?? LOOK_BACK_HOURS) * HOUR_MS,
+      (input.leastHistoryHours ?? LEAST_HISTORY_HOURS) * HOUR_MS,
+      input.resetFall ?? 1e-9,
+      input.recentTargetHours === undefined ? undefined : input.recentTargetHours * HOUR_MS,
+    );
     let hoursLeft: number | null = null;
     let runOutAt: string | null = null;
     let shortByHours: number | null = null;

@@ -1,8 +1,7 @@
 /**
  * Real Pi runtime proof for the personal profile trim.
  *
- * Applies the personal profile into a throwaway HOME (seeded with pre-existing retired terminal extras
- * and locally customized config files), runs run_once_after_98_retire_personal_pi_extras.sh, then:
+ * Applies the personal profile to a throwaway HOME with local preferences.
  *  1. Spawns the real Pi CLI (`--mode rpc`, offline) against the rendered ~/.pi/agent and verifies
  *     `get_state` and `get_commands` succeed with zero retired commands and kept `/hindsight` present.
  *  2. Loads ~/.pi/agent through `@earendil-works/pi-coding-agent`'s real `DefaultResourceLoader` with
@@ -37,8 +36,6 @@ const { DefaultResourceLoader, SettingsManager } = await import(pathToFileURL(sd
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const SOURCE_TREE = path.join(ROOT, "tests/support/source_tree.py");
-const RETIRE_SCRIPT = path.join(ROOT, "run_once_after_98_retire_personal_pi_extras.sh");
-
 const RETIRED_NAMES = [
 	"goal",
 	"inspect-prompt",
@@ -47,6 +44,21 @@ const RETIRED_NAMES = [
 	"pi-token-usage",
 	"pi-auto-session-name",
 	"pi-stamp",
+	"catalog-overlay-nudge",
+	"learnings-monitor",
+	"openrouter-gate",
+	"subagent",
+	"system-one",
+	"winnow-local",
+	"pi-cursor",
+	"pi-openrouter-plus",
+	"pi-subagents",
+	"pi-rtk-optimizer",
+	"pi-computer-use",
+	"rpiv-ask-user-question",
+	"system-one-tools",
+	"pi-codex-fast",
+	"pi-connect",
 ];
 
 const RETIRED_COMMANDS = new Set([
@@ -58,6 +70,12 @@ const RETIRED_COMMANDS = new Set([
 	"auto-name",
 	"tokens",
 	"sub",
+	"fast",
+	"connect",
+	"learnings",
+	"so",
+	"rtk",
+	"subagent",
 ]);
 
 const KEPT_EXTENSIONS = [
@@ -106,9 +124,9 @@ function startLoopbackHindsight() {
 	});
 }
 
-function runPiRpcProbe(env, cwd) {
+function runPiRpcProbe(env, cwd, session) {
 	return new Promise((resolve, reject) => {
-		const child = spawn(process.execPath, [cliPath, "--mode", "rpc", "--no-session"], {
+		const child = spawn(process.execPath, [cliPath, "--mode", "rpc", "--session", session], {
 			cwd,
 			env,
 			stdio: ["pipe", "pipe", "pipe"],
@@ -135,9 +153,9 @@ function runPiRpcProbe(env, cwd) {
 					const msg = JSON.parse(line);
 					if (msg.type === "response" && msg.id) {
 						responses.set(msg.id, msg);
-						if (responses.has("s1") && responses.has("c1")) {
+						if (responses.size === 3) {
 							child.kill("SIGTERM");
-							resolve({ state: responses.get("s1"), commands: responses.get("c1"), stderr });
+							resolve({ history: responses.get("h1"), state: responses.get("s1"), commands: responses.get("c1"), stderr });
 						}
 					}
 				} catch {
@@ -147,10 +165,11 @@ function runPiRpcProbe(env, cwd) {
 		});
 		child.on("error", reject);
 		child.on("close", (code, signal) => {
-			if (!responses.has("s1") || !responses.has("c1")) {
+			if (responses.size < 3) {
 				reject(new Error(`Pi RPC exited early (code=${code}, signal=${signal}). stderr: ${stderr.slice(0, 500)}`));
 			}
 		});
+		child.stdin.write(JSON.stringify({ type: "get_messages", id: "h1" }) + "\n");
 		child.stdin.write(`${JSON.stringify({ type: "get_state", id: "s1" })}\n`);
 		child.stdin.write(`${JSON.stringify({ type: "get_commands", id: "c1" })}\n`);
 	});
@@ -168,38 +187,14 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 	mkdirSync(path.join(home, ".local/share/agent-harness"), { recursive: true });
 	writeFileSync(cfgFile, JSON.stringify({ data: { profile: "personal" } }));
 
-	// Pre-seed retired extensions, locally customized configs, and retired settings.json packages
-	// (simulating an existing personal machine before applying this change).
-	for (const ext of ["goal", "inspect-prompt", "passage-review"]) {
-		const dir = path.join(agentDir, "extensions", ext);
-		mkdirSync(dir, { recursive: true });
-		writeFileSync(path.join(dir, "index.ts"), `export default function () {}\n`);
-	}
+	mkdirSync(path.join(agentDir, "extensions/goal"), { recursive: true });
 	writeFileSync(path.join(agentDir, "extensions/goal/config.json"), JSON.stringify({ judgeModel: "custom/judge", maxTurns: 9 }));
+	mkdirSync(path.join(agentDir, "extensions/openrouter-gate"), { recursive: true });
+	writeFileSync(path.join(agentDir, "extensions/openrouter-gate/config.json"), JSON.stringify({ enabled: true }));
 	writeFileSync(path.join(agentDir, "extensions/auto-session-name.json"), JSON.stringify({ model: "custom/model" }));
+	writeFileSync(path.join(agentDir, "extensions/pi-codex-fast.json"), JSON.stringify({ defaultEnabled: false }));
 	writeFileSync(path.join(agentDir, "pi-sub-bar-settings.json"), JSON.stringify({ display: { barStyle: "custom" } }));
 	writeFileSync(path.join(agentDir, "pi-stamp.json"), JSON.stringify({ toolStamps: false }));
-	writeFileSync(
-		path.join(agentDir, "settings.json"),
-		JSON.stringify(
-			{
-				theme: "dark",
-				packages: [
-					"https://github.com/cartwmic/pi-sub",
-					"https://github.com/cartwmic/pi-token-usage",
-					"git:github.com/patlux/pi-auto-session-name@19a83557d77638a25b065755be6779eaad901101",
-					"npm:@narumitw/pi-stamp",
-					{
-						source: "git:github.com/cartwmic/pi-claude-request-compat@9ecb03a8cafa77b555f08f7d640762adeb89d219",
-						extensions: [],
-					},
-				],
-			},
-			null,
-			2,
-		) + "\n",
-	);
-
 	// Minimal upstream package stub so claude-compat-guard loads cleanly offline in CI.
 	const compatStubDir = path.join(agentDir, "git/github.com/cartwmic/pi-claude-request-compat/src");
 	mkdirSync(compatStubDir, { recursive: true });
@@ -242,6 +237,17 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 	const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
 
 	try {
+		const session = path.join(agentDir, "sessions", "old.jsonl");
+		mkdirSync(path.dirname(session), { recursive: true });
+		const timestamp = new Date().toISOString();
+		writeFileSync(session, [
+			{ type: "session", version: 3, id: "old", timestamp, cwd: home },
+			{ type: "model_change", id: "a1", parentId: null, timestamp, provider: "cursor", modelId: "old-model" },
+			{ type: "message", id: "a2", parentId: "a1", timestamp,
+				message: { role: "user", content: [{ type: "text", text: "saved with Cursor" }], timestamp: Date.now() } },
+		].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+
+		const originalChat = readFileSync(session);
 		// Apply the real personal profile (files + hooks + Pi extensions) offline via source_tree.py.
 		execFileSync(
 			"python3",
@@ -263,33 +269,39 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 			{ env: childEnv, encoding: "utf8", timeout: 120_000 },
 		);
 
+		assert.deepEqual(readFileSync(session), originalChat, "applying the profile must preserve saved chat bytes");
 		// Keep isolated env across all in-process DefaultResourceLoader and handler calls so nothing leaks to the caller's HOME or guard logs.
 		for (const k of envKeys) {
 			if (childEnv[k] === undefined) delete process.env[k];
 			else process.env[k] = childEnv[k];
 		}
 
-		// Measure pre-trim loaded extension count before script 98 removes the three retired local extensions.
-		const beforeLoader = new DefaultResourceLoader({
-			cwd: home,
-			agentDir,
-			settingsManager: SettingsManager.create(home, agentDir),
-			offline: true,
-		});
-		await beforeLoader.reload();
-		const beforeCount = beforeLoader.getExtensions().extensions.length;
-
-		// Run the one-time personal cleanup script against this HOME.
-		execFileSync("sh", [RETIRE_SCRIPT], { env: childEnv, encoding: "utf8", timeout: 30_000 });
+		const terminal = () => execFileSync("python3", [path.join(ROOT, "tests/pi-trim/terminal.py"), process.execPath, cliPath],
+			{ cwd: home, env: childEnv, encoding: "utf8", timeout: 35_000 }).trim();
+		console.log(`Terminal displayed typed input in ${terminal()} ms`);
 
 		// Verify user-editable configs were preserved on disk even though the extensions are retired.
 		assert.equal(JSON.parse(readFileSync(path.join(agentDir, "extensions/goal/config.json"), "utf8")).maxTurns, 9);
+		assert.equal(JSON.parse(readFileSync(path.join(agentDir, "extensions/openrouter-gate/config.json"), "utf8")).enabled, true);
 		assert.ok(existsSync(path.join(agentDir, "pi-sub-bar-settings.json")));
 		assert.ok(existsSync(path.join(agentDir, "pi-stamp.json")));
 		assert.ok(existsSync(path.join(agentDir, "extensions/auto-session-name.json")));
+		assert.ok(existsSync(path.join(agentDir, "extensions/pi-codex-fast.json")));
+
+		// Verify APPEND_SYSTEM.md on personal omits retired subagent/ask_user_question instructions while keeping bash and Hindsight guidance.
+		const appendSystem = readFileSync(path.join(agentDir, "APPEND_SYSTEM.md"), "utf8");
+		assert.ok(!appendSystem.includes("pi-subagents"), "APPEND_SYSTEM.md on personal should omit pi-subagents");
+		assert.ok(!appendSystem.includes("rpiv-ask-user-question"), "APPEND_SYSTEM.md on personal should omit rpiv-ask-user-question");
+		assert.match(appendSystem, /Before moving from planning to editing.*ask in ordinary chat.*proceed or adjust and wait for approval/i);
+		assert.match(appendSystem, /writing files, committing, deleting files.*irreversible/i);
+		assert.doesNotMatch(appendSystem, /ask_user_question/);
+		const guide = readFileSync(path.join(agentDir, "extensions/README.md"), "utf8");
+		assert.doesNotMatch(guide, /\/(so off|auto-name|fast)\b|openrouter-gate|inspect-prompt\//);
+		assert.ok(appendSystem.includes("## Bash tool usage"), "APPEND_SYSTEM.md on personal should keep bash guidance");
 
 		// 1. Start the real Pi CLI in RPC mode (the same mode T3 uses) and verify startup + registered commands.
-		const rpc = await runPiRpcProbe(childEnv, home);
+		const rpc = await runPiRpcProbe(childEnv, home, session);
+		assert.equal(rpc.history.data.messages[0].content[0].text, "saved with Cursor");
 		assert.equal(rpc.state.success, true, `Pi RPC get_state failed: ${JSON.stringify(rpc.state)}`);
 		assert.equal(rpc.commands.success, true, `Pi RPC get_commands failed: ${JSON.stringify(rpc.commands)}`);
 		const cmdNames = (rpc.commands.data?.commands ?? []).map((c) => String(c.name ?? "").replace(/^\//, ""));
@@ -298,18 +310,14 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 			assert.ok(!cmdNames.includes(retiredCmd), `Retired command should not be registered in Pi RPC: /${retiredCmd}`);
 		}
 
-		// 2. Load the trimmed personal agent directory with Pi's real DefaultResourceLoader and confirm extension count dropped.
+		// 2. Load the trimmed personal agent directory with Pi's real DefaultResourceLoader and check the exact set of extensions.
 		const sm = SettingsManager.create(home, agentDir);
 		const loader = new DefaultResourceLoader({ cwd: home, agentDir, settingsManager: sm, offline: true });
 		await loader.reload();
 		const exts = loader.getExtensions();
 
 		assert.deepEqual(exts.errors, [], `Unexpected extension load errors: ${JSON.stringify(exts.errors)}`);
-		assert.equal(
-			exts.extensions.length,
-			beforeCount - 3,
-			`Expected 3 fewer loaded extensions after retiring goal, inspect-prompt, and passage-review (${beforeCount} -> ${exts.extensions.length})`,
-		);
+		assert.equal(exts.extensions.length, KEPT_EXTENSIONS.length, `Expected exactly ${KEPT_EXTENSIONS.length} kept extensions`);
 
 		const loadedPaths = exts.extensions.map((e) => e.path);
 		for (const retired of RETIRED_NAMES) {

@@ -85,10 +85,12 @@ DEFAULT = object()
 
 
 class Env:
-    def __init__(self, model=True, cleanup=False, embed=True, conf=DEFAULT):
+    def __init__(self, model=True, cleanup=False, embed=True, conf=DEFAULT, real_sleep=False):
         """The refresh.conf these tests start with. cleanup=False (the default) writes cleanup=off, and embed=True (the default) writes embed=on:
         the refresh-step tests need embed on, because no file or embed=off means update only. cleanup=True writes no file at all (the
-        missing-file case: embed off, so no cleanup either); test_cleanup writes its own. conf: the exact text of the file, or None for no file."""
+        missing-file case: embed off, so no cleanup either); test_cleanup writes its own. conf: the exact text of the file, or None for no file.
+        real_sleep=False (the default outside CI_OLD_SUITE=1) puts a tiny sleep wrapper first on PATH that shortens only `sleep 2` (the wrapper's
+        poll loop) to 0.05 s so the installed script runs unchanged, only faster; SignalTest, LockTest and one RefreshTest keep real_sleep=True."""
         if conf is DEFAULT:
             conf = None if cleanup else "cleanup=off\nembed=%s\n" % ("on" if embed else "off")
         self.tmp = tempfile.TemporaryDirectory()
@@ -102,6 +104,11 @@ class Env:
         (self.bin / "agent-refuse").write_text(AGENT_REFUSE.read_text())   # the real one: qmd-refresh refuses through it
         for f in (self.bin / "qmd", self.bin / "heavy-gate", self.bin / "qmd-export", self.bin / "agent-refuse"):
             f.chmod(0o755)
+        if not real_sleep and os.environ.get("CI_OLD_SUITE") != "1":
+            real_sleep_bin = shutil.which("sleep") or "/bin/sleep"
+            sleep_shim = self.bin / "sleep"
+            sleep_shim.write_text('#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = "2" ] && exec "%s" 0.05\nexec "%s" "$@"\n' % (real_sleep_bin, real_sleep_bin))
+            sleep_shim.chmod(0o755)
         # The sqlite3 this computer's own PATH finds: in the cluster's test image the one in /usr/bin does not fit the library there and stops, the one in /usr/local/bin works.
         (self.bin / "sqlite3").symlink_to(shutil.which("sqlite3"))
         self.cache = self.root / "cache"
@@ -215,11 +222,12 @@ class Base(unittest.TestCase):
 
 class RefreshTest(Base):
     def test_update_then_embed_in_one_gate_call_with_the_low_memory_flags(self):
-        self.assertEqual(self.e.run(), 0, self.e.err)
-        gate = [c for c in self.e.calls if c.startswith("heavy-gate")]
-        self.assertEqual(gate, ["heavy-gate --wait 7200 -- sh -c | sh %s embed" % (self.e.bin / "qmd")])
-        self.assertEqual((self.e.fake / "nice").read_text().split(), ["nice=10"], "heavy-gate itself runs niced")
-        self.assertEqual(self.e.qmd_calls, [
+        e = self.make(real_sleep=True)   # proves the real unmodified sleep 2 poll loop on the happy path
+        self.assertEqual(e.run(), 0, e.err)
+        gate = [c for c in e.calls if c.startswith("heavy-gate")]
+        self.assertEqual(gate, ["heavy-gate --wait 7200 -- sh -c | sh %s embed" % (e.bin / "qmd")])
+        self.assertEqual((e.fake / "nice").read_text().split(), ["nice=10"], "heavy-gate itself runs niced")
+        self.assertEqual(e.qmd_calls, [
             "qmd update | par=unset",
             "qmd embed --timeout 0 --max-docs-per-batch 50 --max-batch-mb 8 | par=1",
         ])
@@ -610,6 +618,9 @@ class StatusPassThroughTest(Base):
 
 
 class LockTest(Base):
+    def setUp(self):
+        self.e = self.make(real_sleep=True)
+
     def hold(self, e):
         """Hold the lock the way a live job does, from a separate process."""
         e.lockfile.parent.mkdir(parents=True, exist_ok=True)
@@ -655,6 +666,9 @@ class LockTest(Base):
 
 
 class SignalTest(Base):
+    def setUp(self):
+        self.e = self.make(real_sleep=True)
+
     def start_embed(self, **env):
         p = self.e.popen(FAKE_QMD_SLEEP="embed", **env)
         qpid = self.e.qmd_pid(60)   # waits for the job's pid file: 60 s is a hang guard, a loaded machine can be slow to get the job going

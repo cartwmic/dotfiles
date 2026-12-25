@@ -15,12 +15,10 @@ Log: one JSON line per refusal or error, appended to
     ${XDG_STATE_HOME:-$HOME/.local/state}/agent-harness/browse-only.log
     {"ts": UTC ISO, "harness", "tool", "rule", "fragment" (<=80 chars; for an error, the exception class name; for an
     allowed profile-count row, the whole fixed PROFILE_COUNT_COMMAND), "outcome": "refused"|"allowed"|"error"}
-A tamper row also has "why": how the command reaches the file (the words are in check_files.py).
 No command text is logged except the fixed profile-count constant, and no secret is logged. A log write that fails is ignored.
 
-The decision core is browse_only.py beside this file (the one rule table), loaded by path (load), and check_files.py (what a
-command does to the files of the checks); this file is the adapter: it reads stdin, supplies the read_text port, HOME and the
-list check_files.json, and answers in exit codes. A list that cannot be read: check_files.py uses its own short one.
+The decision core is browse_only.py beside this file (the one rule table), loaded by path (load);
+this file is the adapter: it reads stdin, supplies the read_text port and HOME, and answers in exit codes.
 """
 import json
 import os
@@ -60,10 +58,6 @@ try:
     browse_only = load("browse_only")
 except Exception:
     browse_only = None
-try:
-    check_files = load("check_files")
-except Exception:
-    check_files = None
 
 LOG_SUBDIR = "agent-harness"
 LOG_NAME = "browse-only.log"
@@ -79,24 +73,12 @@ def read_text(path):
         return None
 
 
-def protected(home):
-    """The files of the checks, from check_files.json beside this file; the short built-in list when that is missing or not a list of paths."""
-    try:
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_files.json"), encoding="utf-8") as f:
-            entries = json.load(f)
-    except (OSError, ValueError):
-        entries = None
-    if not isinstance(entries, list) or not all(isinstance(e, str) and e.strip("/*") for e in entries):
-        entries = None
-    return check_files.CheckFiles(home, entries)
-
-
 def log_path(home):
     base = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
     return os.path.join(base, LOG_SUBDIR, LOG_NAME)
 
 
-def write_log(home, harness, tool, rule, fragment, outcome, limit=80, why=""):
+def write_log(home, harness, tool, rule, fragment, outcome, limit=80):
     try:
         path = log_path(home)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -107,7 +89,6 @@ def write_log(home, harness, tool, rule, fragment, outcome, limit=80, why=""):
             "rule": rule,
             "fragment": (fragment or "")[:limit],
             "outcome": outcome,
-            **({"why": why} if why else {}),
         })
         with open(path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -146,15 +127,13 @@ def main(argv):
             command = browse_only.PROFILE_COUNT_COMMAND
             write_log(home, harness, tool, browse_only.PROFILE_COUNT_RULE, command, "allowed", limit=len(command))
             return 0
-        if check_files is None:  # the other rules still hold
-            write_log(home, harness, tool, "error", "check_files unavailable", "error")
-        refusal = browse_only.decide(tool_name, tool_input, read_text, home, protected(home) if check_files else None)
+        refusal = browse_only.decide(tool_name, tool_input, read_text, home)
     except Exception as error:
         write_log(home, harness, tool, "error", type(error).__name__, "error")  # the class name, never the message: it may hold command text
         return 0
     if refusal:
-        rule, fragment, message, why = refusal
-        write_log(home, harness, tool, rule, fragment, "refused", why=why)
+        rule, fragment, message = refusal
+        write_log(home, harness, tool, rule, fragment, "refused")
         sys.stderr.write(message + "\n")
         return 2
     return 0

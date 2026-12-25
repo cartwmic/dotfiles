@@ -11,7 +11,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from agent_check.adapters.openrouter import (
     DEFAULT_DEADLINE_S,
@@ -207,8 +207,14 @@ def _sample_utility(log: Path, judge: OpenRouterDecisionAdapter, model: str) -> 
     return 2 if failed else 0
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    started = time.monotonic()  # first: the stop deadline counts the key lookup that the adapter's constructor does
+def main(
+    argv: Optional[List[str]] = None,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    transport: Optional[Callable] = None,
+    key_lookup: Optional[Callable[[bool], str]] = None,
+) -> int:
+    started = clock()  # first: the stop deadline counts the key lookup that the adapter's constructor does
     parser = build_parser()
     args = parser.parse_args(argv)
     state = FileStateAdapter()
@@ -337,7 +343,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             outcome = "reassess" if result.positive else "clear"
             log.record_action(
                 action_id=_new_id(), utc=_utc_now(), action=args.cmd, rule="", playbook_id="", model=result.model,
-                mode="", outcome=outcome, confidence=result.confidence, duration_ms=int((time.monotonic() - started) * 1000),
+                mode="", outcome=outcome, confidence=result.confidence, duration_ms=int((clock() - started) * 1000),
                 session=session, input_tokens=result.input_tokens, output_tokens=result.output_tokens, cost_usd=result.cost_usd,
                 returned_model=result.returned_model,
             )
@@ -346,10 +352,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         def retrying_classifier() -> RetryingClassifier:
             return RetryingClassifier(
-                OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw),
+                OpenRouterDecisionAdapter(timeout_s=args.timeout, transport=transport, key_lookup=key_lookup, **adapter_limits_kw),
                 timeout_s=args.timeout,
                 deadline_s=args.deadline,
                 started_at=started if args.cmd == "stop" else None,
+                clock=clock,
             )
 
         if args.cmd == "stop":

@@ -55,7 +55,9 @@ A `render` script is code of the commit it runs in, also of a pull request that 
 - **"2 of 3 right"**: three runs, graded one by one. **"1 of 2 right, 1 no answer"**: one run failed, ran out of time or said nothing. That is not wrong, and it does not make the agent look worse. **"no grade"**: the agent answered, and the check could not run.
 - **Kept results.** A case has a result for each full prompt, model with its effort, `right` and `at`. With three graded runs it is not run again. A run without an answer or a grade is made up for next time.
 - **"before"** without `--base` is the newest other result of the case from a commit that is part of main.
+- **"Warning: ... misses a known fault more often than before"**: a non-control case got worse than before, with both scores named. It blocks nothing; check the change before landing.
 - **"Worse: ... is a control case"**: the agent now does something where nothing was needed. Read this one first.
+- **Failed planning.** If a list cannot be planned, the run ends `incomplete` (or `failed` when no case was tried), never `done`. During a review, planning problems that prevent any start are reported in the review notice.
 - With three runs, one more or one fewer right answer can be chance. Read the answers.
 
 Every run is a row in `~/.local/state/agent-ops/workflows.jsonl` (`workflow` `agent-cases`, `action` `case`), with the start of its answer. The kept results are these rows. Each use of the command is a row with `action` `command`. How many runs had no answer:

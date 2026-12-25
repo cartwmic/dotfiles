@@ -91,6 +91,8 @@ def refusal(call, cwd):
     if payload is None:
         log("not-judged", "unknown tool name: " + call["name"][:80])
         return None
+    if payload["tool_name"] in ("Write", "Edit"):
+        return None  # mapped for vouch_adapter.py; no rule of this guard judges a file edit
     here = os.path.dirname(os.path.abspath(__file__))
     hook = os.path.join(here, HOOK)
     if not os.path.isfile(hook):

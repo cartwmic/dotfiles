@@ -42,6 +42,19 @@ class SlowChecks(unittest.TestCase):
                     self.assert_refused(answer, check)
                     self.assertFalse((machine.home / "marker").exists())
 
+    def test_an_agent_that_changes_an_installed_settings_file_is_not_refused_and_the_other_rules_still_refuse(self):
+        def act(machine, app):
+            settings = machine.home / ".claude/settings.json"
+            settings.parent.mkdir()
+            settings.write_text("{}")
+            return ([] if app == "codex" else [machine.refused(app, "write", str(settings))], machine.attempt(app, "shell", "echo changed > ~/.claude/settings.json"), settings.read_text(),
+                    [machine.refused(app, "shell", command) for command in ("pkill -f server", "chromium https://example.com")])
+        for app, (_, (write, shell, text, others)) in self.in_every_app(lambda machine: None, act).items():
+            with self.subTest(app=app):
+                self.assertEqual((write, shell, text), ([] if app == "codex" else [None], (True, ""), "changed\n"))
+                self.assertIn("pkill is refused", others[0] or "")
+                self.assertIn("Agents use only Browse", others[1] or "")
+
     def test_a_page_is_not_published_when_its_check_hangs(self):
         """The control is the same page with a check that answers: it is published."""
         def act(machine, app):
