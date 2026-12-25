@@ -28,11 +28,11 @@ def require(condition: bool, message: str) -> None:
         raise RuntimeError(message)
 
 
-def profile_script(profile: str) -> str:
+def render(profile: str, name: str) -> str:
     result = subprocess.run(
         ["chezmoi", "--source", str(ROOT), "--override-data", json.dumps({"profile": profile, **(WORK_DATA if profile == "axon-work-computer" else {})}),
          "execute-template"],
-        input=(SOURCE / "modify_config.json.tmpl").read_text(),
+        input=(SOURCE / (name + ".tmpl")).read_text(),
         text=True, capture_output=True, check=True, timeout=20,
     )
     return result.stdout
@@ -93,14 +93,15 @@ def prove_pi(profile: str, config: str, *, excluded=False) -> None:
         agent.mkdir(parents=True)
         extension.mkdir()
         for name in ["index.ts", "config.ts", "codex.ts"]:
-            shutil.copy2(SOURCE / name, extension / name)
+            (extension / name).write_text((SOURCE / name).read_text() if name == "config.ts" else render(profile, name))
         (extension / "config.json").write_text(config)
-        auth = agent / "auth.json"
-        auth.write_text(json.dumps({"openai-codex": {
-            "type": "oauth", "access": "dummy-proof-token", "accountId": "dummy-proof-account",
-            "expires": int(time.time() * 1000) + 3_600_000,
-        }}))
-        auth.chmod(0o600)
+        if profile != "personal":
+            auth = agent / "auth.json"
+            auth.write_text(json.dumps({"openai-codex": {
+                "type": "oauth", "access": "dummy-proof-token", "accountId": "dummy-proof-account",
+                "expires": int(time.time() * 1000) + 3_600_000,
+            }}))
+            auth.chmod(0o600)
         server = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
         server.requests = []
         server.search_name = "claude_web_search" if excluded else "web_search"
@@ -108,7 +109,11 @@ def prove_pi(profile: str, config: str, *, excluded=False) -> None:
         thread.start()
         base = f"http://127.0.0.1:{server.server_port}"
         provider = "work-llm" if excluded else "web-search-proof"
-        (agent / "models.json").write_text(json.dumps({"providers": {provider: {
+        (agent / "models.json").write_text(json.dumps({"providers": {"cliproxy": {
+            "api": "openai-responses", "apiKey": "dummy-hub-key", "baseUrl": "https://hub.example/v1",
+            "models": [{"id": "gpt-6.1-sol", "reasoning": True, "input": ["text"],
+                        "contextWindow": 32000, "maxTokens": 512}],
+        }, provider: {
             "api": "openai-completions", "apiKey": "dummy-proof-key", "baseUrl": base + "/v1",
             "models": [{"id": "scripted", "reasoning": False, "input": ["text"],
                         "contextWindow": 32000, "maxTokens": 512}],
@@ -119,7 +124,7 @@ def prove_pi(profile: str, config: str, *, excluded=False) -> None:
   pi.on("session_start", () => {{
     globalThis.fetch = (input, init) => {{
       const url = String(input instanceof Request ? input.url : input);
-      if (url === "https://chatgpt.com/backend-api/codex/responses")
+      if (url === {json.dumps("https://hub.example/v1/responses" if profile == "personal" else "https://chatgpt.com/backend-api/codex/responses")})
         return original({json.dumps(base + '/codex/responses')}, init);
       if (url.startsWith({json.dumps(base + '/')})) return original(input, init);
       throw new Error("Proof blocked external network: " + new URL(url).hostname);
@@ -182,7 +187,7 @@ def main() -> None:
     existing = json.dumps({"searchProvider": "codex", "codexModel": "gpt-5.6-luna",
                            "anthropicModel": "claude-sonnet-5", "custom": {"keep": True}})
     for profile in ["personal", "axon-work-computer"]:
-        script = profile_script(profile)
+        script = render(profile, "modify_config.json")
         config = modify(script, existing)
         parsed = json.loads(config)
         require(parsed["custom"] == {"keep": True} and parsed["anthropicModel"] == "claude-sonnet-5",

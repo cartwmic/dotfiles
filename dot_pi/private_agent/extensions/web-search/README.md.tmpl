@@ -37,7 +37,8 @@ This directory is the chezmoi **source**. It deploys to
 cd ~/.local/share/chezmoi/dot_pi/private_agent/extensions/web-search && ls -1
 ```
 
-You should see [index.ts](./index.ts), [config.ts](./config.ts),
+{{ if eq .profile "personal" }}The source uses `.tmpl` for the profile-specific TypeScript, tests and guide.
+After rendering you should see [index.ts]{{ else }}You should see [index.ts]{{ end }}(./index.ts), [config.ts](./config.ts),
 [codex.ts](./codex.ts), [modify_config.json.tmpl](./modify_config.json.tmpl), and this
 README. After apply, restart Pi so it reloads extensions. Apply itself is the
 parent-tree procedure in `dot_pi/private_agent/extensions/README.md`; do not apply
@@ -95,7 +96,7 @@ OAuth from `claude login` / `pi login` uses the Claude Code token path
 
 ### Codex auth (search when provider is Codex)
 
-`openai-codex` OAuth in `~/.pi/agent/auth.json` (`/login openai-codex`). The
+{{ if ne .profile "personal" }}`openai-codex` OAuth in `~/.pi/agent/auth.json` (`/login openai-codex`). The
 token must include a ChatGPT account id (stored `accountId` or JWT claim).
 Expired tokens are skipped (5-minute skew); re-login rather than putting a
 refresh token in this tree. Endpoint:
@@ -109,7 +110,12 @@ If Anthropic auth is missing, Anthropic `web_search` and its listed
 `web_fetch` fail at call time with an unconfigured error. Codex search still
 works when `openai-codex` auth is present and does not list `web_fetch`.
 
-## Usage
+{{ else }}Pi uses its existing `cliproxy` connection for personal Codex searches.
+The selected model must be available there. No separate ChatGPT login is
+needed. A failed request stays on that connection. Check the shared provider
+and the configured model if search is unavailable.
+
+{{ end }}## Usage
 
 ### Commands
 
@@ -186,13 +192,16 @@ that selects who performs the search.
 
 ## Validation
 
-From this directory:
+{{ if ne .profile "personal" }}From this directory:
 
 ```sh
 cd ~/.local/share/chezmoi/dot_pi/private_agent/extensions/web-search && node --test
 ```
 
-That suite covers config normalize/load/save, effort overrides, active-tool
+{{ else }}From the repository root run `scripts/ci-suite tests/web-search` to test both
+rendered profiles.
+
+{{ end }}That suite covers config normalize/load/save, effort overrides, active-tool
 listing, command parsing, Codex URL shaping, request bodies, and result formatting.
 The request tests use dummy auth and scripted SSE responses; they make no live
 Anthropic, Codex, or web call.
