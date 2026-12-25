@@ -932,6 +932,15 @@ class GateMeasures(FleetCase):
         self.assertEqual(row["gate_measures_error"], "open-items --measures exit 1: nope; open-items --json exit 1: boom")
 
     def test_two_open_cards_sharing_an_item_are_not_counted_as_duplicates(self):
+        # pure duplicate_counts: two cards sharing a board item count 0; an unfolded card colliding with an open gate key still counts 2
+        self.assertEqual(fleet_view.duplicate_counts([
+            {"kind": "card", "runId": "c1", "item": "plan:x", "section": "needs"},
+            {"kind": "card", "runId": "c2", "item": " plan:x ", "section": "needs"},
+        ]), (0, 0))
+        self.assertEqual(fleet_view.duplicate_counts([
+            {"kind": "gate", "runId": "r-g", "name": "ask", "item": "r-g:ask", "section": "needs", "folds": []},
+            {"kind": "card", "runId": "r-c", "item": "r-g:ask", "section": "needs"},
+        ]), (0, 2))
         # two different open cards on the same board item are normal and never count as duplicates
         self.oi["json"]["stdout"] = json.dumps([card_entry("r-1", "First question", "plan:x"), card_entry("r-2", "Second question", " plan:x "),
                                                  card_entry("r-3", "No item", None), card_entry("r-4", "Blank", "   ")])

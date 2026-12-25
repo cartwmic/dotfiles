@@ -391,10 +391,9 @@ def do_open(call, separate=False):
                     or str(data.get("recommendation") or "").endswith(" (%s)" % record_text))
             if not same:
                 run_id = existing.get("runId") or "unknown"
-                print("%s: an open card for key %s already shows an older plan record (run %s): bump n or withdraw it with `t3 workflow withdraw --run %s --wait decision --reason 'corrected plan record'` before asking again."
+                print("%s: an open card for key %s already shows an older plan record (run %s): bump n (and withdraw the old card with `t3 workflow withdraw --run %s --wait decision --reason 'corrected plan record'`) before asking again."
                       % (PROG, key, run_id, run_id), file=sys.stderr)
                 return call.finish(EXIT_USAGE, "refused-plan-record")
-            payload["planRecordHash"] = record_hash
         else:
             url, pub_err = publish_plan_record(call, key, record_text)
             if pub_err is not None:
@@ -403,7 +402,7 @@ def do_open(call, separate=False):
             links = list(payload["links"]) if isinstance(payload.get("links"), list) else []
             links.append({"label": "Plan record", "url": url})
             payload["links"] = links
-            payload["planRecordHash"] = record_hash
+        payload["planRecordHash"] = record_hash
     code, out, err = run_t3(["workflow", "start", "decision", "--key", key, "--json", "--input",
                              json.dumps(payload, separators=(",", ":"))])
     call.rec["t3_exit"] = code

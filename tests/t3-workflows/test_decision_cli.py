@@ -839,7 +839,7 @@ class Logging(Base):
         self.assertEqual([r["outcome"] for r in recs], ["empty", "usage-error", "usage-error"])
 
 
-# gate-mover run B, step B5: decision-open supersedes and decision-close closes cards by item. A fake t3 that answers each subcommand
+# gate-mover run B, step B5: decision-open leaves shared-item cards open and decision-close closes cards by item. A fake t3 that answers each subcommand
 # from the environment, so one test can make the start, the list or a withdraw fail on its own.
 DISPATCH = """argv = sys.argv[1:]
 if argv[:2] == ["workflow", "start"]:

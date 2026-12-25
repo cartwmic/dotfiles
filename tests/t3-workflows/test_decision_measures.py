@@ -65,6 +65,7 @@ class Measures(unittest.TestCase):
             d(run="r4", key="e", outcome="answered", choice="merge", choiceValid=True, reasonMissing=True, hasReason=False, waitMs=7000, answeredBy="Main"),
             d(run="r5", key="f", outcome="timeout", waitMs=9),
             d(run="r6", key="g", outcome="withdrawn", waitMs=47000),
+            d(run="r6", key="g", outcome="withdrawn", waitMs=47050),
             {"workflow": "vouch", "stage": "decision", "outcome": "answered"},
         ])
         r = run("--log", str(self.log), "--db", str(self.dir / "none.sqlite"))
