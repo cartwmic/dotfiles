@@ -450,6 +450,8 @@ node_tests() {
     dot_pi/private_agent/extensions/passage-review/index.test.ts \
     dot_pi/private_agent/extensions/refuse-pattern-kill/index.test.ts \
     dot_pi/private_agent/extensions/role-reminder/index.test.ts \
+    tests/web-search/codex.test.mjs \
+    tests/web-search/config.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/guard.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/hub-key.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/shared-auth.test.mjs \
@@ -650,7 +652,6 @@ python3 scripts/ci-par.py \
   tests/seed-op-connect-token \
   tests/seat-context \
   tests/pi-settings-modify \
-  tests/web-search \
   tests/pi-trim \
   tests/tmp-on-disk \
   tests/le-verify-clean \

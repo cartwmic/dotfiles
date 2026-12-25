@@ -198,7 +198,7 @@ that selects who performs the search.
 cd ~/.local/share/chezmoi/dot_pi/private_agent/extensions/web-search && node --test
 ```
 
-{{ else }}From the repository root run `scripts/ci-suite tests/web-search` to test both
+{{ else }}From the repository root run `node --test tests/web-search/*.test.mjs` to test both
 rendered profiles.
 
 {{ end }}That suite covers config normalize/load/save, effort overrides, active-tool
