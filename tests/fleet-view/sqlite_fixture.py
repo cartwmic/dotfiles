@@ -119,12 +119,13 @@ def add_message(con, tid, message_id, role, created_at, text, created_by="agent"
     }),))
 
 
-def add_provider_thread(con, tid, native_id, driver="codex", instance_id="codex", updated_at="1"):
-    payload = {"driver": driver, "providerInstanceId": instance_id, "appThreadId": tid,
-               "nativeThreadRef": {"driver": driver, "nativeId": native_id, "strength": "strong"}}
-    con.execute("DELETE FROM fixture_rows WHERE kind = 'provider_thread' AND data->>'$.provider_thread_id' = ?", ("provider-thread:" + native_id,))
+def add_provider_thread(con, tid, native_id, driver="codex", instance_id="codex", updated_at="1", status="idle"):
+    ref = {"driver": driver, "nativeId": native_id, "strength": "strong"} if native_id is not None else None
+    payload = {"driver": driver, "providerInstanceId": instance_id, "appThreadId": tid, "status": status, "nativeThreadRef": ref}
+    key = "provider-thread:" + (native_id or tid)
+    con.execute("DELETE FROM fixture_rows WHERE kind = 'provider_thread' AND data->>'$.provider_thread_id' = ?", (key,))
     con.execute("INSERT INTO fixture_rows VALUES ('provider_thread', ?)", (json.dumps({
-        "provider_thread_id": "provider-thread:" + native_id, "thread_id": tid, "driver": driver,
+        "provider_thread_id": key, "thread_id": tid, "driver": driver,
         "provider_instance_id": instance_id, "updated_at": updated_at, "payload_json": json.dumps(payload),
     }),))
 

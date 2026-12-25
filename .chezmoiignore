@@ -220,6 +220,8 @@ bin/**
 .local/bin/decision-open
 # open-items: the open decision cards and gates as data, for fleet-view and other commands (personal only). main-inbox: the on-demand skill for Main's check-in and answers (personal only; test_t3_hub.py).
 .local/bin/open-items
+# phone-notice: ntfy phone notice when owner questions wait in Main (personal only; reads open-items).
+.local/bin/phone-notice
 # gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items).
 .local/bin/gate-park
 # cluster-builder: hands a task to a helper in a throwaway container on the cluster (personal only: the work computer has no such cluster; docs/cluster-builder.md).

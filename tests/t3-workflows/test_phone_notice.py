@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""Tests for phone-notice (dot_local/bin/executable_phone-notice, ask-owner.ts urgent hook,
+open-items urgent flag, and watchdog check-phone-notice step).
+
+    python3 tests/t3-workflows/test_phone_notice.py
+"""
+from __future__ import annotations
+
+import datetime
+import fcntl
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import node_worker  # noqa: E402
+from harness_lib import REPO, run_harness  # noqa: E402
+
+PHONE_NOTICE_BIN = REPO / "dot_local/bin/executable_phone-notice"
+OPEN_ITEMS_BIN = REPO / "dot_local/bin/executable_open-items"
+GATE_MOVERS_PATH = REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json"
+
+
+def load_module(path: Path, name: str):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def iso_at(ms: int) -> str:
+    return datetime.datetime.fromtimestamp(ms / 1000.0, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+class RecordingNtfyServer:
+    def __init__(self, status: int = 200):
+        self.status = status
+        self.requests: list[dict] = []
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length).decode("utf-8", errors="replace")
+                parent.requests.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body})
+                self.send_response(parent.status)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}\n')
+
+            def log_message(self, format, *args):
+                pass
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+
+
+class Fixture:
+    def __init__(self):
+        self.root = Path(tempfile.mkdtemp(prefix="phone-notice-test-"))
+        self.cfg_dir = self.root / "cfg"
+        self.state_dir = self.root / "state"
+        self.bin_dir = self.root / "bin"
+        for d in (self.cfg_dir / "agent-harness", self.state_dir / "agent-ops", self.bin_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        self.ntfy = RecordingNtfyServer()
+        self.main_url = "https://app.t3.codes/threads/env-1/main-thread-1"
+        self.cfg_file = self.cfg_dir / "agent-harness/phone-notice.json"
+        self.write_config()
+        self.items_file = self.root / "open-items.json"
+        self.items_file.write_text("[]", encoding="utf-8")
+        self.exit_file = self.root / "open-items.exit"
+        self.exit_file.write_text("0", encoding="utf-8")
+        self.fake_open_items = self.bin_dir / "open-items"
+        self.fake_open_items.write_text(f"#!/bin/sh\ncat '{self.items_file}'\nexit $(cat '{self.exit_file}')\n", encoding="utf-8")
+        self.fake_open_items.chmod(0o755)
+
+    def write_config(self, **overrides):
+        cfg = {"ntfyUrl": self.ntfy.url, "topic": "t3-questions", "mainUrl": self.main_url, "delaySec": 600, "quietSec": 18000, **overrides}
+        self.cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+
+    def set_items(self, items: list[dict], exit_code: int = 0):
+        self.items_file.write_text(json.dumps(items), encoding="utf-8")
+        self.exit_file.write_text(str(exit_code), encoding="utf-8")
+
+    def run(self, *args: str, now_ms: int | None = None, **extra) -> subprocess.CompletedProcess:
+        env = {
+            **os.environ, "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.cfg_dir),
+            "XDG_STATE_HOME": str(self.state_dir), "PHONE_NOTICE_CONFIG": str(self.cfg_file),
+            "OPEN_ITEMS_BIN": str(self.fake_open_items), **extra,
+        }
+        if now_ms is not None:
+            env["PHONE_NOTICE_NOW_MS"] = str(now_ms)
+        return subprocess.run([sys.executable, str(PHONE_NOTICE_BIN), *args], capture_output=True, text=True, check=False, env=env)
+
+    def close(self):
+        self.ntfy.close()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def make_card(run_id: str, key: str, question: str, asked_ms: int, urgent: bool = False, rec: str = "Yes.") -> dict:
+    return {
+        "key": f"{run_id}:decision", "kind": "card", "mover": "card",
+        "question": f"{key}: {question} Recommendation: {rec}", "recommendation": rec,
+        "runId": run_id, "name": "decision", "askedAt": iso_at(asked_ms), "urgent": urgent,
+    }
+
+
+class PhoneNoticeTests(unittest.TestCase):
+    """Covers all eight intent examples plus lock, failure, folding, and config checks."""
+
+    def setUp(self):
+        self.f = Fixture()
+        self.addCleanup(self.f.close)
+        self.t0 = 1_800_000_000_000
+
+    # Example 1: A new owner question answered within ten minutes sends no phone notice.
+    def test_owner_question_answered_within_ten_minutes_sends_no_notice(self):
+        self.f.set_items([make_card("r1", "k1", "Ship now? More detail.", self.t0)])
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=self.t0 + 5 * 60_000).stdout)["outcome"], "waiting")
+        self.f.set_items([])
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=self.t0 + 11 * 60_000).stdout)["outcome"], "none")
+        self.assertEqual(self.f.ntfy.requests, [])
+
+    # Example 2: Two new owner questions waiting past ten minutes send one notice to Main.
+    def test_two_new_owner_questions_past_ten_minutes_send_one_notice_to_main(self):
+        land_body = json.dumps({"repo": "example/repo", "lines": ["1. Add the search page. Replaces the old list."]})
+        land_card = {
+            "key": "r1:decision", "kind": "card", "mover": "card", "runId": "r1", "name": "decision",
+            "question": f"land-intent-{'a' * 64}: Approve this intent? {land_body}",
+            "recommendation": "Yes.", "askedAt": iso_at(self.t0), "urgent": False,
+        }
+        self.f.set_items([make_card("r2", "k2", "Keep backup?", self.t0 + 60_000), land_card])
+        r = self.f.run("check", "--json", now_ms=self.t0 + 12 * 60_000)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(json.loads(r.stdout)["outcome"], "sent")
+        self.assertEqual(len(self.f.ntfy.requests), 1)
+        req = self.f.ntfy.requests[0]
+        self.assertEqual(req["path"], "/t3-questions")
+        self.assertEqual(req["headers"]["title"], "2 questions wait for you in Main")
+        self.assertEqual(req["body"], "Add the search page.")
+        self.assertEqual(req["headers"]["click"], self.f.main_url)
+        self.assertEqual(req["headers"]["priority"], "default")
+
+    # Example 3: An old question already notified is never repeated.
+    def test_already_notified_old_question_is_never_repeated(self):
+        old_card = make_card("r-old", "photos", "Sort old photos? Can wait.", self.t0)
+        self.f.set_items([old_card])
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=self.t0 + 10 * 60_000).stdout)["outcome"], "sent")
+
+        t_later = self.t0 + 6 * 3600_000
+        new_card = make_card("r-new", "sensor", "Replace battery? Low.", t_later - 12 * 60_000)
+        self.f.set_items([old_card, new_card])
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_later).stdout)["outcome"], "sent")
+        self.assertEqual(self.f.ntfy.requests[1]["headers"]["title"], "1 question waits for you in Main")
+        self.assertEqual(self.f.ntfy.requests[1]["body"], "Replace battery?")
+
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_later + 6 * 3600_000).stdout)["outcome"], "none")
+        self.assertEqual(len(self.f.ntfy.requests), 2)
+
+    # Example 4: After a notice, another non-urgent question waits for the five-hour quiet window.
+    def test_non_urgent_question_waits_for_five_hour_quiet_window(self):
+        c1 = make_card("r1", "k1", "First?", self.t0)
+        t_send1 = self.t0 + 10 * 60_000
+        self.f.set_items([c1])
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_send1).stdout)["outcome"], "sent")
+
+        c2 = make_card("r2", "k2", "Second?", t_send1 + 60_000)
+        self.f.set_items([c1, c2])
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_send1 + 3600_000).stdout)["outcome"], "suppressed-quiet")
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_send1 + 5 * 3600_000 - 1_000).stdout)["outcome"], "suppressed-quiet")
+        self.assertEqual(len(self.f.ntfy.requests), 1)
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_send1 + 5 * 3600_000).stdout)["outcome"], "sent")
+        self.assertEqual(self.f.ntfy.requests[1]["body"], "Second?")
+
+    # Example 5: An urgent question sends immediately even during quiet (direct or via watchdog check).
+    def test_urgent_question_sends_immediately_during_quiet_window(self):
+        c1 = make_card("r1", "k1", "First?", self.t0)
+        t_send1 = self.t0 + 10 * 60_000
+        self.f.set_items([c1])
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_send1).stdout)["outcome"], "sent")
+
+        # Direct urgent call (from ask-owner) ALSO batches an already-overdue ordinary card so none waits 5 more hours
+        t_urg = t_send1 + 30 * 60_000
+        c_ord = make_card("r-ord", "ord", "Overdue ordinary question?", t_urg - 15 * 60_000)
+        self.f.set_items([c1, c_ord])
+        r_urg = self.f.run("check", "--json", "--urgent", "--key", "r-urg:decision",
+                           "--question", "outage: Approve rollback? Service down. Recommendation: Yes.", now_ms=t_urg)
+        self.assertEqual(json.loads(r_urg.stdout)["outcome"], "sent")
+        self.assertEqual(self.f.ntfy.requests[1]["headers"]["title"], "2 questions wait for you in Main")
+        self.assertEqual(self.f.ntfy.requests[1]["headers"]["priority"], "high")
+        self.assertEqual(self.f.ntfy.requests[1]["body"], "Approve rollback?")
+
+        # Later watchdog check sees both cards already notified -> never repeated
+        c_urg = make_card("r-urg", "outage", "Approve rollback? Service down.", t_urg, urgent=True)
+        self.f.set_items([c1, c_ord, c_urg])
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_urg + 600_000).stdout)["outcome"], "none")
+        self.assertEqual(len(self.f.ntfy.requests), 2)
+
+    # Example 6: Agent gates, unknown-table gates, merge messages, reports, and lead steps never notify.
+    def test_agent_gates_and_non_owner_events_never_trigger_notice(self):
+        agent_gate = {"key": "r-a:repair", "kind": "gate", "mover": "agent", "question": "Agent gate?", "askedAt": iso_at(self.t0), "urgent": True}
+        unknown_gate = {"key": "r-u:repair", "kind": "gate", "mover": "unknown", "question": "Unknown?", "askedAt": iso_at(self.t0), "urgent": False}
+        self.f.set_items([agent_gate, unknown_gate], exit_code=2)
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=self.t0 + 30 * 60_000).stdout)["outcome"], "none")
+        self.assertEqual(self.f.ntfy.requests, [])
+
+    # Example 7: Switching phone notices off stops all sends immediately without restarting T3.
+    def test_switch_off_stops_all_sends_immediately(self):
+        self.f.set_items([make_card("r1", "k1", "Deploy?", self.t0, urgent=True)])
+        self.assertEqual(self.f.run("off").returncode, 0)
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=self.t0 + 15 * 60_000).stdout)["outcome"], "suppressed-off")
+        self.assertEqual(self.f.ntfy.requests, [])
+        self.assertEqual(self.f.run("on").returncode, 0)
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=self.t0 + 16 * 60_000).stdout)["outcome"], "sent")
+
+    # Example 8: A second T3 environment works with only its own config file and no code change.
+    def test_second_t3_environment_settings_work_without_code_change(self):
+        second_ntfy = RecordingNtfyServer()
+        self.addCleanup(second_ntfy.close)
+        second_t3 = self.f.root / "second-t3"
+        (second_t3 / "userdata").mkdir(parents=True, exist_ok=True)
+        (second_t3 / "userdata/environment-id").write_text("22222222-3333-4444-5555-666666666666\n", encoding="utf-8")
+        second_cfg = self.f.root / "second.json"
+        second_cfg.write_text(json.dumps({
+            "ntfyUrl": second_ntfy.url, "topic": "work-questions",
+            "mainThreadId": "99999999-aaaa-bbbb-cccc-dddddddddddd", "delaySec": 600, "quietSec": 18000,
+        }), encoding="utf-8")
+
+        self.f.set_items([make_card("rw1", "kw1", "Approve release?", self.t0)])
+        r = self.f.run("check", "--json", now_ms=self.t0 + 11 * 60_000, PHONE_NOTICE_CONFIG=str(second_cfg), T3CODE_HOME=str(second_t3))
+        self.assertEqual(json.loads(r.stdout)["outcome"], "sent")
+        self.assertEqual(self.f.ntfy.requests, [])
+        req = second_ntfy.requests[0]
+        self.assertEqual(req["path"], "/work-questions")
+        self.assertEqual(req["headers"]["click"], "https://app.t3.codes/threads/22222222-3333-4444-5555-666666666666/99999999-aaaa-bbbb-cccc-dddddddddddd")
+
+    def test_non_blocking_lock_private_reasons_failure_and_status(self):
+        # Second caller exits immediately as busy when lock is held
+        lock_file = self.f.state_dir / "agent-ops/phone-notice.lock"
+        with lock_file.open("a+", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                r_busy = self.f.run("check", "--json", now_ms=self.t0)
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        self.assertEqual((r_busy.returncode, json.loads(r_busy.stdout)["outcome"]), (0, "busy"))
+
+        # Private reasons stripped; send failure leaves card unnotified for next check; status counts both
+        self.f.set_items([make_card("r-s", "ks", "Pick A?\n--- private reasons (not for notices) ---\nSecret.", self.t0)])
+        self.f.ntfy.status = 502
+        self.assertEqual(self.f.run("check", "--json", now_ms=self.t0 + 12 * 60_000).returncode, 1)
+        self.f.ntfy.status = 200
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=self.t0 + 22 * 60_000).stdout)["outcome"], "sent")
+        self.assertEqual(self.f.ntfy.requests[-1]["body"], "Pick A?")
+        now_real = int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)
+        st = json.loads(self.f.run("status", "--json", now_ms=now_real).stdout)
+        self.assertEqual((st["last24h"]["sent"], st["last24h"]["send-failed"]), (1, 1))
+
+    def test_folded_urgent_card_and_no_hardcoded_host_or_ids(self):
+        oi = load_module(OPEN_ITEMS_BIN, "open_items_urgent_test")
+        table = oi.load_gate_movers(str(GATE_MOVERS_PATH))
+        gate_q = {"runId": "rg", "name": "approve-plan", "askedAt": iso_at(self.t0),
+                  "request": {"title": "Approve plan?", "links": [{"label": "PR", "url": "https://example.test/pr/1"}], "data": {}}}
+        urg_q = {"runId": "ru", "name": "decision", "kind": "decision", "askedAt": iso_at(self.t0 + 1000),
+                 "request": {"title": "u: Urgent?", "kind": "decision", "links": [{"label": "PR", "url": "https://example.test/pr/1"}], "data": {"urgent": True, "recommendation": "Yes."}}}
+        entries = [oi.entry(gate_q, table), oi.entry(urg_q, table)]
+        attached = oi.attach_folds(entries, oi.fold(entries, set(), None))
+        self.assertEqual(attached[0]["urgent_folded_runs"], ["ru"])
+        self.f.set_items(attached)
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=self.t0 + 5_000).stdout)["outcome"], "sent")
+        # Standalone card after gate closes does not repeat
+        self.f.set_items([oi.entry(urg_q, table)])
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=self.t0 + 60_000).stdout)["outcome"], "none")
+
+        text = PHONE_NOTICE_BIN.read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"\.internal\.|\bomarchy\b|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+WORKFLOW_SCENARIO = r"""
+runScenario(async () => {
+const dir = fs.mkdtempSync(path.join(tmpRoot, 'pn-cli-'));
+const callsFile = path.join(dir, 'calls.jsonl');
+const cli = path.join(dir, 'phone-notice');
+fs.writeFileSync(cli, `#!${process.execPath}
+const fs = require('fs');
+fs.appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+process.stdout.write(JSON.stringify({ outcome: 'sent' }) + '\\n');
+`, { mode: 0o755 });
+process.env.PHONE_NOTICE_BIN = cli;
+
+const { makeAskOwner, sendToThread } = globals.__loadHarnessFile('workflow_clients/ask-owner.ts');
+const { runCommand } = globals.__loadHarnessFile('agent_check/intent-check.ts');
+const { askOwner, notifyRunEnd, noteRow } = makeAskOwner(T3, { Effect, Schema, runCommand }, { workflow: 'decision' });
+const owner = { run: 'r-test', threadId: '', threadSource: 'none' };
+
+// Merge notice, report, lead step, normal card, and urgent agent gate must NOT trigger phone-notice
+seenSteps = new Set();
+await runEffectSync(Effect.gen(function* () { return yield* notifyRunEnd(owner, { outcome: 'merged', summary: 'Merged.' }); }));
+await sendToThread(async () => ({ code: 0, stdout: '', stderr: '' }), 'thread-1', 'Report.');
+noteRow(owner, 'lead-step', { detail: 'step' });
+seenSteps = new Set();
+await runEffectSync(askOwner('decision', { title: 'k: Normal?', kind: 'decision', notify: false }, owner));
+seenSteps = new Set();
+await runEffectSync(askOwner('repair-stop-review-r1', { title: 'Agent gate?', data: { urgent: true }, notify: false }, owner));
+same(fs.existsSync(callsFile), false, 'non-urgent cards, agent gates, merge notices, reports, and lead steps never call phone-notice');
+
+// Urgent decision card calls phone-notice check --urgent immediately
+seenSteps = new Set();
+await runEffectSync(askOwner('decision', { title: 'k: Urgent?\n--- private reasons (not for notices) ---\nHidden', kind: 'decision', data: { urgent: true }, notify: false }, owner));
+const calls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+same(calls, [['check', '--json', '--urgent', '--key', 'r-test:decision', '--question', 'k: Urgent?']], 'urgent decision calls phone-notice directly');
+console.log(JSON.stringify({ ok: true }));
+});
+"""
+
+
+class PhoneNoticeWorkflowTests(unittest.TestCase):
+    def test_ask_owner_urgent_hook_only_fires_on_urgent_owner_questions(self):
+        run_harness("phone-notice-ask-owner", WORKFLOW_SCENARIO)
+
+    def test_watchdog_runs_phone_notice_check_when_installed(self):
+        f = Fixture()
+        self.addCleanup(f.close)
+        t0 = 1_800_000_000_000
+        f.set_items([
+            make_card("r1", "k1", "First waiting?", t0),
+            make_card("r2", "k2", "Second waiting?", t0 + 60_000),
+        ])
+        scenario = f"""
+runScenario(async () => {{
+  process.env.PHONE_NOTICE_BIN = {json.dumps(str(PHONE_NOTICE_BIN))};
+  process.env.PHONE_NOTICE_CONFIG = {json.dumps(str(f.cfg_file))};
+  process.env.OPEN_ITEMS_BIN = {json.dumps(str(f.fake_open_items))};
+  process.env.XDG_STATE_HOME = {json.dumps(str(f.state_dir))};
+  process.env.PHONE_NOTICE_NOW_MS = {json.dumps(str(t0 + 15 * 60_000))};
+  const zero = Object.fromEntries(['errorsLastHour','workflowFailures','crashedRuns','notifyFailures','traceErrors','planeSyncFailures','planeSyncStale','linksExpiring','missedWakes','incompleteApprovals','stalledThreads','sourceErrors','readbackFailures','cardReadbackFailures','cardNoticeFailures'].map(k => [k, 0]));
+  script.replayJournal = {{
+    'scan-recent-logs': {{...zero, enabled:true, mainAlerts:0, candidateCount:0, details:'ok', failureIds:[], stuck:[], quietItems:[], gates:{{ran:true, ok:true, trackedAt:'2026-12-25T00:00:00Z', waitingThreads:[]}}}},
+    'process-open-items': {{ok:true, detail:'', tracked:0, sent:0, carded:0, cleared:0}},
+  }};
+  await runAsync('watchdog-hourly', {{}});
+  console.log(JSON.stringify({{ ok: true }}));
+}});
+"""
+        run_harness("phone-notice-watchdog-step", scenario)
+        self.assertEqual(len(f.ntfy.requests), 1, "watchdog-hourly must invoke phone-notice check")
+        self.assertEqual(f.ntfy.requests[0]["headers"]["title"], "2 questions wait for you in Main")
+        self.assertEqual(f.ntfy.requests[0]["body"], "First waiting?")
+
+
+def tearDownModule():
+    node_worker.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 IGNORE = REPO / ".chezmoiignore"
 CONFIG = REPO / ".chezmoitemplates/mistakes_report_config"
+SETTINGS = REPO / "dot_local/share/mistakes-report/settings.json.tmpl"
 RETIRE = REPO / "run_onchange_after_78_retire_mistakes_report_timer.sh"
 RETIRE_DEST = "78_retire_mistakes_report_timer.sh"
 UNITS = ("mistakes-report.service", "mistakes-report.timer")
@@ -87,8 +88,13 @@ class GateTest(unittest.TestCase):
         self.assertIn(RETIRE_DEST, ignored(installed=False))
         self.assertIn(RETIRE_DEST, ignored(profile="axon-work-computer", installed=False))
 
+    def test_the_report_gets_the_key_of_the_board_item_and_by_default_an_empty_one(self):
+        for data, board in ((None, ""), ({"board": "WORK-12"}, "WORK-12")):
+            r = render(SETTINGS, data=data)
+            self.assertEqual((r.returncode, json.loads(r.stdout or "null")), (0, {"enabled": True, "board": board}), r.stderr)
+
     def test_a_bad_setting_fails_the_render(self):
-        for data in ({"enabeld": True}, {"enabled": "yes"}, {"enabled": None}, "on"):
+        for data in ({"enabeld": True}, {"enabled": "yes"}, {"enabled": None}, {"board": "not a key"}, {"board": 12}, "on"):
             for path in (CONFIG, IGNORE):
                 self.assertNotEqual(render(path, data=data).returncode, 0, (path.name, data))
 

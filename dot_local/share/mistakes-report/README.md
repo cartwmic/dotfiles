@@ -1,6 +1,6 @@
 # mistakes-report
 
-One script, run weekly by the coordinator's Retro lead keeper (schedule `mistakes-weekly`; since 2026-11-16 there is no systemd timer), that publishes one page on shartifacts: how the development process did, then the mistakes that repeat. No new service, no join to T3. The design is the "smallest first step" in the agent-traces audit (shartifacts page 05b4024e55201cca4768a408, section 5; insights 1 and 2).
+One script, run weekly by the coordinator's Retro lead keeper (schedule `mistakes-weekly`; since 2026-11-16 there is no systemd timer), that publishes one page on shartifacts: whether failures get rarer, how the development process did, then the mistakes that repeat. No new service, no join to T3. The design is the "smallest first step" in the agent-traces audit (shartifacts page 05b4024e55201cca4768a408, section 5; insights 1 and 2).
 
 Personal profile, Linux only (`docs/profiles.md`). Nothing is read on the work Mac.
 
@@ -11,13 +11,55 @@ Personal profile, Linux only (`docs/profiles.md`). Nothing is read on the work M
 | reads | `~/.local/share/agent-traces/emitted/review/*/findings.jsonl` | The review log. Contract: `~/.local/share/agent-harness/findings-contract.md`. Blocking findings (`effective: blocking`) and `escape` events. Findings come only from `agent-traces review add`. `change review` keeps its findings in its own records, as `land` did when it ran the reviews, and Table 1 says so. `land` writes only `escape` events here. |
 | reads | `~/.claude/projects/**/*.jsonl` | Claude Code session files. Failed `tool_result` blocks (`is_error`). |
 | reads | `~/.local/state/` (`--logs-root`), and on any machine but omarchy also a copy of omarchy's logs in `~/omarchy-state/` (`--copy-root`): `coordinator/actions.jsonl`, `agent-harness/guard.jsonl`, `agent-ops/agent-check.jsonl`, `agent-ops/agent-check-utility.jsonl`, `public-text-check/log.jsonl`, `agent-ops/workflows.jsonl` | For "How the process did", below. Merges and refusals go through `agent-harness/workflow_clients/fleet_sources.py`, the reader `fleet-view` uses. |
+| reads | the board, through `plane-item show`; GitHub, through `gh` (this repository only) | For "Do failures get rarer?", below. Read only. |
 | calls | `claude -p --model claude-haiku-5-5` | Headless, no hooks, no tools, no session saved. One call per 20 items. |
 | writes | `~/.local/state/mistakes-report/` | State, below. |
 | publishes | `https://shartifacts.internal.cartwmic.com` | One html page, created once, updated in place (POST, then GET and PUT with `base_version`; a 409 is retried up to 3 times). |
 
+## Do failures get rarer?
+
+The first section (`rarer.py`). No model. Up to three sentences from it stand before everything else on the page: the failure at the top of the list has not moved, five changes to agents made no difference, and a failure that has a case came back.
+
+**Set it up.** Put the key of the board item whose children are the failures in the local chezmoi data and apply:
+
+```yaml
+mistakesReport:
+  board: WORK-12
+```
+
+It is empty by default, and then the page says "not set up". The template `mistakes_report_config` checks it, and `settings.json` beside the code gets it.
+
+**What to write on the board.** Each child of that item is one failure; its title is what the page shows. A cancelled child is left out, but for a counted one: cancelling closes no failure, so it stands there as one that nobody has. These comments count, each on a line of its own, several in one comment if you like:
+
+| Line | Meaning |
+|---|---|
+| `Counted by: guard RULE` | The refusals of that rule in `guard.jsonl`: the number that the guardrail tables show. |
+| `Counted by: agent-check CHECK` | The refusals of that small-model check, likewise. |
+| `Counted by: seen` | The lines that start with `Seen again:`, by the time of the comment. `Seen again (3):` counts as three. |
+| `. Harm: high` after any of these | The failure is ranked before the others that happened this week. |
+| `Given to: THREAD` | An agent repairs it from now on. The newest one counts. |
+| `Has a case: NAME` | An agent case tests for this failure. The name does not reach the page. |
+| `Happened N times in the week it was finished.` | Written by `plane-item transition` when it finishes the item. It refuses an item with a `Counted by:` line that the newest published run does not let go (`fell` in `runs.jsonl`). |
+
+The newest `Counted by:` line counts, and it corrects a wrong one before it. A failure with none is "not counted yet". A line that starts with `Counted by:` and has another form, and a comment with no readable time, are skipped and the page says how many. A rule that no log names is "not measured", not 0: it may be misspelled.
+
+| Number | Meaning |
+|---|---|
+| Order | What happened this week comes before what did not; then high harm, then this week's count. A finished item is ranked only when it came back. |
+| Can be finished | The case of an item in work was named when it was given out or later, and at least a week ago (whoever repairs it writes that line when the repair is live, also for a second repair), and it happened less often this week than in the 7 days before it was given out. A failure that was quiet in both weeks stays open, until it is measured or the owner says that it may close (`plane-item transition --signed-off`). Once its repair is live, an open one does not hold up the next repair. A week that was not measured is no drop: when the counting began with the repair, a new `Given to:` line a week later, and a new `Has a case:` line, give it a week to compare with. |
+| The first that nobody has | The first in that order that happened this week and is not of the group `started`. One that was finished and only reopened, with no new `Given to:` line, is one that nobody has. The page says this, and the two counts of each item in work; the Coordinator decides what to do. The Monday job (`stewards.ts`) sends these sentences, which the command prints as `todo:` lines, to the Coordinator. |
+| "Has not moved for a week" | The most frequent failure, or else the first in that order, happened at least as often this week as the week before, also while it is being repaired. Nothing is said when it did not happen or was not measured the week before: a failure that is new this week had no week to move in. |
+| "Came back" (a finished item) | It happened this week after it was finished, more often than in the week it was finished (in the 7 days before, when the owner closed it). The date is that of the comment `plane-item transition` writes when it finishes an item. An item finished by hand in Plane has none: the page then lists it apart. |
+| Right answers of each agent | From the rows of `agent-ops/workflows.jsonl` with the workflow `agent-cases` and the action `case`. Runs that were `right`, of those that were `right` or `wrong`, in the newest version that was run in that time. A version is as new as its first run. Control cases count like the others. |
+| Changes to agents | A version in which a case has another `key` than in the version before it. A case is the same when it was right in the same share of its answers. A version with no answered run is passed over. When no case was answered both before and after, the change is counted and the page says that it cannot tell; the newest five are then not "all the same". |
+| Failures that have a case and came back | The finished items that came back, as above, and have a case. |
+| Changes that only added tests | From the newest merge in the landing log back, passing over every other PR (about one in 75 only adds tests, so ten next to each other would never come): the PRs of this repository in which every file is new or changed (not moved or removed), is under `tests/`, and loses no line, and at least one is not a text (`.md`). The count stops at the first of them that a later PR reverted (a title that starts with "Revert" and names it by number or by title, or GitHub's own line `Reverts #N`), or that a `Caused by:` line names, and at ten, which is what is needed before the owner is asked. |
+
+A board or a GitHub that cannot be read is "not measured" and never stops the page. The board is read one item at a time, because Plane answers 60 requests a minute: when it says it is too busy, the report waits a minute, at most five times in a run. After five minutes it reads no further item; the open ones come first. A failure that could not be read has no count. What went wrong is in `failures` in `runs.jsonl`, not on the page. If the section itself fails, the page says so and `failures_error` holds the error.
+
 ## How the process did
 
-The first section (`process_week.py`). No model: it counts log rows for the 7 days up to the run beside the 7 days before.
+The second section (`process_week.py`). No model: it counts log rows for the 7 days up to the run beside the 7 days before.
 
 The landing log has rows of two tools. Up to #2122 `land` also ran the reviews: rows with action `land`, stage `review` or `flag`, and `flag-ruling`. Since then `change review` does, and its rows have the action `review`. Both are read, and a week or a PR can have rows of both.
 
@@ -109,7 +151,7 @@ This week is the 7 days up to the run; last week the 7 days before. After each r
 | `page-id` | The shartifacts page id. Delete it to publish a new page. |
 | `classifications.json` | `{"classes_hash", "labels": {"<item>\|<finding id>": "<class id>"}}`. Escape keys are `<folder>\|escape\|<sha1 of item, head, text>`. |
 | `snapshots/YYYY-MM-DD.json` | `{start, end, classes_hash, findings: {class: n}, escapes: {class: n}, tool_errors: [[tool, key, n]], command_exits, review_gap}` for the week ending at the run. |
-| `runs.jsonl` | One line per run: run id, UTC time, duration, items classified, calls, tokens, list-price cost, counts, page id and version, where last week came from, `logs_missing`, `logs_old`, `rows_skipped` and `removal_proposals`, or `process_error`. |
+| `runs.jsonl` | One line per run: run id, UTC time, duration, items classified, calls, tokens, list-price cost, counts, page id and version, where last week came from, `logs_missing`, `logs_old`, `rows_skipped` and `removal_proposals`, or `process_error`; `failures`, or `failures_error`. |
 | `page.html` | The last page built. |
 
 ## Run it

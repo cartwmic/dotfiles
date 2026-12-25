@@ -27,48 +27,19 @@ export function fetchReminder(script: string = defaultScript(), threadId: string
 }
 
 /**
- * After a Pi session is compacted, remind the agent of its role and files using caller_limits.py --remind.
- * Always calls sendMessage(..., { triggerTurn: false }). During manual /compact or auto-compact (not streaming),
- * Pi appends the hidden custom message to session history immediately; the context handler checks whether it is
- * already present in event.messages so it is never duplicated, while still injecting once if sendMessage was
- * deferred during a mid-run compaction.
+ * After a Pi session is compacted (/compact or auto-compact; Pi's built-in mid-run compaction is off in settings),
+ * append one hidden custom message with caller_limits.py --remind without starting a turn.
  */
 export default function (pi: ExtensionAPI): void {
-	let pending: string | undefined;
-
-	const clear = () => {
-		pending = undefined;
-	};
-
-	pi.on("session_start", clear);
-	pi.on("session_shutdown", clear);
-
 	pi.on("session_compact", () => {
 		const threadId = process.env.T3CODE_THREAD_ID ?? "";
 		if (!threadId) return;
 		const text = fetchReminder(defaultScript(), threadId).trim();
 		if (!text) return;
-		pending = text;
 		try {
 			pi.sendMessage({ customType: CUSTOM_TYPE, content: text, display: false }, { triggerTurn: false });
 		} catch {
-			// context handler still delivers pending if sendMessage could not persist it
+			// stale runtime after session teardown
 		}
-	});
-
-	pi.on("context", (event) => {
-		if (!pending) return;
-		const text = pending;
-		pending = undefined;
-		const already = event.messages.some(
-			(m: any) => m && m.role === "custom" && m.customType === CUSTOM_TYPE && m.content === text,
-		);
-		if (already) return;
-		return {
-			messages: [
-				...event.messages,
-				{ role: "custom" as const, customType: CUSTOM_TYPE, content: text, display: false, timestamp: Date.now() },
-			],
-		};
 	});
 }
