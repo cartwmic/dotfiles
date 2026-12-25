@@ -33,9 +33,9 @@ class InterpreterIsAbsolute(unittest.TestCase):
                 self.assertFalse(BARE.search(line), f"{rel}: bare python3 on a guard line: {line[:160]}")
                 self.assertIn("/usr/bin/python3", line, f"{rel}: guard line without /usr/bin/python3")
                 if "browse_only_hook" in line or rel.endswith("codex_guard_command") or rel.endswith("modify_settings.json.tmpl"):
-                    # these run the CLI directly; the Cursor and Antigravity commands run a wrapper script that starts it
-                    # (checked in test_adapters_that_start_the_cli_load_no_compiled_copies)
-                    self.assertIn("-X pycache_prefix=/var/empty", line, f"{rel}: guard line loads compiled copies from the hooks folder")
+                    # these run the CLI directly; -I -B isolates the interpreter and skips writing bytecode
+                    self.assertIn("-I -B", line, f"{rel}: guard line must pass -I -B")
+                    self.assertNotIn("pycache_prefix=/var/empty", line, f"{rel}: pycache_prefix=/var/empty forces stdlib recompilation")
 
     def test_codex_command_reads_its_payload_with_an_absolute_cat(self):
         # `cat` is not a shell builtin: a fake one earlier on PATH leaves the payload empty and the guard allows.
@@ -43,14 +43,20 @@ class InterpreterIsAbsolute(unittest.TestCase):
         self.assertNotRegex(text, r"\$\(cat\b")
         self.assertIn("$(/bin/cat;", text)
 
-    def test_adapters_that_start_the_cli_load_no_compiled_copies(self):
-        # Python (under -I) loads hooks/__pycache__/browse_only.*.pyc in place of the source when its header matches, and an
-        # agent can write that folder; a prefix nothing can write makes it compile the source every time.
-        for rel in ("dot_cursor/hooks/executable_browse_only_guard.py",
+    def test_adapters_and_hooks_use_isolated_flags(self):
+        # Adapters and hooks use -I -B without mutating sys.path.
+        for rel in ("dot_local/share/agent-harness/hooks/browse_only_hook.py",
+                    "dot_local/share/agent-harness/hooks/refuse_pattern_kill.py",
+                    "dot_local/share/agent-harness/hooks/shartifact_vouch_gate.py",
+                    "dot_local/share/agent-harness/hooks/executable_vouch_adapter.py",
                     "dot_local/share/agent-harness/hooks/executable_browse_only_antigravity.py",
-                    "dot_pi/private_agent/extensions/browse-only/index.ts"):
+                    "dot_cursor/hooks/executable_browse_only_guard.py"):
             text = (ROOT / rel).read_text()
-            self.assertRegex(text, r'"-I",\s*"-X",\s*"pycache_prefix=/var/empty"', rel)
+            self.assertNotIn("sys.path.insert", text, rel)
+            self.assertNotIn("pycache_prefix=/var/empty", text, rel)
+        pi_text = (ROOT / "dot_pi/private_agent/extensions/browse-only/index.ts").read_text()
+        self.assertRegex(pi_text, r'"-I",\s*"-B"', "dot_pi/private_agent/extensions/browse-only/index.ts")
+        self.assertNotIn("pycache_prefix=/var/empty", pi_text)
 
     def test_pi_extension_uses_the_absolute_interpreter(self):
         text = (ROOT / "dot_pi/private_agent/extensions/browse-only/index.ts").read_text()

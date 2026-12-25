@@ -22,7 +22,7 @@ import test_agent_access as access  # noqa: E402  (the chezmoi helper, with the 
 
 HOOKS_TMPL = ROOT / "dot_cursor/modify_hooks.json.tmpl"
 ADAPTER = ROOT / "dot_local/share/agent-harness/hooks/executable_vouch_adapter.py"
-BASE = 'python3 -I "$HOME/.local/share/agent-harness/hooks/vouch_adapter.py" --harness cursor'
+BASE = '/usr/bin/python3 -I -B "$HOME/.local/share/agent-harness/hooks/vouch_adapter.py" --harness cursor'
 GATE_COMMAND = BASE
 MATCHER = "^(Shell|Write|Edit|MCP:(create_artifact|update_artifact|page)|CallDynamicTool)$"
 FOREIGN = {

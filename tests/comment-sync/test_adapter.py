@@ -210,6 +210,51 @@ class VouchGate(AdapterBase):
                     self.assertEqual(r.returncode, 2)
                     self.assertIn("shartifact_vouch_gate.py", r.stderr)
 
+    def test_a_broken_guard_deadline_helper_keeps_vouch_adapter_verdicts(self):
+        import shutil
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "hooks"
+            shutil.copytree(HOOKS, folder, ignore=shutil.ignore_patterns("__pycache__"))
+            (folder / "guard_deadline.py").write_text("def broken(:\n")
+            payload = {"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": str(self.work)}
+            r = subprocess.run([sys.executable, "-I", "-B", str(folder / ADAPTER.name), "--harness", "codex"],
+                               input=json.dumps(payload), capture_output=True, text=True, env=dict(os.environ, HOME=str(self.dir)), cwd=self.work, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_codex_installer_preserves_custom_vouch_wrapper_and_upgrades_previous_command(self):
+        import shutil
+        import tempfile
+        import source_slice
+        if not (shutil.which("chezmoi") and shutil.which("jq")):
+            self.skipTest("chezmoi and jq needed")
+        repo_root = Path(__file__).resolve().parents[2]
+        tmpl = repo_root / "dot_codex/modify_hooks.json.tmpl"
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "chezmoi.yaml"
+            cfg.write_text(json.dumps({"data": {"profile": "personal", "hub": {"enabled": False}}}))
+            mod = subprocess.check_output(
+                ["chezmoi", "--source", str(source_slice.source_for(tmpl.read_text())), "--config", str(cfg), "--config-format", "yaml", "execute-template"],
+                input=tmpl.read_text(), text=True, timeout=60, env=dict(os.environ, HOME=tmp),
+            )
+            sh = Path(tmp) / "codex_mod.sh"
+            sh.write_text(mod)
+            custom = {"hooks": {"PreToolUse": [{"matcher": "^Read$", "hooks": [{"type": "command", "command": "my-wrapper hooks/vouch_adapter.py"}]}]}}
+            r = subprocess.run(["sh", str(sh)], input=json.dumps(custom), capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            groups = json.loads(r.stdout)["hooks"]["PreToolUse"]
+            self.assertTrue(any(g.get("matcher") == "^Read$" and g["hooks"][0]["command"] == "my-wrapper hooks/vouch_adapter.py" for g in groups))
+            self.assertTrue(any("/usr/bin/python3 -I -B" in json.dumps(g) and "vouch_adapter.py" in json.dumps(g) for g in groups))
+
+            prev_cmd = 'command -v python3 >/dev/null 2>&1 || exit 0; a=$HOME/.local/share/agent-harness/hooks/vouch_adapter.py; [ -r "$a" ] || exit 0; python3 -I -X pycache_prefix=/var/empty "$a" --harness codex; [ $? -eq 2 ] && exit 2; exit 0'
+            old = {"hooks": {"PreToolUse": [{"matcher": "^(Bash|Write|Edit)$", "hooks": [{"type": "command", "command": prev_cmd, "timeout": 90}]}]}}
+            r2 = subprocess.run(["sh", str(sh)], input=json.dumps(old), capture_output=True, text=True, timeout=30)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            vouch_groups = [g for g in json.loads(r2.stdout)["hooks"]["PreToolUse"] if "vouch_adapter.py" in json.dumps(g)]
+            self.assertEqual(len(vouch_groups), 1)
+            self.assertIn("/usr/bin/python3 -I -B", json.dumps(vouch_groups[0]))
+            self.assertNotIn("pycache_prefix=/var/empty", json.dumps(vouch_groups[0]))
+
 
 def support_marker(path, text):
     return "<!-- vouched-file: %s -->\n%s" % (path, text)

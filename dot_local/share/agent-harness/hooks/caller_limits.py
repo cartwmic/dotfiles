@@ -24,9 +24,6 @@ In Antigravity one program answers for this check and the browse-only one, becau
 browse_only_antigravity.py. The call is read only after the caller is known, so that the browse-only check still gets it when this one crashes before that.
 A check that hangs is refused (guard_deadline.py). When this file is missing or crashes, the command that runs it decides (.chezmoitemplates/caller_limits_command).
 """
-import datetime
-import hashlib
-import json
 import os
 import re
 import signal
@@ -63,6 +60,7 @@ def load(name, folder=HERE):
 
 
 def read_json(path):
+    import json
     with open(path, encoding="utf-8") as handle:
         return json.load(handle)
 
@@ -76,6 +74,7 @@ def field(path, key):
 
 
 def append(path, row):
+    import json
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a", encoding="utf-8") as handle:
@@ -85,6 +84,7 @@ def append(path, row):
 
 
 def log(action, **more):
+    import datetime
     now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
     append(os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(STATE, "agent-harness/guard.jsonl"), {"ts": now, "action": action, "rule": "caller-limits", **more})
     if action == "record-unreadable":
@@ -115,6 +115,7 @@ def seat_in(brief, seats):
 
 def classify(db, thread_id):
     """The caller T3's record describes. Raises when the record does not hold what this needs: a T3 update may have changed its shape."""
+    import json
     thread = json.loads(db.execute("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?", (thread_id,)).fetchone()[0])
     if os.path.exists(HOMELAB_FILE) and thread["projectId"] in field(HOMELAB_FILE, "projectIds"):
         return HOMELAB
@@ -143,6 +144,7 @@ def classify(db, thread_id):
 
 
 def answer_file(thread_id):
+    import hashlib
     return os.path.join(STATE, "agent-harness/callers", hashlib.sha256(thread_id.encode()).hexdigest())
 
 
@@ -232,6 +234,7 @@ def refusal(kind, call):
 
 
 def judge(kind, harness, raw):
+    import json
     try:
         call = claude_call(harness, json.loads(raw))
         tool, why = call["tool_name"], refusal(kind, call)
@@ -248,15 +251,18 @@ def answer(harness, kind, why, raw):
     """What to print, in the harness's own form. Only the homelab chat gets an explicit allow; for the rest a pass leaves the harness's own rules in charge."""
     allow = kind == HOMELAB and not why
     if harness == "antigravity":
+        import json
         said = {"decision": "deny", "reason": why} if why else load("browse_only_antigravity").decide(raw)
         return json.dumps({"decision": "allow"} if allow and said.get("decision") != "deny" else said)
     if not why and not allow:
         return ""
+    import json
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny" if why else "allow", "permissionDecisionReason": why or "on the homelab chat's list"}})
 
 
 def codex_thread_id(raw):
     """Resolve a Codex hook's stdin `session_id` to its T3 thread id (Codex runs a shared app-server so hooks inherit no T3CODE_THREAD_ID)."""
+    import json
     try:
         session_id = json.loads(raw).get("session_id") if raw.strip() else ""
     except (ValueError, AttributeError):
@@ -304,6 +310,7 @@ def remind(thread_id):
 
 def check_record():
     """Raises when the newest threads of each kind cannot be told apart any more."""
+    import json
     db = open_record()
     try:
         newest = ("SELECT thread_id FROM orchestration_v2_projection_threads AS t WHERE thread_id LIKE ? AND EXISTS "
@@ -350,7 +357,9 @@ def main(argv):
     raw = sys.stdin.read()
     why = None if kind == NORMAL else judge(kind, harness, raw)
     signal.setitimer(signal.ITIMER_REAL, 0)  # this check is done, and the browse-only one has a limit of its own
-    print(answer(harness, kind, why, raw))
+    out = answer(harness, kind, why, raw)
+    if out:
+        print(out)
     return 0
 
 

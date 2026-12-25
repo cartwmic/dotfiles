@@ -171,18 +171,15 @@ class CursorAdapterCases(unittest.TestCase):
             command = 'python3 -I "$HOME/.cursor/hooks/browse_only_guard.py"'
             return subprocess.run(["sh", "-c", command], input=raw, capture_output=True, text=True, timeout=30,
                                   env=dict(os.environ, HOME=str(home), XDG_STATE_HOME=str(state)))
-        def fake_run(cmd, input="", **kw):
-            return _runner.run_hook_inproc(input, harness="cursor", home=home, state=state, cwd=kw.get("cwd"), profile=profile)
         old_home = os.environ.get("HOME")
         old_state = os.environ.get("XDG_STATE_HOME")
         try:
             os.environ["HOME"] = str(home)
             os.environ["XDG_STATE_HOME"] = str(state)
-            with mock.patch.object(self._guard_mod.subprocess, "run", side_effect=fake_run):
-                try:
-                    answer = self._guard_mod.decide(raw)
-                except Exception:
-                    return subprocess.CompletedProcess([str(ADAPTER)], 1, "", "")
+            try:
+                answer = self._guard_mod.decide(raw)
+            except Exception:
+                return subprocess.CompletedProcess([str(ADAPTER)], 1, "", "")
         finally:
             if old_home is None:
                 os.environ.pop("HOME", None)
@@ -237,6 +234,22 @@ class CursorAdapterCases(unittest.TestCase):
             with self.subTest(tool=tool):
                 r = self.run_guard("personal", {"tool_name": "MCP:" + tool, "tool_input": {}})
                 self.assertEqual((r.returncode, r.stdout), (1, ""), r.stdout + r.stderr)
+
+    def test_a_broken_guard_deadline_helper_keeps_a_completed_refusal(self):
+        broken_home = self.tmp / "home-broken-gd"
+        (broken_home / ".cursor/hooks").mkdir(parents=True)
+        shutil.copy(ADAPTER, broken_home / ".cursor/hooks/browse_only_guard.py")
+        deployed = broken_home / ".local/share/agent-harness/hooks"
+        deployed.mkdir(parents=True)
+        for name in ("browse_only_hook.py", "browse_only.py"):
+            shutil.copy(_runner.hook_of("personal").with_name(name), deployed / name)
+        (deployed / "guard_deadline.py").write_text("def broken(:\n")
+        r = subprocess.run([sys.executable, "-I", "-B", str(broken_home / ".cursor/hooks/browse_only_guard.py")],
+                           input=json.dumps({"tool_name": "Shell", "tool_input": {"command": "open -a 'Google Chrome' https://x"}}),
+                           capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, HOME=str(broken_home), XDG_STATE_HOME=str(self.tmp / "state-personal")))
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout)["permission"], "deny")
 
 
 class CursorPayloadMapping(unittest.TestCase):
