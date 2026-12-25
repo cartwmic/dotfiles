@@ -75,8 +75,20 @@ class SkillFolderTest(unittest.TestCase):
         self.assertNotRegex(work, r"on the board|plane-item|AGENT")
         for each in (personal, work):
             self.assertIn("`end` is the time of the run", each)
-            self.assertIn("somebody is still working on it", each)
+            self.assertRegex(each, r"`GATED` when (somebody is still working on it|a thread is building what the words ask for) at this moment")
             self.assertIn("write no script of your own that joins", each)
+
+    def test_an_explanation_does_not_answer_a_complaint_and_a_study_of_the_subject_does_not_hold_it(self):
+        """A request was lost because the reasons he was given counted as the answer, and an item that studied the subject as its place on the board."""
+        personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
+        self.assertIn("When the words say that something falls short or should be different, reasons, figures or a plan are no answer either.", personal)
+        self.assertIn("An item that does not quote them and only studies the subject, or holds another request about it, is no yes.", personal)
+        self.assertIn("a study of the subject is neither", personal)
+
+    def test_a_request_that_stands_on_the_board_is_not_raised_because_its_work_is_not_finished(self):
+        personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
+        self.assertIn("stop at the first yes. The row is then `DONE`, also when the work has not begun or is not finished.", personal)
+        self.assertLess(personal.index("On the board: "), personal.index("Answered: "))
 
     def test_the_old_skill_is_gone_and_no_script_or_reference_depends_on_the_retired_ledger(self):
         self.assertFalse((SKILL.parent / "auditing-dropped-asks").exists())

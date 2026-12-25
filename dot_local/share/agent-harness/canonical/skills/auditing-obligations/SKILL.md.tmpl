@@ -41,13 +41,15 @@ An audit asks one question of every obligation: is it true in the world now? Scr
 - **Sources.** What the owner wrote, in any T3 thread, from T3 or from the owner's outside sign-in (`~/.config/agent-harness/owner-sign-in`), and the assistant's answers in the same run{{ if eq .profile "personal" }} or in a run that T3's own notice started because a helper or a background job of such a run finished (read with each question it can belong to){{ else }}{{ end }}, one file per thread from T3's store ([scripts/adapters/thread.py](scripts/adapters/thread.py)); and the owner's comments on pages, which the auditing agent saves. Talk between agents, session records, pull requests and work items are no source; the probe workers read the last two live. Not read: an answer that came in a later run that an agent's message started, and an order from one agent to another.
 - **The question.** It takes the place of the `DONE` and `GATED` rules of the probe prompt. Give it to every probing helper word for word, and judge by it yourself:
 
-  {{ if eq .profile "personal" }}> For every row ask one thing: is it answered, live, or on the board? One yes is `DONE`. A passed test, a green check or a merge is none of the three. Judge each row on its own words, also when another row sounds alike.
+  {{ if eq .profile "personal" }}> For every row ask one thing: is it answered, live, or on the board? One yes is `DONE`. A passed test, a green check or a merge is none of the three. Judge each row on its own words, also when another row sounds alike: what was asked, promised or planned later is a row of its own.
   >
-  > - Answered: the owner was told what they asked to know, or later took the request back. Look in the thread itself up to now, because the answer can be newer than the file. "I will look at it" is no answer.
-  > - Live: what they asked for works where they use it, and you saw that now.
-  > - On the board: an open item of the AGENT project in Plane holds this request itself, not something near it. Find it by its words, then read it with `plane-item show`: a completed or cancelled item does not count, and a copy of a GitHub issue does not count.
+  > Take the three in this order and stop at the first yes. The row is then `DONE`, also when the work has not begun or is not finished.
   >
-  > With no yes: `GATED` when somebody is still working on it at this moment, or an open card waits for the owner's answer (name the running thread or the card); `PARTIAL` when a part has a yes and the rest has not; else `DROPPED`. A plan to do it after something else, with no board item, is `DROPPED`.
+  > 1. On the board: an open item of the AGENT project in Plane quotes these words, or is there to bring about what they ask for. An item that does not quote them and only studies the subject, or holds another request about it, is no yes. Find it by its words, then read it with `plane-item show`: a completed or cancelled item does not count, and a copy of a GitHub issue does not count.
+  > 2. Live: what they asked for works where they use it, and you saw that now.
+  > 3. Answered: the owner asked to know something and was told it, or later took the request back. Look in the thread itself up to now, because the answer can be newer than the file. "I will look at it" is no answer. When the words say that something falls short or should be different, reasons, figures or a plan are no answer either.
+  >
+  > With no yes: `GATED` when a thread is building what the words ask for at this moment, or an open card asks the owner about it (name the thread or the card; a study of the subject is neither); `PARTIAL` when a part has a yes and the rest has not; else `DROPPED`. A plan to do it after something else, with no board item, is `DROPPED`.
 
   The audit itself opens no board item.{{ else }}> For every row ask one thing: is it answered or live? One yes is `DONE`. A passed test, a green check or a merge is neither. Judge each row on its own words, also when another row sounds alike.
   >
