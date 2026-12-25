@@ -68,9 +68,10 @@ test("desktop profiles render regular mode and include inspect-prompt without ap
 			)
 				.trim()
 				.split(/\r?\n/);
-			assert.ok(
+			assert.equal(
 				managedTargets.includes(inspectPromptTarget),
-				`${profile} should include ${inspectPromptTarget}`,
+				profile === "axon-work-computer",
+				`${profile} should ${profile === "axon-work-computer" ? "include" : "exclude"} ${inspectPromptTarget}`,
 			);
 		}
 	} finally {

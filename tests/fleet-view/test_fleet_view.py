@@ -1013,5 +1013,120 @@ class GateMeasures(FleetCase):
                 self.assertIn("last 24 h: unknown", bad.stdout)
 
 
+class MissingLineOnCards(unittest.TestCase):
+    def test_missing_line_renders_on_screen_one_screen_two_and_detail_without_breaking_plain_rec(self):
+        with_missing = {**card_entry("r-1", "k1: Approve the plan? Recommendation: Yes: keeps it small. Missing: Drops the off switch.",
+                                     recommendation="Yes: keeps it small."), "missing": "Drops the off switch."}
+        clean = card_entry("r-2", "k2: Merge the change? Recommendation: Yes: tests pass.", recommendation="Yes: tests pass.")
+        view = view_of(entries=[with_missing, clean])
+        lines, needs, _ = fleet_view.render(view, fleet_view.fit(view))
+        text = "\n".join(lines)
+        self.assertIn("1. Approve the plan?\n→ Yes: keeps it small.\nMissing: Drops the off switch.", text)
+        self.assertIn("2. Merge the change?\n→ Yes: tests pass.", text)
+        self.assertEqual(text.count("Missing:"), 1, "clean card renders nothing extra")
+        detail_missing = "\n".join(fleet_view.need_lines(needs[0], THEN))
+        self.assertIn("Missing: Drops the off switch.", detail_missing)
+        self.assertNotIn("Missing:", "\n".join(fleet_view.need_lines(needs[1], THEN)))
+        shot = {"needs": needs, "shown": 0, "groups": []}
+        s2 = "\n".join(fleet_view.screen_two(shot, THEN))
+        self.assertIn("Missing: Drops the off switch.", s2)
+        self.assertEqual(s2.count("Missing:"), 1)
+
+    def test_missing_line_flows_from_real_open_items_json_including_folded_card_on_gate(self):
+        open_items_script = REAL_OPEN_ITEMS
+        movers = ROOT / "dot_local/share/agent-harness/workflow_clients/gate-movers.json"
+        page = [{"label": "Plan", "url": "https://shartifacts.example.test/view/p-1"}]
+        questions = [
+            {
+                "runId": "run-miss", "name": "decision", "kind": "decision", "askedAt": "2026-12-09T18:00:00.000Z", "thread": None,
+                "request": {
+                    "title": "k1: Approve design? Recommendation: Yes: small. Missing: Drops the off switch.",
+                    "kind": "decision", "choices": ["yes", "no"], "choiceDetails": [{"value": "yes"}, {"value": "no"}],
+                    "data": {"key": "k1", "decision": "Approve design?", "recommendation": "Yes: small.", "missing": "Drops the off switch."},
+                },
+            },
+            {
+                "runId": "run-fold", "name": "decision", "kind": "decision", "askedAt": "2026-12-09T18:05:00.000Z", "thread": None,
+                "request": {
+                    "title": "k2: Approve plan? Recommendation: Yes: ready. Missing: Drops the cost log.",
+                    "kind": "decision", "choices": ["yes", "no"], "choiceDetails": [{"value": "yes"}, {"value": "no"}],
+                    "links": page,
+                    "data": {"key": "k2", "decision": "Approve plan?", "recommendation": "Yes: ready.", "missing": "Drops the cost log."},
+                },
+            },
+            {
+                "runId": "run-gate", "name": "approve-plan", "kind": "ask", "askedAt": "2026-12-09T18:00:00.000Z", "thread": None,
+                "request": {
+                    "title": "Approve plan?",
+                    "choices": ["approve", "revise"], "choiceDetails": [{"value": "approve"}, {"value": "revise"}],
+                    "links": page, "data": {"recommendation": "Yes: ready."},
+                },
+            },
+        ]
+        with tempfile.TemporaryDirectory(prefix="fv-oi-missing-") as tmp:
+            t3 = Path(tmp) / "t3"
+            t3.write_text(
+                "#!/usr/bin/env python3\nimport json, os, sys\n"
+                "if sys.argv[1:3] == ['workflow', 'questions']:\n"
+                "    print(os.environ['Q_JSON'])\n"
+                "elif sys.argv[1:3] == ['workflow', 'list']:\n"
+                "    print('[]')\n"
+                "else:\n    sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            t3.chmod(0o755)
+            env = {**os.environ, "DECISION_T3_BIN": str(t3), "Q_JSON": json.dumps(questions),
+                   "GATE_MOVERS_PATH": str(movers), "XDG_STATE_HOME": str(Path(tmp) / "state")}
+            r = subprocess.run([sys.executable, "-IB", str(open_items_script), "--json"], capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            entries = json.loads(r.stdout)
+        view = view_of(entries=entries)
+        lines, _, _ = fleet_view.render(view, fleet_view.fit(view))
+        text = "\n".join(lines)
+        self.assertIn("Approve design?\n→ Yes: small.\nMissing: Drops the off switch.", text)
+        self.assertIn("Approve plan?\n→ Yes: ready.\nMissing: Drops the cost log.", text)
+
+
+class Allowances(FleetCase):
+    """--allowances prints the latest hourly allowance reading and headroom from workflows.jsonl."""
+
+    def test_prints_latest_non_test_reading_with_lead_providers_first(self):
+        wf = self.state / "workflows.jsonl"
+        wf.write_text("\n".join(json.dumps(r) for r in [
+            {"utc": "2026-12-08T18:00:00Z", "action": "allowances", "outcome": "ok", "allowances": [{"name": "Claude weekly allowance", "state": "ok", "left": 50, "perHour": 1.0, "mayUsePerHour": 2.0, "headroomPerHour": 1.0, "resetsAt": "2026-12-10T02:00:00.000Z"}]},
+            {"utc": "2026-12-08T19:30:00Z", "action": "allowances", "outcome": "warned", "allowances": [
+                {"name": "Cursor monthly allowance", "state": "ok", "left": 85, "perHour": 0.2, "mayUsePerHour": 1.3, "headroomPerHour": 1.1, "resetsAt": "2026-12-27T22:17:00.000Z"},
+                {"name": "Codex weekly allowance", "state": "low", "left": 21, "perHour": 0.84, "mayUsePerHour": 0.50, "headroomPerHour": -0.34, "resetsAt": "2026-12-10T22:21:00.000Z", "ageMinutes": 64},
+                {"name": "Antigravity weekly allowance", "state": "low", "left": 67, "perHour": 8.28, "mayUsePerHour": 1.59, "headroomPerHour": -6.69, "resetsAt": "2026-12-10T22:04:00.000Z", "ageMinutes": 52},
+                {"name": "Claude weekly allowance", "state": "ok", "left": 45, "perHour": 1.10, "mayUsePerHour": 1.50, "headroomPerHour": 0.40, "resetsAt": "2026-12-10T02:00:00.000Z", "ageMinutes": 0},
+                {"name": "Antigravity weekly Claude and GPT allowance", "state": "not known", "why": "the reading is 2.5 hours old"},
+            ]},
+            {"utc": "2026-12-08T19:45:00Z", "action": "allowances", "test": True, "outcome": "warned", "allowances": [{"name": "Claude weekly allowance", "state": "low", "left": 1}]},
+        ]) + "\n", encoding="utf-8")
+        done = self.run_view("--allowances")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertIn("2026-12-08 19:30Z, 30m ago", lines[0])
+        self.assertEqual([l.split(":")[0].strip() for l in lines[1:4]], [
+            "Claude weekly allowance", "Antigravity weekly allowance", "Codex weekly allowance",
+        ])
+        self.assertIn("headroom +0.40 pts/h (45% left, uses 1.10/h, may use 1.50/h, resets 2026-12-10 02:00Z)", lines[1])
+        self.assertIn("headroom -6.69 pts/h (67% left, uses 8.28/h, may use 1.59/h, resets 2026-12-10 22:04Z, reading 82m old, low)", lines[2])
+        self.assertIn("headroom -0.34 pts/h (21% left, uses 0.84/h, may use 0.50/h, resets 2026-12-10 22:21Z, reading 94m old, low)", lines[3])
+        self.assertIn("not known (the reading is 2.5 hours old)", done.stdout)
+        (row,) = self.rows()
+        self.assertEqual((row["action"], row["outcome"], row["count"], row["reading_utc"]), ("allowances", "ok", 5, "2026-12-08T19:30:00Z"))
+
+    def test_missing_or_switched_off_allowances(self):
+        missing = self.run_view("--allowances")
+        self.assertEqual((missing.returncode, missing.stdout), (1, ""))
+        self.assertIn("no allowance reading", missing.stderr)
+        self.assertEqual(self.rows()[-1]["outcome"], "failed")
+        (self.state / "workflows.jsonl").write_text(json.dumps({"utc": "2026-12-08T19:50:00Z", "action": "allowances", "outcome": "off", "detail": "STEWARD_WATCHDOG_ALLOWANCES=0"}) + "\n", encoding="utf-8")
+        off = self.run_view("--allowances")
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertIn("switched off", off.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

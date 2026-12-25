@@ -238,6 +238,10 @@ class WeeklyTest(Base):
         self.assertEqual(r["findings"]["logic-bug"]["last"], 1)              # this week's count from the run before
         self.assertEqual(r["findings"]["journey-missed-after-merge"]["last"], 1)
 
+    def test_a_saved_week_that_is_a_day_off_is_not_last_week(self):
+        self.run_at(NOW + DAY)                                               # the page of the day before it did not come
+        self.assertIn("No saved snapshot", self.run_at(NOW + 7 * DAY)["model"]["last_source"])
+
     def test_a_same_day_rerun_does_not_take_its_own_snapshot_as_last_week(self):
         self.run_at(NOW)
         r = self.run_at(NOW + timedelta(hours=2))["model"]
@@ -268,6 +272,18 @@ class WeeklyTest(Base):
         self.run_at(NOW + timedelta(hours=1), fake_model, "--no-publish")
         self.assertEqual(snap.read_text(), before)
         self.assertEqual(len(Shartifacts.log), 1)
+
+    def test_a_run_that_paid_and_made_no_page_leaves_its_cost(self):
+        old, mr.publish = mr.publish, lambda *a: (_ for _ in ()).throw(OSError("the page server is down"))
+        self.addCleanup(setattr, mr, "publish", old)
+        for hour in (0, 1):
+            with self.assertRaises(OSError):
+                self.run_at(NOW + timedelta(hours=hour), fake_model, "--others", json.dumps([{"name": "b", "notRead": "it is off"}] * hour))
+        mr.publish = old
+        self.run_at(NOW + timedelta(hours=2), fake_model, "--others", json.dumps([{"name": "a", "notRead": "it is off"}]))
+        rows = [json.loads(l) for l in (self.state / "runs.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["published"], r["calls"], r["input_tokens"]) for r in rows], [(False, 1, 400), (False, 0, 0), (True, 0, 0)])
+        self.assertEqual((rows[0]["error"], [(r["helpers"], r.get("helpers_cost")) for r in rows]), ("OSError", [([], None), (["b"], "not known"), (["a"], "not known")]), "a sum of the costs never looks complete when it is not")
 
     def test_a_run_record_is_appended(self):
         self.run_at(NOW)
@@ -375,7 +391,7 @@ class ToolErrorTest(Base):
         self.assertEqual((stats["files"], stats["results"]), (2, 5))
 
     def test_a_session_file_too_old_for_last_week_or_a_saved_last_week_is_not_opened(self):
-        oldest = NOW - 14 * DAY - timedelta(hours=36)
+        oldest = NOW - 14 * DAY - mr.SNAPSHOT_SLACK
         for name, written in (("too old", oldest - timedelta(seconds=1)), ("saved week", oldest), ("last week", NOW - 14 * DAY)):
             path = self.sessions / "p" / (name + ".jsonl")
             jsonl(path, [{"type": "user", "timestamp": ISO(written), "message": {"content": [{"type": "tool_result", "tool_use_id": name, "is_error": True, "content": name}]}}])

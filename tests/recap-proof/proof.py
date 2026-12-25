@@ -485,23 +485,6 @@ def scenario_chezmoi() -> dict[str, Any]:
     if not binary:
         raise ProofBlocked("chezmoi is not installed")
     command = [binary, "--source", str(ROOT)]
-    desktop_targets = [
-        "~/.config/mise/config.toml",
-        "~/.config/session-recap",
-        "~/.local/bin/session-recap",
-        "~/.local/share/session-recap",
-        "~/.local/bin/passage-review",
-        "~/.local/share/passage-review",
-        "~/.pi/agent/extensions/README.md",
-        "~/.pi/agent/extensions/passage-review",
-    ]
-    mappings: dict[str, str] = {}
-    for dest in desktop_targets:
-        mapped = run_process([*command, "source-path", dest], check=False, timeout=10)
-        if mapped.returncode == 0 and mapped.stdout.strip():
-            mappings[dest] = mapped.stdout.strip()
-    if not mappings:
-        raise ProofFailure("chezmoi did not map any requested desktop destinations to source")
     data = run_process([*command, "data", "--format", "json"], check=False, timeout=20)
     if data.returncode != 0:
         raise ProofFailure(f"could not read the active chezmoi profile: {bounded(data.stderr)}")
@@ -511,6 +494,24 @@ def scenario_chezmoi() -> dict[str, Any]:
             or data_value.get("chezmoi", {}).get("config", {}).get("data", {}).get("profile")
     except json.JSONDecodeError as exc:
         raise ProofFailure("chezmoi data did not return JSON") from exc
+    desktop_targets = [
+        "~/.config/mise/config.toml",
+        "~/.config/session-recap",
+        "~/.local/bin/session-recap",
+        "~/.local/share/session-recap",
+        "~/.local/bin/passage-review",
+        "~/.local/share/passage-review",
+        "~/.pi/agent/extensions/README.md",
+    ]
+    if current_profile != "personal":
+        desktop_targets.append("~/.pi/agent/extensions/passage-review")
+    mappings: dict[str, str] = {}
+    for dest in desktop_targets:
+        mapped = run_process([*command, "source-path", dest], check=False, timeout=10)
+        if mapped.returncode == 0 and mapped.stdout.strip():
+            mappings[dest] = mapped.stdout.strip()
+    if not mappings:
+        raise ProofFailure("chezmoi did not map any requested desktop destinations to source")
     dry_run = run_process([*command, "apply", "--dry-run", "--verbose", "--no-tty", *desktop_targets],
                           check=False, timeout=120)
     if dry_run.returncode != 0:

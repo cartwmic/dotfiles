@@ -364,9 +364,10 @@ One exception, on personal machines: a `medium` for Opus 5.6 becomes `high` with
 A package or model removed from the source stays on machines that already have it (remove it in Pi), and a package written under another form of the same address (`git:github.com/x/y` and `https://github.com/x/y`) counts as a different entry.
 Tests: `tests/pi-settings-modify` and `tests/pi-settings-render` (the desired-state template).
 
-## Reading a streaming Pi session
+## Reading a streaming Pi session (work profile)
 
-Desktop Pi settings use regular mode on personal and work machines.
+On `axon-work-computer`, desktop Pi settings use regular mode and ship the
+`inspect-prompt` extension (retired on `personal`, where Pi runs through T3).
 `/inspect-session` and **Ctrl+Alt+E** require fullscreen mode: change
 `tuiMode` to `"fullscreen"` in the managed Pi settings template, apply the
 settings after approval, and start a new Pi process. In fullscreen, they open
@@ -896,7 +897,7 @@ Component READMEs cover setup and use:
 - [session-recap](./dot_local/share/session-recap/README.md)
 - [Profile coverage](./docs/profiles.md)
 - [QMD search](./docs/qmd.md)
-- [passage-review](./dot_local/share/passage-review/README.md) and its [Pi `/review` entry point](./dot_pi/private_agent/extensions/passage-review/README.md)
+- [passage-review](./dot_local/share/passage-review/README.md) and its [Pi `/review` entry point](./dot_pi/private_agent/extensions/passage-review/README.md) (work profile only; the standalone CLI stays on both profiles and Termux)
 - [Pi extensions](./dot_pi/private_agent/extensions/README.md.tmpl) (index for the other extension guides)
 - [Harness skills and MCP](./dot_local/share/agent-harness/README.md.tmpl), [Neovim](./dot_config/nvim/README.md), and [Zellij](./dot_config/zellij/README.md)
 - [docs/ index](./docs/README.md) (every doc in `docs/`, with a status column)
