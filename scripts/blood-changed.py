@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 BLOOD_PATHS = re.compile(
-    r"^(?:blood/|tests/blood/|scripts/blood-|scripts/ci-install-tool\.sh$|run_onchange_after_68_blood\.sh\.tmpl$|dot_config/mise/conf\.d/blood-bin\.toml$)"
+    r"^(?:blood/|tests/blood/|scripts/blood\.py$|scripts/blood-changed\.py$|scripts/ci-install-tool\.sh$|run_onchange_after_68_blood\.sh\.tmpl$|dot_config/mise/conf\.d/blood-bin\.toml$)"
 )
 
 
@@ -30,7 +30,7 @@ def paths_touch_blood(changed_paths: list[str], pins_diff: str = "") -> bool:
 def git_changed(base: str, head: str, repo: str | None = None) -> tuple[list[str], str]:
     cmd = ["git"] + (["-C", repo] if repo else [])
     diff_range = f"{base}...{head}"
-    names = subprocess.run([*cmd, "diff", "--name-only", diff_range], capture_output=True, text=True, check=True).stdout.splitlines()
+    names = subprocess.run([*cmd, "diff", "--name-only", "--no-renames", diff_range], capture_output=True, text=True, check=True).stdout.splitlines()
     pins_diff = ""
     if "scripts/ci-tool-pins.txt" in names:
         pins_diff = subprocess.run([*cmd, "diff", "-U0", diff_range, "--", "scripts/ci-tool-pins.txt"], capture_output=True, text=True, check=True).stdout

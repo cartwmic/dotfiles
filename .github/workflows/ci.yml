@@ -342,7 +342,7 @@ jobs:
           path: ~/.cache/dotfiles-ci
           key: blood-${{ steps.blood_pin.outputs.key }}-linux-x86_64
       - name: Check, test, and build Blood packages
-        run: scripts/blood-check.sh
+        run: python3 scripts/blood.py check
 
   ci-ok:
     name: ci-ok

@@ -30,10 +30,13 @@ case $member in
   +*)
     program=${member#+}
     case $file in *.zip) fail "a +PROGRAM pin must be a .tar.gz, not $file" ;; esac
-    if [ -x "$bin/$tool.d/$program" ] && [ -L "$bin/$tool" ] \
-      && [ "$(readlink "$bin/$tool" 2>/dev/null || true)" = "$tool.d/$program" ] \
-      && [ -f "$bin/$tool.d/.pin" ] && [ "$(cat "$bin/$tool.d/.pin" 2>/dev/null || true)" = "$version $want" ]; then
-      echo "ci-install-tool: $tool $version already installed at $bin/$tool.d (sha256 $want)"
+    short_sha=$(printf '%s' "$want" | cut -c1-12)
+    tag="${version}-${short_sha}"
+    target="$tool.d.$tag/$program"
+    if [ -x "$bin/$target" ] && [ -L "$bin/$tool" ] \
+      && [ "$(readlink "$bin/$tool" 2>/dev/null || true)" = "$target" ] \
+      && [ -f "$bin/$tool.d.$tag/.pin" ] && [ "$(cat "$bin/$tool.d.$tag/.pin" 2>/dev/null || true)" = "$version $want" ]; then
+      echo "ci-install-tool: $tool $version already installed at $bin/$tool.d.$tag (sha256 $want)"
       exit 0
     fi
     ;;
@@ -42,11 +45,11 @@ esac
 url=$base/$repo/releases/download/$version/$file
 scratch=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ci-install-tool.XXXXXX")
 stage=
-old=
+link_tmp=
 cleanup() {
   rm -rf "$scratch"
   if [ -n "$stage" ]; then rm -rf "$stage"; fi
-  if [ -n "$old" ]; then rm -rf "$old"; fi
+  if [ -n "$link_tmp" ]; then rm -f "$link_tmp"; fi
 }
 trap cleanup EXIT
 
@@ -62,26 +65,29 @@ if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$scratch/$file" |
 case $member in
   +*)
     # A member written +PROGRAM: the tool is a folder (a runtime and its libraries), not one file.
-    # Unpack into a sibling staging folder first and swap atomically so upgrades drop stale files and failures keep the old copy.
+    # Unpack into a versioned folder, atomically swap the symlink via rename, and prune older folders afterwards so $bin/$tool never dangles.
     program=${member#+}
+    short_sha=$(printf '%s' "$got" | cut -c1-12)
+    tag="${version}-${short_sha}"
     mkdir -p "$bin"
     stage=$(mktemp -d "$bin/.$tool.d.stage.XXXXXX")
     tar -xzf "$scratch/$file" -C "$stage" || fail "cannot unpack $file"
     [ -f "$stage/$program" ] || fail "cannot find $program in $file"
     chmod 755 "$stage/$program"
     printf '%s %s\n' "$version" "$got" > "$stage/.pin"
-    dest="$bin/$tool.d"
-    if [ -e "$dest" ] || [ -L "$dest" ]; then
-      old="$bin/.$tool.d.old.$$"
-      rm -rf "$old"
-      mv "$dest" "$old" || fail "cannot move previous $dest aside"
-    fi
-    if ! mv "$stage" "$dest"; then
-      [ -n "$old" ] && [ -e "$old" ] && mv "$old" "$dest" 2>/dev/null || true
-      fail "cannot move staged $tool into $dest"
-    fi
+    dest="$bin/$tool.d.$tag"
+    rm -rf "$dest"
+    mv "$stage" "$dest" || fail "cannot move staged $tool into $dest"
     stage=
-    ln -sf "$tool.d/$program" "$bin/$tool"
+    link_tmp="$bin/.$tool.link.$$"
+    ln -s "$tool.d.$tag/$program" "$link_tmp" || fail "cannot stage link for $tool"
+    mv -f "$link_tmp" "$bin/$tool" || fail "cannot flip link for $tool"
+    link_tmp=
+    for prev in "$bin/$tool.d" "$bin/$tool.d."*; do
+      [ -e "$prev" ] || [ -L "$prev" ] || continue
+      [ "$prev" = "$dest" ] && continue
+      rm -rf "$prev"
+    done
     echo "ci-install-tool: installed $tool $version to $dest (sha256 $got)"
     exit 0
     ;;

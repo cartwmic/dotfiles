@@ -1,19 +1,14 @@
-"""Offline, zero-mock tests for Blood toolchain setup, builds, profile gating, and CI path filtering."""
+"""Offline, zero-mock tests for Blood toolchain setup, builds, profile gating, work byte parity, and CI filtering."""
 from __future__ import annotations
 
 import hashlib
-import http.server
 import importlib.util
-import io
 import json
 import os
-import platform
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 
@@ -23,9 +18,7 @@ import source_tree  # noqa: E402
 from work_data import WORK_DATA  # noqa: E402
 
 PINS = ROOT / "scripts/ci-tool-pins.txt"
-BUILD_SCRIPT = ROOT / "scripts/blood-build.sh"
-CHECK_SCRIPT = ROOT / "scripts/blood-check.sh"
-INSTALL_SCRIPT = ROOT / "scripts/ci-install-tool.sh"
+BLOOD_SCRIPT = ROOT / "scripts/blood.py"
 CHANGED_SCRIPT = ROOT / "scripts/blood-changed.py"
 
 _spec = importlib.util.spec_from_file_location("blood_changed", CHANGED_SCRIPT)
@@ -33,17 +26,19 @@ BLOOD_CHANGED = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(BLOOD_CHANGED)
 
 
-def host_platform() -> str:
-    os_name = {"Linux": "linux", "Darwin": "darwin"}[platform.system()]
-    cpu = {"x86_64": "amd64", "AMD64": "amd64", "arm64": "arm64", "aarch64": "aarch64"}[platform.machine()]
-    return f"{os_name}-{cpu}"
-
-
 def exe(path: Path, body: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
     path.chmod(0o755)
     return path
+
+
+def tree_hashes(root: Path) -> dict[str, str]:
+    return {
+        p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
 
 
 class PinAndChangedTests(unittest.TestCase):
@@ -55,8 +50,7 @@ class PinAndChangedTests(unittest.TestCase):
         ]
         blood = {row[2]: row for row in rows if row[0] == "blood"}
         self.assertEqual(set(blood), {"linux-amd64", "linux-arm64", "darwin-arm64"})
-        versions = {row[1] for row in blood.values()}
-        self.assertEqual(versions, {"v0.0.22"})
+        self.assertEqual({row[1] for row in blood.values()}, {"v0.0.22"})
         for plat, row in blood.items():
             with self.subTest(plat=plat):
                 self.assertEqual(len(row), 7)
@@ -64,7 +58,7 @@ class PinAndChangedTests(unittest.TestCase):
                 self.assertRegex(row[5], r"^[0-9a-f]{64}$")
                 self.assertEqual(row[6], "+blood")
 
-    def test_blood_changed_skips_unrelated_changes_and_triggers_on_blood_changes(self):
+    def test_blood_changed_skips_unrelated_changes_and_catches_renames_out_of_blood_trees(self):
         self.assertFalse(BLOOD_CHANGED.paths_touch_blood(["README.md", "dot_local/bin/executable_open-items"]))
         self.assertFalse(
             BLOOD_CHANGED.paths_touch_blood(
@@ -75,8 +69,7 @@ class PinAndChangedTests(unittest.TestCase):
         for path in (
             "blood/lead-next/main.blood",
             "tests/blood/smoke/smoke.blood",
-            "scripts/blood-build.sh",
-            "scripts/blood-check.sh",
+            "scripts/blood.py",
             "scripts/blood-changed.py",
             "scripts/ci-install-tool.sh",
             "run_onchange_after_68_blood.sh.tmpl",
@@ -90,21 +83,33 @@ class PinAndChangedTests(unittest.TestCase):
                 "+blood   v0.0.23 linux-amd64 anomalyco/blood ...\n",
             )
         )
+        # Real git repo rename out of tests/blood/smoke must still report true (--no-renames).
+        with tempfile.TemporaryDirectory(prefix="blood-rename-") as tmp:
+            repo = Path(tmp)
+            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+            subprocess.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
+            (repo / "tests/blood/smoke").mkdir(parents=True)
+            (repo / "tests/blood/smoke/package.blood").write_text('Package { name: "smoke" }\n', encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, env=env, check=True)
+            base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+            (repo / "other").mkdir()
+            subprocess.run(["git", "mv", "tests/blood/smoke/package.blood", "other/package.blood"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "move"], cwd=repo, env=env, check=True)
+            r = subprocess.run([sys.executable, str(CHANGED_SCRIPT), "--repo", str(repo), "--base", base, "--head", "HEAD"], capture_output=True, text=True, check=True)
+            self.assertEqual(r.stdout.strip(), "true")
 
 
 @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
-class ProfileGateTests(unittest.TestCase):
+class ProfileGateAndRenderTests(unittest.TestCase):
     def managed(self, profile: str, data: dict) -> set[str]:
         cm = source_tree.ScratchChezmoi(profile)
-        out = cm.run(
-            "managed",
-            "--override-data",
-            json.dumps(data),
-            "--path-style=relative",
-            text=True,
-            check=True,
-        ).stdout
+        out = cm.run("managed", "--override-data", json.dumps(data), "--path-style=relative", text=True, check=True).stdout
         return set(out.splitlines())
+
+    def render_target(self, profile: str, data: dict, target: str) -> str:
+        cm = source_tree.ScratchChezmoi(profile)
+        return cm.run("cat", "--override-data", json.dumps(data), cm.home / target, text=True, check=True).stdout
 
     def test_only_personal_non_container_manages_blood_files_and_blood_source_is_never_deployed(self):
         for os_name in ("linux", "darwin"):
@@ -124,45 +129,115 @@ class ProfileGateTests(unittest.TestCase):
                 self.assertNotIn("68_blood.sh", m)
                 self.assertFalse(any(p == "blood" or p.startswith("blood/") for p in m))
 
-    def test_work_profile_shell_templates_have_no_blood_path(self):
-        cm = source_tree.ScratchChezmoi("axon-work-computer")
-        override = ("--override-data", json.dumps({**WORK_DATA, "chezmoi": {"os": "darwin"}}))
-        for target in (".zshenv", ".zprofile", ".zshrc"):
-            rendered = cm.run("cat", *override, cm.home / target, text=True, check=True).stdout
-            self.assertNotIn(".local/share/blood/bin", rendered, target)
+    def test_path_ordering_on_personal_and_omission_on_work_termux_and_container(self):
+        # Personal shells put blood/bin on PATH and keep op-shim and gh-wrapper ahead of it.
+        for target in (".zshenv", ".zprofile"):
+            rendered = self.render_target("personal", {"chezmoi": {"os": "linux"}}, target)
+            self.assertIn(".local/share/blood/bin", rendered, target)
+            self.assertLess(rendered.index(".local/share/blood/bin"), rendered.rfind(".local/share/op-shim"), target)
+            self.assertLess(rendered.index(".local/share/blood/bin"), rendered.rfind(".local/share/gh-wrapper/bin"), target)
+        unit = self.render_target("personal", {"chezmoi": {"os": "linux"}}, ".config/systemd/user/t3code.service.d/10-path.conf")
+        self.assertIn("/.local/share/mise/shims:", unit)
+        self.assertLess(unit.index(".local/share/blood/bin"), unit.index(".local/bin"))
 
-    def test_personal_68_blood_template_renders_valid_script(self):
-        cm = source_tree.ScratchChezmoi("personal")
-        rendered = cm.run(
-            "execute-template",
-            "--override-data",
-            json.dumps({"profile": "personal", "chezmoi": {"os": "linux"}}),
-            stdin=None,
-            input=(ROOT / "run_onchange_after_68_blood.sh.tmpl").read_text(encoding="utf-8"),
-            text=True,
-            check=True,
-        ).stdout
-        self.assertIn("ci-install-tool.sh", rendered)
-        self.assertIn("blood-build.sh", rendered)
-        self.assertIn("blood-0.0.22-linux-x86_64.tar.gz", rendered)
-        # Every blood pin line must stay commented and the rendered script must parse as valid POSIX sh.
-        for line in rendered.splitlines():
-            if "blood-0.0.22-" in line:
-                self.assertTrue(line.startswith("# "), line)
-        syn = subprocess.run(["sh", "-n"], input=rendered, text=True, capture_output=True, timeout=30)
-        self.assertEqual(syn.returncode, 0, syn.stderr)
+        # Container omits blood/bin from shell templates; work omits it from all shell files; termux does not manage zsh files.
+        for label, profile, data, targets in (
+            ("work", "axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "darwin"}}, (".zshenv", ".zprofile", ".zshrc")),
+            ("container", "personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}}, (".zshenv", ".zprofile")),
+            ("termux", "termux", {"chezmoi": {"os": "linux"}}, (".bash_profile",)),
+        ):
+            for target in targets:
+                with self.subTest(label=label, target=target):
+                    self.assertNotIn(".local/share/blood/bin", self.render_target(profile, data, target))
+        termux_managed = self.managed("termux", {"chezmoi": {"os": "linux"}})
+        self.assertNotIn(".zshenv", termux_managed)
+        self.assertNotIn(".zprofile", termux_managed)
+
+    def test_work_computer_templates_render_byte_for_byte_unchanged_against_origin_main(self):
+        if subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--verify", "origin/main"], capture_output=True).returncode != 0:
+            self.skipTest("origin/main ref not available")
+        with tempfile.TemporaryDirectory(prefix="blood-work-parity-") as tmp:
+            root_tmp = Path(tmp)
+            cfg = root_tmp / "chezmoi.yaml"
+            cfg.write_text("{}\n", encoding="utf-8")
+            override = json.dumps({**WORK_DATA, "profile": "axon-work-computer", "chezmoi": {"os": "darwin", "homeDir": "/Users/test", "sourceDir": "/source"}})
+            env = {**os.environ, "HOME": "/Users/test"}
+            for rel in ("dot_zshenv.tmpl", "dot_zprofile.tmpl", "private_dot_zshrc.tmpl", "dot_config/mise/config.toml", "run_onchange_after_10_mise_bootstrap.sh.tmpl"):
+                with self.subTest(file=rel):
+                    base_text = subprocess.run(["git", "-C", str(ROOT), "show", f"origin/main:{rel}"], capture_output=True, text=True, check=True).stdout
+                    head_text = (ROOT / rel).read_text(encoding="utf-8")
+                    if not rel.endswith(".tmpl"):
+                        self.assertEqual(head_text, base_text)
+                        continue
+                    r_base = subprocess.run(
+                        ["chezmoi", "--source", str(ROOT), "--config", str(cfg), "execute-template", "--override-data", override],
+                        input=base_text, capture_output=True, text=True, env=env, timeout=60, check=True,
+                    ).stdout
+                    r_head = subprocess.run(
+                        ["chezmoi", "--source", str(ROOT), "--config", str(cfg), "execute-template", "--override-data", override],
+                        input=head_text, capture_output=True, text=True, env=env, timeout=60, check=True,
+                    ).stdout
+                    self.assertEqual(r_head, r_base)
+
+    def test_68_blood_template_hashes_deep_files_and_clang_presence_and_parses_as_sh(self):
+        with tempfile.TemporaryDirectory(prefix="blood-tmpl-") as tmp:
+            t = Path(tmp)
+            (t / "home").mkdir()
+            src = t / "src"
+            (src / "scripts").mkdir(parents=True)
+            (src / "blood/demo/src/deep").mkdir(parents=True)
+            shutil.copy2(PINS, src / "scripts/ci-tool-pins.txt")
+            shutil.copy2(BLOOD_SCRIPT, src / "scripts/blood.py")
+            shutil.copy2(ROOT / "run_onchange_after_68_blood.sh.tmpl", src / "run_onchange_after_68_blood.sh.tmpl")
+            deep = src / "blood/demo/src/deep/token.blood"
+            deep.write_text("pub fn v() -> u64 { 1u64 }\n", encoding="utf-8")
+            (src / "blood/demo/data.txt").write_text("one\n", encoding="utf-8")
+            cfg = t / "chezmoi.yaml"
+            cfg.write_text("{}\n", encoding="utf-8")
+            tmpl = (src / "run_onchange_after_68_blood.sh.tmpl").read_text(encoding="utf-8")
+
+            chezmoi_bin = shutil.which("chezmoi")
+
+            def render_with_path(path_env: str) -> str:
+                return subprocess.run(
+                    [chezmoi_bin, "--source", str(src), "--config", str(cfg), "execute-template", "--override-data", '{"profile":"personal","chezmoi":{"os":"linux"}}'],
+                    input=tmpl, capture_output=True, text=True, timeout=60, check=True,
+                    env={**os.environ, "HOME": str(t / "home"), "PATH": path_env},
+                ).stdout
+
+            empty_bin = t / "empty-bin"
+            empty_bin.mkdir()
+            r1 = render_with_path(str(empty_bin))
+            self.assertIn("blood/demo/src/deep/token.blood", r1)
+            self.assertIn("blood/demo/data.txt", r1)
+            self.assertIn("# Clang: \n", r1)
+            for line in r1.splitlines():
+                if "blood-0.0.22-" in line:
+                    self.assertTrue(line.startswith("# "), line)
+            self.assertEqual(subprocess.run(["sh", "-n"], input=r1, text=True, capture_output=True, timeout=30).returncode, 0)
+
+            # Installing clang changes the rendered script so chezmoi re-runs 68_blood.sh.
+            clang_bin = t / "clang-bin"
+            exe(clang_bin / "clang", 'echo "clang version 18.0.0"')
+            r2 = render_with_path(str(clang_bin))
+            self.assertNotEqual(r1, r2)
+            self.assertIn(f"# Clang: {clang_bin / 'clang'}", r2)
+
+            # Editing a deeply nested file changes the rendered script too.
+            deep.write_text("pub fn v() -> u64 { 2u64 }\n", encoding="utf-8")
+            r3 = render_with_path(str(clang_bin))
+            self.assertNotEqual(r2, r3)
 
 
-class BloodBuildAndRevertTests(unittest.TestCase):
+class BloodBuildAndCheckTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="blood-test-"))
         self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
         self.home = self.tmp / "home"
         self.home.mkdir()
-        self.src = self.tmp / "repo"
-        (self.src / "blood/demo").mkdir(parents=True)
-        (self.src / "blood/demo/package.blood").write_text('Package { name: "demo" entry: "demo.main" }\n', encoding="utf-8")
-        (self.src / "blood/demo/demo.blood").write_text('pub fn main() {}\n', encoding="utf-8")
+        self.src = self.tmp / "repo with space"
+        (self.src / "blood/my tool").mkdir(parents=True)
+        (self.src / "blood/my tool/package.blood").write_text('Package { name: "my_tool" entry: "my_tool.main" }\n', encoding="utf-8")
         self.fake_bin = self.tmp / "fake-bin"
         self.fake_blood = exe(
             self.fake_bin / "blood",
@@ -171,125 +246,110 @@ if [ "$1" = "--version" ]; then echo "blood 0.0.22 (test)"; exit 0; fi
 if [ "$1" = "--db" ]; then db="$2"; shift 2; fi
 [ -n "${db:-}" ] || { echo "missing --db" >&2; exit 2; }
 case "$1" in
-  check) echo "ok: check"; exit 0 ;;
-  test) echo "ok: test"; exit 0 ;;
+  check|test) exit 0 ;;
   build)
-    shift
-    out=""
-    while [ $# -gt 0 ]; do
-      case "$1" in
-        -o) out="$2"; shift 2 ;;
-        *) shift ;;
-      esac
-    done
-    [ -n "$out" ] || exit 2
-    printf '#!/bin/sh\\necho built-demo\\n' > "$out"
-    chmod 755 "$out"
-    exit 0
-    ;;
-esac
-exit 2
-""",
-        )
-        self.fake_clang = exe(
-            self.fake_bin / "clang",
-            'echo "clang version 18.1.3 (test)"',
-        )
-
-    def env(self, *, cc: Path | str | None = None, path_prefix: str = "") -> dict[str, str]:
-        e = {
-            "HOME": str(self.home),
-            "XDG_CACHE_HOME": str(self.tmp / "cache"),
-            "XDG_STATE_HOME": str(self.tmp / "state"),
-            "TMPDIR": str(self.tmp),
-            "PATH": (f"{path_prefix}:" if path_prefix else "") + "/usr/bin:/bin",
-            "BLOOD_BIN": str(self.fake_blood),
-        }
-        if cc is not None:
-            e["BLOOD_CC"] = str(cc)
-        return e
-
-    def test_build_installs_cleanly_keeps_source_untouched_and_reverts_on_removal_without_clobbering_foreign(self):
-        before = sorted(p.relative_to(self.src).as_posix() for p in self.src.rglob("*"))
-        r = subprocess.run(["sh", str(BUILD_SCRIPT), str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        after = sorted(p.relative_to(self.src).as_posix() for p in self.src.rglob("*"))
-        self.assertEqual(before, after, "blood-build.sh must never write into the source checkout")
-
-        installed = self.home / ".local/share/blood/bin/demo"
-        self.assertTrue(installed.is_file())
-        self.assertEqual(subprocess.run([str(installed)], capture_output=True, text=True, check=True).stdout, "built-demo\n")
-
-        # JSONL log written with structured fields.
-        log = self.tmp / "state/blood/install.jsonl"
-        rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(rows[-1]["outcome"], "ok")
-        self.assertEqual(rows[-1]["built"], ["demo"])
-
-        # Removing package from blood/ removes the installed binary on next run.
-        shutil.rmtree(self.src / "blood/demo")
-        r2 = subprocess.run(["sh", str(BUILD_SCRIPT), str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60)
-        self.assertEqual(r2.returncode, 0, r2.stderr)
-        self.assertFalse(installed.exists())
-        rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(rows[-1]["removed"], ["demo"])
-
-        # Re-add and build, then replace binary by hand: revert must NOT delete the hand-placed file.
-        (self.src / "blood/demo").mkdir(parents=True)
-        (self.src / "blood/demo/package.blood").write_text('Package { name: "demo" entry: "demo.main" }\n', encoding="utf-8")
-        self.assertEqual(subprocess.run(["sh", str(BUILD_SCRIPT), str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60).returncode, 0)
-        installed.write_text("#!/bin/sh\necho hand-placed\n", encoding="utf-8")
-        shutil.rmtree(self.src / "blood/demo")
-        r3 = subprocess.run(["sh", str(BUILD_SCRIPT), str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60)
-        self.assertEqual(r3.returncode, 0, r3.stderr)
-        self.assertTrue(installed.exists(), "must not delete a hand-placed binary whose sha256 differs")
-        self.assertIn("leaving", r3.stderr)
-
-    def test_missing_or_old_clang_warns_and_exits_0_by_default_but_fails_with_require_clang(self):
-        old_clang = exe(self.tmp / "old-clang", 'echo "clang version 15.0.7 (old)"')
-        for label, cc in (("missing", self.tmp / "no-such-clang"), ("old", old_clang)):
-            with self.subTest(label=label):
-                r_soft = subprocess.run(["sh", str(BUILD_SCRIPT), str(self.src)], env=self.env(cc=cc), capture_output=True, text=True, timeout=60)
-                self.assertEqual(r_soft.returncode, 0, r_soft.stderr)
-                self.assertIn("WARN:", r_soft.stderr)
-                row = json.loads((self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines()[-1])
-                self.assertEqual(row["outcome"], "skipped-no-clang")
-
-                r_hard = subprocess.run(["sh", str(BUILD_SCRIPT), "--require-clang", str(self.src)], env=self.env(cc=cc), capture_output=True, text=True, timeout=60)
-                self.assertEqual(r_hard.returncode, 1)
-                self.assertIn("ERROR:", r_hard.stderr)
-
-    def test_blood_check_script_verifies_smoke_package_and_vm_only_mode(self):
-        # Scripted blood binary that prints blood-smoke ok when the smoke binary runs.
-        smoke_blood = exe(
-            self.tmp / "smoke-blood",
-            """
-if [ "$1" = "--version" ]; then echo "blood 0.0.22 (test)"; exit 0; fi
-if [ "$1" = "--db" ]; then shift 2; fi
-case "$1" in
-  check) exit 0 ;;
-  test) exit 0 ;;
-  build)
+    if [ -f fail.flag ]; then echo "forced build failure" >&2; exit 1; fi
     shift; out=""
     while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac; done
-    printf '#!/bin/sh\\necho "blood-smoke ok"\\n' > "$out"
+    [ -n "$out" ] || exit 2
+    printf '#!/bin/sh\\necho "%s"\\n' "${FAKE_BLOOD_OUTPUT:-blood-smoke ok}" > "$out"
     chmod 755 "$out"
     exit 0 ;;
 esac
 exit 2
 """,
         )
-        env = self.env(cc=self.fake_clang)
-        env["BLOOD_BIN"] = str(smoke_blood)
-        r = subprocess.run(["sh", str(CHECK_SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("smoke binary verified: blood-smoke ok", r.stdout)
+        self.fake_clang = exe(self.fake_bin / "clang", 'echo "clang version 18.1.3 (test)"')
 
-        # --vm-only passes even without clang.
-        env_no_cc = self.env(cc=self.tmp / "no-clang")
-        env_no_cc["BLOOD_BIN"] = str(smoke_blood)
-        r_vm = subprocess.run(["sh", str(CHECK_SCRIPT), "--vm-only"], env=env_no_cc, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r_vm.returncode, 0, r_vm.stderr)
+    def env(self, *, cc: Path | str, blood: Path | None = None, output: str | None = None) -> dict[str, str]:
+        e = {
+            "HOME": str(self.home),
+            "XDG_CACHE_HOME": str(self.tmp / "cache"),
+            "XDG_STATE_HOME": str(self.tmp / "state"),
+            "TMPDIR": str(self.tmp),
+            "PATH": "/usr/bin:/bin",
+            "BLOOD_BIN": str(blood or self.fake_blood),
+            "BLOOD_CC": str(cc),
+        }
+        if output is not None:
+            e["FAKE_BLOOD_OUTPUT"] = output
+        return e
+
+    def test_build_handles_spaces_keeps_source_bytes_unchanged_and_reverts_even_without_clang(self):
+        before = tree_hashes(self.src)
+        r = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(before, tree_hashes(self.src), "blood.py build must never modify or add files in the checkout")
+
+        installed = self.home / ".local/share/blood/bin/my tool"
+        self.assertTrue(installed.is_file())
+        self.assertEqual(subprocess.run([str(installed)], capture_output=True, text=True, check=True).stdout, "blood-smoke ok\n")
+
+        # Reverting the package removes the binary EVEN when clang is missing.
+        shutil.rmtree(self.src / "blood/my tool")
+        r2 = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.tmp / "no-clang"), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertFalse(installed.exists())
+        row = json.loads((self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(row["outcome"], "skipped-no-clang")
+        self.assertEqual(row["removed"], ["my tool"])
+
+        # Hand-placed binary whose checksum differs is never deleted.
+        (self.src / "blood/my tool").mkdir(parents=True)
+        (self.src / "blood/my tool/package.blood").write_text('Package { name: "my_tool" }\n', encoding="utf-8")
+        self.assertEqual(subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60).returncode, 0)
+        installed.write_text("#!/bin/sh\necho custom\n", encoding="utf-8")
+        shutil.rmtree(self.src / "blood/my tool")
+        r3 = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertTrue(installed.exists())
+        self.assertIn("leaving", r3.stderr)
+
+    def test_failed_second_package_installs_neither_binary(self):
+        (self.src / "blood/zzz-broken").mkdir(parents=True)
+        (self.src / "blood/zzz-broken/package.blood").write_text('Package { name: "broken" }\n', encoding="utf-8")
+        (self.src / "blood/zzz-broken/fail.flag").write_text("1\n", encoding="utf-8")
+        r = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse((self.home / ".local/share/blood/bin/my tool").exists())
+        self.assertFalse((self.home / ".local/share/blood/bin/zzz-broken").exists())
+
+    def test_apply_logs_failed_compiler_install_and_check_logs_crashing_smoke_binary(self):
+        # apply with a failing ci-install-tool.sh records outcome=failed in install.jsonl.
+        (self.src / "scripts").mkdir(parents=True)
+        exe(self.src / "scripts/ci-install-tool.sh", "exit 1")
+        r = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1)
+        row = json.loads((self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(row["outcome"], "failed")
+
+        # check passes with blood-smoke ok and logs failed when smoke binary exits non-zero.
+        r_ok = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "check"], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertIn("smoke binary verified: blood-smoke ok", r_ok.stdout)
+
+        crash_blood = exe(
+            self.tmp / "crash-blood",
+            """
+if [ "$1" = "--version" ]; then echo "blood 0.0.22 (test)"; exit 0; fi
+if [ "$1" = "--db" ]; then shift 2; fi
+case "$1" in
+  check|test) exit 0 ;;
+  build)
+    shift; out=""
+    while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac; done
+    printf '#!/bin/sh\\nexit 7\\n' > "$out"
+    chmod 755 "$out"
+    exit 0 ;;
+esac
+exit 2
+""",
+        )
+        r_bad = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "check"], env=self.env(cc=self.fake_clang, blood=crash_blood), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_bad.returncode, 1)
+        chk = json.loads((self.tmp / "state/blood/check.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(chk["outcome"], "failed")
+        self.assertIn("exit 7", chk["error"])
 
 
 if __name__ == "__main__":

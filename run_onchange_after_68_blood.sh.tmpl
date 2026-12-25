@@ -6,14 +6,12 @@
 # Hash (blood pin): {{ . }}
 {{-   end }}
 {{- end }}
-# Hash (blood-build): {{ include "scripts/blood-build.sh" | sha256sum }}
-{{- range $p := (concat (glob (joinPath .chezmoi.sourceDir "blood/*/*")) (glob (joinPath .chezmoi.sourceDir "blood/*/*/*")) | sortAlpha) }}
-{{-   if or (hasSuffix ".blood" $p) (hasSuffix "package.lock" $p) }}
+# Hash (blood.py): {{ include "scripts/blood.py" | sha256sum }}
+# Clang: {{ lookPath "clang" }}
+{{- range $p := (glob (joinPath .chezmoi.sourceDir "blood/**") | sortAlpha) }}
+{{-   if (stat $p).isDir }}{{ continue }}{{ end }}
 # Hash ({{ trimPrefix (printf "%s/" $.chezmoi.sourceDir) $p }}): {{ include $p | sha256sum }}
-{{-   end }}
 {{- end }}
 set -eu
 
-source_dir={{ .chezmoi.sourceDir | quote }}
-sh "$source_dir/scripts/ci-install-tool.sh" blood "$HOME/.local/bin"
-sh "$source_dir/scripts/blood-build.sh" "$source_dir"
+exec python3 {{ joinPath .chezmoi.sourceDir "scripts/blood.py" | quote }} apply {{ .chezmoi.sourceDir | quote }}

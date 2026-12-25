@@ -151,9 +151,11 @@ class CiInstallToolTests(unittest.TestCase):
         s1 = Server(v1, failures=0, path="/example/faketool/releases/download/v1.0/" + FILE)
         self.addCleanup(s1.close)
         p1 = self.tmp / "pins1.txt"
-        p1.write_text(f"faketool v1.0 {host_platform()} example/faketool {FILE} {hashlib.sha256(v1).hexdigest()} +faketool\n")
+        sha1 = hashlib.sha256(v1).hexdigest()
+        p1.write_text(f"faketool v1.0 {host_platform()} example/faketool {FILE} {sha1} +faketool\n")
         self.assertEqual(self.run_script(s1.url, p1).returncode, 0)
-        self.assertTrue((self.bin / "faketool.d" / "stale.txt").exists())
+        v1_dir = self.bin / f"faketool.d.v1.0-{sha1[:12]}"
+        self.assertTrue((v1_dir / "stale.txt").exists())
 
         # Failed checksum on v2 preserves v1 completely.
         s2 = Server(v2, failures=0, path="/example/faketool/releases/download/v2.0/" + FILE)
@@ -163,12 +165,16 @@ class CiInstallToolTests(unittest.TestCase):
         self.assertEqual(self.run_script(s2.url, p2_bad).returncode, 1)
         self.assertEqual(subprocess.run([str(self.bin / "faketool")], capture_output=True, text=True).stdout, "v1\n")
 
-        # Valid v2 swaps atomically and removes stale.txt.
+        # Valid v2 swaps the symlink atomically to a new versioned folder and prunes v1's folder.
         p2 = self.tmp / "pins2.txt"
-        p2.write_text(f"faketool v2.0 {host_platform()} example/faketool {FILE} {hashlib.sha256(v2).hexdigest()} +faketool\n")
+        sha2 = hashlib.sha256(v2).hexdigest()
+        p2.write_text(f"faketool v2.0 {host_platform()} example/faketool {FILE} {sha2} +faketool\n")
         self.assertEqual(self.run_script(s2.url, p2).returncode, 0)
         self.assertEqual(subprocess.run([str(self.bin / "faketool")], capture_output=True, text=True).stdout, "v2\n")
-        self.assertFalse((self.bin / "faketool.d" / "stale.txt").exists())
+        self.assertFalse(v1_dir.exists())
+        v2_dir = self.bin / f"faketool.d.v2.0-{sha2[:12]}"
+        self.assertTrue(v2_dir.is_dir())
+        self.assertFalse((v2_dir / "stale.txt").exists())
 
     def test_one_error_answer_is_retried_and_the_install_passes(self):
         server = Server(self.body, failures=1)
