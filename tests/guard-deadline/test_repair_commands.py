@@ -1,4 +1,4 @@
-"""The stop and put-back commands of the README are for the owner's own terminal. Read word for word from the README, so a changed command has to be refused again before it can land."""
+"""The stop and put-back commands of the README are for the owner's own terminal. Read word for word from the README, so a changed command is judged again before it can land."""
 import re
 import shutil
 import sys
@@ -25,15 +25,14 @@ class RepairCommands(unittest.TestCase):
         self.assertTrue(found["stop"].startswith("mv "), found["stop"])
         self.assertTrue(found["put back"].startswith("chezmoi apply --force "), found["put back"])
 
-    def test_every_app_refuses_an_agent_each_command_as_it_is_written(self):
+    def test_every_app_refuses_an_agent_the_apply_and_none_guards_the_files_themselves(self):
         machine = apps.Machine(self)
         for app in apps.APPS:
-            self.assertIsNone(machine.refused(app, "shell", "echo hello"), app)
-            for name, command in commands().items():
-                with self.subTest(app=app, command=name):
-                    said = machine.refused(app, "shell", command)  # asks the guards; never runs it
-                    self.assertIsNotNone(said, "an agent can run it")
-                    self.assertNotIn("did not finish", said)  # refused for what it is, not by a time-out
+            with self.subTest(app=app):
+                said = machine.refused(app, "shell", commands()["put back"])  # asks the guards; never runs it
+                self.assertIsNotNone(said, "an agent can run it")
+                self.assertNotIn("did not finish", said)  # refused for what it is, not by a time-out
+                self.assertIsNone(machine.refused(app, "shell", commands()["stop"]))
 
 
 if __name__ == "__main__":

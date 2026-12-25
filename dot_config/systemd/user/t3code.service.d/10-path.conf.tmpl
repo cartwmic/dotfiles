@@ -5,4 +5,5 @@
 # SHELL: the user manager took SHELL=/bin/bash from passwd before chsh, and agents' Bash tool runs $SHELL; the 1Password service-account token and the op shim live in ~/.zshenv, which only zsh reads.
 Environment=SHELL=/usr/bin/zsh
 # The gh wrapper's bin directory comes first, so gh calls from this unit and its agents reach the wrapper before the real gh.
-Environment=PATH={{ $home }}/.local/share/gh-wrapper/bin:{{ $home }}/.local/share/mise/shims:{{ $home }}/.local/bin:{{ $home }}/.t3/bin:/usr/local/bin:/usr/bin:/bin
+# Compiled Blood binaries (~/.local/share/blood/bin) sit ahead of ~/.local/bin; takes effect on the next T3 restart.
+Environment=PATH={{ $home }}/.local/share/gh-wrapper/bin:{{ $home }}/.local/share/mise/shims:{{ $home }}/.local/share/blood/bin:{{ $home }}/.local/bin:{{ $home }}/.t3/bin:/usr/local/bin:/usr/bin:/bin

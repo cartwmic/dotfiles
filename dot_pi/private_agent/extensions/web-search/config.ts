@@ -40,10 +40,11 @@ export const TOOL_NAME_FETCH = "web_fetch";
 // `event:`, so it never sees `message_delta`, never gets a stop_reason, and throws
 // "Anthropic stream ended without a stop reason" — then retries forever. Aliasing the
 // tool name keeps the request on the gateway's native Anthropic path.
-export const WEB_SEARCH_ALIAS_PROVIDERS = ["work-anthropic", "work-glm"] as const;
+export const WEB_SEARCH_ALIAS_PROVIDERS = ["work-anthropic", "work-glm", "work-llm"] as const;
 export const SEARCH_TOOL_NAMES = [TOOL_NAME_SEARCH, TOOL_NAME_SEARCH_PRIVATE] as const;
 
-export function searchToolNameForProvider(modelProvider: string | undefined): string {
+export function searchToolNameForProvider(modelProvider: string | undefined, modelApi?: string): string {
+  if (modelProvider === "work-llm" && modelApi === "openai-responses") return TOOL_NAME_SEARCH;
   return modelProvider !== undefined &&
     (WEB_SEARCH_ALIAS_PROVIDERS as readonly string[]).includes(modelProvider)
     ? TOOL_NAME_SEARCH_PRIVATE
@@ -53,19 +54,18 @@ export function searchToolNameForProvider(modelProvider: string | undefined): st
 export function nextActiveWebSearchTools(
   activeTools: string[],
   nextModelProvider: string | undefined,
-  previousModelProvider: string | undefined,
-  searchProvider: SearchProvider
+  nextModelApi: string | undefined,
+  searchProvider: SearchProvider,
+  searchRegistered = true
 ): string[] {
-  const previousName = previousModelProvider
-    ? searchToolNameForProvider(previousModelProvider)
-    : TOOL_NAME_SEARCH;
-  const searchEnabled = activeTools.includes(previousName);
+  // Resumed sessions may restore only the alias used by their last model.
+  const searchEnabled = searchRegistered && SEARCH_TOOL_NAMES.some((name) => activeTools.includes(name));
   const nextTools = activeTools.filter(
     (name) =>
       !SEARCH_TOOL_NAMES.includes(name as (typeof SEARCH_TOOL_NAMES)[number]) &&
       name !== TOOL_NAME_FETCH
   );
-  if (searchEnabled) nextTools.push(searchToolNameForProvider(nextModelProvider));
+  if (searchEnabled) nextTools.push(searchToolNameForProvider(nextModelProvider, nextModelApi));
   if (searchProvider === "anthropic") nextTools.push(TOOL_NAME_FETCH);
   return nextTools;
 }

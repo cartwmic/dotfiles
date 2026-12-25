@@ -28,7 +28,7 @@ after a merge, and (in a later change) the container start script. A bare `chezm
      A file edited there by hand is held; --take-source PATH saves that copy and takes ours (as in `dotfiles-update`), --leave-pending PATH leaves it.
      Going back leaves a file on disk that only the newer commits added, as any revert does.
   3. It shows `chezmoi diff` and applies. With PATH arguments (destination paths: absolute, `~/...` or relative to your home; a script is named
-     by the path `chezmoi status` shows for it) it applies those paths only (and then runs the script that a file among them needs: after a file under ~/.codex the one that makes Codex trust its hooks, because Codex skips a changed hook without a word; after a file of the check-files job the one that starts its timer; after a file of the shared Plane copy the one that turns it on), each one itself (a named directory also stands for the pending paths under it), plus the directories above a
+     by the path `chezmoi status` shows for it) it applies those paths only (and then runs the script that a file among them needs: after a file under ~/.codex the one that makes Codex trust its hooks, because Codex skips a changed hook without a word; after a file of the shared Plane copy the one that turns it on), each one itself (a named directory also stands for the pending paths under it), plus the directories above a
      new one. It stops, applying nothing, when anything else is pending that you did not name, and lists it: name it too, or pass
      --whole-commit to take everything pending (the work is then done by `dotfiles-update --no-pull`, which holds back a path edited here and
      lists it). A script you name is run through chezmoi, so chezmoi records its run. With no PATH it takes the whole commit.
@@ -385,9 +385,6 @@ def check_open_runs(allow_ids, argv, record):
 NEEDED_SCRIPTS = (
     ("90_codex_hook_trust.sh", (".codex",)),   # Codex skips a hook whose definition changed until it is trusted again
     ("95_plane_shared.sh", (".local/bin/plane-shared", ".local/bin/plane-mcp", ".local/share/plane-mcp", ".local/share/plane-shared")),   # turns on the one shared copy of the Plane tools
-    ("98_check_files_systemd.sh", (            # starts the ten-minute look at the files of the safety checks
-        ".local/share/agent-harness/hooks/check_files_watch.py", ".config/systemd/user/check-files.service", ".config/systemd/user/check-files.timer",
-        ".config/agent-harness/schedule-approvals.yaml")),   # its row switches the look on and off
     ("98_t3_nightly_systemd.sh", (             # the timer of the nightly T3 update
         ".local/share/agent-harness/t3-nightly", ".config/systemd/user/t3-nightly.service", ".config/systemd/user/t3-nightly.timer", ".config/agent-harness/schedule-approvals.yaml")),
 )

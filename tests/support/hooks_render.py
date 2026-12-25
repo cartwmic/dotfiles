@@ -22,10 +22,9 @@ import source_slice  # noqa: E402
 REPO = Path(__file__).resolve().parents[2]
 SOURCE = REPO / "dot_local/share/agent-harness/hooks"
 TEMPLATE = "bash_rules.py.tmpl"
-LIST = "check_files.json.tmpl"   # the files of the checks
 DEADLINE = "guard_deadline.py.tmpl"   # the time limit of the checks
 BROWSE_ONLY = "browse_only.py.tmpl"   # the rules of the browse-only check
-TEMPLATES = (TEMPLATE, LIST, DEADLINE, BROWSE_ONLY)
+TEMPLATES = (TEMPLATE, DEADLINE, BROWSE_ONLY)
 _made = {}
 _rendered = {}
 

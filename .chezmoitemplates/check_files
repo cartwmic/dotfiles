@@ -1,7 +1,0 @@
-{{- /* The protected files of this computer as a JSON list: the paths of [checkFiles] in .chezmoidata.toml, without the entries of another profile. */ -}}
-{{- $profile := printf "%v" (dig "profile" "" .) -}}
-{{- $paths := list -}}
-{{- range .checkFiles.files -}}
-{{-   if has (dig "profile" $profile .) (list $profile) -}}{{- $paths = append $paths .path -}}{{- end -}}
-{{- end -}}
-{{- toPrettyJson $paths -}}

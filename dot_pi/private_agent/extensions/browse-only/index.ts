@@ -25,9 +25,9 @@ export function payload(toolName: string, input: unknown): { tool_name: string; 
 		if (typeof input_.command !== "string") return undefined;
 		return { tool_name: "Bash", tool_input: { command: input_.command } };
 	}
-	if (toolName === "write" || toolName === "edit" || toolName === "read") {
+	if (toolName === "read") {
 		if (typeof input_.path !== "string") return undefined;
-		return { tool_name: toolName[0].toUpperCase() + toolName.slice(1), tool_input: { file_path: input_.path } };
+		return { tool_name: "Read", tool_input: { file_path: input_.path } };
 	}
 	if (toolName.startsWith("mcp__")) return { tool_name: toolName, tool_input: input_ };
 	// Pi's own browser tools (launch_browser, navigate_browser, evaluate_browser) are not MCP tools. Hand them to the

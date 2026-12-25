@@ -69,7 +69,7 @@ def sees(harness, *guards):
 
 
 def browse(harness):
-    return sees(harness, "browse-only", "protected-files")
+    return sees(harness, "browse-only")
 
 
 
@@ -142,13 +142,6 @@ class Core(unittest.TestCase):
         for harness, lacks in hp.LACKS.items():
             self.assertEqual(set(lacks) - sees(harness, *hp.GUARDS), set(), harness)   # a reason for a check or tool that is gone, or misspelled
 
-    def test_a_tool_only_one_harness_has_is_asked_of_that_harness(self):
-        """No other harness has a tool that deletes, so no comparison between them would show that Cursor's is not looked at."""
-        for harness, item in (("cursor", "protected-files/Delete"), ("codex", "protected-files/apply_patch")):
-            with self.subTest(harness=harness):
-                listed = {**hp.LACKS, harness: {k: v for k, v in hp.LACKS[harness].items() if k != item}}
-                self.assertEqual([(f["harness"], f["item"]) for f in hp.guard_failures("personal", self.everything(), listed=listed)], [(harness, item)])
-
     def test_a_hook_that_no_list_names_is_reported(self):
         def names(harness, event, matcher, command):
             return {name for name, _ in hp.unnamed(harness, event, {"matcher": matcher, "hooks": [{"command": command}]})}
@@ -171,8 +164,9 @@ class Core(unittest.TestCase):
             ("claude", "PreToolUse", "Bash|mcp__shartifacts__.*", ours(vouch), {vouch}),                          # a pattern can let in more than the list
             ("claude", "PreToolUse", "Bash", 'COORDINATOR_STATE_DIR="/s" node "/c/src/t3-hook/hook.ts" pre', set()),   # the coordinator's own
             ("cursor", "preToolUse", "^(Shell|MCP:(page|deploy_app)|CallDynamicTool)$", ours("vouch_adapter.py"), {"vouch_adapter.py"}),
-            ("claude", "PreToolUse", "Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*", ours("browse_only_hook.py"), set()),
-            ("cursor", "preToolUse", "^(?:Shell|Read|Write|Edit|MCP:.*|CallDynamicTool)$", ours("browse_only_guard.py"), set()),
+            ("claude", "PreToolUse", "Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*", ours("browse_only_hook.py"), {"browse_only_hook.py"}),   # shown file edits, which it does not judge
+            ("claude", "PreToolUse", "Bash|Monitor|Read|mcp__.*", ours("browse_only_hook.py"), set()),
+            ("cursor", "preToolUse", "^(?:Shell|Read|MCP:.*|CallDynamicTool)$", ours("browse_only_guard.py"), set()),
             ("claude", "PreToolUse", "*", ours("caller_limits.py"), set()),
             ("claude", "UserPromptSubmit", None, ours("caller_limits.py"), {"caller_limits.py"}),                 # a known script on another event
             ("claude", "Stop", None, '"$HOME/.local/bin/agent-check" stop', set()),
@@ -208,7 +202,7 @@ class Core(unittest.TestCase):
         both = ("browse_only_antigravity.py", "vouch_adapter.py")
         for harness, matcher, installed, enabled, expected in (
             ("gemini", "*", both, True, browse("gemini") | sees("gemini", "shartifact-vouch")),
-            ("gemini", "run_command", both, True, {"browse-only/run_command", "protected-files/run_command", "shartifact-vouch/run_command"}),
+            ("gemini", "run_command", both, True, {"browse-only/run_command", "shartifact-vouch/run_command"}),
             ("gemini", "*", both[:1], True, browse("gemini")),
             ("gemini", "*", both, False, set()),
         ):
@@ -1069,7 +1063,7 @@ class Installation(unittest.TestCase):
         fixture.install("skills")
         row = self.check_live(fixture, 1)
         self.assertEqual([(f["kind"], f["harness"], f["item"]) for f in row["failures"]],
-                         [("guard", "gemini", "caller_limits.py")] + [("guard", "gemini", item) for item in sorted(sees("gemini", "browse-only", "protected-files", "shartifact-vouch", "caller-limits"))
+                         [("guard", "gemini", "caller_limits.py")] + [("guard", "gemini", item) for item in sorted(sees("gemini", "browse-only", "shartifact-vouch", "caller-limits"))
                           if not item.endswith("/run_command")])
 
     def test_a_new_check_in_one_harness_fails_until_it_is_named(self):

@@ -646,7 +646,7 @@ class WordsCheckOnTheCard(Base):
         finally:
             self.env["WORDS_CHECK_RUNNER"] = old
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.sent()["missing"], "Not checked (fresh reader unavailable).")
+        self.assertNotIn("missing", self.sent())
         self.assertEqual(self.last()["words_check"], "reader_error")
         self.assertIn("card still opens", r.stderr)
         self.assertEqual(self.checks()[-1]["outcome"], "reader-error")

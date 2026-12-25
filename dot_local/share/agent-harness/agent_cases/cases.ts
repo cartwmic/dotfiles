@@ -10,7 +10,7 @@ export type List = {
 };
 // One line of the report: a case on one model. `old` and `now` are keys of results, and `old` is "" when there is no earlier version.
 export type Entry = { agent: string; id: string; control: boolean; label: string; old: string; oldLabel: string; now: string };
-export type Row = { run: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null };
+export type Row = { utc?: string; run: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null; seconds?: number | null; steps?: number | null };
 type Tally = { right: number; graded: number; noAnswer: number; noGrade: number };
 
 // What one run gave. A step is one turn of the model. null: not known.
@@ -18,7 +18,7 @@ export type Answer = { answer: string; cost: number | null; steps: number | null
 
 const RUNS = 3;
 
-const number = (value: unknown) => typeof value === "number" ? value : null;
+const number = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 const text = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
 const ofModel = (value: any) => text(value) || (!!value && Object.keys(value).every(key => ["instanceId", "model", "effort"].includes(key) && text(value[key])) && value.instanceId && value.model);
 
@@ -79,12 +79,14 @@ export function keyOf(prompt: string, model: string, effort: string | null, { ri
   return createHash("sha256").update(JSON.stringify([prompt, model, effort, right, at ?? null])).digest("hex");
 }
 
+const graded = (row: Row) => ["right", "wrong"].includes(row.outcome);
+
 export function tally(rows: Row[], key: string): Tally {
-  const mine = rows.filter(row => row.key === key), graded = mine.filter(row => ["right", "wrong"].includes(row.outcome)).slice(-RUNS);
+  const mine = rows.filter(row => row.key === key), answered = mine.filter(graded).slice(-RUNS);
   // A run without a grade counts only until another one took its place.
-  const rest = mine.filter(row => !["right", "wrong"].includes(row.outcome)).reverse().slice(0, RUNS - graded.length);
+  const rest = mine.filter(row => !graded(row)).reverse().slice(0, RUNS - answered.length);
   const count = (outcome: string, of: Row[]) => of.filter(row => row.outcome === outcome).length;
-  return { right: count("right", graded), graded: graded.length, noAnswer: count("no-answer", rest), noGrade: count("no-grade", rest) };
+  return { right: count("right", answered), graded: answered.length, noAnswer: count("no-answer", rest), noGrade: count("no-grade", rest) };
 }
 
 export function missing(rows: Row[], key: string): number {
@@ -106,6 +108,86 @@ function line(entry: Entry, rows: Row[]): string {
   const before = entry.old && shown(tally(rows, entry.old)) + (entry.oldLabel === entry.label ? "" : " on " + entry.oldLabel);
   return entry.agent + ", " + entry.id + (entry.control ? " (control)" : "") + ", " + entry.label + ": " +
     (!entry.old ? now + " (no earlier version)" : entry.old === entry.now ? now + ", same prompt before" : before + " before, " + now + " now");
+}
+
+// Exact identity of a logged building set-up: who builds (agent), instructions version, model, and thinking level.
+export function setupId(row: Pick<Row, "agent" | "version" | "model" | "effort">): string {
+  return [row.agent, row.version, row.model, row.effort || "-"].join(":");
+}
+
+// Compare two fully named imported building set-ups (agent:version:model:effort) on the jobs both were given.
+// Shows per-job results and spend (including failures and ungraded runs) and totals, with no verdict.
+export function compareBuilding(rows: Row[], names: string[]): string {
+  const bySetup = new Map<string, Row[]>();
+  for (const row of rows) {
+    if (row.why !== "building") continue;
+    const id = setupId(row);
+    bySetup.set(id, [...(bySetup.get(id) ?? []), row]);
+  }
+  const available = [...bySetup.keys()].sort().join("\n") || "(none)";
+  if (names.length !== 2) throw Error("Give two building set-ups to compare.\nBuilding set-ups with results:\n" + available);
+  const mine = names.map(name => {
+    const found = bySetup.get(name);
+    if (!found) throw Error("Unknown building set-up: " + name + "\nBuilding set-ups with results:\n" + available);
+    return found;
+  });
+  const casesOf = (list: Row[]) => [...new Set(list.map(row => row.case))].sort();
+  const [casesA, casesB] = [casesOf(mine[0]), casesOf(mine[1])];
+  const shared = casesA.filter(id => casesB.includes(id));
+  if (!shared.length) throw Error(names.join(" and ") + " have no building job in common");
+  const onlyA = casesA.filter(id => !casesB.includes(id)), onlyB = casesB.filter(id => !casesA.includes(id));
+  const metric = (list: Row[], field: "cost_usd" | "seconds" | "steps", div: number, show: (n: number) => string, what: string, lack: string) => {
+    const known = list.map(row => number(row[field])).filter((v): v is number => v !== null);
+    const miss = list.length - known.length;
+    if (!known.length) return what + " not known";
+    const value = show(known.reduce((sum, v) => sum + v, 0) / div);
+    return miss ? "at least " + value + " (" + miss + " without " + lack + ")" : value;
+  };
+  const dollars = (n: number) => "$" + n.toFixed(2);
+  const dur = (n: number) => n < 120 ? Math.round(n) + " s" : Math.round(n / 60) + " min";
+  const turns = (n: number) => { const r = Math.round(n * 10) / 10; return (Number.isInteger(r) ? r : r.toFixed(1)) + (r === 1 ? " step" : " steps"); };
+  const describe = (list: Row[], perRight: boolean) => {
+    const right = list.filter(row => row.outcome === "right").length;
+    const noAnswer = list.filter(row => row.outcome === "no-answer").length, noGrade = list.filter(row => row.outcome === "no-grade").length;
+    const count = right + " of " + list.length + (list.length === 1 ? " run" : " runs") + " right" +
+      (noAnswer ? ", " + noAnswer + " no answer" : "") + (noGrade ? ", " + noGrade + " no grade" : "");
+    const spend = metric(list, "cost_usd", 1, dollars, "cost", "a known price");
+    if (!perRight) return count + "; " + [spend, metric(list, "seconds", 1, dur, "time", "time"), metric(list, "steps", 1, turns, "steps", "steps")].join(", ");
+    const each = right ? "; for each right answer " + [metric(list, "cost_usd", right, dollars, "cost", "a known price"),
+      metric(list, "seconds", right, dur, "time", "time"), metric(list, "steps", right, turns, "steps", "steps")].join(", ") : "";
+    return count + "; total " + spend + each;
+  };
+  const only = [onlyA.length && names[0] + ": " + onlyA.join(", "), onlyB.length && names[1] + ": " + onlyB.join(", ")].filter(Boolean);
+  return [
+    shared.length + " shared building " + (shared.length === 1 ? "job" : "jobs") + ":",
+    ...shared.flatMap(job => [
+      "  " + job + ":",
+      ...mine.map((list, i) => "    " + names[i] + ": " + describe(list.filter(row => row.case === job), false)),
+    ]),
+    "Totals:",
+    ...mine.map((list, i) => "  " + names[i] + ": " + describe(list.filter(row => shared.includes(row.case)), true)),
+    ...(only.length ? ["Only in one set-up (not counted): " + only.join("; ") + "."] : []),
+  ].join("\n");
+}
+
+// Real building jobs (docs/agent-cases.md): the rows of the runner become rows of cases. lines: its trials.jsonl. faults: for each run the faults that a reading found in its code, so [] is none.
+// A job is right when the tests of the real change pass and no such fault is in it. A run that nobody read yet, and one that is there already, is left out.
+export function takeBuilding(lines: string, faults: Record<string, string[]>, version: string, there: Row[], actionId?: string) {
+  if (!faults || typeof faults !== "object" || Array.isArray(faults)) throw Error("faults must be a JSON object");
+  const known = new Set(there.map(row => row.run)), unread: string[] = [], rows = [];
+  for (const line of lines.split("\n").filter(text)) {
+    const { arm, case: job, kgate_id: run, outcome, model, effort, seconds, cost_usd, parse, utc } = JSON.parse(line);
+    if (known.has(run) || ["void", "dry-run"].includes(outcome)) continue;
+    const answered = ["pass", "fail"].includes(outcome), found = faults[run];
+    if (outcome === "pass" && !Array.isArray(found)) { if (!unread.includes(run)) unread.push(run); continue; }
+    known.add(run);
+    const agent = "building-" + arm;
+    rows.push({ ...(text(utc) && { utc }), ...(actionId && { action_id: actionId }), run, why: "building", agent, case: job, control: false,
+      key: createHash("sha256").update(JSON.stringify([agent, job, model, effort, version])).digest("hex"), model, effort, version,
+      outcome: !answered ? "no-answer" : outcome === "pass" && !found.length ? "right" : "wrong", seconds: number(seconds), cost_usd: number(cost_usd), steps: number(parse?.n_tool_calls),
+      answer: outcome === "pass" ? found.join("; ") : outcome });
+  }
+  return { rows, unread };
 }
 
 export function planLines(entries: Entry[], jobs: { key: string; runs: number; label: string; agent: string; id: string; version: string }[], rows: Row[]): string[] {

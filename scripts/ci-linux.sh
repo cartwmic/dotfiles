@@ -546,7 +546,6 @@ python3 scripts/ci-par.py \
   tests/t3-workflows \
   tests/main-audit \
   tests/agent-host-sync \
-  tests/check-files \
   tests/t3-nightly \
   tests/check-proof-shape \
   tests/rustdesk \
@@ -555,6 +554,7 @@ python3 scripts/ci-par.py \
   tests/chromium-wrapper \
   tests/ci-main-status-gitea \
   tests/ci-install-tool \
+  tests/blood \
   tests/mise:test_install_rust.py \
   tests/mise:test_install_pi_mise_copy.py \
   tests/mise:test_setup_record_real_mise.py \
@@ -592,6 +592,7 @@ python3 scripts/ci-par.py \
   tests/ci-main-status-any-repo \
   tests/t3-pin \
   tests/cost-reports-retired \
+  tests/check-files-retired \
   tests/agents-register \
   tests/designing-the-smallest-version \
   tests/t3-hook \
@@ -671,7 +672,8 @@ python3 scripts/ci-par.py \
   tests/pnpm-store \
   tests/omarchy-remote-unlock \
   tests/reading-review \
-  tests/reviewing-prs || status=1
+  tests/reviewing-prs \
+  tests/board-page || status=1
 unset CI_POOL_SHARD
 if [ "${is_secondary_pool:-0}" -eq 1 ]; then exit "$status"; fi
 

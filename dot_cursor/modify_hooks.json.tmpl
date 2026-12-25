@@ -6,7 +6,7 @@
 # The Shell guard (a preToolUse entry running ~/.cursor/hooks/shell_guard.py, which runs the shared pkill/bash-rules classifier) does not depend on the coordinator:
 # it is stripped by its script path and added once at the end in every mode, so a re-apply never duplicates it. The browse-only guard
 # (~/.cursor/hooks/browse_only_guard.py, which runs the shared browse_only_hook.py) is handled the same way, one entry whose matcher
-# covers every tool it decides: Shell (launch, automation, debug port, cookies), Read (cookies), Write and Edit (tamper), and MCP
+# covers every tool it decides: Shell (launch, automation, debug port, cookies), Read (cookies), and MCP
 # tools, which Cursor names MCP:<tool> for a direct call and CallDynamicTool (server in tool_input.namespace) for a deferred one.
 {{- /* Personal only, decided here in the template so the work and termux renders carry no trace of it: the agent-check relay (afterAgentResponse + stop, running ~/.local/share/agent-harness/hooks/cursor_agent_check.py; agent_check/CONTRACT.md). It is stripped by its script name and added once, like the guard. */}}
 {{- /* Personal only, same reason: the shartifacts vouch adapter (~/.local/share/agent-harness/hooks/vouch_adapter.py): a preToolUse entry (Shell, Write, Edit, MCP:create_artifact|update_artifact|page, CallDynamicTool) with --harness cursor. Stripped by its script name, added once. */}}
@@ -85,7 +85,7 @@ exec jq -s --arg mode "$T3_MODE" --argjson printed "$T3_JSON" --arg repo "$T3_RE
   def add_browse_guard:
     .version = (.version // 1)
     | .hooks = (.hooks // {})
-    | .hooks.preToolUse = ((.hooks.preToolUse // []) + [{command: "/usr/bin/python3 -I \"$HOME/.cursor/hooks/browse_only_guard.py\"", matcher: "^(Shell|Read|Write|Edit|MCP:.*|CallDynamicTool)$"}]);
+    | .hooks.preToolUse = ((.hooks.preToolUse // []) + [{command: "/usr/bin/python3 -I \"$HOME/.cursor/hooks/browse_only_guard.py\"", matcher: "^(Shell|Read|MCP:.*|CallDynamicTool)$"}]);
   def target_path($t): if $t == "coordinator" then ($repo + "/src/t3-coordinator/hook.ts") else ($repo + "/src/t3-hook/hook.ts") end;
   def entry_cmd($e):
     ("COORDINATOR_STATE_DIR=\"" + $state + "\" " + $node + " " + (target_path($e.target) | sq)

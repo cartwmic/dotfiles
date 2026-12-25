@@ -1,5 +1,5 @@
-"""dot_cursor/modify_hooks.json.tmpl wires the browse-only guard (one preToolUse entry whose matcher covers Shell, Read,
-Write, Edit and Cursor's two MCP tool shapes) into ~/.cursor/hooks.json on both desktop profiles, and is idempotent. The
+"""dot_cursor/modify_hooks.json.tmpl wires the browse-only guard (one preToolUse entry whose matcher covers Shell, Read
+and Cursor's two MCP tool shapes) into ~/.cursor/hooks.json on both desktop profiles, and is idempotent. The
 rendered entry's command is run against the shared cases file with a scratch HOME and XDG_STATE_HOME: a refusal prints
 {"permission": "deny", ...} and exits 0, everything else prints nothing and exits 1 (Cursor reads that as "hook failed,
 action proceeds"; the guard never answers allow). Real chezmoi and jq, no real HOME, no browser.
@@ -40,9 +40,10 @@ import _runner  # noqa: E402
 import old_suite  # noqa: E402
 HOOKS_TMPL = ROOT / "dot_cursor/modify_hooks.json.tmpl"
 ADAPTER = ROOT / "dot_cursor/hooks/executable_browse_only_guard.py"
-MATCHER = "^(Shell|Read|Write|Edit|MCP:.*|CallDynamicTool)$"
-MATCHED = ["Shell", "Read", "Write", "Edit", "MCP:preview_open", "MCP:rea__inspect_web_page", "CallDynamicTool"]
-UNMATCHED = ["Glob", "Task"]
+MATCHER = "^(Shell|Read|MCP:.*|CallDynamicTool)$"
+MATCHER_BEFORE = "^(Shell|Read|Write|Edit|MCP:.*|CallDynamicTool)$"  # until 2026-12-24
+MATCHED = ["Shell", "Read", "MCP:preview_open", "MCP:rea__inspect_web_page", "CallDynamicTool"]
+UNMATCHED = ["Glob", "Task", "Write", "Edit"]
 PROFILES = ("personal", "axon-work-computer")
 
 
@@ -121,6 +122,15 @@ class CursorAdapterWiring(unittest.TestCase):
                 self.assertEqual(len(shell), 1, shell)
                 self.assertEqual(shell[0]["matcher"], "Shell")
 
+    def test_a_file_with_the_entry_for_file_edits_gets_the_new_one_in_its_place(self):
+        for profile, now in self.rendered.items():
+            with self.subTest(profile=profile):
+                before = json.loads(json.dumps(now).replace(MATCHER, MATCHER_BEFORE))
+                self.assertEqual([m for m, _ in browse_guards(before)], [MATCHER_BEFORE])
+                r = subprocess.run(["sh", "-c", render(profile)], input=json.dumps(before), capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(json.loads(r.stdout), now)
+
     def test_a_reapply_of_the_rendered_script_does_not_duplicate_the_browse_guard(self):
         for profile in PROFILES:
             with self.subTest(profile=profile):
@@ -141,7 +151,7 @@ class CursorAdapterCases(unittest.TestCase):
             shutil.copy(ADAPTER, home / ".cursor/hooks/browse_only_guard.py")
             deployed = home / ".local/share/agent-harness/hooks"
             deployed.mkdir(parents=True)
-            for name in ("browse_only_hook.py", "browse_only.py", "check_files.py"):
+            for name in ("browse_only_hook.py", "browse_only.py"):
                 shutil.copy(_runner.hook_of(profile).with_name(name), deployed / name)
             (cls.tmp / ("state-" + profile)).mkdir(parents=True)
 
@@ -243,8 +253,6 @@ class CursorPayloadMapping(unittest.TestCase):
                          {"tool_name": "Bash", "tool_input": {"command": "ls", "cwd": "/x"}})
         self.assertEqual(self.mod.core_payload({"tool_name": "Read", "tool_input": {"file_path": "/x"}}),
                          {"tool_name": "Read", "tool_input": {"file_path": "/x"}})
-        self.assertEqual(self.mod.core_payload({"tool_name": "Write", "tool_input": {"file_path": "/x"}})["tool_name"], "Write")
-        self.assertEqual(self.mod.core_payload({"tool_name": "Edit", "tool_input": {"file_path": "/x"}})["tool_name"], "Edit")
         self.assertEqual(self.mod.core_payload({"tool_name": "MCP:preview_open", "tool_input": {"url": "x"}}),
                          {"tool_name": "mcp__preview_open", "tool_input": {"url": "x"}})
         self.assertEqual(self.mod.core_payload({"tool_name": "CallDynamicTool",
@@ -252,7 +260,7 @@ class CursorPayloadMapping(unittest.TestCase):
                          {"tool_name": "mcp__rea__inspect_web_page", "tool_input": {"url": "x"}})
 
     def test_everything_else_is_not_decided(self):
-        for payload in ({}, {"tool_name": "Glob", "tool_input": {}}, {"tool_name": "CallDynamicTool", "tool_input": {}},
+        for payload in ({}, {"tool_name": "Glob", "tool_input": {}}, {"tool_name": "Write", "tool_input": {"file_path": "/x"}}, {"tool_name": "Edit", "tool_input": {"file_path": "/x"}}, {"tool_name": "CallDynamicTool", "tool_input": {}},
                         {"tool_name": "CallDynamicTool", "tool_input": {"namespace": "rea"}}, "not json", [1]):
             self.assertIsNone(self.mod.core_payload(payload), payload)
 
