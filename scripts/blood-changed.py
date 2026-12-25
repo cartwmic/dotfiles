@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 BLOOD_PATHS = re.compile(
-    r"^(?:blood/|tests/blood/|scripts/blood\.py$|scripts/blood-changed\.py$|scripts/ci-install-tool\.sh$|run_onchange_after_68_blood\.sh\.tmpl$|dot_config/mise/conf\.d/blood-bin\.toml$|dot_local/bin/executable_blood-exec$|dot_local/bin/executable_design-matrix$)"
+    r"^(?:blood/|tests/blood/|scripts/blood\.py$|scripts/blood-changed\.py$|scripts/ci-install-tool\.sh$|scripts/decision-measures\.py$|run_onchange_after_68_blood\.sh\.tmpl$|dot_config/mise/conf\.d/blood-bin\.toml$|dot_local/bin/executable_blood-exec$|dot_local/bin/executable_decision-measures$|dot_local/bin/executable_design-matrix$)"
 )
 
 

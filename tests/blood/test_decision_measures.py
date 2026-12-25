@@ -28,6 +28,18 @@ BLOOD_CLI = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(BLOOD_CLI)
 
 
+def write_fixture_db(path: Path, messages, table: str = "orchestration_v2_projection_messages") -> Path:
+    if path.exists():
+        path.unlink()
+    con = sqlite3.connect(path)
+    con.execute(f"create table {table} (thread_id text, role text, created_at text, payload_json text)")
+    for thread, role, at, text in messages:
+        con.execute(f"insert into {table} values (?,?,?,?)", (thread, role, at, json.dumps({"text": text})))
+    con.commit()
+    con.close()
+    return path
+
+
 def _find_blood() -> str | None:
     env_bin = os.environ.get("BLOOD_BIN")
     if env_bin and os.access(env_bin, os.X_OK):
@@ -100,16 +112,7 @@ class Measures(unittest.TestCase):
         return self.log
 
     def write_db(self, messages, table: str = "orchestration_v2_projection_messages", name: str = "statev2.sqlite") -> Path:
-        path = self.dir / name
-        if path.exists():
-            path.unlink()
-        con = sqlite3.connect(path)
-        con.execute(f"create table {table} (thread_id text, role text, created_at text, payload_json text)")
-        for thread, role, at, text in messages:
-            con.execute(f"insert into {table} values (?,?,?,?)", (thread, role, at, json.dumps({"text": text})))
-        con.commit()
-        con.close()
-        return path
+        return write_fixture_db(self.dir / name, messages, table=table)
 
     def last_logged(self) -> dict:
         assert self._state_dir is not None
@@ -370,14 +373,22 @@ class Measures(unittest.TestCase):
                 ).stdout
                 self.assertIn(want, out, label)
 
-        # Fallback shim in ~/.local/bin/decision-measures executes scripts/decision-measures.py when Blood is absent.
+        # Wrapper in ~/.local/bin/decision-measures runs scripts/decision-measures.py when Blood is absent.
         shim = REPO / "dot_local/bin/executable_decision-measures"
+        blood_exec = REPO / "dot_local/bin/executable_blood-exec"
         self.assertTrue(shim.is_file() and os.access(shim, os.X_OK))
+        self.assertTrue(blood_exec.is_file() and os.access(blood_exec, os.X_OK))
         self.write_log([])
         r_fb = subprocess.run(
             [str(shim), "--log", str(self.log), "--db", str(self.dir / "none.sqlite")],
             capture_output=True, text=True, timeout=60,
-            env={**os.environ, "CHEZMOI_SOURCE_DIR": str(REPO), "XDG_STATE_HOME": self._state_dir.name},
+            env={
+                **os.environ,
+                "BLOOD_EXEC": str(blood_exec),
+                "BLOOD_INSTALL_BIN": str(self.dir / "no-blood"),
+                "CHEZMOI_SOURCE_DIR": str(REPO),
+                "XDG_STATE_HOME": self._state_dir.name,
+            },
         )
         self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
         self.assertEqual(json.loads(r_fb.stdout)["answered"], 0)
