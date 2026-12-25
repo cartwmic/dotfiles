@@ -182,7 +182,7 @@ test "M4 and M5 prefix rules match exact case and never double-count" {
     assert days[1u64].day == "2026-12-07" && days[1u64].m4 == 2 && days[1u64].m5 == 2
 }
 
-test "property: M4 and M5 are mutually exclusive on every message and capped at 14 most recent days" (seed: u64, mut random: std.Tape) {
+test "property: M4 and M5 are mutually exclusive on every message and return exact 14 newest distinct days" (seed: u64, mut random: std.Tape) {
     let kinds: [str; 6] = [
         "Coordinator: fyi",
         "Coordinator, note",
@@ -191,19 +191,29 @@ test "property: M4 and M5 are mutually exclusive on every message and capped at 
         "coordinator: lower",
         "plain chat",
     ]
-    let n = random.pick(40u64)
+    let n = random.pick(60u64)
     let msgs: Vec<ThreadMessage> = []
+    let seen = [false; 20]
     for _ in 0u64..n {
         let day_num = random.pick(20u64) + 1u64
+        seen[day_num - 1u64] = true
         let k = random.pick(6u64)
         let txt = kinds[k].clone()
         assert !(is_m4_coordinator(txt) && is_m5_urgent(txt))
         msgs.push(ThreadMessage { created_at: "2026-12-${pad_u64(day_num, 2u64)}T10:00:00Z", text: move txt })
     }
+    let want_days: Vec<str> = []
+    let d = 20u64
+    while d >= 1u64 && want_days.len() < 14u64 {
+        if seen[d - 1u64] {
+            want_days.push("2026-12-${pad_u64(d, 2u64)}")
+        }
+        d = d - 1u64
+    }
     let days = count_m4_m5_per_day(msgs.view_of())
-    assert days.len() <= 14u64
-    for i in 1u64..days.len() {
-        assert days[i - 1u64].day > days[i].day
+    assert days.len() == want_days.len()
+    for i in 0u64..want_days.len() {
+        assert days[i].day == want_days[i]
     }
 }
 

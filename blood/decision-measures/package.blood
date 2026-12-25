@@ -5,7 +5,7 @@ Package {
     src: "."
     entry: "dm.main"
     ffi: Ffi {
-        symbols: ["dm_sqlite_*"]
+        symbols: ["dm_sqlite_*", "dm_buf_take"]
         common: Link {
             c_sources: ["shim.c"]
         }

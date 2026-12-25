@@ -110,6 +110,12 @@ static int open_ro(const char *path, sqlite3 **out_db, char *err, size_t err_cap
     return 0;
 }
 
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} dm_buf;
+
 static void put_u32_le(unsigned char *dst, uint32_t v) {
     dst[0] = (unsigned char)(v & 0xffu);
     dst[1] = (unsigned char)((v >> 8) & 0xffu);
@@ -117,25 +123,56 @@ static void put_u32_le(unsigned char *dst, uint32_t v) {
     dst[3] = (unsigned char)((v >> 24) & 0xffu);
 }
 
-static void append_field(char *out, size_t out_cap, size_t *pos, int *overflow, const unsigned char *data, size_t len) {
-    size_t need = 4u + len;
-    if (!*overflow && *pos + need <= out_cap) {
-        put_u32_le((unsigned char *)(out + *pos), (uint32_t)len);
-        if (len > 0 && data) memcpy(out + *pos + 4u, data, len);
-    } else {
-        *overflow = 1;
+static int dm_buf_append_field(dm_buf *b, const unsigned char *data, size_t len) {
+    if (len > UINT32_MAX || b->len > SIZE_MAX - 4u - len) return -1;
+    size_t need = b->len + 4u + len;
+    if (need > b->cap) {
+        size_t ncap = b->cap ? b->cap : 65536u;
+        while (ncap < need) {
+            if (ncap > SIZE_MAX / 2u) {
+                ncap = need;
+                break;
+            }
+            ncap *= 2u;
+        }
+        char *p = (char *)realloc(b->data, ncap);
+        if (!p) return -1;
+        b->data = p;
+        b->cap = ncap;
     }
-    *pos += need;
+    put_u32_le((unsigned char *)(b->data + b->len), (uint32_t)len);
+    if (len > 0 && data) memcpy(b->data + b->len + 4u, data, len);
+    b->len = need;
+    return 0;
 }
 
-/* Fetch all user messages (created_at, text) for one thread.
+static void dm_buf_free(dm_buf *b) {
+    if (!b) return;
+    free(b->data);
+    free(b);
+}
+
+/* Copy a fetched buffer into Blood-owned memory and free the C allocation. */
+void dm_buf_take(uint64_t handle, char *dst, size_t cap) {
+    if (handle == 0u) return;
+    dm_buf *b = (dm_buf *)(uintptr_t)handle;
+    if (b->data && dst && b->len > 0u) {
+        size_t n = b->len < cap ? b->len : cap;
+        memcpy(dst, b->data, n);
+    }
+    dm_buf_free(b);
+}
+
+/* Fetch all user messages (created_at, text) for one thread in one SQLite scan.
  * Output format: repeated [u32_le created_len][created][u32_le text_len][text].
- * Return codes: 0 ok, -1 open error, -2 schema/sql error, -3 buffer too small (*out_len = required bytes). */
+ * Return codes: 0 ok, -1 open/oom error, -2 schema/sql error. */
 int dm_sqlite_fetch_user_messages(
     const char *path, const char *thread,
-    char *out, size_t out_cap, size_t *out_len,
+    uint64_t *handle_out, size_t *out_len,
     char *err, size_t err_cap
 ) {
+    *handle_out = 0u;
+    *out_len = 0u;
     sqlite3 *db = NULL;
     if (open_ro(path, &db, err, err_cap) != 0) return -1;
     const char *sql =
@@ -148,37 +185,61 @@ int dm_sqlite_fetch_user_messages(
         return -2;
     }
     g_api.bind_text(st, 1, thread, -1, SQLITE_TRANSIENT);
-    size_t pos = 0;
-    int overflow = 0;
+    dm_buf *buf = (dm_buf *)calloc(1u, sizeof(dm_buf));
+    if (!buf) {
+        g_api.finalize(st);
+        g_api.close(db);
+        snprintf(err, err_cap, "out of memory");
+        return -1;
+    }
     int rc;
+    int oom = 0;
     while ((rc = g_api.step(st)) == SQLITE_ROW) {
         const unsigned char *c = g_api.column_text(st, 0);
         int clen = g_api.column_bytes(st, 0);
         const unsigned char *t = g_api.column_text(st, 1);
         int tlen = g_api.column_bytes(st, 1);
-        append_field(out, out_cap, &pos, &overflow, c, clen > 0 ? (size_t)clen : 0u);
-        append_field(out, out_cap, &pos, &overflow, t, tlen > 0 ? (size_t)tlen : 0u);
+        if (dm_buf_append_field(buf, c, clen > 0 ? (size_t)clen : 0u) != 0 ||
+            dm_buf_append_field(buf, t, tlen > 0 ? (size_t)tlen : 0u) != 0) {
+            oom = 1;
+            break;
+        }
     }
     int fin_rc = g_api.finalize(st);
+    if (oom) {
+        dm_buf_free(buf);
+        g_api.close(db);
+        snprintf(err, err_cap, "out of memory");
+        return -1;
+    }
     if ((rc != SQLITE_DONE && rc != SQLITE_OK) || fin_rc != SQLITE_OK) {
+        dm_buf_free(buf);
         snprintf(err, err_cap, "%s", g_api.errmsg(db));
         g_api.close(db);
         return -2;
     }
     g_api.close(db);
-    *out_len = pos;
-    return overflow ? -3 : 0;
+    if (buf->len == 0u) {
+        dm_buf_free(buf);
+        return 0;
+    }
+    *handle_out = (uint64_t)(uintptr_t)buf;
+    *out_len = buf->len;
+    return 0;
 }
 
-/* Fetch thread existence and all user message texts for thread_id in (bare, "mcp:" + bare).
+/* Fetch thread existence and all user message texts for thread_id in (bare, "mcp:" + bare) in one pass.
  * Output format: repeated [u32_le text_len][text].
- * Return codes: 0 ok, -1 open error, -2 schema/sql error, -3 buffer too small (*out_len = required bytes). */
+ * Return codes: 0 ok, -1 open/oom error, -2 schema/sql error. */
 int dm_sqlite_fetch_thread_texts(
     const char *path, const char *bare_thread,
     int32_t *exists_out,
-    char *out, size_t out_cap, size_t *out_len,
+    uint64_t *handle_out, size_t *out_len,
     char *err, size_t err_cap
 ) {
+    *exists_out = 0;
+    *handle_out = 0u;
+    *out_len = 0u;
     sqlite3 *db = NULL;
     if (open_ro(path, &db, err, err_cap) != 0) return -1;
 
@@ -217,7 +278,6 @@ int dm_sqlite_fetch_thread_texts(
     if (!has_thread) {
         free(mcp);
         g_api.close(db);
-        *out_len = 0;
         return 0;
     }
 
@@ -232,21 +292,43 @@ int dm_sqlite_fetch_thread_texts(
     }
     g_api.bind_text(st, 1, bare_thread, (int)blen, SQLITE_TRANSIENT);
     g_api.bind_text(st, 2, mcp, (int)(blen + 4u), SQLITE_TRANSIENT);
-    size_t pos = 0;
-    int overflow = 0;
+    dm_buf *buf = (dm_buf *)calloc(1u, sizeof(dm_buf));
+    if (!buf) {
+        g_api.finalize(st);
+        free(mcp);
+        g_api.close(db);
+        snprintf(err, err_cap, "out of memory");
+        return -1;
+    }
+    int oom = 0;
     while ((rc = g_api.step(st)) == SQLITE_ROW) {
         const unsigned char *t = g_api.column_text(st, 0);
         int tlen = g_api.column_bytes(st, 0);
-        append_field(out, out_cap, &pos, &overflow, t, tlen > 0 ? (size_t)tlen : 0u);
+        if (dm_buf_append_field(buf, t, tlen > 0 ? (size_t)tlen : 0u) != 0) {
+            oom = 1;
+            break;
+        }
     }
     int fin_rc = g_api.finalize(st);
     free(mcp);
+    if (oom) {
+        dm_buf_free(buf);
+        g_api.close(db);
+        snprintf(err, err_cap, "out of memory");
+        return -1;
+    }
     if ((rc != SQLITE_DONE && rc != SQLITE_OK) || fin_rc != SQLITE_OK) {
+        dm_buf_free(buf);
         snprintf(err, err_cap, "%s", g_api.errmsg(db));
         g_api.close(db);
         return -2;
     }
     g_api.close(db);
-    *out_len = pos;
-    return overflow ? -3 : 0;
+    if (buf->len == 0u) {
+        dm_buf_free(buf);
+        return 0;
+    }
+    *handle_out = (uint64_t)(uintptr_t)buf;
+    *out_len = buf->len;
+    return 0;
 }

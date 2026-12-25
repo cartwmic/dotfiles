@@ -5,7 +5,7 @@ extern service SqlShim {
     fn fetch_user_messages(
         path: std.ffi.CStr,
         thread: std.ffi.CStr,
-        mut out: [u8],
+        mut handle_out: u64,
         mut out_len: std.ffi.CSize,
         mut err: [u8],
     ) -> i32 = "dm_sqlite_fetch_user_messages"
@@ -14,10 +14,12 @@ extern service SqlShim {
         path: std.ffi.CStr,
         bare_thread: std.ffi.CStr,
         mut exists_out: i32,
-        mut out: [u8],
+        mut handle_out: u64,
         mut out_len: std.ffi.CSize,
         mut err: [u8],
     ) -> i32 = "dm_sqlite_fetch_thread_texts"
+
+    fn take_buf(handle: u64, mut dst: [u8]) = "dm_buf_take"
 }
 
 priv fn c_err_str(buf: [u8]) -> str {
@@ -129,27 +131,16 @@ priv fn query_answers(db_path: str, rows: [Row]) -> Map<u64, bool> needs { SqlSh
             let bare = strip_mcp(r.thread)
             if cache_exists.lookup(bare).is_none() {
                 let bt = std.ffi.CStr.from_str(bare)?
-                let out = alloc_zero_vec(65536u64)
                 let err = alloc_zero_vec(512u64)
+                let handle = 0u64
                 let out_len = std.ffi.CSize.from_u64(0u64)
                 let exists: i32 = 0
                 let rc = SqlShim.fetch_thread_texts(
                     p, bt, mut exists,
-                    mut out.slice_mut(0u64, out.len()),
+                    mut handle,
                     mut out_len,
                     mut err.slice_mut(0u64, err.len()),
                 )
-                if rc == -3 {
-                    let need = out_len.to_u64()
-                    out = alloc_zero_vec(need + 16u64)
-                    out_len = std.ffi.CSize.from_u64(0u64)
-                    rc = SqlShim.fetch_thread_texts(
-                        p, bt, mut exists,
-                        mut out.slice_mut(0u64, out.len()),
-                        mut out_len,
-                        mut err.slice_mut(0u64, err.len()),
-                    )
-                }
                 if rc == -1 {
                     std.sys.Stdio.eprintln("cannot open ${db_path}: ${c_err_str(err.view_of())}")
                     fail std.Malformed { at: 0u64 }
@@ -161,8 +152,12 @@ priv fn query_answers(db_path: str, rows: [Row]) -> Map<u64, bool> needs { SqlSh
                 let has_thread = exists != 0
                 cache_exists.insert(bare.clone(), has_thread)
                 let texts: Vec<str> = []
-                if has_thread {
-                    let n = out_len.to_u64()
+                let n = out_len.to_u64()
+                if has_thread && n > 0u64 {
+                    let out = alloc_zero_vec(n)
+                    if handle != 0u64 {
+                        SqlShim.take_buf(handle, mut out.slice_mut(0u64, out.len()))
+                    }
                     let bv = out.view_of()
                     let pos = 0u64
                     while pos + 4u64 <= n {
@@ -173,6 +168,9 @@ priv fn query_answers(db_path: str, rows: [Row]) -> Map<u64, bool> needs { SqlSh
                         texts.push(move s)
                         pos = pos + tlen
                     }
+                } else if handle != 0u64 {
+                    let empty = alloc_zero_vec(1u64)
+                    SqlShim.take_buf(handle, mut empty.slice_mut(0u64, 0u64))
                 }
                 cache_texts.insert(bare.clone(), move texts)
             }
@@ -190,26 +188,15 @@ priv fn query_day_counts(db_path: str, thread: str) -> Vec<DayCount> needs { Sql
     provide { std.mem.Arena } {
         let p = std.ffi.CStr.from_str(db_path)?
         let t = std.ffi.CStr.from_str(thread)?
-        let out = alloc_zero_vec(262144u64)
         let err = alloc_zero_vec(512u64)
+        let handle = 0u64
         let out_len = std.ffi.CSize.from_u64(0u64)
         let rc = SqlShim.fetch_user_messages(
             p, t,
-            mut out.slice_mut(0u64, out.len()),
+            mut handle,
             mut out_len,
             mut err.slice_mut(0u64, err.len()),
         )
-        if rc == -3 {
-            let need = out_len.to_u64()
-            out = alloc_zero_vec(need + 16u64)
-            out_len = std.ffi.CSize.from_u64(0u64)
-            rc = SqlShim.fetch_user_messages(
-                p, t,
-                mut out.slice_mut(0u64, out.len()),
-                mut out_len,
-                mut err.slice_mut(0u64, err.len()),
-            )
-        }
         if rc == -1 {
             std.sys.Stdio.eprintln("cannot open ${db_path}: ${c_err_str(err.view_of())}")
             fail std.Malformed { at: 0u64 }
@@ -219,20 +206,29 @@ priv fn query_day_counts(db_path: str, thread: str) -> Vec<DayCount> needs { Sql
             fail std.Malformed { at: 0u64 }
         }
         let n = out_len.to_u64()
-        let bv = out.view_of()
-        let pos = 0u64
-        while pos + 4u64 <= n {
-            let clen = read_u32_le(bv, pos)
-            pos = pos + 4u64
-            if pos + clen + 4u64 > n { break }
-            let created = try { std.text.from_utf8_slice(bv[pos..(pos + clen)])? } catch { _ => "" }
-            pos = pos + clen
-            let tlen = read_u32_le(bv, pos)
-            pos = pos + 4u64
-            if pos + tlen > n { break }
-            let text = try { std.text.from_utf8_slice(bv[pos..(pos + tlen)])? } catch { _ => "" }
-            pos = pos + tlen
-            messages.push(ThreadMessage { created_at: move created, text: move text })
+        if n > 0u64 {
+            let out = alloc_zero_vec(n)
+            if handle != 0u64 {
+                SqlShim.take_buf(handle, mut out.slice_mut(0u64, out.len()))
+            }
+            let bv = out.view_of()
+            let pos = 0u64
+            while pos + 4u64 <= n {
+                let clen = read_u32_le(bv, pos)
+                pos = pos + 4u64
+                if pos + clen + 4u64 > n { break }
+                let created = try { std.text.from_utf8_slice(bv[pos..(pos + clen)])? } catch { _ => "" }
+                pos = pos + clen
+                let tlen = read_u32_le(bv, pos)
+                pos = pos + 4u64
+                if pos + tlen > n { break }
+                let text = try { std.text.from_utf8_slice(bv[pos..(pos + tlen)])? } catch { _ => "" }
+                pos = pos + tlen
+                messages.push(ThreadMessage { created_at: move created, text: move text })
+            }
+        } else if handle != 0u64 {
+            let empty = alloc_zero_vec(1u64)
+            SqlShim.take_buf(handle, mut empty.slice_mut(0u64, 0u64))
         }
     }
     count_m4_m5_per_day(messages.view_of())

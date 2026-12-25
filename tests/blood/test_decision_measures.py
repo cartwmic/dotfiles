@@ -327,6 +327,26 @@ class Measures(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(self.last_logged()["outcome"], "failed")
 
+    def test_large_threads_exceeding_initial_buffer_succeed(self):
+        # Exercise dynamic buffer growth on both M4/M5 (>400 KB) and M8 (>150 KB).
+        big_pad = "x" * 16384
+        self.write_log([
+            d(utc="2026-12-22T00:10:00Z", run="r-big", key="k-big", outcome="answered"),
+            d(utc="2026-12-22T00:10:00Z", run="r-big", key="k-big", outcome="reply-unconfirmed", thread="big-thread", detail="x", told=[]),
+        ])
+        msgs = [(MAIN, "user", f"2026-12-{(i % 16) + 1:02d}T10:00:00Z", f"Coordinator: {big_pad}") for i in range(30)]
+        msgs += [("big-thread", "user", "2026-12-22T10:00:00Z", f"noise {big_pad}") for _ in range(10)]
+        msgs.append(("big-thread", "user", "2026-12-22T10:05:00Z", "Decision k-big: pick."))
+        self.write_db(msgs)
+        r = self.run_cmd("--log", str(self.log), "--db", str(self.db))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual(len(out["m4_m5_per_day"]), 14)
+        self.assertEqual(out["m4_m5_per_day"][0]["day"], "2026-12-16")
+        self.assertEqual(out["m4_m5_per_day"][-1]["day"], "2026-12-03")
+        self.assertEqual(out["m8_lost_answers"], [])
+        self.assertEqual(out["m8_check"], [])
+
     def test_readme_keeps_python_command_in_container_mode_and_work_profile(self):
         if not shutil.which("chezmoi"):
             self.skipTest("chezmoi not installed")
