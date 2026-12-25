@@ -364,9 +364,10 @@ One exception, on personal machines: a `medium` for Opus 5.6 becomes `high` with
 A package or model removed from the source stays on machines that already have it (remove it in Pi), and a package written under another form of the same address (`git:github.com/x/y` and `https://github.com/x/y`) counts as a different entry.
 Tests: `tests/pi-settings-modify` and `tests/pi-settings-render` (the desired-state template).
 
-## Reading a streaming Pi session
+## Reading a streaming Pi session (work profile)
 
-Desktop Pi settings use regular mode on personal and work machines.
+On `axon-work-computer`, desktop Pi settings use regular mode and ship the
+`inspect-prompt` extension (retired on `personal`, where Pi runs through T3).
 `/inspect-session` and **Ctrl+Alt+E** require fullscreen mode: change
 `tuiMode` to `"fullscreen"` in the managed Pi settings template, apply the
 settings after approval, and start a new Pi process. In fullscreen, they open
@@ -827,6 +828,7 @@ not have finished (and may be half of a change). Builders and leads call it; not
   If `t3` cannot be read (missing, exits non-zero, prints what is not a list of runs, or says more runs follow than it listed), the run stops with outcome `t3-error`, exit 1, and does not go ahead.
   A direct `dotfiles-update` is not checked; it bypasses this command, as it bypasses its other checks.
 - A stop file, `~/.local/state/dotfiles-apply/stop`, holds a run before it moves or applies anything: create it to hold an apply a tool is about to make, remove it to let runs go on.
+- `dotfiles-apply --wake-when-installed <PR or commit>` applies nothing and starts no background process: it takes a merged pull request number or a commit on `origin/main`, says so and exits 0 if already in the installed checkout with nothing of it pending, and otherwise writes one file under `~/.local/state/dotfiles-apply/waiters/` so the later `dotfiles-apply` run (or `dotfiles-apply --deliver-wakes` from the ten-minute watchdog) wakes the thread with `t3 thread send` and deletes the file. Open pull requests are refused (use `watch_pull_request` with `until: "merged"` first). Registrations and wakes append to `~/.local/state/dotfiles-apply/wakes.jsonl`.
 - Every run, refused ones too, is one line in `~/.local/state/dotfiles-apply/log.jsonl`: the time, the sha it was given, the tested commit, the CI run that tested it, the paths applied, the paths asked for and the ones left to a later run, the open runs it stopped on (`open_runs`) and the ones overridden with `--allow-open-run` (`allowed_runs`), the caller (the T3, Codex or
   Claude session id) and the outcome (`applied`, `nothing-to-do`, `dry-run`, `untested`, `other-pending`, `stopped`, `still-pending`, `open-runs`, `t3-error`, ...). `grep '"outcome": "applied"'` answers "was this applied from a tested commit", and
   `jq -s 'group_by(.outcome) | map({(.[0].outcome): length}) | add'` counts what ran and what was refused. If the command refuses with `untested` for more than two hours on a change whose own checks have
@@ -895,7 +897,7 @@ Component READMEs cover setup and use:
 - [session-recap](./dot_local/share/session-recap/README.md)
 - [Profile coverage](./docs/profiles.md)
 - [QMD search](./docs/qmd.md)
-- [passage-review](./dot_local/share/passage-review/README.md) and its [Pi `/review` entry point](./dot_pi/private_agent/extensions/passage-review/README.md)
+- [passage-review](./dot_local/share/passage-review/README.md) and its [Pi `/review` entry point](./dot_pi/private_agent/extensions/passage-review/README.md) (work profile only; the standalone CLI stays on both profiles and Termux)
 - [Pi extensions](./dot_pi/private_agent/extensions/README.md.tmpl) (index for the other extension guides)
 - [Harness skills and MCP](./dot_local/share/agent-harness/README.md.tmpl), [Neovim](./dot_config/nvim/README.md), and [Zellij](./dot_config/zellij/README.md)
 - [docs/ index](./docs/README.md) (every doc in `docs/`, with a status column)

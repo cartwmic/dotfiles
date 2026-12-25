@@ -1115,6 +1115,133 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                 self.assertEqual((self.log()[-1]["outcome"], self.gate_calls()), ("usage", []))
 
+    # --- --wake-when-installed --------------------------------------------------------------------------------------------------------
+
+    def install_gh(self, state, commit=None):
+        self.install("gh", "#!/bin/sh\necho '%s'\n" % json.dumps({"state": state, "mergeCommit": commit and {"oid": commit}}))
+
+    def install_t3_send(self, ok=True):
+        sends_log = self.tmp / "t3-sends.jsonl"
+        self.install("t3", f"""#!{sys.executable}
+import json, sys
+if not {ok!r}:
+    sys.stderr.write("Could not reach the T3 Code server\\n")
+    sys.exit(1)
+with open({str(sends_log)!r}, "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({{"thread": sys.argv[3], "text": sys.stdin.read()}}) + "\\n")
+""")
+        return sends_log
+
+    def waiters(self):
+        wdir = self.state / "waiters"
+        return [json.loads(p.read_text()) for p in sorted(wdir.glob("*.json"))] if wdir.is_dir() else []
+
+    def t3_sends(self):
+        path = self.tmp / "t3-sends.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_wake_when_installed_wakes_on_apply_and_reports_already_installed(self):
+        self.install_t3_send()
+        self.write("dot_a", "two\n")
+        change = self.commit("change")
+        self.set_green(change)
+        self.install_gh("MERGED", change)
+        r = self.apply("--wake-when-installed", "12", T3CODE_THREAD_ID="lead-1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("will wake lead-1 when #12", r.stdout)
+        self.assertEqual(self.log(), [])   # apply log stays pure for agent-host-sync
+        self.assertEqual([(w["thread"], w["asked"], w["commit"]) for w in self.waiters()], [("lead-1", "#12", change)])
+        # Dry run wakes nobody; real apply wakes lead-1 and deletes the waiter file.
+        self.assertEqual(self.apply("--contains", change, "--dry-run").returncode, 0)
+        self.assertEqual(self.t3_sends(), [])
+        self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
+        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-1"])
+        self.assertIn("#12", self.t3_sends()[0]["text"])
+        self.assertEqual(self.waiters(), [])
+        # Asking again after install says installed and writes no waiter file.
+        r2 = self.apply("--wake-when-installed", "#12", T3CODE_THREAD_ID="lead-2")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("are installed here", r2.stdout)
+        self.assertEqual(self.waiters(), [])
+
+    def test_wake_when_installed_refuses_open_closed_unmerged_and_missing_thread(self):
+        self.install_gh("OPEN")
+        r = self.apply("--wake-when-installed", "99", T3CODE_THREAD_ID="lead-1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("watch_pull_request", r.stdout)
+        self.install_gh("CLOSED")
+        self.assertEqual(self.apply("--wake-when-installed", "99", T3CODE_THREAD_ID="lead-1").returncode, 1)
+        subprocess.run(["git", "-C", str(self.author), "checkout", "-qb", "side"], check=True)
+        self.write("dot_a", "side\n")
+        subprocess.run(["git", "-C", str(self.author), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.author), *GIT[1:], "commit", "-qm", "side"], check=True, capture_output=True)
+        side = subprocess.run(["git", "-C", str(self.author), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(self.apply("--wake-when-installed", side, T3CODE_THREAD_ID="lead-1").returncode, 1)
+        self.assertEqual(self.apply("--wake-when-installed", self.base, T3CODE_THREAD_ID="").returncode, 2)
+        self.assertEqual(self.waiters(), [])
+
+    def test_partial_apply_waits_for_changed_file_but_ignores_unrelated_pending_and_notes_always_script(self):
+        self.install_t3_send()
+        self.write("dot_a", "v2\n")
+        self.write("dot_b", "v2\n")
+        self.write(".chezmoiignore", "# note\n")
+        self.write("run_after_20_always.sh", "#!/bin/sh\necho ran\n")
+        change = self.commit("edit a, b, ignore, and always script")
+        self.write("dot_c", "unrelated\n")
+        later = self.commit("unrelated file")
+        self.set_green(later)
+        self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-p").returncode, 0)
+        # Applying only .a leaves .b (from change) pending -> no wake yet.
+        self.assertEqual(self.apply("--contains", later, "--leave-pending", ".b", "--leave-pending", ".c", ".a").returncode, 0)
+        self.assertEqual(self.t3_sends(), [])
+        # Applying .b while unrelated .c stays pending -> wakes immediately (even though change touched .chezmoiignore),
+        # lists .c under still pending, and lists the always-run script separately as not checked.
+        self.assertEqual(self.apply("--contains", later, "--leave-pending", ".c", ".b").returncode, 0)
+        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-p"])
+        msg = self.t3_sends()[0]["text"]
+        self.assertIn("still pending: " + str(self.home / ".c"), msg)
+        self.assertNotIn("still pending: run_after_20_always.sh", msg)
+        self.assertIn("always-run script(s) touched (not known whether they ran): run_after_20_always.sh", msg)
+        self.assertIn("scripts and templates that read other files are not checked", msg)
+        self.assertEqual(self.waiters(), [])
+
+    def test_deliver_wakes_skips_when_checkout_advances_during_status_scan(self):
+        self.install_t3_send()
+        self.write("dot_a", "v2\n")
+        change = self.commit("v2")
+        self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-race").returncode, 0)
+        # Wrap chezmoi so `chezmoi status` runs on the clean base checkout and advances src HEAD to `change` right before returning.
+        real_shim = (self.bin / "chezmoi").read_text()
+        self.install("chezmoi", f"""#!/bin/sh
+if [ "$2" = "status" ] || echo "$*" | grep -q " status "; then
+  "{self.bin / 'chezmoi-orig'}" "$@"
+  rc=$?
+  git -C "{self.src}" checkout -q "{change}"
+  exit $rc
+fi
+exec "{self.bin / 'chezmoi-orig'}" "$@"
+""")
+        (self.bin / "chezmoi-orig").write_text(real_shim)
+        (self.bin / "chezmoi-orig").chmod(0o755)
+        self.assertEqual(self.apply("--deliver-wakes").returncode, 0)
+        self.assertEqual(self.t3_sends(), [], "must not wake when checkout moved mid-scan")
+        self.assertEqual(len(self.waiters()), 1)
+
+    def test_failed_send_keeps_waiter_file_and_deliver_wakes_retries_and_deletes_it(self):
+        self.install_t3_send(ok=False)
+        self.write("dot_a", "v2\n")
+        change = self.commit("v2")
+        self.set_green(change)
+        self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-r").returncode, 0)
+        self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
+        self.assertEqual(self.t3_sends(), [])
+        self.assertEqual(len(self.waiters()), 1)
+        # Next retry with T3 back up sends the wake and deletes the file.
+        self.install_t3_send(ok=True)
+        self.assertEqual(self.apply("--deliver-wakes").returncode, 0)
+        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-r"])
+        self.assertEqual(self.waiters(), [])
+
 
 class VerifyDotfiles(unittest.TestCase):
     """verify_dotfiles.sh with a stub chezmoi: exit 0 when the files match, exit 1 with the drift shown when they do not."""

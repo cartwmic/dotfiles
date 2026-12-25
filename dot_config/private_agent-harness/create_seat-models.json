@@ -50,6 +50,13 @@
       "instanceId": "antigravity",
       "model": "gemini-4-neon",
       "options": [{ "id": "thought_level", "value": "medium" }]
+    },
+    {
+      "name": "astra",
+      "label": "GPT 6.3 Astra high (via Codex)",
+      "instanceId": "codex",
+      "model": "gpt-6.3-astra",
+      "options": [{ "id": "reasoningEffort", "value": "high" }]
     }
   ]
 }

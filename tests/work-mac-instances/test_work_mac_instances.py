@@ -5,6 +5,7 @@ import atexit
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import golden_effects  # noqa: E402  (records each run of the script when GOLDEN_EFFECTS_DIR is set; tests/support/golden_effects.py)
+import old_suite  # noqa: E402
+import source_tree  # noqa: E402
 golden_effects.install()
 
 HERE = Path(__file__).resolve().parent
@@ -55,15 +58,26 @@ def write_exec(path, text):
     path.chmod(0o755)
 
 
-_PROTO = []
+_PROTO_MAP = {}
 
 
-def prototype():
-    """Build the seed repository, its bare remote and a clone of it once; every test copies them (see make_source)."""
-    if _PROTO:
-        return _PROTO[0]
-    base = Path(os.path.realpath(tempfile.mkdtemp(prefix="wmi-proto.")))
-    atexit.register(shutil.rmtree, base, True)
+def _needed_templates(seed):
+    """The .chezmoitemplates files reachable from `seed` (transitively), so chezmoi parses only templates the seed can call."""
+    tmpl_dir = DOTFILES / ".chezmoitemplates"
+    all_names = {p.name for p in tmpl_dir.iterdir() if p.is_file()}
+    roots = [seed / "run_after_75_instances_reconcile.sh.tmpl", seed / ".chezmoiignore",
+             *(p for p in (seed / "dot_local/share/instances/launchd").rglob("*") if p.is_file())]
+    needed, queue = set(), [p.read_text(errors="replace") for p in roots]
+    while queue:
+        text = queue.pop()
+        for name in all_names - needed:
+            if re.search(r"[\"'`]" + re.escape(name) + r"[\"'`]", text):
+                needed.add(name)
+                queue.append((tmpl_dir / name).read_text(errors="replace"))
+    return sorted(needed)
+
+
+def _build_prototype(base, final, full=False):
     (base / "gitconfig").write_text("")
     env = dict(os.environ, GIT_CONFIG_GLOBAL=str(base / "gitconfig"), GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com", GIT_TERMINAL_PROMPT="0")
@@ -73,15 +87,23 @@ def prototype():
     seed = base / "seed"
     (seed / "dot_local/share/instances").mkdir(parents=True)
     shutil.copytree(DOTFILES / "dot_local/share/instances/launchd", seed / "dot_local/share/instances/launchd")
-    shutil.copytree(DOTFILES / ".chezmoitemplates", seed / ".chezmoitemplates")
     shutil.copytree(DOTFILES / ".texts", seed / ".texts")
     (seed / "dot_local/user_scripts").mkdir(parents=True)
     shutil.copy(DOTFILES / "dot_local/user_scripts/executable_instances_reconcile.sh", seed / "dot_local/user_scripts/")
-    # The seat policy the seat templates (.chezmoitemplates/fleet_seat, pi_settings_desired) `include` by this source path: without it they fail to render on work-mac.
-    (seed / "dot_local/share/agent-harness/seats").mkdir(parents=True)
-    shutil.copy(DOTFILES / "dot_local/share/agent-harness/seats/seats.json", seed / "dot_local/share/agent-harness/seats/")
     shutil.copy(DOTFILES / "run_after_75_instances_reconcile.sh.tmpl", seed)
     shutil.copy(DOTFILES / ".chezmoiignore", seed)
+    if full or old_suite.OLD:
+        shutil.copytree(DOTFILES / ".chezmoitemplates", seed / ".chezmoitemplates")
+        # The seat policy the seat templates (.chezmoitemplates/fleet_seat, pi_settings_desired) `include` by this source path: without it they fail to render on work-mac.
+        (seed / "dot_local/share/agent-harness/seats").mkdir(parents=True)
+        shutil.copy(DOTFILES / "dot_local/share/agent-harness/seats/seats.json", seed / "dot_local/share/agent-harness/seats/")
+    else:
+        (seed / ".chezmoitemplates").mkdir()
+        for name in _needed_templates(seed):
+            shutil.copy(DOTFILES / ".chezmoitemplates" / name, seed / ".chezmoitemplates" / name)
+        if any("seats.json" in (seed / ".chezmoitemplates" / name).read_text(errors="replace") for name in os.listdir(seed / ".chezmoitemplates")):
+            (seed / "dot_local/share/agent-harness/seats").mkdir(parents=True)
+            shutil.copy(DOTFILES / "dot_local/share/agent-harness/seats/seats.json", seed / "dot_local/share/agent-harness/seats/")
     (seed / "dot_decoy").write_text("decoy\n")  # a file that a full apply would create; the script must never apply it
     write_exec(seed / "run_after_99_decoy.sh", '#!/bin/sh\necho ran > "$HOME/DECOY_RAN"\n')
     write_exec(seed / ".install-password-manager.sh", '#!/bin/sh\npwd > "$STUB_DIR/HOOK_PWD"\n')
@@ -90,17 +112,35 @@ def prototype():
     git("add", "-A", cwd=seed)
     git("commit", "-q", "-m", "seed", cwd=seed)
     git("init", "-q", "--bare", "-b", "main", str(base / "remote.git"), cwd=base)
-    # A background repack after a push or fetch can race the dry-run snapshot, so keep maintenance in the foreground in every copy make_source makes.
-    git("config", "maintenance.autoDetach", "false", cwd=base / "remote.git")
     git("push", "-q", str(base / "remote.git"), "main", cwd=seed)
     git("clone", "-q", str(base / "remote.git"), str(base / "source"), cwd=base)
-    git("config", "maintenance.autoDetach", "false", cwd=base / "source")
-    _PROTO.append(base)
+    if base != final:
+        cfg = base / "source/.git/config"
+        cfg.write_text(cfg.read_text().replace(str(base / "remote.git"), str(final / "remote.git")))
+
+
+def prototype(full=False):
+    """Build the seed repository, its bare remote and a clone of it once (shared across processes via DOTFILES_TEST_SOURCE_DIR when set); every test copies them (see make_source)."""
+    use_full = bool(full or old_suite.OLD)
+    if use_full in _PROTO_MAP:
+        return _PROTO_MAP[use_full]
+    shared = source_tree.shared_root()
+    if shared is not None and not old_suite.OLD:
+        key = hashlib.sha256(os.path.realpath(str(DOTFILES)).encode()).hexdigest()[:16]
+        prefix = "wmi-proto-full-" if use_full else "wmi-proto-"
+        base = source_tree.build_once(Path(os.path.realpath(str(shared))) / (prefix + key), lambda part, final: _build_prototype(part, final, full=use_full))
+    else:
+        base = Path(os.path.realpath(tempfile.mkdtemp(prefix="wmi-proto.")))
+        atexit.register(shutil.rmtree, base, True)
+        _build_prototype(base, base, full=use_full)
+    _PROTO_MAP[use_full] = base
     return base
 
 
 @unittest.skipUnless(sys.platform == "darwin" and REAL_CHEZMOI and shutil.which("git"), "needs macOS, chezmoi and git")
 class WorkMacTestCase(unittest.TestCase):
+    full_seed = False
+
     def setUp(self):
         self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix="wmi.")))
         self.addCleanup(shutil.rmtree, self.base, True)
@@ -137,7 +177,7 @@ class WorkMacTestCase(unittest.TestCase):
     def make_source(self):
         """The dotfiles source (a clone of a bare remote that holds one seed commit). Built once per process, then copied for each test: the copy
         is byte for byte what `git init`, `add`, `commit`, `push` and `clone` made, and costs a file copy instead of seven git processes."""
-        proto = prototype()
+        proto = prototype(full=self.full_seed)
         shutil.copytree(proto / "remote.git", self.remote, symlinks=True)
         self.source.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(proto / "source", self.source, symlinks=True)
@@ -197,9 +237,10 @@ class WorkMacTestCase(unittest.TestCase):
     # ---- running
     def env(self, **extra):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "COORDINATOR_DIR", "STUB_", "INSTANCES_"))}
+        env.pop("GIT_CONFIG_NOSYSTEM", None)
         faults = any(k.startswith("STUB_") for k in extra)
         env.update(HOME=str(self.home), PATH="%s%s:%s" % (str(self.faults) + ":" if faults else "", self.bin, SYSTEM_PATH), STUB_DIR=str(self.stub), REAL_CHEZMOI=REAL_CHEZMOI, TMPDIR=str(self.base / "tmp"),
-                   INSTANCES_TOOL_PATH=str(self.tools), GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_NOSYSTEM="1",
+                   INSTANCES_TOOL_PATH=str(self.tools), GIT_CONFIG_GLOBAL=str(self.base / "gitconfig"), GIT_CONFIG_SYSTEM=str(ROOT / "scripts/ci-offline/gitconfig"),
                    GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
         env.update({k: str(v) for k, v in extra.items()})
         return env
@@ -268,6 +309,8 @@ class WorkMacTestCase(unittest.TestCase):
 
 
 class SeedTests(WorkMacTestCase):
+    full_seed = True
+
     def render(self, template):
         cfg = self.base / "render-config.json"
         cfg.write_text("{}")

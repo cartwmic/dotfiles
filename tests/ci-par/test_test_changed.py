@@ -82,8 +82,6 @@ class TestChanged(unittest.TestCase):
             (cls.template / name).parent.mkdir(parents=True, exist_ok=True)
             (cls.template / name).write_text(text)
         git(cls.template, "init", "-q", "-b", "main")
-        git(cls.template, "config", "gc.auto", "0")  # no background maintenance: it could remove its lock file while a test copies this repository
-        git(cls.template, "config", "maintenance.auto", "false")
         git(cls.template, "add", "-A")
         git(cls.template, "commit", "-q", "-m", "seed")
 
@@ -284,6 +282,14 @@ class TestChanged(unittest.TestCase):
         r = self.run_it("--list", "main")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("could not write the run log", r.stderr)
+
+    def test_all_file_patterns_reach_the_pool(self):
+        text = (REPO / "scripts/ci-linux.sh").read_text()
+        suites, _ = load_module().ci_commands(text)
+        for folder in ("dot_local/share/agent-alert/tests", "tests/mise"):
+            with self.subTest(folder=folder):
+                expected = [word for word in text.split() if word.startswith(folder + ":")]
+                self.assertEqual(suites[folder].split(), expected)
 
     def test_every_suite_in_the_seconds_file_is_a_suite_the_ci_runner_runs(self):
         mod = load_module()

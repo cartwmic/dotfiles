@@ -101,7 +101,7 @@
       "triggers": [
         {
           "trigger": "workflow:steward-obligations",
-          "schedule": "every 8 hours (daily 04:00, 12:00, 20:00 America/Los_Angeles)",
+          "schedule": "every 60 minutes",
           "approval_row": "steward-obligations"
         }
       ]
@@ -251,7 +251,7 @@
     {
       "kind": "approval-row",
       "id": "watchdog-hourly",
-      "reason": "Deterministic check; it asks a small model only about threads that went quiet. No durable thread or pod of its own."
+      "reason": "Deterministic check; no model call, no durable thread or pod of its own."
     },
     {
       "kind": "approval-row",
@@ -307,6 +307,11 @@
       "kind": "approval-row",
       "id": "homelab-steward-weekly-alert-review",
       "reason": "The Monday look at the alerts of the agent homelab-steward (listed above): a scheduled task in its own T3, which this register has no trigger kind for."
+    },
+    {
+      "kind": "approval-row",
+      "id": "homelab-steward-alertmanager-webhook",
+      "reason": "The direct Alertmanager webhook task of the agent homelab-steward (listed above): a webhook task in its own T3, which this register has no trigger kind for."
     },
     {
       "kind": "approval-row",

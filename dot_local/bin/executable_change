@@ -82,7 +82,7 @@ function fillOrClose(record, file) {
   if (closed(record.sha256)) throw Error("This intent is already closed out: " + file);
   if (!fs.existsSync(file)) {
     write(file, closeoutTemplate(record));
-    console.log("Source: " + record.source + "\nReread the owner's own messages, not a summary. Fill " + file + " and run the command again.");
+    console.log("Source: " + record.source + "\nReread the owner's own messages, not a summary. Fill " + file + " and run the command again.\nFor friction, none is the normal answer. Write one line only if something really cost time.");
     return { template: true, sha256: record.sha256 };
   }
   const input = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -121,40 +121,57 @@ function store(record) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   write(path.join(dir, record.sha256 + ".json"), record);
 }
-/** What the plan record says, for the card, or "" for a request whose design was skipped. A reviewed design is a plan the owner is asked to approve,
- * so it comes with a record like any other plan. A fault can quote the owner, so it is printed and never put in the action log. */
-function planRecord(record, file) {
-  const given = typeof record.planRecord === "string" ? record.planRecord.trim() : "";
-  if (!given && !record.design.startsWith("design: reviewed ")) return "";
-  const help = 'Put "planRecord": "<path of the record>" in ' + file + ". Start one with plan-record draft --help; plan-record check must pass";
-  if (!given) throw Error("This request builds on a reviewed design, so it needs a plan record. " + help);
-  const target = path.resolve(path.dirname(file), given.replace(/^~(?=\/)/, require("node:os").homedir()));
-  // Beside this command, installed or in the source tree.
-  const beside = ["plan-record", "executable_plan-record"].map(name => path.join(__dirname, name)).find(name => fs.existsSync(name));
-  const { status, stdout, stderr, error } = spawnSync(beside || "plan-record", ["check", target, "--caller", "change-intent:" + change_id],
-    { encoding: "utf8", timeout: 300_000 });
-  if (status === 0 && stdout.startsWith("Plan record: ")) return stdout.trim();
-  console.error(error?.message || stderr.trim() || "plan-record gave no reason (exit " + status + ")");
-  throw Error("The plan record does not pass, so no card opens. " + help);
+/** The request text the fresh reader compares against the board item's owner messages. */
+function intentText(record) {
+  return [
+    ...record.lines,
+    ...(record.exclusions.length ? ["Exclusions:", ...record.exclusions] : []),
+    ...(record.examples?.length ? ["Examples:", ...record.examples] : []),
+    ...(record.exceptions.length ? ["Exceptions:", ...record.exceptions] : []),
+  ].join("\n");
+}
+/** Compare the request against the board item's T3 owner messages using a fresh reader.
+ * Returns "" when nothing is missing (or off-t3, or reader error), or one short line when --send-with-missing is set after a prior refusal.
+ * Refuses (throws) when missing content is found for the first time or on unreadable item/pointers; never puts owner words in the action log. */
+function checkWords(record, sendWithMissing) {
+  const itemKey = String(record.plane || "").replace(/^Plane:\s*/i, "").trim();
+  const script = process.env.WORDS_CHECK_SCRIPT || path.join(root, "workflow_clients/words_check.py");
+  const args = ["-IB", script, "--item", itemKey, "--caller", "change-intent:" + change_id, "--text-stdin"];
+  if (sendWithMissing) args.push("--send-with-missing");
+  const { status, stdout, stderr, error } = spawnSync("python3", args, { input: intentText(record), encoding: "utf8", timeout: 180_000 });
+  if (status === 0) {
+    let parsed;
+    try { parsed = JSON.parse(String(stdout || "")); } catch { parsed = null; }
+    if (parsed && typeof parsed.missing === "string") {
+      if (parsed.status === "reader_error" && String(stderr || "").trim()) console.error(String(stderr).trim());
+      return parsed.missing.trim();
+    }
+    throw Error("Fresh reader returned an unreadable result, so no card opens.");
+  }
+  const detail = String(stderr || error?.message || "").trim();
+  if (detail) console.error(detail);
+  if (status === 1) {
+    throw Error(sendWithMissing && detail.includes("without --send-with-missing")
+      ? "Fresh reader requires seeing its finding on this exact text and message set first. Run without --send-with-missing before retrying."
+      : "Fresh reader found missing owner content, so no card opens. Repair the request and run again, or re-run with --send-with-missing.");
+  }
+  throw Error("Fresh reader check failed, so no card opens.");
 }
 /** Opens a card. The answer goes to the thread that asked. Without one the Coordinator gets it. */
 function askCard(ask) {
   return workflow("decision", ask.key, { ...ask, ...(thread ? { replyThreadId: thread } : {}) });
 }
-/** Opens the owner's card for a request and returns its run ID. The same request text always gets the same card, so while one is open it is kept as it is,
- * even when it was opened before a request needed a recommendation. It keeps the plan record it was opened with too, so a corrected record would never be seen. */
-function askOwner(record, file) {
+/** Opens the owner's card for a request and returns its run ID. The same request text always gets the same card, so while one is open it is kept as it is.
+ * Before opening a new card, a fresh reader compares the request against the board item's T3 owner messages; what it finds goes to the author first to repair,
+ * and on the card stands one short Missing line only when something is still missing after --send-with-missing, nothing when nothing is. */
+function askOwner(record, sendWithMissing = false) {
   const ask = question(record);
   const open = JSON.parse(run("t3", "workflow", "questions", "--kind", "decision", "--json")).find(card => card.request?.data?.key === ask.key);
-  if (!open) checkAsk(record);
-  const summary = planRecord(record, file), shown = " (" + summary + ")";
-  if (!open) {
-    const advice = record.recommendation.trim();
-    return askCard({ ...ask, recommendation: summary ? advice.replace(/[^.!?]$/, "$&.") + shown : advice });
-  }
-  if (!summary || open.request.data.recommendation.endsWith(shown)) return open.runId;
-  throw Error("The card that is open for this request shows an older plan record. Withdraw it: t3 workflow withdraw --run " + open.runId +
-    " --wait decision --reason 'corrected plan record'. Then change a line or an example in the request, because the same text gets the same card, and run this again");
+  if (open) return open.runId;
+  checkAsk(record);
+  const missing = checkWords(record, sendWithMissing);
+  const advice = record.recommendation.trim();
+  return askCard({ ...ask, recommendation: advice, ...(missing ? { missing } : {}) });
 }
 function start(name, repo, request) {
   const projectPath = run("git", "rev-parse", "--show-toplevel");
@@ -237,14 +254,14 @@ async function settle() {
   console.log(open.length ? "Still open for " + last.head.slice(0, 9) + ": " + open.join("; ") : "The review of " + last.head.slice(0, 9) + " is complete.");
   return { repo, pr: record.pr, open: open.length, ...(id ? { finding: id, mark, reason, owner, trigger: !!record.findings.find(item => item.id === id).happens } : {}) };
 }
-const USAGE = `change intent [file]                  write a request (intent.json when no file is named) or check it
-change intent <file> --ask            check a request and open the owner's card
-change brief <file>                   print what a builder needs
-change verify-intent <file>           check that an approved request is unchanged
-change closeout <file>                account for every line of a request
-change review <pr>                    start the review of a pull request
+const USAGE = `change intent [file]                               write a request (intent.json when no file is named) or check it
+change intent <file> --ask [--send-with-missing]   check a request against the board item's messages and open the owner's card
+change brief <file>                                print what building it needs
+change verify-intent <file>                        check that an approved request is unchanged
+change closeout <file>                             account for every line of a request
+change review <pr>                                 start the review of a pull request
 change settle <pr> [<finding-id> fixed|declined|follow-up ["reason"] [--owner]]
-change replay <id>                    print what the log holds about one change
+change replay <id>                                 print what the log holds about one change
 land [--look | <pr> | --override <card-id>]`;
 function main() {
   // Before anything reads the word as a file name: intent writes a new file under a name it does not find.
@@ -268,9 +285,14 @@ function main() {
   const file = arg || "intent.json";
   if (command === "intent") {
     if (file.startsWith("-")) throw Error("The file comes before the option: change intent <file> --ask");
-    if (rest.length && (rest.length !== 1 || rest[0] !== "--ask")) throw Error("Use change intent [file] or change intent <file> --ask");
+    const ask = rest.includes("--ask");
+    const sendWithMissing = rest.includes("--send-with-missing");
+    const unknown = rest.filter(opt => opt !== "--ask" && opt !== "--send-with-missing");
+    if (unknown.length || (sendWithMissing && !ask) || rest.length > new Set(rest).size) {
+      throw Error("Use change intent [file] or change intent <file> --ask [--send-with-missing]");
+    }
     if (!fs.existsSync(file)) {
-      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], recommendation: "", planRecord: "" });
+      write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], recommendation: "" });
       console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. An empty repo becomes the one of the checkout you run this in. For --ask, put what you advise in recommendation. Run change intent " + file + " (add --ask for shared work).");
       return { template: true };
     }
@@ -280,9 +302,9 @@ function main() {
     if (!record.examples && record.sha256 !== sha256) throw Error('Add examples to ' + file + ': a few plain sentences on what the owner will be able to do, each one something a test can check. Sample:\n  "examples": ["You run undo and the last change is gone from every machine.", "You open the page on your phone and see today\'s runs."]');
     if (record.sha256 !== sha256) record.card = "";
     record.sha256 = sha256;
-    if (rest.length) record.card = askOwner(record, file);
+    if (ask) record.card = askOwner(record, sendWithMissing);
     write(file, record);
-    if (rest.length) store(record);
+    if (ask) store(record);
     console.log("Intent: " + sha256 + (record.card ? "\nCard: " + record.card : ""));
     return { sha256 };
   }
@@ -303,8 +325,8 @@ function main() {
     const examples = record.examples ? ["What the owner will be able to do. Write a test for each sentence:", ...record.examples, "Owner lines"] : [];
     console.log([...examples, ...record.lines, "Exclusions", ...record.exclusions, record.design,
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",
-      "Builder: check your diff against each approved line above and fix what does not hold. If you build for a lead, the lead does the same.",
-      "Only then run change review <pr>. Read every finding with change settle <pr>, and mark each one that says NOT MARKED with change settle <pr> <finding-id> fixed|declined|follow-up. A small one needs no mark. Run change review <pr> again after a fix.",
+      "Check your diff against each approved line above and fix what does not hold. The lead checks the whole change, also what a builder checked.",
+      "Then run the change once on a real case. If nothing real can run before the merge, say in the PR body why and what is checked after. Only then run change review <pr>. Read every finding with change settle <pr>, and mark each one that says NOT MARKED with change settle <pr> <finding-id> fixed|declined|follow-up. A small one needs no mark. Show a reported fault failing before you repair it, and run change review <pr> again after a fix.",
       "Then send the PR to the landing thread your brief names. If it names none, run land: it merges every change whose review is complete, whose owner comments are answered and whose tests pass, on its own commit and on the exact combined one. A change that should wait stays a GitHub draft.",
       "Include these lines in the PR body and replace the builder placeholder with your model ID. pr-open adds '" + record.plane + "' from the request. Add a line 'Remaining: <what is left>' if this PR leaves a part of the request open, and a line 'Covers: 1, 5, 7' if this PR covers only those approved lines.",
       "Add one more line to the PR body: 'New for you: <one plain sentence of at most " + LONGEST + " characters that says what the owner gets from this change, as a fact; no ids, paths or code>', or 'New for you: nothing new'. Write what the change gives, not 'you can now', because merged is not installed.",

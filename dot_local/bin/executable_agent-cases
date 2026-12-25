@@ -1,0 +1,77 @@
+#!/usr/bin/env node
+// Try an agent's instructions on real situations it once got wrong. docs/agent-cases.md explains it.
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
+const { parseArgs } = require("node:util");
+const { randomUUID } = require("node:crypto");
+const root = path.resolve(__dirname, "../share/agent-harness");
+const { compareBuilding, planLines, takeBuilding } = require(root + "/agent_cases/cases.ts");
+const { caseRows, planCases, startCases, switchCases } = require(root + "/workflow_clients/agent-cases.ts");
+const { appendWorkflowRow, safeWorkflowRow } = require(root + "/workflow_clients/ask-owner.ts");
+
+const USAGE = `agent-cases run [--agent NAME] [--all-models] [--dry-run]
+    every list, at main: runs what has no three answers yet
+agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH] [the options above]
+    only the agents whose prompts differ between the two commits, the old and the new version
+agent-cases compare SET-UP SET-UP
+    two imported building set-ups (agent:version:model:effort) on the jobs both were given; with missing or unknown names, prints the building set-ups that have results and stops
+agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME
+    puts finished building jobs into the same log, each set-up as building-SET-UP
+agent-cases off | on
+    nothing starts a case any more, by hand or by a review | they start again; logs, lists and results stay
+--checkout PATH   take the commits from this checkout, when they are not on GitHub
+--all-models      also run the other models a list names
+--dry-run         print what would run and what is kept
+
+A new agent, or one that made a mistake, gets its cases in three steps:
+1. Copy agent-cases/lead.json of the private repository that ~/.config/agent-harness/agent-cases.json names to agent-cases/NAME.json, and put in the agent's
+   instructions and model.
+2. Write two or three real situations it got wrong, with one sentence that is true of a right answer, and one where carrying on is right ("control": true).
+3. Merge it, run agent-cases run --agent NAME, and read the answers once.
+From then on every change of its instructions or model is tried on them. All fields: ~/.local/share/chezmoi/docs/agent-cases.md`;
+
+async function main() {
+  const text = { type: "string" }, flag = { type: "boolean" };
+  const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, faults: text, version: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });
+  if (values.help) { console.log(USAGE); return { outcome: "help" }; }
+  if (["off", "on"].includes(positionals.join()) && !Object.keys(values).length) {
+    switchCases(positionals[0] === "on");
+    console.log(positionals[0] === "on" ? "The cases start again." : "Nothing starts a case any more. Logs, lists and results stay. A run that is under way goes on.");
+    return { outcome: "switched-" + positionals[0] };
+  }
+  if (positionals[0] === "compare" && !Object.keys(values).length) {
+    const names = positionals.slice(1);
+    const result = compareBuilding(caseRows(), names);
+    console.log(result);
+    return { outcome: "compared", agents: names, result };
+  }
+  if (positionals[0] === "take" && positionals.length === 2 && values.faults && values.version && Object.keys(values).length === 2) {
+    const action_id = randomUUID();
+    const { rows, unread } = takeBuilding(readFileSync(positionals[1], "utf8"), JSON.parse(readFileSync(values.faults, "utf8")), values.version, caseRows(), action_id);
+    for (const row of rows) appendWorkflowRow({ workflow: "agent-cases", action: "case", ...row });
+    console.log(rows.length + " jobs are now in the log." + (unread.length ? " Left out, because nobody read their code for faults: " + unread.join(", ") : ""));
+    return { outcome: "taken", action_id, version: values.version, runs: rows.length, unread };
+  }
+  const { repo, base, head, checkout, agent } = values;
+  const compare = [repo, base, head].filter(Boolean).length;
+  if (positionals.join() !== "run" || values.faults || values.version || (compare !== 0 && compare !== 3) || (checkout && !compare)) throw Error(USAGE);
+  if (compare && ![base, head].every(sha => /^[a-f0-9]{40}$/.test(sha))) throw Error("--base and --head take a full commit SHA: git rev-parse <name>");
+  const request = { ...(compare && { repo, base, head }), ...(checkout && { checkout: path.resolve(checkout) }), ...(agent && { agent }), ...(values["all-models"] && { allModels: true }) };
+  const thread = (process.env.T3CODE_THREAD_ID || "").trim();
+  const { plan, run } = values["dry-run"] ? { plan: await planCases(request), run: "" }
+    : await startCases({ ...request, key: randomUUID(), why: "command", ...(thread && { notifyThreadId: thread }) });
+  for (const line of planLines(plan.entries, plan.jobs, caseRows())) console.log(line);
+  for (const problem of plan.problems) console.error("Not tried: " + problem);
+  if (plan.problems.length) process.exitCode = 1;
+  const nothing = compare ? !plan.entries.length : !plan.jobs.length;
+  if (run) console.log("Started. The result comes as one message. Read t3 workflow show " + run);
+  else if (nothing) console.log(compare ? "No prompt differs between the two commits. Nothing was started." : "Every case has its three answers. Nothing was started.");
+  return { outcome: run ? "started" : nothing ? "nothing" : "dry-run", ...(run && { started: run }), ...request, runs: plan.jobs.reduce((sum, job) => sum + job.runs, 0), problems: plan.problems };
+}
+
+const start = Date.now();
+main().catch(error => {
+  process.exitCode = 1;
+  console.error(error.message);
+  return { outcome: "refused", reason: error.message.split("\n")[0] };
+}).then(result => safeWorkflowRow({ workflow: "agent-cases", action: "command", duration_ms: Date.now() - start, ...result }));

@@ -10,6 +10,7 @@ import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change
 import { harnessOfInstance, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { agentCheckBin, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { startCases } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { actionLines, addEntry, landIo, readRecord, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Loaded } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
@@ -318,11 +319,21 @@ workflow("review", {
     const both = yield* save("record-" + seat.name + "-again", reran.value, again.value, [...answer.value.rows, ...again.value.rows]);
     return both.reason ?? both.value;
   });
-  const left: string[] = yield* Effect.all(jobs.map(job => Effect.gen(function* () {
+  // When this change alters what an agent is told, its cases run on the old and the new text (docs/agent-cases.md). The review does not wait for
+  // their result, and a start that fails is only logged. The key makes a repeated round of the same head start them once.
+  const cases = Effect.gen(function* () {
+    yield* attempt("agent-cases", "agent-cases", async () => {
+      const { plan, run: started } = await startCases({ repo: p.repo, base: item.fork, head: item.head, checkout: p.projectPath, pr: p.pr, project: p.project, why: "review",
+        key: ["agent-cases", p.repo.replace("/", "-"), p.pr, item.head].join("-"), ...(p.notifyThreadId && { notifyThreadId: p.notifyThreadId }) });
+      log("agent-cases", started ? "started" : "nothing", start, { started, problems: plan.problems });
+    });
+    return "";
+  });
+  const left: string[] = yield* Effect.all([...jobs.map(job => Effect.gen(function* () {
     const why: string = yield* readOne(job);
     reading.delete(job.seat.name);
     return why;
-  })), { concurrency: "unbounded" });
+  })), cases], { concurrency: "unbounded" });
 
   // Is this PR going in circles? agent-check says so to the lead here and to the watchdog in the log. It never stops a review or a merge.
   let circles = "";

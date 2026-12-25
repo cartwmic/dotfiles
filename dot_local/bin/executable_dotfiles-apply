@@ -3,6 +3,8 @@
 
     dotfiles-apply [--contains SHA] [--whole-commit] [--dry-run] [--allow-open-run RUN_ID ...] [PATH ...]
     dotfiles-apply --kept-commit [--take-source PATH ...] [--dry-run] [--allow-open-run RUN_ID ...]
+    dotfiles-apply --wake-when-installed PR|SHA
+    dotfiles-apply --deliver-wakes
 
 The rule is "deploy only a commit `ci-main-status --tip` approves". This is the one command every actor calls to follow it: a builder or lead
 after a merge, and (in a later change) the container start script. A bare `chezmoi apply` follows nothing.
@@ -33,6 +35,12 @@ after a merge, and (in a later change) the container start script. A bare `chezm
      --leave-pending PATH (repeatable) says a pending path is for a later run of this command, so it does not stop this one and is not applied; it works with --whole-commit too, also for a setup script that
      runs when it changed; one that runs on every apply cannot be left with --whole-commit, and naming it is wrong usage.
   4. It checks again and exits 1 unless nothing it was asked to apply is still pending.
+
+--wake-when-installed PR|SHA applies nothing and starts no background process. It takes a merged pull request number (for example 2593 or #2593) or a
+commit sha on origin/main (7 to 40 hex digits), and requires T3CODE_THREAD_ID. If that commit is already in the installed checkout and nothing it changed
+is still pending by `chezmoi status`, it prints that and exits 0. Otherwise it writes one file under ~/.local/state/dotfiles-apply/waiters/ and exits 0;
+the later dotfiles-apply run (or `dotfiles-apply --deliver-wakes` from the ten-minute watchdog) sends one `t3 thread send` wake and deletes the file once
+sent. Open pull requests are refused (use `watch_pull_request` with `until: "merged"` first). Registrations and wakes append to ~/.local/state/dotfiles-apply/wakes.jsonl.
 
 --dry-run asks the gate and says what it would do, and moves and applies nothing.
 
@@ -67,16 +75,21 @@ Tests: tests/dotfiles-apply. Environment: DOTFILES_APPLY_CHEZMOI_ARGS adds globa
 """
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
 
 INSTALL_STEP = ".install-password-manager.sh"
 SHA = re.compile(r"[0-9a-fA-F]{7,40}")
+PR_NUMBER = re.compile(r"#?(\d{1,6})")
+REPO = "cartwmic/dotfiles"
+WAKE_SEND_TIMEOUT = 15
 T3_SETTINGS = "~/.t3/userdata/settings.json"
 KEPT_COMMIT = "~/.local/state/agent-host/dotfiles-commit"   # agent-host-sync writes it, the agent host's start script reads it too
 CURATED_LINE = re.compile(r"CURATED\s.*; commit (?P<commit>[0-9a-f]{40})$")
@@ -593,6 +606,181 @@ def write_record(record):
         print("dotfiles-apply: could not write its run record: %s" % error)
 
 
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def waiters_dir():
+    return os.path.join(state_dir(), "waiters")
+
+
+def waiter_path(thread, commit):
+    key = hashlib.sha256((thread + "\n" + commit).encode("utf-8")).hexdigest()[:16]
+    return os.path.join(waiters_dir(), key + ".json")
+
+
+def write_wake_record(record):
+    try:
+        os.makedirs(state_dir(), exist_ok=True)
+        with open(os.path.join(state_dir(), "wakes.jsonl"), "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+    except OSError as error:
+        print("dotfiles-apply: could not write wake record: %s" % error)
+
+
+def resolve_change(raw, source):
+    """Resolve a merged PR number or a commit sha on origin/main to (display_label, full_commit_sha)."""
+    text = raw.strip()
+    pr_match = PR_NUMBER.fullmatch(text)
+    if pr_match:
+        num = pr_match.group(1)
+        try:
+            view = subprocess.run(["gh", "pr", "view", num, "--repo", REPO, "--json", "state,mergeCommit"],
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=30)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise Stop("gh-error", "cannot read PR #%s from GitHub: %s" % (num, error))
+        if view.returncode != 0:
+            raise Stop("gh-error", "cannot read PR #%s: %s" % (num, (view.stderr or view.stdout).strip()[:200]))
+        try:
+            data = json.loads(view.stdout)
+        except ValueError as error:
+            raise Stop("gh-error", "unexpected GitHub response for PR #%s: %s" % (num, error))
+        state = data.get("state")
+        if state == "OPEN":
+            raise Stop("not-merged", "PR #%s is still open: watch it with watch_pull_request (until: \"merged\") first, then run this once it merges" % num)
+        if state != "MERGED":
+            raise Stop("closed", "PR #%s is %s (not merged)" % (num, str(state).lower()))
+        commit = (data.get("mergeCommit") or {}).get("oid") or ""
+        if not SHA.fullmatch(commit):
+            raise Stop("gh-error", "PR #%s is merged but GitHub returned no merge commit" % num)
+        if git(source, "cat-file", "-e", commit + "^{commit}", check=False).returncode != 0:
+            git(source, "fetch", "--quiet", "origin")
+        return "#" + num, commit
+    if not SHA.fullmatch(text):
+        raise Usage("--wake-when-installed takes a pull request number or commit sha")
+    full = git(source, "rev-parse", "--verify", "--quiet", text + "^{commit}", check=False).stdout.strip()
+    if not full or git(source, "merge-base", "--is-ancestor", full, "origin/main", check=False).returncode != 0:
+        git(source, "fetch", "--quiet", "origin")
+        full = git(source, "rev-parse", "--verify", "--quiet", text + "^{commit}", check=False).stdout.strip()
+    if not full or git(source, "merge-base", "--is-ancestor", full, "origin/main", check=False).returncode != 0:
+        raise Stop("not-on-main", "%s is not a commit on origin/main" % text)
+    return text, full
+
+
+def changed_in_commit(commit, source):
+    """Source paths changed by `commit` relative to its first parent (or root)."""
+    if git(source, "rev-parse", "--verify", "--quiet", commit + "^1", check=False).returncode == 0:
+        return set(git(source, "diff", "--name-only", "--no-renames", commit + "^1", commit).stdout.splitlines())
+    return set(git(source, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commit).stdout.splitlines())
+
+
+def install_status(commit, source, entries=None, head=None):
+    """(checkout_head, pending_paths, changed_always_run_scripts) if `commit` is in `head` and none of its edited source files is pending by `chezmoi status` NOW, else None.
+    Reads `HEAD` before and after `pending()` when not supplied, so an advancing checkout never pairs a stale pending list with a newer `HEAD`."""
+    if head is None:
+        head = git(source, "rev-parse", "HEAD").stdout.strip()
+        if git(source, "merge-base", "--is-ancestor", commit, head, check=False).returncode != 0:
+            return None
+        entries = pending()
+        if git(source, "rev-parse", "HEAD").stdout.strip() != head:
+            return None
+    elif git(source, "merge-base", "--is-ancestor", commit, head, check=False).returncode != 0:
+        return None
+    changed = changed_in_commit(commit, source)
+    if entries:
+        for _, dest in entries:
+            found = chezmoi("source-path", dest, check=False)
+            if found.returncode != 0 or os.path.relpath(found.stdout.strip(), source) in changed:
+                return None
+    still = [dest for _, dest in entries]
+    always = sorted(path for path in changed if os.path.basename(path).startswith(("run_after_", "run_before_")))
+    return head, still, always
+
+
+def status_sentence(asked, commit, head, still, always):
+    parts = ["the files of %s (%s) are installed here (commit %s)" % (asked, commit[:12], head[:12])]
+    if still:
+        parts.append("still pending: " + ", ".join(still))
+    if always:
+        parts.append("always-run script(s) touched (not known whether they ran): " + ", ".join(always))
+    parts.append("scripts and templates that read other files are not checked")
+    return "; ".join(parts) + "."
+
+
+def register_wait(raw, source, wake_record):
+    wake_record["asked"] = raw
+    thread = os.environ.get("T3CODE_THREAD_ID", "").strip()
+    if not thread:
+        raise Usage("--wake-when-installed requires T3CODE_THREAD_ID (run it from the T3 thread to wake)")
+    asked, commit = resolve_change(raw, source)
+    wake_record.update(asked=asked, commit=commit, thread=thread)
+    path = waiter_path(thread, commit)
+    status = install_status(commit, source)
+    if status:
+        head, still, always = status
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        wake_record.update(outcome="already-installed", installed_commit=head)
+        print("dotfiles-apply: " + status_sentence(asked, commit, head, still, always))
+        return 0
+    os.makedirs(waiters_dir(), exist_ok=True)
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump({"thread": thread, "asked": asked, "commit": commit, "created_at": utc_now()}, handle, sort_keys=True)
+    os.replace(tmp, path)
+    wake_record.update(outcome="waiting")
+    print("dotfiles-apply: will wake %s when %s (%s) is installed here." % (thread, asked, commit[:12]))
+    return 0
+
+
+def deliver_wakes(source):
+    """For each waiter file whose commit is now installed in `source` with none of its edited files pending, send one wake and delete the file."""
+    wdir = waiters_dir()
+    try:
+        names = sorted(name for name in os.listdir(wdir) if name.endswith(".json"))
+    except OSError:
+        return 0
+    if not names:
+        return 0
+    head = git(source, "rev-parse", "HEAD").stdout.strip()
+    entries = pending()
+    if git(source, "rev-parse", "HEAD").stdout.strip() != head:
+        return 0   # checkout moved mid-scan: skip this pass rather than pairing old status with a newer HEAD
+    t3 = shutil.which("t3") or os.environ.get("T3CODE_CLI_PATH") or os.path.expanduser("~/.t3/bin/t3")
+    for name in names:
+        path = os.path.join(wdir, name)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                w = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(w, dict) or not isinstance(w.get("thread"), str) or not isinstance(w.get("commit"), str):
+            continue
+        status = install_status(w["commit"], source, entries, head)
+        if not status:
+            continue
+        head_out, still, always = status
+        asked = w.get("asked") or w["commit"][:12]
+        text = "[dotfiles-apply] " + status_sentence(asked, w["commit"], head_out, still, always)
+        began = time.time()
+        try:
+            done = subprocess.run([t3, "thread", "send", w["thread"], "-"], input=text, capture_output=True, text=True, errors="replace", timeout=WAKE_SEND_TIMEOUT)
+            ok, reason = (done.returncode == 0), (None if done.returncode == 0 else ((done.stderr or done.stdout).strip() or "exit %d" % done.returncode)[:300])
+        except (OSError, subprocess.SubprocessError) as error:
+            ok, reason = False, str(error)[:300]
+        if ok:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        write_wake_record({"ts": utc_now(), "action": "wake", "outcome": "sent" if ok else "retry", "exit": 0 if ok else 1,
+                           "duration_ms": round((time.time() - began) * 1000), "thread": w["thread"], "asked": asked,
+                           "commit": w["commit"], "installed_commit": head_out, "caller": caller(), "reason": reason})
+    return 0
+
+
 class Usage(Exception):
     """A wrong call: argparse's own refusal, or one this command adds. It is recorded as outcome usage, exit 2."""
 
@@ -613,42 +801,67 @@ def main(argv):
     parser.add_argument("--take-source", action="append", default=[], metavar="PATH", help="with --kept-commit: a path edited here by hand; save that copy and take ours (repeatable)")
     parser.add_argument("--allow-open-run", action="append", default=[], metavar="RUN_ID",
                         help="go ahead with a workflow-file change although this open change, merge-gate or vouch run is open (repeatable: one per run; the stop names the ids)")
+    parser.add_argument("--wake-when-installed", metavar="PR|SHA",
+                        help="apply nothing: wake this T3 thread when this merged pull request or main commit is installed here (or say it already is)")
+    parser.add_argument("--deliver-wakes", action="store_true", help="apply nothing: deliver any install wakes whose change is now installed")
     parser.add_argument("paths", nargs="*", metavar="PATH", help="destination paths to apply (default: the whole commit)")
     started = time.time()
-    record = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action": "apply", "asked": None, "commit": None, "run": None,
+    wake_mode = any(arg == "--wake-when-installed" or arg.startswith("--wake-when-installed=") or arg == "--deliver-wakes" for arg in argv)
+    record = {"ts": utc_now(), "action": "apply", "asked": None, "commit": None, "run": None,
               "paths": [], "requested": [], "left": [], "whole": None, "dry_run": None, "open_runs": [], "allowed_runs": [], "caller": caller(),
               "outcome": "failed", "reason": None}
+    wake_record = {"ts": record["ts"], "action": "wake-when-installed", "asked": None, "commit": None, "installed_commit": None,
+                   "thread": os.environ.get("T3CODE_THREAD_ID", "").strip() or None, "caller": record["caller"], "outcome": "failed", "reason": None}
+    source = None
     try:
         try:
             args = parser.parse_args(argv)
         except SystemExit:  # --help: argparse prints it and exits 0, and that is no run
             return 0
-        if args.kept_commit:
-            if args.contains or args.paths:
-                raise Usage("--kept-commit takes the kept commit whole: no --contains and no PATH")
-            args.leave_pending.append(T3_SETTINGS)
-        elif args.take_source:
-            raise Usage("--take-source goes with --kept-commit; elsewhere use `dotfiles-update --take-source PATH`")
-        record.update(requested=args.paths, left=args.leave_pending, whole=args.whole_commit or not args.paths, dry_run=args.dry_run)
-        if args.contains and not SHA.fullmatch(args.contains):
-            raise Usage("--contains takes a commit sha of 7 to 40 hex digits")
-        if any(not run_id.strip() for run_id in args.allow_open_run):
-            raise Usage("--allow-open-run takes a run id, not an empty value")
-        args.allow_open_run = [run_id.strip() for run_id in args.allow_open_run]
-        home, source = check_profile()
-        code = apply(args, record, home, source, argv)
+        if args.wake_when_installed is not None or args.deliver_wakes:
+            if args.deliver_wakes:
+                wake_record["action"] = "deliver-wakes"
+                if argv != ["--deliver-wakes"]:
+                    raise Usage("--deliver-wakes takes no other arguments")
+                _, source = check_profile()
+                code = deliver_wakes(source)
+                wake_record["outcome"] = "ok"
+            else:
+                if argv not in (["--wake-when-installed", args.wake_when_installed], ["--wake-when-installed=" + args.wake_when_installed]):
+                    raise Usage("--wake-when-installed takes one pull request number or commit sha, and nothing else")
+                _, source = check_profile()
+                code = register_wait(args.wake_when_installed, source, wake_record)
+        else:
+            if args.kept_commit:
+                if args.contains or args.paths:
+                    raise Usage("--kept-commit takes the kept commit whole: no --contains and no PATH")
+                args.leave_pending.append(T3_SETTINGS)
+            elif args.take_source:
+                raise Usage("--take-source goes with --kept-commit; elsewhere use `dotfiles-update --take-source PATH`")
+            record.update(requested=args.paths, left=args.leave_pending, whole=args.whole_commit or not args.paths, dry_run=args.dry_run)
+            if args.contains and not SHA.fullmatch(args.contains):
+                raise Usage("--contains takes a commit sha of 7 to 40 hex digits")
+            if any(not run_id.strip() for run_id in args.allow_open_run):
+                raise Usage("--allow-open-run takes a run id, not an empty value")
+            args.allow_open_run = [run_id.strip() for run_id in args.allow_open_run]
+            home, source = check_profile()
+            code = apply(args, record, home, source, argv)
     except Usage as usage:
-        record.update(outcome="usage", reason=str(usage)[:300])
+        (wake_record if wake_mode else record).update(outcome="usage", reason=str(usage)[:300])
         print("dotfiles-apply: wrong usage: %s (see --help)" % usage, file=sys.stderr)
         code = 2
     except Stop as stop:
-        record.update(outcome=stop.outcome, reason=str(stop)[:300])
+        (wake_record if wake_mode else record).update(outcome=stop.outcome, reason=str(stop)[:300])
         print("dotfiles-apply: %s" % stop)
         code = stop.code
     except Exception as error:  # an unexpected failure is a failed run, recorded, never a silent pass
-        record.update(outcome="failed", reason="%s: %s" % (type(error).__name__, error))
+        (wake_record if wake_mode else record).update(outcome="failed", reason="%s: %s" % (type(error).__name__, error))
         print("dotfiles-apply: unexpected failure: %s: %s" % (type(error).__name__, error))
         code = 1
+    if wake_mode:
+        wake_record.update(exit=code, duration_ms=round((time.time() - started) * 1000))
+        write_wake_record(wake_record)
+        return code
     record.update(exit=code, duration_ms=round((time.time() - started) * 1000))
     record["curated"] = record.get("curated_used") is not None and record["outcome"] == "applied"
     record["prs"] = [p["pr"] for p in record.get("curated_used") or []]
@@ -657,6 +870,10 @@ def main(argv):
         record.pop(key, None)
     write_record(record)
     if code == 0 and not record["dry_run"]:
+        try:
+            deliver_wakes(source)
+        except Exception as error:
+            print("dotfiles-apply: could not deliver install wakes: %s" % error)
         follow_agent_host()
     return code
 

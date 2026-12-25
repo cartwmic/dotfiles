@@ -114,8 +114,9 @@ export function question(intent: Intent) {
 }
 
 export function reservedQuestion(intent: RecordFile, pr: number, head: string) {
-  // The owner's yes to the request covers the work computer: merging puts nothing there.
-  const reserved = intent.exceptions.filter(action => action !== "work-machine");
+  // The owner's yes to the request covers the work computer and safety-check files (protected-paths):
+  // merging puts nothing on the work computer, and review and tests already check edits to safety-check files.
+  const reserved = intent.exceptions.filter(action => action !== "work-machine" && action !== "protected-paths");
   if (!reserved.length) return;
   return {
     key: "land-intent-reserved-" + intent.sha256 + "-" + pr + "-" + head,
@@ -197,7 +198,7 @@ export function checkCloseout(record: RecordFile, input: Closeout, onMain: (path
   sameItems(input.lines, record.lines, "lines", "line");
   input.lines.forEach(row => checkResult(row, row.line));
   sameItems(input.examples, record.examples ?? [], "examples", "example");
-  requireText(input.friction, 'friction: one line on what slowed the work, or "none"');
+  requireText(input.friction, 'friction: "none" is the normal answer; one line only if something really cost time');
   const found = input.examples.map(row => {
     checkResult(row, row.example, ["test"]);
     if (!row.proof.trim()) return "";

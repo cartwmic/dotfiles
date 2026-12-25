@@ -8,8 +8,8 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py close ID --why TEXT [--false] [--miss]
 inputs  gives the window [start, end) (end is now, start is the last settled end, or 24 hours before now when there is none) and writes, into OUT, one file for each T3 thread the owner wrote a message in: the
         owner's messages and the answers to them, nothing else (MESSAGES_SQL). The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
-        "wake": false (and nothing written) when the owner wrote nothing, no finding is tracked or due for a re-send and nothing sent is unacknowledged.
-carry   writes OUT/carry.tsv: the open and tracked findings as register rows, to be merged with the extract output by merge_obligations.py.
+        "wake": false (and nothing written) when the owner wrote nothing, no finding is tracked or due for its line of the day and nothing sent is unacknowledged.
+carry   writes OUT/carry.tsv: the findings this run judges again (tracked ones; open ones when their line of the day is due or was not delivered) as register rows, to be merged with the extract output by merge_obligations.py.
 settle  reads OUT/OBLIGATIONS.tsv and OUT/VERDICTS.tsv, writes OUT/NEW.tsv (what to send), rewrites the ledger and moves the window end, all or nothing. Twice is the same as once.
 ack     the message was delivered: clears the `pending` mark of that run.
 close   the Coordinator declines a finding (`declined`), or says it was never real (`--false`); `--miss` also logs a dropped ask found by hand.
@@ -37,12 +37,12 @@ import runlog  # noqa: E402
 from logged import logged  # noqa: E402
 
 COMMANDS = ["inputs", "carry", "settle", "ack", "close"]
+# `resends` and `noticed` are not used any more. They stay, so that the version before this one can still read the ledger after a revert.
 LEDGER_COLUMNS = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref", "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
 NEW_COLUMNS = ["id", "reason", "thread", "target", "words", "verdict", "evidence"]
 THREAD_COLUMNS = ["thread_id", "title", "messages", "answers", "file"]
 MILLIS = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z$")
 HEADER = re.compile(r"^# window_end=(\S*) run_id=(\S*) settled_at=(\S*)$")
-NO_TIME = {"no time", "see headings"}
 REAL = "{a}.streaming = 0 AND json_type({a}.payload_json,'$.notification') IS NULL AND json_type({a}.payload_json,'$.delegatedCompletion') IS NULL AND COALESCE(json_extract({a}.payload_json,'$.text'),'') <> ''"
 # The owner's own outside sign-in (the voice assistant) is `agent` to T3, which writes the sign-in into the message id. :sign_in is null without its file, and then matches nothing.
 OWNER = "{a}.role = 'user' AND (json_extract({a}.payload_json,'$.createdBy') = 'user' OR substr({a}.message_id,1,length(:sign_in)) = :sign_in) AND " + REAL
@@ -205,25 +205,32 @@ def safe(name):
 
 # ---- inputs ----
 
-def due_step(row, today):
-    """The re-send reason a row is due, or ''. One clock (first_seen), threshold logic, open rows only."""
-    if row["state"] != "open":
-        return ""
-    age = (datetime.date.fromisoformat(today) - datetime.date.fromisoformat(row["first_seen"])).days
-    resends = int(row["resends"] or 0)
-    if resends == 0 and age >= 7:
-        return "resend-7"
-    if resends == 0 and age >= 3:
-        return "resend-3"
-    if resends == 1 and age >= 7:
-        return "resend-7"
-    return ""
+def day_of(when):
+    """The day on this computer's clock: the owner's day. By UTC it would change in the middle of a Pacific afternoon, and a finding of 15:00 would be repeated at 16:00."""
+    return when.astimezone().date().isoformat()
+
+
+def is_due(row, today):
+    """An open row is due once a day: for its first message, or for its line that says how long it is open, until it is done or closed."""
+    return row["state"] == "open" and row["last_sent"] < today
+
+
+def read_window(out):
+    """What `inputs` wrote about this run: start, end, run_id and now. Its day is the day of the whole run, also when the run goes past midnight."""
+    with open(os.path.join(out, "standing-window.json"), encoding="utf-8") as f:
+        win = json.load(f)
+    return {**win, "run_id": str(win["run_id"]), "today": day_of(parse(win["now"]))}
+
+
+def to_judge(row, win):
+    """Is this row judged again in this run? A tracked one always, because the work on it can stop at any time. One the Coordinator knows only when its line of the day is due, or was not delivered."""
+    return row["state"] == "tracked" or is_due(row, win["today"]) or (row["state"] == "open" and row["pending"] not in ("", win["run_id"]))
 
 
 def cmd_inputs(a, stats):
     now = parse(a.now) if a.now else utcnow()
     run_id = a.run_id or str(int(now.timestamp() * 1000))
-    today = now.astimezone(datetime.timezone.utc).date().isoformat()
+    today = day_of(now)
     end_dt = now.replace(microsecond=0)
     end = fmt(end_dt)
     header, rows = read_ledger()
@@ -232,7 +239,7 @@ def cmd_inputs(a, stats):
     try:
         window = {"start": start, "end": end, "sign_in": owner_sign_in()}
         threads = db.execute(THREADS_SQL, window).fetchall() if start < end else []
-        due = [r["id"] for r in rows if due_step(r, today)]
+        due = [r["id"] for r in rows if is_due(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
         tracked = [r["id"] for r in rows if r["state"] == "tracked"]   # judged again in every run: work that has stopped makes no message of the owner
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), run_id=run_id)
@@ -258,7 +265,7 @@ def cmd_inputs(a, stats):
             f.write(" ".join(f"--thread {shlex.quote(t['file'])}" for t in tsv) + "\n")
         open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch
         text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
-                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; findings due for a re-send: {len(due)}; sent but not acknowledged: {len(unacked)}"])
+                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
         print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
     finally:
@@ -273,7 +280,11 @@ def register_row(r):
 
 def cmd_carry(a, stats):
     _, rows = read_ledger()
-    kept = [register_row(r) for r in rows if r["state"] in ("open", "tracked")]
+    try:
+        win = read_window(a.out)
+    except (OSError, ValueError, KeyError) as e:
+        raise Refused(f"{a.out}/standing-window.json is missing or damaged ({type(e).__name__}); run `inputs` first")
+    kept = [register_row(r) for r in rows if to_judge(r, win)]
     os.makedirs(a.out, exist_ok=True)
     write_table(os.path.join(a.out, "carry.tsv"), obligations.COLUMNS, kept)
     stats.update(carried=len(kept))
@@ -310,42 +321,6 @@ def make_resolver(out):
     return resolve
 
 
-def watchdog_handoffs():
-    """The `watchdog-quiet` judged rows that sent a notice, as (utc datetime, set of threads called `handoff`). Read once per settle."""
-    path = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "agent-ops", "workflows.jsonl")
-    found = []
-    if not os.path.exists(path):
-        return found
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            if "watchdog-quiet" not in line:
-                continue
-            try:
-                row = json.loads(line)
-                if row.get("action") != "watchdog-quiet" or row.get("outcome") != "judged" or row.get("notice") != "sent":
-                    continue
-                threads = {t.get("threadId") for t in row.get("threads") or [] if t.get("verdict") == "handoff"}
-                if threads:
-                    found.append((parse(row["utc"]), threads))
-            except (ValueError, KeyError, TypeError, AttributeError):
-                continue
-    return found
-
-
-def noticed_since(handoffs, thread, since):
-    """Did a `watchdog-quiet` notice, at or after `since` (a datetime), call this thread `handoff`?"""
-    return any(utc >= since and thread in threads for utc, threads in handoffs)
-
-
-def obligation_time(value, fallback):
-    if value in NO_TIME or not obligations.ISO.match(value.strip()):
-        return fallback
-    try:
-        return parse(value.strip())
-    except ValueError:
-        return fallback
-
-
 def peek_repeat(argv):
     """Read-only: is this `settle` the second call of a run that already settled? Chooses the log action before the run is logged."""
     try:
@@ -365,16 +340,14 @@ def refuse(stats, why):
 
 def cmd_settle(a, stats):
     try:
-        with open(os.path.join(a.out, "standing-window.json"), encoding="utf-8") as f:
-            win = json.load(f)
-        start, end, run_id = check_fmt(win["start"]), check_fmt(win["end"]), str(win["run_id"])
+        win = read_window(a.out)
+        start, end, run_id, today = check_fmt(win["start"]), check_fmt(win["end"]), win["run_id"], win["today"]
         stats["run_id"] = run_id
     except (OSError, ValueError, KeyError, Refused) as e:
         return refuse(stats, f"{a.out}/standing-window.json is missing or damaged ({type(e).__name__}); run `inputs` first")
     register = a.register or os.path.join(a.out, "OBLIGATIONS.tsv")
     verdicts = a.verdicts or os.path.join(a.out, "VERDICTS.tsv")
     now = parse(a.now) if a.now else utcnow()
-    today = now.astimezone(datetime.timezone.utc).date().isoformat()
     with locked():
         header, ledger = read_ledger()
         if header.get("window_end") and header["window_end"] >= end:
@@ -383,10 +356,10 @@ def cmd_settle(a, stats):
                 return 0
             return refuse(stats, f"a stale run folder: the ledger window already ends at {header['window_end']} (run {header['run_id']}), this folder ends at {end} (run {run_id})")
         by_id = {r["id"]: r for r in ledger}
-        required = [r["id"] for r in ledger if r["state"] in ("open", "tracked")]
+        required = [r["id"] for r in ledger if to_judge(r, win)]
         if a.empty:
             if required:
-                return refuse(stats, "--empty with open or tracked findings in the ledger: " + ", ".join(required))
+                return refuse(stats, "--empty with findings in the ledger that this run has to judge: " + ", ".join(required))
             reg, ver = [], []
         else:
             reg, problems = obligations.load_obligations(register)
@@ -401,10 +374,8 @@ def cmd_settle(a, stats):
                 return refuse(stats, "the register leaves out carried findings (merge OUT/carry.tsv too): " + ", ".join(missing))
         verdict_of = {v["id"]: v for v in ver}
         resolve = make_resolver(a.out)
-        handoffs = watchdog_handoffs()
         stamp = re.sub(r"-", "", today)
         counter = max([int(m.group(1)) for r in ledger for m in [re.match(rf"^F{stamp}-(\d+)$", r["id"])] if m] or [0])
-        win_start = parse(start)
         # Each message is a request of its own, also when it repeats an earlier one: no row joins another. A message that is in the ledger already, open or closed, is not taken in twice.
         known = {(r["target"], r["words"], r["time"]) for r in ledger}
         sent, c = [], {"new": 0, "changed": 0, "resend": 0, "redeliver": 0, "done": 0, "closed_midrun": 0, "unmapped": 0, "to_tracked": 0, "folded": 0}
@@ -429,7 +400,7 @@ def cmd_settle(a, stats):
                     dropped.add(led["id"])
                     c["done"] += 1
                     continue
-                prev_state, prev_verdict = led["state"], led["verdict"]
+                prev_state = led["state"]
                 led.update(verdict=v["verdict"], evidence=v["evidence"])
                 if v["verdict"] == "GATED":
                     if prev_state == "open":
@@ -439,19 +410,16 @@ def cmd_settle(a, stats):
                         c["redeliver"] += 1
                         send(led, "redeliver", v)
                     continue
-                if prev_state == "tracked" or v["verdict"] != prev_verdict:
-                    led.update(state="open", first_seen=today, resends=0)
-                    c["changed"] += 1
+                led["state"] = "open"
+                if not led["last_sent"]:
+                    c["changed"] += 1   # never told: the work on it has stopped. A row that was told keeps its line of the day, also when its verdict moves to and fro
                     send(led, "changed", v)
-                    continue
-                reason = due_step(led, today)
-                if reason:
-                    led["resends"] = 2 if reason == "resend-7" else 1
-                    c["resend"] += 1
-                    send(led, reason, v)
-                elif led["pending"] and led["pending"] != run_id:
+                elif led["pending"] and led["pending"] != run_id:   # before the line of the day: a finding nobody received is told in full
                     c["redeliver"] += 1
                     send(led, "redeliver", v)
+                elif is_due(led, today):
+                    c["resend"] += 1
+                    send(led, "standing", v)
                 continue
             # a row the extract workers found this run{{ if eq .profile "personal" }}
             # With several runs a day a done finding has left the ledger while its id still stands in an earlier message or list. Each run writes down the whole ledger as it starts, so an id found there is never given again.
@@ -470,13 +438,11 @@ def cmd_settle(a, stats):
             thread = resolve(r["source"])
             if thread == "-":
                 c["unmapped"] += 1
-            when = obligation_time(r["time"], win_start)
-            noticed = thread != "-" and noticed_since(handoffs, thread, when)
             row = {**{k: r[k] for k in obligations.COLUMNS}, "id": f"F{stamp}-{counter}", "state": "tracked" if v["verdict"] == "GATED" else "open", "first_seen": today, "last_sent": "", "resends": "0",
-                   "pending": "", "noticed": "1" if noticed else "", "thread": thread, "verdict": v["verdict"], "evidence": v["evidence"], "why": ""}
+                   "pending": "", "noticed": "", "thread": thread, "verdict": v["verdict"], "evidence": v["evidence"], "why": ""}
             added.append(row)
-            if noticed or row["state"] == "tracked":
-                continue   # held until the first re-send step, because the detector already told the Coordinator; or silent until its verdict changes, because somebody is still working on it
+            if row["state"] == "tracked":
+                continue   # silent until its verdict changes, because somebody is still working on it
             c["new"] += 1
             send(row, "new", v)
         out_rows = [r for r in kept if r["id"] not in dropped] + added
@@ -488,7 +454,7 @@ def cmd_settle(a, stats):
         # validate first, write last: NEW.tsv, then the ledger and the window in one rename
         write_table(os.path.join(a.out, "NEW.tsv"), NEW_COLUMNS, sent)
         write_ledger({"window_end": end, "run_id": run_id, "settled_at": fmt(now.replace(microsecond=0))}, out_rows)
-    print(f"settled {run_id}: {len(sent)} to send ({c['new']} new, {c['changed']} changed, {c['resend']} re-sent, {c['redeliver']} redelivered); {counts['open']} open, {counts['tracked']} tracked, {c['done']} done")
+    print(f"settled {run_id}: {len(sent)} to send ({c['new']} new, {c['changed']} changed, {c['resend']} standing, {c['redeliver']} redelivered); {counts['open']} open, {counts['tracked']} tracked, {c['done']} done")
     return 0
 
 

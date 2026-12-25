@@ -129,6 +129,58 @@ class CiInstallToolTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue((self.bin / "faketool").is_symlink())
         self.assertEqual(subprocess.run([str(self.bin / "faketool")], capture_output=True, text=True).stdout, "library 1.0\n")
+        # Second run at the same pin skips downloading (idempotent via .pin).
+        r_again = self.run_script(server.url, pins)
+        self.assertEqual(r_again.returncode, 0, r_again.stderr)
+        self.assertEqual(server.hits, 1)
+        self.assertIn("already installed", r_again.stdout)
+
+    def test_plus_member_upgrade_drops_stale_files_and_failure_preserves_old_install(self):
+        def make_folder(files):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as t:
+                for name, data in files:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    info.mode = 0o755
+                    t.addfile(info, io.BytesIO(data))
+            return buf.getvalue()
+
+        v1 = make_folder((("faketool", b"#!/bin/sh\necho v1\n"), ("stale.txt", b"old\n")))
+        v2 = make_folder((("faketool", b"#!/bin/sh\necho v2\n"),))
+        s1 = Server(v1, failures=0, path="/example/faketool/releases/download/v1.0/" + FILE)
+        self.addCleanup(s1.close)
+        p1 = self.tmp / "pins1.txt"
+        sha1 = hashlib.sha256(v1).hexdigest()
+        p1.write_text(f"faketool v1.0 {host_platform()} example/faketool {FILE} {sha1} +faketool\n")
+        self.assertEqual(self.run_script(s1.url, p1).returncode, 0)
+        v1_dir = self.bin / f"faketool.d.v1.0-{sha1[:12]}"
+        self.assertTrue((v1_dir / "stale.txt").exists())
+
+        # Failed checksum on v2 preserves v1 completely.
+        s2 = Server(v2, failures=0, path="/example/faketool/releases/download/v2.0/" + FILE)
+        self.addCleanup(s2.close)
+        p2_bad = self.tmp / "pins2_bad.txt"
+        p2_bad.write_text(f"faketool v2.0 {host_platform()} example/faketool {FILE} {'0' * 64} +faketool\n")
+        self.assertEqual(self.run_script(s2.url, p2_bad).returncode, 1)
+        self.assertEqual(subprocess.run([str(self.bin / "faketool")], capture_output=True, text=True).stdout, "v1\n")
+
+        # An unrelated folder without .pin is never pruned.
+        backup = self.bin / "faketool.d.backup"
+        backup.mkdir()
+        (backup / "keep.txt").write_text("keep\n")
+
+        # Valid v2 swaps the symlink atomically to a new versioned folder and prunes v1's folder.
+        p2 = self.tmp / "pins2.txt"
+        sha2 = hashlib.sha256(v2).hexdigest()
+        p2.write_text(f"faketool v2.0 {host_platform()} example/faketool {FILE} {sha2} +faketool\n")
+        self.assertEqual(self.run_script(s2.url, p2).returncode, 0)
+        self.assertEqual(subprocess.run([str(self.bin / "faketool")], capture_output=True, text=True).stdout, "v2\n")
+        self.assertFalse(v1_dir.exists())
+        self.assertTrue((backup / "keep.txt").exists())
+        v2_dir = self.bin / f"faketool.d.v2.0-{sha2[:12]}"
+        self.assertTrue(v2_dir.is_dir())
+        self.assertFalse((v2_dir / "stale.txt").exists())
 
     def test_one_error_answer_is_retried_and_the_install_passes(self):
         server = Server(self.body, failures=1)

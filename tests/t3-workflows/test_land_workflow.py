@@ -31,11 +31,41 @@ const member = commit('additional',base,{'third':'third\n'});
 const bin = path.join(scratchHome, '.local/bin');
 const installed = path.join(scratchHome, '.local/share/agent-harness');
 const ghDirForLand = path.join(tmpRoot, 'github-cli');
-copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(ghDirForLand,'gh'));
-for (const name of ['t3','plane-item']) copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(bin,name));
+const backendScript = path.join(repoRoot,'tests/t3-workflows/land_backend.py');
+const backendDir = path.join(tmpRoot, 'land-backend-srv');
+fs.mkdirSync(backendDir, {recursive:true});
+const backendProc = require('node:child_process').spawn('python3', ['-IS', backendScript, '--serve', backendDir], {stdio:['ignore','pipe','ignore']});
+await new Promise((resolve, reject) => {
+  let buf = '';
+  const done = err => { backendProc.stdout.removeAllListeners(); backendProc.removeAllListeners('exit'); backendProc.removeAllListeners('error'); err ? reject(err) : resolve(); };
+  backendProc.stdout.on('data', chunk => { buf += chunk; if (buf.includes('READY\n')) done(); });
+  backendProc.once('exit', code => done(Error('land_backend server exited early: ' + code)));
+  backendProc.once('error', done);
+});
+const backendClient = `#!/bin/sh
+d=${JSON.stringify(backendDir)}
+id=$$
+q="$d/q.$id"
+r="$d/r.$id"
+mkfifo "$r" || exit 1
+{
+  printf '%s\\n%s\\n%s\\n%s\\n' "\${0##*/}" "$PWD" "$PPID" "$#"
+  for a in "$@"; do printf '%s\\0' "$a"; done
+  if [ "\${0##*/}" = plane-item ] && [ "\${1:-}" = comment ]; then cat; fi
+} > "$q"
+printf '%s\\n' "$id" > "$d/req"
+IFS= read -r rc < "$r"
+[ -s "$d/o.$id" ] && cat "$d/o.$id"
+[ -s "$d/e.$id" ] && cat "$d/e.$id" >&2
+rm -f "$q" "$r" "$d/o.$id" "$d/e.$id"
+exit "\${rc:-1}"
+`;
+const writeClient = to => { fs.mkdirSync(path.dirname(to), {recursive:true}); fs.writeFileSync(to, backendClient); fs.chmodSync(to, 0o755); };
+writeClient(path.join(ghDirForLand,'gh'));
+for (const name of ['t3','plane-item']) writeClient(path.join(bin,name));
 for (const name of ['comment-sync','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
-for (const name of ['hooks/pr_plane_key.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts']) copy(path.join(harnessDir,name),path.join(installed,name));
+for (const name of ['hooks/pr_plane_key.py','hooks/shartifact_vouch_gate.py','canonical/skills/auditing-obligations/scripts/authors.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts','workflow_clients/words_check.py']) copy(path.join(harnessDir,name),path.join(installed,name));
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
@@ -125,7 +155,7 @@ fs.writeFileSync(file('intent.json'),JSON.stringify(record));
 if (personal) assert(!cli('intent','intent.json').includes('Card:'));
 else assert.match(cli('intent','intent.json','--ask'),/Card: card/);
 assert.match(cli('verify-intent','intent.json'),new RegExp(record.sha256));
-assert.match(cli('brief'),/1\. Keep spaces exactly\.[^]*Builder: check your diff[^]*the lead does the same[^]*run change review/);
+assert.match(cli('brief'),/1\. Keep spaces exactly\.[^]*Check your diff[^]*The lead checks the whole change[^]*Then run the change once on a real case[^]*Only then run change review[^]*Show a reported fault failing before you repair it/);
 const dir=path.join(tmpState,'coordinator');
 const saved=path.join(dir,'intents',record.sha256+'.json');
 const log=()=>fs.readFileSync(path.join(dir,'actions.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
@@ -255,7 +285,7 @@ const reject=async(fault,match,prs,override,extra)=>{
 """
 END = r"""
 console.log(JSON.stringify({ok:true}));
-} finally { await endStanding(); server.close(); }
+} finally { await endStanding(); server.close(); backendProc.kill(); }
 });
 """
 
@@ -754,11 +784,24 @@ all=[7,8,10,11]; add(11);
 data.breaks=[f(10)]; await merges([7,8,11],[10],red);
 data.breaks=[f(8),f(11)]; await merges([7,10],[8,11],red);
 delete data.breaks; await merges(all,[],'');
+""")
+
+    def test_cancelled_only_batch_failure_blames_nobody(self):
+        self.journey(self.PLAIN + r"""
+const f=pr=>'file-'+pr;
+const all=[7,8,10,11];
+delete data[8]; add(8); add(10); add(11);
 // GitHub only cancelled a job, and nothing failed. That blames nobody.
 Object.assign(data,{breaks:[f(8)],jobs:{linux:'success',mac:'cancelled'}}); for(const pr of all) reviewed(pr);
 plain(); const cancelled=await run(); assert.equal(cancelled.outcome,'refused'); assert.match(cancelled.summary,/^Require successful/);
 assert(!cancelled.trace.some(r=>r.step==='left-out')); same(cancelled.trace.at(-2).prs??all,all);
-delete data.breaks; delete data.jobs;
+""")
+
+    def test_late_changes_after_look_leave_out_affected_prs_and_race_refuses(self):
+        self.journey(self.PLAIN + r"""
+const f=pr=>'file-'+pr;
+const all=[7,8,10,11];
+delete data[8]; add(8); add(10); add(11);
 // After the look: the owner writes on one PR, another gets a new commit, a third is closed.
 const late=async change=>{ for(const pr of all) reviewed(pr); plain(); const {prs,heads,ready}=started(); const before={...data}; change(); const got=await land('',prs,'',{change:null,heads,ready}); data=before; return got; };
 const three=await late(()=>{ Object.assign(data,{commentsOn:8,comments:[{id:4,body:'please wait',user:{login:'cartwmic'}}]}); data[10]={...data[10],state:'closed'}; data[11]=pin(commit('newer',data[11].head.sha,{'newer':'x\n'})); });
@@ -1341,9 +1384,15 @@ const approve=(name,exceptions)=>{
 approve('work',['work-machine']);
 const work=await land(); noCard();
 assert.equal(work.outcome,'merged',JSON.stringify(work));
-approve('both',['work-machine','spend']);
+approve('prot',['protected-paths']);
+const prot=await land(); noCard();
+assert.equal(prot.outcome,'merged',JSON.stringify(prot));
+approve('both',['work-machine','protected-paths','spend']);
 await reject('',/Await owner decision reserved/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Approve spend for /);
+approve('door',['one-way-door']);
+await reject('',/Await owner decision reserved/);
+assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/^Approve one-way-door for /);
 """)
 
     def test_two_reviewers_who_doubt_ask_the_owner_once(self):
@@ -2604,6 +2653,41 @@ wished.sha256=hashIntent(wished); decision('wished',question(wished),'approve','
 fs.writeFileSync(path.join(dir,'intents',wished.sha256+'.json'),JSON.stringify(wished));
 data[7].body=data[7].body.replace(record.sha256,wished.sha256);
 assert.match((await review()).agents[0].brief,/Report a sentence this PR should deliver that has no test proving it:\nYou type a price and its spaces stay\./);
+""")
+
+    def test_a_change_to_what_an_agent_is_told_starts_its_cases_once_for_each_head(self):
+        self.journey(r"""
+// A list in another repository, for an agent whose instructions are in this one.
+const lists=path.join(tmpRoot,'lists'), item={from:'then',given:'{{instructions}}',at:null,right:'It waits.'};
+fs.mkdirSync(path.join(lists,'agent-cases'),{recursive:true});
+fs.writeFileSync(path.join(lists,'agent-cases/lead.json'),JSON.stringify({agent:'lead',repo,instructions:['README.md'],model:'lead',tools:'none',cases:[{...item,id:'a',control:true}]}));
+process.env.GIT_CONFIG_GLOBAL=path.join(tmpRoot,'gitconfig');
+fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL,['[user]','name=t','email=t@example.com',`[url "file://${origin}"]`,'insteadOf=https://github.com/'+repo+'.git',`[url "file://${lists}"]`,'insteadOf=https://github.com/o/lists.git'].join('\n'));
+for(const args of [['init','-q','-b','main'],['add','.'],['commit','-qm','lists']]) execFileSync('git',['-C',lists,...args]);
+fs.writeFileSync(path.join(scratchHome,'.config/agent-harness/agent-cases.json'),'{"repos":["o/lists"]}');
+const started=()=>fs.existsSync(file('cases'))?fs.readFileSync(file('cases'),'utf8').trim().split('\n').map(JSON.parse):[];
+const noted=result=>result.trace.filter(r=>r.stage==='agent-cases').map(r=>r.outcome);
+// A change that no agent is told of starts nothing.
+const plainOne=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(plainOne.outcome,'reviewed'); same(noted(plainOne),['nothing','ok']); same(started(),[]);
+// A reviewer does not finish, so the round is repeated for the same head. Both starts carry one key, and T3 keeps one run for a key.
+const told=commit('told',base,{'README.md':'Wait.\n'}); data[7]=pin(told);
+says=()=>({fault:'wrong-model'});
+assert.equal((await review(7,{T3CODE_THREAD_ID:'lead-thread'})).outcome,'incomplete');
+says=()=>({});
+const again=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(again.outcome,'reviewed'); same(noted(again),['started','ok']);
+const ask=['agent-cases-'+repo.replace('/','-')+'-7-'+told,{repo,base,head:told,pr:7,why:'review',notifyThreadId:'lead-thread'}];
+assert.equal(started().length,2);
+for(const [key,sent] of started()) { assert.equal(key,ask[0]); assert.deepEqual(sent,{...ask[1],project:'p'}); }
+// There is nothing to review: nothing starts.
+data[8]=pin(told); data.base=told; const nothing=await review(8);
+assert.match(nothing.summary,/Nothing to review/); same(noted(nothing),[]); data.base=base;
+// A start that fails is logged, and the review ends as it would.
+data[7]=pin(commit('told-2',base,{'README.md':'Do not wait.\n'})); fs.writeFileSync(file('no-cases'),'');
+const failed=await review();
+assert.equal(failed.outcome,'reviewed',failed.summary); same(noted(failed),['refused']); assert.equal(started().length,3);
+assert(!failed.summary.includes('agent-cases'));
 """)
 
     def test_a_reviewer_that_skips_a_line_has_not_finished(self):

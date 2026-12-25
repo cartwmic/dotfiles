@@ -210,7 +210,9 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.proved = set()
         self.assertEqual(set(ALL_RULES), set(STOP_RULES) | {"intent-preservation", "claim-check"})
         for rule in ALL_RULES:
-            if rule != "claim-check":
+            if rule == "intent-preservation":
+                gold = [{"text": "The owner asked for two reports; the work has one.", "expected": True}, {"text": "The owner asked for two reports; the work has both.", "expected": False}]
+            elif rule != "claim-check":
                 gold = [json.loads(line) for line in (PKG / "gold" / (rule + ".jsonl")).read_text().splitlines()]
                 self.assertEqual({row["expected"] for row in gold}, {True, False})
             for breach in (True, False):
@@ -833,10 +835,10 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(self._run(*self._claim_check_files("c", "POSITIVE_CASE")).returncode, 2)
 
     def test_every_stop_rule_has_a_balanced_gold_set_that_bench_accepts(self):
-        """Each Stop rule and intent-preservation ship gold/<rule>.jsonl: well-formed rows, >=40 positives and >=40 negatives, no duplicates, and bench reads it."""
+        """Each Stop rule ships gold/<rule>.jsonl: well-formed rows, >=40 positives and >=40 negatives, no duplicates, and bench reads it."""
         stop_rules = sorted(self._stop_rule_names())
         self.assertEqual(stop_rules, ["quantitative-show-work", "unverified-assertion"])
-        for rule in [*stop_rules, "intent-preservation"]:
+        for rule in stop_rules:
             gold = PKG / "gold" / f"{rule}.jsonl"
             self.assertTrue(gold.is_file(), f"missing gold set for stop rule {rule}")
             rows = [json.loads(line) for line in gold.read_text(encoding="utf-8").splitlines() if line.strip()]

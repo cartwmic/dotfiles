@@ -848,6 +848,7 @@ class IssueBody(unittest.TestCase):
         self.assertIn(self.HOW_TO, api[1])
 
 
+@unittest.skipIf(PERSONAL_RENDER, "the rule is on the work computer only; on personal the gh wrapper checks comments at posting time")
 class PublicComment(unittest.TestCase):
     """A comment or review that carries text goes through `public-text-check` first, unless its repository is known to be private."""
     ORIGINS = {"/work": "https://github.com/cartwmic/dotfiles.git"}
@@ -2680,16 +2681,10 @@ class CheckMustGuard(unittest.TestCase):
     def test_the_refusal_says_what_makes_a_check_count(self):
         sentence = "A check counts only when the command it guards runs on the check's success"
         self.assertIn(sentence, self.merge("! %s && %s" % (self.BODY, self.MERGE)))
-        if not PERSONAL_RENDER:      # the personal text is below
+        if not PERSONAL_RENDER:      # public_comment_rule is on work only
             self.assertIn(sentence, self.comment("! %s && %s" % (self.CHECK, self.POST)))
 
-    @unittest.skipUnless(PERSONAL_RENDER, "the personal render's own text; test_personal_render.py runs this file on it")
-    def test_the_personal_refusal_names_the_reply_tool_which_runs_the_check_itself(self):
-        said = self.comment("! %s && %s" % (self.CHECK, self.POST))
-        self.assertIn("`pr-thread-reply --repo cartwmic/dotfiles --pr N --body-file F`", said)
-        self.assertNotIn("A check counts only when", said)      # there is no check to place
-        self.assertIn("A check counts only when", self.comment("! %s && gh issue comment 5 --body-file %s" % (self.CHECK, self.F)))
-
+    @unittest.skipIf(PERSONAL_RENDER, "public_comment_rule is on the work computer only")
     def test_a_comment_after_a_check_that_does_not_guard_it_is_refused(self):
         for text in self.shapes(self.CHECK, "true", self.POST):
             with self.subTest(text=text):
@@ -2706,8 +2701,9 @@ class CheckMustGuard(unittest.TestCase):
                      "%s && %s && sh -c '%s'" % (self.GATE, self.BODY, self.MERGE)]:
             with self.subTest(text=text):
                 self.assertIsNone(self.merge(text))
-        self.assertIsNone(self.comment("%s && %s" % (self.CHECK, self.POST)))
-        self.assertIsNone(self.comment("echo a || echo b && %s && %s" % (self.CHECK, self.POST)))
+        if not PERSONAL_RENDER:      # public_comment_rule is on work only
+            self.assertIsNone(self.comment("%s && %s" % (self.CHECK, self.POST)))
+            self.assertIsNone(self.comment("echo a || echo b && %s && %s" % (self.CHECK, self.POST)))
 
     def test_a_merge_at_the_end_of_a_pipeline_after_the_checks_is_guarded(self):
         self.assertIsNone(self.merge("%s && %s && echo x | %s" % (self.GATE, self.BODY, self.MERGE)))
@@ -2736,10 +2732,11 @@ class CheckMustGuard(unittest.TestCase):
                          {"reason": "homelab merge goes through its merge script", "command": "gh pr merge"})
         self.assertEqual(log("%s && %s && gh pr merge 5 -R cartwmic/coordinator" % (self.GATE, self.BODY)),
                          {"reason": "coordinator merge goes through its merge script", "command": "gh pr merge"})
-        kw = dict(origins=self.ORIGINS, visibility=lambda repo: "public")
-        self.assertEqual(log(self.POST, **kw)["reason"], "the comment check is missing, or is not in its real form")
-        self.assertEqual(log("! %s && %s" % (self.CHECK, self.POST), **kw)["reason"], "the comment check is written before the comment but the comment does not run on its success")
-        self.assertEqual(log("%s || true && %s" % (self.CHECK, self.POST), **kw)["reason"], "the comment check is written before the comment but the comment does not run on its success")
+        if not PERSONAL_RENDER:      # public_comment_rule is on work only
+            kw = dict(origins=self.ORIGINS, visibility=lambda repo: "public")
+            self.assertEqual(log(self.POST, **kw)["reason"], "the comment check is missing, or is not in its real form")
+            self.assertEqual(log("! %s && %s" % (self.CHECK, self.POST), **kw)["reason"], "the comment check is written before the comment but the comment does not run on its success")
+            self.assertEqual(log("%s || true && %s" % (self.CHECK, self.POST), **kw)["reason"], "the comment check is written before the comment but the comment does not run on its success")
 
     def test_the_check_that_is_negated_in_one_place_still_fails_the_chain_in_a_nested_shell(self):
         self.assertIsNotNone(self.merge("%s && sh -c '! %s && %s'" % (self.GATE, self.BODY, self.MERGE)))

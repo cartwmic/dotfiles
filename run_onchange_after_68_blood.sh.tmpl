@@ -1,0 +1,18 @@
+#!/bin/sh
+# Chezmoi run_onchange script: install pinned Blood toolchain (SHA-256 verified) and build any packages under blood/ on personal non-container machines.
+# Personal profile only (.chezmoiignore excludes axon-work-computer, termux, and container mode).
+{{- range (include "scripts/ci-tool-pins.txt" | splitList "\n") }}
+{{-   if hasPrefix "blood " . }}
+# Hash (blood pin): {{ . }}
+{{-   end }}
+{{- end }}
+# Hash (blood.py): {{ include "scripts/blood.py" | sha256sum }}
+{{- $cc := or (env "BLOOD_CC") (lookPath "clang") }}
+# Clang: {{ $cc }}{{ if $cc }} {{ output "/bin/sh" "-c" "\"$1\" --version 2>/dev/null | { IFS= read -r l || true; printf '%s' \"$l\"; }" "--" $cc | trim }}{{ end }}
+{{- range $p := (glob (joinPath .chezmoi.sourceDir "blood/**") | sortAlpha) }}
+{{-   if (stat $p).isDir }}{{ continue }}{{ end }}
+# Hash ({{ trimPrefix (printf "%s/" $.chezmoi.sourceDir) $p }}): {{ include $p | sha256sum }}
+{{- end }}
+set -eu
+
+exec python3 {{ joinPath .chezmoi.sourceDir "scripts/blood.py" | quote }} apply {{ .chezmoi.sourceDir | quote }}

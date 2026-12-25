@@ -6,6 +6,8 @@ Update T3 only with its Update button, never with `t3 update`. One exception: th
 
 Do not add sandboxing or require it as a condition of work unless Michael explicitly asks for it. Respect existing access controls and task permissions.
 
+New programs are written in Blood; name the reason when one is not.
+
 ## Parallel work
 
 Prefer safe parallel work at every level. Run independent slices at the same time, each in its own isolated worktree. Run reviewers in parallel. Fan out slices inside one run only when they are disjoint (no shared files or state). When slices overlap, serialize them.
@@ -41,6 +43,7 @@ The seat models live in `~/.config/agent-harness/seat-models.json`. Read them wi
 - A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing.
 - The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; the file does not switch them.
 - If you are unsure of a model ID for a harness, read the file with `seat-models get <seat>` rather than your memory.
+- `agent-cases` tries an agent on real situations it once got wrong. `agent-cases --help` has the three steps for a new agent.
 
 ## Bar table
 

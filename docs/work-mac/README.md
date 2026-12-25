@@ -32,4 +32,4 @@ The live unit, the coordinator's setup script, secrets, sudo. `launchctl` is use
 
 ## Tests
 
-`python3 -m unittest discover -s tests/work-mac-instances -v` (macOS, chezmoi and git; a scratch HOME, real chezmoi and git against a local bare remote, a stub `launchctl`). `python3 tests/work-mac-instances/mutate.py` checks the suite catches deliberate breaks of each safety property. `shellcheck -s sh docs/work-mac/work-mac-instances.sh` is clean.
+`scripts/ci-suite tests/work-mac-instances` (macOS, chezmoi and git; a scratch HOME, real chezmoi and git against a local bare remote, a stub `launchctl`). `python3 tests/work-mac-instances/mutate.py` checks the suite catches deliberate breaks of each safety property. `shellcheck -s sh docs/work-mac/work-mac-instances.sh` is clean.

@@ -342,10 +342,10 @@ class JsSuites(unittest.TestCase):
         (self.tree / "scripts").mkdir()
         shutil.copy(ROOT / "scripts/ci-linux.sh", self.tree / "scripts/ci-linux.sh")
 
-    def test_the_real_ci_linux_names_37_js_test_files_in_three_commands(self):
+    def test_the_real_ci_linux_names_39_js_test_files_in_three_commands(self):
         runs = runner._runlist().js_runs((ROOT / "scripts/ci-linux.sh").read_text(encoding="utf-8"))
-        self.assertEqual([(name, len(files)) for name, files in runs], [("node", 8), ("node", 27), ("bun", 2)])
-        self.assertEqual(len({f for _name, files in runs for f in files}), 37)
+        self.assertEqual([(name, len(files)) for name, files in runs], [("node", 9), ("node", 28), ("bun", 2)])
+        self.assertEqual(len({f for _name, files in runs for f in files}), 39)
 
     def test_js_list_for_gives_each_folders_files_with_their_runner(self):
         js = runner.js_list_for(str(self.tree), ["tests/node-no-leak", "dot_pi/private_agent/extensions/goal"])
