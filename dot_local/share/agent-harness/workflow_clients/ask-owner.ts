@@ -641,7 +641,7 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
             const pbin = phoneNoticeBin();
             if (fs.existsSync(pbin)) {
               const args = ["check", "--json", "--urgent", "--key", `${ctx.run}:${name}`, "--question", stripPrivateReasons(askBase.title)];
-              yield* Effect.promise(() => runCommand(pbin, args, { timeout: 15_000 }));
+              yield* Effect.promise(() => runCommand(pbin, args, { timeout: 30_000 }));
             }
           }
           return { notified, startedAtMs, reason, ...(found ? { mover: found.mover } : {}) };

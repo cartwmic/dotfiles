@@ -3,6 +3,10 @@
 
     phone-notice check [--json] [--urgent --key KEY --question TEXT]
     phone-notice off | on | status [--json]
+
+Config: ${XDG_CONFIG_HOME:-~/.config}/agent-harness/phone-notice.json (or PHONE_NOTICE_CONFIG):
+    {"ntfyUrl": "https://ntfy.example", "topic": "t3-questions", "mainThreadId": "<thread-id>"}
+Optional keys: mainUrl (overrides mainThreadId + local T3 environment-id), mainBaseUrl, envId, tokenFile.
 """
 from __future__ import annotations
 
@@ -216,7 +220,7 @@ def evaluate(items: list[dict], state: dict, now: int, cfg: dict) -> dict:
     urgent.sort(key=lambda p: (p[0], str(p[1]["key"])))
     ready.sort(key=lambda p: (p[0], str(p[1]["key"])))
     if urgent:
-        batch = [it for _, it in urgent] if now < quiet_until else [it for _, it in urgent] + [it for _, it in ready]
+        batch = [it for _, it in urgent] + [it for _, it in ready]
         return {"action": "send", "batch": batch, "urgent": True, "state": next_st}
     if ready:
         return {"action": "quiet" if now < quiet_until else "send", "batch": [] if now < quiet_until else [it for _, it in ready], "urgent": False, "state": next_st}
@@ -277,18 +281,31 @@ def cmd_check(as_json: bool, urgent_direct: bool, direct_key: str, direct_questi
     state_dir().mkdir(parents=True, exist_ok=True)
     with (state_dir() / "phone-notice.lock").open("a+", encoding="utf-8") as lh:
         try:
-            fcntl.flock(lh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_flags = fcntl.LOCK_EX if urgent_direct else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lh.fileno(), lock_flags)
         except BlockingIOError:
+            append_row("busy")
             return out(0, {"outcome": "busy"})
         try:
             if off_flag.exists():
                 append_row("suppressed-off")
                 return out(0, {"outcome": "suppressed-off"})
             now, st = now_ms(), load_state()
+            extend_quiet = True
             if urgent_direct and direct_key:
                 if direct_key in st["notifiedKeys"]:
                     return out(0, {"outcome": "none"})
-                action, batch, is_urgent, next_st = "send", [{"key": direct_key, "kind": "card", "question": direct_question}], True, st
+                direct_item = {"key": direct_key, "kind": "card", "mover": "card", "question": direct_question, "urgent": True}
+                items, _ = read_open_items()
+                if items is not None:
+                    merged = [direct_item] + [it for it in items if isinstance(it, dict) and str(it.get("key") or "") != direct_key]
+                    plan = evaluate(merged, st, now, cfg)
+                    # Keep the newly-opened urgent card first so its sentence is the body.
+                    batch = [direct_item] + [it for it in plan["batch"] if str(it.get("key") or "") != direct_key]
+                    action, is_urgent, next_st = "send", True, plan["state"]
+                else:
+                    # Inbox read failed during urgent open: still send the urgent card, without extending quiet over unread items.
+                    action, batch, is_urgent, next_st, extend_quiet = "send", [direct_item], True, st, False
             else:
                 items, err = read_open_items()
                 if items is None:
@@ -301,13 +318,14 @@ def cmd_check(as_json: bool, urgent_direct: bool, direct_key: str, direct_questi
                 title, body = format_notice(batch)
                 ok, detail = send_ntfy(cfg, title, body, is_urgent)
                 if not ok:
-                    append_row("send-failed", detail=detail, count=len(batch), urgent=is_urgent)
+                    append_row("send-failed", detail=detail, count=len(batch), urgent=is_urgent, keys=[str(it["key"]) for it in batch])
                     return out(1, {"outcome": "send-failed", "detail": detail})
                 for it in batch:
                     next_st["notifiedKeys"][str(it["key"])] = now
                     for fk in folded_keys(it):
                         next_st["notifiedKeys"][fk] = now
-                next_st["quietUntilMs"] = now + cfg["quietSec"] * 1000
+                if extend_quiet:
+                    next_st["quietUntilMs"] = now + cfg["quietSec"] * 1000
                 save_state(next_st)
                 append_row("sent", count=len(batch), urgent=is_urgent, topic=cfg["topic"], keys=[str(it["key"]) for it in batch])
                 return out(0, {"outcome": "sent", "count": len(batch), "urgent": is_urgent, "title": title})
@@ -361,7 +379,8 @@ def cmd_status(as_json: bool) -> int:
     if as_json:
         print(json.dumps(info, sort_keys=True))
     else:
-        print(f"Phone notices: {'on' if not off else 'off'} | configured: {'yes' if configured else 'no'} | topic: {info['topic'] or 'unset'}")
+        cfg_note = "yes" if configured else f"no (write {config_path()} with ntfyUrl, topic, mainThreadId)"
+        print(f"Phone notices: {'on' if not off else 'off'} | configured: {cfg_note} | topic: {info['topic'] or 'unset'}")
         print(f"Delay: {cfg['delaySec']}s | Quiet: {cfg['quietSec']}s (remaining: {quiet_rem}s) | Notified: {info['notifiedCount']}")
         print(f"Last 24h: sent={counts['sent']}, quiet={counts['suppressed-quiet']}, off={counts['suppressed-off']}, failed={counts['send-failed'] + counts['check-failed']}")
     return 0

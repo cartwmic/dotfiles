@@ -183,6 +183,7 @@ class PhoneNoticeTests(unittest.TestCase):
         c2 = make_card("r2", "k2", "Second?", t_send1 + 60_000)
         self.f.set_items([c1, c2])
         self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_send1 + 3600_000).stdout)["outcome"], "suppressed-quiet")
+        self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_send1 + 5 * 3600_000 - 1_000).stdout)["outcome"], "suppressed-quiet")
         self.assertEqual(len(self.f.ntfy.requests), 1)
         self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_send1 + 5 * 3600_000).stdout)["outcome"], "sent")
         self.assertEqual(self.f.ntfy.requests[1]["body"], "Second?")
@@ -194,17 +195,20 @@ class PhoneNoticeTests(unittest.TestCase):
         self.f.set_items([c1])
         self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_send1).stdout)["outcome"], "sent")
 
-        # Direct urgent call (from ask-owner) sends immediately and prevents repeat on later watchdog check
+        # Direct urgent call (from ask-owner) ALSO batches an already-overdue ordinary card so none waits 5 more hours
         t_urg = t_send1 + 30 * 60_000
+        c_ord = make_card("r-ord", "ord", "Overdue ordinary question?", t_urg - 15 * 60_000)
+        self.f.set_items([c1, c_ord])
         r_urg = self.f.run("check", "--json", "--urgent", "--key", "r-urg:decision",
                            "--question", "outage: Approve rollback? Service down. Recommendation: Yes.", now_ms=t_urg)
         self.assertEqual(json.loads(r_urg.stdout)["outcome"], "sent")
+        self.assertEqual(self.f.ntfy.requests[1]["headers"]["title"], "2 questions wait for you in Main")
         self.assertEqual(self.f.ntfy.requests[1]["headers"]["priority"], "high")
         self.assertEqual(self.f.ntfy.requests[1]["body"], "Approve rollback?")
 
-        # Later watchdog check sees the same urgent card -> never repeated
+        # Later watchdog check sees both cards already notified -> never repeated
         c_urg = make_card("r-urg", "outage", "Approve rollback? Service down.", t_urg, urgent=True)
-        self.f.set_items([c1, c_urg])
+        self.f.set_items([c1, c_ord, c_urg])
         self.assertEqual(json.loads(self.f.run("check", "--json", now_ms=t_urg + 600_000).stdout)["outcome"], "none")
         self.assertEqual(len(self.f.ntfy.requests), 2)
 
@@ -329,6 +333,35 @@ console.log(JSON.stringify({ ok: true }));
 class PhoneNoticeWorkflowTests(unittest.TestCase):
     def test_ask_owner_urgent_hook_only_fires_on_urgent_owner_questions(self):
         run_harness("phone-notice-ask-owner", WORKFLOW_SCENARIO)
+
+    def test_watchdog_runs_phone_notice_check_when_installed(self):
+        f = Fixture()
+        self.addCleanup(f.close)
+        t0 = 1_800_000_000_000
+        f.set_items([
+            make_card("r1", "k1", "First waiting?", t0),
+            make_card("r2", "k2", "Second waiting?", t0 + 60_000),
+        ])
+        scenario = f"""
+runScenario(async () => {{
+  process.env.PHONE_NOTICE_BIN = {json.dumps(str(PHONE_NOTICE_BIN))};
+  process.env.PHONE_NOTICE_CONFIG = {json.dumps(str(f.cfg_file))};
+  process.env.OPEN_ITEMS_BIN = {json.dumps(str(f.fake_open_items))};
+  process.env.XDG_STATE_HOME = {json.dumps(str(f.state_dir))};
+  process.env.PHONE_NOTICE_NOW_MS = {json.dumps(str(t0 + 15 * 60_000))};
+  const zero = Object.fromEntries(['errorsLastHour','workflowFailures','crashedRuns','notifyFailures','traceErrors','planeSyncFailures','planeSyncStale','linksExpiring','missedWakes','incompleteApprovals','stalledThreads','sourceErrors','readbackFailures','cardReadbackFailures','cardNoticeFailures'].map(k => [k, 0]));
+  script.replayJournal = {{
+    'scan-recent-logs': {{...zero, enabled:true, mainAlerts:0, candidateCount:0, details:'ok', failureIds:[], stuck:[], quietItems:[], gates:{{ran:true, ok:true, trackedAt:'2026-12-25T00:00:00Z', waitingThreads:[]}}}},
+    'process-open-items': {{ok:true, detail:'', tracked:0, sent:0, carded:0, cleared:0}},
+  }};
+  await runAsync('watchdog-hourly', {{}});
+  console.log(JSON.stringify({{ ok: true }}));
+}});
+"""
+        run_harness("phone-notice-watchdog-step", scenario)
+        self.assertEqual(len(f.ntfy.requests), 1, "watchdog-hourly must invoke phone-notice check")
+        self.assertEqual(f.ntfy.requests[0]["headers"]["title"], "2 questions wait for you in Main")
+        self.assertEqual(f.ntfy.requests[0]["body"], "First waiting?")
 
 
 def tearDownModule():
