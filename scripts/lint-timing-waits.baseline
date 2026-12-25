@@ -11,7 +11,7 @@
 2 dot_pi/private_agent/extensions/learnings-monitor/runtime.test.mjs
 4 dot_pi/private_agent/extensions/learnings-monitor/worker.test.mjs
 3 tests/agent-browser/test_download.py
-3 tests/agent-check/test_agent_check.py
+2 tests/agent-check/test_agent_check.py
 5 tests/agent-desktop/live_run.py
 1 tests/agent-desktop/test_macos_input.py
 1 tests/agent-desktop/test_macos_relay.py
