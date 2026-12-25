@@ -83,7 +83,7 @@ class CursorVouchHooks(unittest.TestCase):
     def test_the_other_guards_are_still_there(self):
         commands = [h["command"] for h in self.personal["hooks"]["preToolUse"]]
         self.assertTrue(any("shell_guard.py" in c for c in commands))
-        self.assertTrue(any("browse_only_guard.py" in c for c in commands))
+        self.assertFalse(any("browse_only_guard.py" in c for c in commands))
         self.assertTrue(any("cursor_agent_check.py" in h["command"] for h in self.personal["hooks"]["stop"]))
 
     def test_work_render_holds_no_trace_of_the_adapter(self):

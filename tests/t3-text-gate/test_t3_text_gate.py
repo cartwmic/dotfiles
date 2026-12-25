@@ -39,7 +39,7 @@ _GENUINE_POPEN = subprocess.Popen
 _REAL_HOOK_RAN = set()  # harnesses whose rendered shell command has already run in a real subprocess in this process
 _REAL_CHECKER_RAN = False
 _CHECKER_BYTES = (ROOT / "dot_local/bin/executable_public-text-check").read_bytes()
-_HOOK_MODULES = ("t3_text_gate", "t3_text_leak", "t3_text_header", "t3_text_other", "vouch_adapter", "guard_deadline", "browse_only_antigravity", "gh_agent_header", "gh_comment_check")
+_HOOK_MODULES = ("t3_text_gate", "t3_text_leak", "t3_text_header", "t3_text_other", "vouch_adapter", "guard_deadline", "antigravity_payload", "gh_agent_header", "gh_comment_check")
 
 
 class _InprocPopen:
@@ -160,7 +160,7 @@ class Gate(unittest.TestCase):
         for name in ("t3_text_gate.py", "t3_text_leak.py", "t3_text_header.py", "guard_deadline.py"):
             shutil.copy(HOOKS / name, self.hooks / name)
         shutil.copy(HOOKS / "executable_vouch_adapter.py", self.hooks / "vouch_adapter.py")
-        shutil.copy(HOOKS / "executable_browse_only_antigravity.py", self.hooks / "browse_only_antigravity.py")  # how Antigravity's calls are read
+        shutil.copy(HOOKS / "antigravity_payload.py", self.hooks / "antigravity_payload.py")  # how Antigravity's calls are read
         (self.hooks.parent / "public-text-classes.json").write_text(public_text_table.render())
         self.lib = self.home / ".local/share/gh-wrapper/lib"
         shutil.copytree(ROOT / "scripts/gh-wrapper-lib", self.lib, ignore=shutil.ignore_patterns("__pycache__"))
@@ -939,7 +939,7 @@ class Functions(unittest.TestCase):
             spec.loader.exec_module(sys.modules[name])
         installed_names = tempfile.TemporaryDirectory()  # the adapter reads this file by its installed name
         cls.addClassCleanup(installed_names.cleanup)
-        shutil.copy(HOOKS / "executable_browse_only_antigravity.py", Path(installed_names.name) / "browse_only_antigravity.py")
+        shutil.copy(HOOKS / "antigravity_payload.py", Path(installed_names.name) / "antigravity_payload.py")
         sys.modules["vouch_adapter"].HERE = installed_names.name
         cls.gate, cls.leak, cls.header = (sys.modules["t3_text_" + name] for name in ("gate", "leak", "header"))
 

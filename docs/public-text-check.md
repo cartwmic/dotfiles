@@ -47,7 +47,7 @@ To take all of it back, revert the pull request that added it and run `dotfiles-
 
 #### To remove the leftovers too
 
-Optional, after the revert. A person pastes these commands: the browse-only guard refuses an agent that edits these settings files.
+Optional, after the revert. A person pastes these commands to clear the settings files.
 
 1. Save the four settings files. For an exact return, do this before the check is first installed.
 

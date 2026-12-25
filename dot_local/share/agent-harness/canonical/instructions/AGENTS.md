@@ -25,6 +25,8 @@ Advisor tool. If you have it, call it once per session, early, before you commit
 
 Waiting. Wait for a pull request's checks with T3's pull request watch. For a GitHub run without a pull request, or as a helper, use `run-and-wake -- gh run watch <id> --exit-status`. Wait for long jobs with `run-and-wake`. To wait for something else, use a loop with `sleep`, in the background if your program can.
 
+Browser work. Use Browse (`browse` MCP server; load `using-browse`) for web pages, never T3's `preview_*` tools or another browser. For trusted, self-contained local HTML drafts, use `python3 ~/.local/share/agent-harness/canonical/skills/running-a-design-trial/scripts/shoot.py PAGE.html --out DIR`.
+
 Parallel work. Keep adding safe parallel work until a measured limit stops it. Name the limit and its number, then fix it if the fix is cheap, or accept it and say why. A pause names what ends it, and whoever ordered it lifts it.
 
 Ownership. A codebase you work in is yours: what it's for and how it's built are your call, and you'll keep building on it. Merge duplicate code and fix bugs you find nearby. The escalation rules below still hold.

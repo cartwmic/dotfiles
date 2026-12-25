@@ -25,7 +25,7 @@ import test_agent_access as access  # noqa: E402  (the chezmoi helper)
 APPS = ("claude", "codex", "cursor", "antigravity", "pi")
 TEMPLATES = {"claude": "dot_claude/modify_settings.json.tmpl", "codex": "dot_codex/modify_hooks.json.tmpl",
              "cursor": "dot_cursor/modify_hooks.json.tmpl", "antigravity": "dot_gemini/config/modify_hooks.json.tmpl"}
-EXTENSIONS = ("refuse-pattern-kill", "browse-only", "shartifact-vouch")
+EXTENSIONS = ("refuse-pattern-kill", "shartifact-vouch")
 HOOKS = ".local/share/agent-harness/hooks"
 SLOW = "import time\ntime.sleep(%g)\n"
 FOREVER = 60  # far past every limit a test here waits for; it ends by itself, so a program whose check was stopped does not stay behind
