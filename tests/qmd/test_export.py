@@ -21,6 +21,7 @@ from old_suite import pruned  # noqa: E402
 import inproc  # noqa: E402
 import source_slice  # noqa: E402
 import source_tree  # noqa: E402
+import t3_store  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = Path(os.environ.get("QMD_EXPORT_SCRIPT") or REPO / "dot_local/bin/executable_qmd-export")
@@ -1037,21 +1038,25 @@ class T3Test(Base):
     def test_incremental_message_changes_and_daily_sweep_match_a_clean_export(self):
         f = self.f
         f.cc([cc_user("plan the work", ts="2026-10-20T10:00:00.050Z")])
-        self.use([{"id": "T1", "title": "Fix", "claude": "cc1", "messages": [(ts_at(0), "plan the work", "agent")]}])
-        self.db_exec("CREATE TABLE orchestration_events (sequence INTEGER PRIMARY KEY, stream_id TEXT)")
-        self.db_exec("INSERT INTO orchestration_events VALUES (1, 'T1')")
+
+        def snapshot(name, author, sequence):
+            # Each source snapshot is immutable. Only the author and event boundary vary.
+            home = f.root / name
+            t3_store.add(home, "orchestration_events", sequence=sequence, stream_id="T1")
+            f.t3db = home / "userdata/statev2.sqlite"
+            t3_db(f.t3db, [{"id": "T1", "title": "Fix", "claude": "cc1",
+                            "messages": [(ts_at(0), "plan the work", author)]}])
+
+        snapshot("original", "agent", 1)
         f.run()
         original = self.claude_out()
         self.assertIn("## agentturn ", original)
         self.assertIn("claude-sessions: 0 written, 1 unchanged", f.run().stdout)
         # No change to either timestamp. The event identifies which digest to refresh.
-        self.db_exec("UPDATE orchestration_v2_projection_messages SET payload_json = ?",
-                     (json.dumps({"text": "plan the work", "createdBy": "user"}),))
-        self.db_exec("INSERT INTO orchestration_events VALUES (2, 'T1')")
+        snapshot("edited", "user", 2)
         f.run()
         self.assertIn("## ownerturn ", self.claude_out())
-        self.db_exec("UPDATE orchestration_v2_projection_messages SET payload_json = ?",
-                     (json.dumps({"text": "plan the work", "createdBy": "agent"}),))
+        snapshot("silent", "agent", 2)
         path = f.out / ".qmd-export-state.json"
         state = json.loads(path.read_text())
         state["t3_digests"]["full"] -= DAY
