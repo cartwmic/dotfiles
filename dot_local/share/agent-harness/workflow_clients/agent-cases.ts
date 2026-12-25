@@ -182,10 +182,10 @@ const byClaude = (job: Job) => harnessOfInstance(job.model.instanceId) === "clau
 
 // Claude without any tools in an empty folder, or with what only reads in this copy. The options and the environment are those of call_claude in mistakes_report.py.
 async function askClaude({ prompt, model, effort }: Pick<Job, "prompt" | "model" | "effort">, copy = ""): Promise<Answer> {
-  const ask = async (cwd: string) => readClaude((await runCommand("claude", ["-p", "--model", model.model, "--output-format", "json", "--no-session-persistence", ...(copy ? readOnly(copy) : ["--tools", ""]),
+  const call = async (cwd: string) => readClaude((await runCommand("claude", ["-p", "--model", model.model, "--output-format", "json", "--no-session-persistence", ...(copy ? readOnly(copy) : ["--tools", ""]),
     "--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "user", "--settings", '{"disableAllHooks":true}', ...(effort ? ["--effort", effort] : [])],
     { timeout: (copy ? 20 : 4) * MINUTE, cwd, input: prompt })).stdout);
-  return copy ? ask(copy) : inFolder(ask);
+  return copy ? call(copy) : inFolder(call);
 }
 
 // Grade one answer and log the run. An empty answer is no answer.
