@@ -331,6 +331,55 @@ exit 2
         self.assertTrue(installed.exists())
         self.assertIn("leaving", r3.stderr)
 
+    def test_missing_clang_names_decision_measures_skipped_and_installed_command_runs_python(self):
+        # Keep blood/decision-measures present while Clang is missing; blood.py must warn naming
+        # decision-measures, log skipped=["decision-measures"], exit 0, and leave ~/.local/bin/decision-measures
+        # working via blood-exec -> Python.
+        (self.src / "blood/decision-measures").mkdir(parents=True)
+        (self.src / "blood/decision-measures/package.blood").write_text(
+            'Package {\n    name: "decision_measures"\n    entry: "dm.main"\n}\n',
+            encoding="utf-8",
+        )
+        r = subprocess.run(
+            [sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)],
+            env=self.env(cc=self.tmp / "no-clang"),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("decision-measures", r.stderr)
+        self.assertIn("Python fallback commands stay in place", r.stderr)
+        row = json.loads((self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(row["outcome"], "skipped-no-clang")
+        self.assertIn("decision-measures", row["skipped"])
+        self.assertFalse((self.home / ".local/share/blood/bin/decision-measures").exists())
+
+        local_bin = self.home / ".local/bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        for src_name, dst_name in (("executable_blood-exec", "blood-exec"), ("executable_decision-measures", "decision-measures")):
+            dst = local_bin / dst_name
+            shutil.copy2(ROOT / "dot_local/bin" / src_name, dst)
+            dst.chmod(0o755)
+        log = self.tmp / "empty.jsonl"
+        log.write_text("", encoding="utf-8")
+        run_env = {
+            "HOME": str(self.home),
+            "PATH": f"{local_bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
+            "TMPDIR": str(self.tmp),
+            "XDG_STATE_HOME": str(self.tmp / "dm-state"),
+            "CHEZMOI_SOURCE_DIR": str(ROOT),
+        }
+        r_cmd = subprocess.run(
+            ["/bin/bash", "-c", f'decision-measures --log "{log}" --db /dev/null'],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(r_cmd.returncode, 0, r_cmd.stderr)
+        self.assertEqual(json.loads(r_cmd.stdout)["answered"], 0)
+
     def test_failed_second_package_installs_neither_binary(self):
         # First install `my tool`, then rename it to a broken package: the failed build must keep `my tool` intact.
         self.assertEqual(subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60).returncode, 0)

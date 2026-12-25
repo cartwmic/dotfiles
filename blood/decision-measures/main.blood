@@ -234,7 +234,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
     let log_path = "${state_dir()}/agent-ops/workflows.jsonl"
     let db_path = "${home}/.t3/userdata/statev2.sqlite"
     let main_thread = MAIN_THREAD
-    let first = 20u64
+    let first = 20i64
     let since_opt: Option<str> = .None
 
     let args = std.os.args()
@@ -253,7 +253,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
                     return 2
                 }
             }
-            first = if parsed <= 0 { 0u64 } else { parsed.to_u64() }
+            first = parsed
         } else if parse_opt_arg(args.view_of(), mut i, "--since", false) is .Some(v) {
             let norm = try { utc_time(v)? } catch {
                 BadTime { input } => {
