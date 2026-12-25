@@ -1820,56 +1820,50 @@ const change=(text,main)=>{
  git('switch','-q','price'); if(main) git('merge','-q','--no-edit',main);
  fs.writeFileSync(file('price.py'),text); git('commit','-qam','again'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD'));
 };
-// The real agent-check runs. Only its model is a stand-in, and it says yes to the questions in `yes`.
-copy(path.join(repoRoot,'dot_local/bin/executable_agent-check'),path.join(bin,'agent-check'));
-let asked='', yes=[];
-server.removeAllListeners('request');
-server.on('request',(req,res)=>{ let body=''; req.on('data',c=>body+=c); req.on('end',()=>{
- if(body.includes('CURRENT ROUND')) asked=body;
- const {model}=JSON.parse(body), ids=body.includes('CURRENT ROUND')?['repeat','oscillate']:['q1'];
- res.end(JSON.stringify({model,answers:Object.fromEntries(ids.map(id=>[id,{noul:yes.includes(id)?0.99:0.01}]))}));
-}); });
-says=()=>({findings:[note()]});
+// No agent-check churn binary or model call is needed: even a broken agent-check does not break circles.
+fs.writeFileSync(path.join(bin,'agent-check'),'#!/bin/sh\nexit 2\n',{mode:0o755});
+says=()=>({findings:[note({serious:true})]});
 const one=await review();
 assert.deepEqual(circles(one),[],'a first review has nothing to compare');
+// Round 2 has 1 stopping finding (stalled=1): still progress, no round-2 false alarm.
 const main=commit('main-moved',base,{unrelated:'from main\n'});
 data.base=main; change("print('a b c')\n",main);
 cli('settle','7','1-'+first.name+'-1','fixed');
-says=()=>({findings:[note({breaks:'It adds a space.'})]});
-yes=['oscillate'];
+says=()=>({findings:[note({breaks:'It adds a space.',serious:true})]});
 const two=await review();
-assert.deepEqual(circles(two).map(r=>[r.outcome,r.round,r.pr]),[['churn',2,7]],JSON.stringify(two.trace));
-assert.equal(two.outcome,'reviewed');
-assert.match(two.sends[0].body,/going in circles: this round undoes a change from an earlier round\./);
-for(const text of ['It loses a space.','It adds a space.','a b c']) assert(asked.includes(text),text);
-assert(!asked.includes('from main'),'a merge of main is not part of the round');
+assert.deepEqual(circles(two).map(r=>[r.outcome,r.round,r.pr]),[['progress',2,7]],JSON.stringify(two.trace));
+assert(!two.sends[0].body.includes('circles'));
+// Round 3 still has 1 stopping finding (counts [1, 1, 1], stalled=2): churn is told and logged, and stops nothing.
 change("print('a  b')\n"); cli('settle','7','2-'+first.name+'-1','fixed');
 const three=await review();
-assert.deepEqual(circles(three).map(r=>r.outcome),['churn'],'the same finding as last round needs no model');
-says=()=>({findings:[]});
+assert.deepEqual(circles(three).map(r=>[r.outcome,r.round,r.pr]),[['churn',3,7]],JSON.stringify(three.trace));
+assert.equal(three.outcome,'reviewed');
+assert.match(three.sends[0].body,/going in circles: 2 rounds in a row without fewer stopping findings \(1, 1, 1\)\./);
+// Round 4 has only a small finding (0 stopping findings): progress, resets the cycle.
+says=()=>({findings:[note({breaks:'Small nit.',serious:false})]});
 change("print('a b')\n"); cli('settle','7','3-'+first.name+'-1','fixed');
 const four=await review();
 assert.deepEqual(circles(four).map(r=>r.outcome),['progress']); assert(!four.sends[0].body.includes('circles'));
-says=()=>({findings:[note({breaks:'Another.'})]});
-// A check that cannot run changes nothing.
+// Round 5 gets a new stopping finding after the clean round: fresh cycle [1], not stuck against the old 0.
+says=()=>({findings:[note({breaks:'Another.',serious:true})]});
 change("print('ab')\n");
-fs.writeFileSync(path.join(bin,'agent-check'),'#!/bin/sh\nexit 2\n',{mode:0o755});
 const five=await review();
-assert.equal(five.outcome,'reviewed'); assert.deepEqual(circles(five).map(r=>r.outcome),['refused']);
+assert.equal(five.outcome,'reviewed'); assert.deepEqual(circles(five).map(r=>r.outcome),['progress']);
 """)
 
     def test_a_changed_request_starts_the_comparison_over_and_a_lost_version_does_not_stop_it(self):
         self.journey(r"""
 const circles=run=>run.trace.filter(r=>r.stage==='circles'&&r.outcome!=='ok').map(r=>r.outcome);
 const change=text=>{ git('switch','-q','price'); fs.writeFileSync(file('price.py'),text); git('commit','-qam','again'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD')); };
-copy(path.join(repoRoot,'dot_local/bin/executable_agent-check'),path.join(bin,'agent-check'));
-says=()=>({findings:[note()]});
+says=()=>({findings:[note({serious:true})]});
 await review();
 const records=recordDir(7);
 const edit=fn=>{ for(const name of fs.readdirSync(records,{recursive:true}).filter(n=>n.endsWith('.json'))) { const at=path.join(records,name), entry=JSON.parse(fs.readFileSync(at,'utf8')); if(entry.type==='round') { fn(entry); fs.writeFileSync(at,JSON.stringify(entry)); } } };
 edit(entry=>{ entry.head='0'.repeat(40); });
 change("print('a b c')\n");
-assert.deepEqual(circles(await review()),['churn'],'the same finding, and the version before is gone');
+assert.deepEqual(circles(await review()),['progress'],'round 2 works even when the prior commit is gone');
+change("print('a b d')\n");
+assert.deepEqual(circles(await review()),['churn'],'round 3 stalls at (1, 1, 1) without needing old git objects');
 edit(entry=>{ entry.intent='0'.repeat(64); });
 change("print('a b')\n");
 const fresh=await review();
@@ -1880,7 +1874,6 @@ assert.equal(fresh.outcome,'reviewed'); assert.deepEqual(circles(fresh),[],'the 
         self.journey(r"""
 const circles=run=>run.trace.filter(r=>r.stage==='circles'&&r.outcome!=='ok').map(r=>r.outcome);
 const push=()=>{ git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD')); };
-copy(path.join(repoRoot,'dot_local/bin/executable_agent-check'),path.join(bin,'agent-check'));
 says=()=>({findings:[note(),note({breaks:'Another.'})]});
 await review();
 data.base=commit('main-moved',base,{unrelated:'from main\n'});
@@ -2875,6 +2868,57 @@ record.marks['1-astra-1'].reason=' ';
 same(open(record),['1-astra-1 is declined without a reason']);
 for(const [id,bad] of [['9-astra-1',mark('declined')],['1-astra-1',mark('ignored')],['1-astra-1',mark('declined',' ')],['1-astra-1',mark('follow-up','')]])
  assert.throws(()=>R.addMark(record,id,bad));
+""")
+
+    def test_circles_counts_stopping_findings_and_resets_after_clean_round(self):
+        self.check(r"""
+const mk = (rounds) => {
+  let rec = empty;
+  rounds.forEach((items, i) => {
+    const h = String.fromCharCode(97 + (i % 26));
+    rec = R.newRound(rec, at(h, items.intent ?? 'text'));
+    if (items.unchanged) {
+      rec = R.addReview(rec, i + 1, done(a, {kind: 'unchanged'}), []);
+    } else {
+      rec = R.addReview(rec, i + 1, done(a, {kind: i === 0 ? 'full' : 'fixes', fits: items.fits ?? true, fitsReason: items.fits === false ? 'mismatch' : 'yes'}), items.findings ?? []);
+    }
+  });
+  return rec;
+};
+const s = (n) => Array.from({length: n}, (_, i) => ({...risk, breaks: `serious ${i}`}));
+const small = (n) => Array.from({length: n}, (_, i) => ({...found, breaks: `small ${i}`}));
+const already = (n) => Array.from({length: n}, (_, i) => ({...risk, already: true, breaks: `old ${i}`}));
+// First round has nothing to compare.
+same(R.circles(mk([{findings: s(3)}]), 'text'), null);
+// Small and already-existing findings stop nothing: never churn even across 4 rounds.
+same(R.circles(mk([
+  {findings: [...s(5), ...small(2)]},
+  {findings: [...small(3), ...already(2)]},
+  {findings: [...small(6), ...already(3)]},
+  {findings: [...small(6), ...already(3)]},
+]), 'text')?.verdict, 'progress');
+// Clean 0-stopping round resets the episode: new edits after a clean merge/round do not stall against the old 0.
+const afterClean = mk([
+  {findings: s(10)}, {findings: s(2)}, {findings: s(6)}, {findings: s(6)},
+  {findings: s(5)}, {findings: s(3)}, {findings: s(1)}, {findings: small(3)}, {findings: s(2)},
+]);
+same(R.circles(afterClean, 'text')?.verdict, 'progress');
+// Two rounds in a row without fewer stopping findings flags churn with the current episode counts.
+const stalled = R.circles(mk([{findings: s(8)}, {findings: s(5)}, {findings: s(9)}, {findings: s(28)}]), 'text');
+same(stalled, {verdict: 'churn', reason: '2 rounds in a row without fewer stopping findings (8, 5, 9, 28)'});
+// Unchanged (clean main merge) rounds are skipped; a doubt about fit counts as a stopping finding.
+const withUnchanged = mk([{findings: s(3)}, {unchanged: true}, {findings: s(4)}, {findings: [], fits: false}]);
+same(R.circles(withUnchanged, 'text')?.verdict, 'progress');
+const fitStall = mk([{findings: s(2)}, {findings: [...s(1)], fits: false}, {findings: [...s(1)], fits: false}]);
+same(R.circles(fitStall, 'text')?.verdict, 'churn');
+// Replay of representative real Dec 22-25 stopping-finding shapes: false-alarm shapes stay progress, real stalls flag churn.
+const byCounts = (seq) => R.circles(mk(seq.map(n => ({findings: s(n)}))), 'text')?.verdict;
+for (const quiet of [[5, 0, 0], [8, 5, 5, 2], [11, 5, 6, 4, 2], [9, 2, 1], [10, 2, 6, 6, 5, 3, 1, 0, 2], [3, 0, 1, 1]]) {
+  same(byCounts(quiet), 'progress', `expected progress for ${quiet}`);
+}
+for (const spin of [[8, 5, 9, 28], [4, 5, 9], [11, 3, 3, 4], [9, 4, 2, 4, 8], [7, 8, 13], [5, 0, 5, 5, 7], [7, 4, 3, 6, 3], [10, 2, 6, 6]]) {
+  same(byCounts(spin), 'churn', `expected churn for ${spin}`);
+}
 """)
 
     def test_a_small_finding_stops_nothing_and_an_unknown_one_is_serious(self):

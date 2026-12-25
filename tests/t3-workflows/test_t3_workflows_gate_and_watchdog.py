@@ -76,20 +76,45 @@ runScenario(async () => {
 });
 """)
 
-    def test_a_review_going_in_circles_is_flagged_once(self):
+    def test_a_review_going_in_circles_is_flagged_once_per_episode_and_clears_on_progress(self):
         run_harness("watchdog-circles", WATCHDOG_SETUP + r"""
 reset();
 setSendMode('ok');
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
-const row = {ts:new Date().toISOString(), action:'review', stage:'circles', outcome:'churn', run:'r1', repo:'o/r', pr:7, round:3, reason:'the findings repeat'};
-writeJsonl(path.join(tmpState, 'coordinator/actions.jsonl'), [row, {...row, run:'r2', outcome:'progress'}, {...row, run:'r3', stage:'result'}, {...row, run:'r4', ts:new Date(Date.now()-86400000).toISOString()}]);
+const logFile = path.join(tmpState, 'coordinator/actions.jsonl');
+const now = Date.now();
+const row = (over = {}) => ({ts: new Date(now).toISOString(), action:'review', stage:'circles', outcome:'churn', run:'r1', repo:'o/r', pr:7, round:3, reason:'2 rounds in a row without fewer stopping findings (4, 5, 9)', ...over});
+// PR 7 churns; PR 8 churns and then recovers in the same scan window -> only PR 7 alerts.
+writeJsonl(logFile, [
+  row(),
+  row({pr:8, run:'r8a', round:3}),
+  row({pr:8, run:'r8b', round:4, outcome:'progress', reason:'no stopping findings'}),
+  row({run:'r3', stage:'result'}),
+  row({pr:9, run:'r4', ts:new Date(now - 86400000).toISOString()}),
+]);
 const {result} = await runAsync(WD, {});
-const line = 'going in circles: o/r#7, review round 3: the findings repeat';
-same(script.journal['scan-recent-logs'].stuck, [line], 'one line for the one fresh row');
+const line = 'going in circles: o/r#7, review round 3: 2 rounds in a row without fewer stopping findings (4, 5, 9)';
+same(script.journal['scan-recent-logs'].stuck, [line], 'one line for PR 7; recovered PR 8 and old PR 9 stay silent');
 same([result.outcome, asks.length, scans().pop().churnAlerts], ['told', 0, 1], 'no card');
 same(sends().filter(s => s.stdin.includes(line)).map(s => s.args[2]), ['coord-thread'], 'one message');
+// Another churn round for PR 7 in the same stall episode does not spam the Coordinator.
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r5', round:4, reason:'3 rounds in a row without fewer stopping findings (4, 5, 9, 9)'})) + '\n');
 await runAsync(WD, {});
-same([sends().filter(s => s.stdin.includes(line)).length, scans().pop().churnAlerts], [1, 0], 'not flagged again');
+same([sends().filter(s => s.stdin.includes('o/r#7')).length, scans().pop().churnAlerts], [1, 0], 'same stall episode is not flagged again');
+// A progress round clears the episode, so a later stall episode alerts once again.
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r6', round:5, ts:new Date(now + 1000).toISOString(), outcome:'progress', reason:'no stopping findings'})) + '\n');
+await runAsync(WD, {});
+same(scans().pop().churnAlerts, 0, 'progress clears without alerting');
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r7', round:8, ts:new Date(now + 2000).toISOString(), reason:'2 rounds in a row without fewer stopping findings (3, 3, 4)'})) + '\n');
+await runAsync(WD, {});
+same([sends().filter(s => s.stdin.includes('o/r#7')).length, scans().pop().churnAlerts], [2, 1], 'a new stall episode alerts once');
+// Even if progress and a new stall both occur between two scans, the new episode still alerts once.
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r8', round:9, ts:new Date(now + 3000).toISOString(), outcome:'progress', reason:'no stopping findings'})) + '\n');
+fs.appendFileSync(logFile, JSON.stringify(row({run:'r9', round:12, ts:new Date(now + 4000).toISOString(), reason:'2 rounds in a row without fewer stopping findings (2, 2, 3)'})) + '\n');
+await runAsync(WD, {});
+same([sends().filter(s => s.stdin.includes('o/r#7')).length, scans().pop().churnAlerts], [3, 1], 'same-window recovery then new stall alerts once');
+await runAsync(WD, {});
+same(scans().pop().churnAlerts, 0, 'and stays silent on the next scan');
 """ + WATCHDOG_END)
 
     def test_distinct_private_failure_details_are_two_logged_faults(self):

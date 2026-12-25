@@ -314,3 +314,23 @@ export function matchesExecution(model: string, executed: string): boolean {
   return !!executed && (model === executed ||
     (model.startsWith("gemini-") && model === executed.replace(/-(low|medium|high|xhigh)$/, "")));
 }
+
+// Whether a review and its rechecks are making progress or going in circles, judged on stopping findings
+// (`needsAnswer`: serious faults not already so before, doubts about fit, and owner-card findings) across read rounds
+// under the same approved request. A clean round (0 stopping findings) ends the prior repair cycle.
+export function circles(record: ReviewRecord, intent: string): { verdict: "progress" | "churn"; reason: string } | null {
+  const counts: number[] = [];
+  record.rounds.forEach((round, i) => {
+    if (round.intent !== intent || !round.reviewers.some(({ kind }) => kind !== "unchanged")) return;
+    counts.push(record.findings.filter(f => f.round === i + 1 && needsAnswer(f, record.marks[f.id])).length);
+  });
+  if (counts.length < 2) return null;
+  if (counts.at(-1) === 0) return { verdict: "progress", reason: "no stopping findings" };
+  const lastZero = counts.lastIndexOf(0);
+  const episode = lastZero >= 0 ? counts.slice(lastZero + 1) : counts;
+  const stalled = episode.length - 1 - episode.indexOf(Math.min(...episode));
+  if (stalled >= 2) {
+    return { verdict: "churn", reason: `${stalled} rounds in a row without fewer stopping findings (${episode.join(", ")})` };
+  }
+  return { verdict: "progress", reason: stalled === 0 && episode.length > 1 ? "fewer stopping findings than before" : "not stalled" };
+}

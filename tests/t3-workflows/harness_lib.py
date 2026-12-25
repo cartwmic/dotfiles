@@ -229,9 +229,9 @@ function makeT3Db(file, rows = {}) {
   const sql = ['BEGIN;'];
   const threadIds = new Set((rows.threads || []).map((t) => t.id));
   for (const t of rows.threads || []) sql.push(`INSERT INTO orchestration_v2_projection_threads (thread_id, title, updated_at, archived_at, deleted_at, payload_json, provider_instance_id) VALUES (${sqlq(t.id)}, ${sqlq(t.title || t.id)}, ${sqlq(minsAgo(t.ago ?? 1))}, ${sqlq(t.archived ? minsAgo(5) : null)}, ${sqlq(t.deleted ? minsAgo(5) : null)}, ${sqlq(JSON.stringify(t.payload || {}))}, ${sqlq(t.seat ?? null)});`);
-  for (const [i, r] of (rows.runs || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_runs VALUES (${sqlq(r.id)}, ${sqlq(r.thread)}, ${sqlq(r.status || 'running')}, ${sqlq(r.done ? minsAgo(1) : null)}, ${r.ordinal ?? i}, NULL);`);
-  // messages {id, thread, role, at (ms since epoch), createdBy, text, streaming, extra (payload fields)}; tasks {thread, enabled}
-  for (const m of rows.messages || []) sql.push(`INSERT INTO orchestration_v2_projection_messages VALUES (${sqlq(m.id)}, ${sqlq(m.thread)}, NULL, NULL, ${sqlq(m.role || 'assistant')}, ${m.streaming ? 1 : 0}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(JSON.stringify({ createdBy: m.createdBy ?? 'agent', text: m.text ?? 'a message', ...(m.extra || {}) }))});`);
+  for (const [i, r] of (rows.runs || []).entries()) sql.push(`INSERT INTO orchestration_v2_projection_runs VALUES (${sqlq(r.id)}, ${sqlq(r.thread)}, ${sqlq(r.status || 'running')}, ${sqlq(r.completedAt !== undefined ? r.completedAt : (r.done ? minsAgo(1) : null))}, ${r.ordinal ?? i}, NULL);`);
+  // messages {id, thread, runId, role, at (ms since epoch), createdBy, text, streaming, extra (payload fields)}; tasks {thread, enabled}
+  for (const m of rows.messages || []) sql.push(`INSERT INTO orchestration_v2_projection_messages VALUES (${sqlq(m.id)}, ${sqlq(m.thread)}, ${sqlq(m.runId ?? null)}, NULL, ${sqlq(m.role || 'assistant')}, ${m.streaming ? 1 : 0}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(new Date(m.at).toISOString())}, ${sqlq(JSON.stringify({ createdBy: m.createdBy ?? 'agent', text: m.text ?? 'a message', ...(m.extra || {}) }))});`);
   for (const [i, k] of (rows.tasks || []).entries()) sql.push(`INSERT INTO scheduled_tasks VALUES ('task${i}', ${sqlq(k.thread)}, ${k.enabled === false ? 0 : 1});`);
   // workflowRuns {input, ended}
   for (const [i, w] of (rows.workflowRuns || []).entries()) sql.push(`INSERT INTO workflow_runs VALUES ('wr${i}', ${sqlq(JSON.stringify(w.input))}, ${sqlq(w.ended ? minsAgo(1) : null)});`);
@@ -1914,13 +1914,13 @@ for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'ech
   process.env.WATCHDOG_T3_BIN = fakeBin('t3-hang', `case "$#:$1:$2:$3" in "3:workflow:list:--json") ${sig.call}; exec python3 -I -S -c 'import signal, sys; signal.signal(signal.SIGALRM, lambda *_: sys.exit(0)); signal.alarm(30); signal.pause()';; *) echo "t3-hang: only workflow list" >&2; exit 1;; esac`);
   const pending = runAsync(WD, {});
   await sig.running(pending);
-  same(timers.all.map((t) => t.ms), [5000], 'the watchdog gives `t3 workflow list` 5 s');
-  fireTimer(5000);
+  same(timers.all.map((t) => t.ms), [15000], 'the watchdog gives `t3 workflow list` 15 s');
+  fireTimer(15000);
   const hung = await pending; // settles only when the killed stand-in has gone
   sig.close();
   neverHealthy('t3 list timeout', hung);
   same(scans()[0].crashedRuns, 1, 't3 list timeout: crashedRuns');
-  if (!scans()[0].detail.includes('timed out after 5000 ms')) fail(`t3 list timeout: not named as a timeout: ${scans()[0].detail}`);
+  if (!scans()[0].detail.includes('timed out after 15000 ms')) fail(`t3 list timeout: not named as a timeout: ${scans()[0].detail}`);
 }
 // the real clock kills a hung command too (not a test of the watchdog's 5 s: a short timeout, and only a hang can pass it)
 {
@@ -2094,7 +2094,7 @@ same([scans().length, asks.length], [0, 0], 'a disabled watchdog scans and asks 
   process.env.WATCHDOG_T3_LIST_FILE = '';
   process.env.WATCHDOG_T3_BIN = fakeBin('t3-callback', `[ "$1" = workflow ] && [ "$2" = list ] && [ "$3" = --json ] || exit 9\ncat /dev/null\nexec ${callBack('/mcp')}`);
   const r = await runAsync(WD, {});
-  same(timers.all.map((t) => t.ms), [5000], 'the watchdog gives `t3 workflow list` 5 s');
+  same(timers.all.map((t) => t.ms), [15000], 'the watchdog gives `t3 workflow list` 15 s');
   same(timers.all.filter((t) => !t.cleared && !t.fired).length, 0, 'a command that answered leaves no timer armed');
   server.close();
   same(hits, 1, 'the stand-in t3 reached the server while the watchdog waited on it');

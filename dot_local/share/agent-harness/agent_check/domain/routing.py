@@ -23,24 +23,23 @@ from agent_check.domain.models import (
 
 
 SCHEMA_VERSION = 1
-ROLES: Tuple[str, ...] = ("stop", "churn", "triage", "intent", "claim-check")
-# A config may leave these out, and gets the built-in one: `churn` came later, and nothing uses `triage` since 2026-12-24. The previous version refuses a config without `triage`,
+ROLES: Tuple[str, ...] = ("stop", "triage", "intent", "claim-check")
+# A config may leave `triage` out, and gets the built-in one: nothing uses `triage` since 2026-12-24. The previous version refuses a config without `triage`,
 # which stops every check, so the seed, the defaults and `prepare-rollback` keep it until no computer runs that version.
-OPTIONAL_ROLES = frozenset({"churn", "triage"})
-# Create-only configs keep this role of a deleted command; it is skipped. The seed keeps it too: a version from before 2026-12-24 refuses a config without it.
-RETIRED_ROLES = frozenset({"quiet"})
-SERIAL_ROLLBACK_ROLES: Tuple[str, ...] = ("stop", "churn", "triage")
+OPTIONAL_ROLES = frozenset({"triage"})
+# Create-only configs keep roles of deleted commands (`quiet` 2026-12-24, `churn` 2026-12-25); they are skipped. The seed keeps them too so older versions still read the file.
+RETIRED_ROLES = frozenset({"quiet", "churn"})
+SERIAL_ROLLBACK_ROLES: Tuple[str, ...] = ("stop", "triage")
 VALID_STATUSES: Tuple[str, ...] = ("active", "disabled")
 MAX_BATCH_LIMIT = 16
 
 REQUIRED_QUESTION_IDS: Dict[str, Tuple[str, ...]] = {
     "stop": tuple(STOP_RULES),
-    "churn": ("repeat", "oscillate"),
     "triage": ("critical", "real", "model", "checks"),
     "intent": ("delivered", "plan", "requirement"),
     "claim-check": ("claim-check",),
 }
-RETIRED_QUESTION_IDS = {"stop": {"unlinked-report", "unvouched-artifact"}, "churn": {"fewer"}}
+RETIRED_QUESTION_IDS = {"stop": {"unlinked-report", "unvouched-artifact"}}
 
 
 @dataclass(frozen=True)
@@ -293,14 +292,6 @@ def default_routing_config() -> RoutingConfig:
                 "the reply states a quantitative count, saving, or metric without showing its source data, formula, or assumptions",
                 "every quantitative figure shows its source, formula, or assumptions, or no unsupported metric is stated"),
         }),
-        role("churn", 2, {
-            "repeat": question("Do the findings of the CURRENT round substantially repeat the findings of an earlier round?",
-                "the current round's findings substantially repeat findings already raised in an earlier round",
-                "the current round's findings are new or distinct rather than repeating earlier findings"),
-            "oscillate": question("Does the diff of the CURRENT round reverse or undo a change made in an earlier round?",
-                "the current round's diff reverses or undoes a change made in an earlier round",
-                "the current round's diff moves forward without reverting or undoing an earlier round's change"),
-        }),
         role("triage", 4, {
             "critical": question(TRIAGE_Q_CRITICAL,
                 "the watchdog signals show an active fault breaking agent work that requires immediate action",
@@ -384,7 +375,7 @@ def routing_config_to_dict(config: RoutingConfig) -> Dict[str, object]:
 
 
 def with_serial_rollback_limits(config: RoutingConfig) -> RoutingConfig:
-    """Return a validated copy with only stop/churn/triage batch_limit set to 1."""
+    """Return a validated copy with only stop/triage batch_limit set to 1."""
     raw = routing_config_to_dict(config)
     roles = raw["roles"]
     assert isinstance(roles, dict)

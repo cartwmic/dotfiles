@@ -179,6 +179,42 @@ chats.one.turns.push('Go on.');
 same(await who(2010), ['one'], 'a new message starts afresh');
 """)
 
+    def test_idle_compaction_does_not_delay_or_restart_lead_reminder(self):
+        scenario("lead-idle-compaction", r"""
+await begin();
+const makeCompactDb = (compactAt, extraTurns = []) => {
+  const rows = {threads: [{id: 'one', title: 'Title one'}], runs: [], messages: []};
+  rows.messages.push({id: 'm0', thread: 'one', runId: 'r0', role: 'user', at: T0 - 5 * MIN, text: LEAD});
+  rows.runs.push({id: 'r0', thread: 'one', ordinal: 1, status: 'completed', completedAt: at(-1)});
+  extraTurns.forEach(([text, m], i) => {
+    rows.messages.push({id: `mx${i}`, thread: 'one', runId: `rx${i}`, role: 'user', at: T0 + m * MIN, text});
+    rows.runs.push({id: `rx${i}`, thread: 'one', ordinal: 2 + i, status: 'completed', completedAt: at(m + 1)});
+  });
+  if (compactAt !== null) {
+    rows.messages.push({id: 'mc', thread: 'one', runId: 'rc', role: 'user', at: T0 + compactAt * MIN, text: '/compact', extra: {idleCompaction: 'beforeCacheExpires'}});
+    rows.runs.push({id: 'rc', thread: 'one', ordinal: 99, status: 'completed', completedAt: at(compactAt + 1)});
+  }
+  makeT3Db(t3DbFile, rows);
+};
+const scanAt = async (m) => {
+  process.env.WATCHDOG_NOW = String(T0 + m * MIN);
+  const before = sends().length;
+  await runAsync(WD, {});
+  return sends().slice(before).map((s) => [s.args[2], s.stdin]);
+};
+// T3 compacts the idle lead at minute 40: first reminder still fires at minute 45 (not delayed to 85).
+makeCompactDb(40);
+same((await scanAt(43)).map(([t]) => t), [], '44 min after real end');
+const rem = await scanAt(45);
+same(rem.map(([t]) => t), ['one'], 'compaction at 40 min did not delay reminder at 45 min');
+// Coordinator is told at minute 95; a later idle compaction at minute 150 must not restart the wait.
+makeCompactDb(null, [[rem[0][1], 45]]);
+const escalated = await scanAt(95);
+same(escalated.map(([t]) => t), ['coord-thread'], 'coordinator told once');
+makeCompactDb(150, [[rem[0][1], 45]]);
+for (const m of [200, 300, 500]) same((await scanAt(m)).map(([t]) => t), [], `no restart after compaction at ${m}`);
+""")
+
     def test_the_row_that_the_coordinator_was_told_is_written_only_when_the_line_arrived(self):
         scenario("lead-unsent", r"""
 await begin();

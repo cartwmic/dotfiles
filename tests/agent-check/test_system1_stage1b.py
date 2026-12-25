@@ -45,18 +45,18 @@ SEED_ROUTING = REPO / "dot_config/private_agent-harness/create_system1-routing.j
 class Stage1bPureTests(unittest.TestCase):
     """Zero-mock, zero-I/O pure unit tests for Stage 1b domain and orchestration logic."""
 
-    def test_only_churn_and_the_unused_triage_role_may_be_missing_and_then_they_are_the_built_in_ones(self):
+    def test_only_the_unused_triage_role_may_be_missing_and_retired_roles_are_ignored(self):
         config = default_routing_config()
         raw = routing_config_to_dict(config)
         self.assertEqual(parse_routing_config(raw), config)
-        churn = raw["roles"].pop("churn")
-        self.assertEqual(parse_routing_config(raw), config)
+        self.assertNotIn("churn", raw["roles"])
         del raw["roles"]["triage"]
         self.assertEqual(parse_routing_config(raw), config)
-        # Files from before the check was retired still ask a third question.
-        raw["roles"]["churn"] = {**churn, "status": "disabled", "questions": {**churn["questions"], "fewer": churn["questions"]["repeat"]}}
-        self.assertEqual(parse_routing_config(raw).role("churn").status, "disabled")
-        for bad in ({**raw["roles"], "unknown": churn}, {k: v for k, v in raw["roles"].items() if k != "intent"}):
+        # Files from before quiet/churn were retired still carry them; both are ignored cleanly.
+        raw["roles"]["churn"] = {"status": "disabled", "questions": {"repeat": {}, "fewer": {}}}
+        raw["roles"]["quiet"] = {"status": "active", "questions": {"done": {}}}
+        self.assertEqual(parse_routing_config(raw), config)
+        for bad in ({**raw["roles"], "unknown": raw["roles"]["intent"]}, {k: v for k, v in raw["roles"].items() if k != "intent"}):
             with self.assertRaises(ValueError):
                 parse_routing_config({**raw, "roles": bad})
 
@@ -651,7 +651,7 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         msg.write_text("Clean reply.")
         self.assertTrue(previous_version_reads(SEED_ROUTING))
         seed = json.loads(SEED_ROUTING.read_text(encoding="utf-8"))
-        without = {**seed, "roles": {name: role for name, role in seed["roles"].items() if name not in ("triage", "quiet")}}
+        without = {**seed, "roles": {name: role for name, role in seed["roles"].items() if name not in ("triage", "quiet", "churn")}}
         for what, config in (("with the roles", seed), ("without them", without), ("no file", None)):
             home = self.root / what
             live = home / ".config/agent-harness/system1-routing.json"

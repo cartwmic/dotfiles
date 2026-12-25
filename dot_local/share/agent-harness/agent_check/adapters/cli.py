@@ -46,7 +46,6 @@ from agent_check.usecases.engine import (
     run_claim_check,
 )
 from agent_check.usecases.utility_sample import WINDOW_DAYS, sample_rule
-from agent_check.usecases.churn import parse_churn_input, run_churn
 
 
 def _utc_now() -> str:
@@ -114,7 +113,7 @@ def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent-check",
-        description="System One OpenRouter decision-model checks (stop, intent, claim-check, churn, mode, bench, utility-sample, prepare-rollback).",
+        description="System One OpenRouter decision-model checks (stop, intent, claim-check, mode, bench, utility-sample, prepare-rollback).",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -157,10 +156,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     pragmatism = sub.add_parser("pragmatism", help="Check intent against a cumulative diff summary on stdin. Prints clear or reassess.")
     pragmatism.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g}).")
-
-    p_churn = sub.add_parser("churn", help="Say whether a review and its rechecks make progress or go round in circles (JSON on stdin); prints JSON.")
-    p_churn.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
-    p_churn.add_argument("--timeout", type=float, default=None, help=f"HTTP timeout seconds (default {DEFAULT_TIMEOUT_S:g} from routing).")
 
     p_bench = sub.add_parser("bench", help="Evaluate a rule against a >=40y/40n gold set (>=90%% precision and >=90%% recall).")
     p_bench.add_argument("--rule", required=True, help="Rule name to benchmark.")
@@ -299,25 +294,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.cmd == "utility-sample":
             judge = OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw)
             return _sample_utility(log.action_log, judge, args.model)
-
-        if args.cmd == "churn":
-            try:
-                rounds = parse_churn_input(json.loads(sys.stdin.read()))
-            except json.JSONDecodeError:
-                raise ValueError("churn: stdin is not JSON") from None  # never echo the input
-            result = run_churn(
-                rounds=rounds,
-                model=args.model,
-                session=session,
-                get_classifier=lambda: OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw),
-                log=log,
-                now_utc=_utc_now,
-                now_ms=_ms_now,
-                new_id=_new_id,
-                route=route,
-            )
-            print(json.dumps({"verdict": result.verdict, "summary": result.summary}))
-            return 0
 
         if args.cmd == "pragmatism":
             classifier = OpenRouterDecisionAdapter(timeout_s=_resolve_timeout(args.timeout, int(DEFAULT_TIMEOUT_S * 1000)))
