@@ -805,7 +805,7 @@ data.breaks=[f(8),f(11)]; await merges([7,10],[8,11],red);
     def test_a_clean_four_pr_batch_merges_together(self):
         self.journey(self.PLAIN + self.BATCH_MERGE + r"""
 all=[7,8,10,11]; add(11);
-delete data.breaks; await merges(all,[],'');
+await merges(all,[],'');
 """)
 
     def test_cancelled_only_batch_failure_blames_nobody(self):

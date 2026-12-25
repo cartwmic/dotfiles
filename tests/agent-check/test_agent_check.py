@@ -29,7 +29,6 @@ class _StubHandler(BaseHTTPRequestHandler):
     behavior = "ok"
     requests_seen = []
     on_request = None
-    hold_event = None
 
     def log_message(self, format, *args):  # noqa: A002
         pass
@@ -52,6 +51,8 @@ class _StubHandler(BaseHTTPRequestHandler):
             ).encode("utf-8")
 
         pass_body = make_resp(0.05)
+        if type(self).on_request is not None:
+            type(self).on_request()
         if mode == "http400":
             self.send_response(400)
             self.end_headers()
@@ -68,16 +69,6 @@ class _StubHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "500")
             self.end_headers()
             self.wfile.write(b'{"answers"')
-            return
-        if mode == "hold_after_first":
-            if nth == 1:
-                if type(self).on_request is not None:
-                    type(self).on_request()
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(pass_body)
-            elif type(self).hold_event is not None:
-                type(self).hold_event.wait(timeout=10.0)
             return
         if mode == "always_slow" or (mode == "hang_once" and nth == 1):
             # Answers `pass`, but only after a delay the client's --timeout is shorter than.
@@ -185,7 +176,6 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         _StubHandler.behavior = "ok"
         _StubHandler.requests_seen = []
         _StubHandler.on_request = None
-        _StubHandler.hold_event = None
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         routing_file = self.root / "system1-routing.json"
@@ -961,25 +951,42 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertIn(cause, row["error"])
 
     def test_retry_deadline_clamps_the_attempt_so_the_run_ends_inside_it(self):
-        # With batch_limit=1, rule 1 advances the clock by 1.0 s of a 1.2 s deadline, leaving 0.2 s for rule 2 (< --timeout 10 and <= 0.5 s retry floor).
+        # With batch_limit=1 and --timeout 1 --deadline 1.2, rule 1 spends 1.16 s of fake time so rule 2 stops inside the deadline without a second call.
         routing_file = Path(self.env["AGENT_CHECK_ROUTING_FILE"])
         cfg = json.loads(routing_file.read_text(encoding="utf-8"))
         cfg["roles"]["stop"]["batch_limit"] = 1
         routing_file.write_text(json.dumps(cfg), encoding="utf-8")
         now = [100.0]
-        hold = threading.Event()
-        _StubHandler.behavior = "hold_after_first"
-        _StubHandler.on_request = lambda: now.__setitem__(0, now[0] + 1.0)
-        _StubHandler.hold_event = hold
-        try:
-            r = self._run_with_clock("stop", "--message-file", str(self._clean_message()), "--timeout", "10", "--deadline", "1.2", clock=lambda: now[0])
-        finally:
-            hold.set()
+        _StubHandler.behavior = "ok"
+        _StubHandler.on_request = lambda: now.__setitem__(0, now[0] + 1.16)
+        r = self._run_with_clock("stop", "--message-file", str(self._clean_message()), "--timeout", "1", "--deadline", "1.2", clock=lambda: now[0])
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = self._stop_rows()
         self.assertEqual([row["outcome"] for row in rows], ["pass", "error-let-through"])
-        self.assertEqual(len(_StubHandler.requests_seen), 2)
-        self.assertIn("timed out", rows[1]["error"].lower())
+        self.assertEqual(len(_StubHandler.requests_seen), 1)
+        self.assertIn("deadline exhausted", rows[1]["error"])
+
+        # Also prove RetryingClassifier clamps the per-attempt timeout passed to OpenRouterDecisionAdapter._post over loopback HTTP without sleeping.
+        _StubHandler.on_request = None
+        sys.path.insert(0, str(PKG.parent))
+        try:
+            from agent_check.adapters.openrouter import DEFAULT_DEADLINE_S, STOP_TIMEOUT_S, OpenRouterDecisionAdapter, RetryingClassifier
+
+            now[0] = 100.0
+            adapter = OpenRouterDecisionAdapter(
+                api_key=self.env["OPENROUTER_API_KEY"],
+                api_base=self.env["OPENROUTER_API_BASE"],
+                timeout_s=STOP_TIMEOUT_S,
+                allow_loopback=True,
+            )
+            rc = RetryingClassifier(adapter, timeout_s=STOP_TIMEOUT_S, deadline_s=DEFAULT_DEADLINE_S, started_at=100.0, clock=lambda: now[0])
+            rc.classify(cfg["roles"]["stop"]["model"], "q", "clean text")
+            self.assertAlmostEqual(adapter.last_timeout_s, STOP_TIMEOUT_S, places=6)
+            now[0] = 100.0 + (DEFAULT_DEADLINE_S - 5.0)
+            rc.classify(cfg["roles"]["stop"]["model"], "q", "clean text")
+            self.assertAlmostEqual(adapter.last_timeout_s, 5.0, places=6)
+        finally:
+            sys.path.pop(0)
 
     def test_retry_a_server_that_always_answers_late_gives_one_error_row_and_stops_the_run(self):
         _StubHandler.behavior = "always_slow"
@@ -992,7 +999,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
     def test_retry_the_key_lookup_counts_against_the_deadline(self):
         marker = self.root / "key_looked_up"
         op_stub = self.root / "slow_op.sh"
-        op_stub.write_text(f"#!/bin/sh\ntouch '{marker}'\necho sk-or-v1-test-from-slow-stub\n", encoding="utf-8")
+        op_stub.write_text(f"#!/bin/sh\n: > '{marker}'\necho sk-or-v1-test-from-slow-stub\n", encoding="utf-8")
         op_stub.chmod(0o755)
         env = {**self.env, "OPENROUTER_API_KEY": "", "AGENT_CHECK_OP_HELPER": str(op_stub)}
         _StubHandler.behavior = "ok"  # if the key lookup were not counted, the request would pass

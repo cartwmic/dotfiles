@@ -550,8 +550,8 @@ class _Program:
         if m and m.group(1) and not m.group(2):
             k = int(m.group(1)) - first
             return (self.argv[k] if 0 <= k < len(self.argv) else None), j + 3
-        while m and j < len(self.tokens) and self.at(j) != "]":
-            j += 1
+        if m:
+            j = self.closer[j]
         return tuple(v for values in self.argv for v in values)[:MOST] or None, j + bool(m)
 
     def after(self, values, i, deep):
@@ -651,7 +651,15 @@ class _Program:
 
     def forget(self, i, stop):
         """The names from i up to the mark stop hold something unknown (the parameters of a function)."""
-        while i < len(self.tokens) and self.at(i) not in stop:
+        if not self.held:
+            return i
+        limit = len(self.tokens)
+        if stop == ")":
+            open_at = i if self.at(i) == "(" else (i + 1 if self.kind(i) == "name" and self.at(i + 1) == "(" else -1)
+            if open_at < 0:
+                return i
+            limit = self.closer[open_at]
+        while i < limit and self.held and self.at(i) not in stop and self.at(i) not in ("def", "function", "lambda"):
             if self.kind(i) == "name":
                 self.held.pop(self.at(i).lstrip("$@"), None)
             i += 1

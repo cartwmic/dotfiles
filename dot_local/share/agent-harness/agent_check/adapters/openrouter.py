@@ -348,6 +348,7 @@ class OpenRouterDecisionAdapter:
         self._allow_loopback = allow_loopback
         self.timeout_s = timeout_s
         self.last_attempts = 0
+        self.last_timeout_s: Optional[float] = None
         self._opener: Optional[urllib.request.OpenerDirector] = None
         self._model_limits = dict(model_limits) if model_limits is not None else dict(MODEL_LIMITS)
         if api_key is None:
@@ -422,9 +423,11 @@ class OpenRouterDecisionAdapter:
         if self._opener is None:
             # One per adapter: build_opener loads the CA certificates (about 60 ms of CPU), and `bench` sends one request per gold row.
             self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        effective_timeout = self.timeout_s if timeout_s is None else timeout_s
+        self.last_timeout_s = effective_timeout
         self.last_attempts = 1
         try:
-            with self._opener.open(req, timeout=self.timeout_s if timeout_s is None else timeout_s) as resp:
+            with self._opener.open(req, timeout=effective_timeout) as resp:
                 raw = resp.read().decode("utf-8")
         except ResponseValidationError:
             raise
