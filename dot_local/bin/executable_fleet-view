@@ -24,10 +24,9 @@ The rules of the text
   - Everything else is counted in "Not shown", which is the sum of the lines under it on screen two.
   - A source that cannot be read is named, and what depends on it says "not known" or "at least N", never 0.
 
---catch-up assumes that the owner has read nothing since their last message before the one that asks. It prints every open question in full,
-direct questions from the owner over the last 24 hours not yet reacted to (with their answers and any later owner words), what was said in the
-chat since that message (it and the answers, not what other agents wrote there), and what was merged since then. The owner's messages are those
-typed in T3 and those of the sign-in in ~/.config/agent-harness/owner-sign-in.
+--catch-up assumes that the owner has read nothing since their last message before the one that asks. It prints every open question in full, what
+was said in the chat since that message (it and the answers, not what other agents wrote there), and what was merged since then. The owner's
+messages are those typed in T3 and those of the sign-in in ~/.config/agent-harness/owner-sign-in.
 
 Each screen one, and each --catch-up, is saved before it is printed, for the thread that asked (T3CODE_THREAD_ID, else `cli`). --more and --item
 read only that file, so a number always means the list that was shown. If it cannot be saved, nothing is printed.
@@ -42,8 +41,7 @@ Log: one JSON line per call in agent-ops/fleet.jsonl, never with a title or a me
 source failed, `failed`, `usage-error`), duration_ms, and errors {source: why}.
   check-in       lines, needs, needs_no_recommendation, needs_no_plain, new, stuck, next, finished, finished_no_line, left_out, left_out_no_plain,
                  groups {key: count}, leads_outside_hq, db_ms
-  catch-up       needs, needs_no_recommendation, said (messages), merged, chars, hours (since the owner's last message; null when there is none),
-                 questions, questions_unanswered, questions_dropped_quote, questions_dropped_card, db_ms
+  catch-up       needs, needs_no_recommendation, said (messages), merged, chars, hours (since the owner's last message; null when there is none), db_ms
   more           check_in (the id of the check-in it belongs to), name (null for screen two itself)
   item           check_in, item (the run of the question that the number meant)
   gate-measures  the gate_* counts below
@@ -814,29 +812,6 @@ def catch_up_lines(needs, needs_count, talk, merged, now):
     out += ["", "# Waits for the owner: %s" % needs_count]
     for need in needs:
         out += [""] + need_lines(need, now)
-    questions = talk.get("questions") or []
-    if questions:
-        out += ["", "# Direct questions from the owner not yet reacted to",
-                "Repeat each answer in full, understandable without context, leaving one out only when the owner's later words clearly react to it. If a question was about a waiting item above, put its answer with that item before the choice."]
-        question_keys = {(q["at"], q["text"]) for q in questions}
-        seen_after = set()
-        for idx, item in enumerate(questions):
-            out += ["", "Asked, %s:" % clock(item["at"])] + [("> " + line).rstrip() for line in item["text"].splitlines()]
-            if item["answers"] or item.get("later_answers"):
-                for ans in item["answers"]:
-                    out += ["", "Answered, %s:" % clock(ans["at"])] + [("> " + line).rstrip() for line in ans["text"].splitlines()]
-                for lat in item.get("later_answers") or []:
-                    out += ["", "Later reply, %s:" % clock(lat["at"])] + [("> " + line).rstrip() for line in lat["text"].splitlines()]
-            else:
-                out += ["", "Not answered yet."]
-            next_at = questions[idx + 1]["at"] if idx + 1 < len(questions) else None
-            for later in item.get("after") or []:
-                if next_at is not None and later["at"] >= next_at:
-                    break
-                key = (later["at"], later["text"])
-                if key not in question_keys and key not in seen_after:
-                    seen_after.add(key)
-                    out += ["", "Owner wrote after this, %s:" % clock(later["at"])] + [("> " + line).rstrip() for line in later["text"].splitlines()]
     out += ["", "# Said in this chat since then"]
     for message in talk["said"]:
         out += ["", "%s, %s:" % ("The owner" if message["owner"] else "You", clock(message["at"]))] + [("> " + line).rstrip() for line in message["text"].splitlines()]
@@ -1251,7 +1226,7 @@ def check_in(now, row):
 
 
 def catch_up(now, row):
-    thread, talk, talk_error = asking_thread(), {"since": None, "said": [], "questions": []}, None
+    thread, talk, talk_error = asking_thread(), {"since": None, "said": []}, None
     if thread == "cli":
         raise Failure("--catch-up reads the chat that asked: run it there (T3CODE_THREAD_ID names no thread)")
     try:
@@ -1260,12 +1235,8 @@ def catch_up(now, row):
         talk_error = "statev2.sqlite: %s" % one_line(error, 200)
     cutoff = last_day(now)[0]
     data = gather(now, talk["since"])
-    dropped_card = 0
     if talk_error:
         data["errors"]["talk"] = talk_error
-    else:
-        kept_questions, dropped_card = fs.filter_answered_questions(talk.get("questions"), data["db"]["decisions_ended"])
-        talk = dict(talk, questions=kept_questions)
     merged = merged_lines(data["merged"], talk["since"] or cutoff)
     merged_text = ["Not known."] if "merged" in data["errors"] else merged or ["Nothing."]
     # What --more says afterwards is about the last day, like after every check-in.
@@ -1275,18 +1246,11 @@ def catch_up(now, row):
     save_shot({"utc": fs.utc_stamp(now), "id": row["id"], "shown": len(needs), "needs": needs,
                "groups": hidden_groups(view, dict.fromkeys(view["parts"], 0)), "unread": unread_line(view)})
     print_lines(lines)
-    q_list = talk.get("questions") or []
-    q_stats = talk.get("question_stats") or {}
     row.update(
         outcome="partial" if data["errors"] else "ok", needs=None if number_text(view, "needs", 0) == UNKNOWN else len(needs),
         needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
         merged=None if "merged" in data["errors"] else len(merged), chars=len(markdown(lines)),
-        hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None,
-        questions=None if talk_error else len(q_list),
-        questions_unanswered=None if talk_error else sum(1 for q in q_list if not q.get("answers") and not q.get("later_answers")),
-        questions_dropped_quote=None if talk_error else q_stats.get("dropped_quote", 0),
-        questions_dropped_card=None if talk_error else dropped_card,
-        db_ms=data["db"]["elapsed_ms"], errors=data["errors"])
+        hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=data["errors"])
     return 0
 
 

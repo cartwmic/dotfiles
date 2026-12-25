@@ -19,7 +19,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-from sqlite_fixture import add_message, add_step, add_thread, add_workflow, make_db
+from sqlite_fixture import add_message, add_thread, add_workflow, make_db
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
@@ -825,139 +825,21 @@ The owner, 8 December 19:59:
         self.say("19:59", "catch me up", "owner")
         self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.material())
 
-    def test_unreacted_direct_question_survives_going_to_bed_and_repeated_catchups_until_reaction(self):
+    def test_consecutive_owner_messages_within_fifteen_minutes_stay_together_in_since(self):
+        add_message(self.con, "thread-main", "m-0740", "user", "2026-12-25T07:40:00.000Z", "Earlier unrelated note", "user")
         add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z",
-                    "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=10.+TextFold%2C+which+folds+long+texts.&start=0&end=39&prefix=a&suffix=b) what it's this?", "user", run_id="r-3514")
-        add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user", run_id="r-3515")
+                    "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=10.+TextFold%2C+which+folds+long+texts.&start=0&end=39&prefix=a&suffix=b) what it's this?", "user")
+        add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
         add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z",
-                    "TextFold is a free tool from your reading list. Advice: skip it.", "agent", run_id="r-3514")
-        add_message(self.con, "thread-main", "m-160148", "assistant", "2026-12-25T16:01:48.673Z",
-                    "Good morning. TextFold needs your choice.", "agent", run_id="r-3530")
-        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user", run_id="r-3531")
-
-        first = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
-        self.assertIn("25 December 08:05", first)
-        self.assertIn("# Direct questions from the owner not yet reacted to", first)
-        self.assertIn("> “10. TextFold, which folds long texts.” what it's this?", first)
-        self.assertIn("> TextFold is a free tool from your reading list. Advice: skip it.", first)
-        unreacted = first.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
-        self.assertNotIn("Good morning. TextFold needs your choice.", unreacted)
-
-        add_message(self.con, "thread-main", "m-164521", "assistant", "2026-12-25T16:45:21.727Z",
-                    "Twelve questions need yes to all, and TextFold needs your choice.", "agent", run_id="r-3531")
-        add_message(self.con, "thread-main", "m-173000", "user", "2026-12-25T17:30:00.000Z", "catch me up", "user", run_id="r-3532")
-        second = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T17:30:10Z")
-        unreacted2 = second.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
-        self.assertIn("what it's this?", unreacted2)
-        self.assertIn("TextFold is a free tool from your reading list.", unreacted2)
-
-        add_message(self.con, "thread-main", "m-181707", "user", "2026-12-25T18:17:07.864Z",
-                    "[Assistant quote](t3-citation://v1/e/t/m-164521?text=Block+private+links%3F&start=0&end=20&prefix=a&suffix=b) yes block\n"
-                    "yes unless commented on above\nit has a climate button", "user", run_id="r-3533")
-        add_message(self.con, "thread-main", "m-190000", "user", "2026-12-25T19:00:00.000Z", "catch me up", "user", run_id="r-3534")
-        third = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T19:00:10Z")
-        unreacted3 = third.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
-        self.assertIn("what it's this?", unreacted3)
-        self.assertIn("TextFold is a free tool from your reading list.", unreacted3)
-        self.assertIn("going to bed", unreacted3)
-        self.assertIn("Owner wrote after this, 25 December 18:17:", unreacted3)
-        self.assertIn("yes unless commented on above", unreacted3)
-
-        add_message(self.con, "thread-main", "m-190500", "user", "2026-12-25T19:05:00.000Z",
-                    "[Assistant quote](t3-citation://v1/e/t/m-080808?text=Advice%3A+skip+it.&start=0&end=16&prefix=a&suffix=b) ok skip", "user", run_id="r-3535")
-        add_message(self.con, "thread-main", "m-191000", "user", "2026-12-25T19:10:00.000Z", "catch me up", "user", run_id="r-3536")
-        fourth = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T19:10:10Z")
-        self.assertNotIn("# Direct questions from the owner not yet reacted to", fourth)
-        last_log = json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual((last_log["questions"], last_log["questions_unanswered"], last_log["questions_dropped_quote"], last_log["questions_dropped_card"]),
-                         (0, 0, 1, 0))
-
-    def test_direct_question_auto_drops_only_for_matching_card_answered_after_question(self):
-        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z",
-                    "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=Install+TextFold+for+papers%3F&start=0&end=28&prefix=a&suffix=b)\nwhat it's this?",
-                    "user", run_id="r-1")
-        add_message(self.con, "thread-main", "m-080600", "user", "2026-12-25T08:06:00.000Z",
-                    "Where did TextFold come from?", "user", run_id="r-2")
-        add_message(self.con, "thread-main", "m-080630", "user", "2026-12-25T08:06:30.000Z",
-                    "Approve this intent? Does it touch work?", "user", run_id="r-2b")
-        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z",
-                    "TextFold is a free tool from your reading list. Advice: skip it.", "agent", run_id="r-1")
-        add_message(self.con, "thread-main", "m-080900", "assistant", "2026-12-25T08:09:00.000Z",
-                    "You saved it from a blog post.", "agent", run_id="r-2")
-        add_workflow(self.con, "run-tf", "decision", "decision textfold-20261225-1", "completed",
-                     "2026-12-25T07:00:00.000Z", ended_at="2026-12-25T18:20:05.000Z",
-                     asked={"key": "textfold-20261225-1", "decision": "Install TextFold for papers?", "recommendation": "Skip."},
-                     result={"outcome": "answered", "key": "textfold-20261225-1", "choice": "skip"})
-        add_workflow(self.con, "run-intent", "decision", "decision land-intent", "completed",
-                     "2026-12-25T07:00:00.000Z", ended_at="2026-12-25T18:20:05.000Z",
-                     asked={"key": "land-intent-" + SHA_A, "decision": "Approve this intent? Other change.", "recommendation": "Yes."},
-                     result={"outcome": "answered", "key": "land-intent-" + SHA_A, "choice": "approve"})
-        add_step(self.con, "run-tf", "decision", "ask", "2026-12-25T18:20:00.000Z")
-        add_message(self.con, "thread-main", "m-182002", "user", "2026-12-25T18:20:02.000Z",
-                    "Install TextFold for papers? Wait, did that really skip it?", "user", run_id="r-3")
-        add_message(self.con, "thread-main", "m-190000", "user", "2026-12-25T19:00:00.000Z", "catch me up", "user", run_id="r-4")
-        text = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T19:00:10Z")
-        unreacted = text.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
-        self.assertNotIn("what it's this?", unreacted)
-        self.assertIn("Where did TextFold come from?", unreacted)
-        self.assertIn("Approve this intent? Does it touch work?", unreacted)
-        self.assertIn("Wait, did that really skip it?", unreacted)
-        last_log = json.loads(self.log.read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual((last_log["questions"], last_log["questions_unanswered"], last_log["questions_dropped_card"]), (3, 2, 1))
-
-    def test_partial_quote_of_multi_topic_or_multi_question_or_progress_reply_keeps_exchange(self):
-        add_message(self.con, "thread-main", "m-q", "user", "2026-12-25T08:05:44.000Z",
-                    "Will the camera run cooler? Is moving it planned?", "user", run_id="r-multi")
-        add_message(self.con, "thread-main", "m-ans", "assistant", "2026-12-25T08:08:08.000Z",
-                    "The camera runs cooler with higher fans.\n\nMoving it is not planned.", "agent", run_id="r-multi")
-        add_message(self.con, "thread-main", "m-react", "user", "2026-12-25T09:00:00.000Z",
-                    "[Assistant quote](t3-citation://v1/e/t/m-ans?text=Moving+it+is+not+planned.&start=0&end=25&prefix=a&suffix=b) ok",
-                    "user", run_id="r-react")
-        add_message(self.con, "thread-main", "m-prog-q", "user", "2026-12-25T09:10:00.000Z",
-                    "Does the test pass?", "user", run_id="r-prog")
-        add_message(self.con, "thread-main", "m-prog-1", "assistant", "2026-12-25T09:10:15.000Z",
-                    "I am testing it now.", "agent", run_id="r-prog")
-        add_message(self.con, "thread-main", "m-prog-react", "user", "2026-12-25T09:10:30.000Z",
-                    "[Assistant quote](t3-citation://v1/e/t/m-prog-1?text=I+am+testing+it+now.&start=0&end=20&prefix=a&suffix=b) thanks",
-                    "user", run_id="r-prog-react")
-        add_message(self.con, "thread-main", "m-prog-2", "assistant", "2026-12-25T09:11:00.000Z",
-                    "Yes, all tests passed.", "agent", run_id="r-prog")
-        add_message(self.con, "thread-main", "m-cu", "user", "2026-12-25T10:00:00.000Z", "catch me up", "user", run_id="r-cu")
-        text = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T10:00:10Z")
-        unreacted = text.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
-        self.assertIn("Will the camera run cooler? Is moving it planned?", unreacted)
-        self.assertIn("Does the test pass?", unreacted)
-        self.assertIn("Yes, all tests passed.", unreacted)
-
-    def test_unanswered_dictated_and_later_turn_corrected_answers_are_preserved(self):
-        add_message(self.con, "thread-main", "m-pump", "user", "2026-12-25T09:00:00.000Z", "is this the best long term and scalable design", "user", run_id="r-pump")
-        add_message(self.con, "thread-main", "m-ctx", "user", "2026-12-25T09:00:30.000Z", "more context please", "user", run_id="r-ctx")
-        add_message(self.con, "thread-main", "m-link", "user", "2026-12-25T09:00:45.000Z", "https://example.test/watch?v=1", "user", run_id="r-link")
-        add_message(self.con, "thread-main", "m-more", "user", "2026-12-25T09:01:00.000Z", "More than one pump stopped?", "user", run_id="r-more")
-        add_message(self.con, "thread-main", "m-prog", "assistant", "2026-12-25T09:01:10.000Z", "Initial check says both pumps are fine.", "agent", run_id="r-more")
-        add_message(self.con, "thread-main", "m-wake", "user", "2026-12-25T09:06:00.000Z", "From coordinator: north pump stopped.", "agent", run_id="r-wake")
-        add_message(self.con, "thread-main", "m-corr", "assistant", "2026-12-25T09:06:10.000Z", "Correction: north pump stopped due to low voltage.", "agent", run_id="r-wake")
-        add_message(self.con, "thread-main", "m-cu1", "user", "2026-12-25T09:10:00.000Z", "catch me up", "user", run_id="r-cu1")
-        add_message(self.con, "thread-main", "m-cu1-ans", "assistant", "2026-12-25T09:10:15.000Z", "Here is your catch-up list.", "agent", run_id="r-cu1")
-        add_message(self.con, "thread-main", "m-other", "user", "2026-12-25T09:15:00.000Z", "Looks good on the garden.", "user", run_id="r-other")
-        add_message(self.con, "thread-main", "m-cu2", "user", "2026-12-25T09:20:00.000Z", "catch me up", "user", run_id="r-cu2")
-        text = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T09:20:10Z")
-        unreacted = text.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
-        self.assertIn("> is this the best long term and scalable design\n\nNot answered yet.", unreacted)
-        self.assertIn("> more context please\n\nNot answered yet.", unreacted)
-        self.assertNotIn("Asked, 25 December 09:00:\n> https://example.test/watch?v=1", unreacted)
-        self.assertNotIn("Here is your catch-up list.", unreacted)
-        self.assertIn("More than one pump stopped?", unreacted)
-        self.assertIn("Later reply, 25 December 09:06:\n> Correction: north pump stopped due to low voltage.", unreacted)
-
-    def test_unanswered_direct_question_is_flagged_until_answered_and_reacted_to(self):
-        self.say("09:00", "Why did the pump stop?", "owner")
-        self.say("19:50", "catch me up", "owner")
-        self.say("19:52", "and keep it short", "owner")
-        text = self.material()
-        unreacted = text.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
-        self.assertIn("> Why did the pump stop?", unreacted)
-        self.assertIn("Not answered yet.", unreacted)
+                    "TextFold is a free tool from your reading list. Advice: skip it.", "agent")
+        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
+        text = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
+        self.assertIn("25 December 08:05", text)
+        said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
+        self.assertIn("what it's this?", said)
+        self.assertIn("going to bed", said)
+        self.assertIn("TextFold is a free tool from your reading list.", said)
+        self.assertNotIn("Earlier unrelated note", said)
 
     def test_every_open_question_is_there_in_full_and_its_number_can_be_answered(self):
         lines = ["1. The beds are watered at seven.", "2. The pump stops by itself."]

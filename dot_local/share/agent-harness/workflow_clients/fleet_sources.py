@@ -517,17 +517,6 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                 ORDER BY started_at DESC
                 """)
         ]
-        answered_steps = {}
-        if con.execute("SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = 'workflow_steps'").fetchone():
-            for srid, s_ended in con.execute(
-                """
-                SELECT run_id, ended_at
-                FROM workflow_steps
-                WHERE name = 'decision' AND kind = 'ask' AND ended_at IS NOT NULL
-                """
-            ):
-                answered_steps[srid] = s_ended
-
         decisions_ended, approved_intents = [], set()
         for rid, title, status, input_json, result_json, ended_at in con.execute(
             """
@@ -545,8 +534,7 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
             ended = parse_time(ended_at)
             if ended is not None and in_window(ended, cutoff, until):
                 decisions_ended.append({"runId": rid, "title": title or rid, "status": status, "key": key, "outcome": outcome,
-                                        "choice": choice, "endedAt": ended_at, "answeredAt": answered_steps.get(rid) or ended_at,
-                                        "asked": json_object(input_json)})
+                                        "choice": choice, "endedAt": ended_at, "asked": json_object(input_json)})
 
         last_messages = {thread["threadId"]: _last_message_text(con, thread["threadId"]) for thread in threads}
 
@@ -571,27 +559,8 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
 
 
 CATCH_UP = re.compile(r"\bcatch\s+me\s+up\b", re.I)
-CHECK_IN_ONLY = re.compile(
-    r"^(?:catch\s+me\s+up(?:\s+please)?|what'?s\s+(?:up|open|happened|moving|currently\s+moving)|anything\s+new|status|"
-    r"how\s+are\s+things|what\s+did\s+i\s+miss|what\s+needs\s+my\s+focus|"
-    r"more(?:\s+(?:\d+|waiting|stuck|merged|needs|open|all))?)\s*[?.!]*$",
-    re.I,
-)
-SAME_MOMENT = timedelta(minutes=15)
-ANSWER_WINDOW = timedelta(minutes=5)
-FOLLOW_UP_WINDOW = timedelta(minutes=15)
-QUESTION_WINDOW = timedelta(hours=24)
+SAME_MOMENT = timedelta(minutes=15)  # what the owner writes this soon after "catch me up" adds to it: it is no sign that they read what came before
 QUOTE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s]*?[?&]text=([^&)\s]*)[^)\s]*\)")
-CITE_ID = re.compile(r"\[Assistant quote\]\(t3-citation://v1/[^/\s]+/[^/\s]+/([^?\s)]+)")
-URL_RE = re.compile(r"https?://\S+", re.I)
-ASK_PHRASE = re.compile(r"\b(?:context|explain|clarify|elaborate|dumb\s+this)\b", re.I)
-INTERROGATIVE_LINE = re.compile(
-    r"^(?:(?:also|and|wait|so|but)\s+)*(?:\d+[.)]?\s+)?"
-    r"(?:(?:what|why|how|where|when|who|which)\s+(?:is|are|was|were|do|does|did|can|could|would|should|will|happened|about)\b|"
-    r"(?:what|why|how|where|who)'s\b|"
-    r"(?:is|are|was|were|do|does|did|can|could|would|should|will)\s+(?:this|that|it|there|they|we|you|i|the|our|my|any)\b)",
-    re.I,
-)
 
 
 def owner_message_prefix():
@@ -603,146 +572,18 @@ def owner_message_prefix():
     return "message:mcp:client%%3A%s:" % sign_in if sign_in else None
 
 
-def is_check_in_only(raw_text):
-    own = QUOTE.sub("", raw_text).strip()
-    return bool(own) and CHECK_IN_ONLY.fullmatch(own) is not None
-
-
-def _own_text(raw_text):
-    return URL_RE.sub("", QUOTE.sub("", raw_text)).strip()
-
-
-def has_direct_question(raw_text):
-    own = _own_text(raw_text)
-    if not own or is_check_in_only(raw_text):
-        return False
-    if "?" in own or ASK_PHRASE.search(own):
-        return True
-    return any(INTERROGATIVE_LINE.match(ln.strip()) for ln in own.splitlines() if ln.strip())
-
-
-def format_quotes(raw_text):
-    return QUOTE.sub(lambda m: "“%s”" % unquote_plus(m.group(1)), raw_text).strip()
-
-
-def cited_message_ids(raw_text):
-    return {unquote_plus(match) for match in CITE_ID.findall(raw_text)}
-
-
-def _is_single_question_message(raw_text):
-    own = _own_text(raw_text)
-    if not own or "\n\n" in raw_text or own.count("?") > 1:
-        return False
-    return len([ln for ln in raw_text.splitlines() if _own_text(ln)]) <= 1
-
-
-def _answers_for_message(chronological, idx, used_asst_ids):
-    msg = chronological[idx]
-    run_id = msg.get("run_id")
-    if run_id:
-        answers = [m for m in chronological[idx + 1 :] if m["role"] == "assistant" and m.get("run_id") == run_id and m["text"]]
-    else:
-        answers = []
-        for later in chronological[idx + 1 :]:
-            if later["role"] != "assistant":
-                break
-            if answers and later["at"] - answers[0]["at"] > ANSWER_WINDOW:
-                break
-            if later["text"]:
-                answers.append(later)
-    ans_ids = {a["id"] for a in answers if a.get("id")}
-    later_answers = []
-    anchor = answers[-1]["at"] if answers else msg["at"]
-    seen_wake = False
-    for later in chronological[idx + 1 :]:
-        if later["owner"]:
-            break
-        if later["role"] == "user":
-            seen_wake = True
-            continue
-        if later["role"] != "assistant" or not later["text"]:
-            continue
-        lid = later.get("id")
-        if lid in ans_ids or lid in used_asst_ids:
-            continue
-        if seen_wake and later["at"] >= anchor and later["at"] - anchor <= FOLLOW_UP_WINDOW:
-            later_answers.append(later)
-    for a in answers + later_answers:
-        if a.get("id"):
-            used_asst_ids.add(a["id"])
-    return answers, later_answers
-
-
-def extract_unreacted_questions(chronological, exclude_id=None):
-    owner_cites = [(m["at"], cited_message_ids(m["raw"])) for m in chronological if m["owner"] and CITE_ID.search(m["raw"])]
-    out, dropped_quote, used_asst_ids = [], 0, set()
-    for idx, msg in enumerate(chronological):
-        if not msg["owner"] or msg.get("id") == exclude_id or not has_direct_question(msg["raw"]):
-            continue
-        answers, later_answers = _answers_for_message(chronological, idx, used_asst_ids)
-        single = _is_single_question_message(msg["raw"])
-        if single and answers and not later_answers:
-            final_ans = answers[-1]
-            if "\n\n" not in final_ans["text"] and final_ans.get("id"):
-                if any(later_at > final_ans["at"] and final_ans["id"] in cites for later_at, cites in owner_cites):
-                    dropped_quote += 1
-                    continue
-        after = [{"at": m["at"], "text": m["text"]} for m in chronological[idx + 1 :]
-                 if m["owner"] and m.get("id") != exclude_id and not is_check_in_only(m["raw"]) and m["text"]]
-        out.append({
-            "at": msg["at"],
-            "text": msg["text"],
-            "single": single,
-            "answers": [{"at": a["at"], "text": a["text"]} for a in answers],
-            "later_answers": [{"at": a["at"], "text": a["text"]} for a in later_answers],
-            "after": after,
-        })
-    return out, {"dropped_quote": dropped_quote}
-
-
-def card_answered_question(question, decisions_ended):
-    if not question.get("single", True):
-        return False
-    q_norm = " ".join(question["text"].lower().split())
-    for decision in decisions_ended or ():
-        if decision.get("outcome") != "answered":
-            continue
-        key = str(decision.get("key") or "").strip().lower()
-        if key.startswith("land-intent-"):
-            continue
-        answered_at = parse_time(decision.get("answeredAt") or decision.get("endedAt"))
-        if answered_at is None or answered_at <= question["at"]:
-            continue
-        if len(key) >= 8 and key in q_norm:
-            return True
-        asked = decision.get("asked") if isinstance(decision.get("asked"), dict) else {}
-        body = str(asked.get("decision") or decision.get("title") or "").strip()
-        first = " ".join(body.splitlines()[0].split("?")[0].lower().split()) if body else ""
-        if len(first) >= 15 and not first.startswith("approve this intent") and first in q_norm:
-            return True
-    return False
-
-
-def filter_answered_questions(questions, decisions_ended):
-    kept, dropped_card = [], 0
-    for q in questions or ():
-        if card_answered_question(q, decisions_ended):
-            dropped_card += 1
-        else:
-            kept.append(q)
-    return kept, dropped_card
-
-
 def read_talk(db_path, thread_id, now, *, connect=connect_ro):
-    """What was said in a chat since the owner's last message before the one that asks to be caught up, plus recent direct questions.
+    """What was said in a chat since the owner's last message before the one that asks to be caught up.
 
-    {since: the time of that message, None when there was none, said: [{at, owner, text}], questions: [{at, text, answers, after}], question_stats: {...}, oldest first}.
+    {since: the time of that message, None when there was none, said: [{at, owner, text}], oldest first}. `said` starts with that message and
+    holds the owner's messages and the answers in the chat; what other agents wrote into it is left out. The rows are read newest first by T3's
+    index on thread and time, and only as far back as needed.
     """
     prefix = owner_message_prefix()
     con = connect(db_path)
     try:
-        rows, owners, answered, moment = [], [], False, 0
-        found_since, since_tail_at = False, None
+        said, owners, answered, moment = [], [], False, 0
+        since_tail_at = None
         for message_id, role, created_at, raw in con.execute(
             """
             SELECT message_id, role, created_at, payload_json
@@ -756,40 +597,32 @@ def read_talk(db_path, thread_id, now, *, connect=connect_ro):
             if at is None or at > now:
                 continue
             owner = role == "user" and (payload.get("createdBy") == "user" or bool(prefix and message_id.startswith(prefix)))
-            if role not in ("user", "assistant"):
+            if not owner and role != "assistant":
                 continue
-            raw_text = str(payload.get("text") or "")
-            text = format_quotes(raw_text)
-            run_id = payload.get("runId") if isinstance(payload.get("runId"), str) else ""
-            message = {"id": message_id, "at": at, "role": role, "owner": owner, "run_id": run_id, "text": text, "raw": raw_text}
-            if found_since and since_tail_at is not None:
+            text = QUOTE.sub(lambda m: "“%s”" % unquote_plus(m.group(1)), str(payload.get("text") or "")).strip()
+            message = {"at": at, "owner": owner, "text": text}
+            if since_tail_at is not None:
                 if owner and since_tail_at - at <= SAME_MOMENT:
                     since_tail_at = at
                     owners[-1] = message
-                elif owner or role == "assistant":
-                    since_tail_at = None
-            if found_since and since_tail_at is None and now - at > QUESTION_WINDOW:
+                    said.append(message)
+                    continue
                 break
-            rows.append(message)
-            if owner and not found_since:
+            said.append(message)
+            if owner:
                 owners.append(message)
+                # Messages with no answer between them are one moment too, however long the answer takes.
                 if answered and owners[0]["at"] - at > SAME_MOMENT:
-                    found_since = True
                     since_tail_at = at
-                else:
-                    moment = len(owners)
-            if owner or role == "assistant":
-                answered = not owner
+                    continue
+                moment = len(owners)
+            answered = not owner
     finally:
         con.close()
+    # The first "catch me up" of this moment is the question, also when they wrote it twice.
     asking = max((n for n, m in enumerate(owners[:moment]) if CATCH_UP.search(m["text"])), default=0)
     since = owners[asking + 1]["at"] if len(owners) > asking + 1 else None
-    chronological = list(reversed(rows))
-    said = [{"at": m["at"], "owner": m["owner"], "text": m["text"]}
-            for m in chronological if (m["owner"] or m["role"] == "assistant") and m["text"] and (since is None or m["at"] >= since)]
-    exclude_id = owners[asking]["id"] if (owners and asking < len(owners) and is_check_in_only(owners[asking]["raw"])) else None
-    questions, q_stats = extract_unreacted_questions(chronological, exclude_id=exclude_id)
-    return {"since": since, "said": said, "questions": questions, "question_stats": q_stats}
+    return {"since": since, "said": [m for m in reversed(said) if m["text"] and (since is None or m["at"] >= since)]}
 
 
 def read_actions(actions_path, cutoff=None, *, until=None):

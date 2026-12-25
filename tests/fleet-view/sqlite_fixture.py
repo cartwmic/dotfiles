@@ -74,12 +74,6 @@ def _empty_db():
                    data->>'$.opened_at' opened_at,
                    data->>'$.signalled_at' signalled_at
             FROM fixture_rows WHERE kind = 'workflow_wait';
-        CREATE VIEW workflow_steps AS
-            SELECT data->>'$.run_id' run_id,
-                   data->>'$.name' name,
-                   data->>'$.kind' kind,
-                   data->>'$.ended_at' ended_at
-            FROM fixture_rows WHERE kind = 'workflow_step';
     """)
     for proj in (
         {"project_id": "p-hq", "workspace_root": "/home/u/.local/share/coordinator-workspace", "title": "personal hq", "deleted_at": None},
@@ -118,13 +112,10 @@ def add_thread(con, tid, project_id, title, prov, updated_at, *, created_by="age
         )
 
 
-def add_message(con, tid, message_id, role, created_at, text, created_by="agent", run_id=None):
-    payload = {"text": text, "createdBy": created_by}
-    if run_id is not None:
-        payload["runId"] = run_id
+def add_message(con, tid, message_id, role, created_at, text, created_by="agent"):
     con.execute("INSERT INTO fixture_rows VALUES ('message', ?)", (json.dumps({
         "message_id": message_id, "thread_id": tid, "role": role, "created_at": created_at,
-        "payload_json": json.dumps(payload),
+        "payload_json": json.dumps({"text": text, "createdBy": created_by}),
     }),))
 
 
@@ -166,10 +157,4 @@ def add_wait(con, runId, name, askedAt, request):
     con.execute("INSERT INTO fixture_rows VALUES ('workflow_wait', ?)", (json.dumps({
         "run_id": runId, "name": name, "workflow": request.get("kind", "change"),
         "request_json": json.dumps(request), "opened_at": askedAt, "signalled_at": None,
-    }),))
-
-
-def add_step(con, run_id, name, kind, ended_at):
-    con.execute("INSERT INTO fixture_rows VALUES ('workflow_step', ?)", (json.dumps({
-        "run_id": run_id, "name": name, "kind": kind, "ended_at": ended_at,
     }),))
