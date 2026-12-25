@@ -457,7 +457,7 @@ fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify
 data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
 await reject('',/Await owner decision/);
 const ask=JSON.parse(fs.readFileSync(file('decision')));
-assert.match(ask.decision,/spend/); assert(ask.decision.includes(head));
+assert.match(ask.decision,/spend/); assert(ask.key.includes(head)); assert(ask.decision.includes(head.slice(0,8)));
 decision('reserved',ask,'approve','approve');
 const approved=await land();
 assert.equal(approved.outcome,'merged',JSON.stringify(approved));
