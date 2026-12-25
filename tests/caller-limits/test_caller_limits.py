@@ -123,7 +123,8 @@ class Home(unittest.TestCase):
         payload = json.dumps(call)
         done = None
         if self._can_run_inproc(app):
-            env = {"HOME": str(self.home), "PATH": os.environ["PATH"], **({"T3CODE_THREAD_ID": thread_id} if thread_id else {})}
+            guard_log = str(self.home / ".local/state/agent-harness/guard.jsonl")
+            env = {"HOME": str(self.home), "PATH": os.environ["PATH"], "AGENT_HARNESS_GUARD_LOG": guard_log, **({"T3CODE_THREAD_ID": thread_id} if thread_id else {})}
             cand = inproc.run(self.home / CHECK, "--harness", app, input=payload, env=env)
             if cand.returncode == 0 or (app == "claude" and cand.returncode == 2):
                 done = cand

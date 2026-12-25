@@ -7,11 +7,12 @@ can keep its real start for the first call (or a few that check the process itse
 What is the same as a started process:
   - the script's own code runs afresh each call (new globals, `__name__ == "__main__"`), so its module-level state and environment reads start clean;
   - modules the script imported from its own folder during the call (its helpers) are dropped afterwards; a helper the test had already imported stays loaded and is shared with the test and later calls;
-  - sys.path, sys.argv, sys.stdin, sys.stdout, sys.stderr, the environment, the time zone and the alarm (SIGALRM and its timer) are put back when the call ends;
+  - sys.path, sys.argv, sys.stdin, sys.stdout, sys.stderr, the environment, the time zone, atexit handlers and the alarm (SIGALRM and its timer) are isolated to the call and put back when it ends;
   - `sys.exit(n)` becomes the return code; an uncaught exception prints its traceback to stderr and returns 1; a string passed to exit goes to stderr, code 1.
 What is not the same: the working folder (pass `cwd` to change it for the call), other signals, and anything that replaces the process (`os.execv`, `os._exit`).
 A test of those starts a real process.
 """
+import atexit
 import contextlib
 import hashlib
 import importlib.machinery
@@ -213,6 +214,33 @@ def _own_alarm():
             signal.signal(signal.SIGALRM, handler)
 
 
+@contextlib.contextmanager
+def _own_atexit():
+    """Keep atexit handlers registered during an in-process call inside that call: run them in LIFO order before os.environ and streams are restored, skip them on timeout, and never leave them on the parent process."""
+    handlers = []
+
+    def register(func, *args, **kwargs):
+        handlers.append((func, args, kwargs))
+        return func
+
+    def unregister(func):
+        handlers[:] = [item for item in handlers if item[0] != func]
+
+    with mock.patch.object(atexit, "register", register), mock.patch.object(atexit, "unregister", unregister):
+        try:
+            yield
+        except _Expired:
+            handlers.clear()
+            raise
+        finally:
+            while handlers:
+                func, args, kwargs = handlers.pop()
+                try:
+                    func(*args, **kwargs)
+                except Exception:
+                    traceback.print_exc()
+
+
 def _execute(script, args, stdin_bytes, env, cwd, argv0, isolated=True, merge=False, bytecode=True):
     """Run `script` as __main__ in this process; returns (status, stdout bytes, stderr bytes). `isolated` False is `python SCRIPT` (the script's
     folder first on sys.path, and no module of this process's own folders visible to it): how a child started by its shebang runs."""
@@ -242,11 +270,14 @@ def _execute(script, args, stdin_bytes, env, cwd, argv0, isolated=True, merge=Fa
         stack.enter_context(mock.patch.object(sys, "stdin", stdin))
         stack.enter_context(contextlib.redirect_stdout(stdout))
         stack.enter_context(contextlib.redirect_stderr(stderr))
+        stack.callback(_flush, stdout, stderr)   # as a process's exit does: stdout, then stderr, after atexit handlers
         stack.enter_context(_children())
         stack.enter_context(_own_alarm())
         stack.enter_context(compiled_imports())
         if cwd is not None:
             os.chdir(cwd)
+            stack.callback(os.chdir, before_cwd)
+        stack.enter_context(_own_atexit())
         time.tzset()
         stack.enter_context(warnings.catch_warnings())
         warnings.resetwarnings()  # a started python runs with its own defaults, not unittest's "show everything"
@@ -270,9 +301,6 @@ def _execute(script, args, stdin_bytes, env, cwd, argv0, isolated=True, merge=Fa
         except BaseException:
             traceback.print_exc()
             status = 1
-        finally:
-            _flush(stdout, stderr)   # as a process's exit does: stdout, then stderr
-            os.chdir(before_cwd)
     time.tzset()
     sys.path[:], sys.dont_write_bytecode = before_path, before_flag
     for name in set(sys.modules) - before_modules:

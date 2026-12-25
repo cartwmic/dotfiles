@@ -135,6 +135,52 @@ class InprocTest(unittest.TestCase):
         self.assertEqual(inproc.run_script(self.dir / "alarm.py").stdout, "set\n")
         self.assertEqual((signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL)), before)
 
+    def test_atexit_handlers_run_inside_the_call_environment_and_never_leak_to_this_process(self):
+        """A hook that registers atexit (such as guard_deadline.note_if_slow) runs at the end of its own simulated call with its own
+        scratch environment, honors atexit.unregister, and never fires again when the parent test process exits with the real HOME."""
+        log = self.dir / "atexit.log"
+        script = self.dir / "hooks_exit.py"
+        script.write_text(
+            "import atexit, os\n"
+            "def dropped():\n"
+            "    open(os.environ['LOG'], 'a').write('dropped\\n')\n"
+            "def first():\n"
+            "    open(os.environ['LOG'], 'a').write('first:' + os.environ.get('WHO', '') + '\\n')\n"
+            "    print('atexit-first')\n"
+            "def second():\n"
+            "    open(os.environ['LOG'], 'a').write('second:' + os.environ.get('WHO', '') + '\\n')\n"
+            "atexit.register(first)\n"
+            "atexit.register(dropped)\n"
+            "atexit.register(second)\n"
+            "atexit.unregister(dropped)\n"
+            "print('body')\n"
+        )
+        parent = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, %r); import inproc; "
+             "r = inproc.run_script(%r, env={'LOG': %r, 'WHO': 'scratch'}); "
+             "print(repr(r.stdout))" % (str(Path(__file__).resolve().parent), str(script), str(log))],
+            capture_output=True, text=True, env={**os.environ, "LOG": str(log), "WHO": "real-parent"}, timeout=30,
+        )
+        self.assertEqual(parent.returncode, 0, parent.stderr)
+        self.assertEqual(parent.stdout.strip(), repr("body\natexit-first\n"))
+        self.assertEqual(log.read_text().splitlines(), ["second:scratch", "first:scratch"])
+
+    def test_atexit_handlers_do_not_run_when_a_call_times_out(self):
+        marker = self.dir / "timeout-atexit.log"
+        script = self.dir / "hang_exit.py"
+        script.write_text(
+            "import atexit, os\n"
+            "atexit.register(lambda: open(os.environ['MARKER'], 'w').write('ran'))\n"
+            "while True:\n"
+            "    sum(range(1000))\n"
+        )
+        command = "hang-exit-" + self.id()
+        for form in ("real start", "in process"):
+            with self.assertRaises(subprocess.TimeoutExpired, msg=form):
+                inproc.run(script, command=command, env={"MARKER": str(marker)}, timeout=0.5)
+            self.assertFalse(marker.exists(), form)
+
     def test_no_bytecode_is_python_dash_b_in_both_forms_and_the_flag_is_put_back(self):
         """`bytecode=False` is `python -B`: a module the script imports leaves no .pyc in either form, and this process's own flag is as it was."""
         (self.dir / "nob.py").write_text("import sys, helper_mod\nprint(sys.dont_write_bytecode, helper_mod.NOTE)\n")
