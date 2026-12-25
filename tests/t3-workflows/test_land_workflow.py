@@ -31,11 +31,41 @@ const member = commit('additional',base,{'third':'third\n'});
 const bin = path.join(scratchHome, '.local/bin');
 const installed = path.join(scratchHome, '.local/share/agent-harness');
 const ghDirForLand = path.join(tmpRoot, 'github-cli');
-copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(ghDirForLand,'gh'));
-for (const name of ['t3','plane-item']) copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(bin,name));
+const backendScript = path.join(repoRoot,'tests/t3-workflows/land_backend.py');
+const backendDir = path.join(tmpRoot, 'land-backend-srv');
+fs.mkdirSync(backendDir, {recursive:true});
+const backendProc = require('node:child_process').spawn('python3', ['-IS', backendScript, '--serve', backendDir], {stdio:['ignore','pipe','ignore']});
+await new Promise((resolve, reject) => {
+  let buf = '';
+  const done = err => { backendProc.stdout.removeAllListeners(); backendProc.removeAllListeners('exit'); backendProc.removeAllListeners('error'); err ? reject(err) : resolve(); };
+  backendProc.stdout.on('data', chunk => { buf += chunk; if (buf.includes('READY\n')) done(); });
+  backendProc.once('exit', code => done(Error('land_backend server exited early: ' + code)));
+  backendProc.once('error', done);
+});
+const backendClient = `#!/bin/sh
+d=${JSON.stringify(backendDir)}
+id=$$
+q="$d/q.$id"
+r="$d/r.$id"
+mkfifo "$r" || exit 1
+{
+  printf '%s\\n%s\\n%s\\n%s\\n' "\${0##*/}" "$PWD" "$PPID" "$#"
+  for a in "$@"; do printf '%s\\0' "$a"; done
+  if [ "\${0##*/}" = plane-item ] && [ "\${1:-}" = comment ]; then cat; fi
+} > "$q"
+printf '%s\\n' "$id" > "$d/req"
+IFS= read -r rc < "$r"
+[ -s "$d/o.$id" ] && cat "$d/o.$id"
+[ -s "$d/e.$id" ] && cat "$d/e.$id" >&2
+rm -f "$q" "$r" "$d/o.$id" "$d/e.$id"
+exit "\${rc:-1}"
+`;
+const writeClient = to => { fs.mkdirSync(path.dirname(to), {recursive:true}); fs.writeFileSync(to, backendClient); fs.chmodSync(to, 0o755); };
+writeClient(path.join(ghDirForLand,'gh'));
+for (const name of ['t3','plane-item']) writeClient(path.join(bin,name));
 for (const name of ['comment-sync','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
-for (const name of ['hooks/pr_plane_key.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts']) copy(path.join(harnessDir,name),path.join(installed,name));
+for (const name of ['hooks/pr_plane_key.py','hooks/shartifact_vouch_gate.py','canonical/skills/auditing-obligations/scripts/authors.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts','workflow_clients/words_check.py']) copy(path.join(harnessDir,name),path.join(installed,name));
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
@@ -255,7 +285,7 @@ const reject=async(fault,match,prs,override,extra)=>{
 """
 END = r"""
 console.log(JSON.stringify({ok:true}));
-} finally { await endStanding(); server.close(); }
+} finally { await endStanding(); server.close(); backendProc.kill(); }
 });
 """
 
@@ -754,11 +784,24 @@ all=[7,8,10,11]; add(11);
 data.breaks=[f(10)]; await merges([7,8,11],[10],red);
 data.breaks=[f(8),f(11)]; await merges([7,10],[8,11],red);
 delete data.breaks; await merges(all,[],'');
+""")
+
+    def test_cancelled_only_batch_failure_blames_nobody(self):
+        self.journey(self.PLAIN + r"""
+const f=pr=>'file-'+pr;
+const all=[7,8,10,11];
+delete data[8]; add(8); add(10); add(11);
 // GitHub only cancelled a job, and nothing failed. That blames nobody.
 Object.assign(data,{breaks:[f(8)],jobs:{linux:'success',mac:'cancelled'}}); for(const pr of all) reviewed(pr);
 plain(); const cancelled=await run(); assert.equal(cancelled.outcome,'refused'); assert.match(cancelled.summary,/^Require successful/);
 assert(!cancelled.trace.some(r=>r.step==='left-out')); same(cancelled.trace.at(-2).prs??all,all);
-delete data.breaks; delete data.jobs;
+""")
+
+    def test_late_changes_after_look_leave_out_affected_prs_and_race_refuses(self):
+        self.journey(self.PLAIN + r"""
+const f=pr=>'file-'+pr;
+const all=[7,8,10,11];
+delete data[8]; add(8); add(10); add(11);
 // After the look: the owner writes on one PR, another gets a new commit, a third is closed.
 const late=async change=>{ for(const pr of all) reviewed(pr); plain(); const {prs,heads,ready}=started(); const before={...data}; change(); const got=await land('',prs,'',{change:null,heads,ready}); data=before; return got; };
 const three=await late(()=>{ Object.assign(data,{commentsOn:8,comments:[{id:4,body:'please wait',user:{login:'cartwmic'}}]}); data[10]={...data[10],state:'closed'}; data[11]=pin(commit('newer',data[11].head.sha,{'newer':'x\n'})); });

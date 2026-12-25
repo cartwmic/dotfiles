@@ -42,16 +42,37 @@ it changes no intent that is already approved, and only `--ask` reads it. A
 card that is already open for the same request text stays as it is, with or
 without the field.
 
-A request with `design: reviewed <id>` asks the owner to approve a plan, so
-`--ask` also needs `planRecord`: the path of a plan record, from the intent
-file's folder, that `plan-record check` passes. Without one that passes, no
-card opens. The checked record is published to shartifacts and attached to the
-card as a `Plan record` link, leaving only the short advice in
-`recommendation`. The field is not hashed, so it changes no intent that is
-already approved, and only `--ask` reads it. The same request text always gets
-the same card, so `--ask` with a corrected record is refused while the card
-with the older one is open. The message says how to withdraw that card and ask
-again.
+Before opening a new card, `change intent <file> --ask` runs a fresh reader
+(`workflow_clients/words_check.py`) that reads the board item's `Said:` T3
+message pointers (`plane-item show`), loads those exact owner messages and
+one preceding context turn from T3's store (`words_check.read_t3_messages`,
+accepting messages from the owner's configured `~/.config/agent-harness/owner-sign-in`
+voice assistant as owner), strips tags from stored HTML pages, and compares
+the request (`lines`, `exclusions`, `examples`, `exceptions`) against them.
+`decision-open` runs the same check whenever `item` names a Plane board item
+(`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and `links`
+contains one or more shartifacts page URLs. The reader's model comes from
+`seat-models get words_reader --json`, falling back to `seat-models get lead --json`
+when `words_reader` is not yet set (never hardcoded in code); explicit `off-t3:`
+items skip the reader. If the reader fails or takes over 60 seconds, the card
+still opens and the log records `outcome: "reader-error"`.
+
+What the reader finds goes to the author first (no card opens) so the author
+can repair the text and run again. If the author intentionally leaves something
+out and re-runs with `--send-with-missing` after seeing a refusal for that
+exact text and message set (`(item, text_sha256, pointers_sha256)`), the reader
+runs again and, if something is still missing, the card carries one short
+`Missing:` line (at most 120 characters) without changing `recommendation`
+(and folded gate cards preserve it in `open-items`/`fleet-view`, and
+`decision-answer list` prints it). When nothing is missing, nothing extra is
+added to the card. Each run appends one JSON line (timestamp, caller, item,
+`text_sha256`, `pointers_sha256`, pointer count, model, effort, outcome, loss,
+`cost_usd`, `duration_ms`, `seconds`, fixed safe error code; never owner text,
+message IDs, voice sign-ins, or secrets) to `agent-ops/words-check.jsonl`. Known
+limit: the reader catches losses in written plans and requests, not chat
+misreadings, and does not evaluate CSS/JS visibility. Course-change bar: mean
+`cost_usd > $0.25`, median `seconds > 20`, error rate `> 10%` over 20 runs, or
+`> 50%` of refusals sent with `--send-with-missing`; way back is `git revert`.
 
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
 rewrites the owner's words. The card shows the exact record, and the
@@ -92,8 +113,8 @@ forms: `Caused by: #<number>, <what went wrong>. A reviewer had named it: yes|no
 or `Caused by: not a recent change`. The number is the PR that brought the fault
 in, as `OWNER/REPO#N` in another repository. A merge is a repair when it has the
 line, or when its title or its branch starts with the word fix, repair or revert.
-Nothing refuses, asks or warns about a line that is missing or wrong. The Monday
-page counts it as a gap.
+Nothing refuses, asks or warns about a line that is missing or wrong. The page
+"Failures that repeat" counts it as a gap.
 
 ## Closing out
 
@@ -540,7 +561,7 @@ the review log, as an `escape` of the change that brought the fault in
 (`findings-contract.md`): `found_by` is the repair and `text` the line after the
 number. `head` and `round` are those of that change's last review on this
 machine, and are left out when there is none. One repair writes one of each,
-also when a run is carried on after a stop. The Monday page counts the rows and
+also when a run is carried on after a stop. The page "Failures that repeat" counts the rows and
 does not read the escape.
 
 Investigate any readback mismatch or missed seeded fault immediately.

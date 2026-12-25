@@ -345,6 +345,7 @@ def need_of(row):
     """One thing that waits for the owner: its kind, first sentence and first sentence of the recommendation ("" for none), and all that
     --more and --item show of it."""
     question, recommendation = str(row.get("question") or "").strip(), str(row.get("recommendation") or "").strip()
+    missing = flat(row.get("missing")) if isinstance(row.get("missing"), str) and row.get("missing").strip() else ""
     also = [flat(a["text"]) for a in row.get("also_recommended") or [] if isinstance(a, dict) and a.get("text")]
     if recommendation.startswith(GENERIC_RECOMMENDATION):
         also = [text for text in [recommendation[len(first_sentence(recommendation)) :].strip()] if text] + also  # the plan record that followed it
@@ -355,14 +356,22 @@ def need_of(row):
             kind, request = "request", request_of(question)
             text = first_sentence((request["lines"] or [""])[0]) if request else ""
         else:
-            question = CARD_KEY.sub("", question).removesuffix(" Recommendation: " + str(row.get("recommendation") or "").strip())
+            question = CARD_KEY.sub("", question)
+            if missing:
+                question = question.removesuffix(" Missing: " + missing)
+            question = question.removesuffix(" Recommendation: " + str(row.get("recommendation") or "").strip())
             text = first_sentence(question)
     else:
         text = first_sentence((question.splitlines() or [""])[0])
-        cards = [CARD_KEY.sub("", str(card.get("question") or "")) for card in row.get("folded_cards") or [] if isinstance(card, dict)]
+        folded = [card for card in row.get("folded_cards") or [] if isinstance(card, dict)]
+        cards = [CARD_KEY.sub("", str(card.get("question") or "")) for card in folded]
         text = next((s for s in [text] + [first_sentence(card) for card in cards] if is_plain(s)), text)
+        if not missing:
+            folded_missing = list(dict.fromkeys(flat(card.get("missing")) for card in folded if isinstance(card.get("missing"), str) and card.get("missing").strip()))
+            if folded_missing:
+                missing = "; ".join(folded_missing)
     return {
-        "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "question": question, "request": request,
+        "kind": kind, "text": text, "rec": first_sentence(recommendation), "recommendation": recommendation, "missing": missing, "question": question, "request": request,
         "also": also,
         "links": ["%s%s" % (flat(l["label"]) + ": " if l.get("label") else "", l["url"])
                   for l in row.get("links") or [] if isinstance(l, dict) and isinstance(l.get("url"), str) and l["url"]],
@@ -377,7 +386,7 @@ def undelivered_row(decision):
     the question names none."""
     asked = decision["asked"]
     return {"kind": "card", "runId": decision["runId"], "question": "%s: %s" % (decision["key"] or "question", asked.get("decision") or decision["title"]),
-            "recommendation": asked.get("recommendation"), "choices": asked.get("choices"), "links": asked.get("links"),
+            "recommendation": asked.get("recommendation"), "missing": asked.get("missing"), "choices": asked.get("choices"), "links": asked.get("links"),
             "askedAt": decision["endedAt"], "reply_to": asked.get("replyThreadId") or ""}
 
 
@@ -642,6 +651,8 @@ def render(view, pick):
     out = ["**Needs you: %s**" % number_text(view, "needs", len(needs))]
     for need in needs[: pick["needs"]]:
         out += ["%d. %s" % (need["n"], need["text"]), "→ %s" % need["rec"]]
+        if need.get("missing"):
+            out.append("Missing: %s" % need["missing"])
     out += rest_lines(needs[pick["needs"] :])
     for key, heading, *_ in PARTS:
         out += ["", "**%s: %s**" % (heading, number_text(view, key, part_size(view, key)))]
@@ -694,6 +705,8 @@ def screen_two(shot, now):
             out.append("%d. %s" % (need["n"], need["text"] or "%s%s. No plain description yet." % (need["kind"].capitalize(), age)))
             if need["rec"]:
                 out.append("→ %s" % (need["rec"] if is_plain(need["rec"]) else "Its recommendation is not one short plain sentence: say “%d”." % need["n"]))
+            if need.get("missing"):
+                out.append("Missing: %s" % need["missing"])
         out.append("")
     listed = [g for g in shot["groups"] if g["count"]]
     if listed:
@@ -715,6 +728,8 @@ def need_lines(need, now):
     else:
         out += [line.rstrip() for line in need["question"].splitlines()] or ["It has no text."]
     out += ["", "→ " + (flat(need["recommendation"]) or "No recommendation yet.")]
+    if need.get("missing"):
+        out.append("Missing: %s" % need["missing"])
     out += [line.rstrip() for text in need["also"] for line in ("Also: " + text).splitlines()] + need["links"]
     answers = ["- %s%s%s" % (c.get("value"), ": " + flat(c["description"]) if c.get("description") else "", " (needs a reason)" if c.get("requireReason") else "")
                for c in need["choices"]]

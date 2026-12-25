@@ -1,19 +1,28 @@
 """The check of public text in T3's own pull request and issue tools (hooks/t3_text_gate.py), before a call leaves this machine.
 
 Each case sends one harness's own hook payload to the hook command that harness's installer renders, in a scratch HOME laid out as deployed, with the real
-`public-text-check` and class table. Only `gh` is a stand-in. Class Functions calls the functions directly instead, with small scratch programs where they start `git` or the checker. The keys are made up and put together here, so no scanner sees one in the repository.
+`public-text-check` and class table. Only `gh` is a stand-in. After the first real start per harness (and outside shell-fallback, crash and timeout tests, or
+`CI_OLD_SUITE=1`), `Gate.run_hook` runs `t3_text_gate.py` and `public-text-check` in process via `tests/support/inproc.py`. Class Functions calls the functions
+directly instead, with small scratch programs where they start `git` or the checker. The keys are made up and put together here, so no scanner sees one in the repository.
 
     python3 tests/t3-text-gate/test_t3_text_gate.py
 """
+import atexit
+import contextlib
+import importlib
 import importlib.util
+import io
 import json
 import os
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import traceback
+import types
 import unittest
 from pathlib import Path
 
@@ -21,8 +30,27 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 import bin_render  # noqa: E402
 import hooks_render  # noqa: E402
+import inproc  # noqa: E402
+import old_suite  # noqa: E402
 import public_text_table  # noqa: E402
 import source_slice  # noqa: E402
+
+_GENUINE_POPEN = subprocess.Popen
+_REAL_HOOK_RAN = set()  # harnesses whose rendered shell command has already run in a real subprocess in this process
+_REAL_CHECKER_RAN = False
+_CHECKER_BYTES = (ROOT / "dot_local/bin/executable_public-text-check").read_bytes()
+_HOOK_MODULES = ("t3_text_gate", "t3_text_leak", "t3_text_header", "t3_text_other", "vouch_adapter", "guard_deadline", "browse_only_antigravity", "gh_agent_header", "gh_comment_check")
+
+
+class _InprocPopen:
+    """Result stand-in for t3_text_leak.run_checker's subprocess.Popen call when public-text-check runs in process."""
+
+    def __init__(self, rc, err):
+        self.returncode = rc
+        self._err = err
+
+    def communicate(self, input=None, timeout=None):
+        return None, self._err
 
 HOOKS = hooks_render.hooks_dir("personal")
 KEY = "ghp_" + "aB3" * 12
@@ -120,8 +148,10 @@ def install(source, existing):
 
 class Gate(unittest.TestCase):
     HARNESSES = ("claude", "codex", "cursor", "antigravity", "pi")
+    force_subprocess = False
 
     def setUp(self):
+        self.force_subprocess = type(self).force_subprocess
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
@@ -147,13 +177,117 @@ class Gate(unittest.TestCase):
         subprocess.run(["git", "init", "-q", str(self.work)], check=True)
         subprocess.run(["git", "-C", str(self.work), "config", "remote.origin.url", url], check=True)
 
+    def _run_hook_real(self, harness, raw, run_env):
+        command = ["/usr/bin/python3", "-I", str(self.hooks / "t3_text_gate.py"), "--harness", "pi"] if harness == "pi" else ["sh", "-c", COMMANDS[harness]]
+        return subprocess.run(command, input=raw, capture_output=True, text=True, timeout=90, cwd=self.home, env=run_env)
+
+    def _run_hook_inproc(self, harness, raw, run_env):
+        """Run t3_text_gate.py (and public-text-check when unmodified) in this process, mirroring COMMANDS[harness] on PASS/refusal exits."""
+        script = self.hooks / "t3_text_gate.py"
+        code = inproc.compiled(script.read_text(encoding="utf-8"), str(script))
+        checker_real = os.path.realpath(str(self.checker))
+
+        def popen_wrapper(command, *args, **kw):
+            global _REAL_CHECKER_RAN
+            if (not args and isinstance(command, list) and len(command) >= 3
+                    and command[0] == sys.executable and command[1] == "-I"
+                    and os.path.realpath(command[2]) == checker_real
+                    and kw.get("stdout") is subprocess.DEVNULL and kw.get("stderr") is subprocess.PIPE
+                    and kw.get("text") is True and self.checker.read_bytes() == _CHECKER_BYTES):
+                if not _REAL_CHECKER_RAN:
+                    _REAL_CHECKER_RAN = True
+                    return _GENUINE_POPEN(command, *args, **kw)
+                done = inproc.run_script(command[2], *command[3:], input="", env=kw.get("env"), isolated=True, bytecode=False)
+                return _InprocPopen(done.returncode, done.stderr)
+            return _GENUINE_POPEN(command, *args, **kw)
+
+        stdin = io.TextIOWrapper(io.BytesIO(raw.encode("utf-8")), encoding="utf-8")
+        out_buf, err_buf = io.BytesIO(), io.BytesIO()
+        stdout = io.TextIOWrapper(out_buf, encoding="utf-8", newline="\n")
+        stderr = io.TextIOWrapper(err_buf, encoding="utf-8", errors="backslashreplace", newline="\n", line_buffering=True, write_through=True)
+        before_path, before_flag, before_cwd = list(sys.path), sys.dont_write_bytecode, os.getcwd()
+        before_argv, before_stdin = sys.argv, sys.stdin
+        before_atexit, before_popen = atexit.register, subprocess.Popen
+        before_main, before_modules = sys.modules["__main__"], set(sys.modules)
+        before_alarm, before_timer = signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL)
+        home_prefix = os.path.realpath(str(self.home)) + os.sep
+        stashed = {}
+        for name in list(sys.modules):
+            if name in _HOOK_MODULES or name.startswith("t3_text_"):
+                stashed[name] = sys.modules.pop(name)
+        importlib.invalidate_caches()
+        sys.dont_write_bytecode = True
+        main_mod = types.ModuleType("__main__")
+        main_mod.__file__ = str(script)
+        sys.modules["__main__"] = main_mod
+        rc = 0
+        try:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(inproc.environment(run_env))
+                stack.enter_context(contextlib.redirect_stdout(stdout))
+                stack.enter_context(contextlib.redirect_stderr(stderr))
+                stack.enter_context(inproc.compiled_imports())
+                sys.argv = [str(script), "--harness", harness]
+                sys.stdin = stdin
+                atexit.register = lambda *a, **kw: None
+                subprocess.Popen = popen_wrapper
+                os.chdir(self.home)
+                try:
+                    exec(code, main_mod.__dict__)
+                except SystemExit as exc:
+                    if exc.code is None:
+                        rc = 0
+                    elif isinstance(exc.code, int):
+                        rc = exc.code
+                    else:
+                        print(exc.code, file=sys.stderr)
+                        rc = 1
+                except BaseException:
+                    traceback.print_exc()
+                    rc = 1
+                finally:
+                    stdout.flush()
+                    stderr.flush()
+        finally:
+            sys.argv, sys.stdin = before_argv, before_stdin
+            atexit.register, subprocess.Popen = before_atexit, before_popen
+            os.chdir(before_cwd)
+            signal.setitimer(signal.ITIMER_REAL, *before_timer)
+            signal.signal(signal.SIGALRM, before_alarm)
+            sys.path[:], sys.dont_write_bytecode = before_path, before_flag
+            for name in set(sys.modules) - before_modules:
+                mod = sys.modules.get(name)
+                mod_file = getattr(mod, "__file__", None)
+                if name in _HOOK_MODULES or name.startswith("t3_text_") or (mod_file and os.path.realpath(mod_file).startswith(home_prefix)):
+                    sys.modules.pop(name, None)
+            sys.modules["__main__"] = before_main
+            sys.modules.update(stashed)
+        out = out_buf.getvalue().decode("utf-8", "replace")
+        err = err_buf.getvalue().decode("utf-8", "replace")
+        if harness == "pi":
+            return subprocess.CompletedProcess([str(script), "--harness", harness], rc, out, err)
+        refuse_rc = 0 if harness in ("cursor", "antigravity") else 2
+        if rc == 10:
+            if harness == "antigravity":
+                return subprocess.CompletedProcess([str(script), "--harness", harness], 0, out + "{}\n", err)
+            return subprocess.CompletedProcess([str(script), "--harness", harness], 1 if harness == "cursor" else 0, out, err)
+        if rc == refuse_rc:
+            return subprocess.CompletedProcess([str(script), "--harness", harness], refuse_rc, out, err)
+        return self._run_hook_real(harness, raw, run_env)
+
     def run_hook(self, harness, tool_name, tool_input, raw=None, **env):
         """(refusal text or None) as the harness would read the hook's answer. Pi's extension reads the gate's own exit codes."""
         raw = raw if raw is not None else json.dumps(payload_of(harness, tool_name, tool_input, str(self.work)))
-        command = ["/usr/bin/python3", "-I", str(self.hooks / "t3_text_gate.py"), "--harness", "pi"] if harness == "pi" else ["sh", "-c", COMMANDS[harness]]
         base = {k: v for k, v in os.environ.items() if not k.startswith(("T3_TEXT_", "PUBLIC_TEXT_", "XDG_", "AGENT_HARNESS_"))}
-        done = subprocess.run(command, input=raw, capture_output=True, text=True, timeout=90, cwd=self.home,
-                              env={**base, "HOME": str(self.home), "PATH": "%s:%s" % (self.home / "bin", os.environ["PATH"]), **env})
+        run_env = {**base, "HOME": str(self.home), "PATH": "%s:%s" % (self.home / "bin", os.environ["PATH"]), **env}
+        use_real = (old_suite.OLD or self.force_subprocess or harness not in _REAL_HOOK_RAN
+                    or not (self.hooks / "t3_text_gate.py").is_file() or not (self.hooks / "vouch_adapter.py").is_file())
+        if use_real:
+            if not self.force_subprocess and (self.hooks / "t3_text_gate.py").is_file() and (self.hooks / "vouch_adapter.py").is_file():
+                _REAL_HOOK_RAN.add(harness)
+            done = self._run_hook_real(harness, raw, run_env)
+        else:
+            done = self._run_hook_inproc(harness, raw, run_env)
         self.output = done.stdout + done.stderr
         if harness == "antigravity":
             self.assertEqual(done.returncode, 0, done.stderr)
@@ -261,16 +395,19 @@ class Untouched(Gate):
 
 
 class Broken(Gate):
-    def refused_only_with_text(self, reason, **env):
-        for harness in ("claude", "codex", "cursor", "antigravity"):
+    def _refused_only_with_text_harnesses(self, reason, harnesses, **env):
+        for harness in harnesses:
             with self.subTest(harness=harness):
                 for refusal in self.call(harness, "pull_request_respond", {"body": CLEAN}, **env):
                     self.assertIn(reason, refusal)
                 for tool, args in NO_TEXT:
                     self.assertEqual(set(self.call(harness, tool, args, **env)), {None})
-        # Valid JSON as somebody may write it by hand.
-        spaced = '{"name" : "pull_request_respond" , "arguments" : {"body" : "%s"}}' % CLEAN
-        self.assertIn(reason, self.run_hook("antigravity", "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": spaced}, **env))
+        if "antigravity" in harnesses:
+            # Valid JSON as somebody may write it by hand.
+            spaced = '{"name" : "pull_request_respond" , "arguments" : {"body" : "%s"}}' % CLEAN
+            self.assertIn(reason, self.run_hook("antigravity", "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": spaced}, **env))
+
+    def _refused_only_with_text_talk(self, **env):
         # A message or a brief that only talks about such a tool, also with a title of its own.
         talk = "Use pull_request_create with the existing body"
         quoted = 'Use pull_request_create with {"body": "Ready for review"} and the "title" field'
@@ -278,6 +415,10 @@ class Broken(Gate):
             for name, tool_input in shell_names("antigravity", tool, args):
                 with self.subTest(harness="antigravity", name=name, tool=tool, tool_input=tool_input):
                     self.assertIsNone(self.run_hook("antigravity", name, tool_input, **env))
+
+    def refused_only_with_text(self, reason, **env):
+        self._refused_only_with_text_harnesses(reason, ("claude", "codex", "cursor", "antigravity"), **env)
+        self._refused_only_with_text_talk(**env)
 
     def test_a_missing_checker(self):
         self.checker.unlink()
@@ -293,15 +434,28 @@ class Broken(Gate):
         (self.hooks / "t3_text_leak.py").unlink()
         self.refused_only_with_text("the check broke: ModuleNotFoundError")
 
-    def test_a_missing_or_crashing_gate(self):
-        for text in (None, "syntax error here", "raise SystemExit(1)", "import os; os.kill(os.getpid(), 9)"):
-            gate = self.hooks / "t3_text_gate.py"
-            gate.unlink() if text is None else gate.write_text(text)
-            self.refused_only_with_text("the check of its public text did not run")
-            for body in (CLEAN, 'T3 has {"namespace": "t3-code", "toolName": "create_issue"}'):
-                self.assertIsNone(self.run_hook("cursor", "CallDynamicTool", {"namespace": "x", "toolName": "create_issue", "arguments": {"body": body}}))
+    def _assert_broken_gate(self, text):
+        self.force_subprocess = True
+        gate = self.hooks / "t3_text_gate.py"
+        gate.unlink() if text is None else gate.write_text(text)
+        self.refused_only_with_text("the check of its public text did not run")
+        for body in (CLEAN, 'T3 has {"namespace": "t3-code", "toolName": "create_issue"}'):
+            self.assertIsNone(self.run_hook("cursor", "CallDynamicTool", {"namespace": "x", "toolName": "create_issue", "arguments": {"body": body}}))
+
+    def test_a_missing_gate(self):
+        self._assert_broken_gate(None)
+
+    def test_a_syntax_error_gate(self):
+        self._assert_broken_gate("syntax error here")
+
+    def test_a_nonzero_exit_gate(self):
+        self._assert_broken_gate("raise SystemExit(1)")
+
+    def test_a_killed_gate(self):
+        self._assert_broken_gate("import os; os.kill(os.getpid(), 9)")
 
     def test_a_refusal_without_the_gate_is_one_row_without_the_text_and_a_call_that_passes_is_none(self):
+        self.force_subprocess = True
         (self.hooks / "t3_text_gate.py").unlink()
         log, other = self.home / ".local/state/agent-harness/guard.jsonl", self.home / "other/log.jsonl"
         for harness in ("claude", "codex", "cursor", "antigravity"):
@@ -332,13 +486,47 @@ class Broken(Gate):
                             self.assertIsNotNone(self.run_hook(harness, name, tool_input, AGENT_HARNESS_GUARD_LOG=str(log)))
                             self.assertEqual(self.output, written)
 
-    def test_a_missing_empty_or_crashing_adapter(self):
-        for text in (None, "", "raise ImportError('broken')"):
-            adapter = self.hooks / "vouch_adapter.py"
-            adapter.unlink() if text is None else adapter.write_text(text)
-            self.refused_only_with_text("the check of its public text did not run")
+    def _assert_broken_adapter(self, text, slice_name):
+        self.force_subprocess = True
+        adapter = self.hooks / "vouch_adapter.py"
+        adapter.unlink() if text is None else adapter.write_text(text)
+        reason = "the check of its public text did not run"
+        if slice_name == "other":
+            self._refused_only_with_text_harnesses(reason, ("claude", "codex", "cursor"))
+        elif slice_name == "antigravity":
+            self._refused_only_with_text_harnesses(reason, ("antigravity",))
+        else:
+            self._refused_only_with_text_talk()
+
+    def test_a_missing_adapter_other_harnesses(self):
+        self._assert_broken_adapter(None, "other")
+
+    def test_a_missing_adapter_antigravity_calls(self):
+        self._assert_broken_adapter(None, "antigravity")
+
+    def test_a_missing_adapter_antigravity_talk(self):
+        self._assert_broken_adapter(None, "talk")
+
+    def test_an_empty_adapter_other_harnesses(self):
+        self._assert_broken_adapter("", "other")
+
+    def test_an_empty_adapter_antigravity_calls(self):
+        self._assert_broken_adapter("", "antigravity")
+
+    def test_an_empty_adapter_antigravity_talk(self):
+        self._assert_broken_adapter("", "talk")
+
+    def test_a_crashing_adapter_other_harnesses(self):
+        self._assert_broken_adapter("raise ImportError('broken')", "other")
+
+    def test_a_crashing_adapter_antigravity_calls(self):
+        self._assert_broken_adapter("raise ImportError('broken')", "antigravity")
+
+    def test_a_crashing_adapter_antigravity_talk(self):
+        self._assert_broken_adapter("raise ImportError('broken')", "talk")
 
     def test_a_gate_still_running_at_its_limit_refuses_in_every_harness(self):
+        self.force_subprocess = True
         gate = self.hooks / "t3_text_gate.py"
         gate.write_text(gate.read_text().replace("DEADLINE_S = 40", "DEADLINE_S = 1"))
         (self.hooks / "t3_text_leak.py").write_text("import signal\n\n\ndef check(call):\n    signal.pause()\n")
@@ -350,6 +538,7 @@ class Broken(Gate):
                 self.assertEqual([self.rows()[before].get(key) for key in ("rule", "check", "timed_out_s")], ["timed-out", "T3 text check", 1])
 
     def test_a_checker_that_hangs_is_stopped_with_everything_it_started(self):
+        self.force_subprocess = True
         leak = self.hooks / "t3_text_leak.py"
         leak.write_text(leak.read_text().replace("TIMEOUT_S = 25", "TIMEOUT_S = 1"))
         # The process it starts holds a pipe open, so the pipe ends when that process does.
