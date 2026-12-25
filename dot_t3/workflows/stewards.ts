@@ -592,9 +592,18 @@ function liveBlocked(answer: LimitsAnswer, driver: string, now: number): boolean
   if (weeks.length > 0 && weeks.every((w) => windowActiveBelow(w, 0.0001, now))) return true;
   return false;
 }
-// What `t3 usage limits` says of one app's own models: percent of the week left for each hour until its reset. undefined: no fresh reading, exhausted, or its short window is nearly used up.
-function weekRoom(answer: LimitsAnswer, driver: string, now: number): number | undefined {
+// Three-way availability state so "unknown" (missing/stale/reset reading) is never conflated with "blocked" (0% weekly or <15% 5h).
+// Preference order: scored (2) > unknown (1) > blocked (0).
+type SeatRoom =
+  | { kind: "scored"; room: number; text: string }
+  | { kind: "unknown"; text: string }
+  | { kind: "blocked"; text: string };
+const ROOM_RANK: Record<SeatRoom["kind"], number> = { blocked: 0, unknown: 1, scored: 2 };
+
+// What `t3 usage limits` says of one app's own models: percent of the week left for each hour until its reset, distinguishing "no fresh reading" from "used up or 5h low".
+function liveState(answer: LimitsAnswer, driver: string, now: number): SeatRoom {
   const accounts = (answer.accounts ?? []).filter((a) => a.driver === driver && liveReadingFresh(a, now));
+  let sawWeekly = false;
   let best: number | undefined;
   for (const account of accounts) {
     const windows = account.limits?.windows ?? [];
@@ -602,22 +611,26 @@ function weekRoom(answer: LimitsAnswer, driver: string, now: number): number | u
     const week = windows.find((w) => w.kind === "weekly" && w.label === "Weekly");
     const short = windows.find((w) => w.kind === "session" && w.label === "Session");
     const hours = (Date.parse(week?.resetsAt ?? "") - now) / 3_600_000;
-    if (typeof week?.remainingPercent !== "number" || week.remainingPercent <= 0 || !(hours > 0) || windowActiveBelow(short, SHORT_WINDOW_FLOOR, now)) continue;
+    if (typeof week?.remainingPercent !== "number" || !(hours > 0)) continue;
+    sawWeekly = true;
+    if (week.remainingPercent <= 0 || windowActiveBelow(short, SHORT_WINDOW_FLOOR, now)) continue;
     const room = week.remainingPercent / Math.max(hours, 1);
     if (best === undefined || room > best) best = room;
   }
-  return best;
+  if (best !== undefined) return { kind: "scored", room: best, text: `${best.toFixed(2)}% of the week left for each hour until the reset` };
+  return sawWeekly ? { kind: "blocked", text: "used up or 5h low" } : { kind: "unknown", text: "no fresh reading" };
 }
 // Recent burn-rate headroom from the latest hourly allowance scan (mayUsePerHour - perHour, or cold-start mayUsePerHour).
-// Distinguishes `hasReading` (fresh, un-reset row exists, even if blocked/used up) from missing/stale/reset rows so callers fall back to live limits whenever any candidate lacks a usable logged reading.
-function loggedRoom(
+// Distinguishes scored, unknown (missing/stale/reset), and blocked (0% weekly or <15% 5h, logged or live).
+function loggedState(
   snapshot: AllowancesSnapshot | undefined,
   driver: string,
   now: number,
   liveAnswer: LimitsAnswer,
-): { hasReading: boolean; best?: { room: number; unit: string } } {
-  if (!snapshot?.allowances.length) return { hasReading: false };
-  let hasReading = false;
+): SeatRoom {
+  if (liveBlocked(liveAnswer, driver, now)) return { kind: "blocked", text: "used up or 5h low" };
+  if (!snapshot?.allowances.length) return { kind: "unknown", text: "no fresh reading" };
+  let sawFresh = false;
   let best: { room: number; unit: string } | undefined;
   for (const a of snapshot.allowances) {
     if (!a || a.driver !== driver || a.kind !== "weekly" || (a.scope ?? "") !== "") continue;
@@ -632,18 +645,17 @@ function loggedRoom(
     }
     const score = typeof a.headroomPerHour === "number" ? a.headroomPerHour : typeof a.mayUsePerHour === "number" ? a.mayUsePerHour : undefined;
     if (a.left > 0 && score === undefined) continue;
-    hasReading = true;
+    sawFresh = true;
     if (a.left <= 0) continue;
     const sessionReset = typeof a.sessionResetsAt === "string" && Date.parse(a.sessionResetsAt) <= now;
     if (!sessionReset && typeof a.sessionLeft === "number" && a.sessionLeft < SHORT_WINDOW_FLOOR) continue;
     const unit = typeof a.headroomPerHour === "number" ? "pts/h headroom (recent pace)" : "pts/h allowed (cold-start)";
     if (!best || score! > best.room) best = { room: score!, unit };
   }
-  if (!hasReading) return { hasReading: false };
-  if (liveBlocked(liveAnswer, driver, now)) return { hasReading: true };
-  return { hasReading: true, best };
+  if (best) return { kind: "scored", room: best.room, text: `${best.room >= 0 ? "+" : ""}${best.room.toFixed(2)} ${best.unit}` };
+  return sawFresh ? { kind: "blocked", text: "used up or 5h low" } : { kind: "unknown", text: "no fresh reading" };
 }
-// The one of these seats with the most room, and the reason in words. Uses logged burn-rate headroom only when every candidate has a fresh, un-reset logged reading (and still enforces the live 5h floor and 0% weekly check from limitsJson); whenever any candidate lacks a usable logged reading, judges all candidates on the same live `t3 usage limits` measure. The first one when no app has a reading.
+// The one of these seats with the most room, and the reason in words. Uses logged burn-rate headroom only when every candidate has a fresh, un-reset logged reading (and still enforces the live 5h floor and 0% weekly check from limitsJson); whenever any candidate lacks a usable logged reading, judges all candidates on the same live `t3 usage limits` measure while keeping known exclusions apart from missing readings so a model known to be used up never beats one whose reading is only unknown.
 export function roomiest(
   seats: SeatModel[],
   limitsJson: string,
@@ -656,18 +668,23 @@ export function roomiest(
   } catch {
     // no reading
   }
-  const loggedScores = seats.map((seat) => loggedRoom(logged, seat.instanceId, now, answer));
-  const useLogged = loggedScores.length > 0 && loggedScores.every((s) => s.hasReading);
+  const loggedStates = seats.map((seat) => loggedState(logged, seat.instanceId, now, answer));
+  const useLogged = loggedStates.length > 0 && loggedStates.every((s) => s.kind !== "unknown");
   const scored = seats.map((seat, i) => {
-    if (useLogged) {
-      const hit = loggedScores[i]!.best;
-      return { seat, room: hit?.room, text: hit ? `${hit.room >= 0 ? "+" : ""}${hit.room.toFixed(2)} ${hit.unit}` : "no reading, or nearly used up" };
-    }
-    const raw = weekRoom(answer, seat.instanceId, now);
-    return { seat, room: raw, text: raw === undefined ? "no reading, or nearly used up" : `${raw.toFixed(2)}% of the week left for each hour until the reset` };
+    if (useLogged) return { seat, state: loggedStates[i]! };
+    const live = liveState(answer, seat.instanceId, now);
+    // Preserve a known logged exclusion if live limits had no reading for that seat.
+    const state = live.kind === "unknown" && loggedStates[i]!.kind === "blocked" ? loggedStates[i]! : live;
+    return { seat, state };
   });
-  const best = scored.reduce((a, b) => (b.room !== undefined && (a.room === undefined || b.room > a.room) ? b : a));
-  return { seat: best.seat, why: scored.map(({ seat, text }) => `${seat.model}: ${text}`).join("; ") };
+  const best = scored.reduce((a, b) => {
+    const ra = ROOM_RANK[a.state.kind];
+    const rb = ROOM_RANK[b.state.kind];
+    if (rb !== ra) return rb > ra ? b : a;
+    if (a.state.kind === "scored" && b.state.kind === "scored") return b.state.room > a.state.room ? b : a;
+    return a;
+  });
+  return { seat: best.seat, why: scored.map(({ seat, state }) => `${seat.model}: ${state.text}`).join("; ") };
 }
 
 const STEWARDS: StewardSpec[] = [

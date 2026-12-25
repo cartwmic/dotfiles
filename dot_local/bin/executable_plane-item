@@ -54,6 +54,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -520,8 +521,10 @@ def read_text(args):
 
 def log(args, started, outcome, error, extra=None):
     path = Path(os.environ.get("PLANE_ITEM_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/plane-item.jsonl")
-    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "script": "plane-item", "command": args.command, "item": args.item,
+    record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action_id": uuid.uuid4().hex[:12], "script": "plane-item", "command": args.command, "item": args.item,
               "state": getattr(args, "state", None), "outcome": outcome, "duration_ms": round((time.monotonic() - started) * 1000), "error": error}
+    if args.command == "list":
+        record["format"] = "json" if getattr(args, "json", False) else "text"
     if extra:
         record.update(extra)
     try:
@@ -598,7 +601,7 @@ def main(argv=None):
         elif args.command == "list":
             rows = list_items(plane, args.item, args.state)
             args.item, outcome = args.item.upper(), "listed"
-            extra = {"format": "json" if args.json else "text", "count": len(rows), "keys": [row["key"] for row in rows]}
+            extra = {"count": len(rows), "keys": [row["key"] for row in rows]}
             if args.json:
                 print(json.dumps(rows))
             else:

@@ -1381,24 +1381,38 @@ const loggedLow5h = [
   { driver: 'antigravity', kind: 'weekly', scope: '', state: 'ok', left: 30, headroomPerHour: 0.74, mayUsePerHour: 1.39, sessionLeft: 7, sessionResetsAt: futureReset, resetsAt: futureReset, ageMinutes: 5 },
 ];
 same(roomiest([leadRow, neon], '', nowMs, { scanAt: nowMs - 10 * 60_000, allowances: loggedLow5h }).seat.model, leadRow.model, 'logged 5h <15% blocks Neon when live limits are absent');
-// Live fallback rejects accounts whose limits.checkedAt is older than 2h.
-same(roomiest([leadRow, neon], JSON.stringify(limits(10, 90, 80, { claude: freshChecked, neon: staleChecked })), nowMs).seat.model, leadRow.model, 'live fallback ignores stale checkedAt >2h');
-// When either candidate lacks a usable logged reading (expired >2h, weekly reset passed, or not known), both are judged on the same live scale instead of letting the single remaining logged provider win blindly.
+// Live fallback rejects accounts whose limits.checkedAt is older than 2h, and keeps "unknown" above "blocked" (0% weekly or <15% 5h) so an exhausted lead never wins by default over an unknown alternative.
+same(roomiest([leadRow, neon], JSON.stringify(limits(10, 90, 80, { claude: freshChecked, neon: staleChecked })), nowMs).seat.model, leadRow.model, 'live fallback ignores stale checkedAt >2h when other model has live room');
+const exhaustedVsStale = roomiest([leadRow, neon], JSON.stringify(limits(0, 90, 80, { claude: freshChecked, neon: staleChecked })), nowMs);
+same(exhaustedVsStale.seat.model, neon.model, 'exhausted 0% weekly Claude never beats unknown/stale Google');
+if (!exhaustedVsStale.why.includes('used up or 5h low') || !exhaustedVsStale.why.includes('no fresh reading')) fail(`reason distinguishes blocked from unknown: ${exhaustedVsStale.why}`);
+// When scan has usable Google headroom but no Claude reading and live T3 shows Claude 0% weekly with stale/missing Google, Google still beats exhausted Claude.
+const partialLogged = [
+  { driver: 'antigravity', kind: 'weekly', scope: '', state: 'ok', left: 50, headroomPerHour: 0.74, mayUsePerHour: 1.39, sessionLeft: 80, resetsAt: futureReset, ageMinutes: 5 },
+];
+same(roomiest([leadRow, neon], JSON.stringify(limits(0, 90, 80, { claude: freshChecked, neon: staleChecked })), nowMs, { scanAt: nowMs - 5 * 60_000, allowances: partialLogged }).seat.model, neon.model, 'partial logged fallback preserves known 0% exclusion');
+// When either candidate lacks a usable logged reading (expired >2h, weekly reset passed, or not known), both are judged on the same live scale: stale/reset log favors Neon (+0.9 vs -1.5), while live favors Claude (50%/20h = 2.5 vs 10%/40h = 0.25).
 const expiredLogged = [
   { driver: 'claudeAgent', kind: 'weekly', scope: '', state: 'low', left: 22, headroomPerHour: -1.5, mayUsePerHour: 1.0, sessionLeft: 80, resetsAt: futureReset, ageMinutes: 10 },
   { driver: 'antigravity', kind: 'weekly', scope: '', state: 'ok', left: 30, headroomPerHour: 0.9, mayUsePerHour: 1.39, sessionLeft: 80, resetsAt: futureReset, ageMinutes: 70 },
 ];
-same(roomiest([leadRow, neon], JSON.stringify(limits(10, 90, 80, { claude: freshChecked, neon: freshChecked })), nowMs, { scanAt: nowMs - 60 * 60_000, allowances: expiredLogged }).seat.model, neon.model, 'expired logged reading falls back to live comparison for both models');
+const expiredPick = roomiest([leadRow, neon], JSON.stringify(limits(50, 10, 80, { claude: freshChecked, neon: freshChecked })), nowMs, { scanAt: nowMs - 60 * 60_000, allowances: expiredLogged });
+same(expiredPick.seat.model, leadRow.model, 'expired logged reading falls back to live comparison (opposite winner from stale log)');
+if (!expiredPick.why.includes('% of the week left')) fail(`expired pick must use live scale: ${expiredPick.why}`);
 const resetLogged = [
   { driver: 'claudeAgent', kind: 'weekly', scope: '', state: 'low', left: 22, headroomPerHour: -1.5, mayUsePerHour: 1.0, sessionLeft: 80, resetsAt: futureReset, ageMinutes: 0 },
   { driver: 'antigravity', kind: 'weekly', scope: '', state: 'ok', left: 30, headroomPerHour: 0.9, mayUsePerHour: 1.39, sessionLeft: 80, resetsAt: pastReset, ageMinutes: 0 },
 ];
-same(roomiest([leadRow, neon], JSON.stringify(limits(10, 90, 80, { claude: freshChecked, neon: freshChecked })), nowMs, { scanAt: nowMs - 5 * 60_000, allowances: resetLogged }).seat.model, neon.model, 'weekly reset in the past falls back to live comparison for both models');
+const resetPick = roomiest([leadRow, neon], JSON.stringify(limits(50, 10, 80, { claude: freshChecked, neon: freshChecked })), nowMs, { scanAt: nowMs - 5 * 60_000, allowances: resetLogged });
+same(resetPick.seat.model, leadRow.model, 'weekly reset in the past falls back to live comparison (opposite winner from last week)');
+if (!resetPick.why.includes('% of the week left')) fail(`reset pick must use live scale: ${resetPick.why}`);
 const notKnownLogged = [
   { driver: 'claudeAgent', kind: 'weekly', scope: '', state: 'low', left: 22, headroomPerHour: -1.5, mayUsePerHour: 1.0, sessionLeft: 80, resetsAt: futureReset, ageMinutes: 0 },
   { driver: 'antigravity', kind: 'weekly', scope: '', state: 'not known', left: null, headroomPerHour: null, mayUsePerHour: null, resetsAt: null, ageMinutes: 120 },
 ];
-same(roomiest([leadRow, neon], JSON.stringify(limits(10, 90, 80, { claude: freshChecked, neon: freshChecked })), nowMs, { scanAt: nowMs - 5 * 60_000, allowances: notKnownLogged }).seat.model, neon.model, 'not-known logged reading falls back to live comparison for both models');
+const notKnownPick = roomiest([leadRow, neon], JSON.stringify(limits(10, 90, 80, { claude: freshChecked, neon: freshChecked })), nowMs, { scanAt: nowMs - 5 * 60_000, allowances: notKnownLogged });
+same(notKnownPick.seat.model, neon.model, 'not-known logged reading falls back to live comparison for both models');
+if (!notKnownPick.why.includes('% of the week left')) fail(`not-known pick must use live scale: ${notKnownPick.why}`);
 // End-to-end: writing an allowances row to workflows.jsonl actually drives steward-obligations model selection, ignoring test rows, passing scanAt through for reading expiry, and respecting the live 5h floor.
 const wfLogPath = path.join(tmpState, 'agent-ops', 'workflows.jsonl');
 fs.mkdirSync(path.dirname(wfLogPath), { recursive: true });
