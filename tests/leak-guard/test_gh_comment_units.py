@@ -396,5 +396,66 @@ class Ruling(Units):
         self.assertEqual([(r["outcome"], r["reason"], r["marker"]) for r in self.rows()], [("refused", "no-header", True), ("allowed", "no-marker", False)])
 
 
+class PrivateWordHelpers(Units):
+    """Pure helpers for finding review inline texts and target repositories."""
+
+    def test_filled_deep_resolves_variables_inside_lists_and_dicts(self):
+        got = K._filled_deep({"input": {"comments": [{"body": K.Variable("c")}, {"body": K.Variable("missing")}]}}, {"c": "hi"})
+        self.assertEqual(got, {"input": {"comments": [{"body": "hi"}, {"body": K.UNKNOWN}]}})
+
+    def test_review_inline_texts_reads_json_and_repeated_fields_and_refuses_unknown(self):
+        self.assertEqual(K._review_inline_texts([{"comments": [{"body": "a"}], "threads": [{"body": "b"}]}]), ["a", "b"])
+        self.assertEqual(K._review_inline_texts([{"threads": {"path": "a.py", "body": "single"}}]), ["single"])
+        self.assertEqual(K._review_inline_texts([{"comments": K.FileValue(self.file("c.json", '[{"body": "from-file"}]'))}]), ["from-file"])
+        self.unreadable("unreadable-text", "review", K._review_inline_texts, [{"comments": K.FileValue(self.file("bad.json", "not json"))}])
+        fields, _, _ = K._sent_parts_multi([("raw-field", "input[threads][][body]=first"), ("raw-field", "input[threads][][body]=second"),
+                                            ("field", "input[comments][][body]=@" + self.file("t", "third"))], "graphql")
+        self.assertEqual(K._review_inline_texts([fields["input"]]), ["third", "first", "second"])
+        for ph in ("hi {repo}", "hi :repo", "HEAD:branch", ":owner", ":repoの変更"):
+            ph_fields, _, _ = K._sent_parts_multi([("field", "body=" + ph)], "repos/o/r/issues/5/comments")
+            self.assertIsInstance(ph_fields["body"], K.PlaceholderValue, ph)
+            self.unreadable("unreadable-text", "api", K._text_value, "api", ph_fields["body"])
+        _, q_raw_ph, _ = K._sent_parts_multi([], "repos/o/r/issues/5/comments?body=:repo%5Fdocs")
+        self.assertIsInstance(q_raw_ph["body"], K.PlaceholderValue)
+        _, q_encoded_lit, _ = K._sent_parts_multi([], "repos/o/r/issues/5/comments?body=%7Brepo%7D")
+        self.assertEqual(q_encoded_lit["body"], "{repo}")
+        self.assertEqual(K._parse_discussion_comment(["--body", "--help", "discussion", "comment", "12"]), ([("body", "--help")], ["12"]))
+        self.assertEqual(K._parse_discussion_comment(["--help", "discussion", "comment", "12", "--help=false"]), ([("help", None), ("help", "false")], ["12"]))
+        self.assertEqual(K._parse_discussion_comment(["-F", "d.md", "discussion", "comment", "12", "--help"]), ([("body-file", "d.md"), ("help", None)], ["12"]))
+        self.assertEqual(K._parse_discussion_comment(["-F", "d.md", "discussion", "comment", "12", "-h", "--web"]), ([("help", None)], ["12"]))
+        self.assertIsNone(K._parse_discussion_comment(["discussion", "-h", "comment", "12", "--web"]))
+        self.assertEqual(K._parse_discussion_comment(["discussion", "--edit", "DC_abc", "comment", "--body", "hi"]), ([("edit", None), ("body", "hi")], ["DC_abc"]))
+        self.assertEqual(K._parse_discussion_comment(["--edit", "DC_abc", "discussion", "comment", "--body", "hi"]), ([("edit", None), ("body", "hi")], ["DC_abc"]))
+        self.assertEqual(K._parse_discussion_comment(["--frobnicate", "x", "discussion", "comment", "12"]), (None, None))
+        self.assertIsNone(K._parse_discussion_comment(["--frobnicate", "pr", "view", "12"]))
+        self.assertIsNone(K._parse_discussion_comment(["discussion", "view", "comment"]))
+        for bad in ({"comments": K.UNKNOWN}, {"comments": [K.UNKNOWN]}, {"comments": [{"body": K.UNKNOWN}]}, {"threads": [{"body": []}]}):
+            self.unreadable("unreadable-text", "review", K._review_inline_texts, [bad])
+
+    def test_node_repo_and_host_matching(self):
+        self.assertEqual(K._node_repo({"data": {"node": {"repository": {"nameWithOwner": "o/r"}}}}), "o/r")
+        self.assertEqual(K._node_repo({"data": {"node": {"discussion": {"repository": {"nameWithOwner": "o/r"}}}}}), "o/r")
+        for bad in (None, {}, {"data": None}, {"data": {"node": None}}, {"data": {"node": {"repository": None}}}, {"data": {"node": {"repository": {"nameWithOwner": "bad"}}}}):
+            self.assertEqual(K._node_repo(bad), K.UNKNOWN_REPO, bad)
+        self.assertTrue(K._same_host("github.com", {}))
+        self.assertTrue(K._same_host("api.github.com", {}))
+        self.assertFalse(K._same_host("ghe.example", {}))
+        self.assertTrue(K._same_host("ghe.example", {"GH_HOST": "ghe.example"}))
+        self.assertEqual(K._endpoint_host("https://api.github.com/repos/o/r/issues/5/comments", [], {}), "github.com")
+        self.assertEqual(K._endpoint_host("repos/o/r/issues/5/comments", [("hostname", "ghe.example")], {}), "ghe.example")
+
+    def test_snapshot_value_flag_tables_match_the_wrapper(self):
+        cli_longs, cli_shorts = set(), {}
+        for cmd in (("pr", "comment"), ("issue", "comment"), ("pr", "review")):
+            longs, shorts = W.flag_table(*cmd)
+            cli_longs |= {k for k, takes in longs.items() if takes}
+            cli_shorts.update({s: l for s, l in shorts.items() if longs[l]})
+        self.assertEqual(K._CLI_VALUE_FLAGS, cli_longs)
+        self.assertEqual(K._CLI_VALUE_SHORTS, cli_shorts)
+        api_longs, api_shorts = W.flag_table("api", "")
+        self.assertEqual(K._API_VALUE_FLAGS, {k for k, takes in api_longs.items() if takes})
+        self.assertEqual(K._API_VALUE_SHORTS, {s: l for s, l in api_shorts.items() if api_longs[l]})
+
+
 if __name__ == "__main__":
     unittest.main()
