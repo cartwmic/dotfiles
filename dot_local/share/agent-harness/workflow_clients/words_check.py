@@ -155,7 +155,7 @@ def reader_result(stdout):
         raise ReaderError("fresh reader output is not a JSON object", code="invalid-verdict")
     raw_cost = outer.get("total_cost_usd")
     cost = round(float(raw_cost), 6) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
-    if "loss" in outer or "untaken" in outer:
+    if "loss" in outer:
         verdict = outer
     elif isinstance(outer.get("result"), str):
         match = re.search(r"\{.*\}", outer["result"], re.S)
@@ -340,18 +340,18 @@ def load_plane_item(item_key):
     return data
 
 
-def load_reader_setting():
-    """Read the lead seat model from `seat-models get lead --json`. Never hardcode a model name."""
+def load_reader_setting(name="lead"):
+    """Read the configured reader model. Never hardcode a model name."""
     bin_path = resolve_bin("seat-models", "SEAT_MODELS_BIN")
     try:
-        done = subprocess.run(cmd_argv(bin_path, "get", "lead", "--json"), capture_output=True, text=True, timeout=20)
+        done = subprocess.run(cmd_argv(bin_path, "get", name, "--json"), capture_output=True, text=True, timeout=20)
         seat = json.loads(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
-        raise ReaderError("seat-models get lead failed (%s)" % type(exc).__name__, code="reader-setting-unavailable")
+        raise ReaderError("seat-models get %s failed (%s)" % (name, type(exc).__name__), code="reader-setting-unavailable")
     if not isinstance(seat, dict) or not isinstance(seat.get("model"), str) or not seat["model"].strip():
-        raise ReaderError("seat-models get lead returned no valid model", code="reader-setting-unavailable")
+        raise ReaderError(f"seat-models get {name} returned no valid model", code="reader-setting-unavailable")
     if seat.get("instanceId") != "claudeAgent":
-        raise ReaderError("lead seat must use claudeAgent for words_check", code="reader-instance-unsupported")
+        raise ReaderError(f"{name} seat must use claudeAgent for words_check", code="reader-instance-unsupported")
     return seat["model"].strip(), extract_effort(seat)
 
 

@@ -423,50 +423,55 @@ def compare_request(args):
 
     pointers = parse_message_pointers(args.said)
     off = (Path.home() / ".config/agent-harness/plane-compare.off").exists()
-    original = args.words
+    original = args.words.strip() if args.words is not None else None
+    source = "supplied"
     if pointers and (not off or original is None):
         try:
             messages, _ = words_check.read_t3_messages(pointers)
         except (words_check.CheckError, OSError, ValueError):
             if original is None:
                 raise Usage("cannot read the linked request; check --said or supply the owner's words with --words")
+            source = "unverified"
             print("plane-item: source unavailable, using the supplied words", file=sys.stderr)
         else:
+            source = "linked"
             whole = "\n\n".join(words_check.readable_quotes(m["text"]).strip() for m in messages)
             if original is None:
                 args.words = original = whole
-            elif len(messages) != 1 or original not in whole:
-                original = whole
+            else:
+                original = words_check.readable_quotes(original).strip()
+                if original not in whole:
+                    print("plane-item: supplied passage differs from the source; checking the linked request in full", file=sys.stderr)
+                    original = whole
     if not original or not original.strip():
         raise Usage("supply --words for requests outside T3")
     if off:
         return {"comparison": "off"}
     try:
-        model, effort = words_check.load_reader_setting()
+        model, _ = words_check.load_reader_setting("reviewers.opus")
         if "opus" not in model.lower():
             raise ValueError("Opus unavailable")
         prompt = json.dumps({"original": original, "accepted_or_answered": "Finished when: " + args.finished_when}, ensure_ascii=False)
-        output, seconds = words_check.invoke_reader(model, effort, prompt, COMPARE_REQUEST)
+        output, seconds = words_check.invoke_reader(model, "low", prompt, COMPARE_REQUEST)
         result, cost = words_check.reader_result(output)
         missing = result.get("untaken")
         if not isinstance(missing, list) or not all(isinstance(part, str) and part.strip() for part in missing):
             raise ValueError("invalid comparison")
-    except (words_check.CheckError, OSError, ValueError):
+    except (words_check.CheckError, OSError, ValueError) as exc:
         print("plane-item: task not checked by Opus; compare the request and promise yourself", file=sys.stderr)
-        return {"comparison": "unavailable"}
+        return {"comparison": "unavailable", "source": source, "reason": getattr(exc, "code", "invalid-comparison")}
     for part in missing:
         print("plane-item: missing from the promise: " + words_check.flat(part), file=sys.stderr)
-    return {"comparison": "missing" if missing else "covered", "missing_count": len(missing), "model": model, "cost_usd": cost, "reader_s": seconds}
+    return {"comparison": "missing" if missing else "covered", "source": source, "missing_count": len(missing), "model": model, "cost_usd": cost, "reader_s": seconds}
 
 
-def add(plane, args):
+def add(plane, args, extra):
     """Puts a request on the board; returns the new item's key."""
     parent = ITEM.fullmatch(args.parent) if args.parent else None
     if args.parent and (not parent or parent.group(1).lower() != args.item.lower()):
         raise Usage("--parent must be an item of %s, not %r" % (args.item, args.parent))
     project_id = plane.project(args.item)
-    text = "%s\n\nSaid: %s\n\nFinished when: %s\n\nWho does it: %s" % (args.words, args.said, args.finished_when, args.who)
-    fields = {"name": args.title, "description_html": comment_to_html(text)}
+    fields = {"name": args.title}
     if parent:
         fields["parent"] = plane.item(project_id, int(parent.group(2)))["id"]
     if args.state:
@@ -476,6 +481,9 @@ def add(plane, args):
         fields["state"] = state["id"]
     if args.priority:
         fields["priority"] = args.priority
+    extra.update(compare_request(args))
+    text = "%s\n\nSaid: %s\n\nFinished when: %s\n\nWho does it: %s" % (args.words, args.said, args.finished_when, args.who)
+    fields["description_html"] = comment_to_html(text)
     return "%s-%s" % (args.item.upper(), plane.add_item(project_id, fields)["sequence_id"])
 
 
@@ -633,7 +641,7 @@ def main(argv=None):
             args.said = normalize_said(args.said)
             if not all(text.strip() for text in (args.title, args.said, args.finished_when, args.who)) or (args.words is not None and not args.words.strip()):
                 raise Usage("the title, the words, where they were said, when it is finished and who does it must all say something")
-            extra = compare_request(args)
+            extra = {}
         elif args.command == "list":
             if not re.fullmatch(PROJECT, args.item):
                 raise Usage("project must be an identifier such as WORK, not %r" % args.item)
@@ -666,7 +674,7 @@ def main(argv=None):
             outcome = comment(plane, args.item, text)
             print("%s %s" % (args.item, outcome))
         elif args.command == "add":
-            args.item, outcome = add(plane, args), "added"
+            args.item, outcome = add(plane, args, extra), "added"
             print("%s %s" % (args.item, outcome))
         else:
             outcome = transition(plane, args.item, args.state, args.group, args.owner_has, args.signed_off)
@@ -680,7 +688,7 @@ def main(argv=None):
     except Failure as exc:
         error, code = str(exc), 1
         logged = exc.logged
-    log(args, started, "failed", logged or error)
+    log(args, started, "failed", logged or error, extra)
     print("plane-item: %s" % error, file=sys.stderr)
     return code
 
