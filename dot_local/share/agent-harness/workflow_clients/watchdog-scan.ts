@@ -72,8 +72,8 @@ export interface Candidates {
   mergeGap?: MergeGap;
   // The leads that stopped without an alarm and get a reminder after the scan (see scanLeads). Not a candidate.
   leadsToRemind: LeadStop[];
-  // Whether dotfiles-apply left an install wake unsent (T3 was unreachable) for the watchdog to retry. Not a candidate.
-  dueInstallWakes?: boolean;
+  // Whether dotfiles-apply has registered install waiters for the watchdog to check/deliver. Not a candidate.
+  hasInstallWaiters?: boolean;
 }
 
 // The watchdog tells the Coordinator when this many pull requests are open and not drafts, and nothing has merged for this many hours. Both settings are here.
@@ -1101,41 +1101,41 @@ function threadsWithJobs(): Set<unknown> {
   return new Set([...open.values()].filter((row) => lives(row.pid)).map((row) => row.thread));
 }
 
-// The threads waiting for `dotfiles-apply` to install a dotfiles change (`waiters.json`), and whether any wake is already due for retry.
-function readInstallWaiters(): { threads: Set<string>; hasDue: boolean } {
+// The threads waiting for `dotfiles-apply` to install a dotfiles change (`waiters.json`).
+function readInstallWaiters(): Set<string> {
   const file = path.join(path.dirname(LOG_PATH), "../dotfiles-apply/waiters.json");
   const threads = new Set<string>();
-  let hasDue = false;
   try {
-    if (!fs.existsSync(file)) return { threads, hasDue };
+    if (!fs.existsSync(file)) return threads;
     const rows = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (!Array.isArray(rows)) return { threads, hasDue };
+    if (!Array.isArray(rows)) return threads;
     for (const row of rows) {
-      if (!row || typeof row !== "object") continue;
-      if (typeof row.thread === "string" && row.thread) threads.add(row.thread);
-      if (row.due != null) hasDue = true;
+      if (row && typeof row === "object" && typeof row.thread === "string" && row.thread) threads.add(row.thread);
     }
   } catch {
     // unreadable or half-written: treat as empty rather than failing the scan
   }
-  return { threads, hasDue };
+  return threads;
 }
 
-// Retries install wakes that `dotfiles-apply` could not send when T3 was unreachable. Only called when `waiters.json` holds a due wake.
+// Checks and delivers satisfied install wakes (covers both T3-unreachable retries and an apply interrupted after logging). Only called when `waiters.json` is non-empty.
 async function deliverInstallWakes(): Promise<boolean> {
   const bin = process.env.WATCHDOG_DOTFILES_APPLY_BIN || path.join(os.homedir(), ".local/bin/dotfiles-apply");
   if (!fs.existsSync(bin)) return false;
   const stateHome = path.resolve(path.dirname(LOG_PATH), "..");
   const r = await runCommandResult(bin, ["--deliver-wakes"], { timeout: 30_000, env: { ...process.env, PATH: checkPath(), XDG_STATE_HOME: stateHome } });
-  return r.code === 0;
+  if (r.code !== 0) {
+    appendWorkflowLog("watchdog-hourly", "install-wake-retry-error", (r.stderr || r.stdout || `exit ${r.code}`).trim().slice(0, 240), { action: "watchdog-install-wake" });
+    return false;
+  }
+  return true;
 }
 
 // Read-only against the database; it changes only `alerted` and `found`, and nothing when the query fails.
-async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>): Promise<void> {
+async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>): Promise<void> {
   const rows = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString()))) as unknown as LeadRow[];
-  const installWaiters = readInstallWaiters();
   const working = rows.some((r) => !r.excused) ? threadsWithJobs() : new Set();
-  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.excused || held.has(r.thread_id) || working.has(r.thread_id) || installWaiters.threads.has(r.thread_id) ? 1 : 0 })), alerted.leads, now);
+  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.excused || held.has(r.thread_id) || working.has(r.thread_id) || installWaiters.has(r.thread_id) ? 1 : 0 })), alerted.leads, now);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
     alerted.leads[stop.threadId].told = true;
@@ -1436,10 +1436,11 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   else found.stewardsInfo = await scanStewards(p.opBin, p.kubectlBin, p.agentsRegister, alerted, found, now).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
 
   // 10. leads that stopped without an alarm. A database that the thread check could not read is reported there.
-  if (readInstallWaiters().hasDue) found.dueInstallWakes = true;
+  const installWaiters = readInstallWaiters();
+  if (installWaiters.size > 0) found.hasInstallWaiters = true;
   if (found.threadCheckStreak === 0) {
     try {
-      await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, holds.threads);
+      await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, holds.threads, installWaiters);
     } catch (err) {
       crash("cannot read which leads have an alarm", err);
     }

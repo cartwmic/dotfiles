@@ -167,8 +167,8 @@ workflow(
           mergeGap: Schema.optionalKey(Schema.Struct({ line: Schema.String, lastMerge: Schema.String })),
           // The leads that get a reminder. Optional, so a run journaled before it still replays.
           leadsToRemind: Schema.optionalKey(Schema.Array(Schema.Struct({ threadId: Schema.String, stop: Schema.String, minutes: Schema.Number }))),
-          // Whether dotfiles-apply left an install wake unsent (T3 unreachable) for retry. Optional, so older runs replay.
-          dueInstallWakes: Schema.optionalKey(Schema.Boolean),
+          // Whether dotfiles-apply has registered install waiters for the watchdog to check/deliver. Optional, so older runs replay.
+          hasInstallWaiters: Schema.optionalKey(Schema.Boolean),
           proof: Schema.optionalKey(Schema.Boolean),
           // Added with gate tracking (B1): optional, so a run journaled before it replays with `gates` undefined, which callers read as { ran: false }.
           gates: Schema.optionalKey(Schema.Struct({ ran: Schema.Boolean, ok: Schema.Boolean, trackedAt: Schema.String, waitingThreads: Schema.Array(Schema.String) })),
@@ -236,7 +236,7 @@ workflow(
           stuck: found.stuck,
           ...(found.mergeGap ? { mergeGap: found.mergeGap } : {}),
           leadsToRemind: found.leadsToRemind,
-          ...(found.dueInstallWakes ? { dueInstallWakes: true } : {}),
+          ...(found.hasInstallWaiters ? { hasInstallWaiters: true } : {}),
           gates: gatesTracked,
         };
       }),
@@ -249,7 +249,7 @@ workflow(
     // A proof run (see scanThreadsProof) ends here: nothing is told, and the real alerted file does not change.
     if (check.proof) return { outcome: "proof", errorsLastHour: 0, candidateCount: check.candidateCount };
 
-    if (check.dueInstallWakes) {
+    if (check.hasInstallWaiters) {
       yield* step(
         "deliver-install-wakes",
         { returns: Schema.Struct({ ok: Schema.Boolean }) },

@@ -37,14 +37,15 @@ after a merge, and (in a later change) the container start script. A bare `chezm
   4. It checks again and exits 1 unless nothing it was asked to apply is still pending.
 
 --wake-when-installed PR|SHA applies nothing and starts no background process. It takes a merged pull request number (for example 2593 or #2593) or a
-first-parent commit sha on origin/main (7 to 40 hex digits), and requires T3CODE_THREAD_ID. If that change is already installed on this machine, it prints
-that and exits 0. Otherwise it records the thread in ~/.local/state/dotfiles-apply/waiters.json and exits 0; the later dotfiles-apply run that installs the
-change wakes the thread with `t3 thread send` (if T3 is unreachable at that moment, the ten-minute watchdog runs `dotfiles-apply --deliver-wakes` to send it).
+merge commit sha on origin/main (a first-parent commit on origin/main or a batch Compose #N merge commit, 7 to 40 hex digits), and requires T3CODE_THREAD_ID.
+If that change is already installed on this machine, it prints that and exits 0. Otherwise it records the thread in ~/.local/state/dotfiles-apply/waiters.json
+and exits 0; the later dotfiles-apply run that installs the change wakes the thread with `t3 thread send` (and the existing ten-minute watchdog runs
+`dotfiles-apply --deliver-wakes` while any waiter is registered, checking T3's message record by a per-waiter marker so one install never wakes a thread twice).
 An open pull request is refused (exit 1, outcome not-merged): watch it with `watch_pull_request` (`until: "merged"`) first, then run this once it merges.
-A closed pull request is refused (exit 1, outcome closed). A branch commit that is not on origin/main's first-parent history is refused (exit 1, outcome
+A closed pull request is refused (exit 1, outcome closed). A branch commit that is not a merge commit on origin/main is refused (exit 1, outcome
 not-on-main). A change counts as installed once successful non-dry-run applies since the last rollback contain its commit and no path changed by it (including
-indirect templates, data files and run_onchange_ scripts) has remained pending across all of them. Every call and wake delivery appends one JSON line to
-~/.local/state/dotfiles-apply/wakes.jsonl.
+indirect templates, data files, run_onchange_ scripts and unrun run_after_/run_before_ scripts) has remained pending across all of them. Every call and wake
+delivery appends one JSON line to ~/.local/state/dotfiles-apply/wakes.jsonl.
 
 --dry-run asks the gate and says what it would do, and moves and applies nothing.
 
@@ -84,8 +85,10 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -94,6 +97,7 @@ import time
 INSTALL_STEP = ".install-password-manager.sh"
 SHA = re.compile(r"[0-9a-fA-F]{7,40}")
 PR_NUMBER = re.compile(r"#?(\d{1,6})")
+COMPOSE_SUBJECT = re.compile(r"^Compose #\d+$")
 REPO = "cartwmic/dotfiles"
 T3_SETTINGS = "~/.t3/userdata/settings.json"
 KEPT_COMMIT = "~/.local/state/agent-host/dotfiles-commit"   # agent-host-sync writes it, the agent host's start script reads it too
@@ -406,16 +410,23 @@ def always_runs(path):
     return os.path.basename(found.stdout.strip()).startswith(("run_after_", "run_before_")) if found.returncode == 0 else False
 
 
-def pending(refuse=()):
-    """[(status code, absolute path)] of what `chezmoi status` lists, without the scripts that run on every apply. Such a script among `refuse` is wrong usage."""
-    entries = []
+def pending_all(refuse=()):
+    """([(status code, absolute path)], [always-run script absolute path]) from `chezmoi status`. An always-run script among `refuse` is wrong usage."""
+    entries, always = [], []
     for line in chezmoi("status", "--path-style", "absolute").stdout.splitlines():
         if len(line) > 3 and line[2] == " ":
-            if not (line[1] == "R" and always_runs(line[3:])):
+            if line[1] == "R" and always_runs(line[3:]):
+                if line[3:] in refuse:
+                    raise Usage("--leave-pending cannot hold back %s: that script runs on every apply. Nothing was applied" % line[3:])
+                always.append(line[3:])
+            else:
                 entries.append((line[:2], line[3:]))
-            elif line[3:] in refuse:
-                raise Usage("--leave-pending cannot hold back %s: that script runs on every apply. Nothing was applied" % line[3:])
-    return entries
+    return entries, always
+
+
+def pending(refuse=()):
+    """[(status code, absolute path)] of what `chezmoi status` lists, without the scripts that run on every apply. Such a script among `refuse` is wrong usage."""
+    return pending_all(refuse)[0]
 
 
 def normalize(path, home):
@@ -425,17 +436,18 @@ def normalize(path, home):
 
 def run_needed_scripts(named, applied, home):
     """Run each of NEEDED_SCRIPTS whose files are among these paths, or under a named directory; a script that fails fails this run. `named` counts too, not only what
-    was pending: an earlier run may have put the files there and then failed at the script. Prints and returns what they said."""
+    was pending: an earlier run may have put the files there and then failed at the script. Prints what they said and returns (lines, ran_scripts)."""
     def under(path, top):
         return (path + os.sep).startswith(top + os.sep)
-    said = []
+    said, ran = [], set()
     for script, files in NEEDED_SCRIPTS:
         script, files = os.path.join(home, script), [os.path.join(home, name) for name in files]
         if any(under(path, name) for name in files for path in [*named, *applied]) or any(under(name, path) for name in files for path in named):
             if always_runs(script):   # not on a machine that does not have the script
                 said += chezmoi("apply", "--include=scripts", script).stdout.splitlines()
+                ran.add(script)
     print("".join(line + "\n" for line in said), end="")
-    return said
+    return said, ran
 
 
 def apply_paths(named, entries, home, leave=(), guard=None, may_write=check_stop_file):
@@ -555,20 +567,25 @@ def save_waiters(waiters):
     os.replace(tmp, path)
 
 
-def first_parent_on_main(source, sha):
-    """The full 40-char sha when `sha` is on origin/main's first-parent history, else None."""
+def merge_commit_on_main(source, sha):
+    """The full 40-char sha when `sha` is on origin/main's first-parent history OR is a 2-parent `Compose #N` merge commit in origin/main, else None.
+    Branch commits inside a merge PR are refused so a caller cannot watch a single branch commit instead of the PR's merge commit."""
     resolved = git(source, "rev-parse", "--verify", "--quiet", sha + "^{commit}", check=False)
     if resolved.returncode != 0:
         return None
     full = resolved.stdout.strip()
     revs = git(source, "rev-list", "--first-parent", "origin/main", check=False)
-    if revs.returncode != 0:
+    if revs.returncode == 0 and full in revs.stdout.splitlines():
+        return full
+    if git(source, "merge-base", "--is-ancestor", full, "origin/main", check=False).returncode != 0:
         return None
-    return full if full in revs.stdout.splitlines() else None
+    parents = git(source, "rev-list", "--parents", "-n", "1", full, check=False).stdout.strip().split()
+    subject = git(source, "show", "-s", "--format=%s", full, check=False).stdout.strip()
+    return full if len(parents) == 3 and COMPOSE_SUBJECT.fullmatch(subject) else None
 
 
 def resolve_change(asked, source):
-    """(display label, 40-char commit) for a merged PR number or a first-parent commit on origin/main."""
+    """(display label, 40-char commit) for a merged PR number or a merge commit on origin/main."""
     pr = PR_NUMBER.fullmatch(asked)
     if pr:
         number = pr.group(1)
@@ -593,10 +610,10 @@ def resolve_change(asked, source):
             raise Stop("gh-error", "pull request #%s has state %r and no merge commit" % (number, state))
         return "#" + number, oid
     if SHA.fullmatch(asked):
-        full = first_parent_on_main(source, asked)
+        full = merge_commit_on_main(source, asked)
         if not full:
             git(source, "fetch", "--quiet", "origin", "main")
-            full = first_parent_on_main(source, asked)
+            full = merge_commit_on_main(source, asked)
         if not full:
             raise Stop("not-on-main", "commit %s is not a merge commit on origin/main; pass the pull request number (for example 2593) or its merge commit on main." % asked)
         return asked, full
@@ -604,11 +621,13 @@ def resolve_change(asked, source):
 
 
 def changed_by(commit, paths, source, config):
-    """Subset of `paths` whose target state differs between `commit^1` and `commit` (including indirect template, data and run_onchange_ script-hash changes).
+    """Subset of `paths` whose target state differs between `commit^1` and `commit` (including indirect template, data, run_onchange_ and run_after_ scripts).
     Runs chezmoi with a private temp config (no hooks) and private temp persistent state (no lock contention), in the same source folder for both sides.
+    Tries one batched `chezmoi dump` per tree first and falls back to per-path dumps when any path is unmanaged or errored.
     A path absent ('not managed') on both sides is unchanged; a real error on either side counts as changed (fail closed)."""
     clean = {key: config[key] for key in ("destDir", "data", "mode") if key in config}
     clean["hooks"] = {}
+    dest = os.path.normpath(clean.get("destDir") or os.path.expanduser("~"))
     has_parent = git(source, "rev-parse", "--verify", "--quiet", commit + "^1", check=False).returncode == 0
     with tempfile.TemporaryDirectory(prefix="dotfiles-apply-cmp-") as base:
         cfg_path = os.path.join(base, "chezmoi.json")
@@ -617,20 +636,40 @@ def changed_by(commit, paths, source, config):
             json.dump(clean, handle)
         repo, tar = os.path.join(base, "source"), os.path.join(base, "tree.tar")
 
+        def run_dump(args):
+            return subprocess.run(
+                ["chezmoi", "--no-tty", "--config", cfg_path, "--config-format", "json",
+                 "--persistent-state", state_path, "--source", repo, "--refresh-externals=never",
+                 "dump", "--format", "json", *args],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+            )
+
         def dump_tree(tree):
             shutil.rmtree(repo, ignore_errors=True)   # the same folder for both: some paths hold the folder they were made in
             git(source, "archive", "--prefix=source/", "-o", tar, tree)
             shutil.unpack_archive(tar, base, "tar", filter="data")
+            if len(paths) > 1:
+                batch = run_dump(paths)
+                if batch.returncode == 0:
+                    try:
+                        data = json.loads(batch.stdout)
+                    except ValueError:
+                        data = None
+                    if isinstance(data, dict):
+                        out = {}
+                        for path in paths:
+                            rel = os.path.relpath(os.path.normpath(path), dest)
+                            sub = {k: v for k, v in data.items() if k == rel or k.startswith(rel + "/")}
+                            out[path] = ("managed", json.dumps(sub, sort_keys=True)) if sub else ("absent", "")
+                        return out
             out = {}
             for path in paths:
-                got = subprocess.run(
-                    ["chezmoi", "--no-tty", "--config", cfg_path, "--config-format", "json",
-                     "--persistent-state", state_path, "--source", repo, "--refresh-externals=never",
-                     "dump", "--format", "json", path],
-                    stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
-                )
+                got = run_dump([path])
                 if got.returncode == 0:
-                    out[path] = ("managed", got.stdout)
+                    try:
+                        out[path] = ("managed", json.dumps(json.loads(got.stdout), sort_keys=True))
+                    except ValueError:
+                        out[path] = ("managed", got.stdout)
                 elif "not managed" in got.stderr:
                     out[path] = ("absent", "")
                 else:
@@ -664,6 +703,30 @@ def apply_log_rows():
     return rows
 
 
+def complete_install_row(window_entries, changed_fn):
+    """Pure install-window evaluation: `window_entries` is [(row, pending_set), ...] in chronological order since the last rollback.
+    Returns the earliest `row` at which the change is provably complete, or None if a changed path has stayed pending across the entire window.
+    Fast path: if the running intersection reaches empty, returns that earliest row without calling `changed_fn`.
+    Slow path: calls `changed_fn(sorted(final_remaining))`; if none of `final_remaining` changed, credits the earliest row whose running intersection
+    already shrank to `final_remaining` (never an earlier row that still left a changed path pending)."""
+    if not window_entries:
+        return None
+    remaining = None
+    history = []
+    for row, pset in window_entries:
+        remaining = set(pset) if remaining is None else (remaining & pset)
+        history.append((row, set(remaining)))
+        if not remaining:
+            return row
+    changed = changed_fn(sorted(remaining))
+    if not changed.isdisjoint(remaining):
+        return None
+    for row, rem in history:
+        if rem == remaining:
+            return row
+    return history[-1][0]
+
+
 def is_installed(commit, source, home, config):
     """(installed_commit, ts) once `commit` is installed on this machine, else None.
     A change is installed when at least one successful non-dry-run apply since the last rollback contains `commit`, and no path changed by `commit` has stayed
@@ -680,35 +743,48 @@ def is_installed(commit, source, home, config):
     window = []
     for row in apply_log_rows():
         if contains(row["commit"]):
-            window.append(row)
+            paths = row["still_pending"] if "still_pending" in row else (row.get("left") or [])
+            window.append((row, {normalize(path, home) for path in paths}))
         else:
             window = []   # a rollback (--kept-commit) clears earlier installs
-    if not window:
+    done = complete_install_row(window, lambda paths: changed_by(commit, paths, source, config))
+    if not done:
         return None
-
-    def row_pending(row):
-        paths = row["still_pending"] if "still_pending" in row else (row.get("left") or [])
-        return {normalize(path, home) for path in paths}
-
-    remaining = None
-    history = []
-    for row in window:
-        pset = row_pending(row)
-        remaining = pset if remaining is None else (remaining & pset)
-        history.append((row, set(remaining)))
-        if not remaining:
-            return row["commit"], row.get("ts") or ""
-    changed = changed_by(commit, sorted(remaining), source, config)
-    if not changed.isdisjoint(remaining):
-        return None
-    for row, rem in history:
-        if changed.isdisjoint(rem):
-            return row["commit"], row.get("ts") or ""
-    return None
+    return done["commit"], done.get("finished_ts") or done.get("ts") or ""
 
 
 def t3_cli():
     return os.environ.get("T3CODE_CLI_PATH") or shutil.which("t3") or os.path.expanduser("~/.t3/bin/t3")
+
+
+def t3_db_path():
+    return os.environ.get("ASK_OWNER_T3_DB") or os.environ.get("WATCHDOG_T3_DB") or os.path.expanduser("~/.t3/userdata/statev2.sqlite")
+
+
+def wake_marker(waiter):
+    wid = waiter.get("id")
+    return "[dotfiles-wake-%s]" % wid if wid else "[dotfiles-wake-%s-%s]" % (waiter["commit"][:12], waiter.get("created_at") or "")
+
+
+def message_delivered(thread, marker):
+    """True when T3's read-only SQLite store already holds a user message in `thread` containing `marker`, else False."""
+    db = t3_db_path()
+    if not db or not os.path.exists(db):
+        return False
+    bare = thread[4:] if thread.startswith("mcp:") else thread
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=3.0)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM orchestration_v2_projection_messages "
+                "WHERE thread_id IN (?, ?) AND role = 'user' AND instr(json_extract(payload_json, '$.text'), ?) > 0 LIMIT 1",
+                (bare, "mcp:" + bare, marker),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
 
 
 def t3_send_wake(thread, text):
@@ -734,52 +810,75 @@ def waited_seconds(created_at):
 
 
 def deliver_wakes(source, home, config):
-    """Wake every registered thread whose awaited change is now installed. Never raises: an install never fails because a wake could not be sent."""
+    """Wake every registered thread whose awaited change is currently installed. Re-evaluates `is_installed` fresh every time (so rollbacks never send stale wakes),
+    checks T3's read-only message record by per-waiter marker before sending and after retryable failures, and saves `waiters.json` after each thread.
+    Returns (exit_code, error_reason_or_None)."""
+    errors = []
     try:
         with waiters_lock():
             waiters = read_waiters()
             if not waiters:
-                return 0
-            changed_state = False
-            for waiter in waiters:
-                if "due" not in waiter:
-                    try:
-                        installed = is_installed(waiter["commit"], source, home, config)
-                    except Exception as error:
-                        print("dotfiles-apply: could not check waiter for %s: %s" % (waiter.get("asked") or waiter["commit"][:12], error))
-                        continue
-                    if installed:
-                        waiter["due"] = {"commit": installed[0], "ts": installed[1]}
-                        changed_state = True
-            if changed_state:
-                save_waiters(waiters)
-            remaining = [w for w in waiters if "due" not in w]
-            due_by_thread = {}
-            for waiter in waiters:
-                if "due" in waiter:
-                    due_by_thread.setdefault(waiter["thread"], []).append(waiter)
-            for thread, group in due_by_thread.items():
-                text = "\n".join(
-                    "[dotfiles-apply] %s (%s) is installed here (commit %s at %s)."
-                    % (w.get("asked") or w["commit"][:12], w["commit"][:12], w["due"]["commit"][:12], w["due"]["ts"])
-                    for w in group
-                )
-                began = time.time()
-                outcome, reason = t3_send_wake(thread, text)
-                elapsed_ms = round((time.time() - began) * 1000)
-                if outcome == "retry":
-                    remaining.extend(group)
-                for w in group:
-                    write_wake_record({
-                        "ts": utc_now(), "action": "wake", "outcome": outcome, "exit": 0 if outcome == "sent" else 1,
-                        "duration_ms": elapsed_ms, "thread": thread, "asked": w.get("asked"), "commit": w["commit"],
-                        "installed_commit": w["due"]["commit"], "waited_s": waited_seconds(w.get("created_at")),
-                        "caller": caller(), "reason": reason,
-                    })
-            save_waiters(remaining)
+                return 0, None
+            installed_now = {}
+            for idx, waiter in enumerate(waiters):
+                try:
+                    installed = is_installed(waiter["commit"], source, home, config)
+                except Exception as error:
+                    msg = "could not check waiter for %s: %s" % (waiter.get("asked") or waiter["commit"][:12], error)
+                    print("dotfiles-apply: " + msg)
+                    errors.append(msg)
+                    continue
+                if installed:
+                    installed_now[idx] = installed
+            if not installed_now:
+                return (1, "; ".join(errors)[:300]) if errors else (0, None)
+            by_thread = {}
+            for idx, installed in installed_now.items():
+                w = waiters[idx]
+                by_thread.setdefault(w["thread"], []).append((idx, w, installed))
+            dropped = set()
+            for thread, items in by_thread.items():
+                to_send = []
+                for idx, w, installed in items:
+                    marker = wake_marker(w)
+                    if message_delivered(thread, marker):
+                        dropped.add(idx)
+                        write_wake_record({
+                            "ts": utc_now(), "action": "wake", "outcome": "sent", "exit": 0, "duration_ms": 0,
+                            "thread": thread, "asked": w.get("asked"), "commit": w["commit"],
+                            "installed_commit": installed[0], "waited_s": waited_seconds(w.get("created_at")),
+                            "caller": caller(), "reason": "already in T3 message record",
+                        })
+                    else:
+                        to_send.append((idx, w, installed, marker))
+                if to_send:
+                    text = "\n".join(
+                        "[dotfiles-apply] %s (%s) is installed here (commit %s at %s). %s"
+                        % (w.get("asked") or w["commit"][:12], w["commit"][:12], installed[0][:12], installed[1], marker)
+                        for _, w, installed, marker in to_send
+                    )
+                    began = time.time()
+                    outcome, reason = t3_send_wake(thread, text)
+                    elapsed_ms = round((time.time() - began) * 1000)
+                    if outcome == "retry" and all(message_delivered(thread, marker) for _, _, _, marker in to_send):
+                        outcome, reason = "sent", "confirmed in T3 message record after retryable send error"
+                    if outcome != "retry":
+                        for idx, _, _, _ in to_send:
+                            dropped.add(idx)
+                    for _, w, installed, _ in to_send:
+                        write_wake_record({
+                            "ts": utc_now(), "action": "wake", "outcome": outcome, "exit": 0 if outcome == "sent" else 1,
+                            "duration_ms": elapsed_ms, "thread": thread, "asked": w.get("asked"), "commit": w["commit"],
+                            "installed_commit": installed[0], "waited_s": waited_seconds(w.get("created_at")),
+                            "caller": caller(), "reason": reason,
+                        })
+                # Persist immediately after each thread so a mid-batch kill never re-sends already-settled threads.
+                save_waiters([w for i, w in enumerate(waiters) if i not in dropped])
     except Exception as error:
-        print("dotfiles-apply: could not deliver install wakes: %s" % error)
-    return 0
+        msg = "could not deliver install wakes: %s" % error
+        print("dotfiles-apply: " + msg)
+        errors.append(msg)
+    return (1, "; ".join(errors)[:300]) if errors else (0, None)
 
 
 def register_wait(asked_raw, source, home, config, wake_record):
@@ -801,7 +900,7 @@ def register_wait(asked_raw, source, home, config, wake_record):
             print("dotfiles-apply: %s (%s) is already installed here (commit %s at %s)." % (asked, commit[:12], installed[0][:12], installed[1]))
             return 0
         if not any(w["thread"] == thread and w["commit"] == commit for w in waiters):
-            waiters.append({"thread": thread, "asked": asked, "commit": commit, "created_at": utc_now()})
+            waiters.append({"id": secrets.token_hex(6), "thread": thread, "asked": asked, "commit": commit, "created_at": utc_now()})
             save_waiters(waiters)
         wake_record.update(outcome="waiting")
         print("dotfiles-apply: will wake %s when %s (%s) is installed here." % (thread, asked, commit[:12]))
@@ -841,7 +940,7 @@ def apply(args, record, home, source, argv):
         return 0
     if here != commit:
         move_checkout(source, here, commit)
-    entries = pending(refuse=leave if record["whole"] else ())
+    entries, always_scripts = pending_all(refuse=leave if record["whole"] else ())
 
     def guard(dests):   # a workflow file already pending (the checkout was at the tested commit, or it was left pending earlier) is checked too
         if not checked and workflow_paths_from_pending(dests, home):
@@ -849,23 +948,28 @@ def apply(args, record, home, source, argv):
 
     applied = apply_whole(entries, leave, guard, may_write, [normalize(path, home) for path in args.take_source]) if record["whole"] else apply_paths(named, entries, home, leave, guard, may_write)
     record["paths"] = [tilde(path, home) for path in applied]
-    said = []
+    said, ran_scripts = [], set()
     if not record["whole"]:
-        said = run_needed_scripts(named, applied, home)
+        said, ran_scripts = run_needed_scripts(named, applied, home)
     elif not applied:   # with something pending, dotfiles-update has just run every script itself
-        said = run_needed_scripts([home], [], home)
+        said, ran_scripts = run_needed_scripts([home], [], home)
     if said:
         record["scripts"] = said
     if not applied:
-        record["still_pending"] = [tilde(path, home) for _, path in entries]
+        unrun = [s for s in always_scripts if s not in ran_scripts]
+        record["still_pending"] = sorted({tilde(path, home) for path in [p for _, p in entries] + unrun})
+        record["finished_ts"] = utc_now()
         record["outcome"] = "nothing-to-do"
         print("dotfiles-apply: " + ("no file to apply, and a script ran (see above)" if said else "nothing to do") + ": tested commit %s (%s) is in place and everything asked for is already current" % (commit[:12], run))
         return 0
-    after = [path for _, path in pending()]
+    after_entries, after_always = pending_all()
+    after = [path for _, path in after_entries]
     left = [path for path in after if path in applied or (record["whole"] and path not in leave)]
     if left:
         raise Stop("still-pending", "still pending after the apply:\n  %s" % "\n  ".join(left))
-    record["still_pending"] = [tilde(path, home) for path in after]
+    unrun = [] if record["whole"] else [s for s in after_always if s not in ran_scripts]
+    record["still_pending"] = sorted({tilde(path, home) for path in after + unrun})
+    record["finished_ts"] = utc_now()
     record["outcome"] = "applied"
     print("dotfiles-apply: applied %d path(s) from tested commit %s (%s)" % (len(applied), commit[:12], run))
     return 0
@@ -978,8 +1082,8 @@ def main(argv):
                 if argv != ["--deliver-wakes"]:
                     raise Usage("--deliver-wakes takes no other arguments")
                 home, source, config = check_profile()
-                code = deliver_wakes(source, home, config)
-                wake_record["outcome"] = "ok"
+                code, reason = deliver_wakes(source, home, config)
+                wake_record.update(outcome="ok" if code == 0 else "failed", reason=reason)
             else:
                 if argv not in (["--wake-when-installed", args.wake_when_installed], ["--wake-when-installed=" + args.wake_when_installed]):
                     raise Usage("--wake-when-installed takes one pull request number or commit sha, and nothing else")
@@ -1033,7 +1137,9 @@ def main(argv):
         record.pop(key, None)
     write_record(record)
     if code == 0 and not record["dry_run"]:
-        deliver_wakes(source, home, config)
+        wake_code, wake_err = deliver_wakes(source, home, config)
+        if wake_code != 0:
+            write_wake_record({"ts": utc_now(), "action": "deliver-wakes", "outcome": "failed", "exit": wake_code, "duration_ms": 0, "caller": record["caller"], "reason": wake_err})
         follow_agent_host()
     return code
 

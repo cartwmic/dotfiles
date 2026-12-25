@@ -5,10 +5,13 @@ Real chezmoi and real git against a scratch source checkout (with a bare reposit
 commit it was told is green contains SHA, no (exit 1) otherwise, so a history can be written down commit by commit. The past case is in
 `test_the_bad_day`: a change is merged, the only green commit does not contain it, and nothing may be applied until a later green commit does.
 """
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1239,12 +1242,13 @@ sys.exit(2)
         # Installing the change wakes the waiting thread immediately and clears waiters.json.
         r = self.apply("--contains", change, ".a")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.log()[-1]["still_pending"], [])
+        self.assertEqual(self.log()[-1]["still_pending"], ["~/20_always.sh"])
         self.assertEqual(self.waiters(), [])
         sends = self.t3_sends()
         self.assertEqual(len(sends), 1)
         self.assertEqual(sends[0]["thread"], "lead-1")
         self.assertIn("#12 (%s) is installed here" % change[:12], sends[0]["text"])
+        self.assertIn("[dotfiles-wake-", sends[0]["text"])
         self.assertEqual((self.wakes_log()[-1]["action"], self.wakes_log()[-1]["outcome"]), ("wake", "sent"))
 
     def test_wake_when_installed_reports_already_installed_and_sets_no_waiter(self):
@@ -1303,12 +1307,12 @@ sys.exit(2)
         self.assertEqual(self.apply("--wake-when-installed", "12", T3CODE_THREAD_ID="lead-1").returncode, 0)
         # Apply .b while leaving .a pending: .a was changed by #12, so lead-1 must NOT wake yet.
         self.assertEqual(self.apply("--contains", change, ".b", "--leave-pending", ".a").returncode, 0)
-        self.assertEqual(self.log()[-1]["still_pending"], ["~/.a"])
+        self.assertEqual(self.log()[-1]["still_pending"], ["~/.a", "~/20_always.sh"])
         self.assertEqual(self.t3_sends(), [])
         self.assertEqual(len(self.waiters()), 1)
         # Apply .a (also naming an already-current path and an always-run script in --leave-pending): wakes lead-1!
         self.assertEqual(self.apply("--contains", change, ".a", "--leave-pending", ".b", "--leave-pending", "20_always.sh").returncode, 0)
-        self.assertEqual(self.log()[-1]["still_pending"], [])
+        self.assertEqual(self.log()[-1]["still_pending"], ["~/20_always.sh"])
         self.assertEqual(len(self.t3_sends()), 1)
         self.assertEqual(self.waiters(), [])
 
@@ -1420,11 +1424,11 @@ sys.exit(2)
         self.assertEqual(self.apply("--wake-when-installed", m1, T3CODE_THREAD_ID="lead-1").returncode, 0)
         self.assertEqual(self.apply("--wake-when-installed", m2, T3CODE_THREAD_ID="lead-1").returncode, 0)
         self.assertEqual(self.apply("--wake-when-installed", m2, T3CODE_THREAD_ID="gone-thread").returncode, 0)
-        # Apply succeeds even when T3 is unreachable; waiters stay marked `due` for retry.
+        # Apply succeeds even when T3 is unreachable; waiters remain in waiters.json (with no cached `due` flag) for retry.
         r = self.apply("--contains", m2, ".a", ".b")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(len(self.waiters()), 3)
-        self.assertTrue(all("due" in w for w in self.waiters()))
+        self.assertTrue(all("due" not in w and w.get("id") for w in self.waiters()))
         self.assertTrue(all(row["outcome"] == "retry" for row in self.wakes_log()[-3:]))
         # T3 comes back; gone-thread is refused permanently, lead-1 gets ONE coalesced wake for both commits.
         self.install_t3_send(mode="ok", fail_threads=("gone-thread",))
@@ -1438,6 +1442,161 @@ sys.exit(2)
         self.assertIn(m2[:12], sends[0]["text"])
         outcomes = {(row["thread"], row["outcome"]) for row in self.wakes_log() if row["action"] == "wake" and row["outcome"] != "retry"}
         self.assertEqual(outcomes, {("lead-1", "sent"), ("gone-thread", "failed")})
+
+    def test_compose_merge_commit_sha_is_accepted_while_branch_commit_is_refused(self):
+        self.install_t3_send()
+        # Simulate a land batch: side branch commit -> Compose #42 merge -> outer integration merge onto main.
+        subprocess.run(["git", "-C", str(self.author), "checkout", "-qb", "pr42"], check=True)
+        self.write("dot_a", "pr42\n")
+        subprocess.run(["git", "-C", str(self.author), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.author), *GIT[1:], "commit", "-qm", "work on pr42"], check=True, capture_output=True)
+        branch_sha = self.rev("HEAD", self.author)
+        subprocess.run(["git", "-C", str(self.author), "checkout", "-qb", "train", "main"], check=True)
+        subprocess.run(["git", "-C", str(self.author), *GIT[1:], "merge", "--no-ff", "-qm", "Compose #42", "pr42"], check=True, capture_output=True)
+        compose_sha = self.rev("HEAD", self.author)
+        subprocess.run(["git", "-C", str(self.author), "checkout", "-q", "main"], check=True)
+        subprocess.run(["git", "-C", str(self.author), *GIT[1:], "merge", "--no-ff", "-qm", "Merge pull request #99", "train"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.author), "push", "-q", "origin", "HEAD:main"], check=True, capture_output=True)
+        main_sha = self.rev("HEAD", self.author)
+        self.set_green(main_sha)
+        # Branch commit inside the PR is still refused; Compose #42 merge commit is accepted and wakes on install.
+        r = self.apply("--wake-when-installed", branch_sha, T3CODE_THREAD_ID="lead-bad")
+        self.assertEqual((r.returncode, self.wakes_log()[-1]["outcome"]), (1, "not-on-main"))
+        r = self.apply("--wake-when-installed", compose_sha, T3CODE_THREAD_ID="lead-42")
+        self.assertEqual((r.returncode, self.wakes_log()[-1]["outcome"]), (0, "waiting"))
+        self.assertEqual(self.apply("--contains", main_sha, ".a").returncode, 0)
+        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-42"])
+
+    def test_editing_an_always_run_script_holds_wake_until_a_whole_commit_runs_it(self):
+        self.install_t3_send()
+        self.write("dot_a", "v2\n")
+        self.write("dot_b", "v2\n")
+        self.write("run_after_20_always.sh", "#!/bin/sh\necho ran >> \"$HOME/always-v2\"\n")
+        change = self.commit("edit always script")
+        self.set_green(change)
+        self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-s").returncode, 0)
+        # Path-only apply of .a does not run 20_always.sh -> still_pending includes ~/20_always.sh -> waiter holds!
+        self.assertEqual(self.apply("--contains", change, ".a", "--leave-pending", ".b").returncode, 0)
+        self.assertIn("~/20_always.sh", self.log()[-1]["still_pending"])
+        self.assertEqual(self.t3_sends(), [])
+        # Whole-commit apply runs dotfiles-update (which runs 20_always.sh) -> wakes lead-s!
+        self.assertEqual(self.apply("--contains", change, "--whole-commit").returncode, 0)
+        self.assertEqual(self.log()[-1]["still_pending"], [])
+        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-s"])
+
+    def test_rollback_before_retry_does_not_wake_for_rolled_back_change(self):
+        self.install_t3_send(mode="unreachable")
+        self.write("dot_a", "v2\n")
+        change = self.commit("v2")
+        self.set_green(change)
+        self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-rb").returncode, 0)
+        # Install v2 while T3 is unreachable -> waiter remains in waiters.json.
+        self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
+        self.assertEqual(len(self.waiters()), 1)
+        # Following host rolls back to base before delivery succeeds.
+        kept = self.home / ".local/state/agent-host/dotfiles-commit"
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        kept.write_text(self.base + "\n")
+        self.assertEqual(self.apply("--kept-commit").returncode, 0)
+        # T3 comes back up: --deliver-wakes re-evaluates is_installed and MUST NOT wake lead-rb!
+        self.install_t3_send(mode="ok")
+        self.assertEqual(self.apply("--deliver-wakes").returncode, 0)
+        self.assertEqual(self.t3_sends(), [])
+        self.assertEqual(len(self.waiters()), 1)
+
+    def test_t3_message_record_prevents_duplicate_wake_and_mid_batch_progress_is_persisted(self):
+        self.install_t3_send(mode="unreachable")
+        self.write("dot_a", "v2\n")
+        change = self.commit("v2")
+        self.set_green(change)
+        self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-dup").returncode, 0)
+        self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-other").returncode, 0)
+        waiters = self.waiters()
+        dup_id = next(w["id"] for w in waiters if w["thread"] == "lead-dup")
+        self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
+        # Put lead-dup's marker into a real scratch T3 SQLite DB (simulating a send T3 accepted before timing out).
+        db = self.tmp / "statev2.sqlite"
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, payload_json TEXT)")
+        conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, 'user', ?)",
+                     ("mcp:lead-dup", json.dumps({"text": f"[dotfiles-apply] installed [dotfiles-wake-{dup_id}]"})))
+        conn.commit()
+        conn.close()
+        # Deliver with T3 up for lead-other only: lead-dup is confirmed via DB with NO send, lead-other gets 1 send.
+        self.install_t3_send(mode="ok")
+        r = self.apply("--deliver-wakes", ASK_OWNER_T3_DB=str(db))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([s["thread"] for s in self.t3_sends()], ["lead-other"])
+        self.assertEqual(self.waiters(), [])
+
+    def test_deliver_wakes_reports_filesystem_failure_with_nonzero_exit_and_failed_log(self):
+        self.install_t3_send()
+        self.write("dot_a", "v2\n")
+        change = self.commit("v2")
+        self.set_green(change)
+        self.assertEqual(self.apply("--wake-when-installed", change, T3CODE_THREAD_ID="lead-err").returncode, 0)
+        self.assertEqual(self.apply("--contains", change, ".a").returncode, 0)
+        # Re-add a waiter and make waiters.json a directory so save_waiters fails loudly on os.replace/unlink.
+        self.state.mkdir(parents=True, exist_ok=True)
+        wpath = self.state / "waiters.json"
+        wpath.write_text(json.dumps([{"id": "abc", "thread": "lead-err", "asked": change, "commit": change, "created_at": "2026-12-25T00:00:00Z"}]))
+        # Use a t3 stub that replaces waiters.json with a directory during send so save_waiters raises IsADirectoryError.
+        self.install("t3", f"""#!{sys.executable}
+import os, sys
+os.unlink({str(wpath)!r})
+os.mkdir({str(wpath)!r})
+sys.exit(0)
+""")
+        r = self.apply("--deliver-wakes")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.wakes_log()[-1]["outcome"], "failed")
+        os.rmdir(wpath)
+
+
+class InstallWindow(unittest.TestCase):
+    """Pure unit tests for complete_install_row (no git or chezmoi I/O)."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("dotfiles_apply_pure", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cls.mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.mod)
+
+    def test_empty_window_returns_none(self):
+        self.assertIsNone(self.mod.complete_install_row([], lambda _: set()))
+
+    def test_clean_apply_returns_earliest_empty_row_without_calling_changed_fn(self):
+        called = []
+        r1 = {"commit": "c1", "ts": "t1"}
+        r2 = {"commit": "c2", "ts": "t2"}
+        got = self.mod.complete_install_row([(r1, set()), (r2, {".a"})], lambda p: called.append(p) or set())
+        self.assertEqual(got, r1)
+        self.assertEqual(called, [])
+
+    def test_interleaved_partial_applies_clear_on_second_row_without_calling_changed_fn(self):
+        called = []
+        r1, r2 = {"commit": "c1"}, {"commit": "c2"}
+        got = self.mod.complete_install_row([(r1, {".b"}), (r2, {".a"})], lambda p: called.append(p) or set())
+        self.assertEqual(got, r2)
+        self.assertEqual(called, [])
+
+    def test_credits_the_apply_that_installed_the_changed_file_not_an_earlier_partial_apply(self):
+        r1, r2, r3 = {"commit": "c1"}, {"commit": "c2"}, {"commit": "c3"}
+        # r1 left changed .a and unrelated .u; r2 installed .a leaving .u; r3 also left .u.
+        # Only .u is checked by changed_fn, and r2 (not r1, not r3) must be credited!
+        seen = []
+        got = self.mod.complete_install_row(
+            [(r1, {".a", ".u"}), (r2, {".u"}), (r3, {".u"})],
+            lambda paths: seen.append(paths) or set(),
+        )
+        self.assertEqual(seen, [[".u"]])
+        self.assertEqual(got, r2)
+
+    def test_changed_path_still_pending_returns_none(self):
+        r1, r2 = {"commit": "c1"}, {"commit": "c2"}
+        got = self.mod.complete_install_row([(r1, {".a", ".u"}), (r2, {".a"})], lambda _: {".a"})
+        self.assertIsNone(got)
 
 
 class VerifyDotfiles(unittest.TestCase):

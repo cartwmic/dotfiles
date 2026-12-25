@@ -49,7 +49,7 @@ def scenario(name, body):
 
 class Examples(unittest.TestCase):
     def test_a_lead_waiting_for_an_install_is_not_reminded_and_resumes_when_installed(self):
-        """Example 1 end to end: real dotfiles-apply registers the wait, watchdog stays quiet while it waits, install wakes the lead, and a later idle stop is reminded."""
+        """Example 1 end to end: real dotfiles-apply registers the wait, watchdog stays quiet while it waits, install wakes the lead so it resumes its next turn, and a later idle stop is reminded."""
         scenario("lead-install-wake", r"""
 await begin();
 chats = {one: lead()};
@@ -79,20 +79,28 @@ fs.writeFileSync(path.join(bin, 't3'), `#!/usr/bin/env python3\nimport json, sys
 const stateHome = path.resolve(opsDir, '..');
 const applyEnv = {...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, XDG_STATE_HOME: stateHome, DOTFILES_APPLY_CHEZMOI_ARGS: `--config ${cfg} --config-format yaml --source ${src} --destination ${home}`};
 execFileSync('chezmoi', ['--no-tty', '--config', cfg, '--config-format', 'yaml', '--source', src, '--destination', home, 'apply'], {env: applyEnv});
-// Lead `one` registers its install alarm and stops.
+// Lead `one` registers its install alarm and stops. Point the watchdog's retry binary at the same scratch env.
+const retryWrap = path.join(work, 'retry-apply');
+fs.writeFileSync(retryWrap, `#!/bin/sh\nHOME=${JSON.stringify(home)} PATH=${JSON.stringify(applyEnv.PATH)} DOTFILES_APPLY_CHEZMOI_ARGS=${JSON.stringify(applyEnv.DOTFILES_APPLY_CHEZMOI_ARGS)} exec python3 ${JSON.stringify(applyBin)} "$@"\n`, {mode: 0o755});
+process.env.WATCHDOG_DOTFILES_APPLY_BIN = retryWrap;
 execFileSync('python3', [applyBin, '--wake-when-installed', change], {env: {...applyEnv, T3CODE_THREAD_ID: 'one'}});
-// Watchdog stays silent at 30 min and 300 min while the install alarm is open.
+// Watchdog stays silent at 30 min and 300 min while the install alarm is open (and nothing wakes early).
 same(await who(30), [], '30 minutes later, waiting for install');
+same(fs.existsSync(wakeFile), false, 'not woken before install');
 same(await who(300), [], '5 hours later, still waiting for install');
-// Half an hour later the change is installed -> dotfiles-apply wakes `one` directly and clears the waiter.
+// The change is installed -> dotfiles-apply wakes `one` directly and clears the waiter.
 execFileSync('python3', [applyBin, '--contains', change, '.a'], {env: applyEnv});
 const woken = fs.readFileSync(wakeFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 same([woken.length, woken[0].thread, woken[0].text.includes(`${change.slice(0, 12)}`) && woken[0].text.includes('is installed here')], [1, 'one', true], 'install woke lead one');
-// After waking and stopping again without a new alarm, watchdog reminds `one`.
-same(await who(310), ['one'], 'no longer waiting once installed');
+// The wake starts `one`'s next turn (running -> completed) and `one` goes on by itself.
+chats.one.turns.push([woken[0].text, 'running']);
+same(await who(305), [], 'running its resumed turn');
+chats.one.turns[chats.one.turns.length - 1] = [woken[0].text, 'completed'];
+// If `one` later stops without setting a new alarm, watchdog reminds it once 45 minutes have passed.
+same(await who(310), ['one'], 'no longer waiting once installed and stopped again');
 """)
 
-    def test_watchdog_retries_a_due_install_wake_and_skips_when_none_is_due(self):
+    def test_watchdog_checks_any_open_install_waiter_even_without_due_flag_and_skips_when_empty(self):
         scenario("lead-install-retry", r"""
 await begin();
 chats = {one: lead()};
@@ -104,11 +112,12 @@ const callsFile = path.join(scratchHome, 'deliver-calls.log');
 const stub = path.join(scratchHome, 'fake-dotfiles-apply');
 fs.writeFileSync(stub, `#!/bin/sh\necho "$*|$XDG_STATE_HOME" >> ${JSON.stringify(callsFile)}\nrm -f ${JSON.stringify(waitersFile)}\n`, {mode: 0o755});
 process.env.WATCHDOG_DOTFILES_APPLY_BIN = stub;
-fs.writeFileSync(waitersFile, JSON.stringify([{thread: 'one', asked: '#12', commit: 'a'.repeat(40), due: {commit: 'b'.repeat(40), ts: '2026-12-25T00:00:00Z'}}]));
-same(await who(300), [], 'lead with due wake is not reminded while delivery retries');
+// Even without a `due` field (e.g. an apply stopped after writing log.jsonl before waking), the watchdog checks and delivers it.
+fs.writeFileSync(waitersFile, JSON.stringify([{id: 'w1', thread: 'one', asked: '#12', commit: 'a'.repeat(40), created_at: '2026-12-25T00:00:00Z'}]));
+same(await who(300), [], 'lead with open waiter is not reminded while delivery checks');
 const deliverCalls = fs.readFileSync(callsFile, 'utf8').trim().split('\n');
 same(deliverCalls, [`--deliver-wakes|${stateHome}`], 'watchdog called --deliver-wakes once');
-// Next scan has no due waiter, so --deliver-wakes is not called again.
+// Next scan has no waiter, so --deliver-wakes is not called again.
 same(await who(310), ['one'], 'waiter cleared and lead reminded if still idle without new alarm');
 same(fs.readFileSync(callsFile, 'utf8').trim().split('\n').length, 1, 'no second --deliver-wakes call');
 """)
