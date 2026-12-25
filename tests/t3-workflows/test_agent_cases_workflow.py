@@ -314,18 +314,22 @@ const { jobs, problems } = await planCases({});
 eq([...new Set(jobs.map(job => job.agent))], ['lead']);
 assert.equal(problems.length, 5);
 has(problems.join('\n'), 'o/lists agent-cases/a.json: At least one case needs control: true', 'b.json: The list has an unknown field: speed', 'c.json: A case has an unknown field: why', 'd: seat-models knows no seat reviewers.nobody', 'o/gone: git clone');
+const { workflowLogPath } = globals.__loadHarnessFile('workflow_clients/ask-owner.ts');
+const resultRows = () => fs.readFileSync(workflowLogPath(), 'utf8').trim().split('\n').map(JSON.parse).filter(r => r.workflow === 'agent-cases' && r.stage === 'result');
 const partial = await start();
 assert.equal(partial.result.outcome, 'incomplete');
+assert.equal(resultRows().at(-1).outcome, 'incomplete');
 has(last().text, '[agent-cases, main] incomplete', 'Not tried: o/lists agent-cases/a.json');
 // When every list fails and no case is tried, the run ends failed, not done.
 commit('o/lists', { 'agent-cases/good.json': list({ render: 'broken.cjs', instructions: null, cases: list().cases.map(item => ({ ...item, given: {} })) }) });
 commit('o/rules', { 'broken.cjs': 'process.exit(4)' });
 const none = await start({ agent: 'lead' });
 assert.equal(none.result.outcome, 'failed');
+assert.equal(resultRows().at(-1).outcome, 'failed');
 has(last().text, '[agent-cases, main] failed', 'Not tried: lead:', 'exit 4');
 // The plan itself can fail. That is told too.
 fs.rmSync(path.join(scratchHome, '.config/agent-harness/agent-cases.json'));
-assert.equal((await start()).result.outcome, 'failed'); has(last().text, '[agent-cases, main] failed', 'ENOENT');
+assert.equal((await start()).result.outcome, 'failed'); assert.equal(resultRows().at(-1).outcome, 'failed'); has(last().text, '[agent-cases, main] failed', 'ENOENT');
 """)
 
 

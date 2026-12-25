@@ -159,7 +159,10 @@ function switchCases(on: boolean): void {
 // The commits are in the clone after the plan, so the run does not need the checkout they came from.
 async function startCases({ checkout, key, project, ...rest }: CasesRequest & { key: string; why: string; project?: string; pr?: number; notifyThreadId?: string }): Promise<{ plan: Plan; run: string }> {
   if (isOff()) throw Error("The cases are switched off. `agent-cases on` switches them on");
-  const plan = await planCases({ ...rest, checkout });
+  let plan: Plan;
+  try { plan = await planCases({ ...rest, checkout }); } catch (error) {
+    return { plan: { entries: [], jobs: [], problems: [(error as Error).message] }, run: "" };
+  }
   if (!(rest.base ? plan.entries : plan.jobs).length) return { plan, run: "" };
   if (!project && plan.jobs.some(job => job.tools === "read" && !byClaude(job))) {
     project = JSON.parse(await output("python3", ["-IB", path.join(os.homedir(), ".local/share/agent-harness/workflow_clients/land-evidence.py"), "project", checkout ?? process.cwd()])

@@ -101,11 +101,16 @@ function worse(old: Tally, now: Tally): boolean {
   return !!old.graded && !!now.graded && now.right / now.graded < old.right / old.graded;
 }
 
-function line(entry: Entry, rows: Row[]): string {
+function compared(entry: Entry, rows: Row[]): string {
   const now = shown(tally(rows, entry.now));
-  const before = entry.old && shown(tally(rows, entry.old)) + (entry.oldLabel === entry.label ? "" : " on " + entry.oldLabel);
-  return entry.agent + ", " + entry.id + (entry.control ? " (control)" : "") + ", " + entry.label + ": " +
-    (!entry.old ? now + " (no earlier version)" : entry.old === entry.now ? now + ", same prompt before" : before + " before, " + now + " now");
+  if (!entry.old) return now + " (no earlier version)";
+  if (entry.old === entry.now) return now + ", same prompt before";
+  const before = shown(tally(rows, entry.old)) + (entry.oldLabel === entry.label ? "" : " on " + entry.oldLabel);
+  return before + " before, " + now + " now";
+}
+
+function line(entry: Entry, rows: Row[]): string {
+  return entry.agent + ", " + entry.id + (entry.control ? " (control)" : "") + ", " + entry.label + ": " + compared(entry, rows);
 }
 
 export function planLines(entries: Entry[], jobs: { key: string; runs: number; label: string; agent: string; id: string; version: string }[], rows: Row[]): string[] {
@@ -115,13 +120,11 @@ export function planLines(entries: Entry[], jobs: { key: string; runs: number; l
 
 export function report(entries: Entry[], rows: Row[], run: string, problems: string[]): string {
   const mine = rows.filter(row => row.run === run), priced = mine.filter(row => typeof row.cost_usd === "number");
-  const regressed = entries.filter(entry => !entry.control && entry.old && entry.old !== entry.now && worse(tally(rows, entry.old), tally(rows, entry.now)));
-  const controls = entries.filter(entry => entry.control && entry.old && entry.old !== entry.now && worse(tally(rows, entry.old), tally(rows, entry.now)));
+  const regressed = entries.filter(entry => entry.old && worse(tally(rows, entry.old), tally(rows, entry.now)));
   return [
     ...entries.map(entry => line(entry, rows)),
-    ...regressed.map(entry => "Warning: " + entry.agent + ", " + entry.id + ", " + entry.label + " misses a known fault more often than before (" +
-      shown(tally(rows, entry.old)) + (entry.oldLabel === entry.label ? "" : " on " + entry.oldLabel) + " before, " + shown(tally(rows, entry.now)) + " now)."),
-    ...controls.map(({ agent, id, label }) => "Worse: " + agent + ", " + id + ", " + label + " is a control case. The agent now does something where nothing was needed."),
+    ...regressed.filter(entry => !entry.control).map(entry => "Warning: " + entry.agent + ", " + entry.id + ", " + entry.label + " misses a known fault more often than before (" + compared(entry, rows) + ")."),
+    ...regressed.filter(entry => entry.control).map(({ agent, id, label }) => "Worse: " + agent + ", " + id + ", " + label + " is a control case. The agent now does something where nothing was needed."),
     ...problems.map(problem => "Not tried: " + problem),
     mine.length + " runs, $" + priced.reduce((sum, row) => sum + row.cost_usd!, 0).toFixed(2) + ", " + (mine.length - priced.length) + " without a known price.",
     "This blocks nothing.",
