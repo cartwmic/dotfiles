@@ -42,6 +42,8 @@ export interface Candidates {
   linksExpiring: number;
   // A scheduled workflow approved on this host whose last row in workflows.jsonl is older than its period plus slack.
   missedWakes: number;
+  // The Monday page of repeated mistakes has not come for more than 8 days (see mistakesPageState).
+  mistakesPageStale: number;
   // A pull request whose latest recheck the review workflow logged as going in circles.
   churnAlerts: number;
   // A schedule this host would run (`enabled: true`, on the host list) whose approval has no `approved_by` or no `approved_at` date: it is refused, and says so here, not as a silent off switch.
@@ -90,7 +92,7 @@ export function mergeGapLine(facts: MergeFacts, now: number, lastTry: string): s
 }
 
 function emptyCandidates(): Candidates {
-  return { main: [], sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, churnAlerts: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", leadsToRemind: [], details: [], stuck: [] };
+  return { main: [], sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, mistakesPageStale: 0, churnAlerts: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", leadsToRemind: [], details: [], stuck: [] };
 }
 
 function noteStuck(found: Candidates, ...lines: string[]): void {
@@ -362,7 +364,7 @@ interface Untold {
 }
 
 // What the watchdog already alerted on, so one fault raises one alert and not one a scan. Keys: `plane` (source -> the `ts` of the row that showed the streak), `planeStale` (the newest `ts` of a stale log),
-// `wake` (workflow -> its last row's utc, or "never"), `link` (environment id -> the expiresAt alerted), `seen` (workflow -> when the watchdog first saw it approved with no row, the start of its grace),
+// `mistakesPage` (the `utc` of the last Monday page when its gap was told, or "never"), `wake` (workflow -> its last row's utc, or "never"), `link` (environment id -> the expiresAt alerted), `seen` (workflow -> when the watchdog first saw it approved with no row, the start of its grace),
 // `approval` (schedule -> "incomplete" once alerted: it is enabled here but has no approved_by or approved_at), `runs` (T3 run id -> the `status|pauses|detail` it was alerted at: a failed run that stays failed is one
 // alert, not one per scan), `rows` (a counted log row's key -> its time in ms: a row inside the overlap of two scans is counted once), `agentCheck` ("active" while an agent-check error episode, 5 or more in an hour, is alerted),
 // `threads` (`<thread id>|<run id>` of a stalled thread, or "unavailable" while T3's state cannot be read -> the detail alerted), `orphans` (subagent id -> detail), `stewards` (`<steward>|<fault>`, or "cluster" while the cluster
@@ -375,6 +377,7 @@ interface Alerted {
   main: Record<string, string>;
   plane: Record<string, string>;
   planeStale: string;
+  mistakesPage: string;
   wake: Record<string, string>;
   link: Record<string, string>;
   seen: Record<string, string>;
@@ -400,7 +403,7 @@ interface Alerted {
 export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
+  const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -412,7 +415,7 @@ function readAlerted(file: string): Alerted {
     const lines = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
     // A state file from before 2026-12-24 can hold untold lines under `lostNotices` too. Only the keys named here are kept, so what an older version saved beside them drops out.
     const untold = { main: lines(raw.untold?.main), stuck: [...lines(raw.untold?.stuck), ...lines(raw.untold?.lostNotices)], marker: typeof raw.untold?.marker === "string" ? raw.untold.marker : "" };
-    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), untold, sourceErrors: map(raw.sourceErrors), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), leads: leadMarks(raw.leads)};
+    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), untold, sourceErrors: map(raw.sourceErrors), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), leads: leadMarks(raw.leads)};
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -563,6 +566,39 @@ function scanPlaneSync(file: string, now: number, alerted: Alerted, found: Candi
   } else {
     alerted.planeStale = "";
   }
+}
+
+// The Monday page of repeated mistakes. Its job logs a skip on every other day, so a page that never comes is no missed wake.
+const MISTAKES_PAGE_JOB = "steward-retro-mistakes-report";
+const MISTAKES_PAGE_MAX_AGE_MS = 8 * DAY_MS;
+// The `utc` of the newest page in the log ("" with none) and, when that page or with none the log's oldest row is more than 8 days old, the line that says so.
+// A page that came out is a `precheck-quiet` row of a scheduled run with the page's address; a try-out's row is neither.
+export function mistakesPageState(rows: Record<string, unknown>[], now: number): { lastPage: string; gap: string } {
+  let page = Number.NEGATIVE_INFINITY;
+  let oldest = Number.POSITIVE_INFINITY;
+  for (const row of rows) {
+    const at = rowTime(row);
+    if (Number.isNaN(at)) continue;
+    oldest = Math.min(oldest, at);
+    if (row.workflow === MISTAKES_PAGE_JOB && row.action === "scheduled-run" && row.outcome === "precheck-quiet" && /^https?:\/\//.test(String(row.detail))) page = Math.max(page, at);
+  }
+  const lastPage = Number.isFinite(page) ? new Date(page).toISOString() : "";
+  const since = lastPage ? page : oldest;
+  if (now - since <= MISTAKES_PAGE_MAX_AGE_MS) return { lastPage, gap: "" }; // also a log with no rows: `since` is Infinity
+  const date = new Date(since).toISOString().slice(0, 10);
+  return { lastPage, gap: `the Monday page of repeated mistakes (${MISTAKES_PAGE_JOB}) has not come for more than 8 days: ${lastPage ? `the last one came on ${date}` : `no page since the log began on ${date}`}` };
+}
+// One gap is told once, and only a page ends it: a log that starts again, or that no longer has the last page, is still the same gap. Only the host of the job looks, also while the job is switched off: a page that
+// nobody switched on again is the gap that nobody saw from 16 November to 23 December 2026.
+function scanMistakesPage(now: number, alerted: Alerted, found: Candidates): void {
+  const { ok, reason } = scheduleApprovalNow(MISTAKES_PAGE_JOB);
+  if (!ok && reason !== "disabled") return;
+  const { lastPage, gap } = mistakesPageState(readJsonlRows(LOG_PATH), now);
+  if (lastPage && lastPage !== alerted.mistakesPage) alerted.mistakesPage = "";
+  if (!gap || alerted.mistakesPage) return;
+  alerted.mistakesPage = lastPage || "never";
+  found.mistakesPageStale += 1;
+  noteStuck(found, ok ? gap : `${gap}, and its schedule is switched off`);
 }
 
 // Every T3 environment link the local T3 holds, read from `t3 environment list --json`, with no config in between: a link within 5 days of `expiresAt` (or past it) counts once per (environment, expiresAt).
@@ -1319,6 +1355,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
       );
       found.workflowFailures = r.count;
       found.details.push(...r.details);
+      scanMistakesPage(now, alerted, found); // here, so a log that cannot be read is told by the catch below and is not "no page"
     }
   } catch (err) {
     crash("cannot read workflows.jsonl", err);
@@ -1450,7 +1487,7 @@ async function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, no
 // How many faults a scan found. Diagnostics and faults told before never enter it.
 function candidateCountOf(c: Candidates): number {
   return c.main.length + (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.sourceErrors + c.workflowFailures + c.crashedRuns + c.traceErrors + c.planeSyncFailures + c.planeSyncStale
-    + c.linksExpiring + c.missedWakes + c.churnAlerts + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + (c.carriedOver ?? 0);
+    + c.linksExpiring + c.missedWakes + c.mistakesPageStale + c.churnAlerts + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + (c.carriedOver ?? 0);
 }
 
 export { candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval };
