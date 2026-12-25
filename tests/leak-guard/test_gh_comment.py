@@ -220,11 +220,16 @@ class CommandLine(Comments):
                      ["discussion", "comment", "https://github.com/o/r/discussions/12", "--body", "On zebra-host."],
                      ["discussion", "comment", "DC_PUBLIC", "--edit", "--body", "On zebra-host."],
                      ["-F", path, "discussion", "comment", "12", "-R", "o/r"],      # leading flag before discussion
+                     ["--body", "--help", "discussion", "comment", "12", "-R", "o/r", "--body", "On zebra-host."],      # --help as flag value, not help
+                     ["--help", "discussion", "comment", "12", "-R", "o/r", "--help=false", "--body", "On zebra-host."],      # --help switched off
                      ["discussion", "comment", "12", "-R", "o/r", "--body", ""],    # empty body would open editor
+                     ["discussion", "comment", "12", "-R", "o/r", "-b", "Draft", "--body", ""],    # empty final body overrides draft and opens editor
                      ["discussion", "comment", "12", "-R", "o/r"]):      # no body -> interactive editor refused
             with self.subTest(discussion_refused=args):
                 self.refused(self.run_gh(*args, env=env))
         for args in (["discussion", "comment", "12", "-R", "o/r", "--body", "Clean discussion comment."],
+                     ["discussion", "comment", "12", "-R", "o/r", "--body", "", "-b", "Clean override."],
+                     ["--help", "discussion", "comment", "12", "-R", "o/r"],
                      ["discussion", "comment", "12", "-R", "o/hidden", "--body", "On zebra-host."],
                      ["discussion", "comment", "DC_PRIVATE", "--edit", "--body", "On zebra-host."],
                      ["discussion", "comment", "DC_PUBLIC", "--delete", "--yes"]):
@@ -430,6 +435,9 @@ class Rest(Comments):
         for bad_ph in (GOOD + " {repo}", GOOD + " :repo", GOOD + " HEAD:branch", GOOD + " :owner", GOOD + " :repoの変更"):
             self.refused(self.run_gh("api", ISSUE_COMMENTS, "-F", "body=" + bad_ph, env=env), "placeholder")
         self.refused(self.run_gh("api", ISSUE_COMMENTS + "?body=" + GOOD.replace("\n", "%0A") + "+:repo", "-X", "POST", env=env), "placeholder")
+        self.refused(self.run_gh("api", ISSUE_COMMENTS + "?body=" + GOOD.replace("\n", "%0A") + "+:repo%5Fdocs", "-X", "POST", env=env), "placeholder")
+        encoded_brace = ["api", ISSUE_COMMENTS + "?body=" + GOOD.replace("\n", "%0A") + "+%7Brepo%7D", "-X", "POST"]
+        self.passed(self.run_gh(*encoded_brace, env=env), encoded_brace)
         self.passed(self.run_gh("api", ISSUE_COMMENTS, "-f", "body=" + GOOD + " {repo} :repo", env=env), ["api", ISSUE_COMMENTS, "-f", "body=" + GOOD + " {repo} :repo"])
         self.passed(self.run_gh("api", ISSUE_COMMENTS, "-F", "other={repo}", "-f", "body=" + GOOD, env=env), ["api", ISSUE_COMMENTS, "-F", "other={repo}", "-f", "body=" + GOOD])
         ph_file = self.body(GOOD + " {repo} :branch")

@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from urllib.parse import unquote_plus
 # --- private-words: personal only (end) ---
 from collections import namedtuple
 from urllib.parse import parse_qsl, unquote
@@ -524,7 +525,7 @@ class PlaceholderValue:
 def _text_value(kind, val):
     """Like as_text(), but refuses a PlaceholderValue when it reaches posted comment or review text."""
     if isinstance(val, PlaceholderValue):
-        raise Unreadable(kind, "unreadable-text", "inline -F field holds an owner, repo or branch placeholder that gh expands before posting; use -f for literal text or -F key=@FILE")
+        raise Unreadable(kind, "unreadable-text", "inline -F field or URL query holds an owner, repo or branch placeholder that gh expands before posting; use -f for literal text or -F key=@FILE")
     return as_text(kind, val)
 
 
@@ -573,8 +574,12 @@ def _sent_parts_multi(flags, endpoint):
                 _put_multi(fields, key, PlaceholderValue(val))
             else:
                 _put_multi(fields, key, val)
-    for key, val in parse_qsl(endpoint.partition("?")[2], keep_blank_values=True):
-        _put_multi(query, key, PlaceholderValue(val) if FIELD_PLACEHOLDER.search(val) else val)
+    for part in endpoint.partition("?")[2].split("&"):
+        if not part:
+            continue
+        raw_key, _, raw_val = part.partition("=")
+        key, val = unquote_plus(raw_key), unquote_plus(raw_val)
+        _put_multi(query, key, PlaceholderValue(val) if FIELD_PLACEHOLDER.search(raw_val) else val)
     documents = []
     for path in gh_policy.values(flags, "input"):
         try:
@@ -680,10 +685,10 @@ def _parse_discussion_comment(args):
             lead += [("repo", a[2:].lstrip("="))]
             i += 1
         else:
+            if a in ("-h", "--help") and not any(w.startswith(("--help=", "-h=")) for w in args[i + 1:]):
+                return None
             words = [w for w in args if w and not w.startswith("-")]
             if "discussion" in words and "comment" in words[words.index("discussion") + 1:]:
-                if any(w in ("-h", "--help") for w in args) and not any(w.startswith(("--help=", "-h=")) for w in args):
-                    return None
                 return None, None
             return None
     if i >= len(args) or args[i] != "discussion":
@@ -701,6 +706,8 @@ def _parse_discussion_comment(args):
             lead += [("repo", a[2:].lstrip("="))]
             i += 1
         else:
+            if a in ("-h", "--help") and not any(w.startswith(("--help=", "-h=")) for w in args[i + 1:]):
+                return None
             return (None, None) if "comment" in args[i:] else None
     if i >= len(args) or args[i] != "comment":
         return None
@@ -1074,8 +1081,8 @@ def private_words(call, rule, environ, extra_only=False):
                 raise Unreadable("discussion", "unreadable-call", "its flags cannot be read before gh runs")
             if switched_on(dflags, "help") or switched_on(dflags, "delete"):
                 return
-            texts = body_flags("discussion", dflags)
-            if not texts or not any(t.strip() for t in texts):
+            texts = [val if name == "body" else file_text("discussion", val) for name, val in dflags if name in ("body", "body-file")]
+            if not texts or not texts[-1].strip():
                 raise no_text("discussion", "it has no text, or gh would ask for one")
             repo = _discussion_repo(call, dflags, dpos, environ)
             groups = [(repo, texts)] if repo else None

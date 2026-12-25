@@ -415,6 +415,13 @@ class PrivateWordHelpers(Units):
             ph_fields, _, _ = K._sent_parts_multi([("field", "body=" + ph)], "repos/o/r/issues/5/comments")
             self.assertIsInstance(ph_fields["body"], K.PlaceholderValue, ph)
             self.unreadable("unreadable-text", "api", K._text_value, "api", ph_fields["body"])
+        _, q_raw_ph, _ = K._sent_parts_multi([], "repos/o/r/issues/5/comments?body=:repo%5Fdocs")
+        self.assertIsInstance(q_raw_ph["body"], K.PlaceholderValue)
+        _, q_encoded_lit, _ = K._sent_parts_multi([], "repos/o/r/issues/5/comments?body=%7Brepo%7D")
+        self.assertEqual(q_encoded_lit["body"], "{repo}")
+        self.assertEqual(K._parse_discussion_comment(["--body", "--help", "discussion", "comment", "12"]), (None, None))
+        self.assertEqual(K._parse_discussion_comment(["--help", "discussion", "comment", "12", "--help=false"]), (None, None))
+        self.assertIsNone(K._parse_discussion_comment(["--help", "discussion", "comment", "12"]))
         for bad in ({"comments": K.UNKNOWN}, {"comments": [K.UNKNOWN]}, {"comments": [{"body": K.UNKNOWN}]}, {"threads": [{"body": []}]}):
             self.unreadable("unreadable-text", "review", K._review_inline_texts, [bad])
 
