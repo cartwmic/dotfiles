@@ -177,10 +177,39 @@ def thematic_break(text):
     return len(s) >= 3 and s[0] in "-*_" and set(s) == {s[0]}
 
 
-def find_section(lines, trailer_idx, errors):
+def fenced_lines(lines, errors):
+    """Only closed examples can hide prose or quote a section heading."""
+    covered = set()
+    fence = ""
+    for i, (no, text) in enumerate(lines):
+        if fence and SECTION_HEADING.match(text):
+            quoted_heading = True
+        match = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", text)
+        if not match:
+            continue
+        marker, info = match.groups()
+        if fence:
+            if not marker.startswith(fence):
+                continue
+            if not info.strip(" \t"):
+                covered.update(range(start, i + 1))
+                fence = ""
+                continue
+            if not quoted_heading:
+                continue
+            # A tagged example after the section cannot close the earlier fence.
+            errors.append((lines[start][0], "fence never closes before the Known limits section"))
+        start, fence, quoted_heading = i, marker, False
+    if fence:
+        errors.append((lines[start][0], "fence never closes; close it, because what follows it "
+                                       "would silently vanish from the scan"))
+    return covered
+
+
+def find_section(lines, trailer_idx, errors, fenced):
     """Find the Known limits section and classify its contents.
     Returns a dict {start, end, none, content} or None when there is no section heading."""
-    headings = [i for i, (_, t) in enumerate(lines) if SECTION_HEADING.match(t)]
+    headings = [i for i, (_, t) in enumerate(lines) if i not in fenced and SECTION_HEADING.match(t)]
     if not headings:
         return None
     for i in headings[1:]:
@@ -295,7 +324,7 @@ def shape_of(raw):
     return (None, "")
 
 
-def stray_scan(lines, section, errors):
+def stray_scan(lines, section, errors, fenced):
     """The reserved-phrase scan over everything outside the section, trailer included.
     Fenced blocks and inline code spans are skipped, except on label-shaped lines, which are
     scanned with the backticks deleted (A3); an unclosed fence outside the section is an error,
@@ -304,45 +333,10 @@ def stray_scan(lines, section, errors):
     if section:
         skip.update(section["headings"])
         skip.update(range(section["start_idx"] + 1, section["end_idx"]))
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    fence_opener = None
     pieces = []
     shaped = {}  # line number -> (kind, detail), for lines the phrase scan must classify
-    def closes_fence(text):
-        stripped = text.strip()
-        return stripped.startswith(fence_char * fence_len) and set(stripped) <= {fence_char}
-
     for i, (no, t) in enumerate(lines):
-        if (in_fence and section and i == section["start_idx"]
-                and not any(closes_fence(line) for _, line in lines[i + 1:])):
-            errors.append((fence_opener, "fence never closes before the Known limits section"))
-            in_fence = False
-        if i in skip:
-            pieces.append((no, ""))
-            continue
-        if in_fence:
-            if closes_fence(t):
-                in_fence = False
-                pieces.append((no, ""))
-                continue
-            kind, detail = shape_of(t)
-            if kind == "bare":
-                bare_label_error(no, detail, section, errors)
-                pieces.append((no, ""))
-            elif kind:
-                shaped[no] = (kind, detail)
-                pieces.append((no, strip_decoration(t)))
-            else:
-                pieces.append((no, ""))
-            continue
-        m = re.match(r"^\s*(`{3,}|~{3,})", t)
-        if m:
-            in_fence = True
-            fence_char = m.group(1)[0]
-            fence_len = len(m.group(1))
-            fence_opener = no
+        if i in skip or (i in fenced and SECTION_HEADING.match(t)):
             pieces.append((no, ""))
             continue
         kind, detail = shape_of(t)
@@ -352,11 +346,10 @@ def stray_scan(lines, section, errors):
         elif kind:
             shaped[no] = (kind, detail)
             pieces.append((no, strip_decoration(t)))
+        elif i in fenced:
+            pieces.append((no, ""))
         else:
             pieces.append((no, strip_decoration(re.sub(r"`[^`]*`", " ", t))))
-    if in_fence:
-        errors.append((fence_opener, "fence never closes; close it, because what follows it "
-                       "would silently vanish from the scan"))
     scan_text = "\n".join(p for _, p in pieces)
     starts = []
     pos = 0
@@ -538,8 +531,9 @@ def structural_check(text):
     This is the seam between the finder and the judge: coverage runs only when errors is empty."""
     errors = []
     lines = [(no, t) for no, t in enumerate(text.split("\n"), 1)]
-    section = find_section(lines, trailer_start(lines), errors)
-    stray_scan(lines, section, errors)
+    fenced = fenced_lines(lines, errors)
+    section = find_section(lines, trailer_start(lines), errors, fenced)
+    stray_scan(lines, section, errors, fenced)
     return sorted(errors), section
 
 
