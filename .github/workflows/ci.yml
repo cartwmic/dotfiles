@@ -319,10 +319,10 @@ jobs:
         run: python3 scripts/blood.py check
       - name: Run compiled Blood CLI integration tests
         run: |
-          BLOOD_BIN="$(find "${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles-ci" -maxdepth 2 -name blood -executable | head -n 1)"
+          BLOOD_BIN="$(python3 -c 'import importlib.util; s=importlib.util.spec_from_file_location("b","scripts/blood.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.ensure_cached_blood(m.REPO/"scripts/ci-tool-pins.txt"))')"
           test -n "$BLOOD_BIN"
           test -x "$BLOOD_BIN"
-          BLOOD_BIN="$BLOOD_BIN" python3 -m unittest discover -s tests/blood -p 'test_lead_next.py' -v
+          BLOOD_BIN="$BLOOD_BIN" python3 -m unittest discover -s tests/blood -p 'test_*.py' -v
 
   ci-ok:
     name: ci-ok

@@ -10,7 +10,7 @@
 {{- $cc := or (env "BLOOD_CC") (lookPath "clang") }}
 # Clang: {{ $cc }}{{ if $cc }} {{ output "/bin/sh" "-c" "\"$1\" --version 2>/dev/null | { IFS= read -r l || true; printf '%s' \"$l\"; }" "--" $cc | trim }}{{ end }}
 {{- range $p := (glob (joinPath .chezmoi.sourceDir "blood/**") | sortAlpha) }}
-{{-   if (stat $p).isDir }}{{ continue }}{{ end }}
+{{-   if or (stat $p).isDir (contains "/.blood/" $p) (hasSuffix "/.blood" $p) }}{{ continue }}{{ end }}
 # Hash ({{ trimPrefix (printf "%s/" $.chezmoi.sourceDir) $p }}): {{ include $p | sha256sum }}
 {{- end }}
 set -eu

@@ -1,0 +1,277 @@
+/// CLI entry point and JSONL run-log adapter for design-matrix.
+namespace dmat
+
+@derive(std.Json)
+priv struct RunLogRow {
+    pub action: str,
+    @std.Json(omit_empty: true)
+    pub cls: Option<str>,
+    @std.Json(omit_empty: true)
+    pub dps: Option<u64>,
+    @std.Json(raw: true)
+    pub duration_s: str,
+    @std.Json(omit_empty: true)
+    pub errors: Option<u64>,
+    pub exit: u64,
+    @std.Json(omit_empty: true)
+    pub frs: Option<u64>,
+    pub outcome: str,
+    @std.Json(omit_empty: true)
+    pub reason: Option<str>,
+    pub script: str,
+    pub ts: str,
+    @std.Json(omit_empty: true)
+    pub x: Option<u64>,
+}
+
+priv fn write_run_log(
+    timer: std.time.Timer,
+    exit_code: u8,
+    reason: Option<str>,
+    errors_n: Option<u64>,
+    ok_cls: Option<str>,
+    ok_frs: u64,
+    ok_dps: u64,
+    ok_x: u64,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let outcome = if exit_code == 0 {
+        "ok"
+    } else if exit_code == 2 || (reason.is_some() && !(reason ?? "").starts_with("stdout ")) {
+        "refused"
+    } else {
+        "failed"
+    }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let has_ok = ok_cls.is_some()
+    let row = RunLogRow {
+        action: "render",
+        cls: ok_cls.clone(),
+        dps: if has_ok { .Some(ok_dps) } else { .None },
+        duration_s: common.format_duration_s_3(timer.elapsed_ms()),
+        errors: errors_n.clone(),
+        exit: exit_code.to_u64(),
+        frs: if has_ok { .Some(ok_frs) } else { .None },
+        outcome,
+        reason: reason.clone(),
+        script: "design_matrix.py",
+        ts: "${common.format_utc_secs(now_s)}Z",
+        x: if has_ok { .Some(ok_x) } else { .None },
+    }
+    let _ = common.append_state_jsonl("designing-the-smallest-version", "log.jsonl", "${common.encode_jsonl_ascii(row)}\n")
+}
+
+priv const HELP_TEXT: str = "usage: design-matrix [-h] [--target] [--as-found FILE] [--label LABEL] [--json] [--out OUT] file\n\nCheck, classify and render one Axiomatic Design matrix from markdown tables under:\n  ## FRs      | id | text | dp |\n  ## DPs      | id | text | parts |   (parts optional, split on ';')\n  ## X        | fr | dp | reason | evidence |\n  ## Shared   | dp1 | dp2 | reason |\n  ## Removed  | fr | dp | by |        (only with --as-found; by = D<n>)\n\nEvidence accepts path:line, cochange:<a>+<b>, commit:<sha>, or finding ids (F-n, DF-n, U-n,\n<label>:F-n). With --target or --as-found, it also accepts D<n>, G<n>, T<n>, OR-<n>, IR-<n>,\nR-<n>, or <label>:R-<n>, and refuses path:line-only cells.\nExit 0 when valid, 1 when invalid, 2 on usage error.\n"
+
+priv enum OptRes {
+    NoMatch,
+    Missing,
+    Val(str),
+}
+
+priv fn take_opt(args: [str], mut i: u64, flag: str) -> OptRes {
+    let a = args[i]
+    if a == flag {
+        if i + 1u64 >= args.len() || args[i + 1u64].starts_with("-") { return OptRes.Missing }
+        i = i + 2u64
+        return OptRes.Val(args[i - 1u64].clone())
+    }
+    try {
+        let v = std.text.strip_prefix(a, "${flag}=")?
+        i = i + 1u64
+        OptRes.Val(v)
+    } catch { _ => OptRes.NoMatch }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    let args = std.os.args()
+    let file_path_opt: Option<str> = .None
+    let target_flag = false
+    let as_found_path: Option<str> = .None
+    let label = "Design matrix"
+    let json_flag = false
+    let out_path: Option<str> = .None
+
+    let i = 0u64
+    let end_of_opts = false
+    let opt_after_file = false
+    while i < args.len() {
+        let a = args[i]
+        if end_of_opts {
+            if file_path_opt is .Some(_) {
+                std.sys.Stdio.eprintln("design-matrix: error: unrecognized arguments: ${a}")
+                write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
+                return 2
+            }
+            file_path_opt = .Some(a.clone())
+            i = i + 1u64
+        } else if a == "--" {
+            if opt_after_file {
+                std.sys.Stdio.eprintln("design-matrix: error: unrecognized arguments: --")
+                write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
+                return 2
+            }
+            end_of_opts = true
+            i = i + 1u64
+        } else if a == "-h" || a == "--help" {
+            let wrote = try { std.sys.Stdio.write_out(HELP_TEXT)?; true } catch { _ => false }
+            if !wrote {
+                std.sys.Stdio.eprintln("design_matrix: failed to write output to stdout")
+                write_run_log(timer, 1, .Some("stdout write failed"), .None, .None, 0u64, 0u64, 0u64)
+                return 1
+            }
+            write_run_log(timer, 0, .None, .None, .None, 0u64, 0u64, 0u64)
+            return 0
+        } else if a == "--target" {
+            if file_path_opt is .Some(_) { opt_after_file = true }
+            target_flag = true
+            i = i + 1u64
+        } else if a == "--json" {
+            if file_path_opt is .Some(_) { opt_after_file = true }
+            json_flag = true
+            i = i + 1u64
+        } else {
+            let matched = true
+            match take_opt(args.view_of(), mut i, "--as-found") {
+                .Val(v) => {
+                    if file_path_opt is .Some(_) { opt_after_file = true }
+                    as_found_path = if v.is_empty() { .None } else { .Some(v) }
+                }
+                .Missing => {
+                    std.sys.Stdio.eprintln("design-matrix: error: argument --as-found: expected one argument")
+                    write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
+                    return 2
+                }
+                .NoMatch => {
+                    match take_opt(args.view_of(), mut i, "--label") {
+                        .Val(v) => {
+                            if file_path_opt is .Some(_) { opt_after_file = true }
+                            label = v
+                        }
+                        .Missing => {
+                            std.sys.Stdio.eprintln("design-matrix: error: argument --label: expected one argument")
+                            write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
+                            return 2
+                        }
+                        .NoMatch => {
+                            match take_opt(args.view_of(), mut i, "--out") {
+                                .Val(v) => {
+                                    if file_path_opt is .Some(_) { opt_after_file = true }
+                                    out_path = if v.is_empty() { .None } else { .Some(v) }
+                                }
+                                .Missing => {
+                                    std.sys.Stdio.eprintln("design-matrix: error: argument --out: expected one argument")
+                                    write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
+                                    return 2
+                                }
+                                .NoMatch => matched = false
+                            }
+                        }
+                    }
+                }
+            }
+            if !matched {
+                if a.starts_with("-") || file_path_opt is .Some(_) {
+                    std.sys.Stdio.eprintln("design-matrix: error: unrecognized arguments: ${a}")
+                    write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
+                    return 2
+                }
+                file_path_opt = .Some(a.clone())
+                i = i + 1u64
+            }
+        }
+    }
+
+    let .Some(file_path) = file_path_opt else {
+        std.sys.Stdio.eprintln("design-matrix: error: the following arguments are required: file")
+        write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
+        return 2
+    }
+
+    let raw_text = try { std.sys.Fs.read_text(file_path)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("design_matrix: cannot read ${file_path}")
+            write_run_log(timer, 1, .Some("unreadable input"), .None, .None, 0u64, 0u64, 0u64)
+            return 1
+        }
+    }
+    let rx = try { make_patterns()? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("design_matrix: failed to compile built-in regex patterns")
+            return 1
+        }
+    }
+    let data = try { parse_markdown(rx, raw_text)? } catch {
+        ParseErr { msg } => {
+            std.sys.Stdio.eprintln("design_matrix: ${msg}")
+            write_run_log(timer, 1, .Some("unreadable input"), .None, .None, 0u64, 0u64, 0u64)
+            return 1
+        }
+    }
+
+    let val = validate(rx, data, target_flag || as_found_path.is_some())
+    let errors = val.errors
+    if !data.removed.is_empty() && as_found_path.is_none() {
+        errors.push("a `## Removed` table needs --as-found")
+    }
+
+    let changes_opt: Option<Changes> = .None
+    if as_found_path is .Some(af_path) && errors.is_empty() {
+        let af_text = try { std.sys.Fs.read_text(af_path)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("design_matrix: cannot read ${af_path}")
+                write_run_log(timer, 1, .Some("unreadable as-found input"), .None, .None, 0u64, 0u64, 0u64)
+                return 1
+            }
+        }
+        let af_data = try { parse_markdown(rx, af_text)? } catch {
+            ParseErr { msg } => {
+                std.sys.Stdio.eprintln("design_matrix: ${msg}")
+                write_run_log(timer, 1, .Some("unreadable as-found input"), .None, .None, 0u64, 0u64, 0u64)
+                return 1
+            }
+        }
+        let before_val = validate(rx, af_data, false)
+        for e in before_val.errors.view_of() { errors.push("as-found: ${e}") }
+        if before_val.errors.is_empty() {
+            let rc = check_removed(rx, before_val.model, val.model, data.removed.view_of())
+            for e in rc.errors.view_of() { errors.push(e.clone()) }
+            changes_opt = .Some(move rc.changes)
+        }
+    }
+
+    if !errors.is_empty() {
+        std.sys.Stdio.eprintln("design_matrix: ${errors.len()} problem(s) in ${file_path}")
+        for e in errors.view_of() { std.sys.Stdio.eprintln("  - ${e}") }
+        write_run_log(timer, 1, .None, .Some(errors.len()), .None, 0u64, 0u64, 0u64)
+        return 1
+    }
+
+    let res = analyse(val.model)
+    for w in res.warnings.view_of() { std.sys.Stdio.eprintln("design_matrix: warning: ${w}") }
+    let ok_cls = res.cls.clone()
+    let ok_frs = res.frs.len()
+    let ok_dps = res.dps.len()
+    let ok_x = res.xs.len()
+
+    let text = if json_flag { render_json(res, changes_opt) } else { render_markdown(res, label, changes_opt) }
+    match out_path {
+        .Some(op) => {
+            if !try { std.sys.Fs.write(op, std.bytes.of_str(text))?; true } catch { _ => false } {
+                std.sys.Stdio.eprintln("design_matrix: cannot write --out: ${op}")
+                write_run_log(timer, 2, .Some("cannot write --out"), .None, .None, 0u64, 0u64, 0u64)
+                return 2
+            }
+        }
+        .None => {
+            if !try { std.sys.Stdio.write_out(text)?; true } catch { _ => false } {
+                std.sys.Stdio.eprintln("design_matrix: failed to write output to stdout")
+                write_run_log(timer, 1, .Some("stdout write failed"), .None, .None, 0u64, 0u64, 0u64)
+                return 1
+            }
+        }
+    }
+
+    write_run_log(timer, 0, .None, .None, .Some(ok_cls), ok_frs, ok_dps, ok_x)
+    0
+}

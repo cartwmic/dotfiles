@@ -26,6 +26,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 CLANG_RE = re.compile(r"clang version (\d+)")
+ENTRY_RE = re.compile(r"\bentry\s*:")
+STR_OR_COMMENT_RE = re.compile(r'//[^\n]*|"(?:\\.|[^"\\])*"')
 
 
 def state_dir() -> Path:
@@ -87,6 +89,11 @@ def find_packages(root: Path) -> list[Path]:
         d for d in blood_root.iterdir()
         if d.is_dir() and not d.name.startswith(".") and (d / "package.blood").is_file()
     )
+
+
+def has_entry(pkg: Path) -> bool:
+    text = (pkg / "package.blood").read_text(encoding="utf-8")
+    return bool(ENTRY_RE.search(STR_OR_COMMENT_RE.sub(" ", text)))
 
 
 def sha256_file(path: Path) -> str:
@@ -156,7 +163,7 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
             log_jsonl("install.jsonl", "blood_apply", "failed", start_ms, error="ci-install-tool blood failed")
             return inst.returncode
 
-    pkgs = find_packages(source_dir)
+    pkgs = [p for p in find_packages(source_dir) if has_entry(p)]
     present_names = {p.name for p in pkgs}
 
     blood_bin = os.environ.get("BLOOD_BIN") or ""
@@ -175,8 +182,13 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     if not cc_ok:
         # Still clean up reverted binaries when clang is absent.
         removed = reconcile_removed(installed_path, out_bin, present_names)
-        print(f"[blood] WARN: {cc_detail}; skipping Blood builds (install with: {clang_hint()})", file=sys.stderr)
-        log_jsonl("install.jsonl", "blood_apply", "skipped-no-clang", start_ms, blood_version=ver, removed=removed, error=cc_detail)
+        skipped = [p.name for p in pkgs]
+        skip_note = f" ({', '.join(skipped)})" if skipped else ""
+        print(
+            f"[blood] WARN: {cc_detail}; skipping Blood builds{skip_note} — Python fallback commands stay in place (install with: {clang_hint()})",
+            file=sys.stderr,
+        )
+        log_jsonl("install.jsonl", "blood_apply", "skipped-no-clang", start_ms, blood_version=ver, skipped=skipped, removed=removed, error=cc_detail)
         return 0
 
     if not pkgs:
@@ -194,6 +206,11 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     with tempfile.TemporaryDirectory(prefix="blood-build-") as scratch:
         stage_dir = Path(scratch)
         for pkg in pkgs:
+            if not fetch_locked_deps(blood_bin, pkg):
+                msg = f"blood pkg fetch failed for {pkg.name}"
+                print(f"[blood] ERROR: {msg}", file=sys.stderr)
+                log_jsonl("install.jsonl", "blood_apply", "failed", start_ms, blood_version=ver, error=msg)
+                return 1
             pkg_db = db_root / hashlib.sha256(pkg.name.encode()).hexdigest()[:16]
             pkg_db.mkdir(parents=True, exist_ok=True)
             out_tmp = stage_dir / f"{len(staged)}.bin"
@@ -219,6 +236,13 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     log_jsonl("install.jsonl", "blood_apply", "ok", start_ms, blood_version=ver, built=built, removed=removed)
     print(f"[blood] ok: built={built} removed={removed} ({ver})")
     return 0
+
+
+def fetch_locked_deps(blood_bin: str, pkg: Path) -> bool:
+    for candidate in (pkg, pkg.parent):
+        if (candidate / "package.lock").is_file():
+            return subprocess.run([blood_bin, "pkg", "fetch"], cwd=candidate).returncode == 0
+    return True
 
 
 def ensure_cached_blood(pins_path: Path) -> str:
@@ -290,24 +314,29 @@ def cmd_check() -> int:
             db = scratch_dir / f"db-{idx}"
             db.mkdir()
             print(f"[blood] checking {rel}")
+            if not fetch_locked_deps(blood_bin, pkg):
+                msg = f"blood pkg fetch failed in {rel}"
+                log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
+                return 1
             for verb in ("check", "test"):
                 if subprocess.run([blood_bin, "--db", str(db), verb], cwd=pkg).returncode != 0:
                     msg = f"blood {verb} failed in {rel}"
                     log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
                     return 1
-            out_exe = scratch_dir / f"bin-{idx}"
-            if subprocess.run([blood_bin, "--db", str(db), "build", "--release", "-o", str(out_exe)], cwd=pkg).returncode != 0:
-                msg = f"blood build failed in {rel}"
-                log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
-                return 1
-            if pkg == smoke_dir:
-                run = subprocess.run([str(out_exe)], capture_output=True, text=True, timeout=30)
-                if run.returncode != 0 or run.stdout.strip() != "blood-smoke ok":
-                    msg = f"smoke binary failed (exit {run.returncode}, stdout {run.stdout.strip()!r})"
-                    print(f"[blood] ERROR: {msg}", file=sys.stderr)
+            if has_entry(pkg):
+                out_exe = scratch_dir / f"bin-{idx}"
+                if subprocess.run([blood_bin, "--db", str(db), "build", "--release", "-o", str(out_exe)], cwd=pkg).returncode != 0:
+                    msg = f"blood build failed in {rel}"
                     log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
                     return 1
-                print(f"[blood] smoke binary verified: {run.stdout.strip()}")
+                if pkg == smoke_dir:
+                    run = subprocess.run([str(out_exe)], capture_output=True, text=True, timeout=30)
+                    if run.returncode != 0 or run.stdout.strip() != "blood-smoke ok":
+                        msg = f"smoke binary failed (exit {run.returncode}, stdout {run.stdout.strip()!r})"
+                        print(f"[blood] ERROR: {msg}", file=sys.stderr)
+                        log_jsonl("check.jsonl", "blood_check", "failed", start_ms, blood_version=ver, packages=checked, error=msg)
+                        return 1
+                    print(f"[blood] smoke binary verified: {run.stdout.strip()}")
             checked.append(rel)
 
     log_jsonl("check.jsonl", "blood_check", "ok", start_ms, blood_version=ver, packages=checked)
