@@ -485,6 +485,10 @@ async function tellCoordinator(main: string[], stuck: string[], gap?: MergeGap):
       if (gap) markMergeGapTold(saved, gap);
     },
   });
+  // Its row counts what the Coordinator was told, and the check for dropped requests holds such a lead back: so it is written now, not when the scan found the lead.
+  if (sent.ok) for (const [, threadId, minutes] of all.map((line) => LEAD_LINE.exec(line) ?? [])) {
+    if (threadId) appendWorkflowLog("watchdog-hourly", "told-coordinator", "", { action: "watchdog-lead", threadId, minutes: Number(minutes) });
+  }
   return sent.ok;
 }
 
@@ -1020,6 +1024,9 @@ const LEAD_MARKER = "wd-no-alarm-";
 const RUN_AND_WAKE_TAIL_BYTES = 8 * 1024 * 1024;
 const THREAD_ID_RE = /^[A-Za-z0-9:_.-]+$/;
 // `stop` is the time of the newest message before the stop that is not the reminder. `told`: the Coordinator has its line.
+// The line about such a lead, as leadLine writes it: its thread and the minutes.
+const LEAD_LINE = /^lead (\S+) ".*" has been idle for (\d+) min with an open chat, and set no alarm/;
+const leadLine = ({ threadId, minutes }: LeadStop, title = ""): string => `lead ${threadId} "${title}" has been idle for ${minutes} min with an open chat, and set no alarm after a reminder`;
 interface LeadMark { stop: string; remindedAt: number; told: boolean }
 interface LeadStop { threadId: string; stop: string; minutes: number }
 interface LeadRow { thread_id: string; title: string; stop: string; ended: string; excused: number }
@@ -1092,18 +1099,16 @@ function threadsWithJobs(): Set<unknown> {
   return new Set([...open.values()].filter((row) => lives(row.pid)).map((row) => row.thread));
 }
 
-// Read-only against the database; it changes only `alerted` and `found`, and nothing when the query fails. Returns the leads the Coordinator is told about.
-async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>): Promise<LeadStop[]> {
+// Read-only against the database; it changes only `alerted` and `found`, and nothing when the query fails.
+async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>): Promise<void> {
   const rows = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString()))) as unknown as LeadRow[];
   const working = rows.some((r) => !r.excused) ? threadsWithJobs() : new Set();
   const due = dueLeads(rows.map((r) => ({ ...r, excused: r.excused || held.has(r.thread_id) || working.has(r.thread_id) ? 1 : 0 })), alerted.leads, now);
   found.leadsToRemind = due.remind;
-  for (const { threadId, minutes } of due.tell) {
-    alerted.leads[threadId].told = true;
-    const title = rows.find((r) => r.thread_id === threadId)?.title;
-    noteStuck(found, `lead ${threadId} "${title}" has been idle for ${minutes} min with an open chat, and set no alarm after a reminder`);
+  for (const stop of due.tell) {
+    alerted.leads[stop.threadId].told = true;
+    noteStuck(found, leadLine(stop, rows.find((r) => r.thread_id === stop.threadId)?.title));
   }
-  return due.tell;
 }
 
 const LEAD_REMINDER = "Watchdog: you stopped with an open chat, and nothing will wake you: no watched pull request, open card, running helper, timer or running job. If you wait for something, look whether it is already done and set an alarm for it if not (`watch_pull_request`, or a one-off `schedule_task`); if you owe nothing, settle this thread.";
@@ -1399,10 +1404,9 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   else found.stewardsInfo = await scanStewards(p.opBin, p.kubectlBin, p.agentsRegister, alerted, found, now).catch((err) => `failed: ${String((err as Error).message ?? err).split("\n")[0]}`);
 
   // 10. leads that stopped without an alarm. A database that the thread check could not read is reported there.
-  let toldLeads: LeadStop[] = [];
   if (found.threadCheckStreak === 0) {
     try {
-      toldLeads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, holds.threads);
+      await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, holds.threads);
     } catch (err) {
       crash("cannot read which leads have an alarm", err);
     }
@@ -1414,7 +1418,6 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   pruneRows(alerted, cutoff);
   const problem = saveScan(p.alertedPath, alerted, alertedBefore, found);
   if (problem) found.details.push(`could not save ${path.basename(p.alertedPath)} (alerts may repeat): ${problem}`);
-  for (const { threadId, minutes } of toldLeads) appendWorkflowLog("watchdog-hourly", "told-coordinator", "", { action: "watchdog-lead", threadId, minutes });
   await logPlaneCopies();
   return found;
 }

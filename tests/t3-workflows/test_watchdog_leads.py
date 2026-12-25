@@ -107,6 +107,20 @@ chats.one.turns.push('Go on.');
 same(await who(2010), ['one'], 'a new message starts afresh');
 """)
 
+    def test_the_row_that_the_coordinator_was_told_is_written_only_when_the_line_arrived(self):
+        scenario("lead-unsent", r"""
+await begin();
+chats = {one: lead()};
+const [[, text]] = await look(50);
+chats.one.turns.push(text);
+setSendMode('fail');
+for (const m of [95, 105]) same([await who(m), leadRows().length], [['coord-thread'], 1], `tried at ${m}, and no row`);
+setSendMode('ok');
+same(await who(115), ['coord-thread'], 'it arrives');
+same(leadRows().slice(1), [['told-coordinator', 'one', true]], 'one row');
+same([await who(125), leadRows().length], [[], 2], 'and that was all');
+""")
+
     def test_a_lead_that_closed_its_chat_is_told_to_nobody(self):
         scenario("lead-settled", r"""
 await begin();
