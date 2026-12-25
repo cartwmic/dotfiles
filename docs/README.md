@@ -33,12 +33,9 @@ Status: `current` means a tracked file outside `docs/` refers to the doc by name
 | [public-text-check.md](./public-text-check.md) | `public-text-check` refuses new public text (pull request text, comments, commit messages) that carries a private detail | current |
 | [qmd.md](./qmd.md) | QMD, the local markdown search index for notes, repo docs and agent session recaps | current |
 | [run-and-wake.md](./run-and-wake.md) | `run-and-wake` runs a command detached and, when it exits, wakes the T3 Code thread that started it with one tagged message. | current |
-| [s1-open-items-live-proof.md](./s1-open-items-live-proof.md) | The lead's hand-run live proof of the paused-run open items on the real watchdog: first sight, 1 h and 4 h, pause rise, clear | script |
-| [s1-open-items-outside-proof/](./s1-open-items-outside-proof/README.md) | The proof of the paused-run open items on an isolated real T3 server at code 8dfc35071: the 12 h card, the clear, the lock overlap, with the scan output and the card text. Thread delivery is not proved here. | record |
 | [session-keepalive.md](./session-keepalive.md) | A general keepalive for VPNs and other sessions: it probes each one, and alerts or refreshes when a session goes stale | current |
 | [suite-receipt.md](./suite-receipt.md) | `suite-receipt` makes a slow kgate suite run once per tree. | current |
 | [t3-link-renew.md](./t3-link-renew.md) | How T3 link renewal and the stewards run on the agent host pod | current |
 | [t3-nightly.md](./t3-nightly.md) | The nightly update of T3 and the agent programs: what a night does, the off switch and the log | current |
 | [video-rename.example.toml](./video-rename.example.toml) | Example config for `video-rename` (copy and fill in your own values) | example |
 | [work-coordinator-pull.md](./work-coordinator-pull.md) | The daily pull of the work coordinator checkout | current |
-| [work-mac/](./work-mac/) | One-time helper script and notes for the work Mac's coordinator instances | current |

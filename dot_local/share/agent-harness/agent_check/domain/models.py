@@ -149,8 +149,6 @@ INTENT_SPOTTER_QUESTION = (
 )
 INTENT_SPOTTER_CRITERIA_TRUE = "this changed hunk gives concrete evidence of violating or dropping an owner requirement"
 INTENT_SPOTTER_CRITERIA_FALSE = "this changed hunk does not give concrete evidence of violating or dropping an owner requirement"
-# A plan is refused only when its score is strictly above this (six logged refusals sat at exactly 0.5).
-PLAN_BLOCK_ABOVE = 0.5
 REQ_MIN_CHARS = 25
 REQ_CAP = 40
 REQ_BATCH = 16

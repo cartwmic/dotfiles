@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_plane-item"
 sys.path.insert(0, str(ROOT / "tests/support"))
+import t3_store  # noqa: E402
 import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process (tests/support/inproc.py)
 import sys as _sys
 from pathlib import Path as _Path
@@ -76,6 +77,8 @@ class FakePlane(BaseHTTPRequestHandler):
             return self.reply(200, {"results": everyone[start:start + size], "next_cursor": str(start + size), "next_page_results": more})
         if parsed.path == BASE + PROJECT + "/issues/" and method == "POST":
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            if state.get("reject_add"):
+                return self.reply(403, {})
             new = len(state["items"]) + 1
             state["items"].append({"id": "item-%d" % new, "sequence_id": new, "state": "s-todo", **body})
             return self.reply(201, state["items"][-1])
@@ -137,7 +140,7 @@ class PlaneItemTests(unittest.TestCase):
 
     def env(self, **extra):
         env = {"PATH": os.environ["PATH"], "PLANE_BASE_URL": "http://127.0.0.1:%d" % self.server.server_address[1], "PLANE_API_KEY": KEY,
-               "PLANE_ITEM_LOG": str(self.log), "HOME": self.tmp.name}
+               "PLANE_ITEM_LOG": str(self.log), "HOME": self.tmp.name, "SEAT_MODELS_BIN": "false"}
         env.update(extra)
         return env
 
@@ -324,6 +327,78 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, "no state of that name and none in the group")
         r = self.run_script("transition", "WORK-1", "--state", "Nowhere")
         self.assertEqual(r.returncode, 1, "without --group an unknown name still fails")
+
+    def comparison(self, result, *extra, stdin=None, status=0, shipped=False):
+        home = Path(self.tmp.name)
+        seat = home / "seat"
+        seat.write_text('import json\nprint(json.dumps({"instanceId":"claudeAgent","model":"test-opus"}))')
+        if shipped:
+            seat.write_text('import json,sys\nprint(json.dumps({"instanceId":"claudeAgent","model":"test-opus" if sys.argv[2]=="reviewers.opus" else "test-sonnet"}))')
+        runner = home / "reader"
+        runner.write_text("import sys,json,pathlib\npathlib.Path(sys.argv[1]).write_text(sys.stdin.read())\nprint(" +
+                          repr(json.dumps({"result": result, "total_cost_usd": 0.02})) + ")")
+        prompt = home / "input"
+        r = inproc.run(SCRIPT, "add", "WORK", "--title", "Compare", "--finished-when", "Options compared", "--who", "lead", *extra,
+                       input=stdin, env=self.env(SEAT_MODELS_BIN=str(seat), WORDS_CHECK_RUNNER=f"{sys.executable} {runner} {prompt}"))
+        self.assertEqual(r.returncode, status, r.stderr)
+        return r, prompt
+
+    def test_comparison_uses_opus_even_when_the_lead_is_not_opus(self):
+        _, prompt = self.comparison('{"untaken":[]}', "--said", "off-t3: meeting", "--words", "Compare", shipped=True)
+        self.assertTrue(prompt.exists())
+
+    def test_rejected_add_has_no_unlogged_comparison(self):
+        args = ("--said", "off-t3: meeting", "--words", "Compare")
+        _, prompt = self.comparison('{"untaken":[]}', *args, "--state", "Done", status=2)
+        self.assertFalse(prompt.exists())
+        self.state["reject_add"] = True
+        self.comparison('{"untaken":[]}', *args, status=1)
+        self.assertEqual(self.rows()[-1]["cost_usd"], 0.02)
+
+    def test_piped_passage_omits_the_rest_of_the_message(self):
+        t3_store.make(Path(self.tmp.name) / ".t3", [("t", "2026-12-25T01:00:00.000Z", "user", "Compare both. Book a train.")])
+        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m0", "--words", "-", stdin="Compare both.\n")
+        self.assertEqual(json.loads(prompt.read_text())["original"], "Compare both.")
+
+    def test_comparison_is_private_and_never_changes_the_promise(self):
+        r, prompt = self.comparison('{"untaken":["explain the risks"]}', "--said", "off-t3: meeting", "--words", "Compare both and explain risks")
+        self.assertEqual(r.stdout, "WORK-6 added\n")
+        self.assertIn("explain the risks", r.stderr)
+        self.assertNotIn("explain the risks", self.state["items"][-1]["description_html"])
+        self.assertNotIn("risks", self.log.read_text())
+        self.assertEqual(self.rows()[-1]["comparison"], "missing")
+        self.assertIn("Options compared", json.loads(prompt.read_text())["accepted_or_answered"])
+
+    def test_whole_message_or_only_the_exact_passage(self):
+        original = "Compare both and explain risks. Also book a train."
+        quote = "[quote](t3-citation://v1/x?text=Options&comment=Compare+both)"
+        t3_store.make(Path(self.tmp.name) / ".t3", [("t", "2026-12-25T01:00:00.000Z", "user", original),
+                                                      ("t", "2026-12-25T01:01:00.000Z", "user", quote + " Book a train.")])
+        for words in (None, "Compare both and explain risks."):
+            r, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m0", *(["--words", words] if words else []))
+            self.assertEqual(r.stderr, "")
+            self.assertEqual(json.loads(prompt.read_text())["original"], words or original)
+            self.assertTrue(self.state["items"][-1]["description_html"].startswith("<p>" + (words or original) + "</p>"))
+
+        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m1", "--words", "Compare both")
+        self.assertEqual(json.loads(prompt.read_text())["original"], "Compare both")
+
+        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m1", "--words", quote)
+        self.assertNotIn("Book a train", prompt.read_text())
+        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m0", "--said", "t3:t/m1", "--words", "Compare both and explain risks.")
+        self.assertEqual(json.loads(prompt.read_text())["original"], "Compare both and explain risks.")
+
+    def test_unavailable_reader_and_switch_keep_the_task(self):
+        r, prompt = self.comparison("bad", "--said", "off-t3: meeting", "--words", "Compare both")
+        self.assertIn("not checked", r.stderr)
+        self.assertEqual(self.state["items"][-1]["name"], "Compare")
+        prompt.unlink()
+        switch = Path(self.tmp.name) / ".config/agent-harness/plane-compare.off"
+        switch.parent.mkdir(parents=True)
+        switch.touch()
+        r, prompt = self.comparison("bad", "--said", "off-t3: meeting", "--words", "Compare both")
+        self.assertEqual(r.stderr, "")
+        self.assertFalse(prompt.exists())
 
     def add(self, *more, project="WORK"):
         return self.run_script("add", project, "--title", "Refunds by text", "--words", "let me text <you> for a refund", "--said", "t3:thread-1/msg-1",

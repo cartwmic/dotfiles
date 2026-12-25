@@ -248,7 +248,6 @@ def manifest_rows(rows, f, lines):
 
 def scan(repo):
     rows, files = Rows(), list_files(repo)
-    counts = dict.fromkeys(KINDS, 0)
     for f in files:
         base, depth = os.path.basename(f), f.count("/")
         text = read_text(repo, f)
