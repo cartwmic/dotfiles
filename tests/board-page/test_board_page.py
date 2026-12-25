@@ -238,7 +238,8 @@ class PureCoreTests(unittest.TestCase):
 
         page = BP.render_html(overlaid, cats, [], "board-key-test", "25 December 2026")
         # Execute real JS: switch group (Category -> Tracker), sort (Title), tap Now on AGENT-1, press Send,
-        # then tap Drop on TT-2 WITHOUT pressing Send again, and prove sentPicks only contains AGENT-1!
+        # then tap Drop on TT-2 WITHOUT pressing Send again, and prove KEY only holds submitted choices while
+        # draft autosave lives under KEY-draft (so another tab's autosave can never overwrite KEY).
         js = """
         const initialGroups = byId.list.querySelectorAll('h2').map(h => h.textContent);
         byId.groupBy.onchange({ target: { value: 'tr' } });
@@ -246,80 +247,128 @@ class PureCoreTests(unittest.TestCase):
         byId.sortBy.onchange({ target: { value: 'title' } });
         const sortedTitles = byId.list.querySelectorAll('h3').map(h => h.textContent);
 
-        // Tap Now on AGENT-1 (first visible item in Plane group)
+        // Tap Now on AGENT-1 (first visible item in Plane group) -> writes ONLY draft key, never KEY!
         const btns = byId.list.querySelectorAll('button');
         const agent1Now = btns.find(b => b.dataset.v === 'now');
         agent1Now.onclick();
         await new Promise(r => setImmediate(r));
         const afterTapState = byId.state.textContent;
-        const afterTapSaved = JSON.parse(store['board-key-test']);
+        const afterTapKey = store['board-key-test'] ? JSON.parse(store['board-key-test']) : null;
+        const afterTapDraft = store['board-key-test-draft'] ? JSON.parse(store['board-key-test-draft']) : null;
 
-        // Press Send
+        // Press Send -> writes schema:2 payload to KEY
         await byId.send.onclick();
         const afterSendState = byId.state.textContent;
-        const afterSendSaved = JSON.parse(store['board-key-test']);
+        const afterSendKey = JSON.parse(store['board-key-test']);
 
-        // Tap Drop on TT-2 AFTER Send without pressing Send again
+        // Tap Drop on TT-2 AFTER Send without pressing Send again -> touches ONLY draft key!
         const allDropBtns = byId.list.querySelectorAll('button').filter(b => b.dataset.v === 'drop');
         allDropBtns[allDropBtns.length - 1].onclick();
         await new Promise(r => setImmediate(r));
         const afterUnsentTapState = byId.state.textContent;
-        const afterUnsentTapSaved = JSON.parse(store['board-key-test']);
+        const afterUnsentTapKey = JSON.parse(store['board-key-test']);
+        const afterUnsentTapDraft = JSON.parse(store['board-key-test-draft']);
 
-        return { initialGroups, trackerGroups, sortedTitles, afterTapState, afterTapSaved, afterSendState, afterSendSaved, afterUnsentTapState, afterUnsentTapSaved };
+        return {
+          initialGroups, trackerGroups, sortedTitles,
+          afterTapState, afterTapKey, afterTapDraft,
+          afterSendState, afterSendKey,
+          afterUnsentTapState, afterUnsentTapKey, afterUnsentTapDraft,
+        };
         """
-        out = run_page_js(page, js)["result"]
+        run1 = run_page_js(page, js)
+        out = run1["result"]
         self.assertEqual(out["initialGroups"], ["Home (2)"])
         self.assertEqual(out["trackerGroups"], ["Plane (1)", "TickTick (1)"])
         self.assertEqual(len(out["sortedTitles"]), 2)
-        # Before Send: no sentAt, empty sentPicks; suggested drop on hidden AGENT-3 is NOT in picks or sentPicks!
-        self.assertIsNone(out["afterTapSaved"]["sentAt"])
-        self.assertEqual(out["afterTapSaved"]["sentPicks"], {})
-        self.assertNotIn("AGENT-3", out["afterTapSaved"]["picks"])
-        # After Send: sentAt set, sentPicks has ONLY AGENT-1 (never hidden suggested AGENT-3!)
-        self.assertIsNotNone(out["afterSendSaved"]["sentAt"])
-        self.assertEqual(out["afterSendSaved"]["sentPicks"], {"AGENT-1": "now"})
+        # Before Send: KEY is untouched; draft has AGENT-1 and never hidden suggested AGENT-3!
+        self.assertIsNone(out["afterTapKey"])
+        self.assertEqual(out["afterTapDraft"]["picks"], {"AGENT-1": "now"})
+        self.assertNotIn("AGENT-3", out["afterTapDraft"]["picks"])
+        # After Send: KEY has schema 2, sentAt, and ONLY AGENT-1!
+        self.assertEqual(out["afterSendKey"]["schema"], 2)
+        self.assertIsNotNone(out["afterSendKey"]["sentAt"])
+        self.assertEqual(out["afterSendKey"]["picks"], {"AGENT-1": "now"})
         self.assertIn("Tell Main", out["afterSendState"])
-        # After unsent Drop tap on TT-2: draft picks has TT-2, but sentPicks STILL has only AGENT-1!
-        self.assertEqual(out["afterUnsentTapSaved"]["picks"]["TT-2"], "drop")
-        self.assertEqual(out["afterUnsentTapSaved"]["sentPicks"], {"AGENT-1": "now"})
+        # After unsent Drop tap on TT-2: draft has TT-2, but KEY is UNCHANGED!
+        self.assertEqual(out["afterUnsentTapDraft"]["picks"]["TT-2"], "drop")
+        self.assertEqual(out["afterUnsentTapKey"], out["afterSendKey"])
         self.assertIn("Press Send again", out["afterUnsentTapState"])
 
-    def test_pure_plan_apply_ignores_unsent_picks_and_handles_idempotency(self):
+        # Reload with unsent draft differing from KEY -> must still remind "Press Send again" (2-opus-2).
+        reload_out = run_page_js(page, "return { state: byId.state.textContent };", initial_storage=run1["store"])["result"]
+        self.assertIn("Press Send again", reload_out["state"])
+
+        # Simulate stale second tab: Tab 2 loaded an earlier Drop submission, Tab 1 later sent Later,
+        # then Tab 2 taps an unrelated item without pressing Send -> KEY must still hold Tab 1's Later (2-astra-3)!
+        tab2_store = {
+            "board-key-test": json.dumps({"schema": 2, "picks": {"AGENT-1": "drop"}, "sentAt": "2026-12-25T01:00:00.000Z"}),
+            "board-key-test-draft": json.dumps({"picks": {"AGENT-1": "drop"}, "updatedAt": "2026-12-25T01:00:00.000Z"}),
+        }
+        tab2_js = """
+        // Meanwhile Tab 1 submitted a newer choice (Later) to shared KEY:
+        store['board-key-test'] = JSON.stringify({schema: 2, picks: {'AGENT-1': 'later'}, sentAt: '2026-12-25T02:00:00.000Z'});
+        // Now stale Tab 2 taps TT-2 without pressing Send:
+        const drops = byId.list.querySelectorAll('button').filter(b => b.dataset.v === 'drop');
+        drops[drops.length - 1].onclick();
+        await new Promise(r => setImmediate(r));
+        return JSON.parse(store['board-key-test']);
+        """
+        tab2_key = run_page_js(page, tab2_js, initial_storage=tab2_store)["result"]
+        self.assertEqual(tab2_key["picks"], {"AGENT-1": "later"})
+        self.assertEqual(tab2_key["sentAt"], "2026-12-25T02:00:00.000Z")
+
+    def test_pure_plan_apply_requires_v2_and_handles_idempotency(self):
         baseline = {
-            "AGENT-1": {"tracker": "plane", "writable": True, "project": "AGENT", "uuid": "u1", "state": "Backlog", "group": "backlog", "priority": "low", "updated": "2026-12-24T10:00Z"},
-            "AGENT-2": {"tracker": "plane", "writable": True, "project": "AGENT", "uuid": "u2", "state": "In Progress", "group": "started", "priority": "medium", "updated": "2026-12-24T10:00Z"},
-            "gh-pr:o/r#1": {"tracker": "github-pr", "writable": False, "project": "", "uuid": "", "state": "Open PR", "group": "started", "priority": "none", "updated": "2026-12-24T10:00Z"},
+            "AGENT-1": {"tracker": "plane", "writable": True, "project": "AGENT", "uuid": "u1", "state": "Backlog", "group": "backlog", "priority": "low", "content_sha": "aaa1111111111111"},
+            "AGENT-2": {"tracker": "plane", "writable": True, "project": "AGENT", "uuid": "u2", "state": "In Progress", "group": "started", "priority": "medium", "content_sha": "bbb2222222222222"},
+            "gh-pr:o/r#1": {"tracker": "github-pr", "writable": False, "project": "", "uuid": "", "state": "Open PR", "group": "started", "priority": "none", "content_sha": ""},
         }
         with self.assertRaises(BP.NotSent):
-            BP.plan_apply(baseline, {"picks": {"AGENT-1": "now"}, "sentPicks": {}, "sentAt": None}, [], "25 December 2026")
-        # Unsent tap in picks (AGENT-1 -> drop) is ignored because sentPicks still has AGENT-1 -> now!
+            BP.plan_apply(baseline, {"schema": 2, "picks": {"AGENT-1": "now"}, "sentAt": None}, [], "25 December 2026")
+        # Legacy v1 choices without schema=2 must be refused (2-astra-2).
+        with self.assertRaises(BP.Failure):
+            BP.plan_apply(baseline, {"picks": {"AGENT-1": "drop"}, "sentAt": "2026-12-25T01:00:00Z"}, [], "25 December 2026")
+        # Legacy baseline without content_sha must be refused (2-astra-2).
+        legacy_base = {"AGENT-1": {"tracker": "plane", "writable": True, "project": "AGENT", "uuid": "u1", "state": "Backlog", "group": "backlog", "priority": "low"}}
+        with self.assertRaises(BP.Failure):
+            BP.plan_apply(legacy_base, {"schema": 2, "picks": {"AGENT-1": "drop"}, "sentAt": "2026-12-25T01:00:00Z"}, [], "25 December 2026")
+
         plan1 = BP.plan_apply(
             baseline,
-            {"picks": {"AGENT-1": "drop"}, "sentPicks": {"AGENT-1": "now", "AGENT-2": "now", "gh-pr:o/r#1": "drop"}, "sentAt": "2026-12-25T01:00:00Z"},
+            {"schema": 2, "picks": {"AGENT-1": "now", "AGENT-2": "now", "gh-pr:o/r#1": "drop"}, "sentAt": "2026-12-25T01:00:00Z"},
             [],
             "25 December 2026",
         )
         self.assertEqual([a["key"] for a in plan1["actions"]], ["AGENT-1"])
         self.assertEqual(plan1["actions"][0]["choice"], "now")
         self.assertEqual(plan1["actions"][0]["patch"], {"priority": "medium"})
+        self.assertEqual(plan1["actions"][0]["expected_content_sha"], "aaa1111111111111")
         self.assertEqual(plan1["skipped"][0]["reason"], "already-started")
         self.assertEqual(plan1["readonly"][0]["key"], "gh-pr:o/r#1")
 
         # Re-running with same sentAt skips AGENT-1; re-sending with changed choice applies delta.
-        applied = [{"key": "AGENT-1", "sent_at": "2026-12-25T01:00:00Z", "choice": "now", "new_state": "Backlog", "new_group": "backlog", "new_priority": "medium", "new_updated": "2026-12-25T01:01Z", "commented": True}]
-        plan2 = BP.plan_apply(baseline, {"sentPicks": {"AGENT-1": "now"}, "sentAt": "2026-12-25T01:00:00Z"}, applied, "25 December 2026")
+        applied = [{"key": "AGENT-1", "sent_at": "2026-12-25T01:00:00Z", "choice": "now", "new_state": "Backlog", "new_group": "backlog", "new_priority": "medium", "content_sha": "aaa1111111111111", "commented": True}]
+        plan2 = BP.plan_apply(baseline, {"schema": 2, "picks": {"AGENT-1": "now"}, "sentAt": "2026-12-25T01:00:00Z"}, applied, "25 December 2026")
         self.assertEqual(plan2["actions"], [])
         self.assertEqual(plan2["skipped"][0]["reason"], "already-applied")
 
-        # Partial write recovery: if patch succeeded but comment failed, retry finishes ONLY the missing comment.
-        half_applied = [{"key": "AGENT-1", "sent_at": "2026-12-25T01:00:00Z", "choice": "drop", "new_state": "Cancelled", "new_group": "cancelled", "new_priority": "low", "new_updated": "2026-12-25T01:01Z", "commented": False}]
-        plan_recover = BP.plan_apply(baseline, {"sentPicks": {"AGENT-1": "drop"}, "sentAt": "2026-12-25T01:00:00Z"}, half_applied, "25 December 2026")
+        # Partial write recovery: even if owner changed Drop to Later on a later day, retry still finishes the
+        # original Drop comment with its saved date and skips Later as not-open (2-astra-5).
+        half_applied = [{
+            "key": "AGENT-1", "sent_at": "2026-12-25T01:00:00Z", "choice": "drop",
+            "new_state": "Cancelled", "new_group": "cancelled", "new_priority": "low",
+            "content_sha": "aaa1111111111111", "comment": "Dropped by the owner, 25 December 2026, on the board page.",
+            "commented": False,
+        }]
+        plan_recover = BP.plan_apply(baseline, {"schema": 2, "picks": {"AGENT-1": "later"}, "sentAt": "2026-12-26T02:00:00Z"}, half_applied, "26 December 2026")
         self.assertEqual(len(plan_recover["actions"]), 1)
         self.assertTrue(plan_recover["actions"][0]["comment_only"])
-        self.assertEqual(plan_recover["actions"][0]["patch"], {})
+        self.assertEqual(plan_recover["actions"][0]["comment"], "Dropped by the owner, 25 December 2026, on the board page.")
+        self.assertEqual(plan_recover["actions"][0]["expected_content_sha"], "aaa1111111111111")
+        self.assertEqual(plan_recover["skipped"][0]["reason"], "not-open")
 
-        plan3 = BP.plan_apply(baseline, {"sentPicks": {"AGENT-1": "drop"}, "sentAt": "2026-12-25T02:00:00Z"}, applied, "25 December 2026")
+        plan3 = BP.plan_apply(baseline, {"schema": 2, "picks": {"AGENT-1": "drop"}, "sentAt": "2026-12-25T02:00:00Z"}, applied, "25 December 2026")
         self.assertEqual(len(plan3["actions"]), 1)
         self.assertEqual(plan3["actions"][0]["expected_priority"], "medium")
         self.assertEqual(plan3["actions"][0]["patch"], {"state_group": "cancelled"})
@@ -370,6 +419,8 @@ class ScriptedTrackers:
         self.storage = {}
         self.archived_uuids = set()
         self.fail_comment_once = False
+        self.patch_429_once = False
+        self.patch_429_calls = 0
         self.fail_ticktick = False
         self.gitea_issues_403 = False
         self.fail_all = False
@@ -446,6 +497,17 @@ class ScriptedTrackers:
                 m = re.fullmatch(r"/api/v1/workspaces/personal/projects/([^/]+)/issues/([^/]+)/", path)
                 if m:
                     pid, uid = m.groups()
+                    if state.patch_429_once:
+                        state.patch_429_calls += 1
+                        state.patch_429_once = False
+                        self.send_response(429)
+                        self.send_header("Retry-After", "1")
+                        self.send_header("Content-Type", "application/json")
+                        raw = b'{"detail":"rate limited"}'
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
                     body = self.read_json()
                     state.plane_patches.append((pid, uid, body))
                     for it in state.plane_issues[pid]:
@@ -466,6 +528,10 @@ class ScriptedTrackers:
                         return self.send_json(500, {"error": "transient comment error"})
                     pid, uid = m.groups()
                     state.plane_comments.append((pid, uid, body.get("comment_html", "")))
+                    # Real Plane bumps updated_at when a comment is added (2-opus-1).
+                    for it in state.plane_issues[pid]:
+                        if it["id"] == uid:
+                            it["updated_at"] = "2026-12-25T04:10:05Z"
                     return self.send_json(201, {"id": "c-1"})
                 if path == "/api/artifacts":
                     aid = "art%04d" % (len(state.artifacts) + 1)
@@ -625,20 +691,22 @@ class JourneyTests(unittest.TestCase):
         aid, _, storage_key = pub.stdout.strip().splitlines()
 
         # Before Send (no sentAt): exits 3, writes nothing.
-        self.srv.storage[(aid, storage_key)] = json.dumps({"picks": {"AGENT-1": "now"}, "sentPicks": {}, "sentAt": None})
+        self.srv.storage[(aid, storage_key)] = json.dumps({"schema": 2, "picks": {"AGENT-1": "now"}, "sentAt": None})
         not_sent = self.run_cmd("apply", aid, "--go")
         self.assertEqual(not_sent.returncode, 3, not_sent.stderr)
         self.assertEqual(self.srv.plane_patches, [])
 
-        # Simulate: (a) description/title edit on AGENT-3 (updated_at changes, priority/state unchanged!),
+        # Simulate: (a) description edit on AGENT-3 (state/priority unchanged, content changed!),
         # (b) AGENT-5 archived/deleted (404 on get_issue).
+        self.srv.plane_issues["p-agent"][2]["description_html"] = "<p>Revised request text.</p>"
         self.srv.plane_issues["p-agent"][2]["updated_at"] = "2026-12-25T04:01:00Z"
         self.srv.archived_uuids.add("uuid-a5")
 
-        # Save choices via sentPicks; put an unsent Drop on AGENT-4 in picks only (must NOT apply!).
+        # Save submitted choices in KEY (schema 2) and an unsent Drop on AGENT-4 in KEY-draft only (must NOT apply!).
+        self.srv.storage[(aid, storage_key + "-draft")] = json.dumps({"picks": {"AGENT-1": "now", "AGENT-4": "drop"}, "updatedAt": "2026-12-25T04:06:00Z"})
         self.srv.storage[(aid, storage_key)] = json.dumps({
-            "picks": {"AGENT-1": "now", "AGENT-4": "drop"},
-            "sentPicks": {
+            "schema": 2,
+            "picks": {
                 "AGENT-1": "now",
                 "AGENT-2": "drop",
                 "AGENT-3": "later",
@@ -688,25 +756,83 @@ class JourneyTests(unittest.TestCase):
         self.assertEqual(len(self.srv.plane_comments), 3)
         self.assertIn("SKIP AGENT-1 (now): already-applied", again.stdout)
 
+        # Changing mind on AGENT-1 (Now -> Drop) and pressing Send again MUST apply cleanly even though
+        # Plane bumped updated_at when the first comment was added (2-opus-1)!
+        self.srv.storage[(aid, storage_key)] = json.dumps({
+            "schema": 2,
+            "picks": {"AGENT-1": "drop"},
+            "sentAt": "2026-12-25T04:15:00Z",
+        })
+        resend = self.run_cmd("apply", aid, "--go")
+        self.assertEqual(resend.returncode, 0, resend.stderr)
+        self.assertIn("APPLY AGENT-1 drop {'state': 'Cancelled'}", resend.stdout)
+        self.assertEqual(self.srv.plane_issues["p-agent"][0]["state"], "st-a-cancel")
+        self.assertEqual(len(self.srv.plane_comments), 4)
+
+    def test_apply_does_not_blindly_retry_429_on_patch(self):
+        pub = self.run_cmd("publish")
+        self.assertEqual(pub.returncode, 0, pub.stderr)
+        aid, _, storage_key = pub.stdout.strip().splitlines()
+        self.srv.storage[(aid, storage_key)] = json.dumps({
+            "schema": 2,
+            "picks": {"AGENT-1": "drop"},
+            "sentAt": "2026-12-25T04:05:00Z",
+        })
+        self.srv.patch_429_once = True
+        first = self.run_cmd("apply", aid, "--go")
+        self.assertEqual(first.returncode, 1)
+        self.assertEqual(self.srv.patch_429_calls, 1)
+        self.assertEqual(self.srv.plane_patches, [])
+
     def test_apply_recovers_missing_comment_after_partial_failure(self):
         pub = self.run_cmd("publish")
         self.assertEqual(pub.returncode, 0, pub.stderr)
         aid, _, storage_key = pub.stdout.strip().splitlines()
         self.srv.storage[(aid, storage_key)] = json.dumps({
-            "sentPicks": {"AGENT-1": "now", "AGENT-2": "drop"},
+            "schema": 2,
+            "picks": {"AGENT-1": "drop", "AGENT-2": "drop"},
             "sentAt": "2026-12-25T04:05:00Z",
         })
         self.srv.fail_comment_once = True
         first = self.run_cmd("apply", aid, "--go")
         self.assertEqual(first.returncode, 1)
-        # AGENT-1 was patched before comment failed; log must still record error & applied count.
+        # AGENT-1 was patched before comment failed; log must record applied=1 and pending_comments=1 (2-astra-8).
         rows = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(rows[-1]["outcome"], "failed")
-        # Retry finishes AGENT-1's missing comment AND applies AGENT-2 cleanly.
+        self.assertEqual(rows[-1]["applied"], 1)
+        self.assertEqual(rows[-1]["pending_comments"], 1)
+
+        # Even if owner changes AGENT-1 from Drop to Later on the next day, retry still finishes the original
+        # 25 December Drop comment AND applies AGENT-2 cleanly (2-astra-5).
+        self.srv.storage[(aid, storage_key)] = json.dumps({
+            "schema": 2,
+            "picks": {"AGENT-1": "later", "AGENT-2": "drop"},
+            "sentAt": "2026-12-26T04:05:00Z",
+        })
+        retry = self.run_cmd("apply", aid, "--go", BOARD_PAGE_NOW="2026-12-26T05:00:00Z")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        comments_by_uid = {uid: html_body for _, uid, html_body in self.srv.plane_comments}
+        self.assertEqual(set(comments_by_uid), {"uuid-a1", "uuid-a2"})
+        self.assertIn("Dropped by the owner, 25 December 2026", comments_by_uid["uuid-a1"])
+        self.assertIn("SKIP AGENT-1 (later): not-open", retry.stdout)
+
+    def test_apply_skips_comment_recovery_if_item_changed_meanwhile(self):
+        pub = self.run_cmd("publish")
+        self.assertEqual(pub.returncode, 0, pub.stderr)
+        aid, _, storage_key = pub.stdout.strip().splitlines()
+        self.srv.storage[(aid, storage_key)] = json.dumps({
+            "schema": 2,
+            "picks": {"AGENT-1": "drop"},
+            "sentAt": "2026-12-25T04:05:00Z",
+        })
+        self.srv.fail_comment_once = True
+        self.assertEqual(self.run_cmd("apply", aid, "--go").returncode, 1)
+        # Someone rewrites AGENT-1 before retry -> stale Drop note must NOT be attached (2-astra-5).
+        self.srv.plane_issues["p-agent"][0]["name"] = "Rewritten issue title"
         retry = self.run_cmd("apply", aid, "--go")
         self.assertEqual(retry.returncode, 0, retry.stderr)
-        commented_uids = {uid for _, uid, _ in self.srv.plane_comments}
-        self.assertEqual(commented_uids, {"uuid-a1", "uuid-a2"})
+        self.assertIn("SKIP AGENT-1 (drop): changed meanwhile", retry.stdout)
+        self.assertEqual(self.srv.plane_comments, [])
 
     def test_private_tasks_keep_verbatim_title_and_logs_stay_clean(self):
         snap = self.run_cmd("collect")
@@ -723,11 +849,13 @@ class JourneyTests(unittest.TestCase):
         self.assertEqual(pub.returncode, 0, pub.stderr)
         aid = pub.stdout.strip().splitlines()[0]
 
-        # Bad positional arg carrying private text must NOT leak into board-page.jsonl.
+        # Bad positional arg OR regex-valid unknown artifact_id carrying private text must NOT leak into board-page.jsonl (2-astra-6).
         bad = self.run_cmd("SECRETTERM-bad-positional-title")
         self.assertEqual(bad.returncode, 2)
         bad_id = self.run_cmd("apply", "SECRETTERM/bad")
         self.assertEqual(bad_id.returncode, 1)
+        unknown_valid_id = self.run_cmd("apply", "SECRETTERM-unknown-id")
+        self.assertEqual(unknown_valid_id.returncode, 1)
 
         log_text = self.log_file.read_text(encoding="utf-8")
         baseline_text = (self.state_dir / ("%s.json" % aid)).read_text(encoding="utf-8")
@@ -736,7 +864,8 @@ class JourneyTests(unittest.TestCase):
                 self.assertNotIn(forbidden, blob)
 
         rows = [json.loads(line) for line in log_text.splitlines() if line.strip()]
-        self.assertEqual([r["command"] for r in rows], ["collect", "publish", "unknown", "apply"])
+        self.assertEqual([r["command"] for r in rows], ["collect", "publish", "unknown", "apply", "apply"])
+        self.assertIsNone(rows[-1]["artifact_id"])
         self.assertTrue(all(isinstance(r["duration_ms"], int) for r in rows))
 
     def test_partial_tracker_failure_publishes_with_top_banner_and_logs_missed_tracker(self):
@@ -755,12 +884,14 @@ class JourneyTests(unittest.TestCase):
         self.assertIn("TickTick", rows[-1]["missed_trackers"])
         self.assertIn("Gitea", rows[-1]["missed_trackers"])
 
-        # When every tracker fails, command exits 1 and logs outcome=failed.
+        # When every tracker fails, command exits 1 AND logs all missed trackers (2-astra-9).
         self.srv.fail_all = True
         fail = self.run_cmd("publish", FAKE_GH_FAIL="1")
         self.assertEqual(fail.returncode, 1)
         rows = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(rows[-1]["outcome"], "failed")
+        self.assertEqual(set(rows[-1]["missed_trackers"]), {"Plane", "TickTick", "GitHub", "Gitea"})
+        self.assertGreaterEqual(rows[-1]["warnings"], 4)
 
 
 if __name__ == "__main__":

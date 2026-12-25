@@ -8,7 +8,7 @@ usage: board-page [publish] [--snapshot FILE] [--notes FILE|-] [--title TITLE]
 No schedule, no daemon, no model call. Reads Plane (AGENT, GH, TT), live TickTick (via plane_sync_ticktick),
 GitHub open issues/PRs/drafts, and Gitea non-mirror repos in parallel, deduplicates mirrors (and hides closed
 mirrors), publishes a mobile HTML page on shartifacts (through `shartifact-publish --draft`), and applies saved
-Now / Later / Drop choices back to Plane with a state, priority, and timestamp concurrency check.
+Now / Later / Drop choices back to Plane with a state, priority, and content-hash concurrency check.
 Upstream trackers (GitHub, Gitea, TickTick) are never mutated by `apply`; non-Plane marks are printed for follow-up.
 
 Environment (and tests): PLANE_BASE_URL, PLANE_WORKSPACE_SLUG, PLANE_API_KEY, PLANE_ITEM_BIN, PLANE_SYNC_LIB,
@@ -18,7 +18,7 @@ PUBLIC_TEXT_TERMS_FILE, BOARD_PAGE_STATE_DIR, BOARD_PAGE_LOG, BOARD_PAGE_NOW.
 
 Log: one JSON line per run in $XDG_STATE_HOME/agent-harness/board-page.jsonl (BOARD_PAGE_LOG), mode 0600.
 Fields: ts, run_id, script, command, outcome, exit, duration_ms, counts, warnings, missed_trackers, artifact_id,
-applied, skipped, readonly, error. Never logs titles, descriptions, private terms, URLs, raw args, or secrets.
+applied, pending_comments, skipped, readonly, error. Never logs titles, descriptions, private terms, URLs, raw args, or secrets.
 
 Exit codes: 0 ok (partial tracker failures are shown in a top banner), 1 fatal failure (all trackers failed, or
 publish/apply failed), 2 bad arguments, 3 choices not sent yet (`sentAt` missing on `apply`).
@@ -26,6 +26,7 @@ publish/apply failed), 2 bad arguments, 3 choices not sent yet (`sentAt` missing
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import hashlib
 import html
 import http.client
 import importlib.machinery
@@ -44,6 +45,7 @@ import urllib.request
 import uuid
 
 PROG = "board-page"
+SCHEMA_VERSION = 2
 OPEN_GROUPS = ("backlog", "unstarted", "started")
 CLOSED_GROUPS = ("completed", "cancelled")
 CHOICES = ("now", "later", "drop")
@@ -114,6 +116,11 @@ def graphql_is_read(query):
 def plain_text(raw_html):
     text = re.sub(r"<br\s*/?>|</p>|</div>|</li>|</h[1-6]>", "\n", str(raw_html or ""), flags=re.I)
     return html.unescape(re.sub(r"<[^>]*>", "", text)).strip()
+
+
+def content_sha(title, body):
+    raw = (str(title or "").strip() + "\n" + str(body or "").strip()).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def comment_to_html(text):
@@ -244,7 +251,7 @@ def _make_item(item_id, tracker, tracker_label, title, private_terms=(), **kw):
         "priority": "none", "moving": False, "is_pr": False, "draft": False,
         "title": str(title or "").strip(), "body": "", "url": url if SAFE_URL.match(url) else "",
         "repo": "", "list": None, "due": None, "repeat": False, "has_reminder": False,
-        "filed": False, "labels": [], "updated": "", "updated_raw": "", "suggested": "",
+        "filed": False, "labels": [], "updated": "", "updated_raw": "", "content_sha": "", "suggested": "",
     }
     item.update(kw)
     raw_up = str(item.get("updated_raw") or item["updated"] or "")
@@ -304,6 +311,7 @@ def dedupe_and_merge(plane_items, ticktick_tasks, gh_issues, gh_prs, gitea_items
             moving=str(p.get("group") or "") == "started", body=body, url=url, repo=repo,
             list=list_name, due=due, repeat=repeat, has_reminder=has_reminder,
             filed="ticktick-filed" in labels, labels=labels, updated_raw=p.get("updated") or "",
+            content_sha=str(p.get("content_sha") or content_sha(p.get("title") or "", p.get("body") or "")),
         ))
 
     for tid, tt in sorted(tt_by_id.items()):
@@ -440,12 +448,13 @@ def render_html(items, cats, warnings, storage_key, generated_label, title="Boar
         '<div class="bar"><div><span><span id="count"></span><br><span id="state" role="status">Not sent yet</span></span><button id="send" type="button">Send</button></div></div>\n'
         '<script id="d" type="application/json">' + _safe_json_for_script(payload) + "</script>\n"
         "<script>\n"
-        "const D=JSON.parse(document.getElementById('d').textContent),KEY=D.key;\n"
+        "const D=JSON.parse(document.getElementById('d').textContent),KEY=D.key,DRAFT_KEY=KEY+'-draft';\n"
         "const pick={};let sentPicks={},sentAt=null,view='open',groupBy='cat',sortBy='pick';\n"
         "const L={now:'Now',later:'Later',drop:'Drop'},PR={urgent:0,high:1,medium:2,low:3,none:4},PO={now:0,later:1,drop:2,'':3};\n"
         "const V={open:['Not started',r=>!r.m],moving:['Moving',r=>r.m],prs:['Pull requests',r=>r.is_pr],now:['Now',r=>pick[r.id]==='now'],drop:['Drop',r=>pick[r.id]==='drop'],all:['Everything',()=>true]};\n"
         "const el=(t,p={},...k)=>{const e=document.createElement(t);for(const a in p)a in e?e[a]=p[a]:e.setAttribute(a,p[a]);e.append(...k);return e};\n"
         "const st=(t,c='')=>{const s=document.getElementById('state');s.textContent=t;s.className=c};\n"
+        "function samePicks(a,b){const ka=Object.keys(a),kb=Object.keys(b);return ka.length===kb.length&&ka.every(k=>a[k]===b[k])}\n"
         "function showWarnings(){const w=document.getElementById('warnings');w.replaceChildren();if(!D.warnings.length)return;w.append(el('div',{className:'warn'},'Could not read: '+D.warnings.join('; ')))}\n"
         "function count(){const c={now:0,later:0,drop:0};D.rows.forEach(r=>{const v=pick[r.id];if(v in c)c[v]++});document.getElementById('count').textContent=`Now ${c.now} \\u00b7 Later ${c.later} \\u00b7 Drop ${c.drop}`}\n"
         "function tabs(){const t=document.getElementById('tabs');t.replaceChildren(...Object.entries(V).map(([k,[n,f]])=>{const b=el('button',{type:'button'},`${n} (${D.rows.filter(f).length})`);b.setAttribute('aria-pressed',String(k===view));b.onclick=()=>{view=k;draw()};return b}))}\n"
@@ -462,22 +471,23 @@ def render_html(items, cats, warnings, storage_key, generated_label, title="Boar
         "const bits=[r.id];if(r.pr&&r.pr!=='none')bits.push(r.pr);if(r.dr)bits.push('draft');else if(r.m&&!r.is_pr)bits.push('moving');if(!r.wr)bits.push('read-only');\n"
         "const head=el('h3',{},el('span',{className:'badge'},r.tr),r.u&&/^https?:\\/\\//i.test(r.u)?el('a',{href:r.u,target:'_blank',rel:'noopener'},r.t):r.t,el('span',{className:'meta'},bits.join(' \\u00b7 ')));\n"
         "const card=el('div',{className:'item'},head);if(r.w)card.append(el('p',{},r.w));card.append(seg);box.append(card)}}}\n"
-        "async function save(send){try{if(send){sentPicks={...pick};sentAt=new Date().toISOString()}await window.storage.set(KEY,JSON.stringify({picks:pick,sentPicks,sentAt}),true);\n"
-        "st(send?'Sent. Tell Main you sent the board so your marks reach Plane.':(sentAt?'Changed since you sent it. Press Send again.':'Saved, not sent yet'),send?'ok':'')}catch(e){st('Could not save: '+(e&&e.message||e)+'. Tell me in the chat instead.','bad')}}\n"
+        "async function save(send){try{const now=new Date().toISOString();if(send){sentPicks={...pick};sentAt=now;await window.storage.set(KEY,JSON.stringify({schema:2,picks:sentPicks,sentAt}),true);try{await window.storage.set(DRAFT_KEY,JSON.stringify({picks:sentPicks,updatedAt:now}),true)}catch(_){}st('Sent. Tell Main you sent the board so your marks reach Plane.','ok')}else{await window.storage.set(DRAFT_KEY,JSON.stringify({picks:{...pick},updatedAt:now}),true);st(sentAt&&!samePicks(pick,sentPicks)?'Changed since you sent it. Press Send again.':(sentAt?'Sent before. Change and send again any time.':'Saved, not sent yet'))}}catch(e){st('Could not save: '+(e&&e.message||e)+'. Tell me in the chat instead.','bad')}}\n"
         "document.getElementById('send').onclick=()=>save(true);\n"
         "document.getElementById('groupBy').onchange=e=>{groupBy=e.target.value;draw()};\n"
         "document.getElementById('sortBy').onchange=e=>{sortBy=e.target.value;draw()};\n"
-        "(async()=>{draw();try{const g=await window.storage.get(KEY,true);if(g&&g.value){const v=JSON.parse(g.value);for(const k in pick)delete pick[k];for(const id in v.picks||{}){if(D.rows.some(r=>r.id===id)&&['now','later','drop'].includes(v.picks[id]))pick[id]=v.picks[id]}sentPicks=v.sentPicks||{};sentAt=v.sentAt||null;draw();st(sentAt?'Sent before. Change and send again any time.':'Your earlier choices are back, not sent yet')}}catch(e){}})();\n"
+        "(async()=>{draw();try{const [gs,gd]=await Promise.all([window.storage.get(KEY,true).catch(()=>null),window.storage.get(DRAFT_KEY,true).catch(()=>null)]);const clean=o=>{const out={};for(const id in o||{}){if(D.rows.some(r=>r.id===id)&&['now','later','drop'].includes(o[id]))out[id]=o[id]}return out};let draft=null,draftAt='';if(gs&&gs.value){const v=JSON.parse(gs.value);if(v&&v.sentAt){sentPicks=clean(v.picks);sentAt=v.sentAt}}if(gd&&gd.value){const v=JSON.parse(gd.value);if(v&&v.picks){draft=clean(v.picks);draftAt=String(v.updatedAt||'')}}const useDraft=draft&&(!sentAt||(draftAt>=sentAt&&!samePicks(draft,sentPicks)));const src=useDraft?draft:(sentAt?sentPicks:null);if(src){for(const k in pick)delete pick[k];Object.assign(pick,src);draw();st(sentAt?(useDraft?'Changed since you sent it. Press Send again.':'Sent before. Change and send again any time.'):'Your earlier choices are back, not sent yet')}}catch(e){}})();\n"
         "</script></body></html>\n"
     )
 
 
 def plan_apply(baseline_items, choices_payload, applied_rows, date_label):
-    """Pure planner for applying saved choices. Reads `sentPicks` (never unsent draft `picks`)."""
+    """Pure planner for applying saved choices. Requires schema 2 submitted payload and item content hashes."""
     if not isinstance(choices_payload, dict) or not choices_payload.get("sentAt"):
         raise NotSent("choices have not been sent yet (missing sentAt)")
+    if choices_payload.get("schema") != SCHEMA_VERSION:
+        raise Failure("saved choices are from an older board format; publish a fresh board page first", "choices-legacy")
     sent_at = str(choices_payload["sentAt"])
-    raw_picks = choices_payload["sentPicks"] if "sentPicks" in choices_payload else choices_payload.get("picks")
+    raw_picks = choices_payload.get("picks")
     picks = raw_picks if isinstance(raw_picks, dict) else {}
 
     last_applied = {}
@@ -486,6 +496,29 @@ def plan_apply(baseline_items, choices_payload, applied_rows, date_label):
             last_applied[str(row["key"])] = row
 
     actions, readonly, skipped, ignored = [], [], [], []
+    recovered = set()
+    for key in sorted(last_applied):
+        prev = last_applied[key]
+        if prev.get("commented", True) is not False:
+            continue
+        base = baseline_items.get(key)
+        if not isinstance(base, dict) or not base.get("writable"):
+            continue
+        expected_sha = str(prev.get("content_sha") or base.get("content_sha") or "")
+        if not expected_sha:
+            raise Failure("baseline missing item content version; publish a fresh board page first", "baseline-legacy")
+        actions.append({
+            "key": key, "choice": prev["choice"], "sent_at": prev.get("sent_at") or sent_at,
+            "project": base["project"], "uuid": base["uuid"],
+            "expected_state": prev["new_state"], "expected_priority": prev["new_priority"],
+            "expected_content_sha": expected_sha,
+            "patch": {}, "new_group": prev.get("new_group", base.get("group")),
+            "new_priority": prev["new_priority"],
+            "comment": prev.get("comment") or _choice_comment(prev["choice"], date_label),
+            "mirrored": base.get("project") in ("GH", "TT"), "comment_only": True,
+        })
+        recovered.add(key)
+
     for key in sorted(picks):
         choice = picks[key]
         if choice not in CHOICES:
@@ -497,25 +530,19 @@ def plan_apply(baseline_items, choices_payload, applied_rows, date_label):
         if not base.get("writable"):
             readonly.append({"key": key, "choice": choice, "tracker": base.get("tracker")})
             continue
+        base_sha = str(base.get("content_sha") or "")
+        if not base_sha:
+            raise Failure("baseline missing item content version; publish a fresh board page first", "baseline-legacy")
         prev = last_applied.get(key)
-        if prev and prev.get("commented", True) is False and prev.get("choice") == choice:
-            comment = _choice_comment(choice, date_label)
-            actions.append({
-                "key": key, "choice": choice, "project": base["project"], "uuid": base["uuid"],
-                "expected_state": prev["new_state"], "expected_priority": prev["new_priority"],
-                "expected_updated": prev.get("new_updated") or "",
-                "patch": {}, "new_group": prev.get("new_group", base.get("group")),
-                "new_priority": prev["new_priority"], "comment": comment,
-                "mirrored": base.get("project") in ("GH", "TT"), "comment_only": True,
-            })
+        if key in recovered and prev and prev.get("choice") == choice:
             continue
-        if prev and (prev.get("sent_at") == sent_at or prev.get("choice") == choice):
+        if prev and key not in recovered and (prev.get("sent_at") == sent_at or prev.get("choice") == choice):
             skipped.append({"key": key, "choice": choice, "reason": "already-applied"})
             continue
 
         expected_state = prev["new_state"] if prev else base.get("state")
         expected_prio = prev["new_priority"] if prev else (base.get("priority") or "none")
-        expected_updated = (prev.get("new_updated") if prev else base.get("updated")) or ""
+        expected_sha = str(prev.get("content_sha") or base_sha) if prev else base_sha
         group = prev.get("new_group", base.get("group")) if prev else base.get("group")
 
         if group not in OPEN_GROUPS:
@@ -539,9 +566,10 @@ def plan_apply(baseline_items, choices_payload, applied_rows, date_label):
                 new_prio = "medium"
 
         actions.append({
-            "key": key, "choice": choice, "project": base["project"], "uuid": base["uuid"],
+            "key": key, "choice": choice, "sent_at": sent_at,
+            "project": base["project"], "uuid": base["uuid"],
             "expected_state": expected_state, "expected_priority": expected_prio,
-            "expected_updated": expected_updated,
+            "expected_content_sha": expected_sha,
             "patch": patch, "new_group": new_group, "new_priority": new_prio,
             "comment": _choice_comment(choice, date_label),
             "mirrored": base.get("project") in ("GH", "TT"), "comment_only": False,
@@ -666,7 +694,7 @@ class PlaneClient:
         self.key = key
 
     def call(self, method, path, body=None):
-        _, data = _http_json(method, self.base + path, headers={"X-API-Key": self.key}, body=body, retry_429=True)
+        _, data = _http_json(method, self.base + path, headers={"X-API-Key": self.key}, body=body, retry_429=(method == "GET"))
         return data
 
     @staticmethod
@@ -727,9 +755,7 @@ def fetch_plane():
         pid = p["id"]
         states = {s["id"]: s for s in pl.states(pid)}
         labels = {lb["id"]: lb["name"] for lb in pl.labels(pid)}
-        fields = "id,name,sequence_id,state,priority,updated_at,external_id,external_source,labels"
-        if ident != "GH":
-            fields += ",description_html"
+        fields = "id,name,sequence_id,state,priority,updated_at,external_id,external_source,labels,description_html"
         items, closed_ext = [], set()
         for raw in pl.paged_issues(pid, fields):
             st = states.get(raw.get("state"), {})
@@ -740,17 +766,13 @@ def fetch_plane():
                 continue
             if grp not in OPEN_GROUPS:
                 continue
-            body = plain_text(raw.get("description_html") or "") if "description_html" in raw else ""
-            if ident == "GH" and not raw.get("external_id"):
-                try:
-                    full = pl.get_issue(pid, raw["id"])
-                    body = plain_text(full.get("description_html") or "")
-                except Failure:
-                    pass
+            name = raw.get("name") or ""
+            body = plain_text(raw.get("description_html") or "")
             items.append({
                 "project": ident, "uuid": raw["id"], "sequence_id": raw["sequence_id"],
-                "title": raw.get("name") or "", "body": body, "state": st.get("name") or "",
-                "group": grp or "backlog", "priority": raw.get("priority") or "none",
+                "title": name, "body": body, "content_sha": content_sha(name, body),
+                "state": st.get("name") or "", "group": grp or "backlog",
+                "priority": raw.get("priority") or "none",
                 "updated": raw.get("updated_at") or "", "external_source": raw.get("external_source") or "",
                 "external_id": raw.get("external_id") or "",
                 "labels": [labels.get(lb, lb) for lb in (raw.get("labels") or [])],
@@ -981,7 +1003,7 @@ def _load_local_private_terms():
         return ()
 
 
-def collect_all():
+def collect_all(progress=None):
     """Run all 4 tracker adapters concurrently; surface any partial failure as warnings and missed_trackers."""
     results = {"plane": [], "closed_ext": set(), "ticktick": [], "gh_issues": [], "gh_prs": [], "gitea": []}
     warnings, missed = [], []
@@ -1022,6 +1044,10 @@ def collect_all():
             except Exception as exc:
                 warnings.append("%s (%s)" % (label, exc))
                 missed.append(label)
+
+    if progress is not None:
+        progress["warnings"] = len(warnings)
+        progress["missed_trackers"] = list(missed)
 
     if ok_count == 0:
         raise Failure("all trackers failed: " + "; ".join(warnings), "all-trackers-failed")
@@ -1123,7 +1149,7 @@ def _read_applied(artifact_id):
 
 
 def cmd_collect(args, progress):
-    snap = collect_all()
+    snap = collect_all(progress)
     text = json.dumps(snap, indent=2, ensure_ascii=False) + "\n"
     if args.out:
         _write_private(args.out, text)
@@ -1138,7 +1164,10 @@ def cmd_collect(args, progress):
 
 
 def cmd_publish(args, progress):
-    snap = _read_json_arg(args.snapshot) if args.snapshot else collect_all()
+    snap = _read_json_arg(args.snapshot) if args.snapshot else collect_all(progress)
+    if args.snapshot:
+        progress["warnings"] = len(snap.get("warnings") or [])
+        progress["missed_trackers"] = list(snap.get("missed_trackers") or [])
     notes = _read_json_arg(args.notes) if args.notes else None
     items, cats = apply_notes(snap.get("items") or [], notes)
     now = _now()
@@ -1149,6 +1178,7 @@ def cmd_publish(args, progress):
     artifact_id, view_url = publish_html(page_html, title)
 
     baseline = {
+        "schema": SCHEMA_VERSION,
         "artifact_id": artifact_id,
         "storage_key": storage_key,
         "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1158,7 +1188,7 @@ def cmd_publish(args, progress):
                 "project": it.get("project") or "", "uuid": it.get("uuid") or "",
                 "state": it.get("state") or "", "group": it.get("group") or "",
                 "priority": it.get("priority") or "none",
-                "updated": it.get("updated_raw") or it.get("updated") or "",
+                "content_sha": it.get("content_sha") or "",
             }
             for it in items
         },
@@ -1185,11 +1215,13 @@ def cmd_apply(args, progress):
     artifact_id = args.artifact_id
     if not ARTIFACT_ID_RE.fullmatch(artifact_id):
         raise Failure("invalid artifact id", "invalid-artifact-id")
-    progress["artifact_id"] = artifact_id
     bpath = _baseline_path(artifact_id)
     if not bpath.is_file():
         raise Failure("no baseline found for this artifact (publish the page with board-page first)", "baseline-missing")
+    progress["artifact_id"] = artifact_id
     baseline = json.loads(bpath.read_text(encoding="utf-8"))
+    if baseline.get("schema") != SCHEMA_VERSION:
+        raise Failure("board was published with an older version; publish a fresh board page first", "baseline-legacy")
     choices_payload = _read_json_arg(args.choices) if args.choices else fetch_storage_choices(artifact_id, baseline["storage_key"])
 
     now = _now()
@@ -1228,16 +1260,15 @@ def cmd_apply(args, progress):
                 raise
             live_state = (by_id.get(live.get("state")) or {}).get("name") or ""
             live_prio = (live.get("priority") or "none").lower()
-            live_updated = str(live.get("updated_at") or "")
-            if not act["comment_only"]:
-                if (
-                    live_state != act["expected_state"]
-                    or live_prio != act["expected_priority"]
-                    or (act["expected_updated"] and live_updated and live_updated != act["expected_updated"])
-                ):
-                    progress["skipped"] += 1
-                    print("SKIP %s (%s): changed meanwhile (now %s / %s)" % (act["key"], act["choice"], live_state, live_prio))
-                    continue
+            live_sha = content_sha(live.get("name") or "", plain_text(live.get("description_html") or ""))
+            if (
+                live_state != act["expected_state"]
+                or live_prio != act["expected_priority"]
+                or live_sha != act["expected_content_sha"]
+            ):
+                progress["skipped"] += 1
+                print("SKIP %s (%s): changed meanwhile (now %s / %s)" % (act["key"], act["choice"], live_state, live_prio))
+                continue
 
             patch_body = {}
             new_state_name = live_state
@@ -1253,41 +1284,32 @@ def cmd_apply(args, progress):
             mode = "APPLY" if args.go else "DRY"
             shown_patch = {**patch_body, **({"state": new_state_name} if "state" in patch_body else {})}
             print("%s %s %s %s" % (mode, act["key"], act["choice"], shown_patch or "{}"))
-            if act["mirrored"] and act["choice"] == "drop":
+            if act["mirrored"] and act["choice"] == "drop" and not act["comment_only"]:
                 upstream_untouched.append(act["key"])
 
             if args.go:
-                new_updated = live_updated
+                ledger_base = {
+                    "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "key": act["key"],
+                    "sent_at": act["sent_at"], "choice": act["choice"],
+                    "was_state": live_state, "was_priority": live_prio,
+                    "new_state": new_state_name, "new_group": act["new_group"],
+                    "new_priority": act["new_priority"], "content_sha": live_sha,
+                    "comment": act["comment"],
+                }
                 if patch_body:
-                    patched = pl.patch_issue(pid, act["uuid"], patch_body)
-                    if isinstance(patched, dict) and patched.get("updated_at"):
-                        new_updated = str(patched["updated_at"])
-                    _write_private(
-                        _applied_path(artifact_id),
-                        json.dumps({
-                            "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "key": act["key"],
-                            "sent_at": plan["sent_at"], "choice": act["choice"],
-                            "was_state": live_state, "was_priority": live_prio,
-                            "new_state": new_state_name, "new_group": act["new_group"],
-                            "new_priority": act["new_priority"], "new_updated": new_updated,
-                            "commented": False,
-                        }) + "\n",
-                        append=True,
-                    )
-                pl.add_comment(pid, act["uuid"], comment_to_html(act["comment"]))
-                _write_private(
-                    _applied_path(artifact_id),
-                    json.dumps({
-                        "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "key": act["key"],
-                        "sent_at": plan["sent_at"], "choice": act["choice"],
-                        "was_state": live_state, "was_priority": live_prio,
-                        "new_state": new_state_name, "new_group": act["new_group"],
-                        "new_priority": act["new_priority"], "new_updated": new_updated,
-                        "commented": True,
-                    }) + "\n",
-                    append=True,
-                )
-            progress["applied"] += 1
+                    pl.patch_issue(pid, act["uuid"], patch_body)
+                    progress["applied"] += 1
+                    progress["pending_comments"] += 1
+                    _write_private(_applied_path(artifact_id), json.dumps({**ledger_base, "commented": False}) + "\n", append=True)
+                    pl.add_comment(pid, act["uuid"], comment_to_html(act["comment"]))
+                    progress["pending_comments"] -= 1
+                    _write_private(_applied_path(artifact_id), json.dumps({**ledger_base, "commented": True}) + "\n", append=True)
+                else:
+                    pl.add_comment(pid, act["uuid"], comment_to_html(act["comment"]))
+                    _write_private(_applied_path(artifact_id), json.dumps({**ledger_base, "commented": True}) + "\n", append=True)
+                    progress["applied"] += 1
+            else:
+                progress["applied"] += 1
 
     if plan["readonly"]:
         print("Outside Plane (not changed upstream):")
@@ -1343,6 +1365,7 @@ def main(argv=None):
         "missed_trackers": [],
         "artifact_id": None,
         "applied": 0,
+        "pending_comments": 0,
         "skipped": 0,
         "readonly": 0,
         "error": None,
