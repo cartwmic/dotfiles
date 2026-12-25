@@ -481,7 +481,7 @@ def main(argv=None):
     except Usage as exc:
         error, code = str(exc), 2
     except NotFound as exc:
-        error, code = str(exc), 3 if args.command == "show" else 1
+        error, code = str(exc), 3 if args.command in ("show", "updated") else 1
     except Failure as exc:
         error, code = str(exc), 1
         logged = exc.logged
