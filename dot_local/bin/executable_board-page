@@ -96,10 +96,11 @@ Q_GH_PROJECT_ITEMS = (
 class Failure(Exception):
     """Fatal error: exit 1. `error_class` is a short safe label for the log; `status` is HTTP status if any."""
 
-    def __init__(self, message, error_class="failed", status=None):
+    def __init__(self, message, error_class="failed", status=None, retry_after=0.0):
         super().__init__(message)
         self.error_class = error_class
         self.status = status
+        self.retry_after = retry_after
 
 
 class NotSent(Exception):
@@ -471,7 +472,7 @@ def render_html(items, cats, warnings, storage_key, generated_label, title="Boar
         "const bits=[r.id];if(r.pr&&r.pr!=='none')bits.push(r.pr);if(r.dr)bits.push('draft');else if(r.m&&!r.is_pr)bits.push('moving');if(!r.wr)bits.push('read-only');\n"
         "const head=el('h3',{},el('span',{className:'badge'},r.tr),r.u&&/^https?:\\/\\//i.test(r.u)?el('a',{href:r.u,target:'_blank',rel:'noopener'},r.t):r.t,el('span',{className:'meta'},bits.join(' \\u00b7 ')));\n"
         "const card=el('div',{className:'item'},head);if(r.w)card.append(el('p',{},r.w));card.append(seg);box.append(card)}}}\n"
-        "async function save(send){try{const now=new Date().toISOString();if(send){sentPicks={...pick};sentAt=now;await window.storage.set(KEY,JSON.stringify({schema:2,picks:sentPicks,sentAt}),true);try{await window.storage.set(DRAFT_KEY,JSON.stringify({picks:sentPicks,updatedAt:now}),true)}catch(_){}st('Sent. Tell Main you sent the board so your marks reach Plane.','ok')}else{await window.storage.set(DRAFT_KEY,JSON.stringify({picks:{...pick},updatedAt:now}),true);st(sentAt&&!samePicks(pick,sentPicks)?'Changed since you sent it. Press Send again.':(sentAt?'Sent before. Change and send again any time.':'Saved, not sent yet'))}}catch(e){st('Could not save: '+(e&&e.message||e)+'. Tell me in the chat instead.','bad')}}\n"
+        "async function save(send){try{const now=new Date().toISOString();if(send){const snap={...pick};await window.storage.set(KEY,JSON.stringify({schema:2,picks:snap,sentAt:now}),true);sentPicks=snap;sentAt=now;const same=samePicks(pick,sentPicks);st(same?'Sent. Tell Main you sent the board so your marks reach Plane.':'Changed since you sent it. Press Send again.',same?'ok':'')}else{await window.storage.set(DRAFT_KEY,JSON.stringify({picks:{...pick},updatedAt:now}),true);st(sentAt&&!samePicks(pick,sentPicks)?'Changed since you sent it. Press Send again.':(sentAt?'Sent before. Change and send again any time.':'Saved, not sent yet'))}}catch(e){st('Could not save: '+(e&&e.message||e)+'. Tell me in the chat instead.','bad')}}\n"
         "document.getElementById('send').onclick=()=>save(true);\n"
         "document.getElementById('groupBy').onchange=e=>{groupBy=e.target.value;draw()};\n"
         "document.getElementById('sortBy').onchange=e=>{sortBy=e.target.value;draw()};\n"
@@ -655,6 +656,17 @@ def _plane_config():
     return base.rstrip("/"), workspace, key
 
 
+def _retry_after_seconds(resp_hdrs):
+    after = resp_hdrs.get("Retry-After") if resp_hdrs else None
+    reset = resp_hdrs.get("X-RateLimit-Reset") if resp_hdrs else None
+    try:
+        wait = float(after) if after is not None else (float(reset) - time.time() + 1 if reset else 5.0)
+    except ValueError:
+        wait = 5.0
+    floor = 0.0 if after is not None else 1.0
+    return min(max(wait, floor), MAX_429_WAIT_S)
+
+
 def _http_json(method, url, headers=None, body=None, timeout=TIMEOUT_S, retry_429=False):
     hdrs = {"Accept": "application/json", **(headers or {})}
     data = None
@@ -673,16 +685,11 @@ def _http_json(method, url, headers=None, body=None, timeout=TIMEOUT_S, retry_42
                 detail = exc.read(300).decode("utf-8", "replace")
             finally:
                 exc.close()
+            wait = _retry_after_seconds(resp_hdrs) if code == 429 else 0.0
             if retry_429 and code == 429 and attempt == 0:
-                after = resp_hdrs.get("Retry-After") if resp_hdrs else None
-                reset = resp_hdrs.get("X-RateLimit-Reset") if resp_hdrs else None
-                try:
-                    wait = float(after) if after is not None else (float(reset) - time.time() + 1 if reset else 5.0)
-                except ValueError:
-                    wait = 5.0
-                time.sleep(min(max(wait, 1.0), MAX_429_WAIT_S))
+                time.sleep(wait)
                 continue
-            raise Failure("HTTP %d" % code + (": " + detail[:80] if detail else ""), "http-%d" % code, status=code)
+            raise Failure("HTTP %d" % code + (": " + detail[:80] if detail else ""), "http-%d" % code, status=code, retry_after=wait)
         except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
             raise Failure(type(exc).__name__, "network-error")
 
@@ -717,32 +724,29 @@ class PlaneClient:
             seen.add(cursor)
         return out
 
+    def _p(self, pid, suffix=""):
+        return "/api/v1/workspaces/%s/projects/%s/%s" % (urllib.parse.quote(self.workspace, safe=""), urllib.parse.quote(pid, safe=""), suffix)
+
     def projects(self):
         return self._paged("/api/v1/workspaces/%s/projects/" % urllib.parse.quote(self.workspace, safe=""))
 
     def states(self, pid):
-        return self._paged("/api/v1/workspaces/%s/projects/%s/states/" % (urllib.parse.quote(self.workspace, safe=""), urllib.parse.quote(pid, safe="")))
+        return self._paged(self._p(pid, "states/"))
 
     def labels(self, pid):
-        return self._paged("/api/v1/workspaces/%s/projects/%s/labels/" % (urllib.parse.quote(self.workspace, safe=""), urllib.parse.quote(pid, safe="")))
+        return self._paged(self._p(pid, "labels/"))
 
     def paged_issues(self, pid, fields):
-        return self._paged(
-            "/api/v1/workspaces/%s/projects/%s/issues/" % (urllib.parse.quote(self.workspace, safe=""), urllib.parse.quote(pid, safe="")),
-            {"fields": fields},
-        )
+        return self._paged(self._p(pid, "issues/"), {"fields": fields})
 
-    def get_issue(self, pid, uuid_str):
-        ws, pseg, iseg = (urllib.parse.quote(s, safe="") for s in (self.workspace, pid, uuid_str))
-        return self.call("GET", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (ws, pseg, iseg))
+    def get_issue(self, pid, uid):
+        return self.call("GET", self._p(pid, "issues/%s/" % urllib.parse.quote(uid, safe="")))
 
-    def patch_issue(self, pid, uuid_str, body):
-        ws, pseg, iseg = (urllib.parse.quote(s, safe="") for s in (self.workspace, pid, uuid_str))
-        return self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (ws, pseg, iseg), body)
+    def patch_issue(self, pid, uid, body):
+        return self.call("PATCH", self._p(pid, "issues/%s/" % urllib.parse.quote(uid, safe="")), body)
 
-    def add_comment(self, pid, uuid_str, text_html):
-        ws, pseg, iseg = (urllib.parse.quote(s, safe="") for s in (self.workspace, pid, uuid_str))
-        return self.call("POST", "/api/v1/workspaces/%s/projects/%s/issues/%s/comments/" % (ws, pseg, iseg), {"comment_html": text_html})
+    def add_comment(self, pid, uid, text_html):
+        return self.call("POST", self._p(pid, "issues/%s/comments/" % urllib.parse.quote(uid, safe="")), {"comment_html": text_html})
 
 
 def fetch_plane():
@@ -767,10 +771,11 @@ def fetch_plane():
             if grp not in OPEN_GROUPS:
                 continue
             name = raw.get("name") or ""
-            body = plain_text(raw.get("description_html") or "")
+            raw_html = raw.get("description_html") or ""
+            body = "" if (ident == "GH" and raw.get("external_id")) else plain_text(raw_html)
             items.append({
                 "project": ident, "uuid": raw["id"], "sequence_id": raw["sequence_id"],
-                "title": name, "body": body, "content_sha": content_sha(name, body),
+                "title": name, "body": body, "content_sha": content_sha(name, raw_html),
                 "state": st.get("name") or "", "group": grp or "backlog",
                 "priority": raw.get("priority") or "none",
                 "updated": raw.get("updated_at") or "", "external_source": raw.get("external_source") or "",
@@ -1006,29 +1011,15 @@ def _load_local_private_terms():
 def collect_all(progress=None):
     """Run all 4 tracker adapters concurrently; surface any partial failure as warnings and missed_trackers."""
     results = {"plane": [], "closed_ext": set(), "ticktick": [], "gh_issues": [], "gh_prs": [], "gitea": []}
-    warnings, missed = [], []
-    ok_count = 0
-
-    def run_plane():
-        items, closed_ext = fetch_plane()
-        return ("plane", (items, closed_ext), [], False)
-
-    def run_ticktick():
-        t, w, part = fetch_ticktick()
-        return ("ticktick", t, w, part)
-
-    def run_github():
-        i, p, w = fetch_github()
-        return ("github", (i, p), w, bool(w))
-
-    def run_gitea():
-        g, w = fetch_gitea()
-        return ("gitea", g, w, bool(w))
-
-    tasks = [("Plane", run_plane), ("TickTick", run_ticktick), ("GitHub", run_github), ("Gitea", run_gitea)]
+    warnings, missed, ok_count = [], [], 0
+    tasks = [
+        ("Plane", lambda: ("plane", fetch_plane(), [], False)),
+        ("TickTick", lambda: (lambda t, w, p: ("ticktick", t, w, p))(*fetch_ticktick())),
+        ("GitHub", lambda: (lambda i, p, w: ("github", (i, p), w, bool(w)))(*fetch_github())),
+        ("Gitea", lambda: (lambda g, w: ("gitea", g, w, bool(w)))(*fetch_gitea())),
+    ]
     with ThreadPoolExecutor(max_workers=4) as ex:
-        futs = [(label, ex.submit(fn)) for label, fn in tasks]
-        for label, fut in futs:
+        for label, fut in [(label, ex.submit(fn)) for label, fn in tasks]:
             try:
                 kind, data, w, had_miss = fut.result()
                 warnings.extend(w)
@@ -1044,23 +1035,15 @@ def collect_all(progress=None):
             except Exception as exc:
                 warnings.append("%s (%s)" % (label, exc))
                 missed.append(label)
-
     if progress is not None:
-        progress["warnings"] = len(warnings)
-        progress["missed_trackers"] = list(missed)
-
+        progress["warnings"], progress["missed_trackers"] = len(warnings), list(missed)
     if ok_count == 0:
         raise Failure("all trackers failed: " + "; ".join(warnings), "all-trackers-failed")
     items = dedupe_and_merge(
         results["plane"], results["ticktick"], results["gh_issues"], results["gh_prs"], results["gitea"],
         _load_local_private_terms(), results["closed_ext"],
     )
-    return {
-        "generated_at": _now().strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "warnings": warnings,
-        "missed_trackers": missed,
-        "items": items,
-    }
+    return {"generated_at": _now().strftime("%Y-%m-%dT%H:%M:%SZ"), "warnings": warnings, "missed_trackers": missed, "items": items}
 
 
 def _shartifact_api_url():
@@ -1230,6 +1213,7 @@ def cmd_apply(args, progress):
 
     progress["skipped"] = len(plan["skipped"])
     progress["readonly"] = len(plan["readonly"])
+    progress["pending_comments"] = sum(1 for a in plan["actions"] if a["comment_only"])
     upstream_untouched = []
 
     for row in plan["skipped"]:
@@ -1250,44 +1234,45 @@ def cmd_apply(args, progress):
                 sts = pl.states(pid)
                 states_by_proj[pid] = ({s["id"]: s for s in sts}, sts)
             by_id, sts = states_by_proj[pid]
-            try:
-                live = pl.get_issue(pid, act["uuid"])
-            except Failure as exc:
-                if exc.status in (404, 410):
+            patched_done = False
+            exp_state, exp_prio = act["expected_state"], act["expected_priority"]
+            orig_shown = None
+            for attempt in (0, 1):
+                try:
+                    live = pl.get_issue(pid, act["uuid"])
+                except Failure as exc:
+                    if exc.status in (404, 410):
+                        progress["skipped"] += 1
+                        print("SKIP %s (%s): changed meanwhile (deleted or archived)" % (act["key"], act["choice"]))
+                        break
+                    raise
+                live_state = (by_id.get(live.get("state")) or {}).get("name") or ""
+                live_prio = (live.get("priority") or "none").lower()
+                live_sha = content_sha(live.get("name") or "", live.get("description_html") or "")
+                if live_state != exp_state or live_prio != exp_prio or live_sha != act["expected_content_sha"]:
                     progress["skipped"] += 1
-                    print("SKIP %s (%s): changed meanwhile (deleted or archived)" % (act["key"], act["choice"]))
-                    continue
-                raise
-            live_state = (by_id.get(live.get("state")) or {}).get("name") or ""
-            live_prio = (live.get("priority") or "none").lower()
-            live_sha = content_sha(live.get("name") or "", plain_text(live.get("description_html") or ""))
-            if (
-                live_state != act["expected_state"]
-                or live_prio != act["expected_priority"]
-                or live_sha != act["expected_content_sha"]
-            ):
-                progress["skipped"] += 1
-                print("SKIP %s (%s): changed meanwhile (now %s / %s)" % (act["key"], act["choice"], live_state, live_prio))
-                continue
+                    print("SKIP %s (%s): changed meanwhile (now %s / %s)" % (act["key"], act["choice"], live_state, live_prio))
+                    break
 
-            patch_body = {}
-            new_state_name = live_state
-            if "state_group" in act["patch"]:
-                target = next((s for s in sts if s.get("group") == act["patch"]["state_group"]), None)
-                if not target:
-                    raise Failure("no %s state in project %s" % (act["patch"]["state_group"], act["project"]), "state-missing")
-                patch_body["state"] = target["id"]
-                new_state_name = target["name"]
-            if "priority" in act["patch"]:
-                patch_body["priority"] = act["patch"]["priority"]
+                patch_body, new_state_name = {}, live_state
+                if not patched_done:
+                    if "state_group" in act["patch"]:
+                        target = next((s for s in sts if s.get("group") == act["patch"]["state_group"]), None)
+                        if not target:
+                            raise Failure("no %s state in project %s" % (act["patch"]["state_group"], act["project"]), "state-missing")
+                        patch_body["state"] = target["id"]
+                        new_state_name = target["name"]
+                    if "priority" in act["patch"]:
+                        patch_body["priority"] = act["patch"]["priority"]
+                    orig_shown = {**patch_body, **({"state": new_state_name} if "state" in patch_body else {})}
 
-            mode = "APPLY" if args.go else "DRY"
-            shown_patch = {**patch_body, **({"state": new_state_name} if "state" in patch_body else {})}
-            print("%s %s %s %s" % (mode, act["key"], act["choice"], shown_patch or "{}"))
-            if act["mirrored"] and act["choice"] == "drop" and not act["comment_only"]:
-                upstream_untouched.append(act["key"])
+                if not args.go:
+                    print("DRY %s %s %s" % (act["key"], act["choice"], orig_shown or "{}"))
+                    if act["mirrored"] and act["choice"] == "drop" and not act["comment_only"]:
+                        upstream_untouched.append(act["key"])
+                    progress["applied"] += 1
+                    break
 
-            if args.go:
                 ledger_base = {
                     "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "key": act["key"],
                     "sent_at": act["sent_at"], "choice": act["choice"],
@@ -1296,20 +1281,29 @@ def cmd_apply(args, progress):
                     "new_priority": act["new_priority"], "content_sha": live_sha,
                     "comment": act["comment"],
                 }
-                if patch_body:
-                    pl.patch_issue(pid, act["uuid"], patch_body)
-                    progress["applied"] += 1
-                    progress["pending_comments"] += 1
-                    _write_private(_applied_path(artifact_id), json.dumps({**ledger_base, "commented": False}) + "\n", append=True)
+                try:
+                    if patch_body and not patched_done:
+                        pl.patch_issue(pid, act["uuid"], patch_body)
+                        patched_done = True
+                        exp_state, exp_prio = new_state_name, act["new_priority"]
+                        progress["applied"] += 1
+                        progress["pending_comments"] += 1
+                        _write_private(_applied_path(artifact_id), json.dumps({**ledger_base, "commented": False}) + "\n", append=True)
                     pl.add_comment(pid, act["uuid"], comment_to_html(act["comment"]))
-                    progress["pending_comments"] -= 1
-                    _write_private(_applied_path(artifact_id), json.dumps({**ledger_base, "commented": True}) + "\n", append=True)
-                else:
-                    pl.add_comment(pid, act["uuid"], comment_to_html(act["comment"]))
-                    _write_private(_applied_path(artifact_id), json.dumps({**ledger_base, "commented": True}) + "\n", append=True)
+                except Failure as exc:
+                    if exc.status == 429 and attempt == 0:
+                        time.sleep(exc.retry_after)
+                        continue
+                    raise
+                if patched_done or act["comment_only"]:
+                    progress["pending_comments"] = max(0, progress["pending_comments"] - 1)
+                if not patched_done:
                     progress["applied"] += 1
-            else:
-                progress["applied"] += 1
+                _write_private(_applied_path(artifact_id), json.dumps({**ledger_base, "commented": True}) + "\n", append=True)
+                print("APPLY %s %s %s" % (act["key"], act["choice"], orig_shown or "{}"))
+                if act["mirrored"] and act["choice"] == "drop" and not act["comment_only"]:
+                    upstream_untouched.append(act["key"])
+                break
 
     if plan["readonly"]:
         print("Outside Plane (not changed upstream):")

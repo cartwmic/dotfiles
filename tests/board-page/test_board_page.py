@@ -45,38 +45,17 @@ const store = JSON.parse(process.env.PAGE_STORE || "{}");
 
 class El {
   constructor(tag) {
-    this.tagName = tag.toUpperCase();
-    this.attrs = {};
-    this.dataset = {};
-    this.children = [];
-    this.className = "";
-    this.id = "";
-    this.type = "";
-    this.value = "";
-    this.href = "";
-    this.target = "";
-    this.rel = "";
-    this._text = "";
-    this.onclick = null;
-    this.onchange = null;
+    Object.assign(this, { tagName: tag.toUpperCase(), attrs: {}, dataset: {}, children: [], className: "", id: "", type: "", value: "", href: "", target: "", rel: "", _text: "", onclick: null, onchange: null });
   }
   set textContent(v) { this._text = String(v); this.children = []; }
   get textContent() { return this.children.length ? this.children.map(c => typeof c === "string" ? c : c.textContent).join("") : this._text; }
   setAttribute(k, v) { this.attrs[k] = String(v); }
   getAttribute(k) { return this.attrs[k]; }
-  append(...kids) { for (const k of kids) this.children.push(k); }
+  append(...kids) { this.children.push(...kids); }
   replaceChildren(...kids) { this.children = []; this._text = ""; this.append(...kids); }
   querySelectorAll(sel) {
-    const out = [];
-    const want = sel.toUpperCase();
-    const walk = (n) => {
-      for (const c of n.children || []) {
-        if (typeof c === "object") {
-          if (c.tagName === want) out.push(c);
-          walk(c);
-        }
-      }
-    };
+    const out = [], want = sel.toUpperCase();
+    const walk = (n) => { for (const c of n.children || []) if (typeof c === "object") { if (c.tagName === want) out.push(c); walk(c); } };
     walk(this);
     return out;
   }
@@ -317,6 +296,31 @@ class PureCoreTests(unittest.TestCase):
         self.assertEqual(tab2_key["picks"], {"AGENT-1": "later"})
         self.assertEqual(tab2_key["sentAt"], "2026-12-25T02:00:00.000Z")
 
+        # Slow Send race (3-astra-2): tap Drop, press Send, tap Later while Send is in flight ->
+        # Send finishes with Drop in KEY, leaves Later in DRAFT_KEY, and shows "Press Send again".
+        slow_js = """
+        const btns = byId.list.querySelectorAll('button');
+        btns.find(b => b.dataset.v === 'drop').onclick();
+        await new Promise(r => setImmediate(r));
+        let releaseSend;
+        const origSet = window.storage.set;
+        window.storage.set = async (k, v, s) => {
+          if (k === 'board-key-test') await new Promise(r => { releaseSend = r; });
+          return origSet(k, v, s);
+        };
+        const sendPromise = byId.send.onclick();
+        await new Promise(r => setImmediate(r));
+        btns.find(b => b.dataset.v === 'later').onclick();
+        await new Promise(r => setImmediate(r));
+        releaseSend();
+        await sendPromise;
+        return { state: byId.state.textContent, key: JSON.parse(store['board-key-test']), draft: JSON.parse(store['board-key-test-draft']) };
+        """
+        slow_out = run_page_js(page, slow_js)["result"]
+        self.assertEqual(slow_out["key"]["picks"], {"AGENT-1": "drop"})
+        self.assertEqual(slow_out["draft"]["picks"], {"AGENT-1": "later"})
+        self.assertIn("Press Send again", slow_out["state"])
+
     def test_pure_plan_apply_requires_v2_and_handles_idempotency(self):
         baseline = {
             "AGENT-1": {"tracker": "plane", "writable": True, "project": "AGENT", "uuid": "u1", "state": "Backlog", "group": "backlog", "priority": "low", "content_sha": "aaa1111111111111"},
@@ -395,12 +399,12 @@ class ScriptedTrackers:
             "p-agent": [
                 {"id": "uuid-a1", "sequence_id": 1, "name": "Build board page", "description_html": "<p>Finished when: One command builds the page.</p>", "state": "st-a-backlog", "priority": "low", "updated_at": "2026-12-24T10:00:00Z", "external_source": None, "external_id": None, "labels": []},
                 {"id": "uuid-a2", "sequence_id": 2, "name": "Old cleanup", "description_html": "<p>Drop me.</p>", "state": "st-a-backlog", "priority": "none", "updated_at": "2026-12-23T10:00:00Z", "external_source": None, "external_id": None, "labels": []},
-                {"id": "uuid-a3", "sequence_id": 3, "name": "Concurrent edit item", "description_html": "<p>Changed elsewhere.</p>", "state": "st-a-backlog", "priority": "low", "updated_at": "2026-12-24T09:00:00Z", "external_source": None, "external_id": None, "labels": []},
+                {"id": "uuid-a3", "sequence_id": 3, "name": "Concurrent edit item", "description_html": '<p><a href="https://example.com/v1">spec</a></p>', "state": "st-a-backlog", "priority": "low", "updated_at": "2026-12-24T09:00:00Z", "external_source": None, "external_id": None, "labels": []},
                 {"id": "uuid-a4", "sequence_id": 4, "name": "Private family item SECRETTERM", "description_html": "<p>Sensitive details SECRETTERM</p>", "state": "st-a-backlog", "priority": "none", "updated_at": "2026-12-24T08:00:00Z", "external_source": None, "external_id": None, "labels": []},
                 {"id": "uuid-a5", "sequence_id": 5, "name": "Archived later item", "description_html": "<p>Will 404 on apply.</p>", "state": "st-a-backlog", "priority": "none", "updated_at": "2026-12-24T07:00:00Z", "external_source": None, "external_id": None, "labels": []},
             ],
             "p-gh": [
-                {"id": "uuid-g1", "sequence_id": 10, "name": "Mirrored issue", "description_html": "<p>old</p>", "state": "st-g-backlog", "priority": "none", "updated_at": "2026-12-24T11:00:00Z", "external_source": "github", "external_id": "owner/repo#5", "labels": []},
+                {"id": "uuid-g1", "sequence_id": 10, "name": "Mirrored issue", "description_html": '<p><a href="https://github.com/owner/repo/issues/5">upstream</a></p>', "state": "st-g-backlog", "priority": "none", "updated_at": "2026-12-24T11:00:00Z", "external_source": "github", "external_id": "owner/repo#5", "labels": []},
                 {"id": "uuid-g2", "sequence_id": 11, "name": "Already cancelled mirror", "description_html": "<p>dropped</p>", "state": "st-g-cancel", "priority": "none", "updated_at": "2026-12-24T11:00:00Z", "external_source": "github", "external_id": "owner/repo#11", "labels": []},
             ],
             "p-tt": [
@@ -419,7 +423,8 @@ class ScriptedTrackers:
         self.storage = {}
         self.archived_uuids = set()
         self.fail_comment_once = False
-        self.patch_429_once = False
+        self.patch_429_uids = set()
+        self.patch_429_edit_uid = None
         self.patch_429_calls = 0
         self.fail_ticktick = False
         self.gitea_issues_403 = False
@@ -432,9 +437,11 @@ class ScriptedTrackers:
             def log_message(self, fmt, *args):
                 pass
 
-            def send_json(self, code, obj):
+            def send_json(self, code, obj, extra_headers=None):
                 raw = json.dumps(obj).encode("utf-8")
                 self.send_response(code)
+                for k, v in (extra_headers or {}).items():
+                    self.send_header(k, v)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -497,17 +504,14 @@ class ScriptedTrackers:
                 m = re.fullmatch(r"/api/v1/workspaces/personal/projects/([^/]+)/issues/([^/]+)/", path)
                 if m:
                     pid, uid = m.groups()
-                    if state.patch_429_once:
+                    if uid in state.patch_429_uids:
                         state.patch_429_calls += 1
-                        state.patch_429_once = False
-                        self.send_response(429)
-                        self.send_header("Retry-After", "1")
-                        self.send_header("Content-Type", "application/json")
-                        raw = b'{"detail":"rate limited"}'
-                        self.send_header("Content-Length", str(len(raw)))
-                        self.end_headers()
-                        self.wfile.write(raw)
-                        return
+                        state.patch_429_uids.remove(uid)
+                        if uid == state.patch_429_edit_uid:
+                            for it in state.plane_issues[pid]:
+                                if it["id"] == uid:
+                                    it["description_html"] = "<p>Edited during rate-limit wait.</p>"
+                        return self.send_json(429, {"detail": "rate limited"}, {"Retry-After": "0"})
                     body = self.read_json()
                     state.plane_patches.append((pid, uid, body))
                     for it in state.plane_issues[pid]:
@@ -571,33 +575,17 @@ class JourneyTests(unittest.TestCase):
         self.srv = ScriptedTrackers().start()
         self.gh_log = self.tmp / "gh-calls.log"
         self.gh_bin = self.tmp / "fake-gh"
-        gh_repos_payload = {
-            "data": {
-                "viewer": {
-                    "repositories": {
-                        "pageInfo": {"hasNextPage": False},
-                        "nodes": [{
-                            "nameWithOwner": "owner/repo",
-                            "isPrivate": False,
-                            "issues": {
-                                "pageInfo": {"hasNextPage": False},
-                                "nodes": [
-                                    {"number": 5, "title": "Mirrored issue", "body": "Speeds up deploy.", "url": "https://github.com/owner/repo/issues/5", "createdAt": "2026-12-24T00:00Z", "updatedAt": "2026-12-24T11:00Z", "labels": {"nodes": []}},
-                                    {"number": 11, "title": "Already cancelled mirror", "body": "Cancelled in Plane.", "url": "https://github.com/owner/repo/issues/11", "createdAt": "2026-12-24T00:00Z", "updatedAt": "2026-12-24T11:00Z", "labels": {"nodes": []}},
-                                    {"number": 9, "title": "Unmirrored GH issue", "body": "Fresh GitHub issue.", "url": "https://github.com/owner/repo/issues/9", "createdAt": "2026-12-24T00:00Z", "updatedAt": "2026-12-24T12:00Z", "labels": {"nodes": []}},
-                                ],
-                            },
-                            "pullRequests": {
-                                "pageInfo": {"hasNextPage": False},
-                                "nodes": [
-                                    {"number": 42, "title": "Add board page", "body": "New for you: Phone board page across every tracker.", "url": "https://github.com/owner/repo/pull/42", "isDraft": False, "createdAt": "2026-12-24T00:00Z", "updatedAt": "2026-12-24T13:00Z"},
-                                ],
-                            },
-                        }],
-                    }
-                }
-            }
-        }
+        gh_repos_payload = {"data": {"viewer": {"repositories": {"pageInfo": {"hasNextPage": False}, "nodes": [{
+            "nameWithOwner": "owner/repo", "isPrivate": False,
+            "issues": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                {"number": 5, "title": "Mirrored issue", "body": "Speeds up deploy.", "url": "https://github.com/owner/repo/issues/5", "createdAt": "2026-12-24T00:00Z", "updatedAt": "2026-12-24T11:00Z", "labels": {"nodes": []}},
+                {"number": 11, "title": "Already cancelled mirror", "body": "Cancelled in Plane.", "url": "https://github.com/owner/repo/issues/11", "createdAt": "2026-12-24T00:00Z", "updatedAt": "2026-12-24T11:00Z", "labels": {"nodes": []}},
+                {"number": 9, "title": "Unmirrored GH issue", "body": "Fresh GitHub issue.", "url": "https://github.com/owner/repo/issues/9", "createdAt": "2026-12-24T00:00Z", "updatedAt": "2026-12-24T12:00Z", "labels": {"nodes": []}},
+            ]},
+            "pullRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                {"number": 42, "title": "Add board page", "body": "New for you: Phone board page across every tracker.", "url": "https://github.com/owner/repo/pull/42", "isDraft": False, "createdAt": "2026-12-24T00:00Z", "updatedAt": "2026-12-24T13:00Z"},
+            ]},
+        }]}}}}
         gh_projects_payload = {"data": {"viewer": {"projectsV2": {"pageInfo": {"hasNextPage": False}, "nodes": []}}}}
         self.gh_bin.write_text(
             "#!/usr/bin/env python3\n"
@@ -697,9 +685,9 @@ class JourneyTests(unittest.TestCase):
         self.assertEqual(not_sent.returncode, 3, not_sent.stderr)
         self.assertEqual(self.srv.plane_patches, [])
 
-        # Simulate: (a) description edit on AGENT-3 (state/priority unchanged, content changed!),
+        # Simulate: (a) link-destination edit on AGENT-3 (same visible text, different href — 3-astra-1!),
         # (b) AGENT-5 archived/deleted (404 on get_issue).
-        self.srv.plane_issues["p-agent"][2]["description_html"] = "<p>Revised request text.</p>"
+        self.srv.plane_issues["p-agent"][2]["description_html"] = '<p><a href="https://example.com/v2">spec</a></p>'
         self.srv.plane_issues["p-agent"][2]["updated_at"] = "2026-12-25T04:01:00Z"
         self.srv.archived_uuids.add("uuid-a5")
 
@@ -770,20 +758,27 @@ class JourneyTests(unittest.TestCase):
         self.assertEqual(self.srv.plane_issues["p-agent"][0]["state"], "st-a-cancel")
         self.assertEqual(len(self.srv.plane_comments), 4)
 
-    def test_apply_does_not_blindly_retry_429_on_patch(self):
+    def test_apply_retries_429_after_recheck(self):
         pub = self.run_cmd("publish")
         self.assertEqual(pub.returncode, 0, pub.stderr)
         aid, _, storage_key = pub.stdout.strip().splitlines()
         self.srv.storage[(aid, storage_key)] = json.dumps({
             "schema": 2,
-            "picks": {"AGENT-1": "drop"},
+            "picks": {"AGENT-1": "drop", "AGENT-2": "drop", "gh-pr:owner/repo#42": "now"},
             "sentAt": "2026-12-25T04:05:00Z",
         })
-        self.srv.patch_429_once = True
-        first = self.run_cmd("apply", aid, "--go")
-        self.assertEqual(first.returncode, 1)
-        self.assertEqual(self.srv.patch_429_calls, 1)
-        self.assertEqual(self.srv.plane_patches, [])
+        # AGENT-1 hits 429 and stays unchanged -> re-checks and writes cleanly (3-opus-1 / 3-astra-3);
+        # AGENT-2 hits 429 and is edited during the wait -> re-checks and skips as changed meanwhile (2-astra-4)!
+        self.srv.patch_429_uids = {"uuid-a1", "uuid-a2"}
+        self.srv.patch_429_edit_uid = "uuid-a2"
+        res = self.run_cmd("apply", aid, "--go")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.srv.patch_429_calls, 2)
+        self.assertIn("APPLY AGENT-1 drop {'state': 'Cancelled'}", res.stdout)
+        self.assertIn("SKIP AGENT-2 (drop): changed meanwhile", res.stdout)
+        self.assertIn("Outside Plane (not changed upstream):", res.stdout)
+        self.assertIn("gh-pr:owner/repo#42 now", res.stdout)
+        self.assertEqual([uid for _, uid, _ in self.srv.plane_patches], ["uuid-a1"])
 
     def test_apply_recovers_missing_comment_after_partial_failure(self):
         pub = self.run_cmd("publish")
@@ -797,10 +792,16 @@ class JourneyTests(unittest.TestCase):
         self.srv.fail_comment_once = True
         first = self.run_cmd("apply", aid, "--go")
         self.assertEqual(first.returncode, 1)
-        # AGENT-1 was patched before comment failed; log must record applied=1 and pending_comments=1 (2-astra-8).
         rows = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(rows[-1]["outcome"], "failed")
         self.assertEqual(rows[-1]["applied"], 1)
+        self.assertEqual(rows[-1]["pending_comments"], 1)
+
+        # If retry STILL fails on comment, log must keep pending_comments=1 (3-astra-5).
+        self.srv.fail_comment_once = True
+        still_failing = self.run_cmd("apply", aid, "--go")
+        self.assertEqual(still_failing.returncode, 1)
+        rows = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(rows[-1]["pending_comments"], 1)
 
         # Even if owner changes AGENT-1 from Drop to Later on the next day, retry still finishes the original
@@ -816,6 +817,8 @@ class JourneyTests(unittest.TestCase):
         self.assertEqual(set(comments_by_uid), {"uuid-a1", "uuid-a2"})
         self.assertIn("Dropped by the owner, 25 December 2026", comments_by_uid["uuid-a1"])
         self.assertIn("SKIP AGENT-1 (later): not-open", retry.stdout)
+        rows = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(rows[-1]["pending_comments"], 0)
 
     def test_apply_skips_comment_recovery_if_item_changed_meanwhile(self):
         pub = self.run_cmd("publish")
@@ -872,10 +875,14 @@ class JourneyTests(unittest.TestCase):
     def test_partial_tracker_failure_publishes_with_top_banner_and_logs_missed_tracker(self):
         self.srv.fail_ticktick = True
         self.srv.gitea_issues_403 = True
-        res = self.run_cmd("publish")
+        res = self.run_cmd("publish", FAKE_GH_FAIL="1")
         self.assertEqual(res.returncode, 0, res.stderr)
         aid = res.stdout.strip().splitlines()[0]
         html_doc = self.srv.artifacts[aid]["content"]
+        # When GitHub is down, mirrored GH-10 must fall back to "Issue in owner/repo", not "upstream" (3-opus-3).
+        data = json.loads(re.search(r'<script id="d" type="application/json">(.*?)</script>', html_doc, re.S).group(1))
+        gh10 = next(r for r in data["rows"] if r["id"] == "GH-10")
+        self.assertEqual(gh10["w"], "Issue in owner/repo")
         out = run_page_js(html_doc, "return byId.warnings.textContent;")
         self.assertIn("TickTick", out["result"])
         self.assertIn("Gitea issues in owner/local-app", out["result"])
