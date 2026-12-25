@@ -55,6 +55,15 @@ priv fn write_run_log(
     let _ = common.append_state_jsonl("designing-the-smallest-version", "log.jsonl", text)
 }
 
+priv const HELP_TEXT: str = "usage: design-matrix [-h] [--target] [--as-found FILE] [--label LABEL] [--json] [--out OUT] file\n\nCheck, classify and render one Axiomatic Design matrix from markdown tables under:\n  ## FRs      | id | text | dp |\n  ## DPs      | id | text | parts |   (parts optional, split on ';')\n  ## X        | fr | dp | reason | evidence |\n  ## Shared   | dp1 | dp2 | reason |\n  ## Removed  | fr | dp | by |        (only with --as-found; by = D<n>)\n\nEvidence accepts path:line, cochange:<a>+<b>, commit:<sha>, or finding ids (F-n, DF-n, U-n,\n<label>:F-n). With --target or --as-found, it also accepts D<n>, G<n>, T<n>, OR-<n>, IR-<n>,\nR-<n>, or <label>:R-<n>, and refuses path:line-only cells.\nExit 0 when valid, 1 when invalid, 2 on usage error.\n"
+
+priv fn after_prefix(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    let bv = std.bytes.of_str(s)
+    let b = bv.view_of()
+    try { .Some(std.text.from_utf8_slice(b[prefix.len()..b.len()])?) } catch { _ => .None }
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let timer = std.time.Timer.start()
     let args = std.os.args()
@@ -69,7 +78,12 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
     while i < args.len() {
         let a = args[i]
         if a == "-h" || a == "--help" {
-            let _ = try { std.sys.Stdio.write_out("usage: design-matrix [-h] [--target] [--as-found FILE] [--label LABEL] [--json] [--out OUT] file\n")? } catch { _ => {} }
+            let wrote = try { std.sys.Stdio.write_out(HELP_TEXT)?; true } catch { _ => false }
+            if !wrote {
+                std.sys.Stdio.eprintln("design_matrix: failed to write output to stdout")
+                write_run_log(timer, 1, .None, .None, .None, 0u64, 0u64, 0u64)
+                return 1
+            }
             write_run_log(timer, 0, .None, .None, .None, 0u64, 0u64, 0u64)
             return 0
         } else if a == "--target" {
@@ -86,6 +100,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             }
             as_found_path = .Some(args[i + 1u64].clone())
             i = i + 2u64
+        } else if after_prefix(a, "--as-found=") is .Some(v) {
+            as_found_path = .Some(v)
+            i = i + 1u64
         } else if a == "--label" {
             if i + 1u64 >= args.len() {
                 std.sys.Stdio.eprintln("design-matrix: error: argument --label: expected one argument")
@@ -94,6 +111,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             }
             label = args[i + 1u64].clone()
             i = i + 2u64
+        } else if after_prefix(a, "--label=") is .Some(v) {
+            label = v
+            i = i + 1u64
         } else if a == "--out" {
             if i + 1u64 >= args.len() {
                 std.sys.Stdio.eprintln("design-matrix: error: argument --out: expected one argument")
@@ -102,6 +122,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             }
             out_path = .Some(args[i + 1u64].clone())
             i = i + 2u64
+        } else if after_prefix(a, "--out=") is .Some(v) {
+            out_path = .Some(v)
+            i = i + 1u64
         } else if a.starts_with("-") {
             std.sys.Stdio.eprintln("design-matrix: error: unrecognized arguments: ${a}")
             write_run_log(timer, 2, .None, .None, .None, 0u64, 0u64, 0u64)
@@ -206,7 +229,12 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             }
         }
         .None => {
-            let _ = try { std.sys.Stdio.write_out(text)? } catch { _ => {} }
+            let wrote = try { std.sys.Stdio.write_out(text)?; true } catch { _ => false }
+            if !wrote {
+                std.sys.Stdio.eprintln("design_matrix: failed to write output to stdout")
+                write_run_log(timer, 1, .None, .None, .None, 0u64, 0u64, 0u64)
+                return 1
+            }
         }
     }
 

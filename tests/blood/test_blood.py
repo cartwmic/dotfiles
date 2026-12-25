@@ -307,15 +307,16 @@ exit 2
         self.assertEqual(row["outcome"], "skipped-no-clang")
         self.assertEqual(row["removed"], ["my tool"])
 
-        # Hand-placed binary whose checksum differs is never deleted.
+        # Hand-placed binary whose checksum differs is never deleted; inline Package { name: ..., entry: ... } is detected.
         (self.src / "blood/my tool").mkdir(parents=True)
-        (self.src / "blood/my tool/package.blood").write_text('Package {\n    name: "my_tool"\n    entry: "my_tool.main"\n}\n', encoding="utf-8")
-        # Library packages (no entry:) are not built into executables or listed in installed.json.
+        (self.src / "blood/my tool/package.blood").write_text('Package { name: "my_tool", entry: "my_tool.main" }\n', encoding="utf-8")
+        # Library packages (no real entry:, even if entry: appears in a comment or string) are never built into binaries.
         (self.src / "blood/shared-lib").mkdir(parents=True)
-        (self.src / "blood/shared-lib/package.blood").write_text('Package {\n    name: "shared_lib"\n    // entry: "not.active"\n}\n', encoding="utf-8")
+        (self.src / "blood/shared-lib/package.blood").write_text('Package {\n    name: "shared_lib"\n    description: "no entry: here"\n    // entry: "not.active"\n}\n', encoding="utf-8")
         self.assertEqual(subprocess.run([sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)], env=self.env(cc=self.fake_clang), capture_output=True, text=True, timeout=60).returncode, 0)
         self.assertFalse((self.home / ".local/share/blood/bin/shared-lib").exists())
         installed_meta = json.loads((self.tmp / "state/blood/installed.json").read_text(encoding="utf-8"))
+        self.assertIn("my tool", installed_meta)
         self.assertNotIn("shared-lib", installed_meta)
         installed.write_text("#!/bin/sh\necho custom\n", encoding="utf-8")
         shutil.rmtree(self.src / "blood/my tool")

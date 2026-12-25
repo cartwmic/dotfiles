@@ -589,15 +589,19 @@ class SkillDocsTest(unittest.TestCase):
         self.assertIn("docs/snapshots/<YYYY-MM-DD>-<sha7>/REQUIREMENTS.md", self.TEXT)
 
     def test_the_other_two_snapshot_skills_say_the_same(self):
-        design = (SKILLS / "designing-the-smallest-version/SKILL.md").read_text(encoding="utf-8")
+        def skill_doc(name):
+            tmpl = SKILLS / name / "SKILL.md.tmpl"
+            return (tmpl if tmpl.is_file() else SKILLS / name / "SKILL.md").read_text(encoding="utf-8")
+
+        design = skill_doc("designing-the-smallest-version")
         self.assertNotIn("requirements/1", design.replace("including `requirements/1`", ""))
         self.assertIn("docs/snapshots/<YYYY-MM-DD>-<sha7>/DESIGN.md", design)
         self.assertIn("never write a root-level `DESIGN.md`", design)
-        guide = (SKILLS / "deriving-readable-docs/SKILL.md").read_text(encoding="utf-8")
+        guide = skill_doc("deriving-readable-docs")
         self.assertIn("docs/snapshots/<YYYY-MM-DD>-<sha7>/GUIDE.md", guide)
         for skill in ("deriving-readable-docs", "designing-the-smallest-version"):
             import re
-            self.assertLessEqual(len(re.search(r"^description: (.*)$", (SKILLS / skill / "SKILL.md").read_text(encoding="utf-8"), re.M).group(1)), 1024)
+            self.assertLessEqual(len(re.search(r"^description: (.*)$", skill_doc(skill), re.M).group(1)), 1024)
 
     def test_a_row_is_classified_by_what_told_you_with_one_precedence_in_the_skill_and_the_shape(self):
         shape_md = (self.SKILL / "references/output-shape.md").read_text(encoding="utf-8")
@@ -626,7 +630,8 @@ class SkillDocsTest(unittest.TestCase):
 
     def test_all_three_skills_say_a_snapshot_is_never_evidence_and_a_stale_sha_means_leads_only(self):
         for skill in ("distilling-requirements", "deriving-readable-docs", "designing-the-smallest-version"):
-            text = (SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")
+            tmpl = SKILLS / skill / "SKILL.md.tmpl"
+            text = (tmpl if tmpl.is_file() else SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn("docs/snapshots/", text)
             self.assertIn("is never evidence or a stated source", text, skill)
         self.assertIn("is stale: say so and use it only as leads", self.TEXT)

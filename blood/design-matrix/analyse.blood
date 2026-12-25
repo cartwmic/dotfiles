@@ -23,6 +23,7 @@ pub struct Analysis {
     pub unmet_frs: Vec<str>,
     pub removal_candidates: Vec<str>,
     pub dps_serving_several_frs: Map<str, Vec<str>>,
+    pub dps_serving_several_order: Vec<str>,
     pub parts_in_several_dps: Map<str, Vec<str>>,
     pub shared_parts_unexplained: Map<str, Vec<DpPair>>,
     pub shared_reasons: Vec<SharedItem>,
@@ -247,13 +248,16 @@ pub fn analyse(model: Model) -> Analysis {
     }
 
     let dps_several = Map.new<str, Vec<str>>()
-    for d in dps.view_of() {
-        let .Some(v) = delivers.get_view(d.id) else { continue }
+    let dps_several_order: Vec<str> = []
+    for f in frs.view_of() {
+        if f.dp.is_empty() || dps_several.get_view(f.dp).is_some() { continue }
+        let .Some(v) = delivers.get_view(f.dp) else { continue }
         if v.len() > 1u64 {
             let sv: Vec<str> = []
             for x in v.view_of() { sv.push(x.clone()) }
             sort_strs_natural(mut sv)
-            dps_several.insert(d.id.clone(), move sv)
+            dps_several_order.push(f.dp.clone())
+            dps_several.insert(f.dp.clone(), move sv)
         }
     }
 
@@ -428,15 +432,15 @@ pub fn analyse(model: Model) -> Analysis {
         let s = try { joined.to_str()? } catch { _ => "" }
         owed.push("coupled block {${s}}")
     }
-    for d in dps.view_of() {
-        let .Some(v) = dps_several.get_view(d.id) else { continue }
+    for dp_id in dps_several_order.view_of() {
+        let .Some(v) = dps_several.get_view(dp_id) else { continue }
         let joined = std.bytes.Bytes.with_capacity(32u64)
         for i in 0u64..v.len() {
             if i > 0u64 { joined.push_str(", ") }
             joined.push_str(v[i])
         }
         let s = try { joined.to_str()? } catch { _ => "" }
-        owed.push("DP ${d.id} delivers several FRs (${s})")
+        owed.push("DP ${dp_id} delivers several FRs (${s})")
     }
     for fr in unmet.view_of() {
         owed.push("FR ${fr} has no DP")
@@ -458,6 +462,7 @@ pub fn analyse(model: Model) -> Analysis {
         unmet_frs: move unmet,
         removal_candidates: move removal,
         dps_serving_several_frs: move dps_several,
+        dps_serving_several_order: move dps_several_order,
         parts_in_several_dps: move parts_shared,
         shared_parts_unexplained: move unexplained,
         shared_reasons: move shared_reasons,

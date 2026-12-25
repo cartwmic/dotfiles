@@ -1,9 +1,20 @@
 """The rules the SKILL.md of designing-the-smallest-version states in prose, pinned so an edit cannot drop them.
 Run: python3 -I tests/designing-the-smallest-version/test_skill_text.py"""
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
-SKILL = (Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/SKILL.md.tmpl").read_text(encoding="utf-8")
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import source_tree  # noqa: E402
+from work_data import WORK_DATA  # noqa: E402
+
+SKILL_DIR = ROOT / "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version"
+SKILL = (SKILL_DIR / "SKILL.md.tmpl").read_text(encoding="utf-8")
 
 
 class SecurityRule(unittest.TestCase):
@@ -38,6 +49,45 @@ class DogfoodPath(unittest.TestCase):
     def test_the_plan_review_checklist_asks_for_the_same_and_not_for_a_rollout_strategy(self):
         self.assertIn("Each step is switched on for real use when built", self.CHECKLIST)
         self.assertNotIn("Rollout and rollback strategy exists", self.CHECKLIST)
+
+
+@unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
+class DesignMatrixProfileIsolation(unittest.TestCase):
+    def test_personal_desktop_uses_blood_while_work_and_container_keep_python(self):
+        skill_tmpl = (SKILL_DIR / "SKILL.md.tmpl").read_text(encoding="utf-8")
+        ref_tmpl = (SKILL_DIR / "references/axiomatic-design.md.tmpl").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="dmat-skill-") as tmp:
+            cfg = Path(tmp) / "chezmoi.yaml"
+            cfg.write_text("{}\n", encoding="utf-8")
+            for label, override, want_skill, forbid_skill, want_ref in (
+                ("personal-desktop", {"profile": "personal", "chezmoi": {"os": "linux"}}, "Run `design-matrix TABLE.md", "design_matrix.py", "shown by `design-matrix --help`"),
+                ("personal-container", {"profile": "personal", "chezmoi": {"os": "linux"}, "container": {"enabled": True}}, "Run `python3 <skill-dir>/scripts/design_matrix.py TABLE.md", "`design-matrix ", "at the head of `scripts/design_matrix.py`"),
+                ("work", {**WORK_DATA, "profile": "axon-work-computer", "chezmoi": {"os": "darwin"}}, "Run `python3 <skill-dir>/scripts/design_matrix.py TABLE.md", "`design-matrix ", "at the head of `scripts/design_matrix.py`"),
+            ):
+                for name, tmpl, want, forbid in (
+                    ("SKILL.md", skill_tmpl, want_skill, forbid_skill),
+                    ("axiomatic-design.md", ref_tmpl, want_ref, None),
+                ):
+                    out = subprocess.run(
+                        ["chezmoi", "--source", str(ROOT), "--config", str(cfg), "execute-template", "--override-data", json.dumps(override)],
+                        input=tmpl, capture_output=True, text=True, check=True, timeout=60,
+                    ).stdout
+                    self.assertIn(want, out, (label, name))
+                    if forbid:
+                        self.assertNotIn(forbid, out, (label, name))
+
+        py_rel = ".local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/design_matrix.py"
+        for label, profile, data, expect_py in (
+            ("personal-desktop", "personal", {"chezmoi": {"os": "linux"}}, False),
+            ("personal-container", "personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}}, True),
+            ("work", "axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "darwin"}}, True),
+        ):
+            cm = source_tree.ScratchChezmoi(profile)
+            managed = set(cm.run("managed", "--override-data", json.dumps(data), "--path-style=relative", text=True, check=True).stdout.splitlines())
+            if expect_py:
+                self.assertIn(py_rel, managed, label)
+            else:
+                self.assertNotIn(py_rel, managed, label)
 
 
 if __name__ == "__main__":

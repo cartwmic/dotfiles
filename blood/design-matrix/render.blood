@@ -161,9 +161,9 @@ pub fn render_markdown(res: Analysis, label: str, changes: Option<Changes>) -> s
             notes.push("DP ${dp} serves no FR (removal candidate); it still affects ${join_v(into.view_of(), ", ")}, so keep those FRs met if it goes.")
         }
     }
-    for d in res.dps.view_of() {
-        let .Some(v) = res.dps_serving_several_frs.get_view(d.id) else { continue }
-        notes.push("DP ${d.id} delivers several FRs (${join_v(v.view_of(), ", ")}): coupled or integrated; check the X cells.")
+    for dp_id in res.dps_serving_several_order.view_of() {
+        let .Some(v) = res.dps_serving_several_frs.get_view(dp_id) else { continue }
+        notes.push("DP ${dp_id} delivers several FRs (${join_v(v.view_of(), ", ")}): coupled or integrated; check the X cells.")
     }
     let part_keys: Vec<str> = []
     for pk in res.parts_in_several_dps.keys_view() { part_keys.push(pk.clone()) }

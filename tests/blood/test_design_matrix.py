@@ -8,7 +8,6 @@ Runs against the compiled Blood `design-matrix` binary when Blood + Clang 16+ ar
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 import shutil
 import subprocess
@@ -20,10 +19,6 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 PKG_DIR = REPO / "blood/design-matrix"
 ORIG_TEST_PATH = REPO / "tests/designing-the-smallest-version/test_design_matrix.py"
-
-sys.path.insert(0, str(REPO / "tests/support"))
-import source_tree  # noqa: E402
-from work_data import WORK_DATA  # noqa: E402
 
 _blood_spec = importlib.util.spec_from_file_location("blood_cli", REPO / "scripts/blood.py")
 BLOOD_CLI = importlib.util.module_from_spec(_blood_spec)
@@ -106,41 +101,115 @@ for _name, _obj in list(vars(ORIG_TESTS).items()):
 del _name, _obj
 
 
-@unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
-class DesignMatrixProfileIsolation(unittest.TestCase):
-    def test_personal_desktop_uses_blood_while_work_and_container_keep_python(self):
-        tmpl = (REPO / "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/SKILL.md.tmpl").read_text(encoding="utf-8")
-        with tempfile.TemporaryDirectory(prefix="dmat-skill-") as tmp:
-            cfg = Path(tmp) / "chezmoi.yaml"
-            cfg.write_text("{}\n", encoding="utf-8")
-            for label, override, want, forbid in (
-                ("personal-desktop", {"profile": "personal", "chezmoi": {"os": "linux"}}, "Run `design-matrix TABLE.md", "design_matrix.py"),
-                ("personal-container", {"profile": "personal", "chezmoi": {"os": "linux"}, "container": {"enabled": True}}, "Run `python3 <skill-dir>/scripts/design_matrix.py TABLE.md", "`design-matrix "),
-                ("work", {**WORK_DATA, "profile": "axon-work-computer", "chezmoi": {"os": "darwin"}}, "Run `python3 <skill-dir>/scripts/design_matrix.py TABLE.md", "`design-matrix "),
-            ):
-                out = subprocess.run(
-                    ["chezmoi", "--source", str(REPO), "--config", str(cfg), "execute-template", "--override-data", json.dumps(override)],
-                    input=tmpl,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    timeout=60,
-                ).stdout
-                self.assertIn(want, out, label)
-                self.assertNotIn(forbid, out, label)
+class DesignMatrixPythonParity(unittest.TestCase):
+    def _run_both(self, *args: str) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str]]:
+        assert _BINARY is not None
+        py_state = tempfile.mkdtemp(prefix="dmat-py-state-")
+        bl_state = tempfile.mkdtemp(prefix="dmat-bl-state-")
+        self.addCleanup(lambda: shutil.rmtree(py_state, ignore_errors=True))
+        self.addCleanup(lambda: shutil.rmtree(bl_state, ignore_errors=True))
+        py = subprocess.run(
+            [sys.executable, "-I", str(ORIG_TESTS.SCRIPT), *args],
+            capture_output=True, text=True, timeout=60,
+            env={**os.environ, "XDG_STATE_HOME": py_state},
+        )
+        bl = subprocess.run(
+            [str(_BINARY), *args],
+            capture_output=True, text=True, timeout=60,
+            env={**os.environ, "XDG_STATE_HOME": bl_state},
+        )
+        return py, bl
 
-        py_rel = ".local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/design_matrix.py"
-        for label, profile, data, expect_py in (
-            ("personal-desktop", "personal", {"chezmoi": {"os": "linux"}}, False),
-            ("personal-container", "personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}}, True),
-            ("work", "axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "darwin"}}, True),
-        ):
-            cm = source_tree.ScratchChezmoi(profile)
-            managed = set(cm.run("managed", "--override-data", json.dumps(data), "--path-style=relative", text=True, check=True).stdout.splitlines())
-            if expect_py:
-                self.assertIn(py_rel, managed, label)
-            else:
-                self.assertNotIn(py_rel, managed, label)
+    def test_byte_for_byte_parity_across_as_found_target_multi_dp_and_stress_inputs(self):
+        with tempfile.TemporaryDirectory(prefix="dmat-parity-") as td:
+            d = Path(td)
+            as_found = d / "as-found.md"
+            as_found.write_text(ORIG_TESTS.build(
+                [("FR1", "DP1"), ("FR2", "DP2"), ("FR3", "DP3")],
+                ["DP1", "DP2", "DP3"],
+                [("FR1", "DP2"), ("FR2", "DP3")],
+            ), encoding="utf-8")
+            target = d / "target.md"
+            target.write_text(
+                ORIG_TESTS.build(
+                    [("FR1", "DP1"), ("FR2", "DP2"), ("FR3", "DP3")],
+                    ["DP1", "DP2", "DP3"],
+                    [("FR1", "DP2")],
+                    ev="D1",
+                ) + "\n## Removed\n| fr | dp | by |\n|---|---|---|\n| FR2 | DP3 | D2 |\n",
+                encoding="utf-8",
+            )
+            multi_dp = d / "multi-dp.md"
+            multi_dp.write_text(ORIG_TESTS.build(
+                [("FR1", "DP2"), ("FR2", "DP2"), ("FR3", "DP1"), ("FR4", "DP1")],
+                ["DP1", "DP2"],
+            ), encoding="utf-8")
+            # 20-FR / 41-X stress input with two cycles and a topological tail.
+            stress = d / "stress-20.md"
+            s_frs = [(f"FR{i}", f"DP{i}") for i in range(1, 21)]
+            s_dps = [f"DP{i}" for i in range(1, 21)]
+            s_xs = [(f"FR{i}", f"DP{i + 1}") for i in range(1, 20)]
+            s_xs += [("FR3", "DP1"), ("FR8", "DP5")]
+            s_xs += [(f"FR{i}", f"DP{i + 2}") for i in range(1, 19)]
+            s_xs += [("FR1", "DP10"), ("FR4", "DP12")]
+            stress.write_text(ORIG_TESTS.build(s_frs, s_dps, s_xs), encoding="utf-8")
+
+            for label, args in (
+                ("as-found-md", (str(as_found), "--label", "As found")),
+                ("target-json", (str(target), "--as-found", str(as_found), "--label", "Target", "--json")),
+                ("target-md", (str(target), "--as-found", str(as_found), "--label", "Target")),
+                ("multi-dp-order-md", (str(multi_dp),)),
+                ("multi-dp-order-json", (str(multi_dp), "--json")),
+                ("stress-20-json", (str(stress), "--json")),
+                ("stress-20-md", (str(stress),)),
+            ):
+                with self.subTest(label=label):
+                    py, bl = self._run_both(*args)
+                    self.assertEqual(bl.returncode, py.returncode, bl.stderr)
+                    self.assertEqual(bl.stdout, py.stdout)
+
+            # Equals-sign flags, --help table format, and Unicode NBSP whitespace parity.
+            nbsp_md = d / "nbsp.md"
+            nbsp_md.write_text(
+                "##\u00a0FRs\n| id | text | dp |\n|---|---|---|\n| FR1 | a | DP1 |\n| FR2 | b | DP2 |\n\n"
+                "##\u00a0DPs\n| id | text | parts |\n|---|---|---|\n| DP1 | p1 | a.py |\n| DP2 | p2 | b.py |\n\n"
+                "##\u00a0X\n| fr | dp | reason | evidence |\n|---|---|---|---|\n| FR1 | DP2 | r1 | src/a.py:1\u00a0src/b.py:2 |\n| FR2 | DP1 | r2 | src/b.py:3 |\n",
+                encoding="utf-8",
+            )
+            py_nbsp, bl_nbsp = self._run_both(str(nbsp_md), "--json")
+            self.assertEqual(bl_nbsp.returncode, py_nbsp.returncode, bl_nbsp.stderr)
+            self.assertEqual(bl_nbsp.stdout, py_nbsp.stdout)
+
+            out_file = d / "out.md"
+            bl_eq = ORIG_TESTS.cli(str(target), f"--as-found={as_found}", "--label=Target", f"--out={out_file}")
+            self.assertEqual(bl_eq.returncode, 0, bl_eq.stderr)
+            self.assertTrue(out_file.is_file())
+            bl_help = ORIG_TESTS.cli("--help")
+            self.assertEqual(bl_help.returncode, 0)
+            self.assertIn("## FRs", bl_help.stdout)
+            self.assertIn("## Removed", bl_help.stdout)
+
+    def test_failed_stdout_write_exits_non_zero_and_logs_failed(self):
+        assert _BINARY is not None
+        devfull = Path("/dev/full")
+        if not devfull.exists():
+            self.skipTest("/dev/full not available")
+        with tempfile.TemporaryDirectory(prefix="dmat-full-") as td:
+            p = Path(td) / "m.md"
+            p.write_text(ORIG_TESTS.build([("FR1", "DP1")], ["DP1"]), encoding="utf-8")
+            state = Path(td) / "state"
+            with open(devfull, "wb") as sink:
+                r = subprocess.run(
+                    [str(_BINARY), str(p)],
+                    stdout=sink,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=30,
+                    env={**os.environ, "XDG_STATE_HOME": str(state)},
+                )
+            self.assertEqual(r.returncode, 1)
+            log_line = (state / "designing-the-smallest-version/log.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+            self.assertIn('"outcome": "failed"', log_line)
 
 
 if __name__ == "__main__":

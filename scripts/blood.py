@@ -26,7 +26,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 CLANG_RE = re.compile(r"clang version (\d+)")
-ENTRY_RE = re.compile(r"^\s*entry\s*:", re.M)
+ENTRY_RE = re.compile(r"\bentry\s*:")
+STR_OR_COMMENT_RE = re.compile(r'//[^\n]*|"(?:\\.|[^"\\])*"')
 
 
 def state_dir() -> Path:
@@ -92,8 +93,7 @@ def find_packages(root: Path) -> list[Path]:
 
 def has_entry(pkg: Path) -> bool:
     text = (pkg / "package.blood").read_text(encoding="utf-8")
-    stripped = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
-    return bool(ENTRY_RE.search(stripped))
+    return bool(ENTRY_RE.search(STR_OR_COMMENT_RE.sub(" ", text)))
 
 
 def sha256_file(path: Path) -> str:
