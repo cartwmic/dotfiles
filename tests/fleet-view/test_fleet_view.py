@@ -904,6 +904,19 @@ The owner, 8 December 19:59:
         self.assertEqual(six_hour["since"], fs.parse_time("2026-12-25T13:50:10Z"))
         self.assertIn("Afternoon catch-up.", [m["text"] for m in six_hour["said"]])
 
+    def test_quoted_assistant_catch_me_up_does_not_count_as_previous_catch_up(self):
+        add_message(self.con, "thread-main", "m-072650", "user", "2026-12-25T07:26:50.000Z", "catch me up", "user")
+        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
+        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
+        add_message(self.con, "thread-main", "m-090000", "user", "2026-12-25T09:00:00.000Z",
+                    "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=I+will+add+it+to+your+next+catch+me+up.&start=0&end=39&prefix=a&suffix=b) sounds good", "user")
+        add_message(self.con, "thread-main", "m-090100", "assistant", "2026-12-25T09:01:00.000Z", "Noted.", "agent")
+        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
+        self.con.commit()
+        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T07:26:50.000Z"))
+        self.assertIn("TextFold folds papers.", [m["text"] for m in talk["said"]])
+
     def test_every_open_question_is_there_in_full_and_its_number_can_be_answered(self):
         lines = ["1. The beds are watered at seven.", "2. The pump stops by itself."]
         self.oi["json"]["stdout"] = json.dumps(

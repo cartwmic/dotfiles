@@ -581,6 +581,10 @@ def _message_text(payload):
     return QUOTE.sub(lambda m: "“%s”" % unquote_plus(m.group(1)), str(payload.get("text") or "")).strip()
 
 
+def _is_catch_up(payload):
+    return bool(CATCH_UP.search(QUOTE.sub("", str(payload.get("text") or ""))))
+
+
 def _previous_catch_up(con, thread_id, before_at, prefix):
     for message_id, created_at, raw in con.execute(
         """
@@ -594,7 +598,7 @@ def _previous_catch_up(con, thread_id, before_at, prefix):
         at, payload = parse_time(created_at), json_object(raw)
         if at is None or at >= before_at:
             continue
-        if _is_owner(message_id, "user", payload, prefix) and CATCH_UP.search(_message_text(payload)):
+        if _is_owner(message_id, "user", payload, prefix) and _is_catch_up(payload):
             return at
     return None
 
@@ -641,10 +645,10 @@ def read_talk(db_path, thread_id, now, *, connect=connect_ro):
                 continue
             said.append(message)
             if owner:
-                owners.append(message)
-                if answered and owners[0]["at"] - at > SAME_MOMENT:
-                    asking = max((n for n, m in enumerate(owners[:moment]) if CATCH_UP.search(m["text"])), default=0)
-                    prev_cu = _previous_catch_up(con, thread_id, owners[asking]["at"], prefix)
+                owners.append((at, _is_catch_up(payload)))
+                if answered and owners[0][0] - at > SAME_MOMENT:
+                    asking = max((n for n, (_, is_cu) in enumerate(owners[:moment]) if is_cu), default=0)
+                    prev_cu = _previous_catch_up(con, thread_id, owners[asking][0], prefix)
                     has_prev_cu = prev_cu is not None
                     prev_owner = at
                     target = min(floor, prev_cu) if has_prev_cu else min(floor, at)
@@ -652,13 +656,12 @@ def read_talk(db_path, thread_id, now, *, connect=connect_ro):
                 moment = len(owners)
             answered = not owner
         if target is None:
-            asking = max((n for n, m in enumerate(owners[:moment]) if CATCH_UP.search(m["text"])), default=0)
+            asking = max((n for n, (_, is_cu) in enumerate(owners[:moment]) if is_cu), default=0)
             if len(owners) > asking + 1:
                 prev = asking + 1
-                while prev + 1 < len(owners) and owners[prev]["at"] - owners[prev + 1]["at"] <= SAME_MOMENT:
+                while prev + 1 < len(owners) and owners[prev][0] - owners[prev + 1][0] <= SAME_MOMENT:
                     prev += 1
-                prev_cu = _previous_catch_up(con, thread_id, owners[asking]["at"], prefix)
-                since = min(floor, prev_cu) if prev_cu is not None else min(floor, owners[prev]["at"])
+                since = min(floor, owners[prev][0])
             else:
                 since = None
         else:
