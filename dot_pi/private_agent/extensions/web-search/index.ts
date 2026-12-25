@@ -594,6 +594,7 @@ export default function webSearchExtension(pi: ExtensionAPI): void {
   const configPath = path.join(extensionDir(), "config.json");
   let config: WebSearchConfig = loadConfig(configPath);
 
+  const searchRegistered = () => pi.getAllTools().some((tool) => tool.name === TOOL_NAME_SEARCH);
   const syncActiveTools = (
     nextModelProvider: string | undefined,
     nextModelApi?: string
@@ -603,7 +604,8 @@ export default function webSearchExtension(pi: ExtensionAPI): void {
       activeTools,
       nextModelProvider,
       nextModelApi,
-      resolveEffectiveConfig(config).searchProvider
+      resolveEffectiveConfig(config).searchProvider,
+      searchRegistered()
     );
     if (
       nextTools.length !== activeTools.length ||
@@ -692,6 +694,7 @@ export default function webSearchExtension(pi: ExtensionAPI): void {
       "For page contents, use web_fetch when it is listed (Anthropic provider only).",
     parameters: SearchSchema,
     async execute(_toolCallId, params, signal) {
+      if (!searchRegistered()) throw new Error("web_search is disabled");
       const p = params as SearchParams;
       const current = resolveEffectiveConfig(config);
       if (current.searchProvider === "codex") {

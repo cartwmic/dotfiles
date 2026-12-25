@@ -55,10 +55,11 @@ export function nextActiveWebSearchTools(
   activeTools: string[],
   nextModelProvider: string | undefined,
   nextModelApi: string | undefined,
-  searchProvider: SearchProvider
+  searchProvider: SearchProvider,
+  searchRegistered = true
 ): string[] {
   // Resumed sessions may restore only the alias used by their last model.
-  const searchEnabled = SEARCH_TOOL_NAMES.some((name) => activeTools.includes(name));
+  const searchEnabled = searchRegistered && SEARCH_TOOL_NAMES.some((name) => activeTools.includes(name));
   const nextTools = activeTools.filter(
     (name) =>
       !SEARCH_TOOL_NAMES.includes(name as (typeof SEARCH_TOOL_NAMES)[number]) &&

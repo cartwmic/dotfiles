@@ -164,6 +164,7 @@ Both search aliases and `web_fetch` are registered, but the active set omits
 `work-llm` models using the Responses API keep `web_search`. Session start and
 model changes select the matching name. When restricting tools across models,
 use `--tools web_search,claude_web_search` so Pi registers both names.
+Excluding `web_search` disables both names.
 
 This alias is not cosmetic. The gateway intercepts any tool literally named
 `web_search` as a server-side tool and answers via its OpenAI-completions shim,

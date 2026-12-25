@@ -296,3 +296,8 @@ test("a search-only tool list still works on work gateway Responses models", () 
   const tools = nextActiveWebSearchTools(allowed, "work-llm", "openai-responses", "codex");
   assert.deepEqual(tools.filter(name => allowed.includes(name)), allowed);
 });
+
+test("excluding web_search prevents the alias from sending a search", () => {
+  const active = nextActiveWebSearchTools(["read", "claude_web_search"], "work-llm", "anthropic-messages", "codex", false);
+  assert.deepEqual(active, ["read"]);
+});
