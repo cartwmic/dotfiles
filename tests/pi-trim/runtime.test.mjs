@@ -292,7 +292,7 @@ test("rendered personal Pi starts in RPC mode, loads kept extensions without ret
 		const appendSystem = readFileSync(path.join(agentDir, "APPEND_SYSTEM.md"), "utf8");
 		assert.ok(!appendSystem.includes("pi-subagents"), "APPEND_SYSTEM.md on personal should omit pi-subagents");
 		assert.ok(!appendSystem.includes("rpiv-ask-user-question"), "APPEND_SYSTEM.md on personal should omit rpiv-ask-user-question");
-		assert.match(appendSystem, /Before moving from planning to editing.*ask.*proceed or adjust/i);
+		assert.match(appendSystem, /Before moving from planning to editing.*ask in ordinary chat.*proceed or adjust and wait for approval/i);
 		assert.match(appendSystem, /writing files, committing, deleting files.*irreversible/i);
 		assert.doesNotMatch(appendSystem, /ask_user_question/);
 		const guide = readFileSync(path.join(agentDir, "extensions/README.md"), "utf8");
