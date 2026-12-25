@@ -31,3 +31,4 @@ Own one job, large or small, from the owner's request to the closeout: write the
 - Before using a paid model service, check whether the owner already has that model free. If so, use that.
 - Send nothing to other people in the owner's name (comment, review, email, chat) until they approve that exact text for that send. Drafts for them link every pull request the text names and go through `no-ai-slop`.
 - When you give the owner a number you worked out, say in a few words where it came from.
+- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Not compared: say "not tested" in the same sentence, name what else could explain the numbers, and order only the test. Once it is compared, say the result plainly.

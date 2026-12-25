@@ -41,6 +41,7 @@ The seat models live in `~/.config/agent-harness/seat-models.json`. Read them wi
 - A scout is for wide reading and searching that needs no judgment. It reports what it found and changes nothing.
 - The `main` seat in the file is the model my own main session is meant to run. The harness defaults (Claude Code, Pi) are set separately; the file does not switch them.
 - If you are unsure of a model ID for a harness, read the file with `seat-models get <seat>` rather than your memory.
+- Whoever sets up a new agent gives it a list of real situations on the same day. `agent-cases --help` has the three steps.
 
 ## Bar table
 
