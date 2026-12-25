@@ -1910,8 +1910,6 @@ def _plain_help_or_version(walk, cmd):
         return _only_help_or_version(words[1:], ("help",))
     if name in ("pytest", "py.test", "vitest"):
         return _only_help_or_version(words[1:], ("help", "version"))
-    if name in ("npx", "bunx", "pnpx") and len(words) == 3 and _base(words[1]) == "vitest":
-        return _only_help_or_version(words[2:], ("help", "version"))
     if name.startswith("python"):
         if len(words) == 3 and _base(words[1]) in ("ci-par.py", "ci-par"):
             return _only_help_or_version(words[2:], ("help",))

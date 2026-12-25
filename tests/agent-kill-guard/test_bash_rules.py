@@ -1663,8 +1663,6 @@ class HeavyOutsideThePod(unittest.TestCase):
             "pytest --version",
             "vitest --help",
             "vitest --version",
-            "npx vitest --help",
-            "npx vitest --version",
         )
         for text in allowed:
             with self.subTest(allowed=text):
@@ -1682,6 +1680,10 @@ class HeavyOutsideThePod(unittest.TestCase):
             ("bash -n scripts/ci-linux.sh", "ci-linux.sh"),
             ("sh -n scripts/ci-linux.sh", "ci-linux.sh"),
             ("vitest run -v", "vitest"),
+            ("npx vitest --help", "npx vitest"),
+            ("npx vitest --version", "npx vitest"),
+            ("bunx vitest --help", "bunx vitest"),
+            ("pnpx vitest --help", "pnpx vitest"),
             ("npx vitest run -v", "npx vitest"),
             ("npx vitest --help=false", "npx vitest"),
             ("npx vitest --version=false", "npx vitest"),
