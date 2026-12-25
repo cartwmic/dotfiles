@@ -153,12 +153,14 @@ def tally(f, logs, rails, name, w):
 
 def in_work(f, this, before, now):
     """-> (a sentence for the Coordinator, who decides, and the two counts if plane-item may finish it). It may when it was given out and its case was named at least a week ago, and
-    it happened less often this week than in the week before it was given out, or not at all. A week before that was not measured cannot forbid it."""
+    it happened less often this week than in the week before it was given out, or not at all."""
     name = "“%s” (%s)" % (f.title, f.key)
+    if f.bad is None:
+        return name + " is in work, and its item could not be read.", None
     if not f.given or f.done and f.given < f.done:
         return name + " is in work, and no “Given to:” line says since when.", None
     n, was = this["value"], before["value"]
-    free = f.case and n is not None and now - max(f.given, f.case) >= pw.WEEK and (n == 0 or was is None or n < was)
+    free = f.case and n is not None and now - max(f.given, f.case) >= pw.WEEK and (n == 0 or was is not None and n < was)
     said = "%s was given out on %s: %s in the week before, %s this week. %s." % (
         name, pw.day(f.given), *("not measured" if x is None else times(x) for x in (was, n)), "It can be finished" if free else "It cannot be finished yet" + ("" if f.case else ": it has no case"))
     return said, [was, n] if free else None

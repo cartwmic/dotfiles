@@ -167,9 +167,15 @@ class BoardTest(unittest.TestCase):
         self.assertIn("no “Given to:” line", self.work(*old, before=(41, 42, 43), this=(1,))[0], "in work again, and nobody has it yet")
         self.assertEqual(self.work(*old, (8, "Given to: b"), before=(9, 10, 11), this=(1,))[1], [3, 1], "the old case still stands")
 
-    def test_a_count_that_began_with_the_repair_can_be_finished_by_judgment(self):
-        b = board([item("mine", (20, "Counted by: guard q\nGiven to: a\nHas a case: x"), group="started")], guard=refusals("q", 9, 1))
-        self.assertEqual((b["todo"], b["fell"]), (["“mine” (WORK-9) was given out on 26 Oct: not measured in the week before, once this week. It can be finished."], {"WORK-9": [None, 1]}))
+    def test_a_count_that_began_with_the_repair_is_no_drop_until_a_new_line_gives_it_a_week(self):
+        def fell(*more, this=(1,)):
+            b = board([item("mine", (30, "Counted by: guard q\nGiven to: a\nHas a case: x"), *more, group="started")], guard=refusals("q", 29, 13, 14, *this))
+            return b["fell"], b["todo"][0]
+        self.assertEqual(fell()[0], {})
+        self.assertIn("not measured in the week before, once this week. It cannot be finished yet", fell()[1])
+        self.assertEqual(fell((12, "Given to: a"))[0], {"WORK-9": [2, 1]})
+        self.assertEqual(fell(this=())[0], {"WORK-9": [None, 0]}, "it did not happen at all")
+        self.assertIn("could not be read", board([({"key": "WORK-9", "title": "a", "group": "started"}, None)])["todo"][0])
 
     def test_one_comment_can_say_that_it_happened_several_times(self):
         self.assertEqual(shown(board([item("one comment", (1, "Counted by: seen. Harm: high\nSeen again (3): in one day"))])), [("one comment", 3, 0)])
