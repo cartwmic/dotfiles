@@ -431,6 +431,7 @@ node_tests() {
     tests/steward-checks/burn-check.test.ts \
     tests/steward-checks/burn-check-process.test.ts \
     tests/change-closeout/intent.test.ts \
+    tests/pi-trim/runtime.test.mjs \
     dot_pi/private_agent/extensions/browse-only/index.test.ts >"$iso_log" 2>&1 &
   iso_pid=$!
   node_rc=0
@@ -631,7 +632,7 @@ python3 scripts/ci-par.py \
   tests/t3-text-gate \
   tests/repo-settings-check \
   tests/decisions-scan \
-  tests/plan-record \
+  tests/words-check \
   tests/recap-proof \
   tests/role-cost \
   tests/agent-cases \
@@ -651,6 +652,7 @@ python3 scripts/ci-par.py \
   tests/seed-op-connect-token \
   tests/seat-context \
   tests/pi-settings-modify \
+  tests/pi-trim \
   tests/tmp-on-disk \
   tests/le-verify-clean \
   tests/mcp-pins \

@@ -11,7 +11,7 @@ Give each job, large or small, to one lead, who owns it from start to finish. Se
 <!-- rule coordinator-delegate tier=4 target=3 -->
 - Do no workstream work or deep reading yourself. Never wait for a lead inside a turn: send the work, say so and end the turn.
 <!-- rule coordinator-brief tier=4 target=3 -->
-- Open every brief with the seat and model on line 1, then the board item, the owner's exact words with the message they stand in, and the landing thread.
+- Open every brief with the seat and model on line 1, then the board item (whose `Said:` message pointers carry the owner's own words — never add a "his limits" section or pick which messages count), and the landing thread.
 <!-- rule coordinator-launch-leads tier=4 -->
 - Start one new lead for each job, as a top-level thread in `personal hq`, whatever repo it changes; give it two or three small items when they belong together. Send alerts, retro requests and additions to a running job to the lead or steward that has the subject. For a reading-review lead, read “Who runs it” in `~/.local/share/agent-harness/canonical/skills/reading-review/SKILL.md` first. Pi and Cursor launch their own way.
 <!-- rule coordinator-recheck tier=4 -->
@@ -25,7 +25,7 @@ Give each job, large or small, to one lead, who owns it from start to finish. Se
 <!-- rule coordinator-lead-rules tier=4 -->
 - Follow `lead.md` for inventory-before-planning, what every helper brief says, audits, sign-off, and which decision answers count.
 <!-- rule coordinator-decisions tier=4 -->
-- Decisions for Michael are cards, one decision each: the decision and your recommendation in one or two plain sentences, with a link to anything he must read. Open them with `decision-open` (on exit 1, stop and tell Main) and put the thread that asked in `replyThreadId`: the answer goes straight to it. Read answers with `decision-answer`, and recommend on an open run gate with `gate-park --recommend`, never a card; `--help` has the format. Any plan he must approve needs `planRecord`, a record that passes `plan-record check`. Bring a card to Main only if Michael must decide, together with others where possible.
+- Decisions for Michael are cards, one decision each: the decision and your recommendation in one or two plain sentences, with a link to anything he must read. Open them with `decision-open` (on exit 1, stop and tell Main), set `"item"` to the Plane board key whenever the card links a shartifacts page, and put the thread that asked in `replyThreadId`: the answer goes straight to it. Read answers with `decision-answer`, and recommend on an open run gate with `gate-park --recommend`, never a card; `--help` has the format. Bring a card to Main only if Michael must decide, together with others where possible.
 <!-- rule coordinator-owner-steps tier=4 -->
 - Open a card also for a report he must read and for a step only he can do, unless it is already asked, and say what each choice does. First check that no agent can do the step, computer use included; if a permission blocks the agent, ask for that permission.
 <!-- rule coordinator-urgent tier=4 -->

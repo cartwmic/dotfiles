@@ -1013,5 +1013,79 @@ class GateMeasures(FleetCase):
                 self.assertIn("last 24 h: unknown", bad.stdout)
 
 
+class MissingLineOnCards(unittest.TestCase):
+    def test_missing_line_renders_on_screen_one_screen_two_and_detail_without_breaking_plain_rec(self):
+        with_missing = {**card_entry("r-1", "k1: Approve the plan? Recommendation: Yes: keeps it small. Missing: Drops the off switch.",
+                                     recommendation="Yes: keeps it small."), "missing": "Drops the off switch."}
+        clean = card_entry("r-2", "k2: Merge the change? Recommendation: Yes: tests pass.", recommendation="Yes: tests pass.")
+        view = view_of(entries=[with_missing, clean])
+        lines, needs, _ = fleet_view.render(view, fleet_view.fit(view))
+        text = "\n".join(lines)
+        self.assertIn("1. Approve the plan?\n→ Yes: keeps it small.\nMissing: Drops the off switch.", text)
+        self.assertIn("2. Merge the change?\n→ Yes: tests pass.", text)
+        self.assertEqual(text.count("Missing:"), 1, "clean card renders nothing extra")
+        detail_missing = "\n".join(fleet_view.need_lines(needs[0], THEN))
+        self.assertIn("Missing: Drops the off switch.", detail_missing)
+        self.assertNotIn("Missing:", "\n".join(fleet_view.need_lines(needs[1], THEN)))
+        shot = {"needs": needs, "shown": 0, "groups": []}
+        s2 = "\n".join(fleet_view.screen_two(shot, THEN))
+        self.assertIn("Missing: Drops the off switch.", s2)
+        self.assertEqual(s2.count("Missing:"), 1)
+
+    def test_missing_line_flows_from_real_open_items_json_including_folded_card_on_gate(self):
+        open_items_script = REAL_OPEN_ITEMS
+        movers = ROOT / "dot_local/share/agent-harness/workflow_clients/gate-movers.json"
+        page = [{"label": "Plan", "url": "https://shartifacts.example.test/view/p-1"}]
+        questions = [
+            {
+                "runId": "run-miss", "name": "decision", "kind": "decision", "askedAt": "2026-12-09T18:00:00.000Z", "thread": None,
+                "request": {
+                    "title": "k1: Approve design? Recommendation: Yes: small. Missing: Drops the off switch.",
+                    "kind": "decision", "choices": ["yes", "no"], "choiceDetails": [{"value": "yes"}, {"value": "no"}],
+                    "data": {"key": "k1", "decision": "Approve design?", "recommendation": "Yes: small.", "missing": "Drops the off switch."},
+                },
+            },
+            {
+                "runId": "run-fold", "name": "decision", "kind": "decision", "askedAt": "2026-12-09T18:05:00.000Z", "thread": None,
+                "request": {
+                    "title": "k2: Approve plan? Recommendation: Yes: ready. Missing: Drops the cost log.",
+                    "kind": "decision", "choices": ["yes", "no"], "choiceDetails": [{"value": "yes"}, {"value": "no"}],
+                    "links": page,
+                    "data": {"key": "k2", "decision": "Approve plan?", "recommendation": "Yes: ready.", "missing": "Drops the cost log."},
+                },
+            },
+            {
+                "runId": "run-gate", "name": "approve-plan", "kind": "ask", "askedAt": "2026-12-09T18:00:00.000Z", "thread": None,
+                "request": {
+                    "title": "Approve plan?",
+                    "choices": ["approve", "revise"], "choiceDetails": [{"value": "approve"}, {"value": "revise"}],
+                    "links": page, "data": {"recommendation": "Yes: ready."},
+                },
+            },
+        ]
+        with tempfile.TemporaryDirectory(prefix="fv-oi-missing-") as tmp:
+            t3 = Path(tmp) / "t3"
+            t3.write_text(
+                "#!/usr/bin/env python3\nimport json, os, sys\n"
+                "if sys.argv[1:3] == ['workflow', 'questions']:\n"
+                "    print(os.environ['Q_JSON'])\n"
+                "elif sys.argv[1:3] == ['workflow', 'list']:\n"
+                "    print('[]')\n"
+                "else:\n    sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            t3.chmod(0o755)
+            env = {**os.environ, "DECISION_T3_BIN": str(t3), "Q_JSON": json.dumps(questions),
+                   "GATE_MOVERS_PATH": str(movers), "XDG_STATE_HOME": str(Path(tmp) / "state")}
+            r = subprocess.run([sys.executable, "-IB", str(open_items_script), "--json"], capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            entries = json.loads(r.stdout)
+        view = view_of(entries=entries)
+        lines, _, _ = fleet_view.render(view, fleet_view.fit(view))
+        text = "\n".join(lines)
+        self.assertIn("Approve design?\n→ Yes: small.\nMissing: Drops the off switch.", text)
+        self.assertIn("Approve plan?\n→ Yes: ready.\nMissing: Drops the cost log.", text)
+
+
 if __name__ == "__main__":
     unittest.main()
