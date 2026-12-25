@@ -431,6 +431,7 @@ node_tests() {
     tests/steward-checks/burn-check.test.ts \
     tests/steward-checks/burn-check-process.test.ts \
     tests/change-closeout/intent.test.ts \
+    tests/pi-trim/runtime.test.mjs \
     dot_pi/private_agent/extensions/browse-only/index.test.ts >"$iso_log" 2>&1 &
   iso_pid=$!
   node_rc=0

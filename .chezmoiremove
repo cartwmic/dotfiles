@@ -474,8 +474,3 @@ bin/herdr-jump
 
 # Retired 2026-12-24: twelve examples for reviewers, which live reviews no longer read. Prune once every machine has applied.
 .local/share/agent-harness/reviewer-examples.md
-{{- if eq .profile "personal" }}
-
-# Retired 2026-12-25: personal Pi automatic session-name config seed (pi-auto-session-name was personal only). Prune once every personal machine has applied.
-.pi/agent/extensions/auto-session-name.json
-{{- end }}
