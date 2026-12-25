@@ -812,6 +812,31 @@ def catch_up_lines(needs, needs_count, talk, merged, now):
     out += ["", "# Waits for the owner: %s" % needs_count]
     for need in needs:
         out += [""] + need_lines(need, now)
+    questions = talk.get("questions") or []
+    if questions:
+        out += ["", "# Direct questions from the owner not yet reacted to",
+                "Repeat each answer in full, understandable without context, leaving one out only when the owner's later words clearly react to it. If a question was about a waiting item above, put its answer with that item before the choice."]
+        grouped = []
+        for item in questions:
+            if grouped and grouped[-1]["at"] == item["at"]:
+                grouped[-1]["texts"].append(item["text"])
+            else:
+                grouped.append({"at": item["at"], "texts": [item["text"]], "answers": item["answers"], "after": item.get("after") or []})
+        seen_after = set()
+        for group_item in grouped:
+            out += ["", "Asked, %s:" % clock(group_item["at"])]
+            for text in group_item["texts"]:
+                out += [("> " + line).rstrip() for line in text.splitlines()]
+            if group_item["answers"]:
+                for ans in group_item["answers"]:
+                    out += ["", "Answered, %s:" % clock(ans["at"])] + [("> " + line).rstrip() for line in ans["text"].splitlines()]
+            else:
+                out += ["", "Not answered yet."]
+            for later in group_item["after"]:
+                key = (later["at"], later["text"])
+                if key not in seen_after:
+                    seen_after.add(key)
+                    out += ["", "Owner wrote after this, %s:" % clock(later["at"])] + [("> " + line).rstrip() for line in later["text"].splitlines()]
     out += ["", "# Said in this chat since then"]
     for message in talk["said"]:
         out += ["", "%s, %s:" % ("The owner" if message["owner"] else "You", clock(message["at"]))] + [("> " + line).rstrip() for line in message["text"].splitlines()]
@@ -1226,7 +1251,7 @@ def check_in(now, row):
 
 
 def catch_up(now, row):
-    thread, talk, talk_error = asking_thread(), {"since": None, "said": []}, None
+    thread, talk, talk_error = asking_thread(), {"since": None, "said": [], "questions": []}, None
     if thread == "cli":
         raise Failure("--catch-up reads the chat that asked: run it there (T3CODE_THREAD_ID names no thread)")
     try:
@@ -1237,6 +1262,8 @@ def catch_up(now, row):
     data = gather(now, talk["since"])
     if talk_error:
         data["errors"]["talk"] = talk_error
+    else:
+        talk = dict(talk, questions=fs.filter_answered_questions(talk.get("questions"), data["db"]["decisions_ended"]))
     merged = merged_lines(data["merged"], talk["since"] or cutoff)
     merged_text = ["Not known."] if "merged" in data["errors"] else merged or ["Nothing."]
     # What --more says afterwards is about the last day, like after every check-in.

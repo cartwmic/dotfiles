@@ -825,6 +825,76 @@ The owner, 8 December 19:59:
         self.say("19:59", "catch me up", "owner")
         self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.material())
 
+    def test_unreacted_direct_question_survives_going_to_bed_and_repeated_catchups_until_reaction(self):
+        # Exact 25 December TextFold timeline: question at 08:05:44Z, "going to bed" 5s later, answer at 08:08:08Z,
+        # morning summary at 16:01Z, first catch-up at 16:44:52Z, second catch-up at 17:30Z, long 18:17Z reply about
+        # other items (leaves TextFold standing), then auto-drop when its answer is quoted or its card is answered.
+        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z",
+                    "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=10.+TextFold%2C+which+folds+long+texts.&start=0&end=39&prefix=a&suffix=b) what it's this?", "user")
+        add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
+        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z",
+                    "TextFold is a free tool from your reading list. Advice: skip it.", "agent")
+        add_message(self.con, "thread-main", "m-160148", "assistant", "2026-12-25T16:01:48.673Z",
+                    "Good morning. TextFold needs your choice.", "agent")
+        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
+
+        first = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
+        self.assertIn("25 December 08:05", first)
+        self.assertIn("# Direct questions from the owner not yet reacted to", first)
+        self.assertIn("> “10. TextFold, which folds long texts.” what it's this?", first)
+        self.assertIn("> TextFold is a free tool from your reading list. Advice: skip it.", first)
+        unreacted = first.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
+        self.assertNotIn("Good morning. TextFold needs your choice.", unreacted)
+
+        add_message(self.con, "thread-main", "m-164521", "assistant", "2026-12-25T16:45:21.727Z",
+                    "Twelve questions need yes to all, and TextFold needs your choice.", "agent")
+        add_message(self.con, "thread-main", "m-173000", "user", "2026-12-25T17:30:00.000Z", "catch me up", "user")
+        second = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T17:30:10Z")
+        unreacted2 = second.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
+        self.assertIn("what it's this?", unreacted2)
+        self.assertIn("TextFold is a free tool from your reading list.", unreacted2)
+
+        # A long reply about other items (18:17Z) leaves TextFold standing and prints what the owner wrote after it.
+        add_message(self.con, "thread-main", "m-181707", "user", "2026-12-25T18:17:07.864Z",
+                    "[Assistant quote](t3-citation://v1/e/t/m-164521?text=Block+private+links%3F&start=0&end=20&prefix=a&suffix=b) yes block\n"
+                    "yes unless commented on above\nit has a climate button", "user")
+        add_message(self.con, "thread-main", "m-190000", "user", "2026-12-25T19:00:00.000Z", "catch me up", "user")
+        third = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T19:00:10Z")
+        unreacted3 = third.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
+        self.assertIn("what it's this?", unreacted3)
+        self.assertIn("TextFold is a free tool from your reading list.", unreacted3)
+        self.assertIn("Owner wrote after this, 25 December 18:17:", unreacted3)
+        self.assertIn("yes unless commented on above", unreacted3)
+
+        # Auto-drop 1: when a later owner message quotes that answer (m-080808), the question drops automatically.
+        add_message(self.con, "thread-main", "m-190500", "user", "2026-12-25T19:05:00.000Z",
+                    "[Assistant quote](t3-citation://v1/e/t/m-080808?text=Advice%3A+skip+it.&start=0&end=16&prefix=a&suffix=b) ok skip", "user")
+        add_message(self.con, "thread-main", "m-193000", "user", "2026-12-25T19:30:00.000Z", "catch me up", "user")
+        fourth = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T19:30:10Z")
+        self.assertNotIn("# Direct questions from the owner not yet reacted to", fourth)
+
+    def test_direct_question_auto_drops_when_its_card_is_answered(self):
+        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z",
+                    "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=10.+TextFold%2C+which+folds+long+texts.&start=0&end=39&prefix=a&suffix=b) what it's this?", "user")
+        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z",
+                    "TextFold is a free tool from your reading list. Advice: skip it.", "agent")
+        add_workflow(self.con, "run-tf", "decision", "decision textfold-20261225-1", "completed",
+                     "2026-12-25T07:00:00.000Z", ended_at="2026-12-25T18:20:00.000Z",
+                     asked={"key": "textfold-20261225-1", "decision": "Install TextFold for papers?", "recommendation": "Skip."},
+                     result={"outcome": "answered", "key": "textfold-20261225-1", "choice": "skip"})
+        add_message(self.con, "thread-main", "m-190000", "user", "2026-12-25T19:00:00.000Z", "catch me up", "user")
+        text = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T19:00:10Z")
+        self.assertNotIn("# Direct questions from the owner not yet reacted to", text)
+
+    def test_unanswered_direct_question_is_flagged_until_answered_and_reacted_to(self):
+        self.say("09:00", "Why did the pump stop?", "owner")
+        self.say("19:50", "catch me up", "owner")
+        self.say("19:52", "and keep it short", "owner")
+        text = self.material()
+        unreacted = text.split("# Direct questions from the owner not yet reacted to")[1].split("# Said in this chat")[0]
+        self.assertIn("> Why did the pump stop?", unreacted)
+        self.assertIn("Not answered yet.", unreacted)
+
     def test_every_open_question_is_there_in_full_and_its_number_can_be_answered(self):
         lines = ["1. The beds are watered at seven.", "2. The pump stops by itself."]
         self.oi["json"]["stdout"] = json.dumps(
