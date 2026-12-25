@@ -87,7 +87,7 @@ All of them run inside the 10-minute scan (`scanCandidates` in `watchdog-scan.ts
 - Missed wakes: a schedule approved and enabled on this host that shows no sign of life. A daily one is missed 40 minutes after its time when it has no `workflows.jsonl` row and T3 lists no run that
   its schedule started since then (one started by hand counts only through its row), so it is told within the hour. (With T3's list unreadable: 26 h after its last row.) An `every` one is missed 1.5 periods after its last row.
 - The Monday page: on the host of `steward-retro-mistakes-report`, also while its schedule is switched off, no page for more than 8 days. The message has the date of the last page.
-  The pages are the published runs in the report's own record (`~/.local/state/mistakes-report/runs.jsonl`), so one made by hand counts and a try-out does not. The gap is told once, and again only after a page came in between. The scan row counts it as `mistakesPageStale`.
+  The pages are the published runs in the report's own record (`~/.local/state/mistakes-report/runs.jsonl`), so one made by hand counts and a try-out does not. On a computer that has made none, the eight days start when the watchdog first looks. The gap is told once, and again only after a page came in between. The scan row counts it as `mistakesPageStale`.
 
 Measures and where they are logged: `workflows.jsonl` (every steward, link and watchdog row), `plane-sync.jsonl`, `t3-link-renew.jsonl`, and the bridge's `/var/lib/bridge/bridge.jsonl`.
 Course-change thresholds: a plane-sync source at 2 failures in a row, any missed steward wake, any forward failure or dropped #homelab reply.

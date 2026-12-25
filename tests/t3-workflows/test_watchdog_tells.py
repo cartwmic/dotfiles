@@ -327,11 +327,17 @@ same(await look(), ['healthy'], 'a page came, also when somebody made it by hand
 same(saved().mistakesPage, '', 'the memory is cleared');
 pages(page(8.1));
 same(await look(), notice(gap(8.1)), 'the next gap');
+pages(page(20), page(9));
+same(await look(), notice(gap(9)), 'a newer page that no look saw while it was fresh: a new gap');
 """)
 
     def test_only_the_host_of_the_job_is_told_also_while_it_is_switched_off(self):
         scenario("tells-page-host", PAGE + r"""
 same(await look(), ['healthy'], 'no page yet');
+const first = saved();
+fs.writeFileSync(stateFile, JSON.stringify({...first, mistakesFirst: iso(9 * DAY)}));
+same(await look(), notice(`has not come for more than 8 days: none came from this computer since ${day(9)}`), 'nine days without a first page');
+same(await look(), ['healthy'], 'told once');
 pages(page(9));
 process.env.STEWARD_HOSTNAME = 'agent-host';
 same(await look(), ['healthy'], 'another host');

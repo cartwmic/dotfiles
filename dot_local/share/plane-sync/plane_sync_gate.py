@@ -72,7 +72,7 @@ APPROVED_AT = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
 
 
 def approval(text, host=None, name=KEY):
-    """(ok, reason) for the entry: ok | disabled | host-mismatch | approval-incomplete. Raises Unreadable when the text has no such entry."""
+    """(ok, reason) for the entry: ok | host-mismatch | disabled | approval-incomplete. Raises Unreadable when the text has no such entry."""
     entry, found, inside = [], False, False
     for line in text.splitlines():
         header = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)

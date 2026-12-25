@@ -9,7 +9,7 @@
 `enabled: true`, this host is in its `hosts:` list (the hostname, or STEWARD_HOSTNAME) and it names who approved it and when (`approved_by` not empty,
 `approved_at` a YYYY-MM-DD date; the same rule as scheduleApproval in dot_t3/workflows/stewards.ts). Anything else exits 1, which systemd reads as
 "skip this run quietly" (not a failure). The outcome is one JSON line in $QMD_REFRESH_LOG_DIR/qmd-refresh-check.jsonl:
-  enabled | disabled | row-missing | unreadable | host-not-listed | approval-incomplete
+  enabled | row-missing | unreadable | host-not-listed | disabled | approval-incomplete
 (checked in that order after the file is read; this reader keeps its own contract that `hosts:` must be present, as an inline `[a, b]` list, compared case-sensitively.)
 
 `collections` runs `qmd collection list` ($QMD_BIN, default qmd), prints `collection=<name> files=<N>` for each, and appends one JSON line
