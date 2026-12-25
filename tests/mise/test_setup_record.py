@@ -6,6 +6,8 @@ to MISE_LOG_FILE. Run: python3 -m unittest discover -s tests/mise
 """
 import json
 import os
+import pty
+import select
 import shutil
 import subprocess
 import tempfile
@@ -161,10 +163,97 @@ class SetupRecordTest(unittest.TestCase):
     def test_an_unwritable_record_or_temp_folder_does_not_stop_the_setup(self):
         for extra in ({"XDG_STATE_HOME": "/dev/null/state"}, {"TMPDIR": "/dev/null/tmp"}):
             with self.subTest(extra=extra):
-                r, _ = self.run_script(**extra)
+                r, records = self.run_script(**extra)
                 self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(records, [])
                 self.assertIn("rust ready", r.stdout)
                 self.assertEqual([l for l in r.stderr.splitlines() if " INFO: " not in l], [])
+
+    def test_large_output_on_both_streams_does_not_deadlock(self):
+        rust = (
+            "i=0; while [ $i -lt 1500 ]; do i=$((i+1)); "
+            "printf 'stdout-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; "
+            "printf 'stderr-%04d-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\\n' $i >&2; "
+            "done; exit 5"
+        )
+        r, records = self.run_script(rust=rust)
+        self.assertEqual(r.returncode, 5)
+        self.assertIn("stdout-1500-", r.stdout)
+        self.assertIn("stderr-1500-", r.stderr)
+        (failed,) = [s for s in records if s["step"] == "install-rust"]
+        self.assertEqual((failed["result"], failed["status"]), ("failed", 5))
+        self.assertEqual(len(failed["last_lines"].splitlines()), 20)
+
+    def test_terminal_run_records_failed_step_and_keeps_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, scratch = root / "home", root / "scratch"
+            home.mkdir()
+            scratch.mkdir()
+            env = {
+                "HOME": str(home),
+                "PATH": "/usr/bin:/bin",
+                "TMPDIR": str(scratch),
+                "MISE_TASK_NAME": "tty-step",
+            }
+            master, slave = pty.openpty()
+            try:
+                p = subprocess.Popen(
+                    ["sh", str(REPO / "scripts/setup-step.sh"), "--task", "echo tty-out; echo tty-err >&2; exit 4"],
+                    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+                )
+            finally:
+                os.close(slave)
+            chunks = []
+            try:
+                while True:
+                    ready, _, _ = select.select([master], [], [], 10)
+                    if not ready:
+                        break
+                    try:
+                        data = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    chunks.append(data)
+            finally:
+                os.close(master)
+            rc = p.wait(timeout=15)
+            output = b"".join(chunks).decode("utf-8", errors="replace")
+            self.assertEqual(rc, 4)
+            self.assertIn("tty-out", output)
+            self.assertIn("tty-err", output)
+            log = home / ".local/state/mise-bootstrap/steps.jsonl"
+            (record,) = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual((record["step"], record["result"], record["status"]), ("tty-step", "failed", 4))
+            self.assertEqual(record["last_lines"].splitlines(), ["tty-out", "tty-err"])
+            self.assertEqual(list(scratch.iterdir()), [], "a temporary log was left behind")
+
+    def test_repeated_recorded_steps_do_not_hang(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, scratch = root / "home", root / "scratch"
+            home.mkdir()
+            scratch.mkdir()
+            env = {
+                "HOME": str(home),
+                "PATH": "/usr/bin:/bin",
+                "TMPDIR": str(scratch),
+                "MISE_TASK_NAME": "repeat-step",
+            }
+            for i in range(25):
+                r = subprocess.run(
+                    ["sh", str(REPO / "scripts/setup-step.sh"), "--task", "echo out-%d; echo err-%d >&2" % (i, i)],
+                    capture_output=True, text=True, env=env, timeout=15,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip(), "out-%d" % i)
+                self.assertEqual(r.stderr.strip(), "err-%d" % i)
+            log = home / ".local/state/mise-bootstrap/steps.jsonl"
+            records = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(len(records), 25)
+            self.assertEqual(list(scratch.iterdir()), [], "a temporary log was left behind")
 
 
 if __name__ == "__main__":
