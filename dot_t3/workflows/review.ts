@@ -268,8 +268,11 @@ workflow("review", {
   const tellFirst = (seat: Reviewer, count: number) => attempt("first-serious", "notice", async () => {
     const { threadId } = readThreadId(p.notifyThreadId);
     if (!threadId) return false;
+    const earlyRecord = readRecord(p.repo, p.pr);
+    const earlyLink = round > 1 && earlyRecord ? judgeCircles(earlyRecord, reviewers) : null;
+    const linkNote = earlyLink?.kind === "churn" ? " This looks like it is going in circles: " + earlyLink.reason + "." : "";
     const sent = await sendToThread((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), threadId, p.repo + "#" + p.pr + ": " + seat.name +
-      " found " + count + " serious so far. Read it with change settle " + p.pr + " and start the repair. The other reviewers still read " + item.head.slice(0, 9) +
+      " found " + count + " serious so far." + linkNote + " Read it with change settle " + p.pr + " and start the repair. The other reviewers still read " + item.head.slice(0, 9) +
       ". Mark nothing until the notice that the review ended.");
     if (!sent.ok) throw Error("The notice was not sent: " + sent.detail);
     return true;
@@ -344,8 +347,7 @@ workflow("review", {
   if (jobs.length && round > 1) {
     const judged = yield* attempt("circles", "circles", async () => {
       const record = readRecord(p.repo, p.pr)!;
-      if (reviewers.some(seat => !finished(record.rounds[round - 1], seat))) return "";
-      const verdict = judgeCircles(record);
+      const verdict = judgeCircles(record, reviewers);
       if (!verdict) return "";
       if (verdict.kind === "progress") {
         log("circles", "progress", start, { round, source: "none", reason: verdict.reason });

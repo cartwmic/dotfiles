@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 from agent_check.domain.models import (
+    CHURN_REPEAT_QUESTION,
     CLAIM_CHECK_RULE,
     DEFAULT_MODEL,
     INTENT_PLAN_QUESTION,
@@ -295,14 +296,9 @@ def default_routing_config() -> RoutingConfig:
         }),
         role("churn", 1, {
             "repeat": question(
-                "Read the chronological review rounds below (each line is a stopping finding with its file/location). "
-                "Does the latest round show a concrete defect from an earlier round persisting after an attempted repair, "
-                "returning in new wording or a nearby location, or being undone by a regression?",
-                "YES: At least one concrete defect from an earlier round survived repair, came back, or a fix undid earlier "
-                "progress — even if the total number of findings dropped or the wording changed.",
-                "NO: Earlier concrete defects were fixed and the latest round only reports genuinely new, distinct defects. "
-                "Touching the same file, subsystem, or general topic with a different bug does NOT count. "
-                "Multiple reviewers reporting the same bug within a single round does NOT count.",
+                CHURN_REPEAT_QUESTION.instructions,
+                CHURN_REPEAT_QUESTION.criteria_true,
+                CHURN_REPEAT_QUESTION.criteria_false,
             ),
         }),
         role("triage", 4, {

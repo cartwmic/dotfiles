@@ -643,7 +643,9 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         """The version before `agent-check quiet` went refuses a file without that role or `triage`, and then every check stops. So the file this version ships keeps them, and so does the copy it writes of a file that has them."""
         def previous_version_reads(path):
             roles = json.loads(Path(path).read_text(encoding="utf-8"))["roles"]
+            churn_ok = "churn" not in roles or {"repeat", "oscillate"} <= set(roles["churn"]["questions"])
             return (set(roles) | {"churn"} == {"stop", "churn", "quiet", "triage", "intent", "claim-check"}
+                    and churn_ok
                     and set(roles["quiet"]["questions"]) == {"done", "wait", "handoff"}
                     and set(roles["triage"]["questions"]) == {"critical", "real", "model", "checks"})
 
@@ -651,8 +653,9 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         msg.write_text("Clean reply.")
         self.assertTrue(previous_version_reads(SEED_ROUTING))
         seed = json.loads(SEED_ROUTING.read_text(encoding="utf-8"))
+        with_churn = {**seed, "roles": {**seed["roles"], "churn": routing_config_to_dict(default_routing_config())["roles"]["churn"]}}
         without = {**seed, "roles": {name: role for name, role in seed["roles"].items() if name not in ("triage", "quiet")}}
-        for what, config in (("with the roles", seed), ("without them", without), ("no file", None)):
+        for what, config, expect_prev in (("with the roles", seed, True), ("with churn", with_churn, True), ("without them", without, False), ("no file", None, False)):
             home = self.root / what
             live = home / ".config/agent-harness/system1-routing.json"
             live.parent.mkdir(parents=True)
@@ -662,7 +665,7 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
             r = self._run("stop", "--message-file", str(msg), env=env)
             self.assertEqual((r.returncode, r.stderr), (0, ""), what)
             r = self._run("prepare-rollback", env=env)
-            self.assertEqual((r.returncode, previous_version_reads(r.stdout.strip())), (0, config is seed), what)
+            self.assertEqual((r.returncode, previous_version_reads(r.stdout.strip())), (0, expect_prev), what)
 
     def test_serial_rollback_runs_both_checks_on_delegated_turns(self):
         result = self._run("prepare-rollback")

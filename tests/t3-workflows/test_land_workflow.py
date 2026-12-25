@@ -1896,8 +1896,19 @@ assert.equal(six.outcome,'reviewed','empty OpenRouter credit never blocks review
 assert.deepEqual(circles(six).map(r=>[r.outcome,r.source]),[['uncertain','model']]);
 assert(cli('circles-grade','7','2','right','Confirmed repeat via link').includes('Links: 1 alerts (1 right, 0 wrong, 0 ungraded)'));
 assert(cli('circles-grade','7','3','wrong','Distinct path').includes('Model: 1 alerts (0 right, 1 wrong, 0 ungraded)'));
+const gradeRows=log().filter(r=>r.action==='circles-grade');
+assert.deepEqual(gradeRows.map(r=>[r.stage,r.outcome,r.source,r.round]),[['result','right','links',2],['result','wrong','model',3]],'grades log under action circles-grade with explicit source');
 const counts=JSON.parse(cli('circles-counts','--json'));
 assert.deepEqual([counts.total,counts.right,counts.wrong,counts.bySource.links.right,counts.bySource.model.wrong,counts.courseChange],[2,1,1,1,1,false]);
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+cli('settle','7','6-'+first.name+'-1','fixed');
+says=name=>name===first.name?{findings:[note({key:'6-'+first.name+'-1',breaks:'Still unfixed on incomplete round.',serious:true})]}:{fault:'wrong-model'};
+change("print('abcd')\n");
+const partial=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(partial.outcome,'incomplete',JSON.stringify(partial));
+assert.deepEqual(circles(partial).map(r=>[r.outcome,r.source]),[['churn','links']],JSON.stringify(partial.trace));
+assert.match(partial.sends[0].body,/found 1 serious so far.*going in circles: reviewer linked unfixed 6-/);
+assert.match(partial.sends[1].body,/going in circles: reviewer linked unfixed 6-/);
 """)
 
     def test_a_changed_request_does_not_reset_the_comparison_and_a_lost_version_does_not_stop_it(self):
@@ -2961,7 +2972,7 @@ const mk = (rounds) => {
     if (items.unchanged) {
       rec = R.addReview(rec, i + 1, done(a, {kind: 'unchanged'}), []);
     } else {
-      rec = R.addReview(rec, i + 1, done(a, {kind: i === 0 ? 'full' : 'fixes', fits: items.fits ?? true, fitsReason: items.fits === false ? 'mismatch' : 'yes'}), items.findings ?? []);
+      rec = R.addReview(rec, i + 1, done(a, {kind: i === 0 ? 'full' : 'fixes', fits: items.fits ?? true, fitsReason: items.fitsReason ?? (items.fits === false ? 'mismatch' : 'yes')}), items.findings ?? []);
     }
     for (const [id, m] of Object.entries(items.marks ?? {})) {
       rec = R.addMark(rec, id, mark(m));
@@ -2994,12 +3005,42 @@ same(unlinkedAcrossRewrite, {
     [{where: 'price.py:1', breaks: 'Different wording.'}],
   ],
 });
+// Fit-doubt reference ("1-astra-1: ...") and personal non-serious fit doubt both trigger links without calling model.
+const fitLink = R.circles(mk([
+  {findings: [risk], marks: {'1-astra-1': 'fixed'}},
+  {findings: [], fits: false, fitsReason: '1-astra-1: still does not fit'},
+]));
+same(fitLink, {kind: 'churn', source: 'links', reason: 'reviewer linked unfixed 1-astra-1', links: ['1-astra-1']});
+const personalFitLink = R.circles(mk([
+  {findings: [risk], marks: {'1-astra-1': 'fixed'}},
+  {findings: [{key: 'fits', where: '', breaks: 'It does not fit: 1-astra-1: still broken', serious: false}]},
+]));
+same(personalFitLink, {kind: 'churn', source: 'links', reason: 'reviewer linked unfixed 1-astra-1', links: ['1-astra-1']});
+// Finding from before a clean round reset does not trigger a link alert in the new episode.
+const preReset = R.circles(mk([
+  {findings: [risk]},
+  {findings: []},
+  {findings: [{...risk, breaks: 'Fresh bug.'}], marks: {'1-astra-1': 'fixed'}},
+  {findings: [{...risk, key: '1-astra-1', breaks: 'Old ref.'}]},
+]));
+same(preReset?.kind, 'check-model');
+// Incomplete round (reviewer b never finished) does not reset the cycle, and a link from reviewer a alerts even while b is missing.
+let twoSeat = R.newRound(empty, at('a'));
+twoSeat = R.addReview(twoSeat, 1, done(a), []);
+twoSeat = R.addReview(twoSeat, 1, done(b), [risk]);
+twoSeat = R.addMark(twoSeat, '1-nova-1', mark('fixed'));
+twoSeat = R.newRound(twoSeat, at('b'));
+twoSeat = R.addReview(twoSeat, 2, done(a, {kind: 'fixes'}), []);
+same(R.circles(twoSeat, [a, b]), null, 'incomplete round with no link returns null instead of resetting');
+twoSeat = R.newRound(twoSeat, at('c'));
+twoSeat = R.addReview(twoSeat, 3, done(b, {kind: 'fixes'}), [{...risk, key: '1-nova-1', breaks: 'Still broken.'}]);
+same(R.circles(twoSeat, [a, b]), {kind: 'churn', source: 'links', reason: 'reviewer linked unfixed 1-nova-1', links: ['1-nova-1']}, 'incomplete round 2 did not reset cycle and linked finding alerts even before reviewer a finishes');
 """)
 
     def test_summarize_circles_alerts_counts_per_source_and_flags_course_change(self):
         self.check(r"""
 const alert = (pr, round, source) => ({action: 'review', stage: 'circles', outcome: 'churn', source, repo: 'o/r', pr, round});
-const grade = (pr, round, outcome, source) => ({action: 'review', stage: 'circles-grade', outcome, source, repo: 'o/r', pr, round});
+const grade = (pr, round, outcome, source) => ({action: 'circles-grade', stage: 'result', outcome, source, repo: 'o/r', pr, round});
 const rows = [
   alert(1, 2, 'links'), grade(1, 2, 'right', 'links'),
   alert(2, 2, 'links'), grade(2, 2, 'wrong', 'links'),
@@ -3013,8 +3054,19 @@ same([s1.graded, s1.right, s1.wrong, s1.ungraded], [4, 2, 2, 1]);
 same(s1.bySource.links, {total: 3, right: 1, wrong: 1, ungraded: 1});
 same(s1.bySource.model, {total: 2, right: 1, wrong: 1, ungraded: 0});
 same([s1.first20Wrong, s1.courseChange], [2, false]);
-const s2 = R.summarizeCirclesAlerts([...rows, alert(6, 2, 'model'), grade(6, 2, 'wrong', 'model')]);
-same([s2.first20Wrong, s2.courseChange], [3, true]);
+// Exactly 2 wrong in first 20 + 3rd wrong at position 21 stays within bar; 3rd wrong at position 20 triggers course change.
+const at21 = [];
+for (let i = 1; i <= 21; i++) {
+  at21.push(alert(i, 2, i % 2 ? 'links' : 'model'));
+  at21.push(grade(i, 2, i === 1 || i === 2 || i === 21 ? 'wrong' : 'right', i % 2 ? 'links' : 'model'));
+}
+same([R.summarizeCirclesAlerts(at21).first20Wrong, R.summarizeCirclesAlerts(at21).courseChange], [2, false]);
+const at20 = [];
+for (let i = 1; i <= 20; i++) {
+  at20.push(alert(i, 2, i % 2 ? 'links' : 'model'));
+  at20.push(grade(i, 2, i === 1 || i === 2 || i === 20 ? 'wrong' : 'right', i % 2 ? 'links' : 'model'));
+}
+same([R.summarizeCirclesAlerts(at20).first20Wrong, R.summarizeCirclesAlerts(at20).courseChange], [3, true]);
 """)
 
     def test_a_small_finding_stops_nothing_and_an_unknown_one_is_serious(self):

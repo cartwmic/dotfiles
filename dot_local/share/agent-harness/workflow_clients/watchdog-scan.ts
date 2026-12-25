@@ -1121,7 +1121,7 @@ function leadMarks(v: unknown): Record<string, LeadMark> {
 // ends without a notice, the lead is reminded then.
 const WILL_WAKE_SQL = (nowIso: string, helperSince: string) => `(json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL
   OR COALESCE(json_extract(t.payload_json,'$.snoozedUntil') > ${sqlQuote(nowIso)}, 0)
-  OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL})
+  OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL} AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL))
   OR EXISTS (SELECT 1 FROM json_each(t.payload_json,'$.pullRequests') pr WHERE json_type(pr.value,'$.watch') = 'object' AND COALESCE(json_extract(pr.value,'$.snapshot.state'),'open') = 'open')
   OR EXISTS (SELECT 1 FROM scheduled_tasks s WHERE s.thread_id = t.thread_id AND s.enabled = 1)
   OR EXISTS (SELECT 1 FROM workflow_runs w WHERE w.ended_at IS NULL AND t.thread_id IN (json_extract(w.input_json,'$.replyThreadId'), json_extract(w.input_json,'$.notifyThreadId')))
@@ -1451,22 +1451,27 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
 
   try {
     const log = path.join(path.dirname(LOG_PATH), "../coordinator/actions.jsonl");
+    const circlesRetainCutoff = now - 7 * DAY_MS;
     for (const [prKey, saved] of Object.entries(alerted.circles)) {
-      if (!(Number(saved) >= now - 7 * DAY_MS)) delete alerted.circles[prKey];
+      if (!(Number(saved) >= circlesRetainCutoff)) delete alerted.circles[prKey];
     }
     const latest = new Map<string, { outcome: string; at: number; line: string; cleared: boolean }>();
     for (const row of fs.existsSync(log) ? readJsonlRows(log, ACTION_LOG_TAIL_BYTES) : []) {
       const at = Date.parse(String(row.ts));
-      if (row.action !== "review" || row.stage !== "circles" || !(at >= cutoff)) continue;
+      if (row.action !== "review" || row.stage !== "circles" || !(at >= circlesRetainCutoff)) continue;
       if (row.outcome !== "churn" && row.outcome !== "progress") continue;
       const prKey = `${row.repo}#${row.pr}`;
       const prev = latest.get(prKey);
       const alertedAt = Number(alerted.circles[prKey]);
-      const cleared = (prev?.cleared ?? false) || (row.outcome === "progress" && Number.isFinite(alertedAt) && at > alertedAt);
-      const sourceTag = row.source === "links" || row.source === "model" ? ` (${row.source})` : "";
-      latest.set(prKey, row.outcome === "progress"
-        ? { outcome: "progress", at, line: "", cleared }
-        : { outcome: "churn", at, line: `going in circles${sourceTag}: ${prKey}, review round ${row.round}: ${row.reason}`, cleared });
+      if (row.outcome === "progress") {
+        if (Number.isFinite(alertedAt) && at <= alertedAt) continue;
+        const cleared = (prev?.cleared ?? false) || Number.isFinite(alertedAt);
+        latest.set(prKey, { outcome: "progress", at, line: "", cleared });
+      } else if (at >= cutoff) {
+        const cleared = prev?.cleared ?? false;
+        const sourceTag = row.source === "links" || row.source === "model" ? ` (${row.source})` : "";
+        latest.set(prKey, { outcome: "churn", at, line: `going in circles${sourceTag}: ${prKey}, review round ${row.round}: ${row.reason}`, cleared });
+      }
     }
     for (const [prKey, state] of latest) {
       if (state.outcome === "progress") {

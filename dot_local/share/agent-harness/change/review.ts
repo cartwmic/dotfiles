@@ -321,32 +321,45 @@ export type CirclesDecision =
   | { kind: "churn"; source: "links"; reason: string; links: string[] }
   | { kind: "check-model"; rounds: CirclesFinding[][] };
 
-export function circles(record: ReviewRecord): CirclesDecision | null {
-  const readRounds: { round: number; findings: Finding[] }[] = [];
+export function circles(record: ReviewRecord, reviewers?: Seat[]): CirclesDecision | null {
+  const isComplete = (round: Round): boolean =>
+    reviewers?.length
+      ? reviewers.every(seat => !!finished(round, seat))
+      : round.reviewers.length > 0 && round.reviewers.every(r => !r.skipped.length);
+  const readRounds: { round: number; complete: boolean; findings: Finding[] }[] = [];
   record.rounds.forEach((round, i) => {
     if (!round.reviewers.some(({ kind }) => kind !== "unchanged")) return;
     const number = i + 1;
     readRounds.push({
       round: number,
+      complete: isComplete(round),
       findings: record.findings.filter(f => f.round === number && needsAnswer(f, record.marks[f.id])),
     });
   });
   if (readRounds.length < 2) return null;
-  if (!readRounds.at(-1)!.findings.length) return { kind: "progress", reason: "no stopping findings" };
-  const lastZero = readRounds.findLastIndex(r => r.findings.length === 0);
-  const episode = lastZero >= 0 ? readRounds.slice(lastZero + 1) : readRounds;
-  if (episode.length < 2) return { kind: "progress", reason: "first failing round after a clean round" };
+  const lastClean = readRounds.findLastIndex(r => r.complete && r.findings.length === 0);
+  const latest = readRounds.at(-1)!;
+  if (lastClean === readRounds.length - 1) return { kind: "progress", reason: "no stopping findings" };
+  const episode = lastClean >= 0 ? readRounds.slice(lastClean + 1) : readRounds;
+  const episodeStart = episode[0]!.round;
 
-  const latest = episode.at(-1)!;
-  const byId = new Map(record.findings.map(f => [f.id, f]));
-  const linked = latest.findings.filter(f => {
-    if (!f.serious || f.already) return false;
-    const parent = byId.get(f.key);
-    const mark = record.marks[f.key];
-    return !!parent && parent.round < f.round && mark?.mark === "fixed" && mark.round < f.round;
-  });
-  if (linked.length) {
-    const links = [...new Set(linked.map(f => f.key))];
+  const priorFixed = episode
+    .slice(0, -1)
+    .flatMap(r => r.findings)
+    .filter(parent => {
+      const mark = record.marks[parent.id];
+      return parent.round >= episodeStart && parent.round < latest.round && mark?.mark === "fixed" && mark.round < latest.round;
+    });
+  const linkedIds: string[] = [];
+  for (const f of latest.findings) {
+    for (const parent of priorFixed) {
+      const direct = f.key === parent.id;
+      const fitRef = f.key === "fits" && (" " + f.breaks).includes(" " + parent.id + ":");
+      if (direct || fitRef) linkedIds.push(parent.id);
+    }
+  }
+  if (linkedIds.length) {
+    const links = [...new Set(linkedIds)];
     return {
       kind: "churn",
       source: "links",
@@ -354,9 +367,12 @@ export function circles(record: ReviewRecord): CirclesDecision | null {
       links,
     };
   }
+  if (!latest.complete) return null;
+  const failingEpisode = episode.filter(r => r.findings.length > 0);
+  if (failingEpisode.length < 2) return { kind: "progress", reason: "first failing round after a clean round" };
   return {
     kind: "check-model",
-    rounds: episode.map(r => r.findings.map(({ where, breaks }) => ({ where, breaks }))),
+    rounds: failingEpisode.map(r => r.findings.map(({ where, breaks }) => ({ where, breaks }))),
   };
 }
 
@@ -377,20 +393,22 @@ export function summarizeCirclesAlerts(rows: Record<string, unknown>[]): Circles
   let order = 0;
   const normSource = (v: unknown): "links" | "model" | "unknown" => (v === "links" || v === "model" ? v : "unknown");
   for (const row of rows) {
-    if (row.action !== "review") continue;
+    const isAlert = row.action === "review" && row.stage === "circles" && row.outcome === "churn";
+    const isGrade = row.action === "circles-grade" && (row.outcome === "right" || row.outcome === "wrong");
+    if (!isAlert && !isGrade) continue;
     const repo = typeof row.repo === "string" ? row.repo : "";
     const pr = typeof row.pr === "number" ? row.pr : Number.NaN;
     const round = typeof row.round === "number" ? row.round : Number.NaN;
     if (!repo || !Number.isInteger(pr) || !Number.isInteger(round)) continue;
     const key = `${repo}#${pr}@${round}`;
-    if (row.stage === "circles" && row.outcome === "churn") {
+    if (isAlert) {
       const existing = alerts.get(key);
       alerts.set(key, { source: normSource(row.source), grade: existing?.grade, gradeOrder: existing?.gradeOrder });
-    } else if (row.stage === "circles-grade" && (row.outcome === "right" || row.outcome === "wrong")) {
+    } else {
       const existing = alerts.get(key);
       const source = existing ? existing.source : normSource(row.source);
       const gradeOrder = existing?.gradeOrder ?? ++order;
-      alerts.set(key, { source, grade: row.outcome, gradeOrder });
+      alerts.set(key, { source, grade: row.outcome as "right" | "wrong", gradeOrder });
     }
   }
   const empty = (): CirclesSourceCounts => ({ total: 0, right: 0, wrong: 0, ungraded: 0 });

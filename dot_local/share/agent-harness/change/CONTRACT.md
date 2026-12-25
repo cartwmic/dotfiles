@@ -331,21 +331,24 @@ merge git makes by itself. After a conflict, or when git cannot make the merge
 for another reason, those reviewers read the PR's whole diff again, even when
 nothing is left of it. A hand edit in a clean merge counts as a change.
 
-Once every reviewer finished a later round, `circles` in `change/review.ts` checks
-stopping findings (`needsAnswer`: serious faults not already so before, doubts about fit,
-and owner-card findings) across all read rounds since the last clean (0-stopping-finding)
-round (rewriting the request does not reset the cycle). First, pure code checks whether any
-serious non-preexisting finding in the latest round links by `key` to an earlier finding
-marked `fixed` before that round; if so, it alerts immediately with `source: "links"` and
-makes zero model calls. Only when links find nothing across two or more consecutive failing
-rounds does the workflow invoke `agent-check churn` with the full secret-scrubbed stopping
-findings of the episode (`source: "model"`). When OpenRouter credit is empty or the model
-cannot answer, `review` logs `outcome: "uncertain"` and keeps going; links continue working
+After a later round, `circles` in `change/review.ts` checks stopping findings
+(`needsAnswer`: serious faults not already so before, doubts about fit, and owner-card
+findings) across all read rounds since the last complete clean (0-stopping-finding)
+round (rewriting the request does not reset the cycle, and an incomplete round never
+resets it). First, pure code checks whether any stopping finding in the latest round
+links by `key` (or by `<id>:` in a `fits` doubt reason) to an earlier finding in the
+current episode marked `fixed` before that round; if so, it alerts immediately with
+`source: "links"` and makes zero model calls (including in early notices and even if
+another reviewer failed to finish). Only when every configured reviewer finished the
+round and links found nothing across two or more consecutive failing rounds does the
+workflow invoke `agent-check churn` with the full secret-scrubbed stopping findings of
+the episode (`source: "model"`). When OpenRouter credit is empty or the model cannot
+answer, `review` logs `outcome: "uncertain"` and keeps going; links continue working
 alone and nothing blocks a review or a merge. The watchdog flags each PR once per stall
-episode until a later round logs `progress`. Operators mark alerts `right` or `wrong` with
-`change circles-grade <pr> <round> right|wrong "<reason>"` and inspect per-source counts
-(`links` vs `model`, plus the `> 2` wrong in first 20 course-change check) with
-`change circles-counts`.
+episode until a later round logs `progress` (even if a scan was missed). Operators mark
+alerts `right` or `wrong` with `change circles-grade <pr> <round> right|wrong "<reason>"`
+(logged under `action: "circles-grade"`) and inspect per-source counts (`links` vs
+`model`, plus the `> 2` wrong in first 20 course-change check) with `change circles-counts`.
 
 The review is complete when the last round is for the PR's head and its
 approved text, every configured reviewer finished it, every finding that is not

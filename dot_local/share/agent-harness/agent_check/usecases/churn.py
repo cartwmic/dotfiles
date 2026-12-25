@@ -4,7 +4,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
-from agent_check.domain.models import OverLimitError, QuestionSpec
+from agent_check.domain.models import (
+    CHURN_REPEAT_QUESTION,
+    LEGACY_CHURN_REPEAT_INSTRUCTIONS,
+    OverLimitError,
+    QuestionSpec,
+)
 from agent_check.domain.routing import RoleRoute, score_is_positive
 from agent_check.usecases.engine import (
     BatchUsage,
@@ -14,23 +19,7 @@ from agent_check.usecases.engine import (
     scrub_secrets,
 )
 
-REPEAT_QUESTION = QuestionSpec(
-    id="repeat",
-    instructions=(
-        "Read the chronological review rounds below (each line is a stopping finding with its file/location). "
-        "Does the latest round show a concrete defect from an earlier round persisting after an attempted repair, "
-        "returning in new wording or a nearby location, or being undone by a regression?"
-    ),
-    criteria_true=(
-        "YES: At least one concrete defect from an earlier round survived repair, came back, or a fix undid earlier "
-        "progress — even if the total number of findings dropped or the wording changed."
-    ),
-    criteria_false=(
-        "NO: Earlier concrete defects were fixed and the latest round only reports genuinely new, distinct defects. "
-        "Touching the same file, subsystem, or general topic with a different bug does NOT count. "
-        "Multiple reviewers reporting the same bug within a single round does NOT count."
-    ),
-)
+REPEAT_QUESTION = CHURN_REPEAT_QUESTION
 
 WHOLE_EXAMPLES_BLOCK = """WORKED EXAMPLES FROM REAL REVIEWS:
 
@@ -164,8 +153,10 @@ def run_churn(
     try:
         classifier = get_classifier()
         text = format_churn_text(rounds)
-        scores = ask_specs(classifier, model, [REPEAT_QUESTION], text, usage)
-        score = scores[REPEAT_QUESTION.id]
+        routed = route.question_spec("repeat")
+        question = CHURN_REPEAT_QUESTION if routed.instructions == LEGACY_CHURN_REPEAT_INSTRUCTIONS else routed
+        scores = ask_specs(classifier, model, [question], text, usage)
+        score = scores[question.id]
         if score_is_positive(score, route):
             outcome = "churn"
             result = ChurnResult(

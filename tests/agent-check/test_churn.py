@@ -154,7 +154,7 @@ class ChurnCli(unittest.TestCase):
             "t_low": 0.5,
             "t_high": 0.5,
             "questions": {
-                "repeat": {"instructions": "Old vague prompt?", "criteria": {"true": "yes", "false": "no"}},
+                "repeat": {"instructions": "Do the findings of the CURRENT round substantially repeat the findings of an earlier round?", "criteria": {"true": "yes", "false": "no"}},
                 "oscillate": {"instructions": "Old diff prompt?", "criteria": {"true": "yes", "false": "no"}},
                 "fewer": {"instructions": "Old fewer prompt?", "criteria": {"true": "yes", "false": "no"}},
             },
@@ -166,6 +166,19 @@ class ChurnCli(unittest.TestCase):
         req = ModelServer.bodies[-1]
         self.assertEqual(list(req["questions"].keys()), ["repeat"])
         self.assertEqual(req["questions"]["repeat"]["instructions"], churn.REPEAT_QUESTION.instructions)
+
+        raw["roles"]["churn"]["questions"]["repeat"]["instructions"] = "Custom tuned repeat question?"
+        self.routing.write_text(json.dumps(raw))
+        self.judge([finding("Bug A")], [finding("Bug A again")])
+        self.assertEqual(ModelServer.bodies[-1]["questions"]["repeat"]["instructions"], "Custom tuned repeat question?")
+
+    def test_prepare_rollback_writes_oscillate_for_previous_version_compatibility(self):
+        done = inproc.run(CLI, "prepare-rollback", "--routing-file", str(self.routing), env=self.env, timeout=30, isolated=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        rolled = json.loads(Path(done.stdout.strip()).read_text())
+        self.assertEqual(rolled["roles"]["churn"]["batch_limit"], 1)
+        self.assertEqual(set(rolled["roles"]["churn"]["questions"]), {"repeat", "oscillate"})
+        self.assertTrue(rolled["roles"]["churn"]["questions"]["oscillate"]["instructions"].strip())
 
     def test_bad_input_and_disabled_role_exit_2_without_echoing_stdin(self):
         for stdin in ["private text", "[]", json.dumps({"rounds": [[finding("only one")]]})]:
