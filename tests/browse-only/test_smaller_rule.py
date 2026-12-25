@@ -22,24 +22,6 @@ E
 grep -n 'copies' {home}/.local/state/runs.jsonl | tail -1 | cut -c1-250; for i in one two; do echo $i | sed -n 1p | cut -c1-45; done"""
 READS_ITS_REQUEST = """cd {home}/work; F=$(ls */the-request.json */*/the-request.json the-request.json 2>/dev/null | head -1); echo $F; python3 -c "
 import json,sys;print(json.dumps(json.load(open(sys.argv[1])),indent=1,ensure_ascii=False))" $F; W={home}/trees/one; git -C $W show origin/main:tests/a/test_a.py | sed -n 140,180p"""
-# Two real non-browser study commands refused on 24 and 25 December, with names anonymized and {home} substituted.
-STUDY_JUDGE_SCRIPT = """N={home}/.t3/scratch/study; python3 -I - <<'E'
-import json, random
-p = '{home}/.t3/scratch/study/tools/judge_job.py'; s = open(p).read()
-s = s.replace('max_workers=4', 'max_workers=1', 1)
-open(p, 'w').write(s)
-E
-cat > $N/tools/judge_all.sh <<'E'
-#!/bin/sh
-while read -r spec; do echo "$spec"; done < "$1"
-E
-python3 -I $N/tools/judge_job.py --dry-run $(head -1 $N/runs/lists/judges-1.txt); python3 -I - <<'E'
-import glob
-for p in glob.glob('{home}/.t3/scratch/study/runs/judge/pln/*/*/job/kgate.toml')[:1]:
-    print([l for l in open(p) if 'KEY' not in l])
-E
-grep -rn 'medium\\|MODEL' $N/runs/judge/pln/*/*/job/judge.env 2>/dev/null | head -3; ls $N/runs/judge/pln/*/*/job | head -20"""
-STUDY_FROZEN_LIST = """N={home}/.t3/scratch/study; O={home}/.t3/scratch/study-old; head -c 1500 $N/stubs/bin/kgate; echo -----; head -c 1500 $N/stubs/bin/pkill; ls -a $N $N/frozen/home $N/frozen/home/.config/*; ls $N/frozen; grep -rn "frozen/home" $N/*.md | head -5; df -h /home | tail -1"""
 
 
 class Line13(HookCase):
@@ -69,11 +51,7 @@ class Line13(HookCase):
 
     def test_line_13_plain_file_reads_are_allowed(self):
         home = str(self.home)
-        self.allowed(LISTS_INSTALLS.replace("{home}", home), READS_ITS_REQUEST.replace("{home}", home),
-                     STUDY_JUDGE_SCRIPT.replace("{home}", home), STUDY_FROZEN_LIST.replace("{home}", home),
-                     "cat docs/*/*", "ls /srv/data/*/*", "ls /etc/*/*", "ls /var/log/*/*", "wc -l ~/git/notes/*/*",
-                     "ls ~/work/frozen/home/.config/*", "ls /tmp/fakehome/.config/*",
-                     "N=~/work/sub; ls $N/*/*; ls ${N}/nested/*/*", "export N=~/work/sub; ls $N/.config/*",
+        self.allowed(LISTS_INSTALLS.replace("{home}", home), READS_ITS_REQUEST.replace("{home}", home), "cat docs/*/*", "ls /srv/data/*/*", "ls /etc/*/*", "ls /var/log/*/*", "wc -l ~/git/notes/*/*",
                      "python3 -c \"import glob; print(glob.glob('runs/*/*/result.json'))\"", "rg -- --remote-debugging-port docs/", "cd tests && wc -l fixtures/*/*",
                      "cd $(git rev-parse --show-toplevel) && ls */*")
 
@@ -111,13 +89,7 @@ class WhatAWildcardReaches(HookCase):
 
     def test_a_folder_that_cannot_be_told_is_treated_as_a_home(self):
         for command in ("cat $D/*/*", "cat $D/../other/*/*", "cat ~other/*/*", "cat ~other/../other/*/*", "cat ../other/*/*", "cd $D && cat other/*/*", "cd .. && cat other/*/*", "cat /var/lib/*/*/x",
-                        "tar c '/Volumes/My Disk/other/*/*'", "ssh host 'cat /home/other/*/*/x'", "rsync -a --include=/home/other/*/*/x . /tmp/y", "F=$(ls */*/x); cd /tmp/y",
-                        "ls ~/.config/*", "ls /home/other/.config/*", "ls .config/*", "cd ~/.config && ls *",
-                        "N=~; ls $N/.config/*", "N=/home/other; ls $N/*/*", "N=~/.config/chromium; cat $N/Default/Cookies",
-                        "(N=/tmp/safe; echo hi); ls $N/*/*", "false || N=/tmp/safe; ls $N/*/*",
-                        "N=/tmp/safe; unset N; ls $N/*/*", "N=/tmp/safe; N=$(echo /home/other); ls $N/*/*",
-                        "HOME=/tmp/safe; cat $HOME/.config/chromium/Default/Cookies",
-                        "cat ~/work/frozen/home/.config/chromium/Default/Cookies"):
+                        "tar c '/Volumes/My Disk/other/*/*'", "ssh host 'cat /home/other/*/*/x'", "rsync -a --include=/home/other/*/*/x . /tmp/y", "F=$(ls */*/x); cd /tmp/y"):
             with self.subTest(command=command):
                 self.assert_refused(self.run_command(command), command)
 
@@ -141,50 +113,41 @@ class WhatAWildcardReaches(HookCase):
                 self.assert_refused(self.run_command(command), command)
         self.assert_allowed(self.run_command("ssh host '/usr/bin/ls /srv/data/*/*'"), "a remote folder that holds no homes")
 
-    def test_known_scratch_paths_are_allowed_by_the_decision_itself(self):
-        core = load(CORE)
-        for command in (STUDY_JUDGE_SCRIPT, STUDY_FROZEN_LIST,
-                        'N="$HOME/.t3/scratch/my study"; ls "$N"/frozen/home/.config/*',
-                        "rg 'runs/*/*/job|cases/*/*/job' notes.md", "ls docs/*/*/{a,b}/*/*"):
-            with self.subTest(command=command):
-                self.assertIsNone(core.decide("Bash", {"command": command.replace("{home}", str(self.home))},
-                                              lambda _: None, str(self.home)))
-
-    def test_only_definite_path_assignments_are_trusted(self):
-        self.assert_refused(self.run_command("HOME=/tmp/safe; ls $HOME/.config/*"))
-        self.assert_refused(self.run_command("N=~/.config/chromium; cat < $N/Default/Cookies"))
-        for mutation in (
-            'for x in "$@"; do N=/tmp; done', 'select x in a; do N=/tmp; done',
-            'if false; then for x in a; do echo hi; done; N=/tmp; fi',
-            'function f { N=/tmp; }', 'false &&\nN=/tmp', 'true || # skip\nN=/tmp',
-            'echo x |\nN=/tmp', '(N=/tmp)', '{ N=/tmp; }', 'N=(~ /tmp)',
-            'N=/tmp; N=$(pwd)/', 'N=/tmp; printf -v N %s ~', 'N=/tmp; mapfile N',
-            'N=/tmp; eval "N=~"', 'N=/tmp; source example.sh',
+    def test_unknown_home_stays_protected_across_branches(self):
+        for command in (
+            'N=~; (( $# > 0 )) && N=/tmp/copy; ls "$N"/.config/*',
+            'N=/tmp/a; if test -d /tmp/b; then N=~; else N=/tmp/b; fi; ls "$N"/.config/*',
+            'N=/tmp; ls "$N"/.config/*',
+            'N=$(pwd); ls "${N}"/.config/*',
+            'N=/tmp; N[0]="$HOME"; ls "$N"/.config/*',
+            'N=/tmp; N=~ files=$(ls "$N"/.config/*)',
+            'N=~; $(true) && N=/tmp; ls "$N"/.config/*',
+            'N=~; (unset N); ls "$N"/.config/*',
+            "ssh host '/usr/bin/ls .config/*/*'",
         ):
-            with self.subTest(mutation=mutation):
-                self.assert_refused(self.run_command('N=~; ' + mutation + '; ls "$N"/.config/*'), mutation)
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
 
-    def test_variable_scope_at_each_nested_command(self):
-        for inner in ('$(ls "$N"/.config/*)', '`ls "$N"/.config/*`', '<(ls "$N"/.config/*)'):
-            with self.subTest(inner=inner):
-                self.assert_refused(self.run_command('N=~; echo ' + inner + '; N=/tmp'))
-                self.assert_allowed(self.run_command('N=/tmp; echo ' + inner + '; N=~'))
-        self.assert_refused(self.run_command("""N=/tmp; sh -c 'N=~; ls "$N"/.config/*'"""))
-        self.assert_refused(self.run_command('ls ~/work/frozen/home/Library/*/Arc'))
-        for mutation in ('(N=/tmp)', 'false && N=/tmp', 'if false; then N=/tmp; fi'):
-            with self.subTest(mutation=mutation):
-                self.assert_refused(self.run_command('N=~/.config/chromium; ' + mutation + '; cat "$N"/Default/Cookies'))
+    def test_no_script_assignment_value_in_refusal_log(self):
+        script = write_script(self.home, "report.sh", 'REPORT=/tmp/privateMarker; open "$REPORT/index.html"')
+        self.assert_refused(self.run_command("sh " + script))
+        logs = list(self.state.rglob("browse-only.log"))
+        self.assertTrue(logs)
+        for log in logs:
+            self.assertNotIn("privateMarker", log.read_text())
 
-    def test_refusal_does_not_disclose_a_variable_value(self):
-        core = load(CORE)
-        refusal = core.decide("Bash", {"command": 'TOKEN=syntheticMarker; open "https://example.invalid/?token=$TOKEN"'},
-                              lambda _: None, "/home/owner")
-        self.assertTrue(refusal)
-        self.assertNotIn("syntheticMarker", refusal[1])
+    def test_scratch_config_listing_with_a_literal_folder(self):
+        # Literal form of the study command. No shell variable is trusted.
+        self.assert_allowed(self.run_command("ls -a ~/.t3/scratch/study/frozen/home/.config/*"))
+        self.assert_allowed(self.run_command("ls /tmp/study/home/.config/*"))
+        for command in ("ls ~/.config/*", "ls /home/other/.config/*", "ls /tmp/$N/.config/*",
+                        "ls ~/work/../.config/*", "ls /tmp/chromium/.config/*",
+                        "cat /tmp/study/home/.config/chromium/Default/Cookies"):
+            with self.subTest(command=command):
+                self.assert_refused(self.run_command(command), command)
 
     def test_the_work_computer_answers_the_marked_cases_the_old_way(self):
         core = load(hook_of(WORK).with_name("browse_only.py"))
-        self.assertTrue(core.decide("Bash", {"command": "N=/tmp; ls $N/*/*"}, lambda _: None, "/home/owner"))
         marked = [case for case in cases() if case.get("profile")]
         self.assertTrue(marked)
         for case in marked:

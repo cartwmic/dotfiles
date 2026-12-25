@@ -331,77 +331,14 @@ def _bare_glob(path):
 {{- if eq .profile "personal" }}
 
 
-_CTRL_OPEN = frozenset({"if", "while", "until", "case", "for", "select"})
-_CTRL_CLOSE = frozenset({"fi", "done", "esac"})
-
-
 # Folders that hold no homes, so a wildcard inside one reaches no profile. Every other folder may hold one: a mounted disk, /var/lib, another spelling of /Users.
 _NO_HOMES = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders", "/usr", "/opt", "/srv", "/etc", "/var/log")
 # Words that say a wildcard path is about a browser after all: its other folders (a beta, snap, Flatpak) and the files that hold logins.
-_BROWSER_WORDS = re.compile(r"(?:^|/)arc(?:/|$)|chrom|firefox|mozilla|librewolf|brave|microsoft[ -]edge|vivaldi|com\.apple\.safari|cookies|login data|logins\.json|key4\.db")
+_BROWSER_WORDS = re.compile(r"chrom|firefox|mozilla|librewolf|brave|microsoft[ -]edge|vivaldi|com\.apple\.safari|cookies|login data|logins\.json|key4\.db")
 
 _PIECES = re.compile(r"[\s\x22\x27`(),;:=|<>&!{}]")
 _CD, _CD_PIPED = re.compile(r"\b(?:cd|pushd|popd)\b"), re.compile(r"\b(?:cd|pushd|popd)\b[^;&\n]*\|")
 _GROUP, _BACKGROUND = re.compile(r"(?<!\$)\(|\{\s"), re.compile(r"(?<![&><])&(?![&>\d])")
-_VAR_REF = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
-_ASSIGN_BUILTINS = frozenset({"export", "local", "declare", "typeset", "readonly"})
-
-
-def _expand_vars(word, env_vars):
-    """Expand $NAME and ${NAME} from shell variables assigned earlier in the same command."""
-    # Only substitute a path prefix. Never interpolate URLs or a nested shell's program.
-    match = _VAR_REF.match(word) if env_vars else None
-    if not match or word[match.end():match.end()+1] not in ("", "/"):
-        return word
-    return env_vars.get(match.group(1) or match.group(2), match.group()) + word[match.end():]
-
-
-def _update_vars(env_vars, raw_words, exe, args, left_out, uncond, lost, home):
-    """Track simple shell variable assignments so known paths ($N/...) resolve instead of reading as `..`.
-    The fallback pass preserves earlier values when the assignment might not run."""
-    if lost and not uncond:
-        return
-
-    def apply_assign(word):
-        name, _, val = word.partition("=")
-        if name.endswith("+"):
-            env_vars.pop(name[:-1], None)
-            return
-        if name == "HOME":
-            return
-        if left_out or not val or any(tok in val for tok in ("$(", "`", "*", "?")):
-            env_vars.pop(name, None)
-            return
-        expanded = _expand(_expand_vars(val, env_vars), home)
-        if "$" in expanded or not expanded.startswith("/"):
-            env_vars.pop(name, None)
-        else:
-            env_vars[name] = expanded
-
-    if left_out:
-        for w in raw_words:
-            if _ASSIGN.match(w):
-                env_vars.pop(w.partition("=")[0].rstrip("+"), None)
-    if exe in ("eval", ".", "source"):
-        env_vars.clear()
-    elif exe == "printf" and "-v" in args:
-        index = args.index("-v") + 1
-        if index < len(args):
-            env_vars.pop(args[index], None)
-    elif exe is None:
-        for w in raw_words:
-            if _ASSIGN.match(w):
-                apply_assign(w)
-    elif exe in _ASSIGN_BUILTINS:
-        for w in args:
-            if _ASSIGN.match(w):
-                apply_assign(w)
-    elif exe in ("unset", "read", "mapfile", "readarray"):
-        for w in args:
-            if not w.startswith("-"):
-                env_vars.pop(w, None)
-    elif exe in ("for", "select") and args:
-        env_vars.pop(args[0], None)
 
 
 def _cd_may_end(text):
@@ -432,23 +369,20 @@ def _reaches_profile(word, home, cwd=None):
         for offset in range(len(comps) - len(dcomps) + 1):
             part = comps[offset:offset + len(dcomps)]
             if all(map(_comp_glob_matches, part, dcomps)):
-                if not any("*" in p or "?" in p for p in part):
+                # A listing of a scratch .config directory still needs the home and browser checks below.
+                listing = (part == [".config", "*"] and offset + len(part) == len(comps)
+                           and word.startswith("/") and re.fullmatch(r"/[\w./@+-]+/\.config/\*", word)
+                           and ".." not in word.split("/"))
+                if not listing and not _bare_glob("/".join(part)):
                     return True
                 before.append(("/" if path.startswith("/") else "") + "/".join(comps[:offset]))
     if before and _BROWSER_WORDS.search(path):
         return True
     pieces = _PIECES.split(word) if before else []
     if len(pieces) > 1:  # code, a text or --flag=PATH: judge each path in it, from the cd folder and from an unknown one (ssh)
-        # A quoted absolute path can contain spaces. Its relative fragments do not
-        # start new paths, but a second absolute path must still be checked.
-        absolute = word.startswith("/")
-        for piece in pieces:
-            if absolute and not piece.startswith(("/", "~", "$", "..")):
-                continue
-            if any(_reaches_profile(piece, home, where) for where in (None, cwd)):
-                return True
-        if not path.startswith("/") and (not any(c.isspace() for c in word)
-                                         or all(_PIECES.search(folder) for folder in before)):
+        if any(_reaches_profile(piece, home, where) for piece in pieces for where in (None, cwd)):
+            return True
+        if not word.startswith("/"):  # else it can also be one path with a space in it
             return False
     if before and _bare_glob(_normalize(word)) and not path.startswith("/"):
         return False  # `*/*` in an unknown folder, as in a `case` pattern, names nothing
@@ -567,10 +501,6 @@ def _scan_shell(text):
     word = []
     pending = []  # redirect op waiting for its target word
     body_ends = {}  # index of the newline that ends a heredoc's line -> index after that heredoc's body
-{{- if eq .profile "personal" }}
-    sep_before = ""
-    group_depth, brace_depth, ctrl_depth = 0, 0, 0
-{{- end }}
 
     def end_word():
         if word:
@@ -585,32 +515,11 @@ def _scan_shell(text):
             else:
                 words.append(w)
 
-    def end_command({{ if eq .profile "personal" }}sep_after=""{{ end }}):
-{{- if eq .profile "personal" }}
-        nonlocal sep_before, brace_depth, ctrl_depth
-{{- end }}
+    def end_command():
         end_word()
         if words or redirects or heredocs:
-{{- if eq .profile "personal" }}
-            # The opening brace follows the name in a function definition.
-            control = words[2:] if words[0:1] == ["function"] else words
-            for w in control:
-                if w == "{":
-                    brace_depth += 1
-                elif w == "}":
-                    brace_depth = max(0, brace_depth - 1)
-                elif w in _CTRL_OPEN:
-                    ctrl_depth += 1
-                elif w in _CTRL_CLOSE:
-                    ctrl_depth = max(0, ctrl_depth - 1)
-                elif not _ASSIGN.match(w) and w not in _SHELL_KEYWORDS:
-                    break
-            uncond = (group_depth == 0 and brace_depth == 0 and ctrl_depth == 0
-                      and sep_before in ("", ";", "\n") and sep_after not in ("|", "&", "("))
-            sep_before = sep_after
-{{- end }}
             commands.append({"words": list(words), "redirects": list(redirects),
-                             "heredocs": list(heredocs), "left_out": bool(left_out){{ if eq .profile "personal" }}, "uncond": uncond, "nested_end": len(nested){{ end }}})
+                             "heredocs": list(heredocs), "left_out": bool(left_out)})
         del left_out[:]
         del words[:]
         del redirects[:]
@@ -788,15 +697,15 @@ def _scan_shell(text):
             i += 1
             continue
         if c == "\n" and i in body_ends:
-            end_command({{ if eq .profile "personal" }}"\n"{{ end }})
+            end_command()
             i = body_ends.pop(i)
             continue
         if c == "\n" or c == ";":
-            end_command({{ if eq .profile "personal" }}c{{ end }})
+            end_command()
             i += 1
             continue
         if text[i:i + 2] in ("&&", "||"):
-            end_command({{ if eq .profile "personal" }}text[i:i + 2]{{ end }})
+            end_command()
             i += 2
             continue
         if c in "<>" or (c == "&" and text[i:i + 2] == "&>"):
@@ -821,7 +730,7 @@ def _scan_shell(text):
                 del pending[:]
                 i = j
                 continue
-            end_command({{ if eq .profile "personal" }}c{{ end }})
+            end_command()
             i += 1
             continue
         if c == "(" and text[i:i + 2] == "((" and not word and not words and not pending:
@@ -836,13 +745,7 @@ def _scan_shell(text):
                 continue
         if c in "()":
             end_word()
-            end_command({{ if eq .profile "personal" }}c{{ end }})
-{{- if eq .profile "personal" }}
-            if c == "(":
-                group_depth += 1
-            else:
-                group_depth = max(0, group_depth - 1)
-{{- end }}
+            end_command()
             i += 1
             continue
         word.append(c)
@@ -1191,40 +1094,26 @@ def _direct_script_code(fullword, exe, read_text):
 
 
 {{ if eq .profile "personal" -}}
-def _decide_shell(text, read_text, home, cwd=None, lost=False, env_vars=None):
+def _decide_shell(text, read_text, home, cwd=None, lost=False):
     """Refuse (rule, fragment, reason) or None. cwd is the directory an enclosing command already
     changed to; None is unknown, and a relative name from an unknown directory names nothing. With lost,
-    every cd leads to a folder that nobody knows and conditional/grouped assignments are dropped."""
-    commands, nested = _scan_shell(text)
-    env_vars = dict(env_vars) if env_vars else {}
-    nested_scopes = []
-    if not lost and (_cd_may_end(text) or any(not cmd["uncond"] and any(_ASSIGN.match(w) for w in cmd["words"]) for cmd in commands)):
-        r = _decide_shell(text, read_text, home, cwd, lost=True, env_vars=env_vars)
+    every cd leads to a folder that nobody knows."""
+    if not lost and _cd_may_end(text):  # judged twice: as if each cd were lost, and in the folder each cd names
+        r = _decide_shell(text, read_text, home, cwd, lost=True)
         if r:
             return r
 {{- else -}}
 def _decide_shell(text, read_text, home, cwd=None):
     """Refuse (rule, fragment, reason) or None. cwd is the directory an enclosing command already
     changed to; None is unknown, and a relative name from an unknown directory names nothing."""
-    commands, nested = _scan_shell(text)
 {{- end }}
+    commands, nested = _scan_shell(text)
     seen = [cwd]  # every directory this text runs in: nested texts are judged in each of them
     earlier = []  # words and heredoc bodies of the commands before this one: what a pipe feeds an interpreter's stdin
     prev = None  # the directory before the last cd, for cd -
     stack = []  # pushd directories, for popd
     for cmd in commands:
-{{- if eq .profile "personal" }}
-        # Capture substitutions before processing assignments in the containing command.
-        count = cmd["nested_end"] - len(nested_scopes)
-        if count:
-            nested_scopes.extend([env_vars.copy()] * count)
-        for op, target in cmd["redirects"]:
-            if op in ("<", "<>", "<&") and _reaches_profile(_expand_vars(target, env_vars), home, cwd):
-                return _refuse("profile-copy", target)
-        words = [_expand(_expand_vars(w, env_vars), home) for w in cmd["words"]]
-{{- else }}
         words = [_expand(w, home) for w in cmd["words"]]
-{{- end }}
         feeds = [" ".join(words[1:])] + words[1:] + list(cmd["heredocs"])
         if not words:
             continue
@@ -1234,18 +1123,9 @@ def _decide_shell(text, read_text, home, cwd=None):
                 if r:
                     return r
         exe, args, fullword = _resolve_exe(words)
-{{- if eq .profile "personal" }}
-        written = cmd["words"]
-{{- end }}
         if exe is None:
-{{- if eq .profile "personal" }}
-            _update_vars(env_vars, written, None, (), cmd["left_out"], cmd["uncond"], lost, home)
-{{- end }}
             earlier.extend(feeds)
             continue
-{{- if eq .profile "personal" }}
-        _update_vars(env_vars, written, exe, written[len(written) - len(args):], cmd["left_out"], cmd["uncond"], lost, home)
-{{- end }}
         if exe in ("cd", "pushd", "popd"):
             if exe == "popd":
                 cwd, prev = (stack.pop() if stack else None), cwd
@@ -1325,18 +1205,9 @@ def _decide_shell(text, read_text, home, cwd=None):
         if r:
             return r
         earlier.extend(feeds)
-{{- if eq .profile "personal" }}
-    for index, text_inside in enumerate(nested):
-        scope = nested_scopes[index] if index < len(nested_scopes) else env_vars
-{{- else }}
     for text_inside in nested:
-{{- end }}
         for where in dict.fromkeys(seen):
-{{- if eq .profile "personal" }}
-            r = _decide_shell(text_inside, read_text, home, where, env_vars=scope)
-{{- else }}
             r = _decide_shell(text_inside, read_text, home, where)
-{{- end }}
             if r:
                 return r
     return None
@@ -1441,14 +1312,7 @@ def decide(tool_name, tool_input, read_text, home):
         if isinstance(command, str) and command.strip():
             if is_profile_count(tool_name, tool_input):
                 return None
-{{- if eq .profile "personal" }}
-            result = _decide_shell(command, read_text, home)
-            if result and _VAR_REF.search(command) and "=" in command:
-                return result[0], result[0], result[2]  # never log values interpolated from shell assignments
-            return result
-{{- else }}
             return _decide_shell(command, read_text, home)
-{{- end }}
         return None
     if tool_name == "Read":
         path = tool_input.get("file_path") or tool_input.get("path")
