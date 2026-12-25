@@ -32,7 +32,7 @@ describe("when a message is due", () => {
     assert.deepEqual(r.allowances, [{
       name: "Claude weekly allowance", key: reading!.allowances[0]!.key, driver: "claudeAgent", kind: "weekly", scope: "",
       state: "low", left: 40, perDay: 24, perHour: 1, mayUsePerHour: 0.56, headroomPerHour: -0.44, basisHours: 2,
-      sessionLeft: 78, sessionResetsAt: at(3), runsOutAt: at(40), resetsAt: RESET, ageMinutes: 0, source: "t3",
+      sessionLeft: 78, sessionResetsAt: at(3), runsOutAt: at(40), resetsAt: RESET, readingAt: at(0), ageMinutes: 0, source: "t3",
     }]);
   });
 

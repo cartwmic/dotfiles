@@ -497,6 +497,7 @@ def list_items(plane, project, state_name=None):
             "target_date": entry.get("target_date") or None,
             "start_date": entry.get("start_date") or None,
             "labels": resolved,
+            "waits_for_owner": plain_text(entry.get("description_html")).lower().startswith("waits for michael"),
             "created_at": str(entry.get("created_at") or ""),
             "updated_at": str(entry.get("updated_at") or ""),
         })
@@ -601,7 +602,7 @@ def main(argv=None):
         elif args.command == "list":
             rows = list_items(plane, args.item, args.state)
             args.item, outcome = args.item.upper(), "listed"
-            extra = {"count": len(rows), "keys": [row["key"] for row in rows]}
+            extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
             if args.json:
                 print(json.dumps(rows))
             else:

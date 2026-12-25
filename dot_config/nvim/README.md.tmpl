@@ -138,7 +138,7 @@ browser preview.
 [`plugin/passage_review.lua`](./plugin/passage_review.lua) adds
 `:PassageReview` when the passage-review CLI is installed. It freezes the
 current buffer and lets you comment on visual selections; see
-`dot_local/share/passage-review/README.md` in the chezmoi source.
+`dot_local/share/passage-review/README.md{{ if eq .profile "personal" }}.tmpl{{ end }}` in the chezmoi source.
 
 [`after/plugin/sql_rust_automagic.lua`](./after/plugin/sql_rust_automagic.lua)
 formats `sqlx::query*` raw strings in Rust on write via

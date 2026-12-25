@@ -140,7 +140,7 @@ in its scoped guide; follow the task-specific skill for workflow artifacts.
 
 Pi extensions in this tree: never capture `ExtensionContext` `ctx` in a
 long-lived closure; use the per-call `ctx`. Do not couple new extensions
-to retired opsx. System One is a Git package enabled in personal and axon-work-computer Pi
+to retired opsx. System One is a Git package enabled only in work Pi
 settings; its local extension directory is docs-only. Load its scoped guide
 before changing that package entry. Do not add a local loader that registers
 its tools twice.
@@ -244,10 +244,10 @@ inside one of these source subtrees loads this file and its local guide:
 
 - [Pi inspector](./dot_pi/private_agent/extensions/inspect-prompt/AGENTS.md) — fullscreen conversation snapshots and editor return; unit tests only, no outside-in proof.
 - [Learnings monitor](./dot_pi/private_agent/extensions/learnings-monitor/AGENTS.md) — opt-in observer, local records, confirmed promotion, and work-bank verification.
-- [System One Pi integration](./dot_pi/private_agent/extensions/system-one/AGENTS.md) — personal/work Git package settings, isolated checks, and rollout.
+- [System One Pi integration](./dot_pi/private_agent/extensions/system-one/AGENTS.md) — work Git package settings, isolated checks, and rollout.
 - [session-recap](./dot_local/share/session-recap/AGENTS.md) — standalone prompt/store invariants.
 - [passage-review](./dot_local/share/passage-review/AGENTS.md) — snapshot, note, export, and phone-local invariants.
-- [passage-review Pi adapter](./dot_pi/private_agent/extensions/passage-review/AGENTS.md) — `/review` TUI entry and process handoff.
+- [passage-review Pi adapter](./dot_pi/private_agent/extensions/passage-review/AGENTS.md) — work-only `/review` TUI entry and process handoff.
 
 Also tracked, and not named above, so that every tracked instruction file is named here:
 
@@ -262,7 +262,7 @@ to this guide's apply, secrets, and approval rules.
 
 For common Pi extension procedure, read
 [dot_pi/private_agent/extensions/README.md.tmpl](./dot_pi/private_agent/extensions/README.md.tmpl)
-when editing an extension. For Neovim, read [its guide](./dot_config/nvim/README.md) when
+when editing an extension. For Neovim, read [its guide](./dot_config/nvim/README.md.tmpl) when
 working there; avoid a second always-on rules file there.
 Ask before adding more nested `AGENTS.md` files. Do not create `~/AGENTS.md`.
 Claude and Codex already have `dot_claude/CLAUDE.md.tmpl` and

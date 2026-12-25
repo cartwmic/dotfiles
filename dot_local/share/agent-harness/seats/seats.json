@@ -99,7 +99,6 @@
     }
   },
   "pi": {
-    "subagentModel": { "personal": "haiku-xhigh" },
     "thinkingLevels": {
       "personal": ["gpt-sol-high", "gpt-astra-high", "opus-5-6-high", "opus-medium", "sonnet-high", "haiku-xhigh"],
       "work": ["opus-medium"]

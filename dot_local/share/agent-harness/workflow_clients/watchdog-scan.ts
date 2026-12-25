@@ -57,6 +57,10 @@ export interface Candidates {
   threadCheckStreak: number;
   orphanSubagents: number;
   stewardFaults: number;
+  // AGENT-506: delta of app-t3code.slice memory.events `high` hits since the last scan, consecutive >1000 streak, and Coordinator-only alert count.
+  memoryLimitHits?: number;
+  memoryLimitStreak?: number;
+  memoryLimitAlerts: number;
   threadsInfo: string;
   stewardsInfo: string;
   // New read errors only. One that lasts is told once and counted in ongoingSourceErrors until a good read clears it.
@@ -94,7 +98,7 @@ export function mergeGapLine(facts: MergeFacts, now: number, lastTry: string): s
 }
 
 function emptyCandidates(): Candidates {
-  return { main: [], sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, mistakesPageStale: 0, churnAlerts: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", leadsToRemind: [], details: [], stuck: [] };
+  return { main: [], sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, mistakesPageStale: 0, churnAlerts: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, memoryLimitAlerts: 0, threadsInfo: "", stewardsInfo: "", leadsToRemind: [], details: [], stuck: [] };
 }
 
 function noteStuck(found: Candidates, ...lines: string[]): void {
@@ -403,8 +407,14 @@ interface Alerted {
   untold: Untold;
   // The allowance warning (allowance-warning.ts): when it last read, in ms, and the warnings already sent. Optional, so a state file from before it still loads.
   allowances?: AllowanceState;
+  // The slot-open wake (allowance-warning.ts): newest settled lead timestamp, last allowance scan ms, per-model weekly room polarity from `lead-next`, and last woke pick key.
+  slotWake?: SlotWakeState;
+  // AGENT-506: app-t3code.slice cgroup memory.events `high` counter state across 10-minute scans.
+  memoryLimit?: MemoryLimitState;
 }
 export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
+export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number; lastModelRoom: Record<string, boolean>; lastPickKey: string; pendingTrigger: string }
+export interface MemoryLimitState { lastHigh: number | null; streak: number }
 
 function readAlerted(file: string): Alerted {
   const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
@@ -419,7 +429,13 @@ function readAlerted(file: string): Alerted {
     const lines = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
     // A state file from before 2026-12-24 can hold untold lines under `lostNotices` too. Only the keys named here are kept, so what an older version saved beside them drops out.
     const untold = { main: lines(raw.untold?.main), stuck: [...lines(raw.untold?.stuck), ...lines(raw.untold?.lostNotices)], marker: typeof raw.untold?.marker === "string" ? raw.untold.marker : "" };
-    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), untold, sourceErrors: map(raw.sourceErrors), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), leads: leadMarks(raw.leads)};
+    const memoryLimit: MemoryLimitState | undefined = raw.memoryLimit && typeof raw.memoryLimit === "object" && !Array.isArray(raw.memoryLimit)
+      ? {
+          lastHigh: typeof raw.memoryLimit.lastHigh === "number" && Number.isFinite(raw.memoryLimit.lastHigh) && raw.memoryLimit.lastHigh >= 0 ? raw.memoryLimit.lastHigh : null,
+          streak: Number.isInteger(raw.memoryLimit.streak) && raw.memoryLimit.streak >= 0 ? raw.memoryLimit.streak : 0,
+        }
+      : undefined;
+    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(raw.slotWake ? { slotWake: raw.slotWake } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), leads: leadMarks(raw.leads)};
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -444,6 +460,23 @@ export function readAllowanceState(): AllowanceState {
 }
 export function saveAllowanceState(state: AllowanceState): void {
   updateAlerted((saved) => { saved.allowances = state; });
+}
+export function readSlotWakeState(): SlotWakeState {
+  const raw = readAlerted(commonPaths().alertedPath).slotWake;
+  const room: Record<string, boolean> = {};
+  if (raw?.lastModelRoom && typeof raw.lastModelRoom === "object" && !Array.isArray(raw.lastModelRoom)) {
+    for (const [k, v] of Object.entries(raw.lastModelRoom)) if (typeof v === "boolean") room[k] = v;
+  }
+  return {
+    lastSettledAt: typeof raw?.lastSettledAt === "string" ? raw.lastSettledAt : "",
+    lastAllowanceAt: Number(raw?.lastAllowanceAt) || 0,
+    lastModelRoom: room,
+    lastPickKey: typeof raw?.lastPickKey === "string" ? raw.lastPickKey : "",
+    pendingTrigger: typeof raw?.pendingTrigger === "string" ? raw.pendingTrigger : "",
+  };
+}
+export function saveSlotWakeState(state: SlotWakeState): void {
+  updateAlerted((saved) => { saved.slotWake = state; });
 }
 
 // Reads the state file, changes it and writes it back.
@@ -1490,6 +1523,9 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
     }
   }
 
+  // 11. AGENT-506: count how often agents hit their memory limit (app-t3code.slice memory.events `high`) since the last scan; alert Coordinator after 3 scans in a row > 1,000.
+  scanMemoryLimit(alerted, found);
+
   // Every check has run by now, so one that is not in `broken` works. A broken one stays a candidate on every scan and is told once.
   found.stuck.push(...raiseFaults(alerted.crashes, broken).map((line) => `a watchdog check does not work: ${line}`));
 
@@ -1528,10 +1564,53 @@ async function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, no
   return found;
 }
 
+const MEMORY_LIMIT_THRESHOLD = 1000;
+const MEMORY_LIMIT_STREAK = 3;
+
+function memoryEventsPath(): string {
+  if (process.env.WATCHDOG_MEMORY_EVENTS_PATH !== undefined) return process.env.WATCHDOG_MEMORY_EVENTS_PATH;
+  if (stewardHostname() !== "omarchy" || process.platform !== "linux" || typeof process.getuid !== "function") return "";
+  const uid = process.getuid();
+  return `/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/app.slice/app-t3code.slice/memory.events`;
+}
+
+// Reads `high <N>` from app-t3code.slice's cgroup memory.events (AGENT-506). Logs the delta on every scan and notifies Coordinator (never Main) once when 3 consecutive scans exceed 1,000.
+function scanMemoryLimit(alerted: Alerted, found: Candidates): void {
+  const eventsFile = memoryEventsPath();
+  if (!eventsFile) return;
+  let text = "";
+  try {
+    text = fs.readFileSync(eventsFile, "utf8");
+  } catch {
+    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
+    return;
+  }
+  const match = /^high\s+(\d+)\s*$/m.exec(text);
+  if (!match) {
+    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
+    return;
+  }
+  const currentHigh = Number(match[1]);
+  if (!Number.isFinite(currentHigh) || currentHigh < 0) {
+    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
+    return;
+  }
+  const prev = alerted.memoryLimit ?? { lastHigh: null, streak: 0 };
+  const delta = prev.lastHigh === null || currentHigh < prev.lastHigh ? 0 : currentHigh - prev.lastHigh;
+  const streak = delta > MEMORY_LIMIT_THRESHOLD ? prev.streak + 1 : 0;
+  found.memoryLimitHits = delta;
+  found.memoryLimitStreak = streak;
+  if (streak === MEMORY_LIMIT_STREAK) {
+    found.memoryLimitAlerts += 1;
+    noteStuck(found, `agents hit their memory limit (app-t3code.slice) above ${MEMORY_LIMIT_THRESHOLD.toLocaleString("en-US")} times for ${streak} scans in a row (since the previous scan: ${delta.toLocaleString("en-US")})`);
+  }
+  alerted.memoryLimit = { lastHigh: currentHigh, streak };
+}
+
 // How many faults a scan found. Diagnostics and faults told before never enter it.
 function candidateCountOf(c: Candidates): number {
   return c.main.length + (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.sourceErrors + c.workflowFailures + c.crashedRuns + c.traceErrors + c.planeSyncFailures + c.planeSyncStale
-    + c.linksExpiring + c.missedWakes + c.mistakesPageStale + c.churnAlerts + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + (c.carriedOver ?? 0);
+    + c.linksExpiring + c.missedWakes + c.mistakesPageStale + c.churnAlerts + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + c.memoryLimitAlerts + (c.carriedOver ?? 0);
 }
 
 export { candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, deliverInstallWakes, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval };

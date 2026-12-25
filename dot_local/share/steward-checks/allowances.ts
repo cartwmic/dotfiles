@@ -86,6 +86,7 @@ export interface Judged {
   sessionResetsAt?: string | null;
   runsOutAt?: string | null;
   resetsAt?: string | null;
+  readingAt?: string;
   ageMinutes?: number;
   source?: "t3" | "hub";
 }
@@ -255,7 +256,7 @@ export function judge({ now, t3, hub = [], history, marks, test = false }: Judge
       headroomPerHour: headroom === null ? null : Number(headroom.toFixed(2)),
       basisHours: burn.basis === null ? null : Number(burn.basis.hours.toFixed(2)),
       ...(a.kind === "weekly" && a.scope === "" ? { sessionLeft: a.sessionLeft ?? null, sessionResetsAt: a.sessionResetsAt ?? null } : {}),
-      runsOutAt: burn.runOutAt, resetsAt: a.resetsAt, ageMinutes: Math.round((now - a.at) / 60_000), source: a.source,
+      runsOutAt: burn.runOutAt, resetsAt: a.resetsAt, readingAt: new Date(a.at).toISOString(), ageMinutes: Math.round((now - a.at) / 60_000), source: a.source,
     };
     const name = `${owner}'s ${thing}`.replace(/^one /, "One ");
     const spanHours = burn.basis !== null ? Math.round(burn.basis.hours) : 0;

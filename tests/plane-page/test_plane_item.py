@@ -529,7 +529,7 @@ class PlaneItemTests(unittest.TestCase):
     def test_list_returns_items_with_labels_dates_priority_state_filter_and_never_logs_titles(self):
         self.state["items"][0].update(priority="urgent", target_date="2026-12-27", labels=["lb-hard"], created_at="2026-12-24T01:00:00Z", updated_at="2026-12-25T02:00:00Z")
         self.state["items"][1].update(state="s-prog", start_date="2026-12-30", labels=["lb-ops"])
-        self.state["items"][4].update(state="s-todo", priority="medium", created_at="2026-12-23T01:00:00Z")
+        self.state["items"][4].update(state="s-todo", priority="medium", created_at="2026-12-23T01:00:00Z", description_html="<p>Waits for Michael: a yes to the public report.</p><p>More text.</p>")
         all_r = self.run_script("list", "work", "--json")
         self.assertEqual(all_r.returncode, 0, all_r.stderr)
         rows = json.loads(all_r.stdout)
@@ -537,8 +537,10 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(rows[0], {
             "key": "WORK-1", "title": "secret item title 1", "state": "Todo", "group": "unstarted",
             "priority": "urgent", "target_date": "2026-12-27", "start_date": None, "labels": ["hard-build"],
+            "waits_for_owner": False,
             "created_at": "2026-12-24T01:00:00Z", "updated_at": "2026-12-25T02:00:00Z",
         })
+        self.assertIs(rows[4]["waits_for_owner"], True)
         self.assertEqual((rows[1]["state"], rows[1]["start_date"], rows[1]["labels"]), ("In Progress", "2026-12-30", ["ops"]))
         # Case-insensitive --state filter returns full item fields across pages and logs result count without titles.
         todo_r = self.run_script("list", "WORK", "--state", "todo", "--json")

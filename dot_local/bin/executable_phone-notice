@@ -18,7 +18,7 @@ DELAY_SEC, QUIET_SEC = 600, 18000  # 10 minutes wait; 5 hours quiet
 PRUNE_AFTER_MS, HTTP_TIMEOUT_SEC = 14 * 86400 * 1000, 10
 OWNER_GATE_MOVERS = ("owner", None)
 TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-CARD_KEY_RE = re.compile(r"^\S+:\s+")
+CARD_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*:\s+")
 LAND_REQUEST_RE = re.compile(r"^(?:land-intent-[0-9a-f]{64}:\s+)?Approve this intent\?\s+")
 PRIVATE_MARKER = "\n--- private reasons (not for notices) ---\n"
 MAIN_BASE, DEFAULT_SENTENCE = "https://app.t3.codes", "Open Main to answer."
@@ -168,6 +168,10 @@ def is_owner_item(item: object) -> bool:
 
 
 def question_first_sentence(item: dict) -> str:
+    intent = item.get("intent")
+    if isinstance(intent, dict) and isinstance(intent.get("lines"), list) and intent["lines"]:
+        if sent := _first_sentence(intent["lines"][0]).strip():
+            return sent
     raw = str(item.get("question") or "")
     raw = (raw[:raw.find(PRIVATE_MARKER)] if PRIVATE_MARKER in raw else raw).strip()
     if not raw:
@@ -181,7 +185,12 @@ def question_first_sentence(item: dict) -> str:
         except ValueError:
             pass
     if item.get("kind") == "card":
-        text = CARD_KEY_RE.sub("", raw)
+        card_key = item.get("card_key")
+        if isinstance(card_key, str) and card_key.strip():
+            prefix = card_key.strip() + ": "
+            text = raw[len(prefix):] if raw.startswith(prefix) else raw
+        else:
+            text = CARD_KEY_RE.sub("", raw)
         missing = str(item.get("missing") or "").strip()
         if missing and text.endswith(" Missing: " + missing):
             text = text[:-len(" Missing: " + missing)].strip()

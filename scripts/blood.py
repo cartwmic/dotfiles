@@ -239,8 +239,9 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
 
 
 def fetch_locked_deps(blood_bin: str, pkg: Path) -> bool:
-    if (pkg / "package.lock").is_file() or (pkg.parent / "package.lock").is_file():
-        return subprocess.run([blood_bin, "pkg", "fetch"], cwd=pkg).returncode == 0
+    for candidate in (pkg, pkg.parent):
+        if (candidate / "package.lock").is_file():
+            return subprocess.run([blood_bin, "pkg", "fetch"], cwd=candidate).returncode == 0
     return True
 
 

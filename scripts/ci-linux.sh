@@ -447,12 +447,11 @@ node_tests() {
     dot_pi/private_agent/extensions/inspect-prompt/profile.test.ts \
     dot_pi/private_agent/extensions/inspect-prompt/session.test.ts \
     dot_pi/private_agent/extensions/lead-turn-end/index.test.ts \
-    dot_pi/private_agent/extensions/openrouter-gate/index.test.ts \
     dot_pi/private_agent/extensions/passage-review/index.test.ts \
     dot_pi/private_agent/extensions/refuse-pattern-kill/index.test.ts \
     dot_pi/private_agent/extensions/role-reminder/index.test.ts \
-    dot_pi/private_agent/extensions/web-search/codex.test.ts \
-    dot_pi/private_agent/extensions/web-search/config.test.ts \
+    tests/web-search/codex.test.mjs \
+    tests/web-search/config.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/guard.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/hub-key.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/shared-auth.test.mjs \
