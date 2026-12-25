@@ -551,6 +551,22 @@ export function phoneNoticeBin(): string {
   return path.join(home, ".local/bin/phone-notice");
 }
 
+/** Marker file left when arming or switching on phone notices could not start a timer; cleared by a clean check. */
+export function phoneNoticePendingPath(): string {
+  return path.join(stateDir(), "phone-notice.pending");
+}
+
+/** Records that a phone-notice timer failed to start so the hourly watchdog runs a recovery check. Never throws. */
+export function markPhoneNoticePending(): void {
+  try {
+    const file = phoneNoticePendingPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `${new Date().toISOString()}\n`, "utf8");
+  } catch {
+    // best-effort marker
+  }
+}
+
 /** True when an ask is owner-facing and should arm a phone notice; agent gates and unknown-table gates never arm one. */
 export function shouldArmPhoneNotice(kind: string | undefined, mover: string | null | undefined): boolean {
   return kind === "decision" || (mover !== "agent" && mover !== "unknown");
@@ -645,14 +661,22 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
             const pbin = phoneNoticeBin();
             if (fs.existsSync(pbin)) {
               const urgent = Boolean((askBase.data as Record<string, unknown> | undefined)?.urgent === true);
-              const armArgs = ["arm", ...(urgent ? ["--urgent"] : []), "--run", ctx.run];
+              const armAttempt = `${ctx.run}:${name}:${startedAtMs}`;
+              const armArgs = ["arm", ...(urgent ? ["--urgent"] : []), "--run", ctx.run, "--attempt", armAttempt];
               const armRes = yield* Effect.promise(() => runCommand(pbin, armArgs, { timeout: 20_000 }));
-              // phone-notice arm logs its own arm-failed row on non-zero exit; only log here if it timed out or could not start.
+              // phone-notice arm logs its own arm-failed row on non-zero exit; only log here if it timed out or could not start,
+              // and share `attempt` so a shutdown race is never counted twice.
               if (armRes.code === null || armRes.timedOut) {
-                const detail = armRes.timedOut
-                  ? "phone-notice arm timed out"
-                  : firstLineOf(armRes.stderr, 200) || "phone-notice arm could not start";
-                safeWorkflowRow({ workflow: cfg.workflow, run: ctx.run, stage: "phone-notice", outcome: "arm-failed", ask: name, detail });
+                markPhoneNoticePending();
+                const alreadyLogged = stageRows("phone-notice", "phone-notice").some(
+                  (r) => r.outcome === "arm-failed" && r.attempt === armAttempt,
+                );
+                if (!alreadyLogged) {
+                  const detail = armRes.timedOut
+                    ? "phone-notice arm timed out"
+                    : firstLineOf(armRes.stderr, 200) || "phone-notice arm could not start";
+                  safeWorkflowRow({ workflow: cfg.workflow, run: ctx.run, stage: "phone-notice", outcome: "arm-failed", ask: name, attempt: armAttempt, detail });
+                }
               }
             }
           }

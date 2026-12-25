@@ -653,10 +653,11 @@ seenSteps = new Set();
 await runEffectSync(askOwner('approve-plan', { title: 'Approve plan?', notify: false }, owner));
 
 const armCalls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
-same(armCalls, [
-  ['arm', '--urgent', '--run', 'r-test'],
-  ['arm', '--run', 'r-test'],
-], 'askOwner arms decision+owner gates and skips agent gate');
+if (armCalls.length !== 2) fail('expected 2 arm calls, got ' + armCalls.length);
+same(armCalls[0].slice(0, 4), ['arm', '--urgent', '--run', 'r-test'], 'urgent decision card arms');
+same(armCalls[0][4], '--attempt', 'urgent arm passes attempt id');
+same(armCalls[1].slice(0, 3), ['arm', '--run', 'r-test'], 'owner gate arms');
+same(armCalls[1][3], '--attempt', 'owner arm passes attempt id');
 
 // 5. Timed-out phone-notice arm (process killed before it can log) writes an arm-failed row from ask-owner
 process.env.PHONE_NOTICE_BIN = cli;
@@ -937,11 +938,11 @@ class PhoneNoticeRegressionTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertEqual(json.loads(r.stdout)["outcome"], "sent")
         self.assertEqual(len(self.f.ntfy.requests), 1)
-        # MUST still schedule the urgent commit retry for r-urg
-        calls = self.f.t3_calls()
+        # MUST still schedule the urgent commit retry for r-urg (filter start calls, ignoring workflow show)
+        starts = [c for c in self.f.t3_calls() if "--key" in c]
         self.assertTrue(
-            any(parse_t3_start(c)[1].get("expectRun") == "r-urg" for c in calls),
-            f"urgent commit retry was skipped when ordinary card sent: {calls}",
+            any(parse_t3_start(c)[1].get("expectRun") == "r-urg" for c in starts),
+            f"urgent commit retry was skipped when ordinary card sent: {starts}",
         )
 
     # 2-astra-2: a card read at 9:55 must not be treated as 10:05 old if open-items finishes slowly
@@ -990,34 +991,61 @@ class PhoneNoticeRegressionTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(sent_calls, [], "check used post-read clock and falsely sent a 9:55 snapshot")
 
-    # 2-astra-3: when schedule_wake fails inside check, phone-notice.ts retries in-workflow via durable sleep
+    # 2-astra-3 / 3-astra-5: real phone-notice check failing to start follow-up timer triggers in-workflow durable sleep retry
     def test_regression_workflow_retries_in_place_when_schedule_fails(self):
-        scenario = r"""
-runScenario(async () => {
-  const dir = fs.mkdtempSync(path.join(tmpRoot, 'pn-sched-fail-'));
-  const countFile = path.join(dir, 'count');
-  fs.writeFileSync(countFile, '0');
-  const cli = path.join(dir, 'phone-notice');
-  fs.writeFileSync(cli, `#!${process.execPath}
-const fs = require('fs');
-const n = Number(fs.readFileSync(${JSON.stringify(countFile)}, 'utf8')) + 1;
-fs.writeFileSync(${JSON.stringify(countFile)}, String(n));
-if (n === 1) {
-  process.stdout.write(JSON.stringify({ outcome: 'schedule-failed', scheduleFailed: true, retryAfterSec: 120 }) + '\\n');
-  process.exit(1);
-}
-process.stdout.write(JSON.stringify({ outcome: 'sent', count: 1 }) + '\\n');
-`, { mode: 0o755 });
-  process.env.PHONE_NOTICE_BIN = cli;
+        # Wire the REAL phone-notice binary into phone-notice.ts: fake t3 fails on attempt 1 (young card -> schedule-failed),
+        # then succeeds after the workflow's durable retry sleep when the card has crossed 10m.
+        t_asked = self.t0
+        self.f.set_items([make_card("r-real-retry", "rr", "Retry through real CLI?", t_asked)])
+        t3_count = self.f.root / "t3-count"
+        t3_count.write_text("0", encoding="utf-8")
+        self.f.fake_t3.write_text(
+            f"#!{sys.executable}\n"
+            f"import json, sys\n"
+            f"p = {str(t3_count)!r}\n"
+            f"n = int(open(p).read()) + 1\n"
+            f"open(p, 'w').write(str(n))\n"
+            f"if n == 1:\n"
+            f"    sys.stderr.write('No running T3 Code server\\n')\n"
+            f"    sys.exit(1)\n"
+            f"print(json.dumps({{'run': {{'id': 'pn-retry-ok', 'status': 'waiting'}}}}))\n",
+            encoding="utf-8",
+        )
+        self.f.fake_t3.chmod(0o755)
+        now_file = self.f.root / "now-ms"
+        now_file.write_text(str(t_asked + 5 * 60_000), encoding="utf-8")
+        # Thin wrapper only advances fake PHONE_NOTICE_NOW_MS between attempt 1 (5m -> schedule-failed) and attempt 2 (12m -> sent)
+        wrapper = self.f.bin_dir / "phone-notice-wrap"
+        wrapper.write_text(
+            f"#!{sys.executable}\n"
+            f"import os, subprocess, sys\n"
+            f"n = int(open({str(t3_count)!r}).read())\n"
+            f"env = dict(os.environ)\n"
+            f"env['PHONE_NOTICE_NOW_MS'] = str({t_asked + 5 * 60_000} if n == 0 else {t_asked + 12 * 60_000})\n"
+            f"r = subprocess.run([sys.executable, {str(PHONE_NOTICE_BIN)!r}, *sys.argv[1:]], env=env)\n"
+            f"sys.exit(r.returncode)\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+
+        scenario = f"""
+runScenario(async () => {{
+  process.env.PHONE_NOTICE_BIN = {json.dumps(str(wrapper))};
+  process.env.PHONE_NOTICE_CONFIG = {json.dumps(str(self.f.cfg_file))};
+  process.env.OPEN_ITEMS_BIN = {json.dumps(str(self.f.fake_open_items))};
+  process.env.PHONE_NOTICE_T3_BIN = {json.dumps(str(self.f.fake_t3))};
+  process.env.XDG_STATE_HOME = {json.dumps(str(self.f.state_dir))};
   sleeps.length = 0;
-  const res = await runAsync('phone-notice', { wakeAtMs: Date.now() - 1000, wakeKey: 'wake-1' });
-  same(res.result.outcome, 'sent', 'workflow retried in-place after schedule-failed and delivered');
+  const res = await runAsync('phone-notice', {{ wakeAtMs: Date.now() - 1000, wakeKey: 'wake-real-1' }});
+  same(res.result.outcome, 'sent', 'real phone-notice check triggered in-workflow retry and delivered');
   if (sleeps.length !== 1) fail('expected 1 in-workflow retry sleep, got ' + sleeps.length);
-  same(sleeps[0].duration, '120 seconds', 'retry sleep used backoff duration');
-  console.log(JSON.stringify({ ok: true }));
-});
+  same(sleeps[0].duration, '120 seconds', 'retry sleep used backoff duration from real check');
+  console.log(JSON.stringify({{ ok: true }}));
+}});
 """
         run_harness("phone-notice-sched-fail-retry", scenario)
+        self.assertEqual(len(self.f.ntfy.requests), 1)
+        self.assertEqual(self.f.ntfy.requests[0]["body"], "Retry through real CLI?")
 
     # 2-astra-4: failed phone-notice arm via askOwner must log exactly ONE arm-failed row, not two
     def test_regression_ask_owner_arm_failure_counted_once(self):
@@ -1040,6 +1068,137 @@ runScenario(async () => {{
         run_harness("phone-notice-arm-fail-once", scenario)
         arm_failed = [r for r in self.f.log_rows() if r.get("outcome") == "arm-failed"]
         self.assertEqual(len(arm_failed), 1, f"expected 1 arm-failed row, got {len(arm_failed)}: {arm_failed}")
+
+    # 3-opus-1: failed arm or switch-on leaves pending recovery marker picked up by watchdog and `on` exits non-zero
+    def test_regression_failed_arm_and_switch_on_recover_without_losing_question(self):
+        self.f.fake_t3.write_text("#!/bin/sh\necho 't3 down' >&2\nexit 1\n", encoding="utf-8")
+        self.f.fake_t3.chmod(0o755)
+        self.f.set_items([make_card("r1", "k1", "Opened during T3 restart?", self.t0)])
+
+        self.assertEqual(self.f.run("arm", "--run", "r1", now_ms=self.t0).returncode, 1)
+        pending = self.f.state_dir / "agent-ops/phone-notice.pending"
+        self.assertTrue(pending.exists(), "failed arm must leave pending marker for watchdog recovery")
+
+        # Switching on while T3 is down must also exit non-zero and leave pending marker
+        self.f.run("off", now_ms=self.t0 + 1000)
+        r_on = self.f.run("on", now_ms=self.t0 + 2000)
+        self.assertEqual(r_on.returncode, 1, "on must fail when catch-up timer cannot start")
+        self.assertTrue(pending.exists(), "failed on must leave pending marker")
+
+        # Recovery check (invoked by watchdog on next scan) delivers the waiting card and clears pending marker
+        r_rec = self.f.run("check", "--json", "--run", "watchdog-recover", now_ms=self.t0 + 15 * 60_000)
+        self.assertEqual(r_rec.returncode, 0)
+        self.assertEqual(json.loads(r_rec.stdout)["outcome"], "sent")
+        self.assertFalse(pending.exists(), "clean recovery check must clear pending marker")
+        self.assertEqual(len(self.f.ntfy.requests), 1)
+
+    # 3-astra-1: a sibling question crossing 10m during a slow read is rechecked and batched into the send
+    def test_regression_sibling_crossing_ten_minutes_during_slow_read_is_batched(self):
+        pn = load_module(PHONE_NOTICE_BIN, "phone_notice_sibling_batch_test")
+        t_first = self.t0
+        t_second = self.t0 + 15_000
+        c1 = make_card("r1", "k1", "First question?", t_first)
+        c2 = make_card("r2", "k2", "Second question?", t_second)
+        # First read starts at 10:10 / 9:55 and finishes 12s later at 10:22 / 10:07; re-read confirms both still open
+        clock_box = [t_first + 610_000]
+        read_calls = [0]
+        sent_batches = []
+        orig_now, orig_read, orig_sched, orig_send = pn.now_ms, pn.read_open_items, pn.schedule_wake, pn.send_ntfy
+        env_backup = {k: os.environ.get(k) for k in ("PHONE_NOTICE_CONFIG", "XDG_STATE_HOME", "PHONE_NOTICE_NOW_MS")}
+
+        def slow_read():
+            read_calls[0] += 1
+            if read_calls[0] == 1:
+                clock_box[0] = t_first + 622_000
+            else:
+                clock_box[0] = t_first + 623_000
+            return ([c1, c2], "", 0)
+
+        try:
+            os.environ["PHONE_NOTICE_CONFIG"] = str(self.f.cfg_file)
+            os.environ["XDG_STATE_HOME"] = str(self.f.state_dir)
+            os.environ.pop("PHONE_NOTICE_NOW_MS", None)
+            pn.now_ms = lambda: clock_box[0]
+            pn.read_open_items = slow_read
+            pn.schedule_wake = lambda wake_at_ms, **kw: (True, f"wake-{wake_at_ms // 1000}", "started", wake_at_ms)
+            pn.send_ntfy = lambda cfg, title, body, urgent: (sent_batches.append((title, body)) or (True, "http 200"))
+            rc = pn.cmd_check(as_json=False, run_tag="wake-1")
+        finally:
+            pn.now_ms, pn.read_open_items, pn.schedule_wake, pn.send_ntfy = orig_now, orig_read, orig_sched, orig_send
+            for k, v in env_backup.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(read_calls[0], 2, "expected one fresh re-read when sibling crossed 10m during slow read")
+        self.assertEqual(sent_batches, [("2 questions wait for you in Main", "First question?")])
+
+    # 3-astra-2: folded urgent card propagates urgency in open-items, and active urgent run retries past 5 attempts
+    def test_regression_urgent_folded_card_and_paused_urgent_run_not_dropped(self):
+        # Part A: open-items propagates urgent=True from folded card onto parent gate
+        oi = load_module(OPEN_ITEMS_BIN, "open_items_fold_urgent_test")
+        table = oi.load_gate_movers(str(GATE_MOVERS_PATH))
+        gate_q = {
+            "runId": "run-g", "name": "approve-plan", "askedAt": "2026-12-24T00:00:00Z",
+            "request": {"title": "Approve plan?", "links": [{"label": "PR", "url": "https://example.test/pr/1"}], "data": {}},
+        }
+        urg_card_q = {
+            "runId": "run-u", "name": "decision", "kind": "decision", "askedAt": "2026-12-24T00:01:00Z",
+            "request": {"title": "u: Urgent decision?", "kind": "decision", "links": [{"label": "PR", "url": "https://example.test/pr/1"}], "data": {"urgent": True, "recommendation": "Yes."}},
+        }
+        entries = [oi.entry(gate_q, table), oi.entry(urg_card_q, table)]
+        folded = oi.fold(entries, set(), None)
+        attached = oi.attach_folds(entries, folded)
+        self.assertEqual(len(attached), 1)
+        self.assertTrue(attached[0]["urgent"], "urgent flag from folded card must propagate onto gate")
+
+        # Part B: an active urgent run still running at attempt 6 keeps retrying until it opens or ends
+        self.f.fake_t3.write_text(
+            f"#!{sys.executable}\n"
+            f"import json, sys\n"
+            f"with open({str(self.f.t3_log)!r}, 'a', encoding='utf-8') as f:\n"
+            f"    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            f"if len(sys.argv) >= 3 and sys.argv[2] == 'show':\n"
+            f"    print(json.dumps({{'run': {{'id': 'r-slow-urg', 'status': 'running'}}}}))\n"
+            f"else:\n"
+            f"    print(json.dumps({{'run': {{'id': 'pn-run-1', 'status': 'waiting'}}}}))\n",
+            encoding="utf-8",
+        )
+        self.f.fake_t3.chmod(0o755)
+        self.f.set_items([])
+        r6 = self.f.run("check", "--json", "--run", "urgent-r-slow-urg-r6", "--expect-run", "r-slow-urg", "--expect-attempt", "6", now_ms=self.t0)
+        self.assertEqual(r6.returncode, 0)
+        self.assertEqual(json.loads(r6.stdout)["outcome"], "waiting", "active urgent run must keep retrying past 5 attempts")
+
+        # Part C: once T3 reports the urgent run completed, retrying stops cleanly
+        self.f.fake_t3.write_text(
+            f"#!{sys.executable}\n"
+            f"import json, sys\n"
+            f"if len(sys.argv) >= 3 and sys.argv[2] == 'show':\n"
+            f"    print(json.dumps({{'run': {{'id': 'r-slow-urg', 'status': 'completed'}}}}))\n"
+            f"else:\n"
+            f"    print(json.dumps({{'run': {{'id': 'pn-run-1', 'status': 'waiting'}}}}))\n",
+            encoding="utf-8",
+        )
+        self.f.fake_t3.chmod(0o755)
+        r_done = self.f.run("check", "--json", "--run", "urgent-r-slow-urg-r7", "--expect-run", "r-slow-urg", "--expect-attempt", "7", now_ms=self.t0 + 60_000)
+        self.assertEqual(r_done.returncode, 0)
+        self.assertEqual(json.loads(r_done.stdout)["outcome"], "none", "completed urgent run must stop retrying")
+
+    # 3-astra-3: if arm writes arm-failed AND caller also writes arm-failed for same attempt on timeout race, status counts 1
+    def test_regression_duplicate_attempt_arm_failed_counted_once_in_status(self):
+        log_path = self.f.state_dir / "agent-ops/workflows.jsonl"
+        now_real = int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)
+        utc_now = iso_at(now_real)
+        log_path.write_text(
+            json.dumps({"utc": utc_now, "workflow": "phone-notice", "run": "r-dup", "stage": "phone-notice", "outcome": "arm-failed", "attempt": "r-dup:decision:1"}) + "\n"
+            + json.dumps({"utc": utc_now, "workflow": "decision", "run": "r-dup", "stage": "phone-notice", "outcome": "arm-failed", "attempt": "r-dup:decision:1"}) + "\n",
+            encoding="utf-8",
+        )
+        st = json.loads(self.f.run("status", "--json", now_ms=now_real).stdout)
+        self.assertEqual(st["last24h"]["arm-failed"], 1, "same attempt logged twice on timeout race must count once")
 
 
 def tearDownModule():

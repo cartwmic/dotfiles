@@ -2,7 +2,7 @@
 // Started on demand by `phone-notice arm` when an owner question opens, or by `phone-notice check`
 // when a quiet window or ten-minute wait rolls over. Uses T3's durable sleep so no daemon or cron is needed.
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { phoneNoticeBin } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { phoneNoticeBin, safeWorkflowRow } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step, sleep } = T3;
 const MAX_WAIT_SEC = 86400;
@@ -83,7 +83,17 @@ workflow(
           if (out.code === 0) {
             return { outcome: "ok", scheduleFailed: false, retryAfterSec: 0 };
           }
-          // If phone-notice check could not even produce JSON (e.g. crashed/timed out), retry in-place with backoff.
+          // Record the failure in workflows.jsonl if check timed out or crashed before logging its own row.
+          const detail = out.timedOut
+            ? "phone-notice check timed out"
+            : String(out.stderr || "").trim().split("\n")[0]?.slice(0, 200) || `phone-notice check exited ${out.code ?? "null"}`;
+          safeWorkflowRow({
+            workflow: "phone-notice",
+            run: payload.wakeKey || "phone-notice",
+            stage: "phone-notice",
+            outcome: "check-failed",
+            detail,
+          });
           return { outcome: "check-error", scheduleFailed: true, retryAfterSec: fallbackRetrySec(attempt) };
         }),
       );

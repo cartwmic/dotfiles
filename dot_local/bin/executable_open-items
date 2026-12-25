@@ -364,6 +364,8 @@ def attach_folds(entries, folded):
         if item["kind"] == "gate":
             item["folded_cards"] = [{"runId": run_id, "rule": rule, "question": by_run[run_id]["question"]}
                                     for run_id, (key, rule) in folded.items() if key == item["key"]]
+            if any(by_run[fc["runId"]].get("urgent") for fc in item["folded_cards"]):
+                item["urgent"] = True
     return [item for item in entries if not (item["kind"] == "card" and item["runId"] in folded)]
 
 
