@@ -369,6 +369,18 @@ class Measures(unittest.TestCase):
                 ).stdout
                 self.assertIn(want, out, label)
 
+        # Fallback shim in ~/.local/bin/decision-measures executes scripts/decision-measures.py when Blood is absent.
+        shim = REPO / "dot_local/bin/executable_decision-measures"
+        self.assertTrue(shim.is_file() and os.access(shim, os.X_OK))
+        self.write_log([])
+        r_fb = subprocess.run(
+            [str(shim), "--log", str(self.log), "--db", str(self.dir / "none.sqlite")],
+            capture_output=True, text=True, timeout=60,
+            env={**os.environ, "CHEZMOI_SOURCE_DIR": str(REPO), "XDG_STATE_HOME": self._state_dir.name},
+        )
+        self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
+        self.assertEqual(json.loads(r_fb.stdout)["answered"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
