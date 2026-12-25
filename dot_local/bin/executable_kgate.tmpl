@@ -1870,6 +1870,17 @@ def fetch_languages(languages, node, mise, folder, env, as_user, out):
 {{- if eq .profile "personal" }}
 
 
+TEST_CMD = re.compile(
+    r"(?:^|[\s/;&|'\"(])(?:unittest|pytest|vitest|ci-suite|ci-linux\.sh|ci-par\.py|test-changed|repeat-offline\.sh|\.no-skip-cmd/[^\s;&|'\"]+|test_[^/\s]+\.py|[^/\s]+_test\.py)(?:$|[\s;&|'\")])"
+    r"|(?:^|[\s;&|'\"(])(?:node|bun)\b[^\n]*\b(?:--test|test)\b"
+)
+
+
+def is_test_command(argv):
+    """Does a `kgate -- CMD` invocation run tests? Non-test cluster commands (`kgate -- git ...`, `kgate -- chezmoi ...`) return False."""
+    return bool(TEST_CMD.search(" ".join(argv)))
+
+
 def ci_offline_env(root, base_env):
     """When the repo carries scripts/ci-offline/git, prepend scripts/ci-offline to PATH (and record real git/chezmoi) so
     `kgate test` and cluster jobs get the repo's offline/quiet wrappers automatically."""
@@ -3561,7 +3572,7 @@ class Job:
         if self.unknown:
             job["rule"] = RULE_WAIT_S, RULE_TRY_S
 {{- if eq .profile "personal" }}
-        if isinstance(self, TestJob):
+        if isinstance(self, TestJob) or is_test_command(o.command):
             job["ci_offline"] = True
 {{- end }}
         if self.languages or self.node:

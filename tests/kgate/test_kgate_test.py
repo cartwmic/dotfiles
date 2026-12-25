@@ -502,14 +502,32 @@ class CiOfflineGit(unittest.TestCase):
         base = {"PATH": clean_path}
         self.assertEqual(K.ci_offline_env(str(plain), base), base)
 
-    def test_ci_offline_flag_is_emitted_only_for_kgate_test_not_plain_cluster_commands(self):
-        """Non-test `kgate -- CMD` jobs do not get CI_OFFLINE=1, so git and chezmoi behave normally outside tests."""
+    def test_ci_offline_flag_is_emitted_only_for_test_commands_not_plain_cluster_commands(self):
+        """Test commands (`kgate test` and `kgate -- python3 -m unittest ...`) get CI_OFFLINE=1; non-test `kgate -- git/chezmoi` commands do not."""
         base_job = {"id": "j1", "root": "/r", "cwd": "/r", "tree": "abc", "head": "def", "tools": {}, "argv": ["git", "status"]}
         plain_sh = K.job_sh(base_job)
         self.assertNotIn("CI_OFFLINE=1", plain_sh)
         test_sh = K.job_sh({**base_job, "ci_offline": True})
         self.assertIn("CI_OFFLINE=1\n", test_sh)
         self.assertIn('[ "${CI_OFFLINE:-0}" = 1 ]', K.POD_SH)
+        for cmd in (
+            ["python3", "-m", "unittest", "discover", "-s", "tests/check-proof-shape"],
+            ["sh", "-c", "python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank"],
+            ["sh", ".no-skip-cmd/node1.sh"],
+            ["scripts/ci-suite", "tests/profiles"],
+            ["node", "--experimental-strip-types", "--test", "foo.test.ts"],
+            ["bun", "test", "foo.test.ts"],
+            ["python3", "tests/check-proof-shape/test_calibration.py"],
+        ):
+            self.assertTrue(K.is_test_command(cmd), f"expected test command: {cmd}")
+        for cmd in (
+            ["git", "config", "--show-origin", "--list"],
+            ["git", "status"],
+            ["chezmoi", "managed"],
+            ["sh", "-c", "git config --list"],
+            ["python3", "scripts/rules.py", "check"],
+        ):
+            self.assertFalse(K.is_test_command(cmd), f"expected non-test command: {cmd}")
 
 
 class WorkProfile(unittest.TestCase):
