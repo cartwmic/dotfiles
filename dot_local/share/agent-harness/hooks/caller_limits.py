@@ -291,7 +291,7 @@ def remind(thread_id):
         brief = seats.Seats(db).thread(thread_id).brief
     finally:
         db.close()
-    name = next(filter(None, map(seats.named_seat, brief[:BRIEF_TOP].splitlines())), "")
+    name = seats.named_seat(brief)
     if not name:
         if thread_id != load("land-evidence", os.path.join(HARNESS, "workflow_clients")).main_thread_id():
             return ""
@@ -312,7 +312,10 @@ def check_record():
             for (thread_id,) in db.execute(newest, (like,)).fetchall():
                 classify(db, thread_id)
         for (raw,) in db.execute("SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE driver = 'codex' ORDER BY updated_at DESC LIMIT 5").fetchall():
-            native_id = json.loads(raw)["nativeThreadRef"]["nativeId"]
+            payload = json.loads(raw)
+            if payload.get("status") == "not_loaded" and payload.get("nativeThreadRef") is None:
+                continue
+            native_id = payload["nativeThreadRef"]["nativeId"]
             if not isinstance(native_id, str) or not native_id:
                 raise ValueError("codex provider thread has no nativeThreadRef.nativeId")
     finally:
