@@ -86,6 +86,13 @@ class SkillFolderTest(unittest.TestCase):
         self.assertIn("one that leaves a part out, only studies the subject, or holds another request about it, is no yes.", personal)
         self.assertIn("a study of the subject is neither", personal)
 
+    def test_the_requests_are_the_owners_and_what_was_promised_to_them(self):
+        """One hour gave 101 rows, most of them plans and explanations from the answers."""
+        rule = MD.split("**What is a request.**", 1)[1].split("**The question.**", 1)[0]
+        self.assertIn("The rows are what the owner asked for and what was promised to the owner. Nothing else in the file is a row.", rule)
+        self.assertIn("one row, `promise`, for each thing the writer says they will still do for the owner or tell them", rule)
+        self.assertIn("No row for the rest of an answer: explanations, results, plans", rule)
+
     def test_an_item_holds_a_request_only_as_far_as_its_finish_line_covers_it(self):
         """A request for several things was lost, because an item quoted all of it and was finished when one of them was done."""
         personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
