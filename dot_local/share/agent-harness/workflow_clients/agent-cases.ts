@@ -10,7 +10,7 @@ import { effortOptionOf, harnessOfInstance, loadSeatModels } from "../seats/load
 import { appendWorkflowRow, workflowLogPath } from "./ask-owner.ts";
 
 // With `base` and `head` it compares two commits of `repo`. Without them it takes main of every repository.
-export type CasesRequest = { repo?: string; base?: string; head?: string; checkout?: string; agent?: string; allModels?: boolean; case?: string; tries?: number };
+export type CasesRequest = { repo?: string; base?: string; head?: string; checkout?: string; agent?: string; allModels?: boolean };
 export type Job = {
   key: string; runs: number; agent: string; id: string; control: boolean; right: string; at: string | null; tools: List["tools"]; repo: string;
   version: string; prompt: string; model: Model; effort: string | null; label: string;
@@ -106,7 +106,6 @@ async function planCases(request: CasesRequest): Promise<Plan> {
   });
   if (request.agent && !lists.some(list => list.agent === request.agent)) plan.problems.push("There is no list for " + request.agent);
   const wanted = lists.filter(list => (!request.agent || list.agent === request.agent) && (!request.repo || list.repo.toLowerCase() === request.repo.toLowerCase()));
-  if (request.case && wanted.length && !wanted.some(list => list.cases.some(item => item.id === request.case))) plan.problems.push("There is no case " + request.case);
   const rows = wanted.length ? caseRows() : [], seats = wanted.length ? loadSeatModels() : null;
   for (const list of wanted) await guarded(list.agent, async () => {
     // `allModels` get the same text, so a change of that text concerns them all.
@@ -132,13 +131,12 @@ async function planCases(request: CasesRequest): Promise<Plan> {
       return { old: "", oldLabel: "" };
     };
     for (const { model, effort, label } of models) for (const [i, item] of list.cases.entries()) {
-      if (request.case && item.id !== request.case) continue;
       const keys = made.map(all => keyOf(all[i], model.model, effort, item)), now = keys.at(-1)!;
       const before = request.base ? { old: keys[0], oldLabel: label } : await earlier(item.id, now, model.model);
       let runs = 0;
-      for (const [v, key] of keys.entries()) if (missing(rows, key, request.tries) && !plan.jobs.some(job => job.key === key)) {
-        runs += missing(rows, key, request.tries);
-        plan.jobs.push({ key, runs: missing(rows, key, request.tries), agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
+      for (const [v, key] of keys.entries()) if (missing(rows, key) && !plan.jobs.some(job => job.key === key)) {
+        runs += missing(rows, key);
+        plan.jobs.push({ key, runs: missing(rows, key), agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
           tools: list.tools, repo: list.repo, version: versions[v], prompt: made[v][i], model, effort, label });
       }
       if (request.base || runs) plan.entries.push({ agent: list.agent, id: item.id, control: item.control, label, now, ...before });

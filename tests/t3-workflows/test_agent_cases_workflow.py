@@ -100,11 +100,6 @@ commit('o/rules', { 'lead.md': 'Say compare' });
 await start();
 has(last().text, '[agent-cases, main] done', 'lead, board, claude-sonnet-5-5 high: 3 of 3 right before, 3 of 3 right now', 'lead, quiet (control), claude-sonnet-5-5 high: 3 of 3 right before, 0 of 3 right now',
   'Worse: lead, quiet, claude-sonnet-5-5 high is a control case.');
-// More tries of one situation: only what is missing to nine runs, on both sides.
-const count = asked().length;
-await start({ repo: 'o/rules', base: old, head: now, case: 'board', tries: 9 });
-assert.equal(asked().length, count + 12);
-has(last().text, 'lead, board, claude-sonnet-5-5 high: 0 of 9 right before, 9 of 9 right now', '12 runs'); assert(!last().text.includes('quiet'));
 """)
 
     def test_only_the_agents_whose_prompts_differ_are_compared(self):

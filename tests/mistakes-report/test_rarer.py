@@ -304,13 +304,24 @@ class AgentsTest(unittest.TestCase):
     def test_right_of_answered_in_the_newest_version_of_this_week_and_before(self):
         a = agents(run("lead", "v1", 30, a="wrong", b="wrong"), run("lead", "v2", 9, a="right", b="wrong", c="no-answer"),
                    run("lead", "v3", 3, a="wrong", b="wrong"), run("lead", "v4", 1, a="right", b="right", c="no-answer", d="no-grade"), run("scout", "v1", 9, a="right"))
-        self.assertEqual(a["table"], [("lead", "2 of 2; $0.10 for each right answer; 1 with no answer; 1 not graded", "1 of 2; $0.20 for each right answer; 1 with no answer"),
+        self.assertEqual(a["table"], [("lead", "2 of 2; $0.20 for each right answer; 1 with no answer; 1 not graded", "1 of 2; $0.30 for each right answer; 1 with no answer"),
                                       ("scout", "not run this week", "1 of 1; $0.10 for each right answer; 0 with no answer")])
         self.assertEqual([agents([{**r, "cost_usd": None} for r in run("lead", "v1", 1, a="right")])["table"][0][1],
                           agents(run("lead", "v1", 1, a="wrong"))["table"][0][1],
                           agents([{**r, "cost_usd": None} for r in run("lead", "v1", 1, a="wrong")])["table"][0][1]],
                          ["1 of 1; cost not known; 0 with no answer", "0 of 1; 0 with no answer", "0 of 1; 0 with no answer"])
-        self.assertIn("lead 2 of 2; $0.10 for each right answer; 1 with no answer; 1 not graded 1 of 2; $0.20 for each right answer; 1 with no answer", page(None, "Not set up.", a))
+        self.assertIn("lead 2 of 2; $0.20 for each right answer; 1 with no answer; 1 not graded 1 of 2; $0.30 for each right answer; 1 with no answer", page(None, "Not set up.", a))
+
+    def test_models_and_thinking_levels_on_one_commit_stay_separate_and_paid_failures_count(self):
+        opus_ok = [{**r, "model": "opus", "effort": "high", "cost_usd": 0.10} for r in run("reviewer", "v1", 1, a="right")]
+        opus_fail = [{**r, "model": "opus", "effort": "high", "cost_usd": 0.50} for r in run("reviewer", "v1", 1, b="no-answer")]
+        astra_ok = [{**r, "model": "astra", "effort": "high", "key": "k-astra", "cost_usd": None} for r in run("reviewer", "v1", 1, a="right")]
+        older = [{**r, "model": "opus", "effort": "low", "key": "k-low", "cost_usd": 0.05} for r in run("reviewer", "v1", 10, a="right")]
+        self.assertEqual(agents(opus_ok, opus_fail, astra_ok, older)["table"], [
+            ("reviewer (astra high)", "1 of 1; cost not known; 0 with no answer", "not run before this week"),
+            ("reviewer (opus high)", "1 of 1; $0.60 for each right answer; 1 with no answer", "not run before this week"),
+            ("reviewer (opus low)", "not run this week", "1 of 1; $0.05 for each right answer; 0 with no answer"),
+        ])
 
     def test_no_rows_a_missing_log_and_a_wrong_row_are_three_things(self):
         self.assertIn("No cases run yet.", page(None, "", agents()))

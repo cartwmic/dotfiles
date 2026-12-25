@@ -211,7 +211,7 @@ def board(items, logs, wins, now):
 
 # ---------- the agents (pure) ----------
 
-Run = namedtuple("Run", "t agent case version key outcome cost")
+Run = namedtuple("Run", "t agent case version key outcome cost model effort")
 OUTCOMES = ("right", "wrong", "no-answer", "no-grade")
 
 
@@ -219,17 +219,18 @@ def pick_run(r):
     if pw.text(r, "workflow") != "agent-cases" or pw.text(r, "action") != "case":
         return None
     version = str(r["version"]) if type(r["version"]) is int else pw.text(r, "version")
-    row = Run(pw.when(r.get("utc") or r["ts"]), pw.text(r, "agent"), pw.text(r, "case"), version, pw.text(r, "key"), pw.one_of(pw.text(r, "outcome"), OUTCOMES), pw.number(r, "cost_usd"))
+    row = Run(pw.when(r.get("utc") or r["ts"]), pw.text(r, "agent"), pw.text(r, "case"), version, pw.text(r, "key"),
+              pw.one_of(pw.text(r, "outcome"), OUTCOMES), pw.number(r, "cost_usd"), pw.text(r, "model"), pw.text(r, "effort"))
     if not (pw.NAME.fullmatch(row.agent) and row.case and row.version and row.key):
         raise ValueError("a run that does not say what was run")
     return row
 
 
 def by_version(runs):
-    """{version: its runs}, the version that was run first comes first."""
+    """{(version, model, effort): its runs}, the set-up that was run first comes first."""
     out = {}
     for r in sorted(runs, key=lambda r: r.t):
-        out.setdefault(r.version, []).append(r)
+        out.setdefault((r.version, r.model, r.effort), []).append(r)
     return out
 
 
@@ -254,17 +255,27 @@ def differences(runs):
 
 
 def agents(log, wins):
-    each = {}
+    by_agent = {}
     for r in log.rows:
-        each.setdefault(r.agent, []).append(r)
+        by_agent.setdefault(r.agent, []).append(r)
+    each = {}
+    for name, runs in by_agent.items():
+        # When one commit ran on more than one model or thinking level (such as --all-models), keep each set-up on its own row so they never mix.
+        if any(len({(r.model, r.effort) for r in runs if r.version == v}) > 1 for v in {r.version for r in runs}):
+            for r in runs:
+                tag = " ".join(filter(None, (r.model, r.effort)))
+                each.setdefault("%s (%s)" % (name, tag) if tag else name, []).append(r)
+        else:
+            each[name] = runs
     table, start = [], wins["this"][0]
     for name, runs in sorted(each.items()):
         order, cells = list(by_version(runs)), []
         for part, none in (([r for r in runs if r.t >= start], "not run this week"), ([r for r in runs if r.t < start], "not run before this week")):
-            newest = max((r.version for r in part), key=order.index, default=None)
-            n = Counter(r.outcome for r in part if r.version == newest)
+            newest = max(((r.version, r.model, r.effort) for r in part), key=order.index, default=None)
+            mine = [r for r in part if (r.version, r.model, r.effort) == newest]
+            n = Counter(r.outcome for r in mine)
             answered = n["right"] + n["wrong"]
-            costs = [r.cost for r in part if r.version == newest and r.outcome in ("right", "wrong")]
+            costs = [r.cost for r in mine]
             price = ("cost not known" if None in costs else "$%.2f for each right answer" % (sum(costs) / n["right"])) if n["right"] else ""
             cells.append(pw.joined("%d of %d" % (n["right"], answered) if answered else "no answered run", price, "%d with no answer" % n["no-answer"], n["no-grade"] and "%d not graded" % n["no-grade"]) if part else none)
         table.append((name, *cells))

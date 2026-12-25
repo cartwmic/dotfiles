@@ -12,7 +12,7 @@ import { endNoticeOnce, readThreadId, safeWorkflowRow } from "../../.local/share
 import { steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 
 const { workflow, agent } = T3;
-type Payload = { why: string; repo?: string; base?: string; head?: string; agent?: string; allModels?: boolean; case?: string; tries?: number; pr?: number; project?: string; notifyThreadId?: string };
+type Payload = { why: string; repo?: string; base?: string; head?: string; agent?: string; allModels?: boolean; pr?: number; project?: string; notifyThreadId?: string };
 
 // The copies of one run. The name does not say what they are for, because the agent sees it.
 const copies = (runId: string) => path.join(os.tmpdir(), "work-" + runId.replace(/[^\w-]/g, "-"));
@@ -29,7 +29,7 @@ workflow("agent-cases", {
   version: 1,
   payload: Schema.Struct({
     why: Schema.String, repo: Schema.optionalKey(Schema.String), base: Schema.optionalKey(Schema.String), head: Schema.optionalKey(Schema.String),
-    agent: Schema.optionalKey(Schema.String), allModels: Schema.optionalKey(Schema.Boolean), case: Schema.optionalKey(Schema.String), tries: Schema.optionalKey(Schema.Number), pr: Schema.optionalKey(Schema.Number),
+    agent: Schema.optionalKey(Schema.String), allModels: Schema.optionalKey(Schema.Boolean), pr: Schema.optionalKey(Schema.Number),
     project: Schema.optionalKey(Schema.String), notifyThreadId: Schema.optionalKey(Schema.String),
   }),
   returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
@@ -49,7 +49,7 @@ workflow("agent-cases", {
     if (stage !== "case" || outcome !== "ok") safeWorkflowRow({ workflow: "agent-cases", ...from, stage, outcome, duration_ms: Date.now() - start, ...extra });
   };
   const attempt = steps(T3, { Effect, Schema }, log);
-  const planned = yield* attempt("plan", "plan", () => planCases({ repo: p.repo, base: p.base, head: p.head, agent: p.agent, allModels: p.allModels, case: p.case, tries: p.tries }));
+  const planned = yield* attempt("plan", "plan", () => planCases({ repo: p.repo, base: p.base, head: p.head, agent: p.agent, allModels: p.allModels }));
   const { entries, jobs, problems }: Plan = planned.value ?? { entries: [], jobs: [], problems: [planned.reason!] };
 
   const claude = (job: Job, name: string, place: string) => attempt(name, "case", async () => {

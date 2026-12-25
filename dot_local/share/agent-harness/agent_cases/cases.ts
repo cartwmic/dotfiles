@@ -10,13 +10,13 @@ export type List = {
 };
 // One line of the report: a case on one model. `old` and `now` are keys of results, and `old` is "" when there is no earlier version.
 export type Entry = { agent: string; id: string; control: boolean; label: string; old: string; oldLabel: string; now: string };
-export type Row = { run: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null; seconds?: number | null; steps?: number | null };
+export type Row = { run: string; why?: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null; seconds?: number | null; steps?: number | null };
 type Tally = { right: number; graded: number; noAnswer: number; noGrade: number };
 
 // What one run gave. A step is one turn of the model. null: not known.
 export type Answer = { answer: string; cost: number | null; steps: number | null };
 
-const RUNS = 3, CLEAR = 9;
+const RUNS = 3;
 
 const number = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 const text = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
@@ -79,24 +79,18 @@ export function keyOf(prompt: string, model: string, effort: string | null, { ri
   return createHash("sha256").update(JSON.stringify([prompt, model, effort, right, at ?? null])).digest("hex");
 }
 
-const gradedOf = (rows: Row[], key: string) => rows.filter(row => row.key === key && ["right", "wrong"].includes(row.outcome));
+const graded = (row: Row) => ["right", "wrong"].includes(row.outcome);
 
 export function tally(rows: Row[], key: string): Tally {
-  const mine = rows.filter(row => row.key === key), graded = gradedOf(rows, key);
+  const mine = rows.filter(row => row.key === key), answered = mine.filter(graded).slice(-RUNS);
   // A run without a grade counts only until another one took its place.
-  const rest = mine.filter(row => !["right", "wrong"].includes(row.outcome)).reverse().slice(0, Math.max(0, RUNS - graded.length));
+  const rest = mine.filter(row => !graded(row)).reverse().slice(0, RUNS - answered.length);
   const count = (outcome: string, of: Row[]) => of.filter(row => row.outcome === outcome).length;
-  return { right: count("right", graded), graded: graded.length, noAnswer: count("no-answer", rest), noGrade: count("no-grade", rest) };
+  return { right: count("right", answered), graded: answered.length, noAnswer: count("no-answer", rest), noGrade: count("no-grade", rest) };
 }
 
-export function missing(rows: Row[], key: string, tries = RUNS): number {
-  return Math.max(0, tries - gradedOf(rows, key).length);
-}
-
-// Three tries decide only between never and always: a result in between comes out differently by itself. Nine on both sides say more.
-function unclear(old: Tally, now: Tally): boolean {
-  const share = [old, now].map(({ right, graded }) => right / graded);
-  return !!old.graded && !!now.graded && share[0] !== share[1] && Math.abs(share[0] - share[1]) < 1 && Math.min(old.graded, now.graded) < CLEAR;
+export function missing(rows: Row[], key: string): number {
+  return RUNS - tally(rows, key).graded;
 }
 
 export function shown({ right, graded, noAnswer, noGrade }: Tally): string {
@@ -110,71 +104,96 @@ function worse(old: Tally, now: Tally): boolean {
 }
 
 function line(entry: Entry, rows: Row[]): string {
-  const [was, is] = [tally(rows, entry.old), tally(rows, entry.now)], now = shown(is);
-  const before = entry.old && shown(was) + (entry.oldLabel === entry.label ? "" : " on " + entry.oldLabel);
+  const now = shown(tally(rows, entry.now));
+  const before = entry.old && shown(tally(rows, entry.old)) + (entry.oldLabel === entry.label ? "" : " on " + entry.oldLabel);
   return entry.agent + ", " + entry.id + (entry.control ? " (control)" : "") + ", " + entry.label + ": " +
-    (!entry.old ? now + " (no earlier version)" : entry.old === entry.now ? now + ", same prompt before" : before + " before, " + now + " now" + (unclear(was, is) ? "; too few tries to tell: --tries " + CLEAR : ""));
+    (!entry.old ? now + " (no earlier version)" : entry.old === entry.now ? now + ", same prompt before" : before + " before, " + now + " now");
 }
 
-// Two versions of an agent, or two set-ups, on the same cases: right answers first, then what one right answer cost. What a run without an answer cost is not in it.
-// The cheaper one is better only when it was right at least as often.
+// Two versions of an agent, or two set-ups, on the same cases: right answers first (equal weight per case so uneven run counts never skew the verdict),
+// then what one right answer cost across all runs (including paid runs with no answer or no grade). The cheaper one is better only when it was right at least as often.
 export function sideBySide(before: Row[], now: Row[], names = ["before", "now"], newer = "the new version"): string {
   const sides = [before, now].map(rows => {
-    const right = rows.filter(row => row.outcome === "right").length;
-    const each = (field: "cost_usd" | "seconds" | "steps") => right && rows.every(row => typeof row[field] === "number") ? rows.reduce((sum, row) => sum + row[field]!, 0) / right : null;
-    return { right, runs: rows.length, cost: each("cost_usd"), seconds: each("seconds"), steps: each("steps") };
+    const answered = rows.filter(graded), right = answered.filter(row => row.outcome === "right").length;
+    const noAnswer = rows.filter(row => row.outcome === "no-answer").length, noGrade = rows.filter(row => row.outcome === "no-grade").length;
+    const byCase = new Map<string, [number, number]>();
+    for (const row of answered) {
+      const pair = byCase.get(row.case ?? "") ?? [0, 0];
+      pair[0] += row.outcome === "right" ? 1 : 0; pair[1] += 1; byCase.set(row.case ?? "", pair);
+    }
+    const rate = byCase.size ? [...byCase.values()].reduce((sum, [r, n]) => sum + r / n, 0) / byCase.size : 0;
+    const each = (field: "cost_usd" | "seconds" | "steps") => right && rows.every(row => number(row[field]) !== null) ? rows.reduce((sum, row) => sum + row[field]!, 0) / right : null;
+    return { right, runs: answered.length, noAnswer, noGrade, rate, cost: each("cost_usd"), seconds: each("seconds"), steps: each("steps") };
   });
   const [a, b] = sides, one = (n: number | null, show: (n: number) => string, what: string) => n === null ? what + " not known" : show(n);
-  const more = b.right * a.runs - a.right * b.runs, diff = a.cost === null || b.cost === null ? null : Math.abs(b.cost - a.cost) < 1e-9 ? 0 : b.cost - a.cost;
+  const more = Math.abs(b.rate - a.rate) < 1e-9 ? 0 : b.rate - a.rate;
+  const diff = a.cost === null || b.cost === null ? null : Math.abs(b.cost - a.cost) < 1e-9 ? 0 : b.cost - a.cost;
   const verdict = more < 0 ? newer + " was right less often, so it is not better at any price" : diff === null ? (more ? newer + " was right more often; no cost to compare" : "no cost to compare")
     : diff < 0 ? newer + " cost less and was right " + (more ? "more often" : "as often") : more ? newer + " was right more often and cost " + (diff > 0 ? "more" : "the same")
     : diff > 0 ? newer + " was right as often and cost more" : "no difference";
-  return sides.map((side, i) => "  " + names[i] + ": " + side.right + " of " + side.runs + " right" + (side.right ? "; for each right answer " + [one(side.cost, n => "$" + n.toFixed(2), "cost"),
-    one(side.seconds, n => n < 120 ? Math.round(n) + " s" : Math.round(n / 60) + " min", "time"), one(side.steps, n => (Number.isInteger(n) ? n : n.toFixed(1)) + (n === 1 ? " step" : " steps"), "steps")].join(", ") : "")).join("\n") +
+  return sides.map((side, i) => "  " + names[i] + ": " + shown({ right: side.right, graded: side.runs, noAnswer: side.noAnswer, noGrade: side.noGrade }) +
+    (side.right ? "; for each right answer " + [one(side.cost, n => "$" + n.toFixed(2), "cost"),
+      one(side.seconds, n => n < 120 ? Math.round(n) + " s" : Math.round(n / 60) + " min", "time"), one(side.steps, n => (Number.isInteger(n) ? n : n.toFixed(1)) + (n === 1 ? " step" : " steps"), "steps")].join(", ") : "")).join("\n") +
     "\n  In these runs " + verdict + ".";
 }
 
-// The newest version of two agents or set-ups, on the cases that both have answered.
-export function compareAgents(rows: Row[], names: string[]): string {
-  const mine = names.map(name => {
-    const all = rows.filter(row => row.agent === name && ["right", "wrong"].includes(row.outcome));
-    if (!all.length) throw Error("No answered case of " + name + " is in the log");
-    return all.filter(row => row.version === all.at(-1)!.version);
+const setupKey = (row: Row) => JSON.stringify([row.version, row.model, row.effort ?? null]);
+const setupText = (row: Row) => row.agent + " (" + [label(row.model, row.effort), row.version.slice(0, 9)].filter(Boolean).join(", ") + ")";
+
+// The newest whole set-up (instructions commit, model and thinking level) of two agents or set-ups, on the cases that both have answered.
+// Accepts NAME, or NAME@MODEL, "NAME@MODEL EFFORT", NAME@VERSION. Without @, prefers non-review runs over unmerged PR reviews when any exist.
+export function compareAgents(rows: Row[], specs: string[]): string {
+  const mine = specs.map(spec => {
+    const at = spec.indexOf("@"), agent = at < 0 ? spec : spec.slice(0, at), want = at < 0 ? "" : spec.slice(at + 1).trim();
+    let pool = rows.filter(row => row.agent === agent);
+    if (want) pool = pool.filter(row => label(row.model, row.effort) === want || row.model === want || row.version === want || (want.length >= 6 && row.version.startsWith(want)));
+    else if (pool.some(row => row.why !== "review" && graded(row))) pool = pool.filter(row => row.why !== "review");
+    const last = pool.filter(graded).at(-1);
+    if (!last) throw Error("No answered case of " + spec + " is in the log");
+    const chosen = setupKey(last);
+    return pool.filter(row => setupKey(row) === chosen);
   });
-  const both = mine.map((own, i) => own.filter(row => mine[1 - i].some(other => other.case === row.case)));
-  if (!both[0].length) throw Error(names.join(" and ") + " have no case in common");
-  return new Set(both[0].map(row => row.case)).size + " of their cases are the same:\n" + sideBySide(both[0], both[1], names, names[1]);
+  const answeredCases = (list: Row[]) => new Set(list.filter(graded).map(row => row.case));
+  const common = new Set([...answeredCases(mine[0])].filter(id => answeredCases(mine[1]).has(id)));
+  if (!common.size) throw Error(specs.join(" and ") + " have no case in common");
+  const both = mine.map(list => list.filter(row => common.has(row.case)));
+  const names = mine.map(list => setupText(list[0]));
+  return common.size + " of their cases are the same:\n" + sideBySide(both[0], both[1], names, names[1]);
 }
 
 // Real building jobs (docs/agent-cases.md): the rows of the runner become rows of cases. lines: its trials.jsonl. faults: for each run the faults that a reading found in its code, so [] is none.
 // A job is right when the tests of the real change pass and no such fault is in it. A run that nobody read yet, and one that is there already, is left out.
-export function takeBuilding(lines: string, faults: Record<string, string[]>, version: string, there: Row[]) {
+export function takeBuilding(lines: string, faults: Record<string, string[]>, version: string, there: Row[], actionId?: string) {
   if (!faults || typeof faults !== "object" || Array.isArray(faults)) throw Error("faults must be a JSON object");
   const known = new Set(there.map(row => row.run)), unread: string[] = [], rows = [];
   for (const line of lines.split("\n").filter(text)) {
-    const { arm, case: job, kgate_id: run, outcome, model, effort, seconds, cost_usd, parse } = JSON.parse(line);
+    const { arm, case: job, kgate_id: run, outcome, model, effort, seconds, cost_usd, parse, utc } = JSON.parse(line);
     if (known.has(run) || ["void", "dry-run"].includes(outcome)) continue;
     const answered = ["pass", "fail"].includes(outcome), found = faults[run];
     if (outcome === "pass" && !Array.isArray(found)) { if (!unread.includes(run)) unread.push(run); continue; }
     known.add(run);
     const agent = "building-" + arm;
-    rows.push({ run, why: "building", agent, case: job, control: false, key: createHash("sha256").update(JSON.stringify([agent, job, model, effort, version])).digest("hex"), model, effort, version,
+    rows.push({ ...(text(utc) && { utc }), ...(actionId && { action_id: actionId }), run, why: "building", agent, case: job, control: false,
+      key: createHash("sha256").update(JSON.stringify([agent, job, model, effort, version])).digest("hex"), model, effort, version,
       outcome: !answered ? "no-answer" : outcome === "pass" && !found.length ? "right" : "wrong", seconds: number(seconds), cost_usd: number(cost_usd), steps: number(parse?.n_tool_calls),
       answer: outcome === "pass" ? found.join("; ") : outcome });
   }
   return { rows, unread };
 }
 
-// One line for each agent and model whose cases have answers in both versions.
+// One summary for each agent and model whose cases have answers in both versions, including unchanged cases, when at least one case changed.
 function together(entries: Entry[], rows: Row[]): string[] {
-  const groups = new Map<string, [Row[], Row[]]>();
+  const groups = new Map<string, { before: Row[]; now: Row[]; changed: boolean }>();
   for (const { agent, label, oldLabel, old, now } of entries) {
-    const [a, b] = [old, now].map(key => gradedOf(rows, key));
-    if (!a.length || !b.length || old === now) continue;
-    const name = agent + ", " + (oldLabel === label ? label : oldLabel + " to " + label), group = groups.get(name) ?? [[], []];
-    group[0].push(...a); group[1].push(...b); groups.set(name, group);
+    if (!old) continue;
+    const [a, b] = [old, now].map(key => rows.filter(row => row.key === key));
+    if (!a.some(graded) || !b.some(graded)) continue;
+    const name = agent + ", " + (oldLabel === label ? label : oldLabel + " to " + label);
+    const group = groups.get(name) ?? { before: [], now: [], changed: false };
+    group.before.push(...a); group.now.push(...b); group.changed ||= old !== now;
+    groups.set(name, group);
   }
-  return [...groups].map(([name, [a, b]]) => name + ", all cases:\n" + sideBySide(a, b));
+  return [...groups].filter(([, group]) => group.changed).map(([name, group]) => name + ", all cases:\n" + sideBySide(group.before, group.now));
 }
 
 export function planLines(entries: Entry[], jobs: { key: string; runs: number; label: string; agent: string; id: string; version: string }[], rows: Row[]): string[] {

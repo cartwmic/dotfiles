@@ -93,7 +93,7 @@ class Command(unittest.TestCase):
     def test_a_call_that_makes_no_sense_is_refused_and_logged(self):
         for args, said in ((["run", "--repo", "o/rules"], "agent-cases run --repo OWNER/NAME --base SHA --head SHA"), ([], "agent-cases run"), (["run", "--speed"], "--speed"),
                            (["run", "--repo", "o/rules", "--base", "main", "--head", self.new], "full commit SHA"), (["run", "--checkout", "."], "--checkout PATH"),
-                           (["run", "--faults", "f.json"], "agent-cases run"), (["run", "--tries", "9"], "goes with --case"), (["run", "--case", "a", "--tries", "2"], "takes 4 to 20")):
+                           (["run", "--faults", "f.json"], "agent-cases run")):
             self.assertIn(said, self.run_it(*args, code=1))
             self.assertEqual(self.log()[-1]["outcome"], "refused")
         self.assertFalse(self.started.exists())
@@ -105,23 +105,35 @@ class Command(unittest.TestCase):
 
 
     def test_finished_building_jobs_are_taken_once_and_two_set_ups_are_compared(self):
-        def ran(arm, job, run, outcome="pass", cost=3.0, minutes=20, tools=30):
-            return {"arm": arm, "case": job, "kgate_id": run, "outcome": outcome, "model": "m", "effort": "low", "seconds": minutes * 60, "cost_usd": cost, "parse": {"n_tool_calls": tools}}
-        jobs = [ran("alone", "one", "a1"), ran("alone", "one", "a1"), ran("alone", "two", "a2"), ran("builder", "one", "b1", cost=1.0), ran("builder", "two", "b2", cost=1.0), ran("builder", "two", "b3", "fail", cost=1.0),
+        def ran(arm, job, run, outcome="pass", cost=3.0, minutes=20, tools=30, effort="low", utc="2026-12-20T00:00:00Z"):
+            return {"utc": utc, "arm": arm, "case": job, "kgate_id": run, "outcome": outcome, "model": "m", "effort": effort, "seconds": minutes * 60, "cost_usd": cost, "parse": {"n_tool_calls": tools}}
+        jobs = [ran("alone", "one", "a1"), ran("alone", "one", "a1"), ran("alone", "two", "a2"), ran("alone", "one", "a3", cost=4.0, effort="high"),
+                ran("builder", "one", "b1", cost=1.0), ran("builder", "two", "b2", cost=1.0), ran("builder", "two", "b3", "fail", cost=1.0),
                 ran("builder", "three", "b4", cost=9.0), ran("alone", "one", "x", "void"), ran("alone", "one", "y", "error")]
         trials, faults = self.home / "trials.jsonl", self.home / "faults.json"
         trials.write_text("\n".join(map(json.dumps, jobs)))
-        faults.write_text(json.dumps({"a1": [], "b1": [], "b2": ["It drops the last line"], "b4": []}))
+        faults.write_text(json.dumps({"a1": [], "a3": [], "b1": [], "b2": ["It drops the last line"], "b4": []}))
         take = ("take", str(trials), "--faults", str(faults), "--version", "v1")
-        self.assertIn("6 jobs are now in the log. Left out, because nobody read their code for faults: a2", self.run_it(*take))
-        faults.write_text(json.dumps({"a1": [], "a2": [], "b1": [], "b2": ["It drops the last line"], "b4": []}))
+        self.assertIn("7 jobs are now in the log. Left out, because nobody read their code for faults: a2", self.run_it(*take))
+        first_take = self.log()[-1]
+        self.assertEqual((first_take["outcome"], first_take["unread"], first_take["version"]), ("taken", ["a2"], "v1"))
+        self.assertTrue(all(r["action_id"] == first_take["action_id"] and r["utc"] == "2026-12-20T00:00:00Z" for r in self.log("case")))
+        faults.write_text(json.dumps({"a1": [], "a2": [], "a3": [], "b1": [], "b2": ["It drops the last line"], "b4": []}))
         self.assertIn("1 jobs are now in the log.", self.run_it(*take))
-        self.assertEqual({r["run"]: r["outcome"] for r in self.log("case")}, {"a1": "right", "a2": "right", "b1": "right", "b2": "wrong", "b3": "wrong", "b4": "right", "y": "no-answer"})
-        said = self.run_it("compare", "building-alone", "building-builder")
+        self.assertEqual({r["run"]: r["outcome"] for r in self.log("case")}, {"a1": "right", "a2": "right", "a3": "right", "b1": "right", "b2": "wrong", "b3": "wrong", "b4": "right", "y": "no-answer"})
+        # Comparing two set-ups keeps different thinking levels separate and counts paid no-answer runs in the cost.
+        said = self.run_it("compare", "building-alone@m low", "building-builder")
         self.assertIn("2 of their cases are the same:", said)
-        self.assertIn("building-alone: 2 of 2 right; for each right answer $3.00, 20 min, 30 steps", said)
-        self.assertIn("building-builder: 1 of 3 right; for each right answer $3.00, 60 min, 90 steps", said)
-        self.assertIn("In these runs building-builder was right less often, so it is not better at any price.", said)
+        self.assertIn("building-alone (m low, v1): 2 of 2 right, 1 no answer; for each right answer $4.50, 30 min, 45 steps", said)
+        self.assertIn("building-builder (m low, v1): 1 of 3 right; for each right answer $3.00, 60 min, 90 steps", said)
+        self.assertIn("In these runs building-builder (m low, v1) was right less often, so it is not better at any price.", said)
+        self.assertEqual(self.log()[-1]["agents"], ["building-alone@m low", "building-builder"])
+        self.assertIn("building-alone (m low, v1)", self.log()[-1]["result"])
+        # Two thinking levels of the same agent on the same commit can be compared directly.
+        same_agent = self.run_it("compare", "building-alone@m low", "building-alone@m high")
+        self.assertIn("1 of their cases are the same:", same_agent)
+        self.assertIn("building-alone (m low, v1): 1 of 1 right, 1 no answer; for each right answer $6.00", same_agent)
+        self.assertIn("building-alone (m high, v1): 1 of 1 right; for each right answer $4.00", same_agent)
         self.assertIn("No answered case of building-nobody", self.run_it("compare", "building-alone", "building-nobody", code=1))
 
     def test_one_command_switches_the_whole_loop_off_and_on(self):
@@ -156,7 +168,7 @@ class Rules(unittest.TestCase):
     def test_the_rules(self):
         subprocess.run(["node", "-e", r"""
 const assert = require("node:assert/strict");
-const { gradeOf, keyOf, parseList, readClaude, report, shown, sideBySide, tally } = require(process.argv[1]);
+const { compareAgents, gradeOf, keyOf, parseList, readClaude, report, shown, sideBySide, tally } = require(process.argv[1]);
 const list = JSON.parse(process.argv[2]);
 const refused = (change, why) => assert.throws(() => parseList(JSON.stringify({ ...list, ...change })), why);
 const [a, b] = list.cases;
@@ -171,9 +183,6 @@ assert.equal(new Set(keys).size, 6); assert.equal(keyOf("p", "m", "high", { ...a
 const says = (...outcomes) => shown(tally(outcomes.map(outcome => ({ key: "k", outcome })), "k"));
 assert.equal(says("right", "wrong", "right"), "2 of 3 right"); assert.equal(says("right", "wrong", "no-answer"), "1 of 2 right, 1 no answer");
 assert.equal(says("no-answer", "right", "right", "right"), "3 of 3 right"); assert.equal(says("no-grade", "right", "right"), "2 of 2 right, 1 no grade"); assert.equal(says(), "not run");
-assert.equal(says("wrong", ...Array(8).fill("right")), "8 of 9 right");
-const told = (old, now) => report([{ agent: "a", id: "c", control: false, label: "m", now: "n", old: "o", oldLabel: "m" }], [["o", old], ["n", now]].flatMap(([key, [right, all]]) => Array.from({ length: all }, (_, i) => ({ key, run: "r", outcome: i < right ? "right" : "wrong" }))), "r", []).includes("too few tries to tell");
-assert.deepEqual([told([1, 3], [2, 3]), told([0, 3], [3, 3]), told([2, 3], [2, 3]), told([3, 9], [7, 9])], [true, false, false, false]);
 const grade = (code, stdout, stderr = "") => gradeOf({ code, stdout, stderr });
 assert.equal(grade(0, "claim-check: pass\n"), "right"); assert.equal(grade(2, "", "agent-check [claim-check / playbook:5e3b1a97]: no"), "wrong");
 // The outage, the switched-off check, the bad file and the time limit.
@@ -193,6 +202,34 @@ assert.equal(verdict([ran("right", 0.1), ran("wrong", 0.2)], [ran("right", 0.3),
 assert.equal(verdict([right], [ran("right", null)]), "no cost to compare.");
 assert.equal(verdict([wrong], [ran("right", 0.25, null)]), "the new version was right more often; no cost to compare.");
 assert.equal(sideBySide([wrong], [ran("right", 0.25, null)]).split("\n").slice(0, 2).join("|"), "  before: 0 of 1 right|  now: 1 of 1 right; for each right answer $0.25, 10 s, steps not known");
+// Uneven run counts per case cannot make a worse version look right more often.
+const of = (c, o, cost = 0.2) => ({ case: c, outcome: o, cost_usd: cost, seconds: 10, steps: 1 });
+assert.equal(verdict([...Array(2).fill(of("hard", "right")), ...Array(7).fill(of("hard", "wrong")), ...Array(3).fill(of("easy", "right"))],
+  [...Array(3).fill(of("hard", "wrong", 0.1)), ...Array(3).fill(of("easy", "right", 0.1))]),
+  "the new version was right less often, so it is not better at any price.");
+// Paid runs with no answer count in cost per right answer and appear beside the count.
+assert.equal(sideBySide([of("c", "no-answer", 0.5), of("c", "right", 0.1)], [of("c", "right", 0.2)]),
+  "  before: 1 of 1 right, 1 no answer; for each right answer $0.60, 20 s, 2 steps\n  now: 1 of 1 right; for each right answer $0.20, 10 s, 1 step\n  In these runs the new version cost less and was right as often.");
+// compareAgents prefers non-review runs over unmerged PR reviews and accepts @version or @model effort.
+const logRows = [
+  { agent: "a", why: "command", case: "c1", version: "main111111", model: "opus", effort: "low", outcome: "right", cost_usd: 0.1, seconds: 5, steps: 1 },
+  { agent: "a", why: "review", case: "c1", version: "pr22222222", model: "opus", effort: "low", outcome: "wrong", cost_usd: 0.1, seconds: 5, steps: 1 },
+  { agent: "b", why: "command", case: "c1", version: "main111111", model: "opus", effort: "low", outcome: "right", cost_usd: 0.2, seconds: 5, steps: 1 },
+];
+assert(compareAgents(logRows, ["a", "b"]).includes("a (opus low, main11111): 1 of 1 right"));
+assert(compareAgents(logRows, ["a@pr222222", "b"]).includes("a (opus low, pr2222222): 0 of 1 right"));
+// together() includes unchanged cases when at least one case changed, and stays silent when none changed.
+const bothCases = [
+  { agent: "lead", id: "c1", control: false, label: "m", old: "k1o", oldLabel: "m", now: "k1n" },
+  { agent: "lead", id: "c2", control: true, label: "m", old: "k2", oldLabel: "m", now: "k2" },
+];
+const caseLog = [
+  { run: "r", agent: "lead", case: "c1", key: "k1o", outcome: "right", cost_usd: 0.1, seconds: 5, steps: 1 },
+  { run: "r", agent: "lead", case: "c1", key: "k1n", outcome: "right", cost_usd: 0.1, seconds: 5, steps: 1 },
+  { run: "r", agent: "lead", case: "c2", key: "k2", outcome: "right", cost_usd: 1.0, seconds: 5, steps: 1 },
+];
+assert(report(bothCases, caseLog, "r", []).includes("before: 2 of 2 right; for each right answer $0.55"));
+assert(!report([bothCases[1]], caseLog, "r", []).includes("all cases:"));
 """, ROOT / "dot_local/share/agent-harness/agent_cases/cases.ts", json.dumps(LIST)], check=True, timeout=60)
 
 

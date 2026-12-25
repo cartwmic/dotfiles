@@ -7,7 +7,6 @@ agent-cases run                      # every list, at main: runs what has no thr
 agent-cases run --dry-run            # what would run and what is kept; starts nothing
 agent-cases run --agent lead         # one agent
 agent-cases run --all-models         # also the other models a list names
-agent-cases run --agent lead --case ID --tries 9   # more answers for one situation
 agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH]
                                      # only the agents whose prompts differ between the two commits
 ```
@@ -53,9 +52,8 @@ A `render` script is code of the commit it runs in, also of a pull request that 
 
 ## What a result means
 
-- **"too few tries to tell"**: three tries decide between never and always. Of a version that is right half of the time, all three are right once in eight, so 1 of 3 before and 2 of 3 now says nothing. `--case ID --tries 9` runs only that situation until each version has nine answers.
 - **"2 of 3 right"**: three runs, graded one by one. **"1 of 2 right, 1 no answer"**: one run failed, ran out of time or said nothing. That is not wrong, and it does not make the agent look worse. **"no grade"**: the agent answered, and the check could not run.
-- **Kept results.** A case has a result for each full prompt, model with its effort, `right` and `at`. With three graded runs it is not run again. All graded answers of the same prompt count. A run without an answer or a grade is made up for next time.
+- **Kept results.** A case has a result for each full prompt, model with its effort, `right` and `at`. With three graded runs it is not run again. A run without an answer or a grade is made up for next time.
 - **"before"** without `--base` is the newest other result of the case from a commit that is part of main.
 - **"Worse: ... is a control case"**: the agent now does something where nothing was needed. Read this one first.
 - With three runs, one more or one fewer right answer can be chance. Read the answers.
@@ -68,13 +66,14 @@ jq -s '[.[] | select(.workflow=="agent-cases" and .action=="case")] | group_by(.
 
 ## Which set-up is better
 
-A version is the whole set-up: instructions, model, thinking level, and who builds. After the lines of the cases the result shows both versions together: right answers first, then money, time and steps for each right answer. A step is one turn of the model; in a building job, one use of a tool, a helper's included. The cheaper version counts as better only when it was right at least as often. Runs without an answer are not in these figures. Nothing is switched by a result.
+A version is the whole set-up: instructions, model, thinking level, and who builds. After the lines of the cases the result shows both versions together across all cases that both answered: right answers first (each case counting equally, whatever its run count), then money, time and steps for each right answer. A step is one turn of the model; in a building job, one use of a tool, a helper's included. Runs without an answer or a grade do not lower the right-answer rate, are shown beside the count, and their cost, time and steps count in what each right answer cost. The cheaper version counts as better only when it was right at least as often. Nothing is switched by a result.
 
 ```sh
-agent-cases compare building-alone-low building-builder-low    # any two agents or set-ups, on the cases both have
+agent-cases compare building-alone-low building-builder-low    # two agents or set-ups, on the cases both answered
+agent-cases compare "lead@claude-opus-5-6 low" "lead@claude-opus-5-6 high"   # two models, thinking levels or commits of one agent
 ```
 
-**Real building jobs.** A merged change is given again from the commit before it, by the runner of the prompt study, outside this command. `agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME` puts its finished runs into the same log, one agent for each set-up (`building-SET-UP`), and the page of repeated failures then shows them like the others. A job is right when the tests of the real change pass and a reading of its code found none of the serious faults that the reviews of the real change had found. `FAULTS.json` has the faults of each run by its `kgate_id`, and `[]` for none; a run that nobody read is left out and named. `NAME` is the version of the instructions. Taking the same file again adds only what is new.
+**Real building jobs.** A merged change is given again from the commit before it, by the runner of the prompt study, outside this command. `agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME` puts its finished runs into the same log (keeping each run's `utc` time when present), one agent for each set-up (`building-SET-UP`), and the page of repeated failures then shows them like the others. A job is right when the tests of the real change pass and a reading of its code found none of the serious faults that the reviews of the real change had found. `FAULTS.json` has the faults of each run by its `kgate_id`, and `[]` for none; a run that nobody read is left out and named. `NAME` is the version of the instructions. Taking the same file again adds only what is new.
 
 ## What it cannot judge
 
