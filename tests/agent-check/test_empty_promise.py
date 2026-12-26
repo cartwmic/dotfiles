@@ -458,8 +458,11 @@ print(json.dumps(items[key]))
         self.assertEqual(creations[0].kind, "command")
 
         expired = CodexPromiseJudgeAdapter(codex_bin=str(self.codex_stub), deadline_at=10.0, clock=lambda: 10.0)
-        with self.assertRaises(TimeoutError):
+        try:
             expired.is_standing_promise("From now on do X.")
+            self.fail("expected deadline exhaustion")
+        except TimeoutError as exc:
+            self.assertIn("deadline exhausted", str(exc))
 
 
 if __name__ == "__main__":
