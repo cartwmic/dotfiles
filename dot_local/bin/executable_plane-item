@@ -436,7 +436,6 @@ PARTS_REQUEST = """You are the lead who receives a task. Read the owner's own wo
 Reply only with JSON: {"missing": ["..."]}, each in at most 15 words, empty when nothing is missing."""
 OWNER = re.compile(r"\b(?:Michael|he|his|owner)\b", re.I)
 QUOTE_MARK = re.compile(r"[\"\u201c\u201d]|(?<!\w)['\u2018]\w|^>", re.M)
-SEGMENT = re.compile(r" \[on: (.*?)\] (.*?)(?= \[on: |\Z)", re.S)
 
 
 OPEN_PART = "No place yet: "
@@ -465,21 +464,15 @@ def holds(text, part):
     return bool(part) and re.search(r"(?<!\w)%s(?!\w)" % re.escape(part), text) is not None
 
 
-def passage(words, messages, before):
-    """What the owner was answering with this passage of their messages, or None when it is not in them. The writer may leave out text between lines, and explain in brackets."""
-    whole = plainly("\n".join(messages))
-    pieces = [piece for piece in ([plainly(words)] if holds(whole, plainly(words)) else map(plainly, re.sub(r"\([^()]*\)", "\n", words).splitlines())) if piece]
-    if not pieces or not all(holds(whole, piece) for piece in pieces):
-        return None
-    quoted = [quote for message in messages for quote, reply in SEGMENT.findall(message) if any(holds(plainly(reply), piece) for piece in pieces)]
-    plain = any(holds(plainly(message.split(" [on: ")[0]), piece) for message in messages for piece in pieces)
-    if len(quoted) > len(pieces):                   # a bare "yes" that stands under several questions names none of them
-        quoted = []
-    return "\n".join(filter(None, [*quoted, before if plain or not quoted else ""]))
+def in_message(words, whole):
+    """Whether these are the owner's exact words. The writer may leave out text between lines, and explain in brackets."""
+    whole = plainly(whole)
+    pieces = [plainly(words)] if holds(whole, plainly(words)) else [piece for piece in map(plainly, re.sub(r"\([^()]*\)", "\n", words).splitlines()) if piece]
+    return bool(pieces) and all(holds(whole, piece) for piece in pieces)
 
 
 def owner_words(args):
-    """The owner's words, what they were answering, and where the words come from. Fills `args.words` when only the message was named."""
+    """The owner's words, what the reader needs to understand them (the message before, and the whole message around a passage), and where the words come from. Fills `args.words` when only the message was named."""
     check = words_check()
     pointers, given, words = parse_message_pointers(args.said), args.words, args.words
     if not pointers:
@@ -495,15 +488,14 @@ def owner_words(args):
             raise Usage("cannot read the linked request; check --said or supply the owner's words with --words")
         print("plane-item: source unavailable, using the supplied words", file=sys.stderr)
         return given, "", "unverified"
-    texts = [check.readable_quotes(m["text"]) for m in messages]
-    whole = "\n\n".join(texts).strip()
+    whole = "\n\n".join(check.readable_quotes(m["text"]) for m in messages).strip()
     before = check.readable_quotes("\n\n".join(m["context"]["text"] for m in messages if (m.get("context") or {}).get("who") == check.authors.AGENT))
     if given is not None:
         words = check.readable_quotes(given).strip()
-        answering = passage(words, texts, before)
-        if answering is None:
+        if not in_message(words, whole):
             raise Usage("--words is not a passage of the linked message; copy the owner's exact words, with your own remarks in round brackets, or leave --words out to take the whole message")
-        return words, answering, "linked"
+        around = "" if plainly(words) == plainly(whole) else "\n\nThe owner's whole message. The passage in owner_words is all that counts here, its other parts are other tasks; [on: ...] is the line an answer stands under:\n" + whole
+        return words, before + around, "linked"
     args.words = whole
     if not whole:
         raise Usage("the linked request is empty; supply --words")

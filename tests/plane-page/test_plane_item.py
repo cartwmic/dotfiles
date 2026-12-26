@@ -480,22 +480,18 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((self.asked()["owner_words"], self.asked()["was_answering"]), ("Yes to both", question))
         self.assertNotIn(question, self.state["items"][-1]["description_html"] + self.log.read_text())
         self.assertEqual(self.new("--said", "t3:t/m1", "--words", "to both", **self.reader()).returncode, 0)
-        self.assertEqual(self.asked()["was_answering"], question, "a passage of a plain message too")
+        self.assertTrue(self.asked()["was_answering"].startswith(question), "a passage too")
 
-    def test_plain_text_beside_a_quoted_line_still_comes_with_the_question_before_it(self):
-        self.store(("agent", "1. Compare options? 2. Paint it?"), ("user", "Yes to both [quote](t3-citation://v1/x?text=Book+a+train%3F&comment=no)"))
-        for words, answering in (("Yes to both", "1. Compare options? 2. Paint it?"), ("no", "Book a train?")):
-            self.assertEqual(self.new("--said", "t3:t/m1", "--words", words, **self.reader()).returncode, 0)
-            self.assertEqual(self.asked()["was_answering"], answering)
-
-    def test_an_excerpt_is_read_with_the_passage_it_answers_and_without_the_rest(self):
+    def test_a_passage_is_read_with_the_message_around_it_as_context_only(self):
         cite = "[quote](t3-citation://v1/x?text=%s&comment=%s)"
         self.store(("user", cite % ("Compare+options%3F", "Yes+both+of+them") + cite % ("Book+a+train%3F", "yes+please") + cite % ("Paint+it%3F", "no") + cite % ("Sell+it%3F", "no")))
-        for words, answering in (("Yes both of them", "Compare options?"), ("yes please (to the train)", "Book a train?"), ("no", "")):
+        for words in ("Yes both of them", "yes please (to the train)", "no"):
             with self.subTest(words):
                 r = self.new("--said", "t3:t/m0", "--words", "-", stdin=words + "\n", **self.reader())
                 self.assertEqual((r.returncode, r.stderr), (0, ""))
-                self.assertEqual((self.asked()["owner_words"], self.asked()["was_answering"]), (words, answering))
+                self.assertEqual(self.asked()["owner_words"], words)
+                self.assertIn("its other parts are other tasks", self.asked()["was_answering"])
+                self.assertIn("[on: Book a train?] yes please", self.asked()["was_answering"])
         saved = len(self.state["items"])
         for words in ("Yes, compare everything", "es both of them", "yes please < 5"):
             r = self.new("--said", "t3:t/m0", "--words", words, **self.reader())
