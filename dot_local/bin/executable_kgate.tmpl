@@ -1916,6 +1916,15 @@ def pod_main(jobfile):
 {{- if eq .profile "personal" }}
             if install_env is not env:
                 extra.pop("CARGO_HOME", None)
+                if env.get("CARGO_HOME"):
+                    bins = extra.get("PATH", env["PATH"]).split(os.pathsep)
+                    compiler = install_env["CARGO_HOME"] + "/bin"
+                    bins.insert(bins.index(compiler) + 1 if compiler in bins else len(bins), env["CARGO_HOME"] + "/bin")
+                    extra["PATH"] = os.pathsep.join(bins)
+            if space:
+                space.sample()
+                if space.full:
+                    raise ValueError("no file space left after fetching languages")
 {{- end }}
         except (OSError, ValueError, subprocess.SubprocessError) as e:
 {{- if eq .profile "personal" }}
@@ -1923,7 +1932,7 @@ def pod_main(jobfile):
                 space.stop()
                 if not space.full and isinstance(e, ValueError) and "No space left on device" in str(e):
                     space.full = True
-                    files_line(space)
+                files_line(space)
 {{- end }}
             out("kgate: languages FAILED %s\n" % json.dumps(str(e)[-600:]))
             return 73

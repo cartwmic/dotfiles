@@ -391,9 +391,15 @@ class Any(T.Black):
     def test_fetched_rust_and_its_downloads_use_the_jobs_memory_only_for_memory_jobs(self):
         (self.repo / "kgate.toml").unlink()
         paths = '"$MISE_DATA_DIR" "$MISE_CACHE_DIR" "$RUSTUP_HOME" "$CARGO_HOME"'
-        self.with_mise('echo "{}"', install='for d in %s; do case "$d" in /tmp/*) mkdir -p "$d" && touch "$d/fetched" || exit 1;; *) exit 1;; esac; done' % paths)
-        check = 'test -f "$RUSTUP_HOME/fetched" && test "$CARGO_HOME" = /original'
-        done, _ = self.run_job("--with", "rust", "--", "sh", "-ec", check, env={"CARGO_HOME": "/original"})
+        cargo = self.tmp / "existing-cargo"
+        (cargo / "bin").mkdir(parents=True)
+        tool = cargo / "bin" / "installed-tool"
+        tool.write_text("#!/bin/sh\necho found-tool\n")
+        tool.chmod(0o755)
+        self.with_mise(r'echo "{\"CARGO_HOME\":\"$CARGO_HOME\",\"PATH\":\"$CARGO_HOME/bin:$PATH\"}"',
+                       install='for d in %s; do case "$d" in /tmp/*) mkdir -p "$d" && touch "$d/fetched" || exit 1;; *) exit 1;; esac; done' % paths)
+        check = 'test -f "$RUSTUP_HOME/fetched" && test "$CARGO_HOME/bin/installed-tool" = "$(command -v installed-tool)" && installed-tool'
+        done, _ = self.run_job("--with", "rust", "--", "sh", "-ec", check, env={"CARGO_HOME": str(cargo)})
         self.assertEqual(done.returncode, 0, done.stdout)
         outside = self.tmp / "outside.toml"
         outside.write_text('files_on_disk = "large build"\n')
@@ -414,6 +420,8 @@ class Any(T.Black):
         self.with_mise("", install="echo 'mise ERROR no version 9.99' >&2; exit 1")   # `mise env` would still end with 0
         done, rec = self.run_job("--", "echo", "ran anyway")
         self.assertEqual((done.returncode, rec["ran"]), (69, False), done.stdout)
+        self.assertIsNotNone(rec["files_peak_bytes"])
+        self.assertIs(rec["files_full"], False)
         self.assertRegex(rec["reason"], "could not be fetched: .*no version 9.99.* With the newest version: kgate --with ruby -- echo 'ran anyway'$")
         done, rec = self.run_job("--cpu", "2", "--with", "ruby@9.99", "--with", "uv", "--", "true")
         self.assertRegex(rec["reason"], "With the newest version: kgate --cpu 2 --with uv --with ruby -- true$")
