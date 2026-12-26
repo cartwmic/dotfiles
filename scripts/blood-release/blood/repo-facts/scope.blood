@@ -1,0 +1,93 @@
+namespace rfacts
+
+pub struct Selection { pub chosen: Set<str>, pub matched: Map<str,u64> }
+
+pub fn select_files(t: Tree,globs: Vec<str>) -> Selection fails { Problem } {
+    let result = Selection { chosen: Set.new<str>(), matched: Map.new<str,u64>() }
+    for g in globs {
+        let rule = glob(g)?
+        let n = 0u64
+        for path in t.names.keys_view() {
+            if rule.matches(path) {
+                n += 1
+                if t.files.contains(path) { let _ = result.chosen.insert(path.clone()) }
+            }
+        }
+        result.matched.insert(g.clone(),n)
+    }
+    result
+}
+
+pub fn proximity(p: str,q: str) -> u64 {
+    let a = p.split("/")
+    let b = q.split("/")
+    let n = 0u64
+    while n + 1 < a.len() && n + 1 < b.len() && a[n] == b[n] { n += 1 }
+    n
+}
+
+pub fn mentions(text: str,name: str,word: regex.Matcher) -> bool {
+    if name.is_empty() { return true }
+    let start = 0u64
+    while start < text.len() {
+        let i = text.find_from(name,start) ?? return false
+        let end = i + name.len()
+        if end == text.len() || !word.matches(prefix(text[end..text.len()].clone(),1)) { return true }
+        start = i + 1
+        while !text.is_char_boundary(start) { start += 1 }
+    }
+    false
+}
+
+@derive(std.Json)
+pub struct Detail {
+    pub file: str, pub lines: u64, pub code_lines: u64, pub imports: Vec<str> = [], pub importers: Vec<str> = [],
+}
+@derive(std.Json)
+pub struct TestRow { pub file: str, pub scope_files: Vec<str> }
+
+pub fn scope_report(repo: str,sha: str,globs: Vec<str>,t: Tree,sel: Selection,edges: Set<str>,comps: Vec<Vec<str>>,live: Flight) -> Map<str,std.json.Value> needs { std.sys.Process } fails { Problem } {
+    let files: Vec<Detail> = []
+    let picked = sorted(sel.chosen.items_view())
+    let indexes = Map.new<str,u64>()
+    for p in picked {
+        let .Some(f) = t.files.get_view(p) else { continue }
+        indexes.insert(p.clone(),files.len())
+        files.push(Detail { file: p.clone(), lines: f.lines, code_lines: f.code })
+    }
+    for edge in pairs(edges.items_view()) {
+        if indexes.lookup(edge[0]) is .Some(i) { files[i].imports.push(edge[1].clone()) }
+        if indexes.lookup(edge[1]) is .Some(i) { files[i].importers.push(edge[0].clone()) }
+    }
+    let tests: Vec<TestRow> = []
+    let scores = Map.new<str,u64>()
+    let word = rx("[\\w-]")?
+    for p in t.files.keys_view() {
+        let .Some(f) = t.files.get_view(p) else { continue }
+        if !f.testing { continue }
+        let searchable = source(ext(p)) || base(p) == "Cargo.toml"
+        let hits: Vec<str> = []
+        let best = 0u64
+        for q in picked {
+            if edges.contains(pair(p,q)) || (searchable && mentions(f.text,stem(q),word)) {
+                hits.push(q.clone())
+                best = std.num.max(best,proximity(p,q))
+            }
+        }
+        if !hits.is_empty() {
+            scores.insert(p.clone(),best)
+            tests.push(TestRow { file: p.clone(), scope_files: move hits })
+        }
+    }
+    tests.sort_by() { a,b => rank(scores.lookup(a.file) ?? 0u64,scores.lookup(b.file) ?? 0u64,a.file,b.file) }
+    let report = Map.new<str,std.json.Value>()
+    put(mut report,"globs",globs)?
+    put(mut report,"globs_matched",sel.matched)?
+    put(mut report,"files",files)?
+    put(mut report,"tests_count",tests.len())?
+    put(mut report,"tests",tests.slice(0,std.num.min(30u64,tests.len())))?
+    put(mut report,"cycles",cycles(comps,true,sel.chosen))?
+    put(mut report,"branches_touching_scope",branches(repo,sha,globs,live)?)?
+    put(mut report,"plan_word_commits_touching_scope",plans(repo,globs,live)?)?
+    report
+}

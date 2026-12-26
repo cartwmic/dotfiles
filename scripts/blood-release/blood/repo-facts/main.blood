@@ -1,0 +1,219 @@
+namespace rfacts
+
+pub struct Problem { pub msg: str, pub code: u8 = 2 }
+pub struct Options {
+    pub repo: str = "", pub rev: str = "HEAD", pub parts: str = "", pub scope: Vec<str> = [],
+    pub days: u64 = 120, pub limit: u64 = 15, pub output: str = "", pub force: bool = false,
+    pub summary: bool = false, pub help: bool = false,
+}
+
+pub fn options(args: Vec<str>) -> Options fails { Problem } {
+    let a = Options {}
+    let i = 0u64
+    let positional = false
+    let flags: Vec<str> = ["--help","--rev","--parts","--scope","--since-days","--max-commit-files","--out","--force","--summary"]
+    while i < args.len() {
+        let word = args[i]
+        if positional || !word.starts_with("-") || word == "-" {
+            if !a.repo.is_empty() { fail Problem { msg: "unexpected argument $word" } }
+            a.repo = word.clone()
+            i += 1
+            continue
+        }
+        if word == "--" { positional = true; i += 1; continue }
+        let flag = if word == "-h" { "--help" } else { common.long_option(word, flags.view_of()) ?? "" }
+        if flag.is_empty() { fail Problem { msg: "unknown option $word" } }
+        if flag == "--help" || flag == "--force" || flag == "--summary" {
+            if word.contains("=") { fail Problem { msg: "unexpected value for $flag" } }
+            if flag == "--help" { a.help = true; return a }
+            if flag == "--force" { a.force = true } else { a.summary = true }
+            i += 1
+            continue
+        }
+        let key = std.text.splitn(word,"=",2)[0].clone()
+        let value = match common.take_opt(args.view_of(),mut i,key,.Text) {
+            .Val(v) => v
+            _ => fail Problem { msg: "missing value for $flag" }
+        }
+        if flag == "--rev" { a.rev = value.clone() }
+        else if flag == "--out" { a.output = value.clone() }
+        else if flag == "--parts" { a.parts = value.clone() }
+        else if flag == "--scope" {
+            a.scope.push(value.clone())
+            if !word.contains("=") {
+                while i < args.len() && (!args[i].starts_with("-") || args[i] == "-") {
+                    a.scope.push(args[i].clone())
+                    i += 1
+                }
+            }
+        } else {
+            let raw = value.trim()
+            let digits = if raw.starts_with("+") { raw[1u64..].clone() } else { raw.clone() }
+            if digits.starts_with("_") || digits.ends_with("_") || digits.contains("__") { fail Problem { msg: "bad number for $flag" } }
+            let n = try { std.num.parse_u64(digits.replace("_",""))? } catch { _ => fail Problem { msg: "bad number for $flag" } }
+            if flag == "--since-days" { a.days = n }
+            else if n == 0 { fail Problem { msg: "--max-commit-files must be >= 1" } }
+            else { a.limit = n }
+        }
+    }
+    if a.repo.is_empty() { fail Problem { msg: "REPO is missing: put it before --scope, which takes every following word as a glob" } }
+    a
+}
+
+pub fn invoke(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    let output = try { common.run_command(program,args.view_of(),0)? } catch { _ => fail Problem { msg: "cannot start $program" } }
+    match output.status {
+        .Code { code } if code == 0 => output.stdout
+        _ => fail Problem { msg: if output.stderr.trim().is_empty() { "$program failed" } else { output.stderr.trim() } }
+    }
+}
+
+pub fn git(repo: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    let cmd: Vec<str> = ["-C",repo.clone()]
+    for arg in args { cmd.push(arg.clone()) }
+    invoke("git",cmd)?
+}
+
+pub fn timestamp() -> str needs { std.sys.Clock } {
+    common.format_utc_secs(std.sys.Clock.wall().ns / 1_000_000_000)
+}
+
+pub fn parsed(raw: str) -> std.json.Value fails { Problem } {
+    try { std.json.Value.parse(raw)? } catch { _ => fail Problem { msg: "invalid JSON", code: 1 } }
+}
+
+pub fn put<T: std.Json>(mut report: Map<str,std.json.Value>, key: str, val: T) fails { Problem } {
+    report.insert(key.clone(), parsed(std.json.encode(val))?)
+}
+
+pub fn prefix(text: str, limit: u64) -> str {
+    let n = 0u64
+    let end = 0u64
+    while end < text.len() && n < limit {
+        end += 1
+        if text.is_char_boundary(end) { n += 1 }
+    }
+    text[0u64..end].clone()
+}
+
+pub fn summary(report: Map<str,std.json.Value>) -> str {
+    let result = ""
+    for key in report.keys_view() {
+        let .Some(v) = report.get_view(key) else { continue }
+        let kind = if v.is_array() { "array" } else if v.is_object() { "object" } else if v.is_str() { "string" } else if v.is_null() { "null" } else if v.is_bool() { "bool" } else { "number" }
+        let size = if v.is_str() {
+            let n = 0u64
+            for c in (v.as_str() ?? "").chars() { n += 1 }
+            "$n"
+        } else if v.is_array() || v.is_object() { "${v.len()}" } else { "-" }
+        result.push(key)
+        result.push(std.text.repeat(" ", std.num.max(24u64,key.len()) - key.len() + 1))
+        result.push(kind)
+        result.push(std.text.repeat(" ", 8u64 - kind.len() + std.num.max(6u64,size.len()) - size.len()))
+        result.push("$size  ${prefix(v.encode(),80)}\n")
+    }
+    result
+}
+
+pub struct Counts { pub files: u64 = 0, pub edges: u64 = 0, pub replaced: bool = false }
+
+priv fn occupied(a: Options) -> bool needs { std.sys.Fs } fails { Problem } {
+    let exists = !a.output.is_empty() && (std.sys.Fs.exists(a.output) ?? false)
+    if exists && !a.force { fail Problem { msg: "${a.output} already exists: give --force to replace it, or write to another --out" } }
+    exists
+}
+
+priv fn run(a: Options, mut counts: Counts) needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Stdio } fails { Problem } {
+    let _ = occupied(a)?
+    let repo = try { git(a.repo,["rev-parse","--show-toplevel"])?.trim() } catch { _ => fail Problem { msg: "not a git repo: ${a.repo}" } }
+    let resolve: Vec<str> = ["rev-parse","--verify","--quiet","${a.rev}^{commit}"]
+    let sha = try { git(repo,resolve)?.trim() } catch { _ => fail Problem { msg: "unknown rev: ${a.rev}" } }
+    let rules = read_parts(a.parts)?
+    let tmp = try { std.r#test.TempDir.new_in(std.sys.Fs.resolve(std.sys.temp_dir())?, "repo_facts-")? } catch { _ => fail Problem { msg: "cannot create temp directory", code: 1 } }
+    defer { std.r#test.TempDir.close_quiet(move tmp) }
+    let facts = Map.new<str,std.json.Value>()
+    put(mut facts,"rev_arg",a.rev)?
+    put(mut facts,"rev",sha)?
+    put(mut facts,"head_start",sha)?
+    put(mut facts,"head_end",sha)?
+    put(mut facts,"generated_at","")?
+    analyse(repo,sha,tmp.path(),a,rules,mut facts,mut counts)?
+    let end: Option<str> = try { .Some(git(repo,resolve)?.trim()) } catch { Problem { .. } => .None }
+    put(mut facts,"head_end",end)?
+    put(mut facts,"generated_at","${timestamp()}+00:00")?
+    let json = "${common.encode_pretty_ascii(facts)}\n"
+    if !a.output.is_empty() {
+        let err = Problem { msg: "cannot write --out: ${a.output}", code: 1 }
+        let dir = parent(a.output)
+        let staging = try { std.r#test.TempDir.new_in(std.sys.Fs.resolve(if dir.is_empty() { "." } else { dir.clone() })?, ".facts-")? } catch { _ => fail err.clone() }
+        defer { std.r#test.TempDir.close_quiet(move staging) }
+        let path = "${staging.path()}/facts"
+        try { std.sys.Fs.write_durable(path,std.bytes.of_str(json).view_of(),.Stable)? } catch { _ => fail err.clone() }
+        if a.force {
+            counts.replaced = occupied(a)?
+            try { std.sys.Fs.rename(path,a.output)? } catch { _ => fail err.clone() }
+        } else {
+            // Publish the complete file only if the directory entry is still free.
+            try {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(path),std.path.OsPath.from_str(a.output))?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == .Exists { fail Problem { msg: "${a.output} already exists: give --force to replace it" } }
+                    fail err.clone()
+                }
+            }
+        }
+    }
+    if a.summary || a.output.is_empty() {
+        let text = if a.summary { summary(facts) } else { json }
+        try { std.sys.Stdio.write_out(text)? } catch { _ => fail Problem { msg: "cannot write stdout", code: 1 } }
+    }
+}
+
+pub fn skills_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("REPO_FACTS_SKILLS") ?? "${std.sys.Env.var("HOME") ?? ""}/.local/share/agent-harness/canonical/skills"
+}
+
+pub fn main() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Stdio } {
+    let start = common.start_run("repo-facts")
+    let a = Options {}
+    let counts = Counts {}
+    let status = try {
+        a = options(std.os.args())?
+        if a.help {
+            let script = "${skills_dir()}/designing-the-smallest-version/scripts/repo_facts.py"
+            if !(std.sys.Fs.exists(script) ?? false) {
+                return if common.write_help(STANDALONE_HELP) { 0u8 } else { 1u8 }
+            }
+            let argv = Vec.new<std.bytes.Bytes>()
+            for arg in ["python3","-IB",script,"--help"] { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(arg))) }
+            let streams = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+            let exit = try { std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv),streams)? } catch { _ => fail Problem { msg: "cannot start python3", code: 1 } }
+            return match exit { .Code { code } => code, _ => 1u8 }
+        }
+        run(a,mut counts)?
+        Problem { msg: "", code: 0 }
+    } catch { Problem { msg,code } => Problem { msg,code } }
+    let code = status.code
+    let outcome = if code == 0 { "ok" } else if code == 2 { "refused" } else { "failed" }
+    let log = Map.new<str,std.json.Value>()
+    if code != 0 { std.sys.Stdio.eprintln("repo_facts: ${status.msg}") }
+    let _ = try {
+        put(mut log,"script","repo_facts.py")?
+        put(mut log,"action","repo-facts")?
+        put(mut log,"action_id",start.action_id)?
+        put(mut log,"ts","${timestamp()}Z")?
+        put(mut log,"outcome",outcome)?
+        put(mut log,"exit",code.to_u64())?
+        log.insert("duration_s",parsed(common.format_duration_s_3(start.timer.elapsed_ms()))?)
+        if !a.output.is_empty() {
+            put(mut log,"out",a.output)?
+            put(mut log,"force",a.force)?
+            if code == 0 { put(mut log,"replaced",counts.replaced)? }
+        }
+        if code == 0 { put(mut log,"files",counts.files)?; put(mut log,"edges",counts.edges)? }
+        else { put(mut log,if code == 2 { "reason" } else { "error" },status.msg)? }
+        common.append_state_jsonl("designing-the-smallest-version","log.jsonl","${std.json.encode(log)}\n")
+    } catch { Problem { .. } => false }
+    code
+}

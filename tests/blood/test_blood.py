@@ -42,6 +42,55 @@ def tree_hashes(root: Path) -> dict[str, str]:
 
 
 class PinAndChangedTests(unittest.TestCase):
+    def test_shipping_download_names_match_the_unmodified_installer(self):
+        spec = importlib.util.spec_from_file_location("installer", BLOOD_SCRIPT)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        stamps = installer.expected_source_hashes(ROOT)
+        self.assertIn("lead-next", stamps)
+        for name, stamp in stamps.items():
+            for platform in ("linux-amd64", "linux-arm64", "darwin-arm64"):
+                with self.subTest(name=name, platform=platform):
+                    row = installer.read_pin(PINS, name, platform)
+                    self.assertIsNotNone(row)
+                    self.assertEqual(row[2], f"{name}-{stamp[:12]}-{platform}.tar.gz")
+
+    def test_publication_checks_every_file_without_disclosing_local_terms(self):
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".gitconfig").write_text("[user]\nname = Redtoken Bluetoken\n")
+            terms = home / ".config/public-text-check/terms"
+            terms.parent.mkdir(parents=True)
+            terms.write_text("greentoken\n")
+            classes = home / "classes.json"
+            classes.write_text('{"classes":[]}')
+            exe(home / "gh", "echo false")
+            (home / "public-text-check").symlink_to(ROOT / "dot_local/bin/executable_public-text-check")
+            env = dict(HOME=tmp, PATH=tmp + os.pathsep + os.environ["PATH"],
+                       PUBLIC_TEXT_CLASSES_FILE=str(classes), PUBLIC_TEXT_SKIP="ignored")
+            archive = home / "release.tar.gz"
+            program = home / "program"
+            for word, expected in [("redtokens", 0), ("REDtoken", 1), ("bluetoken", 1), ("greentoken", 1)]:
+                with self.subTest(word=word):
+                    with tarfile.open(archive, "w:gz") as bundle:
+                        program.write_bytes(b"clean")
+                        bundle.add(program, arcname="first")
+                        program.write_bytes(b"binary\xff\x00" + word.encode() + b"!")
+                        bundle.add(program, arcname="second")
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-c",
+                         "import runpy,sys,pathlib; runpy.run_path(sys.argv[1])['check_release_text']"
+                         "([pathlib.Path(sys.argv[2])])", ROOT / "scripts/blood_release.py", archive],
+                        env=env, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertIn("second", result.stdout)
+                    if expected:
+                        self.assertIn("body:", result.stderr)
+                        self.assertNotIn(word.lower(), (result.stderr + result.stdout).lower())
+            self.assertEqual(terms.read_text(), "greentoken\n")
+
     def test_blood_pins_cover_all_three_personal_architectures_at_one_version(self):
         rows = [
             line.split()
@@ -80,6 +129,8 @@ class PinAndChangedTests(unittest.TestCase):
             "dot_local/bin/executable_design-matrix",
             "dot_local/share/blood/expected.txt.tmpl",
             ".github/workflows/blood-release.yml",
+            "scripts/blood_release.py",
+            "scripts/blood-release/blood/repo-facts/main.blood",
         ):
             with self.subTest(path=path):
                 self.assertTrue(BLOOD_CHANGED.paths_touch_blood([path]))
@@ -901,7 +952,9 @@ printf "LN=%s\\n" "$ln_out"
             self.skipTest("unsupported platform")
 
         wf_text = (ROOT / ".github/workflows/blood-release.yml").read_text(encoding="utf-8")
-        self.assertGreaterEqual(wf_text.count('expected="blood-bins-$(git rev-parse --short=12 HEAD)"'), 2)
+        self.assertIn('expected="blood-bins-$(git rev-parse --short=12 HEAD)"', wf_text)
+        self.assertNotIn("contents: write", wf_text)
+        self.assertNotIn("gh release", wf_text)
 
         ok_readelf = exe(self.tmp / "readelf-ok", 'if [ "$1" = "-dW" ]; then echo "NEEDED libc.so.6"; else echo "GLIBC_2.17 GLIBC_2.34"; fi')
         relr_readelf = exe(self.tmp / "readelf-relr", 'if [ "$1" = "-dW" ]; then echo "0x00000024 (RELR) 0x100"; else echo "GLIBC_2.34"; fi')

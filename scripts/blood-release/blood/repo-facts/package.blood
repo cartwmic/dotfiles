@@ -1,0 +1,11 @@
+Package {
+    name: "repo_facts"
+    version: "0.1.0"
+    src: "."
+    entry: "rfacts.main"
+    deps: [
+        Dep { name: "common", source: .Path { path: "../common" }, caps: [.Clock, .Env, .Fs, .Stdio, .Process] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "components", source: .Path { path: "../components" } }
+    ]
+}
