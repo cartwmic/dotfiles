@@ -225,7 +225,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (!caller) throw Error("Start from the requesting T3 thread");
         const context = await runCommandResult(t3Bin(), ["thread", "show", caller, "--messages", "0", "--json"], { timeout: 30000 });
         if (context.code) throw Error("Cannot read the requesting thread");
-        const project = JSON.parse(context.stdout).thread.projectId;
+        const { projectId: project, group } = JSON.parse(context.stdout).thread;
         const chosen = candidates.find((a) => a.key === pick.key)!;
         if (Date.now() >= chosen.expires) {
           log("wait", { kind, item, reason: "renewal during lookup" });
@@ -264,7 +264,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const before = db.prepare("SELECT coalesce(max(rowid),0) AS last FROM orchestration_v2_projection_messages").get()!.last;
         state.starts.push(start);
         save();
-        const result = await runCommandResult(t3Bin(), ["thread", "start", project, "-", ...modelArgs, "--json"], { timeout: 30000, input: text });
+        const title = kind === "lead" ? report.pick.item.title : "Test player";
+        const result = await runCommandResult(t3Bin(), ["thread", "start", project, "-", ...modelArgs, "--title", title + " (" + item + ")", "--json"], { timeout: 30000, input: text });
         if (result.code) {
           // An accepted start can outlive the CLI. Check what T3 recorded
           // during this request before releasing any reservation.
@@ -290,7 +291,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         save();
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
         log("started", { id: start.id, item, kind, account: pick.key, points: start.cost });
-        return "Started " + start.id;
+        // The CLI accepts a title but only the calling agent has the group tool.
+        const groupStep = kind === "lead" && group?.name === "Coordinator"
+          ? "\nGroup the new lead now with t3_thread_group " + JSON.stringify({ action: "group", threadId: start.id, group })
+          : "";
+        return "Started " + start.id + groupStep;
       }
       return "Recorded job costs";
     } finally {

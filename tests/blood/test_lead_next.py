@@ -305,11 +305,15 @@ t3_store.add(home / '.t3', 'orchestration_v2_projection_messages',
         t3 = _write_fake_bin(self.dir / ".local/bin/t3", """
 case "$1 $2" in
   "usage limits") cat "$HOME/limits" ;;
-  "thread show") echo '{"thread":{"projectId":"example","providerInstanceId":"claudeAgent","model":"example"}}' ;;
+  "thread show") echo '{"thread":{"projectId":"example","group":{"id":"team","name":"Coordinator"},"providerInstanceId":"claudeAgent","model":"example"}}' ;;
   "thread start")
     test "$3" = example && test "$4" = - && test "$6" = codex || exit 7
     grep -q "estimated .* weekly points" "$HOME/caller-output" || exit 12
     tail -1 "$HOME/agent-ops/workflows.jsonl" | grep -q '"outcome":"estimate"' || exit 8
+    while test "$#" -gt 1; do
+      if test "$1" = --title; then printf '%s' "$2" > "$HOME/title"; break; fi
+      shift
+    done
     cat > "$HOME/received"
     if test -f "$HOME/accepted"; then python3 "$HOME/accept.py" || exit 13; exit 130; fi
     if test -f "$HOME/interrupted"; then exit 130; fi
@@ -369,6 +373,9 @@ esac""")
         self.assertFalse((self.dir / "received").exists())
         ordinary = start()
         self.assertIn("Started new", ordinary.stdout, ordinary.stderr)
+        self.assertEqual((self.dir / "title").read_text(), "Work (JOB-1)")
+        group_call = json.loads(ordinary.stdout.split("t3_thread_group ", 1)[1])
+        self.assertEqual(group_call, {"action":"group","threadId":"new","group":{"id":"team","name":"Coordinator"}})
         (meters / "dispatch.json").unlink()
         self.plane_file.write_text(normal)
         (self.dir / "limits").write_text(limits)
