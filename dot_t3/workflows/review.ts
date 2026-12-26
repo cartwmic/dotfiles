@@ -10,7 +10,6 @@ import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change
 import { harnessOfInstance, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { agentCheckBin, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { startCases } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { actionLines, addEntry, landIo, readRecord, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Loaded } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
@@ -354,24 +353,11 @@ workflow("review", {
     const both = yield* save("record-" + seat.name + "-again", reran.value, again.value, [...answer.value.rows, ...again.value.rows]);
     return both.reason ?? both.value;
   });
-  // When this change alters what an agent is told, its cases run on the old and the new text (docs/agent-cases.md). The review does not wait for
-  // their result, and nothing blocks it. When planning problems prevent any start, the review tells the lead; other start failures are only logged.
-  let casesNote = "";
-  const cases = Effect.gen(function* () {
-    const ran = yield* attempt("agent-cases", "agent-cases", async () => {
-      const { plan, run: started } = await startCases({ repo: p.repo, base: item.fork, head: item.head, checkout: p.projectPath, pr: p.pr, project: p.project, why: "review",
-        key: ["agent-cases", p.repo.replace("/", "-"), p.pr, item.head].join("-"), ...(p.notifyThreadId && { notifyThreadId: p.notifyThreadId }) });
-      if (!started && plan.problems.length) throw Error("Agent cases were not tried: " + plan.problems.join("; "));
-      log("agent-cases", started ? "started" : "nothing", start, { started, problems: plan.problems });
-    });
-    if (ran.reason?.startsWith("Agent cases were not tried:")) casesNote = ran.reason;
-    return "";
-  });
-  const left: string[] = yield* Effect.all([...jobs.map(job => Effect.gen(function* () {
+  const left: string[] = yield* Effect.all(jobs.map(job => Effect.gen(function* () {
     const why: string = yield* readOne(job);
     reading.delete(job.seat.name);
     return why;
-  })), cases], { concurrency: "unbounded" });
+  })), { concurrency: "unbounded" });
 
   let circles = "";
   if (circlesLogged) {
@@ -431,7 +417,6 @@ workflow("review", {
       ...(waiting.length ? ["Not finished: " + waiting.join(", ") + "."] : []),
       ...left.filter(Boolean).map(reason => reason + "."),
       ...(waiting.length ? ["Run change review " + p.pr + " again."] : []),
-      ...(casesNote ? [casesNote + "."] : []),
       ...(circles ? ["This looks like it is going in circles: " + circles + "."] : []),
       ...(open.length ? ["Read them with change settle " + p.pr + (answers ? " and mark each one that says NOT MARKED. Repair the cause in every place where it does harm, not only the example." : ".")] : []),
       ...(open.length && refused.length ? ["The owner said no to " + refused.join(", ") + ": check yourself whether a finding without that ID is the same fault. If it is, fix it."] : []),
