@@ -152,6 +152,32 @@ class RelayTests(unittest.TestCase):
         self.assertTrue(self.calls()[-1]["stdin"]["stop_hook_active"])
         self.assertEqual(self.adapter_rows(), [])
 
+    def test_pending_empty_promise_retry_waits_for_async_reply_and_fails_open_if_missing(self):
+        relay = load_relay()
+        with mock.patch.dict(os.environ, {"AGENT_OPS_STATE_DIR": str(self.state)}):
+            pfile = relay.pending_promise_path("conv-1")
+            pfile.parent.mkdir(parents=True, exist_ok=True)
+            pfile.write_text(json.dumps({"reply": "From now on do X."}))
+
+            def deliver_during_wait(path, seconds):
+                relay.after_response({"conversation_id": "conv-1", "generation_id": "gen-1", "text": "Tracked on PROJ-101."})
+                return path.is_file()
+
+            with mock.patch.object(relay, "wait_for", side_effect=deliver_during_wait) as waited, mock.patch.dict(os.environ, self.env):
+                out = relay.stop(self.stop_payload(loop_count=1))
+            self.assertEqual(out, {})
+            self.assertEqual(waited.call_count, 1)
+            self.assertEqual(self.calls()[-1]["stdin"]["last_assistant_message"], "Tracked on PROJ-101.")
+            self.assertTrue(self.calls()[-1]["stdin"]["stop_hook_active"])
+
+            before_calls = len(self.calls())
+            with mock.patch.object(relay, "wait_for", return_value=False) as waited_miss, mock.patch.dict(os.environ, self.env):
+                out_miss = relay.stop(self.stop_payload(loop_count=1))
+            self.assertEqual(out_miss, {})
+            self.assertEqual(waited_miss.call_count, 1)
+            self.assertEqual(len(self.calls()), before_calls)
+            self.assertEqual(self.adapter_rows()[-1]["reason"], "no-reply-file")
+
     def test_a_pass_is_an_empty_answer(self):
         self.after()
         out, _ = self.relay("stop", self.stop_payload())

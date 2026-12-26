@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -12,7 +13,7 @@ from agent_check.domain.models import EMPTY_PROMISE_RULE
 DEFAULT_CODEX_MODEL = "gpt-6-luna"
 MAX_NAMED_REFS = 15
 MAX_PROMPT_REPLY_CHARS = 16_000
-MAX_PROMPT_BACKING_CHARS = 8_000
+MAX_PROMPT_BACKING_CHARS = 16_000
 
 
 @dataclass(frozen=True)
@@ -23,7 +24,10 @@ class TurnToolEvent:
     args_text: str = ""
     path: str = ""
     detail: str = ""
+    output: str = ""
     failed: bool = False
+    confirmed: bool = True
+    in_repo: bool = True
 
 
 @dataclass(frozen=True)
@@ -70,7 +74,7 @@ class JudgeVerdict:
 
 _NOTE_PATH_RE = re.compile(
     r"(?:^|/)(?:MEMORY\.md|STATE\.md|NEXT\.md|OPEN-PRS\.md|MORNING-MESSAGE\.md"
-    r"|FACTS-FOR-MAIN[^/]*|morning-list\.md|QUESTION-[^/\s]+\.md)$|/memory/",
+    r"|FACTS-FOR-MAIN[^/]*|morning-list\.md|QUESTION-[^/\s]+\.md)$|/(?:memory|scratch|notes)/",
     re.IGNORECASE,
 )
 
@@ -85,55 +89,79 @@ _NON_BOARD_PREFIXES = frozenset(
 )
 _PR_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9]\d*)\b")
 _PR_QUALIFIED_RE = re.compile(r"(?<![/\w])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9]\d*)\b")
+_PR_REPO_SHORT_RE = re.compile(r"(?<![/\w.-])([A-Za-z][A-Za-z0-9_.-]{1,63})#([1-9]\d*)\b")
 _PR_HASH_RE = re.compile(r"(?<!\w)#([1-9]\d{1,5})\b")
 _CARD_ID_RE = re.compile(r"(?:\bcard\s+(?:run\s+)?|\brun\s+)([0-9a-f]{8,32})\b", re.IGNORECASE)
+_CARD_MENTION_RE = re.compile(
+    r"\b(card|decision|approval|waiting on you|question card|your yes|sign-?off)\b",
+    re.IGNORECASE,
+)
 
 
 def is_note_path(text: str) -> bool:
     return bool(text and _NOTE_PATH_RE.search(text))
 
 
+def mentions_card(text: str) -> bool:
+    return bool(text and _CARD_MENTION_RE.search(text))
+
+
 def _command_excerpt(command: str, match: re.Match) -> str:
-    start = max(0, match.start() - 80)
-    return command[start : start + 1200]
+    if len(command) <= 2400:
+        return command
+    start = max(0, match.start() - 1200)
+    end = min(len(command), match.end() + 1200)
+    return command[start:end]
+
+
+def _with_output(desc: str, output: str) -> str:
+    cleaned = " ".join(output.split())[:400]
+    return f"{desc} | Output: {cleaned}" if cleaned else desc
 
 
 def extract_turn_creations(events: Sequence[TurnToolEvent]) -> Tuple[TurnCreation, ...]:
     out = []
     for ev in events:
-        if ev.failed:
+        if ev.failed or not ev.confirmed:
             continue
         if ev.kind == "tool":
-            if ev.name in ("mcp__t3-code__t3_thread_launch", "t3_thread_launch"):
-                out.append(TurnCreation("lead-launch", f"Launched lead thread: {ev.args_text[:1200]}"))
-            elif ev.name in ("mcp__plane__workitem", "plane__workitem") and '"create"' in ev.args_text:
-                out.append(TurnCreation("board-item", f"Created board item: {ev.args_text[:1200]}"))
-            elif ev.name in ("Write", "Edit", "NotebookEdit", "write_file", "edit_file", "apply_patch"):
+            if ev.name in ("mcp__t3-code__t3_thread_launch", "mcp__t3_code__t3_thread_launch", "t3_thread_launch"):
+                out.append(TurnCreation("lead-launch", _with_output(f"Launched lead thread: {ev.args_text[:1500]}", ev.output)))
+            elif ev.name in ("mcp__plane__workitem", "plane__workitem") and "create" in ev.args_text:
+                out.append(TurnCreation("board-item", _with_output(f"Created board item: {ev.args_text[:1500]}", ev.output)))
+            elif ev.name in ("Write", "Edit", "NotebookEdit", "write_file", "edit_file", "apply_patch", "write", "edit"):
+                if not ev.in_repo:
+                    continue
                 if ev.path and not is_note_path(ev.path):
-                    snippet = f" ({ev.detail[:400]})" if ev.detail else ""
+                    snippet = f" ({ev.detail[:1200]})" if ev.detail else ""
                     out.append(TurnCreation("code-edit", f"Edited file: {ev.path[:240]}{snippet}"))
-                elif ev.name == "apply_patch" and ev.detail and not is_note_path(ev.path):
-                    out.append(TurnCreation("code-edit", f"Applied patch: {ev.detail[:600]}"))
+                elif ev.name == "apply_patch" and ev.detail and not ev.path:
+                    out.append(TurnCreation("code-edit", f"Applied patch: {ev.detail[:1200]}"))
         elif ev.kind == "command":
             match = _CREATION_CMD_RE.search(ev.command)
             if match:
-                out.append(TurnCreation("command", f"Ran {match.group(1)}: {_command_excerpt(ev.command, match)}"))
+                out.append(TurnCreation("command", _with_output(f"Ran {match.group(1)}: {_command_excerpt(ev.command, match)}", ev.output)))
         elif ev.kind == "file_change":
-            if ev.path and not is_note_path(ev.path):
-                snippet = f" ({ev.detail[:400]})" if ev.detail else ""
+            if ev.in_repo and ev.path and not is_note_path(ev.path):
+                snippet = f" ({ev.detail[:1200]})" if ev.detail else ""
                 out.append(TurnCreation("code-edit", f"Changed file: {ev.path[:240]}{snippet}"))
     return tuple(out)
 
 
+def _creation_fingerprint(creation: TurnCreation) -> str:
+    raw = f"{creation.kind}:{creation.description}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
 def creation_keys(creations: Sequence[TurnCreation]) -> Tuple[str, ...]:
-    return tuple(f"{c.kind}:{c.description}" for c in creations)
+    return tuple(_creation_fingerprint(c) for c in creations)
 
 
 def diff_new_creations(before_keys: Sequence[str], creations_now: Sequence[TurnCreation]) -> Tuple[TurnCreation, ...]:
     remaining = Counter(before_keys)
     added = []
     for c in creations_now:
-        key = f"{c.kind}:{c.description}"
+        key = _creation_fingerprint(c)
         if remaining[key] > 0:
             remaining[key] -= 1
         else:
@@ -144,6 +172,7 @@ def diff_new_creations(before_keys: Sequence[str], creations_now: Sequence[TurnC
 def extract_named_references(text: str) -> Tuple[NamedReference, ...]:
     seen = set()
     refs = []
+    qualified_spans = []
 
     def add(kind: str, ref: str) -> None:
         key = (kind, ref)
@@ -153,7 +182,13 @@ def extract_named_references(text: str) -> Tuple[NamedReference, ...]:
 
     for m in _PR_URL_RE.finditer(text):
         add("pr", f"{m.group(1)}#{m.group(2)}")
+        qualified_spans.append(m.span())
     for m in _PR_QUALIFIED_RE.finditer(text):
+        add("pr", f"{m.group(1)}#{m.group(2)}")
+        qualified_spans.append(m.span())
+    for m in _PR_REPO_SHORT_RE.finditer(text):
+        if any(s <= m.start() < e for s, e in qualified_spans):
+            continue
         add("pr", f"{m.group(1)}#{m.group(2)}")
     for m in _CARD_ID_RE.finditer(text):
         add("card", m.group(1).lower())
@@ -180,19 +215,22 @@ def build_promise_prompt(reply_text: str) -> str:
     )
 
 
-def build_backing_match_prompt(reply_text: str, backings: Sequence[str]) -> str:
+def build_backing_match_prompt(reply_text: str, backings: Sequence[str], follow_up_reply: str = "") -> str:
     joined = "\n".join(f"- {b}" for b in backings)
+    follow_block = f"\n\nFOLLOW-UP REPLY:\n{follow_up_reply[:MAX_PROMPT_REPLY_CHARS]}" if follow_up_reply else ""
     return (
         "You are a strict binary classifier. Decide whether any item under BACKING "
         "(an open board item, decision card, pull request, or new task/code change created in this turn) "
         "actually covers the specific change in how we work promised in REPLY.\n"
         "Answer true ONLY if a listed BACKING item specifically names or implements the exact "
         "behavior change promised in REPLY.\n"
+        "If a waiting decision card is listed under BACKING without being newly created in this turn, "
+        "count it ONLY if REPLY or FOLLOW-UP REPLY actually cites or refers to that card for this decision.\n"
         "Answer false if every BACKING item is about a different feature or only shares a broad "
         "umbrella theme (such as general efficiency, cleanup, or corrections) without covering "
         "this specific promised behavior change.\n"
         'Output ONLY a single JSON object: {"answer": true} or {"answer": false}, with no extra text.\n\n'
-        f"REPLY:\n{reply_text[:MAX_PROMPT_REPLY_CHARS]}\n\n"
+        f"REPLY:\n{reply_text[:MAX_PROMPT_REPLY_CHARS]}{follow_block}\n\n"
         f"BACKING:\n{joined[:MAX_PROMPT_BACKING_CHARS]}"
     )
 

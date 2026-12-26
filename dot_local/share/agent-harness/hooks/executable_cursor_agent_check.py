@@ -26,6 +26,7 @@ Always prints exactly one JSON object and exits 0 (fails open). Every miss is on
 (AGENT_OPS_STATE_DIR, else XDG_STATE_HOME/agent-ops, else ~/.local/state/agent-ops); this file runs as `python3 -I` and cannot import it, so tests/cursor pins the two together.
 Kill switches and modes live in agent-check (agent_check/CONTRACT.md); this file knows none of them. `AGENT_CHECK_BIN` overrides the binary (tests).
 """
+import hashlib
 import json
 import os
 import re
@@ -88,6 +89,11 @@ def miss(event, conversation, reason, **extra):
 
 def reply_dir():
     return state_dir() / "cursor-reply"
+
+
+def pending_promise_path(conversation):
+    digest = hashlib.sha256(str(conversation).encode("utf-8")).hexdigest()[:24]
+    return state_dir() / "pending-promises" / f"{digest}.json"
 
 
 def reply_path(conversation, generation):
@@ -185,6 +191,19 @@ def stop(data):
     loop = data.get("loop_count")
     transcript_path = data.get("transcript_path")
     if isinstance(loop, int) and not isinstance(loop, bool) and loop > 0:
+        if pending_promise_path(conversation).is_file():
+            if not wait_for(path, env_float("CURSOR_AGENT_CHECK_WAIT_S", DEFAULT_WAIT_S)):
+                others = [p for p in reply_dir().glob(f"{safe(conversation)}--*.txt")] if reply_dir().is_dir() else []
+                if others:
+                    miss("stop", conversation, "generation-mismatch", other_files=len(others))
+                else:
+                    miss("stop", conversation, "no-reply-file")
+                return {}
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            finally:
+                remove(path)
+            return run_check(conversation, generation, text, True, transcript_path)
         text = ""
         if path.is_file():
             try:

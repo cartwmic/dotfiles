@@ -94,5 +94,5 @@ class CodexPromiseJudgeAdapter:
     def is_standing_promise(self, reply_text: str) -> JudgeVerdict:
         return self._ask(build_promise_prompt(reply_text))
 
-    def backing_matches(self, reply_text: str, backings: Sequence[str]) -> JudgeVerdict:
-        return self._ask(build_backing_match_prompt(reply_text, backings))
+    def backing_matches(self, reply_text: str, backings: Sequence[str], follow_up_reply: str = "") -> JudgeVerdict:
+        return self._ask(build_backing_match_prompt(reply_text, backings, follow_up_reply))

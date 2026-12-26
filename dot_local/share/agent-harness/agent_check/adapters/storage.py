@@ -145,7 +145,7 @@ class FileStateAdapter:
         except Exception:
             return {}
 
-    def _write_json(self, path: Path, data: Dict) -> None:
+    def _write_json(self, path: Path, data: Dict, *, mode: int = 0o644) -> None:
         """Write atomically: a unique temp file in the same directory, then os.replace. A reader (every harness hook reads modes.json) sees the
         old file or the new one, never half of one, and a failed write leaves the old file and no temp file behind."""
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,7 +153,7 @@ class FileStateAdapter:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
-            os.chmod(tmp_name, 0o644)
+            os.chmod(tmp_name, mode)
             os.replace(tmp_name, path)
         except BaseException:
             try:
@@ -226,6 +226,7 @@ class FileStateAdapter:
                 pass
 
     def get_pending_promise(self, session: str) -> Optional[PendingPromise]:
+        self._prune_pending_dir()
         path = self._pending_path(session)
         raw = self._read_json(path)
         if not isinstance(raw.get("reply"), str):
@@ -249,6 +250,11 @@ class FileStateAdapter:
 
     def set_pending_promise(self, pending: PendingPromise) -> None:
         self._prune_pending_dir()
+        self.pending_promises_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(self.pending_promises_dir, 0o700)
+        except OSError:
+            pass
         self._write_json(
             self._pending_path(pending.session),
             {
@@ -258,9 +264,11 @@ class FileStateAdapter:
                 "retries": pending.retries,
                 "created_epoch": pending.created_epoch or time.time(),
             },
+            mode=0o600,
         )
 
     def clear_pending_promise(self, session: str) -> None:
+        self._prune_pending_dir()
         try:
             self._pending_path(session).unlink()
         except OSError:

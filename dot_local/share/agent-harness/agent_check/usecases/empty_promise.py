@@ -15,6 +15,7 @@ from agent_check.domain.empty_promise import (
     diff_new_creations,
     empty_promise_refusal,
     extract_named_references,
+    mentions_card,
 )
 from agent_check.domain.models import CheckMode
 from agent_check.usecases.engine import CheckOutcome, LogPort, StatePort, scrub_secrets
@@ -26,7 +27,7 @@ class PromiseJudgePort(Protocol):
     def is_standing_promise(self, reply_text: str) -> JudgeVerdict:
         ...
 
-    def backing_matches(self, reply_text: str, backings: Sequence[str]) -> JudgeVerdict:
+    def backing_matches(self, reply_text: str, backings: Sequence[str], follow_up_reply: str = "") -> JudgeVerdict:
         ...
 
 
@@ -59,13 +60,13 @@ def _format_backings(
 ) -> List[str]:
     out: List[str] = []
     seen = set()
-    for c in creations:
-        line = scrub_secrets(f"New {c.kind} in this turn: {c.description}")
+    for r in (*open_refs, *waiting_cards):
+        line = scrub_secrets(f"Open {r.kind} {r.ref}: {r.title}")
         if line not in seen:
             seen.add(line)
             out.append(line)
-    for r in (*open_refs, *waiting_cards):
-        line = scrub_secrets(f"Open {r.kind} {r.ref}: {r.title}")
+    for c in creations:
+        line = scrub_secrets(f"New {c.kind} in this turn: {c.description}")
         if line not in seen:
             seen.add(line)
             out.append(line)
@@ -133,12 +134,17 @@ def run_empty_promise_check(
         creations_now = list(evidence.read_turn_creations(transcript_path))
         new_creations = diff_new_creations(pending.pre_refusal_keys, creations_now)
         lookup = evidence.lookup_open_references(extract_named_references(scrubbed_reply))
-        waiting_cards = list(evidence.list_waiting_cards())
+        waiting_cards = list(evidence.list_waiting_cards()) if mentions_card(scrubbed_reply) else []
         backings = _format_backings(new_creations, lookup.open_refs, waiting_cards)
+
+        if not scrubbed_reply.strip() and not backings:
+            state.clear_pending_promise(session_key)
+            record("error-let-through", error="empty retry reply")
+            return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", "empty retry reply")
 
         if backings:
             try:
-                match_verdict = judge.backing_matches(pending.reply, backings)
+                match_verdict = judge.backing_matches(pending.reply, backings, scrubbed_reply)
             except Exception as exc:
                 err = scrub_secrets(str(exc))[:240]
                 state.clear_pending_promise(session_key)
@@ -196,7 +202,7 @@ def run_empty_promise_check(
 
     creations = list(evidence.read_turn_creations(transcript_path))
     lookup = evidence.lookup_open_references(extract_named_references(scrubbed_reply))
-    waiting_cards = list(evidence.list_waiting_cards())
+    waiting_cards = list(evidence.list_waiting_cards()) if mentions_card(scrubbed_reply) else []
     backings = _format_backings(creations, lookup.open_refs, waiting_cards)
 
     if backings:
