@@ -24,6 +24,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 
 sys.dont_write_bytecode = not sys.pycache_prefix
 
@@ -565,11 +566,11 @@ def init_command(meta):
     return shlex.join(words)
 
 
-def run_holdout(folder, card, reason):
+def run_holdout(folder, card, reason, visible=None):
     if not card["holdout"]:
         return None
     score, _, _ = measure([card["holdout"]], card["runs"], card["timeout"])
-    append(folder, {"kind": "holdout", "score": score, "visible": card["best"]["score"], "why": reason})
+    append(folder, {"kind": "holdout", "score": score, "visible": card["best"]["score"] if visible is None else visible, "why": reason})
     return score
 
 
@@ -710,27 +711,42 @@ def cmd_init(args):
         print("Warning: the baseline already meets the bar. Pick a harder bar.")
 
 
+WORKTREE_LOCK = Lock()
+
+
 @contextmanager
 def experiment(base, commits):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "repo"
-        git("worktree", "add", "-q", "--detach", path, base)
+        with WORKTREE_LOCK:
+            git("worktree", "add", "-q", "--detach", path, base)
         try:
             git("cherry-pick", "--no-commit", *commits, cwd=path)
             yield path
         finally:
-            git("worktree", "remove", "--force", path)
+            with WORKTREE_LOCK:
+                git("worktree", "remove", "--force", path)
 
 
-def score_arm(card, base, commit, idea):
+def score_arm(card, base, commit, idea, record):
+    record("running", why=idea)
     with experiment(base, [commit]) as path:
         folder = path / ".hill-climb" / card["name"]
         folder.mkdir(parents=True)
-        save(folder, {**card, "branch": "", "holdout": None})
+        for lock in card["lock"]:
+            if not lock.startswith(".hill-climb/"):
+                continue
+            source, target = Path(lock), path / lock
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.is_dir():
+                shutil.copytree(source, target, dirs_exist_ok=True)
+            else:
+                shutil.copy2(source, target)
+        save(folder, {**card, "branch": "", "holdout": None, "max_hours": None})
         run = subprocess.run([sys.executable, str(Path(__file__).resolve()), "try", idea],
                              cwd=path, capture_output=True, text=True)
         if run.returncode:
-            raise Fail(f"{idea}: {run.stderr.strip()}")
+            return {"idea": idea, "result": "refused", "why": run.stderr.strip()}
         return rows(folder)[-1]
 
 
@@ -765,10 +781,13 @@ def cmd_batch(args):
         record("batch", why=f"{jobs} at once: {', '.join(commits)}", base=base, commits=commits, jobs=jobs)
         wins = set()
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            tasks = {pool.submit(score_arm, card, base, commit, idea): idea for idea, commit in commits.items()}
+            tasks = {pool.submit(score_arm, card, base, commit, idea, record): idea for idea, commit in commits.items()}
             for task in as_completed(tasks):
                 idea = tasks[task]
-                step = task.result()
+                try:
+                    step = task.result()
+                except (Fail, OSError) as error:
+                    step = {"idea": idea, "result": "broke", "why": str(error)}
                 if step["result"] == "kept":
                     wins.add(idea)
                 score = number(step["score"]) if "score" in step else "-"
@@ -778,6 +797,7 @@ def cmd_batch(args):
             record("batch", why="No winners to combine.")
             return
         winners = [idea for idea in commits if idea in wins]
+        record("combining", why=", ".join(winners))
         with experiment(base, [commits[idea] for idea in winners]) as path:
             tree = git("write-tree", cwd=path)
         if dirty([repo()]) or head_of(repo()) != (card["branch"], base):
@@ -873,6 +893,12 @@ def scored_step(folder, card, args, roots, trees, step, best, row):
         return
     regression = counter_regression(card, counts)
     failed = (regression, "") if regression else failing_guards(card["guards"], card["timeout"])
+    holdout = None
+    if not failed and args.command == "batch" and reached(card, score):
+        try:
+            holdout = run_holdout(folder, card, "bar reached", score)
+        except Fail as error:
+            failed = ("holdout", str(error))
     if put_back(pins):
         failed = ("a guard moved HEAD", "")
     if failed:
@@ -904,7 +930,8 @@ def scored_step(folder, card, args, roots, trees, step, best, row):
     if made:
         print(f"Not committed, written by the check or a guard: {listed(made)}")
     if reached(card, score):
-        holdout = run_holdout(folder, card, "bar reached")
+        if args.command != "batch":
+            holdout = run_holdout(folder, card, "bar reached")
         print(f"BAR REACHED: {number(score)} meets {number(card['target'])}. The card says: {card['after']}.")
         if holdout is not None:
             print(f"Holdout now {number(holdout)}. Compare it with the holdout baseline before you claim a win.")

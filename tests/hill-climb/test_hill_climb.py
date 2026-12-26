@@ -110,13 +110,78 @@ class ClimbTest(unittest.TestCase):
     def card(self):
         return json.loads(Path(".hill-climb/speed/card.json").read_text())
 
+    def start_pair(self, *options):
+        Path("check.sh").write_text("""
+if test -e left && test -e right && test -e cancel; then echo 3; exit; fi
+echo $(($(cat value.txt) + $(test -e left && echo 1 || echo 0) + $(test -e right && echo 1 || echo 0)))
+""")
+        self.start("--target", "5", *options)
+
+    def make_pair(self):
+        for name in ("left", "right"):
+            git("switch", "-qc", name)
+            Path(name).touch()
+            git("add", name)
+            git("commit", "-qm", name)
+            git("switch", "-q", "climb/speed")
+
+    def test_batch_uses_locked_local_files(self):
+        hidden = Path(".hill-climb/speed/holdout")
+        hidden.mkdir(parents=True)
+        (hidden / "answer").write_text("42")
+        rubric = hidden.parent / "rubric"
+        rubric.write_text("yes")
+        self.start_pair("--lock", str(hidden), "--lock", str(rubric),
+                        "--guard", f"test $(cat {rubric}) = yes",
+                        "--holdout", f"cat {hidden}/answer")
+        self.make_pair()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertEqual(code, 0, output)
+        self.assertIn("left won 4", output)
+        self.assertIn("Holdout now 42", output)
+        self.assertEqual(self.card()["best"]["score"], 5)
+
+    def test_batch_holdout_failure_does_not_publish(self):
+        self.start_pair("--holdout", "test ! -e right && echo 42")
+        self.make_pair()
+        before = self.card()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertIn("guard failed: holdout", output)
+        self.assertEqual(self.card(), before)
+        self.assertEqual(climb.git("status", "--porcelain"), "")
+        self.assertEqual(climb.git("rev-parse", "HEAD"), before["best"]["commit"])
+
+    def test_batch_past_soft_limit_uses_the_parent_gain(self):
+        self.start_pair()
+        Path("value.txt").write_text("4")
+        self.assertEqual(self.run_climb("try", "gain")[0], 0)
+        self.run_climb("budget", "--hours", "-1")
+        self.make_pair()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.card()["best"]["score"], 6)
+
+    def test_batch_drops_a_combination_with_no_gain(self):
+        Path("cancel").touch()
+        git("add", "cancel")
+        git("commit", "-qm", "nonadditive score")
+        self.start_pair()
+        self.make_pair()
+        before = self.card()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertIn("Combined left, right: undone 3", output)
+        self.assertEqual(self.card(), before)
+        self.assertEqual(climb.git("status", "--porcelain"), "")
+
     def test_batch_scores_together_and_only_publishes_a_checked_combination(self):
         shared = self.repo.parent
         os.mkfifo(shared / "ready")
+        os.mkfifo(shared / "third")
         Path("check.sh").write_text(f"""
 set -e
-if test -f one && ! test -f two; then echo ready > "{shared}/ready"; fi
-if test -f two && ! test -f one; then read answer < "{shared}/ready"; fi
+if test -f one && ! test -f two; then read answer < "{shared}/ready"; fi
+if test -f two && ! test -f one; then read answer < "{shared}/third"; echo ready > "{shared}/ready"; fi
+if test -f three; then echo ready > "{shared}/third"; fi
 score=3
 for idea in one two three; do
     if test -f "$idea"; then score=$((score + $(cat "$idea"))); fi
@@ -134,8 +199,10 @@ echo "$score"
         command = [sys.executable, climb.__file__, "batch", "one", "two", "three"]
         base = self.card()["best"]
         refused = subprocess.run(command + ["tamper"], capture_output=True, text=True)
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("Locked", refused.stderr)
+        self.assertEqual(refused.returncode, 0, refused.stderr)
+        self.assertIn("tamper refused", refused.stdout)
+        self.assertIn("Locked", refused.stdout)
+        self.assertIn("Combined one, two: undone", refused.stdout)
         result = subprocess.run(command, capture_output=True, text=True, check=True)
         self.assertIn("one won 5", result.stdout)
         self.assertIn("two won 5", result.stdout)
@@ -148,7 +215,12 @@ echo "$score"
         self.assertEqual(self.card()["best"]["score"], 7)
         self.assertEqual(climb.git("diff", "--name-only", base["commit"], "HEAD"), "one\ntwo")
         self.assertEqual(len(climb.git("worktree", "list").splitlines()), 1)
-        self.assertIn("Combined one, two: kept 7", self.run_climb("status")[1])
+        status = self.run_climb("status")[1]
+        self.assertIn("Combined one, two: kept 7", status)
+        self.assertIn("one won 5", status)
+        self.assertIn("two won 5", status)
+        self.assertIn("three undone 5", status)
+        self.assertIn("Steps 3, kept 1", status)
         stale = subprocess.run(command, capture_output=True, text=True)
         self.assertNotEqual(stale.returncode, 0)
         self.assertIn("directly on", stale.stderr)
