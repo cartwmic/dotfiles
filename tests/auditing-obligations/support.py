@@ -3,6 +3,7 @@
 Everything here is made up: the session record, the register and the inputs hold no real text.
 """
 import atexit
+import http.server
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
@@ -21,7 +23,6 @@ STATE = os.path.join(SCRATCH, "state")
 os.environ["HOME"] = SCRATCH
 os.environ["XDG_STATE_HOME"] = STATE
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
-os.environ["SHARTIFACTS_URL"] = "http://127.0.0.1:9"   # no page server, unless a test starts one
 sys.dont_write_bytecode = True
 atexit.register(shutil.rmtree, SCRATCH, True)
 
@@ -98,3 +99,27 @@ def fake_executable(path, body):
     Path(path).write_text("#!/bin/sh\n" + body, encoding="utf-8")
     os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
     return path
+
+
+def page_server(case, pages, broken):
+    """A page server on this computer: `pages` is {id: comments}, `broken` {id: the HTTP code it answers}. Gives its address; it ends with the test."""
+    class Pages(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            page = self.path.split("/")[3] if self.path.endswith("/comments") else None
+            self.send_response(broken.get(page, 200))
+            self.end_headers()
+            self.wfile.write(json.dumps([{"id": p} for p in pages] if page is None else pages[page]).encode())
+
+        def log_message(self, *args):
+            pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Pages)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    if case is None:
+        atexit.register(server.shutdown)
+    else:
+        case.addCleanup(server.server_close)
+        case.addCleanup(server.shutdown)
+    return f"http://127.0.0.1:{server.server_port}"
+
+
+os.environ["SHARTIFACTS_URL"] = page_server(None, {}, {})   # no page at all, unless a test names its own

@@ -4,7 +4,6 @@ Run: python3 tests/auditing-obligations/test_standing.py
 """
 import support  # first: keeps every run out of the real log and the real HOME
 import datetime
-import http.server
 import json
 import os
 import shlex
@@ -12,7 +11,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 
@@ -344,32 +342,24 @@ class T(unittest.TestCase):
     def test_a_comment_on_a_page_starts_a_run_like_a_message(self):
         w = self.w
         w.cycle(0, new=[("in work", None)], verdicts={"in work": "GATED"})
-        comments = [{"author": "agent", "created_at": "2030-01-03T00:20:00.5Z"}, {"author": "you", "created_at": "2030-01-02T23:59:59.9Z"}]
+        comments, broken = [{"author": "agent", "created_at": "2030-01-03T00:20:00.5Z"}, {"author": "you", "created_at": "2030-01-02T23:59:59.9Z"}], {}
+        pages = support.page_server(self, {"p1": [], "p2": comments, "p3": []}, broken)
 
-        class Pages(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(json.dumps(comments if self.path == "/api/artifacts/p2/comments" else [] if "comments" in self.path else [{"id": "p1"}, {"id": "p2"}]).encode())
-
-            def log_message(self, *args):
-                pass
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Pages)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        nobody = os.environ["SHARTIFACTS_URL"]
-        self.addCleanup(os.environ.update, SHARTIFACTS_URL=nobody)
-        os.environ["SHARTIFACTS_URL"] = f"http://127.0.0.1:{server.server_port}"
-        self.assertFalse(w.inputs(1 / 24)["wake"], "an agent's comment, and one from before the window")
+        def check(k=1 / 24):
+            return stand("inputs", "--now", w.day(k), "--t3-home", w.t3, env={"SHARTIFACTS_URL": pages})
+        self.assertIn('"wake": false', check().stdout, "an agent's comment, and one from before the window")
+        broken["p3"] = 404
+        self.assertIn('"wake": false', check().stdout, "a page deleted meanwhile")
+        broken["p3"] = 500
+        r = check()
+        self.assertEqual((r.returncode, "p3" in r.stderr, "wake" in r.stdout), (1, True, False), "a page that cannot be read is no quiet hour")
         comments.append({"author": "you", "created_at": "2030-01-03T00:00:00.123456789Z", "parent": "x"})
-        info = w.inputs(1 / 24)
-        os.environ["SHARTIFACTS_URL"] = nobody
-        self.assertTrue(info["wake"])
-        self.assertIn("comments of the owner on pages: 1", info["text"])
-        silent = w.inputs(1 / 24)
-        self.assertFalse(silent["wake"])
-        self.assertIn("could not be read", silent["text"], "the window stays open, so the next check sees the comment")
+        self.assertIn("comments of the owner on pages: 1", check().stdout, "what was read counts, whatever happened to another page")
+        os.environ["SHARTIFACTS_URL"], nobody = pages, os.environ["SHARTIFACTS_URL"]
+        self.addCleanup(os.environ.update, SHARTIFACTS_URL=nobody)
+        broken.clear()
+        w.cycle(1 / 24, verdicts={"in work": "GATED"}, chat=False)
+        self.assertFalse(w.inputs(2 / 24)["wake"], "read once")
 
     def test_open_to_gated_clears_pending_and_sends_nothing_more(self):
         w = self.w
