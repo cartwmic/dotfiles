@@ -304,6 +304,13 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(self._guard_logs()[-1]["action"], "refuse")
         self.assertEqual(self._guard_logs()[-1]["tool"], "agent-check")
 
+        # A run by hand (a file or a model is named) is marked, and the log of live refusals gets no row of it.
+        home = {**{k: v for k, v in self.env.items() if k not in ("AGENT_OPS_STATE_DIR", "AGENT_OPS_LOG", "AGENT_HARNESS_GUARD_LOG")}, "XDG_STATE_HOME": str(self.root / "xdg")}
+        self.assertEqual(self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "hand", env=home).returncode, 2)
+        self.assertEqual(self._run("stop", "--rule", "unverified-assertion", env=home, stdin_text=json.dumps({"last_assistant_message": msg.read_text(), "session_id": "live"})).returncode, 2)
+        checks, refusals = ([json.loads(line) for line in (self.root / "xdg" / log).read_text().splitlines()] for log in ("agent-ops/agent-check.jsonl", "agent-harness/guard.jsonl"))
+        self.assertEqual(([r.get("by_hand") for r in checks], len(refusals)), ([True, None], 1))
+
         # Second attempt with same turn-key lets through (exit 0) and logs let-through
         r2 = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "t1")
         self.assertEqual(r2.returncode, 0, r2.stderr)

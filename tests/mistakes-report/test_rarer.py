@@ -323,7 +323,7 @@ class AgentsTest(unittest.TestCase):
         a = agents(*same)
         self.assertEqual((a["changes"], a["differed"], a["same"]), (5, 0, True))
         self.assertEqual(rarer.first_lines(None, a), ["The newest 5 changes to agents made no difference to any case. The owner decides whether this goes on."])
-        self.assertIn("since the start: 5; in 0 of them a case came out differently. The newest 5 all came out the same. The owner decides", page(None, "", a))
+        self.assertIn("since the start: 5, each pull request once; in 0 of them a case came out differently. The newest 5 all came out the same. The owner decides", page(None, "", a))
         self.assertFalse(agents(*same[:-1])["same"])
         a = agents(*same, run("lead", "v8", 1, a="wrong", b="wrong"))
         self.assertEqual((a["changes"], a["differed"], a["same"], rarer.first_lines(None, a)), (6, 1, False, []))
@@ -340,6 +340,47 @@ class AgentsTest(unittest.TestCase):
         a = agents(run("lead", "v1", 1, a="right"), building)
         self.assertEqual([row[0] for row in a["table"]], ["lead"])
         self.assertEqual(a["changes"], 0)
+
+    def test_the_drafts_of_one_pull_request_are_one_change(self):
+        def pr(n, *versions):
+            return [{**r, "pr": n, "old": version == "base"} for version, day, b in versions for r in run("lead", version, day, a="right", b=b)]
+        drafts = pr(7, ("base", 30, "wrong"), ("d1", 29, "wrong"), ("d2", 28, "wrong"), ("d3", 27, "wrong"), ("d4", 26, "wrong"), ("d5", 25, "wrong"), ("d6", 24, "wrong"))
+        a = agents(drafts)
+        self.assertEqual((a["changes"], a["differed"], a["same"]), (1, 0, False))
+        a = agents(drafts, pr(8, ("e1", 20, "wrong"), ("e2", 18, "right")), pr(9, ("f1", 19, "wrong")))                # two at the same time: 9 ended first and left it wrong, 8 ended with it right
+        self.assertEqual((a["changes"], a["differed"]), (3, 1))
+
+    def test_a_pull_request_that_changes_two_agents_is_one_change(self):
+        def two(n, day, lead):
+            return [{**r, "pr": n} for r in run("lead", "v%d" % n, day, a=lead) + run("scout", "v%d" % n, day, a="right")]
+        a = agents(two(1, 30, "right"), two(2, 29, "right"), two(3, 28, "wrong"))
+        self.assertEqual((a["changes"], a["differed"], a["unknown"]), (2, 1, 0))
+
+    def test_each_model_is_compared_with_itself(self):
+        def both(version, day, times):
+            return [{**r, "model": m, "key": m + version} for m, o, n in (("x", "wrong", times), ("y", "right", 3)) for _ in range(n) for r in run("reviewer", version, day, a=o)]
+        self.assertEqual(agents(both("v1", 9, 3), both("v2", 8, 6))["differed"], 0)
+
+    def test_the_old_text_is_before_even_when_its_answers_come_last(self):
+        first, new = run("lead", "v0", 30, a="wrong"), run("lead", "v2", 20, a="right")
+        old = [{**r, "old": True} for r in run("lead", "v1", 19, a="wrong")]
+        a = agents(first, *[[{**r, "pr": 7} for r in rows] for rows in (new, old)])
+        self.assertEqual((a["changes"], a["differed"]), (1, 1))
+
+    def test_a_last_draft_with_no_answer_does_not_get_the_answer_of_the_draft_before(self):
+        drafts = [{**r, "pr": 7} for r in run("lead", "d1", 9, a="right", b="right") + run("lead", "d2", 8, a="no-answer", b="right")]
+        a = agents(run("lead", "v1", 20, a="wrong", b="right"), drafts)
+        self.assertEqual((a["changes"], a["differed"]), (1, 0))
+
+    def test_rows_that_do_not_name_the_old_text_take_the_first_one_as_before(self):
+        a = agents([{**r, "pr": 7} for r in run("lead", "v1", 9, a="wrong") + run("lead", "v2", 8, a="right")])
+        self.assertEqual((a["changes"], a["differed"]), (1, 1))
+
+    def test_another_model_for_an_agent_is_a_change(self):
+        def on(model, version, day, a):
+            return [{**r, "model": model, "key": model} for r in run("lead", version, day, a=a)]
+        a = agents(on("x", "v1", 9, "wrong"), on("y", "v1b", 8, "right"), on("x", "v1c", 7, "right"))
+        self.assertEqual((a["changes"], a["differed"]), (2, 1))
 
     def test_what_is_a_change(self):
         first = run("lead", "v1", 9, a="right")
@@ -577,7 +618,7 @@ class CommandTest(unittest.TestCase):
                                         "The newest 5 changes to agents made no difference to any case. The owner decides whether this goes on. "
                                         "Failures that have a case and came back: 1 (“Fixed & gone”). The owner decides whether this goes on. Every day"), text[:600])
         self.assertLess(text.index("Do failures get rarer?"), text.index("How the process did"))
-        for words in ("Agents <wait> in a loop 2 1 ", "“Fixed & gone” came back: once this week after it was finished on ", "The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week.", "lead 1 of 1; 0 with no answer 1 of 1; 0 with no answer", "the cause of a fault: 1 10 in a row are needed", "since the start: 6; in 0 of them"):
+        for words in ("Agents <wait> in a loop 2 1 ", "“Fixed & gone” came back: once this week after it was finished on ", "The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week.", "lead 1 of 1; 0 with no answer 1 of 1; 0 with no answer", "the cause of a fault: 1 10 in a row are needed", "since the start: 6, each pull request once; in 0 of them"):
             self.assertIn(words, text)
         self.assertNotIn("secret", text)
         failures = record["failures"]

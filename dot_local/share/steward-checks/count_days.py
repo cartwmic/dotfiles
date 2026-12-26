@@ -47,7 +47,7 @@ def guard(r):
 
 def check(r):
     action, outcome = text(r, "action"), text(r, "outcome")
-    if action in ("mode", "bench", "prepare-rollback", "eval-bridge") or text(r, "rule") == "all" or outcome.startswith("skipped-"):
+    if action in ("mode", "bench", "prepare-rollback", "eval-bridge") or text(r, "rule") == "all" or outcome.startswith("skipped-") or r.get("by_hand"):
         return
     row = small[name(text(r, "rule") or {"triage": "watchdog-triage"}.get(action, action))]
     row["calls"] += 1
