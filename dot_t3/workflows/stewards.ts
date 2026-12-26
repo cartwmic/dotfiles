@@ -829,12 +829,12 @@ interface PrecheckResult {
 }
 
 
-// The cases of every agent whose instructions or model changed without a run (docs/agent-cases.md). It waits for the answers, at most 30 minutes, so they are on the page that is made next.
-// -> a sentence when they could not start; the page is made all the same.
+// The cases of every agent whose instructions or model changed without a run (docs/agent-cases.md). It waits for the answers, at most an hour, so they are on the page that is made next.
+// -> a sentence when they could not start or did not end; the page is made all the same.
 async function startAgentCases(): Promise<string> {
   const bin = process.env.STEWARD_AGENT_CASES_BIN || path.join(os.homedir(), ".local/bin/agent-cases");
-  const r = await runCommandResult(bin, ["run", "--all-models", "--daily"], { timeout: 40 * 60_000, cwd: path.join(os.homedir(), ".local/share/chezmoi"), env: { ...process.env, PATH: checkPath() } });
-  return r.code === 0 ? "" : `Some agents' cases were not tried: ${lastLineOf(r.stderr) || `agent-cases exited ${r.code}`}`;
+  const r = await runCommandResult(bin, ["run", "--all-models", "--daily"], { timeout: 70 * 60_000, cwd: path.join(os.homedir(), ".local/share/chezmoi"), env: { ...process.env, PATH: checkPath() } });
+  return r.code === 0 ? "" : `Some agents' cases have no result: ${lastLineOf(r.stderr) || `agent-cases exited ${r.code}`}`;
 }
 
 // What the Coordinator was last told of the daily page: the step of every repair, and what was wrong with the page. A row with `tells` counts only once its message was sent.

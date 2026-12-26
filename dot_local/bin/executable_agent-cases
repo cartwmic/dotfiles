@@ -70,8 +70,12 @@ async function main() {
   if (run) console.log((values.daily ? "Started. " : "Started. The result comes as one message. ") + "Read t3 workflow show " + run);
   else if (nothing && !plan.problems.length) console.log(compare ? "No prompt differs between the two commits. Nothing was started." : "Every case has its three answers. Nothing was started.");
   else if (nothing) console.log("No case was tried. Nothing was started.");
-  // The page is made next and shows these results. The longest of seven runs took 15 minutes; a longer one is on the page of the next day.
-  for (const end = Date.now() + 30 * 60_000; values.daily && run && !resultOf(run) && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 5_000));
+  // The page is made next and shows these results. The longest of seven runs took 15 minutes; one that takes over an hour is told, and is on the page of the next day.
+  for (const end = Date.now() + 60 * 60_000; values.daily && run && !resultOf(run) && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 5_000));
+  if (values.daily && run && !resultOf(run)) {
+    console.error("The tests of today still run after an hour. Their results are on the page of tomorrow");
+    process.exitCode = 1;
+  }
   return { outcome: run ? "started" : nothing ? (plan.problems.length ? "failed" : "nothing") : "dry-run", ...(run && { started: run }), ...request, ...(values.daily && { daily: true }), runs: plan.jobs.reduce((sum, job) => sum + job.runs, 0), problems: plan.problems };
 }
 

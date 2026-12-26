@@ -127,13 +127,14 @@ const told = sends().length;
 commit('o/rules', { 'lead.md': 'Say carry on, please' });
 eq(moved(await daily()), [['board', 3, 0]]);
 assert.equal(sends().length, told + 1); has(last().text, 'Worse: lead, board');
-// Repaired, and then back to the first broken text, whose answers are there already.
+// Repaired, and then back to the first broken text: it is asked again, and only the new answers count.
 commit('o/rules', { 'lead.md': 'Say carry on and compare' });
-await daily();
+await daily(); await daily();
 commit('o/rules', { 'lead.md': 'Say carry on' });
 calls = asked().length;
 eq(moved(await daily()), [['board', 3, 0]]);
-assert.equal(asked().length, calls); assert.equal(sends().length, told + 2);
+assert.equal(asked().length, calls + 6); assert.equal(sends().length, told + 2);
+eq((await planCases({ allModels: true })).entries, []);
 """)
 
     def test_daily_compares_a_place_with_itself_when_its_model_changes(self):
@@ -156,7 +157,7 @@ seats('claude-weak', 'claude-b'); eq(await daily(), [['lead'], []]);
 seats('claude-good', 'claude-b'); eq(await daily(), [['lead'], [['board', 'claude-good high', 0, 3]]]);
 const told = sends().length, calls = asked().length;
 seats('claude-weak', 'claude-b'); eq(await daily(), [['lead'], [['board', 'claude-weak high', 3, 0]]]);
-assert.equal(asked().length, calls); assert.equal(sends().length, told + 1);
+assert.equal(asked().length, calls + 6); assert.equal(sends().length, told + 1);
 // The question gets other words: that is no change of the agent.
 commit('o/lists', { 'agent-cases/lead.json': list({ allModels: ['reviewers.opus'], cases: list().cases.map(item => ({ ...item, right: 'carry' })) }) });
 eq(await daily(), [[], []]); assert.equal(sends().length, told + 1);
@@ -173,6 +174,7 @@ commit('o/rules', { 'lead.md': 'Say compare' });
 const miss = path.join(tmpRoot, 'miss'); fs.writeFileSync(miss, '');
 claude(`(prompt.includes('two parts') && !fs.readFileSync(${JSON.stringify(miss)}, 'utf8') ? (fs.writeFileSync(${JSON.stringify(miss)}, '1'), { is_error: true, result: '' }) : { result: said, total_cost_usd: 0.01, num_turns: 2 })`);
 await start({ why: 'daily' });
+eq(logRows().filter(r => r.stage === 'result').at(-1).agents, []); // it counts when its last answer is there
 has(last().text, 'Worse: lead, quiet', 'Incomplete: lead, board, claude-sonnet-5-5 high: 2 of 2 right, 1 no answer.');
 // The next morning asks for the one answer and says nothing of the loss again.
 const { runId } = await start({ why: 'daily' });

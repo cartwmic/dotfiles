@@ -13,7 +13,7 @@ agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH]
 
 A manual run sends one message to the thread that started it, with the old and new scores, the number of runs and the cost. A review starts no cases. When repairing a mistake, use the two commits above to check the repair by hand. Nothing blocks a merge.
 
-Every morning the job that makes the page of repeated failures starts `agent-cases run --all-models --daily` before it builds the page. It compares main with what main had on the last morning, so three changes in one day give one comparison, and the first morning has nothing to compare with. A text whose three answers are there already is compared and not asked again: a repair tried by hand that landed, or an old text that came back. An unfinished run fills in missing answers the next morning. The page waits for the results, at most 30 minutes.
+Every morning the job that makes the page of repeated failures starts `agent-cases run --all-models --daily` before it builds the page. It compares main with what main had on the last morning, so three changes in one day give one comparison, and the first morning has nothing to compare with. A repair tried by hand since then that landed is compared and not asked again. An old text or model that comes back is asked again. An unfinished run fills in missing answers the next morning. The page waits for the results, at most an hour; after that the Coordinator is told, and they are on the page of the next day.
 
 The Coordinator hears about a daily run only when a case loses at least two right answers out of three, a run fails or is incomplete, or a case has fewer than three graded answers.
 

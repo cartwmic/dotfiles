@@ -3,7 +3,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fill, gradeOf, keyOf, label, missing, parseList, readClaude, seatModel, slotOf } from "../agent_cases/cases.ts";
+import { current, fill, gradeOf, keyOf, label, missing, parseList, readClaude, seatModel, slotOf } from "../agent_cases/cases.ts";
 import type { Answer, Entry, Held, List, Model, Row } from "../agent_cases/cases.ts";
 import { agentCheckBin, runCommand } from "../agent_check/intent-check.ts";
 import { effortOptionOf, harnessOfInstance, loadSeatModels } from "../seats/load-seat-models.ts";
@@ -112,7 +112,7 @@ async function planCases(request: CasesRequest): Promise<Plan> {
   const wanted = lists.filter(list => (!request.agent || list.agent === request.agent) && (!request.repo || list.repo.toLowerCase() === request.repo.toLowerCase()));
   const rows = wanted.length ? caseRows() : [];
   // What main had on each earlier morning, newest first. A commit cannot say it: a squash has another one than the branch that was tried, and main can go back to an old text.
-  const mornings: Held[] = wanted.length ? logged(row => row.stage === "result" && row.why === "daily" && Array.isArray(row.held)).reverse().flatMap(row => row.held) : [];
+  const mornings: (Held & { since: string })[] = wanted.length ? logged(row => row.stage === "result" && row.why === "daily" && Array.isArray(row.held)).reverse().flatMap(row => row.held.map((held: Held) => ({ ...held, since: row.utc }))) : [];
   const seats = wanted.length ? loadSeatModels() : null;
   for (const list of wanted) await guarded(list.agent, async () => {
     // `allModels` get the same text, so a change of that text concerns them all.
@@ -130,15 +130,16 @@ async function planCases(request: CasesRequest): Promise<Plan> {
     if (request.base && JSON.stringify(made[0]) === JSON.stringify(made[1])) return;
     const earlier = (slot: string) => {
       const held = mornings.find(held => held.slot === slot);
-      return { old: held?.key ?? "", oldLabel: held?.label ?? "" };
+      return { old: held?.key ?? "", oldLabel: held?.label ?? "", since: held?.since };
     };
     for (const { model, effort, label, place } of models) {
       const group: Entry[] = [];
       for (const [i, item] of list.cases.entries()) {
         const keys = made.map(all => keyOf(all[i], model.model, effort, item)), now = keys.at(-1)!, slot = slotOf(list.agent, place, item);
-        const before = request.base ? { old: keys[0], oldLabel: label } : earlier(slot);
-        for (const [v, key] of keys.entries()) if (missing(rows, key) && !plan.jobs.some(job => job.key === key)) {
-          plan.jobs.push({ key, runs: missing(rows, key), agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
+        const before = request.base ? { old: keys[0], oldLabel: label, since: undefined } : earlier(slot);
+        for (const [v, key] of keys.entries()) {
+          const runs = !request.base && before.old === now ? 0 : missing(v === keys.length - 1 ? current({ now, since: before.since }, rows) : rows, key);
+          if (runs && !plan.jobs.some(job => job.key === key)) plan.jobs.push({ key, runs, agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
             tools: list.tools, repo: list.repo, version: versions[v], prompt: made[v][i], model, effort, label, ...(request.base && v === 0 && { old: true }) });
         }
         // Without two commits, only what differs from the last morning is compared, so nothing is told or counted twice.
@@ -167,7 +168,7 @@ async function startCases({ checkout, key, ...rest }: CasesRequest & { key: stri
     if ((error as NodeJS.ErrnoException).code === "ENOENT") throw error;
     return { plan: { entries: [], jobs: [], problems: [(error as Error).message] }, run: "" };
   }
-  // A morning also compares a text whose answers are there already: a repair tried by hand that landed, or an old text that came back.
+  // A morning also compares a text whose answers are there already: a repair tried by hand that landed.
   if (!(rest.base || rest.why === "daily" ? plan.entries : plan.jobs).length) return { plan, run: "" };
   let project = "";
   if (plan.jobs.some(job => job.tools === "read" && !byClaude(job))) {

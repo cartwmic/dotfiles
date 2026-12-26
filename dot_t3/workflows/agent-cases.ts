@@ -3,7 +3,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { changes, complete, fill, heldNow, report, shown, tally } from "../../.local/share/agent-harness/agent_cases/cases.ts";
+import { changes, complete, current, fill, heldNow, report, shown, tally } from "../../.local/share/agent-harness/agent_cases/cases.ts";
 import type { Answer } from "../../.local/share/agent-harness/agent_cases/cases.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { askClaude, byClaude, caseRows, gradeAndLog, makeCopy, planCases } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
@@ -97,7 +97,7 @@ workflow("agent-cases", {
         alert += `Worse: ${move.agent}, ${move.case}, ${move.model}: ${move.before} → ${move.now} right out of 3.\n`;
       }
       for (const entry of entries) {
-        if (!complete(rows, entry.now)) alert += `Incomplete: ${entry.agent}, ${entry.id}, ${entry.label}: ${shown(tally(rows, entry.now))}. The next morning asks again.\n`;
+        if (!complete(entry, rows)) alert += `Incomplete: ${entry.agent}, ${entry.id}, ${entry.label}: ${shown(tally(current(entry, rows), entry.now))}. The next morning asks again.\n`;
       }
     }
     await finish(p, run.id, outcome, summary, alert);

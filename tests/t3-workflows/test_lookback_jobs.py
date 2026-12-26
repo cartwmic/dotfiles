@@ -389,7 +389,7 @@ day(1);
 const goodCases = process.env.STEWARD_AGENT_CASES_BIN;
 process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases-broken', 'echo "Not tried: lead" >&2; exit 1');
 r = await report();
-same([r.outcome, r.summary.startsWith(told) && r.summary.includes("\nSome agents' cases were not tried: Not tried: lead\n"), r.summary.includes(URL_LINE)], ['flagged', true, true], 'a start that fails is told, and the page still comes');
+same([r.outcome, r.summary.startsWith(told) && r.summary.includes("\nSome agents' cases have no result: Not tried: lead\n"), r.summary.includes(URL_LINE)], ['flagged', true, true], 'a start that fails is told, and the page still comes');
 process.env.STEWARD_AGENT_CASES_BIN = goodCases;
 fs.writeFileSync(path.join(tmpState, 'agent-ops', 'agent-cases-off'), '');
 r = await report();
