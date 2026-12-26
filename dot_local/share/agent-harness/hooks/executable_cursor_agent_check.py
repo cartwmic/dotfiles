@@ -14,7 +14,7 @@ entry takes `timeout` in seconds; several `stop` hooks are merged. `stop` carrie
 
 `stop` checks the cheap cases first and polls only when it must:
   status is not "completed"   remove any reply file, miss `not-completed`, print {}.            (no wait)
-  loop_count > 0              check the available follow-up text with stop_hook_active true, without waiting.
+  loop_count > 0              use the same wait for the follow-up and set stop_hook_active true.
   otherwise                   poll up to 3 s (CURSOR_AGENT_CHECK_WAIT_S) for this turn's file; missing: miss `no-reply-file`, or `generation-mismatch` when the
                               conversation has a reply file under another generation id (so a key mismatch is not mistaken for a missing reply); print {}.
 Refusal: agent-check exit 2 AND stderr has a line starting `agent-check [<rule> / playbook:` for one of the four rules. Any other exit 2 (usage text of an old
@@ -153,10 +153,9 @@ def run_check(conversation, generation, text, active):
     payload = {"hook_event_name": "Stop", "session_id": str(conversation), "turn_id": str(generation),
                "last_assistant_message": text, "stop_hook_active": active}
     stdin = json.dumps(payload)
-    env = {**os.environ, "AGENT_CHECK_HARNESS": "cursor"}
     try:
         done = subprocess.run([agent_check_bin(), "stop", "--deadline", f"{deadline:g}"], input=stdin, capture_output=True, text=True,
-                              timeout=deadline + KILL_SLACK_S, env=env)
+                              timeout=deadline + KILL_SLACK_S, env={**os.environ, "AGENT_CHECK_HARNESS": "cursor"})
     except subprocess.TimeoutExpired:
         miss("stop", conversation, "subprocess-timeout", deadline_s=deadline)
         return {}
@@ -182,10 +181,7 @@ def stop(data):
         miss("stop", conversation, "not-completed", status=str(data.get("status"))[:20])
         return {}
     loop = data.get("loop_count")
-    if isinstance(loop, int) and not isinstance(loop, bool) and loop > 0:
-        text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-        remove(path)
-        return run_check(conversation, generation, text, True)
+    active = isinstance(loop, int) and not isinstance(loop, bool) and loop > 0
     if not wait_for(path, env_float("CURSOR_AGENT_CHECK_WAIT_S", DEFAULT_WAIT_S)):
         others = [p for p in reply_dir().glob(f"{safe(conversation)}--*.txt")] if reply_dir().is_dir() else []
         if others:
@@ -197,7 +193,7 @@ def stop(data):
         text = path.read_text(encoding="utf-8", errors="replace")
     finally:
         remove(path)
-    return run_check(conversation, generation, text, False)
+    return run_check(conversation, generation, text, active)
 
 
 def main(argv):

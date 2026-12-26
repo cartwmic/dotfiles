@@ -174,11 +174,11 @@ class RelayTests(unittest.TestCase):
         self.assertTrue(call["stdin"]["stop_hook_active"])
         self.assertEqual(call["stdin"]["last_assistant_message"], REPLY)
         self.assertEqual(list((self.state / "cursor-reply").glob("*.txt")), [], "a stale reply file is removed")
-        # No reply file at all: still no wait and no miss.
         out, pause = self.stop_with_clock(self.stop_payload(conv="c2", loop_count=2))
         self.assertEqual(out, {})
-        pause.assert_not_called()
-        self.assertEqual(self.adapter_rows(), [])
+        pause.assert_called()
+        self.assertEqual(self.adapter_rows()[0]["reason"], "no-reply-file")
+        self.assertEqual(len(self.calls()), 1)
 
     def test_an_aborted_or_errored_turn_is_not_checked_does_not_wait_and_is_logged_as_not_completed(self):
         self.after()
@@ -199,6 +199,12 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     def test_a_reply_file_that_appears_after_stop_started_is_still_found(self):
+        self.check_delayed_reply(0)
+
+    def test_a_late_followup_is_checked_as_a_retry(self):
+        self.check_delayed_reply(1)
+
+    def check_delayed_reply(self, loop):
         # Run the real stop entry point in a child. At its first poll, tell the
         # writer that the reply was missing and block until publication.
         reader = """
@@ -220,7 +226,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                               env={**self.env, "RELEASE": str(gate.path), "STUB_MODE": "refuse", "CURSOR_AGENT_CHECK_WAIT_S": "30"}) as proc:
             try:
-                proc.stdin.write(json.dumps(self.stop_payload()))
+                proc.stdin.write(json.dumps(self.stop_payload(loop_count=loop)))
                 proc.stdin.close()
                 proc.stdin = None
                 self.assertTrue(select.select([proc.stdout], [], [], 30)[0], "stop did not poll")
@@ -232,6 +238,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 if proc.poll() is None:
                     proc.kill()
         self.assertIn("followup_message", out)
+        self.assertEqual(self.calls()[0]["stdin"]["stop_hook_active"], bool(loop))
+        self.assertEqual(self.calls()[0]["stdin"]["last_assistant_message"], REPLY)
 
     def test_after_response_writes_atomically_a_reader_never_sees_a_partial_file(self):
         relay = load_relay()
