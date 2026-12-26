@@ -125,18 +125,20 @@ def extract_turn_creations(events: Sequence[TurnToolEvent]) -> Tuple[TurnCreatio
         if ev.failed or not ev.confirmed:
             continue
         if ev.kind == "tool":
-            if ev.name in ("mcp__t3-code__t3_thread_launch", "mcp__t3_code__t3_thread_launch", "t3_thread_launch"):
+            norm_name = ev.name.replace("-", "_")
+            if norm_name in ("mcp__t3_code__t3_thread_launch", "t3_thread_launch"):
                 out.append(TurnCreation("lead-launch", _with_output(f"Launched lead thread: {ev.args_text[:1500]}", ev.output)))
-            elif ev.name in ("mcp__plane__workitem", "plane__workitem") and "create" in ev.args_text:
+            elif norm_name in ("mcp__plane__workitem", "plane__workitem") and re.search(r'''["']?action["']?\s*:\s*["']create["']''', ev.args_text):
                 out.append(TurnCreation("board-item", _with_output(f"Created board item: {ev.args_text[:1500]}", ev.output)))
-            elif ev.name in ("Write", "Edit", "NotebookEdit", "write_file", "edit_file", "apply_patch", "write", "edit"):
+            elif ev.name in (
+                "Write", "Edit", "NotebookEdit", "write_file", "edit_file", "apply_patch", "write", "edit",
+                "StrReplace", "MultiStrReplace", "ApplyPatch", "EditNotebook",
+            ):
                 if not ev.in_repo:
                     continue
                 if ev.path and not is_note_path(ev.path):
                     snippet = f" ({ev.detail[:1200]})" if ev.detail else ""
                     out.append(TurnCreation("code-edit", f"Edited file: {ev.path[:240]}{snippet}"))
-                elif ev.name == "apply_patch" and ev.detail and not ev.path:
-                    out.append(TurnCreation("code-edit", f"Applied patch: {ev.detail[:1200]}"))
         elif ev.kind == "command":
             match = _CREATION_CMD_RE.search(ev.command)
             if match:

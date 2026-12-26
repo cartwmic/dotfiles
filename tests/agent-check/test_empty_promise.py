@@ -247,16 +247,36 @@ class PureEmptyPromiseTests(unittest.TestCase):
         self.assertEqual(out.outcome, "error-let-through")
         self.assertIsNone(state.get_pending_promise("sess-1"))
 
-    def test_open_refs_precede_creations_in_backings_and_lookup_error_fails_open(self):
+    def test_unbacked_empty_promise_refuses_with_inverted_pyramid_guidance_and_judge_error_fails_open(self):
+        state, log = _MemoryState(), _MemoryLog()
+        out = self._run_uc("It will now collect messages.", judge=_FakeJudge(promise=True), evidence=_FakeEvidence(), state=state, log=log)
+        self.assertEqual(out.exit_code, 2)
+        self.assertEqual(out.outcome, "refused")
+        self.assertIn("inverted pyramid", out.message)
+        self.assertIn("design-principles.md", out.message)
+        self.assertIn("Never say it is only an intention", out.message)
+        self.assertIsNotNone(state.get_pending_promise("sess-1"))
+        self.assertEqual(len(log.refusals), 1)
+
+        state_err, log_err = _MemoryState(), _MemoryLog()
+        out_err = self._run_uc("From now on do X.", judge=_FakeJudge(error=RuntimeError("boom")), evidence=_FakeEvidence(), state=state_err, log=log_err)
+        self.assertEqual((out_err.exit_code, out_err.outcome), (0, "error-let-through"))
+
+    def test_open_refs_and_latest_creations_precede_old_edits_and_lookup_error_fails_open(self):
         state, log = _MemoryState(), _MemoryLog()
         judge = _FakeJudge(promise=True, match=True)
         ev = _FakeEvidence(
-            creations=[TurnCreation("code-edit", "Edited file: a.py")],
+            creations=[
+                TurnCreation("code-edit", "Edited file: a.py"),
+                TurnCreation("command", "Ran plane-item add: latest item"),
+            ],
             open_refs=[OpenReference("plane", "PROJ-101", "Target item")],
         )
         out = self._run_uc("From now on do X; see PROJ-101.", judge=judge, evidence=ev, state=state, log=log)
         self.assertEqual(out.exit_code, 0)
         self.assertTrue(judge.match_calls[0][1][0].startswith("Open plane PROJ-101"))
+        self.assertIn("latest item", judge.match_calls[0][1][1])
+        self.assertIn("a.py", judge.match_calls[0][1][2])
 
         state2, log2 = _MemoryState(), _MemoryLog()
         out2 = self._run_uc(
@@ -297,6 +317,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
         )
         self.assertEqual(followed.exit_code, 0)
         self.assertEqual(followed.outcome, "followed-through")
+        self.assertIsNone(state.get_pending_promise("sess-1"))
 
     def test_mode_off_count_and_process_week_outcomes(self):
         state, log = _MemoryState(CheckMode.OFF), _MemoryLog()
@@ -678,32 +699,44 @@ print(json.dumps(prs[(repo, num)]))
                 "type": "PLANNER_RESPONSE",
                 "tool_calls": [
                     {"name": "run_command", "args": {"CommandLine": '"plane-item add PROJ --title \'Still running\'"'}},
+                    {"name": "run_command", "args": {"CommandLine": '"plane-item add PROJ --title \'Timestamp fail\'"'}},
                     {"name": "run_command", "args": {"CommandLine": '"decision-open < /tmp/c.json"'}},
-                    {"name": "run_command", "args": {"CommandLine": '"cat > /tmp/c.json <<\'E\'\n{\\"decision\\":\\"Batch wakes\\"}\nE\ndecision-open < /tmp/c.json"'}},
+                    {"name": "run_command", "args": {"CommandLine": '"decision-open < /tmp/real-card.json"'}},
+                    {"name": "run_command", "args": {"CommandLine": '"plane-item add PROJ --title \'Async finished\'"'}},
                     {"name": "edit_file", "args": {"Path": json.dumps(str(scratch_file)), "Replacement": '"draft"'}},
                     {"name": "edit_file", "args": {"Path": json.dumps(str(repo_file)), "Replacement": '"enable check"'}},
                 ],
             }) + "\n"
-            + json.dumps({"step_index": 2, "source": "TOOL", "type": "GENERIC", "status": "RUNNING", "content": ""}) + "\n"
-            + json.dumps({"step_index": 3, "source": "TOOL", "type": "GENERIC", "content": "The decision inbox is off: decision sent the question to Main."}) + "\n"
-            + json.dumps({"step_index": 4, "source": "TOOL", "type": "GENERIC", "content": "Card open: run 11111111."}) + "\n"
-            + json.dumps({"step_index": 5, "source": "TOOL", "type": "GENERIC", "content": "edited"}) + "\n"
-            + json.dumps({"step_index": 6, "source": "TOOL", "type": "GENERIC", "content": "edited"}) + "\n",
+            + json.dumps({"step_index": 2, "source": "TOOL", "type": "GENERIC", "status": "RUNNING", "content": "task id: s/task-never"}) + "\n"
+            + json.dumps({"step_index": 3, "source": "TOOL", "type": "GENERIC", "status": "DONE", "content": "Created At: 2026-12-26\nCompleted At: 2026-12-26\nCommand exited with code 2\nbad"}) + "\n"
+            + json.dumps({"step_index": 4, "source": "TOOL", "type": "GENERIC", "status": "DONE", "content": "The decision inbox is off: decision sent the question to Main."}) + "\n"
+            + json.dumps({"step_index": 5, "source": "TOOL", "type": "GENERIC", "status": "DONE", "content": "Card open: run 11111111."}) + "\n"
+            + json.dumps({"step_index": 6, "source": "TOOL", "type": "GENERIC", "status": "RUNNING", "content": "Tool is running as a background task with task id: s/task-99"}) + "\n"
+            + json.dumps({"step_index": 7, "source": "TOOL", "type": "GENERIC", "status": "DONE", "content": "edited"}) + "\n"
+            + json.dumps({"step_index": 8, "source": "TOOL", "type": "GENERIC", "status": "DONE", "content": "edited"}) + "\n"
+            + json.dumps({"step_index": 9, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": 'Task id "s/task-99" finished with result:\nCommand exited with code 0\ncreated PROJ-5'}) + "\n",
             encoding="utf-8",
         )
         agy_creations = ev.read_turn_creations(str(agy_log))
-        self.assertEqual([c.kind for c in agy_creations], ["command", "code-edit"])
-        self.assertIn("Batch wakes", agy_creations[0].description)
-        self.assertIn("Card open: run 11111111", agy_creations[0].description)
-        self.assertIn("enable check", agy_creations[1].description)
+        self.assertEqual([c.kind for c in agy_creations], ["command", "command", "code-edit"])
+        self.assertIn("Batch routine wakes every 10 minutes", agy_creations[0].description)
+        self.assertIn("Async finished", agy_creations[1].description)
+        self.assertIn("enable check", agy_creations[2].description)
 
         codex_log = self.root / "codex.jsonl"
         codex_log.write_text(
-            json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": "fix it"}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": "await tools.exec_command({cmd: 'pr-open --title Bad'})"}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c1", "output": [{"type": "input_text", "text": "Script completed\nOutput:\n"}, {"type": "input_text", "text": json.dumps({"chunk_id": "a1", "exit_code": 2, "output": "refused"})}]}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c2", "name": "exec", "input": "await tools.mcp__t3_code__t3_thread_launch({title:'Failed lead'})"}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c2", "output": json.dumps({"_tag": "OrchestratorMcpFailure", "message": "denied"})}}) + "\n"
+            json.dumps({"type": "session_meta", "payload": {"cwd": str(self.root)}}) + "\n"
+            + json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": "fix it"}}) + "\n"
+            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c0", "name": "exec", "input": "await tools.t3_thread_send({message:'mentioning t3_thread_launch and decision-open'})"}}) + "\n"
+            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c0", "output": "Script completed\nOutput:\n{}"}}) + "\n"
+            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c0b", "name": "exec", "input": "await tools.mcp__plane__workitem({action:'list', filter:'created'})"}}) + "\n"
+            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c0b", "output": "Script completed\nOutput:\n[]"}}) + "\n"
+            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c0c", "name": "exec", "input": f"await tools.apply_patch('*** Add File: {scratch_file}\\n+scratch note')"}}) + "\n"
+            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c0c", "output": "Script completed\nOutput:\n{\"ok\":true}"}}) + "\n"
+            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": "await tools.exec_command({cmd: 'plane-item add PROJ --title AsyncFail'})"}}) + "\n"
+            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c1", "output": [{"type": "input_text", "text": json.dumps({"session_id": 77, "output": "running"})}]}}) + "\n"
+            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c1b", "name": "exec", "input": "await tools.write_stdin({session_id: 77, chars: ''})"}}) + "\n"
+            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c1b", "output": [{"type": "input_text", "text": json.dumps({"session_id": 77, "exit_code": 1, "output": "failed"})}]}}) + "\n"
             + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c3", "name": "exec", "input": f"await tools.apply_patch('*** Update File: {repo_file}\\n+enforce check')"}}) + "\n"
             + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c3", "output": [{"type": "input_text", "text": "Script completed\nOutput:\n"}, {"type": "input_text", "text": json.dumps({"exit_code": 0, "ok": True})}]}}) + "\n"
             + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c4", "name": "exec", "input": "await tools.mcp__t3_code__t3_thread_launch({title:'Lead for batching'})"}}) + "\n"
@@ -716,10 +749,14 @@ print(json.dumps(prs[(repo, num)]))
         self.assertIn("Lead for batching", codex_creations[1].description)
 
         pi_log = self.root / "pi.jsonl"
+        pi_script = (
+            f"await tools.bash({{command: \"plane-item add PROJ --title 'Batch wakes'\"}});\n"
+            f"await tools.edit({{path: {json.dumps(str(repo_file))}, edits: [{{newText: 'enforce check'}}]}});"
+        )
         pi_log.write_text(
-            json.dumps({"type": "session", "id": "pi-1"}) + "\n"
+            json.dumps({"type": "session", "id": "pi-1", "cwd": str(self.root)}) + "\n"
             + json.dumps({"type": "message", "message": {"role": "user", "content": "fix it"}}) + "\n"
-            + json.dumps({"type": "message", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "p1", "name": "codemode", "arguments": {"code": "await tools.bash(...)"}}]}}) + "\n"
+            + json.dumps({"type": "message", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "p1", "name": "codemode", "arguments": {"code": pi_script}}]}}) + "\n"
             + json.dumps({
                 "type": "message",
                 "message": {
@@ -730,10 +767,8 @@ print(json.dumps(prs[(repo, num)]))
                     "content": [{"type": "text", "text": "ok"}],
                     "details": {
                         "calls": [
-                            {"id": "p1/1", "name": "bash", "args": json.dumps({"command": "plane-item add PROJ --title 'Failed'"}), "status": "error", "error": "bad flags"},
-                            {"id": "p1/2", "name": "bash", "args": json.dumps({"command": "plane-item add PROJ --title 'Batch wakes'"}), "status": "ok"},
-                            {"id": "p1/3", "name": "edit", "args": json.dumps({"path": str(repo_file), "newText": "enforce check"}), "status": "ok"},
-                            {"id": "p1/4", "name": "write", "args": json.dumps({"path": str(scratch_file), "content": "draft"}), "status": "ok"},
+                            {"id": "p1/1", "name": "bash", "args": '{"command":"plane-item add PROJ --title \'Batch wakes\'...TRUNCATED...', "status": "ok"},
+                            {"id": "p1/2", "name": "edit", "args": '{"path":"/tmp/...TRUNCATED...', "status": "ok"},
                         ]
                     },
                 },
@@ -747,19 +782,23 @@ print(json.dumps(prs[(repo, num)]))
 
         cursor_log = self.root / "cursor.jsonl"
         cursor_log.write_text(
-            json.dumps({"type": "user", "message": {"role": "user", "content": "fix it"}}) + "\n"
+            json.dumps({"type": "user", "cwd": str(self.root), "message": {"role": "user", "content": "fix it"}}) + "\n"
             + json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
                 {"type": "tool_use", "id": "u1", "name": "Shell", "input": {"command": "plane-item add PROJ --title 'Cursor wakes'"}},
-                {"type": "tool_use", "id": "u2", "name": "CallDynamicTool", "input": {"name": "t3_thread_launch", "arguments": {"title": "Cursor lead"}}},
+                {"type": "tool_use", "id": "u2", "name": "CallDynamicTool", "input": {"namespace": "t3-code", "toolName": "t3_thread_launch", "arguments": {"title": "Cursor lead"}}},
+                {"type": "tool_use", "id": "u3", "name": "CallDynamicTool", "input": {"namespace": "plane", "toolName": "workitem", "arguments": {"action": "create", "title": "Cursor board item"}}},
+                {"type": "tool_use", "id": "u4", "name": "StrReplace", "input": {"path": str(repo_file), "new_string": "cursor edit"}},
             ]}}) + "\n"
             + json.dumps({"type": "user", "message": {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": "u1", "is_error": False, "content": "created"},
                 {"type": "tool_result", "tool_use_id": "u2", "is_error": False, "content": "started"},
+                {"type": "tool_result", "tool_use_id": "u3", "is_error": False, "content": "created"},
+                {"type": "tool_result", "tool_use_id": "u4", "is_error": False, "content": "replaced"},
             ]}}) + "\n",
             encoding="utf-8",
         )
         cursor_creations = ev.read_turn_creations(str(cursor_log))
-        self.assertEqual([c.kind for c in cursor_creations], ["command", "lead-launch"])
+        self.assertEqual([c.kind for c in cursor_creations], ["command", "lead-launch", "board-item", "code-edit"])
 
         expired = CodexPromiseJudgeAdapter(codex_bin=str(self.codex_stub), deadline_at=10.0, clock=lambda: 10.0)
         try:

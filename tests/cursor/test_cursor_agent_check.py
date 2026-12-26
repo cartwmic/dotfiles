@@ -153,30 +153,35 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(self.adapter_rows(), [])
 
     def test_pending_empty_promise_retry_waits_for_async_reply_and_fails_open_if_missing(self):
+        sys.path.insert(0, str(STORAGE_PKG))
+        try:
+            from agent_check.adapters.storage import FileStateAdapter
+            from agent_check.domain.empty_promise import PendingPromise
+        finally:
+            sys.path.pop(0)
+        FileStateAdapter(state_dir=self.state).set_pending_promise(PendingPromise("conv-1", "From now on do X.", (), 0, time.time()))
         relay = load_relay()
-        with mock.patch.dict(os.environ, {"AGENT_OPS_STATE_DIR": str(self.state)}):
-            pfile = relay.pending_promise_path("conv-1")
-            pfile.parent.mkdir(parents=True, exist_ok=True)
-            pfile.write_text(json.dumps({"reply": "From now on do X."}))
+        started = threading.Event()
+        real_sleep = relay.time.sleep
 
-            def deliver_during_wait(path, seconds):
+        def deliver_on_first_poll(sec):
+            if not started.is_set():
+                started.set()
                 relay.after_response({"conversation_id": "conv-1", "generation_id": "gen-1", "text": "Tracked on PROJ-101."})
-                return path.is_file()
+            return real_sleep(0)
 
-            with mock.patch.object(relay, "wait_for", side_effect=deliver_during_wait) as waited, mock.patch.dict(os.environ, self.env):
-                out = relay.stop(self.stop_payload(loop_count=1))
-            self.assertEqual(out, {})
-            self.assertEqual(waited.call_count, 1)
-            self.assertEqual(self.calls()[-1]["stdin"]["last_assistant_message"], "Tracked on PROJ-101.")
-            self.assertTrue(self.calls()[-1]["stdin"]["stop_hook_active"])
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(relay.time, "sleep", side_effect=deliver_on_first_poll):
+            out = relay.stop(self.stop_payload(loop_count=1))
+        self.assertEqual(out, {})
+        self.assertTrue(started.is_set())
+        self.assertEqual(self.calls()[-1]["stdin"]["last_assistant_message"], "Tracked on PROJ-101.")
+        self.assertTrue(self.calls()[-1]["stdin"]["stop_hook_active"])
 
-            before_calls = len(self.calls())
-            with mock.patch.object(relay, "wait_for", return_value=False) as waited_miss, mock.patch.dict(os.environ, self.env):
-                out_miss = relay.stop(self.stop_payload(loop_count=1))
-            self.assertEqual(out_miss, {})
-            self.assertEqual(waited_miss.call_count, 1)
-            self.assertEqual(len(self.calls()), before_calls)
-            self.assertEqual(self.adapter_rows()[-1]["reason"], "no-reply-file")
+        before_calls = len(self.calls())
+        out_miss, _ = self.relay("stop", self.stop_payload(loop_count=1), CURSOR_AGENT_CHECK_WAIT_S="0.2")
+        self.assertEqual(out_miss, {})
+        self.assertEqual(len(self.calls()), before_calls)
+        self.assertEqual(self.adapter_rows()[-1]["reason"], "no-reply-file")
 
     def test_a_pass_is_an_empty_answer(self):
         self.after()

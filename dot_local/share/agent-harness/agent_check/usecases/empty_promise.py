@@ -65,7 +65,9 @@ def _format_backings(
         if line not in seen:
             seen.add(line)
             out.append(line)
-    for c in creations:
+    priority = [c for c in reversed(creations) if c.kind != "code-edit"]
+    edits = [c for c in reversed(creations) if c.kind == "code-edit"]
+    for c in (*priority, *edits):
         line = scrub_secrets(f"New {c.kind} in this turn: {c.description}")
         if line not in seen:
             seen.add(line)
