@@ -376,8 +376,9 @@ LINUX_LEGS = 11
 WORKFLOW_LEGS = {4: 1, 2: 2, 3: 3, 8: 4}
 WORKFLOW_BASE_LOADS = {1: 14.0, 2: 5.0, 3: 162.0, 4: 78.0}
 PACKAGE_LEG = 7   # the one leg where ci.yml installs zsh, lsof, rsync, sshd and bwrap. A call on another leg fails it (scripts/ci-package-stand-ins.sh)
+UNLOCK_SUITE = "tests/omarchy-remote-unlock"
 PACKAGE_SUITES = ("tests/agent-desktop", "tests/agent-browser", "tests/agent-docker", "tests/agent-host", "tests/agent-scratch", "tests/le-verify-clean",
-                  "tests/omarchy-remote-unlock", "tests/ssh-probe", "tests/worktree-reap", "tests/zshenv-op-token")
+                  UNLOCK_SUITE, "tests/ssh-probe", "tests/worktree-reap", "tests/zshenv-op-token")
 # Tests that skip without mise; scripts/ci-linux.sh installs it on the leg that has them. The Mac job runs the rest of tests/mise.
 MISE_SUITES = ("tests/mise:test_install_rust.py", "tests/mise:test_install_pi_mise_copy.py", "tests/mise:test_setup_record_real_mise.py", "tests/agent-kit-switch", "tests/antigravity", "tests/container-mode")
 BROWSER_DIR = "tests/running-a-design-trial"
@@ -874,12 +875,17 @@ def _run_pool(args, change):
             pending[fut] = (name, group, kind)
             return fut
 
-        if args.suites:   # one process forks each suite from an interpreter that has imported unittest (scripts/ci-par-suites.py), SUITE_PROCESSES at a time
-            # started first: it needs no listing, so it runs while the directories below are listed
+        def submit_suites(specs):
+            if not specs:
+                return
             packed = [f"--packed={d}" for d in measured]
             ids = [f"--ids={spec}={path}" for spec, path in {**change_idfiles, **full_idfiles}.items()]   # the change path runs each listed job's ids by name; full mode does so for its whole-class jobs
-            submit("the suite pool", [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(SUITE_PROCESSES), *packed, *ids, *args.suites],
-                   None, "suites", None)
+            submit("the suite pool", [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-suites.py"), str(SUITE_PROCESSES), *packed, *ids, *specs],
+                   None, "suites", specs)
+
+        # The SSH caller has three seconds to return. Keep its worker assignment
+        # but wait for the other suites, split jobs and per-test jobs to finish.
+        submit_suites([s for s in args.suites if s != UNLOCK_SUITE])
         # Each directory's jobs are forked from one process that finds the ids itself (scripts/ci-par-fork.py), so a directory's test modules are imported
         # once, not once to list the ids and again to run them. The jobs start in the order given, so the slow ones still go first.
         fork_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-par-fork.py")
@@ -931,6 +937,9 @@ def _run_pool(args, change):
                 expect[d] = module_ids(d)
             except RuntimeError as e:
                 failures.append((d, 0.0, str(e)))
+        if UNLOCK_SUITE in args.suites:
+            cf.wait(pending)
+            submit_suites([s for s in args.suites if s == UNLOCK_SUITE])
         for fut in cf.as_completed(pending):
             rc, out, secs = fut.result()
             name, group, kind = pending[fut]
@@ -940,9 +949,9 @@ def _run_pool(args, change):
                     if rc:
                         raise ValueError("suite runner failed")
                 except ValueError:
-                    failures += [(spec, secs, f"the suite runner gave no result (exit {rc}):\n{out}") for spec in args.suites]   # a FAIL line per suite, as the gate reads them
+                    failures += [(spec, secs, f"the suite runner gave no result (exit {rc}):\n{out}") for spec in group]   # a FAIL line per suite, as the gate reads them
                 else:
-                    if sorted(r["suite"] for r in records) != sorted(args.suites):
+                    if sorted(r["suite"] for r in records) != sorted(group):
                         failures.append(("suite pool", secs, "missing, extra or repeated suite result"))
                     for r in records:
                         if not r["rc"] and not counts(r["out"])[0]:
