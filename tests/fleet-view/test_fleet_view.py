@@ -489,32 +489,27 @@ class CatchUp(FleetCase):
     def material(self):
         return self.view(HOME=self.home())
 
-    def test_main_catch_up_delivers_ordinary_news_once_keeps_partial_and_dedups_unread(self):
+    def test_main_catch_up_preserves_news_outside_chat_and_across_rereads(self):
         workflows = Path(self.home()) / ".t3/workflows"
         workflows.mkdir(parents=True)
         (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
         (self.state / "notice-minutes").write_text("catch-up")
         queue = self.state / "waiting-main.json"
-        queue.write_text(json.dumps([dict(id="a", at=1, sender="lead", text="Routine merge receipt", routine=True)]))
-        self.assertNotIn("Routine merge receipt", self.view(HOME=self.home(), T3CODE_THREAD_ID="other"))
-        self.assertTrue(queue.exists())
-
-        self.oi["json"] = {"exit": 1, "stderr": "boom"}
-        partial = self.view(HOME=self.home())
-        self.assertIn("Routine merge receipt", partial)
-        self.assertEqual(self.rows()[-1]["outcome"], "partial")
-        self.assertTrue(queue.exists(), "partial check-in must keep pending news")
-
-        self.oi["json"] = {"exit": 0, "stdout": "[]"}
-        first_ok = self.view(HOME=self.home())
-        self.assertIn("Routine merge receipt", first_ok)
+        queue.write_text(json.dumps([dict(id="a", at=1, sender="lead", text="Saved result", routine=True)]))
+        self.assertNotIn("Saved result", self.view(HOME=self.home(), T3CODE_THREAD_ID="other"))
+        self.assertIn("Saved result", self.view(HOME=self.home()))
         self.assertEqual(self.rows()[-1]["notice_ids"], ["a"])
-        self.assertEqual(self.rows()[-1]["retired_notice_ids"], ["a"])
-        self.assertFalse(queue.exists(), "completed check-in must retire delivered ordinary news")
+        for _ in range(2):
+            self.assertIn("Saved result", self.view("--since", hours_ago(1), HOME=self.home()))
+        self.assertNotIn("Saved result", self.view("--since", NOW, HOME=self.home()))
+        self.assertEqual(self.rows()[-1]["notices"], 0)
 
-        self.assertNotIn("Routine merge receipt", self.view("--since", hours_ago(1), HOME=self.home()))
-        self.assertNotIn("Routine merge receipt", self.view(HOME=self.home()))
-
+    def test_requested_result_in_unread_list_does_not_duplicate_into_saved_news(self):
+        workflows = Path(self.home()) / ".t3/workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
+        (self.state / "notice-minutes").write_text("catch-up")
+        queue = self.state / "waiting-main.json"
         repo_root = Path(__file__).resolve().parents[2]
         ur_state = self.state / "unread-results.json"
         ur_state.write_text(json.dumps({
@@ -549,12 +544,14 @@ class CatchUp(FleetCase):
         self.assertEqual(combined.count("https://shartifacts.example.invalid/view/aud1"), 1)
         self.assertEqual(self.rows()[-1]["notice_ids"], ["ord-2"])
         self.assertEqual(self.rows()[-1]["deduped_notice_ids"], ["rep-1"])
-        self.assertEqual(self.rows()[-1]["retired_notice_ids"], ["ord-2", "rep-1"])
-        self.assertFalse(queue.exists())
+        self.assertEqual(self.rows()[-1]["retired_notice_ids"], ["rep-1"])
+        remaining = json.loads(queue.read_text())
+        self.assertEqual([e["id"] for e in remaining], ["ord-2"])
 
-        follow = self.view("--since", hours_ago(1), **env)
+        follow = self.view("--since", NOW, **env)
         self.assertIn("Garden audit", follow)
         self.assertNotIn("Background chore merged", follow)
+        self.assertFalse(queue.exists())
 
     def test_status_material_includes_work_changes_finishes_and_waits(self):
         self.say("19:59", "so whats currently in flight?", "owner")

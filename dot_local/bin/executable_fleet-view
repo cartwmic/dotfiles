@@ -963,7 +963,7 @@ def print_lines(lines):
     sys.stdout.flush()
 
 
-def print_check_in(lines, row, now, pending_queue, pending_news, promoted_notice_ids, unread_urls):
+def print_check_in(lines, row, now, since, pending_queue, pending_news, promoted_notice_ids, unread_urls):
     import notice_delivery as notices
     state = state_dir()
     if pending_queue is None:
@@ -971,10 +971,13 @@ def print_check_in(lines, row, now, pending_queue, pending_news, promoted_notice
         return
     try:
         url_re = re.compile(r"https?://[^\s)\]>\"']+")
+        covered = {entry["id"] for entry in pending_news if since and entry.get("shown", float("inf")) <= since.timestamp()}
         deduped = set()
         news = []
         for entry in pending_news:
             eid = str(entry["id"])
+            if eid in covered:
+                continue
             entry_urls = {u.rstrip("/") for u in url_re.findall(str(entry.get("text") or ""))}
             if eid in promoted_notice_ids or (entry_urls and (entry_urls & unread_urls)):
                 deduped.add(eid)
@@ -990,17 +993,21 @@ def print_check_in(lines, row, now, pending_queue, pending_news, promoted_notice
             row["deduped_notice_ids"] = sorted(deduped)
         if row["outcome"] != "ok":
             return
-        delivered = {entry["id"] for entry in pending_news}
+        shown = set(row["notice_ids"])
+        retire = covered | deduped
         with (state / "notice.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not pending_queue.exists() or notices.setting(state / "notice-minutes") != "catch-up":
                 return
-            remaining = [entry for entry in json.loads(pending_queue.read_text()) if entry["id"] not in delivered]
+            remaining = [entry for entry in json.loads(pending_queue.read_text()) if entry["id"] not in retire]
+            for entry in remaining:
+                if entry["id"] in shown:
+                    entry.setdefault("shown", now.timestamp())
             if remaining:
                 notices.save(pending_queue, json.dumps(remaining))
             else:
                 pending_queue.unlink()
-            row["retired_notice_ids"] = sorted(delivered)
+            row["retired_notice_ids"] = sorted(retire)
     except (OSError, ValueError, KeyError) as error:
         raise Failure("could not hand over saved news: %s" % error) from error
 
@@ -1070,7 +1077,7 @@ def check_in(now, row, start):
                needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
                merged=None if "merged" in errors else len(merged), groups={k: len(v) for k, v in groups.items()},
                hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=errors)
-    print_check_in(lines, row, now, pending_queue, pending_news, promoted_notice_ids, unread_urls)
+    print_check_in(lines, row, now, since if start else None, pending_queue, pending_news, promoted_notice_ids, unread_urls)
     row["chars"] = len(markdown(lines))
     return 0
 
