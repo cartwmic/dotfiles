@@ -46,7 +46,7 @@ Each run is one line in `~/.local/state/agent-ops/agent-host-sync.jsonl`. `follo
 
     jq -c 'select(.action=="follow") | [.ts, .outcome, .reason, .minutes_behind]' ~/.local/state/agent-ops/agent-host-sync.jsonl | tail
 
-Change course when the agent host is more than 60 minutes behind on three days in a week.
+Change course the first time the agent host ran without a fix it needed because it was behind. Being behind costs nothing until then, and a missed fix is noticed only as a fix that seems absent; no count of late days says more.
 
 ## Switching it on
 
