@@ -150,6 +150,15 @@ class Command(unittest.TestCase):
             self.assertIn(name, missing)
         self.assertIn("Building set-ups with results:", self.run_it("compare", code=1))
 
+    def test_building_jobs_run_through_t3_are_all_taken(self):
+        def ran(run, outcome="pass"):
+            return {"arm": "alone-t3", "case": "one", "run": run, "outcome": outcome, "model": "m", "effort": "low", "seconds": 60, "cost_usd": None, "steps": 12, "parse": {"tokens": {"output": 5}}}
+        trials, faults = self.home / "trials.jsonl", self.home / "faults.json"
+        trials.write_text("\n".join(map(json.dumps, [ran("t1"), ran("t2"), ran("t3", "fail"), ran("t4")])))
+        faults.write_text(json.dumps({"t1": [], "t2": []}))
+        self.assertIn("3 jobs are now in the log. Left out, because nobody read their code for faults: t4", self.run_it("take", str(trials), "--faults", str(faults), "--version", "v1"))
+        self.assertEqual([(r["run"], r["outcome"], r["steps"]) for r in self.log("case")], [("t1", "right", 12), ("t2", "right", 12), ("t3", "wrong", 12)])
+
     def test_one_command_switches_the_whole_loop_off_and_on(self):
         self.assertIn("Logs, lists and results stay", self.run_it("off"))
         self.assertIn("switched off", self.run_it("run", code=1))
