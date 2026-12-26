@@ -397,6 +397,20 @@ class Refusals(Gate):
             self.assert_text_kept_out(KEY)
 
 
+class Starts(Gate):
+    def test_only_first_line_seats_are_redirected(self):
+        for harness in self.HARNESSES:
+            for tool, args, flag in [
+                ("t3_thread_launch", {"message": "Seat: Lead — model\nBoard item: JOB-3"}, "--start"),
+                ("delegate_task", {"task": "Seat: Fresh player — model\nJOB-3"}, "--player"),
+                ("create_threads", {"threads": [{"prompt": "Seat: Test player\nJOB-3"}]}, "--player"),
+            ]:
+                # The previous installation has no start-capable picker yet.
+                self.assertEqual(set(self.call(harness, tool, args)), {None})
+            for text in ["Seat: Reviewer", "Help me now\nSeat: Lead", "Seat: Leader"]:
+                self.assertEqual(set(self.call(harness, "delegate_task", {"task": text})), {None})
+
+
 class Untouched(Gate):
     def test_another_tool_and_a_call_with_no_text_pass_with_nothing_run_or_logged(self):
         self.checker.unlink()
@@ -947,6 +961,13 @@ class Functions(unittest.TestCase):
     UNKNOWN = "unknown.invalid/unknown"
     NOT_TEXT, NOT_COMMENTS, NOT_JSON = "a text field does not hold text", "comments is not a list of comments", "the hook payload is not a complete JSON tool call"
 
+    def test_only_automatic_leads_and_explicit_players_use_the_picker(self):
+        start = self.gate.start_reason
+        self.assertIn("lead-next --start JOB-3 BRIEF_FILE", start("t3_thread_launch", {"message":"Seat: Lead\nJOB-3"}))
+        self.assertIsNone(start("delegate_task", {"task":"Seat: Lead\nJOB-3"}))
+        self.assertIn("lead-next --player JOB-3 BRIEF_FILE", start("delegate_task", {"task":"Seat: Fresh Player\nJOB-3"}))
+        self.assertIn("lead-next --player JOB-3 BRIEF_FILE", start("create_threads", {"threads":[{"prompt":"Seat: Test Player\nJOB-3"}]}))
+
     @classmethod
     def setUpClass(cls):
         """Load the files as the hook does: under the names they import each other by. The import path and the loaded modules are put back afterwards."""
@@ -1281,14 +1302,14 @@ class Installers(unittest.TestCase):
             self.assertEqual(timeout, 60)
             self.assertEqual([t for t in TOOL_FIELDS if not re.search(matcher, name % t)], [], harness)
             self.assertEqual([t for t in ("pull_request_merge", "pull_request_read", "t3_create_issue", "create_issues") if re.search(matcher, name % t)], [], harness)
-            self.assertEqual(sorted(re.search(r"\(((?:[a-z0-9_]+\|)+[a-z0-9_]+)\)", matcher).group(1).split("|")), sorted([*TOOL_FIELDS, "t3_thread_send", *(["tool_call"] if harness == "antigravity" else [])]), harness)
+            self.assertEqual(sorted(re.search(r"\(((?:[a-z0-9_]+\|)+[a-z0-9_]+)\)", matcher).group(1).split("|")), sorted([*TOOL_FIELDS, "t3_thread_launch", "create_threads", "delegate_task", "t3_thread_send", *(["tool_call"] if harness == "antigravity" else [])]), harness)
         # Cursor names a deferred call by this one tool, for every server
         self.assertEqual([n for n in ("CallDynamicTool", "CallDynamicTools", "MyCallDynamicTool", "Shell") if re.search(installed("cursor")[0][0], n)], ["CallDynamicTool"])
         # Antigravity names T3's wrapper tool, and one tool for every server from its settings file
         self.assertEqual([n for n in ("mcp_t3-code_tool_call", "mcp_t3-code_tool_search", "call_mcp_tool", "run_command") if re.search(installed("antigravity")[0][0], n)],
                          ["mcp_t3-code_tool_call", "call_mcp_tool"])
         pi = (ROOT / "dot_pi/private_agent/extensions/t3-text-gate/index.ts").read_text()
-        self.assertEqual(sorted(re.search(r"__\(([a-z0-9_|]+)\)\$/", pi).group(1).split("|")), sorted([*TOOL_FIELDS, "t3_thread_send"]))
+        self.assertEqual(sorted(re.search(r"__\(([a-z0-9_|]+)\)\$/", pi).group(1).split("|")), sorted([*TOOL_FIELDS,"t3_thread_launch","create_threads","delegate_task", "t3_thread_send"]))
         gate = (HOOKS / "t3_text_gate.py").read_text()
         self.assertEqual(sorted(re.findall(r'^    "([a-z_]+)": \(', gate, re.M)), sorted(TOOL_FIELDS))
 

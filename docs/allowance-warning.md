@@ -10,15 +10,34 @@ The Coordinator gets a message when the pace of an allowance
 
 It says the pace, the allowed pace (what is left, spread evenly until the reset) and how many points an hour to shift. There is one message for each change, not one every ten minutes. When the reset comes while an allowance is outside its range, the Coordinator hears that it is over. Main hears nothing about the pace; the Coordinator passes on what shifting could not solve.
 
-Main and the Coordinator both get one message until the reset when an allowance has less than 10% left with more than a day to go, and one when it is used up. Five-hour allowances give none. It only warns: it stops no work and uses no free reset.
+Main and the Coordinator both get one message until the reset when an allowance has less than 10% left with more than a day to go, and one when it is used up. Five-hour allowances give none. Warnings use no free reset. Automatic job starts use the same readings.
 
 ## A reset that comes earlier than the account shows
 
-Write it, and the percent to keep until then, into `expected.json`; the key is `codex`, `claudeAgent` or `antigravity`. The messages about the pace of that week then count to this time. The numbers that `lead-next` and the stewards pick work by, and the message for less than 10% left, keep the account's own reset. Once the time has passed, or when it is later than the account's own reset, the entry does nothing. A file that cannot be read is said on the log row (`expectedResets`).
+Write it, and the percent to keep until then, into `expected.json`; the key is `codex`, `claudeAgent` or `antigravity`. Warnings and starts count to this time after setting the stated share aside. If the date passes without a measured renewal, they return to the provider’s date and keep that share until the account renews. A measured refill after the file was saved cancels the target and reserve, even before the expected time. Rewriting the file sets a new baseline for every entry. A date outside the current week has no effect. The low balance notice keeps the account’s own date. A file that cannot be read is said on the log row (`expectedResets`).
 
 ```sh
 echo '{"codex":{"resetsAt":"2026-12-27T00:00:00Z","keep":10}}' > ~/.local/state/steward-checks/allowances/expected.json
 ```
+
+## Starting leads and test players
+
+The release build takes the new picker from `scripts/blood-release/blood/lead-next`. Staging alone leaves starts manual. The Blood release maintainer activates it by moving the checked sources into `blood/lead-next` together with the matching download pins for all three platforms. After installation, verify that `lead-next --help` lists both `--start` and `--player` before using these commands.
+
+The personal coordinator runs this on its own machine. The work profile has separate accounts and no coordinator. Run `lead-next` for the next ready item. Save its brief in a file. For a player include how to play and where to report the result. The first line can name the seat. The picker adds the selected model and board item.
+
+```sh
+lead-next --start "$item" "$brief"
+lead-next --player "$item" "$brief"
+```
+
+Each call checks the board and both limits, records the quote before asking T3 to start and returns the thread id. The start command ranks the board again using only accounts that can afford the job. If it names another item, leave the first one waiting and use the named item’s own brief. If no account fits, the work stays on the board. An interrupted start keeps its reservation. Check the thread before retrying. The existing hook redirects top-level briefs whose first line explicitly names a lead or player, plus delegated players. Delegated helpers and shell commands stay direct. An older picker without start commands leaves direct starts available. Other delegates still spend allowance. Keep immediate requests and personal chats direct.
+
+The scheduled check alone saves job costs. Launches consult the latest reading without charging it again. The provider reports a total. Split changes by active turn time, including other jobs in the total. Estimate each role from finished examples on that account. For the first example, use the duration of that role elsewhere at the receiving account’s measured cost per hour. If no player has run anywhere in the retained history, quote a full lead. If no complete leads remain either, use the mean active time of 91 completed leads from December 23–26, rounded to 62 minutes. Without a local price, wait. For each paused job, project its observed share of time active until each window renews. Reserve up to the average active time of a whole job at the account’s measured price. This allows for repeated returns without treating an old pause as another full week of work. Both windows must cover background use, running work and the job. A single job can spend faster than the weekly pace. Before the next start, wait for a newer reading and enough spare pace to cover the last quote since it started. Recalculate at each reading and clear that wait at renewal. When the meter stays flat, carry the work forward until the next increase. Google’s two pairs of windows are independent. Until paired readings show the conversion, use the observed weekly points per session point from December 26 for Google Claude (47.22 / 94.45) and the earlier Gemini log (18 / 78.32). If Claude Code or Codex reports a five-hour window before a measured conversion exists, budget five hours of an evenly spent week for a full window, scaled by the share left. This estimate can delay a larger job or overstate a smaller allowance. The first paired change replaces it.
+
+Read `job-pace` rows in `~/.local/state/agent-ops/workflows.jsonl`. Compare starts, waits, account pace, and points estimated outside the picker over the week against the prior week. The reading includes chats and helpers. Count starts by creation date. A moved job has a separate cost on each account. A gap at renewal makes the cost partial and excludes it from whole-job estimates. Avoid adding consecutive snapshots together. Correct estimates when waiting loses usable time or accepted work runs out early. To return to direct starts, run `touch ~/.local/state/steward-checks/allowances/manual`. Remove that file to resume automatic starts.
+
+The log includes measured accounts even outside the rotation. With no saved rotation, both pickers use the current lead and reviewers and fill in missing Google plans from the installed seat defaults. This also works after undoing a seat change. Neither picker edits the table or its backup. An explicit rotation takes precedence.
 
 ## The range and the window
 

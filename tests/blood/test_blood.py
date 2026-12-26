@@ -117,6 +117,9 @@ class PinAndChangedTests(unittest.TestCase):
         )
         for path in (
             "blood/lead-next/main.blood",
+            "dot_local/share/steward-checks/job-dispatch.ts",
+            "dot_local/share/steward-checks/job-records.ts",
+            "dot_local/share/agent-harness/hooks/t3_text_gate.py",
             "tests/blood/smoke/smoke.blood",
             "scripts/blood.py",
             "scripts/blood-changed.py",

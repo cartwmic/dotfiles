@@ -27,7 +27,7 @@ async function warnAllowances(now: number, test = false): Promise<string> {
     const state = readAllowanceState();
     if (!test) saveAllowanceState({ ...state, checkedAt: now });
     if (isEnvSwitchOff("STEWARD_WATCHDOG_ALLOWANCES")) return row("off", "STEWARD_WATCHDOG_ALLOWANCES=0");
-    const run = await runStewardCheck(script, ["--t3", watchdogPaths("").t3Bin], { timeout: CHECK_TIMEOUT_MS, input: JSON.stringify({ now, marks: state.marks, test }) });
+    const run = await runStewardCheck(script, ["--t3", watchdogPaths("").t3Bin], { timeout: CHECK_TIMEOUT_MS, input: JSON.stringify({ now, marks: state.marks, test, balance: !test }) });
     if (run.code !== 0) return row("unavailable", run.timedOut ? "the check timed out" : `the check exited ${run.code}: ${lastLineOf(run.stderr)}`);
     const { notices, marks, ...reading } = JSON.parse(lastLineOf(run.stdout));
     if (!test) saveAllowanceState({ checkedAt: now, marks });
@@ -125,7 +125,7 @@ async function wakeOnSlotOpen(now: number): Promise<string> {
     const byProvider = new Map<string, boolean>();
     if (Array.isArray(parsed.models)) {
       for (const m of parsed.models) {
-        const provider = typeof m?.instanceId === "string" && m.instanceId ? m.instanceId : "";
+        const provider = typeof m?.instanceId === "string" && m.instanceId ? (m.instanceId === "antigravity" && /^(claude|gpt)-/.test(m.model) ? m.instanceId + "/Claude and GPT" : m.instanceId) : "";
         if (!provider || typeof m?.headroomPerHour !== "number" || !Number.isFinite(m.headroomPerHour)) continue;
         byProvider.set(provider, (byProvider.get(provider) ?? false) || m.headroomPerHour > 0);
       }

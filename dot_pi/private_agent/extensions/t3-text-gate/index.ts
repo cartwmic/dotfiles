@@ -12,7 +12,7 @@ export const TIMEOUT_MS = 60_000;
 const PASS = 10;
 const REFUSED = 2;
 /** The T3 tools that carry public text. tests/t3-text-gate checks this list against the gate's own. */
-export const TOOLS = /^mcp__t3[-_]code__(pull_request_create|pull_request_update|pull_request_respond|pull_request_review|create_issue|comment_on_issue|t3_thread_send)$/;
+export const TOOLS = /^mcp__t3[-_]code__(pull_request_create|pull_request_update|pull_request_respond|pull_request_review|create_issue|comment_on_issue|t3_thread_launch|create_threads|delegate_task|t3_thread_send)$/;
 const NOT_RUN =
 	"t3-text-gate: the call was not sent, because the check of its public text did not run. Restore ~/.local/share/agent-harness/hooks/t3_text_gate.py from dotfiles, or post with pr-open or issue-open.";
 
@@ -41,7 +41,7 @@ export const guard =
 		if (result.status === PASS) return;
 		const reason = result.stderr.trim();
 		if (result.status === REFUSED && reason) return { block: true as const, reason };
-		if (!carriesText(input)) return;
+		if (["t3_thread_launch", "create_threads", "delegate_task"].includes(tool) || !carriesText(input)) return;
 		logNotRun(tool, ctx.cwd);
 		return { block: true as const, reason: NOT_RUN };
 	};
