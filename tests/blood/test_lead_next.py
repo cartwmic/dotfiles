@@ -185,6 +185,7 @@ class LeadNextCli(unittest.TestCase):
         import hashlib
 
         now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        now -= datetime.timedelta(minutes=20)
         def at(minutes):
             return (now + datetime.timedelta(minutes=minutes)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
@@ -219,6 +220,16 @@ class LeadNextCli(unittest.TestCase):
             t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=driver, provider_instance_id=driver,
                          requested_at=at(-240), completed_at=at(-120), status="completed", payload_json=json.dumps(dict(startedAt=at(-240))))
         (self.dir / ".local/bin").mkdir()
+        # A committed launch can still lose its reply. Simulate that in the fixture store.
+        (self.dir / "accept.py").write_text(f"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, {str(REPO / 'tests/support')!r})
+import t3_store
+home = Path.home()
+t3_store.add(home / '.t3', 'orchestration_v2_projection_messages',
+             thread_id='accepted', role='user', payload_json=json.dumps(dict(text=(home / 'received').read_text())))
+""")
         t3 = _write_fake_bin(self.dir / ".local/bin/t3", """
 case "$1 $2" in
   "usage limits") cat "$HOME/limits" ;;
@@ -228,8 +239,9 @@ case "$1 $2" in
     grep -q "estimated .* weekly points" "$HOME/caller-output" || exit 12
     tail -1 "$HOME/agent-ops/workflows.jsonl" | grep -q '"outcome":"estimate"' || exit 8
     cat > "$HOME/received"
+    if test -f "$HOME/accepted"; then python3 "$HOME/accept.py" || exit 13; exit 130; fi
     if test -f "$HOME/interrupted"; then exit 130; fi
-    if test -f "$HOME/refuse"; then echo "The server refused the arguments: invalid provider" >&2; exit 1; fi
+    if test -f "$HOME/refuse"; then echo "Model example is not advertised by provider sample." >&2; exit 1; fi
     echo '{"threadId":"new"}' ;;
   *) exit 11 ;;
 esac""")
@@ -251,12 +263,20 @@ esac""")
         interrupted.unlink()
         self.assertNotIn("Started new", start().stdout)
         (meters / "dispatch.json").unlink()
+        (self.dir / "accepted").touch()
+        self.assertIn("Started accepted", start().stdout)
+        (self.dir / "accepted").unlink()
+        self.assertNotIn("Started new", start().stdout)
+        (meters / "dispatch.json").unlink()
         (self.dir / "refuse").touch()
         self.assertNotEqual(start().returncode,0)
         (self.dir / "refuse").unlink()
         first=start()
         self.assertEqual(first.returncode,0,first.stderr)
         self.assertRegex(first.stdout,r"estimated .* weekly points.*\nStarted new")
+        saved = json.loads((meters / "dispatch.json").read_text())["starts"][0]
+        self.assertGreaterEqual(datetime.datetime.fromisoformat(saved["at"].replace("Z", "+00:00")).timestamp(),
+                                (self.dir / "received").stat().st_mtime_ns // 1_000_000 / 1000)
         self.assertIn("Do the work",(self.dir/"received").read_text())
         self.assertIn("Wait",start().stdout)
         # Independently replay the same readings without the new start.
@@ -281,15 +301,24 @@ esac""")
         scan(10)
         reports = lambda: [r for r in map(json.loads, self.workflows_log.read_text().splitlines()) if r.get("startRun") == "early"]
         self.assertEqual([r["outcome"] for r in reports()], ["awaiting-meter"])
+        # A start consults a temporary reading. Only the scheduled check
+        # persists a reading and therefore owns settlement.
+        accounts[0]["limits"]["checkedAt"] = at(15)
+        accounts[0]["limits"]["windows"][0]["usedPercent"] += 1
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
+        interrupted.touch()
+        start()
+        interrupted.unlink()
+        self.assertEqual([r["outcome"] for r in reports()], ["awaiting-meter"])
         accounts[0]["limits"]["checkedAt"] = at(20)
         accounts[0]["limits"]["windows"][0]["usedPercent"] += 1
         (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
         scan(20)
         self.assertEqual([r["outcome"] for r in reports()], ["awaiting-meter", "partial"])
         costs = {part["key"]: part["points"] for part in reports()[-1]["parts"]}
-        self.assertEqual(costs, {"codex": 1, "claudeAgent": 5})
+        self.assertEqual(costs, {"codex": 2, "claudeAgent": 5})
         outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
-        self.assertEqual(outcomes.count("started"),2)
+        self.assertEqual(outcomes.count("started"),3)
         self.assertEqual(outcomes.count("refused"),1)
 
     def test_end_to_end_ranking_owner_waits_tail_read_and_action_log_privacy(self) -> None:

@@ -60,7 +60,7 @@ export function announce(start: Start, label: string, samples: number, log: Retu
 // can follow an accepted request, even when the CLI reports an error.
 export function refused({ code, timedOut, stderr }: { code: number; timedOut: boolean; stderr: string }) {
   if (timedOut || code <= 0 || code >= 128) return false;
-  return /^(?:The server refused the (?:arguments|request):|Model .+ on provider .+ rejected options:|No running T3 Code server uses |Thread .+ (?:was not found|is no longer available)\b|Invalid arguments\b|Unknown option\b)/i.test(
+  return /^(?:The server refused the (?:arguments|request):|Model .+ (?:on provider .+ rejected options:|is not advertised by provider |needs provider )|Provider instance .+ is disabled for project |No running T3 Code server uses |Thread .+ (?:was not found|is no longer available)\b|Invalid arguments\b|Unknown option\b)/i.test(
     stderr.trim(),
   );
 }
@@ -95,7 +95,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       fillEstimates(measured);
       const accounts = measured.filter((a) => roster.some((r) => pool(r.instanceId, r.model) === a.key));
       const activity = [...groups].map(([key, turns]) => ({ key, turns }));
-      for (const s of state.starts) {
+      // A launch sees a temporary reading. Only the scan that keeps that
+      // reading can advance the account totals and settle a job.
+      for (const s of args.length ? [] : state.starts) {
         if (s.reported || !s.id) continue;
         // Save each observed charge once, before its reading ages out.
         const totals = (s.totals ??= {});
@@ -139,7 +141,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         s.pending = true;
         s.reported = final;
       }
-      save();
+      if (!args.length) save();
       const summary = accounts.map((a) => {
         const started = [...a.jobs.values()].filter((j) => state.starts.some((s) => s.id === j.turn.id));
         const since = Date.parse(state.since);
@@ -206,7 +208,10 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (context.code) throw Error("Cannot read the requesting thread");
         const project = JSON.parse(context.stdout).thread.projectId;
         const chosen = candidates.find((a) => a.key === pick.key)!;
-        if (Date.now() >= chosen.expires) return "Wait for a fresh reading after renewal";
+        if (Date.now() >= chosen.expires) {
+          log("wait", { kind, item, reason: "renewal during lookup" });
+          return "Wait for a fresh reading after renewal";
+        }
         const start = {
           run,
           key: pick.key,
@@ -237,20 +242,32 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           "\n" +
           body;
         // Save before sending. A lost reply must not cause a duplicate start.
+        const before = db.prepare("SELECT coalesce(max(rowid),0) AS last FROM orchestration_v2_projection_messages").get()!.last;
         state.starts.push(start);
         save();
         const result = await runCommandResult(t3Bin(), ["thread", "start", project, "-", ...modelArgs, "--json"], { timeout: 30000, input: text });
         if (result.code) {
-          if (refused(result)) {
+          // An accepted start can outlive the CLI. Check what T3 recorded
+          // during this request before releasing any reservation.
+          const accepted = db
+            .prepare(
+              `SELECT thread_id FROM orchestration_v2_projection_messages
+            WHERE rowid>? AND role='user' AND json_extract(payload_json,'$.text')=? LIMIT 1`,
+            )
+            .get(before, text);
+          if (accepted) start.id = String(accepted.thread_id);
+          else if (refused(result)) {
             state.starts.pop();
             save();
             log("refused", { item, kind, account: pick.key });
             throw Error("T3 refused the start. The reservation was released.");
-          }
-          throw Error("Start unconfirmed. Check T3 before retrying.");
+          } else throw Error("Start unconfirmed. Check T3 before retrying.");
+        } else {
+          const reply = JSON.parse(result.stdout);
+          start.id = reply.threadId ?? reply.thread?.threadId ?? reply.id ?? "";
         }
-        const reply = JSON.parse(result.stdout);
-        start.id = reply.threadId ?? reply.thread?.threadId ?? reply.id ?? "";
+        // The launch itself can cross renewal. Space jobs from confirmation.
+        start.at = new Date().toISOString();
         save();
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
         log("started", { id: start.id, item, kind, account: pick.key, points: start.cost });
