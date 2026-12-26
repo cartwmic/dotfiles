@@ -1,8 +1,8 @@
 #!/bin/sh
-# Linux checks for this repo, the same command the CI `tests` job runs: the node tests, then every
+# Linux checks for this repo, the same command the CI `tests` job runs: the node tests alongside every
 # Linux Python suite through scripts/ci-par.py (the --per-test suites one test per process, the --split ones in forked parts, 4 or 16 of them, the rest one
 # discover process per suite), and tests/kgate and tests/pi-mcp-lazy in that same pool (the kgate tests of tests/kgate/timing-bound.txt, most of which
-# only run with CI_OLD_SUITE=1, each in a process of their own after it).
+# only run with CI_OLD_SUITE=1, each in a process of their own after it). The Pi terminal test runs after both pools.
 #
 # CI_POOL_SHARD selects one partition of the same list. Only leg 1 runs Node/Bun, held tests and one-off checks.
 # The full run installs bun (scripts/ci-install-tool.sh, pinned in scripts/ci-tool-pins.txt) unless it is on PATH already, and the Pi SDK from npm (pinned below); both go into folders it removes when it ends, except that the Pi SDK is also kept in ${XDG_CACHE_HOME:-~/.cache}/dotfiles-ci and reused while its version and node's version are the same. It assumes these are on PATH: npm, chezmoi (the render tests), zsh, lsof and rsync (the
@@ -364,7 +364,7 @@ if [ "$is_secondary_pool" -eq 0 ]; then
   # Node's compile cache for the node tests below. Each test file is its own node process and four of them load the Pi SDK's large dist, so a cache kept
   # between runs saves about 7 of the 60 CPU seconds the eight node commands use (4-CPU kgate pod). It sits beside the SDK prefix, in a folder named for
   # node's version, so the one cache step that keeps the SDK keeps it too. Node keys each entry on the file's content: a changed file is compiled again, never served stale.
-  # Off switch: delete the two assignments below and the NODE_COMPILE_CACHE line in node_tests.
+  # Share the compile cache with the terminal test that runs after the pool.
   node_compile_cache=
   [ -n "$sdk_cache" ] && node_compile_cache="$(dirname "$sdk_cache")/node-compile-cache-node$(node --version)"
 fi
@@ -430,8 +430,7 @@ node_tests() {
     tests/steward-checks/burn-rate.test.ts \
     tests/steward-checks/burn-check.test.ts \
     tests/steward-checks/burn-check-process.test.ts \
-    tests/change-closeout/intent.test.ts \
-    tests/pi-trim/runtime.test.mjs >"$iso_log" 2>&1 &
+    tests/change-closeout/intent.test.ts >"$iso_log" 2>&1 &
   iso_pid=$!
   node_rc=0
   node --experimental-strip-types --disable-warning=ExperimentalWarning --test-isolation=none --import ./scripts/node-test-leak-guard.mjs --test \
@@ -690,6 +689,13 @@ ci_wait tests/kgate "$kgate_pid" "$started"
 ci_wait node-and-bun-tests "$node_pid" "$node_started"
 cat "$node_log"
 rm -f "$node_log"
+# The terminal must display typed input within 35 seconds. Competing with the
+# split Python suites exhausted that deadline on a two-core runner.
+pi_started=$(date +%s)
+if [ -d "$node_compile_cache" ]; then NODE_COMPILE_CACHE=$node_compile_cache; export NODE_COMPILE_CACHE; fi
+node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/pi-trim/runtime.test.mjs &
+pi_pid=$!
+ci_wait pi-terminal "$pi_pid" "$pi_started"
 # The pass-text check: no code outside vouch compares the pass text (the sign-off answer is verify --json's sign_off). Under ci_wait, so a failure prints the FAIL line the gate reads.
 vps_started=$(date +%s)
 sh scripts/check-vouch-pass-string.sh &
