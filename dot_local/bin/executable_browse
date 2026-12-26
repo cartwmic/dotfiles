@@ -21,4 +21,15 @@ if [ ! -x "$shim" ]; then
     echo "browse: $shim not found (run mise install; see the agent-harness README, \"Agent browser\")" >&2
     exit 127
 fi
+if [ -z "${OPENCODE_BROWSER_PORT:-}" ] && [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/browse-relay.service" ] && command -v systemctl >/dev/null 2>&1; then
+    case ${1:-} in
+        ''|serve|status|version|-v|--version|-h|--help|uninstall|update|extension|tools|set) ;;
+        restart)
+            if systemctl --user restart browse-relay.service >/dev/null 2>&1; then
+                exit 0
+            fi ;;
+        *)
+            systemctl --user is-active --quiet browse-relay.service 2>/dev/null || systemctl --user start browse-relay.service >/dev/null 2>&1 || : ;;
+    esac
+fi
 BROWSE_PATH_WRAPPER=1 exec "$shim" "$@"

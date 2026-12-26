@@ -1,0 +1,21 @@
+{{- if and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") (not (includeTemplate "container" . | fromJson).enabled) -}}
+#!/bin/sh
+# drop-in: {{ include "dot_config/systemd/user/omarchy-crash-watch.service.d/group-and-replace.conf" | sha256sum }}
+# shim:    {{ include "dot_local/share/omarchy-crash-watch-shim/executable_omarchy-notification-send" | sha256sum }}
+set -eu
+
+if [ -f /proc/sys/fs/binfmt_misc/WSLInterop ]; then exit 0; fi
+if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+  exit 0
+fi
+
+systemctl --user daemon-reload
+
+if systemctl --user is-active --quiet omarchy-crash-watch.service; then
+  systemctl --user restart omarchy-crash-watch.service
+fi
+
+if systemctl --user is-active --quiet graphical-session.target && command -v omarchy-notification-dismiss >/dev/null 2>&1; then
+  omarchy-notification-dismiss "Process crashed:" || :
+fi
+{{ end -}}

@@ -1,0 +1,10 @@
+[Unit]
+Description=OpenCode Browse Relay
+
+[Service]
+Type=simple
+Environment=OPENCODE_BROWSER_MANAGED_RELAY=1
+ExecStart=%h/.local/share/mise/shims/browse serve
+ExecStartPost=/bin/sh -c 'i=0; while [ $i -lt 50 ]; do curl -sf --max-time 0.2 "http://127.0.0.1:${OPENCODE_BROWSER_PORT:-19988}/version" >/dev/null 2>&1 && exit 0; sleep 0.1; i=$((i+1)); done; exit 1'
+Restart=on-failure
+RestartSec=2

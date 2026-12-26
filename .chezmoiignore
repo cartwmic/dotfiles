@@ -477,6 +477,13 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 .local/bin/beeper-read
 .config/systemd/user/beeper.service
 92_beeper_linux.sh
+.config/systemd/user/omarchy-crash-watch.service.d
+.config/systemd/user/omarchy-crash-watch.service.d/**
+.local/share/omarchy-crash-watch-shim
+.local/share/omarchy-crash-watch-shim/**
+93_omarchy_crash_watch_linux.sh
+.config/systemd/user/browse-relay.service
+94_browse_relay_linux.sh
 # t3-nightly (the nightly update of T3 and the agent programs, docs/t3-nightly.md): the script, its settings, its timer units and the loader. It runs on the personal desktop and reaches the pods from there.
 .config/agent-harness/t3-nightly.json
 .config/systemd/user/t3-nightly.service

@@ -8,8 +8,8 @@
 #   agent-desktop focus CLASS                       focus the window whose class is CLASS
 #   agent-desktop move X Y                          move the pointer to logical X,Y
 #   agent-desktop click X Y [left|right|middle]     move, then click (default left)
-#   agent-desktop type TEXT                         type TEXT (wtype -- TEXT)
-#   agent-desktop key KEY [MOD...]                  press KEY with modifiers held: key comma ctrl -> wtype -M ctrl -k comma -m ctrl
+#   agent-desktop type TEXT                         type TEXT (wtype -- TEXT) into the raised window
+#   agent-desktop key KEY [MOD...]                  press KEY with ctrl/shift/alt held via Hyprland send_key_state into the raised window
 #   agent-desktop cursor                            print the pointer position as "X Y"
 #   agent-desktop save                              remember the active window and the pointer position (first record wins)
 #   agent-desktop restore                           move the pointer back and focus the remembered window, then forget it
@@ -20,9 +20,10 @@
 # else $CLAUDE_CODE_SESSION_ID, with every character outside A-Za-z0-9._- turned into _; every
 # call of one agent carries the same value and two agents carry different ones, so each `restore` reads only its own record.
 # With neither variable set (a plain terminal) the file is saved-focus with no key, shared by whoever calls without one.
-# While the record exists, `focus CLASS`
-# adds an agent_window=ADDRESS line (the window that became active) and `move` and `click` write agent_pointer=X,Y (the last
-# one counts); with no record they write nothing. `restore` puts back only what the agent moved: it refocuses the saved window
+# `focus CLASS` records the resulting active window in raised-window.KEY (and adds agent_window=ADDRESS to saved-focus.KEY when
+# saved). `type` and `key` refuse (exit 1) unless the caller raised a window with `focus` and that window is still active.
+# `restore` clears raised-window.KEY as well. `move` and `click` write agent_pointer=X,Y to saved-focus.KEY (the last one counts).
+# `restore` puts back only what the agent moved: it refocuses the saved window
 # when the active window is the agent's (an agent_window address that `focus` recorded), and moves the
 # pointer back when it refocused or the pointer is still at agent_pointer. A window or pointer Michael moved is left alone.
 # After every pointer move, focus is checked once more (follow_mouse may hand it to the window under the pointer) and the
@@ -45,8 +46,10 @@
 # failure here. A Lua error exits non-zero (exit 7 seen).
 # CLASS goes into the Lua string, so a double quote or backslash is refused: it would break the string.
 #
-# wtype types through the virtual-keyboard protocol. `key comma ctrl` did not open 1Password's settings in two tries,
-# but clicking worked: prefer clicking for app menus.
+# `type` uses wtype through the virtual-keyboard protocol into the verified raised window.
+# `key` uses Hyprland's native `hl.dsp.send_key_state` (down, 50 ms pause, up) targeting `window="address:$ADDR"` with
+# validated XKB key names and ctrl/shift/alt modifiers; super/logo/win/meta compositor shortcuts are refused (exit 2)
+# because neither virtual keyboards nor send_key_state trigger compositor binds and they arrive in text inputs as plain letters.
 # Coordinates are logical. At scale 1 screenshot pixels equal logical coordinates. For another scale, check
 # `hyprctl monitors -j` and divide.
 # Agent shells under t3code.service may have no WAYLAND_DISPLAY or HYPRLAND_INSTANCE_SIGNATURE. hyprctl then exits 1
@@ -201,10 +204,13 @@ note_agent() {  # note_agent LINE: when save left a record, add LINE to it (what
 
 cmd_focus() {  # CLASS
   dispatch "hl.dsp.focus({window=\"class:$1\"})"
-  if [ -f "$(saved_file)" ]; then
-    active_address focus
-    if [ -n "$ADDR" ]; then note_agent "agent_window=$ADDR"; fi
+  active_address focus
+  if [ -z "$ADDR" ]; then
+    record "FAIL focus no active window class:$1"
+    fail 1 "focus failed: no active window after focusing $1"
   fi
+  printf '%s\n' "$ADDR" >"$(raised_file)"
+  note_agent "agent_window=$ADDR"
 }
 
 cmd_move() {  # X Y
@@ -223,29 +229,117 @@ cmd_click() {  # X Y [BUTTON]
   fi
 }
 
+require_raised_window() {
+  rf=$(raised_file)
+  raised=""
+  if [ -f "$rf" ]; then
+    IFS= read -r raised <"$rf" || :
+  fi
+  case $raised in
+    0x*[!0-9a-fA-F]*|'') raised="" ;;
+    0x*) ;;
+    *) raised="" ;;
+  esac
+  if [ -z "$raised" ]; then
+    record "FAIL $1 no raised window"
+    fail 1 "$1 refused: no window raised by focus (run $SCRIPT_NAME focus CLASS first)"
+  fi
+  active_address "$1"
+  if [ -z "$ADDR" ] || [ "$ADDR" != "$raised" ]; then
+    record "FAIL $1 active=${ADDR:-none} raised=$raised"
+    fail 1 "$1 refused: raised window $raised is not in front (active: ${ADDR:-none})"
+  fi
+}
+
 cmd_type() {  # TEXT
+  require_raised_window type
   if wtype -- "$1"; then
-    record "type length=${#1}"
+    record "type length=${#1} window=$ADDR"
   else
-    record "FAIL type length=${#1}"
+    record "FAIL type length=${#1} window=$ADDR"
     fail 1 "wtype failed"
   fi
+}
+
+KEY_CHECK_PY='
+import ctypes, re, sys
+name = sys.argv[1]
+try:
+    lib = ctypes.CDLL("libxkbcommon.so.0")
+    lib.xkb_keysym_from_name.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    lib.xkb_keysym_from_name.restype = ctypes.c_uint32
+    ok = lib.xkb_keysym_from_name(name.encode("ascii"), 0) != 0
+except OSError:
+    KNOWN = {
+        "Return", "BackSpace", "Tab", "ISO_Left_Tab", "Escape", "space",
+        "Delete", "Insert", "Home", "End", "Prior", "Next", "Page_Up", "Page_Down",
+        "Left", "Right", "Up", "Down", "comma", "period", "slash", "backslash",
+        "minus", "equal", "plus", "semicolon", "colon", "apostrophe", "quotedbl",
+        "grave", "asciitilde", "bracketleft", "bracketright", "braceleft", "braceright",
+        "underscore", "exclam", "at", "numbersign", "dollar", "percent", "asciicircum",
+        "ampersand", "asterisk", "parenleft", "parenright", "less", "greater", "question",
+        "bar", "KP_Add", "KP_Subtract", "KP_Multiply", "KP_Divide", "KP_Enter", "KP_Equal",
+    }
+    ok = (
+        name in KNOWN
+        or re.fullmatch(r"[A-Za-z0-9]", name) is not None
+        or re.fullmatch(r"F([1-9]|1[0-9]|2[0-4])", name) is not None
+        or re.fullmatch(r"KP_[0-9]", name) is not None
+    )
+sys.exit(0 if ok else 1)
+'
+
+normalize_mods() {
+  HY_MODS=""
+  for m in "$@"; do
+    case $m in
+      ctrl|CTRL|control|CONTROL) norm=CTRL ;;
+      shift|SHIFT) norm=SHIFT ;;
+      alt|ALT) norm=ALT ;;
+      super|SUPER|logo|LOGO|win|WIN|meta|META)
+        fail 2 "key: modifier '$m' is not supported (compositor shortcuts cannot be sent to a window)" ;;
+      *)
+        fail 2 "key: unknown modifier '$m' (use ctrl, shift or alt)" ;;
+    esac
+    case " $HY_MODS " in
+      *" $norm "*) ;;
+      *) HY_MODS="${HY_MODS:+$HY_MODS }$norm" ;;
+    esac
+  done
 }
 
 cmd_key() {  # KEY [MOD...]
   key=$1
   shift
-  mods=$*
-  set -- wtype
-  for m in $mods; do set -- "$@" -M "$m"; done
-  set -- "$@" -k "$key"
-  for m in $mods; do set -- "$@" -m "$m"; done
-  if "$@"; then
-    record "key $key mods=${mods:-none}"
-  else
-    record "FAIL key $key mods=${mods:-none}"
-    fail 1 "wtype failed for key $key"
+  if ! python3 -c "$KEY_CHECK_PY" "$key"; then
+    record "FAIL key invalid key=$key"
+    fail 2 "key: unknown key '$key'"
   fi
+  require_raised_window key
+  down_ok=1
+  try_dispatch "hl.dsp.send_key_state({mods=\"$HY_MODS\",key=\"$key\",state=\"down\",window=\"address:$ADDR\"})" || down_ok=0
+  down_rc=$rc down_out=$out
+  if [ "$down_ok" -eq 0 ]; then
+    record "FAIL key $key mods=${HY_MODS:-none} window=$ADDR"
+    fail 1 "hyprctl send_key_state down failed for key $key (exit $down_rc): $down_out"
+  fi
+  sleep 0.05
+  up_ok=1
+  try_dispatch "hl.dsp.send_key_state({mods=\"$HY_MODS\",key=\"$key\",state=\"up\",window=\"address:$ADDR\"})" || up_ok=0
+  up_rc=$rc up_out=$out
+  if [ "$up_ok" -eq 0 ]; then
+    case $up_out in
+      *"window not found"*)
+        if [ "$up_rc" -eq 0 ]; then
+          rm -f "$(raised_file)"
+          record "key $key mods=${HY_MODS:-none} window=$ADDR closed"
+          return 0
+        fi ;;
+    esac
+    record "FAIL key $key mods=${HY_MODS:-none} window=$ADDR"
+    fail 1 "hyprctl send_key_state up failed for key $key (exit $up_rc): $up_out"
+  fi
+  record "key $key mods=${HY_MODS:-none} window=$ADDR"
 }
 
 read_cursor() {  # read_cursor STEP: set X and Y to the pointer position; exit 1 (logged under STEP) when hyprctl gives anything else
@@ -292,10 +386,21 @@ active_address() {  # active_address STEP: set ADDR to the active window's addre
   fi
 }
 
+caller_key() {
+  printf '%s' "${T3CODE_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}" | tr -c 'A-Za-z0-9._-' '_'
+}
+
 saved_file() {  # the caller's record: saved-focus.KEY, where KEY is the T3 thread (else the Claude Code session) with every
   # character outside A-Za-z0-9._- turned into _; with neither set, the shared saved-focus
   file="${XDG_STATE_HOME:-$HOME/.local/state}/agent-desktop/saved-focus"
-  key=$(printf '%s' "${T3CODE_THREAD_ID:-${CLAUDE_CODE_SESSION_ID:-}}" | tr -c 'A-Za-z0-9._-' '_')
+  key=$(caller_key)
+  if [ -n "$key" ]; then file="$file.$key"; fi
+  echo "$file"
+}
+
+raised_file() {
+  file="${XDG_STATE_HOME:-$HOME/.local/state}/agent-desktop/raised-window"
+  key=$(caller_key)
   if [ -n "$key" ]; then file="$file.$key"; fi
   echo "$file"
 }
@@ -386,12 +491,12 @@ cmd_restore() {
   active_address restore
   if [ -z "$saved_addr" ]; then
     pointer_only "$ADDR"
-    rm -f "$file"
+    rm -f "$file" "$(raised_file)"
     record "restore window=none pointer=$POINTER"
     echo "no window to refocus; pointer $POINTER"
     return 0
   fi
-  rm -f "$file"
+  rm -f "$file" "$(raised_file)"
   if [ "$ADDR" = "$saved_addr" ]; then
     pointer_only "$saved_addr"
     record "restore window=$saved_addr already active pointer=$POINTER"
@@ -442,7 +547,7 @@ case $cmd in
     case $1 in
       ''|*'"'*|*\\*) fail 2 "focus: CLASS must be non-empty and have no double quote or backslash (it goes into a Lua string)" ;;
     esac
-    prepare hyprctl
+    prepare hyprctl python3
     cmd_focus "$1" ;;
   move)
     [ $# -eq 2 ] || usage
@@ -461,15 +566,18 @@ case $cmd in
     cmd_click "$@" ;;
   type)
     [ $# -eq 1 ] || usage
-    prepare wtype
+    prepare hyprctl python3 wtype
     cmd_type "$1" ;;
   key)
     [ $# -ge 1 ] || usage
     for w in "$@"; do
       valid_word "$w" || fail 2 "key: KEY and MOD must be names such as comma or ctrl"
     done
-    prepare wtype
-    cmd_key "$@" ;;
+    key_arg=$1
+    shift
+    normalize_mods "$@"
+    prepare hyprctl python3
+    cmd_key "$key_arg" "$@" ;;
   cursor)
     [ $# -eq 0 ] || usage
     prepare hyprctl
