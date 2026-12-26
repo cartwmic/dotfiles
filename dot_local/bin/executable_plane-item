@@ -32,7 +32,7 @@ Cancelled gives something up, so it needs where that goes on (`--goes-on PROJECT
 `t3:<thread_id>/<message_id>` of their message, which is looked up). It becomes a comment. Whether the message means this item, nobody checks.
 
 With `list PROJECT --handoffs`, pass the previous open rows keyed by item on stdin as JSON ({} at first). The list reads only the number, state and timestamps on each page. It fetches the description and comments for new or changed open items.
-Use `Said: t3:<thread>/<message>` for an owner message or `Said: off-t3: <where>` outside chat. The latest assignment or wait goes on the item as a line of its own.
+Every open item counts. For an unrelated item, `comment WORK-12 --text "Request: none"` puts that exact line at the end of its description instead of posting a comment. Adding a request with `add WORK-12 --said …` clears it in the same save.
 Use `Given to: <thread>` or `Waits for: <reason>, until <end>`. An end can be a UTC date or timestamp, a work item key, or `card <run id>`. A date expires at midnight UTC at the start of that date.
 The ten-minute watchdog checks live leads and open decisions again even when no items changed. Set STEWARD_WATCHDOG_REQUESTS=0 in watchdog.env to turn off this check.
 
@@ -81,6 +81,7 @@ OP_KEY_REF = "op://developer/Plane API token/credential"
 PROJECT = r"[A-Za-z][A-Za-z0-9]*"
 ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
 MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:%-]{1,200})/([A-Za-z0-9._:%-]+)")
+NO_REQUEST = "Request: none"
 SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
@@ -285,14 +286,21 @@ class Plane:
     def set_state(self, project_id, item_id, state_id):
         self.change(project_id, item_id, {"state": state_id})
 
-    def append_text(self, item_ref, text):
+    def append_text(self, item_ref, text, *, request=False):
         """Adds paragraphs to the item's text as it is now. One run at a time on this computer, because Plane only takes the whole text."""
         lock = log_path().with_name("plane-item.lock")
         lock.parent.mkdir(parents=True, exist_ok=True)
         with lock.open("w") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
             project_id, now = self.lookup(item_ref)
-            self.change(project_id, now["id"], {"description_html": (now.get("description_html") or "") + comment_to_html(text)})
+            description = now.get("description_html") or ""
+            if plain_text(description).splitlines()[-1:] == [NO_REQUEST]:
+                if text == NO_REQUEST:
+                    return
+                if request:
+                    before, _, after = description.rpartition(comment_to_html(NO_REQUEST))
+                    description = before + after
+            self.change(project_id, now["id"], {"description_html": description + comment_to_html(text)})
 
     def change(self, project_id, item_id, fields):
         self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (quote(self.workspace), quote(project_id), quote(item_id)), fields)
@@ -645,7 +653,7 @@ def add(plane, args, extra):
         raise Failure('nothing was saved: these parts of the owner\'s words have no place yet. Put each into --finished-when, or say where it stands with --elsewhere "PART => PLACE" (--help names the places):\n- ' + "\n- ".join(missing), "parts without a place")
     text = "\n\n".join(filter(None, [args.words, "Said: " + args.said, also, "\n".join("Elsewhere: " + line for line in elsewhere), open_parts(missing), "Who does it: " + args.who if args.who else ""]))
     if old:
-        plane.append_text(args.item, text)
+        plane.append_text(args.item, text, request=True)
         key = board
     else:
         fields["description_html"] = comment_to_html(text)
@@ -691,38 +699,17 @@ def show(plane, item_ref, with_comments=True):
 
 
 def handoff_fields(texts):
-    words = False
+    request = texts[0].splitlines()[-1:] != [NO_REQUEST]
     handoff = ""
     card = ""
     for text in texts:
-        lines = text.splitlines()
-        for i, line in enumerate(lines):
+        for line in text.splitlines():
             if not card and line.startswith("Waits for Michael:"):
                 ref = re.search(r"\(card ([a-f0-9]{8,32})\)", line)
                 card = ref[1] if ref else ""
             if line.startswith(("Given to:", "Waits for:")):
                 handoff = line.strip()
-            if re.search(r"""\bMichael(?:'s (?:words|rule)|, | \()[^\n]*?: ["“]""", line):
-                words = True
-            if said := SAID_LINE.match(line):
-                source = said[1]
-                links = parse_message_pointers(source)
-                if links:
-                    words |= any(not message.startswith("message:provider:") for _, message in links)
-                elif outside := OFF_T3.match(source):
-                    # add writes the words immediately before their source. Older reports
-                    # on the same item need not have a source at all.
-                    words_line = lines[i - 1] if i else ""
-                    disclaimer = r"not Michael['’]s words\b"
-                    if re.match(disclaimer + r"(?:[.:]|$)", words_line.strip(), re.I) or re.search(disclaimer, source, re.I):
-                        continue
-                    # A run link alone says where, not who. Exclude machine failure reports.
-                    run = re.match(r"GitHub run \d+|https://github\.com/[^/]+/[^/]+/actions/runs/\d+", outside[1], re.I)
-                    if not (run and re.match(r"AssertionError:|tests/\S+, test_\w+:", words_line)):
-                        words = True
-                elif not source.startswith("Card "):
-                    words = True
-    return {"request": words, "handoff": handoff, "card": card}
+    return {"request": request, "handoff": handoff, "card": card}
 
 
 def read_handoffs(plane, project_id, rows, prior):
@@ -797,6 +784,9 @@ def check_quote(plane, item_ref, item, text, extra, finishing=False):
 
 
 def comment(plane, item_ref, text, extra):
+    if text.strip() == NO_REQUEST:
+        plane.append_text(item_ref, NO_REQUEST)
+        return "marked"
     if not switched_off() and any(parse_message_pointers(line) for line in SAID_LINE.findall(text)):
         raise Usage("the owner's words go into the item, not into a comment: plane-item add %s --said REF [--words WORDS] [--finished-when WHAT THE ITEM NOW ALSO DELIVERS]" % item_ref)
     project_id, item = plane.lookup(item_ref)

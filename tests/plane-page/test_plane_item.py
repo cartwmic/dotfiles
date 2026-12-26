@@ -761,26 +761,32 @@ class PlaneItemTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)[0]["request"]
 
-        for source in ("", "<p>Said: off-t3: review</p>"):
+        for source in ("meeting", "review of example #123"):
             with self.subTest(source=source):
-                self.state["items"][0]["description_html"] = "<p>Not Michael's words: found in review</p>" + source
+                item = self.state["items"][0]
+                original = "<p>Not Michael's words: found in review</p>"
+                item["description_html"] = original
+                self.assertTrue(request())
+                marked = self.run_script("comment", "WORK-1", "--text", "Request: none")
+                self.assertEqual(marked.returncode, 0, marked.stderr)
                 self.assertFalse(request())
-                added = self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "Show reports marked not Michael's words",
-                                        "--finished-when", "The reports are shown", **self.reader())
+                self.assertIn("<p>Request: none</p>", item["description_html"])
+                item["description_html"] = "<div>" + item["description_html"] + "</div>"
+                added = self.run_script("add", "WORK-1", "--said", "off-t3: " + source, "--words", "Keep the existing key",
+                                        "--finished-when", "The key is preserved", **self.reader())
                 self.assertEqual(added.returncode, 0, added.stderr)
                 self.assertTrue(request())
+                self.assertNotIn("Request: none", item["description_html"])
+                self.assertIn(original, item["description_html"])
 
     def test_handoffs_read_only_changed_open_items(self):
         self.state["states"] = [*STATES, {"id": "s-back", "name": "Backlog", "group": "backlog"}]
-        self.state["items"] = items(9)
+        self.state["items"] = items(6)
         for n, row in enumerate(self.state["items"]):
             row.update(updated_at="2026-01-01", description_html="<p>Said: t3:thread/request</p>")
         self.state["items"][0]["state"] = "s-done"
         self.state["items"][1].update(state="s-back", description_html="<p>Said: off-t3: meeting</p>")
-        self.state["items"][5]["description_html"] = "<p>Not Michael’s words</p><p>Said: off-t3: review</p>"
-        self.state["items"][6]["description_html"] = "<p>AssertionError: 1 != 2</p><p>Said: off-t3: GitHub run 123</p>"
-        self.state["items"][7]["description_html"] = "<p>Keep the existing key</p><p>Said: off-t3: review of example #123</p>"
-        self.state["items"][8]["description_html"] = "<p>Said: off-t3: observation; not Michael's words</p>"
+        self.state["items"][5]["description_html"] = "<div><p>Test failure</p><p>Request: none</p></div>"
         self.state["items"][3]["state"] = "s-prog"
         self.state["items"][2]["description_html"] = "<p>Said: t3:thread/message:provider:reply</p>"
         self.state["items"][3]["description_html"] = "<p>Michael, 1 January: &quot;please compare&quot;</p>"
@@ -792,7 +798,7 @@ class PlaneItemTests(unittest.TestCase):
             return {row["key"]: row for row in json.loads(r.stdout)}
 
         first = scan({})
-        self.assertEqual([r["request"] for r in first.values()], [True, False, True, True, False, False, True, False])
+        self.assertEqual([r["request"] for r in first.values()], [True, True, True, True, False])
         self.assertEqual(first["WORK-5"]["handoff"], "Given to: first")
         self.state["requests"].clear()
         self.state["items"][4]["updated_at"] = "2026-01-02"
