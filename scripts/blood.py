@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
-"""Blood toolchain apply/build and CI check helper.
+"""Blood toolchain apply/build, prebuilt delivery, packaging, and CI check helper.
 
 Subcommands:
-  apply [SOURCE_DIR]  Install pinned blood via ci-install-tool.sh (logging failures), reconcile removed
-                      packages, and build all blood/*/ packages outside the checkout into
-                      ~/.local/share/blood/bin. Missing/old clang (<16) warns and exits 0.
-  check               Ensure pinned blood (cached), require clang 16+, check/test/build tests/blood/smoke
-                      and every blood/*/ package outside the checkout, and run the smoke binary.
+  apply [SOURCE_DIR]      With Clang 16+: install pinned blood via ci-install-tool.sh and build all
+                          blood/*/ entry packages into ~/.local/share/blood/bin (standalone tools)
+                          and ~/.local/share/blood/bin/.native (wrapped rewrites).
+                          Without Clang 16+: skip downloading blood and install SHA-256-verified
+                          prebuilt binaries from scripts/ci-tool-pins.txt after verifying src12
+                          and --help, logging prebuilt-ok/stale/failed/unsupported and exiting 0.
+  build [SOURCE_DIR]      Same as apply without installing the blood compiler.
+  check                   Ensure pinned blood (cached), require clang 16+, check/test/build
+                          tests/blood/smoke and every blood/*/ package, and run the smoke binary.
+  package OUT_DIR TAG     Build all blood/*/ entry packages with BLOOD_NO_RELR=1, verify --help
+                          and (on Linux) glibc <= 2.34 with no RELR, write tarballs + pin rows.
 """
 from __future__ import annotations
 
 import datetime
+import gzip
 import hashlib
+import io
 import json
 import os
 import platform
@@ -19,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import uuid
@@ -28,6 +37,8 @@ REPO = Path(__file__).resolve().parents[1]
 CLANG_RE = re.compile(r"clang version (\d+)")
 ENTRY_RE = re.compile(r"\bentry\s*:")
 STR_OR_COMMENT_RE = re.compile(r'//[^\n]*|"(?:\\.|[^"\\])*"')
+GLIBC_VER_RE = re.compile(r"\bGLIBC_(\d+)\.(\d+)\b")
+MAX_LINUX_GLIBC = (2, 34)
 
 
 def state_dir() -> Path:
@@ -36,6 +47,21 @@ def state_dir() -> Path:
 
 def cache_dir() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+
+
+def retry_marker_path() -> Path:
+    return state_dir() / "prebuilt-retry"
+
+
+def host_platform() -> str | None:
+    sys_name = platform.system()
+    mach = platform.machine().lower()
+    os_part = {"Linux": "linux", "Darwin": "darwin"}.get(sys_name)
+    cpu_part = {"x86_64": "amd64", "amd64": "amd64", "arm64": "arm64", "aarch64": "arm64"}.get(mach)
+    if not os_part or not cpu_part:
+        return None
+    plat = f"{os_part}-{cpu_part}"
+    return plat if plat in ("linux-amd64", "linux-arm64", "darwin-arm64") else None
 
 
 def log_jsonl(filename: str, action: str, outcome: str, start_ms: int, **extra: object) -> None:
@@ -137,7 +163,7 @@ def _blood_source_files(source_dir: Path) -> list[tuple[str, Path]]:
     return files
 
 
-def expected_source_hashes(source_dir: Path) -> dict[str, str]:
+def expected_source_hashes(source_dir: Path, pkgs: list[Path] | None = None) -> dict[str, str]:
     pins_path = source_dir / "scripts/ci-tool-pins.txt"
     pins = ""
     if pins_path.is_file():
@@ -150,10 +176,9 @@ def expected_source_hashes(source_dir: Path) -> dict[str, str]:
         for rel, p in all_files
         if rel in ("blood/package.blood", "blood/package.lock") or rel.startswith("blood/common/")
     )
+    entry_pkgs = pkgs if pkgs is not None else [p for p in find_packages(source_dir) if has_entry(p)]
     out: dict[str, str] = {}
-    for pkg in find_packages(source_dir):
-        if not has_entry(pkg):
-            continue
+    for pkg in entry_pkgs:
         prefix = f"blood/{pkg.name}/"
         pkg_lines = "".join(f"{rel}:{sha256_file(p)}\n" for rel, p in all_files if rel.startswith(prefix))
         out[pkg.name] = hashlib.sha256((pins + shared + pkg_lines).encode("utf-8")).hexdigest()
@@ -162,6 +187,16 @@ def expected_source_hashes(source_dir: Path) -> dict[str, str]:
 
 def has_fallback_wrapper(source_dir: Path, name: str) -> bool:
     return (source_dir / f"dot_local/bin/executable_{name}").is_file()
+
+
+def read_pin(pins_path: Path, tool: str, plat: str) -> tuple[str, str, str, str, str] | None:
+    if not pins_path.is_file():
+        return None
+    for line in pins_path.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) >= 7 and parts[0] == tool and parts[2] == plat:
+            return (parts[1], parts[3], parts[4], parts[5], parts[6])
+    return None
 
 
 def _write_stamp(dest_dir: Path, name: str, src_hash: str) -> None:
@@ -179,14 +214,29 @@ def _unlink_stamp(dest_dir: Path, name: str) -> None:
         pass
 
 
-def _target_dir_for(meta_dict: dict, out_bin: Path, out_libexec: Path) -> Path:
-    return out_libexec if meta_dict.get("install_dir") == "libexec" else out_bin
+def _target_dir_for(meta_dict: dict, out_bin: Path, out_native: Path) -> Path:
+    return out_native if meta_dict.get("install_dir") == "native" else out_bin
+
+
+def _set_retry_marker(needed: bool) -> None:
+    marker = retry_marker_path()
+    if needed:
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(f"{time.time_ns()}\n", encoding="utf-8")
+        except OSError:
+            pass
+    else:
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def reconcile_installed(
     installed_path: Path,
     out_bin: Path,
-    out_libexec: Path,
+    out_native: Path,
     expected: dict[str, str],
     *,
     stale_removable: set[str] | None = None,
@@ -202,7 +252,7 @@ def reconcile_installed(
         is_stale = in_source and bool(stale_removable and name in stale_removable) and meta_dict.get("src_sha256") != expected[name]
         if in_source and not is_stale:
             continue
-        target_dir = _target_dir_for(meta_dict, out_bin, out_libexec)
+        target_dir = _target_dir_for(meta_dict, out_bin, out_native)
         target = target_dir / name
         want = meta_dict.get("bin_sha256")
         if target.is_file() and not target.is_symlink():
@@ -220,16 +270,187 @@ def reconcile_installed(
     return removed
 
 
+def _install_binary(
+    installed: dict[str, dict],
+    installed_path: Path,
+    name: str,
+    staged_path: Path,
+    digest: str,
+    src_hash: str,
+    is_wrapped: bool,
+    out_bin: Path,
+    out_native: Path,
+    extra_meta: dict[str, str],
+) -> None:
+    dest_dir = out_native if is_wrapped else out_bin
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    install_dir_tag = "native" if is_wrapped else "bin"
+    prev_meta = installed.get(name) if isinstance(installed.get(name), dict) else {}
+    prev_dir = _target_dir_for(prev_meta, out_bin, out_native) if prev_meta else dest_dir
+
+    dest_tmp = dest_dir / f".{name}.tmp.{os.getpid()}"
+    shutil.copy2(staged_path, dest_tmp)
+    dest_tmp.chmod(0o755)
+    os.replace(dest_tmp, dest_dir / name)
+    _write_stamp(dest_dir, name, src_hash)
+
+    # Remove legacy bin/<name> copy once a wrapped binary moves into bin/.native/<name>.
+    if prev_dir != dest_dir:
+        old_target = prev_dir / name
+        old_want = prev_meta.get("bin_sha256")
+        if old_target.is_file() and not old_target.is_symlink() and old_want and sha256_file(old_target) == old_want:
+            old_target.unlink()
+            _unlink_stamp(prev_dir, name)
+
+    installed[name] = {
+        "bin_sha256": digest,
+        "install_dir": install_dir_tag,
+        "src_sha256": src_hash,
+        **extra_meta,
+    }
+    save_installed(installed_path, installed)
+
+
 def blood_version(blood_bin: str) -> str:
     r = subprocess.run([blood_bin, "--version"], capture_output=True, text=True, timeout=30)
     return (r.stdout.splitlines()[0] if r.stdout.splitlines() else "").strip()
 
 
+def _verify_help(binary: Path) -> tuple[bool, str]:
+    try:
+        r = subprocess.run([str(binary), "--help"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return False, str(err)
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout).strip().splitlines()
+        msg = detail[0] if detail else f"exit {r.returncode}"
+        return False, f"--help exited {r.returncode}: {msg}"
+    return True, "ok"
+
+
+def _apply_prebuilt(
+    source_dir: Path,
+    pkgs: list[Path],
+    expected: dict[str, str],
+    wrapped_names: set[str],
+    out_bin: Path,
+    out_native: Path,
+    installed_path: Path,
+    start_ms: int,
+    cc_detail: str,
+) -> int:
+    if not pkgs:
+        removed = reconcile_installed(installed_path, out_bin, out_native, expected)
+        _set_retry_marker(False)
+        log_jsonl("install.jsonl", "blood_apply", "prebuilt-ok", start_ms, installed=[], removed=removed)
+        print(f"[blood] prebuilt ok: installed=[] removed={removed}")
+        return 0
+
+    plat = host_platform()
+    pins_path = Path(os.environ.get("CI_TOOL_PINS") or source_dir / "scripts/ci-tool-pins.txt")
+    installer = source_dir / "scripts/ci-install-tool.sh"
+    installed = load_installed(installed_path)
+    installed_ok: list[str] = []
+    skipped: list[str] = []
+    need_retry = False
+
+    with tempfile.TemporaryDirectory(prefix="blood-prebuilt-") as scratch:
+        scratch_dir = Path(scratch)
+        for pkg in pkgs:
+            name = pkg.name
+            src_hash = expected[name]
+            src12 = src_hash[:12]
+            if not plat:
+                msg = f"unsupported platform {platform.system()}/{platform.machine()}"
+                log_jsonl("install.jsonl", "blood_apply", "prebuilt-unsupported", start_ms, package=name, error=msg)
+                skipped.append(name)
+                continue
+
+            want_file = f"{name}-{src12}-{plat}.tar.gz"
+            pin = read_pin(pins_path, name, plat)
+            if pin is None or pin[2] != want_file:
+                log_jsonl(
+                    "install.jsonl",
+                    "blood_apply",
+                    "prebuilt-stale",
+                    start_ms,
+                    package=name,
+                    platform=plat,
+                    expected_file=want_file,
+                    pinned_file=pin[2] if pin else None,
+                    error=cc_detail,
+                )
+                skipped.append(name)
+                continue
+
+            stage_dir = scratch_dir / name
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            dl_env = {**os.environ, "CI_TOOL_PINS": str(pins_path)}
+            dl = subprocess.run(
+                ["sh", str(installer), name, str(stage_dir)],
+                env=dl_env,
+                capture_output=True,
+                text=True,
+            )
+            if dl.returncode != 0:
+                err_line = (dl.stderr or dl.stdout).strip().splitlines()
+                err_msg = err_line[-1] if err_line else f"ci-install-tool exit {dl.returncode}"
+                log_jsonl("install.jsonl", "blood_apply", "prebuilt-failed", start_ms, package=name, platform=plat, error=err_msg)
+                need_retry = True
+                skipped.append(name)
+                continue
+
+            staged_bin = stage_dir / name
+            ok_help, help_detail = _verify_help(staged_bin)
+            if not ok_help:
+                log_jsonl("install.jsonl", "blood_apply", "prebuilt-unsupported", start_ms, package=name, platform=plat, error=help_detail)
+                skipped.append(name)
+                continue
+
+            digest = sha256_file(staged_bin)
+            _install_binary(
+                installed,
+                installed_path,
+                name,
+                staged_bin,
+                digest,
+                src_hash,
+                name in wrapped_names,
+                out_bin,
+                out_native,
+                {"pin_version": pin[0], "source": "prebuilt"},
+            )
+            log_jsonl("install.jsonl", "blood_apply", "prebuilt-ok", start_ms, package=name, platform=plat, pin_version=pin[0], src12=src12)
+            installed_ok.append(name)
+
+    # Clean up removed packages and any stale wrapped binaries (never standalone tools like lead-next).
+    removed = reconcile_installed(installed_path, out_bin, out_native, expected, stale_removable=wrapped_names)
+    _set_retry_marker(need_retry)
+
+    if skipped:
+        print(
+            f"[blood] WARN: {cc_detail}; skipping Blood builds ({', '.join(skipped)}) — Python fallback commands stay in place for wrapped tools (install with: {clang_hint()})",
+            file=sys.stderr,
+        )
+    if installed_ok or not skipped:
+        print(f"[blood] prebuilt ok: installed={installed_ok} skipped={skipped} removed={removed}")
+    return 0
+
+
 def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     start_ms = int(time.time() * 1000)
     out_bin = Path(os.environ.get("BLOOD_INSTALL_BIN") or Path.home() / ".local/share/blood/bin")
-    out_libexec = Path(os.environ.get("BLOOD_INSTALL_LIBEXEC") or out_bin.parent / "libexec")
+    out_native = Path(os.environ.get("BLOOD_INSTALL_NATIVE") or out_bin / ".native")
     installed_path = state_dir() / "installed.json"
+
+    pkgs = [p for p in find_packages(source_dir) if has_entry(p)]
+    expected = expected_source_hashes(source_dir, pkgs)
+    wrapped_names = {p.name for p in pkgs if has_fallback_wrapper(source_dir, p.name)}
+
+    # Check Clang BEFORE downloading the 130 MB Blood compiler: hosts without Clang 16+ use prebuilt binaries instead.
+    cc_ok, _, cc_detail = check_clang()
+    if not cc_ok:
+        return _apply_prebuilt(source_dir, pkgs, expected, wrapped_names, out_bin, out_native, installed_path, start_ms, cc_detail)
 
     if install_tool:
         inst = subprocess.run(
@@ -240,38 +461,21 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
             log_jsonl("install.jsonl", "blood_apply", "failed", start_ms, error="ci-install-tool blood failed")
             return inst.returncode
 
-    pkgs = [p for p in find_packages(source_dir) if has_entry(p)]
-    expected = expected_source_hashes(source_dir)
-    wrapped_names = {p.name for p in pkgs if has_fallback_wrapper(source_dir, p.name)}
-
     blood_bin = os.environ.get("BLOOD_BIN") or ""
     if not blood_bin:
         cand = Path.home() / ".local/bin/blood"
         blood_bin = str(cand) if cand.is_file() and os.access(cand, os.X_OK) else (shutil.which("blood") or "")
     if not blood_bin or not os.access(blood_bin, os.X_OK):
-        removed = reconcile_installed(installed_path, out_bin, out_libexec, expected) if not pkgs else []
+        removed = reconcile_installed(installed_path, out_bin, out_native, expected) if not pkgs else []
         msg = "blood executable not found"
         print(f"[blood] ERROR: {msg}", file=sys.stderr)
         log_jsonl("install.jsonl", "blood_apply", "failed", start_ms, removed=removed, error=msg)
         return 1
 
     ver = blood_version(blood_bin)
-    cc_ok, _, cc_detail = check_clang()
-    if not cc_ok:
-        # Clean up removed packages and stale wrapped binaries (which have Python fallbacks).
-        # Never delete standalone Blood-only tools (such as lead-next) when Clang is absent.
-        removed = reconcile_installed(installed_path, out_bin, out_libexec, expected, stale_removable=wrapped_names)
-        skipped = [p.name for p in pkgs]
-        skip_note = f" ({', '.join(skipped)})" if skipped else ""
-        print(
-            f"[blood] WARN: {cc_detail}; skipping Blood builds{skip_note} — Python fallback commands stay in place for wrapped tools (install with: {clang_hint()})",
-            file=sys.stderr,
-        )
-        log_jsonl("install.jsonl", "blood_apply", "skipped-no-clang", start_ms, blood_version=ver, skipped=skipped, removed=removed, error=cc_detail)
-        return 0
-
     if not pkgs:
-        removed = reconcile_installed(installed_path, out_bin, out_libexec, expected)
+        removed = reconcile_installed(installed_path, out_bin, out_native, expected)
+        _set_retry_marker(False)
         log_jsonl("install.jsonl", "blood_apply", "ok", start_ms, blood_version=ver, built=[], removed=removed)
         print(f"[blood] ok: built=[] removed={removed} ({ver})")
         return 0
@@ -279,7 +483,7 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     db_root = cache_dir() / "dotfiles-blood-db"
     db_root.mkdir(parents=True, exist_ok=True)
     out_bin.mkdir(parents=True, exist_ok=True)
-    out_libexec.mkdir(parents=True, exist_ok=True)
+    out_native.mkdir(parents=True, exist_ok=True)
 
     # Build every package into a staging folder first so a build failure leaves existing binaries and installed.json untouched.
     staged: list[tuple[str, Path, str]] = []
@@ -305,34 +509,21 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
 
         installed = load_installed(installed_path)
         for name, out_tmp, digest in staged:
-            is_wrapped = name in wrapped_names
-            dest_dir = out_libexec if is_wrapped else out_bin
-            install_dir_tag = "libexec" if is_wrapped else "bin"
-            prev_meta = installed.get(name) if isinstance(installed.get(name), dict) else {}
-            prev_dir = _target_dir_for(prev_meta, out_bin, out_libexec) if prev_meta else dest_dir
+            _install_binary(
+                installed,
+                installed_path,
+                name,
+                out_tmp,
+                digest,
+                expected[name],
+                name in wrapped_names,
+                out_bin,
+                out_native,
+                {"blood_version": ver, "source": "local"},
+            )
 
-            dest_tmp = dest_dir / f".{name}.tmp.{os.getpid()}"
-            shutil.copy2(out_tmp, dest_tmp)
-            os.replace(dest_tmp, dest_dir / name)
-            src_hash = expected[name]
-            _write_stamp(dest_dir, name, src_hash)
-
-            if prev_dir != dest_dir:
-                old_target = prev_dir / name
-                old_want = prev_meta.get("bin_sha256")
-                if old_target.is_file() and not old_target.is_symlink() and old_want and sha256_file(old_target) == old_want:
-                    old_target.unlink()
-                    _unlink_stamp(prev_dir, name)
-
-            installed[name] = {
-                "bin_sha256": digest,
-                "blood_version": ver,
-                "install_dir": install_dir_tag,
-                "src_sha256": src_hash,
-            }
-            save_installed(installed_path, installed)
-
-    removed = reconcile_installed(installed_path, out_bin, out_libexec, expected)
+    removed = reconcile_installed(installed_path, out_bin, out_native, expected)
+    _set_retry_marker(False)
     built = [name for name, _, _ in staged]
     log_jsonl("install.jsonl", "blood_apply", "ok", start_ms, blood_version=ver, built=built, removed=removed)
     print(f"[blood] ok: built={built} removed={removed} ({ver})")
@@ -376,6 +567,112 @@ def ensure_cached_blood(pins_path: Path) -> str:
             else:
                 shutil.rmtree(part, ignore_errors=True)
     return str(exe)
+
+
+def verify_linux_elf_compat(binary: Path) -> tuple[bool, str]:
+    readelf = os.environ.get("BLOOD_READELF") or shutil.which("readelf")
+    if not readelf:
+        return False, "readelf not found"
+    dyn = subprocess.run([readelf, "-dW", str(binary)], capture_output=True, text=True, timeout=30)
+    if dyn.returncode != 0:
+        return False, f"readelf -dW failed: {dyn.stderr.strip()}"
+    if "RELR" in dyn.stdout:
+        return False, f"ELF contains DT_RELR/RELR entries ({binary.name})"
+    ver = subprocess.run([readelf, "-VW", str(binary)], capture_output=True, text=True, timeout=30)
+    if ver.returncode != 0:
+        return False, f"readelf -VW failed: {ver.stderr.strip()}"
+    if "GLIBC_ABI_DT_RELR" in ver.stdout:
+        return False, f"ELF requires GLIBC_ABI_DT_RELR ({binary.name})"
+    versions = [(int(m.group(1)), int(m.group(2))) for m in GLIBC_VER_RE.finditer(ver.stdout)]
+    too_new = sorted({v for v in versions if v > MAX_LINUX_GLIBC})
+    if too_new:
+        rendered = ", ".join(f"GLIBC_{a}.{b}" for a, b in too_new)
+        return False, f"ELF requires glibc above {MAX_LINUX_GLIBC[0]}.{MAX_LINUX_GLIBC[1]}: {rendered}"
+    return True, "ok"
+
+
+def _write_deterministic_tar_gz(tar_path: Path, member_name: str, binary: Path) -> None:
+    data = binary.read_bytes()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        info = tarfile.TarInfo(name=member_name)
+        info.size = len(data)
+        info.mode = 0o755
+        info.mtime = 0
+        info.uid = 0
+        info.gid = 0
+        info.uname = ""
+        info.gname = ""
+        tf.addfile(info, io.BytesIO(data))
+    with open(tar_path, "wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+            gz.write(buf.getvalue())
+
+
+def cmd_package(out_dir: Path, tag: str, source_dir: Path = REPO) -> int:
+    plat = host_platform()
+    if not plat:
+        print(f"[blood] ERROR: unsupported platform {platform.system()}/{platform.machine()}", file=sys.stderr)
+        return 1
+    pins_path = Path(os.environ.get("CI_TOOL_PINS") or source_dir / "scripts/ci-tool-pins.txt")
+    try:
+        blood_bin = ensure_cached_blood(pins_path)
+    except RuntimeError as err:
+        print(f"[blood] ERROR: {err}", file=sys.stderr)
+        return 1
+    cc_ok, _, cc_detail = check_clang()
+    if not cc_ok:
+        print(f"[blood] ERROR: {cc_detail}", file=sys.stderr)
+        return 1
+
+    pkgs = [p for p in find_packages(source_dir) if has_entry(p)]
+    expected = expected_source_hashes(source_dir, pkgs)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pin_rows: list[str] = []
+    build_env = {**os.environ, "BLOOD_NO_RELR": "1"}
+
+    with tempfile.TemporaryDirectory(prefix="blood-pkg-") as scratch:
+        scratch_dir = Path(scratch)
+        for idx, pkg in enumerate(pkgs):
+            name = pkg.name
+            src12 = expected[name][:12]
+            db = scratch_dir / f"db-{idx}"
+            db.mkdir()
+            if not fetch_locked_deps(blood_bin, pkg):
+                print(f"[blood] ERROR: blood pkg fetch failed for {name}", file=sys.stderr)
+                return 1
+            out_exe = scratch_dir / name
+            r = subprocess.run(
+                [blood_bin, "--db", str(db), "build", "--release", "-o", str(out_exe)],
+                cwd=pkg,
+                env=build_env,
+            )
+            if r.returncode != 0:
+                print(f"[blood] ERROR: blood build failed for {name}", file=sys.stderr)
+                return 1
+            out_exe.chmod(0o755)
+
+            ok_help, help_detail = _verify_help(out_exe)
+            if not ok_help:
+                print(f"[blood] ERROR: {name} {help_detail}", file=sys.stderr)
+                return 1
+
+            if platform.system() == "Linux":
+                ok_elf, elf_detail = verify_linux_elf_compat(out_exe)
+                if not ok_elf:
+                    print(f"[blood] ERROR: {elf_detail}", file=sys.stderr)
+                    return 1
+
+            tar_name = f"{name}-{src12}-{plat}.tar.gz"
+            tar_path = out_dir / tar_name
+            _write_deterministic_tar_gz(tar_path, name, out_exe)
+            digest = sha256_file(tar_path)
+            pin_rows.append(f"{name} {tag} {plat} cartwmic/dotfiles {tar_name} {digest} {name}")
+            print(f"[blood] packaged {tar_name} ({digest[:12]})")
+
+    pins_out = out_dir / f"pins-{plat}.txt"
+    pins_out.write_text("\n".join(pin_rows) + ("\n" if pin_rows else ""), encoding="utf-8")
+    return 0
 
 
 def cmd_check() -> int:
@@ -446,11 +743,17 @@ def cmd_check() -> int:
 
 
 def main(argv: list[str]) -> int:
-    if not argv or argv[0] not in ("apply", "build", "check"):
-        print("usage: blood.py apply [SOURCE_DIR] | build [SOURCE_DIR] | check", file=sys.stderr)
+    if not argv or argv[0] not in ("apply", "build", "check", "package"):
+        print("usage: blood.py apply [SOURCE_DIR] | build [SOURCE_DIR] | check | package OUT_DIR TAG [SOURCE_DIR]", file=sys.stderr)
         return 2
     if argv[0] == "check":
         return cmd_check()
+    if argv[0] == "package":
+        if len(argv) < 3:
+            print("usage: blood.py package OUT_DIR TAG [SOURCE_DIR]", file=sys.stderr)
+            return 2
+        src = Path(argv[3]).resolve() if len(argv) > 3 else REPO
+        return cmd_package(Path(argv[1]).resolve(), argv[2], src)
     source_dir = Path(argv[1]).resolve() if len(argv) > 1 else REPO
     return cmd_apply(source_dir, install_tool=(argv[0] == "apply"))
 

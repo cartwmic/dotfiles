@@ -24,7 +24,7 @@ import source_slice  # noqa: E402
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 from work_data import WORK_DATA  # noqa: E402
 LEAN = {"node", "python", "gh", "jq", "chezmoi", "aqua:1password/cli"}
-SCRIPTS = {"05_container_tools.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
+SCRIPTS = {"05_container_tools.sh", "20_apply_harness_config.sh", "47_install-gh-wrapper.sh", "64_retire_rust_lean_change_skill.sh", "65_agent_kit_install.sh", "68_blood.sh", "69_retire_research_mise_install.sh", "76_git_credential_linux.sh", "77_git_identity_linux.sh"}
 CODEX_PIN, CODEX_FILE = ".config/mise/conf.d/agent-host-codex.toml", ".config/codex-system/config.toml"
 URL = "http://cliproxyapi.cliproxyapi.svc.cluster.local"
 KEY_FILE = "/run/secrets/cliproxy/api-key"
@@ -109,6 +109,12 @@ class ContainerHome(Scratch):
         self.assertLessEqual({".local/bin/agent-report", ".local/bin/agent-refuse", ".local/bin/pr-body-check", ".local/bin/pr-record"}, self.managed)
         for retired in ("claims", "intent-review-check"):  # they render empty on personal, so the applied home has no file
             self.assertFalse((self.home / ".local/bin" / retired).exists(), retired)
+
+    def test_blood_wrappers_and_manifest_are_in_the_pod(self):
+        self.assertLessEqual(
+            {".local/bin/blood-exec", ".local/bin/decision-measures", ".local/bin/design-matrix", ".local/share/blood/expected.txt"},
+            self.managed,
+        )
 
     def test_the_files_that_stay_verify_clean(self):
         r = chezmoi(self.config, self.home, "verify", "--exclude=scripts,externals")

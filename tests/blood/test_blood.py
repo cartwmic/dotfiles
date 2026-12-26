@@ -79,15 +79,17 @@ class PinAndChangedTests(unittest.TestCase):
             "dot_local/bin/executable_decision-measures",
             "dot_local/bin/executable_design-matrix",
             "dot_local/share/blood/expected.txt.tmpl",
+            ".github/workflows/blood-release.yml",
         ):
             with self.subTest(path=path):
                 self.assertTrue(BLOOD_CHANGED.paths_touch_blood([path]))
-        self.assertTrue(
-            BLOOD_CHANGED.paths_touch_blood(
-                ["scripts/ci-tool-pins.txt"],
-                "+blood   v0.0.23 linux-amd64 anomalyco/blood ...\n",
-            )
-        )
+        for pin_line in (
+            "+blood   v0.0.23 linux-amd64 anomalyco/blood ...\n",
+            "+decision-measures blood-bins-abc linux-amd64 cartwmic/dotfiles ...\n",
+            "+design-matrix blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
+            "+lead-next blood-bins-abc darwin-arm64 cartwmic/dotfiles ...\n",
+        ):
+            self.assertTrue(BLOOD_CHANGED.paths_touch_blood(["scripts/ci-tool-pins.txt"], pin_line), pin_line)
         # Real git repo rename out of tests/blood/smoke must still report true (--no-renames).
         with tempfile.TemporaryDirectory(prefix="blood-rename-") as tmp:
             repo = Path(tmp)
@@ -134,13 +136,21 @@ class ProfileGateAndRenderTests(unittest.TestCase):
         for label, profile, data in (
             ("work", "axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "darwin"}}),
             ("termux", "termux", {"chezmoi": {"os": "linux"}}),
-            ("container", "personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}}),
         ):
             with self.subTest(label=label):
                 m = self.managed(profile, data)
                 self.assertNotIn(".config/mise/conf.d/blood-bin.toml", m)
                 self.assertNotIn("68_blood.sh", m)
                 self.assertFalse(any(p == "blood" or p.startswith("blood/") for p in m))
+
+        # Personal container pods enable 68_blood.sh, blood-exec, expected.txt, and wrappers,
+        # while omitting desktop mise config blood-bin.toml.
+        cm = self.managed("personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}})
+        self.assertNotIn(".config/mise/conf.d/blood-bin.toml", cm)
+        self.assertIn("68_blood.sh", cm)
+        self.assertIn(".local/bin/blood-exec", cm)
+        self.assertIn(".local/share/blood/expected.txt", cm)
+        self.assertFalse(any(p == "blood" or p.startswith("blood/") for p in cm))
 
     def test_path_ordering_on_personal_and_omission_on_work_termux_and_container(self):
         # Personal shells put blood/bin on PATH and keep op-shim and gh-wrapper ahead of it.
@@ -351,11 +361,12 @@ exit 2
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("decision-measures", r.stderr)
         self.assertIn("Python fallback commands stay in place", r.stderr)
-        row = json.loads((self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual(row["outcome"], "skipped-no-clang")
-        self.assertIn("decision-measures", row["skipped"])
+        rows = [json.loads(line) for line in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        dm_rows = [row for row in rows if row.get("package") == "decision-measures"]
+        self.assertEqual(len(dm_rows), 1)
+        self.assertEqual(dm_rows[0]["outcome"], "prebuilt-stale")
         self.assertFalse((self.home / ".local/share/blood/bin/decision-measures").exists())
-        self.assertFalse((self.home / ".local/share/blood/libexec/decision-measures").exists())
+        self.assertFalse((self.home / ".local/share/blood/bin/.native/decision-measures").exists())
 
         local_bin = self.home / ".local/bin"
         local_bin.mkdir(parents=True, exist_ok=True)
@@ -411,11 +422,11 @@ exit 2
             timeout=60,
         )
         self.assertEqual(r1.returncode, 0, r1.stderr)
-        # Wrapped decision-measures installs into libexec (off PATH); standalone lead-next stays in bin (on PATH).
-        dm_libexec = self.home / ".local/share/blood/libexec/decision-measures"
-        dm_stamp = self.home / ".local/share/blood/libexec/.decision-measures.stamp"
+        # Wrapped decision-measures installs into bin/.native (off PATH); standalone lead-next stays in bin (on PATH).
+        dm_native = self.home / ".local/share/blood/bin/.native/decision-measures"
+        dm_stamp = self.home / ".local/share/blood/bin/.native/.decision-measures.stamp"
         ln_bin = self.home / ".local/share/blood/bin/lead-next"
-        self.assertTrue(dm_libexec.is_file())
+        self.assertTrue(dm_native.is_file())
         self.assertTrue(dm_stamp.is_file())
         self.assertFalse((self.home / ".local/share/blood/bin/decision-measures").exists())
         self.assertTrue(ln_bin.is_file())
@@ -480,9 +491,179 @@ printf "LN=%s\\n" "$ln_out"
         r_shell = subprocess.run(["/bin/bash", "-c", script], env=blood_first_env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r_shell.returncode, 0, r_shell.stderr)
         self.assertEqual(r_shell.stdout.splitlines(), ["V1=blood-smoke ok", "V2_PRE=0", "V2_POST=0", "LN=blood-smoke ok"])
-        self.assertFalse(dm_libexec.exists())
+        self.assertFalse(dm_native.exists())
         self.assertFalse(dm_stamp.exists())
         self.assertTrue(ln_bin.is_file())
+
+    def test_prebuilt_delivery_ok_stale_failed_unsupported_retry_and_rollback(self):
+        # End-to-end zero-mock prebuilt delivery via real scripts/ci-install-tool.sh and a local HTTP server.
+        import http.server
+        import importlib.util
+        import threading
+
+        spec = importlib.util.spec_from_file_location("blood_cli_mod", BLOOD_SCRIPT)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        plat = mod.host_platform()
+        if not plat:
+            self.skipTest("unsupported test platform")
+
+        # Prepare source tree with wrapped decision-measures, standalone lead-next, and real ci-install-tool.sh.
+        shutil.rmtree(self.src / "blood/my tool")
+        (self.src / "scripts").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "scripts/ci-install-tool.sh", self.src / "scripts/ci-install-tool.sh")
+        (self.src / "dot_local/bin").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "dot_local/bin/executable_decision-measures", self.src / "dot_local/bin/executable_decision-measures")
+
+        for pkg_name, entry in (("decision-measures", "dm.main"), ("lead-next", "leadnext.main")):
+            p = self.src / "blood" / pkg_name
+            p.mkdir(parents=True)
+            (p / "package.blood").write_text(f'Package {{\n    name: "{pkg_name.replace("-", "_")}"\n    entry: "{entry}"\n}}\n', encoding="utf-8")
+            (p / "main.blood").write_text(f"// {pkg_name}\n", encoding="utf-8")
+
+        hashes = mod.expected_source_hashes(self.src)
+        dm_hash, ln_hash = hashes["decision-measures"], hashes["lead-next"]
+        tag = "blood-bins-test12345678"
+
+        # Package real fake binaries into tarballs served by a local HTTP server.
+        web_root = self.tmp / "web"
+        rel_dir = web_root / "cartwmic/dotfiles/releases/download" / tag
+        rel_dir.mkdir(parents=True)
+        dm_bin_src = exe(self.tmp / "prebuilt-dm", 'if [ "${1:-}" = "--help" ]; then echo "PREBUILT-DM-HELP"; exit 0; fi; echo "PREBUILT-DM-RUN"')
+        ln_bin_src = exe(self.tmp / "prebuilt-ln", 'if [ "${1:-}" = "--help" ]; then echo "PREBUILT-LN-HELP"; exit 0; fi; echo "PREBUILT-LN-RUN"')
+        bad_bin_src = exe(self.tmp / "prebuilt-bad", 'exit 127')
+
+        dm_tar = f"decision-measures-{dm_hash[:12]}-{plat}.tar.gz"
+        ln_tar = f"lead-next-{ln_hash[:12]}-{plat}.tar.gz"
+        mod._write_deterministic_tar_gz(rel_dir / dm_tar, "decision-measures", dm_bin_src)
+        mod._write_deterministic_tar_gz(rel_dir / ln_tar, "lead-next", ln_bin_src)
+        dm_sha = mod.sha256_file(rel_dir / dm_tar)
+        ln_sha = mod.sha256_file(rel_dir / ln_tar)
+
+        class QuietHandler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, directory=str(web_root), **kw)
+            def log_message(self, format, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+
+        pins = self.src / "scripts/ci-tool-pins.txt"
+        pins.write_text(
+            f"decision-measures {tag} {plat} cartwmic/dotfiles {dm_tar} {dm_sha} decision-measures\n"
+            f"lead-next {tag} {plat} cartwmic/dotfiles {ln_tar} {ln_sha} lead-next\n",
+            encoding="utf-8",
+        )
+
+        # Install wrappers + expected.txt into fake HOME.
+        local_bin = self.home / ".local/bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        for src_name, dst_name in (("executable_blood-exec", "blood-exec"), ("executable_decision-measures", "decision-measures")):
+            dst = local_bin / dst_name
+            shutil.copy2(ROOT / "dot_local/bin" / src_name, dst)
+            dst.chmod(0o755)
+        expected_file = self.home / ".local/share/blood/expected.txt"
+        expected_file.parent.mkdir(parents=True, exist_ok=True)
+        expected_file.write_text(f"{dm_hash} decision-measures\n{ln_hash} lead-next\n", encoding="utf-8")
+
+        base_env = {
+            **self.env(cc=self.tmp / "no-clang"),
+            "BLOOD_BIN": "",  # ensure compiler is never required or downloaded
+            "CI_TOOL_BASE_URL": f"http://127.0.0.1:{port}",
+            "CI_TOOL_PINS": str(pins),
+            "CI_TOOL_RETRY_DELAY": "0",
+        }
+        # 1. prebuilt-ok: apply without Clang installs both binaries without downloading blood compiler.
+        r_ok = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertFalse((self.home / ".local/bin/blood").exists(), "must not download blood compiler when Clang is missing")
+        self.assertTrue((self.home / ".local/share/blood/bin/.native/decision-measures").is_file())
+        self.assertTrue((self.home / ".local/share/blood/bin/lead-next").is_file())
+        self.assertFalse((self.tmp / "state/blood/prebuilt-retry").exists())
+
+        log_rows = [json.loads(l) for l in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual({r["package"]: r["outcome"] for r in log_rows[-2:]}, {"decision-measures": "prebuilt-ok", "lead-next": "prebuilt-ok"})
+
+        run_env = {
+            "HOME": str(self.home),
+            "PATH": f"{local_bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
+            "TMPDIR": str(self.tmp),
+            "XDG_STATE_HOME": str(self.tmp / "dm-state"),
+            "CHEZMOI_SOURCE_DIR": str(ROOT),
+        }
+        r_run = subprocess.run(["/bin/bash", "-c", "decision-measures"], env=run_env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r_run.returncode, 0, r_run.stderr)
+        self.assertEqual(r_run.stdout.strip(), "PREBUILT-DM-RUN")
+
+        # One-command way back: rm -rf ~/.local/share/blood/bin switches immediately to Python.
+        shutil.rmtree(self.home / ".local/share/blood/bin")
+        empty_log = self.tmp / "empty.jsonl"
+        empty_log.write_text("", encoding="utf-8")
+        r_rb = subprocess.run(["/bin/bash", "-c", f'decision-measures --log "{empty_log}" --db /dev/null'], env=run_env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r_rb.returncode, 0, r_rb.stderr)
+        self.assertEqual(json.loads(r_rb.stdout)["answered"], 0)
+
+        # 2. prebuilt-failed: checksum mismatch logs prebuilt-failed, writes retry marker, exits 0.
+        pins.write_text(
+            f"decision-measures {tag} {plat} cartwmic/dotfiles {dm_tar} {'0' * 64} decision-measures\n",
+            encoding="utf-8",
+        )
+        r_fail = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_fail.returncode, 0, r_fail.stderr)
+        self.assertTrue((self.tmp / "state/blood/prebuilt-retry").is_file())
+        log_rows = [json.loads(l) for l in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(log_rows[-2]["outcome"], "prebuilt-failed")
+        self.assertEqual(log_rows[-1]["outcome"], "prebuilt-stale")
+
+        # 3. prebuilt-unsupported: binary whose --help exits non-zero (simulating old glibc/musl) is refused.
+        mod._write_deterministic_tar_gz(rel_dir / dm_tar, "decision-measures", bad_bin_src)
+        bad_sha = mod.sha256_file(rel_dir / dm_tar)
+        pins.write_text(
+            f"decision-measures {tag} {plat} cartwmic/dotfiles {dm_tar} {bad_sha} decision-measures\n",
+            encoding="utf-8",
+        )
+        r_unsup = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_unsup.returncode, 0, r_unsup.stderr)
+        self.assertFalse((self.home / ".local/share/blood/bin/.native/decision-measures").exists())
+        log_rows = [json.loads(l) for l in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(log_rows[-2]["outcome"], "prebuilt-unsupported")
+
+    def test_package_subcommand_checks_help_and_linux_elf_compat(self):
+        # Verify blood.py package emits deterministic tarballs + pin rows and rejects RELR or glibc > 2.34 on Linux.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("blood_cli_mod", BLOOD_SCRIPT)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        if not mod.host_platform():
+            self.skipTest("unsupported platform")
+
+        ok_readelf = exe(self.tmp / "readelf-ok", 'if [ "$1" = "-dW" ]; then echo "NEEDED libc.so.6"; else echo "GLIBC_2.17 GLIBC_2.34"; fi')
+        relr_readelf = exe(self.tmp / "readelf-relr", 'if [ "$1" = "-dW" ]; then echo "0x00000024 (RELR) 0x100"; else echo "GLIBC_2.34"; fi')
+        new_glibc_readelf = exe(self.tmp / "readelf-238", 'if [ "$1" = "-dW" ]; then echo "NEEDED libc.so.6"; else echo "GLIBC_2.34 GLIBC_2.38"; fi')
+
+        out_dir = self.tmp / "dist"
+        pkg_env = {**self.env(cc=self.fake_clang), "BLOOD_READELF": str(ok_readelf)}
+        r_ok = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "package", str(out_dir), "blood-bins-deadbeef1234", str(self.src)], env=pkg_env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        pins_file = out_dir / f"pins-{mod.host_platform()}.txt"
+        self.assertTrue(pins_file.is_file())
+        self.assertIn("blood-bins-deadbeef1234", pins_file.read_text(encoding="utf-8"))
+
+        if os.uname().sysname == "Linux":
+            r_relr = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "package", str(self.tmp / "dist-relr"), "blood-bins-deadbeef1234", str(self.src)], env={**pkg_env, "BLOOD_READELF": str(relr_readelf)}, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_relr.returncode, 1)
+            self.assertIn("RELR", r_relr.stderr)
+            r_glibc = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "package", str(self.tmp / "dist-238"), "blood-bins-deadbeef1234", str(self.src)], env={**pkg_env, "BLOOD_READELF": str(new_glibc_readelf)}, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_glibc.returncode, 1)
+            self.assertIn("GLIBC_2.38", r_glibc.stderr)
 
     @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
     def test_expected_txt_template_matches_blood_py_hashes(self):

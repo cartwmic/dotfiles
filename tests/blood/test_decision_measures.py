@@ -360,7 +360,7 @@ class Measures(unittest.TestCase):
             cfg.write_text("{}\n", encoding="utf-8")
             for label, override, want in (
                 ("personal-desktop", {"profile": "personal", "chezmoi": {"os": "linux"}}, "`decision-measures`."),
-                ("personal-container", {"profile": "personal", "chezmoi": {"os": "linux"}, "container": {"enabled": True}}, "`python3 scripts/decision-measures.py`."),
+                ("personal-container", {"profile": "personal", "chezmoi": {"os": "linux"}, "container": {"enabled": True}}, "`decision-measures`."),
                 ("work", {"profile": "axon-work-computer", "chezmoi": {"os": "darwin"}}, "`python3 scripts/decision-measures.py`."),
             ):
                 out = subprocess.run(

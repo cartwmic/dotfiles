@@ -41,7 +41,7 @@ class BloodExecDispatchTests(unittest.TestCase):
         self.tmp = Path(self._td.name)
         self.home = self.tmp / "home"
         self.local_bin = self.home / ".local/bin"
-        self.blood_bin = self.home / ".local/share/blood/libexec"
+        self.blood_bin = self.home / ".local/share/blood/bin/.native"
         self.local_bin.mkdir(parents=True)
         shutil.copy2(BLOOD_EXEC, self.local_bin / "blood-exec")
         (self.local_bin / "blood-exec").chmod(0o755)
@@ -174,13 +174,13 @@ class BloodExecDispatchTests(unittest.TestCase):
         self.assertEqual(r_fresh.returncode, 0, r_fresh.stderr)
         self.assertEqual(r_fresh.stdout, "FRESH-BLOOD\n")
 
-        # Pointing BLOOD_INSTALL_BIN at ~/.local/bin (wrapper dir) breaks recursion via BLOOD_EXEC_SEEN.
+        # Pointing BLOOD_INSTALL_NATIVE at ~/.local/bin (wrapper dir) breaks recursion via BLOOD_EXEC_SEEN.
         (self.local_bin / ".demo-tool.stamp").write_text("h2\n", encoding="utf-8")
         env = {
             "HOME": str(self.home),
             "PATH": f"{self.local_bin}:/usr/bin:/bin",
             "TMPDIR": str(self.tmp),
-            "BLOOD_INSTALL_BIN": str(self.local_bin),
+            "BLOOD_INSTALL_NATIVE": str(self.local_bin),
         }
         r_loop = subprocess.run(["/bin/bash", "-c", "demo-tool loop"], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r_loop.returncode, 0, r_loop.stderr)
@@ -235,7 +235,7 @@ class BloodExecProfileIsolationTests(unittest.TestCase):
     def test_only_personal_non_container_manages_blood_exec(self) -> None:
         for label, profile, data, want in (
             ("personal-desktop", "personal", {"chezmoi": {"os": "linux"}}, True),
-            ("personal-container", "personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}}, False),
+            ("personal-container", "personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}}, True),
             ("work", "axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "darwin"}}, False),
         ):
             cm = source_tree.ScratchChezmoi(profile)
