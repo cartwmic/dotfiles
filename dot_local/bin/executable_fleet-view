@@ -953,7 +953,7 @@ LEAD_ALLOWANCE_ORDER = ("Claude weekly allowance", "Antigravity weekly allowance
 
 
 def allowances_lines(entry, now):
-    """Plain lines for the latest hourly allowance reading, with Claude, Antigravity (Google), and Codex weekly first."""
+    """Plain lines for the latest allowance reading, with Claude, Antigravity (Google), and Codex weekly first."""
     stamp = entry.get("utc") or ""
     parsed = fs.parse_time(stamp)
     scan_age_mins = max(0.0, (now - parsed).total_seconds() / 60) if parsed is not None else 0.0
@@ -1057,7 +1057,7 @@ def main(argv=None):
     mode.add_argument("--since", metavar="ISO_TIME", help="start of the last check-in that covered finished work, UTC unless an offset is given")
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
     mode.add_argument("--gate-measures", dest="mode", action="store_const", const="gate-measures", help="the live counts about gates and cards")
-    mode.add_argument("--allowances", dest="mode", action="store_const", const="allowances", help="the last hourly allowance reading: headroom, burn rate and reset time")
+    mode.add_argument("--allowances", dest="mode", action="store_const", const="allowances", help="the last allowance reading: headroom, burn rate and reset time")
     args = parser.parse_args(argv)
     row["action"] = "item" if args.item is not None else args.mode or "check-in"
     try:

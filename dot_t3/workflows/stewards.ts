@@ -366,7 +366,7 @@ interface StewardSpec {
   deliver?: "coordinator";
   // A run that finds an earlier one of this job still going starts nothing (`skipped-concurrent`): T3 has no such setting.
   oneAtATime?: true;
-  // The lead's model or the `neon` reviewer's, on high: the one with more recent burn-rate headroom from the hourly allowance log (falling back to raw week left per hour), respecting the live 15% five-hour floor (roomiest).
+  // The lead's model or the `neon` reviewer's, on high: the one with more recent burn-rate headroom from the allowance log (falling back to raw week left per hour), respecting the live 15% five-hour floor (roomiest).
   sharesAllowance?: true;
   // Every run has a new thread: a continued one copies its tools and its question from its earlier runs, and reads all of them again each hour.
   newThread?: true;
@@ -620,7 +620,7 @@ function liveState(answer: LimitsAnswer, driver: string, now: number): SeatRoom 
   if (best !== undefined) return { kind: "scored", room: best, text: `${best.toFixed(2)}% of the week left for each hour until the reset` };
   return sawWeekly ? { kind: "blocked", text: "used up or 5h low" } : { kind: "unknown", text: "no fresh reading" };
 }
-// Recent burn-rate headroom from the latest hourly allowance scan (mayUsePerHour - perHour, or cold-start mayUsePerHour).
+// Recent burn-rate headroom from the latest allowance scan (mayUsePerHour - perHour, or cold-start mayUsePerHour).
 // Distinguishes scored, unknown (missing/stale/reset), and blocked (0% weekly or <15% 5h, logged or live).
 function loggedState(
   snapshot: AllowancesSnapshot | undefined,
