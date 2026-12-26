@@ -18,6 +18,7 @@ from pathlib import Path
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from fake_clock import FakeClock, Hold  # noqa: E402
 from old_suite import pruned  # noqa: E402
 
 SCRIPT = Path(os.environ.get("HEAVY_GATE_SCRIPT") or Path(__file__).resolve().parents[2] / "dot_local/bin/executable_heavy-gate")
@@ -25,7 +26,7 @@ SCRIPT = Path(os.environ.get("HEAVY_GATE_SCRIPT") or Path(__file__).resolve().pa
 RANK_READER = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_workstream-rank"
 RANK_SHARE = Path(__file__).resolve().parents[2] / "dot_local/share"   # holds workstream-rank/thread_rank.py, which the reader finds at ../share from its bin folder
 # The gate as it was before the second slot (PR #69), frozen: jobs already running when the new version is installed still run it.
-OLD_SCRIPT = Path(__file__).resolve().parent / "heavy-gate-v69.sh"
+OLD_SCRIPT = Path(__file__).resolve().parent / "fixtures/heavy-gate-v69.sh"
 
 # A fake prints a figure file without starting `cat`: the gate runs these tens of times a test, and each start is a process. rd FILE prints exactly
 # what `cat FILE` prints (the lines as they are, no newline added to a last line that has none) and leaves a file it cannot read to `cat`.
@@ -125,6 +126,8 @@ class HeavyGate(unittest.TestCase):
                     # the rank reader walks no real thread tree and writes no real log: no database, a scratch state folder (tests that walk give their own)
                     "WORKSTREAM_RANK_T3_DB": str(root / "no-t3.sqlite"), "WORKSTREAM_RANK_STATE_DIR": str(root / "rank-state")}
         self.bin = bin_dir
+        self.clock = FakeClock(root, self.env)
+        self.addCleanup(self.clock.close)
         self.rank_file = root / "rank"
         self.lock = root / "heavy-gate.lock"
         self.lock2 = root / "heavy-gate.lock.2"
@@ -175,15 +178,16 @@ class HeavyGate(unittest.TestCase):
     def hold(self, name, script=SCRIPT, env=None, cwd=None):
         """A heavy job that runs until released. Returns once it is running (it passed its check and holds a slot)."""
         started = Path(self.tmp.name) / f"{name}.started"
-        release = Path(self.tmp.name) / f"{name}.release"
-        job = self.start("--wait", "30", "--", "sh", "-c", f"touch {started}; while [ ! -f {release} ]; do sleep 0.1; done", script=script, env=env, cwd=cwd)
+        release = Hold(Path(self.tmp.name) / f"{name}.release")
+        self.addCleanup(release.close)
+        job = self.start("--wait", "30", "--", "sh", "-c", f"touch {started}; {release.cmd}", script=script, env=env, cwd=cwd)
         self.addCleanup(self.finish, job, release)
         self.assertTrue(self.wait_for(started.exists, 120), f"{name} is running")
         return job, release
 
     @staticmethod
     def finish(job, release):
-        release.write_text("")
+        release.release()
         try:
             job.wait(timeout=30)
         finally:
@@ -225,22 +229,19 @@ class HeavyGate(unittest.TestCase):
 
     def retried(self, tries=2, since=0):
         """Waits until the gate has been refused `tries` times since `since` refusals: it tried, slept a poll, and tried again."""
+        if self.clock.is_paused():
+            self.assertTrue(self.wait_for(lambda: self.refusals() >= since + 1), "the job made its first try")
+            while self.refusals() < since + tries:
+                self.clock.step(1, wait_fn=lambda c: self.assertTrue(self.wait_for(c)))
+            return
         self.assertTrue(self.wait_for(lambda: self.refusals() >= since + tries), "the job was refused and tried again")
 
     def virtual_clock(self, start=1_000_000):
-        """The gate's `sleep` and `date +%s` become a clock the test holds: sleep N moves it N seconds on and returns at once, and every sleep is
-        recorded in $FAKE/sleeps. Nothing the gate does then depends on how fast the host runs it. Jobs under it must not use `sleep`."""
-        folder = Path(self.tmp.name) / "clockbin"
-        folder.mkdir()
-        (self.fake / "clock").write_text(f"{start}\n")
-        (folder / "sleep").write_text('#!/bin/sh\necho "$1" >> "$FAKE/sleeps"\nn=${1%%.*}; [ -n "$n" ] || n=0\nread c < "$FAKE/clock"; echo $((c + n)) > "$FAKE/clock"\n')
-        (folder / "date").write_text(f'#!/bin/sh\nif [ "$1" = +%s ]; then read c < "$FAKE/clock"; echo "$c"; else exec {shutil.which("date")} "$@"; fi\n')
-        for name in ("sleep", "date"):
-            (folder / name).chmod(0o755)
-        self.env["PATH"] = f"{folder}:{self.env['PATH']}"
+        """Reset the shared controlled clock (`tests/support/fake_clock.py`) to `start`."""
+        self.clock.reset(start)
 
     def now(self):
-        return int((self.fake / "clock").read_text())
+        return self.clock.now()
 
     # --- one check ---
     @pruned
@@ -627,11 +628,15 @@ class HeavyGate(unittest.TestCase):
 
     def test_a_bad_limit_warns_once_however_many_tries_a_waiting_job_makes(self):
         self.load("14.20")
+        self.clock.pause()
         job = self.start("--wait", "60", "--", "true", env={"HEAVY_GATE_MAX_LOAD": "zero"})
         self.addCleanup(self.end_job, job)
         # the third load reading comes after tries 1 and 2 have printed their refusals; no timing window is needed
-        self.assertTrue(self.wait_for(lambda: self.load_reads() >= 3, 120), "it tried more than once")
+        self.assertTrue(self.wait_for(lambda: self.load_reads() >= 1, 120))
+        while self.load_reads() < 3:
+            self.clock.step(1, wait_fn=lambda c: self.assertTrue(self.wait_for(c)))
         job.terminate()   # the gate traps TERM and exits 143
+        self.clock.resume()
         out, err = job.communicate(timeout=30)
         self.assertEqual(job.returncode, 143, err)
         self.assertGreaterEqual(err.count("5-minute load average 14.20"), 2, "it tried more than once")
@@ -641,12 +646,16 @@ class HeavyGate(unittest.TestCase):
     def test_a_waiting_job_prints_one_line_per_try_and_starts_when_the_load_falls(self):
         self.load("14.20")
         marker = Path(self.tmp.name) / "ran"
+        self.clock.pause()
         job = self.start("--wait", "60", "--", "touch", str(marker))
         self.addCleanup(self.end_job, job)
+        self.assertTrue(self.wait_for(lambda: self.load_reads() >= 1, 120))
+        self.clock.step(1, wait_fn=lambda c: self.assertTrue(self.wait_for(c)))
         self.assertTrue(self.wait_for(lambda: self.load_reads() >= 2, 120), "it tried more than once")
         self.assertIsNone(job.poll(), "still waiting")
         self.assertFalse(marker.exists())
         self.load("11.90")
+        self.clock.resume()
         out, err = job.communicate(timeout=30)
         self.assertEqual(job.returncode, 0, err)
         self.assertTrue(marker.exists(), "it started by itself")
@@ -659,10 +668,14 @@ class HeavyGate(unittest.TestCase):
     def test_an_edit_of_the_limit_file_reaches_a_job_that_is_already_waiting(self):
         self.load("14.20")
         marker = Path(self.tmp.name) / "ran"
+        self.clock.pause()
         job = self.start("--wait", "60", "--", "touch", str(marker))
         self.addCleanup(self.end_job, job)
+        self.assertTrue(self.wait_for(lambda: self.load_reads() >= 1, 120))
+        self.clock.step(1, wait_fn=lambda c: self.assertTrue(self.wait_for(c)))
         self.assertTrue(self.wait_for(lambda: self.load_reads() >= 2, 120))
         self.max_load_file.write_text("16\n")
+        self.clock.resume()
         out, err = job.communicate(timeout=30)
         self.assertEqual(job.returncode, 0, err)
         self.assertTrue(marker.exists())
@@ -676,7 +689,7 @@ class HeavyGate(unittest.TestCase):
         self.assertIn("running jobs are not stopped", refused.stderr)
         self.assertIsNone(job.poll(), "the running job was left alone")
         self.assertTrue(self.lock.is_symlink(), "it still holds its slot")
-        release.write_text("")
+        release.release()
         job.wait(timeout=30)
         self.assertEqual(job.returncode, 0, "it ran to its own end")
 
@@ -773,11 +786,13 @@ class HeavyGate(unittest.TestCase):
     def test_a_job_that_waits_runs_once_space_is_freed(self):
         self.set_free(9.8)
         marker = Path(self.tmp.name) / "ran"
+        self.clock.pause()
         job = self.start("--wait", "120", "--", "touch", str(marker))
         self.retried()
         self.assertIsNone(job.poll(), "still waiting while the disk is low")
         self.assertFalse(marker.exists())
         self.set_free(40)
+        self.clock.resume()
         job.communicate(timeout=HANG_GUARD)
         self.assertEqual(job.returncode, 0)
         self.assertTrue(marker.exists())
@@ -880,11 +895,13 @@ class HeavyGate(unittest.TestCase):
         self.watch(self.WORKSHOP)
         self.unmount(self.WORKSHOP)
         marker = Path(self.tmp.name) / "ran"
+        self.clock.pause()
         job = self.start("--wait", "120", "--", "touch", str(marker))
         self.retried()
         self.assertIsNone(job.poll(), "still waiting while Workshop is not mounted")
         self.assertFalse(marker.exists())
         self.set_volume(self.WORKSHOP, 200)
+        self.clock.resume()
         job.communicate(timeout=HANG_GUARD)
         self.assertEqual(job.returncode, 0)
         self.assertTrue(marker.exists())
@@ -925,11 +942,13 @@ class HeavyGate(unittest.TestCase):
     def test_waits_for_the_host_to_quiet_down_then_runs(self):
         self.set(pressure="4")
         marker = Path(self.tmp.name) / "ran"
+        self.clock.pause()
         job = self.start("--wait", "120", "--", "touch", str(marker))
         self.retried()
         self.assertIsNone(job.poll(), "still waiting while the host is busy")
         self.assertFalse(marker.exists())
         self.set(pressure="1")
+        self.clock.resume()
         job.communicate(timeout=HANG_GUARD)
         self.assertEqual(job.returncode, 0)
         self.assertTrue(marker.exists())
@@ -948,8 +967,9 @@ class HeavyGate(unittest.TestCase):
     def test_only_one_heavy_job_at_a_time(self):
         self.env["HEAVY_GATE_SLOTS"] = "1"
         started = Path(self.tmp.name) / "started"
-        release = Path(self.tmp.name) / "release"
-        first = self.start("--", "sh", "-c", f"touch {started}; while [ ! -f {release} ]; do sleep 0.1; done")
+        release = Hold(Path(self.tmp.name) / "release")
+        self.addCleanup(release.close)
+        first = self.start("--", "sh", "-c", f"touch {started}; {release.cmd}")
         try:
             self.assertTrue(self.wait_for(started.exists), "the first job is running")
             self.assertTrue(self.lock.is_symlink(), "the first job holds the gate")
@@ -958,7 +978,7 @@ class HeavyGate(unittest.TestCase):
             self.assertIn("all 1 heavy slot(s) are held", second.stderr)
             self.assertIn("all 1 heavy slot(s) are held", self.gate().stderr)
         finally:
-            release.write_text("")
+            release.release()
             first.communicate(timeout=20)
         self.assertEqual(self.gate("--", "true").returncode, 0, "the gate is free once the first job is done")
 
@@ -979,6 +999,7 @@ class HeavyGate(unittest.TestCase):
         release = os.open(fifo, os.O_RDWR)
         self.addCleanup(os.close, release)
         job = f"echo start >> {log}; read _ < {fifo}; echo end >> {log}"
+        self.addCleanup(self.clock.resume)
         for _ in range(8):
             log.write_text("")
             dead = subprocess.Popen(["true"])
@@ -987,11 +1008,25 @@ class HeavyGate(unittest.TestCase):
                 self.lock.unlink()
             os.symlink(str(dead.pid), self.lock)
             refused = self.refusals()
+            self.clock.pause()
+            seen = self.clock.sleep_count()
             jobs = [self.start("--wait", "120", "--", "sh", "-c", job) for _ in range(2)]
-            # one job runs; the other is refused (or, if the lock were taken twice, runs too)
-            self.assertTrue(self.wait_for(lambda: log.read_text().split().count("start") >= 2 or (log.read_text().split() and self.refusals() > refused)))
+            # one job runs; the other is refused (or, if the lock were taken twice, runs too).
+            # If the losing racer pauses inside .guard's retry sleep, tick it so it finishes checking the slot and logs its refusal.
+            def settled():
+                nonlocal seen
+                starts = log.read_text().split().count("start")
+                if starts >= 2 or (starts >= 1 and self.refusals() > refused):
+                    return True
+                cur = self.clock.sleep_count()
+                if cur > seen:
+                    self.clock.tick(cur - seen)
+                    seen = cur
+                return False
+            self.assertTrue(self.wait_for(settled))
             self.assertEqual(log.read_text().split(), ["start"], "only one of the two took the gate")
             os.write(release, b"\n")
+            self.clock.resume()
             self.assertTrue(self.wait_for(lambda: log.read_text().split().count("start") == 2), "the other took it once the first was done")
             os.write(release, b"\n")
             for j in jobs:
@@ -1020,12 +1055,15 @@ class HeavyGate(unittest.TestCase):
         self.env["HEAVY_GATE_POLL"] = "5"
         self.set(pressure="4")
         marker = Path(self.tmp.name) / "ran"
+        self.clock.pause()
         job = self.start("--wait", "2", "--", "touch", str(marker))
         try:
-            self.assertTrue(self.wait_for(lambda: (self.fake / "pressure_reads").exists()), "the first try has read the busy host")
+            self.assertTrue(self.wait_for(lambda: self.clock.sleep_count() >= 1), "the first try has read the busy host and entered its nap")
             self.set(pressure="1")
+            self.clock.resume()
             job.communicate(timeout=30)
         finally:
+            self.clock.resume()
             if job.poll() is None:
                 job.kill()
                 job.communicate()
@@ -1145,7 +1183,7 @@ class HeavyGate(unittest.TestCase):
 
     # --- the slot limit, in a file ---
     def end(self, job, release):
-        release.write_text("")
+        release.release()
         job.wait(timeout=20)
 
     def slots_out(self, **extra):
@@ -1207,6 +1245,7 @@ class HeavyGate(unittest.TestCase):
         self.slots_file.write_text("1\n")
         self.hold("a")
         marker = Path(self.tmp.name) / "ran"
+        self.clock.pause()
         waiter = self.start("--wait", "120", "--", "touch", str(marker))
         self.addCleanup(self.end_job, waiter)
         self.assertTrue(self.wait_for(lambda: (self.waiters / str(waiter.pid)).exists()), "the job is waiting")
@@ -1214,6 +1253,7 @@ class HeavyGate(unittest.TestCase):
         self.assertIsNone(waiter.poll(), "one slot, held: still waiting")
         self.assertFalse(marker.exists())
         self.slots_file.write_text("2\n")
+        self.clock.resume()
         self.assertTrue(self.wait_for(marker.exists, 120), "the waiting job took the new second slot on its next try")
         waiter.communicate(timeout=20)
         self.assertEqual(waiter.returncode, 0)
@@ -1410,7 +1450,7 @@ class HeavyGate(unittest.TestCase):
         # the pressure level is read at the start and the end of each job's check; the log says which job read it
         self.env["HEAVY_GATE_CHECK_WINDOW"] = "2"
         (self.fake / "on_pressure").write_text('echo "$TAG" >> "$FAKE/pressure_log"\n')
-        jobs = [self.start("--wait", "90", "--", "sleep", "1", env={"TAG": tag}) for tag in "ABC"]
+        jobs = [self.start("--wait", "90", "--", "true", env={"TAG": tag}) for tag in "ABC"]
         for job in jobs:
             job.communicate(timeout=90)
             self.assertEqual(job.returncode, 0)
@@ -1452,14 +1492,20 @@ class HeavyGate(unittest.TestCase):
         old = self.gate("--", "true", script=OLD_SCRIPT)
         self.assertEqual(old.returncode, 75, old.stderr)
         self.assertIn("another heavy job holds the gate", old.stderr)
-        release.write_text("")
+        release.release()
         new.wait(timeout=20)
         self.assertEqual(self.gate("--", "true", script=OLD_SCRIPT).returncode, 0, "the old gate runs once slot 1 is free")
 
     # --- priority ---
     def sleeper(self):
-        process = subprocess.Popen(["sleep", "120"])
-        self.addCleanup(lambda: (process.kill(), process.wait()))
+        process = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def _stop():
+            if process.stdin:
+                process.stdin.close()
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+        self.addCleanup(_stop)
         return process
 
     def entry(self, pid, number, state="waiting"):
@@ -1499,7 +1545,11 @@ class HeavyGate(unittest.TestCase):
         self.hold("b")
         order = Path(self.tmp.name) / "order"
         # each job holds its slot until the test lets it go, so the order shows who took the freed slot first
-        hold_slot = lambda name: f"echo {name} >> {order}; until [ -e {Path(self.tmp.name) / name}.go ]; do sleep 0.1; done"
+        holds = {name: Hold(Path(self.tmp.name) / f"{name}.go") for name in ("C", "D")}
+        for h in holds.values():
+            self.addCleanup(h.close)
+        hold_slot = lambda name: f"echo {name} >> {order}; {holds[name].cmd}"
+        self.clock.pause()
         c = self.start("--wait", "120", "--", "sh", "-c", hold_slot("C"))
         self.assertTrue(self.wait_for(lambda: (self.waiters / str(c.pid)).exists(), 120), "C waits first")   # a condition, not a 0.5 s guess
         d = self.start("--wait", "120", "--", d_command, "-c", hold_slot("D"), env=d_env)
@@ -1509,13 +1559,14 @@ class HeavyGate(unittest.TestCase):
         self.assertFalse(order.exists(), "both slots are held, nobody runs yet")
         if before_release:
             before_release(d)
-        release_a.write_text("")
+        release_a.release()
+        self.clock.resume()
         # wait for the first name, not the file: `>>` creates the file before echo writes, and under load a read between the two saw
         # an empty file (relock of 2026-12-04: [] != ['D'])
         self.assertTrue(self.wait_for(lambda: order.exists() and order.read_text().split(), 120), "a freed slot is taken")
         first = order.read_text().split()
-        for name in ("C", "D"):
-            (Path(self.tmp.name) / f"{name}.go").write_text("")
+        for h in holds.values():
+            h.release()
         for job in (c, d):
             job.communicate(timeout=HANG_GUARD)
             self.assertEqual(job.returncode, 0)
@@ -1531,7 +1582,8 @@ class HeavyGate(unittest.TestCase):
             result = self.gate("priority", "echo D", "1")
             self.assertEqual(result.returncode, 0, result.stderr)
             # the waiting job reads the file on its next try (within the poll) and registers the new number
-            self.assertTrue(self.wait_for(lambda: (self.waiters / str(d.pid)).read_text().startswith("1\n")), "D picked up the rule without a restart")
+            while not (self.waiters / str(d.pid)).read_text().startswith("1\n"):
+                self.clock.step(1, wait_fn=lambda c: self.assertTrue(self.wait_for(c)))
         self.assertEqual(self.full_house_order(before_release=set_rule), ["D", "C"])
 
     # --- central rank ---
@@ -1555,6 +1607,8 @@ class HeavyGate(unittest.TestCase):
         `within` is how long to wait for the entry: a hang guard, not a measure (HANG_GUARD unless a test passes another)."""
         blocker = self.sleeper()
         self.entry(blocker.pid, 0)
+        self.clock.pause()
+        self.addCleanup(self.clock.resume)
         job = self.start("--wait", "60", "--", "sh", "-c", "echo D", env=env, cwd=cwd)
         self.addCleanup(self.end_job, job)
         entry = self.waiters / str(job.pid)
@@ -1685,16 +1739,28 @@ class HeavyGate(unittest.TestCase):
 
     def test_a_hanging_reader_does_not_hold_up_a_job_or_its_deadline(self):
         self.priorities.write_text("2  echo D\n")
+        # First run the real perl timeout + process-group kill once on a reader whose child holds stdout open, so default CI still catches
+        # broken alarm/setpgrp/kill code in rank_read (mutate.py: "the reader is never cut off", "only the reader's shell is killed").
+        self.stub_reader("sleep infinity & wait")
+        marker_real = Path(self.tmp.name) / "ran_real"
+        real_result = self.gate("--wait", "1", "--", "touch", str(marker_real), env={"HEAVY_GATE_RANK_TIMEOUT": "1"})
+        self.assertEqual(real_result.returncode, 0, real_result.stderr)
+        self.assertTrue(marker_real.exists())
+        self.assertNotIn("Killed", real_result.stderr, "the shell's report of the killed reader is not shown")
+        # Then verify timeout parsing (valid, bad, 0, 00, empty -> default 2) by recording the timeout passed to perl without waiting out 9 s.
         self.stub_reader("sleep infinity")
-        for timeout in ("1", "soon", "0", "00", ""):   # a bad value, or 0, means the default, 2 seconds
+        timeouts = Path(self.tmp.name) / "rank_timeouts"
+        real_perl = shutil.which("perl") or "/usr/bin/perl"
+        spy = self.bin / "perl"
+        spy.write_text(f'#!/bin/sh\nif [ "$1" = "-e" ]; then printf \'%s\\n\' "$3" >> \'{timeouts}\'; exit 124; fi\nexec \'{real_perl}\' "$@"\n')
+        spy.chmod(0o755)
+        for timeout, want in (("1", "1"), ("soon", "2"), ("0", "2"), ("00", "2"), ("", "2")):   # a bad value, or 0, means the default, 2 seconds
             with self.subTest(timeout):
+                timeouts.unlink(missing_ok=True)
                 marker = Path(self.tmp.name) / f"ran{timeout}"
-                started = time.monotonic()
                 result = self.gate("--wait", "1", "--", "touch", str(marker), env={"HEAVY_GATE_RANK_TIMEOUT": timeout})
                 self.assertEqual(result.returncode, 0, result.stderr)
-                # TODO(burn-waits): this bar is what tells a reader cut off at HEAVY_GATE_RANK_TIMEOUT from one cut off at 30 s (mutate.py: "the timeout is
-                # ignored"); replace it with a check of the timeout the gate passes to its perl wrapper (a fake perl that records it) once it can be proven in a pod
-                self.assertLess(time.monotonic() - started, 20, "the job ran; --wait and the deadline are not held by the reader")
+                self.assertEqual(timeouts.read_text().splitlines(), [want], "the gate passes the validated timeout to its perl wrapper")
                 self.assertTrue(marker.exists())
                 self.assertNotIn("Killed", result.stderr, "the shell's report of the killed reader is not shown")
 
@@ -1712,14 +1778,18 @@ class HeavyGate(unittest.TestCase):
         self.use_rank(*self.RANKED)
         blocker = self.sleeper()
         self.entry(blocker.pid, 0)
+        self.clock.pause()
+        self.addCleanup(self.clock.resume)
         job = self.start("--wait", "60", "--", "sh", "-c", "echo D", env={"T3CODE_THREAD_ID": "w3"})
         self.addCleanup(self.end_job, job)
         entry = self.waiters / str(job.pid)
         self.assertTrue(self.wait_for(lambda: entry.exists() and entry.read_text().startswith("3\n")))
         self.use_rank(("1", "third", "t3:w3"), ("2", "first", "t3:w1"))
-        self.assertTrue(self.wait_for(lambda: entry.read_text().startswith("1\n"), 120), "the next try registers the new rank")
+        while not entry.read_text().startswith("1\n"):
+            self.clock.step(1, wait_fn=lambda c: self.assertTrue(self.wait_for(c)))
         self.rank_file.unlink()
-        self.assertTrue(self.wait_for(lambda: entry.read_text().startswith("5\n"), 120), "and deleting the file goes back to the rules")
+        while not entry.read_text().startswith("5\n"):
+            self.clock.step(1, wait_fn=lambda c: self.assertTrue(self.wait_for(c)))
 
     @pruned
     def test_a_ranked_job_is_admitted_before_one_with_no_workstream(self):
@@ -1765,6 +1835,8 @@ class HeavyGate(unittest.TestCase):
             "none": self.hold("plain"),                                      # no rule: the default
             "env": self.hold("envjob", env={"HEAVY_GATE_PRIORITY": "9"}),    # the environment beats every rule
         }
+        self.clock.pause()
+        self.addCleanup(self.clock.resume)
         waiter = self.start("--wait", "60", "--", "true", env={"HEAVY_GATE_PRIORITY": "4"})
         self.addCleanup(self.end_job, waiter)
         self.assertTrue(self.wait_for(lambda: (self.waiters / str(waiter.pid)).exists()))
