@@ -45,4 +45,4 @@ On this machine, never add a row for an employer repo to dotfiles (that would pu
 ## Work escalation
 
 <!-- rule work-escalation tier=4 -->
-Here a lead hands a decision up through the ledger: a lead records the decision with `ledger open` and stops, so the coordinator asks me. `ledger open --question` needs `--because` (one of the fixed reasons; the command lists them) and refuses an id with no words beside it, so say what each ask or decision is in plain words. When the bar is not known, a lead records it with `ledger open`; the coordinator asks me and puts the answer in the brief.
+Leads record decisions, including unknown bars, with `ledger open` and stop. For `--question`, pick a listed `--because` and explain IDs. The coordinator asks me and puts my bar in the brief. Use plain words. Explain the subject, what changed and why it matters. Quote and answer my questions before choices. Give each option’s effect, including no, cost or risk, advice and why. List every step for chores.
