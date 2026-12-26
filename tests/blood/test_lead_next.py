@@ -122,6 +122,7 @@ class LeadNextCli(unittest.TestCase):
             self.t3_home,
             "orchestration_v2_projection_threads",
             thread_id=tid,
+            active_provider_thread_id=tid,
             deleted_at=None,
             archived_at=None,
             created_at=created_at,
@@ -173,6 +174,117 @@ class LeadNextCli(unittest.TestCase):
 
     def _log_rows(self) -> list[dict]:
         return [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_compiled_launch_hook_start_and_idle_move(self):
+        import datetime
+        import hashlib
+
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        def at(minutes):
+            return (now + datetime.timedelta(minutes=minutes)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        share = self.dir / ".local/share"
+        (share / "blood/bin").mkdir(parents=True)
+        (share / "blood/bin/lead-next").symlink_to(self._binary)
+        (share / "steward-checks").symlink_to(REPO / "dot_local/share/steward-checks")
+        hooks = share / "agent-harness/hooks"
+        hooks.mkdir(parents=True)
+        for name in ("t3_text_gate.py", "antigravity_payload.py", "executable_vouch_adapter.py"):
+            shutil.copy(REPO / "dot_local/share/agent-harness/hooks" / name, hooks / name.removeprefix("executable_"))
+        import hooks_render
+        shutil.copy(hooks_render.hooks_dir("personal")/"guard_deadline.py", hooks)
+        shutil.copy(REPO / "tests/seat-models/fixtures/seat-models.json", self.seat_models)
+        self.plane_file.write_text(json.dumps([dict(key="JOB-1", title="Work", priority="urgent", labels=[],
+                                                   waits_for_owner=False, created_at=at(-160))]))
+        brief = self.dir / "brief"
+        brief.write_text("Seat: Lead\nBoard item: JOB-1\nDo the work")
+        meters = self.dir / "steward-checks/allowances"
+        meters.mkdir(parents=True)
+        readings, accounts = [], []
+        for driver, used in [("codex", 10), ("claudeAgent", 60)]:
+            key = hashlib.sha256(f"{driver}\nexample\nweekly\n".encode()).hexdigest()[:16]
+            for offset, value in [(-240, 5), (-120, 10)]:
+                readings.append(dict(at=at(offset), account=key, usedPercent=value, resetsAt=at(48*60)))
+            accounts.append(dict(driver=driver, id="example", limits=dict(checkedAt=at(0), windows=[
+                dict(kind="weekly", label="Weekly", usedPercent=used, resetsAt=at(48*60))])))
+            self._add_thread(driver, driver, at(-240), at(-120))
+        (meters / "history.jsonl").write_text("".join(json.dumps(r)+"\n" for r in sorted(readings, key=lambda r:r["at"])))
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
+        self._add_thread("moving", "claudeAgent", at(-6))
+        for tid, driver, start, end in [("codex","codex",-240,-120), ("claudeAgent","claudeAgent",-240,-120),
+                                        ("moving","claudeAgent",-6,-1)]:
+            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=tid, provider_instance_id=driver,
+                         requested_at=at(start), completed_at=at(end), status="completed", payload_json=json.dumps(dict(startedAt=at(start))))
+            t3_store.add(self.t3_home, "orchestration_v2_projection_provider_threads", provider_thread_id=tid,
+                         thread_id=tid, provider_instance_id=driver, updated_at=at(end),
+                         payload_json=json.dumps(dict(contextUsage=dict(usedTokens=100 if tid=="moving" else 10000))))
+        (self.dir / ".local/bin").mkdir()
+        t3 = _write_fake_bin(self.dir / ".local/bin/t3", """
+case "$1 $2" in
+  "usage limits") cat "$HOME/limits" ;;
+  "thread show") echo '{"thread":{"projectId":"example","providerInstanceId":"claudeAgent","model":"example"}}' ;;
+  "thread start")
+    test "$3" = example && test "$4" = - && test "$6" = codex || exit 7
+    grep -q '"outcome":"estimate"' "$HOME/agent-ops/workflows.jsonl" || exit 8
+    cat > "$HOME/received"
+    if test -f "$HOME/refuse"; then exit 9; fi
+    echo '{"threadId":"new"}' ;;
+  "thread configure")
+    test "$3" = moving && test "$5" = codex || exit 10
+    echo "$3" >> "$HOME/moves" ;;
+  *) exit 11 ;;
+esac""")
+        env = dict(HOME=str(self.dir), XDG_STATE_HOME=str(self.dir), ASK_OWNER_T3_BIN=str(t3),
+                   T3CODE_THREAD_ID="parent", SEAT_MODELS_PATH=str(self.seat_models),
+                   SEATS_POLICY_PATH=str(REPO / "dot_local/share/agent-harness/seats/seats.json"))
+        for name, field, seat, flag in [("t3_code__t3_thread_launch","message","Lead","--start"),
+                                        ("t3_code_direct__delegate_task","task","Test Player","--player")]:
+            payload = dict(tool_name="mcp__"+name,tool_input={field:"Seat: "+seat+"\nJOB-1"})
+            hook = subprocess.run([sys.executable,"-I",str(hooks/"t3_text_gate.py"),"--harness","codex"],
+                                  env={**os.environ,**env},input=json.dumps(payload),text=True,capture_output=True)
+            self.assertIn("lead-next "+flag+" JOB-1 BRIEF_FILE",hook.stdout+hook.stderr)
+        def start(flag="--start"):
+            return self.run_cli(flag,"JOB-1",str(brief),now=at(0),extra_env=env)
+        (self.dir / "refuse").touch()
+        self.assertNotEqual(start().returncode,0)
+        (self.dir / "refuse").unlink()
+        first=start()
+        self.assertEqual(first.returncode,0,first.stderr)
+        self.assertRegex(first.stdout,r"estimated .* weekly points.*\nStarted new")
+        self.assertIn("Do the work",(self.dir/"received").read_text())
+        self.assertIn("Wait",start().stdout)
+        # Independently replay the same readings without the new start.
+        (meters/"dispatch.json").unlink()
+        player=start("--player")
+        self.assertIn("Started new",player.stdout,player.stderr)
+        self.assertTrue((self.dir/"received").read_text().startswith("Seat: Test Player"))
+        (meters/"dispatch.json").unlink()
+        def scan(minutes=0):
+            r=subprocess.run(["node","--experimental-strip-types",str(share/"steward-checks/allowance-check.ts"),"--t3",str(t3)],
+                             input=json.dumps(dict(now=int(now.timestamp()*1000)+minutes*60000,marks={},balance=True)),
+                             env={**os.environ,**env},text=True,capture_output=True,check=True)
+            return json.loads(r.stdout)["balance"]
+        self.assertIn("Moved one",scan())
+        self.assertIn("Awaiting",scan())
+        self.assertEqual((self.dir/"moves").read_text().splitlines(),["moving"])
+        # A receiving turn with no cache sample must stop further moves.
+        t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id="moving",
+                     provider_instance_id="codex", requested_at=at(1), completed_at=at(2),
+                     status="completed", payload_json=json.dumps(dict(startedAt=at(1))))
+        for ordinal, minute in enumerate([-3, 2]):
+            t3_store.add(self.t3_home, "orchestration_v2_projection_turn_items", thread_id="moving",
+                         ordinal=ordinal, type="command_execution", status="completed",
+                         updated_at=at(minute), payload_json=json.dumps(dict(input="status")))
+        for entry in accounts:
+            entry["limits"]["checkedAt"] = at(10)
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
+        self.assertIn("Moves stopped: missing cache", scan(10))
+        self.assertIn("Moves stopped:", scan(10))
+        (meters / "stop-delivered").touch()
+        self.assertEqual(scan(10), "Moves disabled")
+        outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
+        self.assertEqual(outcomes.count("started"),2)
+        self.assertEqual(outcomes.count("moved"),1)
 
     def test_end_to_end_ranking_owner_waits_tail_read_and_action_log_privacy(self) -> None:
         self.plane_file.write_text(json.dumps([

@@ -16,6 +16,7 @@ import {
   availableAccounts,
   fillEstimates,
   nextSlot,
+  comparison,
 } from "../../dot_local/share/steward-checks/job-pace.ts";
 import type { Turn } from "../../dot_local/share/steward-checks/job-pace.ts";
 import type { Judged } from "../../dot_local/share/steward-checks/allowances.ts";
@@ -65,8 +66,10 @@ it("counts work spanning a renewal and sends the next job elsewhere or keeps it 
   const overlong = forecast(renewed, [past, { ...lead("A"), start: now - hour * 6, end: null }], samples, now);
   assert.ok(overlong.recent > 0);
   const spare = forecast({ ...row, driver: "claudeAgent" }, [done], history, now);
-  assert.equal(choose([busy], "lead"), undefined);
-  assert.equal(choose([busy, spare], "lead")?.key, "claudeAgent");
+  assert.ok(choose([busy], "lead"));
+  const tight = forecast({ ...renewed, left: 3 }, [past, { ...lead("A"), end: null }], samples, now);
+  assert.equal(choose([tight], "lead"), undefined);
+  assert.equal(choose([tight, spare], "lead")?.key, "claudeAgent");
 });
 it("Google Claude cannot borrow Gemini's short allowance", () => {
   const a = { ...row, driver: "antigravity", scope: "Claude and GPT", sessionLeft: 2, sessionResetsAt: time(4) };
@@ -96,10 +99,10 @@ it("out of twelve idle leads only the best net relief moves, never one running o
 
 it("a start reserves its account until a newer reading", () => {
   const dest = forecast(row, [done], history, now);
-  const starts = [{ key: dest.key, at: time(0) }];
+  const starts = [{ key: dest.key, at: time(0), cost: 1 }];
   assert.equal(choose(availableAccounts([dest], starts), "lead"), undefined);
   assert.equal(choose(availableAccounts([{ ...dest, at: now + 1 }], starts), "lead"), undefined);
-  assert.equal(choose(availableAccounts([{ ...dest, at: now + 1, reflectedAt: now + 1 }], starts), "lead")?.key, dest.key);
+  assert.equal(choose(availableAccounts([{ ...dest, at: now + 1, reflectedAt: now + 1, now: now + hour }], starts), "lead")?.key, dest.key);
 });
 
 it("a move waits for both meters and stops on costly repeated work or missing cache data", () => {
@@ -126,10 +129,14 @@ it("an idle full week fits a whole lead, then waits until its cost is earned bac
   const a = forecast({ ...row, expected: undefined, left: 100, perHour: 0, mayUsePerHour: 100 / 168, resetsAt: time(168) }, [done], history, now);
   const pick = choose([a], "lead");
   assert.ok(pick);
-  const next = { codex: nextSlot(a, pick.quote.cost, now) };
-  assert.equal(next.codex, now + 3.36 * hour);
-  assert.equal(availableAccounts([{ ...a, now: now + hour }], [], undefined, next).length, 0);
-  assert.equal(availableAccounts([{ ...a, now: next.codex }], [], undefined, next).length, 1);
+  const start = [{ key: "codex", at: time(0), cost: pick.quote.cost }];
+  const fresh = { ...a, at: now + 1 };
+  assert.equal(nextSlot(a, pick.quote.cost, now), now + 3.36 * hour);
+  assert.equal(availableAccounts([{ ...fresh, now: now + hour }], start).length, 0);
+  assert.equal(availableAccounts([{ ...fresh, now: now + 4 * hour, recent: 0.5 }], start).length, 0);
+  assert.equal(availableAccounts([{ ...fresh, now: now + 4 * hour }], start).length, 1);
+  assert.equal(availableAccounts([{ ...fresh, now: now + 4 * hour }], [{ key: "codex", at: time(-12), cost: 20 }, ...start]).length, 1);
+  assert.equal(availableAccounts([{ ...fresh, now: now + hour, renewedAt: now + 1 }], start).length, 1);
   assert.equal(choose([forecast({ ...row, left: 11 }, [done], history, now)], "lead"), undefined);
 });
 
@@ -202,4 +209,53 @@ it("the quote reaches the caller and the real workflow log before start, with th
     else process.env.XDG_STATE_HOME = old;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+it("a small unread chat does not consume the entire week", () => {
+  const idle = { ...row, expected: undefined, resetsAt: time(168), left: 100, perHour: 0, mayUsePerHour: 100 / 168 };
+  const a = forecast(idle, [done, { ...lead("chat"), kind: "other", start: now, end: null }], history, now + hour / 20);
+  assert.ok(a.pending > 0);
+  assert.ok(choose([a], "lead"));
+});
+it("uses the observed Google window ratio before the first paired readings", () => {
+  const first = history.map(({ at, account, usedPercent, resetsAt }) => ({ at, account, usedPercent, resetsAt }));
+  const google = { ...row, driver: "antigravity", scope: "Claude and GPT", sessionResetsAt: time(4) };
+  assert.ok(choose([forecast({ ...google, sessionLeft: 100 }, [done], first, now)], "lead"));
+  assert.equal(choose([forecast({ ...google, sessionLeft: 10 }, [done], first, now)], "lead"), undefined);
+});
+it("a short turn cannot cap a costly reload on a cheaper destination", () => {
+  const src = forecast({ ...row, driver: "claudeAgent", perHour: 6 }, [done, lead("moving")], history, now);
+  const dest = forecast(row, [done], history, now);
+  const move = { ...nextMove([src, dest])!, at: time(-0.1) };
+  const result = assessHandoff(move, src, { ...dest, rate: dest.rate * 2 }, 1000, move.history, 1);
+  assert.ok(result.loss! > result.spent);
+  assert.ok(result.stopped);
+});
+
+it("a flat meter carries the last minutes into the next increase without locking the account", () => {
+  const t = { ...done, id: "late", start: now - hour / 2, end: now - hour / 4 };
+  const readings = [...history.slice(0, 2), { ...history[2]!, usedPercent: 39 }];
+  const a = forecast(row, [{ ...done, end: now - hour }, t], readings, now);
+  assert.ok(a.pending > 0);
+  assert.equal(availableAccounts([a], [{ key: a.key, at: time(-0.5), cost: 0.2 }]).length, 1);
+  const b = forecast({ ...row, readingAt: time(1) }, [{ ...done, end: now - hour }, t], [...readings, { ...history[2]!, at: time(1) }], now + hour);
+  assert.equal(b.jobs.get("late")!.points, 1);
+  assert.equal(b.pending, 0);
+});
+it("counts a running helper after renewal and quotes a player when all player samples expired", () => {
+  const a = forecast({ ...row, perHour: null }, [done, { ...lead("helper"), kind: "other", end: null }], history, now);
+  assert.ok(a.recent > 0);
+  fillEstimates([a]);
+  assert.equal(a.estimates.player?.cost, a.estimates.lead?.cost);
+});
+it("the comparison ignores chat starts and counts a lead crossing plans once", () => {
+  const a = forecast(row, [done, { ...lead("chat"), kind: "other" }], history, now);
+  const b = forecast({ ...row, driver: "claudeAgent" }, [lead("done"), lead("new")], history, now);
+  assert.deepEqual(
+    comparison([a, b], now - hour, now - 2 * hour, now).map((p) => [p.starts, p.moves]),
+    [
+      [1, 0],
+      [1, 1],
+    ],
+  );
 });

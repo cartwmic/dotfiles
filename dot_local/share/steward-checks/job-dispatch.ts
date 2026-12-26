@@ -7,18 +7,18 @@ import type { SeatModels, LeadRotationEntry } from "../agent-harness/seats/load-
 import { loadSeatModels } from "../agent-harness/seats/load-seat-models.ts";
 import { appendWorkflowRow, setThreadModel, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
 import { runCommandResult } from "../agent-harness/workflow_clients/scheduled-runtime.ts";
-import { account, choose, forecast, nextMove, pool, assessHandoff, measuredTurn, availableAccounts, fillEstimates, nextSlot } from "./job-pace.ts";
+import { account, choose, forecast, nextMove, pool, assessHandoff, measuredTurn, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
 import { firstInput, recentTurns, repeats } from "./job-records.ts";
 import type { Judged } from "./allowances.ts";
 import type { HistoryLine } from "./burn-rate.ts";
 
 type Move = NonNullable<ReturnType<typeof nextMove>> & { at: string };
-type Start = { reported?: boolean; run: string; key: string; kind: string; at: string; item: string; cost: number; id: string };
+type Start = { pending?: boolean; reported?: boolean; run: string; key: string; kind: string; at: string; item: string; cost: number; id: string };
 interface State {
   move?: Move;
   stopped?: string;
   starts: Start[];
-  next?: Record<string, number>;
+  transfers?: Record<string, { key: string; at: string; cost: number }>;
   since: string;
 }
 
@@ -49,10 +49,7 @@ export function jobLog(starting: boolean, run: string, now: number) {
 
 export function announce(start: Start, label: string, samples: number, log: ReturnType<typeof jobLog>, fd = 1) {
   log("estimate", { ...start, samples });
-  writeSync(
-    fd,
-    label + " estimated " + start.cost.toFixed(2) + " weekly points" + (samples ? "" : " using " + start.kind + " time from another account") + ".\n",
-  );
+  writeSync(fd, label + " estimated " + start.cost.toFixed(2) + " weekly points" + (samples ? "" : " using a fallback estimate") + ".\n");
 }
 
 export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number) {
@@ -86,15 +83,18 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       for (const s of state.starts) {
         const a = accounts.find((a) => a.key === s.key);
         const job = a?.jobs.get(s.id);
-        if (a && job?.turn.finished && job.turn.end && a.reflectedAt > job.turn.end && !s.reported) {
-          log("finished", { startRun: s.run, id: s.id, kind: s.kind, account: s.key, estimate: s.cost, points: job.points });
-          s.reported = true;
+        if (a && job?.turn.finished && job.turn.end && a.at > job.turn.end && !s.reported) {
+          const final = a.reflectedAt >= job.turn.end;
+          if (final || !s.pending)
+            log(final ? "finished" : "awaiting-meter", { startRun: s.run, id: s.id, kind: s.kind, account: s.key, estimate: s.cost, points: job.points });
+          s.pending = true;
+          s.reported = final;
         }
       }
       const summary = accounts.map((a) => {
         const started = [...a.jobs.values()].filter((j) => state.starts.some((s) => s.id === j.turn.id));
         const since = Date.parse(state.since);
-        const previous = [...a.jobs.values()].filter((j) => j.first < since && j.first >= since - 7 * 24 * 3600000);
+
         const outside = [...a.jobs.values()].filter((j) => j.first >= since && !state.starts.some((s) => s.id === j.turn.id));
         return {
           account: a.key,
@@ -102,12 +102,11 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           rate: a.rate,
           recent: a.recent,
           pending: a.pending,
-          next: state.next?.[a.key],
+
           estimates: a.estimates,
           started: started.length,
           startedPoints: started.reduce((n, j) => n + j.points, 0),
-          priorStarts: previous.length,
-          priorPoints: previous.reduce((n, j) => n + j.points, 0),
+
           outside: outside.length,
           outsidePoints: outside.reduce((n, j) => n + j.points, 0),
           otherPoints: a.other,
@@ -115,8 +114,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           measured: a.measured,
         };
       });
-      log("measured", { accounts: summary });
-      const available = availableAccounts(accounts, state.starts, state.move, state.next);
+      log("measured", { accounts: summary, periods: comparison(measured, Date.parse(state.since), Date.parse(history[0]!.at), now) });
+      const available = availableAccounts(accounts, [...state.starts, ...Object.values(state.transfers ?? {})]);
       const t3 = async (argv: string[], input?: string) => {
         const res = await runCommandResult(t3Bin(), ["thread", ...argv, "--json"], { timeout: 30000, input });
         if (res.code) throw Error("T3 thread " + argv[0] + " failed, check the thread before retrying");
@@ -163,13 +162,6 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (!caller) throw Error("Start from the requesting T3 thread");
         const project = (await t3(["show", caller, "--messages", "0"])).thread.projectId;
         const start = { run, key: pick.key, kind, at: new Date().toISOString(), item, cost: pick.quote.cost, id: "" };
-        state.starts.push(start);
-        (state.next ??= {})[pick.key] = nextSlot(
-          candidates.find((a) => a.key === pick.key)!,
-          start.cost,
-          Date.parse(start.at),
-        );
-        save();
         announce(start, selected.label, pick.quote.count, log);
         const modelArgs = [
           "--provider",
@@ -191,8 +183,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           body;
         const reply = await t3(["start", project, "-", ...modelArgs], text);
         start.id = reply.threadId ?? reply.thread?.threadId ?? reply.id ?? "";
-        if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
+        state.starts.push(start);
         save();
+        if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
         log("started", { id: start.id, item, kind, account: pick.key, points: start.cost });
         return "Started " + start.id;
       }
@@ -211,6 +204,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const turn = dest?.turns.find((t) => t.id === move.id && t.start >= Date.parse(move.at));
         if (!turn && src?.jobs.get(move.id)?.turn.finished && dest && Math.min(src.at, dest.at) > Date.parse(move.at)) {
           delete state.move;
+          if (state.transfers) delete state.transfers[move.to];
           save();
           log("unused-move", { id: move.id, from: move.from, to: move.to });
           return "Lead finished without another turn";
@@ -242,16 +236,13 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         pool(thread.providerInstanceId, thread.model) !== move.from
       )
         return "Lead no longer available";
-      state.move = { ...move, at: new Date().toISOString() };
-      (state.next ??= {})[move.to] = nextSlot(
-        available.find((a) => a.key === move.to)!,
-        move.cost,
-        Date.parse(state.move.at),
-      );
-      save();
+      const at = new Date().toISOString();
       log("move-estimate", { id: move.id, from: move.from, to: move.to, points: move.cost, reload: move.reload });
       const changed = await setThreadModel(runCommandResult, move.id, target);
       if (!changed.ok) throw Error("Move unconfirmed. Check the thread before another move.");
+      state.move = { ...move, at };
+      (state.transfers ??= {})[move.to] = { key: move.to, at, cost: move.cost };
+      save();
       log("moved", { id: move.id, from: move.from, to: move.to, saved: move.saved, reload: move.reload });
       return "Moved one lead from " + move.from + " to " + move.to;
     } finally {
