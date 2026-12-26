@@ -105,7 +105,7 @@ pub fn proof_commands(t: Tree) -> (Vec<Proof>,u64) fails { Problem } {
             let .Some(f) = t.files.get_view(p) else { continue }
             if matches { rows.push(Proof { file: p.clone(), rank: priority, script: .None, command: .None, first_line: first_line(p,f.text,target,key) }) }
             if name != "package.json" { continue }
-            let pkg = try { std.json.Value.parse(f.text)? } catch { _ => continue }
+            let pkg = std.json.Value.parse(f.text) ?? continue
             let .Some(scripts) = pkg.get_view("scripts") else { continue }
             for script in ["check","gate","lint","test"] {
                 let .Some(v) = scripts.get_view(script) else { continue }

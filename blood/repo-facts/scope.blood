@@ -30,7 +30,7 @@ pub fn mentions(text: str,name: str,word: regex.Matcher) -> bool {
     if name.is_empty() { return true }
     let start = 0u64
     while start < text.len() {
-        let i = try { text.find_from(name,start)? } catch { _ => return false }
+        let i = text.find_from(name,start) ?? return false
         let end = i + name.len()
         if end == text.len() || !word.matches(prefix(text[end..text.len()].clone(),1)) { return true }
         start = i + 1

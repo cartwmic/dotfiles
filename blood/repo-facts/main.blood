@@ -115,7 +115,7 @@ pub fn summary(report: Map<str,std.json.Value>) -> str {
 pub struct Counts { pub files: u64 = 0, pub edges: u64 = 0, pub replaced: bool = false }
 
 priv fn occupied(a: Options) -> bool needs { std.sys.Fs } fails { Problem } {
-    let exists = !a.output.is_empty() && (try { std.sys.Fs.exists(a.output)? } catch { _ => false })
+    let exists = !a.output.is_empty() && (std.sys.Fs.exists(a.output) ?? false)
     if exists && !a.force { fail Problem { msg: "${a.output} already exists: give --force to replace it, or write to another --out" } }
     exists
 }
@@ -135,7 +135,7 @@ priv fn run(a: Options, mut counts: Counts) needs { std.sys.Fs,std.sys.Clock,std
     put(mut facts,"head_end",sha)?
     put(mut facts,"generated_at","")?
     analyse(repo,sha,tmp.path(),a,rules,mut facts,mut counts)?
-    let end: Option<str> = try { .Some(git(repo,resolve)?.trim()) } catch { _ => .None }
+    let end: Option<str> = try { .Some(git(repo,resolve)?.trim()) } catch { Problem { .. } => .None }
     put(mut facts,"head_end",end)?
     put(mut facts,"generated_at","${timestamp()}+00:00")?
     let json = "${common.encode_pretty_ascii(facts)}\n"
@@ -185,6 +185,6 @@ pub fn main() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env
         if code == 0 { put(mut log,"files",counts.files)?; put(mut log,"edges",counts.edges)? }
         else { put(mut log,if code == 2 { "reason" } else { "error" },status.msg)? }
         common.append_state_jsonl("designing-the-smallest-version","log.jsonl","${std.json.encode(log)}\n")
-    } catch { _ => false }
+    } catch { Problem { .. } => false }
     code
 }

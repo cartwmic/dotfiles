@@ -32,16 +32,16 @@ pub fn top(m: Map<str,u64>, n: u64) -> Vec<str> {
 }
 
 pub fn parent(path: str) -> str {
-    try { std.path.parent(path)? } catch { _ => "" }
+    std.path.parent(path) ?? ""
 }
 
 pub fn base(path: str) -> str {
-    try { std.path.file_name(path)? } catch { _ => "" }
+    std.path.file_name(path) ?? ""
 }
 
 pub fn ext(path: str) -> str {
     let name = base(path)
-    let i = try { std.text.rfind(name,".")? } catch { _ => return "(none)" }
+    let i = std.text.rfind(name,".") ?? return "(none)"
     if std.text.trim_matches(name[0u64..i].clone(),".").is_empty() { return "(none)" }
     name[i..name.len()].clone()
 }

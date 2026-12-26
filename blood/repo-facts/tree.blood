@@ -73,7 +73,8 @@ pub fn load_tree(repo: str,sha: str,tmp: str) -> Tree needs { std.sys.Fs,std.sys
         let parts = std.text.splitn(entry,"\t",2)
         let meta = std.text.split_whitespace(parts[0])
         let p = parts[1]
-        let size = try { std.num.parse_u64(meta[3])? } catch { _ => 0u64 }
+        // Submodules have a dash instead of a byte count.
+        let size = std.num.parse_u64(meta[3]) ?? 0u64
         t.names.insert(p.clone(),size)
         let dir = parent(p)
         while !dir.is_empty() && t.dirs.insert(dir.clone()) { dir = parent(dir) }
@@ -87,8 +88,8 @@ pub fn load_tree(repo: str,sha: str,tmp: str) -> Tree needs { std.sys.Fs,std.sys
             continue
         }
         let path = "$tmp/tree/$p"
-        let data = try { std.sys.Fs.read(path)? } catch { _ => {
-            let exists = try { std.sys.Fs.exists(path)? } catch { _ => true }
+        let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => {
+            let exists = std.sys.Fs.exists(path) ?? true
             inc(mut t.skipped,if exists { "unreadable" } else { "missing_from_archive" })
             continue
         } }
