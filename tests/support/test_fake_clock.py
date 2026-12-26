@@ -85,6 +85,24 @@ class FakeClockTests(unittest.TestCase):
             clock.pause()
         self.assertEqual(clock.now(), 1036)
 
+    def test_concurrent_sleeps_preserve_every_advance(self):
+        env = {"PATH": "/usr/bin:/bin"}
+        clock = FakeClock(self.root, env, start=1000)
+        self.addCleanup(clock.close)
+        procs = [
+            subprocess.Popen(
+                ["/bin/sh", "-c", f"set -e; i=0; while [ $i -lt 20 ]; do {SLEEP} 1; i=$((i+1)); done"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for _ in range(3)
+        ]
+        for p in procs:
+            _, err = p.communicate(timeout=20)
+            self.assertEqual(p.returncode, 0, err)
+            self.assertEqual(err, "")
+        self.assertEqual(clock.sleep_count(), 60)
+        self.assertEqual(clock.now(), 1060)
+
     def test_concurrent_shell_and_python_sleeps_are_lossless_and_monotonic(self):
         env = dict(os.environ)
         clock = FakeClock(self.root, env, start=1000, python=True)
