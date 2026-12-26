@@ -232,7 +232,7 @@ class BloodExecDispatchTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
 class BloodExecProfileIsolationTests(unittest.TestCase):
-    def test_only_personal_non_container_manages_blood_exec(self) -> None:
+    def test_only_personal_manages_blood_exec(self) -> None:
         for label, profile, data, want in (
             ("personal-desktop", "personal", {"chezmoi": {"os": "linux"}}, True),
             ("personal-container", "personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}}, True),

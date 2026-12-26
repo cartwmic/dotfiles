@@ -46,7 +46,6 @@ jobs:
         shell: bash
         env:
           BLOOD_BIN: ${{ runner.temp }}/blood-bin/blood
-          BLOOD_NO_RELR: "1"
         run: |
           set -euo pipefail
           python3 scripts/blood.py package "$RUNNER_TEMP/dist" "$GITHUB_REF_NAME"
@@ -97,6 +96,6 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" dist/*.tar.gz \
               --title "$GITHUB_REF_NAME" \
-              --notes "Prebuilt Blood binaries for $GITHUB_REF_NAME (BLOOD_NO_RELR=1, glibc <= 2.34 on Linux)." \
+              --notes "Prebuilt Blood binaries for $GITHUB_REF_NAME (-Wl,-z,nopack-relative-relocs, glibc <= 2.34 on Linux)." \
               --verify-tag
           fi

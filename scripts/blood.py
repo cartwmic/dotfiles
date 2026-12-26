@@ -11,8 +11,9 @@ Subcommands:
   build [SOURCE_DIR]      Same as apply without installing the blood compiler.
   check                   Ensure pinned blood (cached), require clang 16+, check/test/build
                           tests/blood/smoke and every blood/*/ package, and run the smoke binary.
-  package OUT_DIR TAG     Build all blood/*/ entry packages with BLOOD_NO_RELR=1, verify --help
-                          and (on Linux) glibc <= 2.34 with no RELR, write tarballs + pin rows.
+  package OUT_DIR TAG     Build all blood/*/ entry packages (with -Wl,-z,nopack-relative-relocs via
+                          BLOOD_CC on Linux), verify --help and (on Linux) glibc <= 2.34 with no
+                          RELR, write tarballs + pin rows.
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -629,10 +631,29 @@ def cmd_package(out_dir: Path, tag: str, source_dir: Path = REPO) -> int:
     expected = expected_source_hashes(source_dir, pkgs)
     out_dir.mkdir(parents=True, exist_ok=True)
     pin_rows: list[str] = []
-    build_env = {**os.environ, "BLOOD_NO_RELR": "1"}
 
     with tempfile.TemporaryDirectory(prefix="blood-pkg-") as scratch:
         scratch_dir = Path(scratch)
+        build_env = dict(os.environ)
+        if platform.system() == "Linux":
+            cc_real = os.environ.get("BLOOD_CC") or shutil.which("clang")
+            if not cc_real:
+                print("[blood] ERROR: clang not found for BLOOD_CC wrapper", file=sys.stderr)
+                return 1
+            cc_wrap = scratch_dir / "clang-norelr.sh"
+            quoted_cc = shlex.quote(cc_real)
+            cc_wrap.write_text(
+                "#!/bin/sh\n"
+                'for a in "$@"; do\n'
+                '  case "$a" in\n'
+                f'    -c|-S|-E|--version|-v) exec {quoted_cc} "$@" ;;\n'
+                "  esac\n"
+                "done\n"
+                f'exec {quoted_cc} "$@" -Wl,-z,nopack-relative-relocs\n',
+                encoding="utf-8",
+            )
+            cc_wrap.chmod(0o755)
+            build_env["BLOOD_CC"] = str(cc_wrap)
         for idx, pkg in enumerate(pkgs):
             name = pkg.name
             src12 = expected[name][:12]
