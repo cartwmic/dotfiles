@@ -32,13 +32,16 @@ _spec.loader.exec_module(BLOOD_CLI)
 def write_fixture_db(path: Path, messages, table: str = "orchestration_v2_projection_messages") -> Path:
     if path.exists():
         path.unlink()
-    con = sqlite3.connect(path)
+    with closing(sqlite3.connect(path)) as con:
+        populate_fixture(con, messages, table)
+    return path
+
+
+def populate_fixture(con, messages, table="orchestration_v2_projection_messages"):
     con.execute(f"create table {table} (thread_id text, role text, created_at text, payload_json text)")
     for thread, role, at, text in messages:
         con.execute(f"insert into {table} values (?,?,?,?)", (thread, role, at, json.dumps({"text": text})))
     con.commit()
-    con.close()
-    return path
 
 
 def _find_blood() -> str | None:
@@ -278,15 +281,10 @@ class Measures(unittest.TestCase):
 
     def test_read_only_wal_matches_python_before_checkpoint(self):
         self.write_log([])
-        self.write_db([])
         args = ["--log", str(self.log), "--db", str(self.db)]
         with closing(sqlite3.connect(self.db)) as writer:
             self.assertEqual(writer.execute("pragma journal_mode=wal").fetchone(), ("wal",))
-            writer.execute(
-                "insert into orchestration_v2_projection_messages values (?, ?, ?, ?)",
-                (MAIN, "user", "2026-12-07T10:00:00Z", json.dumps({"text": "Coordinator: pending"})),
-            )
-            writer.commit()
+            populate_fixture(writer, [(MAIN, "user", "2026-12-07T10:00:00Z", "Coordinator: pending")])
             files = [Path(str(self.db) + suffix) for suffix in ("", "-wal", "-shm")]
             for path in files:
                 path.chmod(0o444)
@@ -309,14 +307,11 @@ class Measures(unittest.TestCase):
         def bytes_read():
             return int(dict(line.split(": ") for line in Path("/proc/self/io").read_text().splitlines())["rchar"])
 
-        self.write_db([])
         table = "orchestration_v2_projection_messages"
+        rows = [(str(i), "assistant", "", "x" * 900) for i in range(20000)]
+        rows.append(("mcp:t", "user", "", "Decision k: yes."))
+        self.write_db(rows, table)
         with closing(sqlite3.connect(self.db)) as con:
-            con.executemany(f"insert into {table} values (?, 'assistant', '', ?)",
-                            ((str(i), "x" * 900) for i in range(20000)))
-            con.execute(f"insert into {table} values ('mcp:t', 'user', '', ?)",
-                        (json.dumps({"text": "Decision k: yes."}),))
-            con.commit()
             self.write_log([])
             before = bytes_read()
             control = self.run_cmd("--log", str(self.log), "--db", str(self.db))
