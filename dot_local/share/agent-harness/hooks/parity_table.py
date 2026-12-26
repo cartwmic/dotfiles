@@ -2,7 +2,6 @@
 from dataclasses import dataclass
 import re
 
-HARNESSES = ("claude", "codex", "cursor", "gemini", "pi")
 MODES = ("t3", "standalone")
 ACCEPTED_CARD = "4c28954e"
 BOARD_ITEM_RE = re.compile(r"^[A-Z][A-Z0-9]*-[1-9]\d*$")
@@ -26,16 +25,11 @@ GUARDS = {
     "role-reminder": ("sessionstart", ("caller_limits.py",), "compact"),
 }
 
-STOP_RULES = (
-    "unverified-assertion",
-    "quantitative-show-work",
-    "empty-promise",
-)
-
 CHECK_MODES = {
     "refuse-pattern-kill": MODES,
     "shartifact-vouch": MODES,
-    "t3-text-gate": MODES,
+    "t3-text-gate/leak": MODES,
+    "t3-text-gate/header": MODES,
     "caller-limits": ("t3",),
     "role-reminder": ("t3",),
     "agent-check/unverified-assertion": MODES,
@@ -44,6 +38,8 @@ CHECK_MODES = {
 }
 
 BEHAVIORAL_CHECKS = tuple(CHECK_MODES)
+STOP_RULES = tuple(key.removeprefix("agent-check/") for key in CHECK_MODES if key.startswith("agent-check/"))
+T3_TEXT_CHECKS = tuple(key.removeprefix("t3-text-gate/") for key in CHECK_MODES if key.startswith("t3-text-gate/"))
 
 SERVER_TOOLS = {
     "server": (("any-server", "any_tool"),),
@@ -72,6 +68,7 @@ TOOLS = {
            "chat": ("t3_thread_send",),
            "public-text": tuple(tool for _, tool in SERVER_TOOLS["public-text"])},
 }
+HARNESSES = tuple(TOOLS)
 PI_TOOLS = {name for names in TOOLS["pi"].values() for name in names}
 NO_TOOL = {"cursor": {"Edit"}}
 
@@ -167,13 +164,6 @@ def wiring_lacks(lacks=LACKS):
     }
 
 
-def behavioral_lacks(lacks=LACKS):
-    return {
-        harness: {key: gap for key, gap in entries.items() if is_behavioral_key(key)}
-        for harness, entries in lacks.items()
-    }
-
-
 def behavioral_gap(harness, check, mode, lacks=LACKS):
     entries = lacks.get(harness, {})
     return entries.get(f"{check}@{mode}") or entries.get(check)
@@ -186,7 +176,15 @@ def board_items(lacks=LACKS):
 def validate_gaps(lacks=LACKS, *, item_states=None):
     problems = []
     for harness, entries in sorted(lacks.items()):
+        if harness not in TOOLS:
+            problems.append(dict(kind="gap-policy", harness=harness, item="*", detail="unknown harness in LACKS"))
+            continue
         for key, gap in sorted(entries.items()):
+            if is_behavioral_key(key):
+                check, _, mode = key.partition("@")
+                if check not in CHECK_MODES or mode not in CHECK_MODES[check]:
+                    problems.append(dict(kind="gap-policy", harness=harness, item=key, detail="behavioral gap key does not match any check@mode in CHECK_MODES"))
+                    continue
             if not isinstance(gap, Gap) or not isinstance(gap.reason, str) or not gap.reason.strip():
                 problems.append(dict(kind="gap-policy", harness=harness, item=key, detail="gap entry must be a Gap with a non-empty reason"))
                 continue

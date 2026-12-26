@@ -38,9 +38,7 @@ from parity_table import (  # noqa: E402
     NOT_GUARDS,
     NO_TOOL,
     PI_TOOLS,
-    SERVER_TOOLS,
     TOOLS,
-    Gap,
     board_items,
     validate_gaps,
     wiring_lacks,
@@ -879,6 +877,9 @@ def check_hooks(source, home, profile, variants, execute, *, item_states=None):
     for path in sorted((source / PI_EXTENSIONS).iterdir()):
         if path.is_dir() and path.name not in {*GUARDS, *NOT_GUARDS}:
             yield failure("guard", profile, "pi", path.name, "a new extension: name it in GUARDS or NOT_GUARDS")
+        elif path.is_file() and path.suffix in (".ts", ".js", ".mjs") and ".test." not in path.name and ".spec." not in path.name:
+            if path.stem not in {*GUARDS, *NOT_GUARDS} and path.name not in {*GUARDS, *NOT_GUARDS}:
+                yield failure("guard", profile, "pi", path.name, "a new top-level extension file: name it in GUARDS or NOT_GUARDS")
     for harness, src in modifiers.items():
         table[harness] = set()
         yield from check_wiring(home, profile, harness, rendered[src], scripts, table[harness], declared)
@@ -938,7 +939,7 @@ def inspect_installation(args, row):
         row["failures"].extend(check_skill_files(source, home, profile, listings["skill_files"], execute))
     with step("check the hooks", str(SOURCE / "hooks")):
         skip_board = os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("HARNESS_PARITY_SKIP_BOARD") == "1"
-        item_states = check_board_items(board_items()) if profile == "personal" and (os.environ.get("PLANE_ITEM_BIN") or not skip_board) else None
+        item_states = check_board_items(board_items()) if profile != WORK and (os.environ.get("PLANE_ITEM_BIN") or not skip_board) else None
         if item_states is not None:
             row["board_items"] = item_states
         row["failures"].extend(check_hooks(source, home, profile, variants, execute, item_states=item_states))
