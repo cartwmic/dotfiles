@@ -171,7 +171,7 @@ function askOwner(record, sendWithMissing = false) {
   checkAsk(record);
   const missing = checkWords(record, sendWithMissing);
   const advice = record.recommendation.trim();
-  return askCard({ ...ask, recommendation: advice, ...(missing ? { missing } : {}) });
+  return askCard({ ...ask, urgent: false, recommendation: advice, ...(missing ? { missing } : {}) });
 }
 function start(name, repo, request) {
   const projectPath = run("git", "rev-parse", "--show-toplevel");
