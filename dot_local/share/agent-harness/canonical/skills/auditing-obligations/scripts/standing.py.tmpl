@@ -8,7 +8,7 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py close ID --why TEXT [--false] [--miss]
 inputs  gives the window [start, end) (end is now, start is the last settled end, or 24 hours before now when there is none) and writes, into OUT, one file for each T3 thread the owner wrote a message in: the
         owner's messages and the answers to them, nothing else (MESSAGES_SQL). The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
-        "wake": false (and nothing written) when the owner wrote nothing, no finding is tracked or due for its line of the day and nothing sent is unacknowledged.
+        "wake": false (and nothing written) when the owner wrote nothing, no finding is due for its line of the day, nothing sent is unacknowledged and the tracked ones were already judged today.
 carry   writes OUT/carry.tsv: the findings this run judges again (tracked ones; open ones when their line of the day is due or was not delivered) as register rows, to be merged with the extract output by merge_obligations.py.
 settle  reads OUT/OBLIGATIONS.tsv and OUT/VERDICTS.tsv, writes OUT/NEW.tsv (what to send), rewrites the ledger and moves the window end, all or nothing. Twice is the same as once.
 ack     the message was delivered: clears the `pending` mark of that run.
@@ -241,10 +241,11 @@ def cmd_inputs(a, stats):
         threads = db.execute(THREADS_SQL, window).fetchall() if start < end else []
         due = [r["id"] for r in rows if is_due(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
-        tracked = [r["id"] for r in rows if r["state"] == "tracked"]   # judged again in every run: work that has stopped makes no message of the owner
+        tracked = [r["id"] for r in rows if r["state"] == "tracked"]
+        look = tracked and day_of(parse(start)) < today   # once a day also without a message of the owner: work that has stopped makes none. `start` is when the last run looked, not when it ended, which can be after midnight
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), run_id=run_id)
-        if not (threads or due or unacked or tracked):
-            print(json.dumps({"wake": False, "text": f"the owner wrote nothing in [{start}, {end}), nothing tracked, nothing due, nothing unacked"}))
+        if not (threads or due or unacked or look):
+            print(json.dumps({"wake": False, "text": f"the owner wrote nothing in [{start}, {end}), nothing due, nothing unacked, and the {len(tracked)} tracked were looked at today"}))
             return 0
         out = os.path.join(state_dir(), "runs", run_id)
         os.makedirs(os.path.join(out, "threads"), exist_ok=True)

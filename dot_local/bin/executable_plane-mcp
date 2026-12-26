@@ -4,7 +4,7 @@
 #
 # The API key is read at start from 1Password through the cached helper (op://developer/Plane API token/credential) and handed to the
 # server in its environment only: it is never printed, logged or written to a file. The server version is pinned here, the one place to
-# bump it. It starts through ~/.local/share/plane-mcp/done_rule.py, which refuses a write that finishes an item: `plane-item` does that.
+# bump it. It starts through ~/.local/share/plane-mcp/done_rule.py, which refuses a write that finishes or cancels an item: `plane-item` does that.
 #
 # Record: one JSON line per run in $XDG_STATE_HOME/agent-harness/plane-mcp.jsonl (default ~/.local/state/...): event `refused` (with a reason:
 # uvx-missing, helper-failed with the exit code, or empty-key) or `launch` (written right before the server is started). Never the key.
