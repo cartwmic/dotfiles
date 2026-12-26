@@ -159,34 +159,60 @@ class Harness(unittest.TestCase):
 
 
     def run_for_virtual_seconds(self, seconds, **env):
-        """Step FakeClock deterministically after CMD starts until `seconds` of virtual time elapse, then release CMD."""
+        """Step FakeClock deterministically after CMD starts until `seconds` of virtual time elapse, then let CMD exit before resuming."""
         started = self.root / "cmd.started"
+        done = self.root / "cmd.done"
+        cmd_pid_file = self.root / "cmd.pid"
         hold = Hold(self.root / "cmd.hold")
         self.addCleanup(hold.close)
         self.clock.pause()
         self.addCleanup(self.clock.resume)
-        proc = self.start(["file:///x/one", "--", "sh", "-c", f": > {started}; {hold.cmd}"], **env)
+        proc = self.start(["file:///x/one", "--", "sh", "-c", f"echo $$ > {cmd_pid_file}; : > {started}; {hold.cmd}; : > {done}"], **env)
         try:
             end = time.monotonic() + 30
+            seen = 0
             while not started.exists() and proc.poll() is None and time.monotonic() < end:  # safety-deadline: hang guard waiting for CMD start
-                if self.clock.sleep_count() > 0:
-                    self.clock.tick(1)
+                cur = self.clock.sleep_count()
+                if cur > seen:
+                    self.clock.tick(cur - seen)
+                    seen = cur
                 time.sleep(0.005)
             if not started.exists():
                 raise AssertionError("CMD never started before deadline")
+            cmd_pid = int(cmd_pid_file.read_text().strip())
             t0 = self.clock.now_ms()
             want_ms = int(round(seconds * 1000))
             while self.clock.now_ms() - t0 < want_ms and proc.poll() is None and time.monotonic() < end:  # safety-deadline: hang guard stepping virtual clock
-                before = self.clock.sleep_count()
-                self.clock.tick(1)
-                step_end = time.monotonic() + 10
-                while self.clock.sleep_count() == before and self.clock.now_ms() - t0 < want_ms and proc.poll() is None and time.monotonic() < step_end:  # safety-deadline: hang guard for one virtual step
+                # Wait for the child to reach its paused sleep before ticking, so we never buffer unread ticks.
+                cur = self.clock.sleep_count()
+                if cur > seen:
+                    self.clock.tick(cur - seen)
+                    seen = cur
+                else:
                     time.sleep(0.002)
-                if self.clock.sleep_count() == before and self.clock.now_ms() - t0 < want_ms and proc.poll() is None:
-                    raise AssertionError("virtual clock stalled during step")
             elapsed_ms = self.clock.now_ms() - t0
             if elapsed_ms < want_ms:
                 raise AssertionError(f"virtual clock only advanced {elapsed_ms}ms after CMD start, expected >= {want_ms}ms")
+            # Release CMD and wait until CMD has exited (zombie or gone) while the clock is still paused,
+            # so resuming the clock cannot race ahead into an extra du walk before CMD terminates.
+            hold.release()
+
+            def _cmd_exited():
+                if not done.exists():
+                    return False
+                stat_p = Path(f"/proc/{cmd_pid}/stat")
+                if stat_p.exists():
+                    try:
+                        return ") Z " in stat_p.read_text()
+                    except OSError:
+                        return True
+                return not alive(cmd_pid) or not Path("/proc").exists()
+
+            exit_end = time.monotonic() + 10
+            while not _cmd_exited() and proc.poll() is None and time.monotonic() < exit_end:  # safety-deadline: wait for released CMD to exit
+                time.sleep(0.002)
+            if not _cmd_exited() and proc.poll() is None:
+                raise AssertionError("CMD did not exit after Hold.release()")
         finally:
             hold.release()
             self.clock.resume()
