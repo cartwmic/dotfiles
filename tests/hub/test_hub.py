@@ -544,6 +544,7 @@ class ApplyPathTest(unittest.TestCase):
         no_seats.pop("autoResumeLimitedThreads", None)  # only on the one desktop that may run this test (tests/t3-hub covers it)
         if sys.platform == "linux":
             del no_seats["providerInstances"]["pi"]
+            settled["providerInstances"]["claudeAgent"]["config"]["binaryPath"] = str(self.home / ".local/bin/review-cache-launch")
         self.assertEqual(json.dumps(no_seats, indent=2, ensure_ascii=False), json.dumps(settled, indent=2, ensure_ascii=False))
         self.assertEqual(baseline[".codex/config.toml"], self.CODEX_BASE)
         self.set_switch(True)

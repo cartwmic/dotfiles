@@ -619,6 +619,9 @@ class LinuxSettingsTest(unittest.TestCase):
             off.parent.mkdir(parents=True)
             off.touch()
             self.assertEqual(launch("workflow:a"), "1h\na b\n")
+            off.unlink()
+            (store / "statev2.sqlite").unlink()
+            self.assertEqual(launch("workflow:a"), "1h\na b\n")
 
     def test_the_mac_still_gets_workshop(self):
         script, _ = self.render("darwin")

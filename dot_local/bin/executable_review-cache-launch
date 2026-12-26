@@ -1,4 +1,5 @@
 #!/bin/sh
+set -e
 thread=${T3CODE_THREAD_ID-}
 case "$thread" in
   workflow:*[!0-9a-f]* | workflow:) ;;
@@ -10,7 +11,7 @@ case "$thread" in
         WHERE thread_id = '$thread'
           AND json_extract(payload_json, '$.workflowRun.workflow') IN ('review','vouch')
           AND (json_extract(payload_json, '$.workflowRun.step') GLOB 'review-*'
-            OR json_extract(payload_json, '$.workflowRun.step') GLOB 'retry-*')" 2>/dev/null)
+            OR json_extract(payload_json, '$.workflowRun.step') GLOB 'retry-*')" 2>/dev/null) || review=
       if [ "$review" = 1 ]; then
         export CLAUDE_CODE_PROMPT_CACHE_TTL=5m
       fi
