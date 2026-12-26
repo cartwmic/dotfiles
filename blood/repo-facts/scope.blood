@@ -65,10 +65,11 @@ pub fn scope_report(repo: str,sha: str,globs: Vec<str>,t: Tree,sel: Selection,ed
     for p in t.files.keys_view() {
         let .Some(f) = t.files.get_view(p) else { continue }
         if !f.testing { continue }
+        let searchable = source(ext(p)) || base(p) == "Cargo.toml"
         let hits: Vec<str> = []
         let best = 0u64
         for q in picked {
-            if edges.contains(pair(p,q)) || (source(ext(p)) && mentions(f.text,stem(q),word)) {
+            if edges.contains(pair(p,q)) || (searchable && mentions(f.text,stem(q),word)) {
                 hits.push(q.clone())
                 best = std.num.max(best,proximity(p,q))
             }

@@ -78,6 +78,10 @@ class PinAndChangedTests(unittest.TestCase):
             "dot_local/bin/executable_blood-exec",
             "dot_local/bin/executable_decision-measures",
             "dot_local/bin/executable_design-matrix",
+            "tests/designing-the-smallest-version/test_rust_edges.py",
+            "dot_local/share/agent-harness/canonical/skills/deriving-readable-docs/scripts/surfaces.py",
+            "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/rust_imports.py",
+            "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/test_repo_facts.py",
         ):
             with self.subTest(path=path):
                 self.assertTrue(BLOOD_CHANGED.paths_touch_blood([path]))

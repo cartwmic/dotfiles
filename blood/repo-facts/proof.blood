@@ -88,32 +88,36 @@ pub fn proof_commands(t: Tree) -> (Vec<Proof>,u64) fails { Problem } {
     let key = rx("^  ([A-Za-z0-9_.:/-]+):\\s*$")?
     let rows: Vec<Proof> = []
     let skipped = 0u64
-    for priority in 1u64..3u64 {
-        for p in sorted(t.files.keys_view()) {
-            let name = base(p)
-            let matches = proof.find_bytes_at(name,0).is_some() || name == "Makefile" || name == "justfile" || name.starts_with("Taskfile") || p.starts_with(".github/workflows/")
-            if !matches && name != "package.json" { continue }
-            if p.contains("vendor") || p.contains("charts") || p.contains("archive") || p.contains("node_modules") {
-                if priority == 1 { skipped += 1 }
-                continue
-            }
-            let named = p.starts_with("scripts/") || parent(p).is_empty()
-            for d in ["README.md","CLAUDE.md","AGENTS.md"] {
-                if t.files.get_view(d) is .Some(doc) && doc.text.contains(name) { named = true }
-            }
-            if named != (priority == 1) { continue }
-            let .Some(f) = t.files.get_view(p) else { continue }
-            if matches { rows.push(Proof { file: p.clone(), rank: priority, script: .None, command: .None, first_line: first_line(p,f.text,target,key) }) }
-            if name != "package.json" { continue }
-            let pkg = std.json.Value.parse(f.text) ?? continue
-            let .Some(scripts) = pkg.get_view("scripts") else { continue }
-            for script in ["check","gate","lint","test"] {
-                let .Some(v) = scripts.get_view(script) else { continue }
-                let command = v.as_str() ?? (if v.is_null() { "None" } else if v.is_bool() { if v.as_bool() ?? false { "True" } else { "False" } } else { v.encode() })
-                rows.push(Proof { file: p.clone(), rank: priority, script: .Some(script.clone()), command: .Some(command.clone()), first_line: prefix(command,120) })
-            }
+    let other: Vec<Proof> = []
+    for p in sorted(t.files.keys_view()) {
+        let name = base(p)
+        let matches = proof.find_bytes_at(name,0).is_some() || name == "Makefile" || name == "justfile" || name.starts_with("Taskfile") || p.starts_with(".github/workflows/")
+        if !matches && name != "package.json" { continue }
+        if p.contains("vendor") || p.contains("charts") || p.contains("archive") || p.contains("node_modules") {
+            skipped += 1
+            continue
+        }
+        let named = p.starts_with("scripts/") || parent(p).is_empty()
+        for d in ["README.md","CLAUDE.md","AGENTS.md"] {
+            if t.files.get_view(d) is .Some(doc) && doc.text.contains(name) { named = true }
+        }
+        let priority = if named { 1u64 } else { 2u64 }
+        let .Some(f) = t.files.get_view(p) else { continue }
+        if matches {
+            let row = Proof { file: p.clone(), rank: priority, script: .None, command: .None, first_line: first_line(p,f.text,target,key) }
+            if named { rows.push(move row) } else { other.push(move row) }
+        }
+        if name != "package.json" { continue }
+        let pkg = std.json.Value.parse(f.text) ?? continue
+        let .Some(scripts) = pkg.get_view("scripts") else { continue }
+        for script in ["check","gate","lint","test"] {
+            let .Some(v) = scripts.get_view(script) else { continue }
+            let command = v.as_str() ?? (if v.is_null() { "None" } else if v.is_bool() { if v.as_bool() ?? false { "True" } else { "False" } } else { v.encode() })
+            let row = Proof { file: p.clone(), rank: priority, script: .Some(script.clone()), command: .Some(command.clone()), first_line: prefix(command,120) }
+            if named { rows.push(move row) } else { other.push(move row) }
         }
     }
+    for row in other { rows.push(row.clone()) }
     (rows,skipped)
 }
 

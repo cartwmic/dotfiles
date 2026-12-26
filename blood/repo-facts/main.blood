@@ -155,13 +155,22 @@ priv fn run(a: Options, mut counts: Counts) needs { std.sys.Fs,std.sys.Clock,std
     }
 }
 
+pub fn skills_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("REPO_FACTS_SKILLS") ?? "${std.sys.Env.var("HOME") ?? ""}/.local/share/agent-harness/canonical/skills"
+}
+
 pub fn main() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Stdio } {
     let start = common.start_run("repo-facts")
     let a = Options {}
     let counts = Counts {}
     let status = try {
         a = options(std.os.args())?
-        if a.help { return if common.write_help(HELP) { 0u8 } else { 1u8 } }
+        if a.help {
+            // Let the installed parser wrap its own descriptions at the terminal width.
+            let script = "${skills_dir()}/designing-the-smallest-version/scripts/repo_facts.py"
+            let help = invoke("python3",["-IB",script,"--help"])?
+            return if common.write_help(help) { 0u8 } else { 1u8 }
+        }
         run(a,mut counts)?
         Problem { msg: "", code: 0 }
     } catch { Problem { msg,code } => Problem { msg,code } }

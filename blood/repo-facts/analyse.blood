@@ -8,7 +8,7 @@ pub struct Fan { pub file: str, pub importers: u64 }
 pub struct Skips { pub count: u64, pub by_reason: Map<str,u64> }
 
 pub fn analyse(repo: str,sha: str,tmp: str,a: Options,rules: Vec<Rule>,mut facts: Map<str,std.json.Value>,mut counts: Counts) needs { std.sys.Process,std.sys.Fs,std.sys.Env } fails { Problem } {
-    let skills = std.sys.Env.var("REPO_FACTS_SKILLS") ?? "${std.sys.Env.var("HOME") ?? ""}/.local/share/agent-harness/canonical/skills"
+    let skills = skills_dir()
     let t = load_tree(repo,sha,tmp)?
     let sel = select_files(t,a.scope)?
     let scan = imports(t,tmp,skills)?

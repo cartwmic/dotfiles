@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILLS = ROOT / "dot_local/share/agent-harness/canonical/skills"
@@ -48,6 +49,45 @@ class Parity(unittest.TestCase):
         old, new = python_cli(*args), native(*args)
         self.assertEqual(new.returncode, old.returncode, new.stderr)
         self.assertEqual(normalize(new.stdout), normalize(old.stdout))
+
+    def test_revision_contents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            suite.git(repo, "init", "-q", "-b", "main")
+            suite.git(repo, "commit", "--allow-empty", "-qm", "empty")
+            suite.write(repo, "src/ledger.rs", "pub fn run() {}\n")
+            suite.write(repo, "tests/helper/Cargo.toml", '[[bin]]\npath = "../../src/ledger.rs"\n')
+            suite.commit(repo, "add test manifest")
+            with self.subTest("empty revision"):
+                self.compare(repo, "--rev", "HEAD~1")
+            with self.subTest("manifest references"):
+                self.compare(repo, "--scope", "src/**")
+            (repo / "external").symlink_to("../outside")
+            suite.commit(repo, "unsafe link")
+            with self.subTest("rejected archive"):
+                self.compare(repo)
+
+    def test_terminal_width(self):
+        for cols in ("52", "120"):
+            with self.subTest(cols=cols), patch.dict(os.environ, COLUMNS=cols):
+                self.compare("--help")
+
+    def test_wrapper_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skills = root / ".local/share/agent-harness/canonical/skills"
+            skills.parent.mkdir(parents=True)
+            skills.symlink_to(SKILLS, target_is_directory=True)
+            repo = root / "example"
+            repo.mkdir()
+            suite.build_refs_repo(repo)
+            env = dict(os.environ, HOME=tmp, BLOOD_INSTALL_BIN=str(root / "absent"),
+                       BLOOD_EXEC=str(ROOT / "dot_local/bin/executable_blood-exec"))
+            env.pop("REPO_FACTS_SCRIPT", None)
+            result = subprocess.run([ROOT / "dot_local/bin/executable_repo-facts", repo],
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(normalize(result.stdout), normalize(python_cli(repo).stdout))
 
     def test_scoped_history(self):
         with tempfile.TemporaryDirectory() as tmp:
