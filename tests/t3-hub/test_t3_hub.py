@@ -12,7 +12,6 @@ import shutil
 import stat
 import os
 import subprocess
-import sqlite3
 import sys
 import tempfile
 import tomllib
@@ -22,6 +21,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
+import t3_store
 import source_slice  # noqa: E402  (execute-template reads a slice of the source: only the templates its text reaches)
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 import golden_effects  # noqa: E402  (records each run of the work-mode settings script when GOLDEN_EFFECTS_DIR is set)
@@ -597,14 +597,9 @@ class LinuxSettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             store = home / ".t3/userdata"
-            store.mkdir(parents=True)
-            db = sqlite3.connect(store / "statev2.sqlite")
-            db.execute("create table orchestration_v2_projection_threads(thread_id text, payload_json text)")
             for key, workflow, step in [("a", "review", "review-opus"), ("b", "vouch", "retry-opus"), ("c", "other", "review-opus")]:
-                db.execute("insert into orchestration_v2_projection_threads values (?,?)",
-                           ("workflow:" + key, json.dumps({"workflowRun": {"workflow": workflow, "step": step}})))
-            db.commit()
-            db.close()
+                t3_store.add(store.parent, "orchestration_v2_projection_threads", thread_id="workflow:" + key,
+                             payload_json=json.dumps({"workflowRun": {"workflow": workflow, "step": step}}))
             cli = home / "claude"
             cli.write_text('#!/bin/sh\nprintf "%s\\n" "$CLAUDE_CODE_PROMPT_CACHE_TTL" "$@"\n')
             cli.chmod(0o755)
