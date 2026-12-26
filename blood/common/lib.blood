@@ -4,7 +4,7 @@ namespace common
 /// Format an epoch second (UTC) as YYYY-MM-DDTHH:MM:SS via std.time.format_rfc3339.
 pub fn format_utc_secs(epoch_secs: i64) -> str {
     let s = std.time.format_rfc3339(std.time.Timestamp { ns: epoch_secs * 1_000_000_000 })
-    try { std.text.strip_suffix(s, "Z")? } catch { _ => s }
+    std.text.strip_suffix(s, "Z") ?? s
 }
 
 /// Format milliseconds as decimal seconds rounded to 3 decimal places, matching Python's `round(dt, 3)`.
@@ -34,13 +34,13 @@ pub fn append_state_jsonl(subdir: str, filename: str, line: str) -> bool needs {
         let wrote = try {
             std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
             true
-        } catch { _ => false }
+        } catch { std.sys.IoError { .. } => false }
         let closed = try {
             std.sys.Fs.close(move fd)?
             true
-        } catch { _ => false }
+        } catch { std.sys.IoError { .. } => false }
         wrote && closed
-    } catch { _ => false }
+    } catch { std.sys.IoError { .. } => false }
 }
 
 /// Push a JSON-encoded string matching Python's `json.dumps(..., ensure_ascii=True)`.
@@ -75,7 +75,7 @@ pub fn encode_jsonl_ascii<T: std.Json>(val: T) -> str {
         }
         out.push_byte(125u8)
         out.to_str()?
-    } catch { _ => raw }
+    } catch { std.json.Bad { .. } => raw, std.Malformed { .. } => raw }
 }
 
 pub fn jsonl_bytes(line: str) -> Vec<u8> {
