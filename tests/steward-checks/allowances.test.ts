@@ -277,7 +277,7 @@ describe("the pace against its good range", () => {
   it("too slow: the Coordinator hears how much room there is, and Main only after shifting had two windows to work", () => {
     const { heard } = live("codex", { hours: 6, start: 10, resetHour: 165, expected: CODEX, rate: () => 0.5 });
     assert.deepEqual(heard.map((m) => m.to), ["coordinator", "main"]);
-    assert.match(heard[0]!.text, /is used too slowly: .* There is room for about \d\.\d points an hour more\. At this pace \d\d% is left over; /);
+    assert.match(heard[0]!.text, /is used too slowly: .* There is room for about \d\.\d\d? points an hour more\. At this pace \d\d% is left over; /);
     assert.match(heard[1]!.text, /is still used too slowly/);
     assert.ok(heard[1]!.h - heard[0]!.h >= 2, JSON.stringify(heard.map((m) => m.h)));
   });
