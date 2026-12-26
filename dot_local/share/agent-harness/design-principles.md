@@ -56,6 +56,7 @@ An answer belongs to the request. A later step may refuse because of a fact a ma
 ## 9. Fix the cause; no arbitrary caps or unrequested defense in depth
 - Don't add budgets, caps, rate limits or thresholds to cover for behavior that is incorrect. If something is noisy, wrong or too frequent, fix its cause. Do not paper over it with an arbitrary limit.
 - Don't add layered safeguards (defense in depth) unless explicitly asked, when the problem would be visible and easy to fix. Prefer visibility and fast fixes over redundant guards.
+- Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none. A fresh reviewer checks the reasoning against the request and the actual behavior. Challenge a copied number even if it was set before the test. A retry costs time, but switching off a check can let requests disappear. Ask for the missing reasoning, never a replacement number by default.
 - Limits that reflect a real external constraint (an API's message size or rate limit) are fine; they are part of the contract.
 
 ## 10. Good enough for personal software
