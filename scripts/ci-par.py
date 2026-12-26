@@ -700,7 +700,61 @@ def flagged_suites(args):
     return [*args.per_test, *(spec for _, spec in args.split), *(d for _, d in args.shards)]
 
 
+SESSION_TESTS = {
+    "test_run_and_wake.RunAndWake.test_dollars_in_the_job_reach_it_as_typed_through_the_real_systemd_run",
+    "test_run_and_wake.RunAndWake.test_the_job_finishes_and_wakes_after_the_session_scope_is_stopped",
+}
+
+
+VERIFY_TESTS = {
+    "test_le_verify_clean.LeVerifyCleanTest.test_exit_status_passes_through_and_scratch_is_still_cleaned",
+    "test_le_verify_clean.LeVerifyCleanTest.test_failed_log_copy_keeps_verifys_status_and_the_root",
+    "test_le_verify_clean.LeVerifyCleanTest.test_group_term_reaches_the_helper_and_verify_finishes_its_handler",
+    "test_le_verify_clean.LeVerifyCleanTest.test_other_runs_folder_survives_and_own_scratch_never_reaches_shared_tmp",
+    "test_le_verify_clean.LeVerifyCleanTest.test_private_root_is_printed_and_gone_and_failed_journey_logs_are_kept",
+    "test_le_verify_clean.LeVerifyCleanTest.test_term_reaches_verify_itself_and_scratch_is_removed",
+    "test_le_verify_clean.LeVerifyCleanTest.test_verify_runs_in_the_run_folder_with_show_full_and_no_agent_env",
+}
+
+
+def home_check(job_id):
+    def revision():
+        if subprocess.check_output(["git", "status", "--porcelain"]):
+            raise SystemExit("Home fallback not complete: use a clean checkout.")
+        return subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True).split()
+
+    commit, tree = revision()
+    state = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "kgate")
+    with open(os.path.join(state, "log.jsonl")) as log:
+        record = next((r for line in log if job_id in line for r in [json.loads(line)] if r["id"] == job_id), None)
+    if not (record and record["head"] == commit and record["tree"] == tree and record["ran"]
+            and record["cmd"] == "scripts/ci-linux.sh" and record["exit"] == 3
+            and "[ci-linux] only the local session tests remain" in read(os.path.join(state, record["output"])).splitlines()):
+        print("Home fallback not complete: missing, failed or mismatched cluster result.")
+        return 1
+    output = read(os.path.join(state, record["output"])).splitlines()
+    local_tests = {tid: "tests/run-and-wake/test_run_and_wake.py" for tid in SESSION_TESTS}
+    for tid in VERIFY_TESTS:
+        if f"skipped tests/le-verify-clean {tid}" in output:
+            local_tests[tid] = "tests/le-verify-clean/test_le_verify_clean.py"
+    for tid, path in sorted(local_tests.items()):
+        test = tid.split(".", 1)[1]
+        local = subprocess.run(["nice", "-n", "15", "kgate", "test", path, test],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        print(local.stdout, end="")
+        if local.returncode or "ran here, exit 0, 0 skipped" not in local.stdout.splitlines() or not re.search(r"^Ran 1 test in ", local.stdout, re.M):
+            print(f"Home fallback not complete: {tid} did not pass here.")
+            return 1
+    if revision() != [commit, tree]:
+        print("Home fallback not complete: checkout changed.")
+        return 1
+    print(f"Home fallback complete at {commit}: cluster and {len(local_tests)} local tests passed.")
+    return 0
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--finish-home":
+        return home_check(sys.argv[2])
     # Taken before any child starts, so no child (or nested ci-par run) inherits a shard name. Unsharded runs set none, so they pop nothing.
     pool_shard = os.environ.pop("CI_POOL_SHARD", "")
     if any(a.startswith("--change-shard") for a in sys.argv[1:]):   # the two-pod change check: exactly one of two argument lists, and no shard environment
@@ -786,6 +840,7 @@ def main():
 
 
 def _run_pool(args, change):
+    home_fallback = os.environ.pop("CI_HOME_FALLBACK", "")
     n_suites = len(args.suites)   # the suites named on the command line: a measured suite counts once, however many files it runs
     change_expect, change_idfiles, change_idir, change_spec_ids = {}, {}, None, {}
     if change:
@@ -968,6 +1023,8 @@ def _run_pool(args, change):
                 test_count += answer["listed"]
                 results += [(r["name"], r["rc"], r["out"], r["secs"], group) for r in answer["results"]]
                 planned.update({r["name"]: r["ids"] for r in answer["results"]})
+                for r in answer["results"]:
+                    events_by_spec[r["name"]] = [(tid, "skip") for tid in r.get("skips", ())]
                 parts = [r["name"] for r in answer["results"]]
                 ran = [counts(r["out"])[0] for r in answer["results"]]
                 expected = min(requested or answer["listed"], answer["listed"])
@@ -994,7 +1051,23 @@ def _run_pool(args, change):
     for spec in group_of:
         if seen.get(spec, 0) != 1:   # a spec named twice on the command line runs twice; a job that gave no record ran zero times
             failures.append((spec, 0.0, f"ran {seen.get(spec, 0)} times, expected once"))
+    session_skips = set()
+    baseline = "scripts/ci-linux-skips.txt"
+    allowed = set(read(baseline).splitlines()) if home_fallback and os.path.isfile(baseline) else set()
     for name, rc, output, secs, group in results:
+        if not change:
+            skipped = [tid for tid, outcome in events_by_spec.get(name, ()) if outcome == "skip"]
+            for tid in skipped:
+                key = f"{group.partition(':')[0]} {tid}"
+                print(f"skipped {key}")
+                if home_fallback and group == "tests/run-and-wake" and tid in SESSION_TESTS:
+                    session_skips.add(tid)
+                elif home_fallback and group == "tests/le-verify-clean" and tid in VERIFY_TESTS:
+                    session_skips.add(tid)
+                elif home_fallback and key not in allowed:
+                    failures.append((name, secs, f"Home fallback not complete: unexpected skip {key}. Do not merge on this result."))
+            if home_fallback and len(skipped) != counts(output)[1]:
+                failures.append((name, secs, "Home fallback not complete: cannot account for every skip.\n" + output))
         if name in group_of and (group in expect or group in split_groups):
             f = name.split(":", 1)[1]
             ids = change_spec_ids[name] if name in change_spec_ids else expect[group].get(f, [])   # a whole-class or round-robin job has its own ids
@@ -1045,10 +1118,6 @@ def _run_pool(args, change):
     if not change:   # full mode: every id run, so the lists of two runs can be compared (`grep "ids run"` over a run's Linux logs), then the identity of each skip that a job's event record reports (a job with no record shows only its count above)
         for name, _, output, _, _ in results:
             print(f"ids run {name}: {' '.join(ids_run(output, planned.get(name, ())))}")
-        for spec in sorted(events_by_spec):
-            for tid, outcome in events_by_spec[spec]:
-                if outcome == "skip":
-                    print(f"skipped {tid}")
     for d in split_groups:
         if d in spans:
             ran, skipped = totals[d]
@@ -1083,6 +1152,12 @@ def _run_pool(args, change):
         else:
             print(f"Ran {len(want)} tests in {wall:.3f}s")
             print("OK (skipped=0)")
+    if not failed and session_skips:
+        print("Home fallback not complete: run the session tests on the submitting machine.")
+        if not SESSION_TESTS.issubset(session_skips) or not os.path.isabs(home_fallback):
+            return 1
+        with open(home_fallback, "x") as pending:
+            print(*sorted(session_skips), sep="\n", file=pending)
     sys.stdout.flush()
     return 1 if failed else 0
 
