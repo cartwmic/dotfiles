@@ -406,3 +406,34 @@ it("a short turn cannot cap a costly reload on a cheaper destination", () => {
   assert.ok(result.loss! > result.spent);
   assert.ok(result.stopped);
 });
+
+it("recognizes the same work and review through a login shell", () => {
+  const commands = ["git status", "change review 42", "/usr/bin/zsh -lc 'git status'", "/bin/bash -lc 'nice -n 15 change review 42'"];
+  const repeated = repeatShare(commands.map((cmd, i) => ({ cmd, updated_at: time(i-2) })), time(0));
+  assert.equal(repeated.work, 1);
+  assert.equal(repeated.reviews, 1);
+  assert.equal(repeated.fraction, 1);
+});
+
+it("a cheap redo is not useful work spared, and a flat meter cannot settle it", () => {
+  const src = forecast({ ...row, driver: "claudeAgent", perHour: 6 }, [done, lead("moving")], history, now);
+  const dest = forecast(row, [done], history, now);
+  const move = { ...nextMove([src, dest])!, at: time(-0.2) };
+  const after = forecast(row, [done, { ...lead("moving"), finished: true }], history, now);
+  const redo = assessHandoff(move, { ...src, price: 10 * src.price }, after, hour / 8, 0, 1)!;
+  assert.equal(redo.saved, 0);
+  assert.ok(redo.stopped);
+  assert.match(assessHandoff(move, src, after, hour / 8, 0, 0, 1)!.stopped!, /repeated review/);
+  assert.equal(assessHandoff(move, src, { ...after, reflectedAt: now-hour }, hour / 8, 10, 0), undefined);
+});
+
+it("a tiny final check does not hide earlier work, and either depleted window warrants relief", () => {
+  const dest = forecast(row, [done], history, now);
+  const busy = { ...row, driver: "claudeAgent" };
+  const last = { ...lead("tiny"), start: now-10000 };
+  const first = { ...last, start: now-2*hour+60000, end: last.start };
+  assert.equal(nextMove([forecast({...busy, perHour: 5}, [done, first, last], history, now), dest]), undefined);
+  for (const source of [{...busy, left: 0}, {...busy, sessionLeft: 1, sessionResetsAt: time(4)}]) {
+    assert.ok(nextMove([forecast(source, [done, lead("eligible")], history, now), dest]));
+  }
+});

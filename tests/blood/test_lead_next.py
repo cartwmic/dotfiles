@@ -314,9 +314,12 @@ t3_store.add(home / '.t3', 'orchestration_v2_projection_messages',
         t3 = _write_fake_bin(self.dir / ".local/bin/t3", """
 case "$1 $2" in
   "usage limits") cat "$HOME/limits" ;;
-  "thread show") echo '{"thread":{"projectId":"example","group":{"id":"team","name":"Coordinator"},"providerInstanceId":"claudeAgent","model":"example"}}' ;;
+  "thread show")
+    if test "$3" = snoozed; then echo '{"thread":{"snoozed":true,"providerInstanceId":"claudeAgent"}}'; exit 0; fi
+    echo '{"thread":{"projectId":"example","providerInstanceId":"claudeAgent","model":"example"}}' ;;
   "thread configure")
-    test "$3" = moving && test "$5" = codex || exit 10
+    test "$3" = moving || test "$3" = second || exit 10
+    test "$5" = codex || exit 10
     if test -f "$HOME/refuse"; then echo "Invalid arguments" >&2; exit 1; fi
     echo "$3" >> "$HOME/moves"
     if test -f "$HOME/interrupted"; then exit 130; fi ;;
@@ -324,10 +327,6 @@ case "$1 $2" in
     test "$3" = example && test "$4" = - && test "$6" = codex || exit 7
     grep -q "estimated .* weekly points" "$HOME/caller-output" || exit 12
     tail -1 "$HOME/agent-ops/workflows.jsonl" | grep -q '"outcome":"estimate"' || exit 8
-    while test "$#" -gt 1; do
-      if test "$1" = --title; then printf '%s' "$2" > "$HOME/title"; break; fi
-      shift
-    done
     cat > "$HOME/received"
     if test -f "$HOME/accepted"; then python3 "$HOME/accept.py" || exit 13; exit 130; fi
     if test -f "$HOME/interrupted"; then exit 130; fi
@@ -387,9 +386,6 @@ esac""")
         self.assertFalse((self.dir / "received").exists())
         ordinary = start()
         self.assertIn("Started new", ordinary.stdout, ordinary.stderr)
-        self.assertEqual((self.dir / "title").read_text(), "Work (JOB-1)")
-        group_call = json.loads(ordinary.stdout.split("t3_thread_group ", 1)[1])
-        self.assertEqual(group_call, {"action":"group","threadId":"new","group":{"id":"team","name":"Coordinator"}})
         (meters / "dispatch.json").unlink()
         self.plane_file.write_text(normal)
         (self.dir / "limits").write_text(limits)
@@ -454,25 +450,61 @@ esac""")
                              updated_at=at(minute), payload_json=json.dumps(dict(input="status")))
         receiving_turn()
         self.assertIn("Awaiting", scan())
-        for entry in accounts:
-            entry["limits"]["checkedAt"] = at(25)
+        accounts[0]["limits"]["checkedAt"] = at(25)
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
+        self.assertIn("Awaiting", scan(25))
+        accounts[1]["limits"]["checkedAt"] = at(25)
         (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
         # Replay with a measured cache miss before testing a missing sample.
         before = (meters / "dispatch.json").read_bytes()
         event = self.t3_home / "userdata/logs/provider/events.moving.log"
         event.parent.mkdir(parents=True)
         usage = dict(inputTokens=5050, cachedInputTokens=50)
-        event.write_text("[" + at(22) + "] " + json.dumps(dict(event=dict(payload=dict(params=dict(tokenUsage=dict(last=usage)))))))
+        rotated = event.with_suffix(".log.1")
+        rotated.write_text("[" + at(22) + "] " + json.dumps(dict(event=dict(payload=dict(params=dict(tokenUsage=dict(last=usage)))))))
+        event.write_text(rotated.read_text().replace("5050", "50"))
         self.assertEqual(scan(25), "Receiving turn measured")
+        # After spacing has elapsed, a later running turn of this lead
+        # must not block the next idle lead. Skip the snoozed first choice.
+        checkpoint = (meters / "dispatch.json").read_bytes()
+        readings_before = history_file.read_bytes()
+        limits_before = (self.dir / "limits").read_bytes()
+        for tid, tokens in [("snoozed", 1), ("second", 500)]:
+            self._add_thread(tid, "claudeAgent", at(297))
+            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=tid,
+                         provider_instance_id="claudeAgent", requested_at=at(297), completed_at=at(299),
+                         status="completed", payload_json=json.dumps(dict(startedAt=at(297))))
+            t3_store.add(self.t3_home, "orchestration_v2_projection_provider_threads", provider_thread_id=tid,
+                         thread_id=tid, provider_instance_id="claudeAgent", updated_at=at(299),
+                         payload_json=json.dumps(dict(contextUsage=dict(usedTokens=tokens))))
+        t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id="moving",
+                     provider_instance_id="codex", requested_at=at(299), completed_at=None,
+                     status="running", payload_json=json.dumps(dict(startedAt=at(299))))
+        later = json.loads(limits_before)
+        for entry in later["accounts"]:
+            entry["limits"]["checkedAt"] = at(300)
+        later["accounts"][1]["limits"]["windows"][0]["usedPercent"] = 100
+        (self.dir / "limits").write_text(json.dumps(later))
+        self.assertIn("Moved one", scan(300))
+        self.assertEqual((self.dir / "moves").read_text().splitlines(), ["moving", "second"])
+        (meters / "dispatch.json").write_bytes(checkpoint)
+        history_file.write_bytes(readings_before)
+        (self.dir / "limits").write_bytes(limits_before)
         # Replay the same turns against the final, settled snapshot.
         self.t3_db.rename(self.dir / "before-settlement.sqlite")
         snapshot(at(23))
         receiving_turn()
-        self.assertIn("Moves stopped: reloading", scan(25))
+        self.assertIn("Awaiting", scan(25))
+        accounts[0]["limits"]["windows"][0]["usedPercent"] += 1
+        accounts[0]["limits"]["checkedAt"] = at(26)
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
+        self.assertIn("Moves stopped: reloading", scan(26))
+        accounts[0]["limits"]["windows"][0]["usedPercent"] -= 1
         rows = [json.loads(line) for line in self.workflows_log.read_text().splitlines()]
         measured = next(r for r in rows if r["outcome"] == "handoff")
         self.assertEqual((measured["reloaded"], measured["cached"], measured["work"]), (5000, 50, 1))
         self.assertGreater(measured["loss"], measured["spent"])
+        rotated.unlink()
         event.unlink()
         (meters / "dispatch.json").write_bytes(before)
         self.assertIn("Moves stopped: missing cache", scan(25))

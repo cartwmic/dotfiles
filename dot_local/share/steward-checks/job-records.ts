@@ -91,7 +91,13 @@ export function repeatShare(rows: Iterable<{ cmd?: unknown; updated_at?: unknown
     duplicates = 0;
   for (const row of rows) {
     if (!row.cmd) continue;
-    const cmd = String(row.cmd);
+    // Providers record either the command or the login shell invocation.
+    // Strip the transport only. Never execute or expand the recorded input.
+    const text = String(row.cmd).trim();
+    const shell = text.match(/^(?:\/[^ ]*\/)?(?:zsh|bash|sh) -[lc]*c (.*)$/s);
+    const body = (shell?.[1] ?? text).replace(/^(['"])(.*)\1$/s, "$2").replaceAll("'\\''", "'");
+    const review = body.match(/(?:^|\s|[;&|])(?:\S*\/)?change\s+review\s+(\d+)\b/);
+    const cmd = review ? "change review " + review[1] : body;
     if (String(row.updated_at) < moved) {
       previous++;
       if (before.has(cmd)) duplicates++;
@@ -99,7 +105,7 @@ export function repeatShare(rows: Iterable<{ cmd?: unknown; updated_at?: unknown
     } else {
       commands++;
       if (!before.has(cmd)) continue;
-      if (/\bchange review\b/.test(cmd)) reviews++;
+      if (review) reviews++;
       else work++;
     }
   }
@@ -137,25 +143,34 @@ export async function firstInput(home: string, db: DatabaseSync, id: string, sin
     }
     return;
   }
-  const file = root + "logs/provider/events." + id.replace(/[^a-z0-9._-]/gi, "-") + ".log";
-  if (!existsSync(file)) return;
-  const input = createReadStream(file);
-  try {
-    for await (const line of createInterface({ input })) {
-      if (!(Date.parse(line.slice(1, 25)) >= since) || !line.includes("okens")) continue;
-      let data;
-      try {
-        data = JSON.parse(line.slice(line.indexOf("{"))).event?.payload;
-      } catch {
-        continue;
+  const base = root + "logs/provider/events." + id.replace(/[^a-z0-9._-]/gi, "-") + ".log";
+  const files = [base];
+  for (let n = 1; existsSync(base + "." + n); n++) files.unshift(base + "." + n);
+  for (const file of files) {
+    if (!existsSync(file)) continue;
+    const sample = await readUsage(file);
+    if (sample) return sample;
+  }
+
+  async function readUsage(file: string) {
+    const input = createReadStream(file);
+    try {
+      for await (const line of createInterface({ input })) {
+        if (!(Date.parse(line.slice(1, 25)) >= since) || !line.includes("okens")) continue;
+        let data;
+        try {
+          data = JSON.parse(line.slice(line.indexOf("{"))).event?.payload;
+        } catch {
+          continue;
+        }
+        const last = data?.params?.tokenUsage?.last;
+        if (last?.inputTokens > 0 && last.cachedInputTokens >= 0 && last.cachedInputTokens <= last.inputTokens) return { uncached: last.inputTokens - last.cachedInputTokens, cached: last.cachedInputTokens };
+        const usage = data?.message?.usage;
+        if (usage?.input_tokens != null)
+          return { uncached: usage.input_tokens + (usage.cache_creation_input_tokens ?? 0), cached: usage.cache_read_input_tokens ?? 0 };
       }
-      const last = data?.params?.tokenUsage?.last;
-      if (last?.inputTokens > 0 && last.cachedInputTokens >= 0 && last.cachedInputTokens <= last.inputTokens) return { uncached: last.inputTokens - last.cachedInputTokens, cached: last.cachedInputTokens };
-      const usage = data?.message?.usage;
-      if (usage?.input_tokens != null)
-        return { uncached: usage.input_tokens + (usage.cache_creation_input_tokens ?? 0), cached: usage.cache_read_input_tokens ?? 0 };
+    } finally {
+      input.destroy();
     }
-  } finally {
-    input.destroy();
   }
 }

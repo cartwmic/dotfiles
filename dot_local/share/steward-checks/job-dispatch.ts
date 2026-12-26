@@ -22,7 +22,6 @@ type Start = Commitment & {
   id: string;
 };
 type Handoff = Move & Commitment & {
-  confirmed?: boolean;
   ready?: boolean;
   input?: Awaited<ReturnType<typeof firstInput>>;
 };
@@ -232,7 +231,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (!caller) throw Error("Start from the requesting T3 thread");
         const context = await runCommandResult(t3Bin(), ["thread", "show", caller, "--messages", "0", "--json"], { timeout: 30000 });
         if (context.code) throw Error("Cannot read the requesting thread");
-        const { projectId: project, group } = JSON.parse(context.stdout).thread;
+        const project = JSON.parse(context.stdout).thread.projectId;
         const chosen = candidates.find((a) => a.key === pick.key)!;
         if (Date.now() >= chosen.expires) {
           log("wait", { kind, item, reason: "renewal during lookup" });
@@ -271,8 +270,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const before = db.prepare("SELECT coalesce(max(rowid),0) AS last FROM orchestration_v2_projection_messages").get()!.last;
         state.starts.push(start);
         save();
-        const title = kind === "lead" ? report.pick.item.title : "Test player";
-        const result = await runCommandResult(t3Bin(), ["thread", "start", project, "-", ...modelArgs, "--title", title + " (" + item + ")", "--json"], { timeout: 30000, input: text });
+        const result = await runCommandResult(t3Bin(), ["thread", "start", project, "-", ...modelArgs, "--json"], { timeout: 30000, input: text });
         if (result.code) {
           // An accepted start can outlive the CLI. Check what T3 recorded
           // during this request before releasing any reservation.
@@ -298,11 +296,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         save();
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
         log("started", { id: start.id, item, kind, account: pick.key, points: start.cost });
-        // The CLI accepts a title but only the calling agent has the group tool.
-        const groupStep = kind === "lead" && group?.name === "Coordinator"
-          ? "\nGroup the new lead now with t3_thread_group " + JSON.stringify({ action: "group", threadId: start.id, group })
-          : "";
-        return "Started " + start.id + groupStep;
+        return "Started " + start.id;
       }
       const receipt = join(dir, "stop-delivered");
       const resume = join(dir, "resume-moves");
@@ -350,22 +344,20 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           log("unused-move", { id: move.id });
           return "Lead finished without another turn";
         }
-        if (!received && !move.confirmed) {
-          const current = await show(move.id);
-          if (current && pool(current.providerInstanceId, current.model) === move.to) {
-            move.confirmed = true;
-            save();
-          }
-        }
         const ms = measuredTurn(move, src, dest);
         if (!ms) {
-          waiting = true;
+          if (!move.ready || dest.jobs.get(move.id)?.turn.finished) waiting = true;
           continue;
         }
         move.input ??= await firstInput(home, db, move.id, since);
         const repeated = repeats(db, move.id, move.at);
-        const result = assessHandoff(move, src, dest, ms, move.input?.uncached, repeated.fraction);
+        const result = assessHandoff(move, src, dest, ms, move.input?.uncached, repeated.fraction, repeated.reviews);
         if (!result) {
+          if (dest.jobs.get(move.id)?.turn.finished) {
+            waiting = true;
+            save();
+            continue;
+          }
           if (!move.ready) {
             move.ready = true;
             measuredNow = true;
@@ -386,17 +378,25 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const job = a.jobs.get(move.id);
         if (job) job.turn.movable = false;
       }
-      const move = nextMove(accounts, available);
+      let move = nextMove(accounts, available);
+      while (move) {
+        const thread = await show(move.id);
+        if (thread && !thread.activeRunId && !thread.pendingRequestCount && !thread.parentThreadId &&
+            !thread.settled && !thread.archived && !thread.deleted && !thread.snoozed && !thread.linkedPullRequest &&
+            pool(thread.providerInstanceId, thread.model) === move.from) break;
+        for (const a of accounts) {
+          const job = a.jobs.get(move.id);
+          if (job) job.turn.movable = false;
+        }
+        move = nextMove(accounts, available);
+      }
       if (!move) return "Recorded job costs";
-      const target = roster.find(r => pool(r.instanceId, r.model) === move.to)!;
-      const thread = await show(move.id);
-      if (!thread || thread.activeRunId || thread.pendingRequestCount || thread.parentThreadId ||
-          thread.settled || thread.archived || thread.deleted || thread.snoozed || thread.linkedPullRequest ||
-          pool(thread.providerInstanceId, thread.model) !== move.from ||
-          accounts.some(a => (a.key === move.from || a.key === move.to) && Date.now() >= a.expires))
-        return "Lead no longer available";
+      const { from, to } = move;
+      if (accounts.some(a => (a.key === from || a.key === to) && Date.now() >= a.expires))
+        return "Wait for a fresh reading after renewal";
+      const target = roster.find(r => pool(r.instanceId, r.model) === to)!;
       const at = new Date().toISOString();
-      const transfer: Handoff = { ...move, at, key: move.to, resetsAt: available.find(a => a.key === move.to)?.resetsAt };
+      const transfer: Handoff = { ...move, at, key: move.to, resetsAt: available.find(a => a.key === to)?.resetsAt };
       log("move-estimate", { id: move.id, from: move.from, to: move.to, points: move.cost, reload: move.reload });
       handoffs.push(transfer);
       save();
@@ -413,8 +413,6 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         log("move-refused", { id: move.id });
         return "Move refused";
       }
-      transfer.confirmed = true;
-      save();
       log("moved", { id: move.id, from: move.from, to: move.to, saved: move.saved, reload: move.reload });
       return "Moved one lead from " + move.from + " to " + move.to;
     } finally {
