@@ -16,6 +16,7 @@ set -eu
 # Remove only directories owned by this run; caller caches (PYTHONPYCACHEPREFIX, bun_cache, sdk_cache) are never touched.
 ci_linux_cleanup() {
   for _ci_path in \
+    "${fallback_dir:-}" \
     "${kgate_script_dir:-}" \
     "${bun_dir:-}" \
     "${sdk_dir:-}" \
@@ -247,6 +248,29 @@ ci_linux_finish_tools() {
   echo "[ci-linux] chromium ready: $_ci_chromium_real (warm ${_ci_warm_total}s, wait ${_ci_warm_waited}s)"
 }
 
+ci_linux_prepare_fallback() {
+  USER=$(id -un)
+  if [ "${CI_PAR_JOBS:-4}" -gt 2 ]; then CI_PAR_JOBS=2; fi
+  export USER CI_PAR_JOBS
+  if command -v sshd >/dev/null && command -v bwrap >/dev/null; then return; fi
+  fallback_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-tools.XXXXXX")
+  (
+    cd "$fallback_dir"
+    mkdir -p lists/partial
+    printf '%s\n' 'deb https://deb.debian.org/debian bookworm main' >sources.list
+    set -- -o Dir::Etc::sourcelist="$PWD/sources.list" -o Dir::Etc::sourceparts=- \
+      -o Dir::State::lists="$PWD/lists" -o Dir::Cache="$PWD" -o Acquire::Languages=none -o Acquire::Retries=1
+    apt-get "$@" update --error-on=any
+    apt-get "$@" download openssh-server bubblewrap libwrap0
+    for package in *.deb; do dpkg-deb -x "$package" tools; done
+  )
+  PATH="$fallback_dir/tools/usr/sbin:$fallback_dir/tools/usr/bin:$PATH"
+  LD_LIBRARY_PATH="$fallback_dir/tools/usr/lib/x86_64-linux-gnu:$fallback_dir/tools/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export PATH LD_LIBRARY_PATH
+  sshd -V
+  bwrap --version
+}
+
 # --- ci-linux main ---
 # Only ci-par sees the shard. Its subprocesses and nested test runs start unsharded.
 ci_pool_shard=${CI_POOL_SHARD:-}
@@ -264,6 +288,7 @@ sdk_dir=
 pwsh_dir=
 mise_dir=
 kgate_script_dir=
+fallback_dir=
 stdlib_pycache_dir=
 ci_owned_source_dir=
 warm_pid=
@@ -272,7 +297,13 @@ ci_linux_register_traps
 
 # Leg 7 runs every suite that calls a system package (PACKAGE_LEG in scripts/ci-par.py). A missing one stops it here, so none of those tests skips.
 case "$ci_pool_shard" in
-  "") tools="chezmoi node python3 zsh lsof rsync" ;;
+  "")
+    tools="chezmoi node python3 zsh lsof rsync"
+    if [ -n "${KGATE_CPUS:-}" ]; then
+      ci_linux_prepare_fallback
+      export CI_HOME_FALLBACK=1
+      tools="$tools sshd bwrap"
+    fi ;;
   7/*) tools="chezmoi node python3 zsh lsof rsync sshd bwrap" ;;
   *) tools="chezmoi node python3" ;;
 esac

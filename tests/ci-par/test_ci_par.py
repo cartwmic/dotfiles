@@ -166,6 +166,26 @@ class CiParTest(unittest.TestCase):
         self.assertIn("  skippy: 4 ran, 2 skipped", out)  # 2 ids run alone, then the whole suite: 2 + 2 ran, 1 + 1 skipped
         self.assertIn("  good: 1 ran, 0 skipped", out)
 
+    def test_home_fallback_refuses_incomplete_verification_and_names_skips(self):
+        suite = self.root / "tests/le-verify-clean"
+        suite.mkdir(parents=True)
+        test = suite / "test_clean.py"
+        test.write_text("import unittest\nclass T(unittest.TestCase):\n"
+                        "    @unittest.skip('unavailable')\n    def test_private_tmp(self): pass\n"
+                        "    def test_other(self): pass\n")
+
+        def fallback():
+            return subprocess.run([sys.executable, str(RUNNER), "tests/le-verify-clean"], cwd=self.root,
+                                  env=dict(os.environ, CI_HOME_FALLBACK="1"), capture_output=True, text=True, timeout=30)
+
+        blocked = fallback()
+        self.assertNotEqual(blocked.returncode, 0, blocked.stdout)
+        self.assertIn("not complete", blocked.stdout)
+        self.assertIn("test_clean.T.test_private_tmp", blocked.stdout)
+        test.write_text(PASS)
+        passed = fallback()
+        self.assertEqual(passed.returncode, 0, passed.stdout)
+
     def test_counts_use_the_last_summary_not_an_echoed_child_run(self):
         mod = load_runner()
         echoed = "Ran 19 tests in 1s\nOK (skipped=3)\n.\n----\nRan 2 tests in 0.1s\n\nOK (skipped=1)\n"
@@ -1179,6 +1199,17 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                 if f.endswith(".pyc"):
                     found.append(os.path.join(cur, f))
         return found
+
+    def test_home_fallback_uses_the_job_user_and_limits_parallel_suites(self):
+        tools = self._restricted_bin()
+        for width, expected in [(4, 2), (1, 1)]:
+            with self.subTest(width=width):
+                run = self._run_header_sh(
+                    'ci_linux_prepare_fallback\n'
+                    "env | grep -E '^(USER|CI_PAR_JOBS)=' | sort\n",
+                    self.root, {"PATH": str(tools), "USER": "wrong", "CI_PAR_JOBS": str(width)})
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout.strip(), f"CI_PAR_JOBS={expected}\nUSER={subprocess.check_output(['id', '-un'], text=True).strip()}")
 
     def test_unconditional_execution_ignores_ci_linux_lib_only_and_rejects_checkout_tmpdir_directly(self):
         ext_dir = self.root / "ext"

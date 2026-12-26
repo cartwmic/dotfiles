@@ -786,6 +786,7 @@ def main():
 
 
 def _run_pool(args, change):
+    home_fallback = os.environ.pop("CI_HOME_FALLBACK", "") == "1"
     n_suites = len(args.suites)   # the suites named on the command line: a measured suite counts once, however many files it runs
     change_expect, change_idfiles, change_idir, change_spec_ids = {}, {}, None, {}
     if change:
@@ -995,6 +996,8 @@ def _run_pool(args, change):
         if seen.get(spec, 0) != 1:   # a spec named twice on the command line runs twice; a job that gave no record ran zero times
             failures.append((spec, 0.0, f"ran {seen.get(spec, 0)} times, expected once"))
     for name, rc, output, secs, group in results:
+        if home_fallback and name == "tests/le-verify-clean" and counts(output)[1]:
+            failures.append((name, secs, "Home fallback not complete: skipped verification tests. Do not merge on this result.\n" + output))
         if name in group_of and (group in expect or group in split_groups):
             f = name.split(":", 1)[1]
             ids = change_spec_ids[name] if name in change_spec_ids else expect[group].get(f, [])   # a whole-class or round-robin job has its own ids
