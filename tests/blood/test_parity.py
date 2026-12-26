@@ -8,9 +8,15 @@
 
 2. BloodPythonParityTests (runs when Blood + Clang 16+ are already installed, or fails
    closed when CI sets BLOOD_BIN):
-   Shared paired runner verifying identical exit codes, byte-for-byte identical stdout,
-   and matching JSONL run-log outcomes between Blood (both direct and via blood-exec with
-   ~/.local/share/blood/bin off PATH) and the Python fallback.
+   Shared paired runner verifying identical exit codes, byte-for-byte identical stdout
+   (including --help/-h and all documented options), and matching JSONL run-log outcomes,
+   since, first, operation, path, and action_id between Blood (both direct and via
+   blood-exec with ~/.local/share/blood/bin off PATH) and the Python fallback.
+
+   Parity contract:
+   - Exit codes and stdout (including --help/-h) must match byte-for-byte.
+   - Stderr wording on non-zero exits (1 or 2) may differ between Blood and Python;
+     tests check only that both emit non-empty diagnostic text on stderr.
 """
 from __future__ import annotations
 
@@ -207,16 +213,28 @@ class BloodPythonParityTests(unittest.TestCase):
             self.assertEqual(r_bl.stderr, r_py.stderr, (name, label))
         elif r_py.returncode == 1:
             self.assertEqual(r_bl.stdout, r_py.stdout, (name, label))
+            # Stderr wording on exit 1 may differ by contract; both must print a diagnostic.
+            self.assertTrue(r_bl.stderr.strip(), (name, label, "blood stderr empty"))
+            self.assertTrue(r_py.stderr.strip(), (name, label, "python stderr empty"))
+        elif r_py.returncode == 2:
+            # Stderr wording on exit 2 may differ by contract; both must print a diagnostic.
+            self.assertTrue(r_bl.stderr.strip(), (name, label, "blood stderr empty"))
+            self.assertTrue(r_py.stderr.strip(), (name, label, "python stderr empty"))
 
-        if expect_log_rel and r_py.returncode in (0, 1):
+        if expect_log_rel and not any(flag in argv for flag in ("-h", "--help")):
             bl_lines = (state_bl / expect_log_rel).read_text(encoding="utf-8").splitlines()
             py_lines = (state_py / expect_log_rel).read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(bl_lines), 1, (name, label))
             self.assertEqual(len(py_lines), 1, (name, label))
             bl_row = json.loads(bl_lines[0])
             py_row = json.loads(py_lines[0])
-            self.assertEqual(bl_row["outcome"], py_row["outcome"], (name, label))
-            self.assertEqual(bl_row["since"], py_row["since"], (name, label))
+            self.assertTrue(bl_row.get("action_id"), (name, label))
+            self.assertTrue(py_row.get("action_id"), (name, label))
+            for key in ("outcome", "since", "first", "operation", "path"):
+                self.assertEqual(bl_row.get(key), py_row.get(key), (name, label, key, bl_row, py_row))
+            if r_py.returncode != 0:
+                self.assertTrue(bl_row.get("error"), (name, label, bl_row))
+                self.assertTrue(py_row.get("error"), (name, label, py_row))
         return r_bl, r_py
 
     def test_decision_measures_matches_python_direct_and_via_wrapper(self) -> None:
@@ -274,20 +292,40 @@ class BloodPythonParityTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            bad_log = tmp / "bad-utf8.jsonl"
+            bad_log.write_bytes(b"\xff\xfe\xfd\n")
+            bad_schema_db = tmp / "bad-schema.sqlite"
+            DM_TESTS.write_fixture_db(bad_schema_db, [(MAIN_THREAD, "user", "2026-12-22T10:00:00Z", "x")], table="wrong_table")
+
             cases = [
+                ("help", ["--help"], True),
+                ("help-short", ["-h"], False),
                 ("full-wrapper", ["--log", str(log), "--db", str(db)], True),
                 ("since-date", ["--log", str(log), "--db", str(db), "--since", "2026-12-22T09:10:00Z"], False),
                 ("since-compact", ["--log", str(log), "--db", str(db), "--since", "20261222"], True),
                 ("since-hour", ["--log", str(log), "--db", str(db), "--since", "2026-12-22T09"], False),
                 ("since-hour-tz", ["--log", str(log), "--db", str(db), "--since", "2026-12-22T10+01"], False),
+                ("since-comma-frac", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T09:00:00,5Z"], False),
+                ("since-nanos", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T09:00:00.123456789Z"], False),
+                ("since-compact-tz", ["--log", str(log), "--db", "/dev/null", "--since", "20261222T100000+0100"], False),
                 ("since-lower-z", ["--log", str(log), "--db", "/dev/null", "--since", "20261222T1030z"], False),
+                # Exotic Python fromisoformat forms handled directly by the Blood binary via python3 fallback.
+                ("since-underscore-sep", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22_10:30"], False),
+                ("since-week-date", ["--log", str(log), "--db", "/dev/null", "--since", "2026W522"], False),
+                ("since-hour-24", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T24:00:00Z"], False),
+                ("since-year-9999", ["--log", str(log), "--db", "/dev/null", "--since", "9999-12-31T00:00:00Z"], False),
+                ("since-submin-tz", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T10:15:30+01:00:00"], False),
+                ("since-submin-compact-tz", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T10:15:30+010030"], False),
                 ("first-2", ["--log", str(log), "--db", str(db), "--first=2"], False),
                 ("first-neg1", ["--log", str(log), "--db", str(db), "--first", "-1"], True),
                 ("first-neg99", ["--log", str(log), "--db", str(db), "--first", "-99"], False),
                 ("first-zero", ["--log", str(log), "--db", str(db), "--first", "0"], False),
                 ("share-1-of-80", ["--log", str(log80), "--db", "/dev/null"], True),
                 ("no-db-devnull", ["--log", str(log), "--db", "/dev/null"], True),
+                ("rel-missing-db", ["--log", str(log), "--db", "./missing.sqlite"], False),
                 ("dir-paths", ["--log", str(tmp), "--db", str(tmp)], False),
+                ("bad-log-utf8", ["--log", str(bad_log), "--db", "/dev/null"], False),
+                ("bad-schema-db", ["--log", str(log), "--db", str(bad_schema_db)], False),
                 ("bad-since", ["--log", str(log), "--db", str(db), "--since", "not-a-date"], False),
                 ("missing-opt-val", ["--log", "--db=foo"], False),
             ]
@@ -311,10 +349,46 @@ class BloodPythonParityTests(unittest.TestCase):
                         self.assertEqual(json.loads(r_bl.stdout)["m7_dismissed_share"], 0.013)
                     elif label in ("since-compact", "since-hour", "since-hour-tz"):
                         self.assertEqual(json.loads(r_bl.stdout)["answered"], 6)
+                    elif label == "since-nanos":
+                        self.assertEqual(r_bl.returncode, 0)
+                        self.assertEqual(json.loads(r_bl.stdout)["answered"], 6)
+                    elif label in ("since-underscore-sep", "since-week-date", "since-hour-24", "since-year-9999", "since-submin-tz", "since-submin-compact-tz"):
+                        self.assertEqual(r_bl.returncode, 0)
                     elif label == "first-neg1":
                         parsed = json.loads(r_bl.stdout)
                         self.assertEqual(parsed["window"], 6)
                         self.assertEqual(parsed["m6_bad_signals_of_window"], 1)
+
+            # Paired /dev/full test: both Blood and Python must exit 1 (not Python's 120) and log write_stdout.
+            devfull = Path("/dev/full")
+            if devfull.exists():
+                for mode, argv in (("report-devfull", ["--log", str(log), "--db", "/dev/null"]), ("help-devfull", ["--help"])):
+                    st_bl = tmp / f"st-bl-{mode}"
+                    st_py = tmp / f"st-py-{mode}"
+                    with open(devfull, "wb") as sink_bl, open(devfull, "wb") as sink_py:
+                        r_bl = subprocess.run([str(self._bins["decision-measures"]), *argv], stdout=sink_bl, stderr=subprocess.PIPE, text=True, timeout=30, env={**os.environ, "XDG_STATE_HOME": str(st_bl)})
+                        r_py = subprocess.run([sys.executable, str(py_script), *argv], stdout=sink_py, stderr=subprocess.PIPE, text=True, timeout=30, env={**os.environ, "XDG_STATE_HOME": str(st_py)})
+                    self.assertEqual((r_bl.returncode, r_py.returncode), (1, 1), (mode, r_bl.stderr, r_py.stderr))
+                    bl_row = json.loads((st_bl / "decision-measures/log.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+                    py_row = json.loads((st_py / "decision-measures/log.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+                    self.assertEqual((bl_row["outcome"], bl_row["operation"]), ("failed", "write_stdout"), mode)
+                    self.assertEqual((py_row["outcome"], py_row["operation"]), ("failed", "write_stdout"), mode)
+
+            # Isolated python3 -I check: a poisoned datetime.py in cwd must not affect exotic --since parsing.
+            poison_dir = tmp / "poison-cwd"
+            poison_dir.mkdir()
+            (poison_dir / "datetime.py").write_text('raise RuntimeError("cwd shadowed stdlib datetime")\n', encoding="utf-8")
+            st_iso = tmp / "st-iso"
+            r_iso = subprocess.run(
+                [str(self._bins["decision-measures"]), "--log", str(log), "--db", "/dev/null", "--since", "2026W522"],
+                cwd=poison_dir,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env={**os.environ, "XDG_STATE_HOME": str(st_iso)},
+            )
+            self.assertEqual(r_iso.returncode, 0, r_iso.stderr)
+            self.assertEqual(json.loads(r_iso.stdout)["answered"], 6)
 
 
 if __name__ == "__main__":

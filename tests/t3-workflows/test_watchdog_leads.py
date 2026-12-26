@@ -197,6 +197,37 @@ chats.one.turns.push('Go on.');
 same(await who(2010), ['one'], 'a new message starts afresh');
 """)
 
+    def test_idle_compaction_does_not_delay_or_restart_lead_reminder(self):
+        scenario("lead-idle-compaction", r"""
+await begin();
+const makeCompactDb = (compactAt, extraTurns = []) => {
+  const rows = {threads: [{id: 'one', title: 'Title one'}], runs: [{id: 'r0', thread: 'one', ordinal: 1, status: 'completed', done: true}], messages: []};
+  rows.messages.push({id: 'm0', thread: 'one', role: 'user', at: T0 - 5 * MIN, text: LEAD});
+  extraTurns.forEach(([text, m], i) => {
+    rows.messages.push({id: `mx${i}`, thread: 'one', role: 'user', at: T0 + m * MIN, text});
+  });
+  if (compactAt !== null) {
+    rows.messages.push({id: 'mc', thread: 'one', role: 'user', at: T0 + compactAt * MIN, text: '/compact', extra: {idleCompaction: 'beforeCacheExpires'}});
+  }
+  makeT3Db(t3DbFile, rows);
+};
+const scanAt = async (m) => {
+  process.env.WATCHDOG_NOW = String(T0 + m * MIN);
+  const before = sends().length;
+  await runAsync(WD, {});
+  return sends().slice(before).map((s) => [s.args[2], s.stdin]);
+};
+makeCompactDb(40);
+same((await scanAt(43)).map(([t]) => t), [], '44 min after real end');
+const rem = await scanAt(45);
+same(rem.map(([t]) => t), ['one'], 'compaction at 40 min did not delay reminder at 45 min');
+makeCompactDb(null, [[rem[0][1], 45]]);
+const escalated = await scanAt(95);
+same(escalated.map(([t]) => t), ['coord-thread'], 'coordinator told once');
+makeCompactDb(150, [[rem[0][1], 45]]);
+for (const m of [200, 300, 500]) same((await scanAt(m)).map(([t]) => t), [], `no restart after compaction at ${m}`);
+""")
+
     def test_the_row_that_the_coordinator_was_told_is_written_only_when_the_line_arrived(self):
         scenario("lead-unsent", r"""
 await begin();

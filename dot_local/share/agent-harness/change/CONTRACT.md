@@ -331,10 +331,28 @@ merge git makes by itself. After a conflict, or when git cannot make the merge
 for another reason, those reviewers read the PR's whole diff again, even when
 nothing is left of it. A hand edit in a clean merge counts as a change.
 
-Once every reviewer finished a later round, `agent-check churn` compares the
-rounds of the same request. If it thinks they go in circles, the end notice says so, a `circles`
-row is logged and the watchdog flags it to the Coordinator. It never blocks a
-review or a merge, and a check that fails is only logged.
+After a later round, `circles` in `change/review.ts` checks stopping findings
+(`needsAnswer`: serious faults not already so before, doubts about fit, and owner-card
+findings) across all read rounds since the last complete clean (0-stopping-finding)
+round (rewriting the request does not reset the cycle, an incomplete round never
+resets it, and each round records its `required` seats so changing reviewers or models
+later does not undo an earlier clean round; a round where no reviewer saved a
+substantive answer yields no verdict). First, pure code checks whether any stopping
+finding in the latest round links by `key` (or by `<id>:` in a `fits` doubt reason) to
+any earlier finding in the current episode marked `fixed` before that round (including
+small or pre-existing parents); if so, it logs `source: "links"` and alerts immediately
+with zero model calls (independently of the first serious notice, including personal
+non-serious fit doubts, and even if another reviewer is still reading or fails to
+finish). Only when every configured reviewer finished the round and links found nothing
+across two or more consecutive failing rounds does the workflow invoke `agent-check
+churn` with the full secret-scrubbed stopping findings of the episode (`source:
+"model"`). When OpenRouter credit is empty or the model cannot
+answer, `review` logs `outcome: "uncertain"` and keeps going; links continue working
+alone and nothing blocks a review or a merge. The watchdog flags each PR once per stall
+episode until a later round logs `progress` (even if a scan was missed). Operators mark
+alerts `right` or `wrong` with `change circles-grade <pr> <round> right|wrong "<reason>"`
+(logged under `action: "circles-grade"`) and inspect per-source counts (`links` vs
+`model`, plus the `> 2` wrong in first 20 course-change check) with `change circles-counts`.
 
 The review is complete when the last round is for the PR's head and its
 approved text, every configured reviewer finished it, every finding that is not

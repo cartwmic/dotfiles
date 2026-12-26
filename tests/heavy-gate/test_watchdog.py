@@ -21,6 +21,7 @@ from test_heavy_gate import FAKES, QUIET, SCRIPT
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from fake_clock import FakeClock  # noqa: E402
 import old_suite  # noqa: E402
 from old_suite import pruned  # noqa: E402
 import source_slice  # noqa: E402
@@ -45,12 +46,6 @@ exec /bin/ps "$@"'''
 # about 80 MB resident, so its tree is far bigger than a sleeping shell's
 BIG = f"exec {sys.executable} -c \"import signal; x = b'x' * (80 * 1024 * 1024); open('ready.big', 'w').close(); signal.pause()\""
 SMALL = "exec sleep infinity"
-
-# The daemon's clock. Its `sleep` (a poll, or a second of the grace period) is this fake, first on its PATH: it says it is waiting (one line
-# in $FAKE/sleeps) and returns when the test sends a tick (one line on the fifo $FAKE/tick). So a test says exactly how many polls pass, and
-# nothing here depends on how fast the host runs them.
-CLOCK = '''echo "$1" >> "$FAKE/sleeps"
-read _ < "$FAKE/tick"'''
 
 
 # A wait for something that must happen is a hang guard, not a measure: a loaded host can take far longer than any figure a test could pick.
@@ -77,12 +72,9 @@ class WatchdogBase(unittest.TestCase):
         (self.psbin / "ps").write_text(f"#!/bin/sh\n{FAILING_PS}\n")
         (self.psbin / "ps").chmod(0o755)
         self.set(**QUIET)
-        self.tickbin = self.root / "tickbin"
-        self.tickbin.mkdir()
-        (self.tickbin / "sleep").write_text(f"#!/bin/sh\n{CLOCK}\n")
-        (self.tickbin / "sleep").chmod(0o755)
-        os.mkfifo(self.fake / "tick")
-        self.tick_fd = self.open_fifo(self.fake / "tick")  # read-write, so a tick sent before the daemon reads it waits in the pipe
+        self.daemon_clock = FakeClock(self.root, stepped=True, name="tick")
+        self.addCleanup(self.daemon_clock.close)
+        self.tickbin = self.daemon_clock.bin_dir
         self.scripted = 0
         self.last_daemon = None
         host_path = [d for d in os.environ["PATH"].split(":") if not (Path(d) / "workstream-rank").exists()]
@@ -92,6 +84,8 @@ class WatchdogBase(unittest.TestCase):
                     "HEAVY_GATE_SLOTS_FILE": str(self.root / "slots"), "WORKSTREAM_RANK_FILE": str(self.root / "rank"),
                     "HEAVY_GATE_MAX_IO_PRESSURE_FILE": str(self.root / "max-io-pressure"), "HEAVY_GATE_LOG": str(self.root / "log.jsonl"),
                     "HEAVY_GATE_WATCH_POLL": "1", "HEAVY_GATE_STOP_GRACE": "3"}
+        self.gate_clock = FakeClock(self.root, self.env, name="gateclock")
+        self.addCleanup(self.gate_clock.close)
         self.lock = self.root / "heavy-gate.lock"
         self.procs = []
         self.addCleanup(self.reap)
@@ -103,18 +97,16 @@ class WatchdogBase(unittest.TestCase):
         return fd
 
     def sleeps(self):
-        """How many times the daemon has gone to sleep (each is one line in $FAKE/sleeps)."""
-        try:
-            return len((self.fake / "sleeps").read_text().splitlines())
-        except FileNotFoundError:
-            return 0
+        """How many times the daemon has gone to sleep (each is one line in the shared FakeClock)."""
+        return self.daemon_clock.sleep_count()
 
     def step(self, polls=1):
         """Lets the daemon's clock run `polls` sleeps, one at a time: a poll, or a second of the grace period. Returns once it is asleep again."""
-        for _ in range(polls):
-            asleep = self.sleeps()
-            os.write(self.tick_fd, b"\n")
-            self.assertTrue(self.wait_for(lambda: self.sleeps() > asleep or self.last_daemon.poll() is not None), "the daemon went back to sleep")
+        self.daemon_clock.step(
+            polls,
+            wait_fn=lambda c: self.assertTrue(self.wait_for(c), "the daemon went back to sleep"),
+            done=lambda: self.last_daemon is not None and self.last_daemon.poll() is not None,
+        )
 
     def set(self, **figures):
         for key, value in figures.items():
@@ -321,7 +313,7 @@ class Watchdog(WatchdogBase):
 
     @pruned
     def test_nothing_is_stopped_while_no_job_holds_the_gate(self):
-        bystander = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        bystander = subprocess.Popen(["sleep", "infinity"], start_new_session=True)
         self.procs.append(bystander)
         d = self.daemon()
         self.set(memory_pressure=self.LOW)

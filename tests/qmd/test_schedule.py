@@ -320,12 +320,16 @@ class LoaderTest(unittest.TestCase):
 
 FAKE_REFRESH = r"""#!/bin/sh
 printf '%s\n' "$@" > "$FAKE/args"
-echo $$ > "$FAKE/pid"
 if [ -n "${FAKE_TERM_WAIT:-}" ]; then
-  trap 'echo term >> "$FAKE/signals"; exit 143' TERM
-  sleep 30 & wait
+  sleep infinity &
+  spid=$!
+  trap 'kill "$spid" 2>/dev/null || :; echo term >> "$FAKE/signals"; exit 143' TERM
+  echo $$ > "$FAKE/pid.tmp"; mv "$FAKE/pid.tmp" "$FAKE/pid"
+  wait "$spid"
+else
+  echo $$ > "$FAKE/pid"
 fi
-[ -z "${FAKE_LEAVE_CHILD:-}" ] || { sleep 600 & echo $! > "$FAKE/leftover.pid"; }   # never ends by itself
+[ -z "${FAKE_LEAVE_CHILD:-}" ] || { sleep infinity & echo $! > "$FAKE/leftover.pid"; }   # never ends by itself
 cat "$FAKE/out" 2>/dev/null
 cat "$FAKE/err" >&2 2>/dev/null
 exit "${FAKE_RC:-0}"
@@ -359,10 +363,42 @@ class RunnerTest(unittest.TestCase):
         self.bin.chmod(0o755)
         self.env = dict(HOME=str(self.root), PATH=SYS, FAKE=str(self.fake), QMD_REFRESH_BIN=str(self.bin),
                         QMD_REFRESH_LOG_DIR=str(self.logs))
+        self.procs = []
+        from fake_clock import FakeClock
+        self.clock = FakeClock(self.root, self.env, start=int(time.time()))
+        self.addCleanup(self._cleanup_procs)
+
+    def _cleanup_procs(self):
+        import procscan
+        self.clock.resume()
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+        for pid in procscan.with_environment("FAKE=%s" % self.fake):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        procscan.kill_matching(str(self.root))
+        for p in self.procs:
+            for stream in (p.stdout, p.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=5)
+        self.clock.close()
 
     def popen(self, *args, **env):
-        return subprocess.Popen(["/bin/sh", str(RUNNER), *args], env=dict(self.env, **env), text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p = subprocess.Popen(["/bin/sh", str(RUNNER), *args], env=dict(self.env, **env), text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.procs.append(p)
+        return p
 
     def run_(self, *args, **env):
         p = self.popen(*(args or ("--wait", "3600")), **env)
@@ -524,9 +560,10 @@ class RunnerTest(unittest.TestCase):
         p = self.popen("--wait", "3600", FAKE_TERM_WAIT="1")
         pidf = self.fake / "pid"
         end = time.time() + 10
-        while not pidf.exists() and time.time() < end:
+        while not pidf.exists() and time.time() < end:  # safety-deadline: hang guard waiting for trap-armed pid file
             time.sleep(0.05)
-        time.sleep(0.2)
+        if not pidf.exists():
+            self.fail("fake refresh never armed TERM trap")
         p.send_signal(signal.SIGTERM)
         p.communicate(timeout=20)
         self.assertEqual(p.returncode, 143)
