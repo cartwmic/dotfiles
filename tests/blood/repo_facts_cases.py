@@ -66,6 +66,41 @@ class Parity(unittest.TestCase):
             with self.subTest("rejected archive"):
                 self.compare(repo)
 
+    def test_documented_output_and_relative_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            suite.build_refs_repo(repo)
+            suite.write(repo, "index.js", "module.exports = 1;")
+            suite.write(repo, "smoke.test.js", "require('.');")
+            suite.commit(repo, "root import")
+            (root / "parts.tsv").write_text("*.js\tCore\n")
+            (root / "invalid.tsv").write_bytes(b"\xff")
+            (root / "sub").mkdir()
+            for args in [
+                ["--rev", "HEAD", "--out", "facts.json"],
+                ["--out", "sub/report", "--summary", "--scope", "*.js", "--parts", "parts.tsv"],
+                ["--out", "link"],
+                ["--parts", "invalid.tsv"],
+                ["--since-days", "1_000", "--max-commit-files", "+2"],
+                [],
+            ]:
+                with self.subTest(args=args):
+                    results = []
+                    for command in ([sys.executable, SCRIPTS / "repo_facts.py"], [os.environ["REPO_FACTS_BIN"]]):
+                        out = root / args[args.index("--out") + 1] if "--out" in args else None
+                        if out and out.name == "link":
+                            out.symlink_to("missing")
+                        env = dict(os.environ, REPO_FACTS_SKILLS=str(SKILLS))
+                        if "sub/report" in args:
+                            env["TMPDIR"] = "sub"
+                        r = subprocess.run([*command, "repo", *args], cwd=root, env=env, text=True, capture_output=True)
+                        results.append((r.returncode, normalize(r.stdout), normalize(out.read_text()) if out and out.is_file() else None))
+                        if out:
+                            out.unlink(missing_ok=True)
+                    self.assertEqual(results[0], results[1], r.stderr)
+
     def test_help_before_and_after_install(self):
         with tempfile.TemporaryDirectory() as tmp:
             for width in ("80", "52", "120"):
@@ -84,6 +119,24 @@ class Parity(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result.stderr)
                         outputs.append(result.stdout)
                     self.assertEqual(*outputs)
+
+    def test_help_uses_terminal_width_when_columns_is_unset(self):
+        import pty
+        import termios
+        env = dict(os.environ, REPO_FACTS_SKILLS=str(SKILLS))
+        env.pop("COLUMNS", None)
+        outputs = []
+        for cmd in ([sys.executable, "-IB", SCRIPTS / "repo_facts.py"], [env["REPO_FACTS_BIN"]]):
+            master, slave = pty.openpty()
+            try:
+                termios.tcsetwinsize(slave, (24, 52))
+                result = subprocess.run([*cmd, "--help"], stdout=slave, stderr=slave, env=env, timeout=10)
+                self.assertEqual(result.returncode, 0)
+                outputs.append(os.read(master, 65536))
+            finally:
+                os.close(slave)
+                os.close(master)
+        self.assertEqual(*outputs)
 
     def test_wrapper_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -47,7 +47,10 @@ pub fn options(args: Vec<str>) -> Options fails { Problem } {
                 }
             }
         } else {
-            let n = try { std.num.parse_u64(value.trim())? } catch { _ => fail Problem { msg: "bad number for $flag" } }
+            let raw = value.trim()
+            let digits = if raw.starts_with("+") { raw[1u64..].clone() } else { raw.clone() }
+            if digits.starts_with("_") || digits.ends_with("_") || digits.contains("__") { fail Problem { msg: "bad number for $flag" } }
+            let n = try { std.num.parse_u64(digits.replace("_",""))? } catch { _ => fail Problem { msg: "bad number for $flag" } }
             if flag == "--since-days" { a.days = n }
             else if n == 0 { fail Problem { msg: "--max-commit-files must be >= 1" } }
             else { a.limit = n }
@@ -115,7 +118,10 @@ pub fn summary(report: Map<str,std.json.Value>) -> str {
 pub struct Counts { pub files: u64 = 0, pub edges: u64 = 0, pub replaced: bool = false }
 
 priv fn occupied(a: Options) -> bool needs { std.sys.Fs } fails { Problem } {
-    let exists = !a.output.is_empty() && (std.sys.Fs.exists(a.output) ?? false)
+    let exists = !a.output.is_empty() && (try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a.output))?
+        true
+    } catch { std.sys.IoError { .. } => false })
     if exists && !a.force { fail Problem { msg: "${a.output} already exists: give --force to replace it, or write to another --out" } }
     exists
 }
@@ -126,7 +132,7 @@ priv fn run(a: Options, mut counts: Counts) needs { std.sys.Fs,std.sys.Clock,std
     let resolve: Vec<str> = ["rev-parse","--verify","--quiet","${a.rev}^{commit}"]
     let sha = try { git(repo,resolve)?.trim() } catch { _ => fail Problem { msg: "unknown rev: ${a.rev}" } }
     let rules = read_parts(a.parts)?
-    let tmp = try { std.r#test.TempDir.with_prefix("repo_facts-")? } catch { _ => fail Problem { msg: "cannot create temp directory", code: 1 } }
+    let tmp = try { std.r#test.TempDir.new_in(std.sys.Fs.resolve(std.sys.temp_dir())?, "repo_facts-")? } catch { _ => fail Problem { msg: "cannot create temp directory", code: 1 } }
     defer { std.r#test.TempDir.close_quiet(move tmp) }
     let facts = Map.new<str,std.json.Value>()
     put(mut facts,"rev_arg",a.rev)?
@@ -142,7 +148,7 @@ priv fn run(a: Options, mut counts: Counts) needs { std.sys.Fs,std.sys.Clock,std
     if !a.output.is_empty() {
         let err = Problem { msg: "cannot write --out: ${a.output}", code: 1 }
         let dir = parent(a.output)
-        let staging = try { std.r#test.TempDir.new_in(if dir.is_empty() { "." } else { dir.clone() },".facts-")? } catch { _ => fail err.clone() }
+        let staging = try { std.r#test.TempDir.new_in(std.sys.Fs.resolve(if dir.is_empty() { "." } else { dir.clone() })?, ".facts-")? } catch { _ => fail err.clone() }
         defer { std.r#test.TempDir.close_quiet(move staging) }
         let path = "${staging.path()}/facts"
         try { std.sys.Fs.write_durable(path,std.bytes.of_str(json).view_of(),.Stable)? } catch { _ => fail err.clone() }
@@ -166,12 +172,15 @@ pub fn main() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env
     let status = try {
         a = options(std.os.args())?
         if a.help {
-            // Let the installed parser wrap its own descriptions at the terminal width.
             let script = "${skills_dir()}/designing-the-smallest-version/scripts/repo_facts.py"
-            let help = if std.sys.Fs.exists(script) ?? false {
-                invoke("python3",["-IB",script,"--help"])?
-            } else { STANDALONE_HELP }
-            return if common.write_help(help) { 0u8 } else { 1u8 }
+            if !(std.sys.Fs.exists(script) ?? false) {
+                return if common.write_help(STANDALONE_HELP) { 0u8 } else { 1u8 }
+            }
+            let argv = Vec.new<std.bytes.Bytes>()
+            for arg in ["python3","-IB",script,"--help"] { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(arg))) }
+            let streams = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+            let exit = try { std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv),streams)? } catch { _ => fail Problem { msg: "cannot start python3", code: 1 } }
+            return match exit { .Code { code } => code, _ => 1u8 }
         }
         run(a,mut counts)?
         Problem { msg: "", code: 0 }

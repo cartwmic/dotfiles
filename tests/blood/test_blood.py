@@ -499,6 +499,36 @@ printf "LN=%s\\n" "$ln_out"
         self.assertFalse(dm_stamp.exists())
         self.assertTrue(ln_bin.is_file())
 
+    def test_only_changed_packages_and_dependents_need_new_binaries(self):
+        spec = importlib.util.spec_from_file_location("blood_cli", BLOOD_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        tree = self.tmp / "workspace"
+        for name in ("common", "components", "sqlite", "decision-measures", "design-matrix", "repo-facts", "lead-next"):
+            shutil.copytree(ROOT / "blood" / name, tree / "blood" / name, ignore=shutil.ignore_patterns(".blood"))
+        for name in ("workspace.blood", "package.lock"):
+            shutil.copyfile(ROOT / "blood" / name, tree / "blood" / name)
+        before = mod.expected_source_hashes(tree)
+        lock = tree / "blood/package.lock"
+        original_lock = lock.read_text()
+        lock.write_text(original_lock.replace("pkg/graph", "pkg/graph-v2"))
+        updated = mod.expected_source_hashes(tree)
+        self.assertEqual({k for k in before if before[k] != updated[k]}, {"repo-facts", "design-matrix"})
+        lock.write_text(original_lock)
+        for path, changed in (
+            ("workspace.blood", set()),
+            ("sqlite/shim.c", {"decision-measures"}),
+            ("common/process.blood", {"decision-measures", "design-matrix", "repo-facts"}),
+            ("lead-next/package.blood", {"lead-next"}),
+        ):
+            with self.subTest(path=path):
+                file = tree / "blood" / path
+                original = file.read_bytes()
+                file.write_bytes(original + b"\n")
+                after = mod.expected_source_hashes(tree)
+                file.write_bytes(original)
+                self.assertEqual({k for k in before if before[k] != after[k]}, changed)
+
     def test_prebuilt_delivery_ok_stale_failed_unsupported_retry_and_rollback(self):
         # End-to-end zero-mock prebuilt delivery via real scripts/ci-install-tool.sh and a local HTTP server.
         import http.server

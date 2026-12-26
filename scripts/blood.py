@@ -9,6 +9,7 @@ Subcommands:
                           prebuilt binaries from scripts/ci-tool-pins.txt after verifying src12
                           and --help, logging prebuilt-ok/stale/failed/unsupported and exiting 0.
   build [SOURCE_DIR]      Same as apply without installing the blood compiler.
+  stamps                  Print each command’s source hash and name for the launcher.
   check                   Ensure pinned blood (cached), require clang 16+, check/test/build
                           tests/blood/smoke and every blood/*/ package, and run the smoke binary.
   package OUT_DIR TAG     Build all blood/*/ entry packages (with -Wl,-z,nopack-relative-relocs via
@@ -161,26 +162,59 @@ def _blood_source_files(source_dir: Path) -> list[tuple[str, Path]]:
     return files
 
 
+def dependency_name(block: str) -> str:
+    match = re.search(r'\bname\s*:\s*"([^"]+)"', block)
+    if not match:
+        raise ValueError("missing dependency name in Blood manifest or lock")
+    return match[1]
+
+
+def package_inputs(pkg: Path) -> tuple[set[str], set[str]]:
+    pending = [pkg]
+    local: set[str] = set()
+    external: set[str] = set()
+    while pending:
+        current = pending.pop()
+        if current.name in local:
+            continue
+        local.add(current.name)
+        manifest = (current / "package.blood").read_text(encoding="utf-8")
+        manifest = STR_OR_COMMENT_RE.sub(lambda m: "" if m[0].startswith("//") else m[0], manifest)
+        for dep_text in re.split(r'\bDep\s*\{', manifest)[1:]:
+            if not re.search(r'\bsource\s*:\s*\.Path\b', dep_text):
+                external.add(dependency_name(dep_text))
+                continue
+            match = re.search(r'\bpath\s*:\s*"([^"]+)"', dep_text)
+            if not match:
+                raise ValueError(f"missing dependency path in {current}/package.blood")
+            path = match[1]
+            dep = (current / path).resolve()
+            if dep.parent != pkg.parent.resolve():
+                raise ValueError(f"expected a sibling Blood package: {path}")
+            pending.append(dep)
+    return local, external
+
+
 def expected_source_hashes(source_dir: Path, pkgs: list[Path] | None = None) -> dict[str, str]:
     pins_path = source_dir / "scripts/ci-tool-pins.txt"
     pins = ""
     if pins_path.is_file():
-        for line in pins_path.read_text(encoding="utf-8").split("\n"):
+        for line in pins_path.read_text(encoding="utf-8").splitlines():
             if line.startswith("blood "):
                 pins += f"pin:{line}\n"
-    all_files = _blood_source_files(source_dir)
-    entry_pkgs = pkgs if pkgs is not None else [p for p in find_packages(source_dir) if has_entry(p)]
-    entry_prefixes = tuple(f"blood/{pkg.name}/" for pkg in entry_pkgs)
-    shared = "".join(
-        f"{rel}:{sha256_file(p)}\n"
-        for rel, p in all_files
-        if not any(rel.startswith(prefix) for prefix in entry_prefixes)
-    )
-    out: dict[str, str] = {}
-    for pkg in entry_pkgs:
-        prefix = f"blood/{pkg.name}/"
-        pkg_lines = "".join(f"{rel}:{sha256_file(p)}\n" for rel, p in all_files if rel.startswith(prefix))
-        out[pkg.name] = hashlib.sha256((pins + shared + pkg_lines).encode("utf-8")).hexdigest()
+    lock = source_dir / "blood/package.lock"
+    locked = {}
+    if lock.is_file():
+        for block in re.findall(r'LockedDep\s*\{[^}]*\}', lock.read_text(encoding="utf-8")):
+            locked[dependency_name(block)] = block
+    files = [(rel, sha256_file(p)) for rel, p in _blood_source_files(source_dir)]
+    entries = pkgs if pkgs is not None else [p for p in find_packages(source_dir) if has_entry(p)]
+    out = {}
+    for pkg in entries:
+        local, external = package_inputs(pkg)
+        inputs = pins + "".join(f"lock:{locked[name]}\n" for name in sorted(external))
+        inputs += "".join(f"{rel}:{sha}\n" for rel, sha in files if rel.split("/")[1] in local)
+        out[pkg.name] = hashlib.sha256(inputs.encode("utf-8")).hexdigest()
     return out
 
 
@@ -860,8 +894,12 @@ def cmd_check() -> int:
 
 
 def main(argv: list[str]) -> int:
+    if argv == ["stamps"]:
+        for name, stamp in expected_source_hashes(REPO).items():
+            print(stamp, name)
+        return 0
     if not argv or argv[0] not in ("apply", "build", "check", "package"):
-        print("usage: blood.py apply [SOURCE_DIR] | build [SOURCE_DIR] | check | package OUT_DIR TAG [SOURCE_DIR]", file=sys.stderr)
+        print("usage: blood.py apply [SOURCE_DIR] | build [SOURCE_DIR] | check | stamps | package OUT_DIR TAG [SOURCE_DIR]", file=sys.stderr)
         return 2
     if argv[0] == "check":
         return cmd_check()

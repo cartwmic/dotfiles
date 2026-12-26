@@ -149,7 +149,10 @@ pub fn glob(pattern: str) -> regex.Matcher fails { Problem } {
 pub fn read_parts(path: str) -> Vec<Rule> needs { std.sys.Fs } fails { Problem } {
     let rules: Vec<Rule> = []
     if path.is_empty() { return rules }
-    let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail Problem { msg: "cannot read --parts: $path" } }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail Problem { msg: "invalid UTF-8 in --parts: $path", code: 1 }
+        std.sys.IoError { .. } => fail Problem { msg: "cannot read --parts: $path" }
+    }
     let n = 0u64
     for line in text.lines() {
         n += 1

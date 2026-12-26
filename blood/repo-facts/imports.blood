@@ -14,7 +14,8 @@ pub fn external(mut result: Imports,p: str,testing: bool,pkg: str) {
 }
 
 pub fn resolve_ts(t: Tree,path: str,spec: str) -> str {
-    let target = std.path.normalize(std.path.join(parent(path),spec))
+    let joined = std.path.join(parent(path),spec)
+    let target = if joined == "." { "" } else { std.path.normalize(joined) }
     if t.files.contains(target) { return target }
     if one_of(ext(target),[".js",".jsx",".mjs",".cjs"]) {
         for suffix in [".ts",".tsx"] {
