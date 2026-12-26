@@ -13,7 +13,7 @@ If the harness can start subagents, use them to work in parallel. Pick each
 {{ end }}
 - **Only you write in the climb tree.** `try` resets it, so a helper that
   edits it loses its work. A helper may read, or draft a fix in its own
-  worktree and return a patch. You apply the patch and run `try`.
+  worktree and return a commit for `batch` or a patch for `try`.
 - **Run them in the background** while a check runs or setup installs. Don't
   wait on a helper when you have other work.
 - **Brief them tight:** the goal, the files, and the answer shape, like
@@ -35,3 +35,35 @@ Good moments for helpers:
 - **Before the report:** reviewer helpers review the whole branch diff, for
   example one for correctness and one for what the change could break (see
   "Keep everything working").
+
+## Several ideas at once
+
+Use one repository with relative checks. Use single steps with `try` for a
+holdout or a locked path with no tracked files or any ignored files. Each check
+must work in a fresh checkout and have its own outputs. Use `try` for linked
+repositories, shared mutable resources, or edits to the same lines.
+
+Start from the clean best commit. Give each helper its own worktree and a
+different edit. A delegated task with worktree isolation already has a copy.
+Otherwise, for example:
+
+```sh
+git worktree add -b parser ../parser HEAD
+git worktree add -b cache ../cache HEAD
+# Commit one idea in each copy, then in the original climb checkout
+python3 "$CLIMB" batch parser cache
+python3 "$CLIMB" status
+```
+
+Each branch must have one commit on the same best. The script tests fresh
+copies of those commits with the climb's locked checks and guards. It runs
+all at once unless you set `--jobs N` to match available capacity. Watch
+`status` from another terminal. The log shows each result as it arrives.
+A refused idea stays out of the combination while the others finish.
+
+The script combines winning changes in argument order in a temporary copy.
+A conflict stops the batch. Separate the edits and retry. The combination
+counts as one step. A soft limit applies when starting the batch. A strict
+time limit also stops queued checks and the combined check.
+Review the combined diff and remove the helpers' worktrees
+when finished. No experiment needs its own pull request.
