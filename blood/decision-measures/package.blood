@@ -4,5 +4,6 @@ Package {
     version: "0.1.0"
     src: "."
     entry: "dm.main"
-    deps: [Dep { name: "sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true }]
+    deps: [Dep { name: "common", source: .Path { path: "../common" }, caps: [.Env, .Fs, .Process, .Stdio] }
+        Dep { name: "sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true }]
 }
