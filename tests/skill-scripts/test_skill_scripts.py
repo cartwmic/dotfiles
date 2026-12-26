@@ -7,6 +7,7 @@ imports a sibling must not leave a __pycache__ there.
     python3 -m unittest discover -s tests/skill-scripts
 """
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import subprocess
@@ -57,11 +58,21 @@ class NoBytecodeInDeployedSkills(unittest.TestCase):
     def test_a_script_that_imports_a_sibling_writes_no_pycache_when_run_plainly(self):
         importers = [p for p in scripts() if sibling_imports(p)]
         env = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "PYTHONPATH")}
-        with tempfile.TemporaryDirectory() as shared:   # the skills tree is copied once; each run's bytecode is looked for and removed before the next script runs
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            runs = [workers.submit(self.check_scripts, importers[i::2], env) for i in range(2)]
+            for run in runs:
+                for script, stray in run.result():
+                    with self.subTest(script=str(script.relative_to(SKILLS))):
+                        self.assertEqual(stray, [], "running %s left bytecode behind" % script.name)
+
+    @staticmethod
+    def check_scripts(batch, env):
+        results = []
+        with tempfile.TemporaryDirectory() as shared:
             skills = Path(shared) / "skills"
             shutil.copytree(SKILLS, skills, ignore=shutil.ignore_patterns("__pycache__"))
-            for script in importers:
-                with self.subTest(script=str(script.relative_to(SKILLS))), tempfile.TemporaryDirectory() as tmp:
+            for script in batch:
+                with tempfile.TemporaryDirectory() as tmp:
                     home = Path(tmp) / "home"
                     work = Path(tmp) / "work"
                     home.mkdir()
@@ -74,7 +85,8 @@ class NoBytecodeInDeployedSkills(unittest.TestCase):
                     stray = [str(p.relative_to(Path(p).anchor)) for p in folders]
                     for folder in folders:
                         shutil.rmtree(folder, ignore_errors=True)   # so the next script's check sees only its own
-                    self.assertEqual(stray, [], "running %s left bytecode behind" % script.name)
+                    results.append((script, stray))
+        return results
 
 
 if __name__ == "__main__":
