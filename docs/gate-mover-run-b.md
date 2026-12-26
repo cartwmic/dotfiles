@@ -28,7 +28,7 @@ Numbers that change course:
 - `gate-park-error` that is not a T3 outage;
 - `dup-refused` rows, read for their cause: a refused duplicate costs the owner nothing, but repeated ones mean a lead is redoing work.
 
-A duplicate card or a missed gate is something the owner sees or waits on, so one is enough. No age limit for a gate without a recommendation: no gate in the measures (15 `gate-measures` rows, largest missed age 0 h) has made the owner wait.
+A duplicate card or a missed gate is something the owner sees or waits on, so one is enough. No age limit for a gate without a recommendation: the records give no basis for one.
 
 Way back: `git revert` of this change's one merge commit. A watchdog restart picks up the revert; no switch to flip. Each part is on when this merges.
 
