@@ -61,7 +61,8 @@ class ClaudeEnvTest(unittest.TestCase):
                 r = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 stored = json.loads((home / ".claude.json").read_text())["mcpServers"]["browse"]
-                self.assertEqual((stored["command"], stored["args"]), ("/home/test/.local/share/mise/shims/browse", ["mcp"]))
+                want_cmd = "/home/test/.local/bin/browse" if (profile == "personal" and os_name == "linux") else "/home/test/.local/share/mise/shims/browse"
+                self.assertEqual((stored["command"], stored["args"]), (want_cmd, ["mcp"]))
                 self.assertEqual(stored.get("env", {}), {})   # no env, no token: nothing secret in the entry
 
 
