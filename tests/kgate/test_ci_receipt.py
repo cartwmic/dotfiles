@@ -69,6 +69,44 @@ class Decision(unittest.TestCase):
             with self.subTest(why):
                 self.assertIsNone(K.ci_receipt(*args))
 
+    def test_suite_paths_are_words_even_after_opening_one_shell(self):
+        for cmd in ("scripts/ci-linux.sh", "bash ./scripts/ci-linux.sh", "env CI_PAR_JOBS=4 scripts/ci-linux.sh",
+                    "sh -c '(scripts/ci-linux.sh)'", "sh -c 'true && scripts/ci-linux.sh; echo done'", "bash -ec 'sh scripts/ci-linux.sh'",
+                    "env CI_PAR_JOBS=4 sh -c 'scripts/ci-linux.sh || exit 1'",
+                    "python3 tests/heavy-gate/test_case.py", "wc -l scripts/ci-linux.sh"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(K.ci_receipt(True, cmd, TABLE, [GREEN], SHA), GREEN)
+
+    def test_shell_options_and_relative_suite_names(self):
+        for flags in ("bash -o pipefail -c", "bash -euo pipefail -c", "sh -eu -c", "sh -ce"):
+            cmd = flags + " 'scripts/ci-linux.sh | tee /out/ci.log'"
+            self.assertTrue(K.suite_matches(TABLE, cmd), cmd)
+        for cmd in ("scripts/ci-linux.sh", "./scripts/ci-linux.sh"):
+            self.assertTrue(K.suite_matches({"suites": ["./scripts/ci-linux.sh"]}, cmd))
+
+    def test_shell_input_and_comments_are_not_suite_arguments(self):
+        for body in ("python3 - <<EOF\nname = 'scripts/ci-linux.sh'\nEOF",
+                     "python3 - <<'PY'\nprint(open('scripts/ci-linux.sh').read())\nPY",
+                     """python3 -c 'print(open("scripts/ci-linux.sh").read())' # don't run the suite"""):
+            self.assertFalse(K.suite_matches(TABLE, K.shlex.join(["sh", "-c", body])), body)
+            self.assertTrue(K.suite_matches(TABLE, K.shlex.join(["sh", "-c", body + "\nscripts/ci-linux.sh"])))
+
+    def test_embedded_text_and_similar_names_do_not_count(self):
+        for source in ("tc.ci_commands((R/'scripts/ci-linux.sh').read_text())",
+                       "print(open('./scripts/ci-linux.sh').read())",
+                       "subprocess.run(['sh', 'scripts/ci-linux.sh'])"):
+            cmd = K.shlex.join(["python3", "-c", source])
+            for invocation in (cmd, K.shlex.join(["sh", "-c", cmd])):
+                self.assertIsNone(K.ci_receipt(True, invocation, TABLE, [GREEN], SHA))
+            self.assertTrue(K.suite_matches(TABLE, K.shlex.join(["sh", "-c", cmd + " && scripts/ci-linux.sh"])))
+        for cmd in ("cat scripts/ci-linux.sh.bak", "python3 tests/heavy-gate-extra/test.py"):
+            self.assertFalse(K.suite_matches(TABLE, cmd))
+
+    def test_configured_discovery_command_matches_whole_words(self):
+        table = {"suites": ["discover -s tests/heavy-gate"]}
+        self.assertTrue(K.suite_matches(table, SUITE_CMD))
+        self.assertFalse(K.suite_matches(table, "python3 -c 'print(\"discover -s tests/heavy-gate\")'"))
+
     def test_suite_is_matched_in_the_joined_command(self):
         cmd = K.shlex.join(["sh", "-c", "bash scripts/ci-linux.sh"])
         self.assertTrue(K.suite_matches(TABLE, cmd))
@@ -122,11 +160,12 @@ class Black(unittest.TestCase):
                "OP_SERVICE_ACCOUNT_TOKEN": TK.FAKE_TOKEN, "FAKE_TOKEN": TK.FAKE_TOKEN, "FAKE_GH_RUNS": json.dumps(runs or [])}
         if gh_fail:
             env["FAKE_GH_FAIL"] = gh_fail
+        argv = ["sh", "-c", cmd] if isinstance(cmd, str) else cmd
         if self._testMethodName in self.REAL_START:
-            return subprocess.run([sys.executable, str(TK.SCRIPT), "--", "sh", "-c", cmd], cwd=self.repo, env=env,
+            return subprocess.run([sys.executable, str(TK.SCRIPT), "--", *argv], cwd=self.repo, env=env,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
         clock = inproc.Clock()
-        return inproc.run_client(TK.SCRIPT, None, ["--", "sh", "-c", cmd], self.repo, env, [inproc.FakeSsh(TK.FAKE_SSH, clock, TK.SCRIPT)], clock)
+        return inproc.run_client(TK.SCRIPT, None, ["--", *argv], self.repo, env, [inproc.FakeSsh(TK.FAKE_SSH, clock, TK.SCRIPT)], clock)
 
     # One test starts the script as a process; the others call its main in this process, with the fake ssh run here too (tests/kgate/inproc.py).
     REAL_START = {"test_a_failed_run_runs"}
@@ -143,12 +182,30 @@ class Black(unittest.TestCase):
         self.assertIn("ran-the-suite", done.stdout)
         self.assertTrue(self.lines("calls.jsonl"))
 
-    @pruned
+    def test_python_can_read_the_suite_on_a_clean_green_commit(self):
+        script = self.repo / "scripts/ci-linux.sh"
+        script.parent.mkdir()
+        script.write_text("echo suite-marker\n")
+        TK.git(self.repo, "add", "-A")
+        TK.git(self.repo, "commit", "-q", "-m", "add suite")
+        done = self.kgate(["python3", "-c", "import pathlib; print(pathlib.Path('./scripts/ci-linux.sh').read_text())"], self.GREEN_RUNS)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("echo suite-marker", done.stdout)
+        self.assertTrue(self.lines("calls.jsonl"))
+
+    def test_direct_suite_stops_before_contacting_the_cluster(self):
+        done = self.kgate(["scripts/ci-linux.sh"], self.GREEN_RUNS)
+        self.assertEqual(done.returncode, 69, done.stdout)
+        self.assertIn("Stop and tell your lead", done.stdout)
+        self.assertEqual(self.lines("calls.jsonl"), [])
+
     def test_green_run_on_a_clean_tree_refuses_before_any_ssh_call(self):
         done = self.kgate(self.SUITE, self.GREEN_RUNS)
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertIn("GitHub CI already ran this suite green on %s (https://github.com/o/r/actions/runs/7): GitHub's run is the receipt (playbook 83fbe006)" % self.head[:12], done.stdout)
         self.assertIn("exit 69, CMD was not run on this Mac", done.stdout)
+        self.assertIn("Stop and tell your lead", done.stdout)
+        self.assertIn("run-and-wake -- kgate -- python3 bench.py", done.stdout)
         self.assertNotIn("ran-the-suite", done.stdout)
         self.assertEqual(self.lines("calls.jsonl"), [])          # not even the reachability probe
         call = self.lines("gh-calls.jsonl")[0]
