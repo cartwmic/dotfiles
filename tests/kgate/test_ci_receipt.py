@@ -71,11 +71,25 @@ class Decision(unittest.TestCase):
 
     def test_suite_paths_are_words_even_after_opening_one_shell(self):
         for cmd in ("scripts/ci-linux.sh", "bash ./scripts/ci-linux.sh", "env CI_PAR_JOBS=4 scripts/ci-linux.sh",
-                    "sh -c 'true && scripts/ci-linux.sh; echo done'", "bash -ec 'sh scripts/ci-linux.sh'",
+                    "sh -c '(scripts/ci-linux.sh)'", "sh -c 'true && scripts/ci-linux.sh; echo done'", "bash -ec 'sh scripts/ci-linux.sh'",
                     "env CI_PAR_JOBS=4 sh -c 'scripts/ci-linux.sh || exit 1'",
                     "python3 tests/heavy-gate/test_case.py", "wc -l scripts/ci-linux.sh"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(K.ci_receipt(True, cmd, TABLE, [GREEN], SHA), GREEN)
+
+    def test_shell_options_and_relative_suite_names(self):
+        for flags in ("bash -o pipefail -c", "bash -euo pipefail -c", "sh -eu -c", "sh -ce"):
+            cmd = flags + " 'scripts/ci-linux.sh | tee /out/ci.log'"
+            self.assertTrue(K.suite_matches(TABLE, cmd), cmd)
+        for cmd in ("scripts/ci-linux.sh", "./scripts/ci-linux.sh"):
+            self.assertTrue(K.suite_matches({"suites": ["./scripts/ci-linux.sh"]}, cmd))
+
+    def test_shell_input_and_comments_are_not_suite_arguments(self):
+        for body in ("python3 - <<EOF\nname = 'scripts/ci-linux.sh'\nEOF",
+                     "python3 - <<'PY'\nprint(open('scripts/ci-linux.sh').read())\nPY",
+                     """python3 -c 'print(open("scripts/ci-linux.sh").read())' # don't run the suite"""):
+            self.assertFalse(K.suite_matches(TABLE, K.shlex.join(["sh", "-c", body])), body)
+            self.assertTrue(K.suite_matches(TABLE, K.shlex.join(["sh", "-c", body + "\nscripts/ci-linux.sh"])))
 
     def test_embedded_text_and_similar_names_do_not_count(self):
         for source in ("tc.ci_commands((R/'scripts/ci-linux.sh').read_text())",
@@ -178,6 +192,12 @@ class Black(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("echo suite-marker", done.stdout)
         self.assertTrue(self.lines("calls.jsonl"))
+
+    def test_direct_suite_stops_before_contacting_the_cluster(self):
+        done = self.kgate(["scripts/ci-linux.sh"], self.GREEN_RUNS)
+        self.assertEqual(done.returncode, 69, done.stdout)
+        self.assertIn("Stop and tell your lead", done.stdout)
+        self.assertEqual(self.lines("calls.jsonl"), [])
 
     def test_green_run_on_a_clean_tree_refuses_before_any_ssh_call(self):
         done = self.kgate(self.SUITE, self.GREEN_RUNS)
