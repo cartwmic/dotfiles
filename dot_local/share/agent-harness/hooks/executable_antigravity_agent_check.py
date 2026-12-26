@@ -6,8 +6,8 @@ agy sends one JSON object on stdin when the agent is about to stop (observed on 
 "transcriptPath": ".../transcript_full.jsonl", "lastUserInput": "...", "cwd": "...", ...}. There is NO field with the reply text: it is the last
 `source: MODEL, type: PLANNER_RESPONSE` step of the transcript file, which is already written when the hook runs. Only a normal finish
 (terminationReason NO_TOOL_CALL) is checked; an error, a cancel or a limit is left alone.
-A reply that follows our own "keep going" must not be refused again (one refusal per turn, as in the other harnesses): it is sent to agent-check with
-`stop_hook_active: true`, which logs pass-retry. agy documents `continuationActive` for that, but on agy 1.5 it stayed false on every continued stop
+A reply that follows our own "keep going" is sent to agent-check with `stop_hook_active: true`, so System One rules log pass-retry and
+empty-promise verifies follow-through once before bounding retries. agy documents `continuationActive` for that, but on agy 1.5 it stayed false on every continued stop
 (observed: three Stop payloads of one turn read executionNum 0, 1, 2 and continuationActive false, false, false), so `executionNum > 0` counts too.
 Answer, always one JSON object on stdout and exit 0:
   agent-check refused (exit 2)   {"decision": "continue", "reason": <agent-check's message>}
@@ -72,7 +72,7 @@ def decide(raw):
     if not text:
         return {}
     session = data.get("conversationId") if isinstance(data.get("conversationId"), str) else ""
-    payload = {"hook_event_name": "Stop", "session_id": session, "last_assistant_message": text, "stop_hook_active": continuing(data)}
+    payload = {"hook_event_name": "Stop", "session_id": session, "last_assistant_message": text, "stop_hook_active": continuing(data), "transcript_path": path}
     stdin = json.dumps(payload)
     result = subprocess.run([agent_check_bin(), "stop"], input=stdin, capture_output=True, text=True, timeout=TIMEOUT)
     if result.returncode == 2 and result.stderr.strip():
