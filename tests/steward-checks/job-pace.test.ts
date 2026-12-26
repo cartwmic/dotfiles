@@ -1,4 +1,4 @@
-import { firstInput, repeatShare } from "../../dot_local/share/steward-checks/job-records.ts";
+import { firstInput, repeatShare, reviewCost } from "../../dot_local/share/steward-checks/job-records.ts";
 import { announce, jobLog, rotation, eligibleModels, refused } from "../../dot_local/share/steward-checks/job-dispatch.ts";
 import { mkdirSync, writeFileSync, utimesSync } from "node:fs";
 import { readFileSync, mkdtempSync, rmSync, openSync, closeSync } from "node:fs";
@@ -412,7 +412,6 @@ it("recognizes the same work and review through a login shell", () => {
   const commands = ["git status", "change review 42", "/usr/bin/zsh -lc 'git status'", "/bin/bash -lc 'nice -n 15 change review 42'"];
   const repeated = repeatShare(commands.map((cmd, i) => ({ cmd, updated_at: time(i-2) })), time(0));
   assert.equal(repeated.work, 1);
-  assert.equal(repeated.reviews, 1);
   assert.equal(repeated.fraction, 1);
 });
 
@@ -424,7 +423,7 @@ it("a cheap redo is not useful work spared, and a flat meter cannot settle it", 
   const redo = assessHandoff(move, { ...src, price: 10 * src.price }, after, hour / 8, 0, 1)!;
   assert.equal(redo.saved, 0);
   assert.ok(redo.stopped);
-  assert.match(assessHandoff(move, src, after, hour / 8, 0, 0, 1)!.stopped!, /repeated review/);
+  assert.ok(assessHandoff(move, src, after, hour / 8, 0, 0, 1)!.stopped);
   assert.equal(assessHandoff(move, src, { ...after, reflectedAt: now-hour }, hour / 8, 10, 0), undefined);
 });
 
@@ -459,4 +458,90 @@ it("uses the earliest receiving request in the same Google conversation after th
 
 it("recognizes a definite background job refusal", () => {
   assert.ok(refused({code:1, timedOut:false, stderr:"The current session is still running background agents or commands."}));
+});
+
+it("compares the actual shell argument including escaped and adjacent quotes", () => {
+  const plain = "echo 'x' \"$HOME\" " + String.fromCharCode(96) + "pwd" + String.fromCharCode(96) + " a\\b";
+  const wrapped = '/usr/bin/zsh -lc "' + plain.replace(/["$\\\x60]/g, c => "\\" + c) + '"';
+  const mixed = "/bin/bash -lc 'echo '" + "\"'x'\"" + "' end'";
+  const commands = [plain, "echo 'x' end", wrapped, mixed];
+  const counts = repeatShare(commands.map((cmd, i) => ({cmd, updated_at: time(i-2)})), time(0));
+  assert.equal(counts.work, 2);
+});
+
+it("extra wake-ups cannot make the same history cheaper than the remaining job", () => {
+  const many = Array.from({length:40}, (_,i) => ({
+    ...lead("almost"), history:500, start:now-(40-i)*174000, end:now-(39-i)*174000,
+  }));
+  const src = forecast({...row, driver:"claudeAgent", perHour:6}, [done,...many], history, now);
+  const dest = forecast(row, many.map(t => ({...t,id:"done",history:10000,finished:true})), history, now);
+  assert.equal(nextMove([src,dest]), undefined);
+  const tiny = many.map(t => ({...t,history:1}));
+  assert.equal(nextMove([forecast({...row,driver:"claudeAgent",perHour:6},[done,...tiny],history,now),dest]), undefined);
+  const early = forecast({...row,driver:"claudeAgent",perHour:6}, [done,{...lead("early"),history:9900}],history,now);
+  assert.equal(nextMove([early,dest]), undefined);
+});
+
+it("keeps the limiting window and accounts for work spanning a reset", () => {
+  const src = forecast({...row,driver:"claudeAgent",perHour:6}, [done,lead("moving")],history,now);
+  const dest = forecast(row,[done],history,now);
+  const choice = nextMove([{...src,moveRate:0.1},{...dest,rate:0.2,moveRate:0.2}]);
+  assert.ok(choice);
+  const move = {...choice, at:time(-0.2), reload:0.8};
+  const after = forecast(row,[done,{...lead("moving"),finished:true}],history,now);
+  const assess = () => assessHandoff(move,{...src,price:2/hour,rate:0.6},{...after,rate:0.2},hour,move.history,0)!;
+  assert.equal(assess().stopped, undefined);
+  after.jobs.get("moving")!.partial = true;
+  assert.equal(assess().stopped, undefined);
+});
+
+it("does not credit a repeated test because unrelated status checks were common", () => {
+  const rows = ["status", "status", "test", "test"].map((cmd, i) => ({cmd, updated_at: time(i-3)}));
+  assert.equal(repeatShare(rows, time(0)).fraction, 1);
+});
+
+it("omits reload samples predating the history or split across providers", () => {
+  const source = forecast({...row,driver:"claudeAgent",perHour:6},[done,lead("moving")],history,now);
+  for (const invalid of [{priorMs:1000},{created:now-3*hour}]) {
+    const dest = forecast(row,[{...done,...invalid}],history,now);
+    fillEstimates([source,dest]);
+    assert.equal(nextMove([source,dest]), undefined);
+  }
+});
+
+it("accounts for reserved work before deciding whether the source needs relief", () => {
+  const src = forecast({...row,driver:"claudeAgent",sessionLeft:5,sessionResetsAt:time(1),perHour:0.5},
+    [done,lead("moving"),{...lead("working"),end:null}],history,now);
+  assert.ok(nextMove([src,forecast(row,[done],history,now)]));
+});
+
+it("does not borrow input usage from the next receiving turn", async () => {
+  const home = mkdtempSync(join(tmpdir(), "events-"));
+  const db = {prepare:()=>({get:()=>({driver:"codex"})})} as unknown as Parameters<typeof firstInput>[1];
+  try {
+    const dir = join(home,".t3/userdata/logs/provider");
+    mkdirSync(dir,{recursive:true});
+    const event = {payload:{params:{tokenUsage:{last:{inputTokens:10,cachedInputTokens:9}}}}};
+    writeFileSync(join(dir,"events.lead.log"),"["+time(1)+"] "+JSON.stringify({event}));
+    assert.equal(await firstInput(home,db,"lead",now,now+1),undefined);
+    assert.equal(await firstInput(home,db,"lead",now,now+2*hour),undefined);
+    writeFileSync(join(dir,"events.lead.log.1"),"["+time(0)+"] {}");
+    assert.equal(await firstInput(home,db,"lead",now,now+1),undefined);
+    assert.deepEqual(await firstInput(home,db,"lead",now,now+2*hour),{uncached:1,cached:9});
+  } finally {
+    rmSync(home,{recursive:true,force:true});
+  }
+});
+
+it("prices each repeated reviewer on the linked revision, including two runs after a switch", () => {
+  const target = "test/repo#2";
+  const jobs = ["first", "fixed", "fixed"].map((revision, i) => ({
+    ...done, id:String(i), kind:"other" as const, start:now-(3-i)*hour/2, end:now-(2-i)*hour/2,
+    review:{target,revision,seat:"reviewer"},
+  }));
+  const a = forecast(row,jobs,history,now);
+  const result = reviewCost([a],new Set([target]),now-hour);
+  assert.equal(result?.reviews, 1);
+  assert.equal(result?.reviewHours, a.jobs.get("2")!.points / a.moveRate);
+  assert.equal(reviewCost([a],new Set(["other/repo#2"]),now-hour)?.reviews, 0);
 });

@@ -1,6 +1,6 @@
 // One read-only connection. Only times and counts leave the local database.
 import { DatabaseSync } from "node:sqlite";
-import type { Turn } from "./job-pace.ts";
+import type { Forecast, Turn } from "./job-pace.ts";
 import { pool } from "./job-pace.ts";
 
 export function recentTurns(db: DatabaseSync, since: number, starts = new Map<string, string>()) {
@@ -13,7 +13,8 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
     EXISTS (SELECT 1 FROM json_each(t.payload_json,'$.pullRequests') pr
       WHERE coalesce(json_extract(pr.value,'$.snapshot.state'),'open') NOT IN ('closed','merged')) AS prs,
     json_extract(p.payload_json,'$.contextUsage.usedTokens') AS tokens,
-    (SELECT substr(json_extract(m.payload_json,'$.text'),1,256) FROM orchestration_v2_projection_messages m
+    (SELECT substr(json_extract(m.payload_json,'$.text'),1,
+      CASE WHEN json_extract(m.payload_json,'$.text') LIKE 'Seat: Reviewer %' THEN 8192 ELSE 256 END) FROM orchestration_v2_projection_messages m
      WHERE m.thread_id=t.thread_id AND m.role='user' ORDER BY m.created_at LIMIT 1) AS brief
     FROM orchestration_v2_projection_threads t LEFT JOIN orchestration_v2_projection_provider_threads p
     ON p.provider_thread_id=t.active_provider_thread_id WHERE t.thread_id=?`);
@@ -40,6 +41,7 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
     if (first) metadata.set(id, meta.get(id));
     const m = metadata.get(id);
     const brief = String(m?.brief).replace(/^Act as the test sub-agent for this task\.\n\n/, "");
+    const review = brief.match(/^Seat: Reviewer ([^\n]+)\n.*?Read-only independent review of (\S+#\d+) at ([a-f0-9]{40})\./s);
     const lead = !m?.parent && (starts.get(id) === "lead" || (m?.author === "agent" && /^Seat: Lead\b/i.test(brief)));
     const player = starts.get(id) === "player" || (m?.author === "agent" && /^Seat: (?:Test |Fresh )?Player\b/i.test(brief));
     const finished = !!(m?.settled || m?.archived_at || m?.deleted_at || (player && row.completed_at));
@@ -53,7 +55,8 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
       start: Date.parse(String(row.started)),
       end: row.completed_at ? Date.parse(String(row.completed_at)) : null,
       finished,
-      history: Number(m?.tokens) || null,
+      review: review ? {seat:review[1]!, target:review[2]!, revision:review[3]!} : undefined,
+      history: pool(String(m?.driver), String(m?.model)) === key ? Number(m?.tokens) || null : null,
       movable: lead && !finished && !m?.prs && row.status === "completed" &&
         !/hard-build/i.test(brief) && pool(String(m?.driver), String(m?.model)) === key,
     });
@@ -83,22 +86,39 @@ export function repeats(db: DatabaseSync, id: string, moved: string) {
   return repeatShare(rows.iterate(id), moved);
 }
 
+// Decode the single argument recorded by a login shell. Adjacent quoted
+// segments form one word. Do not evaluate substitutions or run the command.
+function commandText(text: string) {
+  const wrapped = text.match(/^(?:\/[^ ]*\/)?(?:zsh|bash|sh) -[lc]*c (.*)$/s);
+  if (!wrapped) return text;
+  const arg = wrapped[1]!;
+  let quote = "", result = "";
+  for (let i = 0; i < arg.length; i++) {
+    const c = arg[i]!;
+    if (c === quote) quote = "";
+    else if (!quote && (c === "'" || c === '"')) quote = c;
+    else if (c === "\\" && quote !== "'" && i + 1 < arg.length) {
+      const next = arg[++i]!;
+      if (quote && !/["$\\\x60\n]/.test(next)) result += "\\";
+      if (next !== "\n") result += next;
+    } else result += c;
+  }
+  return quote ? arg : result;
+}
+
 export function repeatShare(rows: Iterable<{ cmd?: unknown; updated_at?: unknown }>, moved: string) {
   const before = new Set<string>();
   let work = 0,
-    reviews = 0,
     commands = 0,
     previous = 0,
     duplicates = 0;
   for (const row of rows) {
     if (!row.cmd) continue;
-    // Providers record either the command or the login shell invocation.
-    // Strip the transport only. Never execute or expand the recorded input.
-    const text = String(row.cmd).trim();
-    const shell = text.match(/^(?:\/[^ ]*\/)?(?:zsh|bash|sh) -[lc]*c (.*)$/s);
-    const body = (shell?.[1] ?? text).replace(/^(['"])(.*)\1$/s, "$2").replaceAll("'\\''", "'");
+    const body = commandText(String(row.cmd).trim()).trim();
     const review = body.match(/(?:^|\s|[;&|])(?:\S*\/)?change\s+review\s+(\d+)\b/);
-    const cmd = review ? "change review " + review[1] : body;
+    // Reviewer work is metered on the separate reviewer threads.
+    if (review) continue;
+    const cmd = body;
     if (String(row.updated_at) < moved) {
       previous++;
       if (before.has(cmd)) duplicates++;
@@ -106,13 +126,38 @@ export function repeatShare(rows: Iterable<{ cmd?: unknown; updated_at?: unknown
     } else {
       commands++;
       if (!before.has(cmd)) continue;
-      if (review) reviews++;
-      else work++;
+      work++;
     }
   }
   // The same lead's normal repeats before it changed accounts are the control.
   const baseline = previous ? duplicates / previous : 0;
-  return { work, reviews, baseline, fraction: commands ? Math.max(0, (work + reviews) / commands - baseline) : 0 };
+  return { work, baseline, fraction: commands && work === commands ? 1 : commands ? Math.max(0, work / commands - baseline) : 0 };
+}
+
+// A review of a new revision is new work. Count a second execution
+// of the same reviewer on the same linked revision, even after the move.
+export function reviewCost(accounts: Forecast[], targets: Set<string>, since: number) {
+  const seen = new Set<string>();
+  let reviews = 0, reviewHours = 0;
+  const jobs = accounts.flatMap(a => [...a.jobs.values()].filter(j => j.turn.review).map(j => ({a,j})));
+  for (const {a,j} of jobs.sort((x,y) => x.j.first - y.j.first)) {
+    const { target, revision, seat } = j.turn.review!;
+    if (!targets.has(target)) continue;
+    const key = [target, revision, seat].join(" ");
+    if (seen.has(key) && j.first >= since) {
+      if (!j.turn.end || a.reflectedAt < j.turn.end || !j.points) return;
+      reviews++;
+      reviewHours += j.points / a.moveRate;
+    }
+    seen.add(key);
+  }
+  return { reviews, reviewHours };
+}
+
+export function linkedChanges(db: DatabaseSync, id: string) {
+  const rows = db.prepare(`SELECT json_extract(p.value,'$.repository') || '#' || json_extract(p.value,'$.number') AS target
+    FROM orchestration_v2_projection_threads t, json_each(t.payload_json,'$.pullRequests') p WHERE t.thread_id=?`);
+  return new Set(rows.all(id).map(row => String(row.target)));
 }
 
 // The first request after a switch is the one that pays for reloading history.
@@ -155,17 +200,19 @@ export async function firstInput(home: string, db: DatabaseSync, id: string, sin
         earliest = at;
         sample = { uncached: Number(row[2]), cached: Number(row[3]) };
       }
-      if (end >= 0) return sample;
+      if (end >= 0) return sample ?? (through ? "pending" as const : undefined);
       tail = text.slice(-256);
     }
-    return;
+    return "pending" as const;
   }
   const base = root + "logs/provider/events." + id.replace(/[^a-z0-9._-]/gi, "-") + ".log";
   const files = [base];
   for (let n = 1; existsSync(base + "." + n); n++) files.unshift(base + "." + n);
+  let covered = false;
   for (const file of files) {
     if (!existsSync(file)) continue;
     const sample = await readUsage(file);
+    if (!covered) return;
     if (sample) return sample;
   }
 
@@ -173,7 +220,15 @@ export async function firstInput(home: string, db: DatabaseSync, id: string, sin
     const input = createReadStream(file);
     try {
       for await (const line of createInterface({ input })) {
-        if (!(Date.parse(line.slice(1, 25)) >= since) || !line.includes("okens")) continue;
+        const at = Date.parse(line.slice(1, 25));
+        if (through && at > through) return;
+        // Rotation may have discarded the beginning of the first turn.
+        // Require earlier coverage or the opening request, never a lone hit.
+        if (!covered && Number.isFinite(at)) {
+          covered = at <= since || /"method"\s*:\s*"(?:thread|turn)\/(?:start|resume)"|"type"\s*:\s*"user"/.test(line);
+          if (!covered) return;
+        }
+        if (!(at >= since) || !line.includes("okens")) continue;
         let data;
         try {
           data = JSON.parse(line.slice(line.indexOf("{"))).event?.payload;

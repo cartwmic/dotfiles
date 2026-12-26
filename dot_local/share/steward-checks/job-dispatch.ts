@@ -8,7 +8,7 @@ import { loadSeatModels } from "../agent-harness/seats/load-seat-models.ts";
 import { appendWorkflowRow, setThreadModel, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
 import { runCommandResult } from "../agent-harness/workflow_clients/scheduled-runtime.ts";
 import { type Commitment, type Move, nextMove, measuredTurn, assessHandoff, account, choose, forecast, pool, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
-import { firstInput, repeats, recentTurns } from "./job-records.ts";
+import { firstInput, repeats, recentTurns, linkedChanges, reviewCost } from "./job-records.ts";
 import type { Judged } from "./allowances.ts";
 import type { HistoryLine } from "./burn-rate.ts";
 
@@ -23,6 +23,7 @@ type Start = Commitment & {
 };
 type Handoff = Move & Commitment & {
   ready?: boolean;
+  confirmed?: boolean;
   input?: { uncached: number; cached: number };
 };
 interface State {
@@ -324,6 +325,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       // must not hide an earlier loss, even if its first turn hasn't begun.
       let waiting = false;
       let measuredNow = false;
+      let requestedUsage = false;
       for (const move of [...handoffs]) {
         const src = measured.find(a => a.key === move.from);
         const dest = measured.find(a => a.key === move.to);
@@ -333,65 +335,71 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           forget();
           return stop("Moves stopped: the handoff outlasted the available readings");
         }
-        if (!src || !dest) {
-          waiting = true;
-          continue;
+        // Only fresh account readings gate the next switch. Cost records
+        // stay open independently until usage, cache and settlement arrive.
+        if (!move.ready) {
+          if (!src || !dest || Math.min(src.at, dest.at) <= since) {
+            waiting = true;
+            continue;
+          }
+          move.ready = true;
+          save();
         }
-        const received = dest.turns.some(t => t.id === move.id && t.start >= since);
-        if (!received && src.jobs.get(move.id)?.turn.finished && Math.min(src.at, dest.at) > since) {
+        if (!src || !dest) continue;
+        const received = dest.turns.filter(t => t.id === move.id && t.start >= since);
+        if (!received.length && src.jobs.get(move.id)?.turn.finished) {
           forget();
           save();
           log("unused-move", { id: move.id });
-          return "Lead finished without another turn";
+          continue;
         }
-        // A parked lead may never run again. Keep its reservation and
-        // measure it if it wakes, but release the gate after both readings.
-        if (!received && Math.min(src.at, dest.at) > since) {
-          if (!move.ready) {
-            move.ready = true;
+        if (!received.length && !move.confirmed) {
+          const current = await show(move.id);
+          if (!current) continue;
+          if (pool(current.providerInstanceId, current.model) !== move.to) {
+            forget();
             save();
-            log("idle-after-move", { id: move.id });
+            log("move-not-applied", { id: move.id });
+            continue;
           }
-          continue;
+          move.confirmed = true;
+          save();
         }
-        const ms = measuredTurn(move, src, dest);
-        if (!ms) {
-          if (!move.ready || dest.jobs.get(move.id)?.turn.finished) waiting = true;
-          continue;
-        }
+        const firstEnd = received[0]?.end;
+        if (!firstEnd) continue;
         if (!move.input) {
-          const firstEnd = Math.min(...dest.turns.filter(t => t.id === move.id && t.start >= since).map(t => t.end!));
-          const input = await firstInput(home, db, move.id, since, firstEnd);
+          const input = await firstInput(home, db, move.id, received[0]!.start, firstEnd);
           if (input === "pending") {
-            waiting = true;
+            // Limits alone do not update Google's conversation usage file.
+            // Request one token scan and look for the actual tuple next time.
+            if (!requestedUsage) {
+              requestedUsage = true;
+              const day = new Date(received[0]!.start).toISOString().slice(0, 10);
+              await runCommandResult(t3Bin(), ["usage", "tokens", "--since", day], {timeout: 30000});
+            }
             continue;
           }
           move.input = input;
-        }
-        const repeated = repeats(db, move.id, move.at);
-        const result = assessHandoff(move, src, dest, ms, move.input?.uncached, repeated.fraction, repeated.reviews);
-        if (!result) {
-          if (dest.jobs.get(move.id)?.turn.finished) {
-            waiting = true;
+          if (input) {
             save();
-            continue;
-          }
-          if (!move.ready) {
-            move.ready = true;
             measuredNow = true;
-            save();
-            log("receiving-turn", { id: move.id, from: move.from, to: move.to, ...move.input });
+            log("receiving-turn", { id: move.id, from: move.from, to: move.to, ...input });
           }
-          continue;
         }
-        log("handoff", { id: move.id, from: move.from, to: move.to, history: move.history, ms, ...move.input, ...repeated, ...result });
+        const ms = measuredTurn(move, src, dest);
+        if (!ms) continue;
+        const review = reviewCost(measured, linkedChanges(db, move.id), since);
+        if (!review) continue;
+        const repeated = repeats(db, move.id, move.at);
+        const result = assessHandoff(move, src, dest, ms, move.input?.uncached, repeated.fraction, review.reviewHours);
+        if (!result) continue;
+        log("handoff", { id: move.id, from: move.from, to: move.to, history: move.history, ms, ...move.input, ...repeated, ...review, ...result });
         forget();
         if (result.stopped) return stop(result.stopped);
         save();
         measuredNow = true;
       }
-      if (waiting) return "Awaiting fresh readings or receiving usage";
-      if (measuredNow) return "Receiving turn measured";
+      if (waiting) return "Awaiting fresh readings on both accounts";
       for (const move of handoffs) for (const a of accounts) {
         const job = a.jobs.get(move.id);
         if (job) job.turn.movable = false;
@@ -410,7 +418,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         }
         move = nextMove(accounts, available);
       }
-      if (!move) return "Recorded job costs";
+      if (!move) return measuredNow ? "Receiving turn measured" : "Recorded job costs";
       const { from, to } = move;
       if (accounts.some(a => (a.key === from || a.key === to) && Date.now() >= a.expires))
         return "Wait for a fresh reading after renewal";
@@ -433,6 +441,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         log("move-refused", { id: move.id });
         return "Move refused";
       }
+      transfer.confirmed = true;
+      save();
       log("moved", { id: move.id, from: move.from, to: move.to, saved: move.saved, reload: move.reload });
       return "Moved one lead from " + move.from + " to " + move.to;
     } finally {

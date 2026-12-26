@@ -14,6 +14,7 @@ export interface Turn {
   finished: boolean;
   priorMs?: number;
   history?: number | null;
+  review?: { target: string; revision: string; seat: string };
   movable?: boolean;
   movedAway?: boolean;
   created?: number;
@@ -103,8 +104,8 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   }
   const price = runtime ? points / runtime : 0;
   const entries = [...jobs.values()];
-  function estimate(kind: Kind) {
-    const done = entries.filter(
+  function complete(kind: Kind) {
+    return entries.filter(
       (j) =>
         j.turn.kind === kind &&
         j.turn.finished &&
@@ -115,6 +116,9 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
         !j.turn.priorMs &&
         (j.turn.created ?? j.first) >= Date.parse(samples[0]!.at),
     );
+  }
+  function estimate(kind: Kind) {
+    const done = complete(kind);
     if (!done.length || !price) return null;
     const ms = done.reduce((sum, j) => sum + j.ms, 0) / done.length;
     const cost = done.reduce((sum, j) => sum + j.points, 0) / done.length || ms * price;
@@ -180,7 +184,14 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     turns,
     at,
     rate,
-    moveRate: short ? Math.min(rate, shortRoom / sessionHours) : rate,
+    complete,
+    // At exhaustion use the plan's full weekly pace to value one point.
+    moveRate: (short ? Math.min(rate, shortRoom / sessionHours) : rate) || 100 / 168,
+    get overloaded() {
+      return hours > 0 && sessionHours > 0 &&
+        (remaining <= 0 || recentRate() > rate || remaining < recentRate() * hours + pendingCost() ||
+         (short && shortRoom < recentRate() * sessionHours + pendingCost(sessionHours)));
+    },
     get recent() {
       return recentRate();
     },
@@ -277,31 +288,32 @@ export function nextMove(accounts: Forecast[], destinations = accounts) {
   return accounts
     .flatMap((source) => {
       const typical = source.estimates.lead;
-      if (!typical || !(source.moveRate >= 0 && (source.moveRate === 0 || source.recent > source.moveRate))) return [];
+      if (!typical || !source.overloaded || source.moveRate <= 0) return [];
       return [...source.jobs.values()].flatMap(({ turn, ms }) => {
         if (!turn.movable || turn.movedAway || turn.kind !== "lead" || turn.finished || !turn.end || !turn.history) return [];
-        const fraction = 1 - (ms + (turn.priorMs ?? 0)) / typical.ms;
-        // Do not move a lead with less than one normal turn of work left.
-        const count = source.turns.filter(t => t.id === turn.id).length;
-        if (fraction * typical.ms <= Math.max(ms / count, turn.end - turn.start)) return [];
+        // Move only leads with more estimated work ahead than behind.
+        // A background wake-up changes neither side of that comparison.
+        const elapsed = ms + (turn.priorMs ?? 0);
+        if (typical.ms - elapsed <= elapsed) return [];
+        const fraction = 1 - elapsed / typical.ms;
         // Discount parked work by the observed share of time active.
         const idle = Math.max(0, source.now - turn.end);
         const saved = fraction * typical.cost * (ms / (ms + idle));
         return destinations.flatMap((dest) => {
           const quote = dest.estimates.lead;
           if (dest === source || !quote || dest.rate <= 0) return [];
-          const histories = [...dest.jobs.values()].filter((j) => j.turn.kind === "lead" && j.turn.finished && j.turn.history &&
-            !j.partial && j.seen && j.points > 0 && j.turn.end && j.turn.end <= dest.reflectedAt);
+          const histories = dest.complete("lead").filter(j => j.turn.history && j.points > 0);
           const tokens = histories.reduce((n, j) => n + j.turn.history!, 0);
           if (!tokens) return [];
-          // Equivalent cost of reloading one context, scaled by the observed
-          // history size and points per turn on the receiving account.
-          const reload = (turn.history * histories.reduce((n, j) => n + j.points / dest.turns.filter((t) => t.id === j.turn.id).length, 0)) / tokens;
-          const cost = fraction * quote.cost + reload;
-          // At exhaustion rank in points instead of dividing by zero.
-          const gain = source.moveRate === 0 ? saved - reload : saved / source.moveRate - reload / dest.rate;
+          // Estimate a whole history from complete jobs. Splitting one
+          // job into many wake-ups does not shrink its context.
+          const reload = turn.history * histories.reduce((n, j) => n + j.points, 0) / tokens;
+          const remaining = fraction * quote.cost;
+          if (remaining <= reload) return [];
+          const cost = remaining + reload;
+          const gain = saved / source.moveRate - reload / dest.moveRate;
           if (!(gain > 0 && dest.room(cost) >= 0)) return [];
-          return [{ id: turn.id, from: source.key, to: dest.key, history: turn.history, saved, reload, cost, gain }];
+          return [{ id: turn.id, from: source.key, to: dest.key, history: turn.history, saved, reload, cost, gain, sourceRate: source.moveRate, destinationRate: dest.moveRate }];
         });
       });
     })
@@ -316,19 +328,20 @@ export function measuredTurn(move: Move, src: Forecast, dest: Forecast) {
   return turns.reduce((n, t) => n + t.end! - t.start, 0);
 }
 
-export function assessHandoff(move: Move, src: Forecast, dest: Forecast, ms: number, uncached: number | undefined, repeated: number, reviews = 0) {
+export function assessHandoff(move: Move, src: Forecast, dest: Forecast, ms: number, uncached: number | undefined, repeated: number, reviewHours = 0) {
   // A completed turn releases the next move. Only settlement gives us the whole cost.
   const job = dest.jobs.get(move.id);
-  if (uncached != null && !reviews && (!job?.turn.finished || !job.turn.end || dest.reflectedAt < job.turn.end)) return;
+  if (uncached != null && (!job?.turn.finished || !job.turn.end || dest.reflectedAt < job.turn.end)) return;
   const saved = ms * (1 - repeated) * src.price;
-  const spent = job?.charges.filter(c => c.at > Date.parse(move.at)).reduce((n, c) => n + c.points, 0) ?? 0;
+  const observed = job?.charges.filter(c => c.at > Date.parse(move.at)).reduce((n, c) => n + c.points, 0) ?? 0;
+  // A renewal can hide the closing charge. Keep the known charges and
+  // estimate at least the normal cost of the receiving time in that case.
+  const partial = !!job?.partial;
+  const spent = partial ? Math.max(observed, ms * dest.price) : observed;
   const reloaded = uncached == null ? null : Math.min(uncached, move.history);
-  const loss = reloaded === null ? null : (move.reload * reloaded) / move.history + repeated * spent;
+  const loss = reloaded === null ? null : (move.reload * reloaded) / move.history + repeated * spent + reviewHours * move.destinationRate;
   let stopped: string | undefined;
-  // A repeated review runs outside the lead. Without a reliable charge
-  // for its separate reviewers we cannot claim a net saving.
-  if (reviews) stopped = "Moves stopped: a repeated review has separate, unpriced reviewer work";
-  else if (loss === null || !Number.isFinite(loss) || !spent || !src.price || job?.partial) stopped = "Moves stopped: missing cache or usage reading for the last handoff";
-  else if (!saved || (src.rate > 0 ? loss * src.rate >= saved * dest.rate : loss >= saved)) stopped = "Moves stopped: reloading history and repeating work cost at least the estimated relief";
-  return { saved, spent, reloaded, loss, stopped };
+  if (loss === null || !Number.isFinite(loss) || !spent || !src.price) stopped = "Moves stopped: missing cache or usage reading for the last handoff";
+  else if (!saved || loss / move.destinationRate >= saved / move.sourceRate) stopped = "Moves stopped: reloading history and repeating work cost at least the estimated relief";
+  return { saved, spent, observed, partial, reloaded, loss, stopped };
 }
