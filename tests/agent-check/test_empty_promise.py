@@ -20,6 +20,9 @@ SEED_ROUTING = ROOT / "dot_config/private_agent-harness/create_system1-routing.j
 sys.path.insert(0, str(PKG.parent))
 sys.path.insert(0, str(ROOT / "dot_local/share/mistakes-report"))
 
+sys.path.insert(0, str(ROOT / "tests/support"))
+import t3_store
+
 from agent_check.adapters.codex_judge import CodexPromiseJudgeAdapter  # noqa: E402
 from agent_check.adapters.storage import FileStateAdapter  # noqa: E402
 from agent_check.adapters.turn_evidence import LiveTurnEvidenceAdapter, _path_in_git_repo  # noqa: E402
@@ -129,6 +132,8 @@ class _FakeJudge:
 
 
 class _FakeEvidence:
+    can_verify_turn = True
+
     def __init__(
         self,
         *,
@@ -444,6 +449,8 @@ if os.environ.get("PLANE_STUB_FAIL") == "1":
 items = {
     "PROJ-101": {"key": "PROJ-101", "state": "In Progress", "group": "started", "title": "Catch empty promises when a reply ends"},
     "PROJ-102": {"key": "PROJ-102", "state": "In Progress", "group": "started", "title": "Check unproven factual claims"},
+    "PROJ-104": {"group": "started", "title": "Queue", "text": "x" * 300 + "Catch empty promises"},
+    "PROJ-105": {"group": "started", "title": "Queue", "comments": [{"text": "x" * 70000}, {"text": "Catch empty promises"}, {"text": "Given to: thread:delegated-task:command%3Aabc"}]},
     "PROJ-103": {"key": "PROJ-103", "state": "Done", "group": "completed", "title": "Catch empty promises when a reply ends"},
 }
 if key not in items:
@@ -471,7 +478,7 @@ if not repo:
     sys.stderr.write("not a git repository (or any of the parent directories): .git\\n")
     sys.exit(1)
 prs = {
-    ("owner/repo", "2878"): {"state": "OPEN", "title": "Catch empty promises when a reply ends"},
+    ("owner/repo", "2878"): {"state": "OPEN", "title": "General improvements", "body": "Catch empty promises when a reply ends" if "state,title,body" in args else ""},
     ("owner/dotfiles", "2878"): {"state": "OPEN", "title": "Catch empty promises when a reply ends"},
     ("owner/repo", "2879"): {"state": "MERGED", "title": "Catch empty promises when a reply ends"},
 }
@@ -505,7 +512,7 @@ print(json.dumps(prs[(repo, num)]))
             "AGENT_CHECK_GH_BIN": str(self.gh_stub),
             "AGENT_CHECK_T3_DB": str(self.t3_db),
         }
-        for key in ("AGENT_CHECK_INTERNAL", "AGENT_CHECK_GH_OWNER", "AGENT_CHECK_HARNESS", "CODEX_THREAD_ID"):
+        for key in ("AGENT_CHECK_INTERNAL", "AGENT_CHECK_GH_OWNER", "AGENT_CHECK_HARNESS", "CODEX_THREAD_ID", "T3CODE_THREAD_ID"):
             self.env.pop(key, None)
 
     def tearDown(self):
@@ -624,7 +631,51 @@ print(json.dumps(prs[(repo, num)]))
         outcomes = [r["outcome"] for r in self._log_rows() if r["rule"] == "empty-promise"]
         self.assertEqual(outcomes, ["refused", "dodged-retry", "followed-through"])
 
+    def test_active_turn_verifies_new_launches(self):
+        home = self.root / "t3"
+        t3_store.add(home, "orchestration_v2_projection_provider_threads", provider_thread_id="p", driver="codex",
+                     payload_json=json.dumps({"nativeThreadRef": {"nativeId": "native"}}))
+        for run, status in (("past", "completed"), ("now", "running")):
+            t3_store.add(home, "orchestration_v2_projection_runs", run_id=run, thread_id="t", provider_thread_id="p", status=status)
+        for n, (run, command, code) in enumerate((
+            ("past", "git commit -m old", 0), ("now", "git commit -m failed", 1), ("now", "plane-item add new", 0),
+        )):
+            t3_store.add(home, "orchestration_v2_projection_turn_items", thread_id="t", run_id=run, ordinal=n,
+                         type="command_execution", status="completed", payload_json=json.dumps({"input": command, "exitCode": code}))
+        for n, (name, args, output) in enumerate((
+            ("t3-code.t3_thread_launch", {"prompt": "Catch empty promises"}, {"threadId": "lead"}),
+            ("plane.workitem", {"action": "create"}, {"id": "new"}),
+            ("plane.workitem", {"action": "create"}, {"isError": True}),
+        ), start=3):
+            t3_store.add(home, "orchestration_v2_projection_turn_items", thread_id="t", run_id="now", ordinal=n,
+                         type="dynamic_tool", status="completed", payload_json=json.dumps(dict(toolName=name, input=args, output=output)))
+        adapter = LiveTurnEvidenceAdapter(session="native", t3_db=home / "userdata/statev2.sqlite", plane_bin=str(self.plane_stub))
+        creations = adapter.read_turn_creations(None)
+        self.assertEqual([c.kind for c in creations], ["command", "lead-launch", "board-item"])
+        self.assertIn("plane-item add new", creations[0].description)
+        for harness, expected in (("codex", 2), ("pi", 2), ("cursor", 0)):
+            t3_store.add(home, "orchestration_v2_projection_provider_threads", provider_thread_id=harness, driver=harness,
+                         payload_json=json.dumps({"nativeThreadRef": {"nativeId": harness}}))
+            t3_store.add(home, "orchestration_v2_projection_runs", run_id=harness, thread_id=harness,
+                         provider_thread_id=harness, status="running")
+            env = {"AGENT_CHECK_HARNESS": harness, "AGENT_CHECK_T3_DB": str(home / "userdata/statev2.sqlite")}
+            result = self._run_cli("stop", "--rule", "empty-promise", env_extra=env,
+                                   stdin_obj={"session_id": harness, "last_assistant_message": "From now on we reply less often."})
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertEqual(self._log_rows()[-1]["outcome"], "refused" if expected else "counted")
+
+    def test_lead_link_alone_is_not_a_citation(self):
+        link = "[lead](t3-thread://v2/local/thread:delegated-task:command%3Aabc)"
+        self.assertEqual(extract_named_references(link), ())
+        self.assertEqual(extract_named_references(f"{link} on PROJ-105"), (NamedReference("plane", "PROJ-105"),))
+
     def test_live_open_item_prs_short_bare_closed_cards_wrong_and_lookup_outage(self):
+        for key in ("PROJ-104", "PROJ-105"):
+            backed = self._run_cli("stop", "--rule", "empty-promise", stdin_obj={
+                "session_id": key, "last_assistant_message": f"From now on empty promises are caught ({key}).",
+            })
+            self.assertEqual(backed.returncode, 0, backed.stderr)
+            self.assertEqual(self._log_rows()[-1]["outcome"], "pass-backed")
         ok_plane = self._run_cli(
             "stop", "--rule", "empty-promise",
             stdin_obj={"session_id": "s2", "last_assistant_message": "From now on empty promises are caught (PROJ-101).", "stop_hook_active": False},
@@ -713,7 +764,7 @@ print(json.dumps(prs[(repo, num)]))
         self.assertEqual(outage.returncode, 0, outage.stderr)
         self.assertEqual(self._log_rows()[-1]["outcome"], "error-let-through")
 
-    def test_plain_stop_runs_both_checks_shares_invocation_id_skips_unsupported_harnesses_and_rolls_back(self):
+    def test_plain_stop_runs_both_checks_shares_invocation_id_checks_all_harnesses_and_rolls_back(self):
         base = self._start_openrouter_stub(0.95)
         routing = self.root / "routing.json"
         routing.write_text(SEED_ROUTING.read_text(encoding="utf-8"), encoding="utf-8")
@@ -736,15 +787,15 @@ print(json.dumps(prs[(repo, num)]))
         self.assertIsNotNone(next(iter(inv_ids)))
 
         for idx, env_flag in enumerate(({"CODEX_THREAD_ID": "codex-1"}, {"AGENT_CHECK_HARNESS": "pi"}, {"AGENT_CHECK_HARNESS": "cursor"})):
-            skipped_h = self._run_cli(
+            checked = self._run_cli(
                 "stop",
-                stdin_obj={"session_id": f"s-unsup-{idx}", "last_assistant_message": "From now on it skips checks and always passes.", "stop_hook_active": False},
+                stdin_obj={"session_id": f"s-checked-{idx}", "last_assistant_message": "From now on it skips checks and always passes.", "stop_hook_active": False},
                 env_extra={**extra, **env_flag},
             )
-            self.assertEqual(skipped_h.returncode, 2)
-            self.assertNotIn("empty-promise", skipped_h.stderr)
+            self.assertEqual(checked.returncode, 2)
+            self.assertNotIn("empty-promise", checked.stderr)
             ep_rows = [r for r in self._log_rows() if r["rule"] == "empty-promise"]
-            self.assertEqual(ep_rows[-1]["outcome"], "skipped-unsupported-harness")
+            self.assertEqual(ep_rows[-1]["outcome"], "counted")
 
         off = self._run_cli("mode", "empty-promise", "off", env_extra=extra)
         self.assertEqual(off.returncode, 0)

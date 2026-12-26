@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import time
@@ -353,12 +354,16 @@ class LiveTurnEvidenceAdapter:
     def __init__(
         self,
         *,
+        session: Optional[str] = None,
         plane_bin: Optional[str] = None,
         gh_bin: Optional[str] = None,
         t3_db: Optional[Path] = None,
         deadline_at: Optional[float] = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        self.session = session
+        self.harness = os.environ.get("AGENT_CHECK_HARNESS") or ("codex" if os.environ.get("CODEX_THREAD_ID") else "")
+        self.can_verify_turn = False
         self.plane_bin = plane_bin or os.environ.get("AGENT_CHECK_PLANE_BIN") or "plane-item"
         self.gh_bin = gh_bin or os.environ.get("AGENT_CHECK_GH_BIN") or "gh"
         env_db = os.environ.get("AGENT_CHECK_T3_DB")
@@ -413,7 +418,83 @@ class LiveTurnEvidenceAdapter:
                 out.append(c)
         return tuple(out)
 
+    def _current_events(self) -> List[TurnToolEvent]:
+        if not self.session or not self.t3_db.is_file():
+            return []
+        events = []
+        try:
+            with closing(sqlite3.connect(self.t3_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
+                run = conn.execute("""
+                    SELECT r.run_id, p.driver FROM orchestration_v2_projection_runs r
+                    JOIN orchestration_v2_projection_provider_threads p USING (provider_thread_id)
+                    WHERE r.status IN ('queued','preparing','starting','running','waiting')
+                      AND r.status = 'running'
+                      AND (r.thread_id = ? OR json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?)
+                """, (self.session, self.session)).fetchone()
+                if not run or (self.harness and self.harness != run[1]):
+                    return []
+                rows = conn.execute("""
+                    SELECT type, payload_json FROM orchestration_v2_projection_turn_items
+                    WHERE run_id = ? AND status = 'completed'
+                      AND type IN ('command_execution', 'dynamic_tool', 'file_change')
+                    ORDER BY ordinal
+                """, (run[0],))
+                for kind, raw in rows:
+                    item = json.loads(raw)
+                    if kind == "file_change":
+                        path = item.get("fileName")
+                        if path and _path_in_git_repo(path):
+                            events.append(TurnToolEvent(kind, "", path=path, detail=item.get("diffStr") or ""))
+                        continue
+                    args = item.get("input")
+                    if kind == "dynamic_tool":
+                        name = item.get("toolName")
+                        output = item.get("output")
+                        if not name or not output or not isinstance(args, (str, dict)):
+                            continue
+                        result = output if isinstance(output, str) else json.dumps(output)
+                        if not re.search(r'"isError"\s*:\s*true', result):
+                            events.append(TurnToolEvent("tool", name.replace(".", "__"),
+                                                        args_text=args if isinstance(args, str) else json.dumps(args),
+                                                        output=_compact_output(result)))
+                        continue
+                    if not isinstance(args, str):
+                        continue
+                    result = str(item.get("output") or "")
+                    if kind == "command_execution" and item.get("exitCode") == 0:
+                        try:
+                            parts = shlex.split(args)
+                        except ValueError:
+                            continue
+                        command = parts[2] if len(parts) == 3 and parts[1] in ("-lc", "-c") else args
+                        if not _decision_open_failed_output(command, result):
+                            events.append(TurnToolEvent("command", "", command=command, output=_compact_output(result)))
+                self.can_verify_turn = run[1] in ("codex", "pi")
+        except (sqlite3.Error, ValueError):
+            return []
+        return events
+
     def read_turn_creations(self, transcript_path: Optional[str]) -> Sequence[TurnCreation]:
+        if not self.harness and transcript_path:
+            for harness in ("codex", "pi", "cursor"):
+                if f"/.{harness}/" in transcript_path or (harness == "codex" and "/rollout-" in transcript_path):
+                    self.harness = harness
+                    break
+        events = self._current_events()
+        if self.harness not in ("codex", "pi", "cursor"):
+            self.can_verify_turn = True
+        events.extend(self._transcript_events(transcript_path))
+        repos: List[str] = []
+        for ev in events:
+            for src in (ev.command, ev.args_text, ev.output):
+                for m in _REPO_HINT_RE.finditer(src):
+                    r = m.group(1).rstrip(".")
+                    if r not in repos:
+                        repos.append(r)
+        self._turn_repos = repos
+        return self._enrich_opened_cards(extract_turn_creations(events))
+
+    def _transcript_events(self, transcript_path: Optional[str]) -> Sequence[TurnToolEvent]:
         if not transcript_path:
             return ()
         path = Path(transcript_path)
@@ -440,15 +521,7 @@ class LiveTurnEvidenceAdapter:
             events, cwd = _events_from_claude_rows(rows)
         if cwd:
             self._session_cwd = cwd
-        repos: List[str] = []
-        for ev in events:
-            for src in (ev.command, ev.args_text, ev.output):
-                for m in _REPO_HINT_RE.finditer(src):
-                    r = m.group(1).rstrip(".")
-                    if r not in repos:
-                        repos.append(r)
-        self._turn_repos = repos
-        return self._enrich_opened_cards(extract_turn_creations(events))
+        return events
 
     def _lookup_plane(self, key: str, timeout: float) -> Tuple[Optional[OpenReference], Optional[str]]:
         try:
@@ -479,15 +552,16 @@ class LiveTurnEvidenceAdapter:
         title = str(data.get("title") or "").strip()
         if not title:
             return None, None
-        body = " ".join(str(data.get("text") or data.get("description") or "").split())[:220]
-        summary = f"{title} — {body}" if body else title
-        return OpenReference("plane", key, summary), None
+        body = data.get("text") or data.get("description") or ""
+        comments = [f"Comment {c.get('created_at', '')}:\n{c['text']}"
+                    for c in data.get("comments") or [] if isinstance(c, dict) and c.get("text")]
+        return OpenReference("plane", key, "\n".join([title, str(body), *comments])), None
 
     def _run_gh_pr(self, num: str, repo_part: Optional[str], ref: str, timeout: float, is_bare: bool) -> Tuple[Optional[OpenReference], Optional[str]]:
         cmd = [self.gh_bin, "pr", "view", num]
         if repo_part:
             cmd.extend(["-R", repo_part])
-        cmd.extend(["--json", "state,title"])
+        cmd.extend(["--json", "state,title,body"])
         run_cwd = self._session_cwd if (not repo_part and self._session_cwd and Path(self._session_cwd).is_dir()) else None
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=run_cwd)
@@ -507,7 +581,8 @@ class LiveTurnEvidenceAdapter:
         if not isinstance(data, dict) or str(data.get("state") or "").upper() != "OPEN":
             return None, None
         title = str(data.get("title") or "").strip()
-        return (OpenReference("pr", ref, title), None) if title else (None, None)
+        body = str(data.get("body") or "").strip()
+        return (OpenReference("pr", ref, f"{title}\n{body}".strip()), None) if title else (None, None)
 
     def _lookup_pr(self, ref: str, timeout: float, candidate_repos: Sequence[str] = ()) -> Tuple[Optional[OpenReference], Optional[str]]:
         is_bare = ref.startswith("#")
