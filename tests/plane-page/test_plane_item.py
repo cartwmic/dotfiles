@@ -807,6 +807,10 @@ class PlaneItemTests(unittest.TestCase):
         prior = read()
         note["comment_html"] += "<p>Another request</p><p>Said: off-t3: meeting</p>"
         self.assertNotEqual(read()["words"], prior["words"])
+        note["comment_html"] = "<p>Michael: “Fix the leak”</p>"
+        prior = read()
+        note["comment_html"] += "<p>Michael: “Replace the valve too”</p>"
+        self.assertNotEqual(read()["words"], prior["words"])
         item["description_html"] = "<p>Fix the leak</p><p>Said: off-t3: meeting</p>"
         prior = read()
         item["description_html"] += "<p>Fix both</p><p>Said: off-t3: meeting</p>"
