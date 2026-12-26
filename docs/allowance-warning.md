@@ -10,7 +10,7 @@ The Coordinator gets a message when the pace of an allowance
 
 It says the pace, the allowed pace (what is left, spread evenly until the reset) and how many points an hour to shift. There is one message for each change, not one every ten minutes. When the reset comes while an allowance is outside its range, whoever was told hears that it is over. Main hears only when the week of a whole account stayed outside for two windows (below), at least two hours, after the Coordinator was told, and then once more when it is back.
 
-Main and the Coordinator both get one message until the reset when an allowance has less than 10% left with more than a day to go, and one when it is used up. Five-hour allowances give none, and Claude's part for one model is never "too slow", since it lies inside the whole week. It only warns: it stops no work and uses no free reset.
+Main and the Coordinator both get one message until the reset when an allowance has less than 10% left with more than a day to go, and one when it is used up. Five-hour allowances give none. It only warns: it stops no work and uses no free reset.
 
 ## A reset that comes earlier than the account shows
 
@@ -27,18 +27,18 @@ Claude and Codex give whole points, so a change of 5 points can be anything from
 | Look | Window | At 3.4 points an hour allowed | At 0.6 | Outside |
 |---|---|---|---|---|
 | short, for a jump | 4 points, 45 minutes to 12 hours | a little over an hour | about 7 hours | below 0.67 or above 1.4 times the allowed pace |
-| long, for a small steady miss | 12 points, at most 24 hours | about 3.5 hours | about 20 hours | below 0.8 or above 1.25 times |
+| long, for a small steady miss | 12 points, at most 24 hours | about 3.5 hours | about 20 hours | below 0.8 or above 1.15 times |
 
-A jump counts at once, whatever the windows say: 4 points or more within about half an hour, when that is above 1.4 times the allowed pace even with one point less for rounding. A week starts at nothing used seven days before its reset, so its first hours are judged too: on 26 December Claude went from 4% to 10% in the first 50 minutes of its week, and these rules tell it at the reading of minute 39. "Too slow" needs the full window. When the short pace is on the other side of the allowed one, the shift has worked and the long look starts anew.
+A jump counts at once, whatever the windows say: 4 points or more within about half an hour, when that is above 1.4 times the allowed pace even with one point less for rounding. A week starts at nothing used seven days before its reset, so its first hours are judged too: on 26 December Claude went from 4% to 10% in the first 50 minutes of its week, and these rules tell it at the reading of minute 39. A jump inside a week that is used too slowly even with it is not told. "Too slow" needs at least the short window; before that it could be a pause. When the short pace is on the other side of the allowed one, the shift has worked and the long look starts anew.
 
-What that means for Claude (played through with whole points): 3 points an hour after an even start is told after 1 hour, 1 point an hour after 5, and 0.4 an hour, which leaves a third of the week, after 14 to 20 hours. Whole points cannot show such a small miss sooner. T3's token cost would be finer, but it is per day and only for this computer.
+What that means for Claude (played through with whole points): 3 points an hour after an even start is told after about 40 minutes, 1 point an hour after 4 hours, and 0.4 an hour, which leaves a third of the week, after about 7 hours at the start of a week and 14 after an even start. Whole points cannot show such a small miss much sooner. The logged minutes count from the first reading that looks outside, so for a small miss they are too low. T3's token cost would be finer, but it is per day and only for this computer.
 
 These numbers come from a replay of the kept readings of 23 to 26 December 2026 for Claude, Codex and Antigravity. The readings were hourly; for "every 10 min" the steps between them were filled in evenly, so that row is an estimate.
 
 | Rule | Readings | Messages | To Main | Gone within an hour | Longest time to the message |
 |---|---|---|---|---|---|
-| both looks (chosen) | hourly | 30 | 7 | 0 | 145 min |
-| both looks (chosen) | every 10 min | 35 | 7 | 2 | 145 min |
+| both looks (chosen) | hourly | 28 | 7 | 0 | 130 min |
+| both looks (chosen) | every 10 min | 35 | 7 | 2 | 69 min |
 | short look only | every 10 min | 32 | 6 | 3 | 69 min |
 | 2 points, 0.75 to 1.25 | every 10 min | 48 | 13 | 4 | 261 min |
 | always the last hour, 0.75 to 1.25 | every 10 min | 49 | 24 | 2 | 180 min |
