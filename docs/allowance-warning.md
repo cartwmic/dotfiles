@@ -8,7 +8,7 @@ The Coordinator gets a message when the pace of an allowance
 - is too slow: at least 10% would be left over at the reset, or
 - is back in its range.
 
-It says the pace, the allowed pace (what is left, spread evenly until the reset) and how many points an hour to shift. There is one message for each change, not one every ten minutes. When the reset comes while an allowance is outside its range, whoever was told hears that it is over. Main hears only when the week of a whole account stayed outside for two windows (below), at least two hours, after the Coordinator was told, and then once more when it is back.
+It says the pace, the allowed pace (what is left, spread evenly until the reset) and how many points an hour to shift. There is one message for each change, not one every ten minutes. When the reset comes while an allowance is outside its range, the Coordinator hears that it is over. Main hears nothing about the pace; the Coordinator passes on what shifting could not solve.
 
 Main and the Coordinator both get one message until the reset when an allowance has less than 10% left with more than a day to go, and one when it is used up. Five-hour allowances give none. It only warns: it stops no work and uses no free reset.
 
@@ -26,10 +26,10 @@ Claude and Codex give whole points, so a change of 5 points can be anything from
 
 | Look | Window | At 3.4 points an hour allowed | At 0.6 | Outside |
 |---|---|---|---|---|
-| short, for a jump | 4 points, 45 minutes to 12 hours | a little over an hour | about 7 hours | below 0.67 or above 1.4 times the allowed pace |
-| long, only for a small steady "too slow" | 12 points, at most 24 hours | about 3.5 hours | about 20 hours | below 0.8 times |
+| "too fast" | 4 points, 45 minutes to 12 hours | a little over an hour | about 7 hours | above 1.4 times the allowed pace |
+| "too slow" | 12 points, at most 24 hours | about 3.5 hours | about 20 hours | below 0.8 times |
 
-A jump counts at once, whatever the windows say: 5 points or more within about half an hour, when that is above 1.4 times the allowed pace even with one point less for rounding. A week starts at nothing used seven days before its reset, so its first hours are judged too: on 26 December Claude went from 4% to 10% in the first 50 minutes of its week, and these rules tell it at the reading of minute 39. "Too slow" needs at least the short window; before that it could be a pause. The pace is back only when the short look reaches the allowed pace itself; at the edge of the range whole points would send it to and fro. After "too slow" the long look must agree, so a return can take a few hours. Played through for a whole week, every steady pace from 0.3 to 1 point an hour on Claude gives one message at most.
+A jump counts at once, whatever the windows say: 5 points or more within about half an hour, when that is above 1.4 times the allowed pace even with one point less for rounding. A week starts at nothing used seven days before its reset, so its first hours are judged too: on 26 December Claude went from 4% to 10% in the first 50 minutes of its week, and these rules tell it at the reading of minute 39. At the start of a week "too slow" needs at least the short window. It is not judged over the short window later on: there a normal pause looks slow. The pace is back only when the pace over the short window reaches the allowed pace itself; at the edge of the range whole points would send it to and fro. A return can therefore take some hours. Played through for a whole week, every steady pace from 0.3 to 1 point an hour on Claude gives one message at most.
 
 What that means for Claude (played through with whole points): 3 points an hour after an even start is told after about an hour, 1 point an hour after 6, and 0.4 an hour, which leaves a third of the week, after about 7 hours at the start of a week and 15 after an even start. A pace only a little too high (0.7 an hour, empty a day early) is told days before the reset, not at once: as the allowance empties, less is allowed, and the miss grows into the edge of the range. T3's token cost would be finer, but it is per day and only for this computer.
 
@@ -37,13 +37,10 @@ These numbers come from a replay of the kept readings of 23 to 26 December 2026 
 
 | Rule | Readings | Messages | To Main | Gone within an hour |
 |---|---|---|---|---|
-| both looks (chosen) | hourly | 28 | 9 | 0 |
-| both looks (chosen) | every 10 min | 38 | 9 | 3 |
-| short look only | every 10 min | 32 | 6 | 3 |
+| as above (chosen) | hourly | 21 | 0 | 0 |
+| as above (chosen) | every 10 min | 29 | 0 | 3 |
 | 2 points, 0.75 to 1.25 | every 10 min | 48 | 13 | 4 |
 | always the last hour, 0.75 to 1.25 | every 10 min | 49 | 24 | 2 |
-
-The short look alone misses a Claude week that ends with a third left, for days.
 
 ## Switches
 

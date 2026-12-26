@@ -52,7 +52,7 @@ def run(name, body):
 
 
 class AllowanceWarning(unittest.TestCase):
-    def test_the_coordinator_hears_a_pace_outside_its_range_and_its_return_and_main_only_when_it_stayed(self):
+    def test_the_coordinator_hears_a_pace_outside_its_range_and_its_return_and_main_does_not(self):
         run("pace", r"""
 const heard = [];
 for (let i = 0; i <= 16 * 6; i += 1) {   // 3 points an hour are allowed; 8 are used from hour 2 to 4, and none from hour 8 to 12, then 4
@@ -64,8 +64,8 @@ for (let i = 0; i <= 16 * 6; i += 1) {   // 3 points an hour are allowed; 8 are 
   for (const t of texts) heard.push([hour, 'main', t]);
   for (const t of coord) heard.push([hour, 'coordinator', t]);
 }
-const short = heard.map(([, to, t]) => `${to}: ${/is (back|still used too \w+|used too \w+)/.exec(t)[1]}`);
-same(short, ['coordinator: used too fast', 'coordinator: back', 'coordinator: used too slowly', 'main: still used too slowly', 'main: back', 'coordinator: back'], 'who hears what');
+const short = heard.map(([, to, t]) => `${to}: ${/is (back|used too \w+)/.exec(t)[1]}`);
+same(short, ['coordinator: used too fast', 'coordinator: back', 'coordinator: used too slowly', 'coordinator: back'], 'who hears what');
 if (heard[0][0] <= 2 || heard[0][0] > 3) fail(`too fast was told at hour ${heard[0][0]}`);
 if (!/points an hour over the last .*, may use .*Shift about .* points an hour away/.test(heard[0][2])) fail(heard[0][2]);
 const changes = logRows().filter((r) => r.action === 'allowances').flatMap((r) => r.paceChanges);

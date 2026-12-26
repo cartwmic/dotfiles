@@ -274,17 +274,10 @@ describe("the pace against its good range", () => {
     assert.match(heard[1]!.text, /^Codex's weekly allowance is back in its range: /);
   });
 
-  it("too slow: the Coordinator hears how much room there is, and Main only after shifting had two windows to work", () => {
+  it("too slow: the Coordinator hears how much room there is, once, and Main hears nothing", () => {
     const { heard } = live("codex", { hours: 6, start: 10, resetHour: 165, expected: CODEX, rate: () => 0.5 });
-    assert.deepEqual(heard.map((m) => m.to), ["coordinator", "main"]);
+    assert.deepEqual(heard.map((m) => m.to), ["coordinator"]);
     assert.match(heard[0]!.text, /is used too slowly: .* There is room for about \d\.\d\d? points an hour more\. At this pace \d\d% is left over; /);
-    assert.match(heard[1]!.text, /is still used too slowly/);
-    assert.ok(heard[1]!.h - heard[0]!.h >= 2, JSON.stringify(heard.map((m) => m.h)));
-  });
-
-  it("Main hears that it is back only when Main had heard that it was outside", () => {
-    const { heard } = live("codex", { hours: 12, start: 10, resetHour: 165, expected: CODEX, rate: (h) => (h < 6 ? 0.5 : 5) });
-    assert.deepEqual(heard.map((m) => m.to), ["coordinator", "main", "coordinator+main"]);
   });
 
   it("Claude at its even 0.6 points an hour stays quiet although every step is a whole point; three times that is told", () => {
@@ -339,6 +332,11 @@ describe("the pace against its good range", () => {
     for (const rate of [0.4, 0.53, 0.7, 1]) assert.ok(live("claudeAgent", { hours: 160, start: 0, resetHour: 168, rate: () => rate }).changes.length <= 1, `${rate}`);
     assert.ok(live("claudeAgent", { hours: 160, start: 0, resetHour: 168, rate: (h) => (h < 24 ? 0.6 : 0.53) }).changes.length <= 1);
     assert.ok(live("claudeAgent", { hours: 160, start: 0, resetHour: 168, rate: (h) => (h < 48 ? 1 : 0.35) }).changes.length <= 3);
+    // Jobs with pauses between them, and nights: never a word that is taken back within the hour.
+    for (const rate of [(h: number) => (h % 10 < 0.5 ? 12 : 0), (h: number) => (h % 24 < 12 ? 0.9 : 0.3)]) {
+      const { changes } = live("claudeAgent", { hours: 60, start: 0, resetHour: 168, rate });
+      assert.ok(changes.every((c, i) => i === 0 || c.h - changes[i - 1]!.h >= 1), JSON.stringify(changes));
+    }
   });
 
   it("Cursor's twins give one below-10% message, whatever each one's pace was told as", () => {
@@ -386,8 +384,8 @@ describe("the pace against its good range", () => {
     const now = t3(account("codex", [{ used: 0, resetsAt: at(168) }]));
     const key = `${now!.allowances[0]!.key}:pace`;
     const mark = { side: "too fast" as const, since: NOW - 5 * HOUR, resetsAt: at(-0.1), usedPercent: 80 };
-    const said = run(now, { marks: { [key]: { ...mark, main: true } } });
-    assert.deepEqual(said.notices.map((n) => [n.targets, n.text]), [[["coordinator", "main"], "Codex's weekly allowance has reset: 100% left, may use 0.60 points an hour. What was said about its pace is over."]]);
+    const said = run(now, { marks: { [key]: mark } });
+    assert.deepEqual(said.notices.map((n) => [n.targets, n.text]), [[["coordinator"], "Codex's weekly allowance has reset: 100% left, may use 0.60 points an hour. What was said about its pace is over."]]);
     assert.deepEqual(texts(run(now, { marks: marksOf(said) })), []);
   });
 
