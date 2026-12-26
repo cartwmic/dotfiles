@@ -164,7 +164,7 @@ class Acceptance(unittest.TestCase):
 
 
 class LoadedInventory(unittest.TestCase):
-    HEAD = "x [Extensions] @s/pi-stamp:dist, auto-compact, catalog-overlay-nudge, herdr-agent-state.ts, pi-cursor/src, sub-bar, sub-core, pi-subagents Warning: something"
+    HEAD = "x [Extensions] @s/pi-stamp:dist, auto-compact, catalog-overlay-nudge, sample-ext.ts, pi-cursor/src, sub-bar, sub-core, pi-subagents Warning: something"
 
     def fixture(self, d):
         agent = Path(d)
@@ -172,7 +172,7 @@ class LoadedInventory(unittest.TestCase):
         (agent / "extensions/auto-compact/index.ts").write_text("x")
         (agent / "extensions/catalog-overlay-nudge").mkdir()
         (agent / "extensions/catalog-overlay-nudge/index.ts").write_text("x")
-        (agent / "extensions/herdr-agent-state.ts").write_text("x")
+        (agent / "extensions/sample-ext.ts").write_text("x")
         (agent / "extensions/README.md").write_text("x")
         pk = agent / "git/github.com/o/pi-sub"
         pk.mkdir(parents=True)

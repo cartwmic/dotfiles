@@ -11,8 +11,9 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from agent_check.usecases.utility_sample import recent_refusals, retries, Refusal, Retry
-from agent_check.domain.models import ALL_RULES, LEGACY_MODE_KEYS, CheckMode
+from agent_check.domain.models import ALL_RULES, LEGACY_CHURN_OSCILLATE_QUESTION, LEGACY_MODE_KEYS, CheckMode
 from agent_check.domain.routing import (
+    RETIRED_ROLES,
     RoutingConfig,
     default_routing_config,
     parse_routing_config,
@@ -91,6 +92,18 @@ def prepare_serial_rollback(routing_path: Optional[Path] = None) -> Tuple[Path, 
     serial_cfg = with_serial_rollback_limits(config)
     payload = routing_config_to_dict(serial_cfg)
     parse_routing_config(payload)
+    kept = json.loads(live.read_text(encoding="utf-8"))["roles"] if live.exists() else {}
+    payload["roles"].update({name: kept[name] for name in RETIRED_ROLES & kept.keys()})
+    if "churn" in payload["roles"]:
+        kept_churn = kept.get("churn")
+        osc = kept_churn.get("questions", {}).get("oscillate") if isinstance(kept_churn, dict) else None
+        payload["roles"]["churn"]["questions"]["oscillate"] = osc or {
+            "instructions": LEGACY_CHURN_OSCILLATE_QUESTION.instructions,
+            "criteria": {
+                "true": LEGACY_CHURN_OSCILLATE_QUESTION.criteria_true,
+                "false": LEGACY_CHURN_OSCILLATE_QUESTION.criteria_false,
+            },
+        }
     text = json.dumps(payload, indent=2) + "\n"
 
     rollback = rollback_routing_path(routing_path)

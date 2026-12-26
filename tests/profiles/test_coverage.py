@@ -6,12 +6,8 @@ rows marked "(macOS)" or "(Linux)" are skipped on the other OS, rows marked "(Ma
 chezmoi never deploys them (they are source files for a Windows install script), so no managed set can show them.
 tests/profiles/test_windows_rows.py checks those rows.
 """
-import functools
-import os
 import re
-import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -27,23 +23,7 @@ LINUX = sys.platform.startswith("linux")
 
 
 def managed(profile):
-    return set(_managed(profile))   # a copy: a caller that edits its set changes only its own
-
-
-@functools.cache
-def _managed(profile):
-    """What `chezmoi managed` lists for a profile on an empty home, from one call per profile in a process: four test modules ask for the same few profiles."""
-    with tempfile.TemporaryDirectory() as tmp:
-        home = Path(tmp) / "home"
-        home.mkdir()
-        cfg = Path(tmp) / "chezmoi.yaml"
-        cfg.write_text("data:\n  profile: %s\n" % profile)
-        r = subprocess.run(["chezmoi", "--source", str(source_tree.source()), "--config", str(cfg), "--config-format", "yaml",
-                            "--destination", str(home), "managed"],
-                           capture_output=True, text=True, env=source_tree.chezmoi_env(home), timeout=120)
-    if r.returncode:
-        raise AssertionError("chezmoi managed (%s) failed: %s" % (profile, r.stderr))
-    return frozenset(r.stdout.split())
+    return set(source_tree.managed(profile))   # a copy: shared across processes via DOTFILES_TEST_SOURCE_DIR unless CI_OLD_SUITE=1
 
 
 def rows():

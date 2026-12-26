@@ -64,14 +64,21 @@ class ModifyScript(unittest.TestCase):
                 self.assertEqual(s["codemode"], {"mode": "only"})
                 self.assertEqual(s["defaultTools"], ["+codemode"])
                 self.assertEqual((s["theme"], s["hideThinkingBlock"]), ("dark", False))
-                self.assertIn("https://github.com/cartwmic/pi-sub", s["packages"])
+                self.assertEqual(profile == "axon-work-computer", "https://github.com/cartwmic/pi-sub" in s["packages"])
+                self.assertEqual(profile == "axon-work-computer", "https://github.com/cartwmic/pi-token-usage" in s["packages"])
+                self.assertEqual(profile == "axon-work-computer", "npm:@narumitw/pi-stamp" in s["packages"])
+                self.assertFalse(any("pi-auto-session-name" in (p["source"] if isinstance(p, dict) else p) for p in s["packages"]))
                 self.assertEqual(profile == "personal", any(isinstance(p, dict) and p["source"] == PINNED for p in s["packages"]))
-                # sub-agents default to Haiku 5.5 on personal and to the work builder's model on work (which also keeps its thinking switch)
-                self.assertEqual(s["subagents"], {"defaultModel": "claude-compat/claude-haiku-5-5"} if profile == "personal" else {"defaultModel": "work-glm/test-model", "disableThinking": True})
+                if profile == "personal":
+                    self.assertEqual(s["packages"], [{"source": PINNED, "extensions": []}])
                 if profile == "axon-work-computer":
+                    self.assertEqual(s["subagents"], {"defaultModel": "work-glm/test-model", "disableThinking": True})
                     self.assertIn("work-glm/test-model", s["enabledModels"])
                     self.assertEqual(s["modelThinkingLevels"], {"anthropic/claude-opus-5-5": "medium"})
                 else:
+                    self.assertNotIn("subagents", s)
+                    custom = {"defaultModel": "local/custom"}
+                    self.assertEqual(self.modify(profile, {"subagents": custom})["subagents"], custom)
                     self.assertEqual(s["modelThinkingLevels"][DEFAULT[profile]], "high")
                     self.assertIn(DEFAULT[profile], s["enabledModels"])
                     self.assertIn("claude-compat/claude-opus-5-5", s["enabledModels"])  # still there to pick
@@ -122,23 +129,28 @@ class ModifyScript(unittest.TestCase):
                 self.assertEqual((s["modelThinkingLevels"][DEFAULT[profile]], s["modelThinkingLevels"]["my/model"]), (level, "medium"))
 
     def test_a_pin_bump_replaces_the_old_pin_and_a_missing_package_comes_back_in_our_order(self):
-        live = {"packages": ["npm:mine", {"source": "git:github.com/cartwmic/pi-claude-request-compat@0000000000000000000000000000000000000000", "extensions": []},
-                             "https://github.com/cartwmic/pi-sub"]}
+        live = {"packages": ["npm:mine", {"source": "git:github.com/cartwmic/pi-claude-request-compat@0000000000000000000000000000000000000000", "extensions": []}]}
         s = self.modify("personal", live)
         pins = [p for p in s["packages"] if isinstance(p, dict) and "pi-claude-request-compat" in p["source"]]
         self.assertEqual(len(pins), 1)
         self.assertEqual(pins[0]["source"], PINNED)
-        self.assertEqual(s["packages"].count("https://github.com/cartwmic/pi-sub"), 1)
         self.assertEqual(s["packages"][-1], "npm:mine")  # ours first, then what the user added
-        self.assertIn("https://github.com/cartwmic/pi-token-usage", s["packages"])
+        for retired in ("https://github.com/cartwmic/pi-token-usage", "https://github.com/cartwmic/pi-rtk-optimizer",
+                        "https://github.com/cartwmic/pi-cursor", "https://github.com/cartwmic/pi-subagents",
+                        "https://github.com/cartwmic/system-one-tools"):
+            self.assertNotIn(retired, s["packages"])
+        work = self.modify("axon-work-computer", {"packages": ["npm:mine", "https://github.com/cartwmic/pi-rtk-optimizer"]})
+        self.assertEqual(work["packages"].count("https://github.com/cartwmic/pi-rtk-optimizer"), 1)
+        self.assertEqual(work["packages"][-1], "npm:mine")
+        self.assertIn("https://github.com/cartwmic/system-one-tools", work["packages"])
 
     def test_a_list_that_already_holds_our_entries_is_left_alone_with_its_order_and_a_dropped_package(self):
         for profile in self.scripts:
             with self.subTest(profile=profile):
                 ours = self.modify(profile, {})["packages"]
-                live = {"packages": ["npm:mine", *ours[2:], "https://github.com/cartwmic/no-longer-ours", *ours[:2]]}
+                live = {"packages": ["npm:mine", *ours[1:], "https://github.com/cartwmic/no-longer-ours", *ours[:1]]}
                 self.assertEqual(self.modify(profile, live)["packages"], live["packages"])
-                for changed in ([p for p in live["packages"] if p != ours[0]], live["packages"] + [{"source": ours[0], "extensions": []}]):  # one missing; one of ours twice, once switched off
+                for changed in ([p for p in live["packages"] if p != ours[0]], live["packages"] + [{"source": ours[0]["source"] if isinstance(ours[0], dict) else ours[0], "extensions": []}]):  # one missing; one of ours twice
                     self.assertEqual(self.modify(profile, {"packages": changed})["packages"], ours + ["npm:mine", "https://github.com/cartwmic/no-longer-ours"])
 
     def test_idempotent_and_stable_after_pi_saves_the_file_again(self):

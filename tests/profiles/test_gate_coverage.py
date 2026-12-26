@@ -24,14 +24,23 @@ HOOK_SRC = REPO / "dot_local/share/agent-harness/hooks"
 CHEZMOI_DEST = ".local/share/agent-harness"
 
 
-def chezmoi(args, data, home, stdin=None):
+def chezmoi(args, data, home, stdin=None, source=None):
     cfg = Path(home).parent / ("chezmoi-%s.json" % abs(hash(json.dumps(data, sort_keys=True))))
     cfg.write_text(json.dumps({"data": data}))
-    source = source_slice.source_for(stdin) if (args and args[0] == "execute-template" and stdin is not None and os.environ.get("CI_OLD_SUITE") != "1") else source_tree.source()
+    if source is None:
+        source = source_slice.source_for(stdin) if (args and args[0] == "execute-template" and stdin is not None and os.environ.get("CI_OLD_SUITE") != "1") else source_tree.source()
     r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
                         "--no-tty", *args], input=stdin, capture_output=True, text=True, timeout=120, env=source_tree.chezmoi_env(home))
     assert r.returncode == 0, r.stderr
     return r.stdout
+
+
+_FILE_SOURCES = {
+    ".local/share/agent-harness/hooks/profile": "dot_local/share/agent-harness/hooks/profile.tmpl",
+    ".local/share/agent-harness/coordinator-instance": "dot_local/share/agent-harness/coordinator-instance.tmpl",
+}
+_RENDER_FILE_CACHE = {}
+_RENDER_TMPL_CACHE = {}
 
 
 def work_data(**extra):
@@ -52,10 +61,26 @@ class Base(unittest.TestCase):
 
     def render_file(self, target, data):
         """The rendered contents of a managed file (chezmoi cat), for the given chezmoi data."""
-        return chezmoi(["cat", str(self.home / target)], data, self.home)
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            return chezmoi(["cat", str(self.home / target)], data, self.home)
+        key = (target, json.dumps(data, sort_keys=True))
+        if key not in _RENDER_FILE_CACHE:
+            src = source_slice.apply_source(_FILE_SOURCES[target]) if target in _FILE_SOURCES else None
+            out = chezmoi(["cat", str(self.home / target)], data, self.home, source=src)
+            _RENDER_FILE_CACHE[key] = (str(self.home), out)
+        cached_home, cached_out = _RENDER_FILE_CACHE[key]
+        return cached_out.replace(cached_home, str(self.home))
 
     def render_template(self, source, data):
-        return chezmoi(["execute-template"], data, self.home, stdin=(REPO / source).read_text())
+        if os.environ.get("CI_OLD_SUITE") == "1":
+            return chezmoi(["execute-template"], data, self.home, stdin=(REPO / source).read_text())
+        key = (source, json.dumps(data, sort_keys=True))
+        if key in _RENDER_TMPL_CACHE:
+            return _RENDER_TMPL_CACHE[key]
+        out = chezmoi(["execute-template"], data, self.home, stdin=(REPO / source).read_text())
+        if str(self.home) not in out:
+            _RENDER_TMPL_CACHE[key] = out
+        return out
 
 
 # The hook is installed on both desktops. Some rules only arm
@@ -65,12 +90,12 @@ DESKTOP = {
     "pr-body-check pr-record pr-open pr-redact public-text-check intent-review-check ci-main-status agent-traces issue-open claims agent-refuse".split()
 } | {
     CHEZMOI_DEST + "/hooks/" + name for name in
-    "bash_rules.py refuse_pattern_kill.py gh_surface.py browse_only.py browse_only_hook.py profile".split()
-} | {".cursor/hooks/browse_only_guard.py", ".cursor/hooks/shell_guard.py", ".pi/agent/extensions/browse-only/index.ts",
+    "bash_rules.py refuse_pattern_kill.py gh_surface.py profile".split()
+} | {".cursor/hooks/shell_guard.py",
      ".pi/agent/extensions/refuse-pattern-kill/index.ts", ".claude/settings.json", CHEZMOI_DEST + "/bin/config-show",
      CHEZMOI_DEST + "/public-text-classes.json", CHEZMOI_DEST + "/coordinator-instance"}
 PERSONAL_GATES = {".local/bin/comment-sync", ".local/bin/land", ".local/bin/shartifact-publish", ".t3/workflows/land.ts", ".gemini/config/hooks.json",
-                  *(CHEZMOI_DEST + "/hooks/" + name for name in ("antigravity_guard.py", "browse_only_antigravity.py", "shartifact_vouch_gate.py", "vouch_adapter.py", "t3_text_gate.py", "t3_text_leak.py")),
+                  *(CHEZMOI_DEST + "/hooks/" + name for name in ("antigravity_guard.py", "antigravity_payload.py", "shartifact_vouch_gate.py", "vouch_adapter.py", "t3_text_gate.py", "t3_text_leak.py")),
                   ".pi/agent/extensions/t3-text-gate/index.ts"}
 
 
@@ -127,7 +152,7 @@ if json.load(sys.stdin)["value"] == "git tag":
     finally:
         sys.path.pop(0)
     names = [rule.__name__.removesuffix("_rule") for rule in module["RULES"]]
-    missing = {"bash_engine", "door"} if profile == PERSONAL else {"shartifact_switch"}
+    missing = {"bash_engine", "door", "public_comment"} if profile == PERSONAL else {"shartifact_switch"}
     if sorted(names) != sorted(samples.keys() - missing):
         raise ValueError(f"{profile}: RULES and breach samples differ: {sorted(set(names) ^ (samples.keys() - missing))}")
 
@@ -210,6 +235,8 @@ class WorkHookTest(Base):
         env = {k: v for k, v in os.environ.items() if k not in ("AGENT_HARNESS_PROFILE", "AGENT_HARNESS_CONTAINER", "KUBECONFIG")}
         env.update(HOME=str(self.home), AGENT_HARNESS_GUARD_LOG=os.devnull)
         payload = {"tool_name": tool, "cwd": str(self.home), "tool_input": {"command": command}}
+        if os.environ.get("CI_OLD_SUITE") != "1":
+            return inproc.run(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=env, cwd=self.home, timeout=30, command="refuse_pattern_kill.py")
         return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload),
                               capture_output=True, text=True, env=env, timeout=30)
 
@@ -221,7 +248,8 @@ class WorkHookTest(Base):
     def test_clean_commands_pass(self):
         for command in CLEAN:
             with self.subTest(command=command):
-                self.assertEqual(self.hook(command).returncode, 0, self.hook(command).stderr)
+                r = self.hook(command)
+                self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_the_work_checkout_from_local_data_is_protected_too(self):
         (self.hooks.parent / "coordinator-instance").write_text(

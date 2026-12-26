@@ -77,6 +77,28 @@ class PoolRunnerTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("--- 2 commands, 1 at a time", r.stdout)
 
+    def test_shared_source_dir_and_warm_pycache_are_created_shared_and_cleaned_up(self):
+        env = {"PATH": "/usr/bin:/bin", "MISE_TESTS_JOBS": "2"}
+        cmds = "\n".join('printf "SRC=%s PYC=%s\\n" "$DOTFILES_TEST_SOURCE_DIR" "$PYTHONPYCACHEPREFIX"' for _ in range(4)) + "\n"
+        r = subprocess.run([sys.executable, str(PAR)], input=cmds, capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        srcs = {line.split("SRC=", 1)[1].split(" PYC=", 1)[0] for line in r.stdout.splitlines() if line.startswith("SRC=")}
+        pycs = {line.split(" PYC=", 1)[1] for line in r.stdout.splitlines() if line.startswith("SRC=")}
+        self.assertEqual(len(srcs), 1, srcs)
+        self.assertEqual(len(pycs), 1, pycs)
+        src, pyc = next(iter(srcs)), next(iter(pycs))
+        self.assertTrue(src and not Path(src).exists(), "owned source dir should be removed on exit: " + src)
+        self.assertTrue(pyc and not Path(pyc).exists(), "owned pycache dir should be removed on exit: " + pyc)
+
+    def test_caller_source_dir_is_preserved_not_deleted(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {"PATH": "/usr/bin:/bin", "MISE_TESTS_JOBS": "1", "DOTFILES_TEST_SOURCE_DIR": d}
+            r = subprocess.run([sys.executable, str(PAR)], input='printf "SRC=%s\\n" "$DOTFILES_TEST_SOURCE_DIR"\n',
+                               capture_output=True, text=True, timeout=60, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("SRC=" + d, r.stdout)
+            self.assertTrue(Path(d).is_dir())
+
 
 class MacTimesTest(unittest.TestCase):
     """You open a finished run and read how long the Mac job waited for a machine and how long it ran: the step of ci-ok, on job lists as GitHub gives them."""
@@ -118,8 +140,7 @@ class MacTimesTest(unittest.TestCase):
 
 class CoverTest(unittest.TestCase):
     SUITES = ("tests/agent-browser", "tests/agent-docker", "tests/agent-events", "tests/agent-scratch", "tests/hub", "tests/instances",
-              "tests/launchd-reload", "tests/mise", "tests/pnpm-store", "tests/profiles", "tests/spotlight-workshop", "tests/t3-hub",
-              "tests/work-mac-instances")
+              "tests/launchd-reload", "tests/mise", "tests/pnpm-store", "tests/profiles", "tests/spotlight-workshop", "tests/t3-hub")
     POOL = [DISCOVER + " -s tests/mise -k AlphaTest -v",
             DISCOVER + " -s tests/mise -k BetaTest -v",
             DISCOVER + " -s tests/hub -p " + "test_hub_one.py -v",

@@ -24,6 +24,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_coverage  # noqa: E402,F401  (puts tests/support on the path)
 import hooks_render  # noqa: E402
+import inproc  # noqa: E402
 import source_slice  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
@@ -32,9 +33,6 @@ COORDINATOR_PATHS = re.compile(r"git/coordinator|share/coordinator|\.local/state
 
 # Source files that still name a coordinator path, each with why (other work owns them, or the work profile needs them).
 ALLOWLIST = {
-    # the NAS backup backs up the coordinator's state and workspace folders; it runs no coordinator code
-    "dot_local/share/mac-backup/executable_mac_backup.py": "backs up the coordinator's state and workspace folders as data; runs no coordinator code",
-    "dot_local/share/mac-backup/executable_rustic.toml.tmpl": "lists the coordinator's state and workspace folders as backup sources; runs no coordinator code",
     # the work profile's own text, gated on the profile at run time or by the template
     "dot_local/share/agent-harness/hooks/bash_rules.py.tmpl": "work-profile rules and refusal text; the personal profile skips them at run time (tests/agent-kill-guard)",
     "dot_local/bin/executable_ci-main-status": "work profile ledger and journal; the personal journal and owner log under ~/.local/state/coordinator-ci stay",
@@ -130,6 +128,8 @@ class Tripwire(unittest.TestCase):
 
     def hook(self, command, **env):
         payload = {"tool_name": "Bash", "cwd": str(self.home), "tool_input": {"command": command}}
+        if os.environ.get("CI_OLD_SUITE") != "1":
+            return inproc.run(self.hooks / "refuse_pattern_kill.py", input=json.dumps(payload), env=self.env(**env), cwd=self.home, timeout=30, command="refuse_pattern_kill.py")
         return subprocess.run([sys.executable, str(self.hooks / "refuse_pattern_kill.py")], input=json.dumps(payload),
                               capture_output=True, text=True, env=self.env(**env), timeout=30)
 

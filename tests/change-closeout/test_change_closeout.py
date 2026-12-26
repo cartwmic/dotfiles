@@ -37,7 +37,6 @@ class ChangeCloseout(unittest.TestCase):
         harness.symlink_to(ROOT / "dot_local/share/agent-harness")
         cls.repo.mkdir()
         cls.git(cls, "init", "-q")
-        cls.git(cls, "config", "maintenance.auto", "false")  # after a commit git tidies up in the background, and its lock file comes and goes while setUp copies this folder
         cls.git(cls, "remote", "add", "origin", "https://github.com/cartwmic/scratch.git")
         (cls.repo / "test_refund.py").write_text("def test_text(): ...\ndef test_date(): ...\n")
         (cls.repo / "tests").mkdir()
@@ -104,6 +103,11 @@ class ChangeCloseout(unittest.TestCase):
 
     def friction(self):
         return [(row["run"], row["stage"], row["message"]) for row in self.rows("agent-harness/agent-reports.jsonl")]
+
+    def test_the_form_says_that_none_is_the_normal_answer_for_friction(self):
+        self.intent()
+        self.change("intent")
+        self.assertIn("For friction, none is the normal answer.", self.change("closeout"))
 
     def test_asking_for_help_prints_the_commands_and_writes_no_file(self):
         for words in (["intent", "--help"], ["intent", "-h"], ["closeout", "--help"], ["settle", "--help"]):
@@ -292,7 +296,8 @@ class ChangeCloseout(unittest.TestCase):
         self.save(self.form(), out)
         report = self.change("closeout")
         self.assertIn("Read the reply\n  Test named, not run: test_refund.py::test_date\n  Found at line 2: def test_date(): ...", report)
-        self.assertEqual(report.splitlines()[-1], "Not done: 0. Tests named, not run: 2")
+        self.assertEqual(report.splitlines()[-2:], ["Not done: 0. Tests named, not run: 2",
+            "When the owner has everything they asked for, finish the item: plane-item transition AGENT-1 --state Done --group completed --owner-has '<what the owner now has, checked against their words>'"])
         self.assertEqual(self.rows("coordinator/actions.jsonl")[-1]["not_run"], 2)
 
     def test_a_closeout_that_logs_nothing_stays_open(self):

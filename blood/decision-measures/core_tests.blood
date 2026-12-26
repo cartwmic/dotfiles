@@ -1,0 +1,283 @@
+/// Unit, property-based (random input), and exhaustive step-order tests for decision-measures.
+namespace dm
+
+priv fn mk_row(
+    index: u64,
+    utc: str,
+    run: str,
+    key: str,
+    outcome: str,
+    choice: str,
+    valid_false: bool,
+    reason_missing: bool,
+    answered_by: str,
+    posted_in: str,
+    told_all_absent: bool,
+) -> Row {
+    Row {
+        index,
+        utc: utc.clone(),
+        run: run.clone(),
+        key: key.clone(),
+        key_json: std.json.encode<str>(key),
+        outcome: outcome.clone(),
+        stage: "decision",
+        choice: choice.clone(),
+        choice_valid_false: valid_false,
+        reason_missing_true: reason_missing,
+        answered_by: answered_by.clone(),
+        posted_in: posted_in.clone(),
+        thread: "t",
+        wait_ms: WaitVal.None,
+        detail_json: "\"x\"",
+        told_json: "[]",
+        told_all_absent,
+    }
+}
+
+test "utc_time normalizes naive, offset, compact, and Z timestamps and rejects bad input" {
+    assert utc_time("2026-12-22")? == "2026-12-22T00:00:00"
+    assert utc_time("20261222")? == "2026-12-22T00:00:00"
+    assert utc_time("2026-12-22T10")? == "2026-12-22T10:00:00"
+    assert utc_time("2026-12-22T10+01")? == "2026-12-22T09:00:00"
+    assert utc_time("20261222T1030Z")? == "2026-12-22T10:30:00"
+    assert utc_time("20261222T103045+0100")? == "2026-12-22T09:30:45"
+    assert utc_time("2026-12-22 10:15")? == "2026-12-22T10:15:00"
+    assert utc_time("2026-12-22T11:15+01:00")? == "2026-12-22T10:15:00"
+    assert utc_time("2026-12-22T10:15Z")? == "2026-12-22T10:15:00"
+    assert utc_time("2026-12-22T00:30+02:00")? == "2026-12-21T22:30:00"
+    let bad = try { let _ = utc_time("yesterday")?; false } catch { BadTime { .. } => true }
+    assert bad
+}
+
+test "format_share_3 matches Python IEEE-754 banker rounding" {
+    assert format_share_3(0u64, 0u64) == "null"
+    assert format_share_3(1u64, 5u64) == "0.2"
+    assert format_share_3(0u64, 5u64) == "0.0"
+    assert format_share_3(5u64, 5u64) == "1.0"
+    assert format_share_3(1u64, 3u64) == "0.333"
+    assert format_share_3(2u64, 3u64) == "0.667"
+    assert format_share_3(1u64, 80u64) == "0.013"
+    assert format_share_3(3u64, 80u64) == "0.037"
+    assert format_share_3(1u64, 2000u64) == "0.001"
+    assert format_share_3(3u64, 2000u64) == "0.002"
+}
+
+test "property: m2 sliding window is bounded by window size and monotonic with answer count" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(60u64)
+    let first = random.pick(25u64) + 1u64
+    let rows: Vec<Row> = []
+    let first_win_others = 0u64
+    for i in 0u64..n {
+        let is_oth = random.pick(3u64) == 0u64
+        let invalid = random.pick(5u64) == 0u64
+        let ch = if is_oth { "other" } else { "pick" }
+        if i < first && is_oth && !invalid { first_win_others = first_win_others + 1u64 }
+        rows.push(mk_row(i, "2026-12-22T09:00:00Z", "r${i}", "k${i}", "answered", ch, invalid, false, "Main", "", false))
+    }
+    let m = compute_measures(rows.view_of(), first.to_i64(), Map.new<u64, bool>(), "2026-12-22T10:00:00")
+    assert m.answered == n
+    assert m.m2_other_of_window <= first
+    assert m.m2_other_of_window <= n
+    assert m.m2_other_of_window >= first_win_others
+}
+
+test "property: duplicating any answered or opened rows with the same run id never changes counts" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(20u64) + 1u64
+    let base: Vec<Row> = []
+    let with_dups: Vec<Row> = []
+    for i in 0u64..n {
+        let ch = if random.pick(4u64) == 0u64 { "dismissed" } else { "pick" }
+        base.push(mk_row(base.len(), "2026-12-22T09:00:00Z", "r${i}", "k${i}", "opened", "", false, false, "", "coordinator", false))
+        base.push(mk_row(base.len(), "2026-12-22T09:01:00Z", "r${i}", "k${i}", "answered", ch, false, false, "Main", "", false))
+        let reps = random.pick(3u64) + 1u64
+        for _ in 0u64..reps {
+            with_dups.push(mk_row(with_dups.len(), "2026-12-22T09:00:00Z", "r${i}", "k${i}", "opened", "", false, false, "", "coordinator", false))
+            with_dups.push(mk_row(with_dups.len(), "2026-12-22T09:01:00Z", "r${i}", "k${i}", "answered", ch, false, false, "Main", "", false))
+        }
+    }
+    let m1 = compute_measures(base.view_of(), 20i64, Map.new<u64, bool>(), "2026-12-22T10:00:00")
+    let m2 = compute_measures(with_dups.view_of(), 20i64, Map.new<u64, bool>(), "2026-12-22T10:00:00")
+    assert m1.opened == m2.opened
+    assert m1.answered == m2.answered
+    assert m1.m7_dismissed.len() == m2.m7_dismissed.len()
+    assert m1.change_course == m2.change_course
+}
+
+test "property: change_course equals (m8_lost > 0 or dismissed * 5 > answered)" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(25u64)
+    let rows: Vec<Row> = []
+    let dismissed = 0u64
+    for i in 0u64..n {
+        let is_dis = random.pick(4u64) == 0u64
+        if is_dis { dismissed = dismissed + 1u64 }
+        let ch = if is_dis { "dismissed" } else { "pick" }
+        rows.push(mk_row(rows.len(), "2026-12-22T09:00:00Z", "r${i}", "k${i}", "answered", ch, false, false, "Main", "", false))
+    }
+    let add_lost = n > 0u64 && random.pick(2u64) == 0u64
+    let found = Map.new<u64, bool>()
+    if add_lost {
+        let idx = rows.len()
+        rows.push(mk_row(idx, "2026-12-22T08:00:00Z", "r0", "k0", "reply-undelivered", "", false, false, "", "", true))
+        found.insert(idx, false)
+    }
+    let m = compute_measures(rows.view_of(), 20i64, found, "2026-12-22T10:00:00")
+    let expected = add_lost || (dismissed * 5u64 > n)
+    assert m.change_course == expected
+}
+
+test "exhaustive step-order check: all permutations of answer + reply retries + forward failure preserve M8 invariant" {
+    // 4 event kinds for one run r1:
+    //   0: answered
+    //   1: old reply-undelivered (09:00Z, before hour_ago)
+    //   2: young reply-unconfirmed (10:30Z, after hour_ago)
+    //   3: old forward-failed (09:00Z, before hour_ago)
+    // Across every one of the 4! = 24 step orderings:
+    //   - forward-failed is its own failure bucket -> always 1 lost (when found=false).
+    //   - reply bucket takes whichever of (1, 2) appears LAST in the ordering:
+    //     if 1 appears after 2 -> lost=2, check=0; if 2 appears after 1 -> lost=1, check=1.
+    let perms: [[u64; 4]; 24] = [
+        [0,1,2,3], [0,1,3,2], [0,2,1,3], [0,2,3,1], [0,3,1,2], [0,3,2,1],
+        [1,0,2,3], [1,0,3,2], [1,2,0,3], [1,2,3,0], [1,3,0,2], [1,3,2,0],
+        [2,0,1,3], [2,0,3,1], [2,1,0,3], [2,1,3,0], [2,3,0,1], [2,3,1,0],
+        [3,0,1,2], [3,0,2,1], [3,1,0,2], [3,1,2,0], [3,2,0,1], [3,2,1,0],
+    ]
+    for p in 0u64..24u64 {
+        let rows: Vec<Row> = []
+        let found = Map.new<u64, bool>()
+        let pos1 = 0u64
+        let pos2 = 0u64
+        for j in 0u64..4u64 {
+            let ev = perms[p][j]
+            if ev == 0u64 {
+                rows.push(mk_row(j, "2026-12-22T08:59:00Z", "r1", "k1", "answered", "pick", false, false, "Main", "", false))
+            } else if ev == 1u64 {
+                pos1 = j
+                rows.push(mk_row(j, "2026-12-22T09:00:00Z", "r1", "k1", "reply-undelivered", "", false, false, "", "", false))
+                found.insert(j, false)
+            } else if ev == 2u64 {
+                pos2 = j
+                rows.push(mk_row(j, "2026-12-22T10:30:00Z", "r1", "k1", "reply-unconfirmed", "", false, false, "", "", false))
+                found.insert(j, false)
+            } else {
+                rows.push(mk_row(j, "2026-12-22T09:00:00Z", "r1", "k1", FORWARD_FAILED, "", false, false, "", "", false))
+                found.insert(j, false)
+            }
+        }
+        let m = compute_measures(rows.view_of(), 20i64, found, "2026-12-22T10:00:00")
+        let want_lost = if pos1 > pos2 { 2u64 } else { 1u64 }
+        let want_check = if pos1 > pos2 { 0u64 } else { 1u64 }
+        assert m.m8_lost_answers.len() == want_lost
+        assert m.m8_check.len() == want_check
+        assert m.change_course
+    }
+}
+
+test "utc_time accepts nanosecond fractions and rejects lowercase z matching Python fromisoformat" {
+    let bad = try { let _ = utc_time("20261222T1030z")?; false } catch { BadTime { .. } => true }
+    assert bad
+    let bad2 = try { let _ = utc_time("2026-12-22T10:30z")?; false } catch { BadTime { .. } => true }
+    assert bad2
+    let ok = try { utc_time("20261222T1030Z")? } catch { BadTime { .. } => "" }
+    assert ok == "2026-12-22T10:30:00"
+    let ns = try { utc_time("2026-12-22T10:15:30.123456789Z")? } catch { BadTime { .. } => "" }
+    assert ns == "2026-12-22T10:15:30"
+    let comma = try { utc_time("2026-12-22T10:15:30,5Z")? } catch { BadTime { .. } => "" }
+    assert comma == "2026-12-22T10:15:30"
+}
+
+test "normalize_py_path matches Python pathlib.Path string normalization" {
+    assert normalize_py_path("") == "."
+    assert normalize_py_path(".") == "."
+    assert normalize_py_path("./missing.sqlite") == "missing.sqlite"
+    assert normalize_py_path("a/./b//c/") == "a/b/c"
+    assert normalize_py_path("//host/share") == "//host/share"
+    assert normalize_py_path("///tmp//file.db") == "/tmp/file.db"
+    assert normalize_py_path("a/../b") == "a/../b"
+    assert normalize_py_path("/") == "/"
+}
+
+test "compute_measures negative and zero --first match Python slice semantics" {
+    let rows: Vec<Row> = [
+        mk_row(0u64, "2026-12-22T09:00:00Z", "r1", "k1", "answered", "other", false, false, "Main", "", false),
+        mk_row(1u64, "2026-12-22T09:01:00Z", "r2", "k2", "answered", "other", true, false, "page", "", false),
+        mk_row(2u64, "2026-12-22T09:02:00Z", "r3", "k3", "answered", "pick", false, true, "Main", "", false),
+    ]
+    let m_neg1 = compute_measures(rows.view_of(), -1i64, Map.new<u64, bool>(), "2026-12-22T10:00:00")
+    assert m_neg1.window == 2u64
+    assert m_neg1.m6_bad_signals_of_window == 1u64
+    assert m_neg1.m2_other_of_window == 1u64
+
+    let m_neg99 = compute_measures(rows.view_of(), -99i64, Map.new<u64, bool>(), "2026-12-22T10:00:00")
+    assert m_neg99.window == 0u64
+    assert m_neg99.m6_bad_signals_of_window == 0u64
+    assert m_neg99.m2_other_of_window == 1u64
+
+    let m_zero = compute_measures(rows.view_of(), 0i64, Map.new<u64, bool>(), "2026-12-22T10:00:00")
+    assert m_zero.window == 0u64
+    assert m_zero.m6_bad_signals_of_window == 0u64
+    assert m_zero.m2_other_of_window == 1u64
+}
+
+test "M4 and M5 prefix rules match exact case and never double-count" {
+    let msgs: Vec<ThreadMessage> = [
+        ThreadMessage { created_at: "2026-12-07T10:00:00Z", text: "Coordinator: fyi one" },
+        ThreadMessage { created_at: "2026-12-07T11:00:00Z", text: "Coordinator: fyi two" },
+        ThreadMessage { created_at: "2026-12-07T12:00:00Z", text: "Coordinator: URGENT: the thing" },
+        ThreadMessage { created_at: "2026-12-07T13:00:00Z", text: "URGENT: plain" },
+        ThreadMessage { created_at: "2026-12-08T09:00:00Z", text: "Coordinator: today" },
+        ThreadMessage { created_at: "2026-12-08T09:05:00Z", text: "Coordinator, on #1456 the thing" },
+        ThreadMessage { created_at: "2026-12-08T09:06:00Z", text: "urgent: lowercase chat" },
+        ThreadMessage { created_at: "2026-12-08T09:07:00Z", text: "coordinator: lowercase chat" },
+    ]
+    let days = count_m4_m5_per_day(msgs.view_of())
+    assert days.len() == 2u64
+    assert days[0u64].day == "2026-12-08" && days[0u64].m4 == 2 && days[0u64].m5 == 0
+    assert days[1u64].day == "2026-12-07" && days[1u64].m4 == 2 && days[1u64].m5 == 2
+}
+
+test "property: M4 and M5 are mutually exclusive on every message and return exact 14 newest distinct days" (seed: u64, mut random: std.Tape) {
+    let kinds: [str; 6] = [
+        "Coordinator: fyi",
+        "Coordinator, note",
+        "Coordinator: URGENT: now",
+        "URGENT: direct",
+        "coordinator: lower",
+        "plain chat",
+    ]
+    let n = random.pick(60u64)
+    let msgs: Vec<ThreadMessage> = []
+    let seen = [false; 20]
+    for _ in 0u64..n {
+        let day_num = random.pick(20u64) + 1u64
+        seen[day_num - 1u64] = true
+        let k = random.pick(6u64)
+        let txt = kinds[k].clone()
+        assert !(is_m4_coordinator(txt) && is_m5_urgent(txt))
+        let day_s = if day_num < 10u64 { "0${day_num}" } else { "${day_num}" }
+        msgs.push(ThreadMessage { created_at: "2026-12-${day_s}T10:00:00Z", text: move txt })
+    }
+    let want_days: Vec<str> = []
+    let d = 20u64
+    while d >= 1u64 && want_days.len() < 14u64 {
+        if seen[d - 1u64] {
+            let ds = if d < 10u64 { "0${d}" } else { "${d}" }
+            want_days.push("2026-12-${ds}")
+        }
+        d = d - 1u64
+    }
+    let days = count_m4_m5_per_day(msgs.view_of())
+    assert days.len() == want_days.len()
+    for i in 0u64..want_days.len() {
+        assert days[i].day == want_days[i]
+    }
+}
+
+test "M8 thread_has_answer matches direct, passed-on, and gate-forward messages" {
+    let reply_row = mk_row(0u64, "2026-12-22T09:00:00Z", "r1", "k-alpha", "reply-undelivered", "", false, false, "", "", false)
+    let gate_row = mk_row(1u64, "2026-12-22T09:00:00Z", "run-7", "k-alpha", FORWARD_FAILED, "", false, false, "", "", false)
+    assert thread_has_answer(reply_row, ["Passed on by the Coordinator:\nDecision k-alpha: pick."])
+    assert !thread_has_answer(reply_row, ["Decision k-other: pick."])
+    assert thread_has_answer(gate_row, ["Card run-7 answers gate run-9:ask (ask ask):\nx"])
+    assert !thread_has_answer(gate_row, ["Decision k-alpha: pick."])
+}

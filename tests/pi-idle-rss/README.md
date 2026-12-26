@@ -16,7 +16,7 @@ python3 tests/pi-idle-rss/pi_idle_rss.py measure --variants attribution --sample
 python3 tests/pi-idle-rss/pi_idle_rss.py aged --variant full --sizes small,medium,large --samples 3 --out DIR
 python3 tests/pi-idle-rss/pi_idle_rss.py report --in DIR --out DIR/report.md
 python3 tests/pi-idle-rss/pi_idle_rss.py scan-post DIR/report.md                # before posting anything
-python3 -m unittest discover -s tests/pi-idle-rss                                # seam tests; not outcome proof
+kgate test tests/pi-idle-rss                                                     # seam tests; not outcome proof
 ```
 
 Variants: `core` (empty config), `full` (the deployed config), `full-nomcp`, `full-pkg:SUBSTR`, `full-mcp:NAME`,

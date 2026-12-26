@@ -11,7 +11,7 @@ renewed, and what to watch.
 | `steward-token-efficiency` | daily 08:00 PT | pod | weekly-limit warning from the `burn-daily` reading; when the limits hub does not answer it says the reading is missing. Off: [allowance-warning](./allowance-warning.md) took over |
 | `steward-token-burn-rate` | every 30 min | pod | wakes the scout only when the burn-rate check finds a new gap. Off, as above |
 | `steward-retro` | daily 17:30 (weekly retro Mondays) | omarchy | retro of recurring mistakes on this computer and on the linked ones of `look_back_computers` (below); reads `~/git/retro` |
-| `steward-retro-mistakes-report` | Mondays 07:30 | omarchy | runs `mistakes-report` on this computer's logs, with a small table for each linked computer of `look_back_computers` (below); logs the page URL. No model but the helpers there |
+| `steward-retro-mistakes-report` | daily 07:30 | omarchy | runs `mistakes-report` on this computer's logs, with a small table for each linked computer of `look_back_computers` (below); logs the page URL. It tells the Coordinator only what changed since the day before. No model but the helpers there |
 | `steward-retro-intent-replay` | Mondays 08:00 | omarchy | check of the week's merged PRs against the approved requests they name: the newest 10 that name one |
 | `steward-board-grooming` | daily 07:00 | pod | board hygiene |
 | `steward-board-gaps` | every third day (fires daily 07:20) | pod | review gaps |
@@ -40,7 +40,7 @@ A computer that is linked and not listed is never read. To add one: its id from 
 
 For `steward-retro` and `steward-retro-mistakes-report` T3 starts one helper on each listed computer, side by side, for at most 10 minutes (`agent.try` with `environment`, the scout model). The helper saves and runs `count_days.py` (`~/.local/share/steward-checks/`, sent in
 its brief because our files are older there or absent), hands back the counts with their check code, and, for `steward-retro` only, names at most 6 mistakes that repeat. It is told not to quote; no code checks that. `look-back.ts` (`workflow_clients/`) recomputes the check code: wrong numbers are not used.
-Code writes the first line of the report: which computers were read, and which were not and why. While one was not read, or a log that exists could not be read, the run is a finding, whatever the model says. A log that does not exist there is only named. The Monday report proposes no removal of a check that stopped something on one of them in those 7 days, or while one was not read.
+Code writes the first line of the report: which computers were read, and which were not and why. While one was not read, or a log that exists could not be read, the run is a finding, whatever the model says. A log that does not exist there is only named. The page of repeated failures proposes no removal of a check that stopped something on one of them in those 7 days, or while one was not read.
 
 `steward-retro-intent-replay` starts no helper: GitHub has the pull requests from every computer. Its report starts with that line, the model is told to start its page with it, and its rows name this computer.
 
@@ -78,14 +78,17 @@ The watchdog tells the Coordinator thread and never asks: it opens no card. Ever
 It names a fault on main (a merge with no record, a red main, or a main that cannot be read), each point below, a check that does not work, a source that cannot be read, and a notice nobody got. Each is told once until it clears. Other failure counts are rows in `workflows.jsonl`.
 A message that was not sent goes out at the next scan, ten minutes later, after a restart too.
 
-All three run inside the 10-minute scan (`scanCandidates` in `watchdog-scan.ts`), count once per fault, and clear when it clears. State is in `~/.local/state/agent-ops/watchdog-alerted.json`.
+All of them run inside the 10-minute scan (`scanCandidates` in `watchdog-scan.ts`), count once per fault, and clear when it clears. State is in `~/.local/state/agent-ops/watchdog-alerted.json`.
 
+- Agent memory limit (omarchy only, `AGENT-506`): reads `high <N>` from `app-t3code.slice`'s cgroup `memory.events`, logs `memoryLimitHits` and `memoryLimitStreak` on each `watchdog-scan` row, and alerts the Coordinator once when three consecutive scans exceed `1,000` (missing readings reset the baseline).
 - Plane sync: a source (`github`, `ticktick`) whose newest real attempt in `~/.local/state/agent-ops/plane-sync.jsonl` shows `consecutive_failures >= 2` (read directly; no copy), or a log
   whose newest row is older than 6 hours. Only on a host that runs the `plane-sync` timer (its approval row, today `omarchy`).
 - T3 links: any link in `t3 environment list --json` within 5 days of `expiresAt`, whatever `t3-links.json` says. It runs on every host that runs the watchdog.
 - T3's record: the check of what a thread may use (`caller_limits.py`) cannot read it (`record-read-failed`).
 - Missed wakes: a schedule approved and enabled on this host that shows no sign of life. A daily one is missed 40 minutes after its time when it has no `workflows.jsonl` row and T3 lists no run that
   its schedule started since then (one started by hand counts only through its row), so it is told within the hour. (With T3's list unreadable: 26 h after its last row.) An `every` one is missed 1.5 periods after its last row.
+- The page of repeated failures: on the host of `steward-retro-mistakes-report`, also while its schedule is switched off, no page for more than 2 days (and three hours, for a page that is being made). A day on which the page could not be made is only logged. The message has the date of the last page.
+  The pages are the published runs in the report's own record (`~/.local/state/mistakes-report/runs.jsonl`), so one made by hand counts and a try-out does not. On a computer that has made none, the two days start when the watchdog first looks. The gap is told once, and again only after a page came in between. The scan row counts it as `mistakesPageStale`.
 
 Measures and where they are logged: `workflows.jsonl` (every steward, link and watchdog row), `plane-sync.jsonl`, `t3-link-renew.jsonl`, and the bridge's `/var/lib/bridge/bridge.jsonl`.
 Course-change thresholds: a plane-sync source at 2 failures in a row, any missed steward wake, any forward failure or dropped #homelab reply.

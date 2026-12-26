@@ -15,22 +15,13 @@
 {{- $_ := includeTemplate "require_work_data" . -}}
 {{- $workGlm := and (eq .profile "axon-work-computer") (hasKey . "workGlmBaseUrl") (hasKey . "workGlmKeyRef") (hasKey . "workGlmModelId") -}}
 {{- $workLlm := and (eq .profile "axon-work-computer") (hasKey . "workLlmBaseUrl") (hasKey . "workLlmClaudeBaseUrl") (hasKey . "workLlmKeyRef") -}}
-{{- /* The default model, the personal subagent model and the thinking levels come from seats/seats.json (the Pi adapter of the seat policy; contract: seats/CONTRACT.md). Pi names a model <provider>/<id>, and the provider differs by profile. The thinking levels are an ordered list per profile because the output order is part of the file. The work profile's subagent model (work-glm/<workGlmModelId>), enabledModels and packages stay literal here: the first is machine data, the others are not seat policy. */ -}}
+{{- /* The default model and the thinking levels come from seats/seats.json (the Pi adapter of the seat policy; contract: seats/CONTRACT.md). Pi names a model <provider>/<id>, and the provider differs by profile. The thinking levels are an ordered list per profile because the output order is part of the file. The work profile's subagent model (work-glm/<workGlmModelId>), enabledModels and packages stay literal here: the first is machine data, the others are not seat policy. */ -}}
 {{- $policy := include "dot_local/share/agent-harness/seats/seats.json" | fromJson -}}
 {{- $side := ternary "personal" "work" (eq .profile "personal") -}}
 {{- $default := get $policy.models (get $policy.session_default $side) -}}
 {
-{{- if eq .profile "personal" }}
-{{- $sub := get $policy.models (get $policy.pi.subagentModel "personal") }}
   "defaultProvider": "{{ get $default.pi.providers $side }}",
   "defaultModel": "{{ $default.model }}",
-  "subagents": {
-    "defaultModel": "{{ get $sub.pi.providers $side }}/{{ $sub.model }}"
-  },
-{{- else }}
-  "defaultProvider": "{{ get $default.pi.providers $side }}",
-  "defaultModel": "{{ $default.model }}",
-{{- end }}
   "defaultThinkingLevel": "high",
   "tuiMode": "regular",
   "modelThinkingLevels": {
@@ -78,25 +69,23 @@
     "mode": "only"
   },
   "packages": [
+{{- if eq .profile "axon-work-computer" }}
     "https://github.com/cartwmic/pi-rtk-optimizer",
     "https://github.com/cartwmic/pi-sub",
     "https://github.com/cartwmic/pi-token-usage",
     "https://github.com/cartwmic/pi-subagents",
     "https://github.com/hk-vk/pi-connect",
     "https://github.com/cartwmic/pi-cursor",
-{{- if eq .profile "personal" }}
-    "https://github.com/cartwmic/pi-codex-fast",
-    "git:github.com/patlux/pi-auto-session-name@19a83557d77638a25b065755be6779eaad901101",
-    "https://github.com/olixis/pi-openrouter-plus",
-    {
-      "source": "git:github.com/cartwmic/pi-claude-request-compat@9ecb03a8cafa77b555f08f7d640762adeb89d219",
-      "extensions": []
-    },
-{{- end }}
     "https://github.com/cartwmic/system-one-tools",
     "npm:@juicesharp/rpiv-ask-user-question",
     "npm:@injaneity/pi-computer-use",
     "npm:@narumitw/pi-stamp"
+{{- else if eq .profile "personal" }}
+    {
+      "source": "git:github.com/cartwmic/pi-claude-request-compat@9ecb03a8cafa77b555f08f7d640762adeb89d219",
+      "extensions": []
+    }
+{{- end }}
   ],
   "compaction": {
     "enabled": false,

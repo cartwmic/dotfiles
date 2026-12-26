@@ -4,10 +4,8 @@
 # entries, preserves unrelated user/team hooks, and leaves existing entries untouched if the checkout does not support --print-cursor-hooks-json yet.
 # Each hook command starts node with the words of .chezmoitemplates/node_hook_launcher, the same words the Claude install uses.
 # The Shell guard (a preToolUse entry running ~/.cursor/hooks/shell_guard.py, which runs the shared pkill/bash-rules classifier) does not depend on the coordinator:
-# it is stripped by its script path and added once at the end in every mode, so a re-apply never duplicates it. The browse-only guard
-# (~/.cursor/hooks/browse_only_guard.py, which runs the shared browse_only_hook.py) is handled the same way, one entry whose matcher
-# covers every tool it decides: Shell (launch, automation, debug port, cookies), Read (cookies), Write and Edit (tamper), and MCP
-# tools, which Cursor names MCP:<tool> for a direct call and CallDynamicTool (server in tool_input.namespace) for a deferred one.
+# it is stripped by its script path and added once at the end in every mode, so a re-apply never duplicates it. Any retired browse-only guard
+# entry (~/.cursor/hooks/browse_only_guard.py) is stripped on apply.
 {{- /* Personal only, decided here in the template so the work and termux renders carry no trace of it: the agent-check relay (afterAgentResponse + stop, running ~/.local/share/agent-harness/hooks/cursor_agent_check.py; agent_check/CONTRACT.md). It is stripped by its script name and added once, like the guard. */}}
 {{- /* Personal only, same reason: the shartifacts vouch adapter (~/.local/share/agent-harness/hooks/vouch_adapter.py): a preToolUse entry (Shell, Write, Edit, MCP:create_artifact|update_artifact|page, CallDynamicTool) with --harness cursor. Stripped by its script name, added once. */}}
 {{- /* Personal only, same reason: the check of public text in T3's own pull request and issue tools (hooks/t3_text_gate.py): a preToolUse entry on MCP:<tool> for the tools of .chezmoitemplates/t3_text_tools, and on CallDynamicTool. Stripped by its script name, added once. */}}
@@ -67,7 +65,7 @@ exec jq -s --arg mode "$T3_MODE" --argjson printed "$T3_JSON" --arg repo "$T3_RE
   def add_vouch:
     .version = (.version // 1)
     | .hooks = (.hooks // {})
-    | .hooks.preToolUse = ((.hooks.preToolUse // []) + [{command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/vouch_adapter.py\" --harness cursor", matcher: "^(Shell|Write|Edit|MCP:(create_artifact|update_artifact|page)|CallDynamicTool)$", timeout: 90}]);
+    | .hooks.preToolUse = ((.hooks.preToolUse // []) + [{command: "/usr/bin/python3 -I -B \"$HOME/.local/share/agent-harness/hooks/vouch_adapter.py\" --harness cursor", matcher: "^(Shell|Write|Edit|MCP:(create_artifact|update_artifact|page)|CallDynamicTool)$", timeout: 90}]);
   def add_relay:
     .version = (.version // 1)
     | .hooks = (.hooks // {})
@@ -81,11 +79,7 @@ exec jq -s --arg mode "$T3_MODE" --argjson printed "$T3_JSON" --arg repo "$T3_RE
   def add_guard:
     .version = (.version // 1)
     | .hooks = (.hooks // {})
-    | .hooks.preToolUse = ((.hooks.preToolUse // []) + [{command: "python3 -I \"$HOME/.cursor/hooks/shell_guard.py\"", matcher: "Shell"}]);
-  def add_browse_guard:
-    .version = (.version // 1)
-    | .hooks = (.hooks // {})
-    | .hooks.preToolUse = ((.hooks.preToolUse // []) + [{command: "/usr/bin/python3 -I \"$HOME/.cursor/hooks/browse_only_guard.py\"", matcher: "^(Shell|Read|Write|Edit|MCP:.*|CallDynamicTool)$"}]);
+    | .hooks.preToolUse = ((.hooks.preToolUse // []) + [{command: "{{ if eq .chezmoi.os "darwin" }}python3 -I{{ else }}/usr/bin/python3 -I -B{{ end }} \"$HOME/.cursor/hooks/shell_guard.py\"", matcher: "Shell"}]);
   def target_path($t): if $t == "coordinator" then ($repo + "/src/t3-coordinator/hook.ts") else ($repo + "/src/t3-hook/hook.ts") end;
   def entry_cmd($e):
     ("COORDINATOR_STATE_DIR=\"" + $state + "\" " + $node + " " + (target_path($e.target) | sq)
@@ -111,7 +105,7 @@ exec jq -s --arg mode "$T3_MODE" --argjson printed "$T3_JSON" --arg repo "$T3_RE
   | if $mode == "keep" then .
     else (strip_ours | if $mode == "set" then add_ours else .version = (.version // 1) end)
     end
-  | strip(guard) | strip(browse_guard) | add_guard | add_browse_guard
+  | strip(guard) | strip(browse_guard) | add_guard
 {{- if eq .profile "personal" }}
   | add_relay | add_vouch | add_t3_text
 {{- end }}

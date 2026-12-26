@@ -102,4 +102,4 @@ rerun with: kgate-split run --seed 101
 
 ## Tests
 
-`tests/kgate-split` (`python3 -m unittest discover -s tests/kgate-split`): the deal, limits, settings and verdict as units; the real tool as a process against a fake `kgate` on PATH that runs the pod command here, over a real HTTP queue on an ephemeral port. `tests/kgate` checks that the client accepts a `[split]` table.
+`tests/kgate-split` (`kgate test tests/kgate-split`): the deal, limits, settings and verdict as units; the real tool as a process against a fake `kgate` on PATH that runs the pod command here, over a real HTTP queue on an ephemeral port. `tests/kgate` checks that the client accepts a `[split]` table.

@@ -1,8 +1,9 @@
 // The pure checks in change/intent.ts: the examples an intent carries, the closeout form, and what a closeout refuses.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkAsk, checkCloseout, closeoutTemplate, hashIntent, planeLine, question } from "../../dot_local/share/agent-harness/change/intent.ts";
-import type { Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
+import { authorize, checkAsk, checkCloseout, closeoutTemplate, hashIntent, intentBody, planeLine, question, reservedQuestion } from "../../dot_local/share/agent-harness/change/intent.ts";
+import { overrideTarget } from "../../dot_local/share/agent-harness/change/override.ts";
+import type { Card, Closeout, Intent, RecordFile } from "../../dot_local/share/agent-harness/change/intent.ts";
 
 const EXAMPLES = ["You can ask for a refund by text.", "You see the refund date."];
 const INTENT: Intent = {
@@ -41,6 +42,54 @@ test("a recommendation is on the card and changes neither the hash nor the text 
   const asked = { ...INTENT, recommendation: "Yes: one revert undoes it." };
   assert.equal(hashIntent(asked), hashIntent(INTENT));
   assert.deepEqual(question(asked), { ...question(INTENT), recommendation: "Yes: one revert undoes it." });
+});
+
+test("question uses readable plain text with full terms and authorize accepts both plain and legacy JSON cards", () => {
+  const full: Intent = {
+    ...INTENT,
+    lines: ["1. Refunds by text.", "2. Confirmation arrives within one minute."],
+    exclusions: ["No auto-refunds", "No foreign cards"],
+    exceptions: ["spend"],
+    recommendation: "Yes: one revert undoes it.",
+  };
+  const record: RecordFile = { ...full, sha256: hashIntent(full), card: "c-1" };
+  const ask = question(record);
+  assert.equal(ask.decision.includes("{"), false);
+  assert.equal(ask.decision.includes(record.sha256), false);
+  assert.match(ask.decision, /^1\. Refunds by text\.\n2\. Confirmation arrives within one minute\./);
+  assert.match(ask.decision, /Not included:\n- No auto-refunds\n- No foreign cards/);
+  assert.match(ask.decision, /Examples:\n- You can ask for a refund by text\.\n- You see the refund date\./);
+  assert.match(ask.decision, /Needs your yes for: spend/);
+  assert.match(ask.decision, /Repository: cartwmic\/scratch \(Plane: AGENT-1\)\./);
+  assert.deepEqual(ask.intent, JSON.parse(intentBody(record)));
+
+  const baseCard: Card = {
+    id: "c-1", key: ask.key, decision: ask.decision,
+    choices: ["approve", "reject"], choice: "approve", answeredBy: "owner",
+  };
+  authorize(record, baseCard);
+  authorize(record, { ...baseCard, decision: "Approve this intent? " + intentBody(record) });
+  assert.throws(() => authorize(record, { ...baseCard, decision: "1. Different intent." }), /does not contain the approved intent/);
+});
+
+test("reservedQuestion skips work-machine and protected-paths while keeping spend and one-way-door", () => {
+  const withExceptions = (exceptions: string[]): RecordFile => {
+    const intent = { ...INTENT, exceptions };
+    return { ...intent, sha256: hashIntent(intent), card: "c1" };
+  };
+  const head = "a".repeat(40);
+  assert.equal(reservedQuestion(withExceptions([]), 7, head), undefined);
+  assert.equal(reservedQuestion(withExceptions(["work-machine"]), 7, head), undefined);
+  assert.equal(reservedQuestion(withExceptions(["protected-paths"]), 7, head), undefined);
+  assert.equal(reservedQuestion(withExceptions(["work-machine", "protected-paths"]), 7, head), undefined);
+  const spendRec = withExceptions(["spend"]);
+  const spendAsk = reservedQuestion(spendRec, 7, head)!;
+  assert.match(spendAsk.decision, /^Approve spend for cartwmic\/scratch#7 \(commit aaaaaaaa, intent [0-9a-f]{8}\)\?$/);
+  assert.equal(spendAsk.decision.includes(head), false);
+  assert.equal(spendAsk.decision.includes(spendRec.sha256), false);
+  assert.match(spendAsk.recommendation, /^Check spend on cartwmic\/scratch#7 before approving;/);
+  assert.match(reservedQuestion(withExceptions(["one-way-door"]), 7, head)!.decision, /^Approve one-way-door for /);
+  assert.match(reservedQuestion(withExceptions(["protected-paths", "spend"]), 7, head)!.decision, /^Approve spend for /);
 });
 
 test("a request to the owner needs a recommendation and a first sentence of at most 120 characters", () => {
@@ -114,4 +163,22 @@ test("a closeout with a gap is refused", () => {
     spoil(out);
     assert.throws(() => checkCloseout(RECORD, out, onMain), (err: Error) => err.message.includes(message), message);
   }
+});
+
+test("overrideTarget accepts plain PR question while keeping full head in key and legacy wording", () => {
+  const head = "a".repeat(40);
+  const base: Card = {
+    id: "card-ov",
+    key: "land-override:example/repo#7@" + head,
+    decision: "Override review for example/repo#7?",
+    choice: "override",
+    choices: ["override", "hold"],
+    reason: "urgent hotfix",
+    answeredBy: "owner",
+  };
+  const plain = overrideTarget(base, "card-ov");
+  assert.deepEqual({ repo: plain.repo, pr: plain.pr, head: plain.head }, { repo: "example/repo", pr: 7, head });
+  const legacy = overrideTarget({ ...base, decision: "Override review for example/repo#7@" + head + "?" }, "card-ov");
+  assert.equal(legacy.head, head);
+  assert.throws(() => overrideTarget({ ...base, decision: "Override review for example/repo#8?" }, "card-ov"), /exact PR head/);
 });

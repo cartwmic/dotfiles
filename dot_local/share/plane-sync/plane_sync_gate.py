@@ -5,7 +5,7 @@ It reads ~/.config/agent-harness/schedule-approvals.yaml (PLANE_SYNC_APPROVALS n
 enabled for this host but has no `approved_by`, or an `approved_at` that is not a YYYY-MM-DD date, is disabled too (reason `approval-incomplete`). A missing or
 unreadable file, or one with no `plane-sync:` entry, is "unreadable": the caller fails closed.
 
-`approval()` and `check_reason()` return the reason as well: ok | disabled | host-mismatch | approval-incomplete (checked in that order). `is_enabled()` and `check()`
+`approval()` and `check_reason()` return the reason as well: ok | host-mismatch | disabled | approval-incomplete (checked in that order). `is_enabled()` and `check()`
 keep returning a bool.
 """
 import os
@@ -72,27 +72,27 @@ APPROVED_AT = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
 
 
 def approval(text, host=None, name=KEY):
-    """(ok, reason) for the entry: ok | disabled | host-mismatch | approval-incomplete. Raises Unreadable when the text has no such entry."""
+    """(ok, reason) for the entry: ok | host-mismatch | disabled | approval-incomplete. Raises Unreadable when the text has no such entry."""
     entry, found, inside = [], False, False
     for line in text.splitlines():
-        header = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        header = re.match(r"^  ([A-Za-z0-9_-]+):(?:\s+#.*|\s*)$", line)
         if header:
             if inside:
                 break
             inside = header.group(1) == name
             found = found or inside
             continue
-        if inside and re.match(r"^\S", line):
+        if inside and re.match(r"^ {0,2}[^ \t#]", line):
             break
         if inside:
             entry.append(line)
     if not found:
         raise Unreadable("no %s entry" % name)
-    if not any(re.match(r"^\s+enabled:\s*true\s*(?:#.*)?$", line) for line in entry):
-        return False, "disabled"
     hosts = entry_hosts(entry)
     if not (hosts is None or (host or hostname()).lower() in hosts):
         return False, "host-mismatch"
+    if not any(re.match(r"^\s+enabled:\s*true\s*(?:#.*)?$", line) for line in entry):
+        return False, "disabled"
     if entry_scalar(entry, "approved_by") == "" or not APPROVED_AT.match(entry_scalar(entry, "approved_at")):
         return False, "approval-incomplete"
     return True, "ok"

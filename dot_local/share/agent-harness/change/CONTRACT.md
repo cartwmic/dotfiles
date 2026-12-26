@@ -42,18 +42,41 @@ it changes no intent that is already approved, and only `--ask` reads it. A
 card that is already open for the same request text stays as it is, with or
 without the field.
 
-A request with `design: reviewed <id>` asks the owner to approve a plan, so
-`--ask` also needs `planRecord`: the path of a plan record, from the intent
-file's folder, that `plan-record check` passes. Without one that passes, no
-card opens. The card shows what the record says: what became of each owner
-message, what the plan deletes and what it leaves out. The field is not
-hashed, so it changes no intent that is already approved, and only `--ask`
-reads it. The same request text always gets the same card, so `--ask` with a
-corrected record is refused while the card with the older one is open. The
-message says how to withdraw that card and ask again.
+Before opening a new card, `change intent <file> --ask` runs a fresh reader
+(`workflow_clients/words_check.py`) that reads the board item's `Said:` T3
+message pointers (`plane-item show`), loads those exact owner messages and
+one preceding context turn from T3's store (`words_check.read_t3_messages`,
+accepting messages from the owner's configured `~/.config/agent-harness/owner-sign-in`
+voice assistant as owner), strips tags from stored HTML pages, and compares
+the request (`lines`, `exclusions`, `examples`, `exceptions`) against them.
+`decision-open` runs the same check whenever `item` names a Plane board item
+(`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and `links`
+contains one or more shartifacts page URLs. The reader's model comes from
+`seat-models get lead --json` (never hardcoded in code); explicit `off-t3:`
+items skip the reader. If the reader fails or takes over 60 seconds, the card
+still opens as before with nothing extra added, and the log records
+`outcome: "reader-error"`.
+
+What the reader finds goes to the author first (no card opens) so the author
+can repair the text and run again. If the author intentionally leaves something
+out and re-runs with `--send-with-missing` after seeing a refusal for that
+exact text and message set (`(item, text_sha256, pointers_sha256)`), the reader
+runs again and, if something is still missing, the card carries one short
+`Missing:` line (at most 120 characters) without changing `recommendation`
+(and folded gate cards preserve it in `open-items`/`fleet-view`, and
+`decision-answer list` prints it). When nothing is missing, nothing extra is
+added to the card. Each run appends one JSON line (timestamp, caller, item,
+`text_sha256`, `pointers_sha256`, pointer count, model, effort, outcome, loss,
+`cost_usd`, `duration_ms`, `seconds`, fixed safe error code; never owner text,
+message IDs, voice sign-ins, or secrets) to `agent-ops/words-check.jsonl`. Known
+limit: the reader catches losses in written plans and requests, not chat
+misreadings, and does not evaluate CSS/JS visibility. Course-change bar: mean
+`cost_usd > $0.25`, median `seconds > 20`, error rate `> 10%` over 20 runs, or
+`> 50%` of refusals sent with `--send-with-missing`; way back is `git revert`.
 
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
-rewrites the owner's words. The card shows the exact record. The owner can
+rewrites the owner's words. The card shows the exact record, and the
+answer goes to the thread that ran `--ask`. The owner can
 answer directly on desktop or mobile. Main can relay a listed choice with
 `decision-answer send --owner-message <id>` using a nonblank user message
 sent in Main from mobile or web, or by the outside sign-in whose id is in
@@ -90,8 +113,8 @@ forms: `Caused by: #<number>, <what went wrong>. A reviewer had named it: yes|no
 or `Caused by: not a recent change`. The number is the PR that brought the fault
 in, as `OWNER/REPO#N` in another repository. A merge is a repair when it has the
 line, or when its title or its branch starts with the word fix, repair or revert.
-Nothing refuses, asks or warns about a line that is missing or wrong. The Monday
-page counts it as a gap.
+Nothing refuses, asks or warns about a line that is missing or wrong. The page
+"Failures that repeat" counts it as a gap.
 
 ## Closing out
 
@@ -107,7 +130,7 @@ command again.
 | `lines`, `examples` | Prefilled from the intent, in order |
 | `test` | For each example shown working, `path::name` of its test on `origin/main` |
 | `proof` or `not_done` | On every row, exactly one: what was seen working, or why it was not done and where it went |
-| `friction` | One line on what slowed the work, or `none` |
+| `friction` | `none` is the normal answer. One line only if something really cost time; the daily look-back reads it |
 
 The command does not run the tests, and the report says so for each one: `Test
 named, not run`. It looks for the name as plain text in the file on
@@ -130,16 +153,20 @@ closes the intent, so a log that is switched off or cannot be written leaves
 the intent open. The command writes it itself, while it holds a lock, so no
 helper can write it later. If it is stopped at any point, run it again. Two closeouts at
 the same moment cannot both log: the second is refused. Last, it prints the
-report.
+report and the command that finishes the Plane item. That command,
+`plane-item transition <item> --state Done --owner-has <text>`, refuses while a
+part of the item, at any depth, is open or an approved or merged request of
+it has no closeout. An approved request that was replaced later needs a closeout that says so.
 
 ## Review
 
-First the builder checks the diff against each approved line and fixes
-what does not hold. Then the lead does the same. Nothing records or blocks
-on these two checks.
+First the lead checks the diff against each approved line and fixes what does
+not hold. A builder checks its own part before that, and the lead then checks it too.
+Nothing records or blocks on these checks.
 
-After that, and after the tests pass, run `change review 42` from the
-checkout, on the same machine as `land`. The PR must not be a draft. It
+After that, after the tests pass and after one run on a real case (or, when
+nothing real can run before the merge, with the reason in the PR body), run
+`change review 42` from the checkout, on the same machine as `land`. The PR must not be a draft. It
 starts the `review` workflow for that exact head. Before that it shows the
 owner's comments that no agent has marked as read. They do not stop a review;
 `land` does stop on them.
@@ -177,6 +204,11 @@ its request has one, the same holds.
    When the record gets a serious finding of this change from one reviewer while
    another one still reads, the lead's thread hears of it at once, one time in each run. The lead can
    start the repair. Marks wait for the end of the review.
+   When the change alters what an agent with a list of cases is told, the review
+   also starts `agent-cases` (docs/agent-cases.md) once for that head.
+   Its result comes as a message of its own. The review does not wait for it,
+   planning problems that prevent any start are reported in the review notice,
+   and other start failures are only logged (stage `agent-cases`).
 3. The record is a folder, `coordinator/reviews/<owner>-<repo>-<pr>/` in the
    state directory. Each opened round, each answer and each mark is a file of
    its own, `1.json`, `2.json` and so on, and none is ever overwritten. Two
@@ -288,7 +320,8 @@ Every later brief lists the findings that were declined or left for a follow-up,
 whoever raised them, with the reason. A reviewer gives one again, under its ID, only
 if that answer is wrong or the new lines make it so.
 
-After a fix, run `change review 42` again. Reviewers that finished an
+Show a reported fault failing before you repair it. After a fix, run
+`change review 42` again. Reviewers that finished an
 earlier round under the same approved text read only the diff since then
 and the findings marked fixed. A reviewer that has never finished reads
 everything. If nothing changed since a reviewer last finished, as after a
@@ -298,10 +331,28 @@ merge git makes by itself. After a conflict, or when git cannot make the merge
 for another reason, those reviewers read the PR's whole diff again, even when
 nothing is left of it. A hand edit in a clean merge counts as a change.
 
-Once every reviewer finished a later round, `agent-check churn` compares the
-rounds of the same request. If it thinks they go in circles, the end notice says so, a `circles`
-row is logged and the watchdog flags it to the Coordinator. It never blocks a
-review or a merge, and a check that fails is only logged.
+After a later round, `circles` in `change/review.ts` checks stopping findings
+(`needsAnswer`: serious faults not already so before, doubts about fit, and owner-card
+findings) across all read rounds since the last complete clean (0-stopping-finding)
+round (rewriting the request does not reset the cycle, an incomplete round never
+resets it, and each round records its `required` seats so changing reviewers or models
+later does not undo an earlier clean round; a round where no reviewer saved a
+substantive answer yields no verdict). First, pure code checks whether any stopping
+finding in the latest round links by `key` (or by `<id>:` in a `fits` doubt reason) to
+any earlier finding in the current episode marked `fixed` before that round (including
+small or pre-existing parents); if so, it logs `source: "links"` and alerts immediately
+with zero model calls (independently of the first serious notice, including personal
+non-serious fit doubts, and even if another reviewer is still reading or fails to
+finish). Only when every configured reviewer finished the round and links found nothing
+across two or more consecutive failing rounds does the workflow invoke `agent-check
+churn` with the full secret-scrubbed stopping findings of the episode (`source:
+"model"`). When OpenRouter credit is empty or the model cannot
+answer, `review` logs `outcome: "uncertain"` and keeps going; links continue working
+alone and nothing blocks a review or a merge. The watchdog flags each PR once per stall
+episode until a later round logs `progress` (even if a scan was missed). Operators mark
+alerts `right` or `wrong` with `change circles-grade <pr> <round> right|wrong "<reason>"`
+(logged under `action: "circles-grade"`) and inspect per-source counts (`links` vs
+`model`, plus the `> 2` wrong in first 20 course-change check) with `change circles-counts`.
 
 The review is complete when the last round is for the PR's head and its
 approved text, every configured reviewer finished it, every finding that is not
@@ -376,10 +427,11 @@ happens in two rare cases:
 1. Load pins open, same-repository PRs targeting main. Each must still have
    the head it had when `land` was started. It then takes the PRs and checks their
    hashes, approvals and protected paths. A match in `shared_paths` raises
-   the bar to shared. A declared `spend`, `protected-paths` or `one-way-door`
+   the bar to shared. A declared `spend` or `one-way-door`
    needs an owner decision for the intent, PR and exact head. `work-machine`
-   needs none: the owner's yes to the request covers it, and a merge puts
-   nothing on the work computer. The owner's comments must be answered:
+   and `protected-paths` need none: the owner's yes to the request covers them
+   (merging puts nothing on the work computer, and review and tests already check
+   edits to safety-check files). The owner's comments must be answered:
    run `comment-sync check --pr OWNER/REPO#42 --from OWNER`, respond, then
    run `comment-sync ack --pr OWNER/REPO#42` and resolve the owner's
    threads. Comments from bots and other people do not block.
@@ -416,8 +468,9 @@ happens in two rare cases:
    override. If it cannot be written, no merge is sent.
    Read back the first parent and tree. A mismatch opens an urgent
    fix-forward card, or without a number the run is refused with that text. Record a merge receipt only after successful readback.
-5. After the merge, comment on each cited Plane item and move it to Done,
-   or to In Progress when a PR body has a `Remaining: <what is left>` line.
+5. After the merge, comment on each cited Plane item what was merged and what a
+   `Remaining: <what is left>` line in a PR body says, and move the item to
+   In Progress. A merge never moves it to Done (see "Closing out").
    Log what each repair says of its fault as one `caused-by` row, and copy a
    fault with a number into the review log.
    Send the Coordinator's thread one message that names every finding that was
@@ -446,8 +499,9 @@ thread runs `land` while the card is open, it finds the same card, whose answer
 still goes to the first thread. The Coordinator is told of every new card.
 
 To override review, `land --override <card-id>` requires decision key
-`land-override:OWNER/REPO#N@HEAD` and question
-`Override review for OWNER/REPO#N@HEAD?` with the full head SHA, choice
+`land-override:OWNER/REPO#N@HEAD` (with the full head SHA in the key) and
+question `Override review for OWNER/REPO#N?` (legacy
+`Override review for OWNER/REPO#N@HEAD?` is also accepted), choice
 `override` and a nonblank reason. This permits an administrative merge of
 that PR only. It never publishes a review status or creates an integration
 PR. A moved base or a head that needs recomposition blocks the override.
@@ -527,7 +581,7 @@ the review log, as an `escape` of the change that brought the fault in
 (`findings-contract.md`): `found_by` is the repair and `text` the line after the
 number. `head` and `round` are those of that change's last review on this
 machine, and are left out when there is none. One repair writes one of each,
-also when a run is carried on after a stop. The Monday page counts the rows and
+also when a run is carried on after a stop. The page "Failures that repeat" counts the rows and
 does not read the escape.
 
 Investigate any readback mismatch or missed seeded fault immediately.

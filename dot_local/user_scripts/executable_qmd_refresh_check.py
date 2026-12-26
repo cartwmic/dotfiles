@@ -9,7 +9,7 @@
 `enabled: true`, this host is in its `hosts:` list (the hostname, or STEWARD_HOSTNAME) and it names who approved it and when (`approved_by` not empty,
 `approved_at` a YYYY-MM-DD date; the same rule as scheduleApproval in dot_t3/workflows/stewards.ts). Anything else exits 1, which systemd reads as
 "skip this run quietly" (not a failure). The outcome is one JSON line in $QMD_REFRESH_LOG_DIR/qmd-refresh-check.jsonl:
-  enabled | disabled | row-missing | unreadable | host-not-listed | approval-incomplete
+  enabled | row-missing | unreadable | host-not-listed | disabled | approval-incomplete
 (checked in that order after the file is read; this reader keeps its own contract that `hosts:` must be present, as an inline `[a, b]` list, compared case-sensitively.)
 
 `collections` runs `qmd collection list` ($QMD_BIN, default qmd), prints `collection=<name> files=<N>` for each, and appends one JSON line
@@ -72,8 +72,9 @@ def read_block(text, name):
             continue
         indent = len(line) - len(line.lstrip())
         body = line.strip()
-        if indent == 2 and body.endswith(":"):
-            inside = body[:-1].strip("\"'") == name
+        heading = re.sub(r"\s+#.*$", "", body)
+        if indent == 2 and heading.endswith(":"):
+            inside = heading[:-1].strip("\"'") == name
             found = found or inside
             continue
         if indent <= 2:
@@ -97,14 +98,14 @@ def read_block(text, name):
 
 
 def approval_outcome(text, name, host):
-    """enabled | row-missing | disabled | host-not-listed | approval-incomplete, in that order of checking."""
+    """enabled | row-missing | host-not-listed | disabled | approval-incomplete, in that order of checking."""
     block = read_block(text, name)
     if block is None:
         return "row-missing"
-    if block[0] != "true":
-        return "disabled"
     if host not in (block[1] or []):
         return "host-not-listed"
+    if block[0] != "true":
+        return "disabled"
     if block[2] == "" or not APPROVED_AT.match(block[3]):
         return "approval-incomplete"
     return "enabled"

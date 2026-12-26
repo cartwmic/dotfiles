@@ -8,7 +8,7 @@ Plan: the reliability root fix (umbrella cartwmic/dotfiles#1753). This change bu
 |---|---|---|
 | B1 track gates | The hourly watchdog records every open gate in `open-items.json` (inside the `scan-recent-logs` step, 60 s per call). It sends nothing. Code: `trackGates` in `workflow_clients/stalled-items.ts`, called from `stewards.ts`. | `git revert` (no switch; it only writes rows) |
 | B2 `gate-park` | `gate-park <gate> --by <thread> --recommend TEXT` and `gate-park --list`. `open-items` reads the recommendation rows at display time. The Coordinator's owner-gate notice is one line (`askNoticeText` in `ask-owner.ts`). Seat prose names `gate-park`. | `git revert` |
-| B5 one card per item | `decision-open` withdraws the other open cards with the same `item`; `decision-close ITEM --reason R` withdraws the open cards for an item. A card with no `item` supersedes nothing. | `git revert` |
+| B5 explicit card close | `decision-close ITEM --reason R` withdraws the open cards for an item. `decision-open` leaves other open cards with the same `item` open, so two different questions on one board item both stay open. | `git revert` |
 | Switch | `STEWARD_WATCHDOG_GATES`: on when unset or empty, off only when exactly `0` (process env or `watchdog.env`). Nothing reads it yet. | n/a (inert) |
 
 `fleet-view --gate-measures` counts the rows these write (`workflow_rows_24h`) and reports `needs_you_dupes`. Its row in `fleet.jsonl` has action `gate-measures`; the owner's check-in logs no gate counts.
@@ -24,7 +24,7 @@ Every outcome is a row in `workflows.jsonl` with `id` and `duration_ms`; the cou
 
 Numbers that change course:
 - a gate reaches 12 h with no recommendation;
-- `needs_you_dupes` above 0;
+- `needs_you_dupes` above 0 (gate/card collisions; two distinct cards sharing a board item do not count);
 - any B1 `gate-track-miss` above 0;
 - `gate-park-error` that is not a T3 outage;
 - `dup-refused` after day 3.

@@ -34,7 +34,7 @@ LOGIN, TICKET = "login-that-must-stay-secret", "ticket-that-must-stay-secret"
 HERE = os.uname().nodename.split(".")[0]
 ROW = '  t3-nightly:\n    enabled: true\n    hosts: [%s]\n    approved_by: x\n    approved_at: "2026-12-24"\n  other:\n    enabled: true\n' % HERE
 OFF = ".config/agent-harness/t3-nightly.off"
-ALL = ["agent-host", "homelab-steward", "spotify-steward", "omarchy", "budget-steward"]   # the machines that are on as delivered
+ALL = ["agent-host", "homelab-steward", "spotify-steward", "budget-steward", "omarchy"]   # the machines that are on as delivered
 
 
 class Case(unittest.TestCase):
@@ -46,7 +46,7 @@ class Case(unittest.TestCase):
         spec.loader.exec_module(self.job)
         self.job.HOME, self.job.BASE, self.job.LOGS = self.home, self.home / ".t3", self.home / ".local/state/agent-ops"
         self.job.PORT = 1   # no mistake in a test reaches a real T3
-        for script in ("plane-sync/plane_sync_gate.py", "agent-harness/hooks/check_files_watch.py"):   # the two it borrows from
+        for script in ("plane-sync/plane_sync_gate.py", "agent-harness/tell_coordinator.py"):   # the two it borrows from
             copy = self.home / ".local/share" / script
             copy.parent.mkdir(parents=True)
             shutil.copy(ROOT / "dot_local/share" / script, copy)
@@ -204,8 +204,8 @@ class Nights(Case):
 
     def test_a_machine_with_the_newest_build_gets_only_its_programs(self):
         lines = self.night(versions={"agent-host": NEW, "homelab-steward": "0.1.19-nightly.20261225.6800"})
-        self.assertEqual([name for name, _ in self.asked], ["spotify-steward", "omarchy", "budget-steward"])
-        self.assertEqual([len(line.get("programs", [])) for line in lines], [1, 1, 1, 1, 0])   # the last one's programs are part of its image
+        self.assertEqual([name for name, _ in self.asked], ["spotify-steward", "budget-steward", "omarchy"])
+        self.assertEqual([len(line.get("programs", [])) for line in lines], [1, 1, 1, 0, 1])   # the budget steward's programs are part of its image
 
     def test_a_program_that_fails_is_told_and_does_not_stop_the_order(self):
         lines = self.night(programs=[{"program": "claudeAgent", "result": "left", "why": "Active turns"}, {"program": "pi", "result": "failed", "why": "exit 1"}])
@@ -230,6 +230,12 @@ class Nights(Case):
     def test_as_delivered_the_agent_host_the_stewards_and_then_this_computer_are_updated(self):
         shutil.copy(ROOT / CONFIG / "t3-nightly.json", self.home / ".config/agent-harness")
         self.assertEqual(([line["machine"] for line in self.night()], self.asked), (ALL, [(name, NEW) for name in ALL]))
+
+    def test_every_agent_with_a_pod_of_its_own_in_the_register_is_in_the_list(self):
+        agents = json.loads((ROOT / "dot_local/share/agent-harness/agents.json").read_text())["agents"]
+        pods = {(a["workload"]["namespace"], "deploy/" + a["workload"]["name"]) for a in agents if a["host"].startswith("own-pod:")}
+        rows = json.loads((ROOT / CONFIG / "t3-nightly.json").read_text())["machines"]
+        self.assertEqual({(row["name"], row["pod"]) for row in rows if "pod" in row}, pods | {("agent-host", "deploy/agent-host")})
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("chezmoi"), "a systemd timer, put there by chezmoi")
     def test_the_off_file_lasts_through_an_apply_that_starts_the_timer_again(self):
@@ -275,8 +281,7 @@ class Checks(Case):
             self.assertEqual(self.job.reason(jobs, volumes, [replica()], "here", backup), "a backup runs")
 
     def test_a_running_backup_of_this_computer_is_seen(self):
-        """The real question to systemd, for the real unit. A oneshot unit is "activating" while it runs, and `is-active` calls that no."""
-        self.assertIn("Type=oneshot", (ROOT / "dot_config/systemd/user/mac-backup.service").read_text())
+        """The real question to systemd, for the real unit (installed from the homelab repo as Type=oneshot). A oneshot unit is "activating" while it runs, and `is-active` calls that no."""
         world, tool = self.job.World(), self.home / "bin/systemctl"
         world.at_its_hour = True
         volumes = {"items": [{"metadata": {"name": "v1"}, "status": {}}]}
@@ -797,7 +802,7 @@ class WorkComputerFiles(Case):
     def test_only_the_work_mac_gets_the_launch_agent_and_it_starts_the_job_at_three(self):
         agent = {"Library/LaunchAgents/local.t3-nightly.plist", "98_t3_nightly_launchd.sh"}
         timer = {".config/systemd/user/t3-nightly.timer", ".config/agent-harness/t3-nightly.json", "98_t3_nightly_systemd.sh"}
-        scripts = {".local/share/agent-harness/t3-nightly/t3_nightly.py", ".local/share/agent-harness/hooks/check_files_watch.py"}
+        scripts = {".local/share/agent-harness/t3-nightly/t3_nightly.py", ".local/share/agent-harness/tell_coordinator.py"}
         for profile, system, wanted in (("axon-work-computer", "darwin", agent | scripts), ("axon-work-computer", "linux", set()), ("personal", "darwin", set()), ("personal", "linux", timer | scripts), ("termux", "linux", set())):
             with self.subTest(profile=profile, system=system):
                 self.assertEqual(set(self.chezmoi("managed", profile=profile, system=system).split()) & (agent | timer | scripts), wanted)

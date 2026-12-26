@@ -59,7 +59,7 @@ class PersonalRender(unittest.TestCase):
             path.write_text(self.personal)
             py_compile.compile(str(path), cfile=str(Path(tmp) / "x.pyc"), doraise=True)
         rules = re.search(r"^RULES = \((.*)\)$", self.personal, re.M).group(1)
-        self.assertEqual(rules.replace("shartifact_switch_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("bash_engine_rule, ", "").replace(", door_rule", ""))
+        self.assertEqual(rules.replace("shartifact_switch_rule, ", ""), re.search(r"^RULES = \((.*)\)$", self.work, re.M).group(1).replace("public_comment_rule, ", "").replace("bash_engine_rule, ", "").replace(", door_rule", ""))
 
     # The lines the personal render rewords (the template guards on them): personal text -> the work line it has. The work render keeps each work line exactly.
     REWORDED = {
@@ -87,8 +87,6 @@ class PersonalRender(unittest.TestCase):
             '    "Run the job on kgate (`run-and-wake -- kgate -- <cmd>`), or in a throwaway namespace on the homelab cluster under ledger grant 21 "',
         'ONE_TEST = "To run a test, type `kgate test <file> [Class.test_m]` or `kgate test <folder>`: one named test runs here for up to a minute, the rest on the cluster (for a long run: `run-and-wake -- kgate test <folder>`)."':
             'ONE_TEST = "One Python test while editing is fine here: `python3 tests/<folder>/test_x.py Class.test_m` (the file run directly), `python3 -m unittest pkg.module.Class.test_name`, `pytest path.py::test_x` or `pytest -k expr`."',
-        '        message = Matched(_comment_refusal(gh, repo or "OWNER/REPO"), "gh " + command)':
-            '        message = Matched(PUBLIC_COMMENT % (gh.group, gh.verb, repo or "OWNER/REPO", gh.group, gh.verb), "gh " + command)',
         "              `issue-open --title T --body-file F`, which checks the title and the body for private details, then runs":
             "              `issue-open --title T --body-file F`, which expands the `{{claim:ID}}` tokens in F (`claims ran --expect-exit N -- <cmd>`, `claims read`, `claims said` and `claims none` print them), adds the Sources footer, then runs",
         "              `gh issue create` as a child process the hook never sees. `gh issue comment|close|view|list` pass, and `gh issue edit` with text is refused (dotfiles issue 890).":
@@ -121,9 +119,7 @@ class PersonalRender(unittest.TestCase):
 
     @staticmethod
     def strip_switch(text):
-        """The two things the personal render adds: the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES, and
-        the wording that names the agent-written header."""
-        text = re.sub(r"# --- agent-header: personal only \(begin\) ---.*?# --- agent-header: personal only \(end\) ---\n", "", text, flags=re.S)
+        """The one thing the personal render adds: the shartifact-switch rule (the Bash side of the vouch kill-switch guard), its two header lines and its place in RULES."""
         text = re.sub(r"# --- shartifact-switch: personal only \(begin\) ---.*?# --- shartifact-switch: personal only \(end\) ---\n", "", text, flags=re.S)
         text = re.sub(r"  shartifact-switch \(personal only\).*\n.*\n", "", text)
         return text.replace("shartifact_switch_rule, ", "")
@@ -140,23 +136,17 @@ class PersonalRender(unittest.TestCase):
         self.assertTrue(said.endswith("and a description with no Proven section)."), said[-200:])
         self.assertNotIn("loop_engine_bump", self.personal)
 
-    def test_the_comment_refusals_name_a_way_the_gh_wrapper_lets_through(self):
+    def test_the_personal_render_leaves_comment_checks_to_the_gh_wrapper_and_work_keeps_the_rule(self):
         bash_rules = _load_personal_bash_rules()
-
-        def refusal(text):
-            ctx = bash_rules.Context(profile="personal", env={"HOME": "/nonexistent"}, cwd="/work", read_file=lambda path: None, origin_of=lambda directory: None,
-                                     platform="linux", visibility=lambda repo: "public")
-            return str(bash_rules.refusal(text, ctx)[1])
-        reply = refusal("gh pr comment 5 -R o/r --body hello")
-        self.assertIn("`pr-thread-reply --repo o/r --pr N --body-file F`", reply)
-        self.assertNotIn("gh pr comment ...", reply)      # no raw gh command to copy
-        for text in ("gh issue comment 5 -R o/r --body hello", "gh pr comment 5 -R o/r --edit-last --body hello", "gh pr review 5 -R o/r --comment --body hello"):
+        self.assertFalse(hasattr(bash_rules, "public_comment_rule"))
+        self.assertNotIn("public_comment_rule", self.personal)
+        self.assertNotIn("PUBLIC_COMMENT", self.personal)
+        self.assertIn("def public_comment_rule", self.work)
+        ctx = bash_rules.Context(profile="personal", env={"HOME": "/nonexistent"}, cwd="/work", read_file=lambda path: None, origin_of=lambda directory: None,
+                                 platform="linux", visibility=lambda repo: "public")
+        for text in ("gh pr comment 5 -R o/r --body hello", "gh issue comment 5 -R o/r --body hello", "gh pr review 5 -R o/r --comment --body hello"):
             with self.subTest(text):
-                said = refusal(text)
-                self.assertIn("public-text-check --repo o/r --file comment=F", said)
-                self.assertIn("the line `> [!NOTE]`, the line `> \U0001f916 Agent-assisted reply for @LOGIN`", said)
-        for word in ("pr-thread-reply", "AGENT_HEADER", "Agent-assisted"):
-            self.assertNotIn(word, self.work)
+                self.assertIsNone(bash_rules.refusal(text, ctx))
 
     def test_no_personal_refusal_mentions_ledger(self):
         """Every refusal the personal render can give, and its module docstring, is free of the retired word "ledger". Each case must be refused by the rule it names, and together they reach every rule the personal render runs."""
@@ -186,7 +176,6 @@ class PersonalRender(unittest.TestCase):
                 ("pr_body", "pr-body-check --body-file /tmp/pr-body.md --title T && gh pr create --title T --body-file /tmp/pr-body.md", {}),
                 ("issue_body", "gh issue create --title x --body y", {}),
                 ("status_write", "gh api -X POST repos/cartwmic/dotfiles/statuses/abc1234 -f state=success -f context=merge-gate/passed", {}),
-                ("public_comment", "gh pr comment 5 -R cartwmic/dotfiles --body hello", {"visibility": lambda repo: "public"}),
                 ("docker", "docker run --rm alpine true", {}),
                 ("heavy", "npm test", {"container": True}),
                 ("heavy", "npm test", {"container": False}),
@@ -215,7 +204,7 @@ class PersonalRender(unittest.TestCase):
                     self.assertIsNone(bash_rules.refusal(text, ctx(**kw)))
 
             active = [rule for rule in bash_rules.RULES if rule not in (bash_rules.shartifacts_link_rule, bash_rules.live_git_rule)]
-            self.assertEqual(len(active), 16)
+            self.assertEqual(len(active), 15)
             self.assertEqual(refused_by, {rule.__name__.replace("_rule", "") for rule in active})
             self.assertNotIn("ledger", (bash_rules.__doc__ or "").lower())
 

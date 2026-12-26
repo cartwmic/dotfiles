@@ -37,7 +37,6 @@ from agent_check.usecases.engine import (  # noqa: E402
     _validated_many_scores,
     group_stop_slots,
 )
-from agent_check.usecases.quiet import _decide_quiet  # noqa: E402
 
 CLI = REPO / "dot_local/bin/executable_agent-check"
 SEED_ROUTING = REPO / "dot_config/private_agent-harness/create_system1-routing.json"
@@ -54,14 +53,14 @@ class Stage1bPureTests(unittest.TestCase):
         self.assertEqual(parse_routing_config(raw), config)
         del raw["roles"]["triage"]
         self.assertEqual(parse_routing_config(raw), config)
-        # Files from before the check was retired still ask a third question.
-        raw["roles"]["churn"] = {**churn, "status": "disabled", "questions": {**churn["questions"], "fewer": churn["questions"]["repeat"]}}
+        # Files from before oscillate/fewer were retired still carry them and remain readable.
+        raw["roles"]["churn"] = {**churn, "status": "disabled", "questions": {**churn["questions"], "oscillate": churn["questions"]["repeat"], "fewer": churn["questions"]["repeat"]}}
         self.assertEqual(parse_routing_config(raw).role("churn").status, "disabled")
-        for bad in ({**raw["roles"], "unknown": churn}, {k: v for k, v in raw["roles"].items() if k != "quiet"}):
+        for bad in ({**raw["roles"], "unknown": churn}, {k: v for k, v in raw["roles"].items() if k != "intent"}):
             with self.assertRaises(ValueError):
                 parse_routing_config({**raw, "roles": bad})
 
-    def test_with_serial_rollback_limits_changes_only_four_role_limits_and_preserves_edits(self):
+    def test_with_serial_rollback_limits_changes_only_three_role_limits_and_preserves_edits(self):
         raw = routing_config_to_dict(default_routing_config())
         raw["roles"]["stop"]["model"] = "liquid/d1.3-20261210"
         raw["roles"]["stop"]["max_latency_ms"] = 9100
@@ -89,12 +88,6 @@ class Stage1bPureTests(unittest.TestCase):
         self.assertEqual(group_stop_slots(["a", "b", "c", "d"], [0, 2, 3], 2), [[0, 2], [3]])
         self.assertEqual(group_stop_slots(["a", "a", "b", "c", "c"], [0, 1, 2, 3, 4], 2), [[0, 1, 2], [3, 4]])
         self.assertEqual(group_stop_slots(["a", "a", "b"], [0, 1, 2], 1), [[0], [1], [2]])
-
-    def test_pure_decision_table_for_quiet(self):
-        self.assertEqual(_decide_quiet(True, True, True), "done")
-        self.assertEqual(_decide_quiet(False, False, True), "unclear")
-        self.assertEqual(_decide_quiet(False, True, True), "handoff")
-        self.assertEqual(_decide_quiet(False, True, False), "waiting")
 
     def test_omitted_identity_clears_the_previous_groups_model(self):
         usage = BatchUsage(returned_model=DEFAULT_MODEL)
@@ -269,30 +262,7 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
             cfg["roles"][role_name]["batch_limit"] = lim
         self.routing_file.write_text(json.dumps(cfg), encoding="utf-8")
 
-    def _quiet_threads(self, count=2):
-        return json.dumps({
-            "threads": [
-                {
-                    "threadId": f"thread-q-{i}",
-                    "messageId": f"msg-{i}",
-                    "step": i,
-                    "title": f"Quiet thread {i}",
-                    "seat": "seat-lead",
-                    "quietMinutes": 70,
-                    "lastRun": "completed",
-                    "openPrs": [],
-                    "pendingAsk": False,
-                    "scheduledTask": False,
-                    "lastMessageFrom": "agent",
-                    "agentText": f"UNIQUE_AGENT_TEXT_{i}",
-                    "inboundFrom": "none",
-                    "inboundText": "",
-                }
-                for i in range(1, count + 1)
-            ]
-        })
-
-    def test_defaults_capture_2_3_questions_in_one_request_each_without_mixing_texts(self):
+    def test_the_two_stop_questions_go_in_one_request(self):
         seed = json.loads(SEED_ROUTING.read_text(encoding="utf-8"))
 
         msg = self.root / "msg.txt"
@@ -309,19 +279,6 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertEqual(len({r["invocation_id"] for r in stop_rows}), 1)
         self.assertEqual([r["attempts"] for r in stop_rows], [1, 0])
         self.assertEqual([r["input_tokens"] for r in stop_rows], [120, 0])
-
-        _Stage1bStubHandler.requests_seen = []
-        r_quiet = self._run("quiet", stdin_text=self._quiet_threads(2))
-        self.assertEqual(r_quiet.returncode, 0, r_quiet.stderr)
-        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
-        for idx, req in enumerate(_Stage1bStubHandler.requests_seen, 1):
-            self.assertEqual(list(req["questions"]), ["done", "wait", "handoff"])
-            self.assertIn(f"UNIQUE_AGENT_TEXT_{idx}", req["state"]["text"])
-            other = 2 if idx == 1 else 1
-            self.assertNotIn(f"UNIQUE_AGENT_TEXT_{other}", req["state"]["text"])
-        quiet_rows = self._logs("quiet")
-        self.assertEqual(len({r["invocation_id"] for r in quiet_rows}), 1)
-        self.assertEqual([r["attempts"] for r in quiet_rows], [1, 1])
 
     def test_zero_send_paths_never_call_endpoint(self):
         msg = self.root / "m.txt"
@@ -346,9 +303,6 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0)
             self.assertEqual(_Stage1bStubHandler.requests_seen, [])
             self.assertEqual(self._logs("stop")[-1]["outcome"], "skipped-no-numbers")
-
-        self.assertEqual(self._run("quiet", stdin_text=json.dumps({"threads": []})).returncode, 0)
-        self.assertEqual(_Stage1bStubHandler.requests_seen, [])
 
     def test_delegated_session_matching_precedence_mixed_skips_and_rule_order(self):
         # Both checks still run on delegated sessions in 1 request.
@@ -572,25 +526,6 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
             self.assertEqual(len(_Stage1bStubHandler.requests_seen), 1, label)
             self.assertEqual(self._logs("stop")[-1]["outcome"], "error-let-through", label)
 
-        self._reset_stub(
-            mode="raw_body",
-            raw_body=json.dumps({
-                "model": DEFAULT_MODEL,
-                "answers": {
-                    "done": {"type": "noul", "noul": 0.95},
-                    "wait": {"type": "noul", "noul": 0.1},
-                    "handoff": {"type": "noul", "noul": True},
-                },
-                "usage": {"input_tokens": 90, "output_tokens": 4},
-            }).encode("utf-8"),
-        )
-        r_quiet = self._run("quiet", stdin_text=self._quiet_threads(3))
-        self.assertEqual(r_quiet.returncode, 0)
-        q_out = json.loads(r_quiet.stdout)
-        # Stops after 2 consecutive thread errors -> 2 requests, 2 errors, 3rd thread untouched.
-        self.assertEqual(len(_Stage1bStubHandler.requests_seen), 2)
-        self.assertEqual(q_out["verdicts"], [])
-        self.assertEqual([e["threadId"] for e in q_out["errors"]], ["thread-q-1", "thread-q-2"])
         self.assertFalse((self.root / "state/guard.jsonl").exists())
 
     def test_timeout_transient_retry_and_partial_group_failure_keeps_earlier_groups(self):
@@ -704,55 +639,33 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
         self.assertEqual(r3.returncode, 0)
         self.assertEqual(self._logs("stop")[-2]["outcome"], "let-through")
 
-    def test_smaller_batch_limits_preserve_serial_decisions_and_short_circuits(self):
-        # Quiet: limit 2 short-circuits handoff when done=True or wait=False (1 request), and asks handoff when wait=True (2 requests).
-        _Stage1bStubHandler.score_map = {"done": 0.92, "wait": 0.9, "handoff": 0.9}
-        q_res, q_reqs = {}, {}
-        for lim in (1, 2, 3):
-            self._write_limits(quiet=lim)
-            _Stage1bStubHandler.requests_seen = []
-            r = self._run("quiet", stdin_text=self._quiet_threads(1))
-            self.assertEqual(r.returncode, 0)
-            q_res[lim] = json.loads(r.stdout)["verdicts"][0]["verdict"]
-            q_reqs[lim] = len(_Stage1bStubHandler.requests_seen)
-        self.assertEqual(q_res, {1: "done", 2: "done", 3: "done"})
-        self.assertEqual(q_reqs, {1: 1, 2: 1, 3: 1})
-
-        self._write_limits(quiet=2)
-        for smap, want_verdict, want_reqs in (
-            ({"done": 0.1, "wait": 0.1, "handoff": 0.9}, "unclear", 1),
-            ({"done": 0.1, "wait": 0.9, "handoff": 0.9}, "handoff", 2),
-        ):
-            _Stage1bStubHandler.score_map = smap
-            _Stage1bStubHandler.requests_seen = []
-            r_q2 = self._run("quiet", stdin_text=self._quiet_threads(1))
-            self.assertEqual(json.loads(r_q2.stdout)["verdicts"][0]["verdict"], want_verdict)
-            self.assertEqual(len(_Stage1bStubHandler.requests_seen), want_reqs)
-
-    def test_the_checks_run_and_both_versions_read_the_file_with_or_without_the_unused_triage_role(self):
-        """The version before `agent-check triage` went refuses a file without this role, and then every check stops. So what this version ships or writes must keep it."""
+    def test_the_checks_run_and_both_versions_read_the_file_with_or_without_the_unused_roles(self):
+        """The version before `agent-check quiet` went refuses a file without that role or `triage`, and then every check stops. So the file this version ships keeps them, and so does the copy it writes of a file that has them."""
         def previous_version_reads(path):
             roles = json.loads(Path(path).read_text(encoding="utf-8"))["roles"]
+            churn_ok = "churn" not in roles or {"repeat", "oscillate"} <= set(roles["churn"]["questions"])
             return (set(roles) | {"churn"} == {"stop", "churn", "quiet", "triage", "intent", "claim-check"}
+                    and churn_ok
+                    and set(roles["quiet"]["questions"]) == {"done", "wait", "handoff"}
                     and set(roles["triage"]["questions"]) == {"critical", "real", "model", "checks"})
 
         msg = self.root / "mixed.txt"
         msg.write_text("Clean reply.")
         self.assertTrue(previous_version_reads(SEED_ROUTING))
         seed = json.loads(SEED_ROUTING.read_text(encoding="utf-8"))
-        without = {**seed, "roles": {name: role for name, role in seed["roles"].items() if name != "triage"}}
-        for what, config in (("with the role", seed), ("without it", without), ("no file", None)):
+        with_churn = {**seed, "roles": {**seed["roles"], "churn": routing_config_to_dict(default_routing_config())["roles"]["churn"]}}
+        without = {**seed, "roles": {name: role for name, role in seed["roles"].items() if name not in ("triage", "quiet")}}
+        for what, config, expect_prev in (("with the roles", seed, True), ("with churn", with_churn, True), ("without them", without, False), ("no file", None, False)):
             home = self.root / what
             live = home / ".config/agent-harness/system1-routing.json"
             live.parent.mkdir(parents=True)
             if config:
                 live.write_text(json.dumps(config), encoding="utf-8")
             env = {**{k: v for k, v in self.env.items() if k != "AGENT_CHECK_ROUTING_FILE"}, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
-            for command, stdin_text in ((("stop", "--message-file", str(msg)), None), (("quiet",), self._quiet_threads(1))):
-                r = self._run(*command, env=env, stdin_text=stdin_text)
-                self.assertEqual((r.returncode, r.stderr), (0, ""), (what, command))
+            r = self._run("stop", "--message-file", str(msg), env=env)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), what)
             r = self._run("prepare-rollback", env=env)
-            self.assertTrue(previous_version_reads(r.stdout.strip()), what)
+            self.assertEqual((r.returncode, previous_version_reads(r.stdout.strip())), (0, expect_prev), what)
 
     def test_serial_rollback_runs_both_checks_on_delegated_turns(self):
         result = self._run("prepare-rollback")

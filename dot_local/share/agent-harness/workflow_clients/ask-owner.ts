@@ -75,11 +75,6 @@ export function stageRows(workflow: string, stage: string): Array<Record<string,
   return rows;
 }
 
-/** True when workflows.jsonl holds a `plane-run-end` row for this workflow and run id: the run is over, so an item that still names it as holder can be reclaimed. */
-export function planeRunEnded(workflow: string, runId: string): boolean {
-  return stageRows(workflow, "plane-run-end").some((row) => row.run_id === runId);
-}
-
 /** The Coordinator thread id: the payload's `notifyThreadId`, else env AGENT_COORDINATOR_THREAD_ID, else the file `agent-ops/coordinator-thread-id`. Empty when none is set. */
 export function readThreadId(payloadThreadId?: string): { threadId: string; source: string } {
   const ok = (v: unknown) => typeof v === "string" && /^[A-Za-z0-9._:-]{1,200}$/.test(v.trim());
@@ -543,6 +538,14 @@ export function loadGateMovers(file: string): Record<string, GateMoverRow> | nul
   }
 }
 
+/** The phone-notice command: PHONE_NOTICE_BIN (a test's stand-in), else ~/.local/bin/phone-notice. */
+export function phoneNoticeBin(): string {
+  const override = process.env.PHONE_NOTICE_BIN;
+  if (override) return override;
+  const home = process.env.HOME || os.homedir();
+  return path.join(home, ".local/bin/phone-notice");
+}
+
 /**
  * The mover of one ask name: the single table key whose stem + suffix fully matches the name (`^(?:stem suffix)$`). Null when the table is missing, no key matches, or two do.
  * ask_ban.py and open-items apply the same rule; tests/t3-workflows/gate_mover_cases.json runs against all three. Pure.
@@ -626,6 +629,24 @@ export function makeAskOwner(T3: any, deps: { Effect: any; Schema: any; runComma
             ...retried,
             ...early,
           });
+          // Urgent owner questions trigger one best-effort phone notice immediately; if it fails, the ten-minute watchdog sends it.
+          const urgentData = askBase.data as Record<string, unknown> | undefined;
+          const urgent = Boolean(urgentData?.urgent === true);
+          const ownerFacing = askBase.kind === "decision" || (table !== null && found?.mover !== "agent");
+          if (urgent && ownerFacing) {
+            const pbin = phoneNoticeBin();
+            if (fs.existsSync(pbin)) {
+              const cardKey = typeof urgentData?.key === "string" ? urgentData.key.trim() : "";
+              const args = [
+                "check", "--json", "--urgent",
+                "--key", `${ctx.run}:${name}`,
+                "--question", stripPrivateReasons(askBase.title),
+                ...(cardKey !== "" ? ["--card-key", cardKey] : []),
+                ...(askBase.kind !== "decision" ? ["--kind", "gate"] : []),
+              ];
+              yield* Effect.promise(() => runCommand(pbin, args, { timeout: 30_000 }));
+            }
+          }
           return { notified, startedAtMs, reason, ...(found ? { mover: found.mover } : {}) };
         }),
       );
@@ -675,39 +696,6 @@ function runKeyName(t3RunId: string): string {
 }
 function runStateFile(folder: string, t3RunId: string): string {
   return path.join(stateDir(), folder, `${runKeyName(t3RunId)}.json`);
-}
-
-/** Writes the per-run state file (`agent-ops/change-runs/<key>.json`). Logs `run-state-file/write-failed` without throwing. */
-export function writeRunState(t3RunId: string | undefined, state: RunState, runName: string, workflow = "change"): void {
-  if (!t3RunId) return;
-  try {
-    const file = runStateFile("change-runs", t3RunId);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(state), "utf8");
-  } catch (err) {
-    safeWorkflowRow({ workflow, run: runName, stage: "run-state-file", outcome: "write-failed", run_id: t3RunId, detail: String(err).slice(0, 120) });
-  }
-}
-
-/** Writes `{claim: null}` only when no file is there: a replayed body must not wipe the claim a first pass wrote. */
-export function ensureRunState(t3RunId: string | undefined, runName: string, workflow = "change"): void {
-  if (!t3RunId || fs.existsSync(runStateFile("change-runs", t3RunId))) return;
-  writeRunState(t3RunId, { claim: null }, runName, workflow);
-}
-
-/** null when there is no file (an unknown run); an unreadable file counts as `{claim: null}`, so it still gets removed. */
-export function readRunState(t3RunId: string): RunState | null {
-  let text: string;
-  try { text = fs.readFileSync(runStateFile("change-runs", t3RunId), "utf8"); } catch { return null; }
-  try {
-    const c = (JSON.parse(text) as { claim?: Partial<RunStateClaim> | null }).claim;
-    return c && typeof c.key === "string" && typeof c.runId === "string" && typeof c.owns === "boolean" ? { claim: { key: c.key, runId: c.runId, owns: c.owns } } : { claim: null };
-  } catch { return { claim: null }; }
-}
-
-export function removeRunState(t3RunId: string | undefined): void {
-  if (!t3RunId) return;
-  try { fs.rmSync(runStateFile("change-runs", t3RunId), { force: true }); } catch { /* holds no claim after plane-close */ }
 }
 
 const NOTICE_STATES = ["reserved", "refused", "notified", "send-not-ok"] as const;
@@ -789,7 +777,7 @@ function replaceNotice(file: string, record: NoticeRecord): void {
 }
 
 /** The run-end notice, at most once per T3 run id: identity, exclusive durable reservation, `sendRunEndNotice`, then confirmation. Never rejects. */
-export function endNoticeOnce(run: OwnerRunner, workflow: string, t3RunId: string | undefined, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
+export function endNoticeOnce(run: OwnerRunner, workflow: string, t3RunId: string | undefined, ctx: OwnerCtx, result: { outcome: string; summary?: string; branch?: string; worktreePath?: string; message?: string }): Promise<{ ok: boolean; route?: "relay" | "direct"; detail?: string }> {
   return (async () => {
     const row = (outcome: string, extra: Record<string, unknown>) =>
       safeWorkflowRow({ workflow, run: ctx.run, stage: "end-notice", outcome, run_id: t3RunId ?? null, thread_source: ctx.threadSource, ...extra });
@@ -838,31 +826,5 @@ export function endNoticeOnce(run: OwnerRunner, workflow: string, t3RunId: strin
       row("notify-uncertain", { reason: "internal" });
       return { ok: false, detail: "internal" };
     }
-  })();
-}
-
-/** Closes a cancelled run (`onEnd` with outcome "cancelled"): closes claim if held, sends the notice once, removes run state. Never rejects. */
-export function cancelRunEnd(run: OwnerRunner, workflow: string, payload: { name: string; notifyThreadId?: string }, end: { id?: string; outcome?: string; reason?: string }, closeClaim?: (claim: RunStateClaim, cancelled: { outcome: string; summary?: string }) => Promise<void>): Promise<void> {
-  return (async () => {
-    if (end.outcome !== "cancelled") return;
-    if (!end.id?.trim() || end.id !== end.id.trim()) {
-      safeWorkflowRow({ workflow, run: payload.name, stage: "end-notice", outcome: "notify-blocked", run_id: end.id ?? null, reason: "no-run-id" });
-      return;
-    }
-    const t3RunId = end.id;
-    try {
-      const state = readRunState(t3RunId);
-      if (!state) return;
-      const cancelled = { outcome: "cancelled", worktreePath: "", branch: "", summary: `run cancelled before completion${end.reason ? `: ${end.reason}` : ""}` };
-      try {
-        if (state.claim && closeClaim) await closeClaim(state.claim, cancelled);
-        const thread = readThreadId(payload.notifyThreadId);
-        await endNoticeOnce(run, workflow, t3RunId, { run: payload.name, threadId: thread.threadId, threadSource: thread.source }, cancelled);
-      } catch (err) {
-        safeWorkflowRow({ workflow, run: payload.name, stage: "end", outcome: "cancel-cleanup-failed", detail: String(err).slice(0, 160) });
-      } finally {
-        removeRunState(t3RunId);
-      }
-    } catch { /* never reject */ }
   })();
 }

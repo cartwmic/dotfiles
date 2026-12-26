@@ -28,11 +28,11 @@ def require(condition: bool, message: str) -> None:
         raise RuntimeError(message)
 
 
-def profile_script(profile: str) -> str:
+def render(profile: str, name: str) -> str:
     result = subprocess.run(
         ["chezmoi", "--source", str(ROOT), "--override-data", json.dumps({"profile": profile, **(WORK_DATA if profile == "axon-work-computer" else {})}),
          "execute-template"],
-        input=(SOURCE / "modify_config.json.tmpl").read_text(),
+        input=(SOURCE / (name + ".tmpl")).read_text(),
         text=True, capture_output=True, check=True, timeout=20,
     )
     return result.stdout
@@ -67,7 +67,7 @@ class Backend(BaseHTTPRequestHandler):
             if not results:
                 delta = {"role": "assistant", "tool_calls": [{
                     "index": 0, "id": "proof-search", "type": "function",
-                    "function": {"name": "web_search", "arguments": json.dumps({"query": "Find the scripted fact"})},
+                    "function": {"name": self.server.search_name, "arguments": json.dumps({"query": "Find the scripted fact"})},
                 }]}
                 reason = "tool_calls"
             else:
@@ -85,7 +85,7 @@ class Backend(BaseHTTPRequestHandler):
         pass
 
 
-def prove_pi(profile: str, config: str) -> None:
+def prove_pi(profile: str, config: str, *, excluded=False) -> None:
     with tempfile.TemporaryDirectory(prefix="pi-web-search-proof-") as temporary:
         root = Path(temporary)
         agent = root / ".pi/agent"
@@ -93,20 +93,27 @@ def prove_pi(profile: str, config: str) -> None:
         agent.mkdir(parents=True)
         extension.mkdir()
         for name in ["index.ts", "config.ts", "codex.ts"]:
-            shutil.copy2(SOURCE / name, extension / name)
+            (extension / name).write_text((SOURCE / name).read_text() if name == "config.ts" else render(profile, name))
         (extension / "config.json").write_text(config)
-        auth = agent / "auth.json"
-        auth.write_text(json.dumps({"openai-codex": {
-            "type": "oauth", "access": "dummy-proof-token", "accountId": "dummy-proof-account",
-            "expires": int(time.time() * 1000) + 3_600_000,
-        }}))
-        auth.chmod(0o600)
+        if profile != "personal":
+            auth = agent / "auth.json"
+            auth.write_text(json.dumps({"openai-codex": {
+                "type": "oauth", "access": "dummy-proof-token", "accountId": "dummy-proof-account",
+                "expires": int(time.time() * 1000) + 3_600_000,
+            }}))
+            auth.chmod(0o600)
         server = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
         server.requests = []
+        server.search_name = "claude_web_search" if excluded else "web_search"
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         base = f"http://127.0.0.1:{server.server_port}"
-        (agent / "models.json").write_text(json.dumps({"providers": {"web-search-proof": {
+        provider = "work-llm" if excluded else "web-search-proof"
+        (agent / "models.json").write_text(json.dumps({"providers": {"cliproxy": {
+            "api": "openai-responses", "apiKey": "dummy-hub-key", "baseUrl": "https://hub.example/v1",
+            "models": [{"id": "gpt-6.1-sol", "reasoning": True, "input": ["text"],
+                        "contextWindow": 32000, "maxTokens": 512}],
+        }, provider: {
             "api": "openai-completions", "apiKey": "dummy-proof-key", "baseUrl": base + "/v1",
             "models": [{"id": "scripted", "reasoning": False, "input": ["text"],
                         "contextWindow": 32000, "maxTokens": 512}],
@@ -117,7 +124,7 @@ def prove_pi(profile: str, config: str) -> None:
   pi.on("session_start", () => {{
     globalThis.fetch = (input, init) => {{
       const url = String(input instanceof Request ? input.url : input);
-      if (url === "https://chatgpt.com/backend-api/codex/responses")
+      if (url === {json.dumps("https://hub.example/v1/responses" if profile == "personal" else "https://chatgpt.com/backend-api/codex/responses")})
         return original({json.dumps(base + '/codex/responses')}, init);
       if (url.startsWith({json.dumps(base + '/')})) return original(input, init);
       throw new Error("Proof blocked external network: " + new URL(url).hostname);
@@ -134,11 +141,20 @@ def prove_pi(profile: str, config: str) -> None:
         command = [shutil.which("pi"), "--mode", "json", "--no-session", "--offline", "--approve",
                    "--no-context-files", "--no-extensions", "--no-skills", "--no-prompt-templates",
                    "--no-themes", "--extension", str(fixture), "--extension", str(extension / "index.ts"),
-                   "--provider", "web-search-proof", "--model", "web-search-proof/scripted",
-                   "--tools", "web_search", "Find the scripted fact using web_search, then cite its source."]
+                   "--provider", provider, "--model", provider + "/scripted",
+                   "--exclude-tools" if excluded else "--tools", "web_search",
+                   "Find the scripted fact using web_search, then cite its source."]
         try:
             result = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True, timeout=60)
             require(result.returncode == 0, f"Pi failed: {result.stderr}")
+            if excluded:
+                require(server.requests, "Expected a model request")
+                for route, body in server.requests:
+                    require(route != "/codex/responses", "An excluded search reached the backend")
+                    names = {tool["function"]["name"] for tool in body.get("tools", [])}
+                    require(not names.intersection({"web_search", "claude_web_search"}), "Excluded search still offered")
+                print("PASS: excluding web_search also disables the alias and sends no search")
+                return
             events = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
             messages = [e["message"] for e in events if e.get("type") == "message_end"]
             final = [m for m in messages if m.get("role") == "assistant"][-1]
@@ -171,7 +187,7 @@ def main() -> None:
     existing = json.dumps({"searchProvider": "codex", "codexModel": "gpt-5.6-luna",
                            "anthropicModel": "claude-sonnet-5", "custom": {"keep": True}})
     for profile in ["personal", "axon-work-computer"]:
-        script = profile_script(profile)
+        script = render(profile, "modify_config.json")
         config = modify(script, existing)
         parsed = json.loads(config)
         require(parsed["custom"] == {"keep": True} and parsed["anthropicModel"] == "claude-sonnet-5",
@@ -189,6 +205,8 @@ def main() -> None:
         require(invalid.returncode != 0, "Modifier did not reject non-object config")
         print(f"PASS: {profile} modifier preservation, bootstrap, idempotence, invalid-input rejection")
         prove_pi(profile, config)
+        if profile == "axon-work-computer":
+            prove_pi(profile, config, excluded=True)
 
 
 if __name__ == "__main__":

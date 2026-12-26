@@ -1,0 +1,371 @@
+"""A lead that stops without an alarm is reminded once, then the Coordinator gets one line. Every test runs the whole watchdog on a made-up T3 store; its clock is WATCHDOG_NOW, so nothing waits."""
+import unittest
+
+from harness_lib import WATCHDOG_END, WATCHDOG_SETUP, run_harness
+
+
+SETUP = WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+// Only the watchdog itself is approved, so no other schedule is missed when the clock moves on.
+const own = new RegExp(`^  ${WD}:\\n(?:    .*\\n)+`, 'm').exec(fs.readFileSync(approvalsPath, 'utf8'))[0];
+fs.writeFileSync(path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml'), 'version: 1\nschedules:\n' + own);
+const T0 = Date.now(), MIN = 60_000;
+const at = (m) => new Date(T0 + m * MIN).toISOString();
+const LEAD = 'Seat: Lead (model x). Do the work.';
+// chats: id -> {turns: [text or [text, 'running']], payload, sender}. The made-up store lets every ended run end one minute before the test, so the scans before 0 see nothing stop, and the clock moves on after it.
+let chats = {}, more = {}, lost = false;
+const lead = (over = {}) => ({turns: [LEAD], ...over});
+const store = () => {
+  const rows = {threads: [], runs: [], messages: [], ...more};
+  for (const [id, {turns, payload, sender}] of Object.entries(chats)) {
+    rows.threads.push({id, title: `Title ${id}`, payload});
+    turns.map((turn) => [turn].flat()).forEach(([text, status = 'completed'], i) => {
+      rows.messages.push({id: `${id}-m${i}`, thread: id, role: 'user', at: T0 - 5 * MIN + i, text, extra: {senderThreadId: sender}});
+      rows.runs.push({id: `${id}-r${i}`, thread: id, ordinal: i + 1, status, done: status === 'completed'});
+    });
+  }
+  makeT3Db(t3DbFile, rows);
+  if (lost) execFileSync('sqlite3', ['-bail', t3DbFile, 'DROP TABLE workflow_runs;']); // a T3 that stores its workflow runs elsewhere
+};
+// The messages of the scan at minute `m`, as [thread, text].
+const look = async (m) => {
+  store();
+  process.env.WATCHDOG_NOW = String(T0 + m * MIN);
+  const before = sends().length;
+  await runAsync(WD, {});
+  return sends().slice(before).map((s) => [s.args[2], s.stdin]);
+};
+const who = async (m) => (await look(m)).map(([thread]) => thread);
+const begin = async () => same(await who(-10), [], 'the first scan');
+const leadRows = () => wdRows().filter((r) => r.action === 'watchdog-lead').map((r) => [r.outcome, r.threadId, r.minutes >= 45]);
+"""
+
+
+def scenario(name, body):
+    run_harness(name, SETUP + body + WATCHDOG_END)
+
+
+class Examples(unittest.TestCase):
+    def test_a_lead_waiting_for_an_install_is_not_reminded_and_resumes_when_installed(self):
+        """Example 1 end to end: real dotfiles-apply registers the wait, watchdog stays quiet while it waits, install wakes the lead so it resumes its next turn, and a later idle stop is reminded."""
+        scenario("lead-install-wake", r"""
+await begin();
+chats = {one: lead()};
+const repoRoot = process.cwd();
+const applyBin = path.join(repoRoot, 'dot_local/bin/executable_dotfiles-apply');
+const work = fs.mkdtempSync(path.join(scratchHome, 'install-journey-'));
+const bare = path.join(work, 'remote.git'), author = path.join(work, 'author'), src = path.join(work, 'src'), home = path.join(work, 'home'), bin = path.join(work, 'bin');
+fs.mkdirSync(home); fs.mkdirSync(bin);
+const gitEnv = {...process.env, GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@localhost', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@localhost'};
+execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare], {env: gitEnv});
+execFileSync('git', ['clone', '-q', bare, author], {env: gitEnv});
+fs.writeFileSync(path.join(author, 'dot_a'), 'one\n');
+execFileSync('git', ['-C', author, 'add', '-A'], {env: gitEnv});
+execFileSync('git', ['-C', author, 'commit', '-qm', 'init'], {env: gitEnv});
+execFileSync('git', ['-C', author, 'push', '-q', 'origin', 'HEAD:main'], {env: gitEnv});
+execFileSync('git', ['clone', '-q', bare, src], {env: gitEnv});
+fs.writeFileSync(path.join(author, 'dot_a'), 'two\n');
+execFileSync('git', ['-C', author, 'add', '-A'], {env: gitEnv});
+execFileSync('git', ['-C', author, 'commit', '-qm', 'change'], {env: gitEnv});
+execFileSync('git', ['-C', author, 'push', '-q', 'origin', 'HEAD:main'], {env: gitEnv});
+const change = execFileSync('git', ['-C', author, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim();
+const cfg = path.join(work, 'chezmoi.yaml');
+fs.writeFileSync(cfg, `sourceDir: ${src}\ndata:\n  profile: personal\n`);
+fs.writeFileSync(path.join(bin, 'ci-main-status'), `#!/bin/sh\necho "dotfiles: GREEN  run 1 passed on ${change.slice(0, 7)}, which contains ${change.slice(0, 7)}; commit ${change}"\n`, {mode: 0o755});
+const wakeFile = path.join(work, 'wakes.jsonl');
+fs.writeFileSync(path.join(bin, 't3'), `#!/usr/bin/env python3\nimport json, sys\nopen(${JSON.stringify(wakeFile)}, 'a').write(json.dumps({'thread': sys.argv[3], 'text': sys.stdin.read()}) + '\\n')\n`, {mode: 0o755});
+const stateHome = path.resolve(opsDir, '..');
+const applyEnv = {...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, XDG_STATE_HOME: stateHome, DOTFILES_APPLY_CHEZMOI_ARGS: `--config ${cfg} --config-format yaml --source ${src} --destination ${home}`};
+execFileSync('chezmoi', ['--no-tty', '--config', cfg, '--config-format', 'yaml', '--source', src, '--destination', home, 'apply'], {env: applyEnv});
+// Lead `one` registers its install alarm and stops. Point the watchdog's retry binary at the same scratch env.
+const retryWrap = path.join(work, 'retry-apply');
+fs.writeFileSync(retryWrap, `#!/bin/sh\nHOME=${JSON.stringify(home)} PATH=${JSON.stringify(applyEnv.PATH)} DOTFILES_APPLY_CHEZMOI_ARGS=${JSON.stringify(applyEnv.DOTFILES_APPLY_CHEZMOI_ARGS)} exec python3 ${JSON.stringify(applyBin)} "$@"\n`, {mode: 0o755});
+process.env.WATCHDOG_DOTFILES_APPLY_BIN = retryWrap;
+execFileSync('python3', [applyBin, '--wake-when-installed', change], {env: {...applyEnv, T3CODE_THREAD_ID: 'one'}});
+// Watchdog stays silent at 30 min and 300 min while the install alarm is open (and nothing wakes early).
+same(await who(30), [], '30 minutes later, waiting for install');
+same(fs.existsSync(wakeFile), false, 'not woken before install');
+same(await who(300), [], '5 hours later, still waiting for install');
+// The change is installed -> dotfiles-apply wakes `one` directly and clears the waiter.
+execFileSync('python3', [applyBin, '--contains', change, '.a'], {env: applyEnv});
+const woken = fs.readFileSync(wakeFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+same([woken.length, woken[0].thread, woken[0].text.includes(`${change.slice(0, 12)}`) && woken[0].text.includes('are installed here')], [1, 'one', true], 'install woke lead one');
+// The wake starts `one`'s next turn (running -> completed) and `one` goes on by itself.
+chats.one.turns.push([woken[0].text, 'running']);
+same(await who(305), [], 'running its resumed turn');
+chats.one.turns[chats.one.turns.length - 1] = [woken[0].text, 'completed'];
+// If `one` later stops without setting a new alarm, watchdog reminds it once 45 minutes have passed.
+same(await who(310), ['one'], 'no longer waiting once installed and stopped again');
+""")
+
+    def test_watchdog_retries_open_install_waiter_and_skips_when_empty(self):
+        scenario("lead-install-retry", r"""
+await begin();
+chats = {one: lead()};
+const stateHome = path.resolve(opsDir, '..');
+const waitersDir = path.join(stateHome, 'dotfiles-apply', 'waiters');
+fs.mkdirSync(waitersDir, {recursive: true});
+const waiterFile = path.join(waitersDir, 'w1.json');
+const callsFile = path.join(scratchHome, 'deliver-calls.log');
+const stub = path.join(scratchHome, 'fake-dotfiles-apply');
+fs.writeFileSync(stub, `#!/bin/sh\necho "$*|$XDG_STATE_HOME" >> ${JSON.stringify(callsFile)}\nrm -f ${JSON.stringify(waiterFile)}\n`, {mode: 0o755});
+process.env.WATCHDOG_DOTFILES_APPLY_BIN = stub;
+fs.writeFileSync(waiterFile, JSON.stringify({thread: 'one', asked: '#12', commit: 'a'.repeat(40), created_at: '2026-12-25T00:00:00Z'}));
+same(await who(300), [], 'lead with open waiter is not reminded while delivery checks');
+const deliverCalls = fs.readFileSync(callsFile, 'utf8').trim().split('\n');
+same(deliverCalls, [`--deliver-wakes|${stateHome}`], 'watchdog called --deliver-wakes once');
+same(await who(310), ['one'], 'waiter cleared and lead reminded if still idle without new alarm');
+same(fs.readFileSync(callsFile, 'utf8').trim().split('\n').length, 1, 'no second --deliver-wakes call');
+""")
+
+    def test_a_lead_with_a_job_that_will_wake_it_is_left_alone_until_the_job_ends(self):
+        scenario("lead-job", r"""
+await begin();
+chats = {one: lead()};
+const jobs = path.join(opsDir, '../run-and-wake/log.jsonl');
+fs.mkdirSync(path.dirname(jobs), {recursive: true});
+const start = {job: 'j1', event: 'start', thread: 'one', pid: process.pid};
+writeJsonl(jobs, [start]);
+same(await who(300), [], 'the job runs');
+if (process.platform === 'linux') {
+  const stat = fs.readFileSync('/proc/self/stat', 'utf8');
+  const pid_start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+  writeJsonl(jobs, [{...start, pid_start, boot: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()}]);
+  same(await who(305), [], 'the recorded process still runs');
+}
+writeJsonl(jobs, [{...start, thread: 'another'}]);
+same(await who(310), ['one'], 'a job of another thread');
+chats = {two: lead()};
+writeJsonl(jobs, [{...start, thread: 'two'}, {job: 'j1', event: 'end', exit: 0}]);
+same(await who(320), ['two'], 'the job has ended');
+chats = {three: lead()};
+writeJsonl(jobs, [{...start, thread: 'three', pid: 2 ** 22 + 1}]);
+same(await who(330), ['three'], 'its process is gone, and no end was written');
+""")
+
+    def test_invalid_and_reused_job_pids_do_not_silence_the_reminder(self):
+        scenario("lead-job-identity", r"""
+await begin();
+const jobs = path.join(opsDir, '../run-and-wake/log.jsonl');
+fs.mkdirSync(path.dirname(jobs), {recursive: true});
+const cases = [{pid: 0}, {pid: null}, {}, {pid: -1}, {pid: process.pid, pid_start: 'old'}];
+if (process.platform === 'linux') cases.push({pid: process.pid, boot: 'earlier-boot'});
+chats = Object.fromEntries(cases.map((_, i) => ['lead' + i, lead()]));
+writeJsonl(jobs, cases.map((fields, i) => ({job: 'job' + i, event: 'start', thread: 'lead' + i, ...fields})));
+same((await who(300)).sort(), Object.keys(chats), 'invalid or reused process ids');
+""")
+
+    def test_a_lead_with_a_timer_for_its_report_is_not_reminded(self):
+        scenario("lead-timer", r"""
+await begin();
+chats = {one: lead()};
+more = {tasks: [{thread: 'one'}]};
+same(await who(300), [], 'the timer is set');
+more = {tasks: [{thread: 'one', enabled: false}]};
+same(await who(310), ['one'], 'the timer has fired and is off');
+""")
+
+    def test_a_lead_that_sets_an_alarm_after_the_reminder_is_all_the_coordinator_never_hears_of(self):
+        scenario("lead-reminded", r"""
+await begin();
+chats = {one: lead()};
+same(await who(40), [], '41 minutes after the stop');
+const [[thread, text], ...others] = await look(50);
+same([thread, others], ['one', []], '51 minutes after the stop');
+if (!/nothing will wake you.*set an alarm.*settle this thread/s.test(text)) fail(text);
+same(leadRows(), [['reminded', 'one', true]], 'its row');
+chats.one.turns.push(text);
+more = {tasks: [{thread: 'one'}]};
+for (const m of [60, 100, 400]) same(await who(m), [], `with its alarm, at ${m}`);
+""")
+
+    def test_a_lead_that_sets_none_gives_the_coordinator_one_line_until_a_new_message(self):
+        scenario("lead-told", r"""
+await begin();
+chats = {one: lead(), two: lead()};
+const reminders = await look(50);
+same(reminders.map(([t]) => t), ['one', 'two'], 'one reminder each');
+for (const [t, text] of reminders) chats[t].turns.push(text);
+same(await who(94), [], '44 minutes after the reminder');
+const [[thread, text], ...others] = await look(95);
+same([thread, others, text.match(/lead (one|two) "Title/g)], ['coord-thread', [], ['lead one "Title', 'lead two "Title']], 'one message, one line for each');
+same(leadRows().slice(2), [['told-coordinator', 'one', true], ['told-coordinator', 'two', true]], 'their rows');
+for (const m of [105, 200, 2000]) same(await who(m), [], `silence at ${m}`);
+chats.one.turns.push('Go on.');
+same(await who(2010), ['one'], 'a new message starts afresh');
+""")
+
+    def test_idle_compaction_does_not_delay_or_restart_lead_reminder(self):
+        scenario("lead-idle-compaction", r"""
+await begin();
+const makeCompactDb = (compactAt, extraTurns = []) => {
+  const rows = {threads: [{id: 'one', title: 'Title one'}], runs: [{id: 'r0', thread: 'one', ordinal: 1, status: 'completed', done: true}], messages: []};
+  rows.messages.push({id: 'm0', thread: 'one', role: 'user', at: T0 - 5 * MIN, text: LEAD});
+  extraTurns.forEach(([text, m], i) => {
+    rows.messages.push({id: `mx${i}`, thread: 'one', role: 'user', at: T0 + m * MIN, text});
+  });
+  if (compactAt !== null) {
+    rows.messages.push({id: 'mc', thread: 'one', role: 'user', at: T0 + compactAt * MIN, text: '/compact', extra: {idleCompaction: 'beforeCacheExpires'}});
+  }
+  makeT3Db(t3DbFile, rows);
+};
+const scanAt = async (m) => {
+  process.env.WATCHDOG_NOW = String(T0 + m * MIN);
+  const before = sends().length;
+  await runAsync(WD, {});
+  return sends().slice(before).map((s) => [s.args[2], s.stdin]);
+};
+makeCompactDb(40);
+same((await scanAt(43)).map(([t]) => t), [], '44 min after real end');
+const rem = await scanAt(45);
+same(rem.map(([t]) => t), ['one'], 'compaction at 40 min did not delay reminder at 45 min');
+makeCompactDb(null, [[rem[0][1], 45]]);
+const escalated = await scanAt(95);
+same(escalated.map(([t]) => t), ['coord-thread'], 'coordinator told once');
+makeCompactDb(150, [[rem[0][1], 45]]);
+for (const m of [200, 300, 500]) same((await scanAt(m)).map(([t]) => t), [], `no restart after compaction at ${m}`);
+""")
+
+    def test_the_row_that_the_coordinator_was_told_is_written_only_when_the_line_arrived(self):
+        scenario("lead-unsent", r"""
+await begin();
+chats = {one: lead()};
+const [[, text]] = await look(50);
+chats.one.turns.push(text);
+setSendMode('fail');
+for (const m of [95, 105]) same([await who(m), leadRows().length], [['coord-thread'], 1], `tried at ${m}, and no row`);
+setSendMode('ok');
+same(await who(115), ['coord-thread'], 'it arrives');
+same(leadRows().slice(1), [['told-coordinator', 'one', true]], 'one row');
+same([await who(125), leadRows().length], [[], 2], 'and that was all');
+""")
+
+    def test_a_lead_that_closed_its_chat_is_told_to_nobody(self):
+        scenario("lead-settled", r"""
+await begin();
+chats = {one: lead({payload: {settledAt: at(5)}}), open: lead()};
+same(await who(300), ['open'], 'only the open one');
+""")
+
+
+class Who(unittest.TestCase):
+    def test_nobody_else_is_ever_reminded(self):
+        scenario("lead-others", r"""
+await begin();
+const first = (text) => ({turns: [text]});
+chats = {
+  owner: first('Can you look at this?'), quotes: first('What does "Seat: Lead" mean?'), builder: first('Seat: Builder (model x). Build.'), coordinator: first('Seat: Coordinator'),
+  helper: lead({payload: {lineage: {relationshipToParent: 'subagent'}}}), moved: lead({payload: {handoff: {state: 'departed'}}}),
+  pinned: lead({payload: {pinnedAt: at(1)}}), snoozed: lead({payload: {snoozedUntil: at(5000)}}), working: lead({turns: [LEAD, ['Go on.', 'running']]}), held: lead(),
+  woken: lead({payload: {snoozedUntil: at(100)}}), small: first('Seat: lead'), comma: first('Seat: Lead, model x'), bare: first('SEAT: LEAD\nGo.'),
+};
+const note = path.join(scratchHome, '.local/share/coordinator-workspace/STATE.md');
+fs.mkdirSync(path.dirname(note), {recursive: true});
+fs.writeFileSync(note, '- **Owner-held:** `held`\n');
+// `working` is silent for hours by the clock of the store, which is another check's business.
+process.env.STEWARD_WATCHDOG_THREADS = '0';
+same((await who(300)).sort(), ['bare', 'comma', 'small', 'woken'], 'the leads with nothing to wake them, however the first line is written');
+fs.rmSync(note);
+same(await who(310), ['held'], 'no longer held');
+""")
+
+    def test_a_lead_that_stopped_before_the_first_scan_is_reminded_too(self):
+        scenario("lead-first-scan", r"""
+fs.mkdirSync(opsDir, {recursive: true});
+const file = path.join(opsDir, 'watchdog-alerted.json');
+fs.writeFileSync(file, JSON.stringify({quiet: {old: {key: 'm|60', msgId: 'm', verdict: 'handoff'}}, quietTries: {old: {key: 'm|60', msgId: 'm', n: 1, attempts: 1, retryAfter: 1}}}));
+chats = {old: lead()};
+same(await who(300), ['old'], 'the first scan, hours after the stop');
+same(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).filter((k) => k.startsWith('quiet')), [], 'what the old check saved is dropped');
+""")
+
+
+class Alarms(unittest.TestCase):
+    def test_each_kind_of_alarm_silences_and_a_spent_one_does_not(self):
+        scenario("lead-alarms", r"""
+await begin();
+process.env.STEWARD_WATCHDOG_THREADS = '0'; // the helpers below are silent for hours, which is that check's business
+const pr = (watch, state) => ({payload: {pullRequests: [{number: 1, snapshot: state === undefined ? null : {state}, watch}]}});
+const working = (sender) => ({turns: [['Build.', 'running']], sender});
+const woken = {'watched-pr': pr({until: 'merged'}, 'open'), 'new-pr': pr({until: 'merged'}), card: {}, review: {}, helper: {}, launched: {}, native: {}};
+const asleep = {'unwatched-pr': pr(undefined, 'open'), 'merged-pr': pr({until: 'merged'}, 'merged'), 'answered-card': {}, 'other-card': {}, 'ended-helper': {}, 'reused-helper': {}, 'ended-launch': {}, 'lost-native': {}};
+chats = {
+  ...Object.fromEntries(Object.entries({...woken, ...asleep}).map(([id, over]) => [id, lead(over)])),
+  h1: working(), h2: {turns: ['Build.']}, h3: working('launched'), h4: {turns: ['Build.', ['More.', 'running']], sender: 'ended-launch'},
+};
+more = {
+  workflowRuns: [{input: {replyThreadId: 'card'}}, {input: {notifyThreadId: 'review'}}, {input: {replyThreadId: 'answered-card'}, ended: true}, {input: {replyThreadId: 'h1', decision: 'other-card'}}],
+  subagents: [['helper', 'h1'], ['ended-helper', 'h1', 'completed'], ['reused-helper', 'h2'], ['native', null, 'running', 0], ['lost-native', null, 'running', 200]].map(([thread, child, status = 'running', ago = 1]) => ({id: `s-${thread}`, thread, child, status, ago})),
+};
+same((await who(44.5)).sort(), Object.keys(asleep).sort(), 'the leads that nothing will wake');
+""")
+
+
+    def test_the_query_reads_a_store_that_t3_wrote(self):
+        """The tables, the runs and the background commands are T3's own (scripts/make-t3-thread-db.py)."""
+        scenario("lead-t3-made", r"""
+const {WILL_WAKE_SQL} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const sql = `SELECT t.title, ${WILL_WAKE_SQL(at(0), at(-45))} AS wakes FROM orchestration_v2_projection_threads t ORDER BY t.title;`;
+const rows = JSON.parse(execFileSync('sqlite3', ['-readonly', '-json', t3MadeDb(), sql], {encoding: 'utf8'}));
+same(rows.map((r) => [r.title, r.wakes]), [['background', 1], ['background-done', 0], ['done', 0], ['running', 1], ['second-session', 1]], 'which of its threads T3 will wake');
+""")
+
+
+class Rule(unittest.TestCase):
+    def test_who_is_reminded_and_who_is_told_at_each_minute(self):
+        run_harness("lead-rule", r"""
+const {dueLeads} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const MIN = 60_000, at = (m) => new Date(m * MIN).toISOString();
+const row = (over = {}) => ({thread_id: 'one', title: 'One', stop: at(1), ended: at(10), excused: 0, ...over});
+const due = (now, mark, over) => { const d = dueLeads([row(over)], mark ? {one: mark} : {}, now * MIN); return [d.remind.length, d.tell.length]; };
+const mark = (remindedAt, over = {}) => ({stop: at(1), remindedAt: remindedAt * MIN, told: false, ...over});
+for (const [what, got, expected] of [
+  ['44 minutes after the stop', due(54), [0, 0]], ['45 minutes after it', due(55), [1, 0]], ['with an alarm', due(55, undefined, {excused: 1}), [0, 0]],
+  ['no run has ended', due(55, undefined, {ended: null}), [0, 0]],
+  ['44 minutes after a reminder that started no turn', due(99, mark(55)), [0, 0]], ['45 minutes after it', due(100, mark(55)), [0, 1]],
+  ['44 minutes after the turn of the reminder', due(104, mark(55), {ended: at(60)}), [0, 0]], ['45 minutes after it', due(105, mark(55), {ended: at(60)}), [0, 1]],
+  ['told', due(5000, mark(55, {told: true})), [0, 0]], ['44 minutes after the next stop', due(244, mark(55, {told: true}), {stop: at(190), ended: at(200)}), [0, 0]],
+  ['45 minutes after it', due(245, mark(55, {told: true}), {stop: at(190), ended: at(200)}), [1, 0]],
+]) same(got, expected, what);
+const marks = {one: mark(1), closed: mark(1)};
+dueLeads([row()], marks, 0);
+same(Object.keys(marks), ['one'], 'a chat that is not open any more is forgotten');
+console.log(JSON.stringify({ok: true}));
+""")
+
+
+class Failures(unittest.TestCase):
+    def test_a_query_that_fails_reminds_nobody_and_is_told_once(self):
+        scenario("lead-query", r"""
+await begin();
+chats = {one: lead()};
+lost = true;
+const sent = await look(300);
+same([sent.length, sent[0][0], sent[0][1].includes('cannot read which leads have an alarm')], [1, 'coord-thread', true], 'told as a check that does not work');
+same(await who(310), [], 'once');
+lost = false;
+same(await who(320), ['one'], 'it works again');
+""")
+
+    def test_a_reminder_that_was_not_sent_is_sent_at_the_next_scan_and_one_that_arrived_is_not_sent_twice(self):
+        scenario("lead-unsent", r"""
+process.env.ASK_OWNER_T3_DB = t3DbFile;
+await begin();
+chats = {one: lead()};
+setSendMode('fail');
+const [[, text]] = await look(50);
+same(leadRows(), [], 'not sent, so no row');
+setSendMode('ok');
+same((await look(60)).map(([t, again]) => [t, again === text]), [['one', true]], 'the same text again');
+// The state file loses the mark, as when an overlapping scan writes over it. T3's record still has the message.
+const file = path.join(opsDir, 'watchdog-alerted.json');
+fs.writeFileSync(file, JSON.stringify({...JSON.parse(fs.readFileSync(file, 'utf8')), leads: {}}));
+chats.one.turns.push(text);
+same(await who(110), [], 'it is there already');
+""")
+
+
+if __name__ == "__main__":
+    unittest.main()

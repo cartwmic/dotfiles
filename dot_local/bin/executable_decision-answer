@@ -181,7 +181,11 @@ def format_card(number, card):
     data = dig(card, "request", "data")
     data = data if isinstance(data, dict) else {}
     lines = ["%d. %s: %s" % (number, shown(data.get("key")), shown(data.get("decision"))),
-             "   Recommendation: %s" % shown(data.get("recommendation")), "   Choices:"]
+             "   Recommendation: %s" % shown(data.get("recommendation"))]
+    missing = data.get("missing")
+    if isinstance(missing, str) and missing.strip():
+        lines.append("   Missing: %s" % shown(missing))
+    lines.append("   Choices:")
     choices = data.get("choices")
     lines += ["     - %s" % choice_line(choice) for choice in (choices if isinstance(choices, list) else [])]
     links = dig(card, "request", "links")

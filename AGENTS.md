@@ -140,7 +140,7 @@ in its scoped guide; follow the task-specific skill for workflow artifacts.
 
 Pi extensions in this tree: never capture `ExtensionContext` `ctx` in a
 long-lived closure; use the per-call `ctx`. Do not couple new extensions
-to retired opsx. System One is a Git package enabled in personal and axon-work-computer Pi
+to retired opsx. System One is a Git package enabled only in work Pi
 settings; its local extension directory is docs-only. Load its scoped guide
 before changing that package entry. Do not add a local loader that registers
 its tools twice.
@@ -244,10 +244,10 @@ inside one of these source subtrees loads this file and its local guide:
 
 - [Pi inspector](./dot_pi/private_agent/extensions/inspect-prompt/AGENTS.md) — fullscreen conversation snapshots and editor return; unit tests only, no outside-in proof.
 - [Learnings monitor](./dot_pi/private_agent/extensions/learnings-monitor/AGENTS.md) — opt-in observer, local records, confirmed promotion, and work-bank verification.
-- [System One Pi integration](./dot_pi/private_agent/extensions/system-one/AGENTS.md) — personal/work Git package settings, isolated checks, and rollout.
+- [System One Pi integration](./dot_pi/private_agent/extensions/system-one/AGENTS.md) — work Git package settings, isolated checks, and rollout.
 - [session-recap](./dot_local/share/session-recap/AGENTS.md) — standalone prompt/store invariants.
 - [passage-review](./dot_local/share/passage-review/AGENTS.md) — snapshot, note, export, and phone-local invariants.
-- [passage-review Pi adapter](./dot_pi/private_agent/extensions/passage-review/AGENTS.md) — `/review` TUI entry and process handoff.
+- [passage-review Pi adapter](./dot_pi/private_agent/extensions/passage-review/AGENTS.md) — work-only `/review` TUI entry and process handoff.
 
 Also tracked, and not named above, so that every tracked instruction file is named here:
 
@@ -262,7 +262,7 @@ to this guide's apply, secrets, and approval rules.
 
 For common Pi extension procedure, read
 [dot_pi/private_agent/extensions/README.md.tmpl](./dot_pi/private_agent/extensions/README.md.tmpl)
-when editing an extension. For Neovim, read [its guide](./dot_config/nvim/README.md) when
+when editing an extension. For Neovim, read [its guide](./dot_config/nvim/README.md.tmpl) when
 working there; avoid a second always-on rules file there.
 Ask before adding more nested `AGENTS.md` files. Do not create `~/AGENTS.md`.
 Claude and Codex already have `dot_claude/CLAUDE.md.tmpl` and
@@ -291,7 +291,7 @@ Done means all of the following that apply:
   destination passed. Mark failed, skipped, or unavailable checks blocked or
   pending with a reason; do not describe unverified behavior as done. For ignored
   source-only docs, confirm they remain ignored; there is no live target to preview.
-- On the personal Mac (the homelab path is personal only; a machine with its own cluster files uses `kgate` for a second cluster, see `docs/kgate.md`), the heavy suites, `tests/heavy-gate` (about 9 minutes) and `tests/workstream-rank`, run on the cluster, not on this Mac: `run-and-wake -- kgate -- sh -c 'python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank'` (profile `kgate.toml`, moved there 2026-11-05 after a parity run matched; contract in `docs/kgate.md`). Undo: run the same commands under `heavy-gate --wait 7200 --` on the Mac. Other suites run directly.
+- On the personal Mac (the homelab path is personal only; a machine with its own cluster files uses `kgate` for a second cluster, see `docs/kgate.md`), the heavy suites, `tests/heavy-gate` (about 9 minutes) and `tests/workstream-rank`, run on the cluster, not on this Mac: `run-and-wake -- kgate -- sh -c 'python3 -m unittest discover -s tests/heavy-gate && python3 -m unittest discover -s tests/workstream-rank'` (profile `kgate.toml`, moved there 2026-11-05 after a parity run matched; contract in `docs/kgate.md`). Undo: run the same commands under `heavy-gate --wait 7200 --` on the Mac. Other suites run via `scripts/ci-suite FOLDER`.
 - On a personal Linux machine run tests with `kgate test` (`docs/kgate.md`, "kgate test"). Other heavy jobs run on the homelab cluster via `run-and-wake -- kgate -- CMD`, not locally or through `heavy-gate`: the agent hook refuses the heavy commands it lists (`npm test`, `vitest`, journeys, stress runs, `python3 -m unittest discover`, `pytest` with no node id or `-k`, `scripts/ci-linux.sh`, `scripts/ci-par.py`, `scripts/test-changed`, a runner script such as `tools/linux_check.py`, `--jobs N` over a test folder) when they run bare or under `heavy-gate` (one Python test while editing passes) (`.local/share/agent-harness/hooks/bash_rules.py`, the heavy rule; macOS and the work profile are unchanged). Undo: revert the commit.
 - No existing test was made to pass by cutting its text. Fix the code first; reviewers look for cut tests.
 - An agent session's Bash hook refuses a bare `chezmoi apply`, `chezmoi update`, `chezmoi init --apply`, `dotfiles-update`, a by-hand `run_*` script of the chezmoi source and git `pull`, `merge`, `checkout`, `reset` in that checkout; on `personal` use `dotfiles-apply [--contains SHA] [PATH...]`, which applies only a commit a main run has tested. The logged way past for one command is `DOTFILES_APPLY_OVERRIDE='<why>' <command>`.

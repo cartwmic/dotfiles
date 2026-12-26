@@ -295,11 +295,16 @@ if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
   export XDG_RUNTIME_DIR
 fi
 
-# Every test's chezmoi refuses all connections (scripts/ci-offline/chezmoi). chezmoi downloads the archives in .chezmoiexternal.toml whenever it reads the
-# source, so a test that runs it on the real source tree, not on tests/support/source_tree.py's copy, fails on every run and not when GitHub answers 503.
-CI_OFFLINE_REAL_CHEZMOI="$(command -v chezmoi)"
+# Every test's chezmoi refuses all connections (scripts/ci-offline/chezmoi) and every test's git turns automatic background maintenance off
+# (scripts/ci-offline/git). chezmoi downloads the archives in .chezmoiexternal.toml whenever it reads the source, so a test that runs it on the
+# real source tree, not on tests/support/source_tree.py's copy, fails on every run and not when GitHub answers 503. git's background maintenance
+# removes .git/objects/maintenance.lock while a test copies a scratch repository, making unrelated tests fail.
+case "$(command -v chezmoi)" in */scripts/ci-offline/chezmoi) ;; *) CI_OFFLINE_REAL_CHEZMOI="$(command -v chezmoi)" ;; esac
+ci_offline_git=$(command -v git 2>/dev/null || true)
+case "${CI_OFFLINE_REAL_GIT:-}:$ci_offline_git" in :""|:*/scripts/ci-offline/git|:*/scripts/ci-offline/git-bin/git) ;; :*) CI_OFFLINE_REAL_GIT=$ci_offline_git ;; esac
 PATH="$(pwd)/scripts/ci-offline:$PATH"
-export CI_OFFLINE_REAL_CHEZMOI PATH
+GIT_CONFIG_SYSTEM="$(pwd)/scripts/ci-offline/gitconfig"
+export CI_OFFLINE_REAL_CHEZMOI CI_OFFLINE_REAL_GIT PATH GIT_CONFIG_SYSTEM
 
 # The Pi extension tests written for bun's test runner (bun:test). One pinned download, about two CPU seconds, so every runner of this script (GitHub, a kgate pod,
 # another Linux host) runs them. A bun already on PATH is used as it is; one installed is kept in the cache folder below and reused.
@@ -426,7 +431,7 @@ node_tests() {
     tests/steward-checks/burn-check.test.ts \
     tests/steward-checks/burn-check-process.test.ts \
     tests/change-closeout/intent.test.ts \
-    dot_pi/private_agent/extensions/browse-only/index.test.ts >"$iso_log" 2>&1 &
+    tests/pi-trim/runtime.test.mjs >"$iso_log" 2>&1 &
   iso_pid=$!
   node_rc=0
   node --experimental-strip-types --disable-warning=ExperimentalWarning --test-isolation=none --import ./scripts/node-test-leak-guard.mjs --test \
@@ -441,11 +446,11 @@ node_tests() {
     dot_pi/private_agent/extensions/inspect-prompt/profile.test.ts \
     dot_pi/private_agent/extensions/inspect-prompt/session.test.ts \
     dot_pi/private_agent/extensions/lead-turn-end/index.test.ts \
-    dot_pi/private_agent/extensions/openrouter-gate/index.test.ts \
     dot_pi/private_agent/extensions/passage-review/index.test.ts \
     dot_pi/private_agent/extensions/refuse-pattern-kill/index.test.ts \
-    dot_pi/private_agent/extensions/web-search/codex.test.ts \
-    dot_pi/private_agent/extensions/web-search/config.test.ts \
+    dot_pi/private_agent/extensions/role-reminder/index.test.ts \
+    tests/web-search/codex.test.mjs \
+    tests/web-search/config.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/guard.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/hub-key.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/shared-auth.test.mjs \
@@ -539,7 +544,6 @@ python3 scripts/ci-par.py \
   tests/t3-workflows \
   tests/main-audit \
   tests/agent-host-sync \
-  tests/check-files \
   tests/t3-nightly \
   tests/check-proof-shape \
   tests/rustdesk \
@@ -548,6 +552,7 @@ python3 scripts/ci-par.py \
   tests/chromium-wrapper \
   tests/ci-main-status-gitea \
   tests/ci-install-tool \
+  tests/blood \
   tests/mise:test_install_rust.py \
   tests/mise:test_install_pi_mise_copy.py \
   tests/mise:test_setup_record_real_mise.py \
@@ -585,7 +590,7 @@ python3 scripts/ci-par.py \
   tests/ci-main-status-any-repo \
   tests/t3-pin \
   tests/cost-reports-retired \
-  tests/mac-backup \
+  tests/check-files-retired \
   tests/agents-register \
   tests/designing-the-smallest-version \
   tests/t3-hook \
@@ -606,7 +611,7 @@ python3 scripts/ci-par.py \
   tests/deriving-readable-docs \
   tests/axon-playbook \
   tests/log-probe \
-  tests/browse-only \
+  tests/browse-only-retired \
   tests/plane-shared \
   tests/plane-sync \
   tests/shartifact-vouch \
@@ -626,9 +631,10 @@ python3 scripts/ci-par.py \
   tests/t3-text-gate \
   tests/repo-settings-check \
   tests/decisions-scan \
-  tests/plan-record \
+  tests/words-check \
   tests/recap-proof \
   tests/role-cost \
+  tests/agent-cases \
   tests/codex-merge \
   tests/stop-running-jobs \
   tests/pi-agents-render \
@@ -641,10 +647,12 @@ python3 scripts/ci-par.py \
   tests/schedules-check \
   tests/config-show \
   tests/ssh-probe \
+  tests/beeper \
   tests/op-install \
   tests/seed-op-connect-token \
   tests/seat-context \
   tests/pi-settings-modify \
+  tests/pi-trim \
   tests/tmp-on-disk \
   tests/le-verify-clean \
   tests/mcp-pins \
@@ -663,7 +671,8 @@ python3 scripts/ci-par.py \
   tests/pnpm-store \
   tests/omarchy-remote-unlock \
   tests/reading-review \
-  tests/reviewing-prs || status=1
+  tests/reviewing-prs \
+  tests/board-page || status=1
 unset CI_POOL_SHARD
 if [ "${is_secondary_pool:-0}" -eq 1 ]; then exit "$status"; fi
 

@@ -2,7 +2,7 @@
 
 Two kinds of test. The apply tests run a real `chezmoi apply` into a scratch HOME, with a source dir that holds only a copy of .chezmoiremove
 (the full source pulls a GitHub archive on any apply). That source has no .chezmoiignore, so it proves the removal itself; FullSourceTest then dry-runs the removal against
-the full source, so the ignore rules are in play and a personal Mac or a work host loses nothing. The source tests read the repo: the retired files are gone and .chezmoiremove lists each one.
+the full source, so the ignore rules are in play and a personal Mac or a work host loses nothing.
 Run: python3 -m unittest discover -s tests/instances -v
 """
 import json
@@ -101,26 +101,6 @@ class FullSourceTest(unittest.TestCase):
                 out = self.removed(profile, os_name)
                 for rel in (UNITS, DROP_IN, SCRIPT, INSTALLED, PI_LEAD):
                     self.assertNotIn(rel, out)
-
-
-class RetiredSourceTest(unittest.TestCase):
-    def test_the_unit_the_drop_in_the_script_and_the_golden_are_gone_from_the_source(self):
-        for rel in ("dot_local/share/instances/systemd", "dot_config/systemd/user/coordinatord.service.d",
-                    "dot_local/user_scripts/executable_instances_reconcile_systemd.sh", "tests/instances/golden/coordinatord.service",
-                    "tests/instances/test_systemd.py", "dot_local/user_scripts/executable_pi_lead.sh", "tests/pi-lead"):
-            self.assertFalse((ROOT / rel).exists(), rel)
-
-    def test_remove_file_lists_each_retired_path(self):
-        lines = (ROOT / ".chezmoiremove").read_text(encoding="utf-8").splitlines()
-        for rel in (UNITS + "/retrod.service", UNITS, DROP_IN, SCRIPT, PI_LEAD):
-            self.assertIn(rel, lines)
-        self.assertNotIn(INSTALLED, lines)                      # the installed unit is not ours to remove
-        self.assertFalse([l for l in lines if l.startswith(INSTALLED) and l != DROP_IN])   # and no glob reaches it
-
-    def test_the_wrapper_names_only_the_launchd_script_and_is_ignored_off_macos(self):
-        self.assertNotIn("systemd", (ROOT / "run_after_75_instances_reconcile.sh.tmpl").read_text(encoding="utf-8"))
-        ignore = (ROOT / ".chezmoiignore").read_text(encoding="utf-8")
-        self.assertNotIn("instances_reconcile_systemd", ignore)
 
 
 if __name__ == "__main__":

@@ -421,15 +421,17 @@ class LinuxPoolsTest(unittest.TestCase):
         self.assertIn("tests/agent-desktop", pools[7])
         self.assertIn("tests/ci-par", pools[6])
         self.assertIn("tests/running-a-design-trial", pools[8])
-        self.assertEqual(pools[9], ["a", "d"])
-        many = [mod.SHARD_DIR, *pinned, *[f"s{i}" for i in range(52)]]
+        self.assertEqual(pools[9], [*mod.DEDICATED[9], "a", "d"])
+        many = [mod.SHARD_DIR, *pinned, *[f"s{i}" for i in range(10)]]
         many_pools = mod.linux_pools(many)
         self.assertCountEqual([s for group in many_pools.values() for s in group], many[1:])
-        self.assertEqual(many_pools[6], [*mod.DEDICATED[6], "s51"])
-        self.assertEqual(many_pools[9][:4], ["s0", "s3", "s6", "s9"])
-        self.assertEqual(many_pools[10][:4], ["s1", "s4", "s7", "s10"])
-        self.assertEqual(many_pools[11][:4], ["s2", "s5", "s8", "s11"])
-        self.assertCountEqual(mod.WORKFLOW_LEGS.values(), [1, 2])
+        self.assertEqual(many_pools[6], [*mod.DEDICATED[6], "s9"])
+        self.assertEqual(many_pools[9], [*mod.DEDICATED[9], "s0", "s3", "s6"])
+        self.assertEqual(many_pools[10], ["s1", "s4", "s7"])
+        self.assertEqual(many_pools[11], ["s2", "s5", "s8"])
+        self.assertEqual(len(mod.WORKFLOW_LEGS), 4)
+        self.assertCountEqual(mod.WORKFLOW_LEGS.values(), list(range(1, len(mod.WORKFLOW_LEGS) + 1)))
+        self.assertEqual(set(mod.WORKFLOW_BASE_LOADS), set(mod.WORKFLOW_LEGS.values()))
         for bad in (names[1:], names + ["a"], names + [mod.SHARD_DIR], names[:1]):
             with self.assertRaises(ValueError):
                 mod.linux_pools(bad)
@@ -440,7 +442,7 @@ class LinuxPoolsTest(unittest.TestCase):
         mod.linux_pools(names)
         n, d, parts = mod.SHARDED[8]
         _, _, others = mod.SHARDED[3]
-        tables = {"dedicated": mod.DEDICATED, "sharded": mod.SHARDED, "workflow": mod.WORKFLOW_LEGS}
+        tables = {"dedicated": mod.DEDICATED, "sharded": mod.SHARDED, "workflow": mod.WORKFLOW_LEGS, "pooled_shards": mod.POOLED_SHARDS}
         for name, table, rows in (
             ("browser part on group 12", "sharded", {3: (n, d, others[:-1]), 12: (n, d, others[-1:])}),
             ("browser part on group 1", "sharded", {3: (n, d, others[:-1]), 1: (n, d, others[-1:])}),
@@ -448,14 +450,20 @@ class LinuxPoolsTest(unittest.TestCase):
             ("suite on group 12", "dedicated", {2: (), 12: mod.DEDICATED[2]}),
             ("suite on group 1", "dedicated", {2: (), 1: mod.DEDICATED[2]}),
             ("workflow half on group 12", "workflow", {12: 1}),
+            ("workflow shard duplicated", "workflow", {4: 1, 2: 2, 3: 2, 8: 4}),
+            ("workflow shard missing", "workflow", {4: 1, 2: 2, 3: 3, 8: 5}),
             ("split suite that no group owns", "dedicated", {5: ("tests/run-and-wake",)}),
             ("part on no leg", "sharded", {3: (n, d, others[:-1])}),
             ("group with no part", "sharded", {8: (n, d, ()), 3: (n, d, (1, *others))}),
-            ("split suite pinned to a group with no part of it", "dedicated", {5: ("tests/run-and-wake",), 9: ("tests/agent-check",)}),
+            ("split suite pinned to a group with no part of it", "dedicated", {5: ("tests/run-and-wake",), 11: ("tests/agent-check",)}),
             ("part on two legs", "sharded", {8: (n, d, (1, 2))}),
             ("legs disagree on the number of parts", "sharded", {8: (n + 1, d, parts)}),
             ("suite on two legs", "dedicated", {4: ("tests/release-skills", "tests/shx")}),
             ("suite that the list lacks", "dedicated", {4: ("tests/release-skills", "tests/gone")}),
+            ("pooled shard on group 1", "pooled_shards", {mod.TEXT_GATE_DIR: (2, {1: (1,), 9: (2,)})}),
+            ("pooled shard missing part", "pooled_shards", {mod.TEXT_GATE_DIR: (6, {9: (1, 4, 5), 10: (2, 3)})}),
+            ("pooled shard duplicate part", "pooled_shards", {mod.TEXT_GATE_DIR: (6, {9: (1, 4, 5), 10: (1, 2, 3, 6)})}),
+            ("pooled shard not dedicated", "dedicated", {9: ()}),
         ):
             with self.subTest(name), self.assertRaises(ValueError):
                 mod.linux_pools(names, **{**tables, table: {**tables[table], **rows}})
@@ -600,6 +608,13 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self._write_suite("tests/t3-workflows", "test_vouch_workflow.py",
                           "import unittest\nclass VouchWorkflow(unittest.TestCase):\n    def test_vouch_ok(self): pass\n")
         self._write_suite("tests/t3-workflows", "test_bars.py", "import unittest\nclass B(unittest.TestCase):\n    def test_b(self): pass\n")
+        land_methods = "".join(
+            f"    def test_{i:02d}(self):\n"
+            f"        with open(os.environ['MARKS'], 'a') as fh:\n"
+            f"            fh.write(os.environ.get('LEG_TAG', '') + ':land_{i:02d}\\n')\n"
+            for i in range(self.mod.LAND_GROUPS)
+        )
+        self._write_suite("tests/t3-workflows", self.mod.LAND_FILE, f"import os, unittest\nclass Land(unittest.TestCase):\n{land_methods}")
         for name in ("ord1", "ord2", "ord3", "ord4", *self.pinned):
             folder, _, one_file = name.partition(":")   # FOLDER:FILE runs only that file
             test_file = one_file or f"test_{Path(name).name.replace('-', '_')}.py"
@@ -687,11 +702,11 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         return r.returncode, r.stdout + r.stderr
 
     def test_native_launch_keeps_crash_first_and_runs_the_retained_suites_in_weight_order(self):
+        (self.root / self.mod.SHARD_DIR / self.mod.LAND_FILE).unlink()
         self._assert_native_launch({
-            1: ["test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_gate_other",
-                "test_decision.Order.test_card", "test_coordinator_clear.Order.test_clear",
-                "test_vouch_workflow.VouchWorkflow.test_vouch_ok", "test_bars.B.test_b"],
-            2: [self.mod.CRASH_ID],
+            1: ["test_decision.Order.test_card", "test_coordinator_clear.Order.test_clear", "test_bars.B.test_b"],
+            2: [self.mod.CRASH_ID, "test_vouch_workflow.VouchWorkflow.test_vouch_ok",
+                "test_t3_workflows_gate_and_watchdog.T3WorkflowsTests.test_gate_other"],
         })
 
     def _assert_native_launch(self, expected):
@@ -730,11 +745,14 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             rc, out = self.leg(n)
             self.assertEqual(rc, 0, out)
             if n in self.mod.WORKFLOW_LEGS:
+                self.assertIn(f"workflow shard {self.mod.WORKFLOW_LEGS[n]}/{len(self.mod.WORKFLOW_LEGS)}:", out)
                 self.assertIn("ids verified", out)
         marks = self.marks.read_text().splitlines()
         self.assertCountEqual([row.split(":", 1)[1] for row in marks], [
             *self.pinned, "page-load", "ord1", "ord2", "ord3", "ord4",
+            *(f"land_{i:02d}" for i in range(self.mod.LAND_GROUPS)),
             "sp_pt_x", "sp_pt_y", "sp_split_1", "sp_split_2", "sp_shards_a", "sp_shards_b", "sp_shards_c"])
+        self.assertEqual({int(row.split(":", 1)[0]) for row in marks if ":land_" in row}, set(self.mod.WORKFLOW_LEGS))
         self.assertTrue(all(row.startswith("1:") for row in marks if ":sp_" in row))
         self.assertIn("7:tests/agent-desktop", marks)
         self.assertIn("3:tests/shx", marks)
@@ -833,6 +851,142 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self.assertCountEqual(self.marks.read_text().splitlines(), ["9:ord1", "9:ord4"])
         self.assertNotEqual(self.leg(0)[0], 0)
 
+    def test_text_gate_shards_cover_every_test_once_across_legs_5_9_and_10(self):
+        methods = "".join(
+            f"    def test_{i:02d}(self):\n"
+            f"        with open(os.environ['MARKS'], 'a') as fh:\n"
+            f"            fh.write(os.environ['LEG_TAG'] + ':' + self.id() + '\\n')\n"
+            for i in range(12)
+        )
+        self._write_suite(self.mod.TEXT_GATE_DIR, "test_t3_text_gate.py", f"import os, unittest\nclass T(unittest.TestCase):\n{methods}")
+        self.marks.write_text("")
+        rc5, out5 = self.leg(5)
+        rc9, out9 = self.leg(9)
+        rc10, out10 = self.leg(10)
+        self.assertEqual((rc5, rc9, rc10), (0, 0, 0), out5 + out9 + out10)
+        gate_rows = [row for row in self.marks.read_text().splitlines() if "test_t3_text_gate.T.test_" in row]
+        leg5_ids = [row.split(":", 1)[1] for row in gate_rows if row.startswith("5:")]
+        leg9_ids = [row.split(":", 1)[1] for row in gate_rows if row.startswith("9:")]
+        leg10_ids = [row.split(":", 1)[1] for row in gate_rows if row.startswith("10:")]
+        self.assertEqual((len(leg5_ids), len(leg9_ids), len(leg10_ids)), (4, 4, 4), out5 + out9 + out10)
+        self.assertCountEqual(leg5_ids + leg9_ids + leg10_ids, [f"test_t3_text_gate.T.test_{i:02d}" for i in range(12)])
+        self.assertIn(f"  {self.mod.TEXT_GATE_DIR}: 4 ran, 0 skipped", out5)
+        self.assertIn(f"  {self.mod.TEXT_GATE_DIR}: 4 ran, 0 skipped", out9)
+        self.assertIn(f"  {self.mod.TEXT_GATE_DIR}: 4 ran, 0 skipped", out10)
+
+    def test_plane_shared_shards_cover_every_test_once_across_legs_5_and_3(self):
+        methods = "".join(
+            f"    def test_{i:02d}(self):\n"
+            f"        with open(os.environ['MARKS'], 'a') as fh:\n"
+            f"            fh.write(os.environ['LEG_TAG'] + ':' + self.id() + '\\n')\n"
+            for i in range(8)
+        )
+        self._write_suite(self.mod.PLANE_SHARED_DIR, "test_plane_shared.py", f"import os, unittest\nclass P(unittest.TestCase):\n{methods}")
+        self.marks.write_text("")
+        rc5, out5 = self.leg(5)
+        rc3, out3 = self.leg(3)
+        self.assertEqual((rc5, rc3), (0, 0), out5 + out3)
+        rows = [row for row in self.marks.read_text().splitlines() if "test_plane_shared.P.test_" in row]
+        leg5_ids = [row.split(":", 1)[1] for row in rows if row.startswith("5:")]
+        leg3_ids = [row.split(":", 1)[1] for row in rows if row.startswith("3:")]
+        self.assertEqual((len(leg5_ids), len(leg3_ids)), (4, 4), out5 + out3)
+        self.assertCountEqual(leg5_ids + leg3_ids, [f"test_plane_shared.P.test_{i:02d}" for i in range(8)])
+        self.assertIn(f"  {self.mod.PLANE_SHARED_DIR}: 4 ran, 0 skipped", out5)
+        self.assertIn(f"  {self.mod.PLANE_SHARED_DIR}: 4 ran, 0 skipped", out3)
+
+    def test_unsharded_text_gate_splits_round_robin_at_front_and_fails_closed(self):
+        methods = "".join(
+            f"    def test_{i:02d}(self):\n"
+            f"        with open(os.environ['MARKS'], 'a') as fh:\n"
+            f"            fh.write(self.id() + '\\n')\n"
+            for i in range(12)
+        )
+        self._write_suite(self.mod.TEXT_GATE_DIR, "test_t3_text_gate.py", f"import os, unittest\nclass T(unittest.TestCase):\n{methods}")
+        self.marks.write_text("")
+        rc, out = self._run_ci_par(["ord1", self.mod.TEXT_GATE_DIR], {"LEG_TAG": "unsharded", "CI_PAR_JOBS": "1"})
+        self.assertEqual(rc, 0, out)
+        ran = self.marks.read_text().splitlines()
+        self.assertEqual(ran[-1], "unsharded:ord1", "split text-gate parts run before trailing ordinary suites")
+        self.assertCountEqual(ran[:-1], [f"test_t3_text_gate.T.test_{i:02d}" for i in range(12)])
+        self.assertIn(f"  {self.mod.TEXT_GATE_DIR}: 12 ran, 0 skipped", out)
+        for k in range(1, self.mod.TEXT_GATE_PARTS + 1):
+            self.assertIn(f"  {self.mod.TEXT_GATE_DIR}:part-{k}-of-{self.mod.TEXT_GATE_PARTS}:", out)
+        rc_dup, out_dup = self._run_ci_par([self.mod.TEXT_GATE_DIR, self.mod.TEXT_GATE_DIR], {})
+        self.assertEqual(rc_dup, 1, out_dup)
+        self.assertIn("named more than once", out_dup)
+        self._write_suite(self.mod.TEXT_GATE_DIR, "test_t3_text_gate.py",
+                          "import unittest\nclass T(unittest.TestCase):\n    def test_a_ok(self): pass\n    def test_b_boom(self): self.fail('marker-text-gate-fail')\n")
+        rc_fail, out_fail = self._run_ci_par([self.mod.TEXT_GATE_DIR], {})
+        self.assertEqual(rc_fail, 1, out_fail)
+        self.assertIn(f"FAIL tests/t3-text-gate:part-2-of-{self.mod.TEXT_GATE_PARTS}", out_fail)
+        self.assertIn("marker-text-gate-fail", out_fail)
+        self._write_suite(self.mod.TEXT_GATE_DIR, "test_t3_text_gate.py", "import unittest\n")
+        rc_empty, out_empty = self._run_ci_par([self.mod.TEXT_GATE_DIR], {})
+        self.assertEqual(rc_empty, 1, out_empty)
+        self.assertIn(f"FAIL {self.mod.TEXT_GATE_DIR}", out_empty)
+
+    def test_text_gate_import_error_fails_every_owning_leg_and_subtest_failure_reports_once(self):
+        self._write_suite(self.mod.TEXT_GATE_DIR, "test_t3_text_gate.py", "raise RuntimeError('text-gate-import-boom')\n")
+        for leg in (5, 9, 10):
+            rc, out = self.leg(leg)
+            self.assertEqual(rc, 1, f"leg {leg} must fail on loader error:\n{out}")
+            self.assertIn(f"FAIL {self.mod.TEXT_GATE_DIR}", out)
+            self.assertIn("text-gate-import-boom", out)
+        rc_unsharded, out_unsharded = self._run_ci_par([self.mod.TEXT_GATE_DIR], {})
+        self.assertEqual(rc_unsharded, 1, out_unsharded)
+        self.assertIn("text-gate-import-boom", out_unsharded)
+        self._write_suite(
+            self.mod.TEXT_GATE_DIR,
+            "test_t3_text_gate.py",
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    def test_a_sub(self):\n"
+            "        with self.subTest(case='bad'):\n"
+            "            self.fail('marker-subtest-fail')\n",
+        )
+        rc_sub, out_sub = self._run_ci_par([self.mod.TEXT_GATE_DIR], {})
+        self.assertEqual(rc_sub, 1, out_sub)
+        self.assertIn("marker-subtest-fail", out_sub)
+        self.assertNotIn("incomplete events", out_sub)
+        self.assertEqual(out_sub.count(f"FAIL {self.mod.TEXT_GATE_DIR}:part-1-of-{self.mod.TEXT_GATE_PARTS}"), 1, out_sub)
+
+    def test_unsharded_land_workflow_splits_into_sixteen_parts_without_dropping_any_id(self):
+        methods = "".join(
+            f"    def test_{i:02d}(self):\n"
+            f"        with open(os.environ['MARKS'], 'a') as fh:\n"
+            f"            fh.write(self.id() + '\\n')\n"
+            for i in range(32)
+        )
+        self._write_suite(
+            self.mod.SHARD_DIR,
+            self.mod.LAND_FILE,
+            f"import os, unittest\n"
+            f"class Land(unittest.TestCase):\n{methods}"
+            f"class ReviewRecord(unittest.TestCase):\n"
+            f"    def test_rec(self):\n"
+            f"        with open(os.environ['MARKS'], 'a') as fh:\n"
+            f"            fh.write(self.id() + '\\n')\n",
+        )
+        self.marks.write_text("")
+        rc, out = self._run_ci_par([self.mod.SHARD_DIR], {"CI_PAR_JOBS": "2"})
+        self.assertEqual(rc, 0, out)
+        ran = self.marks.read_text().splitlines()
+        want = [f"test_land_workflow.Land.test_{i:02d}" for i in range(32)] + ["test_land_workflow.ReviewRecord.test_rec"]
+        self.assertCountEqual(ran, want)
+        for k in range(1, self.mod.LAND_GROUPS + 1):
+            self.assertIn(f"  {self.mod.SHARD_DIR}:{self.mod.LAND_FILE}#Land/{k}:", out)
+        self.assertIn(f"  {self.mod.SHARD_DIR}:{self.mod.LAND_FILE}#ReviewRecord:", out)
+
+    def test_empty_land_or_class_split_file_fails_closed_in_unsharded_workflow_run(self):
+        for fname in (self.mod.LAND_FILE, "test_vouch_workflow.py"):
+            with self.subTest(file=fname):
+                self._write_suite(self.mod.SHARD_DIR, fname, "def helper_only():\n    return 1\n")
+                for argv in ([self.mod.SHARD_DIR], ["--change-path", self.mod.SHARD_DIR]):
+                    rc, out = self._run_ci_par(argv, {"CI_PAR_JOBS": "2"})
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn(f"FAIL {self.mod.SHARD_DIR}:{fname}", out)
+                if fname == self.mod.LAND_FILE:
+                    (self.root / self.mod.SHARD_DIR / fname).unlink()
+
     def test_workflow_shard_overlaps_dedicated_pool_in_real_leg_4(self):
         import socket
         import threading
@@ -871,7 +1025,19 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                         s.connect({sock_path!r})
                         self.assertEqual(s.recv(2), b"ok")
         """
-        self._write_suite("tests/t3-workflows", "test_bars.py", body)
+        land_methods = "".join(
+            (
+                f"    def test_{i:02d}(self):\n"
+                f"        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n"
+                f"            s.settimeout(5)\n"
+                f"            s.connect({sock_path!r})\n"
+                f"            self.assertEqual(s.recv(2), b'ok')\n"
+            )
+            if i == self.mod.LAND_GROUPS - 1
+            else f"    def test_{i:02d}(self): pass\n"
+            for i in range(self.mod.LAND_GROUPS)
+        )
+        self._write_suite("tests/t3-workflows", self.mod.LAND_FILE, f"import socket, unittest\nclass Land(unittest.TestCase):\n{land_methods}")
         self._write_suite("tests/release-skills", "test_overlap.py", body)
         rc, out = self.leg(4)
         t.join(timeout=5)
@@ -887,7 +1053,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                 def test_b(self): pass
         """)
         results = [self.leg(n) for n in self.mod.WORKFLOW_LEGS]
-        self.assertCountEqual([rc for rc, _ in results], [0, 1])
+        self.assertCountEqual([rc for rc, _ in results], [0] * (len(self.mod.WORKFLOW_LEGS) - 1) + [1])
         self.assertIn("unexpected test outcomes", "".join(out for _, out in results))
 
     def test_unsharded_path_runs_all_ordinary_and_special_without_pool_evidence(self):

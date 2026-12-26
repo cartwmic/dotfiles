@@ -14,7 +14,7 @@ with this command. chezmoi creates the file once, when it is missing, and never 
     seat-models check                             the same rules the workflow loader applies; exit 1 with the reason
     seat-models undo                              swap the file with its .bak
 
-SEAT is a top-level seat (coordinator, lead, ...) or reviewers.NAME.
+SEAT is a top-level seat (coordinator, lead, ...), reviewers.NAME, or lead_rotation.NAME.
 SEAT_MODELS_PATH points the command at another file (tests do). Exit 0 ok, 1 the file or the change is refused, 2 a bad command line.
 
 Every command adds one JSON line to the log (design principle 14): id, utc, action, seat, from, to, outcome, reason, exit, duration_ms.
@@ -178,21 +178,32 @@ def validate(raw, policy):
         check_instance(seat, raw[seat]["instanceId"], seat)
         check_effort(seat, raw[seat], policy)
         check_model(seat, raw[seat], policy)
-    reviewers = raw.get("reviewers")
-    if not isinstance(reviewers, list) or not reviewers:
-        raise ValueError("reviewers must list at least one reviewer")
-    seen = set()
-    for i, r in enumerate(reviewers):
-        _check_seat("reviewers[%d]" % i, r)
-        check_instance("reviewers[%d]" % i, r["instanceId"], None)
-        check_effort("reviewers[%d]" % i, r, policy)
-        check_model("reviewers[%d]" % i, r, policy)
-        name = r.get("name")
-        if not _text(name) or not re.fullmatch(r"[a-z0-9-]+", name):
-            raise ValueError("reviewers[%d].name must be lowercase letters, digits or dashes" % i)
-        if name in seen:
-            raise ValueError("reviewers[%d].name %s is used twice" % (i, name))
-        seen.add(name)
+    def check_named_list(key, entries, empty_msg, allow_tags):
+        if not isinstance(entries, list) or not entries:
+            raise ValueError(empty_msg)
+        seen = set()
+        for i, r in enumerate(entries):
+            _check_seat("%s[%d]" % (key, i), r)
+            check_instance("%s[%d]" % (key, i), r["instanceId"], None)
+            check_effort("%s[%d]" % (key, i), r, policy)
+            check_model("%s[%d]" % (key, i), r, policy)
+            name = r.get("name")
+            if not _text(name) or not re.fullmatch(r"[a-z0-9-]+", name):
+                raise ValueError("%s[%d].name must be lowercase letters, digits or dashes" % (key, i))
+            if name in seen:
+                raise ValueError("%s[%d].name %s is used twice" % (key, i, name))
+            seen.add(name)
+            if allow_tags and "tags" in r:
+                tags = r["tags"]
+                if not isinstance(tags, list):
+                    raise ValueError("%s[%d].tags must be an array of tags" % (key, i))
+                for tag in tags:
+                    if not _text(tag) or not re.fullmatch(r"[a-z0-9-]+", tag):
+                        raise ValueError("%s[%d].tags entry must be lowercase letters, digits or dashes" % (key, i))
+
+    check_named_list("reviewers", raw.get("reviewers"), "reviewers must list at least one reviewer", False)
+    if "lead_rotation" in raw:
+        check_named_list("lead_rotation", raw.get("lead_rotation"), "lead_rotation must list at least one entry", True)
 
 
 def parse_unique(text):
@@ -220,15 +231,22 @@ def read_valid(path, policy):
 
 
 def resolve(raw, seat):
-    """The seat's entry, the reviewer's entry for reviewers.NAME, and a ValueError for a name that is not a seat."""
+    """The seat's entry, the reviewer's entry for reviewers.NAME, the lead_rotation entry for lead_rotation.NAME, and a ValueError for a name that is not a seat."""
     if seat.startswith("reviewers."):
         name = seat[len("reviewers."):]
         for r in raw["reviewers"]:
             if r["name"] == name:
                 return r
         raise ValueError("no reviewer named %s (reviewers: %s)" % (name, ", ".join(r["name"] for r in raw["reviewers"])))
+    if seat.startswith("lead_rotation."):
+        name = seat[len("lead_rotation."):]
+        rotation = raw.get("lead_rotation") or []
+        for r in rotation:
+            if r["name"] == name:
+                return r
+        raise ValueError("no lead_rotation entry named %s (lead_rotation: %s)" % (name, ", ".join(r["name"] for r in rotation) or "none"))
     if seat not in SEATS:
-        raise ValueError("no seat named %s (seats: %s, and reviewers.NAME)" % (seat, ", ".join(SEATS)))
+        raise ValueError("no seat named %s (seats: %s, reviewers.NAME, lead_rotation.NAME)" % (seat, ", ".join(SEATS)))
     return raw[seat]
 
 
@@ -420,20 +438,21 @@ def value_splice(text, start, end, old, new):
 
 
 def spliced_seat(cur_text, raw, seat):
-    """cur_text with only the parts of the named seat that differ from raw replaced. A reviewer is one element of the reviewers array: the
+    """cur_text with only the parts of the named seat that differ from raw replaced. A reviewer or lead_rotation entry is one element of its array: the
     other elements keep their bytes. Every other character of the file is kept as it is."""
     old = parse_unique(cur_text)
     spans = top_level_spans(cur_text)
-    if not seat.startswith("reviewers."):
-        start, end = spans[seat]
-        return cur_text[:start] + value_splice(cur_text, start, end, old[seat], raw[seat]) + cur_text[end:]
-    name = seat[len("reviewers."):]
-    index = next(i for i, r in enumerate(raw["reviewers"]) if r["name"] == name)
-    elements = array_element_spans(cur_text, spans["reviewers"][0])
-    if len(elements) != len(raw["reviewers"]):
-        raise ValueError("the reviewers array cannot be located in the file")
-    start, end = elements[index]
-    return cur_text[:start] + value_splice(cur_text, start, end, old["reviewers"][index], raw["reviewers"][index]) + cur_text[end:]
+    for array_key in ("reviewers", "lead_rotation"):
+        if seat.startswith(array_key + "."):
+            name = seat[len(array_key) + 1:]
+            index = next(i for i, r in enumerate(raw[array_key]) if r["name"] == name)
+            elements = array_element_spans(cur_text, spans[array_key][0])
+            if len(elements) != len(raw[array_key]):
+                raise ValueError("the %s array cannot be located in the file" % array_key)
+            start, end = elements[index]
+            return cur_text[:start] + value_splice(cur_text, start, end, old[array_key][index], raw[array_key][index]) + cur_text[end:]
+    start, end = spans[seat]
+    return cur_text[:start] + value_splice(cur_text, start, end, old[seat], raw[seat]) + cur_text[end:]
 
 
 def replace_table(path, after, mode):
@@ -447,7 +466,9 @@ def replace_table(path, after, mode):
 def cmd_show(path, args, rec, policy):
     raw = read_valid(path, policy)
     rows = [("seat", "model", "effort", "instance", "harness")]
-    seats = [(s, raw[s]) for s in SEATS] + [("reviewers." + r["name"], r) for r in raw["reviewers"]]
+    seats = ([(s, raw[s]) for s in SEATS]
+             + [("reviewers." + r["name"], r) for r in raw["reviewers"]]
+             + [("lead_rotation." + r["name"], r) for r in raw.get("lead_rotation") or []])
     for name, e in seats:
         rows.append((name, e["model"], effort_of(e), e["instanceId"], harness_of(e)))
     widths = [max(len(r[i]) for r in rows) for i in range(5)]

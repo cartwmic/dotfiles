@@ -149,8 +149,6 @@ INTENT_SPOTTER_QUESTION = (
 )
 INTENT_SPOTTER_CRITERIA_TRUE = "this changed hunk gives concrete evidence of violating or dropping an owner requirement"
 INTENT_SPOTTER_CRITERIA_FALSE = "this changed hunk does not give concrete evidence of violating or dropping an owner requirement"
-# A plan is refused only when its score is strictly above this (six logged refusals sat at exactly 0.5).
-PLAN_BLOCK_ABOVE = 0.5
 REQ_MIN_CHARS = 25
 REQ_CAP = 40
 REQ_BATCH = 16
@@ -179,6 +177,31 @@ ALL_RULES: Dict[str, RuleSpec] = {
 }
 
 
+LEGACY_CHURN_REPEAT_INSTRUCTIONS = "Do the findings of the CURRENT round substantially repeat the findings of an earlier round?"
+CHURN_REPEAT_QUESTION = QuestionSpec(
+    id="repeat",
+    instructions=(
+        "Read the chronological review rounds below (each line is a stopping finding with its file/location). "
+        "Does the latest round show a concrete defect from an earlier round persisting after an attempted repair, "
+        "returning in new wording or a nearby location, or being undone by a regression?"
+    ),
+    criteria_true=(
+        "YES: At least one concrete defect from an earlier round survived repair, came back, or a fix undid earlier "
+        "progress — even if the total number of findings dropped or the wording changed."
+    ),
+    criteria_false=(
+        "NO: Earlier concrete defects were fixed and the latest round only reports genuinely new, distinct defects. "
+        "Touching the same file, subsystem, or general topic with a different bug does NOT count. "
+        "Multiple reviewers reporting the same bug within a single round does NOT count."
+    ),
+)
+LEGACY_CHURN_OSCILLATE_QUESTION = QuestionSpec(
+    id="oscillate",
+    instructions="Does the diff of the CURRENT round reverse or undo a change made in an earlier round?",
+    criteria_true="the current round's diff reverses or undoes a change made in an earlier round",
+    criteria_false="the current round's diff moves forward without reverting or undoing an earlier round's change",
+)
+
 # The questions of the retired `agent-check triage`. Only the unused role in the routing file still names them (OPTIONAL_ROLES in routing.py).
 TRIAGE_Q_CRITICAL = (
     "Do these watchdog signals show a fault that is still actively breaking agent work "
@@ -190,136 +213,6 @@ TRIAGE_Q_MODEL = (
     "unavailable, rather than by workflows, infrastructure or the T3 server?"
 )
 TRIAGE_Q_CHECKS = "Would switching off all agent checks stop the harm these watchdog signals describe?"
-
-
-# `agent-check quiet`: judge threads that ended their turn and have been quiet a while. The watchdog's collector picks the threads with SQL; this decides,
-# with up to three yes/no questions, whether each is done, waiting on a live event or a person, waiting on another agent's reply (a forgotten handoff), or unclear.
-# The questions are frozen: they were written and checked against real threads (see gold/quiet-threads.jsonl), and poor accuracy is reported, not tuned away.
-QUIET_VERDICTS: Tuple[str, ...] = ("done", "waiting", "handoff", "unclear")
-QUIET_Q_DONE = (
-    "Does the agent's last message say that its work in this thread is finished or handed over, "
-    "with nothing left that it is waiting for and nothing left that it still has to do?"
-)
-QUIET_Q_WAIT = (
-    "Does the agent's last message say that it is waiting for, or holding until, something or someone else "
-    "(another agent, a person, a go-ahead, a merge, a review, a check, a timer or a running job) before it continues?"
-)
-QUIET_Q_HANDOFF = (
-    "Is the thing the agent is waiting for a reply, go-ahead, result or lifted hold from another agent or another thread "
-    "(for example a lead, a builder, a reviewer or the Coordinator), rather than from the human owner (Michael) "
-    "or from a timer, job, check or other automatic event the agent has set up?"
-)
-QUIET_MAX_THREADS = 20
-QUIET_CUT_HEAD = 400
-QUIET_CUT_TAIL = 1100
-QUIET_MAX_ERRORS_IN_A_ROW = 2  # two threads in a row that fail on their own call is a systemic failure (key, rate limit, outage): the batch stops
-QUIET_LAST_FROM: Tuple[str, ...] = ("agent", "owner", "other-agent", "unknown")
-QUIET_INBOUND_FROM: Tuple[str, ...] = ("owner", "other-agent", "unknown", "none")
-
-
-@dataclass(frozen=True)
-class QuietPr:
-    repo: str
-    number: int
-    watched: bool
-
-
-@dataclass(frozen=True)
-class QuietThread:
-    thread_id: str
-    message_id: str
-    step: int
-    title: str
-    seat: str
-    quiet_minutes: int
-    last_run: str
-    open_prs: Tuple[QuietPr, ...]
-    pending_ask: bool
-    scheduled_task: bool
-    last_message_from: str
-    agent_text: str
-    inbound_from: str
-    inbound_text: str
-
-
-@dataclass(frozen=True)
-class QuietVerdict:
-    thread_id: str
-    message_id: str
-    step: int
-    verdict: str
-
-
-@dataclass(frozen=True)
-class QuietError:
-    thread_id: str
-    message_id: str
-    step: int
-
-
-def parse_quiet_input(obj: object) -> Tuple[QuietThread, ...]:
-    """Parse the quiet input (already decoded). A ValueError names the field and the thread's index, never a value."""
-    if not isinstance(obj, dict) or not isinstance(obj.get("threads"), list):
-        raise ValueError("quiet: input must be an object with a threads list")
-    raw = obj["threads"]
-    if len(raw) > QUIET_MAX_THREADS:
-        raise ValueError(f"quiet: at most {QUIET_MAX_THREADS} threads per call")
-
-    def text(t: dict, i: int, key: str) -> str:
-        v = t.get(key)
-        if not isinstance(v, str):
-            raise ValueError(f"quiet: threads[{i}].{key} must be a string")
-        return v
-
-    def integer(t: dict, i: int, key: str) -> int:
-        v = t.get(key)
-        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
-            raise ValueError(f"quiet: threads[{i}].{key} must be a non-negative integer")
-        return v
-
-    def flag(t: dict, i: int, key: str) -> bool:
-        v = t.get(key)
-        if not isinstance(v, bool):
-            raise ValueError(f"quiet: threads[{i}].{key} must be a boolean")
-        return v
-
-    out: List[QuietThread] = []
-    for i, t in enumerate(raw):
-        if not isinstance(t, dict):
-            raise ValueError(f"quiet: threads[{i}] must be an object")
-        prs_raw = t.get("openPrs")
-        if not isinstance(prs_raw, list):
-            raise ValueError(f"quiet: threads[{i}].openPrs must be a list")
-        prs: List[QuietPr] = []
-        for j, pr in enumerate(prs_raw):
-            if not isinstance(pr, dict) or not isinstance(pr.get("repo"), str) or not isinstance(pr.get("number"), int) or isinstance(pr.get("number"), bool) or not isinstance(pr.get("watched"), bool):
-                raise ValueError(f"quiet: threads[{i}].openPrs[{j}] must have repo, number and watched")
-            prs.append(QuietPr(pr["repo"], pr["number"], pr["watched"]))
-        last_from = t.get("lastMessageFrom")
-        if last_from not in QUIET_LAST_FROM:
-            raise ValueError(f"quiet: threads[{i}].lastMessageFrom is not a known author kind")
-        inbound_from = t.get("inboundFrom")
-        if inbound_from not in QUIET_INBOUND_FROM:  # an inbound message has role user, so "agent" is not allowed here
-            raise ValueError(f"quiet: threads[{i}].inboundFrom is not a known author kind")
-        out.append(
-            QuietThread(
-                thread_id=text(t, i, "threadId"),
-                message_id=text(t, i, "messageId"),
-                step=integer(t, i, "step"),
-                title=text(t, i, "title"),
-                seat=text(t, i, "seat"),
-                quiet_minutes=integer(t, i, "quietMinutes"),
-                last_run=text(t, i, "lastRun"),
-                open_prs=tuple(prs),
-                pending_ask=flag(t, i, "pendingAsk"),
-                scheduled_task=flag(t, i, "scheduledTask"),
-                last_message_from=last_from,
-                agent_text=text(t, i, "agentText"),
-                inbound_from=inbound_from,
-                inbound_text=text(t, i, "inboundText"),
-            )
-        )
-    return tuple(out)
 
 
 @dataclass(frozen=True)

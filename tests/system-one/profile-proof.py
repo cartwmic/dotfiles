@@ -7,8 +7,13 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import source_tree
+from work_data import data_for
+
 PACKAGE = "https://github.com/cartwmic/system-one-tools"
 DOCS = "dot_pi/private_agent/extensions/system-one"
 
@@ -39,7 +44,7 @@ def main():
             directory.mkdir(mode=0o700)
         require(not home.is_relative_to(Path.home().resolve()), "isolated HOME overlaps owner HOME")
         config = config_home / "chezmoi.json"
-        data = {"data": {"profile": profile}}
+        data = {"data": {"profile": profile, **data_for(profile)}}
         config.write_text(json.dumps(data))
         config.chmod(0o600)
         # Effective config preflight: this exact file, not the owner's config.
@@ -48,7 +53,7 @@ def main():
         env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home),
                "XDG_CONFIG_HOME": str(config_home), "XDG_CACHE_HOME": str(cache),
                "XDG_STATE_HOME": str(state), "NO_COLOR": "1"}
-        base = [chezmoi, "--source", str(ROOT), "--destination", str(home),
+        base = [chezmoi, "--source", str(source_tree.source()), "--destination", str(home),
                 "--config", str(config), "--cache", str(cache), "--persistent-state",
                 str(state / "chezmoi.json"), "--no-tty", "--color=false", "--refresh-externals=never"]
 
@@ -65,6 +70,10 @@ def main():
         targets = [settings, home / ".pi/agent/extensions/system-one/README.md", home / ".pi/agent/extensions/system-one/AGENTS.md"]
         sources = [ROOT / "dot_pi/private_agent/modify_private_settings.json.tmpl", ROOT / DOCS / "README.md", ROOT / DOCS / "AGENTS.md"]
         managed = set(invoke(["managed", "--include=files", "--path-style=absolute"]).splitlines())
+        personal = profile == "personal"
+        if personal:
+            require(all(str(t) not in managed for t in targets[1:]), "personal still ships System One")
+            targets, sources = targets[:1], sources[:1]
         require(all(str(t) in managed for t in targets), "missing managed target")
         require(str(home / "AGENTS.md") not in managed and str(home / "README.md") not in managed, "root docs must remain ignored")
         require(not any("/extensions/system-one/index." in p for p in managed), "duplicate loader")
@@ -72,17 +81,16 @@ def main():
         rendered = []
         live_before = [t.read_bytes() if t.exists() else None for t in targets]
         for target, source in zip(targets, sources):
-            require(Path(invoke(["source-path", str(target)]).strip()).resolve() == source.resolve(), "wrong source mapping")
+            require(Path(invoke(["source-path", str(target)]).strip()).resolve() == (source_tree.source() / source.relative_to(ROOT)).resolve(), "wrong source mapping")
             rendered.append(invoke(["cat", str(target)]))
         config_json = json.loads(rendered[0])
-        require(config_json["packages"].count(PACKAGE) == 1, "expected exactly one Git entry")
+        require(config_json["packages"].count(PACKAGE) == int(not personal), "unexpected System One package count")
         require(all(config_json[k] == v for k, v in seed.items()), "live UI/changelog preservation failed")
-        personal = profile == "personal"
-        require(config_json["defaultProvider"] == ("openai-codex" if personal else "work-glm"), "chat provider changed")
-        require(config_json["defaultModel"] == ("gpt-6.1-sol" if personal else "glm-5.3-flash"), "chat model changed")
+        require(config_json["defaultProvider"] == ("claude-compat" if personal else "anthropic"), "chat provider changed")
+        require(config_json["defaultModel"] == ("claude-opus-5-6" if personal else "claude-opus-5-5"), "chat model changed")
         require(config_json["codemode"] == {"mode": "only"} and config_json["defaultTools"] == ["+codemode"], "chat/tool configuration changed")
-        require(("https://github.com/olixis/pi-openrouter-plus" in config_json["packages"]) == personal, "plus gate changed")
-        require((str(home / ".pi/agent/extensions/openrouter-gate/index.ts") in managed) == personal, "personal gate changed")
+        require("https://github.com/olixis/pi-openrouter-plus" not in config_json["packages"], "plus gate changed")
+        require(str(home / ".pi/agent/extensions/openrouter-gate/index.ts") not in managed, "personal gate changed")
         for text, source in zip(rendered[1:], sources[1:]):
             require(text == source.read_text(), "docs rendering differs from source")
         invoke(["apply", "--dry-run", "--verbose", *map(str, targets)])
@@ -99,7 +107,7 @@ def main():
         termux = invoke(["managed", "--include=files", "--path-style=absolute"]).splitlines()
         require(not any(p == str(home / ".pi") or p.startswith(str(home / ".pi") + "/") for p in termux), "Termux must exclude .pi")
         print(json.dumps({"status": "PASS", "profile": profile, "commands": commands,
-                          "assertions": ["one-package", "docs-only", "chat-preserved", "personal-gate-plus-preserved", "root-docs-tests-ignored", "Termux-no-pi", "changed-and-unchanged-dry-run"],
+                          "assertions": ["work-only-package", "docs-only", "chat-preserved", "no-gate-or-plus", "root-docs-tests-ignored", "Termux-no-pi", "changed-and-unchanged-dry-run"],
                           "ownerConfigInvoked": False, "hooks": False, "secretLookup": False,
                           "apply": False, "install": False, "temporaryHomeRemoved": True}, indent=2))
 

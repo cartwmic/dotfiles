@@ -128,7 +128,7 @@ class FixtureTest(unittest.TestCase):
         obj = load_fixture()
         for seat in SEATS:
             self.assertIn(seat, obj, seat)
-        self.assertEqual([r["name"] for r in obj["reviewers"]], ["opus", "neon"])
+        self.assertEqual([r["name"] for r in obj["reviewers"]], ["opus", "neon", "astra"])
 
     def test_the_seed_the_chezmoi_apply_creates_is_this_fixture(self):
         seed = REPO / "dot_config/private_agent-harness/create_seat-models.json"
@@ -179,11 +179,12 @@ class CommandTest(ScratchFile):
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
         self.assertEqual(lines[0].split(), ["seat", "model", "effort", "instance", "harness"])
-        self.assertEqual(len(lines), 1 + len(SEATS) + 2)
+        self.assertEqual(len(lines), 1 + len(SEATS) + 3)
         rows = {line.split()[0]: line.split() for line in lines[1:]}
         self.assertEqual(rows["coordinator"], ["coordinator", "claude-opus-5-6", "medium", "claudeAgent", "claude-code"])
         self.assertEqual(rows["main"], ["main", "gemini-4-neon", "medium", "antigravity", "antigravity"])
         self.assertEqual(rows["reviewers.neon"], ["reviewers.neon", "gemini-4-neon", "medium", "antigravity", "antigravity"])
+        self.assertEqual(rows["reviewers.astra"], ["reviewers.astra", "gpt-6.3-astra", "high", "codex", "codex"])
 
     def test_an_entry_without_its_harness_effort_option_is_refused_by_show_and_get(self):
         # Test-edit (AGENT-41 run 4, Slice 3): the old dash fallback (AGENT-218) cannot be reached by a valid table. Every harness a seat can run
@@ -209,6 +210,25 @@ class CommandTest(ScratchFile):
         r = run_cli(["get", "reviewers.neon", "--json"], self.file)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["name"], "neon")
+
+    def test_lead_rotation_shows_gets_and_sets_in_place(self):
+        self.edited(lambda o: o.update(lead_rotation=[
+            {**o["reviewers"][0], "tags": ["hard-build"]},
+            {**o["reviewers"][1]},
+        ]))
+        shown = run_cli(["show"], self.file)
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn("lead_rotation.opus", shown.stdout)
+        self.assertIn("lead_rotation.neon", shown.stdout)
+        got = run_cli(["get", "lead_rotation.opus", "--json"], self.file)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(json.loads(got.stdout)["tags"], ["hard-build"])
+        self.assertEqual(run_cli(["get", "lead_rotation.missing"], self.file).returncode, 1)
+        changed = run_cli(["set", "lead_rotation.neon", "--instance", "antigravity", "--model", "gemini-4-neon",
+                           "--effort", "high", "--label", "Neon high"], self.file)
+        self.assertEqual(changed.returncode, 0, changed.stderr)
+        self.assertEqual(json.loads(self.file.read_text())["lead_rotation"][1]["options"], [{"id": "thought_level", "value": "high"}])
+        self.assertEqual(json.loads(self.file.read_text())["lead_rotation"][0]["tags"], ["hard-build"])
 
     def test_a_seat_that_is_not_a_seat_or_reviewer_is_refused_with_the_list(self):
         for args in (["get", "nobody"], ["get", "reviewers.nobody"], ["set", "nobody", "--model", "m", "--instance", "i", "--effort", "low"]):
@@ -425,7 +445,7 @@ class ValidationTest(ScratchFile):
         cases = {
             "a seat with no model": (lambda o: o["coordinator"].pop("model"), "coordinator needs label, instanceId and model"),
             "options that are not an array": (lambda o: o["lead"].update(options="high"), "lead.options must be an array of { id, value }"),
-            "a duplicate reviewer name": (lambda o: o["reviewers"].append(dict(o["reviewers"][0])), "reviewers[2].name opus is used twice"),
+            "a duplicate reviewer name": (lambda o: o["reviewers"].append(dict(o["reviewers"][0])), "reviewers[3].name opus is used twice"),
             "a reviewer name with a capital": (lambda o: o["reviewers"][0].update(name="Opus"), "reviewers[0].name must be lowercase letters, digits or dashes"),
             "no reviewers": (lambda o: o.update(reviewers=[]), "reviewers must list at least one reviewer"),
             "a seat that is missing": (lambda o: o.pop("computer"), "computer needs label, instanceId and model"),
@@ -519,7 +539,7 @@ class LoaderAgreementTest(ScratchFile):
         got = json.loads(r.stdout)
         want = load_fixture()["coordinator"]
         self.assertEqual(got["coordinator"], {"instanceId": want["instanceId"], "model": want["model"], "options": want["options"]})
-        self.assertEqual(got["reviewers"], ["opus", "neon"])
+        self.assertEqual(got["reviewers"], ["opus", "neon", "astra"])
         r = run_cli(["get", "coordinator", "--json"], self.file)
         self.assertEqual(json.loads(r.stdout), want)
 
@@ -613,6 +633,27 @@ class SharedCorpusTest(ScratchFile):
          "main model gpt-5.5-astra is not a current codex model"),
         ("ordinary Antigravity",
          lambda o: o["lead"].update(instanceId="antigravity", model="gemini-4-neon", options=[{"id": "thought_level", "value": "high"}]), None),
+        ("valid lead_rotation with tags",
+         lambda o: o.update(lead_rotation=[
+             {**o["reviewers"][0], "tags": ["hard-build"]},
+             {**o["reviewers"][1]},
+             {**o["reviewers"][2]},
+         ]), None),
+        ("empty lead_rotation",
+         lambda o: o.update(lead_rotation=[]),
+         "lead_rotation must list at least one entry"),
+        ("duplicate lead_rotation name",
+         lambda o: o.update(lead_rotation=[dict(o["reviewers"][0]), dict(o["reviewers"][0])]),
+         "lead_rotation[1].name opus is used twice"),
+        ("lead_rotation bad name",
+         lambda o: o.update(lead_rotation=[{**o["reviewers"][0], "name": "Opus!"}]),
+         "lead_rotation[0].name must be lowercase letters, digits or dashes"),
+        ("lead_rotation tags not array",
+         lambda o: o.update(lead_rotation=[{**o["reviewers"][0], "tags": "hard-build"}]),
+         "lead_rotation[0].tags must be an array of tags"),
+        ("lead_rotation bad tag",
+         lambda o: o.update(lead_rotation=[{**o["reviewers"][0], "tags": ["Hard_Build"]}]),
+         "lead_rotation[0].tags entry must be lowercase letters, digits or dashes"),
     )
 
     def test_the_command_and_the_loader_agree_on_every_case(self):

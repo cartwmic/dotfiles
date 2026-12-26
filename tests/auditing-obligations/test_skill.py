@@ -62,6 +62,56 @@ class SkillFolderTest(unittest.TestCase):
         self.assertIn("correct the report by cutting or correcting the sentence; add one only if the reader needs something that is missing.", personal)
         self.assertNotRegex(personal, r"(?i)two (independent|read-only)|both (readers|reviewers|sets)|resolve all findings|addresses findings")
 
+    def test_the_standing_check_asks_one_question_and_a_green_test_does_not_answer_it(self):
+        def text(profile):
+            branch = r"\1" if profile == "personal" else r"\2"
+            md = re.sub(r'{{-? if eq \.profile "personal" -?}}(.*?){{-? else -?}}(.*?){{-? end }}', branch, MD, flags=re.S)
+            return md.split("## Standing audits", 1)[1]
+        personal, work = text("personal"), text("work")
+        self.assertIn("> For every row ask one thing: is it answered, live, or on the board? One yes is `DONE`. A passed test, a green check or a merge is none of the three.", personal)
+        self.assertIn("an open item of the AGENT project in Plane", personal)
+        self.assertIn("a copy of a GitHub issue does not count", personal)
+        self.assertIn("> For every row ask one thing: is it answered or live? One yes is `DONE`. A passed test, a green check or a merge is neither.", work)
+        self.assertNotRegex(work, r"on the board|plane-item|AGENT")
+        for each in (personal, work):
+            self.assertIn("`end` is the time of the run", each)
+            self.assertIn("`GATED` when somebody is still working on it at this moment", each)
+            self.assertIn("write no script of your own that joins", each)
+
+    def test_probe_helpers_get_the_log_location_before_they_search(self):
+        question = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
+        self.assertIn("~/git", question)
+        self.assertIn("~/.local/share/chezmoi", question)
+        self.assertIn("~/.local/state/agent-ops/workflows.jsonl", question)
+        self.assertIn("XDG_STATE_HOME", question)
+        self.assertIn("whole home", question)
+
+    def test_an_explanation_does_not_answer_a_complaint_and_a_study_of_the_subject_does_not_hold_it(self):
+        """A request was lost because the reasons he was given counted as the answer, and an item that studied the subject as its place on the board."""
+        personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
+        self.assertIn("has only two ways to a yes, unless the owner took it back: an open item that quotes it and whose \"Finished when\" covers it, or live. Reasons, figures or a plan are no answer to it.", personal)
+        self.assertIn("With no yes, a complaint is `PARTIAL` or `DROPPED`, never `GATED`", personal)
+        self.assertIn("one that leaves a part out, only studies the subject, or holds another request about it, is no yes.", personal)
+        self.assertIn("a study of the subject is neither", personal)
+
+    def test_the_requests_are_the_owners_and_what_was_promised_to_them(self):
+        """One hour gave 101 rows, most of them plans and explanations from the answers."""
+        rule = MD.split("**What is a request.**", 1)[1].split("**The question.**", 1)[0]
+        self.assertIn("The rows are what the owner asked for and what was promised to the owner. Nothing else in the file is a row.", rule)
+        self.assertIn("one row, `promise`, for each thing the writer says they will still do for the owner or tell them", rule)
+        self.assertIn("No row for the rest of an answer: explanations, results, plans", rule)
+
+    def test_an_item_holds_a_request_only_as_far_as_its_finish_line_covers_it(self):
+        """A request for several things was lost, because an item quoted all of it and was finished when one of them was done."""
+        personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
+        self.assertIn("One missing in an item that quotes them: `PARTIAL`", personal)
+        self.assertIn("Words that ask to do, try or change something are not answered by telling", personal)
+        self.assertIn("when a completed one is about the same subject, name it in the evidence, so that it can be opened again", personal)
+
+    def test_a_request_that_stands_on_the_board_is_not_raised_because_its_work_is_not_finished(self):
+        personal = MD.split("**The question.**", 1)[1].split("{{ else }}", 1)[0]
+        self.assertIn("stop at the first yes. The row is then `DONE`, also when the work has not begun or is not finished.", personal)
+
     def test_the_old_skill_is_gone_and_no_script_or_reference_depends_on_the_retired_ledger(self):
         self.assertFalse((SKILL.parent / "auditing-dropped-asks").exists())
         for p in list(SCRIPTS.rglob("*.py")) + list((SKILL / "references").iterdir()) + [support.source("SKILL.md")]:

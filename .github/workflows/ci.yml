@@ -36,6 +36,8 @@ jobs:
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      blood_changed: ${{ steps.blood_changed.outputs.changed }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -88,6 +90,11 @@ jobs:
         run: python3 scripts/check-refusal-log.py --base "$BASE_SHA"
       - name: "CI coverage: fail on a test file that neither CI runs nor scripts/ci-not-run.txt names (scripts/check-ci-coverage.py)"
         run: python3 scripts/check-ci-coverage.py
+      - id: blood_changed
+        name: "Blood: check whether this pull request touches Blood files"
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: echo "changed=$(python3 scripts/blood-changed.py --base "$BASE_SHA" --head HEAD)" >> "$GITHUB_OUTPUT"
 
   # Is this exact tree already tested in full by a pull_request run? Only a push to main asks; the answer is the id of that run, or empty.
   # permissions: actions read for the artifact and run lookups; the checkout is only for the tree hash.
@@ -199,16 +206,18 @@ jobs:
   # ships /usr/bin/kubectl, which makes the task skip itself.
   mise-tests:
     # One runner for all of it: only a few Mac runners start at a time, and each run took four.
-    # Temporary during the hosted macOS arm64 capacity outage: Intel runners start while arm64 ones wait.
-    # Revert to macos-latest when its arm64 capacity recovers (revert this squash commit).
+    # Run on macos-15-intel while hosted arm64 capacity is short (macos-latest hit 11-16 min
+    # runner-acquisition cancellations after #2658); shallow checkout and the parallel suite split stay.
     runs-on: macos-15-intel
     needs: plan
     if: ${{ !cancelled() && (needs.plan.result == 'success' || needs.plan.result == 'skipped') && needs.plan.outputs.run == '' }}
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0 # The T3 settings comparisons need origin/main on PRs and manual branch runs.
+          fetch-depth: 1
           persist-credentials: false
+      - name: Fetch origin/main tip for T3 settings comparisons
+        run: git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
@@ -227,68 +236,52 @@ jobs:
         run: |
           set -euo pipefail
           echo "CI_OFFLINE_REAL_CHEZMOI=$(command -v chezmoi)" >> "$GITHUB_ENV"
+          echo "CI_OFFLINE_REAL_GIT=$(command -v git)" >> "$GITHUB_ENV"
+          echo "GIT_CONFIG_SYSTEM=$PWD/scripts/ci-offline/gitconfig" >> "$GITHUB_ENV"
           echo "$PWD/scripts/ci-offline" >> "$GITHUB_PATH"
       # The pool below names its commands by file and class; a test added later that no command names would not run on macOS. This loads every test id
       # of the pooled suites (runs none) and fails on one that no command selects, or that two do.
       - name: Every test of the pooled suites is in the pool once
         run: python3 scripts/mise-tests-cover.py
       # tests/mise includes one expectedFailure (termux palette extra-keys label).
-      - name: macOS suites at once (mise, instances, work-mac-instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
+      - name: macOS suites at once (mise, instances, launchd-reload, spotlight-workshop, agent-scratch, agent-events, profiles, t3-hub, hub, pnpm-store, agent-browser, agent-docker)
         env:
           MISE_TESTS_JOBS: 4
-          # chezmoi (Go) is started a few thousand times here. One Go thread and a lazier GC halve its CPU per start (205 -> 90 ms with the
-          # repo as source, same peak memory) on a pool that is CPU-bound; the tests and what they check are unchanged.
-          GOMAXPROCS: 1
-          GOGC: 400
-          # Every run of work-mac-instances.sh and of the work-mode settings script is recorded here (tests/support/golden_effects.py) and compared
-          # with the locked golden in the next step: a change that makes either script cheaper must leave its outputs, commands and files as they were.
+          # Every run of the work-mode settings script is recorded here (tests/support/golden_effects.py) and compared
+          # with the locked golden in the next step: a change that makes it cheaper must leave its outputs, commands and files as they were.
           GOLDEN_EFFECTS_DIR: ${{ runner.temp }}/golden-effects
         run: |
           scripts/mise-tests-par.py <<'EOF'
-          python3 -m unittest discover -s tests/work-mac-instances -k 'SafetyTests.test_a_[a-g]' -v
-          python3 -m unittest discover -s tests/work-mac-instances -k 'SafetyTests.test_[!a]' -k 'SafetyTests.test_a[!_]' -k 'SafetyTests.test_a_[!a-g]' -v
+          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest.test_no_input_shape_loses_data -v
+          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k 'WorkModeTest.test_[!n]' -k 'WorkModeTest.test_n[!o]' -k 'WorkModeTest.test_no_[!i]' -v
           python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FizzyGroveTest -k CodexBlockTest -k ApplyPathTest -k SeatFilesRefreshTest -k SkillRequiresTest -k ProfileGateTest -k SeatFilesFirstApplyTest -k HindsightSkillLinkTest -v
-          python3 -m unittest discover -s tests/profiles -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DerivedFromTheLiveUnitTests -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k PickerCleanupTest -k RetiredInstancesTest -v
-          python3 -m unittest discover -s tests/work-mac-instances -k ApplyAndCompareTests -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k WorkModeTest -v
-          python3 -m unittest discover -s tests/work-mac-instances -k EnableTests -v
-          python3 -m unittest discover -s tests/hub -v
-          python3 -m unittest discover -s tests/instances -v
+          python3 -m unittest discover -s tests/mise -p test_setup_record.py -v
+          python3 -m unittest discover -s tests/mise -p test_setup_scripts_record.py -v
+          python3 -m unittest discover -s tests/mise -k RetireResearchTest -k MiseGithubTokenTest -k MiseFloorTest -k Machines -k Rule -v
+          python3 -m unittest discover -s tests/mise -k AgentShellPath -k ChezmoiPinTests -k InstallGoogleChromeTests -k InstallKubectlTests -k InstallPiMiseCopyTests -k RustTasks -k StepsRunWithPlainSh -k InstallRustdesk -k InstallSpotifyTests -k InstallUvToolsTests -k LinuxSettingsTest -k RealMiseTest -v
           python3 -m unittest discover -s tests/agent-events -v
-          python3 -m unittest discover -s tests/work-mac-instances -k PreflightTests -v
-          python3 -m unittest discover -s tests/mise -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DryRunTests -k UsageTests -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -v
-          python3 -m unittest discover -s tests/work-mac-instances -k DataTests -v
-          python3 -m unittest discover -s tests/work-mac-instances -k SeedTests -v
-          python3 -m unittest discover -s tests/agent-scratch -v
+          python3 -m unittest discover -s tests/hub -k T3Test -k ApplyPathTest -v
+          python3 -m unittest discover -s tests/hub -k ClaudeTest -k CodexTest -k CodexTablesInHubBlockTest -k GateTest -k SwitchTest -v
+          python3 -m unittest discover -s tests/instances -k WorkMatrixTests -k MatrixTests -v
+          python3 -m unittest discover -s tests/instances -k ApplyTests -k CancellationTests -k IgnoreTests -k MarkerFailureTests -k MarkerShapeTests -k QuotingTests -k RenderTests -k SetupScriptTests -k RetiredClaudeFilesTest -k RetiredFilesTest -k FullSourceTest -k RetiredVibeTest -v
+          python3 -m unittest discover -s tests/profiles -p test_gate_coverage.py -v
+          python3 -m unittest discover -s tests/profiles -p test_personal_decoupled.py -v
+          python3 -m unittest discover -s tests/profiles -k CoverageTest -k CursorPaths -k FormalVerificationProfiles -k RecordOfOneRun -k ChangedFiles -k SavedRecords -k MacBackupRemovedTest -k ChezmoiDoesNotManageBytecode -k TrackedBytecode -k RetiredCommands -k SharedTextPaths -k CheckLogicTest -k RealTreeTest -v
           python3 -m unittest discover -s tests/agent-browser -p test_download.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_homelab_chat_standing.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k SettingsScriptTest -k LinuxSettingsTest -v
-          python3 -m unittest discover -s tests/agent-browser -p test_render.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_retire_agent_chrome.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_chromium_policy.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_browser_1password.py -v
-          python3 -m unittest discover -s tests/agent-browser -p test_skill.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_token_cuts.py -v
+          python3 -m unittest discover -s tests/agent-browser -k AgentBrowserRenderTest -k RetireAgentChromeTest -k ChromiumPolicyInstallerTest -k Browser1Password -k UsingBrowseSkillTest -k ClaudeEnvTest -k ClaudeRetiredTest -k ClaudeReplaceTest -k PersonalSetupTest -k WorkSetupTest -k WrapperTest -v
+          python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -k PickerCleanupTest -k RetiredInstancesTest -k SettingsScriptTest -k LinuxSettingsTest -v
+          python3 -m unittest discover -s tests/agent-scratch -v
           python3 -m unittest discover -s tests/launchd-reload -v
-          python3 -m unittest discover -s tests/agent-browser -p test_claude_registration.py -v
+          python3 -m unittest discover -s tests/t3-hub -p 'test_[!t]*.py' -k StandingTest -k BundledSkillsBinaryTest -k SeatEnvBinaryTest -k ScoutT3ToolsBinaryTest -k FizzyGroveBinaryTest -v
+          python3 -m unittest discover -s tests/t3-hub -p test_token_cuts.py -v
           python3 -m unittest discover -s tests/agent-docker -v
-          python3 -m unittest discover -s tests/agent-browser -p test_setup.py -v
           python3 -m unittest discover -s tests/pnpm-store -v
-          python3 -m unittest discover -s tests/agent-browser -p test_wrapper.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_bundled_skills_binary.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_seat_env_binary.py -v
-          python3 -m unittest discover -s tests/t3-hub -p test_scout_t3_tools_binary.py -v
           python3 -m unittest discover -s tests/spotlight-workshop -v
-          python3 -m unittest discover -s tests/t3-hub -p test_fizzy_grove_binary.py -v
           EOF
-      # A change meant to alter either script's output, or a new test in its two test modules, changes the golden on purpose. To regenerate it:
+      # A change meant to alter the work-mode settings script's output, or a new test in its test module, changes the golden on purpose. To regenerate it:
       # download the failed run's capture into a folder, run `python3 scripts/golden-effects.py merge <folder> tests/golden-effects`,
       # then read the diff of tests/golden-effects before committing it: every changed record is a changed effect.
-      - name: work-profile scripts, golden effects (outputs, commands and files of every run equal tests/golden-effects)
+      - name: work-mode settings script, golden effects (outputs, commands and files of every run equal tests/golden-effects)
         if: ${{ !cancelled() }}
         run: python3 scripts/golden-effects.py check "$RUNNER_TEMP/golden-effects" tests/golden-effects
       - name: Keep the golden-effects capture when the check fails
@@ -299,6 +292,38 @@ jobs:
           path: ${{ runner.temp }}/golden-effects
           overwrite: true
 
+  # Blood packages and toolchain: runs on PRs that touch Blood files, and on non-reused main/manual runs.
+  # PRs that touch no Blood files skip this job (0s overhead; preserves the <120s CI target).
+  blood:
+    name: blood
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [plan, pr-checks]
+    if: ${{ !cancelled() && ((github.event_name == 'pull_request' && needs.pr-checks.result == 'success' && needs.pr-checks.outputs.blood_changed == 'true') || (github.event_name != 'pull_request' && needs.plan.result == 'success' && needs.plan.outputs.run == '')) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Blood pin version (read from scripts/ci-tool-pins.txt)
+        id: blood_pin
+        run: echo "key=$(awk '$1 == "blood" && $3 == "linux-amd64" { print $2 "-" substr($6, 1, 12); exit }' scripts/ci-tool-pins.txt)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/dotfiles-ci
+          key: blood-${{ steps.blood_pin.outputs.key }}-linux-x86_64
+      - name: Check, test, and build Blood packages
+        run: python3 scripts/blood.py check
+      - name: Run compiled Blood CLI integration tests
+        run: |
+          BLOOD_BIN="$(python3 -c 'import importlib.util; s=importlib.util.spec_from_file_location("b","scripts/blood.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.ensure_cached_blood(m.REPO/"scripts/ci-tool-pins.txt"))')"
+          test -n "$BLOOD_BIN"
+          test -x "$BLOOD_BIN"
+          BLOOD_BIN="$BLOOD_BIN" python3 -m unittest discover -s tests/blood -p 'test_*.py' -v
+
   ci-ok:
     name: ci-ok
     runs-on: ubuntu-latest
@@ -306,7 +331,7 @@ jobs:
     if: ${{ always() }}
     permissions:
       actions: read
-    needs: [plan, pr-checks, tests, mise-tests]
+    needs: [plan, pr-checks, tests, mise-tests, blood]
     steps:
       - name: Report elapsed time including runner queues
         continue-on-error: true
@@ -381,3 +406,12 @@ jobs:
           for job in ("tests", "mise-tests"):
               if results[job] != ("skipped" if reuse else "success"):
                   raise SystemExit(f"{job} has the wrong result")
+          if event == "pull_request":
+              blood_changed = (needs["pr-checks"].get("outputs") or {}).get("blood_changed", "")
+              if blood_changed not in ("true", "false"):
+                  raise SystemExit(f"pr-checks.outputs.blood_changed must be true or false, got {blood_changed!r}")
+              want_blood = "success" if blood_changed == "true" else "skipped"
+          else:
+              want_blood = "skipped" if reuse else "success"
+          if results["blood"] != want_blood:
+              raise SystemExit(f"blood has the wrong result: expected {want_blood}, got {results['blood']}")

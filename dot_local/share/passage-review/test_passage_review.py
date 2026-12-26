@@ -44,7 +44,7 @@ class PassageReviewCliTests(unittest.TestCase):
         )
         self.env.pop("VISUAL", None)
         for name in tuple(self.env):
-            if name.startswith(("PI_", "HERDR_")):
+            if name.startswith("PI_"):
                 self.env.pop(name)
         Path(self.env["HOME"]).mkdir()
         Path(self.env["XDG_DATA_HOME"]).mkdir()
@@ -142,7 +142,7 @@ class PassageReviewCliTests(unittest.TestCase):
     def review_directory(self, review_id: str) -> Path:
         return Path(self.env["XDG_DATA_HOME"]) / "passage-review" / "reviews" / review_id
 
-    def test_stdin_snapshot_saves_without_pi_or_herdr(self) -> None:
+    def test_stdin_snapshot_saves_without_pi(self) -> None:
         snapshot = "supplied source\nwith second line\n"
         result = self.cli("new", "--title", "Supplied snapshot", input_text=snapshot)
         self.assertEqual(result.returncode, 0, result.stderr)

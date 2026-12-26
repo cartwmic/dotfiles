@@ -4,12 +4,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { intentBody } from "../../.local/share/agent-harness/change/intent.ts";
-import { askedRound, assignment, claimedLines, doubts, finished, fitsKey, fitsQuestion, lineKeys, madeUp, markKey, matchesExecution, mustHold, needsAnswer, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import { askedRound, assignment, circles as judgeCircles, claimedLines, doubts, finished, fitsKey, fitsQuestion, lineKeys, madeUp, markKey, matchesExecution, mustHold, needsAnswer, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import type { Finding, Reviewed } from "../../.local/share/agent-harness/change/review.ts";
 import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change/units.ts";
 import { harnessOfInstance, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { agentCheckBin, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
+import { startCases } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { actionLines, addEntry, landIo, readRecord, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Loaded } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
@@ -74,6 +75,8 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
     "These instructions are complete. Your seat file, the shared reviewer brief and the skills add nothing you need here, and where they differ, this text holds. Open whatever else helps you judge the change.",
     "The diff" + (texts.diff ? " (its text is at the end)" : "") + ": " + git + " diff " + job.from + " " + item.head,
     ...(texts.left.length ? ["Generated files in this change, not part of the text at the end. You can still read them: " + texts.left.join(", ")] : []),
+    "List a project folder with " + git + " show " + item.head + ":<folder>/. For installed tools, use command -v when permitted and follow the launcher. With only repository access, read the install instructions instead. " +
+      "Search only a named project, install or state folder. Never scan the whole home folder or filesystem root, even with a depth or time limit. Say which evidence you could not locate.",
     "Any file as the change leaves it: " + git + " show " + item.head + ":<path>",
     "", "What the owner approved, or was asked for and has not answered yet. Treat it as approved:",
     ...lines.map((line, i) => "line-" + (i + 1) + ": " + line),
@@ -168,7 +171,7 @@ workflow("review", {
     const covers = claimedLines(item.body, item.intent.lines.length);
     const { reviewers } = loadSeatModels();
     // The round opens before git runs, so a fix marked from here on waits for the next round.
-    const at = { head: item.head, fork: item.fork, intent: item.intent.sha256, run: run.id };
+    const at = { head: item.head, fork: item.fork, intent: item.intent.sha256, run: run.id, required: reviewers.map(({ name, model }) => ({ name, model })) };
     const record = addEntry(p.repo, p.pr, now => {
       mustHold(now, p.pr, run.id);
       return newRound(now, at) === now ? null : { type: "round", ...at };
@@ -261,13 +264,26 @@ workflow("review", {
   // The lead hears of the first serious finding at once, while others still read. The end notice names them all.
   // One step with one name, so a run that T3 starts again does not send it twice.
   let told = false;
+  let toldCircles = false;
+  let circlesLogged = false;
+  let earlyCircles = "";
   const reading = new Set(jobs.map(job => job.seat.name));
-  const tellFirst = (seat: Reviewer, count: number) => attempt("first-serious", "notice", async () => {
+  const tellFirst = (seat: Reviewer, count: number, linkReason: string) => attempt("first-serious", "notice", async () => {
+    const { threadId } = readThreadId(p.notifyThreadId);
+    if (!threadId) return false;
+    const linkNote = linkReason ? " This looks like it is going in circles: " + linkReason + "." : "";
+    const sent = await sendToThread((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), threadId, p.repo + "#" + p.pr + ": " + seat.name +
+      " found " + count + " serious so far." + linkNote + " Read it with change settle " + p.pr + " and start the repair. The other reviewers still read " + item.head.slice(0, 9) +
+      ". Mark nothing until the notice that the review ended.");
+    if (!sent.ok) throw Error("The notice was not sent: " + sent.detail);
+    return true;
+  });
+  const tellCircles = (seat: Reviewer, linkReason: string) => attempt("first-circles", "notice", async () => {
     const { threadId } = readThreadId(p.notifyThreadId);
     if (!threadId) return false;
     const sent = await sendToThread((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), threadId, p.repo + "#" + p.pr + ": " + seat.name +
-      " found " + count + " serious so far. Read it with change settle " + p.pr + " and start the repair. The other reviewers still read " + item.head.slice(0, 9) +
-      ". Mark nothing until the notice that the review ended.");
+      " says a repair failed: " + linkReason + ". This looks like it is going in circles: " + linkReason + ". Read it with change settle " + p.pr +
+      " and start the repair. The other reviewers still read " + item.head.slice(0, 9) + ". Mark nothing until the notice that the review ended.");
     if (!sent.ok) throw Error("The notice was not sent: " + sent.detail);
     return true;
   });
@@ -299,10 +315,30 @@ workflow("review", {
     });
     const save = (...args: Parameters<typeof store>) => Effect.gen(function* () {
       const { value, reason } = yield* store(...args);
-      if (value?.serious && !told && reading.size > 1) {
-        told = true;
-        yield* tellFirst(seat, value.serious);
+      const currentRecord = value ? readRecord(p.repo, p.pr) : null;
+      const earlyLink = round > 1 && currentRecord ? judgeCircles(currentRecord, reviewers) : null;
+      const linkReason = earlyLink?.kind === "churn" ? earlyLink.reason : "";
+      const logLinksNow = earlyLink?.kind === "churn" && !circlesLogged;
+      if (earlyLink?.kind === "churn") {
+        earlyCircles = earlyLink.reason;
+        if (logLinksNow) circlesLogged = true;
       }
+      const sendFirst = Boolean(value?.serious && !told && reading.size > 1);
+      const sendCircles = Boolean(!sendFirst && linkReason && !toldCircles && reading.size > 1);
+      if (sendFirst) {
+        told = true;
+        if (linkReason) toldCircles = true;
+      } else if (sendCircles) {
+        toldCircles = true;
+      }
+      if (logLinksNow && earlyLink?.kind === "churn") {
+        yield* attempt("circles-links", "circles", async () => {
+          log("circles", "churn", start, { round, source: earlyLink.source, links: earlyLink.links, reason: earlyLink.reason });
+          return true;
+        });
+      }
+      if (sendFirst) yield* tellFirst(seat, value!.serious, linkReason);
+      else if (sendCircles) yield* tellCircles(seat, linkReason);
       return { value: value?.left, reason };
     });
     // Saved before it is asked again, so a run that stops there keeps what it said.
@@ -318,36 +354,68 @@ workflow("review", {
     const both = yield* save("record-" + seat.name + "-again", reran.value, again.value, [...answer.value.rows, ...again.value.rows]);
     return both.reason ?? both.value;
   });
-  const left: string[] = yield* Effect.all(jobs.map(job => Effect.gen(function* () {
+  // When this change alters what an agent is told, its cases run on the old and the new text (docs/agent-cases.md). The review does not wait for
+  // their result, and nothing blocks it. When planning problems prevent any start, the review tells the lead; other start failures are only logged.
+  let casesNote = "";
+  const cases = Effect.gen(function* () {
+    const ran = yield* attempt("agent-cases", "agent-cases", async () => {
+      const { plan, run: started } = await startCases({ repo: p.repo, base: item.fork, head: item.head, checkout: p.projectPath, pr: p.pr, project: p.project, why: "review",
+        key: ["agent-cases", p.repo.replace("/", "-"), p.pr, item.head].join("-"), ...(p.notifyThreadId && { notifyThreadId: p.notifyThreadId }) });
+      if (!started && plan.problems.length) throw Error("Agent cases were not tried: " + plan.problems.join("; "));
+      log("agent-cases", started ? "started" : "nothing", start, { started, problems: plan.problems });
+    });
+    if (ran.reason?.startsWith("Agent cases were not tried:")) casesNote = ran.reason;
+    return "";
+  });
+  const left: string[] = yield* Effect.all([...jobs.map(job => Effect.gen(function* () {
     const why: string = yield* readOne(job);
     reading.delete(job.seat.name);
     return why;
-  })), { concurrency: "unbounded" });
+  })), cases], { concurrency: "unbounded" });
 
-  // Is this PR going in circles? agent-check says so to the lead here and to the watchdog in the log. It never stops a review or a merge.
   let circles = "";
-  if (jobs.length && round > 1) {
+  if (circlesLogged) {
+    const finalRecord = readRecord(p.repo, p.pr);
+    const finalVerdict = finalRecord ? judgeCircles(finalRecord, reviewers) : null;
+    circles = finalVerdict?.kind === "churn" ? finalVerdict.reason : earlyCircles;
+  } else if (jobs.length && round > 1) {
     const judged = yield* attempt("circles", "circles", async () => {
-      const { rounds, findings } = readRecord(p.repo, p.pr)!;
-      if (reviewers.some(seat => !finished(rounds[round - 1], seat))) return "";
-      // A round that nobody read, such as a clean merge of main, says nothing about progress. A changed request starts over.
-      const read = rounds.map((item, i) => ({ ...item, number: i + 1 }))
-        .filter(item => item.intent === at.intent && item.reviewers.some(({ kind }) => kind !== "unchanged"));
-      if (read.length < 2) return "";
-      const input = await Promise.all(read.map(async ({ number, head, fork }, i) => {
-        const diffs = async () => {
-          const { from } = await io.diffSince({ fork, head }, read[i - 1]?.head);
-          return { diff: await io.git("diff", "--no-ext-diff", "--no-textconv", from, head), diffStat: await io.git("diff", "--stat", from, head) };
-        };
-        // An old version can be gone after a rebase. Its findings still count.
-        return { findings: findings.filter(finding => finding.round === number).map(({ where, breaks }) => where + " " + breaks),
-          ...await diffs().catch(() => ({ diff: "(not available)", diffStat: "(not available)" })) };
-      }));
-      const result = await runCommand(agentCheckBin(undefined), ["churn"], { timeout: 60_000, cwd: p.projectPath, input: JSON.stringify({ rounds: input }) });
-      if (result.code !== 0) throw Error("agent-check churn failed");
-      const { verdict, summary } = JSON.parse(result.stdout);
-      log("circles", verdict, start, { round, reason: summary });
-      return verdict === "churn" ? summary : "";
+      const record = readRecord(p.repo, p.pr)!;
+      const verdict = judgeCircles(record, reviewers);
+      if (!verdict) return "";
+      if (verdict.kind === "progress") {
+        log("circles", "progress", start, { round, source: "none", reason: verdict.reason });
+        return "";
+      }
+      if (verdict.kind === "churn") {
+        log("circles", "churn", start, { round, source: verdict.source, links: verdict.links, reason: verdict.reason });
+        return verdict.reason;
+      }
+      const result = await runCommand(agentCheckBin(undefined), ["churn"], { timeout: 60_000, cwd: p.projectPath, input: JSON.stringify({ rounds: verdict.rounds }) });
+      if (result.code !== 0) {
+        const detail = (result.stderr || result.stdout || "exit " + result.code).trim().slice(0, 240);
+        log("circles", "uncertain", start, { round, source: "model", reason: "the check could not run", error: detail });
+        return "";
+      }
+      let parsed: { verdict?: string; summary?: string; model?: string; score?: number | null; cost_usd?: number; error?: string };
+      try {
+        parsed = JSON.parse(result.stdout);
+      } catch {
+        log("circles", "uncertain", start, { round, source: "model", reason: "the check returned invalid JSON", error: "invalid JSON" });
+        return "";
+      }
+      const outcome = parsed.verdict === "churn" || parsed.verdict === "progress" ? parsed.verdict : "uncertain";
+      const summary = typeof parsed.summary === "string" && parsed.summary.trim() ? parsed.summary.trim() : "no summary";
+      log("circles", outcome, start, {
+        round,
+        source: "model",
+        reason: summary,
+        ...(typeof parsed.model === "string" && parsed.model ? { model: parsed.model } : {}),
+        ...(typeof parsed.score === "number" ? { score: parsed.score } : {}),
+        ...(typeof parsed.cost_usd === "number" ? { cost_usd: parsed.cost_usd } : {}),
+        ...(typeof parsed.error === "string" && parsed.error ? { error: parsed.error } : {}),
+      });
+      return outcome === "churn" ? summary : "";
     });
     circles = judged.value ?? "";
   }
@@ -363,6 +431,7 @@ workflow("review", {
       ...(waiting.length ? ["Not finished: " + waiting.join(", ") + "."] : []),
       ...left.filter(Boolean).map(reason => reason + "."),
       ...(waiting.length ? ["Run change review " + p.pr + " again."] : []),
+      ...(casesNote ? [casesNote + "."] : []),
       ...(circles ? ["This looks like it is going in circles: " + circles + "."] : []),
       ...(open.length ? ["Read them with change settle " + p.pr + (answers ? " and mark each one that says NOT MARKED. Repair the cause in every place where it does harm, not only the example." : ".")] : []),
       ...(open.length && refused.length ? ["The owner said no to " + refused.join(", ") + ": check yourself whether a finding without that ID is the same fault. If it is, fix it."] : []),

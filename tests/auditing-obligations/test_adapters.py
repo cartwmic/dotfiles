@@ -44,9 +44,16 @@ class AdapterTest(unittest.TestCase):
         self.assertIn("Keep the dashboard colours muted.", text)
         self.assertIn('On the page text: "The export runs before the report job."', text)
         self.assertIn("Thread status: open (page check: current)", text)
-        self.assertIn("reply by agent: Will do.", text)
+        self.assertIn("comment:t1:reply:1|agent|Reply by agent in the thread of comment:t1: Will do.", text)
         self.assertIn("Thread status: resolved", text)
         self.assertIn("comment:t1|owner|", text)
+
+    def test_a_request_made_again_in_a_reply_has_its_own_reference_and_time(self):
+        p, ask = fx.folder() / "again.json", "What is the latest count?"
+        p.write_text(json.dumps({"threads": [{"id": "t1", "author": "owner", "body": ask, "created_at": "2030-01-01T08:00:00Z", "replies": [
+            {"id": "r1", "author": "agent", "body": "12", "created_at": "2030-01-01T09:00:00Z"}, {"id": "r2", "author": "owner", "body": ask, "created_at": "2030-01-03T08:00:00Z"}]}]}))
+        units = adapters.ADAPTERS["shartifact"].read(p).units
+        self.assertEqual([(u.ref, u.time, u.author) for u in units if ask in u.text], [("comment:t1", "2030-01-01T08:00:00Z", "owner"), ("comment:t1:reply:r2", "2030-01-03T08:00:00Z", "owner")])
 
     def test_a_shartifacts_file_with_only_comments_or_only_the_page_is_read_and_one_with_neither_is_refused(self):
         data = json.loads((FIX / "shartifact_export.json").read_text())

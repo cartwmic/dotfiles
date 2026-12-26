@@ -2,13 +2,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, readThreadId } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, phoneNoticeBin, readThreadId } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { gateSendsOn, processOpenItems } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
 import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, appendWorkflowLog, checkPath, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import type { MergeFacts, MergeGap } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
-import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, judgeQuiet, quietSteps, quietStepOf, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval, runText } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
-import { warnAllowances } from "../../.local/share/agent-harness/workflow_clients/allowance-warning.ts";
+import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, remindLeads, deliverInstallWakes, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval, runText } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import { warnAllowances, wakeOnSlotOpen } from "../../.local/share/agent-harness/workflow_clients/allowance-warning.ts";
 
 const { workflow, step, every } = T3;
 const SCAN_DETAIL_MAX = 4000;
@@ -132,7 +132,7 @@ function scanCandidates(now: number) {
 }
 
 // Crash-aware watchdog (every 10 minutes). It tells the Coordinator what it finds and never asks. The scan is always logged before anything is sent.
-export { runText as runCommand, scanCandidates, scanThreadsProof, judgeQuiet, quietSteps, quietStepOf, processOpenItems };
+export { runText as runCommand, scanCandidates, scanThreadsProof, processOpenItems };
 workflow(
   "watchdog-hourly",
   {
@@ -165,8 +165,10 @@ workflow(
           main: Schema.optionalKey(Schema.Array(Schema.String)),
           stuck: Schema.optionalKey(Schema.Array(Schema.String)),
           mergeGap: Schema.optionalKey(Schema.Struct({ line: Schema.String, lastMerge: Schema.String })),
-          // Added with the quiet-thread check: ids only (never message text), optional so a run journaled before it still replays.
-          quietItems: Schema.optionalKey(Schema.Array(Schema.Struct({ threadId: Schema.String, msgId: Schema.String, step: Schema.Number, quietMinutes: Schema.Number }))),
+          // The leads that get a reminder. Optional, so a run journaled before it still replays.
+          leadsToRemind: Schema.optionalKey(Schema.Array(Schema.Struct({ threadId: Schema.String, stop: Schema.String, minutes: Schema.Number }))),
+          // Whether dotfiles-apply has registered install waiters for the watchdog to check/deliver. Optional, so older runs replay.
+          hasInstallWaiters: Schema.optionalKey(Schema.Boolean),
           proof: Schema.optionalKey(Schema.Boolean),
           // Added with gate tracking (B1): optional, so a run journaled before it replays with `gates` undefined, which callers read as { ran: false }.
           gates: Schema.optionalKey(Schema.Struct({ ran: Schema.Boolean, ok: Schema.Boolean, trackedAt: Schema.String, waitingThreads: Schema.Array(Schema.String) })),
@@ -186,8 +188,8 @@ workflow(
         if (payload?.proof) {
           const proofFound = yield* Effect.promise(() => scanThreadsProof(payload.proof!));
           const proofCount = candidateCountOf(proofFound);
-          appendWorkflowLog("watchdog-hourly", "proof", proofFound.details.join("; "), { action: "watchdog-scan-proof", threads: proofFound.threadsInfo, stalledThreads: proofFound.stalledThreads, threadCheckFailures: proofFound.threadCheckFailures, threadCheckStreak: proofFound.threadCheckStreak, orphanSubagents: proofFound.orphanSubagents, quiet: proofFound.quietInfo, quietThreads: proofFound.quietThreads, quietToJudge: proofFound.quietToJudge, candidateCount: proofCount  }, SCAN_DETAIL_MAX);
-          return { enabled: true, errorsLastHour: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), quietItems: proofFound.quietItems, proof: true };
+          appendWorkflowLog("watchdog-hourly", "proof", proofFound.details.join("; "), { action: "watchdog-scan-proof", threads: proofFound.threadsInfo, stalledThreads: proofFound.stalledThreads, threadCheckFailures: proofFound.threadCheckFailures, threadCheckStreak: proofFound.threadCheckStreak, orphanSubagents: proofFound.orphanSubagents, candidateCount: proofCount  }, SCAN_DETAIL_MAX);
+          return { enabled: true, errorsLastHour: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), proof: true };
         }
         // Gate tracking (B1) runs after the proof return above, so a proof run never touches the real open-items.json.
         const gatesTracked = yield* Effect.promise(() => trackGatesNow());
@@ -206,6 +208,7 @@ workflow(
           planeSyncStale: found.planeSyncStale,
           linksExpiring: found.linksExpiring,
           missedWakes: found.missedWakes,
+          mistakesPageStale: found.mistakesPageStale,
           churnAlerts: found.churnAlerts,
           incompleteApprovals: found.incompleteApprovals,
           stalledThreads: found.stalledThreads,
@@ -213,6 +216,7 @@ workflow(
           threadCheckStreak: found.threadCheckStreak,
           orphanSubagents: found.orphanSubagents,
           stewardFaults: found.stewardFaults,
+          ...(found.memoryLimitHits !== undefined ? { memoryLimitHits: found.memoryLimitHits, memoryLimitStreak: found.memoryLimitStreak } : {}),
           mainAlerts: found.main.length,
           sourceErrors: found.sourceErrors,
           ongoingSourceErrors: found.ongoingSourceErrors ?? 0,
@@ -221,12 +225,11 @@ workflow(
           relayUnreadable: found.relayUnreadable,
           threads: found.threadsInfo,
           stewards: found.stewardsInfo,
-          quiet: found.quietInfo || "ok",
-          quietThreads: found.quietThreads,
-          quietToJudge: found.quietToJudge,
+          leadsToRemind: found.leadsToRemind.length,
           candidateCount,
         }, SCAN_DETAIL_MAX);
         yield* Effect.promise(() => warnAllowances(watchdogNow()));
+        yield* Effect.promise(() => wakeOnSlotOpen(watchdogNow()));
         return {
           enabled: true,
           errorsLastHour: found.agentCheckErrors,
@@ -235,7 +238,8 @@ workflow(
           main: found.main,
           stuck: found.stuck,
           ...(found.mergeGap ? { mergeGap: found.mergeGap } : {}),
-          quietItems: found.quietItems,
+          leadsToRemind: found.leadsToRemind,
+          ...(found.hasInstallWaiters ? { hasInstallWaiters: true } : {}),
           gates: gatesTracked,
         };
       }),
@@ -245,32 +249,33 @@ workflow(
       return { outcome: "skipped-disabled", errorsLastHour: 0, candidateCount: 0 };
     }
 
-    // The quiet-thread judge: after the scan and before every early return, so it runs on ticks with no hard fault. It runs only when the scan found threads new to judge,
-    // so a healthy tick makes no model call. judgeQuiet never rejects: a failure is a row and the threads are tried again next tick.
-    const quietItems = check.quietItems ?? [];
-    if (quietItems.length > 0) {
-      const watchdogPathsNow = watchdogPaths();
+    // A proof run (see scanThreadsProof) ends here: nothing is told, and the real alerted file does not change.
+    if (check.proof) return { outcome: "proof", errorsLastHour: 0, candidateCount: check.candidateCount };
+
+    if (check.hasInstallWaiters) {
       yield* step(
-        "judge-quiet-threads",
-        { returns: Schema.Struct({ judged: Schema.Number, handoffs: Schema.Number, errors: Schema.Number, notice: Schema.String }) },
+        "deliver-install-wakes",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
         Effect.gen(function* () {
-          return yield* Effect.promise(() =>
-            judgeQuiet(watchdogNow(), quietItems.map((i) => ({ threadId: i.threadId, msgId: i.msgId, step: i.step, quietMinutes: i.quietMinutes })), {
-              t3Db: payload?.proof ? payload.proof.t3Db : watchdogPathsNow.t3Db,
-              alertedPath: payload?.proof ? payload.proof.alertedPath : watchdogPathsNow.alertedPath,
-              proof: payload?.proof !== undefined,
-            }),
-          );
+          return { ok: yield* Effect.promise(() => deliverInstallWakes()) };
         }),
       );
     }
 
-    // A proof run (see scanThreadsProof) ends here: nothing is told, and the real alerted file does not change.
-    if (check.proof) return { outcome: "proof", errorsLastHour: 0, candidateCount: check.candidateCount };
+    const leads = check.leadsToRemind ?? [];
+    if (leads.length > 0) {
+      yield* step(
+        "remind-leads",
+        { returns: Schema.Struct({ sent: Schema.Number }) },
+        Effect.gen(function* () {
+          return { sent: yield* Effect.promise(() => remindLeads(watchdogNow(), leads)) };
+        }),
+      );
+    }
 
     // Open items (S1): paused runs are told to their owner, and to the Coordinator as they get older, here, outside the candidate count. Only a complete scan reaches this step (the incomplete-approval
-    // branch above leaves `quietItems` out). processOpenItems never throws; a failure is a row and a result, so this step cannot pause the watchdog.
-    if (check.quietItems !== undefined) {
+    // branch above leaves `gates` out). processOpenItems never throws; a failure is a row and a result, so this step cannot pause the watchdog.
+    if (check.gates !== undefined) {
       const p = watchdogPaths();
       yield* step(
         "process-open-items",
@@ -294,6 +299,19 @@ workflow(
           );
         }),
       );
+      // Run phone-notice check on each ten-minute scan (no-op when off or unconfigured on this host).
+      if (fs.existsSync(phoneNoticeBin())) {
+        yield* step(
+          "check-phone-notice",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const res = yield* Effect.promise(() =>
+              runIntentCommand(phoneNoticeBin(), ["check", "--json"], { timeout: 60_000 }),
+            );
+            return { ok: res.code === 0 };
+          }),
+        );
+      }
     }
 
     // Everything found that needs somebody goes to the Coordinator as one message. The gap between merges is one more line in it, and no fault.

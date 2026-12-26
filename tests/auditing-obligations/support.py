@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import inproc  # noqa: E402
+import personal_copy  # noqa: E402
 
 SCRATCH = tempfile.mkdtemp(prefix="audit-skill-test-")
 STATE = os.path.join(SCRATCH, "state")
@@ -24,10 +25,9 @@ sys.dont_write_bytecode = True
 atexit.register(shutil.rmtree, SCRATCH, True)
 
 SKILL = Path(__file__).resolve().parents[2] / "dot_local/share/agent-harness/canonical/skills/auditing-obligations"
-# The scripts under the names they are installed with. standing.py is a template: its markers stand in comments, so the file as it is runs as the personal copy does.
+# The personal copy of the scripts, under the names they are installed with.
 SCRIPTS = Path(shutil.copytree(SKILL / "scripts", os.path.join(SCRATCH, SKILL.name, "scripts"), ignore=shutil.ignore_patterns("__pycache__")))
-for _path in SCRIPTS.glob("*.tmpl"):
-    _path.rename(_path.with_suffix(""))
+personal_copy.render(SCRIPTS)
 
 
 def source(name):

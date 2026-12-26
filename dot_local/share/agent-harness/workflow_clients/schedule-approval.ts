@@ -58,27 +58,43 @@ function entryScalar(entry: string[], key: string): string {
 
 const APPROVED_AT = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 
-// Whether schedule `name` is approved to run on host `hostname`: `enabled: true`, the host is on `hosts:` when the entry has one (case ignored), and the entry names who approved it and when.
-// Checked in this order: not-found, disabled, host-mismatch, approval-incomplete. Only `ok` runs.
-export function scheduleApproval(raw: string, name: string, hostname?: string): ScheduleApproval {
-  const entry: string[] = [];
-  let inTarget = false;
-  let found = false;
+const SCHEDULE_HEADING = /^  ([A-Za-z0-9_-]+):(?:\s+#.*|\s*)$/;
+const BLOCK_END = /^ {0,2}[^ \t#]/;
+
+// Every two-space schedule block in `raw`, stopping each block at the next heading or any non-comment line at indent <= 2.
+export function scheduleEntries(raw: string): Array<{ name: string; lines: string[] }> {
+  const entries: Array<{ name: string; lines: string[] }> = [];
+  let current: { name: string; lines: string[] } | null = null;
   for (const line of raw.split(/\r?\n/)) {
-    const header = line.match(/^  ([A-Za-z0-9_-]+):\s*$/);
+    const header = line.match(SCHEDULE_HEADING);
     if (header) {
-      if (inTarget) break;
-      inTarget = header[1] === name;
-      found = found || inTarget;
+      current = { name: header[1], lines: [] };
+      entries.push(current);
       continue;
     }
-    if (inTarget && /^\S/.test(line)) break;
-    if (inTarget) entry.push(line);
+    if (current && BLOCK_END.test(line)) {
+      current = null;
+      continue;
+    }
+    if (current) current.lines.push(line);
   }
+  return entries;
+}
+
+// Every two-space schedule heading name in `raw`, allowing an optional trailing YAML comment.
+export function scheduleEntryNames(raw: string): string[] {
+  return scheduleEntries(raw).map((entry) => entry.name);
+}
+
+// Whether schedule `name` is approved to run on host `hostname`: `enabled: true`, the host is on `hosts:` when the entry has one (case ignored), and the entry names who approved it and when.
+// Checked in this order: not-found, host-mismatch, disabled, approval-incomplete. Only `ok` runs, and `disabled` says that it is this host's and switched off.
+export function scheduleApproval(raw: string, name: string, hostname?: string): ScheduleApproval {
+  const found = scheduleEntries(raw).find((e) => e.name === name);
   if (!found) return { ok: false, reason: "not-found" };
-  if (!entry.some((l) => /^\s+enabled:\s*true\s*(?:#.*)?$/.test(l))) return { ok: false, reason: "disabled" };
+  const entry = found.lines;
   const hosts = scheduleHosts(entry);
   if (!(hosts === null || (hostname !== undefined && hosts.includes(hostname.trim().toLowerCase())))) return { ok: false, reason: "host-mismatch" };
+  if (!entry.some((l) => /^\s+enabled:\s*true\s*(?:#.*)?$/.test(l))) return { ok: false, reason: "disabled" };
   if (entryScalar(entry, "approved_by") === "" || !APPROVED_AT.test(entryScalar(entry, "approved_at"))) return { ok: false, reason: "approval-incomplete" };
   return { ok: true, reason: "ok" };
 }

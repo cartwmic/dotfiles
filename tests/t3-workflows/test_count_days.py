@@ -71,7 +71,7 @@ class CountDays(unittest.TestCase):
                  {"utc": ago(2), "action": "stop", "rule": "claims", "outcome": "skipped-no-numbers"}, {"utc": ago(2), "action": "triage", "outcome": "info", "cost_usd": None})
         self.log("agent-ops/workflows.jsonl", {"utc": ago(3), "workflow": "job-a", "action": "scheduled-run", "outcome": "turn-failed", "detail": SECRET}, {"utc": ago(2), "workflow": "job-a", "action": "scheduled-run", "outcome": "healthy"},
                  {"utc": ago(2), "workflow": "job-b", "action": "scheduled-run", "outcome": "skipped-disabled"}, {"utc": ago(2), "workflow": "job-c", "action": "other", "outcome": "healthy"},
-                 *({"utc": ago(2), "workflow": "job-d", "action": "scheduled-run", "outcome": o} for o in ("thread-saved", "flagged", "flag-answered:ack")))
+                 *({"utc": ago(2), "workflow": "job-d", "action": "scheduled-run", "outcome": o} for o in ("model-chosen", "thread-saved", "run-cost", "flagged", "flag-answered:ack")))
         self.log("coordinator/actions.jsonl", {"ts": ago(3), "action": "land", "stage": "result", "outcome": "merged"}, {"ts": ago(3), "action": "land", "stage": "result", "outcome": "refused", "reason": SECRET},
                  {"ts": ago(3), "action": "land", "stage": "merge", "outcome": "refused"}, {"ts": ago(2), "action": "owner-override", "stage": "result", "outcome": "approved"})
         self.log("public-text-check/log.jsonl", {"utc": ago(3), "outcome": "refused"}, {"utc": ago(3), "outcome": "pass"})

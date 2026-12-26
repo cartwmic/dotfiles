@@ -10,13 +10,14 @@ import { createHash } from "node:crypto";
 import { effortOptionOf, harnessOfInstance, isLeadJob, loadSeatModels, modelOf, withEffort } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { SeatModel } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread, setThreadModel } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread, setThreadModel, t3Bin } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { scheduleApproval, scheduleApprovalNow, approvalsPath, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
+import { isOff as casesAreOff } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
 import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, stewardCheckPath, runStewardCheck, lastLineOf, readLines, rowTime } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import { computersBrief, computersReport, helperBrief, linkedComputers, readingOf, readWithGitHub } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
 import type { HelperResult, LinkedComputer, Reading } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
-import { deliverNotice } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import { deliverNotice, readJsonlRows } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 export { scheduleApproval };
 
 const { workflow, step, agent, daily, every } = T3;
@@ -93,22 +94,25 @@ export function sendReasons(newTsv: string): Map<string, string> {
 }
 // settle's reasons in the words of its own summary line. One this code does not know is shown as it is.
 function reasonWords(reason = ""): string {
-  if (reason.startsWith("resend")) return "re-sent";
   return reason === "redeliver" ? "redelivered" : reason || "reason not known";
 }
 function countBy(words: string[]): string {
   return [...new Set(words)].map((w) => `${words.filter((x) => x === w).length} ${w}`).join(", ");
 }
 const ALL_CLEAR = "HEALTHY";
-// The message for the rows a settled run has to send, or ALL_CLEAR when there are none. Like every finding it starts with what was found and what it needs; the counts and the rows follow. `first_seen` is the day the finding got its verdict: standing.py moves it when the verdict changes. `notRead` is what the audit could not read; undefined means that is not known, which is not the same as none.
+// The message for the rows a settled run has to send, or ALL_CLEAR when there are none. Like every finding it starts with what was found and what it needs; the counts and the rows follow. `first_seen` is the day the finding was found. `notRead` is what the audit could not read; undefined means that is not known, which is not the same as none.
 export function findingsMessage(send: LedgerRow[], notRead: string[] | undefined, ledgerFile: string): string {
   if (!send.length) return ALL_CLEAR;
+  // What the Coordinator was told on an earlier day stands in one line each, with the day it was found.
+  const standing = send.filter((r) => r.reason === "standing");
+  const news = send.filter((r) => r.reason !== "standing");
   const counts = `${countBy(send.map((r) => reasonWords(r.reason)))}; ${countBy(send.map((r) => r.verdict))}`;
   return [
-    `${send.length} ${send.length === 1 ? "thing the owner asked for or was promised seems" : "things the owner asked for or was promised seem"} to be still open.`,
+    `${send.length} ${send.length === 1 ? "thing the owner asked for or was promised seems" : "things the owner asked for or was promised seem"} to be still open${news.length ? "" : ", all told before"}.`,
     "It needs you to check each one against the live state, and to act on what is still open.",
     `Findings: ${send.length} (${counts}). Not read: ${notRead?.length ?? "not known"}. Every open finding: ${ledgerFile}`,
-    ...send.map((r) => `\n${r.id} ${reasonWords(r.reason)}, ${r.verdict} since ${r.first_seen}: ${r.target}\nasked: ${r.words}\nfound: ${r.evidence}`),
+    ...news.map((r) => `\n${r.id} ${reasonWords(r.reason)}, ${r.verdict}, found ${r.first_seen}: ${r.target}\nasked: ${r.words}\nfound: ${r.evidence}`),
+    ...(standing.length ? [`\nStill open, told before:\n${standing.map((r) => `${r.id} since ${r.first_seen}, ${r.verdict}: ${r.target}`).join("\n")}`] : []),
     ...(notRead?.length ? [`\nNot read:\n${notRead.join("\n")}`] : []),
   ].join("\n");
 }
@@ -146,7 +150,7 @@ function pythonBin(): string {
 type Precheck =
   // A check script in the steward-checks folder: reads a check input on stdin, prints {wake, text, result, error?}. Its check input carries a `run.id`, which the steward's log rows repeat as `run_id`.
   | { kind: "steward-check"; script: string; args: string[]; schedule: string; optional: boolean; timeoutMs: number }
-  // ~/.local/bin/mistakes-report: publishes the weekly page and prints its URL. It never wakes a model (as the legacy mistakes-weekly check never woke the lead).
+  // ~/.local/bin/mistakes-report: brings the page up to date and prints its URL. It never wakes a model (as the legacy mistakes-weekly check never woke the lead).
   | { kind: "mistakes-report"; timeoutMs: number }
   // A script of a skill, run as `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <id>`; its last stdout line is JSON {wake, text, ...} as for a steward-check. A missing script or a non-zero exit is `precheck-failed`.
   | { kind: "skill-script"; skill: string; script: string; args: string[]; timeoutMs: number }
@@ -360,6 +364,14 @@ interface StewardSpec {
   tryOut?: true;
   // `coordinator`: a finding is sent in a step of its own (`deliverNotice`), so that `ack` can follow it; every other steward's finding is the message of the run's end. `deliverHeader` is the line below the first two of the message (default `<name>:`).
   deliver?: "coordinator";
+  // A run that finds an earlier one of this job still going starts nothing (`skipped-concurrent`): T3 has no such setting.
+  oneAtATime?: true;
+  // The lead's model or the `neon` reviewer's, on high: the one with more recent burn-rate headroom from the hourly allowance log (falling back to raw week left per hour), respecting the live 15% five-hour floor (roomiest).
+  sharesAllowance?: true;
+  // Every run has a new thread: a continued one copies its tools and its question from its earlier runs, and reads all of them again each hour.
+  newThread?: true;
+  // Logs what the run's thread cost (`run-cost`), from the command role-cost.
+  logsCost?: true;
   deliverHeader?: string;
   // Run once after a delivered message, in its own journaled step: `python3 -I <skills>/<skill>/scripts/<script> <args> --run-id <the precheck's run id>`. A failure logs `ack-failed` and does not fail the run.
   // The message is settledReport's, never the reply of the turn; the script acks it once it is delivered.
@@ -442,6 +454,15 @@ function writeThreadsFile(file: string, map: Record<string, string>): void {
   fs.renameSync(tmp, file);
 }
 
+interface ListedRun { runId?: string; workflow?: string; startedAt?: string; endedAt?: string | null; pauses?: number; status?: string }
+// The id of a run of this workflow that started before `runId` and has not ended. Of two that start together the older one goes on, so one always does. A paused run waits for a person: it blocks nothing.
+export function earlierRun(rows: ListedRun[], name: string, runId: string): string | undefined {
+  const going = rows.filter((r) => r.workflow === name && !r.endedAt && r.status !== "paused");
+  const own = going.find((r) => r.runId === runId);
+  const order = (r: ListedRun) => `${r.startedAt} ${r.runId}`;
+  return going.find((r) => r !== own && (!own || order(r) < order(own)))?.runId; // a list without this run: any other one counts
+}
+
 // Re-read, change one key, write: a save of one key keeps every other key. Returns false (and logs why) when it could not save: damaged bytes that could not be set aside are never written over,
 // and a folder that cannot be written (EACCES, EROFS) ends the save, not the run.
 function saveStewardThread(name: string, threadId: string): boolean {
@@ -510,6 +531,162 @@ function onHigh(row: SeatModel): SeatModel {
   return { ...withEffort(row, "high"), label: (words.includes("high") ? words : [...words, "high"]).join(" ") };
 }
 
+interface LimitWindow { kind?: string; label?: string; remainingPercent?: number; resetsAt?: string }
+interface LimitAccount { driver?: string; limits?: { checkedAt?: string; windows?: LimitWindow[] } }
+interface LimitsAnswer { accounts?: LimitAccount[] }
+interface LoggedAllowance {
+  driver?: string;
+  kind?: string;
+  scope?: string;
+  state?: string;
+  left?: number;
+  mayUsePerHour?: number | null;
+  headroomPerHour?: number | null;
+  sessionLeft?: number | null;
+  sessionResetsAt?: string | null;
+  resetsAt?: string | null;
+  ageMinutes?: number;
+}
+interface AllowancesSnapshot {
+  scanAt: number;
+  allowances: readonly LoggedAllowance[];
+}
+const SHORT_WINDOW_FLOOR = 15; // percent of the few-hours window: with less left, a run could stop half way
+const ALLOWANCE_FRESH_MS = 2 * 3_600_000;
+const ALLOWANCE_LOG_TAIL_BYTES = 2 * 1024 * 1024;
+// Newest non-test `action: "allowances"` row in workflows.jsonl within 2h, or undefined when absent or stale.
+function latestAllowancesRow(now: number): AllowancesSnapshot | undefined {
+  if (!fs.existsSync(LOG_PATH)) return undefined;
+  const rows = readJsonlRows(LOG_PATH, ALLOWANCE_LOG_TAIL_BYTES);
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    if (r.action !== "allowances" || r.test || !Array.isArray(r.allowances)) continue;
+    const at = Date.parse(typeof r.utc === "string" ? r.utc : "");
+    return Number.isFinite(at) && now - at <= ALLOWANCE_FRESH_MS ? { scanAt: at, allowances: r.allowances as LoggedAllowance[] } : undefined;
+  }
+  return undefined;
+}
+// False when `limits.checkedAt` is present and older than 2 hours (or unparseable).
+function liveReadingFresh(account: LimitAccount, now: number): boolean {
+  const raw = account.limits?.checkedAt;
+  if (raw === undefined) return true;
+  const at = Date.parse(raw);
+  return Number.isFinite(at) && now - at <= ALLOWANCE_FRESH_MS;
+}
+function windowActiveBelow(w: LimitWindow | undefined, floor: number, now: number): boolean {
+  if (typeof w?.remainingPercent !== "number") return false;
+  const resetAt = Date.parse(w.resetsAt ?? "");
+  const alreadyReset = Number.isFinite(resetAt) && resetAt <= now;
+  return !alreadyReset && w.remainingPercent < floor;
+}
+// True when fresh live `t3 usage limits` explicitly reports all accounts of `driver` below the 15% five-hour floor or at 0% weekly (and not yet reset).
+function liveBlocked(answer: LimitsAnswer, driver: string, now: number): boolean {
+  const fresh = (answer.accounts ?? []).filter((a) => a.driver === driver && liveReadingFresh(a, now));
+  const sessions = fresh
+    .map((a) => (a.limits?.windows ?? []).find((w) => w.kind === "session" && w.label === "Session"))
+    .filter((w): w is LimitWindow => w !== undefined && typeof w.remainingPercent === "number");
+  if (sessions.length > 0 && sessions.every((w) => windowActiveBelow(w, SHORT_WINDOW_FLOOR, now))) return true;
+  const weeks = fresh
+    .map((a) => (a.limits?.windows ?? []).find((w) => w.kind === "weekly" && w.label === "Weekly"))
+    .filter((w): w is LimitWindow => w !== undefined && typeof w.remainingPercent === "number");
+  if (weeks.length > 0 && weeks.every((w) => windowActiveBelow(w, 0.0001, now))) return true;
+  return false;
+}
+// Three-way availability state so "unknown" (missing/stale/reset reading) is never conflated with "blocked" (0% weekly or <15% 5h).
+// Preference order: scored (2) > unknown (1) > blocked (0).
+type SeatRoom =
+  | { kind: "scored"; room: number; text: string }
+  | { kind: "unknown"; text: string }
+  | { kind: "blocked"; text: string };
+const ROOM_RANK: Record<SeatRoom["kind"], number> = { blocked: 0, unknown: 1, scored: 2 };
+
+// What `t3 usage limits` says of one app's own models: percent of the week left for each hour until its reset, distinguishing "no fresh reading" from "used up or 5h low".
+function liveState(answer: LimitsAnswer, driver: string, now: number): SeatRoom {
+  const accounts = (answer.accounts ?? []).filter((a) => a.driver === driver && liveReadingFresh(a, now));
+  let sawWeekly = false;
+  let best: number | undefined;
+  for (const account of accounts) {
+    const windows = account.limits?.windows ?? [];
+    // A window with another label is for one model or for another maker's models.
+    const week = windows.find((w) => w.kind === "weekly" && w.label === "Weekly");
+    const short = windows.find((w) => w.kind === "session" && w.label === "Session");
+    const hours = (Date.parse(week?.resetsAt ?? "") - now) / 3_600_000;
+    if (typeof week?.remainingPercent !== "number" || !(hours > 0)) continue;
+    sawWeekly = true;
+    if (week.remainingPercent <= 0 || windowActiveBelow(short, SHORT_WINDOW_FLOOR, now)) continue;
+    const room = week.remainingPercent / Math.max(hours, 1);
+    if (best === undefined || room > best) best = room;
+  }
+  if (best !== undefined) return { kind: "scored", room: best, text: `${best.toFixed(2)}% of the week left for each hour until the reset` };
+  return sawWeekly ? { kind: "blocked", text: "used up or 5h low" } : { kind: "unknown", text: "no fresh reading" };
+}
+// Recent burn-rate headroom from the latest hourly allowance scan (mayUsePerHour - perHour, or cold-start mayUsePerHour).
+// Distinguishes scored, unknown (missing/stale/reset), and blocked (0% weekly or <15% 5h, logged or live).
+function loggedState(
+  snapshot: AllowancesSnapshot | undefined,
+  driver: string,
+  now: number,
+  liveAnswer: LimitsAnswer,
+): SeatRoom {
+  if (liveBlocked(liveAnswer, driver, now)) return { kind: "blocked", text: "used up or 5h low" };
+  if (!snapshot?.allowances.length) return { kind: "unknown", text: "no fresh reading" };
+  let sawFresh = false;
+  let best: { room: number; unit: string } | undefined;
+  for (const a of snapshot.allowances) {
+    if (!a || a.driver !== driver || a.kind !== "weekly" || (a.scope ?? "") !== "") continue;
+    if (a.state === "not known" || typeof a.left !== "number") continue;
+    if (typeof a.resetsAt === "string") {
+      const resetAt = Date.parse(a.resetsAt);
+      if (Number.isFinite(resetAt) && resetAt <= now) continue;
+    }
+    if (typeof a.ageMinutes === "number" && Number.isFinite(a.ageMinutes)) {
+      const readingAt = snapshot.scanAt - Math.max(0, a.ageMinutes) * 60_000;
+      if (now - readingAt > ALLOWANCE_FRESH_MS) continue;
+    }
+    const score = typeof a.headroomPerHour === "number" ? a.headroomPerHour : typeof a.mayUsePerHour === "number" ? a.mayUsePerHour : undefined;
+    if (a.left > 0 && score === undefined) continue;
+    sawFresh = true;
+    if (a.left <= 0) continue;
+    const sessionReset = typeof a.sessionResetsAt === "string" && Date.parse(a.sessionResetsAt) <= now;
+    if (!sessionReset && typeof a.sessionLeft === "number" && a.sessionLeft < SHORT_WINDOW_FLOOR) continue;
+    const unit = typeof a.headroomPerHour === "number" ? "pts/h headroom (recent pace)" : "pts/h allowed (cold-start)";
+    if (!best || score! > best.room) best = { room: score!, unit };
+  }
+  if (best) return { kind: "scored", room: best.room, text: `${best.room >= 0 ? "+" : ""}${best.room.toFixed(2)} ${best.unit}` };
+  return sawFresh ? { kind: "blocked", text: "used up or 5h low" } : { kind: "unknown", text: "no fresh reading" };
+}
+// The one of these seats with the most room, and the reason in words. Uses logged burn-rate headroom only when every candidate has a fresh, un-reset logged reading (and still enforces the live 5h floor and 0% weekly check from limitsJson); whenever any candidate lacks a usable logged reading, judges all candidates on the same live `t3 usage limits` measure while keeping known exclusions apart from missing readings so a model known to be used up never beats one whose reading is only unknown.
+export function roomiest(
+  seats: SeatModel[],
+  limitsJson: string,
+  now: number,
+  logged?: AllowancesSnapshot,
+): { seat: SeatModel; why: string } {
+  let answer: LimitsAnswer = {};
+  try {
+    answer = JSON.parse(limitsJson) ?? {};
+  } catch {
+    // no reading
+  }
+  const loggedStates = seats.map((seat) => loggedState(logged, seat.instanceId, now, answer));
+  const useLogged = loggedStates.length > 0 && loggedStates.every((s) => s.kind !== "unknown");
+  const scored = seats.map((seat, i) => {
+    if (useLogged) return { seat, state: loggedStates[i]! };
+    const live = liveState(answer, seat.instanceId, now);
+    // Preserve a known logged exclusion if live limits had no reading for that seat.
+    const state = live.kind === "unknown" && loggedStates[i]!.kind === "blocked" ? loggedStates[i]! : live;
+    return { seat, state };
+  });
+  const best = scored.reduce((a, b) => {
+    const ra = ROOM_RANK[a.state.kind];
+    const rb = ROOM_RANK[b.state.kind];
+    if (rb !== ra) return rb > ra ? b : a;
+    if (a.state.kind === "scored" && b.state.kind === "scored") return b.state.room > a.state.room ? b : a;
+    return a;
+  });
+  return { seat: best.seat, why: scored.map(({ seat, state }) => `${seat.model}: ${state.text}`).join("; ") };
+}
+
 const STEWARDS: StewardSpec[] = [
   {
     name: "steward-token-efficiency",
@@ -547,22 +724,22 @@ const STEWARDS: StewardSpec[] = [
     task:
       "Daily retro of today's agent work: find recurring mistakes and friction (the same correction twice, repeated review findings, failed or stalled runs) " +
       "from ~/.local/state/agent-ops/*.jsonl and today's session records, and from the retro repo ~/git/retro when it has anything newer (its entry point is ~/git/retro/src/retro-cli/main.ts). Read-only: change nothing. " +
+      "Also read the closing notes of finished work: the rows with stage `closeout` in ~/.local/state/agent-harness/agent-reports.jsonl whose message does not end in `: none`. Report such a note only when another note or a failure in the logs says the same, and name both. " +
       "The brief also has the counts, and the mistakes that repeat, of the other computers over the same time. Look for patterns there and across the computers too: many failed runs, jobs or landings on one of them are a pattern. Name the computer with every number that is not from this one. " +
       "This workflow adds to your reply which computers were read and what is missing there: do not write that yourself. Name each pattern with evidence and a suggested fix; with none, the status is `healthy`.",
     mondayTask:
-      "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's. The latest weekly mistakes report URL is in the `steward-retro-mistakes-report` row of ~/.local/state/agent-ops/workflows.jsonl (its detail): read that page too.",
+      "It is Monday: also do the weekly retro over the last 7 days, and say which patterns repeat across days, not only today's. The address of the page of repeated failures is in the `steward-retro-mistakes-report` row of ~/.local/state/agent-ops/workflows.jsonl (its detail): read that page too.",
   },
   {
     name: "steward-retro-mistakes-report",
     threadKey: "steward-retro-mistakes-report",
     trigger: daily("07:30"),
-    weekday: 1,
     project: SCRATCH_PROJECT,
     reads: "week",
     tryOut: true,
-    // Runs the weekly report and logs the page URL. It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
+    // Brings the page of repeated failures up to date, logs its URL and tells the Coordinator what it says about the failures that repeat (its `todo:` lines, told only when a repair took another step). It never wakes a model, as the legacy mistakes-weekly check never woke the lead; the task is only used if a later change makes the check wake.
     precheck: { kind: "mistakes-report", timeoutMs: 15 * 60_000 },
-    task: `Read the weekly mistakes report named below and report the patterns that repeat. ${SCOUT_RULE} The status is \`healthy\` if there is nothing new.`,
+    task: `Read the page of repeated failures named below and report the patterns that repeat. ${SCOUT_RULE} The status is \`healthy\` if there is nothing new.`,
   },
   {
     name: "steward-retro-intent-replay",
@@ -584,11 +761,15 @@ const STEWARDS: StewardSpec[] = [
   {
     name: "steward-obligations",
     threadKey: "steward-obligations",
-    trigger: [daily("04:00"), daily("12:00"), daily("20:00")],
-    // Eight hours of the owner's messages are a few reading and checking helpers; a run of more than an hour means the check reads too much.
+    trigger: every("1 hour"),
+    oneAtATime: true,
+    sharesAllowance: true,
+    newThread: true,
+    logsCost: true,
+    // One hour of the owner's messages takes minutes. A longer run is not cut off: the next ones are skipped, and the first after it reads on from where it stopped.
     timeout: "120 minutes",
     project: SCRATCH_PROJECT,
-    // standing.py inputs is the model-free check: it prints `wake: false` when the owner wrote nothing, nothing is due a re-send and nothing sent is unacknowledged. When it wakes it has already written the owner's messages and their answers.
+    // standing.py inputs is the model-free check: it prints `wake: false` when the owner wrote nothing, nothing is tracked or due a re-send and nothing sent is unacknowledged. When it wakes it has already written the owner's messages and their answers.
     precheck: { kind: "skill-script", skill: "auditing-obligations", script: "standing.py", args: ["inputs"], timeoutMs: 600_000 },
     deliver: "coordinator",
     deliverHeader: "steward-obligations: unvouched leads, check live state before acting.",
@@ -598,12 +779,12 @@ const STEWARDS: StewardSpec[] = [
       args: ["ack"],
     },
     task:
-      "Audit, every 8 hours, of what the owner asked and was promised, with the auditing-obligations skill (its scripts are in ~/.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/; read its SKILL.md, step list and `Standing audits` section first). " +
-      "Take OUT, the window and the counts from the check output below: standing.py inputs has already written the owner's messages and the answers to them, one file per thread, with ADAPT-ARGS.txt, THREADS.tsv, NOT-READ.txt and OPEN-TARGETS.tsv, into OUT. Read no other thread and no session record as a source. " +
+      "Audit, every hour, of what the owner asked and was promised, with the auditing-obligations skill (its scripts are in ~/.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/; read its SKILL.md, step list and `Standing audits` section first). " +
+      "Take OUT, the window and the counts from the check output below: standing.py inputs has already written the owner's messages and the answers to them, one file per thread, with ADAPT-ARGS.txt, THREADS.tsv and NOT-READ.txt, into OUT. Read no other thread and no session record as a source. " +
       "1. Save, as JSON per references/inputs.md into OUT/extra/, the owner's shartifacts comments that changed in the window (the `comments` key alone, not the page). Pull requests and Plane items are no source: the helpers read them live in step 4 to see whether a thing was done. Name anything you could not fetch in OUT/NOT-READ.txt. " +
       "2. Run `python3 -I <skill>/scripts/standing.py carry --out OUT`. " +
-      "3. Run adapt_inputs.py with the contents of OUT/ADAPT-ARGS.txt plus one flag for each file in OUT/extra/. Extract with read-only Haiku helpers, one for each file of OUT/sources/, giving each OUT/OPEN-TARGETS.tsv: a restated ask reuses the exact target text of an open row. Leave each row's `source` as the `file` or the `origin` from SOURCES.tsv. " +
-      "4. Merge the extract output AND OUT/carry.tsv together with merge_obligations.py into OUT/OBLIGATIONS.tsv (settle refuses when a carried row is missing), shard it, and probe every shard with a handful of read-only helpers into OUT/VERDICTS.tsv. The helpers of one step start together, in one message. When there is nothing to extract, merge carry.tsv alone; when there is nothing at all, use `settle --empty`. " +
+      "3. Run adapt_inputs.py with the contents of OUT/ADAPT-ARGS.txt plus one flag for each file in OUT/extra/. Extract with read-only helpers on your program's small model (Haiku in Claude Code), one for each file of OUT/sources/; do it yourself when there is one short file or your program has no helpers. Give every one of them `What is a request` in `Standing audits`, word for word. Each request keeps the owner's own words, also when it repeats an earlier one. Leave each row's `source` as the `file` or the `origin` from SOURCES.tsv. " +
+      "4. Merge the extract output AND OUT/carry.tsv together with merge_obligations.py into OUT/OBLIGATIONS.tsv (settle refuses when a carried row is missing), shard it, and probe every shard with a handful of such helpers into OUT/VERDICTS.tsv: is each row answered, live or on the board? Give every helper `The question` in `Standing audits`, word for word. Join, drop or reword no row yourself, by hand or with a script. The helpers of one step start together, in one message. When there is nothing to extract, merge carry.tsv alone; when there is nothing at all, use `settle --empty`. " +
       "5. Run `python3 -I <skill>/scripts/standing.py settle --out OUT`. On a refusal, fix the cause it names and run it again; never edit the ledger by hand. " +
       "Do not end your turn, and do not reply, until every helper has returned and `standing.py settle` has succeeded: run helpers in the foreground, or wait for every background task; never reply with a progress note. Then the status is `healthy` and the text SETTLED: the findings are sent from settle's own output, not from your reply. " +
       "Do not vouch or publish a report. Read-only except OUT and the ledger the script keeps: change no repo, thread or Plane item.",
@@ -625,6 +806,10 @@ const STEWARDS: StewardSpec[] = [
     project: SCRATCH_PROJECT,
     task:
       "Review gaps, every third day: find work that is done (a merged PR or a closed Plane item) but has no review and no follow-up ask recorded, and say for each whether a review is needed or why none is. " +
+      "Before calling any merged PR unreviewed, check both review stores in addition to GitHub: " +
+      "(1) since 22 December 2026, reviews run as T3 `review` workflow runs on omarchy (`workflow_runs` where `workflow = 'review'` in `~/.t3/userdata/statev2.sqlite`; match `input_json` `repo` and `pr`, and count only runs whose `result_json` `outcome` is `reviewed`), and " +
+      "(2) homelab (and earlier) review results stand in `~/.local/share/agent-traces/emitted/review/<repo>#<N>/` on omarchy (for example `cartwmic-homelab-v2#<N>`), counting only folders that hold an actual review result (`findings.jsonl`, `report.json`, or a `round-*` review folder — not folders with only `body.src.md` or `pr-record.md`). " +
+      "If you cannot read either store from this host, state plainly which source was `not read` and do not report PRs covered by that source as unreviewed. " +
       `${ARCHIVED_RULE} ${SCOUT_RULE} If you keep your own notes, as before, save them with the shell in your working folder: you have no file tool. List each item with its link. ${REPLY_RULE}`,
   },
 ];
@@ -637,9 +822,50 @@ interface PrecheckResult {
   detail: string;
   // The id the check was given as its `run.id` (0 when the precheck has no check input); the steward's log rows for this run repeat it as `run_id`.
   runId: number;
+  // The daily page: the step of every repair, as the report printed it, and what its maker could not do.
+  state?: Record<string, string | null>;
+  wrong?: string;
   report?: RunReport;
 }
 
+
+// The cases of every agent whose instructions or model changed without a run (docs/agent-cases.md). It starts them before the page is made, which takes minutes, so most answers are on it.
+// -> a sentence when they could not start; the page is made all the same.
+async function startAgentCases(): Promise<string> {
+  const bin = process.env.STEWARD_AGENT_CASES_BIN || path.join(os.homedir(), ".local/bin/agent-cases");
+  const r = await runCommandResult(bin, ["run", "--all-models"], { timeout: 5 * 60_000, cwd: path.join(os.homedir(), ".local/share/chezmoi"), env: { ...process.env, PATH: checkPath() } });
+  return r.code === 0 ? "" : `Some agents' cases were not tried: ${lastLineOf(r.stderr) || `agent-cases exited ${r.code}`}`;
+}
+
+// What the Coordinator was last told of the daily page: the step of every repair, and what was wrong with the page. A row with `tells` counts only once its message was sent.
+type Told = { state: Record<string, string | null>; untried: string; notRead: string[] };
+const SENT = ["run-end-notified", "relay-queued-timeout", "delivered"]; // the second one is on its way, and the watchdog follows it up
+function lastTold(name: string): Told {
+  let told: Told = { state: {}, untried: "", notRead: [] }, pending: Told | undefined;
+  for (const line of fs.existsSync(LOG_PATH) ? readLines(LOG_PATH) : []) {
+    if (!line.includes(`"${name}"`)) continue;
+    let row: Record<string, unknown>;
+    try { row = JSON.parse(line); } catch { continue; }
+    if (row.workflow !== name) continue;
+    if (row.told) {
+      pending = row.told as Told;
+      if (!row.tells) told = pending;
+    } else if (pending && SENT.includes(String(row.outcome))) told = pending;
+  }
+  return told;
+}
+
+// The page comes every day, and the Coordinator hears only what is new since the last message. -> what to tell, and what is told then.
+function newsOf(r: PrecheckResult, finding: string, notRead: string[], before: Told): { text: string; told: Told } {
+  // "?": it could not be read this time, which is no change.
+  const state = r.state ? Object.fromEntries(Object.entries(r.state).map(([key, now]) => [key, now === "?" ? before.state[key] : now]).filter(([, now]) => now !== undefined)) : before.state;
+  const same = Object.keys({ ...state, ...before.state }).every((key) => state[key] === before.state[key]);
+  const untried = r.wrong ?? "";
+  return {
+    text: [!same && r.text, untried !== before.untried && untried, finding && notRead.some((name) => !before.notRead.includes(name)) && `${finding}\n${OWN_FINDING_NEEDS}`].filter(Boolean).join("\n"),
+    told: { state, untried, notRead },
+  };
+}
 
 // `computers`: which computers were read, for a report that says it at its top. `readings`: their numbers, for its tables.
 async function runPrecheck(spec: StewardSpec, computers: string, readings: Reading[], tryOut?: TryOut): Promise<PrecheckResult> {
@@ -651,6 +877,8 @@ async function runPrecheck(spec: StewardSpec, computers: string, readings: Readi
   if (pre.kind === "mistakes-report") {
     const bin = process.env.STEWARD_MISTAKES_REPORT_BIN || path.join(os.homedir(), ".local/bin/mistakes-report");
     if (!fs.existsSync(bin)) return fail(`mistakes-report is not installed (${bin})`);
+    const off = casesAreOff(); // `agent-cases off`: no case runs and no failure is handed out; the page still comes
+    const untried = off || tryOut || new Date().getDay() !== 1 ? "" : await startAgentCases(); // once a week; a review starts them too
     const own = path.join(tryOutDir(), "mistakes-report");
     if (tryOut && fs.existsSync(skillStateDir("mistakes-report"))) fs.cpSync(skillStateDir("mistakes-report"), own, { recursive: true }); // it compares with the saved weeks
     const r = await runCommandResult(bin, ["--computers", computers, "--others", JSON.stringify(readings.map(({ name, notRead, counts }) => ({ name, notRead, counts }))), ...(tryOut ? ["--no-publish", "--state-dir", own] : [])], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
@@ -659,7 +887,10 @@ async function runPrecheck(spec: StewardSpec, computers: string, readings: Readi
     const page = path.join(own, "page.html");
     if (tryOut) return url === `page written to ${page}` ? { status: "quiet", text: "", detail: page, runId } : fail("mistakes-report did not say that it only wrote the page");
     if (!/^https?:\/\/\S+$/.test(url)) return fail("mistakes-report printed no page URL (its last line was not one)");
-    return { status: "quiet", text: "", detail: url, runId };
+    const todo = off ? [] : r.stdout.split("\n").filter((line) => line.startsWith("todo: ")).map((line) => line.slice(6));
+    const steps = r.stdout.split("\n").find((line) => line.startsWith("state: ")); // none when the board could not be read
+    const repeat = todo.length ? `Failures that repeat: ${todo.join(" ")}\nIt needs you to finish, repeat or start repairs as your playbook says, without asking the owner.` : "";
+    return { status: "quiet", text: repeat, wrong: untried, detail: url, runId, ...(steps && !off && { state: JSON.parse(steps.slice(7)) }) };
   }
   if (pre.kind === "skill-script") {
     const script = path.join(stewardSkillsDir(), pre.skill, "scripts", pre.script);
@@ -763,6 +994,10 @@ for (const spec of STEWARDS) {
           }
           return result;
         });
+      // A day on which the page of repeated failures cannot be made is only logged: the watchdog tells once when it has not come for two days.
+      const noPage = function* (result: { outcome: string; summary: string }) {
+        return spec.precheck?.kind === "mistakes-report" ? result : yield* end(result);
+      };
       const gate = yield* step(
         "check-approval",
         { returns: Schema.Struct({ enabled: Schema.Boolean }) },
@@ -774,6 +1009,28 @@ for (const spec of STEWARDS) {
       );
       if (!gate.enabled) {
         return { outcome: "skipped-disabled", summary: "Disabled in schedule-approvals.yaml" };
+      }
+
+      if (spec.oneAtATime) {
+        const busy = yield* step(
+          "check-earlier-run",
+          { returns: Schema.Struct({ failed: Schema.String, earlier: Schema.String }) },
+          Effect.gen(function* () {
+            const r = yield* Effect.promise(() => runCommandResult(t3Bin(), ["workflow", "list", "--limit", "500", "--json"], { timeout: 60_000, maxBuffer: Infinity, env: { ...process.env, PATH: checkPath() } }));
+            try {
+              const earlier = r.code === 0 ? earlierRun(JSON.parse(r.stdout), spec.name, run.id) : undefined;
+              if (r.code !== 0) throw new Error(lastLineOf(r.stderr) || `t3 exited ${r.code}`);
+              if (earlier) appendWorkflowLog(spec.name, "skipped-concurrent", `run ${earlier} is still going`);
+              return { failed: "", earlier: earlier ?? "" };
+            } catch (err) {
+              const failed = `could not see whether an earlier run is going: ${String((err as Error).message ?? err)}`.slice(0, 240);
+              appendWorkflowLog(spec.name, "precheck-failed", failed);
+              return { failed, earlier: "" };
+            }
+          }),
+        );
+        if (busy.failed) return yield* end({ outcome: "precheck-failed", summary: busy.failed });
+        if (busy.earlier) return { outcome: "skipped-concurrent", summary: `run ${busy.earlier} is still going` };
       }
 
       // A weekday- or interval-gated steward fires daily and decides here; the skip is logged, so the watchdog still sees the daily row.
@@ -805,7 +1062,7 @@ for (const spec of STEWARDS) {
       let readings: Reading[] = [];
       if (spec.reads) {
         const others = yield* readComputers(spec.name, spec.reads, isMonday, appendWorkflowLog);
-        if (others.failed) return yield* end({ outcome: "config-failed", summary: others.failed });
+        if (others.failed) return yield* noPage({ outcome: "config-failed", summary: others.failed });
         readings = others.readings;
         ownReport = computersReport(others.here, readings);
         runExtra = { read: [others.here, ...readings.filter((r) => r.counts).map((r) => r.name)], not_read: readings.filter((r) => !r.counts).map((r) => r.name) };
@@ -820,17 +1077,21 @@ for (const spec of STEWARDS) {
           "run-precheck",
           { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.String, replay: Schema.optionalKey(Schema.Struct({ read: Schema.String, given: Schema.Array(Schema.String), failed: Schema.Array(Schema.String) })) })) }) },
           Effect.gen(function* () {
-            const r = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
-            const withRun = r.runId ? { ...runExtra, run_id: r.runId } : runExtra;
+            const checked = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
+            const daily = spec.precheck!.kind === "mistakes-report" && !tryOut;
+            const news = daily && checked.status === "quiet" ? newsOf(checked, ownReport?.finding ?? "", readings.flatMap((x) => (x.counts ? Object.keys(x.counts.failed).map((log) => `${log} on ${x.name}`) : [x.name])), lastTold(spec.name)) : undefined;
+            const r = news ? { ...checked, text: news.text } : checked;
+            const withRun = { ...runExtra, ...(r.runId && { run_id: r.runId }), ...(news && { told: news.told, ...(news.text && { tells: true }) }) };
             if (r.status === "failed") appendWorkflowLog(spec.name, "precheck-failed", r.detail, withRun);
             else if (r.status === "unavailable") appendWorkflowLog(spec.name, "precheck-unavailable", r.detail, withRun);
             else if (r.status === "quiet") appendWorkflowLog(spec.name, "precheck-quiet", r.detail, withRun);
             return r;
           }),
         );
-        if (pre.status === "failed") return yield* end({ outcome: "precheck-failed", summary: pre.detail });
+        if (pre.status === "failed") return yield* noPage({ outcome: "precheck-failed", summary: pre.detail });
         // A quiet check with something about the computers to tell: its own row (above) has its detail, and the finding says it too.
-        if (pre.status === "quiet" && ownReport?.finding) return yield* tellFinding(`${ownFinding(ownReport)}\n${pre.detail}`);
+        if (pre.status === "quiet" && spec.precheck.kind === "mistakes-report" && pre.text) return yield* tellFinding([pre.text, pre.detail].filter(Boolean).join("\n"));
+        if (pre.status === "quiet" && ownReport?.finding && spec.precheck.kind !== "mistakes-report") return yield* tellFinding(`${ownFinding(ownReport)}\n${pre.detail}`);
         if (pre.status === "quiet") return { outcome: "precheck-quiet", summary: pre.detail };
         checkText = pre.status === "wake" ? pre.text : "";
         if (pre.runId) runExtra = { ...runExtra, run_id: pre.runId };
@@ -846,12 +1107,21 @@ for (const spec of STEWARDS) {
         { returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, scoutJson: Schema.String, label: Schema.String, threadId: Schema.String, monday: Schema.Boolean }) },
         Effect.gen(function* () {
           try {
-            const seatEntry = seat === "lead" ? onHigh(loadSeatModels().lead) : loadSeatModels().scout;
+            const models = loadSeatModels();
+            let seatEntry = seat === "lead" ? onHigh(models.lead) : models.scout;
+            const neon = models.reviewers.find((row) => row.name === "neon");
+            if (spec.sharesAllowance && neon) {
+              const nowMs = Date.now();
+              const limits = yield* Effect.promise(() => runCommandResult(t3Bin(), ["usage", "limits"], { timeout: 60_000, maxBuffer: Infinity, env: { ...process.env, PATH: checkPath() } }));
+              const pick = roomiest([seatEntry, onHigh(neon)], limits.code === 0 ? limits.stdout : "", nowMs, latestAllowancesRow(nowMs));
+              seatEntry = pick.seat;
+              appendWorkflowLog(spec.name, "model-chosen", `${seatEntry.model}. ${pick.why}`, runExtra);
+            }
             // The check that keeps a job read-only (hooks/caller_limits.py) runs in these two apps only.
             if (seat === "scout" && !["claude", "antigravity"].includes(harnessOfInstance(seatEntry.instanceId) ?? "")) {
               throw new Error(`the model row for read-only jobs (scout) points to ${seatEntry.instanceId}, where nothing keeps a read-only job read-only: use a Claude or Antigravity instance`);
             }
-            const rawId = tryOut ? "" : readStewardThreads()[spec.threadKey]; // a try-out has a new thread, and does not save it
+            const rawId = tryOut || spec.newThread ? "" : readStewardThreads()[spec.threadKey]; // a try-out has a new thread, and does not save it
             const threadId = typeof rawId === "string" ? rawId.trim() : "";
             return { ok: true, detail: "", scoutJson: JSON.stringify(modelOf(seatEntry)), label: seatEntry.label, threadId, monday: isMonday() };
           } catch (err) {
@@ -908,7 +1178,10 @@ for (const spec of STEWARDS) {
               return { ok: true };
             }),
           );
-          if (!(yield* settledAnyway())) return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+          if (!(yield* settledAnyway())) {
+            yield* logCost(loaded.threadId);
+            return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+          }
           res = { value: NO_RESULT, thread: reused.thread };
         } else {
           yield* step(
@@ -949,7 +1222,10 @@ for (const spec of STEWARDS) {
             return { ok: true };
           }),
         );
-        if (!threadId || !(yield* settledAnyway())) return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+        if (!threadId || !(yield* settledAnyway())) {
+          yield* logCost(threadId);
+          return yield* end({ outcome: "failed", summary: reason.slice(0, 500) });
+        }
         res = { value: NO_RESULT, thread: freshRes?.thread };
       }
 
@@ -978,6 +1254,7 @@ for (const spec of STEWARDS) {
             return { ok };
           }),
         );
+        yield* logCost(threadId);
         if (!settled.ok) return yield* end({ outcome: "incomplete", summary: "the audit did not finish (no standing.py settle for this run); no findings were sent" });
         const report = yield* step(
           "read-report",
@@ -1029,6 +1306,20 @@ for (const spec of STEWARDS) {
         const skill = spec.ack.skill;
         const look = Effect.gen(function* () { return { ok: settledThisRun(skill, String(runExtra.run_id ?? "")) }; });
         return (yield* step("check-settled-without-result", { returns: Schema.Struct({ ok: Schema.Boolean }) }, look)).ok;
+      }
+      // One `run-cost` row for a run that had a thread, also when it failed: a run that was stopped after two hours is the dearest kind.
+      function* logCost(thread: string) {
+        if (!spec.logsCost || !thread) return;
+        yield* step(
+          "log-cost",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const after = new Date(Number(runExtra.run_id) || Date.now() - DAY_MS).toISOString();
+            const r = yield* Effect.promise(() => runCommandResult(path.join(os.homedir(), ".local/bin/role-cost"), ["--thread", thread, "--after", after], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } }));
+            appendWorkflowLog(spec.name, "run-cost", r.code === 0 ? r.stdout.trim() : `not known: ${lastLineOf(r.stderr) || `role-cost exited ${r.code}`}`, { ...runExtra, threadId: thread });
+            return { ok: r.code === 0 };
+          }),
+        );
       }
       // From here on: how a finding is logged and told. A function, because a check that found something for the owner and nothing for a model comes here without a turn.
       // With an `ownReport` nothing is cut from the row or the summary: they are where its numbers are read.
