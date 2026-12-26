@@ -769,7 +769,7 @@ const STEWARDS: StewardSpec[] = [
     // One hour of the owner's messages takes minutes. A longer run is not cut off: the next ones are skipped, and the first after it reads on from where it stopped.
     timeout: "120 minutes",
     project: SCRATCH_PROJECT,
-    // standing.py inputs is the model-free check: it prints `wake: false` when the owner wrote nothing, nothing is tracked or due a re-send and nothing sent is unacknowledged. When it wakes it has already written the owner's messages and their answers.
+    // standing.py inputs is the model-free check: it prints `wake: false` when the owner wrote nothing, nothing is due a re-send, nothing sent is unacknowledged and the tracked findings were judged today. When it wakes it has already written the owner's messages and their answers.
     precheck: { kind: "skill-script", skill: "auditing-obligations", script: "standing.py", args: ["inputs"], timeoutMs: 600_000 },
     deliver: "coordinator",
     deliverHeader: "steward-obligations: unvouched leads, check live state before acting.",

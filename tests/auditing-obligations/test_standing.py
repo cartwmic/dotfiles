@@ -322,6 +322,14 @@ class T(unittest.TestCase):
         self.assertEqual(w.cycle(1, verdicts={"in work": "GATED"})[2], [])
         self.assertEqual([r["reason"] for r in w.cycle(2, chat=False)[2]], ["changed"], "the owner wrote nothing more, and the check looks all the same")
 
+    def test_work_in_progress_starts_one_run_a_day_by_itself_and_is_judged_in_every_run(self):
+        w = self.w
+        w.cycle(0, new=[("in work", None)], verdicts={"in work": "GATED"})
+        for hour in (1, 5):
+            self.assertFalse(w.inputs(hour / 24)["wake"], "the owner is silent and it was judged today")
+        w.msg(iso(N0 + datetime.timedelta(hours=5, minutes=30)))
+        self.assertEqual([r["reason"] for r in w.cycle(6 / 24, chat=False)[2]], ["changed"], "a run for his message judges it too")
+
     def test_open_to_gated_clears_pending_and_sends_nothing_more(self):
         w = self.w
         w.cycle(0, new=[("x", None)], ack=False)
