@@ -268,12 +268,16 @@ class VideoRenameTest(unittest.TestCase):
     def test_delay_between_requests_is_settable(self):
         cfg = self.html_config("")
         self.touch("1.mp4", "2.mkv", "3.mp4")
-        start = time.monotonic()
-        r = self.run_cli(str(self.folder), "--delay", "0.4", config=cfg)
-        elapsed = time.monotonic() - start
+        gaps = []
+        original = time.sleep
+        try:
+            time.sleep = lambda delay: gaps.append((len(self.server.requests), delay))
+            r = self.run_cli(str(self.folder), "--delay", "0.4", config=cfg)
+        finally:
+            time.sleep = original
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(self.server.requests), 3)
-        self.assertGreaterEqual(elapsed, 0.8)   # 3 requests, 2 waits of 0.4s
+        self.assertEqual(gaps, [(1, 0.4), (2, 0.4)])
 
     def test_same_long_title_twice_still_gets_a_number(self):
         cfg = self.html_config()

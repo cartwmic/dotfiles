@@ -591,6 +591,7 @@ class Stage1bCliLoopbackTests(unittest.TestCase):
 
         # 6) Slow key lookup consumes Stop wall-clock deadline before dispatch (0 attempts, 0 requests).
         op_stub = self.root / "slow_op.sh"
+        # real-clock: key lookup must exhaust the 0.3 second deadline before dispatch
         op_stub.write_text("#!/bin/sh\nsleep 0.45\necho sk-or-v1-test-slow-op\n", encoding="utf-8")
         op_stub.chmod(0o755)
         self._reset_stub(mode="ok")

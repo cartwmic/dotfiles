@@ -27,14 +27,14 @@ SCRIPT = ROOT / "dot_local/share/agent-harness/bin/executable_mcp-ticket-lookup"
 TOOL = "mcp__example__get_issue"
 
 FAKE = """#!/usr/bin/env python3
-import json, os, subprocess, sys, time
+import json, os, signal, subprocess, sys
 argv = sys.argv
 if os.environ.get('ARGV_FILE'):
     json.dump(argv, open(os.environ['ARGV_FILE'], 'w'))
 if os.environ.get('FAKE_PID_FILE'):
-    child = subprocess.Popen(['sleep', '30'])
+    child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'])
     json.dump({'self': os.getpid(), 'child': child.pid}, open(os.environ['FAKE_PID_FILE'], 'w'))
-time.sleep(float(os.environ.get('FAKE_SLEEP', '0')))
+    signal.pause()
 tool = 'mcp__example__get_issue'
 try:
     i = argv.index('--allowedTools')
@@ -87,12 +87,11 @@ class McpTicketLookup(unittest.TestCase):
         p.write_text(FAKE)
         p.chmod(p.stat().st_mode | stat.S_IEXEC)
 
-    def env(self, reply=None, sleep="0", tool=TOOL, **over):
+    def env(self, reply=None, tool=TOOL, **over):
         e = dict(os.environ)
         e["PATH"] = self.tmp + os.pathsep + e["PATH"]
         e["KNOWN_LIMITS_MCP_TOOL"] = tool
         e["MCP_TICKET_LOOKUP_TIMEOUT"] = "10"
-        e["FAKE_SLEEP"] = sleep
         e["ARGV_FILE"] = str(Path(self.tmp) / "argv.json")
         if reply is not None:
             e["FAKE_REPLY"] = reply
@@ -157,7 +156,7 @@ class McpTicketLookup(unittest.TestCase):
 
     def test_a_timeout_exits_2_and_kills_claude_and_its_child(self):
         pid_file = str(Path(self.tmp) / "pids.json")
-        e = self.env(reply="FOUND PROJ-1", sleep="30", FAKE_PID_FILE=pid_file)
+        e = self.env(reply="FOUND PROJ-1", FAKE_PID_FILE=pid_file)
         e["MCP_TICKET_LOOKUP_TIMEOUT"] = "2"
         out = run("PROJ-1", env=e)
         self.assertEqual(out.returncode, 2, out.stderr)

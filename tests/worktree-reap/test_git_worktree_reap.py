@@ -139,7 +139,7 @@ class WorktreeReap(unittest.TestCase):
             # unmerged: a commit that is not in main
             self.add("unmerged", commit=True)
             (self.wt["dirty"] / "README").write_text("changed\n")
-        self.busy = subprocess.Popen(["sleep", "300"], cwd=self.wt["busy"])
+        self.busy = subprocess.Popen([_sys.executable, "-c", "import signal; signal.pause()"], cwd=self.wt["busy"])
         self.addCleanup(self.stop_busy)
 
     def stop_busy(self):

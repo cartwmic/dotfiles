@@ -736,11 +736,12 @@ esac
         self.assertEqual(self.night()["result"], "done")
 
     def test_the_end_of_the_job_does_not_wait_for_caffeinate(self):
+        # real-clock: the launcher must exit with its pipes closed while caffeinate remains alive
         self.put(self.home / "bin/caffeinate", "#!/bin/sh\nexec sleep 300\n")
         job = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import t3_nightly; print(t3_nightly.Mac().stay_awake().pid)", str(self.home)],
                              capture_output=True, text=True, timeout=60)   # it also ends only when nobody holds its output any more
-        os.kill(int(job.stdout), signal.SIGKILL)   # it was still there after the job had ended
         self.assertEqual((job.returncode, job.stderr), (0, ""))
+        os.kill(int(job.stdout), signal.SIGKILL)   # it was still there after the job had ended
 
     def test_a_slow_download_gets_the_twenty_minutes_t3_allows(self):
         listens = []

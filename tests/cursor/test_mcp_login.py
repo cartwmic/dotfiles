@@ -27,7 +27,7 @@ from old_suite import pruned  # noqa: E402
 SECRET = "SECRET-VALUE-do-not-print"
 
 STUB = """#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, signal, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as handle:
     handle.write(" ".join(args) + "\\n")
@@ -37,7 +37,7 @@ if args[:2] == ["mcp", "list"]:
     assert args[2] == "--workspace", args
     mode = os.environ.get("STUB_LIST", "")
     if mode == "hang":
-        time.sleep(120)
+        signal.pause()
     if mode == "fail":
         sys.exit(1)
     for name, state in states.items():
@@ -50,8 +50,11 @@ def become_ready():
     states[name] = "ready"
     open(state_path, "w").write("".join(k + ": " + v + "\\n" for k, v in states.items()))
 if name.startswith("hang-"):
-    open(os.environ["STUB_PID"], "w").write(str(os.getpid()))
-    time.sleep(120)
+    pidfile = os.environ["STUB_PID"]
+    with open(pidfile + ".tmp", "w") as handle:
+        handle.write(str(os.getpid()))
+    os.replace(pidfile + ".tmp", pidfile)
+    signal.pause()
 if name.startswith("bad-"):
     print("stub: login failed for " + name)
     sys.exit(1)
@@ -260,22 +263,26 @@ class Login(unittest.TestCase):
                                 stderr=subprocess.PIPE, text=True)
         self.addCleanup(proc.kill)
         deadline = time.time() + 30
+        # safety-deadline: send SIGINT only after the login publishes its pid
         while not self.pidfile.exists() and time.time() < deadline:
             time.sleep(0.05)
-        self.assertTrue(self.pidfile.exists(), "the stub login never started")
-        time.sleep(0.2)  # the stub writes its pid, then sleeps
+        if not self.pidfile.exists():
+            self.fail("the stub login never started")
         pid = int(self.pidfile.read_text())
         proc.send_signal(signal.SIGINT)
         err = proc.communicate(timeout=30)[1]
         self.assertEqual(proc.returncode, 130)
         self.assertNotIn("Traceback", err)
         deadline = time.time() + 10
+        # safety-deadline: fail if the interrupted login keeps the callback port open
         while time.time() < deadline:
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:
                 break
             time.sleep(0.05)
+        else:
+            self.fail("login survived interruption")
         with self.assertRaises(ProcessLookupError):  # no login left holding the OAuth callback port
             os.kill(pid, 0)
         self.assertEqual(self.logins(), ["hang-a"])  # and no later server was started

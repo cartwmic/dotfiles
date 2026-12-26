@@ -251,6 +251,7 @@ class DoorbellTestCase(unittest.TestCase):
 
     def wait_for_rings(self, count, timeout=20):
         deadline = time.monotonic() + timeout
+        # safety-deadline: fail if the flusher never delivers the expected rings
         while time.monotonic() < deadline:
             if len(self.rings()) >= count:
                 return self.rings()
@@ -259,6 +260,7 @@ class DoorbellTestCase(unittest.TestCase):
 
     def wait_until(self, condition, timeout=20):
         deadline = time.monotonic() + timeout
+        # safety-deadline: fail the caller if the doorbell state never changes
         while time.monotonic() < deadline:
             if condition():
                 return True
@@ -292,6 +294,7 @@ class DoorbellTestCase(unittest.TestCase):
 
     @staticmethod
     def process_gone(pid):
+        # safety-deadline: allow the OS to reap the terminated flusher
         for _ in range(50):
             try:
                 os.kill(pid, 0)
@@ -389,6 +392,7 @@ class DirectSinkTests(DoorbellTestCase):
 
     def test_claude_that_sleeps_past_the_limit_is_killed_logged_and_exit_is_zero(self):
         pid_file = self.root / "pid.txt"
+        # real-clock: the doorbell must terminate a live command at its own deadline
         self.install_fake_claude('echo $$ > "%s"\nexec sleep 600\n' % pid_file)   # never ends by itself: only the doorbell's limit can end it
         self.write_doorbell_config(session_id=SCRATCH_SESSION_ID)
         result = self.run_doorbell(timeout=60)   # a hang guard: the run returning at all shows the limit fired (no bar on its wall time)
@@ -584,7 +588,7 @@ class HeldRingTests(DoorbellTestCase):
     def test_reading_the_state_waits_for_a_rewrite_in_progress(self):
         # The held-ring process rewrites the state in place: truncate, then write, under the lock. A read that did not take the lock could land
         # between the two and see an empty state: no flusher, nothing held.
-        sleeper = subprocess.Popen(["sleep", "30"])    # a registered held-ring process: the cleanup kills the pid the state names
+        sleeper = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])    # a registered held-ring process: the cleanup kills the pid the state names
         self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
         full = self.state_for(0, held=[["pane-4", "finished", "8"]], flusher={"pid": sleeper.pid, "until": time.time() + 40})
         self.put_state_text(full)
@@ -603,6 +607,7 @@ class HeldRingTests(DoorbellTestCase):
 
     def test_writing_the_state_waits_for_a_reader_holding_the_lock(self):
         # The held-ring process reads the state under the lock. A test's write that did not take it would truncate the file under that reader.
+        self.freeze_clock()
         full = self.state_for(0, held=[["pane-4", "finished", "8"]])
         self.put_state_text(full)
 
@@ -618,7 +623,7 @@ class HeldRingTests(DoorbellTestCase):
         finish = self.run_during_lock(reading, lambda: self.write_state(100))
         finish()
         self.assertEqual(seen, [full], "the reader's state was changed under it")
-        self.assertLess(json.loads(self.raw_state())["last"], time.time() - 90)
+        self.assertEqual(json.loads(self.raw_state())["last"], self.now() - 100)
 
     def test_single_event_rings_at_once_and_holds_nothing(self):
         self.run_held(EVENT_LINE)
@@ -650,10 +655,10 @@ class HeldRingTests(DoorbellTestCase):
         pid = self.flusher_pid()
         self.run_held(self.event_line(133, "w19:p1", kind="question"))
         self.assertEqual(self.flusher_pid(), pid, "a second held-ring process was started")
-        self.end_window_now()
+        flusher = self.end_window_now()
         rings = self.wait_for_rings(2)
         self.assertEqual(rings[1], "agent-alert: 2 events: w15:p3V finished #134, w19:p1 question #133")
-        time.sleep(1)
+        flusher.wait(timeout=20)
         self.assertEqual(len(self.rings()), 2, "the held events were rung more than once")
 
     def test_many_held_events_are_coalesced_into_one_short_ring(self):
@@ -688,6 +693,7 @@ class HeldRingTests(DoorbellTestCase):
 
     def test_failing_claude_for_a_held_ring_is_logged_once_and_not_retried(self):
         self.install_fake_claude("exit 1\n")
+        self.freeze_clock()
         self.write_state(0)  # a window has just opened: the two events are held
         self.run_held(self.event_line(8, "pane-4"))
         self.run_held(self.event_line(9, "pane-5"))
@@ -696,11 +702,10 @@ class HeldRingTests(DoorbellTestCase):
         self.assertTrue(self.wait_until(lambda: len(self.doorbell_log_lines()) == 1))
         self.assertIn("exited with status 1", self.doorbell_log_lines()[0])
         self.assertTrue(self.wait_until(lambda: flusher.poll() is not None))
-        time.sleep(1)
         self.assertEqual(len(self.rings()), 1, "a failed held ring was retried")
         state = self.read_state()
         self.assertEqual((state["held"], state["flusher"]), ([], None))
-        self.assertLess(time.time() - state["last"], 10)  # the failed ring still opened a new window
+        self.assertEqual(state["last"], self.now())  # the failed ring still opened a new window
 
     def test_missing_claude_for_a_held_ring_is_logged_and_the_process_still_ends(self):
         self.write_state(0)
@@ -712,6 +717,7 @@ class HeldRingTests(DoorbellTestCase):
 
     def test_hanging_claude_for_a_held_ring_is_killed_at_four_seconds(self):
         pid_file = self.root / "pid.txt"
+        # real-clock: the doorbell must terminate a live command at its own deadline
         self.install_fake_claude('echo $$ > "%s"\nexec sleep 30\n' % pid_file)
         self.write_state(0)
         self.run_held(self.event_line(8, "pane-4"))
@@ -785,7 +791,7 @@ class HeldRingTests(DoorbellTestCase):
     def test_a_flusher_does_not_clear_a_replacements_registration(self):
         doorbell = self.load_doorbell()
         self.with_doorbell_env()
-        other = subprocess.Popen(["sleep", "30"])
+        other = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
         self.addCleanup(lambda: (other.kill(), other.wait()))
         self.write_state(10, flusher={"pid": other.pid, "until": time.time() + 40})
         doorbell.flush_held()  # another live flusher is registered: leave it alone
@@ -850,6 +856,7 @@ class ThroughCoreTests(DoorbellTestCase):
         # The sink never ends by itself (ten minutes), so emit can only return because the core cut it off at its bound.
         sink = self.root / "hung-sink.sh"
         pid_file = self.root / "sink.pid"
+        # real-clock: the core must kill the hung sink and preserve the event
         sink.write_text('#!/bin/sh\necho $$ > "%s"\nexec sleep 600\n' % pid_file)
         sink.chmod(0o755)
         self.scratch.write_config(sink=[str(sink)], sink_timeout_seconds=1)
@@ -862,6 +869,7 @@ class ThroughCoreTests(DoorbellTestCase):
     def test_sleeping_claude_is_killed_and_logged_by_the_doorbells_own_limit_and_event_is_kept(self):
         # claude never ends by itself (ten minutes) and the core's bound is high, so only the doorbell's own limit can end it.
         pid_file = self.root / "claude.pid"
+        # real-clock: the doorbell must terminate a live command at its own deadline
         self.install_fake_claude('echo $$ > "%s"\nexec sleep 600\n' % pid_file)
         self.write_doorbell_config(session_id=SCRATCH_SESSION_ID)
         self.configure_core(sink_timeout_seconds=600)
@@ -880,7 +888,7 @@ class ThroughCoreTests(DoorbellTestCase):
         # process is in its own session, so it must survive, and it must be the one that rings: the fake claude records which process called it.
         wrapper = self.root / "wrapper.sh"
         wrapper_pid = self.root / "wrapper.pid"
-        wrapper.write_text('#!/bin/sh\necho $$ > "%s"\n"%s" || true\nkill -KILL 0\nsleep 30\n' % (wrapper_pid, self.doorbell))
+        wrapper.write_text('#!/bin/sh\necho $$ > "%s"\n"%s" || true\nkill -KILL 0\nexit 1\n' % (wrapper_pid, self.doorbell))
         wrapper.chmod(0o755)
         self.install_fake_claude(
             'echo "$PPID $(cut -d" " -f6 /proc/$PPID/stat)" >> "$FAKE_CLAUDE_RECORD.from"\n'   # parent pid and its session

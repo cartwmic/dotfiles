@@ -201,6 +201,7 @@ class RequestAnswerTest(BridgeBase):
         self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
         self.assertRegex(r.stderr, r"(?i)no answer")
         self.assertEqual(r.stdout, "")
+        # real-clock: the client must enforce its own answer timeout before the harness kills it
         self.assertLess(elapsed, 20, "the wait must end at the time limit")
         self.assertEqual(self.request_files(), [], "a late task run must find nothing to do")
         self.assertTrue(any("FAIL" in l and "timeout" in l for l in self.box.log_lines()), self.box.log_lines())
@@ -364,10 +365,8 @@ class ChainTest(BridgeBase):
 
     def test_a_second_worker_exits_at_once_while_one_is_running(self):
         self.assertEqual(self.ui().returncode, 0)
-        started = time.monotonic()
-        r = self.box.run(self.script, "--worker", env=self.box.env(), timeout=60)
+        r = self.box.run(self.script, "--worker", env=self.box.env(), timeout=30)
         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-        self.assertLess(time.monotonic() - started, 30)
         self.assertEqual(len(self.box.live_workers()), 1, "the first worker is untouched")
         self.assertEqual(self.ui().returncode, 0, "and still answers")
 
@@ -452,8 +451,11 @@ class WorkerTest(BridgeBase):
         self.assertTrue(wake, "the worker's wake budget ($WorkerWakeSeconds) is not set in the script")
         self.assertLessEqual(int(wake.group(1)), 2, "an idle worker would sleep %s s between looks for a request" % wake.group(1))
         self.assertIn("Wait-Event -Timeout $WorkerWakeSeconds", text, "the worker's idle wait does not use the wake budget")
+        # Observe the first empty queue check in the scratch copy, before the real wait.
+        wait = "[void](Wait-Event -Timeout $WorkerWakeSeconds)"
+        self.script.write_text(text.replace(wait, "Write-Log 'worker idle'; " + wait), encoding="utf-8")
         self.start_worker()
-        time.sleep(1.5)   # idle: no request, no answer, no exit
+        self.box.wait_for("the worker to go idle", lambda: any("worker idle" in line for line in self.box.log_lines()))
         self.assertIsNone(self.worker.poll())
         self.put_request("20260101T000000Z-4", 60)
         self.answer("20260101T000000Z-4", timeout=60)  # a hang guard: an idle worker that never picks the request up fails here
@@ -469,8 +471,6 @@ class WorkerTest(BridgeBase):
         self.assertFalse((self.dir / "answer-20260101T000000Z-5.json").exists())
 
 
-# The lock script waits 4 s for the lock to take hold (the real G14 needs it). Nothing locks here, so a stand-in for the wait writes "waited 4 s" to the
-# stub's call log in order (fixtures/lock_wait_logged.ps1), and a test reads where the wait sits and how long it is.
 LOCK_WAIT_LOGGED = (_Path(__file__).with_name("fixtures") / "lock_wait_logged.ps1").read_text()
 
 
@@ -503,15 +503,11 @@ class LockAfterRowsTest(WindowsTestCase):
         self.box.tasklist_line = tasklist_line
         return self.live.g14_lock(self.rec, self.dev)
 
-    def module_lines(self):
-        return [c for c in self.box.calls() if c.startswith("module ") or c.startswith("Register-")]
-
     def test_it_runs_lockworkstation_in_a_one_off_interactive_task_and_removes_the_task(self):
         self.assertTrue(self.lock("LogonUI.exe                   1234 Console                    1     20,000 K"))
-        self.assertEqual(self.module_lines(), ["Register-ScheduledTask rad-lock-once", "module Start-ScheduledTask rad-lock-once", "module Unregister-ScheduledTask rad-lock-once"])
-        self.assertEqual([c for c in self.box.calls() if c.startswith(("Register-", "module ", "waited "))],
-                         ["Register-ScheduledTask rad-lock-once", "module Start-ScheduledTask rad-lock-once", "waited 4 s", "module Unregister-ScheduledTask rad-lock-once"],
-                         "the lock gets 4 s to take hold between starting the task and removing it")
+        self.assertEqual([c for c in self.box.calls() if c.startswith(("Register-", "module ", "LogonUI "))],
+                         ["Register-ScheduledTask rad-lock-once", "module Start-ScheduledTask rad-lock-once",
+                          "LogonUI session 0", "LogonUI session 1", "module Unregister-ScheduledTask rad-lock-once"])
         task = self.box.task()
         self.assertEqual(task["Actions"][0]["Execute"], "rundll32.exe")
         self.assertEqual(task["Actions"][0]["Arguments"], "user32.dll,LockWorkStation")

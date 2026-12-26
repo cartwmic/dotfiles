@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests/support"))
+from fake_clock import Hold  # noqa: E402
 import inproc  # noqa: E402
 import old_suite  # noqa: E402
 
@@ -30,7 +32,7 @@ STORAGE_PKG = REPO / "dot_local/share/agent-harness"
 _RELAY_CONTRACT_RAN = False
 
 STUB = """#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, signal, sys
 stdin = sys.stdin.read()
 with open(os.environ["STUB_RECORD"], "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "stdin": json.loads(stdin) if stdin else None}) + "\\n")
@@ -51,7 +53,7 @@ if mode == "refuse-exit1":  # the refusal line, but exit 1: not a refusal
     sys.stderr.write("agent-check [unverified-assertion / playbook:752e92b4]: flagged\\n")
     sys.exit(1)
 if mode == "hang":
-    time.sleep(60)
+    signal.pause()
 sys.exit(1 if mode == "exit1" else 0)
 """
 
@@ -78,6 +80,14 @@ class RelayTests(unittest.TestCase):
                     "CURSOR_AGENT_CHECK_WAIT_S": "0.5", "HOME": str(self.root)}
         for key in ("STUB_MODE", "CURSOR_AGENT_CHECK_DEADLINE_S", "XDG_STATE_HOME"):
             self.env.pop(key, None)
+
+    def stop_with_clock(self, payload, seconds="5"):
+        relay = load_relay()
+        clock = mock.Mock(wraps=time)
+        clock.monotonic.side_effect = lambda: sum(c.args[0] for c in clock.sleep.call_args_list)
+        clock.sleep.return_value = None
+        with mock.patch.dict(os.environ, {**self.env, "CURSOR_AGENT_CHECK_WAIT_S": seconds}), mock.patch.object(relay, "time", clock):
+            return relay.stop(payload), clock.sleep
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -144,61 +154,82 @@ class RelayTests(unittest.TestCase):
 
     def test_a_second_loop_goes_straight_to_pass_retry_without_waiting(self):
         self.after()
-        out, took = self.relay("stop", self.stop_payload(loop_count=1), CURSOR_AGENT_CHECK_WAIT_S="5")
+        out, pause = self.stop_with_clock(self.stop_payload(loop_count=1))
         self.assertEqual(out, {})
-        self.assertLess(took, 4.0)
+        pause.assert_not_called()
         (call,) = self.calls()
         self.assertTrue(call["stdin"]["stop_hook_active"])
         self.assertEqual(call["stdin"]["last_assistant_message"], "")
         self.assertEqual(list((self.state / "cursor-reply").glob("*.txt")), [], "a stale reply file is removed")
         # No reply file at all: still no wait and no miss.
-        out, took = self.relay("stop", self.stop_payload(conv="c2", loop_count=2), CURSOR_AGENT_CHECK_WAIT_S="5")
+        out, pause = self.stop_with_clock(self.stop_payload(conv="c2", loop_count=2))
         self.assertEqual(out, {})
-        self.assertLess(took, 4.0)
+        pause.assert_not_called()
         self.assertEqual(self.adapter_rows(), [])
 
     def test_an_aborted_or_errored_turn_is_not_checked_does_not_wait_and_is_logged_as_not_completed(self):
         self.after()
         for status in ("aborted", "error"):
-            out, took = self.relay("stop", self.stop_payload(status=status), CURSOR_AGENT_CHECK_WAIT_S="5")
+            out, pause = self.stop_with_clock(self.stop_payload(status=status))
             self.assertEqual(out, {})
-            self.assertLess(took, 2.0, status)
+            pause.assert_not_called()
         self.assertEqual(self.calls(), [])
         self.assertEqual([r["reason"] for r in self.adapter_rows()], ["not-completed", "not-completed"])
         self.assertEqual(list((self.state / "cursor-reply").glob("*.txt")), [])
 
     def test_no_reply_file_waits_then_logs_no_reply_file(self):
-        out, took = self.relay("stop", self.stop_payload(), CURSOR_AGENT_CHECK_WAIT_S="0.6")
+        out, pause = self.stop_with_clock(self.stop_payload(), "0.6")
         self.assertEqual(out, {})
-        self.assertGreaterEqual(took, 0.5)
+        self.assertGreaterEqual(sum(c.args[0] for c in pause.call_args_list), 0.5)
         (row,) = self.adapter_rows()
         self.assertEqual((row["adapter"], row["event"], row["reason"], row["conversation_id"]), ("cursor", "stop", "no-reply-file", "conv-1"))
         self.assertEqual(self.calls(), [])
 
     def test_a_reply_file_that_appears_after_stop_started_is_still_found(self):
-        proc = subprocess.Popen([sys.executable, "-I", str(RELAY), "stop"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                                env={**self.env, "CURSOR_AGENT_CHECK_WAIT_S": "5", "STUB_MODE": "refuse"})
-        proc.stdin.write(json.dumps(self.stop_payload()))
-        proc.stdin.close()
-        time.sleep(0.5)
-        self.after()
-        out = json.loads(proc.communicate(timeout=30)[0])
+        # Run the real stop entry point in a child. At its first poll, tell the
+        # writer that the reply was missing and block until publication.
+        reader = """
+import os, runpy, sys, time
+def poll(seconds):
+    print("waiting", flush=True)
+    with open(os.environ["RELEASE"]) as gate:
+        gate.readline()
+time.sleep = poll
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        gate = Hold(self.root / "published")
+        self.addCleanup(gate.close)
+        with subprocess.Popen([sys.executable, "-I", "-c", reader, str(RELAY), "stop"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                              env={**self.env, "RELEASE": str(gate.path), "STUB_MODE": "refuse", "CURSOR_AGENT_CHECK_WAIT_S": "30"}) as proc:
+            try:
+                proc.stdin.write(json.dumps(self.stop_payload()))
+                proc.stdin.close()
+                proc.stdin = None
+                self.assertTrue(select.select([proc.stdout], [], [], 30)[0], "stop did not poll")
+                self.assertEqual(proc.stdout.readline(), "waiting\n")
+                self.after()
+                gate.release()
+                out = json.loads(proc.communicate(timeout=30)[0])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
         self.assertIn("followup_message", out)
 
     def test_after_response_writes_atomically_a_reader_never_sees_a_partial_file(self):
         relay = load_relay()
         seen = {}
 
-        def slow_fsync(fd):
+        def observe_fsync(fd):
             # The writer has written the text and is still before the rename: only a temp name exists, and `stop` would not find the reply.
             names = sorted(p.name for p in (self.state / "cursor-reply").iterdir())
             seen["names"] = names
             seen["final_exists"] = relay.reply_path("conv-1", "gen-1").exists()
-            time.sleep(0.2)
             return real_fsync(fd)
 
         real_fsync = os.fsync
-        with mock.patch.dict(os.environ, {"AGENT_OPS_STATE_DIR": str(self.state)}), mock.patch.object(relay.os, "fsync", slow_fsync):
+        with mock.patch.dict(os.environ, {"AGENT_OPS_STATE_DIR": str(self.state)}), mock.patch.object(relay.os, "fsync", observe_fsync):
             relay.after_response({"conversation_id": "conv-1", "generation_id": "gen-1", "text": REPLY})
             final = relay.reply_path("conv-1", "gen-1")
         self.assertFalse(seen["final_exists"])
@@ -269,6 +300,7 @@ class RelayTests(unittest.TestCase):
         self.after()
         out, took = self.relay("stop", self.stop_payload(), STUB_MODE="hang", CURSOR_AGENT_CHECK_DEADLINE_S="1")
         self.assertEqual(out, {})
+        # real-clock: the subprocess deadline must include only the configured kill slack
         self.assertLess(took, 8.0)
         (call,) = self.calls()
         self.assertEqual(call["argv"], ["stop", "--deadline", "1"])

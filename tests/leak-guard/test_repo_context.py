@@ -225,6 +225,7 @@ class PublishedBase(RepoContextBase):
         for line in greps:
             shas = [w for w in line.split() if len(w) == 40 and all(c in "0123456789abcdef" for c in w)]
             self.assertEqual(shas, [main_sha], "every grep runs over the default branch only, never the 300 side branches: %s" % line[:200])
+        # real-clock: the cost of scanning hundreds of real git refs is the regression under test
         self.assertLess(elapsed, 20.0, "pre-push and its repo context stay fast with 301 tracking refs")
 
     def default_branch_case(self, branch, set_head):

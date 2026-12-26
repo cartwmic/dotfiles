@@ -22,8 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import inproc  # noqa: E402
 import source_tree  # noqa: E402  (the repo's source with its archive URLs pointed at local stand-ins: chezmoi downloads nothing)
 SCRIPT = ROOT / "dot_local/bin/executable_kill-mine"
-SLEEPER = "import sys,time; print('up', flush=True); time.sleep(600)"
-STUBBORN = "import signal,sys,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('up', flush=True); time.sleep(600)"
+SLEEPER = "import sys,signal; print('up', flush=True); signal.pause()"
+STUBBORN = "import signal,sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('up', flush=True); signal.pause()"
 
 # A Claude Code tool-call shell: the thread id and the session id. A harness process (claude, T3's sh wrapper) has the thread id only.
 CLAUDE_A = {"T3CODE_THREAD_ID": "thread-A", "CLAUDE_CODE_SESSION_ID": "session-A"}

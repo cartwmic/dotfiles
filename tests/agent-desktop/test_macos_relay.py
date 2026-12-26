@@ -278,9 +278,11 @@ class RelayTest(Base):
     def test_stop_signal_removes_its_state(self):
         os.kill(self.pid(), signal.SIGTERM)
         deadline = time.time() + 5
+        # safety-deadline: fail if the relay leaves its pid file behind on TERM
         while time.time() < deadline and (self.state / "relay/pid").exists():
             time.sleep(0.05)
-        self.assertFalse((self.state / "relay/pid").exists())
+        if (self.state / "relay/pid").exists():
+            self.fail("relay pid file survived TERM")
         self.assertEqual(self.relay_cmd("status").returncode, 1)
 
 
@@ -314,7 +316,7 @@ class NotRunningTest(Base):
     def test_a_pid_that_another_program_now_holds_is_not_the_helper(self):
         relay = self.state / "relay"
         relay.mkdir(parents=True)
-        other = subprocess.Popen(["sleep", "30"])
+        other = subprocess.Popen([_sys.executable, "-c", "import signal; signal.pause()"])
         self.addCleanup(other.kill)
         (relay / "pid").write_text("%d\n" % other.pid)
         os.mkfifo(relay / "requests")

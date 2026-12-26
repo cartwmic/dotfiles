@@ -354,6 +354,7 @@ class SinkTests(CoreTestCase):
         self.child_pid_file = self.scratch.root / "sleeper-child.pid"
         self.sleeping_sink = self.write_script(
             "sink-sleep.sh",
+            # real-clock: keep both sink and child alive until the core kills the whole group
             'echo $$ > "%s"\nsleep 600 &\necho $! > "%s"\nwait\n' % (self.pid_file, self.child_pid_file),   # never ends by itself: only the core's kill can
         )
         self.missing_sink = self.scratch.root / "no-such-sink"
@@ -409,6 +410,7 @@ class SinkTests(CoreTestCase):
         self.assertIn("no-such-sink", self.scratch.log_text())
 
     def wait_gone(self, pid):
+        # safety-deadline: wait for both sink processes to disappear after the group kill
         for _ in range(50):
             try:
                 os.kill(pid, 0)
@@ -421,6 +423,7 @@ class SinkTests(CoreTestCase):
         self.scratch.write_config(sink=[str(self.sleeping_sink)], sink_timeout_seconds=1)
         result, elapsed = self.run_timed()
         self.assertEqual(result.returncode, 0, result.stderr)
+        # real-clock: the kernel must allow the sink its full one-second grace period before killing it
         self.assertGreaterEqual(elapsed, 0.9)
         # No upper bound on elapsed: the sink and its child sleep ten minutes, so emit can return only because the core cut them off at its
         # bound (the log line says so, and both processes are gone). A wall-clock bar on the whole call failed in loaded pods.

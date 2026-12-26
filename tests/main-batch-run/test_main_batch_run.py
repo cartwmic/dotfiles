@@ -18,7 +18,7 @@ SCRIPT = Path(os.environ.get("MAIN_BATCH_SCRIPT") or Path(__file__).resolve().pa
 HEAD = "a" * 40
 OLD = {"databaseId": 8, "headSha": "b" * 40, "url": "https://example.test/run/8"}
 FAKE_GH = '''#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, signal, sys
 sp = os.environ["FAKE_GH_STATE"]
 state = json.load(open(sp))
 open(os.environ["FAKE_GH_CALLS"], "a").write(" ".join(sys.argv[1:]) + "\\n")
@@ -38,7 +38,7 @@ elif a[:2] == ["run", "list"]:
     else:
         print(json.dumps(state["runs"]))
 elif a[:2] == ["run", "watch"]:
-    if state.get("hang"): time.sleep(30)
+    if state.get("hang"): signal.pause()
     sys.exit(0 if state["conclusion"] == "success" else 1)
 elif a[:2] == ["run", "view"]:
     if state.get("view_fails"):
@@ -141,14 +141,31 @@ class MainBatchRun(unittest.TestCase):
 
     def test_starts_on_one_machine_take_turns(self):
         import fcntl
-        import time
+        import select
         self.measures.parent.mkdir(parents=True, exist_ok=True)
         with open(str(self.measures) + ".lock", "w") as held:
             fcntl.flock(held, fcntl.LOCK_EX)   # another start holds the lock
             env = {**os.environ, "PATH": "%s:%s" % (Path(self.tmp.name) / "bin", os.environ["PATH"]), "FAKE_GH_STATE": str(self.state),
                    "FAKE_GH_CALLS": str(self.calls), "MAIN_BATCH_MEASURES": str(self.measures)}
-            proc = subprocess.Popen([sys.executable, str(SCRIPT), "dotfiles", "--find-tries", "2", "--find-wait", "0"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            time.sleep(1.5)
+            announce_lock = """
+import fcntl, runpy, sys
+sys.argv.pop(0)
+flock = fcntl.flock
+def observe(file, operation):
+    if operation == fcntl.LOCK_EX:
+        try:
+            flock(file, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("contended", flush=True)
+    return flock(file, operation)
+fcntl.flock = observe
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+            proc = subprocess.Popen([sys.executable, "-c", announce_lock, str(SCRIPT), "dotfiles", "--find-tries", "2", "--find-wait", "0"],
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(lambda: (proc.kill(), proc.wait()))
+            self.assertTrue(select.select([proc.stdout], [], [], 30)[0], "the second start never reached the lock")
+            self.assertEqual(proc.stdout.readline().strip(), "contended")
             self.assertIsNone(proc.poll(), "it ran while another start held the lock")
             self.assertFalse(self.calls.exists() and "workflow run" in self.calls.read_text())
         out, err = proc.communicate(timeout=30)   # released: it goes on
