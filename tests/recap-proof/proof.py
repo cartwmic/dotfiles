@@ -320,9 +320,11 @@ def run_pty_command(
             os.write(master, initial_input)
         for needle, answer in waits or []:
             deadline = time.monotonic() + timeout
+            # safety-deadline: fail when the interactive command never prompts
             while needle not in output[watch_from:]:
                 if time.monotonic() >= deadline:
                     raise ProofFailure(f"interactive CLI did not show prompt {needle!r}: {bounded(output.decode('utf-8', 'replace'))}")
+                # real-clock: poll the real PTY while also checking child exit and the hang guard
                 ready, _, _ = select.select([master], [], [], 0.1)
                 if ready:
                     try:
@@ -339,7 +341,9 @@ def run_pty_command(
             os.write(master, answer)
             watch_from = len(output)
         deadline = time.monotonic() + timeout
+        # safety-deadline: stop draining the terminal if the command hangs
         while pid > 0:
+            # real-clock: poll the real PTY while also checking child exit and the hang guard
             ready, _, _ = select.select([master], [], [], 0.1)
             if ready:
                 try:

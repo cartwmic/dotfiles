@@ -99,6 +99,7 @@ class AntigravityGuard(unittest.TestCase):
         self.assertEqual(json.loads(r.stdout), {"decision": "allow"})
 
     def test_a_sleep_passes_alone_and_in_a_waiting_loop(self):
+        # real-clock: guard input only, neither command is executed
         for command in ("sleep 30; ls", "until test -f /tmp/done; do sleep 2; done"):
             self.assertEqual(self.guard(payload(command)), {"decision": "allow"})
 

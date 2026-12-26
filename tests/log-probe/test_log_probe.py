@@ -149,6 +149,7 @@ class LogProbe(ProbeCase):
         noexec.write_text("#!/bin/sh\n")
         noexec.chmod(0o644)
         self.run_raw("--", str(noexec))
+        # real-clock: the probe must terminate a live command and report a timeout
         r = self.run_raw("--timeout", "0.3", "--", "sleep", "5")
         self.assertEqual(r.returncode, 2)
         self.assertIn("did not finish", r.stderr)
@@ -187,6 +188,7 @@ class LogProbe(ProbeCase):
         self.assertIn("2026-01-01T00:00:00Z", r.stdout)
 
     def test_a_timeout_stops_the_command_and_is_an_error(self):
+        # real-clock: the probe must terminate a live command and report a timeout
         r = self.run_raw("--timeout", "0.3", "--", "sleep", "5")
         self.assertEqual(r.returncode, 2)
         self.assertNotIn("PASS", r.stdout)

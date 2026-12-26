@@ -133,6 +133,7 @@ def kills(suite, pattern, mutant, skip=()):
             r = subprocess.run([sys.executable, str(copy / "tests/support/killmatrix.py"), "--child", suite, "-p", pattern]
                                + ["--skip=" + k for k in skip], cwd=str(copy / suite), env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
                                capture_output=True, text=True, timeout=int(os.environ.get("MUTATE_TIMEOUT", "3600")))
+        # real-clock: a hung mutation is inconclusive and must be reported separately
         except subprocess.TimeoutExpired as e:
             return name, None, "timed out after %d s" % e.timeout
     # "FAIL: meth (module.Class.meth)" on Python 3.11+, "(module.Class)" before

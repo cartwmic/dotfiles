@@ -565,6 +565,7 @@ class Broken(Gate):
         os.mkfifo(self.home / "alive")
         alive = os.open(self.home / "alive", os.O_RDONLY | os.O_NONBLOCK)
         self.addCleanup(os.close, alive)
+        # real-clock: only killing the live command closes the pipe before the check expires
         (self.home / "bin/gh").write_text('#!/bin/sh\nexec 9>"$HOME/alive"\necho up >&9\nexec sleep 300\n')
         self.assertIn("did not finish", self.call("claude", "pull_request_respond", {"body": CLEAN})[0])
         self.assertEqual(os.read(alive, 100), b"up\n")
@@ -1135,6 +1136,7 @@ class Functions(unittest.TestCase):
         # git is missing, fails, or does not finish (this one takes the 5 s of the time limit). The last two do print an address, which must not count.
         os.environ["PATH"] = str(self.home / "bin")
         (self.home / "bin").mkdir()
+        # real-clock: git must outlast the five-second subprocess timeout yet exit if the timeout is removed
         for git in (None, "exit 1", "exec /bin/sleep 8"):
             with self.subTest(git=git):
                 if git:

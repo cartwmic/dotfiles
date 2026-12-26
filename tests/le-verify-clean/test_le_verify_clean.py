@@ -47,6 +47,7 @@ if [ -n "${FAKE_WAIT_FOR:-}" ]; then
 fi
 echo '{"verify":"ran"}'
 if [ -n "${FAKE_SLEEP:-}" ]; then
+  # real-clock: TERM cleanup must overlap group shutdown to expose premature killing
   trap 'sleep 0.3; : > "$FAKE_RUN/got-term"; exit 0' TERM  # a handler that takes a moment, as verify's cleanup does
   while :; do sleep 0.05; done
 fi
@@ -57,6 +58,7 @@ exit "${FAKE_EXIT:-0}"
 def bwrap_works():
     try:
         return subprocess.run(["bwrap", "--dev-bind", "/", "/", "true"], capture_output=True, timeout=30).returncode == 0
+    # real-clock: a stuck namespace probe means this host cannot run the integration test
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return False
 
@@ -86,6 +88,7 @@ def make_repo(path, commits=("base",)):
 
 def wait_for(path, timeout=30):
     deadline = time.time() + timeout
+    # safety-deadline: fail if the verify process never publishes its marker
     while not path.exists():
         if time.time() > deadline:
             raise AssertionError("%s never appeared" % path)
@@ -197,9 +200,11 @@ class LeVerifyCleanTest(Base):
         self.assertEqual(proc.returncode, 143)
         self.assertTrue((self.run_dir / "got-term").exists(), "verify was killed, not sent TERM (bwrap does not pass TERM on)")
         deadline = time.time() + 10
+        # safety-deadline: fail if verify survives TERM
         while alive(pid) and time.time() < deadline:
             time.sleep(0.05)
-        self.assertFalse(alive(pid), "verify kept running after TERM")
+        if alive(pid):
+            self.fail("verify kept running after TERM")
         self.assertEqual(list((self.run_dir / "vtmp").iterdir()), [])
 
 

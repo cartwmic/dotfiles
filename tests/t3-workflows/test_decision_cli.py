@@ -689,6 +689,7 @@ class WordsCheckOnTheCard(Base):
     def test_a_checker_that_never_answers_opens_no_card(self):
         with tempfile.TemporaryDirectory() as folder:
             slow = Path(folder) / "slow"
+            # real-clock: the checker must exceed the subprocess timeout and produce no answer
             slow.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
             slow.chmod(0o755)
             code, out, err = decision_open().run_bin([str(slow)], "", 0.2)
