@@ -8,7 +8,7 @@
 stdin is one JSON object with a non-empty string key; the rest is passed on unchanged. It runs
 `t3 workflow start decision --key KEY --json --input JSON` and reads the run from its reply.
 
-A card must have a `recommendation` (one plain sentence; the generic "Check the numbered lines..." text does not count), and the first
+A card must have a `recommendation` (advice and why; the generic "Check the numbered lines..." text does not count), and the first
 sentence of `decision` must be at most 120 characters: the owner's check-in shows these two. Otherwise no card opens (exit 64,
 refused-question) and t3, open-items and the fresh reader are not called.
 Before it starts a card, it asks `open-items --match` whether the card is about an open owner gate (same item, or same link).
@@ -241,7 +241,7 @@ def question_problem(payload):
     `decision` of at most LONGEST characters, so the phone shows the whole question."""
     recommendation = payload.get("recommendation")
     if not isinstance(recommendation, str) or not recommendation.strip() or recommendation.strip().startswith(GENERIC_RECOMMENDATION):
-        return ('the card has no recommendation. Write the one thing you advise, in one plain sentence, for example '
+        return ('the card has no recommendation. Say what you advise and why, for example '
                 '"recommendation": "Yes: the tests pass and one revert undoes it."')
     length = len(first_sentence(payload.get("decision")))
     if length > LONGEST:
@@ -407,7 +407,7 @@ def do_open(call, separate=False, send_with_missing=False):
 HELP_EPILOG = """\
 stdin JSON (quoted heredoc):
   decision-open <<'DECISION_INPUT_END'
-  {"key":"<short-name>-<yyyymmdd>-<n>","decision":"<one sentence>","recommendation":"...","choices":["yes","no"],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
+  {"key":"<short-name>-<yyyymmdd>-<n>","decision":"<question, context, answers and consequences>","recommendation":"<advice and why>","choices":["yes","no"],"links":[{"label":"...","url":"https://..."}],"replyThreadId":"<thread id>","item":"<optional item key>","urgent":false}
   DECISION_INPUT_END
 
 Notes:

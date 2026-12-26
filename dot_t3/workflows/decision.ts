@@ -2,7 +2,7 @@
 // One decision for the owner is one T3 question card of kind `decision`. There is no model step: a run is code, one ask and a reply.
 // Started with `t3 workflow start decision --key <short-name> --json --input '{...}'`; the same key is the same run, so a double start opens no second card.
 //
-// Payload: `key` (the same string as `--key`), `decision` (one sentence), `recommendation`, `choices` (strings or { value, description?, requireReason? }), `links`, `replyThreadId` (where the answer goes,
+// Payload: `key` (the same string as `--key`), `decision` (question and context), `recommendation`, `choices` (strings or { value, description?, requireReason? }), `links`, `replyThreadId` (where the answer goes,
 // default the Coordinator thread), `urgent`, `mainThreadId` (default Main; gets the new-card message when the Coordinator cannot be told, or the question itself when the switch is off), `notifyThreadId` (the Coordinator thread, which gets the new-card message; when it is empty the thread is looked up), `timeout` (none by default).
 // The card title is `<decision> Recommendation: <recommendation>`; `request.data` carries key, decision, recommendation, replyThreadId, urgent, choices and optional intent, so Main can list the card from `t3 workflow questions --kind decision --json`.
 // Two doors answer one card: T3's Workflows page, and Main's chat turn (`t3 workflow signal --run <id> --wait decision --id <id> '{"choice":...,"reason":...}'`).
@@ -219,7 +219,7 @@ export function newCardText(p: { key: string; runId: string; decision: string; r
     ...p.links.map((l) => `Link — ${l.label}: ${l.url}`),
     "",
     inMain
-      ? `(For the agent in Main: the Coordinator could not be told about this card. Reply with this decision and its recommendation in one to three plain sentences, then ask which choice. This message is not an answer: never choose, and answer no card until Michael answers in this chat. Then answer the card with the main-inbox skill. If Michael only waves the card away, answer it "dismissed". ${card})`
+      ? `(For the agent in Main: the Coordinator could not be told about this card. Use the main-inbox check-in guidance for this decision and advice. Ask which choice. This message is not an answer: never choose, and answer no card until Michael answers in this chat. Then answer the card with the main-inbox skill. If Michael only waves the card away, answer it "dismissed". ${card})`
       : `(For the Coordinator: ping Main right away only if this card is urgent or materially corrects a choice or recommendation already shown in chat; leave other non-urgent cards in the inbox for catch-up. This message is not an answer: never choose for Michael. ${card})`,
   ].join("\n");
 }
