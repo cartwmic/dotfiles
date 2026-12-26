@@ -20,9 +20,6 @@ import time
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
-from fake_clock import FakeClock, Hold  # noqa: E402
-
 SCRIPT = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_prior-art-clone"
 
 STUB_DU = """#!/bin/sh
@@ -86,7 +83,7 @@ echo $$ > "$STUB_DIR/pid"
 if [ "$STUB_MODE" = fail ]; then echo "fatal: repository not found" >&2; exit 128; fi
 mkdir -p "$dest"
 dd if=/dev/zero of="$dest/blob" bs=1048576 count="${STUB_MIB:-1}" 2>/dev/null
-if [ "$STUB_MODE" = hang ]; then exec sleep infinity; fi
+if [ "$STUB_MODE" = hang ]; then exec sleep 600; fi
 """
 
 
@@ -129,8 +126,6 @@ class Harness(unittest.TestCase):
                         STUB_DIR=str(self.stub))
         for name in ("PRIOR_ART_CAP_MIB", "STUB_MODE", "STUB_MIB"):
             self.env.pop(name, None)
-        self.clock = FakeClock(self.root, self.env, start=int(time.time()), python=True)
-        self.addCleanup(self.clock.close)
 
     def start(self, args, **env):
         return subprocess.Popen([sys.executable, str(self.script), *args], env=dict(self.env, **env), text=True,
@@ -158,140 +153,33 @@ class Harness(unittest.TestCase):
         return folder, int(proc.stdout.readline())
 
 
-    def run_for_virtual_seconds(self, seconds, **env):
-        """Step FakeClock deterministically after CMD starts until `seconds` of virtual time elapse, then let CMD exit before resuming."""
-        started = self.root / "cmd.started"
-        done = self.root / "cmd.done"
-        cmd_pid_file = self.root / "cmd.pid"
-        hold = Hold(self.root / "cmd.hold")
-        self.addCleanup(hold.close)
-        self.clock.pause()
-        self.addCleanup(self.clock.resume)
-        proc = self.start(["file:///x/one", "--", "sh", "-c", f"echo $$ > {cmd_pid_file}; : > {started}; {hold.cmd}; : > {done}"], **env)
-        try:
-            end = time.monotonic() + 30
-            seen = 0
-            while not started.exists() and proc.poll() is None and time.monotonic() < end:  # safety-deadline: hang guard waiting for CMD start
-                cur = self.clock.sleep_count()
-                if cur > seen:
-                    self.clock.tick(cur - seen)
-                    seen = cur
-                time.sleep(0.005)
-            if not started.exists():
-                raise AssertionError("CMD never started before deadline")
-            cmd_pid = int(cmd_pid_file.read_text().strip())
-            t0 = self.clock.now_ms()
-            want_ms = int(round(seconds * 1000))
-            while self.clock.now_ms() - t0 < want_ms and proc.poll() is None and time.monotonic() < end:  # safety-deadline: hang guard stepping virtual clock
-                # Wait for the child to reach its paused sleep before ticking, so we never buffer unread ticks.
-                cur = self.clock.sleep_count()
-                if cur > seen:
-                    self.clock.tick(cur - seen)
-                    seen = cur
-                else:
-                    time.sleep(0.002)
-            elapsed_ms = self.clock.now_ms() - t0
-            if elapsed_ms < want_ms:
-                raise AssertionError(f"virtual clock only advanced {elapsed_ms}ms after CMD start, expected >= {want_ms}ms")
-            # Release CMD and wait until CMD has exited (zombie or gone) while the clock is still paused,
-            # so resuming the clock cannot race ahead into an extra du walk before CMD terminates.
-            hold.release()
-
-            def _cmd_exited():
-                if not done.exists():
-                    return False
-                stat_p = Path(f"/proc/{cmd_pid}/stat")
-                if stat_p.exists():
-                    try:
-                        return ") Z " in stat_p.read_text()
-                    except OSError:
-                        return True
-                return not alive(cmd_pid) or not Path("/proc").exists()
-
-            exit_end = time.monotonic() + 10
-            while not _cmd_exited() and proc.poll() is None and time.monotonic() < exit_end:  # safety-deadline: wait for released CMD to exit
-                time.sleep(0.002)
-            if not _cmd_exited() and proc.poll() is None:
-                raise AssertionError("CMD did not exit after Hold.release()")
-        finally:
-            hold.release()
-            self.clock.resume()
-        out, err = proc.communicate(timeout=30)
-        return proc.returncode, out, err
-
     def signal_inside_the_wait(self):
         """Popen.wait(timeout) takes an internal lock, and a stop signal that raises inside it leaves the lock held, so the later wait for the group hung for
-        good (about 1 run in 100 under load). The patch triggers SIGTERM deterministically on the first wait poll (inside Lock.acquire if Popen._wait is used,
-        or inside os.waitpid for the non-locking implementation), and marks `$STUB_DIR/deadlocked` if a second acquire blocks on the leaked lock.
-        Returns (CompletedProcess_or_None, deadlocked_bool)."""
-        patch = (
-            "import os, signal, subprocess, threading\n"
-            "fired = [False]\n"
-            "cmd_pid = [None]\n"
-            "deadlocked_path = os.environ['STUB_DIR'] + '/deadlocked'\n"
-            "class Lock:\n"
-            "    def __init__(self): self.inner = threading.Lock()\n"
-            "    def acquire(self, *a, **k):\n"
-            "        if not self.inner.acquire(blocking=False):\n"
-            "            open(deadlocked_path, 'w').write('1')\n"
-            "            return self.inner.acquire(*a, **k)  # genuinely deadlocks on the leaked lock\n"
-            "        if not fired[0]:\n"
-            "            fired[0] = True\n"
-            "            os.kill(os.getpid(), signal.SIGTERM)  # raises out of acquire() while lock is held\n"
-            "        return True\n"
-            "    def release(self): self.inner.release()\n"
-            "    def __enter__(self): self.acquire(); return self\n"
-            "    def __exit__(self, *exc): self.release()\n"
-            "real_exec = subprocess.Popen._execute_child\n"
-            "def start(self, args, *a, **k):\n"
-            "    real_exec(self, args, *a, **k)\n"
-            "    if args[0] == 'sh':\n"
-            "        cmd_pid[0] = self.pid\n"
-            "        open(os.environ['STUB_DIR'] + '/cmdpid', 'w').write(str(self.pid))\n"
-            "        self._waitpid_lock = Lock()\n"
-            "subprocess.Popen._execute_child = start\n"
-            "real_waitpid = os.waitpid\n"
-            "def hook_waitpid(pid, opts):\n"
-            "    res = real_waitpid(pid, opts)\n"
-            "    if cmd_pid[0] and pid == cmd_pid[0] and (opts & os.WNOHANG) and not fired[0]:\n"
-            "        fired[0] = True\n"
-            "        os.kill(os.getpid(), signal.SIGTERM)\n"
-            "    return res\n"
-            "os.waitpid = hook_waitpid\n"
-            "# Python 3.15 waits on a pidfd or kqueue and never takes the lock while CMD lives; turn that off so the lock path is the one under test\n"
-            "subprocess._CAN_USE_PIDFD_OPEN = subprocess._CAN_USE_KQUEUE = False\n"
-        )
-        deadlocked = self.stub / "deadlocked"
-        driver = (
-            "import importlib.machinery, importlib.util, os, signal, sys\n"
-            f"{patch}\n"
-            "loader = importlib.machinery.SourceFileLoader('pac', sys.argv[1])\n"
-            "mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('pac', loader))\n"
-            "loader.exec_module(mod)\n"
-            "sys.exit(mod.main(sys.argv[2:]))\n"
-        )
-        proc = subprocess.Popen(
-            [sys.executable, "-c", driver, str(self.script), "file:///x/one", "--", "sh", "-c", "exec tail -f /dev/null >/dev/null 2>&1"],
-            env=dict(self.env, STUB_MIB="0"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
+        good (about 1 run in 100 under load). The patch makes that certain: the lock sleeps while held, and a timer sends SIGTERM into the sleep. Returns the
+        finished process (the run is cut off after 20 seconds if it hangs)."""
+        patch = ("import subprocess, threading, time\n"
+                 "class Lock:\n"
+                 "    def __init__(self): self.inner = threading.Lock()\n"
+                 "    def acquire(self, *a, **k):\n"
+                 "        got = self.inner.acquire(*a, **k)\n"
+                 "        if got: time.sleep(5)  # held; the signal lands here and raises out of acquire, as it can in Popen._wait\n"
+                 "        return got\n"
+                 "    def release(self): self.inner.release()\n"
+                 "    def __enter__(self): self.acquire(); return self\n"
+                 "    def __exit__(self, *exc): self.release()\n"
+                 "real = subprocess.Popen._execute_child\n"
+                 "def start(self, args, *a, **k):\n"
+                 "    real(self, args, *a, **k)\n"
+                 "    if args[0] == 'sh':\n"
+                 "        open(os.environ['STUB_DIR'] + '/cmdpid', 'w').write(str(self.pid))\n"
+                 "        self._waitpid_lock = Lock()\n"
+                 "        threading.Timer(1, os.kill, (os.getpid(), signal.SIGTERM)).start()\n"
+                 "subprocess.Popen._execute_child = start\n"
+                 "# Python 3.15 waits on a pidfd or kqueue and never takes the lock while CMD lives; turn that off so the lock path is the one under test\n"
+                 "subprocess._CAN_USE_PIDFD_OPEN = subprocess._CAN_USE_KQUEUE = False\n")
         try:
-            end = time.monotonic() + 20
-            while proc.poll() is None and not deadlocked.exists() and time.monotonic() < end:  # safety-deadline: hang guard for signal_inside_the_wait
-                time.sleep(0.01)
-            if deadlocked.exists():
-                proc.kill()
-                proc.communicate(timeout=10)
-                return None, True
-            if proc.poll() is None:
-                proc.kill()
-                proc.communicate(timeout=10)
-                raise AssertionError("signal_inside_the_wait neither exited nor recorded deadlock")
-            out, err = proc.communicate(timeout=10)
-            return subprocess.CompletedProcess(proc.args, proc.returncode, out, err), False
+            return self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", "exec tail -f /dev/null >/dev/null 2>&1"], timeout=20, STUB_MIB="0")
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
             cmdpid = self.stub / "cmdpid"
             if cmdpid.exists():
                 kill(int(cmdpid.read_text()))
@@ -553,8 +441,7 @@ class PriorArtClone(Harness):
 
     def test_a_signal_that_raises_inside_the_wait_for_the_command_cannot_hang_the_run(self):
         """The run must still stop the command, delete the folder and exit 143."""
-        done, deadlocked = self.signal_inside_the_wait()
-        self.assertFalse(deadlocked)
+        done = self.signal_inside_the_wait()
         self.assertEqual(done.returncode, 143)
         self.assertEqual(self.folders(), [])
 
@@ -640,15 +527,15 @@ class PriorArtClone(Harness):
             self.assertIn("idle", (self.stub / "du_ionice").read_text())
 
     def test_the_wait_between_size_reads_grows_with_how_long_a_read_took(self):
-        # CMD runs 2 virtual seconds and each read takes 0.3 s (a stub du): waits of max(0.05, 4 x 0.3) = 1.2 s, so two reads while it runs and one after.
-        code, _out, _err = self.run_for_virtual_seconds(2, PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
+        # CMD runs 2 s and each read takes 0.3 s (a stub du): waits of max(0.05, 4 x 0.3) = 1.2 s, so two reads while it runs and one after.
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "2"], PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
         self.assertEqual(code, 0)
         (rec,) = self.records()
         self.assertLessEqual(rec["walks"], 4)
         self.assertGreaterEqual(rec["walk_seconds"], 0.3 * rec["walks"] * 0.9)
 
     def test_the_log_says_how_many_size_reads_there_were_and_how_long_they_took(self):
-        code, _out, _err = self.run_for_virtual_seconds(0.5)
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "0.5"])
         (rec,) = self.records()
         self.assertEqual(code, 0)
         self.assertGreaterEqual(rec["walks"], 2)
@@ -983,8 +870,8 @@ class RedControls(Harness):
     def test_with_the_wait_that_holds_a_lock_a_signal_inside_it_hangs_the_run(self):
         self.mutant("        done, status = os.waitpid(proc.pid, os.WNOHANG)\n        if done:\n            proc.returncode = os.waitstatus_to_exitcode(status)\n            return proc.returncode\n",
                     "        try:\n            return proc.wait(timeout=seconds)\n        except subprocess.TimeoutExpired:\n            return None\n")
-        _done, deadlocked = self.signal_inside_the_wait()
-        self.assertTrue(deadlocked)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.signal_inside_the_wait()
 
     def test_without_the_closing_flag_a_second_signal_skips_the_delete(self):
         self.mutant("        if not closing:\n            closing.append(True)  # the one signal that raises; a second one, wherever it lands (even as the group is being stopped), does nothing\n            raise Interrupted(128 + signum)",
@@ -1046,7 +933,7 @@ class RedControls(Harness):
 
     def test_without_the_backoff_the_size_is_read_far_more_often(self):
         self.mutant("self.interval = max(self.floor, 4 * took)", "self.interval = self.floor")
-        code, _out, _err = self.run_for_virtual_seconds(4, PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
+        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "4"], PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
         self.assertEqual(code, 0)
         self.assertGreaterEqual(self.records()[0]["walks"], 5)
 

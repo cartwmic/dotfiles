@@ -343,13 +343,7 @@ def run_script(script, *args, input=None, env=None, cwd=None, argv0=None, isolat
     `env` is the whole environment the script sees (default: this process's own). `input` is text. Returns a CompletedProcess with text stdout and stderr.
     A Python program the script starts with subprocess.run is run in this process too (see `_children`).
     """
-    clock_dir = (os.environ if env is None else env).get("FAKE_CLOCK_DIR")
-    if clock_dir and not isolated:
-        import fake_clock
-        with fake_clock.inproc_clock(clock_dir):
-            status, out, err = _execute(script, args, (input or "").encode("utf-8"), env, cwd, argv0, isolated=isolated, bytecode=bytecode)
-    else:
-        status, out, err = _execute(script, args, (input or "").encode("utf-8"), env, cwd, argv0, isolated=isolated, bytecode=bytecode)
+    status, out, err = _execute(script, args, (input or "").encode("utf-8"), env, cwd, argv0, isolated=isolated, bytecode=bytecode)
     return subprocess.CompletedProcess([sys.executable, *(["-I"] if isolated else []), *([] if bytecode else ["-B"]), str(Path(script).resolve()), *map(str, args)], status,
                                        out.decode("utf-8", "replace"), err.decode("utf-8", "replace"))
 
@@ -505,8 +499,6 @@ def run(script, *args, input=None, env=None, cwd=None, command=None, timeout=Non
     `bytecode=False` runs `python -B` in both forms: nothing the script imports writes a .pyc.
     """
     script = str(script)
-    if isolated and (os.environ if env is None else env).get("FAKE_CLOCK_DIR"):
-        raise ValueError("inproc.run(..., isolated=True) uses python3 -I which ignores PYTHONPATH and FakeClock(python=True); pass isolated=False or use clock.real_time(...)")
     key = command or script
     argv = [sys.executable, *(["-I"] if isolated else []), *([] if bytecode else ["-B"]), script, *map(str, args)]
     if key not in _STARTED:

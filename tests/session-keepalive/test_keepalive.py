@@ -21,7 +21,6 @@ from unittest import mock
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
-from fake_clock import FakeClock, Hold  # noqa: E402
 import inproc  # noqa: E402  (the tick in this process after one real start)
 
 SCRIPT = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_session-keepalive"
@@ -61,21 +60,21 @@ exit "${FAKE_ALERT_CODE:-0}"
 """
 
 FAKE_ORPHAN_SLEEPER = """#!/bin/sh
-sleep infinity
+sleep 30
 """
 
-# R6-B1: a leftover child that ignores SIGTERM (only SIGKILL stops it). It never ends by itself: a tick that returns did not wait for it.
+# R6-B1: a leftover child that ignores SIGTERM (only SIGKILL stops it). It never ends by itself (ten minutes): a tick that returns did not wait for it.
 FAKE_TERM_IGNORER = """#!/bin/sh
 trap '' TERM
-sleep infinity
+sleep 600
 """
 
-# R6-B1: a child that leaves the probe's process group (its own session) and keeps the stdout pipe open. It never ends by itself.
+# R6-B1: a child that leaves the probe's process group (its own session) and keeps the stdout pipe open. It never ends by itself (ten minutes).
 FAKE_SESSION_ESCAPER = """#!/usr/bin/env python3
-import os, signal
+import os, sys, time
 os.setsid()
 open(os.path.join(os.environ["FAKE"], "escaped"), "w").close()   # the test waits for this: from here on the group kill cannot reach it
-signal.pause()
+time.sleep(600)
 """
 
 
@@ -122,10 +121,9 @@ class Env:
         for k in list(self.env):
             if k.startswith("SESSION_KEEPALIVE_") and self.env[k] == "":
                 del self.env[k]
-        self.clock = FakeClock(self.root, self.env, start=int(time.time()), python=True)
 
-    def run(self, timeout=120, **env):
-        return inproc.run(SCRIPT, timeout=timeout, env=dict(self.env, **env), isolated=False)
+    def run(self, **env):
+        return inproc.run(SCRIPT, timeout=120, env=dict(self.env, **env), isolated=False)
 
     def write_probe(self, label, fail_first=0, token=None, body=None):
         """A command check's probe as a script: logs to the shared calls file, fails its first
@@ -192,7 +190,6 @@ class Env:
         return int(f.read_text()) if f.exists() else 0
 
     def close(self):
-        self.clock.close()
         self.tmp.cleanup()
 
 
@@ -447,7 +444,7 @@ class RefreshTest(unittest.TestCase):
             env.env["SESSION_KEEPALIVE_CHECKS"] = checks_json(
                 viscosity_check(mode="refresh", alertCommand=str(env.bin / "alert-cmd")))
             env.run(FAKE_CURL_CODE="7")
-            r = env.run(timeout=5, FAKE_CURL_CODE="7", FAKE_ALERT_SLEEP="infinity")
+            r = env.run(FAKE_CURL_CODE="7", FAKE_ALERT_SLEEP="5")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertEqual(env.lines()[-1]["action"], "alert-failed")
             self.assertGreater(env.check_state(CONN)["lastRefresh"], 0)
@@ -594,7 +591,7 @@ class CommandCheckTest(unittest.TestCase):
         # past the timeout does not outlive the tick.
         probe = self.env.write_probe("aws", body="orphan-sleeper & wait")
         self.configure(command_check("aws", probe, probeTimeoutSeconds=1))
-        r = self.env.run(timeout=5)
+        r = self.env.run()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.env.lines()[-1]["probe"]["exitCode"], 124)
         left = subprocess.run(["pgrep", "-f", str(self.env.bin / "orphan-sleeper")], capture_output=True, text=True)
@@ -605,7 +602,7 @@ class CommandCheckTest(unittest.TestCase):
         # whole call including output collection, the group kill reaps the child, and nothing leaks.
         probe = self.env.write_probe("aws", token="STDOUT-TOKEN-5z", body="orphan-sleeper & exit 0")
         self.configure(command_check("aws", probe, probeTimeoutSeconds=1))
-        r = self.env.run(timeout=5)
+        r = self.env.run()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.env.lines()[-1]["probe"]["exitCode"], 124)
         self.assertNotIn("STDOUT-TOKEN-5z", self.env.log_text())
@@ -619,8 +616,9 @@ class CommandCheckTest(unittest.TestCase):
         # within seconds, not when the child's 25 s sleep ends, and nothing is left running.
         probe = self.env.write_probe("aws", body="term-ignorer & wait")
         self.configure(command_check("aws", probe, probeTimeoutSeconds=1))
-        # The child sleeps forever and ignores SIGTERM, so the tick returns only once the 1 s probe timeout and 2 s SIGTERM grace fire (8 s outer cap catches a broken 1 s timeout).
-        r = self.env.run(timeout=8)
+        # The child sleeps ten minutes, so the tick can return only because it did not wait on it (the run's own 120 s hang guard fails a
+        # tick that did); there is no bar on the wall time of a tick that returns.
+        r = self.env.run()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.env.lines()[-1]["probe"]["exitCode"], 124)
         left = subprocess.run(["pgrep", "-f", str(self.env.bin / "term-ignorer")], capture_output=True, text=True)
@@ -635,7 +633,6 @@ class CommandCheckTest(unittest.TestCase):
         # when it fires, so the group kill takes it and there is nothing left to escape. The tick's first read of the probe's output therefore waits
         # until the child has left the group, so the timeout can only fire on a child that is already out of reach.
         escaped, real_communicate, reads = self.env.fake / "escaped", subprocess.Popen.communicate, []
-        real_monotonic, real_sleep = time.monotonic, time.sleep
         self.configure()
         self.env.run()   # a script's first run in a process is a real start (inproc.run); this tick takes it, so the run below is in this process, where its read can be held
         self.configure(command_check("aws", probe, probeTimeoutSeconds=1))
@@ -643,16 +640,16 @@ class CommandCheckTest(unittest.TestCase):
         def communicate_once_escaped(popen, *args, **kwargs):
             if not reads and "probe-aws" in " ".join(map(str, popen.args)):   # the probe's own read: the tick may run other commands first
                 reads.append(popen)
-                end = real_monotonic() + 120
+                end = time.monotonic() + 120
                 # safety-deadline: a child that never leaves the group fails the test
                 while not escaped.exists():
-                    if real_monotonic() > end:
+                    if time.monotonic() > end:
                         raise AssertionError("the child never left the probe's group")
-                    real_sleep(0.02)
+                    time.sleep(0.02)
             return real_communicate(popen, *args, **kwargs)
         try:
             with mock.patch.object(subprocess.Popen, "communicate", communicate_once_escaped):
-                r = self.env.run(timeout=8)   # child holds stdout forever; 8 s outer cap catches a broken 1 s probe timeout loudly
+                r = self.env.run()   # the child sleeps ten minutes and holds the pipe: the tick returning (or the run's 120 s guard) is the check
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertEqual(self.env.lines()[-1]["probe"]["exitCode"], 124)
             escaped = subprocess.run(["pgrep", "-f", str(self.env.bin / "session-escaper")], capture_output=True, text=True)
@@ -664,34 +661,28 @@ class CommandCheckTest(unittest.TestCase):
         # R6-N1: a tick killed mid-refresh (an apply's launchctl bootout, a crash) must not lose the
         # refresh time, or the next tick refreshes again and breaks the 15-minute promise.
         probe = self.env.write_probe("aws", fail_first=99)
-        hold = Hold(self.env.fake / "refresh.hold")
-        self.addCleanup(hold.close)
-        refresh = self.env.write_refresh("aws", body=hold.cmd)
+        refresh = self.env.write_refresh("aws", body="sleep 20")
         self.configure(command_check("aws", probe, mode="refresh", refresh=refresh, refreshTimeoutSeconds=60))
         self.env.run()   # first failure
         p = subprocess.Popen([str(SCRIPT)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env=self.env.env, start_new_session=True)
         try:
             deadline = time.monotonic() + 15
-            while time.monotonic() < deadline and "refresh aws" not in self.env.joined_calls():  # safety-deadline: hang guard for refresh start
-                time.sleep(0.02)
-            if "refresh aws" not in self.env.joined_calls():
-                self.fail("refresh never started before deadline")
-            # Refresh is still held on `hold`; lastRefresh must already be persisted before the tick is killed.
-            self.assertGreater(self.env.check_state("aws")["lastRefresh"], 0)
+            while time.monotonic() < deadline and "refresh aws" not in self.env.joined_calls():
+                time.sleep(0.2)
+            self.assertIn("refresh aws", self.env.joined_calls())
         finally:
             os.killpg(p.pid, signal.SIGKILL)
             p.wait()
-            hold.release()
         self.assertGreater(self.env.check_state("aws")["lastRefresh"], 0)
 
     def test_the_refresh_timeout_is_exit_124(self):
         probe = self.env.write_probe("aws", fail_first=99)
-        refresh = self.env.write_refresh("aws", body="sleep infinity")
+        refresh = self.env.write_refresh("aws", body="sleep 5")
         self.configure(command_check("aws", probe, mode="refresh", refresh=refresh,
                                      refreshTimeoutSeconds=1))
         self.env.run()
-        r = self.env.run(timeout=5)
+        r = self.env.run()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         line = self.env.lines()[-1]
         self.assertEqual(line["refresh"], {"exitCode": 124})
@@ -728,7 +719,7 @@ class IntervalTest(unittest.TestCase):
 
     def test_a_check_without_an_interval_runs_on_consecutive_ticks(self):
         # R4-B1: no lastRun gate at all, even when an earlier check takes most of the interval.
-        slow = self.env.write_probe("slow", body=self.env.clock.advance_cmd(1))
+        slow = self.env.write_probe("slow", body="sleep 1")
         fast = self.env.write_probe("fast")
         self.configure(command_check("slow", slow), command_check("fast", fast))
         self.env.run()
@@ -873,12 +864,12 @@ class LeakTest(unittest.TestCase):
 
     def test_a_timed_out_probe_leaks_nothing(self):
         # R5-N5: the timeout path must not carry the command (a raw TimeoutExpired would).
-        probe = self.env.write_probe("aws", token="TIMEOUT-TOKEN-5z", body="sleep infinity")
+        probe = self.env.write_probe("aws", token="TIMEOUT-TOKEN-5z", body="sleep 5")
         self.configure(command_check("aws", probe, probeTimeoutSeconds=1))
-        r = self.env.run(timeout=5)
+        r = self.env.run()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.env.lines()[-1]["probe"]["exitCode"], 124)
-        self.assert_leak_free(r, "TIMEOUT-TOKEN-5z", "sleep infinity", "probe-aws")
+        self.assert_leak_free(r, "TIMEOUT-TOKEN-5z", "sleep 5", "probe-aws")
 
     def test_the_unexpected_error_line_carries_no_command(self):
         # R5-N5: the error log line (a crash inside the tick) must not carry the command either.

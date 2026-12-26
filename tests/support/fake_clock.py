@@ -1,15 +1,11 @@
-"""One shared controlled clock for tests whose programs call shell `sleep`/`date +%s` or Python `time.sleep`/`time.monotonic`/`time.time`/`time.perf_counter`.
+"""One shared controlled clock for tests whose programs call shell `sleep` and `date +%s`.
 
 Install a `FakeClock` in a test's `setUp` to put `sleep` and `date` shims first on `PATH`
-(and optionally `sitecustomize.py` first on `PYTHONPATH` + `FAKE_CLOCK_DIR` for Python
-subprocesses and `inproc.run_script`) without changing any installed product script:
+without changing any installed product script:
 
-- Auto-advancing (default): `sleep N` / `time.sleep(N)` records `N`, appends the millisecond
-  delta atomically (`O_APPEND`) to `deltas`, and returns immediately. Shell `date +%s` reads
-  `(start_ms + sum(deltas)) // 1000`. Python `time.monotonic()`, `time.time()`,
-  `time.perf_counter()`, and their `*_ns` counterparts add `sum(deltas)` to the real clock
-  so Python deadline loops finish immediately while kernel blocking timeouts (such as
-  `Popen.communicate(timeout=1)` on a hung `sleep infinity` child) still expire normally.
+- Auto-advancing (default): `sleep N` records `N`, appends the millisecond delta atomically
+  (`O_APPEND`) to `deltas`, and returns immediately. Shell `date +%s` reads
+  `(start_ms + sum(deltas)) // 1000`.
 - Paused / stepped (`stepped=True` or `clock.pause()`): sleeps block on a per-generation tick
   FIFO until `clock.step()` or `clock.resume()`. Each `pause()` creates a fresh FIFO, and
   `resume()` unlinks and closes the old FIFO so every waiting sleeper wakes immediately with
@@ -17,32 +13,14 @@ subprocesses and `inproc.run_script`) without changing any installed product scr
 - Lock-free clock state: appending to `deltas` needs no lock directory, so concurrent
   processes cannot lose steps, move backwards, or leave a stale lock behind if killed with
   `SIGKILL`.
-- One-line real-time opt-out: `with clock.real_time(env, "reason"):` temporarily strips the
-  clock shims and `FAKE_CLOCK_DIR` from `env` for a test that genuinely needs real time.
 
 Test-owned jobs that need to stay alive until released should block on a `Hold` FIFO
 (`read _ < <fifo>`) instead of polling with `sleep`.
 """
-import contextlib
 import os
 import shutil
-import sys
-import threading
 import time
 from pathlib import Path
-
-_SUPPORT_DIR = str(Path(__file__).resolve().parent)
-
-_REAL_TIME_FNS = (
-    time.sleep,
-    time.monotonic,
-    time.monotonic_ns,
-    time.time,
-    time.time_ns,
-    time.perf_counter,
-    time.perf_counter_ns,
-)
-_ACTIVE_CLOCK_DIR = None
 
 _SLEEP_SHIM = r'''#!/bin/sh
 CLOCK_DIR={clock_dir}
@@ -109,36 +87,9 @@ else
 fi
 '''
 
-_PY_SITECUSTOMIZE = '''import os as _os
-import sys as _sys
-
-if _os.environ.get("FAKE_CLOCK_DIR"):
-    _support = {support_dir!r}
-    _added = _support not in _sys.path
-    if _added:
-        _sys.path.insert(0, _support)
-    try:
-        import fake_clock as _fc
-        _fc._activate_from_env()
-    finally:
-        if _added:
-            try:
-                _sys.path.remove(_support)
-            except ValueError:
-                pass
-'''
-
 
 def _sh_quote(text):
     return "'" + str(text).replace("'", "'\"'\"'") + "'"
-
-
-def _append_line(path, line):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-    try:
-        os.write(fd, (line + "\n").encode("ascii"))
-    finally:
-        os.close(fd)
 
 
 def _read_offset_ms(deltas_path):
@@ -153,100 +104,6 @@ def _read_offset_ms(deltas_path):
         except ValueError:
             pass
     return total
-
-
-def _apply_python_clock(clock_dir, thread_id=None):
-    """Patch Python's `time` clock/sleep functions against `clock_dir` using the raw unpatched originals."""
-    cdir = Path(clock_dir)
-    deltas = cdir / "deltas"
-    sleeps = cdir / "sleeps"
-    paused = cdir / "paused"
-    orig_sleep, orig_mono, orig_mono_ns, orig_time, orig_time_ns, orig_perf, orig_perf_ns = _REAL_TIME_FNS
-
-    def _on_thread():
-        return thread_id is None or threading.get_ident() == thread_id
-
-    def _fake_sleep(secs):
-        if not _on_thread():
-            return orig_sleep(secs)
-        # Keep stdlib subprocess.Popen._wait(timeout=N) on real sleep so Python 3.14's polling
-        # fallback neither busy-spins nor pollutes the virtual clock.
-        try:
-            if sys._getframe(1).f_globals.get("__name__") == "subprocess":
-                return orig_sleep(secs)
-        except ValueError:
-            pass
-        val = float(secs)
-        ms = max(1, int(round(val * 1000))) if val > 0 else 0
-        _append_line(sleeps, str(secs))
-        if ms > 0:
-            try:
-                tf = paused.read_text(encoding="ascii").strip()
-            except OSError:
-                tf = ""
-            if tf:
-                try:
-                    with open(cdir / tf, "r", encoding="ascii") as fh:
-                        fh.readline()
-                except OSError:
-                    pass
-            _append_line(deltas, str(ms))
-
-    time.sleep = _fake_sleep
-    time.monotonic = lambda: orig_mono() + (_read_offset_ms(deltas) / 1000.0 if _on_thread() else 0.0)
-    time.monotonic_ns = lambda: orig_mono_ns() + (_read_offset_ms(deltas) * 1_000_000 if _on_thread() else 0)
-    time.time = lambda: orig_time() + (_read_offset_ms(deltas) / 1000.0 if _on_thread() else 0.0)
-    time.time_ns = lambda: orig_time_ns() + (_read_offset_ms(deltas) * 1_000_000 if _on_thread() else 0)
-    time.perf_counter = lambda: orig_perf() + (_read_offset_ms(deltas) / 1000.0 if _on_thread() else 0.0)
-    time.perf_counter_ns = lambda: orig_perf_ns() + (_read_offset_ms(deltas) * 1_000_000 if _on_thread() else 0)
-
-
-def _activate_from_env():
-    """Called by generated `sitecustomize.py` inside child Python processes."""
-    global _ACTIVE_CLOCK_DIR
-    clock_dir = os.environ.get("FAKE_CLOCK_DIR")
-    if not clock_dir:
-        return
-    resolved = str(Path(clock_dir).resolve())
-    if _ACTIVE_CLOCK_DIR == resolved:
-        return
-    _apply_python_clock(resolved, thread_id=threading.get_ident())
-    _ACTIVE_CLOCK_DIR = resolved
-
-
-@contextlib.contextmanager
-def inproc_clock(clock_dir):
-    """Patch Python `time.*` in-process for `inproc.run_script`, safely handling nested calls."""
-    global _ACTIVE_CLOCK_DIR
-    resolved = str(Path(clock_dir).resolve())
-    if _ACTIVE_CLOCK_DIR == resolved:
-        yield
-        return
-    prev_dir = _ACTIVE_CLOCK_DIR
-    saved = (
-        time.sleep,
-        time.monotonic,
-        time.monotonic_ns,
-        time.time,
-        time.time_ns,
-        time.perf_counter,
-        time.perf_counter_ns,
-    )
-    _apply_python_clock(resolved, thread_id=threading.get_ident())
-    _ACTIVE_CLOCK_DIR = resolved
-    try:
-        yield
-    finally:
-        (
-            time.sleep,
-            time.monotonic,
-            time.monotonic_ns,
-            time.time,
-            time.time_ns,
-            time.perf_counter,
-            time.perf_counter_ns,
-        ) = saved
-        _ACTIVE_CLOCK_DIR = prev_dir
 
 
 class Hold:
@@ -276,13 +133,12 @@ class Hold:
 
 
 class FakeClock:
-    """Shared virtual clock (`sleep` + `date +%s` on PATH, optional Python `sitecustomize.py` on PYTHONPATH)."""
+    """Shared PATH-based virtual clock (`sleep` + `date +%s`) for subprocess tests."""
 
-    def __init__(self, root, env=None, *, start=1_000_000, stepped=False, python=False, name="clock"):
+    def __init__(self, root, env=None, *, start=1_000_000, stepped=False, name="clock"):
         self.root = Path(root)
         self.bin_dir = self.root / f"{name}bin"
         self.state_dir = self.root / f"{name}state"
-        self.py_dir = self.root / f"{name}py"
         self.bin_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.start_ms_file = self.state_dir / "start_ms"
@@ -308,39 +164,6 @@ class FakeClock:
             (self.bin_dir / prog).chmod(0o755)
         if env is not None:
             env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '')}"
-        if python:
-            self.install_python(env)
-
-    def install_python(self, env=None):
-        """Intercept Python `time.sleep`/`time.monotonic`/`time.time`/`time.perf_counter` in subprocesses and `inproc.run_script`."""
-        self.py_dir.mkdir(parents=True, exist_ok=True)
-        (self.py_dir / "sitecustomize.py").write_text(_PY_SITECUSTOMIZE.format(support_dir=_SUPPORT_DIR))
-        if env is not None:
-            prev = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = f"{self.py_dir}:{prev}" if prev else str(self.py_dir)
-            env["FAKE_CLOCK_DIR"] = str(self.state_dir)
-
-    @contextlib.contextmanager
-    def real_time(self, env, reason):
-        """One-line opt-out for a test that genuinely needs real wall-clock time."""
-        if not reason or not str(reason).strip():
-            raise ValueError("real_time() requires a non-empty reason")
-        saved = {k: env.get(k) for k in ("PATH", "PYTHONPATH", "FAKE_CLOCK_DIR")}
-        try:
-            env["PATH"] = ":".join(p for p in env.get("PATH", "").split(":") if p and p != str(self.bin_dir))
-            pyp = ":".join(p for p in env.get("PYTHONPATH", "").split(":") if p and p != str(self.py_dir))
-            if pyp:
-                env["PYTHONPATH"] = pyp
-            else:
-                env.pop("PYTHONPATH", None)
-            env.pop("FAKE_CLOCK_DIR", None)
-            yield
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    env.pop(k, None)
-                else:
-                    env[k] = v
 
     def close(self):
         self.resume()
@@ -351,11 +174,6 @@ class FakeClock:
 
     def now(self):
         return self.now_ms() // 1000
-
-    def advance_cmd(self, seconds):
-        """Shell snippet that advances this virtual clock by `seconds` without calling `sleep`."""
-        ms = max(1, int(round(float(seconds) * 1000))) if float(seconds) > 0 else 0
-        return f"printf '%s\\n' {ms} >> {_sh_quote(self.deltas_file)}"
 
     def sleeps(self):
         try:
