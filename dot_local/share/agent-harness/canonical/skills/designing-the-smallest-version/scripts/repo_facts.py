@@ -31,17 +31,21 @@ Log: each run appends one JSON line (runlog.py: script, action `repo-facts`, exi
 refused with its reason, or failed with its error). A run with --out also logs `out` and `force` (asked for). Only an ok run with --out logs `replaced`, true when --force
 overwrote a file.
 """
+import os
+import sys
+
+if __name__ == '__main__' and (dispatcher := os.environ.pop('REPO_FACTS_DISPATCHER', '')):
+    os.execv(dispatcher, [dispatcher, 'repo-facts', sys.executable, '-IB', __file__, '--', *sys.argv[1:]])
+
 import argparse
 import collections
 import dataclasses
 import datetime
 import itertools
 import json
-import os
 import posixpath
 import re
 import subprocess
-import sys
 import tarfile
 from pathlib import Path
 import tempfile

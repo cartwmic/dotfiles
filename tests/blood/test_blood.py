@@ -728,6 +728,17 @@ printf "LN=%s\\n" "$ln_out"
         self.assertEqual(r_run.returncode, 0, r_run.stderr)
         self.assertEqual(r_run.stdout.strip(), "PREBUILT-DM-RUN")
 
+        record = self.tmp / "state/blood/installed.json"
+        record.unlink()
+        record.mkdir()
+        failed = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)],
+                                env=base_env, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("installed.json", failed.stderr)
+        self.assertFalse((self.home / ".local/share/blood/bin/.native/.decision-measures.stamp").exists())
+        record.rmdir()
+        subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, check=True, timeout=60)
+
         # 2. Failed pin refresh for unchanged sources drops existing wrapped binary so Python runs (3-astra-3),
         # while already-current lead-next is reused without re-downloading (4-opus-2).
         pins.write_text(

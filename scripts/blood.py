@@ -317,10 +317,11 @@ def _install_binary(
     try:
         shutil.copy2(staged_path, dest_tmp)
         dest_tmp.chmod(0o755)
+        if is_wrapped:
+            _unlink_stamp(dest_dir, name)
         os.replace(dest_tmp, dest_dir / name)
     finally:
         dest_tmp.unlink(missing_ok=True)
-    _write_stamp(dest_dir, name, src_hash)
 
     # Remove legacy bin/<name> copy once a wrapped binary moves into bin/.native/<name>.
     if prev_dir != dest_dir:
@@ -337,6 +338,7 @@ def _install_binary(
         **extra_meta,
     }
     save_installed(installed_path, installed)
+    _write_stamp(dest_dir, name, src_hash)
 
 
 def blood_version(blood_bin: str) -> str:
@@ -509,7 +511,7 @@ def _apply_prebuilt(
             )
             if dl.returncode != 0:
                 err_line = (dl.stderr or dl.stdout).strip().splitlines()
-                err_msg = err_line[-1] if err_line else f"ci-install-tool exit {dl.returncode}"
+                err_msg = " ".join(err_line) if err_line else f"ci-install-tool exit {dl.returncode}"
                 if dl.returncode == os.EX_NOPERM:
                     refusal = err_msg
                 log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-failed", start_ms, apply_id=apply_id, package=name, platform=plat, error=err_msg)
@@ -587,7 +589,8 @@ def _apply_prebuilt(
 
     if work_report and skipped:
         if refusal:
-            print(f"[blood] STOP: repo-facts could not install or run ({refusal}). Later setup steps did not run. Report this failure. Do not bypass protection.", file=sys.stderr)
+            print(f"[blood] repo-facts: {refusal}", file=sys.stderr)
+            print("[blood] STOP: Report this failure. Do not bypass protection. Later setup steps did not run.", file=sys.stderr)
             return 1
         print(f"[blood] repo-facts download unavailable ({overall}). Using Python. This step retries only when its inputs change.", file=sys.stderr)
         return 0

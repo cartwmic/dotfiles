@@ -96,7 +96,8 @@ esac
 
 stage_file() {
   if ! reason=$("$@" 2>&1); then
-    echo "ci-install-tool: $1 failed staging $file in $bin: $reason" >&2
+    echo "ci-install-tool: $1 failed: $reason" >&2
+    echo "staging $file in $bin" >&2
     exit 77
   fi
 }

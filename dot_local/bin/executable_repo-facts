@@ -11,4 +11,4 @@ if ! python3 -IB -c 'import tomllib' 2>/dev/null; then
     done
     exec python3 -IB "$original" "$@"
 fi
-exec "${BLOOD_EXEC:-$HOME/.local/bin/blood-exec}" repo-facts python3 -IB "$original" -- "$@"
+REPO_FACTS_DISPATCHER="${BLOOD_EXEC:-$HOME/.local/bin/blood-exec}" exec python3 -IB "$original" "$@"
