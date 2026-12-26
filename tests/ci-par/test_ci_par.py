@@ -965,6 +965,58 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self.assertNotIn("incomplete events", out_sub)
         self.assertEqual(out_sub.count(f"FAIL {self.mod.TEXT_GATE_DIR}:part-1-of-{self.mod.TEXT_GATE_PARTS}"), 1, out_sub)
 
+    def test_only_spare_workers_get_extra_parts_after_expansion(self):
+        suites = ["tests/git-credential", "tests/distilling-requirements", "tests/words-check", "tests/pr-open"]
+        for directory in [*suites, self.mod.TEXT_GATE_DIR]:
+            self._write_suite(directory, "test_pair.py", """\
+                import unittest
+                class Pair(unittest.TestCase):
+                    def test_one(self): pass
+                    def test_two(self): pass
+            """)
+        for groups, workers, extra in [
+            ([suites[2], self.mod.TEXT_GATE_DIR], 3, 0),
+            ([suites[3], self.mod.SHARD_DIR], 4, 0),
+            (["--split", "2", "sp_split", suites[0]], 3, 0),
+            (suites, 5, 1),
+            (suites, 8, 4),
+        ]:
+            with self.subTest(groups=groups, workers=workers):
+                rc, out = self._run_ci_par(groups, {"CI_PAR_JOBS": str(workers), "LEG_TAG": "focus"})
+                self.assertEqual(rc, 0, out)
+                focused = [d for d in groups if d in suites]
+                for d in focused:
+                    self.assertIn(f"  {d}: 2 ran, 0 skipped", out)
+                self.assertEqual(sum(f"ids run {d}:part-1-of-2:" in out for d in focused), extra, out)
+
+    def test_parallel_cases_import_private_state_in_each_worker(self):
+        directory = "tests/distilling-requirements"
+        self._write_suite(directory, "test_state.py", """\
+            import os, unittest
+            imported_by = os.getpid()
+            class State(unittest.TestCase):
+                def record(self):
+                    self.assertEqual(imported_by, os.getpid())
+                    with open(os.environ["MARKS"], "a") as f:
+                        print(self.id(), imported_by, file=f)
+                def test_first(self):
+                    self.record()
+                def test_second(self):
+                    self.record()
+        """)
+        rc, out = self._run_ci_par([directory], {"CI_PAR_JOBS": "2"})
+        self.assertEqual(rc, 0, out)
+        rows = [line.split() for line in self.marks.read_text().splitlines()]
+        self.assertCountEqual([name for name, _ in rows], ["test_state.State.test_first", "test_state.State.test_second"])
+        self.assertEqual(len({pid for _, pid in rows}), 2)
+
+        self.marks.unlink()
+        rc, out = self._run_ci_par([directory], {"CI_PAR_JOBS": "1"})
+        self.assertEqual(rc, 0, out)
+        serial = [line.split() for line in self.marks.read_text().splitlines()]
+        self.assertCountEqual([name for name, _ in serial], [name for name, _ in rows])
+        self.assertEqual(len({pid for _, pid in serial}), 1)
+
     def test_unsharded_land_workflow_splits_into_sixteen_parts_without_dropping_any_id(self):
         methods = "".join(
             f"    def test_{i:02d}(self):\n"

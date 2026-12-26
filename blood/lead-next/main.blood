@@ -156,10 +156,6 @@ pub fn net_new_from_sql(json_text: str, since_by_driver: Map<str, i64>, fallback
 pub fn format_table(r: PickReport) -> str {
     let out = "${r.summary}\nLast allowance scan: ${r.reading_utc ?? "none"}\n\nModels:\n"
     for m in r.models { out.push("  ${m.name} (${m.model}): ${if m.eligible { "ready" } else { "wait" }} — ${m.reason}\n") }
-    if !r.skipped.is_empty() {
-        out.push("\nSkipped:\n")
-        for sk in r.skipped { out.push("  ${sk.key}: ${sk.reason}\n") }
-    }
     out.push("\nWaiting (${r.waiting.len()} ready, ${r.owner_wait_count} waiting on owner")
     if !r.owner_waits.is_empty() {
         out.push(": ")
@@ -190,24 +186,28 @@ priv fn append_log(path: str, row: LogRow) needs { std.sys.Fs } {
     } catch { NotFound { .. } => false, std.sys.IoError { .. } => false }
 }
 
-priv fn build_rotation(seats: SeatModelsFile, defaults: Vec<RotationEntry>) -> Vec<RotationEntry> {
-    if seats.lead_rotation is .Some(rot) && !rot.is_empty() { return rot.clone() }
-    // Keep the lead first. An Opus reviewer can cover hard builds even
-    // when the lead shares its allowance or another plan also has Opus.
+priv fn allowed_model(r: RotationEntry, player: bool) -> bool {
+    player || r.instance_id != "claudeAgent" || r.model.starts_with("claude-opus-")
+}
+
+priv fn build_rotation(seats: SeatModelsFile, defaults: Vec<RotationEntry>, player: bool) -> Vec<RotationEntry> {
+    if seats.lead_rotation is .Some(rot) && !rot.is_empty() {
+        let allowed: Vec<RotationEntry> = []
+        for r in rot { if allowed_model(r, player) { allowed.push(r.clone()) } }
+        return allowed
+    }
+    // Prefer the lead when multiple seats share an allowance.
     let fb: Vec<RotationEntry> = []
     let seen: Set<str> = Set.new()
-    let hard: Set<str> = Set.new()
     let candidates: Vec<RotationEntry> = []
     if seats.lead is .Some(l) { candidates.push(l.clone()) }
     if seats.reviewers is .Some(revs) { for r in revs { candidates.push(r.clone()) } }
     for r in candidates {
+        if !allowed_model(r, player) { continue }
         let key = budget_id(r.instance_id, allowance_scope(r.instance_id, r.model))
-        let opus = r.model.contains("opus")
-        if seen.contains(key) && (!opus || hard.contains(key)) { continue }
+        if seen.contains(key) { continue }
         let _ = seen.insert(key.clone())
-        if opus { let _ = hard.insert(key.clone()) }
-        let tags: Vec<str> = if opus { [HARD_BUILD_LABEL] } else { [] }
-        fb.push(RotationEntry { name: if r.name.is_empty() { "lead" } else { r.name.clone() }, label: r.label.clone(), instance_id: r.instance_id.clone(), model: r.model.clone(), tags })
+        fb.push(RotationEntry { name: if r.name.is_empty() { "lead" } else { r.name.clone() }, label: r.label.clone(), instance_id: r.instance_id.clone(), model: r.model.clone() })
     }
     for r in defaults {
         if r.instance_id != "antigravity" { continue }
@@ -228,7 +228,7 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
     let seats = try { std.json.decode<SeatModelsFile>(seat_text)? } catch { e => fail RunError { detail: "seat-models JSON: ${e.format()}" } }
     let defaults_text = read_opt(std.path.join(home, ".local/share/agent-harness/seats/lead-defaults.json")) ?? "[]"
     let defaults = try { std.json.decode<Vec<RotationEntry>>(defaults_text)? } catch { e => fail RunError { detail: "lead defaults: ${e.format()}" } }
-    let rotation = build_rotation(seats, defaults)
+    let rotation = build_rotation(seats, defaults, env_or("LEAD_NEXT_JOB_KIND", "lead") == "player")
     if rotation.is_empty() { fail RunError { detail: "no lead_rotation or lead entries in $seat_path" } }
 
     let plane_json = run_cmd(env_or("LEAD_NEXT_PLANE_BIN", std.path.join(home, ".local/bin/plane-item")), ["list", cli.project.clone(), "--state", cli.state.clone(), "--json"], false)?
@@ -324,7 +324,6 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             let outcome = if rep.pick.is_some() { "picked" } else if rep.waiting.is_empty() { "empty" } else { "wait" }
             let reasons: Option<Vec<str>> = if outcome == "wait" {
                 let rs: Vec<str> = []
-                for sk in rep.skipped { rs.push("${sk.key}: ${sk.reason}") }
                 for m in rep.models { rs.push("${m.name}: ${m.reason}") }
                 .Some(rs)
             } else { .None }

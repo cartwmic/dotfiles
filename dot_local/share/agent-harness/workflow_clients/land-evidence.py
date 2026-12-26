@@ -47,6 +47,18 @@ def project_id(db, checkout):
     return matches[0]
 
 
+def is_open_thread(db, thread_id):
+    bare = thread_id.removeprefix("mcp:")
+    if not bare:
+        return False
+    return db.execute("""
+      SELECT 1 FROM orchestration_v2_projection_threads
+      WHERE thread_id IN (?, ?)
+        AND archived_at IS NULL AND deleted_at IS NULL
+        AND (NOT json_valid(payload_json) OR json_extract(payload_json, '$.settledAt') IS NULL)
+      LIMIT 1""", (bare, f"mcp:{bare}")).fetchone() is not None
+
+
 def evidence(db, kind, args):
     if kind == "main":
         return main_thread_id()
@@ -55,7 +67,11 @@ def evidence(db, kind, args):
         row = db.execute("""
           SELECT json_extract(input_json, '$.notifyThreadId') FROM workflow_runs
           WHERE workflow='review' AND run_id=?""", (run,)).fetchone()
-        return row[0] if row and row[0] else ""
+        tid = row[0] if row and isinstance(row[0], str) else ""
+        return tid if tid and is_open_thread(db, tid) else ""
+    if kind == "open-thread":
+        tid, = args
+        return tid if isinstance(tid, str) and tid and is_open_thread(db, tid) else ""
     if kind == "project":
         checkout, = args
         return project_id(db, checkout)
