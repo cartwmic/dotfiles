@@ -441,8 +441,8 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((decision["key"], decision["outcome"], decision["choice"]), ("", "", ""))
 
     def test_the_coordinator_named_only_by_the_environment_is_no_lead(self):
-        self.view(FLEET_VIEW_STATE=str(self.tmp / "no-registry"), AGENT_COORDINATOR_THREAD_ID="coord-1")
-        shot = (self.tmp / "no-registry/check-ins/thread-main.json").read_text()
+        view, _ = self.view(FLEET_VIEW_STATE=str(self.tmp / "no-registry"), AGENT_COORDINATOR_THREAD_ID="coord-1")
+        shot = view.stdout
         self.assertNotIn("/coord-1)", shot)
         self.assertIn("/mcp:ag-lead)", shot)
 
@@ -484,18 +484,6 @@ class EndToEnd(unittest.TestCase):
         decision, = fs.read_threads_db(self.db, NOW)["decisions_ended"]
         self.assertEqual(decision["asked"], {"key": "k-ship", "decision": "Ship it?", "recommendation": "Yes."})
 
-    def test_an_approved_request_is_known_by_its_whole_hash(self):
-        path = self.tmp / "approved.sqlite"
-        con = make_db(path)
-        sha = "a" * 64
-        results = ({"key": "land-intent-" + sha, "outcome": "answered", "choice": "approve"}, {"key": "land-intent-" + "b" * 64, "outcome": "answered", "choice": "revise"},
-                   {"key": "land-intent-" + "c" * 12, "outcome": "answered", "choice": "approve"}, {"key": "ship-it", "outcome": "answered", "choice": "approve"})
-        for n, result in enumerate(results):
-            add_workflow(con, "d%d" % n, "decision", "Q", "completed", "2026-11-01T10:00:00Z", result=result, ended_at="2026-11-01T11:00:00Z")
-        con.commit()
-        con.close()
-        self.assertEqual(set(fs.read_threads_db(path, NOW, NOW - datetime.timedelta(hours=24))["approved_intents"]), {sha})
-
     def test_a_broken_steward_registry_marks_both_views_partial(self):
         ops = self.tmp / "bad-registry"
         ops.mkdir()
@@ -530,7 +518,7 @@ class EndToEnd(unittest.TestCase):
                 self.assertIn("coordinator-thread-id", error)
                 view, row = self.view(FLEET_VIEW_STATE=str(ops))
                 self.assertEqual(view.returncode, 0, view.stderr)
-                self.assertNotIn("/mcp:steward-1)", (ops / "check-ins/thread-main.json").read_text())
+                self.assertNotIn("/mcp:steward-1)", view.stdout)
                 self.assertEqual(row["outcome"], "partial")
                 self.assertIn(error, row["errors"]["standing"])
 
@@ -589,7 +577,8 @@ class EndToEnd(unittest.TestCase):
                     self.assertEqual(view.returncode, code, view.stderr)
                     self.assertIn("Could not be read: some threads.", view.stdout)
                     self.assertEqual((row["outcome"], row["errors"]), ("partial", {"some_threads": self.UNREADABLE}))
-            self.assertIn("/good)", (self.ops / "check-ins/thread-main.json").read_text())
+                    if not args:
+                        self.assertIn("/good)", view.stdout)
 
     def test_a_missing_default_database_is_said_and_never_shown_as_nothing(self):
         home = self.tmp / "empty-home"
@@ -601,8 +590,8 @@ class EndToEnd(unittest.TestCase):
                 self.assertEqual(view.returncode, code)
                 self.assertIn("unable to open database file", (self.ops / "fleet.jsonl").read_text().splitlines()[-1])
                 if not args:
-                    self.assertIn("Could not be read: threads and jobs.", view.stdout)
-                    self.assertIn("**Next: not known**", view.stdout)
+                    self.assertIn("Could not be read: threads and jobs", view.stdout)
+                    self.assertIn("Waits for the owner: at least", view.stdout)
 
     def test_an_unreadable_environment_id_costs_only_the_link(self):
         folder = self.tmp / "invalid-environment"
@@ -626,7 +615,7 @@ class EndToEnd(unittest.TestCase):
                 con.close()
                 view, row = self.view(FLEET_VIEW_T3_DB=str(db))
                 self.assertEqual(view.returncode, 0, view.stderr)
-                self.assertIn("Could not be read: threads and jobs.", view.stdout)
+                self.assertIn("Could not be read: threads and jobs", view.stdout)
                 self.assertIn("no such table: " + table, row["errors"]["threads"])
 
 

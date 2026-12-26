@@ -456,7 +456,6 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
     """Read leads, runs and answered decisions from statev2.sqlite in read-only mode.
 
     Ended decisions start at cutoff, closed leads at closed_since or cutoff. Both exclude until.
-    `approved_intents` holds the sha256 of every request whose card ended with "approve", whenever that was.
     `last_messages` holds the last message of each returned lead.
     An ended decision holds in `asked` what it was opened with: the question, its recommendation, choices and links, and the thread that asked.
     `unreadable_thread_ids` lists every live thread whose data could not be decoded, for the log; they are in no other list.
@@ -519,7 +518,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                 """)
             for request in (json_object(raw),)
         ]
-        decisions_ended, approved_intents = [], set()
+        decisions_ended = []
         for rid, title, status, input_json, result_json, ended_at in con.execute(
             """
             SELECT run_id, title, status, input_json, result_json, ended_at
@@ -530,9 +529,6 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
         ):
             res = json_object(result_json)
             key, outcome, choice = (value if isinstance(value, str) else "" for value in map(res.get, ("key", "outcome", "choice")))
-            intent = LAND_INTENT.match(key)
-            if intent and choice == "approve":
-                approved_intents.add(intent.group(1))
             ended = parse_time(ended_at)
             if ended is not None and in_window(ended, cutoff, until):
                 decisions_ended.append({"runId": rid, "title": title or rid, "status": status, "key": key, "outcome": outcome,
@@ -548,7 +544,6 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             "closed_leads": closed_leads,
             "active_runs": active_runs,
             "decisions_ended": decisions_ended,
-            "approved_intents": approved_intents,
             "last_messages": last_messages,
             "elapsed_ms": (time.monotonic() - t0) * 1000.0,
         }
@@ -611,7 +606,7 @@ def read_talk(db_path, thread_id, now, *, previous=None, connect=connect_ro):
     index on thread and time, and only as far back as needed.
     """
     prefix = owner_message_prefix()
-    floor = now - CATCH_UP_STRETCH
+    floor, reported = now - CATCH_UP_STRETCH, None
     con = connect(db_path)
     try:
         said, owners, answered, moment = [], [], False, 0
@@ -632,7 +627,7 @@ def read_talk(db_path, thread_id, now, *, previous=None, connect=connect_ro):
             if not owner and role != "assistant":
                 continue
             if previous and owners and role == "assistant" and previous <= at < owners[0][0]:
-                target, has_prev_cu = previous, True
+                target, has_prev_cu, reported = min(floor, previous), True, previous
             message = {"at": at, "owner": owner, "text": _message_text(payload)}
             if target is not None:
                 if not has_prev_cu and prev_owner is not None and prev_owner - at <= SAME_MOMENT:
@@ -667,7 +662,7 @@ def read_talk(db_path, thread_id, now, *, previous=None, connect=connect_ro):
             since = target
     finally:
         con.close()
-    return {"since": since, "said": [m for m in reversed(said) if m["text"] and (since is None or m["at"] >= since)]}
+    return {"since": since, "reported": reported, "said": [m for m in reversed(said) if m["text"] and (since is None or m["at"] >= since)]}
 
 
 def read_actions(actions_path, cutoff=None, *, until=None):
