@@ -54,11 +54,11 @@ class ProfileGate(unittest.TestCase):
                 self.assertNotIn("using-lean-change-provider", run.stdout)
 
     def test_work_mise_shells_and_guide_match_the_pre_split_bytes(self):
-        # SHA-256 of the literal work files at be668c77a; the README's is from after the examples page went and two limits got their costs. The test also runs in archives without .git.
+        # SHA-256 of the literal work files at be668c77a; the README's includes the revised decision examples. The test also runs in archives without .git.
         baseline = {
             ".zshenv": "9d937ce45b18f618172d9ff5d24eeefae96ecb1f736d13ca963c701a2a41b1d4",
             ".zprofile": "50402468bbb5000b0bed90aee00cc888f1852eaf128ffc6cbe1e16d7ad1eedd8",
-            ".local/share/agent-harness/README.md": "ffa74aac5ad8752a06f0a006a59fd5d37b995dcf3d80c82f9ae11d02e6cfcde8",
+            ".local/share/agent-harness/README.md": "3f3fb09f656e9c08a5353d66edd036c86f804494dccb762c95cb3d7eae27a004",
         }
         work = source_tree.ScratchChezmoi("axon-work-computer")
         for target, expected in baseline.items():
