@@ -6,7 +6,7 @@ usage: plane-item add PROJECT --title TITLE [--words WORDS | --words -] --said R
        plane-item transition PROJECT-SEQ --state STATE [--group GROUP] [--owner-has TEXT] [--goes-on PROJECT-SEQ] [--signed-off WORDS]
        plane-item exists PROJECT-SEQ
        plane-item show PROJECT-SEQ [--no-comments]
-       plane-item list PROJECT [--state STATE] [--json]
+       plane-item list PROJECT [--state STATE] [--json] [--handoffs]
        plane-item comment PROJECT-SEQ (--text TEXT | --text-file FILE | --text -)
 
 PROJECT-SEQ is the item's short id as Plane shows it (WORK-12: the project's identifier, a dash, the item's sequence number). STATE is the exact
@@ -31,6 +31,11 @@ refused until the newest page "Failures that repeat" has seen it fall since its 
 Cancelled gives something up, so it needs where that goes on (`--goes-on PROJECT-SEQ`, another open item, not the goal it is a part of) or the owner's stop (`--signed-off` with their words and the pointer
 `t3:<thread_id>/<message_id>` of their message, which is looked up). It becomes a comment. Whether the message means this item, nobody checks.
 
+With `list PROJECT --handoffs`, pass the previous open rows keyed by item on stdin as JSON ({} at first). The list reads only the number, state and timestamps on each page. It fetches the description and comments for new or changed open items.
+Every open item counts. For an unrelated item, `comment WORK-12 --text "Request: none"` puts that exact line at the end of its description instead of posting a comment. Adding a request clears it in the same save. A board-page Now or Later choice, a Said line or a recognized owner quote in a comment counts even on a marked item. The hourly check reads original messages and page feedback. Neither check finds a request written only in plain prose on a marked board item.
+Use `Given to: <thread>` or `Waits for: <reason>, until <end>`. An end can be a UTC date or timestamp, a work item key, or `card <run id>`. A date expires at midnight UTC at the start of that date.
+The ten-minute watchdog checks live leads and open decisions again even when no items changed. Set STEWARD_WATCHDOG_REQUESTS=0 in watchdog.env to turn off this check.
+
 `show` prints one JSON object, `{"key", "title", "text", "description", "state", "group", "parent", "children", "messages": [{"thread_id", "message_id"}], "off_t3", "comments": [{"id", "created_at", "text"}]}`, the item's own text (`text` / `description`, with its "Finished when"), the parent (or null) and each child as `{"key", "title", "state", "group"}`, `messages` as the ordered unique `t3:<thread_id>/<message_id>` pointers from `Said:` lines in the description and comments, `off_t3` true when `messages` is empty and a `Said:` line starts with `off-t3:`, comments oldest first and read page by page (`--no-comments` skips them;
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
 paragraphs, `http(s)://` links made clickable); `--text -` reads stdin and `--text-file` a file, so text that starts with `-` or is long never meets argv.
@@ -46,7 +51,7 @@ Credentials: the 1Password item "Plane API token" (field credential) through ~/.
 Environment (the tests use these): PLANE_BASE_URL, PLANE_WORKSPACE_SLUG (default personal), PLANE_API_KEY (skips 1Password),
 PLANE_ITEM_OP_HELPER (another helper), PLANE_ITEM_LOG (another log file).
 Log: one JSON line per run in $XDG_STATE_HOME/agent-harness/plane-item.jsonl (default ~/.local/state/agent-harness/): time, command, item, state, outcome
-(`moved`, `unchanged`, `exists`, `shown`, `commented`, `added` or `failed`), duration in milliseconds and the error (for an HTTP refusal only the method, path and status, never what Plane sent
+(`moved`, `unchanged`, `exists`, `shown`, `commented`, `marked`, `added` or `failed`), duration in milliseconds and the error (for an HTTP refusal only the method, path and status, never what Plane sent
 back; that goes to stderr). Never the key or an item's text. A failure to write the log never changes the outcome.
 Exit 0 done (`exists`: the item is there), 1 Plane or the key could not be had or reached, or `exists` found no such item (nothing is retried), 2 bad arguments,
 3 (`show` only) no such project or item. The log never holds comment text, titles or the key: the command, the item, the state asked for and the outcome.
@@ -76,6 +81,7 @@ OP_KEY_REF = "op://developer/Plane API token/credential"
 PROJECT = r"[A-Za-z][A-Za-z0-9]*"
 ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
 MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:%-]{1,200})/([A-Za-z0-9._:%-]+)")
+NO_REQUEST = "Request: none"
 SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
@@ -284,14 +290,21 @@ class Plane:
     def set_state(self, project_id, item_id, state_id):
         self.change(project_id, item_id, {"state": state_id})
 
-    def append_text(self, item_ref, text):
+    def append_text(self, item_ref, text, *, request=False):
         """Adds paragraphs to the item's text as it is now. One run at a time on this computer, because Plane only takes the whole text."""
         lock = log_path().with_name("plane-item.lock")
         lock.parent.mkdir(parents=True, exist_ok=True)
         with lock.open("w") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
             project_id, now = self.lookup(item_ref)
-            self.change(project_id, now["id"], {"description_html": (now.get("description_html") or "") + comment_to_html(text)})
+            description = now.get("description_html") or ""
+            if plain_text(description).splitlines()[-1:] == [NO_REQUEST]:
+                if text == NO_REQUEST:
+                    return
+                if request:
+                    before, _, after = description.rpartition(comment_to_html(NO_REQUEST))
+                    description = before + after
+            self.change(project_id, now["id"], {"description_html": description + comment_to_html(text)})
 
     def change(self, project_id, item_id, fields):
         self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (quote(self.workspace), quote(project_id), quote(item_id)), fields)
@@ -649,7 +662,7 @@ def add(plane, args, extra):
         raise Failure('nothing was saved: these parts of the owner\'s words have no place yet. Put each into --finished-when, or say where it stands with --elsewhere "PART => PLACE" (--help names the places):\n- ' + "\n- ".join(missing), "parts without a place")
     text = "\n\n".join(filter(None, [args.words, "Said: " + args.said, also, "\n".join("Elsewhere: " + line for line in elsewhere), open_parts(missing), "Who does it: " + args.who if args.who else ""]))
     if old:
-        plane.append_text(args.item, text)
+        plane.append_text(args.item, text, request=True)
         key = board
     else:
         fields["description_html"] = comment_to_html(text)
@@ -694,14 +707,62 @@ def show(plane, item_ref, with_comments=True):
             "messages": messages, "off_t3": off_t3, "comments": comments}
 
 
-def list_items(plane, project, state_name=None):
+def quotes_owner(text):
+    return SIGNED in text or bool(OWNER.search(text) and QUOTE_MARK.search(text))
+
+
+QUOTATION = re.compile(r'"[^"]*"|“[^“”]*”|' + QUOTE_MARK.pattern, re.M)
+BOARD_CHOICE = re.compile(r"^(?:Now|Later): (?:owner|Michael)['’]s choice, .*on the (?:board|backlog) page\.", re.M)
+
+
+def request_evidence(text):
+    sources = len(SAID_LINE.findall(text)) + len(BOARD_CHOICE.findall(text))
+    if quotes_owner(text):
+        sources += len(QUOTATION.findall(text)) + text.count(SIGNED)
+    return sources
+
+
+def handoff_fields(texts):
+    decisions = sum(map(request_evidence, texts[1:]))
+    request = texts[0].splitlines()[-1:] != [NO_REQUEST] or decisions > 0
+    handoff = ""
+    card = ""
+    for text in texts:
+        for line in text.splitlines():
+            if not card and line.startswith("Waits for Michael:"):
+                ref = re.search(r"\(card ([a-f0-9]{8,32})\)", line)
+                card = ref[1] if ref else ""
+            if line.startswith(("Given to:", "Waits for:")):
+                handoff = line.strip()
+    words = str(request_evidence(texts[0]) + decisions)
+    return {"request": request, "handoff": handoff, "card": card, "words": words}
+
+
+def read_handoffs(plane, project_id, rows, prior):
+    def read(row):
+        cached = prior.get(row["key"], {})
+        if (row["updated_at"] and cached.get("updated_at") == row["updated_at"]
+                and cached.get("key") == row["key"] and isinstance(cached.get("request"), bool)
+                and isinstance(cached.get("handoff"), str) and cached.get("words")):
+            return cached
+        _, entry = plane.lookup(row["key"])
+        texts = [plain_text(entry.get("description_html"))]
+        texts.extend(plain_text(c.get("comment_html")) for c in plane.comments(project_id, entry["id"]))
+        return {**handoff_fields(texts), "key": row["key"], "updated_at": row["updated_at"], "created_at": row["created_at"]}
+
+    with ThreadPoolExecutor(5) as pool:
+        return list(pool.map(read, (r for r in rows if r["group"] not in ("completed", "cancelled"))))
+
+
+def list_items(plane, project, state_name=None, prior=None):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
         states_f = pool.submit(plane.states, project_id)
-        labels_f = pool.submit(plane.labels, project_id)
-        entries_f = pool.submit(lambda: list(plane.pages(project_id, "issues")))
-        states, labels, entries = states_f.result(), labels_f.result(), entries_f.result()
+        fields = {"fields": "sequence_id,state,updated_at,created_at"} if prior is not None else {}
+        labels_f = pool.submit(plane.labels, project_id) if prior is None else None
+        entries = list(plane.pages(project_id, "issues", **fields))
+        states, labels = states_f.result(), labels_f.result() if labels_f else []
     wanted_state = plane.state(states, state_name)["id"] if state_name else None
     state_by_id = {s.get("id"): s for s in states if isinstance(s, dict)}
     label_by_id = {lb.get("id"): str(lb.get("name") or "") for lb in labels if isinstance(lb, dict) and lb.get("id")}
@@ -730,12 +791,12 @@ def list_items(plane, project, state_name=None):
             "created_at": str(entry.get("created_at") or ""),
             "updated_at": str(entry.get("updated_at") or ""),
         })
-    return rows
+    return rows if prior is None else read_handoffs(plane, project_id, rows, prior)
 
 
 def check_quote(plane, item_ref, item, text, extra, finishing=False):
     """Refuses a comment that quotes the owner while the item leaves out a part of what they say in it. When an honest try did not clear the hold, the open parts go into the item, except from a comment that finishes it."""
-    if SIGNED not in text and not (OWNER.search(text) and QUOTE_MARK.search(text)):
+    if not quotes_owner(text):
         return
     line = finish_line(item)
     missing, record = unplaced("Only what the owner himself is quoted as saying in this note counts%s: %s" % (", with everything after \"%s\", and his word that this task may be closed is carried out by this note" % SIGNED if finishing else "", text), "", line, [part + " (named on the item as open)" for part in line.splitlines() if part.startswith(OPEN_PART)])
@@ -749,6 +810,9 @@ def check_quote(plane, item_ref, item, text, extra, finishing=False):
 
 
 def comment(plane, item_ref, text, extra):
+    if text.strip() == NO_REQUEST:
+        plane.append_text(item_ref, NO_REQUEST)
+        return "marked"
     if not switched_off() and any(parse_message_pointers(line) for line in SAID_LINE.findall(text)):
         raise Usage("the owner's words go into the item, not into a comment: plane-item add %s --said REF [--words WORDS] [--finished-when WHAT THE ITEM NOW ALSO DELIVERS]" % item_ref)
     project_id, item = plane.lookup(item_ref)
@@ -817,6 +881,7 @@ def parser():
     p.add_argument("item", metavar="project", help="the project's identifier, for example AGENT")
     p.add_argument("--state", help='filter to one state name (case-insensitive), for example "Todo"')
     p.add_argument("--json", action="store_true", help="print items as a JSON array")
+    p.add_argument("--handoffs", action="store_true", help="read previous rows by key from stdin and return open request and handoff fields as JSON")
     p = sub.add_parser("comment", help="add one comment to the item")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     source = p.add_mutually_exclusive_group(required=True)
@@ -858,7 +923,16 @@ def main(argv=None):
             outcome = "shown"
             print(json.dumps(show(plane, args.item, not args.no_comments)))
         elif args.command == "list":
-            rows = list_items(plane, args.item, args.state)
+            prior = None
+            if args.handoffs:
+                try:
+                    prior = json.load(sys.stdin)
+                except ValueError:
+                    raise Usage("expected previous handoffs by key")
+                if not isinstance(prior, dict) or not all(isinstance(row, dict) for row in prior.values()):
+                    raise Usage("expected previous handoffs by key")
+                args.json = True
+            rows = list_items(plane, args.item, args.state, prior)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
             if args.json:

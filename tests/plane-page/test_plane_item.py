@@ -66,7 +66,7 @@ class FakePlane(BaseHTTPRequestHandler):
         if parsed.path == BASE:
             return self.reply(200, {"results": [{"id": PROJECT, "identifier": state.get("identifier", "WORK"), "name": "Work stream"}, {"id": "other", "identifier": "OTH", "name": "Other"}]})
         if parsed.path == BASE + PROJECT + "/states/":
-            return self.reply(200, {"results": STATES})
+            return self.reply(200, {"results": state.get("states", STATES)})
         if parsed.path == BASE + PROJECT + "/labels/":
             return self.reply(200, {"results": state.get("labels", [])})
         if parsed.path == BASE + PROJECT + "/issues/" and method == "GET":
@@ -770,6 +770,105 @@ class PlaneItemTests(unittest.TestCase):
         self.state["requests"].clear()
         self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS).returncode, 0)
         self.assertEqual(len([path for _, path in self.state["requests"] if path.endswith("/states/")]), 1, "the states are read once")
+
+    def test_an_agent_report_can_gain_an_owner_request(self):
+        def request():
+            result = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)[0]["request"]
+
+        for source in ("meeting", "review of example #123"):
+            with self.subTest(source=source):
+                item = self.state["items"][0]
+                original = "<p>Not Michael's words: found in review</p>"
+                item["description_html"] = original
+                self.assertTrue(request())
+                marked = self.run_script("comment", "WORK-1", "--text", "Request: none")
+                self.assertEqual(marked.returncode, 0, marked.stderr)
+                self.assertFalse(request())
+                self.assertIn("<p>Request: none</p>", item["description_html"])
+                item["description_html"] = "<div>" + item["description_html"] + "</div>"
+                added = self.run_script("add", "WORK-1", "--said", "off-t3: " + source, "--words", "Keep the existing key",
+                                        "--finished-when", "The key is preserved", **self.reader())
+                self.assertEqual(added.returncode, 0, added.stderr)
+                self.assertTrue(request())
+                self.assertNotIn("Request: none", item["description_html"])
+                self.assertIn(original, item["description_html"])
+
+    def test_only_recorded_requests_and_decisions_override_the_marker(self):
+        def read():
+            result = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)[0]
+
+        item = self.state["items"][0]
+        item["description_html"] = "<p>Report</p><p>Request: none</p>"
+        before = read()
+        self.assertFalse(before["request"])
+        result = self.run_script("comment", "WORK-1", "--text", "Merged a fix. The item stays open.")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.state["patches"], [])
+        item["description_html"] = "<p>Corrected report<br>Request: none</p>"
+        self.assertEqual(read(), before)
+        for i, text in enumerate(("Now: owner's choice, 26 December 2026, on the board page.",
+                                  "Later: Michael's choice, 24 December 2026, on the backlog page.",
+                                  'Michael: "Fix both leaks"', "Said: off-t3: meeting")):
+            with self.subTest(text=text):
+                # The phone page and direct board comments bypass the comment command.
+                self.state["comments"]["item-1"] = [{"id": str(i), "comment_html": "<p>" + text + "</p>"}]
+                row = read()
+                self.assertTrue(row["request"])
+                self.assertNotEqual(row["words"], before["words"])
+        note = self.state["comments"]["item-1"][0]
+        prior = read()
+        note["comment_html"] += "<p>Another request</p><p>Said: off-t3: meeting</p>"
+        self.assertNotEqual(read()["words"], prior["words"])
+        for record, field in ((note, "comment_html"), (item, "description_html")):
+            with self.subTest(field=field):
+                record[field] = "<p>Michael: “Fix the<br>leak”</p>"
+                prior = read()
+                record[field] = "<p>Michael: ‘Fix the leak’</p>"
+                self.assertEqual(read()["words"], prior["words"])
+                record[field] += "<p>Michael: ‘Replace the valve too’</p>"
+                second = read()
+                self.assertNotEqual(second["words"], prior["words"])
+                record[field] = '<p>Michael: "Fix the leak" "Replace the<br>valve too"</p>'
+                self.assertEqual(read()["words"], second["words"])
+        item["description_html"] = "<p>Fix the leak</p><p>Said: off-t3: meeting</p>"
+        prior = read()
+        item["description_html"] += "<p>Fix both</p><p>Said: off-t3: meeting</p>"
+        self.assertNotEqual(read()["words"], prior["words"])
+
+    def test_handoffs_read_only_changed_open_items(self):
+        self.state["states"] = [*STATES, {"id": "s-back", "name": "Backlog", "group": "backlog"}]
+        self.state["items"] = items(6)
+        for n, row in enumerate(self.state["items"]):
+            row.update(updated_at="2026-01-01", description_html="<p>Said: t3:thread/request</p>")
+        self.state["items"][0]["state"] = "s-done"
+        self.state["items"][1].update(state="s-back", description_html="<p>Said: off-t3: meeting</p>")
+        self.state["items"][5]["description_html"] = "<div><p>Test failure</p><p>Request: none</p></div>"
+        self.state["items"][3]["state"] = "s-prog"
+        self.state["items"][2]["description_html"] = "<p>Said: t3:thread/message:provider:reply</p>"
+        self.state["items"][3]["description_html"] = "<p>Michael, 1 January: &quot;please compare&quot;</p>"
+        self.state["comments"]["item-5"] = [{"id": "1", "created_at": "1", "comment_html": "<p>Given to: first</p>"}]
+
+        def scan(previous):
+            r = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input=json.dumps(previous), env=self.env())
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return {row["key"]: row for row in json.loads(r.stdout)}
+
+        first = scan({})
+        self.assertEqual([r["request"] for r in first.values()], [True, True, True, True, False])
+        self.assertEqual(first["WORK-5"]["handoff"], "Given to: first")
+        self.state["requests"].clear()
+        self.state["items"][4]["updated_at"] = "2026-01-02"
+        self.state["comments"]["item-5"].append({"id": "2", "created_at": "2", "comment_html": "<p>Waits for: report, until 2026-01-03</p>"})
+        second = scan(first)
+        self.assertEqual(first["WORK-5"]["words"], second["WORK-5"]["words"])
+        self.assertEqual(second["WORK-5"]["handoff"], "Waits for: report, until 2026-01-03")
+        self.assertEqual(second["WORK-4"], first["WORK-4"])
+        self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [BASE + PROJECT + "/issues/item-5/comments/"])
+        self.assertNotIn("please compare", self.log.read_text())
 
     def test_list_returns_items_with_labels_dates_priority_state_filter_and_never_logs_titles(self):
         self.state["items"][0].update(priority="urgent", target_date="2026-12-27", labels=["lb-hard"], created_at="2026-12-24T01:00:00Z", updated_at="2026-12-25T02:00:00Z")

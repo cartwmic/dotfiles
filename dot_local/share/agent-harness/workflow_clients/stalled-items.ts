@@ -728,6 +728,7 @@ export function processOpenItems(now: number, deps: OpenDeps): Promise<OpenResul
 const GATE_LIST_TIMEOUT_MS = 60_000;
 
 export interface GateTrackDeps {
+  onList?: (items: any[]) => void;
   runCmd: OpenDeps["runCmd"];
   t3Bin: string;
   openItemsBin: string;
@@ -771,6 +772,7 @@ export function trackGates(now: number, deps: GateTrackDeps): Promise<GateTrackR
       return failed("open-items --json printed no JSON");
     }
     if (!Array.isArray(listed)) return failed("open-items --json printed no list");
+    deps.onList?.(listed);
     if (res.code === 2) row("gates-table-missing", { detail: firstLine(res.stderr) });
     const gates: any[] = listed.filter((e: any) => e && typeof e === "object" && e.kind === "gate" && typeof e.key === "string" && e.key !== "");
 
