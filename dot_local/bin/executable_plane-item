@@ -32,7 +32,7 @@ Cancelled gives something up, so it needs where that goes on (`--goes-on PROJECT
 `t3:<thread_id>/<message_id>` of their message, which is looked up). It becomes a comment. Whether the message means this item, nobody checks.
 
 With `list PROJECT --handoffs`, pass the previous open rows keyed by item on stdin as JSON ({} at first). The list reads only the number, state and timestamps on each page. It fetches the description and comments for new or changed open items.
-Every open item counts. For an unrelated item, `comment WORK-12 --text "Request: none"` puts that exact line at the end of its description instead of posting a comment. Adding a request clears it in the same save. A board-page Now or Later choice, a Said line or a recognized owner quote in a comment counts even on a marked item. The hourly check of owner messages covers requests left in plain comments without those signals.
+Every open item counts. For an unrelated item, `comment WORK-12 --text "Request: none"` puts that exact line at the end of its description instead of posting a comment. Adding a request clears it in the same save. A board-page Now or Later choice, a Said line or a recognized owner quote in a comment counts even on a marked item. The hourly check reads original messages and page feedback. Neither check finds a request written only in plain prose on a marked board item.
 Use `Given to: <thread>` or `Waits for: <reason>, until <end>`. An end can be a UTC date or timestamp, a work item key, or `card <run id>`. A date expires at midnight UTC at the start of that date.
 The ten-minute watchdog checks live leads and open decisions again even when no items changed. Set STEWARD_WATCHDOG_REQUESTS=0 in watchdog.env to turn off this check.
 
@@ -706,7 +706,8 @@ def handoff_fields(texts):
     # The phone page and direct comments bypass this command. Read their evidence
     # here, without writing back or treating routine notes as new requests.
     choices = re.compile(r"^(?:Now|Later): (?:owner|Michael)['’]s choice, .*on the (?:board|backlog) page\.", re.M)
-    decisions = sum(1 for note in texts[1:] if choices.search(note) or SAID_LINE.search(note) or quotes_owner(note))
+    # One board comment may hold several separately sourced requests.
+    decisions = sum(len(SAID_LINE.findall(note)) + len(choices.findall(note)) + quotes_owner(note) for note in texts[1:])
     request = texts[0].splitlines()[-1:] != [NO_REQUEST] or decisions > 0
     handoff = ""
     card = ""
