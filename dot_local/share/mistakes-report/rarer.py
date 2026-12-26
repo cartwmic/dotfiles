@@ -237,15 +237,16 @@ def pick_run(r):
 
 
 def movements(results):
+    """Of the comparisons by hand: the same one can be asked for again."""
     return list({(m["agent"], m["case"], m["model"], m["key"]): m for r in results for m in r.moved}.values())
 
 
 def totals(results, answers):
     """answers: those of the daily runs, also of one that was stopped, because the next run uses them."""
     n = Counter(r.outcome for r in answers)
-    return dict(agents=sum(len(r.agents) for r in results), right=n["right"], wrong=n["wrong"],
+    return dict(agents=len({a for r in results for a in r.agents}), right=n["right"], wrong=n["wrong"],
                 cost_usd=round(sum(r.cost or 0 for r in answers), 6), unpriced=sum(r.cost is None for r in answers),
-                moved=movements(results), chance=sum(r.chance for r in results))
+                moved=[m for r in results for m in r.moved], chance=sum(r.chance for r in results))
 
 
 def moves_text(moved):

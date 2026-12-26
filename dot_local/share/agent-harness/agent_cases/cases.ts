@@ -220,7 +220,7 @@ export function heldNow(entries: Entry[], rows: Row[]): Held[] {
   return entries.filter(entry => complete(entry, rows)).map(({ agent, id, slot, label, now }) => ({ agent, case: id, slot, label, key: now }));
 }
 
-// Only what has three graded answers on both sides. An agent counts once, on the morning when its last case has its answers.
+// Only what has three graded answers on both sides.
 export function changes(entries: Entry[], rows: Row[]) {
   const moved = [], agents = new Set<string>();
   let chance = 0;
@@ -232,7 +232,6 @@ export function changes(entries: Entry[], rows: Row[]) {
     if (difference === 1) chance++;
     if (difference >= 2) moved.push({ agent: entry.agent, case: entry.id, model: entry.label, key: entry.now, before: before.right, now: now.right });
   }
-  for (const entry of entries) if (!complete(entry, rows)) agents.delete(entry.agent);
   return { agents: [...agents], moved, chance };
 }
 

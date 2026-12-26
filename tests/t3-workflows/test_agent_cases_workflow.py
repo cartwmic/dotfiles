@@ -174,7 +174,7 @@ commit('o/rules', { 'lead.md': 'Say compare' });
 const miss = path.join(tmpRoot, 'miss'); fs.writeFileSync(miss, '');
 claude(`(prompt.includes('two parts') && !fs.readFileSync(${JSON.stringify(miss)}, 'utf8') ? (fs.writeFileSync(${JSON.stringify(miss)}, '1'), { is_error: true, result: '' }) : { result: said, total_cost_usd: 0.01, num_turns: 2 })`);
 await start({ why: 'daily' });
-eq(logRows().filter(r => r.stage === 'result').at(-1).agents, []); // it counts when its last answer is there
+eq(logRows().filter(r => r.stage === 'result').at(-1).agents, ['lead']);
 has(last().text, 'Worse: lead, quiet', 'Incomplete: lead, board, claude-sonnet-5-5 high: 2 of 2 right, 1 no answer.');
 // The next morning asks for the one answer and says nothing of the loss again.
 const { runId } = await start({ why: 'daily' });
