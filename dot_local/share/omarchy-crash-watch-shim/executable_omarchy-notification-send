@@ -54,14 +54,19 @@ else
 fi
 
 key=$(sanitize_name "$program")
-ns_dir="$state_dir/$owner_key/$app_name"
+ns_dir="$state_dir/$owner_key"
 mkdir -p "$ns_dir"
 chmod 700 "$state_dir" 2>/dev/null || :
 id_file="$ns_dir/$key"
 
+prev_app=""
 prev_id=""
 if [ -f "$id_file" ]; then
-  IFS= read -r prev_id <"$id_file" || :
+  IFS=' ' read -r prev_app prev_id <"$id_file" || :
+fi
+if [ "$prev_app" != "$app_name" ]; then
+  prev_id=""
+  rm -f "$id_file"
 fi
 case $prev_id in
   ''|*[!0-9]*|0) prev_id="" ;;
@@ -88,6 +93,6 @@ case $new_id in
   ''|*[!0-9]*|0)
     log_crash "program=$key app=$app_name owner=$owner_key replaced=${prev_id:-none} new_id=none rc=0" ;;
   *)
-    printf '%s\n' "$new_id" >"$id_file"
+    printf '%s %s\n' "$app_name" "$new_id" >"$id_file"
     log_crash "program=$key app=$app_name owner=$owner_key replaced=${prev_id:-none} new_id=$new_id rc=0" ;;
 esac

@@ -85,19 +85,31 @@ class CrashWatchShimTest(unittest.TestCase):
         self.assertIn("program=gnome-keyring-daemon app=omarchy-crash owner=_1.20 replaced=none new_id=101 rc=0", log)
         self.assertIn("program=gnome-keyring-daemon app=omarchy-crash owner=_1.20 replaced=101 new_id=102 rc=0", log)
 
-    def test_do_not_disturb_uses_omarchy_action_so_real_crashes_still_show(self):
-        r1 = self.run_shim("--urgency", "critical", "Process crashed: zsh", "Diagnose",
-                           "--exec", "omarchy-agent-crash", "10", "zsh", "/usr/bin/zsh", "SIGSEGV",
-                           OMARCHY_NOTIFY_DND="on")
-        r2 = self.run_shim("--urgency", "critical", "Process crashed: zsh", "Diagnose",
-                           "--exec", "omarchy-agent-crash", "11", "zsh", "/usr/bin/zsh", "SIGSEGV",
-                           OMARCHY_NOTIFY_DND="on")
-        self.assertEqual((r1.returncode, r2.returncode), (0, 0))
+    def test_do_not_disturb_round_trip_forgets_old_mode_id_and_dismisses_old_card(self):
+        # DND off -> card 101; DND on -> dismisses card 101, sends omarchy-action 102;
+        # DND off again -> must forget 101, dismiss card 102, and send a fresh omarchy-crash 103 without -r 101.
+        self.assertEqual(self.run_shim("--urgency", "critical", "Process crashed: zsh", "Diagnose",
+                                       "--exec", "omarchy-agent-crash", "10", "zsh", "/usr/bin/zsh", "SIGSEGV",
+                                       OMARCHY_NOTIFY_DND="off").returncode, 0)
+        self.dismiss_file.unlink(missing_ok=True)
+        self.assertEqual(self.run_shim("--urgency", "critical", "Process crashed: zsh", "Diagnose",
+                                       "--exec", "omarchy-agent-crash", "11", "zsh", "/usr/bin/zsh", "SIGSEGV",
+                                       OMARCHY_NOTIFY_DND="on").returncode, 0)
+        self.assertEqual(self.dismisses(), ["Process crashed: zsh"])
+        self.dismiss_file.unlink(missing_ok=True)
+        self.assertEqual(self.run_shim("--urgency", "critical", "Process crashed: zsh", "Diagnose",
+                                       "--exec", "omarchy-agent-crash", "12", "zsh", "/usr/bin/zsh", "SIGSEGV",
+                                       OMARCHY_NOTIFY_DND="off").returncode, 0)
+        self.assertEqual(self.dismisses(), ["Process crashed: zsh"],
+                         "returning from DND must dismiss the DND card instead of reusing the obsolete pre-DND id")
         lines = self.calls()
-        self.assertIn("[--app-name] [omarchy-action]", lines[0])
+        self.assertIn("[--app-name] [omarchy-crash]", lines[0])
         self.assertNotIn("[-r]", lines[0])
-        self.assertIn("[--app-name] [omarchy-action] [-r] [101]", lines[1])
-        self.assertIn("[--exec] [omarchy-agent-crash] [11] [zsh] [/usr/bin/zsh] [SIGSEGV]", lines[1])
+        self.assertIn("[--app-name] [omarchy-action]", lines[1])
+        self.assertNotIn("[-r]", lines[1])
+        self.assertIn("[--app-name] [omarchy-crash]", lines[2])
+        self.assertNotIn("[-r]", lines[2])
+        self.assertEqual((self.id_dir / "_1.20" / "zsh").read_text().strip(), "omarchy-crash 103")
 
     def test_shell_restart_new_dbus_owner_dismisses_old_card_and_never_reuses_stale_replace_id(self):
         self.assertEqual(self.run_shim("Process crashed: zsh", "Diagnose",
@@ -139,14 +151,14 @@ class CrashWatchShimTest(unittest.TestCase):
                                "--exec", "omarchy-agent-crash", "2", "zsh", "/usr/bin/zsh", "SIGSEGV",
                                FAKE_FAIL="1")
         self.assertNotEqual(r_fail.returncode, 0)
-        self.assertEqual((self.id_dir / "_1.20" / "omarchy-crash" / "zsh").read_text().strip(), "101")
+        self.assertEqual((self.id_dir / "_1.20" / "zsh").read_text().strip(), "omarchy-crash 101")
         self.assertIn("program=zsh app=omarchy-crash owner=_1.20 replaced=101 new_id=fail rc=1", self.log_file.read_text())
 
     def test_dot_and_slash_program_names_stay_inside_state_dir(self):
         r = self.run_shim("Process crashed: ../evil", "Diagnose",
                           "--exec", "omarchy-agent-crash", "9", "../evil", "-", "SIGSEGV")
         self.assertEqual(r.returncode, 0, r.stderr)
-        ns = self.id_dir / "_1.20" / "omarchy-crash"
+        ns = self.id_dir / "_1.20"
         files = [p.name for p in ns.iterdir()]
         self.assertEqual(len(files), 1)
         self.assertFalse(files[0].startswith("."))

@@ -48,6 +48,7 @@ ensure_relay() {
     if systemctl --user is-active --quiet "$unit" 2>/dev/null; then
         return 0
     fi
+    systemctl --user reset-failed "$unit" >/dev/null 2>&1 || :
     rc=0
     err=$(systemctl --user start "$unit" 2>&1) || rc=$?
     err_line=$(printf '%s' "$err" | tr '\n' ' ')
@@ -67,6 +68,7 @@ if { [ -z "${OPENCODE_BROWSER_PORT:-}" ] || [ -n "${BROWSE_RELAY_UNIT:-}" ]; } &
     case ${1:-} in
         ''|serve|status|version|-v|--version|-h|--help|uninstall|update|extension|tools|set) ;;
         restart)
+            systemctl --user reset-failed "$unit" >/dev/null 2>&1 || :
             rc=0
             err=$(systemctl --user restart "$unit" 2>&1) || rc=$?
             err_line=$(printf '%s' "$err" | tr '\n' ' ')
@@ -90,6 +92,7 @@ if isinstance(pid, int) and pid > 1:
                 break
             time.sleep(0.1)
 ' >/dev/null 2>&1 || :
+                systemctl --user reset-failed "$unit" >/dev/null 2>&1 || :
                 rc=0
                 err=$(systemctl --user start "$unit" 2>&1) || rc=$?
                 err_line=$(printf '%s' "$err" | tr '\n' ' ')
@@ -125,6 +128,8 @@ def ensure_relay(reason):
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if chk.returncode == 0:
         return True
+    subprocess.run(["systemctl", "--user", "reset-failed", unit],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     r = subprocess.run(["systemctl", "--user", "start", unit], capture_output=True, text=True)
     detail = " ".join((r.stderr or r.stdout or "").split()) or ("ok" if r.returncode == 0 else f"exit {r.returncode}")
     log_line(f"action=start reason={reason} unit={unit} rc={r.returncode} detail={detail}")

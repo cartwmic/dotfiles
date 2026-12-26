@@ -119,6 +119,7 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout.splitlines()[0]), (7, "shim mcp autostart=0"), r.stderr)
         self.assertEqual(log.read_text().splitlines(), [
             "--user is-active --quiet browse-relay.service",
+            "--user reset-failed browse-relay.service",
             "--user start browse-relay.service",
         ])
         log.unlink()
@@ -155,6 +156,7 @@ class WrapperTest(unittest.TestCase):
             self.assertTrue(active_flag.exists(), "tools/call must restart browse-relay.service after idle shutdown")
             self.assertEqual(log.read_text().splitlines(), [
                 "--user is-active --quiet browse-relay.service",
+                "--user reset-failed browse-relay.service",
                 "--user start browse-relay.service",
             ])
         finally:
@@ -205,7 +207,10 @@ class WrapperTest(unittest.TestCase):
         env = self.env(PATH=f"{fake_bin}:{BARE_PATH}")
         r = subprocess.run([str(self.wrapper), "restart"], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(log.read_text().splitlines(), ["--user restart browse-relay.service"])
+        self.assertEqual(log.read_text().splitlines(), [
+            "--user reset-failed browse-relay.service",
+            "--user restart browse-relay.service",
+        ])
 
 
 if __name__ == "__main__":
