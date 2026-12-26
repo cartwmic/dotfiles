@@ -80,6 +80,7 @@ def main() -> int:
     try:
         shell_pid, sleep_pid = work / "shell.pid", work / "sleep.pid"
         # A shell that starts a background sleep and waits: the sleep is a descendant, not the shell itself.
+        # real-clock: The descendant must outlive the shell limit so a missed group kill leaves a live PID.
         hang = f"sh -c 'echo $$ > {shell_pid}; sleep 60 & echo $! > {sleep_pid}; wait' ; echo not-reached"
         events, elapsed = run_pi(work, [bash(hang), {"text": "done"}], True, timeout=50)
         [result] = tool_results(events)
@@ -87,11 +88,13 @@ def main() -> int:
         assert result.get("isError") is True, f"the hung call should fail: {text!r}"
         assert f"Command timed out after {LIMIT} seconds" in text, text
         assert "default" in text and "larger `timeout`" in text, f"the model should be told how to ask for longer: {text!r}"
+        # real-clock: Check the default timer actually runs for its configured duration.
         assert LIMIT <= elapsed < 30, f"stopped after {elapsed:.1f}s, expected about {LIMIT}s"
         print(f"ok 1: no-timeout call stopped after {elapsed:.1f}s with the hint")
 
         pids = [int(shell_pid.read_text()), int(sleep_pid.read_text())]
         deadline = time.monotonic() + 5
+        # safety-deadline: Fail if either process survives the timeout.
         while any(alive(pid) for pid in pids) and time.monotonic() < deadline:
             time.sleep(0.1)
         survivors = [pid for pid in pids if alive(pid)]
@@ -100,19 +103,24 @@ def main() -> int:
         assert not survivors, f"processes {survivors} (the shell and its sleep) survived the timeout"
         print("ok 2: the process tree was killed (the shell and its background sleep)")
 
+        # real-clock: An explicit timeout must let the command run past the default.
         events, elapsed = run_pi(work, [bash("sleep 5; echo finished-on-its-own-limit", timeout=20), {"text": "done"}], True, timeout=50)
         [result] = tool_results(events)
         assert result.get("isError") is not True and "finished-on-its-own-limit" in text_of(result), text_of(result)
+        # real-clock: Verify the command really crossed the default limit.
         assert elapsed >= 5, elapsed
         print(f"ok 3: a call with its own timeout ran {elapsed:.1f}s past the {LIMIT}s default")
 
+        # real-clock: The nested shell must still be running when the default timer fires.
         code = "const r = await tools.bash({ command: 'sleep 60' }); return typeof r === 'string' ? r : r.output;"
         events, elapsed = run_pi(work, [{"call": {"name": "codemode", "arguments": {"code": code}}}, {"text": "done"}], True, timeout=50, tools="+codemode")
         codemode = " ".join(text_of(e) for e in tool_results(events))
         assert f"Command timed out after {LIMIT} seconds" in codemode, f"codemode bash call was not limited: {codemode!r}"
+        # real-clock: Check the nested call observes the same live timer.
         assert LIMIT <= elapsed < 30, elapsed
         print(f"ok 4: a bash call made from a codemode script was stopped after {elapsed:.1f}s")
 
+        # real-clock: With the extension disabled the command must finish past the default.
         events, elapsed = run_pi(work, [bash("sleep 6; echo control-finished"), {"text": "done"}], False, timeout=50)
         [result] = tool_results(events)
         assert result.get("isError") is not True and "control-finished" in text_of(result), text_of(result)
