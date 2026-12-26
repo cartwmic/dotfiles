@@ -527,6 +527,10 @@ Agents drive one browser: Michael's daily browser, through the **OpenCode Browse
 | Skill | `canonical/skills/using-browse/SKILL.md.tmpl` (one file; the start step, the retry rule and the outside-the-page steps) | every harness |
 
 How it works: `browse mcp` is a stdio proxy that starts a relay (`127.0.0.1:19988`, or the next free port from 19990) and the relay talks to the extension in the daily browser. The extension reconnects by itself a second or two after a restart. A Browse call that fails with "The paired browser isn't connected right now" is retried once by the agent, then reported to its lead (the `using-browse` skill).
+{{- if and (eq .profile "personal") (eq .chezmoi.os "linux") }}
+
+**Relay service (personal Linux).** On personal Linux desktops, `browse-relay.service` (`~/.config/systemd/user/browse-relay.service`) runs the relay with `OPENCODE_BROWSER_MANAGED_RELAY=1` (keeping its 30-minute idle shutdown) outside transient `t3code-*.scope` cgroups so ending one chat does not cut the browser for other chats. `~/.local/share/browse-wrapper/bin/browse` links to `~/.local/bin/browse` ahead of mise shims; `browse mcp` runs through a stdin proxy with `OPENCODE_BROWSER_AUTOSTART=0` that ensures `browse-relay.service` at start and before every `tools/call`. Service starts, reuses, and failures log to `~/.local/state/browse/logs/relay-wrapper.log`.
+{{- end }}
 
 **Pin and updates.** The relay checks for updates hourly and, for an npm install, runs `npm install -g`, which fights the mise pin. The setup step turns that off. Do not run `browse install`: it writes a second, self-updating binary over the wrapper.
 

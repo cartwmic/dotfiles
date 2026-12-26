@@ -31,6 +31,18 @@ log_relay() {
     printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$log_file" 2>/dev/null || :
 }
 
+relay_alive() {
+    port=${OPENCODE_BROWSER_PORT:-19988}
+    url="http://127.0.0.1:$port/version"
+    if command -v curl >/dev/null 2>&1; then
+        curl -sf --max-time 0.2 "$url" >/dev/null 2>&1
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import sys,urllib.request; urllib.request.urlopen(sys.argv[1], timeout=0.2).read()' "$url" >/dev/null 2>&1
+    else
+        return 1
+    fi
+}
+
 ensure_relay() {
     reason=$1
     if systemctl --user is-active --quiet "$unit" 2>/dev/null; then
@@ -41,6 +53,10 @@ ensure_relay() {
     err_line=$(printf '%s' "$err" | tr '\n' ' ')
     log_relay "action=start reason=$reason unit=$unit rc=$rc detail=${err_line:-ok}"
     if [ "$rc" -ne 0 ]; then
+        if relay_alive; then
+            log_relay "action=reuse-existing reason=$reason unit=$unit port=${OPENCODE_BROWSER_PORT:-19988}"
+            return 0
+        fi
         echo "browse: failed to start $unit: ${err_line:-exit $rc}" >&2
         return "$rc"
     fi
@@ -55,6 +71,30 @@ if { [ -z "${OPENCODE_BROWSER_PORT:-}" ] || [ -n "${BROWSE_RELAY_UNIT:-}" ]; } &
             err=$(systemctl --user restart "$unit" 2>&1) || rc=$?
             err_line=$(printf '%s' "$err" | tr '\n' ' ')
             log_relay "action=restart reason=cli unit=$unit rc=$rc detail=${err_line:-ok}"
+            if [ "$rc" -ne 0 ] && relay_alive && command -v python3 >/dev/null 2>&1; then
+                # Hand over a pre-install chat-owned relay holding the port cleanly to browse-relay.service.
+                python3 -c '
+import json, os, signal, time, urllib.request
+port = os.environ.get("OPENCODE_BROWSER_PORT") or "19988"
+d = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/version", timeout=0.5).read())
+pid = d.get("pid")
+if isinstance(pid, int) and pid > 1:
+    with open(f"/proc/{pid}/cmdline", "rb") as fh:
+        cmd = fh.read().decode("utf-8", "ignore")
+    if "browse" in cmd and "serve" in cmd:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(20):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.1)
+' >/dev/null 2>&1 || :
+                rc=0
+                err=$(systemctl --user start "$unit" 2>&1) || rc=$?
+                err_line=$(printf '%s' "$err" | tr '\n' ' ')
+                log_relay "action=restart-handoff reason=cli unit=$unit rc=$rc detail=${err_line:-ok}"
+            fi
             if [ "$rc" -ne 0 ]; then
                 echo "browse: failed to restart $unit: ${err_line:-exit $rc}" >&2
                 exit "$rc"

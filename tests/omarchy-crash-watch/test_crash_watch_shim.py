@@ -37,6 +37,10 @@ class CrashWatchShimTest(unittest.TestCase):
         self.fake = self.tmp / "fake-notify"
         self.fake.write_text(FAKE_NOTIFY)
         self.fake.chmod(0o755)
+        self.fake_dismiss = self.tmp / "fake-dismiss"
+        self.dismiss_file = self.tmp / "dismisses"
+        self.fake_dismiss.write_text(f'#!/bin/sh\necho "$*" >> "{self.dismiss_file}"\nexit 0\n')
+        self.fake_dismiss.chmod(0o755)
         self.calls_file = self.tmp / "calls"
         self.seq_file = self.tmp / "seq"
         self.id_dir = self.tmp / "ids"
@@ -46,6 +50,7 @@ class CrashWatchShimTest(unittest.TestCase):
         env = dict(
             os.environ,
             OMARCHY_REAL_NOTIFY=str(self.fake),
+            OMARCHY_DISMISS_BIN=str(self.fake_dismiss),
             OMARCHY_CRASH_ID_DIR=str(self.id_dir),
             OMARCHY_CRASH_LOG=str(self.log_file),
             OMARCHY_NOTIFY_OWNER=":1.20",
@@ -58,6 +63,9 @@ class CrashWatchShimTest(unittest.TestCase):
 
     def calls(self):
         return self.calls_file.read_text().splitlines() if self.calls_file.exists() else []
+
+    def dismisses(self):
+        return self.dismiss_file.read_text().splitlines() if self.dismiss_file.exists() else []
 
     def test_first_crash_groups_under_omarchy_crash_preserves_click_exec_and_replaces_in_place(self):
         r1 = self.run_shim("--urgency", "critical", "Process crashed: gnome-keyring-daemon", "Diagnose",
@@ -91,16 +99,19 @@ class CrashWatchShimTest(unittest.TestCase):
         self.assertIn("[--app-name] [omarchy-action] [-r] [101]", lines[1])
         self.assertIn("[--exec] [omarchy-agent-crash] [11] [zsh] [/usr/bin/zsh] [SIGSEGV]", lines[1])
 
-    def test_shell_restart_new_dbus_owner_never_reuses_stale_replace_id(self):
+    def test_shell_restart_new_dbus_owner_dismisses_old_card_and_never_reuses_stale_replace_id(self):
         self.assertEqual(self.run_shim("Process crashed: zsh", "Diagnose",
                                        "--exec", "omarchy-agent-crash", "1", "zsh", "/usr/bin/zsh", "SIGSEGV",
                                        OMARCHY_NOTIFY_OWNER=":1.20").returncode, 0)
+        self.dismiss_file.unlink(missing_ok=True)
         self.assertEqual(self.run_shim("Process crashed: zsh", "Diagnose",
                                        "--exec", "omarchy-agent-crash", "2", "zsh", "/usr/bin/zsh", "SIGSEGV",
                                        OMARCHY_NOTIFY_OWNER=":1.85").returncode, 0)
         lines = self.calls()
         self.assertNotIn("[-r]", lines[0])
         self.assertNotIn("[-r]", lines[1], "new notification server owner must not receive stale -r id")
+        self.assertEqual(self.dismisses(), ["Process crashed: zsh"],
+                         "must dismiss restored/previous card for that program before sending a fresh card")
 
     def test_different_programs_keep_separate_replace_ids_in_same_group(self):
         self.assertEqual(self.run_shim("Process crashed: zsh", "Diagnose",
@@ -169,8 +180,19 @@ class CrashWatchShimTest(unittest.TestCase):
         dm = bin_dir / "omarchy-notification-dismiss"
         dm.write_text(f'#!/bin/sh\necho "$*" >> "{dismiss_log}"\nexit 0\n')
         dm.chmod(0o755)
+        sh_bin = bin_dir / "omarchy-shell"
+        ping_flag = self.tmp / "ping-ok"
+        sh_bin.write_text(f'#!/bin/sh\n[ -f "{ping_flag}" ] && exit 0 || exit 1\n')
+        sh_bin.chmod(0o755)
         env = {"HOME": str(self.tmp), "XDG_STATE_HOME": str(self.tmp / "state"), "PATH": f"{bin_dir}:/usr/bin:/bin"}
 
+        # If omarchy-shell cannot be reached (e.g. headless SSH), do not write the stamp.
+        r0 = subprocess.run(["/bin/sh", "-c", rendered], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+        self.assertFalse((self.tmp / "state/omarchy/crash-watch-pile-cleared").exists())
+        self.assertFalse(dismiss_log.exists())
+
+        ping_flag.write_text("1\n")
         r1 = subprocess.run(["/bin/sh", "-c", rendered], env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(r1.returncode, 0, r1.stderr)
         self.assertEqual(dismiss_log.read_text().splitlines(), ["Process crashed:"])

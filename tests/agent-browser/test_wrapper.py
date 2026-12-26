@@ -1,11 +1,13 @@
 """~/.local/bin/browse (dot_local/bin/executable_browse): the real wrapper in a scratch HOME with a fake mise shim.
 The last case is the gap it closes: a non-interactive `bash -c` started from a zsh that has only what ~/.zshenv gives it (the Mac agent shell: ~/.local/bin,
 no mise shims, no mise install directory) must find `browse`. It uses the real ~/.zshenv from this source."""
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 import sys as _sys
@@ -164,13 +166,38 @@ class WrapperTest(unittest.TestCase):
     def test_cli_relay_command_fails_loudly_and_logs_when_service_start_fails(self):
         self.shim()
         fake_bin, _log, _flag = self._install_fake_systemctl(active=False, start_rc=1)
-        env = self.env(PATH=f"{fake_bin}:{BARE_PATH}")
+        # Point at an unused port so relay_alive() returns false.
+        env = self.env(PATH=f"{fake_bin}:{BARE_PATH}", BROWSE_RELAY_UNIT="browse-relay.service", OPENCODE_BROWSER_PORT="19997")
         r = subprocess.run([str(self.wrapper), "tabs"], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 1)
         self.assertIn("failed to start browse-relay.service", r.stderr)
         self.assertEqual(r.stdout, "", "must not silently fall back to spawning an in-chat relay")
         wrapper_log = (self.home / ".local/state/browse/logs/relay-wrapper.log").read_text()
         self.assertIn("action=start reason=tabs unit=browse-relay.service rc=1", wrapper_log)
+
+    def test_cli_reuses_healthy_existing_relay_with_autostart_off_when_service_start_fails(self):
+        class VersionHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"version":"0.1.0","pid":12345}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, _fmt, *_args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), VersionHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+        self.shim('#!/bin/sh\necho "shim $* autostart=${OPENCODE_BROWSER_AUTOSTART:-unset}"\nexit 0\n')
+        fake_bin, _log, _flag = self._install_fake_systemctl(active=False, start_rc=1)
+        env = self.env(PATH=f"{fake_bin}:{BARE_PATH}", BROWSE_RELAY_UNIT="browse-relay.service", OPENCODE_BROWSER_PORT=str(port))
+        r = subprocess.run([str(self.wrapper), "tabs"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "shim tabs autostart=0"), r.stderr)
+        wrapper_log = (self.home / ".local/state/browse/logs/relay-wrapper.log").read_text()
+        self.assertIn("action=reuse-existing reason=tabs unit=browse-relay.service", wrapper_log)
 
     def test_restart_restarts_the_relay_service_directly(self):
         self.shim()
