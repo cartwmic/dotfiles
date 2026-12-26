@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from agent_check.usecases.utility_sample import recent_refusals, retries, Refusal, Retry
-from agent_check.domain.empty_promise import PendingPromise
+from agent_check.domain.promise_check import PendingPromise
 from agent_check.domain.models import ALL_RULES, LEGACY_CHURN_OSCILLATE_QUESTION, LEGACY_MODE_KEYS, CheckMode
 from agent_check.domain.routing import (
     RETIRED_ROLES,

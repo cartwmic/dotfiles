@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
-from agent_check.domain.empty_promise import (
+from agent_check.domain.promise_check import (
     DEFAULT_CODEX_MODEL,
     JudgeVerdict,
     build_backing_match_prompt,

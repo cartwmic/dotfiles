@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT / "dot_local/share/mistakes-report"))
 from agent_check.adapters.codex_judge import CodexPromiseJudgeAdapter  # noqa: E402
 from agent_check.adapters.storage import FileStateAdapter  # noqa: E402
 from agent_check.adapters.turn_evidence import LiveTurnEvidenceAdapter, _path_in_git_repo  # noqa: E402
-from agent_check.domain.empty_promise import (  # noqa: E402
+from agent_check.domain.promise_check import (  # noqa: E402
     EMPTY_PROMISE_RULE,
     JudgeVerdict,
     LookupResult,
@@ -39,7 +39,7 @@ from agent_check.domain.empty_promise import (  # noqa: E402
     parse_judge_json,
 )
 from agent_check.domain.models import CheckMode  # noqa: E402
-from agent_check.usecases.empty_promise import run_empty_promise_check  # noqa: E402
+from agent_check.usecases.promise_check import run_empty_promise_check  # noqa: E402
 import process_week  # noqa: E402
 
 
@@ -745,6 +745,9 @@ print(json.dumps(prs[(repo, num)]))
         ignore = (ROOT / ".chezmoiignore").read_text(encoding="utf-8")
         self.assertIn(".local/share/agent-harness/agent_check/**", ignore)
         self.assertIn(".local/bin/agent-check", ignore)
+        prefixes = ("empty_", "create_", "private_", "readonly_", "executable_", "modify_", "symlink_")
+        for py in PKG.rglob("*.py"):
+            self.assertFalse(py.name.startswith(prefixes), f"chezmoi prefix on deployed module: {py.name}")
 
     def test_antigravity_timestamps_async_tasks_late_card_run_and_parent_dotdot_escape(self):
         ev = LiveTurnEvidenceAdapter(plane_bin=str(self.plane_stub), gh_bin=str(self.gh_stub), t3_db=self.t3_db)

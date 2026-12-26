@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Callable, List, Optional, Protocol, Sequence
 
-from agent_check.domain.empty_promise import (
+from agent_check.domain.promise_check import (
     EMPTY_PROMISE_RULE,
     JudgeVerdict,
     LookupResult,

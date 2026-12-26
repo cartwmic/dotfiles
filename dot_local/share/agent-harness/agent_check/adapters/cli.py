@@ -40,7 +40,7 @@ from agent_check.domain.models import (
     validate_model,
 )
 from agent_check.domain.routing import role_for_rule
-from agent_check.usecases.empty_promise import run_empty_promise_check
+from agent_check.usecases.promise_check import run_empty_promise_check
 from agent_check.usecases.engine import (
     run_bench,
     run_intent_check,

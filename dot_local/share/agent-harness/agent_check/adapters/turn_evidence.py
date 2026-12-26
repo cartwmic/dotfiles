@@ -10,7 +10,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from agent_check.domain.empty_promise import (
+from agent_check.domain.promise_check import (
     LookupResult,
     NamedReference,
     OpenReference,
