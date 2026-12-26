@@ -64,6 +64,7 @@ Open the page first: it may be signed in already. If it asks for a sign-in, use 
 1. Raise the window as above, then click the username field with Browse.
 2. Wait about 2 seconds, then `agent-desktop shot /tmp/x.png` and read the image. A small menu under the field offers the logins saved for this site. No menu, a lock in it, or a welcome or sign-in page of 1Password: it is locked, not connected or has no login here. Go on with the `developer` vault.
 3. Click the login for this site in that menu with `agent-desktop click X Y`. Submit with Browse, then `snapshot` to confirm you are signed in.
+4. 1Password may also show a floating "Sign in" banner at the top of the page on load that fills and submits in one click; check the account name on it first (use "Other logins" if another account is shown) before clicking it with `agent-desktop click X Y`.
 Use nothing but that menu. Do not open the 1Password popup or app, do not search or list items or vaults, and do not show or copy a password. If two logins fit and the task does not say which, ask your lead.
 
 **Second, the `developer` vault,** the only one agents can read with a command. The command in step 3 is the only one that puts the password into the field:
