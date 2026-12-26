@@ -28,8 +28,8 @@ A merge finishes nothing: `land` comments on the item and leaves it In Progress.
 request of the item has no final report (`change closeout`). An approved request that was replaced later is closed by a closeout that says so. A counted failure (a comment `Counted by:`) is also
 refused until the newest page "Failures that repeat" has seen it fall since its case (mistakes-report/README.md). The owner alone can finish one without that: `--signed-off` takes their words and the id of their message, which become a line of the comment.
 
-Cancelled gives something up, so it needs where that goes on (`--goes-on PROJECT-SEQ`, another item that is not cancelled) or the owner's stop (`--signed-off` with their words and the pointer
-`t3:<thread_id>/<message_id>` of their message, which is looked up, or `off-t3: <where>`). It becomes a comment. Whether the message means this item, nobody checks.
+Cancelled gives something up, so it needs where that goes on (`--goes-on PROJECT-SEQ`, another open item, not the goal it is a part of) or the owner's stop (`--signed-off` with their words and the pointer
+`t3:<thread_id>/<message_id>` of their message, which is looked up). It becomes a comment. Whether the message means this item, nobody checks.
 
 `show` prints one JSON object, `{"key", "title", "text", "description", "state", "group", "parent", "children", "messages": [{"thread_id", "message_id"}], "off_t3", "comments": [{"id", "created_at", "text"}]}`, the item's own text (`text` / `description`, with its "Finished when"), the parent (or null) and each child as `{"key", "title", "state", "group"}`, `messages` as the ordered unique `t3:<thread_id>/<message_id>` pointers from `Said:` lines in the description and comments, `off_t3` true when `messages` is empty and a `Said:` line starts with `off-t3:`, comments oldest first and read page by page (`--no-comments` skips them;
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
@@ -398,21 +398,20 @@ def given_up(plane, item_ref, item, goes_on, signed_off):
     if goes_on:
         project_id, other = plane.lookup(goes_on)
         group = next((s.get("group") for s in plane.states(project_id) if s.get("id") == other.get("state")), None)
-        if other["id"] == item["id"] or group in (None, "cancelled"):
-            raise Failure("%s does not go on in %s, which is %s" % (item_ref, goes_on, "the same item" if other["id"] == item["id"] else group or "in no known state"), "--goes-on names no item where it goes on")
+        wrong = "the same item" if other["id"] == item["id"] else "the goal it is a part of" if other["id"] == item.get("parent") else group or "in no known state"
+        if wrong not in ("backlog", "unstarted", "started"):
+            raise Failure("%s does not go on in %s, which is %s: name another open item. When the owner already has it, finish it with --state Done --owner-has" % (item_ref, goes_on, wrong), "--goes-on names no item where it goes on")
         return "Goes on in: " + goes_on.upper()
     if not signed_off:
         raise Failure("%s is not cancelled until you say where it goes on (--goes-on PROJECT-SEQ), or give the owner's stop (--signed-off with their words and t3:<thread_id>/<message_id>)" % item_ref, "neither --goes-on nor --signed-off")
     pointers = parse_message_pointers(signed_off)
-    if pointers:
-        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
-        import words_check
-        try:
-            words_check.read_t3_messages(pointers)
-        except (words_check.CheckError, OSError, ValueError) as exc:
-            raise Failure("%s is not cancelled: the owner's message could not be confirmed (%s)" % (item_ref, exc), "the owner's message was not confirmed")
-    elif "off-t3:" not in signed_off.lower():
-        raise Failure("%s is not cancelled: --signed-off needs the pointer of the owner's message, t3:<thread_id>/<message_id>, or off-t3: <where>" % item_ref, "--signed-off names no message")
+    if not pointers:
+        raise Failure("%s is not cancelled: --signed-off needs the pointer of the owner's message, t3:<thread_id>/<message_id>. A stop given elsewhere the owner taps on the board" % item_ref, "--signed-off names no message")
+    check = words_check()
+    try:
+        check.read_t3_messages(pointers)
+    except (check.CheckError, OSError, ValueError) as exc:
+        raise Failure("%s is not cancelled: the owner's message could not be confirmed (%s)" % (item_ref, exc), "the owner's message was not confirmed")
     return SIGNED + " " + signed_off.strip()
 
 
@@ -622,8 +621,8 @@ def add(plane, args, extra):
             fields["parent"] = plane.item(project_id, int(parent.group(2)))["id"]
         if args.state:
             state = plane.state(plane.states(project_id), args.state)
-            if state.get("group") == "completed":
-                raise Usage("a new item cannot be %s: finish it with transition" % state["name"])
+            if state.get("group") in ("completed", "cancelled"):
+                raise Usage("a new item cannot be %s: finish or cancel it with transition" % state["name"])
             fields["state"] = state["id"]
         if args.priority:
             fields["priority"] = args.priority
