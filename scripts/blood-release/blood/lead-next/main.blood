@@ -192,22 +192,17 @@ priv fn append_log(path: str, row: LogRow) needs { std.sys.Fs } {
 
 priv fn build_rotation(seats: SeatModelsFile, defaults: Vec<RotationEntry>) -> Vec<RotationEntry> {
     if seats.lead_rotation is .Some(rot) && !rot.is_empty() { return rot.clone() }
-    // Keep the lead first. An Opus reviewer can cover hard builds even
-    // when the lead shares its allowance or another plan also has Opus.
+    // Prefer the lead when multiple seats share an allowance.
     let fb: Vec<RotationEntry> = []
     let seen: Set<str> = Set.new()
-    let hard: Set<str> = Set.new()
     let candidates: Vec<RotationEntry> = []
     if seats.lead is .Some(l) { candidates.push(l.clone()) }
     if seats.reviewers is .Some(revs) { for r in revs { candidates.push(r.clone()) } }
     for r in candidates {
         let key = budget_id(r.instance_id, allowance_scope(r.instance_id, r.model))
-        let opus = r.model.contains("opus")
-        if seen.contains(key) && (!opus || hard.contains(key)) { continue }
+        if seen.contains(key) { continue }
         let _ = seen.insert(key.clone())
-        if opus { let _ = hard.insert(key.clone()) }
-        let tags: Vec<str> = if opus { [HARD_BUILD_LABEL] } else { [] }
-        fb.push(RotationEntry { name: if r.name.is_empty() { "lead" } else { r.name.clone() }, label: r.label.clone(), instance_id: r.instance_id.clone(), model: r.model.clone(), tags })
+        fb.push(RotationEntry { name: if r.name.is_empty() { "lead" } else { r.name.clone() }, label: r.label.clone(), instance_id: r.instance_id.clone(), model: r.model.clone() })
     }
     for r in defaults {
         if r.instance_id != "antigravity" { continue }

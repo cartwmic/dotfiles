@@ -31,10 +31,8 @@ export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = []):
   if (seats.lead_rotation?.length) return seats.lead_rotation;
   const result: LeadRotationEntry[] = [];
   for (const r of [{ name: "lead", ...seats.lead }, ...seats.reviewers]) {
-    const opus = r.model.includes("opus");
-    const same = result.filter(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model));
-    if (same.length && (!opus || same.some(entry => entry.tags?.includes("hard-build")))) continue;
-    result.push({ ...r, tags: opus ? ["hard-build"] : [] });
+    if (result.some(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model))) continue;
+    result.push(r);
   }
   for (const r of defaults) {
     if (r.instanceId === "antigravity" && !result.some(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model))) result.push(r);
@@ -43,9 +41,8 @@ export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = []):
 }
 
 type Status = Pick<LeadRotationEntry, "name" | "instanceId" | "model"> & { eligible: boolean };
-export function eligibleModels(roster: LeadRotationEntry[], statuses: Status[], hard: boolean) {
+export function eligibleModels(roster: LeadRotationEntry[], statuses: Status[]) {
   return roster.filter(r =>
-    (!hard || r.tags?.includes("hard-build")) &&
     statuses.some(m => m.eligible && m.name === r.name && m.instanceId === r.instanceId && m.model === r.model)
   );
 }
@@ -185,7 +182,6 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item) || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
         // Rank the board with only accounts that can pay for this job.
-        // Otherwise a hard build can hide a runnable ordinary job.
         const ready = available.filter(a => choose([a], kind));
         const allowances = rows.filter(row => ready.some(a => a.key === account(row)));
         const snapshot = join(dir, "dispatch-reading.jsonl");
@@ -200,7 +196,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           log("wait", { item, kind, reason: "not next on board" });
           return "Wait in Todo. " + report.summary;
         }
-        const allowed = eligibleModels(roster, report.models, kind === "lead" && report.pick?.item.hard);
+        const allowed = eligibleModels(roster, report.models);
         const candidates = ready.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
         const pick = choose(candidates, kind);
         if (!pick) {
