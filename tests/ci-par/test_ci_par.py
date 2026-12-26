@@ -949,6 +949,34 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
         self.assertNotIn("incomplete events", out_sub)
         self.assertEqual(out_sub.count(f"FAIL {self.mod.TEXT_GATE_DIR}:part-1-of-{self.mod.TEXT_GATE_PARTS}"), 1, out_sub)
 
+    def test_parallel_cases_import_private_state_in_each_worker(self):
+        directory = "tests/distilling-requirements"
+        self._write_suite(directory, "test_state.py", """\
+            import os, unittest
+            imported_by = os.getpid()
+            class State(unittest.TestCase):
+                def record(self):
+                    self.assertEqual(imported_by, os.getpid())
+                    with open(os.environ["MARKS"], "a") as f:
+                        print(self.id(), imported_by, file=f)
+                def test_first(self):
+                    self.record()
+                def test_second(self):
+                    self.record()
+        """)
+        rc, out = self._run_ci_par([directory], {"CI_PAR_JOBS": "2"})
+        self.assertEqual(rc, 0, out)
+        rows = [line.split() for line in self.marks.read_text().splitlines()]
+        self.assertCountEqual([name for name, _ in rows], ["test_state.State.test_first", "test_state.State.test_second"])
+        self.assertEqual(len({pid for _, pid in rows}), 2)
+
+        self.marks.unlink()
+        rc, out = self._run_ci_par([directory], {"CI_PAR_JOBS": "1"})
+        self.assertEqual(rc, 0, out)
+        serial = [line.split() for line in self.marks.read_text().splitlines()]
+        self.assertCountEqual([name for name, _ in serial], [name for name, _ in rows])
+        self.assertEqual(len({pid for _, pid in serial}), 1)
+
     def test_unsharded_land_workflow_splits_into_sixteen_parts_without_dropping_any_id(self):
         methods = "".join(
             f"    def test_{i:02d}(self):\n"

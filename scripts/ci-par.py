@@ -769,6 +769,13 @@ def main():
             args.split = [(str(HOSTED_PARTS[spec]), spec) for spec in args.suites if spec in HOSTED_PARTS]
             args.suites = [spec for spec in args.suites if spec not in HOSTED_PARTS]
         print(f"Linux shard {pool_shard}: {args.suites}, split {args.split}", flush=True)
+    # Only split focused runs. When the pool is already full, the extra
+    # discovery and setup cost more than the split saves. Import fixtures
+    # in each worker, or the requirements tests inherit the same log.
+    if len(args.suites) < SUITE_PROCESSES:
+        for suite in ("tests/git-credential", "tests/distilling-requirements", "tests/words-check", "tests/pr-open"):
+            if suite in args.suites:
+                args.pooled_parts[suite] = (2, (1, 2))
     wf_exc = None
     try:
         pool_rc = _run_pool(args, change)
