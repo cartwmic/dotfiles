@@ -113,8 +113,11 @@ CREATE VIEW orchestration_v2_projection_provider_turns AS SELECT event->>'$.acti
  event->>'$.thread' thread_id,'completed' status,json_object('model',event->>'$.providerModel') payload_json FROM transcript WHERE kind='agent';
 CREATE VIEW orchestration_v2_projection_messages AS SELECT event->>'$.id' message_id,
  event->>'$.thread' thread_id,event->>'$.role' role,event->>'$.time' created_at,event payload_json FROM transcript WHERE kind='message';
+CREATE VIEW orchestration_v2_projection_threads AS SELECT event->>'$.id' thread_id,
+ event->>'$.archivedAt' archived_at,event->>'$.deletedAt' deleted_at,coalesce(event->>'$.payload','{}') payload_json FROM transcript WHERE kind='thread';
 `);
 const event = (kind, obj) => sql("INSERT INTO transcript VALUES('"+kind+"','"+JSON.stringify(obj).replaceAll("'","''")+"')");
+const openThread = (id, extra={}) => event('thread', {id, ...extra});
 const core = name => globals.__loadHarnessFile('change/'+name+'.ts');
 const {hashIntent,question,authorize,verifyIntent}=core('intent');
 const R=core('review');
@@ -488,13 +491,18 @@ assert(!calls().some(args=>args.includes('--admin')));
 fs.mkdirSync(path.join(tmpState,'agent-ops'),{recursive:true});
 fs.writeFileSync(path.join(tmpState,'agent-ops','notice-minutes'),'20');
 same((await land()).sends.map(s=>s.thread),['coord-thread']);
+openThread('my-lead');
 event('review',{id:'review-run',request:{notifyThreadId:'my-lead'}});
 same((await land()).sends.map(s=>s.thread),['my-lead']);
+openThread('other-lead');
 event('review',{id:'second-run',request:{notifyThreadId:'other-lead'}});
 const batch=await land('',[7,8],'',{change:r=>r.pr===7?r:{...r,rounds:r.rounds.map(x=>({...x,run:'second-run'}))}});
 same(batch.sends.map(s=>s.thread).sort(),['my-lead','other-lead']);
 for(const m of batch.sends) assert.equal(m.body.match(/pull\//g).length,1);
-same((await land('',[7],'',{change:withFinding({serious:true,already:true})})).sends.map(s=>s.thread),['coord-thread']);
+same((await land('',[7],'',{change:withFinding({serious:true,already:true})})).sends.map(s=>s.thread),['my-lead']);
+event('review',{id:'closed-run',request:{notifyThreadId:'closed-lead'}});
+openThread('closed-lead',{payload:JSON.stringify({settledAt:'2026-12-26T00:00:00Z'})});
+same((await land('',[7],'',{change:r=>withFinding({serious:true,already:true})({...r,rounds:r.rounds.map(x=>({...x,run:'closed-run'}))})})).sends.map(s=>s.thread),['coord-thread']);
 """)
 
     def test_catch_up_holds_receipts_and_warns_both_responsible_threads(self):
@@ -502,6 +510,8 @@ same((await land('',[7],'',{change:withFinding({serious:true,already:true})})).s
 const ops=path.join(tmpState,'agent-ops');
 fs.mkdirSync(ops,{recursive:true});
 fs.writeFileSync(path.join(ops,'notice-minutes'),'catch-up');
+openThread('my-lead');
+openThread('lead-thread');
 event('review',{id:'review-run',request:{notifyThreadId:'my-lead'}});
 const savedNews=()=>JSON.parse(fs.readFileSync(path.join(ops,'waiting-main.json')));
 const routine=await land('',[7],'',{change:marked('declined',{},{serious:true})});
@@ -511,19 +521,20 @@ const coordNews=()=>JSON.parse(fs.readFileSync(path.join(ops,'waiting-coordinato
 assert.match(coordNews()[0].text,/It loses a space/);
 assert.match(savedNews()[0].text,/Merged Price .*pull\/7/);
 const warning=await land('',[7],'',{notifyThreadId:'lead-thread',change:withFinding({serious:true,already:true})});
-same(warning.sends.map(s=>s.thread).sort(),['coord-thread','lead-thread']);
-for(const sent of warning.sends) assert.match(sent.body,/It loses a space/);
+same(warning.sends.map(s=>s.thread),['my-lead']);
+assert.match(warning.sends[0].body,/It loses a space/);
 assert.equal(savedNews().length,2);
-const earlier=r=>{
- const old=withFinding({serious:true,already:true})({...r,rounds:[{...r.rounds[0],head:base}]});
- return R.addReview(R.newRound(old,{...r.rounds[0],reviewers:[]}),2,answerOf(first),[]);
-};
-const stale=await land('',[7],'',{change:earlier});
-same(stale.sends,[]);
-assert.match(coordNews().at(-1).text,/Faults from before this change[^]*It loses a space/);
 const small=await land('',[7],'',{change:withFinding({breaks:'Small but unresolved.'})});
-same(small.sends,[]);
-assert.match(coordNews().at(-1).text,/Findings nobody marked:[^]*Small but unresolved/);
+same(small.sends.map(s=>s.thread),['my-lead']);
+assert.match(small.sends[0].body,/Findings nobody marked:[^]*Small but unresolved/);
+event('review',{id:'closed-review',request:{notifyThreadId:'settled-lead'}});
+openThread('settled-lead',{payload:JSON.stringify({settledAt:'2026-12-26T00:00:00Z'})});
+const closedSerious=await land('',[7],'',{change:r=>withFinding({serious:true,already:true})({...r,rounds:r.rounds.map(x=>({...x,run:'closed-review'}))})});
+same(closedSerious.sends.map(s=>s.thread),['coord-thread']);
+assert.match(closedSerious.sends[0].body,/It loses a space/);
+const closedSmall=await land('',[7],'',{change:r=>withFinding({breaks:'Small for closed lead.'})({...r,rounds:r.rounds.map(x=>({...x,run:'closed-review'}))})});
+same(closedSmall.sends,[]);
+assert.match(coordNews().at(-1).text,/Findings nobody marked:[^]*Small for closed lead/);
 const later=await land('',[7],'',{change:marked('follow-up')});
 same(later.sends,[]);
 assert.match(coordNews().at(-1).text,/Findings for a follow-up:[^]*It loses a space/);

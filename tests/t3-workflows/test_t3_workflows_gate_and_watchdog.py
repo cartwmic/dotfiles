@@ -127,6 +127,49 @@ await runAsync(WD, {});
 same([sends().filter(s => s.stdin.includes('o/r#7')).length, scans().pop().churnAlerts], [4, 0], 'old progress before latest alert does not clear active stall');
 """ + WATCHDOG_END)
 
+    def test_review_circles_route_to_open_lead_with_rule_and_never_wake_closed_chat(self):
+        run_harness("watchdog-circles-lead", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+const db = path.join(tmpRoot, 't3.sqlite');
+process.env.WATCHDOG_T3_DB = db;
+process.env.ASK_OWNER_T3_DB = db;
+execFileSync('sqlite3', ['-bail', db, `
+CREATE TABLE workflow_runs(run_id TEXT, workflow TEXT, input_json TEXT);
+CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT, role TEXT, payload_json TEXT);
+INSERT INTO workflow_runs VALUES
+  ('r-open', 'review', '{"notifyThreadId":"mcp:open-lead"}'),
+  ('r-settled', 'review', '{"notifyThreadId":"mcp:settled-lead"}'),
+  ('r-archived', 'review', '{"notifyThreadId":"mcp:archived-lead"}'),
+  ('r-missing', 'review', '{}');
+INSERT INTO orchestration_v2_projection_threads VALUES
+  ('mcp:open-lead', NULL, NULL, '{}'),
+  ('mcp:settled-lead', NULL, NULL, '{"settledAt":"2026-12-26T00:00:00Z"}'),
+  ('mcp:archived-lead', '2026-12-26T00:00:00Z', NULL, '{}');
+`]);
+const logFile = path.join(tmpState, 'coordinator/actions.jsonl');
+const now = Date.now();
+const row = (over = {}) => ({ts: new Date(now).toISOString(), action:'review', stage:'circles', outcome:'churn', source:'links', repo:'o/r', round:2, reason:'reviewer linked unfixed 1-a-1', ...over});
+writeJsonl(logFile, [
+  row({pr:10, run:'r-open'}),
+  row({pr:11, run:'r-settled'}),
+  row({pr:12, run:'r-archived'}),
+  row({pr:13, run:'r-missing'}),
+]);
+await runAsync(WD, {});
+const allSends = sends();
+const leadSends = allSends.filter(s => s.args[2] === 'mcp:open-lead');
+const coordSends = allSends.filter(s => s.args[2] === 'coord-thread');
+same(leadSends.length, 1, 'open lead gets its own circle alert');
+same(/o\/r#10.*Rule: one last recheck, then cut or stop\./s.test(leadSends[0].stdin), true, 'lead alert includes the stop rule');
+same(allSends.filter(s => s.args[2] === 'mcp:settled-lead' || s.args[2] === 'mcp:archived-lead'), [], 'closed chats are never woken');
+same(coordSends.length, 1, 'Coordinator gets one combined message for closed/missing leads only');
+same(coordSends[0].stdin.includes('o/r#10'), false, 'Coordinator does not get the open lead alert');
+for (const pr of ['o/r#11', 'o/r#12', 'o/r#13']) same(coordSends[0].stdin.includes(pr), true, 'Coordinator gets ' + pr);
+""" + WATCHDOG_END)
+
     def test_workflow_list_queries_only_needed_runs_within_five_seconds_and_keeps_waiting_runs(self):
         run_harness("watchdog-workflow-list-filtered", WATCHDOG_SETUP + r"""
 reset();

@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
 import type { RelayRead } from "./ask-owner.ts";
-import { appendWorkflowRow, deliverToThread, isRelayTarget, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
+import { appendWorkflowRow, bareId, deliverToThread, isRelayTarget, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
 import { planeItemBin } from "./plane-item.ts";
 import { trackGates } from "./stalled-items.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
@@ -80,9 +80,12 @@ export interface Candidates {
   mergeGap?: MergeGap;
   // The leads that stopped without an alarm and get a reminder after the scan (see scanLeads). Not a candidate.
   leadsToRemind: LeadStop[];
+  circlesToTell: CircleAlert[];
   // Whether dotfiles-apply has registered install waiters for the watchdog to check/deliver. Not a candidate.
   hasInstallWaiters?: boolean;
 }
+
+export interface CircleAlert { threadId: string; prKey: string; line: string }
 
 // The watchdog tells the Coordinator when this many pull requests are open and not drafts, and nothing has merged for this many hours. Both settings are here.
 const MERGE_GAP = { hours: 3, openPullRequests: 3 };
@@ -100,7 +103,7 @@ export function mergeGapLine(facts: MergeFacts, now: number, lastTry: string): s
 }
 
 function emptyCandidates(): Candidates {
-  return { main: [], sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, mistakesPageStale: 0, churnAlerts: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, memoryLimitAlerts: 0, threadsInfo: "", stewardsInfo: "", leadsToRemind: [], details: [], stuck: [] };
+  return { main: [], sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, mistakesPageStale: 0, churnAlerts: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, memoryLimitAlerts: 0, threadsInfo: "", stewardsInfo: "", leadsToRemind: [], circlesToTell: [], details: [], stuck: [] };
 }
 
 function noteStuck(found: Candidates, ...lines: string[]): void {
@@ -1309,6 +1312,57 @@ async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted
   return rows.filter(live);
 }
 
+const CIRCLES_RULE = "Rule: one last recheck, then cut or stop.";
+
+async function openReviewLeads(dbPath: string, sqliteBin: string, runIds: string[]): Promise<Map<string, string>> {
+  const leads = new Map<string, string>();
+  const unique = [...new Set(runIds.filter(Boolean))];
+  if (!unique.length || !findOnPath(sqliteBin) || !fs.existsSync(dbPath)) return leads;
+  const coordBare = bareId(readThreadId().threadId);
+  const mainBare = bareId(MAIN_THREAD_ID);
+  const inList = unique.map(sqlQuote).join(",");
+  const sql = `SELECT w.run_id, json_extract(w.input_json,'$.notifyThreadId') AS lead_id,
+    CASE WHEN EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_threads t
+      WHERE t.thread_id IN (
+        json_extract(w.input_json,'$.notifyThreadId'),
+        'mcp:' || json_extract(w.input_json,'$.notifyThreadId'),
+        CASE WHEN json_extract(w.input_json,'$.notifyThreadId') LIKE 'mcp:%'
+             THEN substr(json_extract(w.input_json,'$.notifyThreadId'), 5)
+             ELSE json_extract(w.input_json,'$.notifyThreadId') END
+      )
+      AND t.archived_at IS NULL AND t.deleted_at IS NULL
+      AND (NOT json_valid(t.payload_json) OR json_extract(t.payload_json,'$.settledAt') IS NULL)
+    ) THEN 1 ELSE 0 END AS is_open
+  FROM workflow_runs w
+  WHERE w.workflow = 'review' AND w.run_id IN (${inList});`;
+  try {
+    for (const row of await sqliteRows(sqliteBin, dbPath, sql)) {
+      const runId = typeof row.run_id === "string" ? row.run_id : "";
+      const leadId = typeof row.lead_id === "string" ? row.lead_id.trim() : "";
+      if (!runId || !leadId || !THREAD_ID_RE.test(leadId) || Number(row.is_open) !== 1) continue;
+      const bare = bareId(leadId);
+      if (!bare || bare === coordBare || bare === mainBare) continue;
+      leads.set(runId, leadId);
+    }
+  } catch {
+  }
+  return leads;
+}
+
+async function tellCirclesLeads(alerts: readonly CircleAlert[]): Promise<number> {
+  let sent = 0;
+  for (const { threadId, line } of alerts) {
+    const { ok } = await deliverNotice("review-circles", threadId, `Watchdog: ${line}\n${CIRCLES_RULE}`, { items: [line] });
+    if (ok) {
+      sent += 1;
+      continue;
+    }
+    await deliverNotice("stuck-work", readThreadId().threadId, faultNotice([], [line]), { items: [line] });
+  }
+  return sent;
+}
+
 const LEAD_REMINDER = "Watchdog: you stopped with an open chat, and nothing will wake you: no watched pull request, open card, running helper, timer, install alarm or running job. If you wait for something, look whether it is already done and set an alarm for it if not (`watch_pull_request`, `dotfiles-apply --wake-when-installed`, or a one-off `schedule_task`); if you owe nothing, settle this thread.";
 
 // One reminder for each. The marker is the same for the same stop, so one that T3 took without saying so is found in T3's record at the next scan, and is not sent twice.
@@ -1532,7 +1586,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
     for (const [prKey, saved] of Object.entries(alerted.circles)) {
       if (!(Number(saved) >= circlesRetainCutoff)) delete alerted.circles[prKey];
     }
-    const latest = new Map<string, { outcome: string; at: number; line: string; cleared: boolean }>();
+    const latest = new Map<string, { outcome: string; at: number; line: string; run: string; cleared: boolean }>();
     for (const row of fs.existsSync(log) ? readJsonlRows(log, ACTION_LOG_TAIL_BYTES) : []) {
       const at = Date.parse(String(row.ts));
       if (row.action !== "review" || row.stage !== "circles" || !(at >= circlesRetainCutoff)) continue;
@@ -1543,22 +1597,36 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
       if (row.outcome === "progress") {
         if (Number.isFinite(alertedAt) && at <= alertedAt) continue;
         const cleared = (prev?.cleared ?? false) || Number.isFinite(alertedAt);
-        latest.set(prKey, { outcome: "progress", at, line: "", cleared });
+        latest.set(prKey, { outcome: "progress", at, line: "", run: "", cleared });
       } else if (at >= cutoff) {
         const cleared = prev?.cleared ?? false;
         const sourceTag = row.source === "links" || row.source === "model" ? ` (${row.source})` : "";
-        latest.set(prKey, { outcome: "churn", at, line: `going in circles${sourceTag}: ${prKey}, review round ${row.round}: ${row.reason}`, cleared });
+        const run = typeof row.run === "string" ? row.run : "";
+        latest.set(prKey, { outcome: "churn", at, line: `going in circles${sourceTag}: ${prKey}, review round ${row.round}: ${row.reason}`, run, cleared });
       }
     }
+    const freshChurn: Array<{ prKey: string; run: string; line: string }> = [];
     for (const [prKey, state] of latest) {
       if (state.outcome === "progress") {
         delete alerted.circles[prKey];
       } else if (alerted.circles[prKey] === undefined || state.cleared) {
         alerted.circles[prKey] = String(state.at);
         found.churnAlerts += 1;
-        noteStuck(found, state.line);
+        freshChurn.push({ prKey, run: state.run, line: state.line });
       } else {
         alerted.circles[prKey] = String(Math.max(Number(alerted.circles[prKey]) || 0, state.at));
+      }
+    }
+    if (freshChurn.length > 0) {
+      const leadsByRun = await openReviewLeads(p.t3Db, p.sqliteBin, freshChurn.map(c => c.run));
+      for (const { prKey, run, line } of freshChurn) {
+        const lead = run ? leadsByRun.get(run) : undefined;
+        if (lead) {
+          found.circlesToTell.push({ threadId: lead, prKey, line });
+          found.details.push(line);
+        } else {
+          noteStuck(found, line);
+        }
       }
     }
   } catch (err) {
@@ -1737,4 +1805,4 @@ function candidateCountOf(c: Candidates): number {
     + c.linksExpiring + c.missedWakes + c.mistakesPageStale + c.churnAlerts + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + c.memoryLimitAlerts + (c.carriedOver ?? 0) + (c.requestAlerts ?? 0);
 }
 
-export { candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, deliverInstallWakes, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval };
+export { candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, tellCirclesLeads, deliverInstallWakes, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval };
