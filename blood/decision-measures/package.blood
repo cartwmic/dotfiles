@@ -4,13 +4,5 @@ Package {
     version: "0.1.0"
     src: "."
     entry: "dm.main"
-    ffi: Ffi {
-        symbols: ["dm_sqlite_*", "dm_buf_take"]
-        common: Link {
-            c_sources: ["shim.c"]
-        }
-        linux: Link {
-            libs: ["dl"]
-        }
-    }
+    deps: [Dep { name: "sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true }]
 }

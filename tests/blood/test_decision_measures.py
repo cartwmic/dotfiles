@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -274,6 +275,71 @@ class Measures(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         days = {x["day"]: (x["m4"], x["m5"]) for x in json.loads(r.stdout)["m4_m5_per_day"]}
         self.assertEqual(days, {"2026-12-07": (2, 2), "2026-12-08": (2, 0)})
+
+    def test_read_only_wal_matches_python_before_checkpoint(self):
+        self.write_log([])
+        self.write_db([])
+        args = ["--log", str(self.log), "--db", str(self.db)]
+        with closing(sqlite3.connect(self.db)) as writer:
+            self.assertEqual(writer.execute("pragma journal_mode=wal").fetchone(), ("wal",))
+            writer.execute(
+                "insert into orchestration_v2_projection_messages values (?, ?, ?, ?)",
+                (MAIN, "user", "2026-12-07T10:00:00Z", json.dumps({"text": "Coordinator: pending"})),
+            )
+            writer.commit()
+            files = [Path(str(self.db) + suffix) for suffix in ("", "-wal", "-shm")]
+            for path in files:
+                path.chmod(0o444)
+            try:
+                reference = subprocess.run(
+                    [sys.executable, str(REPO / "scripts/decision-measures.py"), *args],
+                    capture_output=True, text=True, check=True,
+                    env={**os.environ, "XDG_STATE_HOME": str(self.dir)},
+                )
+                self.assertEqual(json.loads(reference.stdout)["m4_m5_per_day"][0]["m4"], 1)
+                actual = self.run_cmd(*args)
+                self.assertEqual(actual.returncode, 0, actual.stderr)
+                self.assertEqual(actual.stdout, reference.stdout)
+            finally:
+                for path in files:
+                    path.chmod(0o600)
+
+    @unittest.skipUnless(Path("/proc/self/io").is_file(), "Linux read counters")
+    def test_thread_lookups_skip_unrelated_rows(self):
+        def bytes_read():
+            return int(dict(line.split(": ") for line in Path("/proc/self/io").read_text().splitlines())["rchar"])
+
+        self.write_db([])
+        table = "orchestration_v2_projection_messages"
+        with closing(sqlite3.connect(self.db)) as con:
+            con.executemany(f"insert into {table} values (?, 'assistant', '', ?)",
+                            ((str(i), "x" * 900) for i in range(20000)))
+            con.execute(f"insert into {table} values ('mcp:t', 'user', '', ?)",
+                        (json.dumps({"text": "Decision k: yes."}),))
+            con.commit()
+            self.write_log([])
+            before = bytes_read()
+            control = self.run_cmd("--log", str(self.log), "--db", str(self.db))
+            self.assertEqual(control.returncode, 0, control.stderr)
+            self.assertGreater(bytes_read() - before, self.db.stat().st_size // 2,
+                               "The unindexed control must detect the scan")
+            con.execute(f"create index by_user on {table}(thread_id) where role = 'user'")
+            for partial_only in (True, False):
+                with self.subTest(partial_only=partial_only):
+                    if not partial_only:
+                        con.execute(f"create index by_thread on {table}(thread_id)")
+                    self.write_log([] if partial_only else [
+                        d(run="r", key="k", outcome="answered"),
+                        d(run="r", key="k", outcome="reply-undelivered", thread="t", utc="2026-01-01T00:00:00Z"),
+                    ])
+                    before = bytes_read()
+                    result = self.run_cmd("--log", str(self.log), "--db", str(self.db))
+                    read = bytes_read() - before
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertEqual((report["m8_lost_answers"], report["m8_check"]), ([], []))
+                    self.assertLess(read, self.db.stat().st_size // 2,
+                                    "Check the IN/OR lookups and the partial user index for table scans")
 
     def test_a_changed_schema_says_so_and_exits_non_zero(self):
         self.write_log([])
