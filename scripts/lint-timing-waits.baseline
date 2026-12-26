@@ -1,67 +1,70 @@
 # Timing waits baseline (scripts/lint-timing-waits --baseline): one line per listed old wait (`COUNT PATH KIND TEXT`); no new wait may be added or swapped in.
-# Regenerate with: python3 scripts/lint-timing-waits --baseline scripts/lint-timing-waits.baseline --write-baseline
-1 dot_local/share/agent-alert/tests/test_core.py deadline-wait for _ in range(50):
+# Regenerate after clearing waits with: python3 scripts/lint-timing-waits --baseline scripts/lint-timing-waits.baseline --write-baseline
+# Regenerate after clearing waits with: python3 scripts/lint-timing-waits --baseline scripts/lint-timing-waits.baseline --write-baseline
+1 dot_local/share/agent-alert/tests/test_core.py deadline-wait for _ in range(50): | time.sleep(0.1)
 1 dot_local/share/agent-alert/tests/test_core.py elapsed-assert self.assertGreaterEqual(elapsed, 0.9)
-1 dot_local/share/agent-alert/tests/test_doorbell.py deadline-wait for _ in range(50):
-2 dot_local/share/agent-alert/tests/test_doorbell.py deadline-wait while time.monotonic() < deadline:
+1 dot_local/share/agent-alert/tests/test_doorbell.py deadline-wait for _ in range(50): | time.sleep(0.1)
+2 dot_local/share/agent-alert/tests/test_doorbell.py deadline-wait while time.monotonic() < deadline: | time.sleep(0.1)
 1 dot_local/share/agent-alert/tests/test_doorbell.py elapsed-assert self.assertLess(json.loads(self.raw_state())["last"], time.time() - 90)
 1 dot_local/share/agent-alert/tests/test_doorbell.py elapsed-assert self.assertLess(time.time() - state["last"], 10) # the failed ring still opened a new window
 1 dot_local/share/agent-alert/tests/test_doorbell.py fixed-sleep other = subprocess.Popen(["sleep", "30"])
-1 dot_local/share/agent-alert/tests/test_doorbell.py fixed-sleep sleeper = subprocess.Popen(["sleep", "30"]) # a registered held-ring process: the cleanup kills the pid the
+1 dot_local/share/agent-alert/tests/test_doorbell.py fixed-sleep sleeper = subprocess.Popen(["sleep", "30"]) # a registered held-ring process: the cleanup kills the pid the state names
 2 dot_local/share/agent-alert/tests/test_doorbell.py fixed-sleep time.sleep(1)
-1 dot_local/share/passage-review/test_passage_review.py deadline-wait while time.monotonic() < deadline:
-1 dot_local/share/session-recap/test_requests.py deadline-wait while not fact():
+1 dot_local/share/passage-review/test_passage_review.py deadline-wait while time.monotonic() < deadline: | ready, _, _ = select.select([master], [], [], 0.1) | while select.select([master], [], [], 0)[0]:
+1 dot_local/share/session-recap/test_requests.py deadline-wait while not fact(): | time.sleep(.01)
 1 dot_local/share/session-recap/test_requests.py fixed-sleep 'pathlib.Path(' + repr(str(started)) + ').touch(); time.sleep(300)')
 1 dot_local/share/session-recap/test_requests.py fixed-sleep 'time.sleep(.12)\nprint(" ".join(re.findall(r"FACT[0-9]+",x)))\n')
-1 dot_local/share/session-recap/test_requests.py fixed-sleep self.backend.write_text('import pathlib,time\np=pathlib.Path(' + repr(str(calls)) + ')\np.open("a").write("cal
-1 dot_local/share/session-recap/test_requests.py fixed-sleep self.backend.write_text('import pathlib,time\npathlib.Path(' + repr(str(gate)) + ').write_text("started")\ntim
-1 dot_local/share/session-recap/test_requests.py fixed-sleep self.backend.write_text('import subprocess,sys,time\nsubprocess.Popen([sys.executable,"-c",' + repr(child) + '
-1 dot_pi/private_agent/extensions/axon-playbook/index.test.ts deadline-wait new Promise<never>((_, reject) => { guard = setTimeout(() => reject(new Error(`the script was not killed: no r
-1 dot_pi/private_agent/extensions/hindsight/index.test.ts deadline-wait for (const end = Date.now() + 60_000; requests.length < n && Date.now() < end; ) await new Promise((r) => setT
+1 dot_local/share/session-recap/test_requests.py fixed-sleep self.backend.write_text('import pathlib,time\np=pathlib.Path(' + repr(str(calls)) + ')\np.open("a").write("call\\n")\ntime.sleep(10)\n')
+1 dot_local/share/session-recap/test_requests.py fixed-sleep self.backend.write_text('import pathlib,time\npathlib.Path(' + repr(str(gate)) + ').write_text("started")\ntime.sleep(300)\nprint("late")\n')
+1 dot_local/share/session-recap/test_requests.py fixed-sleep self.backend.write_text('import subprocess,sys,time\nsubprocess.Popen([sys.executable,"-c",' + repr(child) + '])\ntime.sleep(300)\n')
+1 dot_pi/private_agent/extensions/axon-playbook/index.test.ts deadline-wait new Promise<never>((_, reject) => { guard = setTimeout(() => reject(new Error(`the script was not killed: no result ${hangGuardMs} ms after a 300 ms timeout`)), hangGuardMs); }),
+1 dot_pi/private_agent/extensions/axon-playbook/index.test.ts fixed-sleep for (const [name, body, timeoutMs] of [["fails", 'echo "partial"; exit 3', 5000], ["silent", "exit 0", 5000], ["blank", 'echo " "', 5000], ["slow", "sleep 5; echo late", 300]] as const) {
+1 dot_pi/private_agent/extensions/axon-playbook/index.test.ts fixed-sleep runPlaybookContext(script("hang", "exec sleep 600"), "/", 300),
+1 dot_pi/private_agent/extensions/hindsight/index.test.ts deadline-wait for (const end = Date.now() + 60_000; requests.length < n && Date.now() < end; ) await new Promise((r) => setTimeout(r, 5));
 1 dot_pi/private_agent/extensions/hindsight/index.test.ts fixed-sleep const settle = () => new Promise((r) => setTimeout(r, 50));
 1 dot_pi/private_agent/extensions/hindsight/index.test.ts fixed-sleep setTimeout(() => {
-1 dot_pi/private_agent/extensions/learnings-monitor/capture.test.mjs deadline-wait await Promise.race([settled, new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("settled w
-1 dot_pi/private_agent/extensions/learnings-monitor/capture.test.mjs deadline-wait while (!await predicate()) {
+1 dot_pi/private_agent/extensions/learnings-monitor/capture.test.mjs deadline-wait await Promise.race([settled, new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("settled waited on worker")), HANG_GUARD_MS); })]);
+1 dot_pi/private_agent/extensions/learnings-monitor/capture.test.mjs deadline-wait while (!await predicate()) { | await new Promise((resolve) => setTimeout(resolve, 5));
 1 dot_pi/private_agent/extensions/learnings-monitor/memory.test.mjs fixed-sleep await new Promise((resolve) => setTimeout(resolve, 150));
-1 dot_pi/private_agent/extensions/learnings-monitor/runtime.test.mjs deadline-wait for (let attempt = 0; attempt < 200; attempt++) {
-1 dot_pi/private_agent/extensions/learnings-monitor/runtime.test.mjs deadline-wait new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("warning hook waited on observer stats"
-1 dot_pi/private_agent/extensions/learnings-monitor/worker.test.mjs deadline-wait new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("stats waited on the held observer")),
+1 dot_pi/private_agent/extensions/learnings-monitor/runtime.test.mjs deadline-wait for (let attempt = 0; attempt < 200; attempt++) { | await new Promise((resolve) => setTimeout(resolve, 5));
+1 dot_pi/private_agent/extensions/learnings-monitor/runtime.test.mjs deadline-wait new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("warning hook waited on observer stats")), HANG_GUARD_MS); }),
+1 dot_pi/private_agent/extensions/learnings-monitor/worker.test.mjs deadline-wait new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("stats waited on the held observer")), HANG_GUARD_MS); }),
 1 dot_pi/private_agent/extensions/learnings-monitor/worker.test.mjs fixed-sleep await new Promise((resolve) => setTimeout(resolve, 5));
 1 dot_pi/private_agent/extensions/learnings-monitor/worker.test.mjs fixed-sleep capTimer = setTimeout(capped, HARD_CAP_MS);
 1 dot_pi/private_agent/extensions/learnings-monitor/worker.test.mjs fixed-sleep stallTimer = setTimeout(() => {
-1 tests/agent-browser/test_download.py deadline-wait for _ in range(6):
+1 tests/agent-browser/test_download.py deadline-wait for _ in range(6): | time.sleep(0.3)
 1 tests/agent-browser/test_download.py elapsed-assert self.assertGreaterEqual(time.time() - start, 1.4, "returned before the .crdownload was gone")
 1 tests/agent-browser/test_download.py fixed-sleep time.sleep(1.5)
 1 tests/agent-check/test_agent_check.py fixed-sleep time.sleep(0.4)
 1 tests/agent-check/test_agent_check.py fixed-sleep time.sleep(0.5)
-1 tests/agent-desktop/live_run.py deadline-wait while True:
-1 tests/agent-desktop/live_run.py fixed-sleep "$end = (Get-Date).AddSeconds(%d); while (-not (Test-Path \"$d\\done.txt\") -and (Get-Date) -lt $end) { Start-
+1 tests/agent-desktop/live_run.py deadline-wait while True: | time.sleep(interval)
+1 tests/agent-desktop/live_run.py fixed-sleep "$end = (Get-Date).AddSeconds(%d); while (-not (Test-Path \"$d\\done.txt\") -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 150 }\n"
 1 tests/agent-desktop/live_run.py fixed-sleep Start-Sleep 4
 2 tests/agent-desktop/live_run.py timeout-passes except subprocess.TimeoutExpired:
-1 tests/agent-desktop/test_macos_input.py deadline-wait while b"\n" not in cls.node_pending:
-1 tests/agent-desktop/test_macos_relay.py deadline-wait while time.time() < deadline and (self.state / "relay/pid").exists():
+1 tests/agent-desktop/test_macos_input.py deadline-wait while b"\n" not in cls.node_pending: | if left <= 0 or not select.select([cls.node.stdout], [], [], left)[0]:
+1 tests/agent-desktop/test_macos_relay.py deadline-wait while time.time() < deadline and (self.state / "relay/pid").exists(): | time.sleep(0.05)
 1 tests/agent-desktop/test_macos_relay.py fixed-sleep other = subprocess.Popen(["sleep", "30"])
 1 tests/agent-desktop/test_pwsh_host.py timeout-passes with self.assertRaises(subprocess.TimeoutExpired):
 1 tests/agent-desktop/test_windows_bridge.py elapsed-assert self.assertLess(elapsed, 20, "the wait must end at the time limit")
 1 tests/agent-desktop/test_windows_bridge.py elapsed-assert self.assertLess(time.monotonic() - started, 30)
 1 tests/agent-desktop/test_windows_bridge.py fixed-sleep time.sleep(1.5) # idle: no request, no answer, no exit
-1 tests/agent-desktop/windows_testlib.py deadline-wait while True: # the host opens the requests FIFO first; a host that dies before then must fail the test, not h
-1 tests/agent-desktop/windows_testlib.py deadline-wait while b"\n" not in self.buf:
-1 tests/agent-desktop/windows_testlib.py deadline-wait while time.monotonic() < end:
+1 tests/agent-desktop/windows_testlib.py deadline-wait while True: # the host opens the requests FIFO first; a host that dies before then must fail the test, not hang it | time.sleep(0.02)
+1 tests/agent-desktop/windows_testlib.py deadline-wait while b"\n" not in self.buf: | if left <= 0 or not select.select([self.res], [], [], left)[0]:
+1 tests/agent-desktop/windows_testlib.py deadline-wait while time.monotonic() < end: | time.sleep(0.05)
 2 tests/agent-kill-guard/test_classifier.py fixed-sleep "pkill -f \"sleep 30\" -P 1 2>/dev/null; true",
 1 tests/agent-kill-guard/test_classifier.py fixed-sleep "sleep 30 & pkill sleep",
 1 tests/agent-kill-guard/test_classifier.py fixed-sleep "sleep 30 &\npkill sleep",
 1 tests/agent-kill-guard/test_kill_mine.py fixed-sleep SLEEPER = "import sys,time; print('up', flush=True); time.sleep(600)"
-1 tests/agent-kill-guard/test_kill_mine.py fixed-sleep STUBBORN = "import signal,sys,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('up', flush=True); ti
-1 tests/agent-scratch/test_agent_scratch.py fixed-sleep p = subprocess.Popen([sys.executable, "-c", "import sys,time; f=open(sys.argv[1]); print('r',flush=True); time
-1 tests/agent-scratch/test_agent_scratch.py fixed-sleep p = subprocess.Popen([sys.executable, "-c", "import time; print('r',flush=True); time.sleep(60)"], cwd=path, s
+1 tests/agent-kill-guard/test_kill_mine.py fixed-sleep STUBBORN = "import signal,sys,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('up', flush=True); time.sleep(600)"
+1 tests/agent-scratch/test_agent_scratch.py fixed-sleep p = subprocess.Popen([sys.executable, "-c", "import sys,time; f=open(sys.argv[1]); print('r',flush=True); time.sleep(60)", str(path)],
+1 tests/agent-scratch/test_agent_scratch.py fixed-sleep p = subprocess.Popen([sys.executable, "-c", "import time; print('r',flush=True); time.sleep(60)"], cwd=path, stdout=subprocess.PIPE, text=True)
 1 tests/antigravity/test_guard.py fixed-sleep for command in ("sleep 30; ls", "until test -f /tmp/done; do sleep 2; done"):
-1 tests/bash-default-timeout/proof.py deadline-wait while any(alive(pid) for pid in pids) and time.monotonic() < deadline:
+1 tests/bash-default-timeout/proof.py deadline-wait while any(alive(pid) for pid in pids) and time.monotonic() < deadline: | time.sleep(0.1)
 1 tests/bash-default-timeout/proof.py elapsed-assert assert LIMIT <= elapsed < 30, elapsed
 1 tests/bash-default-timeout/proof.py elapsed-assert assert LIMIT <= elapsed < 30, f"stopped after {elapsed:.1f}s, expected about {LIMIT}s"
 1 tests/bash-default-timeout/proof.py elapsed-assert assert elapsed >= 5, elapsed
 1 tests/bash-default-timeout/proof.py fixed-sleep code = "const r = await tools.bash({ command: 'sleep 60' }); return typeof r === 'string' ? r : r.output;"
-1 tests/bash-default-timeout/proof.py fixed-sleep events, elapsed = run_pi(work, [bash("sleep 5; echo finished-on-its-own-limit", timeout=20), {"text": "done"}]
+1 tests/bash-default-timeout/proof.py fixed-sleep events, elapsed = run_pi(work, [bash("sleep 5; echo finished-on-its-own-limit", timeout=20), {"text": "done"}], True, timeout=50)
 1 tests/bash-default-timeout/proof.py fixed-sleep events, elapsed = run_pi(work, [bash("sleep 6; echo control-finished"), {"text": "done"}], False, timeout=50)
 1 tests/bash-default-timeout/proof.py fixed-sleep hang = f"sh -c 'echo $$ > {shell_pid}; sleep 60 & echo $! > {sleep_pid}; wait' ; echo not-reached"
 1 tests/caller-limits/test_caller_limits.py fixed-sleep job = subprocess.Popen(["sleep", "120"], env={**os.environ, "RUN_AND_WAKE_JOB": "job-1"})
@@ -75,8 +78,8 @@
 1 tests/cursor/test_cursor_agent_check.py fixed-sleep time.sleep(0.2)
 1 tests/cursor/test_cursor_agent_check.py fixed-sleep time.sleep(0.5)
 1 tests/cursor/test_cursor_agent_check.py fixed-sleep time.sleep(60)
-1 tests/cursor/test_mcp_login.py deadline-wait while not self.pidfile.exists() and time.time() < deadline:
-1 tests/cursor/test_mcp_login.py deadline-wait while time.time() < deadline:
+1 tests/cursor/test_mcp_login.py deadline-wait while not self.pidfile.exists() and time.time() < deadline: | time.sleep(0.05)
+1 tests/cursor/test_mcp_login.py deadline-wait while time.time() < deadline: | time.sleep(0.05)
 1 tests/cursor/test_mcp_login.py fixed-sleep time.sleep(0.2) # the stub writes its pid, then sleeps
 2 tests/cursor/test_mcp_login.py fixed-sleep time.sleep(120)
 1 tests/dotfiles-update/test_dotfiles_update.py fixed-sleep time.sleep(2)
@@ -87,14 +90,14 @@
 1 tests/guard-deadline/test_live.py fixed-sleep stop = threading.Timer(90, run.kill)
 1 tests/hill-climb/test_hill_climb.py fixed-sleep "if [ -f slow ]; then (sleep 2; echo 9 > value.txt) >/dev/null 2>&1 & exec sleep 9; fi\ncat value.txt\n"
 1 tests/hill-climb/test_hill_climb.py fixed-sleep time.sleep(2.5)
-1 tests/homelab-chat/test_allowlist.py fixed-sleep "python3 %s queue; rm -rf ~", "python3 %s queue;rm x", "python3 %s queue && rm x", "python3 %s queue || rm x",
+1 tests/homelab-chat/test_allowlist.py fixed-sleep "python3 %s queue; rm -rf ~", "python3 %s queue;rm x", "python3 %s queue && rm x", "python3 %s queue || rm x", "python3 %s queue | tee /tmp/x", "python3 %s queue & sleep 1",
 1 tests/homelab-chat/test_live_check.py fixed-sleep self.fake_claude("exec sleep 30")
-1 tests/hub/test_hub.py deadline-wait for _ in range(2):
-1 tests/instances/test_instances.py deadline-wait for _ in range(100):
+1 tests/hub/test_hub.py deadline-wait for _ in range(2): | capture_output=True, text=True, timeout=30, env=env)
+1 tests/instances/test_instances.py deadline-wait for _ in range(100): | time.sleep(0.1)
 1 tests/instances/test_instances.py fixed-sleep time.sleep(4)
-1 tests/instances/test_instances.py fixed-sleep write_exec(s.co / "scripts" / "instance-setup.sh", '#!/bin/sh\n( sleep 3; echo late > "%s" ) &\necho up > "%s"
-1 tests/kgate-split/test_kgate_split.py deadline-wait for _ in range(2):
-1 tests/kgate-split/test_kgate_split.py deadline-wait while time.time() < deadline and len(list((self.state / "kgate").glob("hanging-*"))) < 2:
+1 tests/instances/test_instances.py fixed-sleep write_exec(s.co / "scripts" / "instance-setup.sh", '#!/bin/sh\n( sleep 3; echo late > "%s" ) &\necho up > "%s"\nsleep 30\n' % (late, started))
+1 tests/kgate-split/test_kgate_split.py deadline-wait for _ in range(2): | time.sleep(1.1) # run directories are named by the second
+1 tests/kgate-split/test_kgate_split.py deadline-wait while time.time() < deadline and len(list((self.state / "kgate").glob("hanging-*"))) < 2: | time.sleep(0.05)
 1 tests/kgate-split/test_kgate_split.py elapsed-assert self.assertLess(time.time() - t0, 20)
 1 tests/kgate-split/test_kgate_split.py fixed-sleep child = subprocess.Popen(["sleep", "300"], start_new_session=True)
 1 tests/kgate-split/test_kgate_split.py fixed-sleep r = K.run_one(claimed, 1, 0, 1, out, self.tmp, f"sh -c 'sleep 1.5; touch {marker}' & sleep 60", 1.0)
@@ -103,73 +106,80 @@
 1 tests/kgate-split/test_kgate_split.py fixed-sleep repo = write_repo(self.tmp, {f"t{i}.sh": "sleep 0.6\n" for i in range(6)}, "claim_seconds = 1\n")
 1 tests/kgate-split/test_kgate_split.py fixed-sleep time.sleep(0.1)
 1 tests/kgate-split/test_kgate_split.py fixed-sleep time.sleep(2)
-1 tests/kgate/inproc.py deadline-wait while not predicate():
-1 tests/kgate/inproc.py deadline-wait while self.now() < wake:
+1 tests/kgate/inproc.py deadline-wait while not predicate(): | self.cond.wait(0.001) | self.cond.wait(0.05)
+1 tests/kgate/inproc.py deadline-wait while self.now() < wake: | self.cond.wait(0.001) # let the threads that were woken take the lock | self.cond.wait(0.001)
 1 tests/kgate/inproc.py fixed-sleep real_time.sleep(seconds)
 1 tests/kgate/inproc.py fixed-sleep self.clock.sleep(left[0])
 1 tests/kgate/inproc.py fixed-sleep self.clock.sleep(seconds)
-1 tests/kgate/inproc.py fixed-sleep source = source.replace("time.sleep(", "_sleep(").replace("signal.pause()", "_sleep(10 ** 9)").replace("subpro
+1 tests/kgate/inproc.py fixed-sleep source = source.replace("time.sleep(", "_sleep(").replace("signal.pause()", "_sleep(10 ** 9)").replace("subprocess.call(", "_call(") # a call that never answers lasts to the caller's timeout
 1 tests/kgate/test_docker.py fixed-sleep holder = subprocess.Popen(["sleep", "60"])
 1 tests/kgate/test_kgate.py fixed-sleep bystander = subprocess.Popen(["sleep", "300"], preexec_fn=lambda: os.setpgid(0, a.pid)) # same group as a
 4 tests/kgate/test_kgate.py fixed-sleep corpse = subprocess.Popen(["sleep", "300"])
+1 tests/kgate/test_kgate.py fixed-sleep done = self.run_kgate("--", "sleep", "1", env={"KGATE_CGROUP": str(self.fake / "cg")})
+1 tests/kgate/test_kgate.py fixed-sleep done, _ = self.run_sh(argv=("sleep", "1"))
 6 tests/kgate/test_kgate.py fixed-sleep holder = subprocess.Popen(["sleep", "60"])
-1 tests/kgate/test_kgate.py fixed-sleep stranger = subprocess.Popen(["sleep", "300"]) # alive, but not the process the entry was writt
-1 tests/kgate/test_kgate_test.py fixed-sleep start = "import subprocess; print(subprocess.Popen(['sleep', '600'], start_new_session=True, stdout=subprocess
-1 tests/le-verify-clean/test_le_verify_clean.py deadline-wait while alive(pid) and time.time() < deadline:
-1 tests/le-verify-clean/test_le_verify_clean.py deadline-wait while not path.exists():
-1 tests/le-verify-clean/test_le_verify_clean.py fixed-sleep trap 'sleep 0.3; : > "$FAKE_RUN/got-term"; exit 0' TERM # a handler that takes a moment, as verify's cleanup
+1 tests/kgate/test_kgate.py fixed-sleep stranger = subprocess.Popen(["sleep", "300"]) # alive, but not the process the entry was written for
+1 tests/kgate/test_kgate_test.py fixed-sleep start = "import subprocess; print(subprocess.Popen(['sleep', '600'], start_new_session=True, stdout=subprocess.DEVNULL).pid)"
+1 tests/le-verify-clean/test_le_verify_clean.py deadline-wait while alive(pid) and time.time() < deadline: | time.sleep(0.05)
+1 tests/le-verify-clean/test_le_verify_clean.py deadline-wait while not path.exists(): | time.sleep(0.02)
+1 tests/le-verify-clean/test_le_verify_clean.py fixed-sleep trap 'sleep 0.3; : > "$FAKE_RUN/got-term"; exit 0' TERM # a handler that takes a moment, as verify's cleanup does
 1 tests/le-verify-clean/test_le_verify_clean.py timeout-passes except (FileNotFoundError, subprocess.TimeoutExpired):
 1 tests/lead-turn-end/test_lead_turn_end.py fixed-sleep if (process.env.STUB_MODE === "hang") await new Promise((resolve) => setTimeout(resolve, 20000));
 1 tests/lead-turn-end/test_lead_turn_end.py fixed-sleep sleeper = subprocess.Popen(["sleep", "60"], env={**os.environ, "RUN_AND_WAKE_JOB": "j1"})
 1 tests/leak-guard/test_gh_budget.py fixed-sleep time.sleep(float(os.environ["FAKE_RATE_SLEEP"]))
-1 tests/leak-guard/test_gh_layers.py deadline-wait while not pidfile.exists() and time.time() < deadline:
-1 tests/leak-guard/test_gh_log.py deadline-wait while not pidfile.exists() and time.time() < deadline:
+1 tests/leak-guard/test_gh_layers.py deadline-wait while not pidfile.exists() and time.time() < deadline: | time.sleep(0.02)
+1 tests/leak-guard/test_gh_log.py deadline-wait while not pidfile.exists() and time.time() < deadline: | time.sleep(0.02)
 1 tests/leak-guard/test_gh_log.py fixed-sleep f.write("#!%s\nimport time\nprint('ready', flush=True)\ntime.sleep(60)\n" % sys.executable)
 1 tests/leak-guard/test_gh_log.py fixed-sleep f.write("import time\nprint('ready', flush=True)\ntime.sleep(60)\n")
 1 tests/leak-guard/test_gh_wrapper.py fixed-sleep time.sleep(float(os.environ["FAKE_GH_SLEEP"]))
 1 tests/leak-guard/test_leak_guard.py fixed-sleep time.sleep(30)
 1 tests/leak-guard/test_pi_fallback.py fixed-sleep ' time.sleep(30)\n', 1)
 1 tests/leak-guard/test_repo_context.py elapsed-assert self.assertLess(elapsed, 20.0, "pre-push and its repo context stay fast with 301 tracking refs")
-1 tests/learnings-monitor/proof.py deadline-wait while True:
-1 tests/learnings-monitor/proof.py deadline-wait while len(values) < count:
-4 tests/learnings-monitor/proof.py deadline-wait while time.monotonic() < deadline:
+1 tests/learnings-monitor/proof.py deadline-wait while True: | threading.Event().wait(interval)
+1 tests/learnings-monitor/proof.py deadline-wait while len(values) < count: | self.condition.wait(remaining)
+1 tests/learnings-monitor/proof.py deadline-wait while time.monotonic() < deadline: | backend.condition.wait(0.025)
+3 tests/learnings-monitor/proof.py deadline-wait while time.monotonic() < deadline: | threading.Event().wait(0.025)
+1 tests/learnings-monitor/proof.py fixed-sleep threading.Event().wait(delay)
 1 tests/learnings-monitor/source-preview.py timeout-passes except subprocess.TimeoutExpired:
+2 tests/log-probe/test_log_probe.py fixed-sleep r = self.run_raw("--timeout", "0.3", "--", "sleep", "5")
 1 tests/main-batch-run/test_main_batch_run.py fixed-sleep if state.get("hang"): time.sleep(30)
 1 tests/main-batch-run/test_main_batch_run.py fixed-sleep time.sleep(1.5)
 1 tests/mcp-ticket-lookup/test_mcp_ticket_lookup.py fixed-sleep child = subprocess.Popen(['sleep', '30'])
 1 tests/mcp-ticket-lookup/test_mcp_ticket_lookup.py fixed-sleep time.sleep(float(os.environ.get('FAKE_SLEEP', '0')))
-1 tests/mise/test_install_pi_mise_copy.py deadline-wait for _ in range(runs):
-1 tests/mise/test_install_uv_tools.py deadline-wait for _ in range(runs):
-1 tests/native-mcp/proof.py deadline-wait while any(alive(pid) for pid in pids) and time.monotonic() < deadline:
-1 tests/native-mcp/proof.py deadline-wait while process.poll() is None and time.monotonic() < deadline:
-2 tests/native-mcp/proof.py deadline-wait while time.monotonic() < deadline:
-1 tests/omarchy-remote-unlock/test_omarchy_remote_unlock.py deadline-wait while time.monotonic() < deadline:
+1 tests/mise/test_install_pi_mise_copy.py deadline-wait for _ in range(runs): | done = subprocess.run([MISE, "run", "install-pi"], cwd=project, env=env, text=True, capture_output=True, timeout=60)
+1 tests/mise/test_install_uv_tools.py deadline-wait for _ in range(runs): | text=True, capture_output=True, timeout=30)
+1 tests/native-mcp/proof.py deadline-wait while any(alive(pid) for pid in pids) and time.monotonic() < deadline: | time.sleep(0.05)
+1 tests/native-mcp/proof.py deadline-wait while process.poll() is None and time.monotonic() < deadline: | if select.select([master], [], [], 0.1)[0]:
+1 tests/native-mcp/proof.py deadline-wait while time.monotonic() < deadline: | if select.select([master], [], [], 0.1)[0]:
+1 tests/native-mcp/proof.py deadline-wait while time.monotonic() < deadline: | record = self.records.get(timeout=min(1, max(0.01, deadline - time.monotonic())))
+1 tests/omarchy-remote-unlock/test_omarchy_remote_unlock.py deadline-wait while time.monotonic() < deadline: | time.sleep(0.05)
 1 tests/omarchy-remote-unlock/test_omarchy_remote_unlock.py elapsed-assert self.assertLess(elapsed, 3, "the caller's ssh must return at once")
 1 tests/omarchy-remote-unlock/test_omarchy_remote_unlock.py elapsed-assert self.assertLess(time.monotonic() - started, 10)
 1 tests/omarchy-remote-unlock/test_omarchy_remote_unlock.py fixed-sleep sleep 5
-1 tests/op-token/test_op_read_cached.py deadline-wait while True:
-1 tests/op-token/test_op_read_cached.py deadline-wait while not (gate_in.exists() and pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < dea
-1 tests/op-token/test_op_read_cached.py deadline-wait while not (pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline:
-1 tests/op-token/test_op_read_cached.py deadline-wait while not (pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline: # the redire
-1 tests/op-token/test_op_read_cached.py deadline-wait while not [l for l in self.records() if '"event":"slow-hit"' in l] and time.monotonic() < deadline:
-1 tests/op-token/test_op_read_cached.py deadline-wait while not marker.exists() and time.monotonic() < deadline:
-1 tests/op-token/test_op_read_cached.py deadline-wait while not self.children_of(child) and time.monotonic() < deadline: # its sleep exists: it has run
-1 tests/op-token/test_op_read_cached.py fixed-sleep (self.bin / "sleep").write_text('#!/bin/sh\necho "$1" >> "$FAKE_SLEEPS"\n[ "$1" = 30 ] && exec /bin/sleep 30\n
-1 tests/pi-idle-rss/pi_idle_rss.py deadline-wait for attempt in range(3):
-1 tests/pi-idle-rss/pi_idle_rss.py deadline-wait while True:
-2 tests/pi-idle-rss/pi_idle_rss.py deadline-wait while time.time() < end:
+1 tests/op-token/test_op_read_cached.py deadline-wait while True: | time.sleep(0.02)
+1 tests/op-token/test_op_read_cached.py deadline-wait while not (gate_in.exists() and pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline: | time.sleep(0.01)
+1 tests/op-token/test_op_read_cached.py deadline-wait while not (pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline: # the redirect makes it empty first | time.sleep(0.05)
+1 tests/op-token/test_op_read_cached.py deadline-wait while not (pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline: | time.sleep(0.01)
+1 tests/op-token/test_op_read_cached.py deadline-wait while not [l for l in self.records() if '"event":"slow-hit"' in l] and time.monotonic() < deadline: | time.sleep(0.05)
+1 tests/op-token/test_op_read_cached.py deadline-wait while not marker.exists() and time.monotonic() < deadline: | time.sleep(0.05)
+1 tests/op-token/test_op_read_cached.py deadline-wait while not self.children_of(child) and time.monotonic() < deadline: # its sleep exists: it has run | time.sleep(0.01)
+1 tests/op-token/test_op_read_cached.py fixed-sleep (self.bin / "sleep").write_text('#!/bin/sh\necho "$1" >> "$FAKE_SLEEPS"\n[ "$1" = 30 ] && exec /bin/sleep 30\nexit 0\n')
+1 tests/pi-idle-rss/pi_idle_rss.py deadline-wait for attempt in range(3): | time.sleep(60)
+1 tests/pi-idle-rss/pi_idle_rss.py deadline-wait while True: | time.sleep(poll)
+1 tests/pi-idle-rss/pi_idle_rss.py deadline-wait while time.time() < end: | r, _, _ = select.select([self.master], [], [], 0.5)
+1 tests/pi-idle-rss/pi_idle_rss.py deadline-wait while time.time() < end: | time.sleep(0.5)
 1 tests/pi-idle-rss/pi_idle_rss.py timeout-passes except subprocess.TimeoutExpired:
-1 tests/pi-mcp-lazy/fake_server.py fixed-sleep "g=subprocess.Popen([sys.executable,'-c','import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time
+1 tests/pi-mcp-lazy/fake_server.py fixed-sleep "g=subprocess.Popen([sys.executable,'-c','import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(300)',m+'-late-grandchild'])\n"
 1 tests/pi-mcp-lazy/fake_server.py fixed-sleep "time.sleep(300)\n")
-1 tests/pi-mcp-lazy/fake_server.py fixed-sleep h = subprocess.Popen([sys.executable, "-c", "import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);t
+1 tests/pi-mcp-lazy/fake_server.py fixed-sleep h = subprocess.Popen([sys.executable, "-c", "import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(300)", a.marker + "-helper"],
 1 tests/pi-mcp-lazy/fake_server.py fixed-sleep if a.ignore_term else "import time;") + "time.sleep(300)"
 1 tests/pi-mcp-lazy/fake_server.py fixed-sleep time.sleep(a.ping_every)
 1 tests/pi-mcp-lazy/fake_server.py fixed-sleep time.sleep(a.start_delay)
 1 tests/pi-mcp-lazy/fake_server.py fixed-sleep time.sleep(float(args.get("seconds", 0.2)))
 1 tests/pi-mcp-lazy/fake_server.py fixed-sleep time.sleep(float(args.get("seconds", 1)))
-1 tests/pi-mcp-lazy/harness.py deadline-wait while True:
-1 tests/pi-mcp-lazy/harness.py deadline-wait while time.time() < end:
-1 tests/pi-mcp-lazy/proof.py deadline-wait while time.monotonic() < end:
+1 tests/pi-mcp-lazy/harness.py deadline-wait while True: | msg = self.q.get(timeout=max(0.05, end - time.time()))
+1 tests/pi-mcp-lazy/harness.py deadline-wait while time.time() < end: | time.sleep(step)
+1 tests/pi-mcp-lazy/proof.py deadline-wait while time.monotonic() < end: | rec = self.q.get(timeout=min(1, max(0.01, end - time.monotonic())))
 1 tests/pi-mcp-lazy/proof.py fixed-sleep time.sleep(0.5) # let the fork/exec of the server's helper settle before counting processes
 2 tests/pi-mcp-lazy/proof.py fixed-sleep time.sleep(1)
 1 tests/pi-mcp-lazy/proof.py fixed-sleep time.sleep(4) # the server has finished its work and will never reply
@@ -177,31 +187,34 @@
 1 tests/pi-mcp-lazy/test_descendants.py fixed-sleep "subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)'])\n"
 1 tests/pi-mcp-lazy/test_descendants.py fixed-sleep "time.sleep(120)\n") # a child that has one child of its own
 2 tests/pi-mcp-lazy/test_descendants.py fixed-sleep path = self.stub_ps('sleep 1\nexec "$REAL" "$@"')
-1 tests/pi-mcp-lazy/test_lifecycle.py deadline-wait while time.time() < end and r is None:
+1 tests/pi-mcp-lazy/test_lifecycle.py deadline-wait while time.time() < end and r is None: | m = s.q.get(timeout=0.5)
 2 tests/pi-mcp-lazy/test_lifecycle.py fixed-sleep time.sleep(0.5)
 1 tests/pi-mcp-lazy/test_lifecycle.py fixed-sleep time.sleep(max(0, at - (time.time() - t0)))
-1 tests/pi-op-shim/test_op_shim_connect_fallback.py deadline-wait while time.monotonic() < deadline and shim.poll() is None:
-1 tests/pi-op-shim/test_op_shim_connect_fallback.py deadline-wait while time.monotonic() < end:
-3 tests/pi-op-shim/test_op_shim_reentry.py deadline-wait while not self.gone(grandchild) and time.monotonic() < deadline:
-1 tests/pi-op-shim/test_op_shim_reentry.py deadline-wait while not started() and time.monotonic() < deadline:
+1 tests/pi-op-shim/test_op_shim_connect_fallback.py deadline-wait while time.monotonic() < deadline and shim.poll() is None: | time.sleep(0.005)
+1 tests/pi-op-shim/test_op_shim_connect_fallback.py deadline-wait while time.monotonic() < end: | time.sleep(0.005)
+3 tests/pi-op-shim/test_op_shim_reentry.py deadline-wait while not self.gone(grandchild) and time.monotonic() < deadline: | time.sleep(0.05)
+1 tests/pi-op-shim/test_op_shim_reentry.py deadline-wait while not started() and time.monotonic() < deadline: | time.sleep(0.05)
 1 tests/pi-op-shim/test_op_shim_reentry.py fixed-sleep " sleep 300 >/dev/null 2>&1 </dev/null &\n"
 1 tests/pi-op-shim/test_op_shim_reentry.py fixed-sleep " sleep 30\n"
 1 tests/pi-op-shim/test_op_shim_reentry.py fixed-sleep "sleep 300 >/dev/null 2>&1 </dev/null &\n"
 1 tests/pi-op-shim/test_op_shim_reentry.py fixed-sleep "sleep 30\n")
-1 tests/plane-sync/test_plane_sync_runs.py deadline-wait for _ in range(100):
-1 tests/plane-sync/test_plane_sync_runs.py deadline-wait for _ in range(40):
-1 tests/plane-sync/test_plane_sync_runs.py deadline-wait while not marker.exists() and time.time() < deadline:
+1 tests/plane-sync/test_plane_sync_runs.py deadline-wait for _ in range(100): | pacer.wait(budget)
+1 tests/plane-sync/test_plane_sync_runs.py deadline-wait for _ in range(40): | pacer.wait(budget)
+1 tests/plane-sync/test_plane_sync_runs.py deadline-wait while not marker.exists() and time.time() < deadline: | time.sleep(0.05)
 # prior-art-clone: deliberate waits that reproduce a hang (a held lock plus a SIGTERM timer, and a mutant check where TimeoutExpired is the pass condition)
-1 tests/prior-art-clone/test_prior_art_clone.py fixed-sleep " if got: time.sleep(5) # held; the signal lands here and raises out of acquire, as it can in Popen._w
+1 tests/prior-art-clone/test_prior_art_clone.py fixed-sleep " if got: time.sleep(5) # held; the signal lands here and raises out of acquire, as it can in Popen._wait\n"
 1 tests/prior-art-clone/test_prior_art_clone.py fixed-sleep " threading.Timer(1, os.kill, (os.getpid(), signal.SIGTERM)).start()\n"
+1 tests/prior-art-clone/test_prior_art_clone.py fixed-sleep code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "0.5"])
+1 tests/prior-art-clone/test_prior_art_clone.py fixed-sleep code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "2"], PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
+1 tests/prior-art-clone/test_prior_art_clone.py fixed-sleep code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "4"], PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
 1 tests/prior-art-clone/test_prior_art_clone.py timeout-passes with self.assertRaises(subprocess.TimeoutExpired):
-1 tests/recap-proof/proof.py deadline-wait while needle not in output[watch_from:]:
-1 tests/recap-proof/proof.py deadline-wait while pid > 0:
+1 tests/recap-proof/proof.py deadline-wait while needle not in output[watch_from:]: | ready, _, _ = select.select([master], [], [], 0.1)
+1 tests/recap-proof/proof.py deadline-wait while pid > 0: | ready, _, _ = select.select([master], [], [], 0.1)
 2 tests/run-and-wake/proof_lost_watcher.sh fixed-sleep sleep 1
 1 tests/run-and-wake/proof_t3_outage.sh fixed-sleep sleep 3
 1 tests/run-and-wake/proof_t3_outage.sh fixed-sleep sleep 4
 1 tests/run-and-wake/proof_t3_outage.sh fixed-sleep up() { systemd-run --user --quiet --unit="$unit" sleep 3600; }
-1 tests/session-keepalive/test_keepalive.py deadline-wait while time.monotonic() < deadline and "refresh aws" not in self.env.joined_calls():
+1 tests/session-keepalive/test_keepalive.py deadline-wait while time.monotonic() < deadline and "refresh aws" not in self.env.joined_calls(): | time.sleep(0.2)
 1 tests/session-keepalive/test_keepalive.py fixed-sleep probe = self.env.write_probe("aws", token="TIMEOUT-TOKEN-5z", body="sleep 5")
 1 tests/session-keepalive/test_keepalive.py fixed-sleep refresh = self.env.write_refresh("aws", body="sleep 20")
 1 tests/session-keepalive/test_keepalive.py fixed-sleep refresh = self.env.write_refresh("aws", body="sleep 5")
@@ -211,24 +224,24 @@
 1 tests/session-keepalive/test_keepalive.py fixed-sleep slow = self.env.write_probe("slow", body="sleep 1")
 1 tests/session-keepalive/test_keepalive.py fixed-sleep time.sleep(600)
 1 tests/shx/test_note_image.py elapsed-assert self.assertLess(waited, 15, out) # not the 25 s limit the run was given
-1 tests/shx/test_note_image.py fixed-sleep html = html.replace("</body>", "<script>if (top === self) window.requestAnimationFrame = () => { fetch('/spinn
-1 tests/stop-running-jobs/test_stop_running_jobs.py deadline-wait while time.monotonic() < deadline:
+1 tests/shx/test_note_image.py fixed-sleep html = html.replace("</body>", "<script>if (top === self) window.requestAnimationFrame = () => { fetch('/spinning'); setTimeout(() => { for (;;); }, 0); return 0; };</script></body>")
+1 tests/stop-running-jobs/test_stop_running_jobs.py deadline-wait while time.monotonic() < deadline: | time.sleep(0.01)
 1 tests/stop-running-jobs/test_stop_running_jobs.py fixed-sleep p = subprocess.Popen(["sleep", str(seconds)], env={**os.environ, **env}, start_new_session=True)
 1 tests/stop-running-jobs/test_stop_running_jobs.py fixed-sleep sleeper = subprocess.Popen(["sleep", "60"], env={**os.environ, "RUN_AND_WAKE_JOB": "j1"})
 1 tests/support/killmatrix.py timeout-passes except subprocess.TimeoutExpired as e:
 1 tests/support/test_inproc.py fixed-sleep (d / "sleeper.py").write_text("import time\ntime.sleep(0)\nprint('slept')\n")
 1 tests/support/test_inproc.py timeout-passes with self.assertRaises(subprocess.TimeoutExpired, msg=form):
 1 tests/t3-text-gate/test_t3_text_gate.py fixed-sleep for git in (None, "exit 1", "exec /bin/sleep 8"):
-1 tests/t3-workflows/node_worker.py deadline-wait while b"\n" not in _state["buf"]:
+1 tests/t3-workflows/node_worker.py deadline-wait while b"\n" not in _state["buf"]: | if not select.select([_state["resp"]], [], [], left)[0]:
 1 tests/t3-workflows/test_node_worker.py fixed-sleep src = "globalThis.__scenarioDone = new Promise((resolve) => setTimeout(resolve, 20000));"
 1 tests/t3-workflows/test_node_worker.py timeout-passes with self.assertRaises(subprocess.TimeoutExpired):
-1 tests/terminal-review-recording/action-overlays.py deadline-wait while time.monotonic()<end:
-1 tests/terminal-review-recording/action-overlays.py fixed-sleep fixture=root/'fixture.py';fixture.write_text("import time,json,pathlib,sys\npathlib.Path(sys.argv[1]).write_te
+1 tests/terminal-review-recording/action-overlays.py deadline-wait while time.monotonic()<end: | if select.select([master],[],[],.05)[0]:
+1 tests/terminal-review-recording/action-overlays.py fixed-sleep fixture=root/'fixture.py';fixture.write_text("import time,json,pathlib,sys\npathlib.Path(sys.argv[1]).write_text(json.dumps({'start':time.monotonic()}))\nprint('RESPONSE STAYS VISIBLE',flush=True)\nvalue=input('PROMPT> ')\nreceipt=pathlib.Path(sys.argv[2]);tmp=receipt.with_suffix('.tmp');tmp.write_text(json.dumps({'received':value}));tmp.replace(receipt)\nprint('ACTUAL INPUT: '+value,flush=True)\ntime.sleep(3)\n")
 1 tests/terminal-review-recording/action-overlays.py fixed-sleep time.sleep(.4);at=time.monotonic()-start;os.write(master,b'\r')
 1 tests/terminal-review-recording/proof.py fixed-sleep call('exit7',['--','sh','-c','printf FAILED; sleep 2; exit 7'],7)
-1 tests/terminal-review-recording/proof.py fixed-sleep fixture=base/'fixture.py';fixture.write_text("import sys,time\nprint(repr(sys.argv[1:]),flush=True)\nprint('\\
+1 tests/terminal-review-recording/proof.py fixed-sleep fixture=base/'fixture.py';fixture.write_text("import sys,time\nprint(repr(sys.argv[1:]),flush=True)\nprint('\\x1b[31mRED\\x1b[0m GAP\\n界 X\\né Y\\n<script></script>',flush=True)\ntime.sleep(1)\nprint('\\x1b[?1049hALTERNATE',flush=True)\ntime.sleep(1)\nprint('\\x1b[?1049lRESTORED',flush=True)\ntime.sleep(2)\n")
 1 tests/video-rename/test_video_rename.py elapsed-assert self.assertGreaterEqual(elapsed, 0.8) # 3 requests, 2 waits of 0.4s
 1 tests/workstream-rank/mutate.py timeout-passes except subprocess.TimeoutExpired:
-1 tests/workstream-rank/test_mutate.py deadline-wait while True:
-1 tests/workstream-rank/test_mutate.py deadline-wait while not leftovers(Path(self.tmp.name) / "bin" / "mutant", wait=0): # the child's own command line names t
+1 tests/workstream-rank/test_mutate.py deadline-wait while True: | time.sleep(0.05)
+1 tests/workstream-rank/test_mutate.py deadline-wait while not leftovers(Path(self.tmp.name) / "bin" / "mutant", wait=0): # the child's own command line names the folder too | time.sleep(0.05)
 1 tests/worktree-reap/test_git_worktree_reap.py fixed-sleep self.busy = subprocess.Popen(["sleep", "300"], cwd=self.wt["busy"])

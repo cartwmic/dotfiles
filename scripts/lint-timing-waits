@@ -36,11 +36,14 @@ PowerShell, C, Go and Rust (the last three: sleeps only). Files named on the com
 `.fixture` suffix is ignored when picking the language.
 
 Ratchet: `--baseline FILE` compares each finding `(PATH, KIND, TEXT)` multiset with FILE (one `COUNT PATH KIND TEXT` per line, `#` comments)
-instead of failing on any finding. A new wait cannot take the place of an old one in the same file: it exits 1 when any `(PATH, KIND, TEXT)`
-appears more times than listed (or is not listed), and also when any listed wait appears fewer times (or is gone), so freed room cannot be reused.
-It prints the findings of each file with a new or risen wait, one `RATCHET PATH: ...` line per violation, and always the total.
-`--write-baseline` (with `--baseline FILE`, or alone for scripts/lint-timing-waits.baseline) writes FILE from the current findings (preserving
-per-file `#` comments on remaining files) and exits 0. A malformed FILE exits 2.
+instead of failing on any finding. For loop findings (`deadline-wait`, `quiet-deadline`), `TEXT` includes the loop header and its internal
+wait lines so adding or editing a wait inside a listed loop is refused; full lines are compared without truncation. A new wait cannot take
+the place of an old one in the same file: it exits 1 when any `(PATH, KIND, TEXT)` appears more times than listed (or is not listed), and
+also when any listed wait appears fewer times (or is gone), so freed room cannot be reused. It prints the findings of each file with a new
+or risen wait, one `RATCHET PATH: ...` line per violation, and always the total.
+`--write-baseline` (with `--baseline FILE`, or alone for scripts/lint-timing-waits.baseline) lowers or removes cleared entries on an existing
+FILE (preserving per-file `#` comments on remaining files) and refuses to add unlisted waits or raise counts unless `--allow-add` is passed
+or FILE does not yet exist. A malformed FILE exits 2.
 
 Output: findings sorted by path and line, then (with --summary) a count per kind and per suite (--top N suites, default 30), then the last
 line `TIMING-WAITS N`. Exit 0 when N is 0, 1 otherwise, 2 for a bad root.
@@ -84,9 +87,14 @@ PRODUCT_TIMEOUT = re.compile(r"\btime\.sleep\(|\basyncio\.sleep\(|\bsetTimeout\s
 
 PY_SLEEP = re.compile(
     r"(?<![\w-])(?:[\w.]*\.)?u?sleep\s*\(|\bTimer\(|\bsetTimeout\s*\(|\bStart-Sleep\b"
+    r"|\b(?:threading\.)?Event\s*\(\s*\)\s*\.wait\s*\(\s*(?!\s*\))"
     r"|(?:^|[;&|(`{\"'])\s*(?:exec\s+)?(?:(?:/usr)?/bin/)?sleep\s+(?!infinity\b)[^\s;&|)\"']"
-    r"|\b(?:Popen|run|call|check_call|check_output|create_subprocess_exec)\s*\(\s*[\[(]\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
+    r"|\b(?:Popen|run|call|check_call|check_output)\s*\(\s*[\[(]\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
+    r"|\bcreate_subprocess_exec\s*\(\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
+    r"|[\"']--[\"']\s*,\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
+    r"|\bargv\s*=\s*[\[(]\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
 )
+PY_SUBPROC_OPEN = re.compile(r"\b(?:Popen|run|call|check_call|check_output|create_subprocess_exec)\s*\($")
 PY_TIMED = re.compile(r"\btimeout\s*=\s*[\w.]|\.wait\(\s*[\w.]+\s*\)|select\.select\(")
 PY_CLOCK = re.compile(r"\b(?:time\.(?:time|monotonic|perf_counter|time_ns|monotonic_ns)|monotonic|perf_counter|datetime\.(?:utc)?now|loop\.time)\(")
 PY_DEADLINE = re.compile(r"\b\w*deadline\w*\b|\btimed_?out\b|\bgive_?up\b|\bexpire\w*\b|[<>]=?\s*\w*timeout\w*\b|\b\w*timeout\w*\s*[<>]", re.I)
@@ -100,21 +108,59 @@ PY_WAIT_ASSERT = re.compile(r"assertFalse\(.*%s|assert\s+not\s+.*%s" % (PY_WAIT_
 PY_RAISES_TIMEOUT = re.compile(r"(?:assertRaises|raises)\(\s*[\w.]*Timeout")
 PY_SWALLOW = re.compile(r"(?:pass|continue|break|return\b.*|[\w.\[\]]+\s*=[^=].*)$")
 PY_EXCEPT = re.compile(r"\s*except\b[^:]*(?:Timeout\w*|\bEmpty\b|\btimeout\b)[^:]*:\s*(.*)$")
-PY_LOUD = re.compile(r"\braise\b|\bassert\b|\bassert\w*\(|\bfail\(|\bexit\(|_exit\(|\babort\(")
+PY_LOUD_IN_LOOP = re.compile(r"\braise\b|\bassert\b|\bfail\(|\bexit\(|_exit\(|\babort\(")
+PY_LOUD_AFTER = re.compile(r"\braise\b|\bassert\b|\bassert\w*\(|\bfail\(|\bexit\(|_exit\(|\babort\(")
 PY_RETURNS_FLAG = re.compile(r"\breturn\s+(?:False|None)\b|\breturn\s*$")
 PY_STRING = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
 PY_COMMENT = re.compile(r"\s#\s.*$")
+JS_TOKEN = re.compile(r"'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|`(?:\\.|[^`\\])*`|/\*.*?\*/|(?<![:\w])//[^\n]*", re.S)
 
 
 def marked(lines, lineno):
     return any(MARKER.search(lines[i]) for i in range(max(0, lineno - 3), min(len(lines), lineno)))
 
 
-def real_clock_marked(lines, lineno):
-    """True when `real-clock: <non-empty reason>` is in a comment on `lineno` or on a comment-only line directly above it."""
-    if 1 <= lineno <= len(lines) and REAL_CLOCK.search(lines[lineno - 1]):
+def line_comment_text(line, lang):
+    """Real comment text on a single line (never string literal contents)."""
+    if lang in ("js", "c"):
+        parts = []
+        for m in JS_TOKEN.finditer(line):
+            tok = m.group(0)
+            if tok[0] == "/":
+                parts.append(tok)
+        return " ".join(parts)
+    no_str = PY_STRING.sub('""', line)
+    pos = no_str.find("#")
+    return no_str[pos:] if pos != -1 else ""
+
+
+def line_sleep_count(line, lang):
+    """Count distinct sleep calls on a single code line (excluding trailing comments)."""
+    if lang == "py":
+        code = PY_COMMENT.sub("", line) if " #" in line else line
+        return len(PY_SLEEP.findall(code))
+    if lang == "sh":
+        code = re.sub(r"(?:^|(?<=\s))#.*$", "", line)
+        return len(SH_SLEEP.findall(code)) + len(PS_SLEEP.findall(code))
+    if lang == "js":
+        return len(JS_SLEEP.findall(js_clean(line))) + len(SH_SLEEP.findall(js_strip_comments(line)))
+    if lang == "ps":
+        return len(PS_SLEEP.findall(re.sub(r"(?:^|(?<=\s))#.*$", "", line)))
+    if lang == "c":
+        return len(C_SLEEP.findall(js_clean(line)))
+    return 0
+
+
+def real_clock_marked(lines, lineno, lang):
+    """True when `real-clock: <non-empty reason>` is in a real comment on `lineno` or on a comment-only line directly above it,
+    and `lineno` holds at most one sleep (one reason excuses one wait)."""
+    if not (1 <= lineno <= len(lines)):
+        return False
+    if line_sleep_count(lines[lineno - 1], lang) > 1:
+        return False
+    if REAL_CLOCK.search(line_comment_text(lines[lineno - 1], lang)):
         return True
-    if 2 <= lineno <= len(lines):
+    if 2 <= lineno:
         above = lines[lineno - 2]
         if COMMENT_ONLY.match(above) and REAL_CLOCK.search(above):
             return True
@@ -175,8 +221,15 @@ def py_is_loud(first, last, norm, indent, blank_line):
     else:
         end = len(norm)
     for j in range(first, end):
-        if PY_LOUD.search(norm[j]) or j > last and PY_RETURNS_FLAG.search(norm[j]):
-            return True
+        if blank_line[j]:
+            continue
+        code = PY_COMMENT.sub("", norm[j]) if " #" in norm[j] else norm[j]
+        if j <= last:
+            if PY_LOUD_IN_LOOP.search(code):
+                return True
+        else:
+            if PY_LOUD_AFTER.search(code) or PY_RETURNS_FLAG.search(code):
+                return True
     return False
 
 
@@ -219,22 +272,36 @@ def py_inline_loop(code, col):
 def py_text_findings(text):
     lines = text.splitlines()
     norm, indent, blank_line, in_doc = py_prepare(lines)
-    out, pauses, bounded = [], [], {}
+    out, pauses, bounded, loop_pauses = [], [], {}, {}
     for i in range(len(lines)):
         if blank_line[i] or in_doc[i]:
             continue
         code = PY_COMMENT.sub("", norm[i]) if " #" in norm[i] else norm[i]
-        if "leep" in code or "Timer(" in code or "setTimeout" in code:
+        if "leep" in code or "Timer(" in code or "setTimeout" in code or "Event(" in code:
             m = PY_SLEEP.search(code)
             if m and not code.lstrip().startswith(("def ", "async def ")):
+                pauses.append((i, m.start()))
+        elif PY_SUBPROC_OPEN.search(code.rstrip()):
+            # Catch multi-line subprocess.run(\n ["sleep", "5"]) and create_subprocess_exec(\n "sleep", "5").
+            parts = [code.rstrip()]
+            for j in range(i + 1, min(len(lines), i + 5)):
+                if blank_line[j] or in_doc[j]:
+                    continue
+                nxt = PY_COMMENT.sub("", norm[j]) if " #" in norm[j] else norm[j]
+                parts.append(nxt.strip())
+                if ")" in nxt:
+                    break
+            joined = " ".join(parts)
+            m = PY_SLEEP.search(joined)
+            if m and not PY_SLEEP.search(" ".join(parts[1:])):
                 pauses.append((i, m.start()))
         elif PY_TIMED.search(code) and ("timeout" in code or "select" in code or ".wait(" in code):
             pauses.append((i, -1))
         if "assert" in code:
             if PY_WAIT_ASSERT.search(code) or PY_RAISES_TIMEOUT.search(code):
-                out.append((i + 1, "timeout-passes"))
+                out.append((i + 1, "timeout-passes", None))
             if PY_ASSERT_CMP.search(code) and PY_ELAPSED.search(PY_STRING.sub('""', code)):
-                out.append((i + 1, "elapsed-assert"))
+                out.append((i + 1, "elapsed-assert", None))
         if "except" in code:
             m = PY_EXCEPT.match(code)
             if m:
@@ -246,7 +313,7 @@ def py_text_findings(text):
                         break
                     body.append(PY_COMMENT.sub("", norm[j]).strip())
                 if body and all(PY_SWALLOW.match(b) for b in body):
-                    out.append((i + 1, "timeout-passes"))
+                    out.append((i + 1, "timeout-passes", None))
     for i, col in pauses:
         one = py_inline_loop(norm[i], col) if col != -1 else None
         if one:
@@ -255,21 +322,24 @@ def py_text_findings(text):
             loop = py_enclosing_loop(i, norm, indent, blank_line)
             if loop is None:
                 if col != -1:
-                    out.append((i + 1, "fixed-sleep"))
+                    out.append((i + 1, "fixed-sleep", None))
                 continue
             last = py_loop_end(loop, norm, indent, blank_line)
             head = " ".join(n.strip() for n in norm[loop:loop + 3]) if not norm[loop].rstrip().endswith(":") else norm[loop].strip()
             body = "\n".join(norm[loop + 1:last + 1])
         kind = py_loop_class(head, head + "\n" + body)
         if kind == "none" and col != -1:
-            out.append((i + 1, "fixed-sleep"))
+            out.append((i + 1, "fixed-sleep", None))
         elif kind == "bounded":
             bounded[loop] = last
+            loop_pauses.setdefault(loop, []).append(i)
     for loop, last in bounded.items():
+        waits = [lines[p].strip() for p in sorted(loop_pauses.get(loop, ())) if p != loop]
+        sig = " | ".join([lines[loop].strip()] + waits) if waits else None
         if not marked(lines, loop + 1):
-            out.append((loop + 1, "deadline-wait"))
+            out.append((loop + 1, "deadline-wait", sig))
         elif not py_is_loud(loop, last, norm, indent, blank_line):
-            out.append((loop + 1, "quiet-deadline"))
+            out.append((loop + 1, "quiet-deadline", sig))
     return out
 
 
@@ -281,9 +351,12 @@ def blank(match):
 
 def js_clean(text):
     """The text with comments and string contents blanked, same length and same lines."""
-    text = re.sub(r"/\*.*?\*/", blank, text, flags=re.S)
-    text = re.sub(r"'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|`(?:\\.|[^`\\])*`", blank, text, flags=re.S)
-    return re.sub(r"(?<![:\w])//[^\n]*", blank, text)
+    return JS_TOKEN.sub(blank, text)
+
+
+def js_strip_comments(text):
+    """The text with only real comments blanked (string literals kept intact), same length and same lines."""
+    return JS_TOKEN.sub(lambda m: m.group(0) if m.group(0)[0] in "'\"`" else blank(m), text)
 
 
 def match_close(text, pos, open_ch, close_ch):
@@ -339,31 +412,49 @@ def brace_findings(text, sleep_re, clock_re):
     lines = text.splitlines()
     loops = brace_loops(clean)
     out = []
-    bounded = {}
+    bounded, loop_pauses = {}, {}
     for m in sleep_re.finditer(clean):
         call_end = match_close(clean, m.end() - 1, "(", ")") if clean[m.end() - 1] == "(" else m.end()
         call = clean[m.start():call_end + 1]
         if sleep_re is JS_SLEEP and "setTimeout" in m.group(0) and LOUD_JS.search(text[m.start():call_end + 1].replace("\n", " ")):
             if not marked(lines, line_of(text, m.start())):
-                out.append((line_of(text, m.start()), "deadline-wait"))
+                out.append((line_of(text, m.start()), "deadline-wait", None))
             continue
         if re.search(r",\s*0\s*\)$", call):
             continue
         inner = [lp for lp in loops if lp[0] <= m.start() <= lp[1]]
         loop = max(inner, key=lambda lp: lp[0]) if inner else None
         kind = js_loop_kind(loop, clock_re) if loop else "none"
+        ln = line_of(text, m.start())
         if kind == "bounded":
             bounded[loop[0]] = loop
+            loop_pauses.setdefault(loop[0], []).append(ln)
         elif kind == "none":
-            out.append((line_of(text, m.start()), "fixed-sleep"))
+            out.append((ln, "fixed-sleep", None))
+    if sleep_re is JS_SLEEP:
+        no_comments = js_strip_comments(text)
+        offset = 0
+        for ln, raw in enumerate(no_comments.splitlines(True), 1):
+            if SH_SLEEP.search(raw):
+                inner = [lp for lp in loops if lp[0] <= offset <= lp[1]]
+                loop = max(inner, key=lambda lp: lp[0]) if inner else None
+                kind = js_loop_kind(loop, clock_re) if loop else "none"
+                if kind == "bounded":
+                    bounded[loop[0]] = loop
+                    loop_pauses.setdefault(loop[0], []).append(ln)
+                elif kind == "none":
+                    out.append((ln, "fixed-sleep", None))
+            offset += len(raw)
     for start, loop in bounded.items():
         line = line_of(text, start)
+        waits = [lines[p - 1].strip() for p in sorted(loop_pauses.get(start, ())) if p != line]
+        sig = " | ".join([lines[line - 1].strip()] + waits) if waits else None
         if not marked(lines, line):
-            out.append((line, "deadline-wait"))
+            out.append((line, "deadline-wait", sig))
             continue
         tail = " ".join(lines[line - 1:line_of(text, loop[1]) + 4])
         if not (LOUD_JS.search(tail) or re.search(r"return\s+(?:false|null|undefined)\b|return\s*;", tail)):
-            out.append((line, "quiet-deadline"))
+            out.append((line, "quiet-deadline", sig))
     return out
 
 
@@ -383,28 +474,31 @@ def shell_findings(text):
     lines = text.splitlines()
     code = [re.sub(r"(?:^|(?<=\s))#.*$", "", ln) for ln in lines]
     loops = shell_loops(code)
-    out, bounded = [], set()
+    out, bounded, loop_pauses = [], set(), {}
     for i, ln in enumerate(code, 1):
         if not (SH_SLEEP.search(ln) or PS_SLEEP.search(ln)):
             continue
         inner = [lp for lp in loops if lp[0] <= i <= lp[1]]
         loop = max(inner, key=lambda lp: lp[0]) if inner else None
         if loop is None:
-            out.append((i, "fixed-sleep"))
+            out.append((i, "fixed-sleep", None))
             continue
         header = " ".join(code[loop[0] - 1:loop[0] + 1]).split(" do", 1)[0] if loop else ""
         body = "\n".join(code[loop[0] - 1:loop[1]])
         if re.search(r"\bread\b", header) or re.match(r"\s*for\b", header) and not COUNT_SH.search(header) and not CLOCK_SH.search(body):
-            out.append((i, "fixed-sleep"))
+            out.append((i, "fixed-sleep", None))
         elif CLOCK_SH.search(body) or COUNT_SH.search(header + "\n" + body):
             bounded.add(loop)
+            loop_pauses.setdefault(loop, []).append(i)
         elif re.search(r"\b(?:while|until)\s+(?:true|:|\[\s*1\s*\])", header) and not re.search(r"\b(?:break|exit|return)\b", body):
-            out.append((i, "fixed-sleep"))
+            out.append((i, "fixed-sleep", None))
     for first, last in sorted(bounded):
+        waits = [lines[p - 1].strip() for p in sorted(loop_pauses.get((first, last), ())) if p != first]
+        sig = " | ".join([lines[first - 1].strip()] + waits) if waits else None
         if not marked(lines, first):
-            out.append((first, "deadline-wait"))
+            out.append((first, "deadline-wait", sig))
         elif not LOUD_SH.search("\n".join(code[first - 1:last + 4])):
-            out.append((first, "quiet-deadline"))
+            out.append((first, "quiet-deadline", sig))
     return out
 
 
@@ -413,7 +507,7 @@ def text_findings(text, lang):
         found = shell_findings(text)
         if PY_SLEEP_TEXT.search(text):
             lines = text.splitlines()
-            found += [(i, "fixed-sleep") for i, ln in enumerate(lines, 1) if PY_SLEEP_TEXT.search(ln)]
+            found += [(i, "fixed-sleep", None) for i, ln in enumerate(lines, 1) if PY_SLEEP_TEXT.search(ln)]
         return found
     if lang == "ps":
         return brace_findings(text, PS_SLEEP, CLOCK_JS)
@@ -425,7 +519,7 @@ def text_findings(text, lang):
 def comment_findings(text):
     if "nothing" not in text and "Nothing" not in text:
         return []
-    return [(text.count("\n", 0, m.start()) + 1, "timeout-passes") for m in NOTHING_WITHIN.finditer(text)]
+    return [(text.count("\n", 0, m.start()) + 1, "timeout-passes", None) for m in NOTHING_WITHIN.finditer(text)]
 
 
 # ---------------------------------------------------------------- files
@@ -454,12 +548,28 @@ def is_test_path(path):
     return bool(TEST_DIRS & set(parts[:-1])) or bool(TEST_NAME.match(parts[-1]))
 
 
-def lint_text(text, lang):
+def lint_text_details(text, lang):
+    """Sorted [(line, kind, key_text_or_None)] for a single file, filtering valid single-wait `real-clock:` markers."""
     found = []
     if PRE_FILTER.search(text):
         found = py_text_findings(text) if lang == "py" else text_findings(text, lang)
+    merged = {}
+    for ln, kind, sig in found + comment_findings(text):
+        if (ln, kind) not in merged or (merged[(ln, kind)] is None and sig is not None):
+            merged[(ln, kind)] = sig
+    kinds_per_line = {}
+    for ln, kind in merged:
+        kinds_per_line[ln] = kinds_per_line.get(ln, 0) + 1
     lines = text.splitlines()
-    return sorted({(ln, kind) for ln, kind in found + comment_findings(text) if not real_clock_marked(lines, ln)})
+    return [
+        (ln, kind, sig)
+        for (ln, kind), sig in sorted(merged.items())
+        if not (kinds_per_line[ln] == 1 and real_clock_marked(lines, ln, lang))
+    ]
+
+
+def lint_text(text, lang):
+    return [(ln, kind) for ln, kind, _sig in lint_text_details(text, lang)]
 
 
 def read(path):
@@ -506,7 +616,10 @@ def lint_file(job):
         return [], []
     if as_test:
         lines = text.splitlines()
-        return [(rel, line, kind, lines[line - 1].strip()[:110] if line <= len(lines) else "") for line, kind in lint_text(text, lang)], []
+        return [
+            (rel, line, kind, sig if sig is not None else (lines[line - 1].strip() if line <= len(lines) else ""))
+            for line, kind, sig in lint_text_details(text, lang)
+        ], []
     if want_info and os.path.basename(rel) != "lint-timing-waits":
         return [], [(rel, i, ln.strip()[:110]) for i, ln in enumerate(text.splitlines(), 1)
                     if PRODUCT_TIMEOUT.search(ln) and not ln.lstrip().startswith(("#", "//", "*"))]
@@ -554,18 +667,20 @@ def read_baseline_comments(path):
                     if not stripped.startswith(("# Timing waits", "# Regenerate with:")):
                         pending.append(line if line.endswith("\n") else line + "\n")
                 else:
-                    m = BASELINE_LINE.fullmatch(stripped) or re.fullmatch(r"\d+ (\S+)", stripped)
+                    m = BASELINE_LINE.fullmatch(stripped)
                     if m and pending:
-                        rel = m.group(2) if m.lastindex >= 2 else m.group(1)
-                        comments.setdefault(rel, pending)
+                        comments.setdefault(m.group(2), pending)
                     pending = []
     except OSError:
         return {}
     return comments
 
 
-def ratchet(findings, path, write):
-    """The baseline check, or with write the baseline's rewrite. Returns the exit code."""
+RATCHET_FIX_HINT = "use FakeClock (tests/support/fake_clock.py), an event wait, or mark with '# real-clock: <reason>'"
+
+
+def ratchet(findings, path, write, allow_add=False):
+    """The baseline check, or with write the baseline's ratchet-only rewrite. Returns the exit code."""
     counts = {}
     for f in findings:
         key = baseline_key(f)
@@ -573,12 +688,36 @@ def ratchet(findings, path, write):
     total = len(findings)
     files = {k[0] for k in counts}
     if write:
+        if os.path.exists(path) and not allow_add:
+            try:
+                allowed = read_baseline(path)
+            except (OSError, ValueError) as err:
+                print("lint-timing-waits: %s" % err, file=sys.stderr)
+                return 2
+            additions, shown = [], set()
+            for key, have in sorted(counts.items()):
+                rel, kind, text = key
+                entry = allowed.get(key)
+                if entry is None:
+                    additions.append("RATCHET %s: refusing to add %d unlisted wait(s) (%s %s) — %s" % (rel, have, kind, text, RATCHET_FIX_HINT))
+                    shown.add(rel)
+                elif have > entry:
+                    additions.append("RATCHET %s: refusing to raise baseline from %d to %d (%s %s) — %s" % (rel, entry, have, kind, text, RATCHET_FIX_HINT))
+                    shown.add(rel)
+            if additions:
+                for rel, line, kind, text in findings:
+                    if rel in shown:
+                        print("%s:%d %s %s" % (rel, line, kind, text[:110]))
+                for problem in additions:
+                    print(problem)
+                print("TIMING-WAITS %d" % total)
+                return 1
         kept_comments = read_baseline_comments(path)
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         emitted_comment = set()
         with open(path, "w") as fh:
             fh.write("# Timing waits baseline (scripts/lint-timing-waits --baseline): one line per listed old wait (`COUNT PATH KIND TEXT`); no new wait may be added or swapped in.\n")
-            fh.write("# Regenerate with: python3 scripts/lint-timing-waits --baseline %s --write-baseline\n" % DEFAULT_BASELINE)
+            fh.write("# Regenerate after clearing waits with: python3 scripts/lint-timing-waits --baseline %s --write-baseline\n" % DEFAULT_BASELINE)
             for (rel, kind, text), n in sorted(counts.items()):
                 if rel not in emitted_comment:
                     for comment in kept_comments.get(rel, ()):
@@ -598,16 +737,16 @@ def ratchet(findings, path, write):
         rel, kind, text = key
         have, entry = counts.get(key, 0), allowed.get(key)
         if entry is None:
-            problems.append("RATCHET %s: %d unlisted wait(s) (%s %s)" % (rel, have, kind, text))
+            problems.append("RATCHET %s: %d unlisted wait(s) (%s %s) — %s" % (rel, have, kind, text, RATCHET_FIX_HINT))
             shown.add(rel)
         elif have > entry:
-            problems.append("RATCHET %s: %d findings, baseline %d (rose by %d: %s %s)" % (rel, have, entry, have - entry, kind, text))
+            problems.append("RATCHET %s: %d findings, baseline %d (rose by %d: %s %s) — %s" % (rel, have, entry, have - entry, kind, text, RATCHET_FIX_HINT))
             shown.add(rel)
         elif have < entry:
             problems.append("RATCHET %s: %d findings, baseline %d (fell: lower the entry to %d, or remove it at 0, with --write-baseline: %s %s)" % (rel, have, entry, have, kind, text))
     for rel, line, kind, text in findings:
         if rel in shown:
-            print("%s:%d %s %s" % (rel, line, kind, text))
+            print("%s:%d %s %s" % (rel, line, kind, text[:110]))
     for problem in problems:
         print(problem)
     print("TIMING-WAITS %d" % total)
@@ -619,7 +758,8 @@ def main(argv):
     summary = "--summary" in argv
     root, top, paths, workers, baseline = None, 30, [], min(8, os.cpu_count() or 1), None
     write_baseline = "--write-baseline" in argv
-    it = iter(a for a in argv if a not in ("--info", "--summary", "--write-baseline"))
+    allow_add = "--allow-add" in argv
+    it = iter(a for a in argv if a not in ("--info", "--summary", "--write-baseline", "--allow-add"))
     for a in it:
         if a == "--baseline":
             baseline = next(it, None)
@@ -655,11 +795,11 @@ def main(argv):
     info = [i for _, infos in results for i in infos]
     findings.sort()
     if write_baseline or baseline:
-        return ratchet(findings, baseline or os.path.join(base, DEFAULT_BASELINE), write_baseline)
+        return ratchet(findings, baseline or os.path.join(base, DEFAULT_BASELINE), write_baseline, allow_add=allow_add)
     for rel, line, text in info:
         print("info %s:%d product-timeout %s" % (rel, line, text))
     for rel, line, kind, text in findings:
-        print("%s:%d %s %s" % (rel, line, kind, text))
+        print("%s:%d %s %s" % (rel, line, kind, text[:110]))
     if summary:
         by_kind = {k: sum(1 for f in findings if f[2] == k) for k in KINDS}
         print("by kind: " + ", ".join("%s %d" % (k, v) for k, v in by_kind.items()))
