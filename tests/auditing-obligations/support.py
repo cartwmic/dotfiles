@@ -102,11 +102,14 @@ def fake_executable(path, body):
 
 
 def page_server(case, pages, broken):
-    """A page server on this computer: `pages` is {id: comments}, `broken` {id: the HTTP code it answers}. Gives its address; it ends with the test."""
+    """A page server on this computer: `pages` is {id: comments}, `broken` {id, or None for the list: the HTTP code it answers, or "cut off"}. Gives its address; it ends with the test."""
     class Pages(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             page = self.path.split("/")[3] if self.path.endswith("/comments") else None
-            self.send_response(broken.get(page, 200))
+            cut = broken.get(page) == "cut off"
+            self.send_response(200 if cut else broken.get(page, 200))
+            if cut:
+                self.send_header("Content-Length", "9999")
             self.end_headers()
             self.wfile.write(json.dumps([{"id": p} for p in pages] if page is None else pages[page]).encode())
 

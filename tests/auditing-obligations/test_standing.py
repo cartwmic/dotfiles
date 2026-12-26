@@ -350,9 +350,11 @@ class T(unittest.TestCase):
         self.assertIn('"wake": false', check().stdout, "an agent's comment, and one from before the window")
         broken["p3"] = 404
         self.assertIn('"wake": false', check().stdout, "a page deleted meanwhile")
-        broken["p3"] = 500
-        r = check()
-        self.assertEqual((r.returncode, "p3" in r.stderr, "wake" in r.stdout), (1, True, False), "a page that cannot be read is no quiet hour")
+        for page, code in ((None, 404), ("p3", 500), ("p3", "cut off")):
+            broken.clear()
+            broken[page] = code
+            r = check()
+            self.assertEqual((r.returncode, f"{page or 'archived'}" in r.stderr, "wake" in r.stdout), (1, True, False), "pages that cannot be read are no quiet hour")
         comments.append({"author": "you", "created_at": "2030-01-03T00:00:00.123456789Z", "parent": "x"})
         self.assertIn("comments of the owner on pages: 1", check().stdout, "what was read counts, whatever happened to another page")
         os.environ["SHARTIFACTS_URL"], nobody = pages, os.environ["SHARTIFACTS_URL"]
