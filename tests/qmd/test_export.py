@@ -1227,61 +1227,64 @@ def load_script():
 
 class RequestTest(unittest.TestCase):
     def setUp(self):
-        from unittest.mock import patch
         self.m = load_script()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        home = Path(tmp.name)
-        self.folder = home / "requests"
-        workflow = home / ".t3/workflows/decision.ts"
+        self.home = Path(tmp.name)
+        self.folder = self.home / "requests"
+        self.store = self.home / ".t3"
+        workflow = self.store / "workflows/decision.ts"
         workflow.parent.mkdir(parents=True)
         workflow.write_text('const MAIN_THREAD_ID = "main";')
-        mock = patch.object(Path, "home", return_value=home)
-        mock.start()
-        self.addCleanup(mock.stop)
-        self.m.request_states = lambda thread, home: {"one": ["Item open as of 2026-01-01 UTC"]}
-        self.db = sqlite3.connect(":memory:")
-        self.addCleanup(self.db.close)
-        self.db.executescript("""
-            CREATE TABLE orchestration_v2_projection_messages (
-              message_id, created_at, payload_json, role, thread_id, run_id, streaming);
-            CREATE INDEX orchestration_v2_projection_messages_run_idx ON orchestration_v2_projection_messages(run_id);
-            CREATE TABLE orchestration_v2_projection_runs (thread_id, run_id, status);
-            INSERT INTO orchestration_v2_projection_runs VALUES ('main','turn','completed');
-        """)
+        t3_store.add(self.store, "orchestration_v2_projection_runs", thread_id="main", run_id="turn", status="completed")
 
     def add(self, key, text, role="user", thread="main", **fields):
         payload = dict(createdBy="user", creationSource="mobile", text=text)
         payload.update(fields)
-        self.db.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,?,?,?)",
-                        (key, "2026-01-01", json.dumps(payload), role, thread, "turn", 0))
+        t3_store.add(self.store, "orchestration_v2_projection_messages",
+                     message_id=key, created_at="2026-01-01", payload_json=json.dumps(payload),
+                     role=role, thread_id=thread, run_id="turn", streaming=0)
 
-    def export(self, dry=False):
-        return self.m.export_requests(self.db, self.folder, dry, self.fail)
+    def rows(self):
+        t3_store.message_run_index(self.store)
+        db = sqlite3.connect((self.store / "userdata/statev2.sqlite").as_uri() + "?mode=ro", uri=True)
+        self.addCleanup(db.close)
+        return db
+
+    def export(self, db, dry=False):
+        warnings = []
+        stats = self.m.export_requests(db, self.folder, dry, warnings.append, self.home)
+        self.assertEqual(warnings, [] if dry else ["board unavailable, exporting requests without status"])
+        self.assertEqual(stats["errors"], 0)
+        return stats
 
     def test_matched_answer_board_and_pruning(self):
         self.add("one", "Where is the guide?")
         self.add("answer", "In the handbook", "assistant")
         self.add("elsewhere", "Another question", thread="other")
-        self.assertEqual(self.export(True)["written"], 1)
+        db = self.rows()
+        self.assertEqual(self.export(db, True)["written"], 1)
         self.assertFalse(self.folder.exists())
-        self.assertEqual(self.export()["written"], 1)
+        self.assertEqual(self.export(db)["written"], 1)
+        self.assertEqual(self.export(db)["unchanged"], 1)
+        stats = dict(written=0, unchanged=0, pruned=0)
+        links = {"one": ["Item open as of 2026-01-01 UTC"]}
+        self.m.write_requests(db.execute(self.m.REQUESTS, ("main",)), links, self.folder, False, stats)
         path = self.folder / "one.md"
         body = path.read_text()
         self.assertIn("# Where is the guide?", body)
         self.assertIn("Reply · In the handbook", body)
         self.assertIn("Board · Item open as of 2026-01-01 UTC", body)
         self.assertEqual(self.folder.stat().st_mode & 0o777, 0o700)
-        self.assertEqual(self.export()["unchanged"], 1)
-        self.db.execute("DELETE FROM orchestration_v2_projection_messages WHERE role='user'")
-        self.assertEqual(self.export()["pruned"], 1)
+        self.m.write_requests([], {}, self.folder, False, stats)
+        self.assertEqual(stats["pruned"], 1)
         self.assertFalse(path.exists())
 
     def test_ambiguous_reply_and_no_board(self):
         self.add("one", "First")
         self.add("two", "Second")
         self.add("reply", "Unclear", "assistant")
-        self.assertEqual(self.export()["written"], 2)
+        self.assertEqual(self.export(self.rows())["written"], 2)
         for path in self.folder.glob("*.md"):
             self.assertIn("Reply · Unavailable", path.read_text())
         self.assertIn("Board · Unavailable", (self.folder / "two.md").read_text())
@@ -1292,7 +1295,7 @@ class RequestTest(unittest.TestCase):
         self.add("tool", "Tool", creationSource="mcp")
         self.add("private", "My password is private")
         self.add("../outside", "Try escaping")
-        self.assertEqual(self.export()["written"], 0)
+        self.assertEqual(self.export(self.rows())["written"], 0)
         self.assertFalse((self.folder.parent / "outside.md").exists())
 
 
