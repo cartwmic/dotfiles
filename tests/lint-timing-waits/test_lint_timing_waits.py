@@ -113,7 +113,10 @@ class Ratchet(unittest.TestCase):
         out = self.write()
         self.assertEqual(out, "wrote %s: 4 findings in 2 files\nTIMING-WAITS 4\n" % self.baseline)
         entries = [line for line in self.baseline.read_text().splitlines() if not line.startswith("#")]
-        self.assertEqual(entries, ["3 tests/a/test_a.py", "1 tests/b/test_b.py"])
+        self.assertEqual(entries, [
+            "3 tests/a/test_a.py fixed-sleep " + SLEEP + "(1)",
+            "1 tests/b/test_b.py fixed-sleep " + SLEEP + "(1)",
+        ])
 
     def test_write_baseline_alone_writes_the_default_file_under_the_root(self):
         code, out, _ = run("--root", str(self.root), "--write-baseline")
@@ -125,6 +128,21 @@ class Ratchet(unittest.TestCase):
         code, out, _ = self.check()
         self.assertEqual((code, out), (0, "TIMING-WAITS 4\n"))
 
+    def test_line_number_shifts_in_a_listed_file_still_pass(self):
+        self.write()
+        self.put("tests/b/test_b.py", "# header\n\n\n" + SLEEPING)
+        self.assertEqual(self.check(), (0, "TIMING-WAITS 4\n", ""))
+
+    def test_a_new_wait_cannot_replace_an_old_wait_in_the_same_file(self):
+        self.write()
+        # Same total count (1) in tests/b/test_b.py, but time.sleep(1) was replaced by time.sleep(9).
+        self.put("tests/b/test_b.py", "import time\n" + SLEEP + "(9)\n")
+        code, out, _ = self.check()
+        self.assertEqual(code, 1)
+        self.assertIn("tests/b/test_b.py:2 fixed-sleep " + SLEEP + "(9)", out.splitlines())
+        self.assertTrue(any("unlisted wait" in ln and SLEEP + "(9)" in ln for ln in out.splitlines()), out)
+        self.assertTrue(any("fell" in ln and SLEEP + "(1)" in ln for ln in out.splitlines()), out)
+
     def test_a_rise_fails_and_shows_the_findings_of_that_file(self):
         self.write()
         self.put("tests/b/test_b.py", SLEEPING + SLEEP + "(2)\n")
@@ -132,14 +150,14 @@ class Ratchet(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out.splitlines(), [
             "tests/b/test_b.py:2 fixed-sleep " + SLEEP + "(1)", "tests/b/test_b.py:3 fixed-sleep " + SLEEP + "(2)",
-            "RATCHET tests/b/test_b.py: 2 findings, baseline 1 (rose by 1)", "TIMING-WAITS 5"])
+            "RATCHET tests/b/test_b.py: 1 unlisted wait(s) (fixed-sleep " + SLEEP + "(2))", "TIMING-WAITS 5"])
 
     def test_a_new_file_with_findings_fails(self):
         self.write()
         self.put("tests/c/test_c.py", SLEEPING)
         code, out, _ = self.check()
         self.assertEqual(code, 1)
-        self.assertIn("RATCHET tests/c/test_c.py: 1 findings, not in the baseline", out.splitlines())
+        self.assertIn("RATCHET tests/c/test_c.py: 1 unlisted wait(s) (fixed-sleep " + SLEEP + "(1))", out.splitlines())
         self.assertIn("tests/c/test_c.py:2 fixed-sleep " + SLEEP + "(1)", out.splitlines())
 
     def test_a_new_file_without_findings_passes(self):
@@ -153,7 +171,7 @@ class Ratchet(unittest.TestCase):
         code, out, _ = self.check()
         self.assertEqual(code, 1)
         self.assertEqual(out.splitlines(), [
-            "RATCHET tests/a/test_a.py: 1 findings, baseline 3 (fell: lower the entry to 1, or remove it at 0, with --write-baseline)", "TIMING-WAITS 2"])
+            "RATCHET tests/a/test_a.py: 1 findings, baseline 3 (fell: lower the entry to 1, or remove it at 0, with --write-baseline: fixed-sleep " + SLEEP + "(1))", "TIMING-WAITS 2"])
         self.write()
         self.assertEqual(self.check()[0], 0)
 
@@ -167,16 +185,18 @@ class Ratchet(unittest.TestCase):
         self.assertEqual(out.splitlines()[-1], "TIMING-WAITS 0")
 
     def test_a_bad_or_missing_baseline_exits_2(self):
-        for text in ("three tests/a/test_a.py\n", "0 tests/a/test_a.py\n", "1 a.py\n1 a.py\n"):
+        for text in ("three tests/a/test_a.py fixed-sleep x\n", "0 tests/a/test_a.py fixed-sleep x\n",
+                     "1 tests/a/test_a.py\n",
+                     "1 a.py fixed-sleep x\n1 a.py fixed-sleep x\n"):
             self.baseline.write_text(text)
             code, out, err = self.check()
             self.assertEqual((code, out), (2, ""), text)
-            self.assertIn("want `COUNT PATH`", err)
+            self.assertTrue("want `COUNT PATH KIND TEXT`" in err or "duplicate baseline entry" in err, err)
         self.baseline.unlink()
         self.assertEqual(self.check()[0], 2)
 
     def test_comments_and_blank_lines_in_the_baseline_are_ignored(self):
-        self.baseline.write_text("# why\n\n3 tests/a/test_a.py\n  \n1 tests/b/test_b.py\n")
+        self.baseline.write_text("# why\n\n3 tests/a/test_a.py fixed-sleep " + SLEEP + "(1)\n  \n1 tests/b/test_b.py fixed-sleep " + SLEEP + "(1)\n")
         self.assertEqual(self.check(), (0, "TIMING-WAITS 4\n", ""))
 
 
@@ -314,6 +334,108 @@ class Repo(unittest.TestCase):
         self.put("tests/a/test_a.py", SLEEPING)
         proc = subprocess.run([sys.executable, str(SCRIPT), "--root", str(self.root)], capture_output=True, text=True)
         self.assertEqual((proc.returncode, proc.stdout), (1, "tests/a/test_a.py:2 fixed-sleep " + SLEEP + "(1)\nTIMING-WAITS 1\n"))
+
+    def test_real_clock_marker_excuses_only_one_wait_with_non_empty_reason(self):
+        # Same line or comment-only line directly above excuses that wait; empty reason, two lines above,
+        # a trailing comment on a code line above, and a second wait below one comment line must still fail.
+        sl = "s" "leep"
+        self.put("tests/a/test_rc.py", "\n".join([
+            "import subprocess, time",
+            f"time.{sl}(1)  # real-clock: deliberate kernel wait",                 # line 2: ok (same line)
+            f"time.{sl}(2)",                                                      # line 3: FAIL (line 2 was code, not comment-only!)
+            "# real-clock: deliberate wait on next line",                         # line 4: comment-only
+            f"time.{sl}(3)",                                                      # line 5: ok (directly below comment-only)
+            f"time.{sl}(4)",                                                      # line 6: FAIL (one reason excuses one wait)
+            "# real-clock: too far above",                                        # line 7
+            "",                                                                   # line 8
+            f"time.{sl}(5)",                                                      # line 9: FAIL (two lines above)
+            f"time.{sl}(6)  # real-clock:",                                       # line 10: FAIL (empty reason)
+            f"time.{sl}(7)  # real-clock:   ",                                    # line 11: FAIL (whitespace-only reason)
+            'with self.assertRaises(subprocess.Timeout' 'Expired):  # real-clock: real timeout',  # line 12: ok
+            "self.assertLess(time.mono" "tonic() - started, 3)  # real-clock: timing check",    # line 13: ok
+        ]) + "\n")
+        code, out, _ = self.lint()
+        self.assertEqual(code, 1)
+        self.assertEqual(found(out), {(3, "fixed-sleep"), (6, "fixed-sleep"), (9, "fixed-sleep"), (10, "fixed-sleep"), (11, "fixed-sleep")})
+
+    def test_real_clock_marker_in_js_and_block_comments(self):
+        st = "setTime" "out"
+        self.put("tests/a/a.test.mjs", "\n".join([
+            f"/* real-clock: deliberate delay */ await new Promise((r) => {st}(r, 5));",  # line 1: ok (same line)
+            f"await new Promise((r) => {st}(r, 6));",                                     # line 2: FAIL (line 1 had code after */)
+            "// real-clock: deliberate delay",                                             # line 3: comment-only
+            f"await new Promise((r) => {st}(r, 7));",                                     # line 4: ok
+            f"await new Promise((r) => {st}(r, 8));  /* real-clock:   */",                # line 5: FAIL (empty block comment)
+            f"const u = 'https://real-clock:nope'; await new Promise((r) => {st}(r, 9));",  # line 6: FAIL (URL, not comment)
+        ]) + "\n")
+        code, out, _ = self.lint()
+        self.assertEqual(code, 1)
+        self.assertEqual(found(out), {(2, "fixed-sleep"), (5, "fixed-sleep"), (6, "fixed-sleep")})
+
+    def test_full_path_and_subprocess_sleep_calls_are_caught_without_false_positives(self):
+        sl = "s" "leep"
+        self.put("tests/a/test_sub.py", "\n".join([
+            "import subprocess",
+            f'subprocess.run(["{sl}", str(seconds)])',            # line 2: FAIL (computed duration)
+            f'subprocess.Popen(["/bin/{sl}", "5"])',              # line 3: FAIL (full path)
+            f'subprocess.Popen(["/usr/bin/{sl}", "5"])',          # line 4: FAIL (full path)
+            f'cmd = "exec /bin/{sl} 8"',                          # line 5: FAIL (shell string full path)
+            f'subprocess.Popen(["{sl}", "infinity"])',            # line 6: ok (infinity)
+            f'subprocess.Popen(["{sl}", "0"])',                   # line 7: ok (zero)
+            f'self.assertEqual(c["command"], ["{sl}", "86400"])', # line 8: ok (data assertion, not subprocess call)
+        ]) + "\n")
+        self.put("tests/a/test_sh.sh", f"#!/bin/sh\n/bin/{sl} 5\n/usr/bin/{sl} \"$n\"\n/bin/{sl} infinity\n")
+        code, out, _ = self.lint()
+        self.assertEqual(code, 1)
+        by_file = {}
+        for line in out.splitlines():
+            m = FINDING.match(line)
+            if m:
+                by_file.setdefault(m["path"], set()).add((int(m["line"]), m["kind"]))
+        self.assertEqual(by_file["tests/a/test_sub.py"], {(2, "fixed-sleep"), (3, "fixed-sleep"), (4, "fixed-sleep"), (5, "fixed-sleep")})
+        self.assertEqual(by_file["tests/a/test_sh.sh"], {(2, "fixed-sleep"), (3, "fixed-sleep")})
+
+    def test_write_baseline_preserves_comments_for_kept_entries_and_drops_cleared_ones(self):
+        self.put("tests/a/test_keep.py", SLEEPING)
+        self.put("tests/a/test_gone.py", "x = 1\n")
+        base = self.root / "baseline.txt"
+        base.write_text(
+            "# Timing waits baseline (old header)\n"
+            "# Regenerate with: ...\n"
+            "# keep-reason: deliberate wait that stays\n"
+            "1 tests/a/test_keep.py fixed-sleep " + SLEEP + "(1)\n"
+            "# gone-reason: old wait that was cleared\n"
+            "1 tests/a/test_gone.py fixed-sleep " + SLEEP + "(1)\n"
+        )
+        code, _out, _err = self.lint("--baseline", str(base), "--write-baseline")
+        self.assertEqual(code, 0)
+        text = base.read_text()
+        self.assertIn("# keep-reason: deliberate wait that stays\n1 tests/a/test_keep.py fixed-sleep " + SLEEP + "(1)\n", text)
+        self.assertNotIn("gone-reason", text)
+        self.assertNotIn("test_gone.py", text)
+
+    def test_safety_deadline_recognizes_unittest_asserts_and_multiline_defs(self):
+        sl = "s" "leep"
+        mono = "time.mono" "tonic"
+        self.put("tests/a/test_loud.py", "\n".join([
+            "import time",
+            "def multi(",
+            "    a,",
+            "    b,",
+            "):",
+            f"    end = {mono}() + 5",
+            f"    while {mono}() < end:  # safety-deadline: hang guard inside multiline def",
+            f"        time.{sl}(0.05)",
+            "    raise RuntimeError('timed out')",
+            "",
+            "def test_assert_methods(self):",
+            f"    end = {mono}() + 5",
+            f"    while {mono}() < end:  # safety-deadline: hang guard checked by assertTrue",
+            f"        time.{sl}(0.05)",
+            "    self.assertTrue(ready)",
+        ]) + "\n")
+        code, out, _ = self.lint()
+        self.assertEqual((code, out), (0, "TIMING-WAITS 0\n"))
 
     def test_this_test_file_follows_the_rules(self):
         code, out, _ = run(str(Path(__file__)))
