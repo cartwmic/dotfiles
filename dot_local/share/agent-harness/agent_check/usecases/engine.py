@@ -637,6 +637,7 @@ def run_stop_check(
     now_ms: Callable[[], int],
     new_id: Callable[[], str],
     route: Optional[RoleRoute] = None,
+    invocation_id: Optional[str] = None,
 ) -> List[CheckOutcome]:
     validate_model(model)
     active_route = (route or default_routing_config().role("stop")).require_active()
@@ -645,7 +646,7 @@ def run_stop_check(
         if name not in STOP_RULES:
             raise ValueError(f"unknown stop rule: {name!r}")
 
-    invocation_id = new_id()
+    invocation_id = invocation_id or new_id()
     claims = stop_claims(message_text)
     slot_info: List[Tuple[RuleSpec, CheckMode, Optional[str]]] = []
     active_indices: List[int] = []

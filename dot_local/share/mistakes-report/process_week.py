@@ -61,6 +61,7 @@ WHAT = {
     "ledger-flag-unsupported": "a review option this machine does not support", "import-unsupported": "a PR-record option this machine does not support",
     "log-unwritable": "a report that could not be saved", "usage": "helper commands called with wrong arguments",
     "unverified-assertion": "replies that claim something works with no evidence", "quantitative-show-work": "numbers given with no source or arithmetic",
+    "empty-promise": "replies that promise a new way of working with nothing real behind them",
     "unlinked-report": "reports that do not link what they mention", "unvouched-artifact": "sharing a page nobody checked",
     "intent-preservation": "changes that drop something the owner asked for", "churn-judge": "review going in circles", "vouch": "vouching for a page that does not pass its check", "watchdog-triage": "rates how urgent an alert is",
     "quiet-judge": "sorts silent threads into done, waiting or stuck; it refuses nothing", "pragmatism": "changes bigger than the request needs",
@@ -68,8 +69,9 @@ WHAT = {
     "other": "rules whose name in the log is not a plain identifier"}
 
 # agent-check.jsonl: what each outcome means. "flagged" let the work go on; "passed" is a second flag after a refusal, which goes through; "" gave no answer.
-OUTCOMES = {"refused": "refused", "let-through": "passed", **dict.fromkeys(("counted", "churn", "warn", "critical", "reassess"), "flagged"),
-            **dict.fromkeys(("pass", "pass-retry", "pass-vouched", "progress", "clear", "info"), "clean"),
+OUTCOMES = {"refused": "refused", "dodged-retry": "refused", "let-through": "passed", "dodged-retry-exhausted": "passed",
+            **dict.fromkeys(("counted", "churn", "warn", "critical", "reassess"), "flagged"),
+            **dict.fromkeys(("pass", "pass-retry", "pass-vouched", "pass-backed", "followed-through", "progress", "clear", "info"), "clean"),
             **dict.fromkeys(("error", "error-let-through", "verify-error-let-through", "uncertain", "over-limit", "invalid-arg"), "")}
 SORTER, STUCK = "quiet", "handoff"                                   # this action sorts silent threads and never refuses; this answer raises a flag: the thread is stuck
 UPKEEP = {"bench", "prepare-rollback", "eval-bridge"}                # not checks
