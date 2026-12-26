@@ -252,3 +252,11 @@ it("an early renewal charges the new week's first reading, even with the old dea
   assert.equal(a.jobs.get("done")!.points, 1);
   assert.equal(availableAccounts([a], [{ key: a.key, at: time(-0.25), cost: 2, resetsAt: time(24) }]).length, 0);
 });
+
+it("renewal between the first turn and confirmation clears only the old week's spacing", () => {
+  const start = { id: "done", key: "codex", at: time(-0.49), resetsAt: time(-0.5), cost: 2 };
+  for (const offset of [-0.51, -0.48]) {
+    const a = forecast({ ...row, resetsAt: time(167.5), expected: undefined, perHour: 0 }, [{ ...done, start: now + offset * hour }], history, now);
+    assert.equal(availableAccounts([a], [start]).length, offset < -0.5 ? 1 : 0);
+  }
+});

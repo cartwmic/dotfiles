@@ -50,6 +50,12 @@ def project_id(db, checkout):
 def evidence(db, kind, args):
     if kind == "main":
         return main_thread_id()
+    if kind == "review-lead":
+        run, = args
+        row = db.execute("""
+          SELECT json_extract(input_json, '$.notifyThreadId') FROM workflow_runs
+          WHERE workflow='review' AND run_id=?""", (run,)).fetchone()
+        return row[0] if row and row[0] else ""
     if kind == "project":
         checkout, = args
         return project_id(db, checkout)

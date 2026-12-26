@@ -851,6 +851,86 @@ for (const v of [undefined, 'on', 'OFF', 1]) {
 }
 """)
 
+    def test_missing_original_is_visible_and_does_not_hold_a_correction(self):
+        scenario("decision-quote", r"""
+for (const original of [undefined, '   ']) {
+  fresh();
+  await sim.start('k1',base({correction:true,original}));
+  const sent = toThread('coord-thread');
+  same(sent.length,1,'immediate delivery');
+  if (!sent[0].stdin.includes('Correction (original not given).')) fail(sent[0].stdin);
+}
+""")
+
+    def test_correction_card_quotes_original_without_draining_routine_updates(self):
+        scenario("decision-correction", r"""
+fresh();
+const sender = path.join(clients, 'notice_delivery.py');
+fs.copyFileSync(path.resolve(wfDir, '../../dot_local/share/agent-harness/workflow_clients/notice_delivery.py'),sender);
+process.env.PATH = fdir + ':' + process.env.PATH;
+const send = (args, input) => require('node:child_process').execFileSync('python3',['-IB', sender, ...args],{input});
+send(['20'],'');
+send(['coordinator','routine'],'Prior card about cost');
+await sim.start('k1',base({correction:true,original:'Prior card about cost'}));
+const messages = toThread('coord-thread').map(c=>c.stdin);
+same(messages.length,1,'one delivery');
+const data = sim.questions('decision')[0].request.data;
+same([data.decision.split('\n')[0],data.urgent],['Merge PR 12?',true],'the phone gets the question first');
+if (!/Merge PR 12[\s\S]*Correction[\s\S]*Prior card about cost/.test(messages[0])) fail(messages[0]);
+send(['flush'],'');
+same(calls().length,2,'routine delivery stays separate');
+if (!/Earlier update .*Later corrections take precedence.*[\s\S]*Prior card about cost/.test(calls()[1].stdin)) fail('missing historical context');
+""")
+
+    def test_corrections_follow_recipient_and_do_not_repeat_after_failure(self):
+        scenario("decision-correction-routes", r"""
+const sender = path.join(clients, 'notice_delivery.py');
+fs.copyFileSync(path.resolve(wfDir, '../../dot_local/share/agent-harness/workflow_clients/notice_delivery.py'),sender);
+process.env.PATH = fdir + ':' + process.env.PATH;
+const send = (args, input) => require('node:child_process').execFileSync('python3',['-IB', sender, ...args],{input});
+send(['20'],'');
+const workflows = path.join(require('node:os').homedir(),'.t3/workflows');
+fs.mkdirSync(workflows,{recursive:true});
+fs.copyFileSync(DEC_SRC,path.join(workflows,'decision.ts'));
+const errors = [];
+for (const mode of ['explicit','off','failed','fallback']) {
+  fresh();
+  const main = mode === 'off' || mode === 'fallback';
+  const id = main ? MAIN : 'coord-thread';
+  if (mode === 'off') script.store.set('decision-inbox','off');
+  if (mode === 'failed' || mode === 'fallback') setFail(['coord-thread']);
+  send([main ? 'main' : 'coordinator','routine'],'Earlier estimate');
+  await sim.start('k1',base({correction:true,original:'Prior card',notifyThreadId:mode === 'explicit' ? id : undefined}));
+  const sent = toThread(id);
+  if (!/Correction. Original: Prior card/.test(sent[0]?.stdin) || sent[0].stdin.includes('Earlier estimate')) errors.push(mode+' missing original');
+  if (mode === 'failed' && sent.length > 1) errors.push('second independent send');
+  setFail([]);
+  if (mode === 'explicit' || mode === 'failed') {
+    const rec = recs[0];
+    const { 'log-opened': opened, ...journal } = JSON.parse(JSON.stringify({ ...rec.journal, ...script.journal }));
+    record(mode === 'explicit' ? sent : toThread(MAIN));
+    await resume({ ...rec, journal, ended: false }, () => {});
+    if (mode === 'explicit' && toThread(id).length !== 1) errors.push('sent again after restart');
+    if (mode === 'failed' && (toThread(id).length !== 2 || toThread(id).at(-1).stdin.split('Prior card').length !== 2)) errors.push('duplicated on retry');
+  }
+  const count = calls().length;
+  send(['flush'],'');
+  if (calls().length !== count+1 || !calls().at(-1).stdin.endsWith('Earlier estimate\n') || calls().at(-1).stdin.includes('Prior card')) errors.push(mode+' stale retry');
+}
+same(errors,[],'all correction routes');
+""")
+
+    def test_only_ordinary_cards_stay_in_the_inbox(self):
+        scenario("decision-quiet", r"""
+fs.mkdirSync(path.join(tmpState, 'agent-ops'), {recursive:true});
+fs.writeFileSync(path.join(tmpState, 'agent-ops', 'notice-minutes'), '20');
+for (const [over, count] of [[{},0],[{urgent:true},1],[{urgent:undefined,key:'land-finding-risk'},1],[{urgent:undefined,key:'land-fits-change'},1]]) {
+  fresh();
+  await sim.start('k1', base(over));
+  same([sim.questions('decision').length, calls().length], [1,count], 'only ordinary cards are quiet');
+}
+""")
+
     def test_a_new_card_is_posted_in_the_coordinators_thread_and_in_main_only_when_that_fails(self):
         scenario("decision-new-card", r"""
 fresh();

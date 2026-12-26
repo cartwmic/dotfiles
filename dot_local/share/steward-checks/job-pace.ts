@@ -219,7 +219,7 @@ export function choose(accounts: Forecast[], kind: Kind) {
 
 // Reprice the last commitment at each reading. A new week clears the
 // spacing debt, while the live turn still counts against both balances.
-export type Commitment = { key: string; at: string; cost: number; resetsAt?: string | null };
+export type Commitment = { id?: string; key: string; at: string; cost: number; resetsAt?: string | null };
 export function availableAccounts(accounts: Forecast[], commitments: Commitment[]) {
   const latest = new Map<string, Commitment>();
   for (const c of commitments) if ((latest.get(c.key)?.at ?? "") < c.at) latest.set(c.key, c);
@@ -227,7 +227,8 @@ export function availableAccounts(accounts: Forecast[], commitments: Commitment[
     const c = latest.get(a.key);
     if (!c) return true;
     const at = Date.parse(c.at);
-    return at < a.at && nextSlot(a, c.cost, at, c.resetsAt) <= a.now;
+    const started = (c.id && a.jobs.get(c.id)?.first) || at;
+    return at < a.at && nextSlot(a, c.cost, started, c.resetsAt) <= a.now;
   });
 }
 
