@@ -83,6 +83,10 @@ class Delivery(unittest.TestCase):
 import json, sqlite3, sys
 from datetime import datetime, timezone
 from pathlib import Path
+with (Path.home()/'calls').open('a') as calls:
+    print(sys.argv[3], file=calls)
+if sys.argv[3] == 'main-chat':
+    sys.exit(0)
 with sqlite3.connect(Path.home()/'.t3/userdata/statev2.sqlite') as db:
     db.execute('insert into received values(?,?,?)',
                (sys.argv[3], datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z'), json.dumps({'text':sys.stdin.read()})))
@@ -94,13 +98,11 @@ sys.exit(int(first))
         with sqlite3.connect(db) as conn:
             self.assertIn('new estimate', conn.execute('select payload_json from received').fetchone()[0])
         self.send('coordinator','routine',text='later update')
-        from unittest.mock import patch
-        with patch.dict(os.environ, ASK_OWNER_T3_DB=str(self.home/'unavailable.sqlite')):
+        with sqlite3.connect(db) as locked:
+            locked.execute('BEGIN EXCLUSIVE')
             self.send('flush', ok=False)
             self.send('main','now',text='urgent')
-        with sqlite3.connect(db) as conn:
-            self.assertEqual(conn.execute('select thread_id from received order by rowid').fetchall(),
-                             [('coord',), ('main-chat',)])
+            self.assertEqual(self.calls.read_text().splitlines(), ['coord', 'main-chat'])
         self.send('flush')
         with sqlite3.connect(db) as conn:
             rows = [json.loads(r[0])['text'] for r in conn.execute("select payload_json from received where thread_id='coord'")]
