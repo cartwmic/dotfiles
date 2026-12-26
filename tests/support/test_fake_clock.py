@@ -49,6 +49,8 @@ class FakeClockTests(unittest.TestCase):
                 end = time.monotonic() + 10
                 while clock.sleep_count() < before + 1 and time.monotonic() < end:  # safety-deadline: hang guard for paused child
                     time.sleep(0.005)
+                if clock.sleep_count() < before + 1:
+                    self.fail("paused child never reached its first sleep")
                 self.assertEqual(out.read_text().splitlines(), ["a"], "child stayed paused even after prior resume()")
                 clock.step(1)
                 self.assertEqual(out.read_text().splitlines(), ["a", "b"])
@@ -80,6 +82,8 @@ class FakeClockTests(unittest.TestCase):
         end = time.monotonic() + 10
         while not started.exists() and time.monotonic() < end:  # safety-deadline: hang guard for held job start
             time.sleep(0.005)
+        if not started.exists():
+            self.fail("held job never started")
         self.assertTrue(started.exists())
         self.assertFalse(done.exists())
         hold.release()
