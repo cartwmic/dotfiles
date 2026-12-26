@@ -179,7 +179,13 @@ class Measures(unittest.TestCase):
         r = run("--log", str(self.log), "--db", str(self.db))
         self.assertEqual(r.returncode, 1)
         self.assertIn("schema changed", r.stderr)
-        self.assertEqual(json.loads((Path(STATE.name) / "decision-measures/log.jsonl").read_text(encoding="utf-8").splitlines()[-1])["outcome"], "failed")
+        logged = json.loads((Path(STATE.name) / "decision-measures/log.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(logged["outcome"], "failed")
+        self.assertEqual(logged["operation"], "query_db")
+        self.assertEqual(logged["path"], str(self.db))
+        self.assertIn("schema changed", logged["error"])
+        self.assertTrue(logged["action_id"])
+        self.assertEqual(logged["first"], 20)
 
     def test_proof_rows_are_not_counted(self):
         # the live proof card (decision-open with a key starting proof-, plan section 4) writes decision rows: M1 to M9 skip them

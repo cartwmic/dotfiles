@@ -281,7 +281,13 @@ class Measures(unittest.TestCase):
         r = self.run_cmd("--log", str(self.log), "--db", str(self.db))
         self.assertEqual(r.returncode, 1)
         self.assertIn("schema changed", r.stderr)
-        self.assertEqual(self.last_logged()["outcome"], "failed")
+        logged = self.last_logged()
+        self.assertEqual(logged["outcome"], "failed")
+        self.assertEqual(logged["operation"], "query_db")
+        self.assertEqual(logged["path"], str(self.db))
+        self.assertIn("schema changed", logged["error"])
+        self.assertTrue(logged["action_id"])
+        self.assertEqual(logged["first"], 20)
 
     def test_proof_rows_are_not_counted(self):
         self.write_log([
@@ -301,7 +307,12 @@ class Measures(unittest.TestCase):
         r = self.run_cmd("--log", str(bad_log), "--db", str(self.dir / "none.sqlite"))
         self.assertEqual(r.returncode, 1)
         self.assertIn("cannot read", r.stderr)
-        self.assertEqual(self.last_logged()["outcome"], "failed")
+        logged = self.last_logged()
+        self.assertEqual(logged["outcome"], "failed")
+        self.assertEqual(logged["operation"], "read_log")
+        self.assertEqual(logged["path"], str(bad_log))
+        self.assertTrue(logged["action_id"])
+        self.assertEqual(logged["first"], 20)
 
         # Equals-sign flags and full --help output work.
         self.write_log([])
@@ -329,7 +340,11 @@ class Measures(unittest.TestCase):
                 env={**os.environ, "XDG_STATE_HOME": self._state_dir.name},
             )
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(self.last_logged()["outcome"], "failed")
+        logged = self.last_logged()
+        self.assertEqual(logged["outcome"], "failed")
+        self.assertEqual(logged["operation"], "write_stdout")
+        self.assertTrue(logged["action_id"])
+        self.assertNotIn("path", logged)
 
     def test_large_threads_exceeding_initial_buffer_succeed(self):
         # Exercise dynamic buffer growth on both M4/M5 (>400 KB) and M8 (>150 KB).
