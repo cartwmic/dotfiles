@@ -18,6 +18,7 @@ import textwrap
 import threading
 import time
 import unittest
+from unittest import mock
 from collections import Counter
 from pathlib import Path
 
@@ -222,40 +223,64 @@ class CiParTest(unittest.TestCase):
                     if not success:
                         self.assertIn("not complete", run.stdout)
 
-    def test_home_check_requires_the_same_tree_and_two_real_local_passes(self):
-        fake = self.root / "kgate"
-        fake.write_text("""#!/bin/sh
-echo "$3" >>"$CALLS"
-echo "Ran 1 test in 0.1s"
-echo "ran here, exit 0, $SKIPS skipped"
-""")
-        fake.chmod(0o755)
-        for args in (["init", "-q"], ["add", "."], ["-c", "user.name=Test", "-c", "user.email=test@example.org",
-                                                       "commit", "-qm", "fixture"]):
-            subprocess.run(["git", *args], cwd=self.root, check=True)
-        tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=self.root, text=True).strip()
-        state = self.root / ".git/state"
-        (state / "kgate").mkdir(parents=True)
+    def test_one_home_pool_hands_only_the_skipped_names_to_the_guest(self):
         runner = load_runner()
-        (state / "kgate/out").write_text("[ci-linux] only the local session tests remain\n" + "".join(
-            f"skipped tests/le-verify-clean {tid}\n" for tid in runner.VERIFY_TESTS))
-        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
-        calls = self.root / ".git/calls"
-        for rc, sent, skips, success in [(3, tree, 0, True), (3, tree, 1, False), (3, "wrong", 0, False),
-                                         (143, tree, 0, False), (1, tree, 0, False)]:
-            calls.unlink(missing_ok=True)
-            (state / "kgate/log.jsonl").write_text(json.dumps(dict(id="job", head=head, tree=sent, ran=True,
-                                                                  cmd="scripts/ci-linux.sh", exit=rc, output="out")))
-            env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", XDG_STATE_HOME=str(state),
-                       SKIPS=str(skips), CALLS=str(calls))
-            run = subprocess.run([sys.executable, str(RUNNER), "--finish-home", "job"], env=env,
-                                 cwd=self.root, capture_output=True, text=True, timeout=30)
-            self.assertEqual(run.returncode == 0, success, run.stdout + run.stderr)
-            if success:
-                self.assertEqual(calls.read_text().splitlines(),
-                                 sorted(tid.split(".", 1)[1] for tid in runner.SESSION_TESTS | runner.VERIFY_TESTS))
-            if sent != tree or rc != 3:
-                self.assertFalse(calls.exists())
+        groups = {"run-and-wake": runner.SESSION_TESTS, "le-verify-clean": runner.VERIFY_TESTS}
+        pending = self.root / "pending"
+        for folder, cases in groups.items():
+            d = self.root / "tests" / folder
+            d.mkdir(parents=True)
+            module, cls, _ = min(cases).split(".")
+            body = "pass" if folder == "le-verify-clean" else "self.skipTest('needs guest')"
+            (d / (module + ".py")).write_text(
+                f"import unittest\nclass {cls}(unittest.TestCase):\n" +
+                "".join(f"    def {name.split('.')[-1]}(self): {body}\n" for name in sorted(cases)))
+        result = subprocess.run([sys.executable, str(RUNNER), *("tests/" + d for d in groups)],
+                                env=dict(os.environ, CI_HOME_FALLBACK=str(pending)), cwd=self.root,
+                                text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        expected = ["pass " + t for t in sorted(runner.VERIFY_TESTS)]
+        expected.extend("guest " + t for t in sorted(runner.SESSION_TESTS))
+        self.assertEqual(pending.read_text().splitlines(), expected)
+
+    def test_incomplete_pool_record_cannot_pass(self):
+        runner = load_runner()
+        pending = self.root / "pending"
+        required = sorted(runner.SESSION_TESTS | runner.VERIFY_TESTS)
+        good = "".join(f"pass {tid}\n" for tid in required)
+        for record in ("", good.splitlines()[0], good + good, good.replace("pass ", "unknown ", 1)):
+            pending.write_text(record)
+            self.assertNotEqual(runner.home_check(str(pending)), 0)
+        pending.write_text(good)
+        self.assertEqual(runner.home_check(str(pending)), 0)
+
+    def test_home_check_needs_exactly_one_guest_pass_per_missing_case(self):
+        runner = load_runner()
+        required = sorted(runner.SESSION_TESTS | runner.VERIFY_TESTS)
+        pending = self.root / "pending"
+        pending.write_text("".join("guest " + t + "\n" for t in required))
+        good = "".join(f"PASS {tid}\n" for tid in required)
+        for rc, output, success in [
+            (0, good + "GUEST_END\n", True),
+            (0, good, False),
+            (0, good + good + "GUEST_END\n", False),
+            (0, good.replace(required[0], required[1]) + "GUEST_END\n", False),
+            (0, good.replace("PASS ", "SKIP ", 1) + "GUEST_END\n", False),
+            (1, good + "GUEST_END\n", False),
+            (143, good + "GUEST_END\n", False),
+        ]:
+            with self.subTest(rc=rc, success=success):
+                run = subprocess.CompletedProcess([], rc, stdout=output)
+                with mock.patch.object(runner.subprocess, "run", return_value=run):
+                    self.assertEqual(runner.home_check(str(pending)) == 0, success)
+
+    def test_home_pool_cannot_omit_or_duplicate_a_required_case(self):
+        runner = load_runner()
+        required = sorted(runner.SESSION_TESTS | runner.VERIFY_TESTS)
+        for ids, success in [(required, True), (required[1:], False), (required + required[:1], False)]:
+            with self.subTest(ids=len(ids)):
+                self.assertEqual(runner.home_coverage(ids, required), success)
+        self.assertFalse(runner.home_coverage(required, required + required[:1]))
 
     def test_counts_use_the_last_summary_not_an_echoed_child_run(self):
         mod = load_runner()

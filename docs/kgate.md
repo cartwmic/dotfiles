@@ -153,6 +153,8 @@ When GitHub's runners fail twice the same infrastructure way, the same check run
 run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/ci-linux.sh
 ```
 
+The unsharded Linux job uses the same checkout for both parts. If the pool skips a required user session or private filesystem test, the job boots a disposable Debian guest from a checksum-verified disk in memory. The guest has no network connection. It runs just those cases, then shuts down. Allow space for the 2 GiB guest and its temporary files. A missing result, another skip in the guest, or a guest failure fails the job. Individual shards alone cannot establish a complete backup result.
+
 `CI_PAR_JOBS` is the width of `scripts/ci-par.py`'s suite pool. A homelab pod's CPU limit is a cgroup quota, not a CPU count the tool can see, so the pool cannot read its size from it and would use the node's CPU count; kgate sets it to the CPUs the pod may use (its CPU limit; see "Pod environment"). `ci-par` prints `suite counts (ran, skipped)` at the end. Compare it with the same block in the GitHub `tests` log at the same commit: a pass that skips tests GitHub runs is not the same check. There is no systemd exception: kgate runs every test the GitHub `tests` check runs, and nothing is skipped for a user systemd manager. When you merge on kgate's green run, say so in the PR: the two failed GitHub runs, the kgate job id and log path, the head it ran, and the counts comparison; then merge with `--admin`.
 
 ## No fallback; exit codes

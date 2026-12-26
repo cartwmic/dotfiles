@@ -720,7 +720,7 @@ python3 scripts/ci-par.py \
   tests/reading-review \
   tests/reviewing-prs \
   tests/board-page || status=1
-unset CI_POOL_SHARD
+unset CI_POOL_SHARD CI_HOME_FALLBACK
 if [ "${is_secondary_pool:-0}" -eq 1 ]; then exit "$status"; fi
 
 # tests/kgate/timing-bound.txt holds the kgate tests that wait on the clock with a deadline of a few seconds and fail under load. Today each of those is a pruned test,
@@ -749,8 +749,7 @@ vps_started=$(date +%s)
 sh scripts/check-vouch-pass-string.sh &
 ci_wait vouch-pass-string $! "$vps_started"
 cat "$logs/kgate.log"
-if [ "$status" = 0 ] && [ -f "$logs/session-tests" ]; then
-  echo "[ci-linux] only the local session tests remain"
-  exit 3
+if [ "$status" = 0 ] && [ -n "$fallback_dir" ]; then
+  python3 scripts/ci-par.py --finish-home "$logs/session-tests" || status=1
 fi
 exit "$status"

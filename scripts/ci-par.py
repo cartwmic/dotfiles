@@ -718,38 +718,32 @@ VERIFY_TESTS = {
 }
 
 
-def home_check(job_id):
-    def revision():
-        if subprocess.check_output(["git", "status", "--porcelain"]):
-            raise SystemExit("Home fallback not complete: use a clean checkout.")
-        return subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True).split()
+def home_coverage(seen, pending):
+    required = SESSION_TESTS | VERIFY_TESTS
+    return (sorted(seen) == sorted(required) and set(pending) <= required
+            and len(pending) == len(set(pending)))
 
-    commit, tree = revision()
-    state = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "kgate")
-    with open(os.path.join(state, "log.jsonl")) as log:
-        record = next((r for line in log if job_id in line for r in [json.loads(line)] if r["id"] == job_id), None)
-    if not (record and record["head"] == commit and record["tree"] == tree and record["ran"]
-            and record["cmd"] == "scripts/ci-linux.sh" and record["exit"] == 3
-            and "[ci-linux] only the local session tests remain" in read(os.path.join(state, record["output"])).splitlines()):
-        print("Home fallback not complete: missing, failed or mismatched cluster result.")
+
+def home_check(path):
+    """Finish the pending cases in this same checkout before the job can pass."""
+    if not os.path.isfile(path):
+        print("Home fallback not complete: missing pool result.")
         return 1
-    output = read(os.path.join(state, record["output"])).splitlines()
-    local_tests = {tid: "tests/run-and-wake/test_run_and_wake.py" for tid in SESSION_TESTS}
-    for tid in VERIFY_TESTS:
-        if f"skipped tests/le-verify-clean {tid}" in output:
-            local_tests[tid] = "tests/le-verify-clean/test_le_verify_clean.py"
-    for tid, path in sorted(local_tests.items()):
-        test = tid.split(".", 1)[1]
-        local = subprocess.run(["nice", "-n", "15", "kgate", "test", path, test],
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        print(local.stdout, end="")
-        if local.returncode or "ran here, exit 0, 0 skipped" not in local.stdout.splitlines() or not re.search(r"^Ran 1 test in ", local.stdout, re.M):
-            print(f"Home fallback not complete: {tid} did not pass here.")
-            return 1
-    if revision() != [commit, tree]:
-        print("Home fallback not complete: checkout changed.")
+    records = [line.partition(" ") for line in read(path).splitlines()]
+    pending = [tid for outcome, _, tid in records if outcome == "guest"]
+    if (any(outcome not in ("pass", "guest") for outcome, _, tid in records)
+            or not home_coverage([tid for _, _, tid in records], pending)):
+        print("Home fallback not complete: invalid pending cases.")
         return 1
-    print(f"Home fallback complete at {commit}: cluster and {len(local_tests)} local tests passed.")
+    if not pending:
+        return 0
+    guest = subprocess.run(["bash", "scripts/ci-linux-guest.sh", path], stdout=subprocess.PIPE, text=True)
+    print(guest.stdout, end="")
+    passed = [line[5:] for line in guest.stdout.splitlines() if line.startswith("PASS ")]
+    if guest.returncode or not guest.stdout.endswith("GUEST_END\n") or sorted(passed) != sorted(pending):
+        print("Home fallback not complete: guest results differ from the pending cases.")
+        return 1
+    print(f"Home fallback complete: pool and {len(passed)} guest cases passed.")
     return 0
 
 
@@ -1074,19 +1068,24 @@ def _run_pool(args, change):
     for spec in group_of:
         if seen.get(spec, 0) != 1:   # a spec named twice on the command line runs twice; a job that gave no record ran zero times
             failures.append((spec, 0.0, f"ran {seen.get(spec, 0)} times, expected once"))
-    session_skips = set()
+    session_skips = []
+    home_seen = []
     baseline = "scripts/ci-linux-skips.txt"
     allowed = set(read(baseline).splitlines()) if home_fallback and os.path.isfile(baseline) else set()
     for name, rc, output, secs, group in results:
         if not change:
             skipped = [tid for tid, outcome in events_by_spec.get(name, ()) if outcome == "skip"]
+            if home_fallback and group in ("tests/run-and-wake", "tests/le-verify-clean"):
+                required = SESSION_TESTS if group == "tests/run-and-wake" else VERIFY_TESTS
+                home_seen.extend(tid for tid, outcome in events_by_spec.get(name, ())
+                                 if tid in required and outcome in ("ok", "skip"))
             for tid in skipped:
                 key = f"{group.partition(':')[0]} {tid}"
                 print(f"skipped {key}")
                 if home_fallback and group == "tests/run-and-wake" and tid in SESSION_TESTS:
-                    session_skips.add(tid)
+                    session_skips.append(tid)
                 elif home_fallback and group == "tests/le-verify-clean" and tid in VERIFY_TESTS:
-                    session_skips.add(tid)
+                    session_skips.append(tid)
                 elif home_fallback and key not in allowed:
                     failures.append((name, secs, f"Home fallback not complete: unexpected skip {key}. Do not merge on this result."))
             if home_fallback and len(skipped) != counts(output)[1]:
@@ -1175,12 +1174,16 @@ def _run_pool(args, change):
         else:
             print(f"Ran {len(want)} tests in {wall:.3f}s")
             print("OK (skipped=0)")
-    if not failed and session_skips:
-        print("Home fallback not complete: run the session tests on the submitting machine.")
-        if not SESSION_TESTS.issubset(session_skips) or not os.path.isabs(home_fallback):
+    if not failed and home_fallback and os.path.isabs(home_fallback):
+        if not home_coverage(home_seen, session_skips):
+            print("Home fallback not complete: missing or duplicate verification cases.")
             return 1
         with open(home_fallback, "x") as pending:
-            print(*sorted(session_skips), sep="\n", file=pending)
+            for tid in sorted(home_seen):
+                print("guest" if tid in session_skips else "pass", tid, file=pending)
+    elif session_skips:
+        print("Home fallback not complete: no guest result destination.")
+        return 1
     sys.stdout.flush()
     return 1 if failed else 0
 
