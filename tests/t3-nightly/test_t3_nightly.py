@@ -189,6 +189,7 @@ class Nights(Case):
                 lines = self.night({"homelab-steward": says})
                 self.assertEqual([name for name, _ in self.asked], self.names)
                 self.assertEqual([line["result"] for line in lines], ["done", "left out", "done", "done", "done"])
+                self.assertEqual(self.versions, {**dict.fromkeys(ALL, NEW), "homelab-steward": OLD})
                 self.assertNotIn("programs", lines[1])
                 self.assertEqual(len(self.told), 1)
                 self.assertIn("homelab-steward was left out: T3 refused the update to %s: %s The night went on with the others." % (NEW, says), self.told[0])
@@ -207,6 +208,15 @@ class Nights(Case):
         line, = self.night(launchers={"agent-host": "0.1.18-nightly.20261221.6587"}, renewed=False)
         self.assertEqual((line["result"], self.asked), ("failed", [("agent-host", "renew")]))
         self.assertIn("the launcher did not restart", self.told[0])
+
+    def test_another_trouble_with_the_launcher_stops_the_night(self):
+        for says in ("Could not ask the service launcher to activate the prepared update.",   # T3's own words too: it does not say that nothing was changed, or does not know the launcher's age
+                     "Could not verify that the running service launcher can update safely. Update manually on the server; nothing was changed."):
+            with self.subTest(says):
+                self.setUp()
+                line, = self.night({"agent-host": says})
+                self.assertEqual((line["result"], [name for name, _ in self.asked]), ("failed", ["agent-host"]))
+                self.assertIn("It stopped at agent-host: T3 refused the update to %s: %s" % (NEW, says), self.told[0])
 
     def test_a_volume_without_a_copy_elsewhere_stops_the_night_at_once_without_a_message(self):
         line, = self.night(why=lambda asked, now: "no whole copy on another machine: chats")
