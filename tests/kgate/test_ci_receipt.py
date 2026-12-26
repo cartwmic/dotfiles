@@ -77,6 +77,36 @@ class Decision(unittest.TestCase):
             mixed = K.shlex.join(["python3", "-c", source + "; " + run_suite])
             self.assertEqual(K.ci_receipt(True, mixed, TABLE, [GREEN], SHA), GREEN)
 
+    def test_reading_a_relative_path_or_qualified_path_for_the_list(self):
+        for path in ("Path('scripts/ci-linux.sh')", "Path('./scripts/ci-linux.sh')",
+                     "pathlib.Path('scripts/ci-linux.sh')", "R / './scripts/ci-linux.sh'"):
+            for source in (f"({path}).read_text()", f"tc.ci_commands(({path}).read_text())"):
+                with self.subTest(source=source):
+                    cmd = K.shlex.join(["python3", "-c", source])
+                    self.assertIsNone(K.ci_receipt(True, cmd, TABLE, [GREEN], SHA))
+
+    def test_python_read_variants(self):
+        for source in ("print(len(open('scripts/ci-linux.sh').read()))",
+                       "p = R/'scripts/ci-linux.sh'; p.read_text()",
+                       "p = 'scripts/ci-linux.sh'; tc.ci_commands(open(p).read())",
+                       "p = Path('scripts/ci-linux.sh'); print(len(p.read_text()))"):
+            cmd = K.shlex.join(["python3", "-I", "-u", "-c", source])
+            for invocation in (cmd, K.shlex.join(["sh", "-c", cmd])):
+                with self.subTest(invocation=invocation):
+                    self.assertIsNone(K.ci_receipt(True, invocation, TABLE, [GREEN], SHA))
+
+    def test_reading_the_script_for_execution_still_counts_as_a_run(self):
+        read = "Path('scripts/ci-linux.sh').read_text()"
+        for source in (f"subprocess.run(['sh'], cwd='scripts', input={read}, text=True)",
+                       f"print({read}, file=proc.stdin)",
+                       f"script={read}; subprocess.run(['sh', '-c', script])",
+                       "p=Path('scripts/ci-linux.sh'); p.read_text(); subprocess.run(['sh', p])",
+                       "subprocess.run(['sh'],stdin=open('scripts/ci-linux.sh'))",
+                       f"os.system({read})", f"subprocess.run(['sh', '-c', {read}])"):
+            with self.subTest(source=source):
+                cmd = K.shlex.join(["python3", "-c", source])
+                self.assertEqual(K.ci_receipt(True, cmd, TABLE, [GREEN], SHA), GREEN)
+
     def test_suite_is_matched_in_the_joined_command(self):
         cmd = K.shlex.join(["sh", "-c", "bash scripts/ci-linux.sh"])
         self.assertTrue(K.suite_matches(TABLE, cmd))
@@ -130,11 +160,12 @@ class Black(unittest.TestCase):
                "OP_SERVICE_ACCOUNT_TOKEN": TK.FAKE_TOKEN, "FAKE_TOKEN": TK.FAKE_TOKEN, "FAKE_GH_RUNS": json.dumps(runs or [])}
         if gh_fail:
             env["FAKE_GH_FAIL"] = gh_fail
+        argv = ["sh", "-c", cmd] if isinstance(cmd, str) else cmd
         if self._testMethodName in self.REAL_START:
-            return subprocess.run([sys.executable, str(TK.SCRIPT), "--", "sh", "-c", cmd], cwd=self.repo, env=env,
+            return subprocess.run([sys.executable, str(TK.SCRIPT), "--", *argv], cwd=self.repo, env=env,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
         clock = inproc.Clock()
-        return inproc.run_client(TK.SCRIPT, None, ["--", "sh", "-c", cmd], self.repo, env, [inproc.FakeSsh(TK.FAKE_SSH, clock, TK.SCRIPT)], clock)
+        return inproc.run_client(TK.SCRIPT, None, ["--", *argv], self.repo, env, [inproc.FakeSsh(TK.FAKE_SSH, clock, TK.SCRIPT)], clock)
 
     # One test starts the script as a process; the others call its main in this process, with the fake ssh run here too (tests/kgate/inproc.py).
     REAL_START = {"test_a_failed_run_runs"}
@@ -149,6 +180,17 @@ class Black(unittest.TestCase):
     def assertRan(self, done):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("ran-the-suite", done.stdout)
+        self.assertTrue(self.lines("calls.jsonl"))
+
+    def test_python_can_read_the_suite_on_a_clean_green_commit(self):
+        script = self.repo / "scripts/ci-linux.sh"
+        script.parent.mkdir()
+        script.write_text("echo suite-marker\n")
+        TK.git(self.repo, "add", "-A")
+        TK.git(self.repo, "commit", "-q", "-m", "add suite")
+        done = self.kgate(["python3", "-c", "import pathlib; print(pathlib.Path('./scripts/ci-linux.sh').read_text())"], self.GREEN_RUNS)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("echo suite-marker", done.stdout)
         self.assertTrue(self.lines("calls.jsonl"))
 
     def test_green_run_on_a_clean_tree_refuses_before_any_ssh_call(self):

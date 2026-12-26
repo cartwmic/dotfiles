@@ -525,23 +525,51 @@ def suite_matches(table, cmd):
         return False
     try:
         args = shlex.split(cmd)
-        if len(args) < 3 or os.path.basename(args[0]) not in ("python", "python3") or args[1] != "-c":
+        if len(args) == 3 and os.path.basename(args[0]) in ("sh", "bash") and args[1] == "-c":
+            args = shlex.split(args[2])
+        if (len(args) < 3 or os.path.basename(args[0]) not in ("python", "python3") or args[-2] != "-c"
+                or any(not re.fullmatch("-[BIuEsS]+", flag) for flag in args[1:-2])):
             return True
-        tree = ast.parse(args[2])
+        tree = ast.parse(args[-1])
     except (ValueError, SyntaxError, RecursionError):
         return True
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute) or node.func.attr != "read_text":
-            continue
-        path = node.func.value
-        if isinstance(path, ast.BinOp) and isinstance(path.op, ast.Div):
-            literal = path.right
-        elif isinstance(path, ast.Call) and isinstance(path.func, ast.Name) and path.func.id == "Path" and len(path.args) == 1:
-            literal = path.args[0]
-        else:
-            continue
-        if isinstance(literal, ast.Constant) and literal.value in matches and literal.value in ast.get_source_segment(args[2], literal):
-            matches[literal.value] -= 1
+
+    # Only discount a read when its result is inspected. A read feeding a
+    # command (including via a variable) must still count as a suite run.
+    parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    def inspected(node, variable=True):
+        use = parent.get(node)
+        if isinstance(use, ast.BinOp) and isinstance(use.op, ast.Div) and use.right is node:
+            use = parent.get(use)
+        if isinstance(use, ast.Call):
+            fn = use.func
+            if (isinstance(fn, ast.Name) and fn.id in ("Path", "open")
+                    or isinstance(fn, ast.Attribute) and fn.attr == "Path" and isinstance(fn.value, ast.Name) and fn.value.id == "pathlib"):
+                use = parent.get(use)
+        if isinstance(use, ast.Assign) and variable and len(use.targets) == 1 and isinstance(use.targets[0], ast.Name):
+            name = use.targets[0].id
+            refs = [n for n in parent if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)]
+            return refs and all(inspected(ref, False) for ref in refs)
+        if not isinstance(use, ast.Attribute) or use.attr not in ("read_text", "read"):
+            return False
+        read = parent.get(use)
+        if not isinstance(read, ast.Call) or read.func is not use:
+            return False
+        consumer = parent.get(read)
+        if isinstance(consumer, ast.Expr):
+            return True
+        if not isinstance(consumer, ast.Call) or read not in consumer.args or consumer.keywords:
+            return False  # print(..., file=process.stdin) can also feed a shell
+        fn = consumer.func
+        return (isinstance(fn, ast.Name) and fn.id in ("print", "len", "ci_commands")
+                or isinstance(fn, ast.Attribute) and fn.attr == "ci_commands")
+
+    for node in parent:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            suite = node.value.removeprefix("./")
+            if suite in matches and suite in ast.get_source_segment(args[-1], node) and inspected(node):
+                matches[suite] -= 1
     return any(matches.values())
 
 
@@ -3063,7 +3091,7 @@ class Job:
         found = ci_receipt(clean, self.rec["cmd"], table, runs, head)
         if found:
             self.receipt_refused = True
-            raise Unavailable("GitHub CI already ran this suite green on %s (%s): GitHub's run is the receipt (playbook 83fbe006). Stop and tell your lead, who can request a separate small benchmark with run-and-wake -- kgate -- python3 bench.py" % (head[:12], found.get("url")))
+            raise Unavailable("GitHub CI already ran this suite green on %s (%s): GitHub's run is the receipt (playbook 83fbe006). Stop and tell your lead, who can put a separate small benchmark in bench.py and request it with run-and-wake -- kgate -- python3 bench.py" % (head[:12], found.get("url")))
 
     def use_kubectl(self, image, prof, cpu):
         """The profile names a kubectl cluster: refuse what it cannot take."""
