@@ -1902,22 +1902,28 @@ def pod_main(jobfile):
         t0 = time.monotonic()
         try:
 {{- if eq .profile "personal" }}
+            install_env = env
             if space:
                 tools = tempfile.mkdtemp(dir=TMP_PATH)
                 if "user" in as_user:
                     os.chown(tools, as_user["user"], as_user["group"])
                 env.update(MISE_DATA_DIR=tools + "/data", MISE_CACHE_DIR=tools + "/cache")
                 if any(name.startswith("rust@") for name in job["languages"]):
-                    env.update(RUSTUP_HOME=tools + "/rustup", CARGO_HOME=tools + "/cargo")
+                    env["RUSTUP_HOME"] = tools + "/rustup"
+                    install_env = {**env, "CARGO_HOME": tools + "/cargo"}
 {{- end }}
-            extra, names = fetch_languages(job["languages"], job["node"], job["mise"], os.path.dirname(os.path.abspath(jobfile)), env, as_user, out)
+            extra, names = fetch_languages(job["languages"], job["node"], job["mise"], os.path.dirname(os.path.abspath(jobfile)), {{ if eq .profile "personal" }}install_env{{ else }}env{{ end }}, as_user, out)
+{{- if eq .profile "personal" }}
+            if install_env is not env:
+                extra.pop("CARGO_HOME", None)
+{{- end }}
         except (OSError, ValueError, subprocess.SubprocessError) as e:
 {{- if eq .profile "personal" }}
             if space:
                 space.stop()
-                if "No space left on device" in str(e):
+                if not space.full and isinstance(e, ValueError) and "No space left on device" in str(e):
                     space.full = True
-                files_line(space)
+                    files_line(space)
 {{- end }}
             out("kgate: languages FAILED %s\n" % json.dumps(str(e)[-600:]))
             return 73
@@ -3690,7 +3696,7 @@ class Job:
         if trouble and "running" not in seen:
 {{- if eq .profile "personal" }}
             if self.rec["files_full"] and seen.get("languages", "").startswith("FAILED"):
-                trouble = "The requested language did not fit in memory. " + trouble
+                trouble = "The job ran out of file space while fetching a language. " + trouble
 {{- end }}
             raise Unavailable(trouble + " (CMD not run)")
         if "hash" in seen and seen["hash"].startswith("MISMATCH"):

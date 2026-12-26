@@ -392,7 +392,8 @@ class Any(T.Black):
         (self.repo / "kgate.toml").unlink()
         paths = '"$MISE_DATA_DIR" "$MISE_CACHE_DIR" "$RUSTUP_HOME" "$CARGO_HOME"'
         self.with_mise('echo "{}"', install='for d in %s; do case "$d" in /tmp/*) mkdir -p "$d" && touch "$d/fetched" || exit 1;; *) exit 1;; esac; done' % paths)
-        done, _ = self.run_job("--with", "rust", "--", "sh", "-ec", 'for d in %s; do test -f "$d/fetched"; done' % paths)
+        check = 'test -f "$RUSTUP_HOME/fetched" && test "$CARGO_HOME" = /original'
+        done, _ = self.run_job("--with", "rust", "--", "sh", "-ec", check, env={"CARGO_HOME": "/original"})
         self.assertEqual(done.returncode, 0, done.stdout)
         outside = self.tmp / "outside.toml"
         outside.write_text('files_on_disk = "large build"\n')
@@ -405,7 +406,7 @@ class Any(T.Black):
         self.with_mise("", install="echo 'No space left on device' >&2; exit 1")
         done, rec = self.run_job("--with", "rust", "--", "true")
         self.assertEqual((done.returncode, rec["ran"], rec["files_full"]), (69, False, True), done.stdout)
-        self.assertRegex(rec["reason"], "language did not fit in memory.*files_in_memory is full.*6Gi.*files_in_memory =")
+        self.assertRegex(rec["reason"], "while fetching a language.*files_in_memory is full.*6Gi.*files_in_memory =")
 
     def test_a_language_that_cannot_be_fetched_ends_the_job_before_its_command(self):
         (self.repo / "kgate.toml").unlink()
