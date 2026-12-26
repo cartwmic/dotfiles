@@ -169,12 +169,13 @@ def expected_source_hashes(source_dir: Path, pkgs: list[Path] | None = None) -> 
             if line.startswith("blood "):
                 pins += f"pin:{line}\n"
     all_files = _blood_source_files(source_dir)
+    entry_pkgs = pkgs if pkgs is not None else [p for p in find_packages(source_dir) if has_entry(p)]
+    entry_prefixes = tuple(f"blood/{pkg.name}/" for pkg in entry_pkgs)
     shared = "".join(
         f"{rel}:{sha256_file(p)}\n"
         for rel, p in all_files
-        if rel in ("blood/package.blood", "blood/package.lock") or rel.startswith("blood/common/")
+        if not any(rel.startswith(prefix) for prefix in entry_prefixes)
     )
-    entry_pkgs = pkgs if pkgs is not None else [p for p in find_packages(source_dir) if has_entry(p)]
     out: dict[str, str] = {}
     for pkg in entry_pkgs:
         prefix = f"blood/{pkg.name}/"
