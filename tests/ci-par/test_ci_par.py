@@ -220,7 +220,9 @@ echo "ran here, exit 0, $SKIPS skipped"
         tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=self.root, text=True).strip()
         state = self.root / ".git/state"
         (state / "kgate").mkdir(parents=True)
-        (state / "kgate/out").write_text("[ci-linux] only the local session tests remain\n")
+        runner = load_runner()
+        (state / "kgate/out").write_text("[ci-linux] only the local session tests remain\n" + "".join(
+            f"skipped tests/le-verify-clean {tid}\n" for tid in runner.VERIFY_TESTS))
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
         calls = self.root / ".git/calls"
         for rc, sent, skips, success in [(3, tree, 0, True), (3, tree, 1, False), (3, "wrong", 0, False),
@@ -235,7 +237,7 @@ echo "ran here, exit 0, $SKIPS skipped"
             self.assertEqual(run.returncode == 0, success, run.stdout + run.stderr)
             if success:
                 self.assertEqual(calls.read_text().splitlines(),
-                                 sorted(tid.split(".", 1)[1] for tid in load_runner().SESSION_TESTS))
+                                 sorted(tid.split(".", 1)[1] for tid in runner.SESSION_TESTS | runner.VERIFY_TESTS))
             if sent != tree or rc != 3:
                 self.assertFalse(calls.exists())
 
