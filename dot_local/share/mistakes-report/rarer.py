@@ -211,7 +211,7 @@ def board(items, logs, wins, now):
 
 # ---------- the agents (pure) ----------
 
-Run = namedtuple("Run", "t agent case version key outcome model pr")
+Run = namedtuple("Run", "t agent case version key outcome model pr old")
 OUTCOMES = ("right", "wrong", "no-answer", "no-grade")
 
 
@@ -219,7 +219,7 @@ def pick_run(r):
     if pw.text(r, "workflow") != "agent-cases" or pw.text(r, "action") != "case" or pw.text(r, "why") == "building":
         return None
     version = str(r["version"]) if type(r["version"]) is int else pw.text(r, "version")
-    row = Run(pw.when(r.get("utc") or r["ts"]), pw.text(r, "agent"), pw.text(r, "case"), version, pw.text(r, "key"), pw.one_of(pw.text(r, "outcome"), OUTCOMES), pw.text(r, "model"), r.get("pr"))
+    row = Run(pw.when(r.get("utc") or r["ts"]), pw.text(r, "agent"), pw.text(r, "case"), version, pw.text(r, "key"), pw.one_of(pw.text(r, "outcome"), OUTCOMES), pw.text(r, "model"), r.get("pr"), r.get("old") is True)
     if not (pw.NAME.fullmatch(row.agent) and row.case and row.version and row.key):
         raise ValueError("a run that does not say what was run")
     return row
@@ -241,27 +241,42 @@ def changes_of(runs):
     return sorted(out.values(), key=lambda mine: mine[-1].t)
 
 
+def shares(runs):
+    """Of the newest text each case was given on each model: ({(case, model): key}, {(case, model): how often it was right, of its answers}). A newest text with no answer has no share."""
+    keys, right = {}, {}
+    for version in by_version(runs).values():
+        answers = {}
+        for r in version:
+            if keys.get((r.case, r.model)) != r.key:
+                keys[r.case, r.model] = r.key
+                right.pop((r.case, r.model), None)
+            if r.outcome in ("right", "wrong"):
+                answers.setdefault((r.case, r.model), []).append(r.outcome == "right")
+        right.update({c: Fraction(sum(a), len(a)) for c, a in answers.items()})
+    return keys, right
+
+
 def differences(runs):
     """One agent's changes, oldest first: [(when, its pull request or version, whether a case was right more or less often, or None when no case was answered both before and after)].
-    Before is the change before it; for a case that has none, the first version this one ran. After is its newest answer. Each model is compared with itself. A change with no answer is passed over."""
+    Before is what the old text gave in this change's own run, else the change before it. Each model is compared with itself, and one that took the place of another with that one. A change with no answer is passed over."""
     out, keys, results = [], {}, {}
     for mine in changes_of(runs):
-        old_keys, old, new_keys, new = dict(keys), dict(results), {}, {}
-        for version in by_version(mine).values():
-            answers = {}
-            for r in version:
-                new_keys[r.case, r.model] = r.key
-                old_keys.setdefault((r.case, r.model), r.key)
-                if r.outcome in ("right", "wrong"):
-                    answers.setdefault((r.case, r.model), []).append(r.outcome == "right")
-            for c, a in answers.items():
-                new[c] = Fraction(sum(a), len(a))
-                if old_keys[c] == new_keys[c]:
-                    old.setdefault(c, new[c])
+        old_keys, old = shares([r for r in mine if r.old])
+        new_keys, new = shares([r for r in mine if not r.old])
         if not new:
             continue
-        if any(new_keys[c] != old_keys[c] for c in new_keys):
-            both = {c for c in new.keys() & old.keys() if c in results or new_keys[c] != old_keys[c]}
+        for case, model in new_keys:
+            if (case, model) not in keys:
+                gone = [c for c in keys if c[0] == case and c not in new_keys]
+                if len(gone) == 1:
+                    keys[case, model] = keys.pop(gone[0])
+                    if gone[0] in results:
+                        results[case, model] = results.pop(gone[0])
+        first_keys, first = shares(next(iter(by_version(mine).values())))      # the rows of before 27 Dec do not say which text was the old one
+        unknown = [c for c in new_keys if c not in keys and c not in old_keys and first_keys.get(c, new_keys[c]) != new_keys[c]]
+        old_keys, old = {**{c: first_keys[c] for c in unknown}, **keys, **old_keys}, {**{c: first[c] for c in unknown if c in first}, **results, **old}
+        if any(new_keys[c] != old_keys[c] for c in new_keys.keys() & old_keys.keys()):
+            both = new.keys() & old.keys()
             out.append((mine[-1].t, mine[0].pr or mine[0].version, any(new[c] != old[c] for c in both) if both else None))
         keys, results = {**keys, **new_keys}, {**results, **new}
     return out

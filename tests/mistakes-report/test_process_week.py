@@ -615,6 +615,7 @@ class CleaningTest(unittest.TestCase):
 
     def test_a_row_the_page_could_not_count_or_would_have_to_guess_at_is_skipped(self):
         switch, refusal = check(at(1), "mode", "a", "mode-updated", 0, "off"), refuse(at(1), "a:1", tool="agent-check")
+        self.assertIsNone(pw.pick_check({"utc": at(1), "action": "stop", "rule": "a", "outcome": "refused", "mode": "once", "by_hand": True}), "a check run by hand is no stop")
         for pick, row in ((pw.pick_check, switch), (pw.pick_guard, refusal), (pw.pick_guard, {**refusal, "action": "deny"}), (pw.pick_guard, refuse(at(1), "a", "override"))):
             self.assertIsNotNone(pick(row), row)
         for pick, row in ((pw.pick_check, {**switch, "mode": ""}), (pw.pick_check, {k: v for k, v in switch.items() if k != "mode"}), *((pw.pick_guard, {**refusal, "action": action}) for action in ("override", "allow", "error"))):

@@ -286,10 +286,11 @@ class JsonlLogAdapter:
         guard_log: Path | None = None,
         by_hand: bool = False,
     ) -> None:
-        # A run by hand has two logs of its own, so that nobody counts it as a live refusal. A path named in the environment still wins.
-        own = _default_state_dir() / "by-hand"
-        self.action_log = action_log or (own / "agent-check.jsonl" if by_hand and not os.environ.get("AGENT_OPS_LOG") else _default_action_log())
-        self.guard_log = guard_log or (own / "guard.jsonl" if by_hand and not os.environ.get("AGENT_HARNESS_GUARD_LOG") else _default_guard_log())
+        self.action_log = action_log or _default_action_log()
+        self.guard_log = guard_log or _default_guard_log()
+        # A run by hand refuses nobody: its rows say so, and the log of live refusals gets none, unless the environment names a log for it.
+        self.by_hand = by_hand
+        self.logs_refusals = bool(not by_hand or guard_log or os.environ.get("AGENT_HARNESS_GUARD_LOG"))
 
     def _append(self, path: Path, obj: Dict) -> None:
         try:
@@ -360,6 +361,8 @@ class JsonlLogAdapter:
         # The flag is written only as true: its absence means the response named no model (or the row predates this field).
         if returned_model_omitted:
             row["returned_model_omitted"] = True
+        if self.by_hand:
+            row["by_hand"] = True
         if action == "stop" and outcome == "refused" and os.environ.get("CODEX_THREAD_ID"):
             # The public session is the T3 thread when present. Codex names the local transcript separately.
             row["codex_session"] = os.environ["CODEX_THREAD_ID"]
@@ -374,6 +377,8 @@ class JsonlLogAdapter:
         exit_code: int,
         session: Optional[str],
     ) -> None:
+        if not self.logs_refusals:
+            return
         # Matches dot_local/bin/executable_agent-refuse guard.jsonl schema verbatim.
         self._append(
             self.guard_log,

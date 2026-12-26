@@ -355,8 +355,7 @@ workflow("review", {
     return both.reason ?? both.value;
   });
   // When this change alters what an agent is told, its cases run on the old and the new text (docs/agent-cases.md). The review does not wait for
-  // their result, and nothing blocks it. They run for the first draft at once, and after that only when no finding is left to answer: that version is about to land.
-  // The drafts between start none. When planning problems prevent any start, the review tells the lead; other start failures are only logged.
+  // their result, and nothing blocks it. When planning problems prevent any start, the review tells the lead; other start failures are only logged.
   let casesNote = "";
   const cases = Effect.gen(function* () {
     const ran = yield* attempt("agent-cases", "agent-cases", async () => {
@@ -372,11 +371,7 @@ workflow("review", {
     const why: string = yield* readOne(job);
     reading.delete(job.seat.name);
     return why;
-  })), ...(round === 1 ? [cases] : [])], { concurrency: "unbounded" });
-  if (round > 1) {
-    const record = readRecord(p.repo, p.pr), asked = askedRound(record, round, at);
-    if (record && asked && reviewers.every(seat => finished(asked, seat)) && !withMark(record).some(needsAnswer)) yield* cases;
-  }
+  })), cases], { concurrency: "unbounded" });
 
   let circles = "";
   if (circlesLogged) {
