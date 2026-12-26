@@ -116,9 +116,13 @@ interface Ctx {
 
 export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps: { env: NodeJS.ProcessEnv; run?: Run }): void {
 	let refusedText: string | undefined;
+	let sentDodge = false;
 	let asking = false;
 	pi.on("input", async (event: { source?: string; text?: string }) => {
-		if (event.source !== "extension" && event.text !== refusedText) refusedText = undefined;
+		if (event.source !== "extension" && event.text !== refusedText) {
+			refusedText = undefined;
+			sentDodge = false;
+		}
 		return { action: "continue" as const };
 	});
 	pi.on("agent_end", async (event: { messages?: unknown }, ctx: Ctx) => {
@@ -136,10 +140,12 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps:
 				if (ctx?.hasUI) ctx.ui?.notify?.(`agent-check could not run (${result.reason}); the reply stands.`, "warning");
 				return;
 			}
-			if (refusedText !== undefined) {
+			const retry = refusedText !== undefined;
+			if (retry && (sentDodge || !result.message.startsWith("agent-check [empty-promise /"))) {
 				logLine(deps.env, session, "after-refusal", "agent-check refused an end that already followed a refusal", startedAt);
 				return;
 			}
+			sentDodge = retry;
 			refusedText = result.message;
 			pi.sendUserMessage(result.message, { deliverAs: "followUp" });
 		} finally {
@@ -150,7 +156,7 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps:
 
 /**
  * Runs the personal System One checks (`agent-check stop`) when a turn ends, as Claude Code's Stop hook does. When a check refuses the reply, the refusal goes back to the
- * agent as a follow-up message and the next turn starts; it is sent once per user turn. A check that cannot run never stops the session: the end stands, one line says why,
+ * agent as a follow-up message and the next turn starts; only a dodged promise can trigger one more follow-up. A check that cannot run never stops the session: the end stands, one line says why,
  * and a warning shows when there is a UI. Personal profile only (.chezmoiignore keeps it off the work machine and Termux).
  */
 export default function (pi: ExtensionAPI) {

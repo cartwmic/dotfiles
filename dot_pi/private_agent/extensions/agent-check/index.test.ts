@@ -120,6 +120,15 @@ test("a refusal goes back once per user turn, then the next end is checked as a 
 	assert.equal(r.sent.length, 2);
 });
 
+test("a dodged promise gets one correction and cannot loop", async (t) => {
+	const refusal = "agent-check [empty-promise / playbook:9a4c2e17]: follow through";
+	const r = rig({ AGENT_OPS_STATE_DIR: scratch(t) }, fake([{ status: 2, stderr: refusal }]).run);
+	await r.end([reply("From now on I will batch notifications.")]);
+	await r.end([reply("It is only an intention.")]);
+	await r.end([reply("Nothing else.")]);
+	assert.equal(r.sent.length, 2);
+});
+
 test("a check that cannot run lets the end stand, writes one line and warns only when there is a UI", async (t) => {
 	const env = { AGENT_OPS_STATE_DIR: scratch(t) };
 	const r = rig(env, fake([{ status: null }]).run);
