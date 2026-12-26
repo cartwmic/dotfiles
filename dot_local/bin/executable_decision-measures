@@ -1,4 +1,37 @@
 #!/bin/sh
 set -eu
 # Dispatches to ~/.local/share/blood/bin/decision-measures when installed (regardless of PATH order), else Python.
+# Documented calendar --since dates/times run in Blood; exotic Python fromisoformat forms (ISO week dates,
+# non-T/space separators, 24:00, sub-minute offsets, or years outside 1970-2261) route directly to Python
+# so the command never narrows what Python accepts.
+py_only=0
+prev=
+for arg in "$@"; do
+  val=
+  if [ "$prev" = "--since" ]; then
+    val=$arg
+    prev=
+  elif [ "$arg" = "--since" ]; then
+    prev="--since"
+    continue
+  else
+    case "$arg" in
+      --since=*) val=${arg#--since=} ;;
+    esac
+  fi
+  if [ -n "$val" ]; then
+    case "$val" in
+      [12][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]|[12][0-9][0-9][0-9][01][0-9][0-3][0-9]) ;;
+      [12][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9][Tt\ ][012][0-9]*|[12][0-9][0-9][0-9][01][0-9][0-3][0-9][Tt\ ][012][0-9]*)
+        case "$val" in
+          *T24*|*t24*|*\ 24*|*+[0-9][0-9]:[0-9][0-9]:*|*-[0-9][0-9]:[0-9][0-9]:*|226[2-9]*|22[7-9]*|2[3-9]*|1[0-8]*|19[0-6]*) py_only=1 ;;
+        esac
+        ;;
+      *) py_only=1 ;;
+    esac
+  fi
+done
+if [ "$py_only" -eq 1 ]; then
+  exec python3 "${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}/scripts/decision-measures.py" "$@"
+fi
 exec "${BLOOD_EXEC:-$HOME/.local/bin/blood-exec}" decision-measures python3 "${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}/scripts/decision-measures.py" -- "$@"

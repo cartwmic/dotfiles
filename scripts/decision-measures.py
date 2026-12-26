@@ -28,7 +28,6 @@ import argparse
 import datetime
 import json
 import os
-import re
 import sqlite3
 import statistics
 import sys
@@ -38,11 +37,6 @@ from pathlib import Path
 FORWARD_FAILED = "card-answer-forward-failed"
 ANSWER_FAILED = ("reply-undelivered", "reply-unconfirmed", FORWARD_FAILED)
 MAIN_THREAD = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
-SINCE_RE = re.compile(
-    r"(?:\d{4}-\d{2}-\d{2}|\d{8})"
-    r"(?:[Tt ](?:(?:[01]\d|2[0-3])(?::[0-5]\d(?::[0-5]\d(?:[.,]\d{1,6})?)?|[0-5]\d(?:[0-5]\d(?:[.,]\d{1,6})?)?)?)"
-    r"(?:Z|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)?)?"
-)
 
 
 class _RunError(RuntimeError):
@@ -58,21 +52,24 @@ class _Parser(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
         self.last_error = ""
 
+    def _print_message(self, message: str, file=None) -> None:
+        if message and file is sys.stdout:
+            file.write(message)
+            file.flush()
+            return
+        super()._print_message(message, file)
+
     def error(self, message: str) -> None:
         self.last_error = message
         super().error(message)
 
 
 def utc_time(text: str) -> str:
-    """A calendar date or time as the log writes it (UTC). A time without a zone is UTC."""
-    if not SINCE_RE.fullmatch(text):
-        raise argparse.ArgumentTypeError(f"not a date or time: {text!r} (use 2026-12-22 or 2026-12-22T10:00Z)")
+    """A date or time as the log writes it (UTC). A time without a zone is UTC."""
     try:
         at = datetime.datetime.fromisoformat(text)
         utc = (at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)).astimezone(datetime.timezone.utc)
     except (ValueError, OverflowError):
-        raise argparse.ArgumentTypeError(f"not a date or time: {text!r} (use 2026-12-22 or 2026-12-22T10:00Z)")
-    if utc.year < 1:
         raise argparse.ArgumentTypeError(f"not a date or time: {text!r} (use 2026-12-22 or 2026-12-22T10:00Z)")
     return utc.strftime("%Y-%m-%dT%H:%M:%S")
 
@@ -264,10 +261,32 @@ def main(argv: list[str] | None = None) -> int:
                 row[k] = v
         log_run(row)
 
+    def _silence_broken_stdout() -> None:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
+
     try:
         args = ap.parse_args(argv)
+    except OSError as err:
+        msg = f"decision-measures: failed to write help to stdout: {err}"
+        print(msg, file=sys.stderr)
+        log("failed", None, None, operation="write_stdout", error=msg)
+        _silence_broken_stdout()
+        return 1
     except SystemExit as exc:
         if exc.code == 0:
+            try:
+                sys.stdout.flush()
+            except OSError as err:
+                msg = f"decision-measures: failed to write help to stdout: {err}"
+                print(msg, file=sys.stderr)
+                log("failed", None, None, operation="write_stdout", error=msg)
+                _silence_broken_stdout()
+                return 1
             raise
         log("usage-error", None, None, operation="parse_args", error=ap.last_error or "usage error")
         raise
@@ -278,9 +297,6 @@ def main(argv: list[str] | None = None) -> int:
         print(err.message, file=sys.stderr)
         log("failed", args.since, args.first, operation=err.operation, path=err.path, error=err.message)
         return 1
-    except SystemExit:
-        log("failed", args.since, args.first, operation="measure", error="aborted")
-        raise
     try:
         print(json.dumps(out, indent=2, sort_keys=True))
         sys.stdout.flush()
@@ -288,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
         msg = f"decision-measures: failed to write report to stdout: {err}"
         print(msg, file=sys.stderr)
         log("failed", args.since, args.first, operation="write_stdout", error=msg)
+        _silence_broken_stdout()
         return 1
     log(
         "change-course" if out["change_course"] else "ok",
