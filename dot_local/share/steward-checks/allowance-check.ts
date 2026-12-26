@@ -3,7 +3,7 @@
 // `{t3, hub, allowances, notices, marks, paceChanges, ended}` as one JSON line. The rules are in allowances.ts.
 // The readings are kept in $XDG_STATE_HOME/steward-checks/allowances/history.jsonl (default ~/.local/state), without account names. Beside it, expected.json may name a reset that comes earlier than the account shows (docs/allowance-warning.md).
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fromHub, fromT3, judge, needsHub } from "./allowances.ts";
@@ -37,12 +37,12 @@ async function readHub(env: NodeJS.ProcessEnv, home: string, now: number): Promi
 }
 
 /** The expected resets. A file that cannot be understood is said on the log row and changes nothing else. */
-function readExpected(file: string): { expected: Expected; why?: string } {
+function readExpected(file: string): { expected: Expected; expectedSince?: number; why?: string } {
   if (!existsSync(file)) return { expected: {} };
   try {
     const all = JSON.parse(readFileSync(file, "utf8")) as Expected;
     const good = Object.values(all).every((e) => !Number.isNaN(Date.parse(e.resetsAt)) && e.keep >= 0 && e.keep < 100);
-    return good ? { expected: all } : { expected: {}, why: "not understood" };
+    return good ? { expected: all, expectedSince: statSync(file).mtimeMs } : { expected: {}, why: "not understood" };
   } catch {
     return { expected: {}, why: "not understood" };
   }
@@ -61,8 +61,8 @@ const dir = join(stateHomeOf(env, home), "steward-checks", "allowances");
 mkdirSync(dir, { recursive: true });
 const file = join(dir, "history.jsonl");
 const history = readHistory(file);
-const { expected, why: expectedWhy } = readExpected(join(dir, "expected.json"));
-const { keep, ...result } = judge({ now: input.now, t3, hub: hub?.allowances, history, marks: input.marks, expected, test: input.test });
+const { expected, expectedSince, why: expectedWhy } = readExpected(join(dir, "expected.json"));
+const { keep, ...result } = judge({ now: input.now, t3, hub: hub?.allowances, history, marks: input.marks, expected, expectedSince, test: input.test });
 if (!starting) keepHistory(file, history, keep, new Date(input.now));
 let balance: string | undefined;
 if (starting || (input.balance && !input.test && existsSync(join(home, ".t3/userdata/statev2.sqlite")))) {

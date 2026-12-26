@@ -14,7 +14,7 @@ Main and the Coordinator both get one message until the reset when an allowance 
 
 ## A reset that comes earlier than the account shows
 
-Write it, and the percent to keep until then, into `expected.json`; the key is `codex`, `claudeAgent` or `antigravity`. Warnings and starts count to this time after setting the stated share aside. If the date passes without a measured renewal, they return to the provider’s date and keep that share until the account renews. A date outside the current week has no effect. The low balance notice keeps the account’s own date. A file that cannot be read is said on the log row (`expectedResets`).
+Write it, and the percent to keep until then, into `expected.json`; the key is `codex`, `claudeAgent` or `antigravity`. Warnings and starts count to this time after setting the stated share aside. If the date passes without a measured renewal, they return to the provider’s date and keep that share until the account renews. A measured refill after the file was saved cancels the target and reserve, even before the expected time. Rewriting the file sets a new baseline for every entry. A date outside the current week has no effect. The low balance notice keeps the account’s own date. A file that cannot be read is said on the log row (`expectedResets`).
 
 ```sh
 echo '{"codex":{"resetsAt":"2026-12-27T00:00:00Z","keep":10}}' > ~/.local/state/steward-checks/allowances/expected.json
@@ -35,7 +35,7 @@ The scheduled check alone saves job costs. Launches consult the latest reading w
 
 Read `job-pace` rows in `~/.local/state/agent-ops/workflows.jsonl`. Compare starts, waits, account pace, and points estimated outside the picker over the week against the prior week. The reading includes chats and helpers. Count starts by creation date. A moved job has a separate cost on each account. A gap at renewal makes the cost partial and excludes it from whole-job estimates. Avoid adding consecutive snapshots together. Correct estimates when waiting loses usable time or accepted work runs out early. To return to direct starts, run `touch ~/.local/state/steward-checks/allowances/manual`. Remove that file to resume automatic starts.
 
-The seat table is created only once. Existing installations without a rotation use the current lead and reviewers. To include Google’s Claude allowance in the rotation, preserve those settings and add the Google entry from the seed. Check the resulting table with `seat-models check` before enabling automatic starts.
+The log includes measured accounts even outside the rotation. On a personal coordinator, the one-time setup before the picker build keeps the current lead and reviewers and adds Google Claude from the seed if no rotation exists. It validates the result and saves the original beside it as `seat-models.json.before-rotation`. Explicit rotations stay unchanged.
 
 ## The range and the window
 

@@ -432,3 +432,17 @@ it("matches each Google weekly allowance to its own session", () => {
   ])));
   assert.deepEqual(result.allowances.map(a => [a.scope, a.sessionLeft, a.sessionResetsAt]), [["",84,at(1)],["Claude and GPT",3,at(2)]]);
 });
+
+it("a refill after the promise was recorded cancels it even before the promised time", () => {
+  const reading = t3(account("codex", [{ used: 2, resetsAt: at(167) }]));
+  for (const previous of [RESET, at(167)]) {
+    const history = earlier(reading, 4, 50, 1, previous);
+    const expected = { codex: { resetsAt: at(1), keep: 10 } };
+    const fresh = run(reading, { expected, expectedSince: NOW - 3 * HOUR, history }).allowances[0]!;
+    assert.equal(fresh.expected, undefined);
+    assert.equal(fresh.heldBack, undefined);
+    assert.equal(fresh.mayUsePerHour, 0.59);
+    const before = run(reading, { expected, expectedSince: NOW, history: [...history, ...earlier(reading, 1, 1, 0, at(167))] });
+    assert.deepEqual(before.allowances[0]!.expected, expected.codex);
+  }
+});

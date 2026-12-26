@@ -13,6 +13,7 @@ export interface Turn {
   end: number | null;
   finished: boolean;
   priorMs?: number;
+  movedAway?: boolean;
   created?: number;
   previousPool?: string;
 }
@@ -60,9 +61,12 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
       const old = Date.parse(prev.resetsAt ?? "");
       const deadline = old >= Date.parse(prev.at) && old <= to ? old : Date.parse(next.resetsAt ?? "") - 168 * HOUR;
       const known = deadline >= Date.parse(prev.at) && deadline <= to;
-      renewedAt = known ? deadline : to;
-      for (const t of turns) if (overlap(t, reflectedAt, renewedAt)) jobs.get(t.id)!.partial = true;
-      reflectedAt = renewedAt;
+      // Without an exact reset time, only starts before the last old
+      // reading are certainly old. Exclude the whole gap from training.
+      renewedAt = known ? deadline : Date.parse(prev.at);
+      const until = known ? deadline : to;
+      for (const t of turns) if (overlap(t, reflectedAt, until)) jobs.get(t.id)!.partial = true;
+      reflectedAt = until;
       if (!known) continue;
       delta = next.usedPercent!;
     }
@@ -121,7 +125,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   function pendingCost() {
     let pending = unmetered;
     for (const { turn, ms } of entries) {
-      if (turn.finished || turn.kind === "other" || (turn.end != null && turn.end <= at)) continue;
+      if (turn.finished || turn.kind === "other" || turn.movedAway) continue;
       const estimate = estimates[turn.kind];
       if (!estimate) {
         pending = Infinity;
@@ -202,7 +206,7 @@ export function fillEstimates(accounts: Forecast[]) {
 
 export function nextSlot(a: Forecast, cost: number, start: number, resetsAt?: string | null) {
   const boundary = a.resetsAt ? Date.parse(a.resetsAt) - 168 * HOUR : NaN;
-  if (resetsAt && a.resetsAt ? !sameReset(resetsAt, a.resetsAt) && start < boundary : start < a.renewedAt) return a.renewedAt;
+  if (start < a.renewedAt || (resetsAt && a.resetsAt && !sameReset(resetsAt, a.resetsAt) && start < boundary)) return a.renewedAt;
   return a.rate > a.recent ? start + (HOUR * cost) / (a.rate - a.recent) : Infinity;
 }
 

@@ -142,7 +142,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         s.reported = final;
       }
       if (!args.length) save();
-      const summary = accounts.map((a) => {
+      // Spending outside the launch rotation still counts against the plan.
+      const summary = measured.map((a) => {
         const started = [...a.jobs.values()].filter((j) => state.starts.some((s) => s.id === j.turn.id));
         const since = Date.parse(state.since);
 

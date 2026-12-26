@@ -260,3 +260,21 @@ it("renewal between the first turn and confirmation clears only the old week's s
     assert.equal(availableAccounts([a], [start]).length, offset < -0.5 ? 1 : 0);
   }
 });
+
+it("a meter refill with the same deadline clears only starts known to precede it", () => {
+  const samples = [41.93, 0.36, 0.5].map((usedPercent, i) => ({ ...history[i]!, usedPercent }));
+  const a = forecast({ ...row, perHour: 0, mayUsePerHour: 0.5 }, [], samples, now);
+  const start = { key: a.key, cost: 2, resetsAt: row.resetsAt };
+  assert.equal(availableAccounts([a], [{ ...start, at: time(-2.1) }]).length, 1);
+  assert.equal(availableAccounts([a], [{ ...start, at: time(-1.5) }]).length, 0);
+  assert.equal(availableAccounts([a], [{ ...start, at: time(-0.5) }]).length, 0);
+});
+
+it("an unfinished lead still needs room between turns until it settles", () => {
+  const tight = { ...row, expected: undefined, left: 3, perHour: 0 };
+  const waiting = { ...lead("waiting"), end: now - hour / 16 };
+  const a = forecast(tight, [done, waiting], history, now);
+  assert.ok(a.pending > 0);
+  assert.equal(choose([a], "lead"), undefined);
+  assert.equal(forecast(tight, [done, { ...waiting, finished: true }], history, now).pending, 0);
+});
