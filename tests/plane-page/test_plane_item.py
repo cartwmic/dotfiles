@@ -74,7 +74,11 @@ class FakePlane(BaseHTTPRequestHandler):
             everyone, size = state["items"], state["page_size"]
             start = int((query.get("cursor") or ["0"])[0])
             more = start + size < len(everyone)
-            return self.reply(200, {"results": everyone[start:start + size], "next_cursor": str(start + size), "next_page_results": more})
+            page = everyone[start:start + size]
+            if query.get("fields"):
+                fields = set(query["fields"][0].split(","))
+                page = [{key: value for key, value in item.items() if key in fields} for item in page]
+            return self.reply(200, {"results": page, "next_cursor": str(start + size), "next_page_results": more})
         if parsed.path == BASE + PROJECT + "/issues/" and method == "POST":
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
             if state.get("reject_add"):

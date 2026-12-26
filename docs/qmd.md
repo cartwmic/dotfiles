@@ -18,11 +18,11 @@ Continue with plain search for notes and documents, then select the session coll
 The search skill guides this order. Plain searches still exclude private transcripts and requests.
 
 The existing refresh exports one file per eligible Main message in the private `requests` directory.
-It reads direct web and mobile messages, omits sensitive-looking text and includes the final reply only for a completed run with a single user message.
+Like the other personal transcript collections, this may contain sensitive text. It reads direct web and mobile messages and includes the final reply only for a completed run with a single user message.
 Board states come from explicit message references in item descriptions and carry the UTC date of lookup.
 Quote comments count as the author’s words. The quoted text stays out. The same age limit applies by request date.
-A missing reply shows as unavailable. Replies with apparent credentials are marked withheld.
-If the board cannot be reached, the last dated state remains. If the local source disappears, the previous export may be stale.
+A missing or ambiguous reply shows as unavailable.
+If the board cannot be reached, the last dated state remains. The export log warns when the local source is unavailable. Other collections still refresh.
 Check `qmd-refresh status` and run `qmd-refresh` to refresh manually. Work keeps its existing search.
 
 ## What is in the repo

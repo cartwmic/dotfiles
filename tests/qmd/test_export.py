@@ -1307,6 +1307,10 @@ class RequestTest(unittest.TestCase):
             self.assertEqual(hits[0]["file"], "qmd://requests/one.md")
             self.assertIn(body.strip(), re.sub(r"(?m)^\d+: ", "", command("get", hits[0]["file"])))
             self.assertEqual(json.loads(command("search", "orion handbook", "--json")), [])
+        stale = subprocess.run([sys.executable, str(SCRIPT)], env=dict(env, QMD_EXPORT_T3_DB=str(self.home / "gone")),
+                               capture_output=True, text=True, check=True)
+        self.assertIn("stale", stale.stderr)
+        self.assertEqual((folder / "one.md").read_text(), body)
         subprocess.run([sys.executable, str(SCRIPT), "--days", "1"], env=env, capture_output=True, check=True)
         self.assertFalse((folder / "one.md").exists())
 
@@ -1343,16 +1347,26 @@ class RequestTest(unittest.TestCase):
         self.add("one", ref)
         self.add("two", "Also " + ref + " please")
         self.add("three", "[quoted](t3-citation://v1/test/main/id?text=their+words)")
-        self.add("four", ref.replace("keep%20this+idea", "my%20password%3Dprivate"))
         self.assertEqual(self.export(self.rows())["written"], 2)
         self.assertEqual((self.folder / "one.md").read_text().splitlines()[0], "# keep this idea")
         self.assertEqual((self.folder / "two.md").read_text().splitlines()[0], "# Also keep this idea please")
 
-    def test_withheld_reply_is_distinct_from_missing(self):
-        self.add("one", "What changed?")
-        self.add("answer", "The password is private", "assistant")
+    def test_topics_are_not_credential_values(self):
+        self.add("one", "The token is expired. Password: which one do I use? My password is private")
+        self.add("reply", "**Token:** you keep it. Check bot bearer tokens.", "assistant")
         self.export(self.rows())
-        self.assertIn("Reply · Withheld by privacy filter", (self.folder / "one.md").read_text())
+        body = (self.folder / "one.md").read_text()
+        self.assertIn("The token is expired. Password: which one do I use? My password is private", body)
+        self.assertIn("**Token:** you keep it. Check bot bearer tokens.", body)
+
+    def test_unavailable_main_keeps_previous_files_without_blocking_other_collections(self):
+        self.add("one", "Where is the guide?")
+        self.export(self.rows())
+        warnings = []
+        stats = self.m.export_requests(None, self.folder, False, warnings.append, self.home)
+        self.assertEqual(stats["errors"], 0)
+        self.assertIn("stale", warnings[0])
+        self.assertTrue((self.folder / "one.md").exists())
 
     def test_ordinary_identifiers_paths_dates_and_token_discussion(self):
         self.add("one", "Review 202612 token usage and designing the sign-in page")
@@ -1371,11 +1385,10 @@ class RequestTest(unittest.TestCase):
             self.assertIn("Reply · Unavailable", path.read_text())
         self.assertIn("Board · Unavailable", (self.folder / "two.md").read_text())
 
-    def test_excludes_non_owner_private_and_unsafe_paths(self):
+    def test_excludes_non_owner_and_unsafe_paths(self):
         self.add("agent", "Forwarded", createdBy="agent")
         self.add("automated", "Reminder", notification={})
         self.add("tool", "Tool", creationSource="mcp")
-        self.add("private", "My password is private")
         self.add("../outside", "Try escaping")
         self.assertEqual(self.export(self.rows())["written"], 0)
         self.assertFalse((self.folder.parent / "outside.md").exists())

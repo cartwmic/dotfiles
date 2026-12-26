@@ -1036,17 +1036,12 @@ def export_kind(kind, root, out_dir, cutoff, state, dry, log, t3=None):
 
 def request_text(text):
     text = (text or "").split("<assistant_citations>", 1)[0]
+
     def comment(match):
         fields = parse_qs(match[1] or "")
         return " " + " ".join(fields.get("comment", [])) + " "
 
     text = re.sub(r"\[[^\]\n]*\]\(t3-citation:[^)?\n]*(?:\?([^)\n]*))?\)", comment, text)
-    if re.search(r"\b(?:password|passwd|passphrase|passcode|credential|secret|token|api[ _-]?key|"
-                 r"auth code|login code|pin code|otp|recovery code)\s*(?:[:=]|is\s+)\s*\S+|"
-                 r"\b(?:bearer|basic auth)\s+\S+|-----BEGIN [^\n]*PRIVATE KEY|op://|"
-                 r"\b(?:gh[pousr]_|github_pat_|xox[baprs]-|sk-|AKIA)[A-Za-z0-9_-]{12,}|"
-                 r"\x1b|t3-citation:", text, re.I):
-        return ""
     return " ".join(text.split())
 
 
@@ -1104,19 +1099,23 @@ def export_requests(db, folder, dry, log, home, cutoff=0):
         folder.mkdir(mode=0o700, exist_ok=True)
         folder.chmod(0o700)
     if db is None or not workflow.is_file():
-        log("Main source unavailable, request collection skipped")
-        if folder.exists() and any(folder.glob("*.md")):
-            stats["errors"] += 1
+        log("Main source unavailable, request collection skipped and previous results may be stale")
         return stats
     try:
         thread, = re.findall(r'^const MAIN_THREAD_ID\s*=\s*"([a-zA-Z0-9._:-]+)"', workflow.read_text(), re.M)
-        try:
-            links = request_states(thread, home) if not dry else None
-        except Exception as exc:
-            log(f"board unavailable ({type(exc).__name__}), retaining prior dated states")
-            links = None
+    except (ValueError, OSError) as exc:
+        log(f"Main source unavailable ({type(exc).__name__}), previous requests may be stale")
+        return stats
+    try:
+        links = request_states(thread, home) if not dry else None
+    except Exception as exc:
+        log(f"board unavailable ({type(exc).__name__}), retaining prior dated states")
+        links = None
+    try:
         write_requests(db.execute(REQUESTS, (thread,)), links, folder, dry, stats, cutoff)
-    except (ValueError, OSError, sqlite3.Error):
+    except (ValueError, sqlite3.Error) as exc:
+        log(f"Main source unavailable ({type(exc).__name__}), previous requests may be stale")
+    except OSError:
         log("cannot refresh Main requests")
         stats["errors"] += 1
     return stats
@@ -1131,9 +1130,7 @@ def write_requests(rows, links, folder, dry, stats, cutoff=0):
         words = request_text(question)
         if not words or not re.fullmatch(r"[a-zA-Z0-9_-]+", mid):
             continue
-        reply = request_text(re.sub(r"\[([^\]]*)\]\([^)]+\)", r"\1", answer or ""))
-        if not reply:
-            reply = "Withheld by privacy filter" if answer else "Unavailable"
+        reply = request_text(re.sub(r"\[([^\]]*)\]\([^)]+\)", r"\1", answer or "")) or "Unavailable"
         path = folder / (mid + ".md")
         old = path.read_text() if not path.is_symlink() and path.is_file() else ""
         board = ", ".join(sorted((links or {}).get(mid, []))) or "Unavailable"
