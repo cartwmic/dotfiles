@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import time
@@ -17,6 +18,7 @@ from agent_check.domain.promise_check import (
     TurnCreation,
     TurnToolEvent,
     extract_turn_creations,
+    extract_named_references,
 )
 
 
@@ -353,12 +355,14 @@ class LiveTurnEvidenceAdapter:
     def __init__(
         self,
         *,
+        session: Optional[str] = None,
         plane_bin: Optional[str] = None,
         gh_bin: Optional[str] = None,
         t3_db: Optional[Path] = None,
         deadline_at: Optional[float] = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        self.session = session
         self.plane_bin = plane_bin or os.environ.get("AGENT_CHECK_PLANE_BIN") or "plane-item"
         self.gh_bin = gh_bin or os.environ.get("AGENT_CHECK_GH_BIN") or "gh"
         env_db = os.environ.get("AGENT_CHECK_T3_DB")
@@ -413,7 +417,63 @@ class LiveTurnEvidenceAdapter:
                 out.append(c)
         return tuple(out)
 
+    def _current_events(self) -> List[TurnToolEvent]:
+        if not self.session or not self.t3_db.is_file():
+            return []
+        events = []
+        try:
+            with closing(sqlite3.connect(self.t3_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
+                rows = conn.execute("""
+                    SELECT type, payload_json FROM orchestration_v2_projection_turn_items
+                    WHERE run_id IN (
+                        SELECT r.run_id FROM orchestration_v2_projection_runs r
+                        JOIN orchestration_v2_projection_provider_threads p USING (provider_thread_id)
+                        WHERE r.status IN ('queued','preparing','starting','running','waiting')
+                          AND r.status = 'running'
+                          AND (r.thread_id = ? OR json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?)
+                    ) AND status = 'completed' AND type IN ('command_execution', 'dynamic_tool', 'file_change')
+                    ORDER BY ordinal
+                """, (self.session, self.session))
+                for kind, raw in rows:
+                    item = json.loads(raw)
+                    if kind == "file_change":
+                        path = item.get("fileName")
+                        if path and _path_in_git_repo(path):
+                            events.append(TurnToolEvent(kind, "", path=path, detail=item.get("diffStr") or ""))
+                        continue
+                    args = item.get("input")
+                    name = item.get("toolName")
+                    if not isinstance(args, str):
+                        continue
+                    result = str(item.get("output") or "")
+                    if kind == "command_execution" and item.get("exitCode") == 0:
+                        try:
+                            parts = shlex.split(args)
+                        except ValueError:
+                            continue
+                        command = parts[2] if len(parts) == 3 and parts[1] in ("-lc", "-c") else args
+                        if not _decision_open_failed_output(command, result):
+                            events.append(TurnToolEvent("command", "", command=command, output=_compact_output(result)))
+                    elif kind == "dynamic_tool" and name and result and not re.search(r'"isError"\s*:\s*true', result):
+                        events.append(TurnToolEvent("tool", name.replace(".", "__"), args_text=args, output=_compact_output(result)))
+        except (sqlite3.Error, ValueError):
+            return []
+        return events
+
     def read_turn_creations(self, transcript_path: Optional[str]) -> Sequence[TurnCreation]:
+        events = self._current_events()
+        events.extend(self._transcript_events(transcript_path))
+        repos: List[str] = []
+        for ev in events:
+            for src in (ev.command, ev.args_text, ev.output):
+                for m in _REPO_HINT_RE.finditer(src):
+                    r = m.group(1).rstrip(".")
+                    if r not in repos:
+                        repos.append(r)
+        self._turn_repos = repos
+        return self._enrich_opened_cards(extract_turn_creations(events))
+
+    def _transcript_events(self, transcript_path: Optional[str]) -> Sequence[TurnToolEvent]:
         if not transcript_path:
             return ()
         path = Path(transcript_path)
@@ -440,15 +500,27 @@ class LiveTurnEvidenceAdapter:
             events, cwd = _events_from_claude_rows(rows)
         if cwd:
             self._session_cwd = cwd
-        repos: List[str] = []
-        for ev in events:
-            for src in (ev.command, ev.args_text, ev.output):
-                for m in _REPO_HINT_RE.finditer(src):
-                    r = m.group(1).rstrip(".")
-                    if r not in repos:
-                        repos.append(r)
-        self._turn_repos = repos
-        return self._enrich_opened_cards(extract_turn_creations(events))
+        return events
+
+    def _lookup_lead(self, thread: str) -> Tuple[Optional[OpenReference], Optional[str]]:
+        if not self.t3_db.is_file():
+            return None, None
+        try:
+            with closing(sqlite3.connect(self.t3_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
+                row = conn.execute("""
+                    SELECT t.title, json_extract(i.payload_json, '$.text')
+                    FROM orchestration_v2_projection_threads t
+                    JOIN orchestration_v2_projection_turn_items i ON i.thread_id = t.thread_id
+                    WHERE t.thread_id = ? AND t.deleted_at IS NULL AND t.archived_at IS NULL
+                      AND json_extract(t.payload_json, '$.settledAt') IS NULL
+                      AND i.type = 'user_message'
+                    ORDER BY i.ordinal LIMIT 1
+                """, (thread,)).fetchone()
+        except sqlite3.Error as exc:
+            return None, f"lead lookup failed: {type(exc).__name__}"
+        if not row or not row[1]:
+            return None, None
+        return OpenReference("lead", thread, f"{row[0]}\n{row[1]}"), None
 
     def _lookup_plane(self, key: str, timeout: float) -> Tuple[Optional[OpenReference], Optional[str]]:
         try:
@@ -479,9 +551,10 @@ class LiveTurnEvidenceAdapter:
         title = str(data.get("title") or "").strip()
         if not title:
             return None, None
-        body = " ".join(str(data.get("text") or data.get("description") or "").split())[:220]
-        summary = f"{title} — {body}" if body else title
-        return OpenReference("plane", key, summary), None
+        body = data.get("text") or data.get("description") or ""
+        comments = [f"Comment {c.get('created_at', '')}: {c['text']}"
+                    for c in data.get("comments") or [] if isinstance(c, dict) and c.get("text")]
+        return OpenReference("plane", key, "\n".join([title, str(body), *comments])), None
 
     def _run_gh_pr(self, num: str, repo_part: Optional[str], ref: str, timeout: float, is_bare: bool) -> Tuple[Optional[OpenReference], Optional[str]]:
         cmd = [self.gh_bin, "pr", "view", num]
@@ -572,7 +645,8 @@ class LiveTurnEvidenceAdapter:
                 repo = r.ref.split("#", 1)[0]
                 if repo not in candidate_repos:
                     candidate_repos.append(repo)
-        for ref in refs:
+        pending = list(refs)
+        for ref in pending:
             timeout = self._lookup_timeout()
             if timeout is None:
                 errors.append(f"lookup deadline exhausted before {ref.ref}")
@@ -583,6 +657,12 @@ class LiveTurnEvidenceAdapter:
                 found, err = self._lookup_plane(ref.ref, timeout)
             elif ref.kind == "pr":
                 found, err = self._lookup_pr(ref.ref, timeout, candidate_repos)
+            elif ref.kind == "lead":
+                found, err = self._lookup_lead(ref.ref)
+                if found:
+                    for item in extract_named_references(found.title.splitlines()[0]):
+                        if item.kind == "plane" and item not in pending:
+                            pending.append(item)
             elif ref.kind == "card":
                 found, err = self._lookup_card(ref.ref)
             if found is not None:

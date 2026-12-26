@@ -41,6 +41,9 @@ mode = os.environ.get("STUB_MODE", "pass")
 if mode == "refuse":
     sys.stderr.write("agent-check [unverified-assertion / playbook:752e92b4]: This claim lacks evidence. Run the command or say what you did not run.\\n")
     sys.exit(2)
+if mode == "refuse-promise":
+    sys.stderr.write("agent-check [empty-promise / playbook:9a4c2e17]: follow through now")
+    sys.exit(2)
 if mode == "refuse-quantitative":
     sys.stderr.write("agent-check [quantitative-show-work / playbook:8c62d5fa]: The figure lacks a source. Show the arithmetic.\\n")
     sys.exit(2)
@@ -157,14 +160,19 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(out, {})
         self.assertEqual(len(self.calls()), 1)
 
-    def test_a_second_loop_goes_straight_to_pass_retry_without_waiting(self):
+    def test_promise_refusal_reaches_cursor(self):
+        self.after()
+        out, _ = self.relay("stop", self.stop_payload(), STUB_MODE="refuse-promise")
+        self.assertIn("follow through now", out["followup_message"])
+
+    def test_a_second_loop_checks_available_reply_without_waiting(self):
         self.after()
         out, pause = self.stop_with_clock(self.stop_payload(loop_count=1))
         self.assertEqual(out, {})
         pause.assert_not_called()
         (call,) = self.calls()
         self.assertTrue(call["stdin"]["stop_hook_active"])
-        self.assertEqual(call["stdin"]["last_assistant_message"], "")
+        self.assertEqual(call["stdin"]["last_assistant_message"], REPLY)
         self.assertEqual(list((self.state / "cursor-reply").glob("*.txt")), [], "a stale reply file is removed")
         # No reply file at all: still no wait and no miss.
         out, pause = self.stop_with_clock(self.stop_payload(conv="c2", loop_count=2))

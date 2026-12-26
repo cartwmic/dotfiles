@@ -444,6 +444,8 @@ if os.environ.get("PLANE_STUB_FAIL") == "1":
 items = {
     "PROJ-101": {"key": "PROJ-101", "state": "In Progress", "group": "started", "title": "Catch empty promises when a reply ends"},
     "PROJ-102": {"key": "PROJ-102", "state": "In Progress", "group": "started", "title": "Check unproven factual claims"},
+    "PROJ-104": {"group": "started", "title": "Queue", "text": "x" * 300 + "Catch empty promises"},
+    "PROJ-105": {"group": "started", "title": "Queue", "comments": [{"text": "x" * 70000}, {"text": "Catch empty promises"}]},
     "PROJ-103": {"key": "PROJ-103", "state": "Done", "group": "completed", "title": "Catch empty promises when a reply ends"},
 }
 if key not in items:
@@ -624,7 +626,41 @@ print(json.dumps(prs[(repo, num)]))
         outcomes = [r["outcome"] for r in self._log_rows() if r["rule"] == "empty-promise"]
         self.assertEqual(outcomes, ["refused", "dodged-retry", "followed-through"])
 
+    def test_active_turn_and_linked_lead_are_verified(self):
+        with sqlite3.connect(self.t3_db) as db:
+            db.executescript("""
+                CREATE TABLE orchestration_v2_projection_threads(thread_id, title, archived_at, deleted_at, payload_json);
+                CREATE TABLE orchestration_v2_projection_runs(run_id, thread_id, provider_thread_id, status);
+                CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id, payload_json);
+                CREATE TABLE orchestration_v2_projection_turn_items(thread_id, run_id, ordinal, type, status, payload_json);
+                INSERT INTO orchestration_v2_projection_threads VALUES ('lead','Lead (PROJ-105)',NULL,NULL,'{}');
+                INSERT INTO orchestration_v2_projection_provider_threads VALUES ('p','{"nativeThreadRef":{"nativeId":"native"}}');
+                INSERT INTO orchestration_v2_projection_runs VALUES ('past','t','p','completed'), ('now','t','p','running');
+                INSERT INTO orchestration_v2_projection_turn_items VALUES
+                    ('lead','brief',1,'user_message','completed','{"text":"Catch empty promises"}'),
+                    ('t','past',1,'command_execution','completed','{"input":"git commit -m old","exitCode":0}'),
+                    ('t','now',2,'command_execution','completed','{"input":"git commit -m failed","exitCode":1}'),
+                    ('t','now',3,'command_execution','completed','{"input":"plane-item add new","exitCode":0}');
+            """)
+        adapter = LiveTurnEvidenceAdapter(session="native", t3_db=self.t3_db, plane_bin=str(self.plane_stub))
+        creations = adapter.read_turn_creations(None)
+        self.assertEqual(len(creations), 1)
+        self.assertIn("plane-item add new", creations[0].description)
+        refs = extract_named_references("[lead](t3-thread://v2/local/lead)")
+        lead, board = adapter.lookup_open_references(refs).open_refs
+        self.assertIn("Catch empty promises", lead.title)
+        self.assertIn("Catch empty promises", board.title)
+        with sqlite3.connect(self.t3_db) as db:
+            db.execute("UPDATE orchestration_v2_projection_threads SET archived_at = 'today'")
+        self.assertFalse(adapter.lookup_open_references(refs).open_refs)
+
     def test_live_open_item_prs_short_bare_closed_cards_wrong_and_lookup_outage(self):
+        for key in ("PROJ-104", "PROJ-105"):
+            backed = self._run_cli("stop", "--rule", "empty-promise", stdin_obj={
+                "session_id": key, "last_assistant_message": f"From now on empty promises are caught ({key}).",
+            })
+            self.assertEqual(backed.returncode, 0, backed.stderr)
+            self.assertEqual(self._log_rows()[-1]["outcome"], "pass-backed")
         ok_plane = self._run_cli(
             "stop", "--rule", "empty-promise",
             stdin_obj={"session_id": "s2", "last_assistant_message": "From now on empty promises are caught (PROJ-101).", "stop_hook_active": False},
@@ -713,7 +749,7 @@ print(json.dumps(prs[(repo, num)]))
         self.assertEqual(outage.returncode, 0, outage.stderr)
         self.assertEqual(self._log_rows()[-1]["outcome"], "error-let-through")
 
-    def test_plain_stop_runs_both_checks_shares_invocation_id_skips_unsupported_harnesses_and_rolls_back(self):
+    def test_plain_stop_runs_both_checks_shares_invocation_id_checks_all_harnesses_and_rolls_back(self):
         base = self._start_openrouter_stub(0.95)
         routing = self.root / "routing.json"
         routing.write_text(SEED_ROUTING.read_text(encoding="utf-8"), encoding="utf-8")
@@ -736,15 +772,15 @@ print(json.dumps(prs[(repo, num)]))
         self.assertIsNotNone(next(iter(inv_ids)))
 
         for idx, env_flag in enumerate(({"CODEX_THREAD_ID": "codex-1"}, {"AGENT_CHECK_HARNESS": "pi"}, {"AGENT_CHECK_HARNESS": "cursor"})):
-            skipped_h = self._run_cli(
+            checked = self._run_cli(
                 "stop",
-                stdin_obj={"session_id": f"s-unsup-{idx}", "last_assistant_message": "From now on it skips checks and always passes.", "stop_hook_active": False},
+                stdin_obj={"session_id": f"s-checked-{idx}", "last_assistant_message": "From now on it skips checks and always passes.", "stop_hook_active": False},
                 env_extra={**extra, **env_flag},
             )
-            self.assertEqual(skipped_h.returncode, 2)
-            self.assertNotIn("empty-promise", skipped_h.stderr)
+            self.assertEqual(checked.returncode, 2)
+            self.assertIn("empty-promise", checked.stderr)
             ep_rows = [r for r in self._log_rows() if r["rule"] == "empty-promise"]
-            self.assertEqual(ep_rows[-1]["outcome"], "skipped-unsupported-harness")
+            self.assertEqual(ep_rows[-1]["outcome"], "refused")
 
         off = self._run_cli("mode", "empty-promise", "off", env_extra=extra)
         self.assertEqual(off.returncode, 0)

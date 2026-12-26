@@ -14,7 +14,7 @@ entry takes `timeout` in seconds; several `stop` hooks are merged. `stop` carrie
 
 `stop` checks the cheap cases first and polls only when it must:
   status is not "completed"   remove any reply file, miss `not-completed`, print {}.            (no wait)
-  loop_count > 0              remove any reply file, run agent-check with stop_hook_active true (it logs pass-retry and exits 0), print {}.   (no wait)
+  loop_count > 0              check the available follow-up text with stop_hook_active true, without waiting.
   otherwise                   poll up to 3 s (CURSOR_AGENT_CHECK_WAIT_S) for this turn's file; missing: miss `no-reply-file`, or `generation-mismatch` when the
                               conversation has a reply file under another generation id (so a key mismatch is not mistaken for a missing reply); print {}.
 Refusal: agent-check exit 2 AND stderr has a line starting `agent-check [<rule> / playbook:` for one of the four rules. Any other exit 2 (usage text of an old
@@ -36,7 +36,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-RULES = ("unverified-assertion", "quantitative-show-work", "intent-preservation")
+RULES = ("unverified-assertion", "quantitative-show-work", "intent-preservation", "empty-promise")
 REFUSAL_RE = re.compile(r"^agent-check \[(?:%s) / playbook:" % "|".join(re.escape(r) for r in RULES), re.MULTILINE)
 DEFAULT_DEADLINE_S = 20.0
 KILL_SLACK_S = 3.0
@@ -183,8 +183,9 @@ def stop(data):
         return {}
     loop = data.get("loop_count")
     if isinstance(loop, int) and not isinstance(loop, bool) and loop > 0:
+        text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
         remove(path)
-        return run_check(conversation, generation, "", True)
+        return run_check(conversation, generation, text, True)
     if not wait_for(path, env_float("CURSOR_AGENT_CHECK_WAIT_S", DEFAULT_WAIT_S)):
         others = [p for p in reply_dir().glob(f"{safe(conversation)}--*.txt")] if reply_dir().is_dir() else []
         if others:
