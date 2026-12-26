@@ -46,7 +46,7 @@ MSG_SQL = "select thread_id, role, created_at, payload_json from orchestration_v
 PREV_SQL = "select message_id, role, created_at, payload_json from orchestration_v2_projection_messages where thread_id = ? and created_at < ? order by created_at desc limit 1"
 REPLIES_SQL = (
     "select json_extract(payload_json, '$.text') from orchestration_v2_projection_messages where thread_id = ? and role = 'assistant' "
-    "and created_at > (select created_at from orchestration_v2_projection_messages where message_id = ?) order by created_at"
+    "and created_at > (select created_at from orchestration_v2_projection_messages where message_id = ? and thread_id = ?) order by created_at"
 )
 
 SYSTEM_PROMPT = (
@@ -286,7 +286,7 @@ def replies_after(pointers, home=None):
     try:
         db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
         try:
-            return [text for tid, mid in pointers for (text,) in db.execute(REPLIES_SQL, (tid, mid)) if text]
+            return [text for tid, mid in pointers for (text,) in db.execute(REPLIES_SQL, (tid, mid, tid)) if text]
         finally:
             db.close()
     except sqlite3.Error as exc:

@@ -371,15 +371,32 @@ class PlaneItemTests(unittest.TestCase):
         self.assertIn("<p>No place yet: explain the risks</p>", self.state["items"][-1]["description_html"])
         self.assertEqual((self.rows()[-1]["comparison"], self.rows()[-1]["outcome"]), ("saved with open parts", "added"))
         self.assertNotIn("risks", self.log.read_text())
-        self.assertEqual(self.new("--said", "off-t3: meeting", "--words", "Another ask", finish="Else", **held).returncode, 1, "other words start anew")
-        self.run_script("comment", "WORK-6", "--text", 'Michael said "explain the risks" again', **self.reader())
+        for said, words in (("off-t3: meeting", "Another ask"), ("off-t3: another meeting", ask[3]), ask[1::2]):
+            self.assertEqual(self.new("--said", said, "--words", words, finish="Else", **held).returncode, 1, "a new ask, or one that was saved, starts anew")
+        self.state["reject_add"] = True
+        r = self.new(*ask, finish="Something else again", **held)
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("saved", r.stderr, "Plane refused it")
+
+    def test_words_that_somebody_else_added_meanwhile_stay(self):
+        env = self.reader()
+        slow = Path(self.tmp.name) / "reader"
+        slow.write_text("import urllib.request,json\nurllib.request.urlopen(urllib.request.Request(%r, method='PATCH', headers={'X-API-Key': %r}, data=json.dumps({'description_html': '<p>added meanwhile</p>'}).encode()))\n" % (
+            self.env()["PLANE_BASE_URL"] + BASE + PROJECT + "/issues/item-1/", KEY) + slow.read_text())
+        self.assertEqual(self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "her phone too", "--finished-when", "both phones", **env).returncode, 0)
+        self.assertTrue(self.state["items"][0]["description_html"].startswith("<p>added meanwhile</p><p>her phone too</p>"))
+
+    def test_a_task_with_an_open_part_can_be_commented(self):
+        self.state["items"][-1]["description_html"] = "<p>Finished when: x</p><p>No place yet: explain the risks</p>"
+        self.run_script("comment", "WORK-5", "--text", 'Michael said "explain the risks" again', **self.reader())
         self.assertEqual(self.asked()["places"], "No place yet: explain the risks (named on the item as open)")
 
     def test_a_part_that_stands_elsewhere_is_checked_and_stays_readable_in_the_task(self):
         self.store(("user", "Why do tests sleep? Ban it. Also paint the shed and book a train."), ("agent", "They sleep because 246 old waits were **allowed** to stay."))
         told = ("--elsewhere", "why they sleep => answered: 246 old waits were allowed to stay", "--elsewhere", "the shed => WORK-2", "--elsewhere", "the train => left out: he took it back")
-        r = self.new("--said", "t3:t/m0", *told, **self.reader())
+        r = self.new("--said", "t3:t/m0", *told, finish="No test sleeps in real time", **self.reader())
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Finished when: No test sleeps in real time", self.state["items"][-1]["description_html"])
         self.assertIn("the shed => WORK-2", self.asked()["places"])
         saved = self.state["items"][-1]["description_html"]
         for line in ("Elsewhere: why they sleep =&gt; answered: 246 old waits were allowed to stay", "Elsewhere: the shed =&gt; WORK-2", "Elsewhere: the train =&gt; left out: he took it back"):
@@ -387,11 +404,17 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.rows()[-1]["elsewhere"], 3)
 
     def test_a_place_that_is_not_there_is_refused_before_the_reader_is_asked(self):
-        self.store(("agent", "This was said before he asked it"), ("user", "Why do tests sleep?"), ("agent", "I will look into it."))
-        for place, code in (("answered: because of the old waits", 2), ("answered: This was said before he asked", 2), ("answered: look into it", 2), ("WORK-99", 1), ("later", 2), ("left out:", 2)):
+        self.store(("agent", "This was said before he asked it"), ("user", "Why do tests sleep?"), ("agent", "I will look into it. That is unsafe to use here."), ("agent", "Legacy test debt."))
+        for place, code in (("answered: safe to use here", 2), ("answered: because of the old waits", 2), ("answered: This was said before he asked", 2), ("answered: look into it", 2), ("WORK-99", 1), ("later", 2), ("left out:", 2)):
             with self.subTest(place):
                 r = self.new("--said", "t3:t/m1", "--elsewhere", "why => " + place, **self.reader())
                 self.assertEqual((r.returncode, len(self.state["items"]), self.asked()), (code, 5, None), r.stderr)
+                self.assertNotIn("old waits", self.log.read_text(), "a private answer is never logged")
+        other = self.new("--said", "t3:u/m1", "--words", "Why do tests sleep?", "--elsewhere", "why => answered: I will look into it", **self.reader())
+        self.assertEqual(other.returncode, 2, "the message is not of that chat")
+        own = self.run_script("add", "WORK-2", "--said", "off-t3: meeting", "--words", "her phone too", "--elsewhere", "her phone => work-2", **self.reader())
+        self.assertEqual((own.returncode, self.state["patches"]), (2, []), "an item is not its own other place")
+        self.assertEqual(self.new("--said", "t3:t/m1", "--elsewhere", "why => answered: Legacy test debt.", **self.reader()).returncode, 0, "a whole short reply")
 
     def test_later_words_go_into_the_item_with_the_wider_finish_line(self):
         self.state["items"][0]["description_html"] = "<p>start my car by voice</p><p>Finished when: he starts it from his phone</p>"
@@ -413,12 +436,18 @@ class PlaneItemTests(unittest.TestCase):
         r = self.run_script("comment", "WORK-1", "--text", "Said: t3:t/m0", **self.reader())
         self.assertEqual((r.returncode, self.asked(), self.state["comments"]), (2, None, {}))
         self.assertIn("plane-item add WORK-1", r.stderr)
+        for quote in ('Owner asked: "Can my wife use it too?"', 'Michael, today:\n"my wife should use it too"'):
+            self.assertEqual(self.run_script("comment", "WORK-1", "--text", quote, **self.reader("his wife can start it")).returncode, 1, quote)
         note = "Michael, 25 December: \u201cmy wife should be able to use it too\u201d. The app has no command for it."
         r = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
         self.assertEqual((r.returncode, self.state["comments"]), (1, {}))
         self.assertIn("his wife can start it", r.stderr)
         self.assertEqual((self.rows()[-1]["comparison"], self.rows()[-1]["outcome"]), ("missing", "failed"))
+        r = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", "He starts it. " + note, **self.reader("his wife can start it"))
+        self.assertEqual((r.returncode, self.state["comments"], self.state["patches"]), (1, {}, []), "nor can the closing comment")
+        self.assertEqual(self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "my wife should be able to use it too", "--finished-when", "his wife starts it from hers", **self.reader()).returncode, 0)
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", note, **self.reader()).returncode, 0)
+        self.assertIn("his wife starts it from hers", self.asked()["finish_line"])
         self.assertEqual(self.rows()[-1]["comparison"], "covered")
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", 'Merged. The log says "no space left".', **self.reader("x")).returncode, 0)
         self.assertIsNone(self.asked(), "a note that does not quote the owner costs nothing")
@@ -438,9 +467,10 @@ class PlaneItemTests(unittest.TestCase):
                 r = self.new("--said", "t3:t/m0", "--words", "-", stdin=words + "\n", **self.reader())
                 self.assertEqual((r.returncode, r.stderr), (0, ""))
                 self.assertEqual((self.asked()["owner_words"], self.asked()["was_answering"]), (words, answering))
-        r = self.new("--said", "t3:t/m0", "--words", "Yes, compare everything", **self.reader())
-        self.assertIn("differs from the source", r.stderr)
-        self.assertIn("Book a train?", self.asked()["owner_words"])
+        saved = len(self.state["items"])
+        for words in ("Yes, compare everything", "es both of them"):
+            r = self.new("--said", "t3:t/m0", "--words", words, **self.reader())
+            self.assertEqual((r.returncode, len(self.state["items"])), (2, saved), "only the owner's exact words go on the board")
 
     def test_a_refused_add_asks_no_reader_and_a_refusal_by_plane_logs_the_cost(self):
         args = ("--said", "off-t3: meeting", "--words", "Compare")
@@ -460,6 +490,8 @@ class PlaneItemTests(unittest.TestCase):
         switch.touch()
         r = self.new(*args, **self.reader("a part"))
         self.assertEqual((r.returncode, r.stderr, self.asked(), self.rows()[-1]["comparison"]), (0, "", None, "off"))
+        self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Said: t3:t/m0", **self.reader("a part")).returncode, 0, "off means that nothing new is refused")
+        self.assertEqual(self.new(*args, "--elsewhere", "x => later", **self.reader("a part")).returncode, 0)
 
     def add(self, *more, project="WORK"):
         return self.run_script("add", project, "--title", "Refunds by text", "--words", "let me text <you> for a refund", "--said", "t3:thread-1/msg-1",
