@@ -16,6 +16,7 @@ BLOOD_PATHS = re.compile(
     r"tests/designing-the-smallest-version/test_rust_edges\.py$|"
     r"dot_local/share/agent-harness/canonical/skills/(?:designing-the-smallest-version/scripts/(?:test_repo_facts|repo_facts|rust_imports)|deriving-readable-docs/scripts/surfaces)\.py$)"
 )
+BLOOD_PIN_TOOLS = ("blood", "decision-measures", "design-matrix", "lead-next", "repo-facts")
 
 
 def paths_touch_blood(changed_paths: list[str], pins_diff: str = "") -> bool:
@@ -25,7 +26,8 @@ def paths_touch_blood(changed_paths: list[str], pins_diff: str = "") -> bool:
     if "scripts/ci-tool-pins.txt" in changed_paths:
         for line in pins_diff.splitlines():
             if line.startswith(("+", "-")) and not line.startswith(("+++", "---")):
-                if line[1:].lstrip().startswith("blood "):
+                first = line[1:].lstrip().split(" ", 1)[0]
+                if first in BLOOD_PIN_TOOLS:
                     return True
     return False
 

@@ -92,6 +92,7 @@ class PinAndChangedTests(unittest.TestCase):
             "+decision-measures blood-bins-abc linux-amd64 cartwmic/dotfiles ...\n",
             "+design-matrix blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
             "+lead-next blood-bins-abc darwin-arm64 cartwmic/dotfiles ...\n",
+            "+repo-facts blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
         ):
             self.assertTrue(BLOOD_CHANGED.paths_touch_blood(["scripts/ci-tool-pins.txt"], pin_line), pin_line)
         # Real git repo rename out of tests/blood/smoke must still report true (--no-renames).
