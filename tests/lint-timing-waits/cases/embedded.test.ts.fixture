@@ -5,3 +5,8 @@ while :; do sleep 1; done # EXPECT: fixed-sleep
 // real-clock: test the real process timeout
 script("hang", "exec sleep 600");
 // script("comment", "exec sleep 600");
+test("sleep resolves immediately", () => {});
+script("hang", "while :\ndo sleep 1\ndone"); // EXPECT: fixed-sleep
+script("count", 'n=0; until [ "$n" -eq 3 ]; do sleep 1; n=$((n+1)); done'); // EXPECT: fixed-sleep
+writeFileSync(hang, "import time\ntime.sleep(60)\n"); // EXPECT: fixed-sleep
+gate("await asyncio.sleep(60)"); // EXPECT: fixed-sleep

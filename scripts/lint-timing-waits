@@ -16,7 +16,7 @@ passes for the wrong reason) on a loaded one. Five kinds, one line each: `PATH:L
   elapsed-assert   a wall-clock bound the test asserts on: assertLess(time.monotonic() - started, 30), `assert elapsed < 2`.
 
 Allowed (not reported):
-  - a loop that waits only on a condition and has no clock or count in it: `while not path.exists(): time.sleep(0.05)`,
+  - outside embedded shell scripts, a loop that waits only on a condition and has no clock or count in it: `while not path.exists(): time.sleep(0.05)`,
     `until [ -e "$f" ]; do sleep 0.1; done`, `while (!fs.existsSync(p)) await new Promise(r => setTimeout(r, 20))`;
   - a safety deadline: a deadline-wait that carries the marker `safety-deadline: <reason>` in a comment on the loop line or within the two
     lines above it, and fails loudly: the enclosing function raises, asserts, calls fail/exit after the loop's first line, or (a helper that
@@ -56,7 +56,7 @@ PRE_FILTER = re.compile(r"sleep|Sleep|setTimeout|Timer\b|timeout|Timeout|deadlin
 MARKER = re.compile(r"safety-deadline:\s*\S")
 REAL_CLOCK = re.compile(r"(?:#|(?<![:\w])//)\s*real-clock:\s*\S|/\*\s*real-clock:\s*(?!\*/)\S")
 COMMENT_ONLY = re.compile(r"^\s*(?:#|//|/\*(?:(?!\*/).)*\*/\s*$)")
-SH_SLEEP = re.compile(r"(?:^|[;&|(`{\"']|\bdo\b|\bthen\b|\belse\b|\$\(|--)\s*(?:exec\s+)?(?:(?:/usr)?/bin/)?sleep\s+(?!infinity\b)[^\s;&|)]")
+SH_SLEEP = re.compile(r"(?:^|[;&|()`{\"']|\bdo\b|\bthen\b|\belse\b|\$\(|--)\s*(?:exec\s+)?(?:(?:/usr)?/bin/)?(?P<command>sleep)\s+(?!infinity\b)[^\s;&|)]", re.M)
 PY_SLEEP_TEXT = re.compile(r"\b(?:time|asyncio)\.sleep\(")
 JS_SLEEP = re.compile(r"\bsetTimeout\s*\(|\bAtomics\.wait\(|\bawait\s+(?:sleep|delay)\s*\(|\bThread\.sleep\(|\bsleep\(\s*\d|\bwaitForTimeout\s*\(")
 PS_SLEEP = re.compile(r"\bStart-Sleep\b")
@@ -76,21 +76,9 @@ PRODUCT_TIMEOUT = re.compile(r"\btime\.sleep\(|\basyncio\.sleep\(|\bsetTimeout\s
 # and JavaScript held in strings are read the same way as code, which is what a test's fake script usually is.
 
 VIM_WAIT = re.compile(r"\bvim\s*\.\s*wait\s*\(\s*[^,()]+\)")
-EMBEDDED_SLEEP = r"(?:^|\\n|[;&|(`{\"')]|;\s*(?:then|do|else)\b|^(?:do|else|then)\b)\s*(?:exec\s+)?(?:(?:/usr)?/bin/)?(?P<command>sleep)\s+(?!infinity\b)(?:[^\s;&|)\"']|[\"'](?=[\d$]))"
-JS_SHELL = re.compile(EMBEDDED_SLEEP, re.M)
-SHELL_CONDITION = re.compile(r"\b(?:while|until)\s+(!?\s*(?:\[|test\b)[^;]*);\s*do\s*$")
-
-
-def condition_poll(prefix):
-    condition = SHELL_CONDITION.search(prefix)
-    return bool(condition and not COUNT_SH.search(condition[1]) and not CLOCK_SH.search(condition[1])
-                and not re.fullmatch(r"\[\s*1\s*\]", condition[1]))
-
-
 PY_SLEEP = re.compile(
     r"(?<![\w-])(?:[\w.]*\.)?u?sleep\s*\(|\bTimer\(|\bsetTimeout\s*\(|\bStart-Sleep\b"
-    + "|" + EMBEDDED_SLEEP
-    + r"|\b(?:Popen|run|call|check_call|check_output)\s*\(\s*[\[(]\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
+    r"|\b(?:Popen|run|call|check_call|check_output)\s*\(\s*[\[(]\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
     r"|\bcreate_subprocess_exec\s*\(\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
 )
 JS_TOKEN = re.compile(r"'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|`(?:\\.|[^`\\])*`|/\*.*?\*/|(?<![:\w])//[^\n]*", re.S)
@@ -237,14 +225,12 @@ def py_text_findings(text):
             continue
         code = PY_COMMENT.sub("", norm[i]) if " #" in norm[i] else norm[i]
         if "leep" in code or "Timer(" in code or "setTimeout" in code:
-            m = PY_SLEEP.search(code)
-            if m and not code.lstrip().startswith(("def ", "async def ")):
-                if not real_clock_marked(lines, i + 1, "py"):
-                    if m.group("command"):
-                        if not condition_poll(code[:m.start("command")]):
-                            out.append((i + 1, "fixed-sleep"))
-                    else:
-                        pauses.append((i, m.start()))
+            if not real_clock_marked(lines, i + 1, "py"):
+                # Embedded commands need their own reason, including polls inside a shell loop.
+                for _ in SH_SLEEP.finditer(code.replace("\\n", "\n")):
+                    out.append((i + 1, "fixed-sleep"))
+                if not code.lstrip().startswith(("def ", "async def ")):
+                    pauses.extend((i, m.start()) for m in PY_SLEEP.finditer(code))
         elif PY_TIMED.search(code) and ("timeout" in code or "select" in code or ".wait(" in code):
             if not real_clock_marked(lines, i + 1, "py"):
                 pauses.append((i, -1))
@@ -446,12 +432,17 @@ def text_findings(text, lang):
     found = brace_findings(text, JS_SLEEP, CLOCK_JS)
     if "sleep" in text:
         for token in JS_TOKEN.finditer(text):
-            if token.group()[0] != "/":
-                for m in JS_SHELL.finditer(token.group()):
-                    pos = token.start() + m.start("command")
-                    before = text[text.rfind("\n", 0, token.start()) + 1:token.start()]
-                    if not condition_poll(token.group()[:m.start("command")]) and not re.fullmatch(r"\s*assert\.(?:strictEqual|equal)\([^()]*,\s*", before):
-                        found.append((line_of(text, pos), "fixed-sleep"))
+            if token.group()[0] == "/":
+                continue
+            before = text[text.rfind("\n", 0, token.start()) + 1:token.start()]
+            if re.fullmatch(r"\s*(?:assert\.(?:strictEqual|equal)\([^()]*,|(?:test|it|describe)\()\s*", before):
+                continue
+            # Keep offsets into the source while exposing escaped command boundaries.
+            body = token.group().replace("\\n", "\n ")
+            for pattern in (SH_SLEEP, PY_SLEEP_TEXT):
+                for m in pattern.finditer(body):
+                    pos = m.start("command") if pattern is SH_SLEEP else m.start()
+                    found.append((line_of(text, token.start() + pos), "fixed-sleep"))
     return found
 
 

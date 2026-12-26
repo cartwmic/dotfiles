@@ -43,6 +43,7 @@ env | grep -E '^(T3|CLAUDE)' > "$FAKE_RUN/leaked-env"
 cat > "$FAKE_RUN/stdin"
 : > "$FAKE_RUN/started"
 if [ -n "${FAKE_WAIT_FOR:-}" ]; then
+  # real-clock: the verifier waits for the test process to create the release file
   while [ ! -e "$FAKE_RUN/$FAKE_WAIT_FOR" ]; do sleep 0.05; done
 fi
 echo '{"verify":"ran"}'
