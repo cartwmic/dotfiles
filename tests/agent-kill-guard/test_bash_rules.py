@@ -157,12 +157,14 @@ def check(text, platform="linux", **kw):
 
 class WaitingLoop(unittest.TestCase):
     def test_an_ordinary_waiting_loop_is_allowed(self):
+        # real-clock: the guard reads these command strings without executing them
         for text in ("until test -f /tmp/done; do sleep 2; done", "sh -c 'while ! ok; do sleep 5; done' &"):
             for profile in ("personal", "axon-work-computer", None):
                 with self.subTest(text=text, profile=profile):
                     self.assertIsNone(check(text, profile=profile))
 
     def test_a_refused_command_inside_one_is_still_refused(self):
+        # real-clock: input to the command guard, never executed
         self.assertIn("refused in agent sessions", check("until ok; do sleep 2; git stash; done") or "")
 
 
@@ -2372,6 +2374,7 @@ class Hook(unittest.TestCase):
 
     def test_heredoc_runs_with_no_profile_at_all(self):
         self.set_profile_file(None)
+        # real-clock: the hook inspects this command without running it
         self.assertEqual(self.run_hook("until ok; do sleep 1; done").returncode, 0)
         self.assertEqual(self.run_hook("cat <<EOF\n`date`\nEOF").returncode, 2)
 

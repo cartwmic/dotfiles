@@ -1222,6 +1222,7 @@ class RunAndWake(unittest.TestCase):
         # the jobs are held until all three have started, then released in order, each once the one before waits in the merge queue,
         # so they end close together however slowly a loaded machine starts them (ending at their own launch, they drifted past the
         # window when the whole suite ran beside them), and the message's lines, in queue order, keep the launch order
+        # real-clock: the test releases separate jobs in order inside the real notification window
         jobs = [self.job_id(self.launch("--", "sh", "-c", f"while [ ! -f {self.root / f'burst{n}'} ]; do sleep 0.05; done; exit {n}",
                                         env=self.merged(RUN_AND_WAKE_COALESCE="4"))) for n in (0, 1, 2)]
         for n in (0, 1, 2):

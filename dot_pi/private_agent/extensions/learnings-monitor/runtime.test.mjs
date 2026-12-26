@@ -189,6 +189,7 @@ async function fixture(t, options = {}) {
 async function waitFor(predicate, message = "condition did not become true") {
 	for (let attempt = 0; attempt < 200; attempt++) {
 		if (await predicate()) return;
+		// real-clock: poll until the asynchronous handler publishes its result
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
 	assert.fail(message);
@@ -330,6 +331,7 @@ test("a persistent warning never awaits observer stats during agent_settled", as
 	await Promise.race([
 		pi.emit("agent_settled", {}, ctx),
 		// The observer's stats never settle, so a hook that waits on them never returns: this only fails that hang, after a guard that load cannot reach.
+		// real-clock: fail if this call blocks on the deliberately held worker
 		new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("warning hook waited on observer stats")), HANG_GUARD_MS); }),
 	]);
 	clearTimeout(guard);
