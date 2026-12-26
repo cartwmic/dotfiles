@@ -524,24 +524,29 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
         for parent, tid, title in helpers:
             if tid not in recorded and parent in parents and (status := _latest_run_status(con, tid)) in ("failed", "interrupted", "cancelled"):
                 failures.append("%s / %s: %s %s" % (parents[parent], title or tid, status, _last_message_text(con, tid)))
-        for workflow, title, detail, ended in con.execute(
-            "SELECT workflow, title, detail, ended_at FROM workflow_runs WHERE status = 'failed'"
+        active_runs, failed_runs = [], []
+        for rid, wf, title, status, detail, started, raw, result, ended in con.execute(
+            """
+            SELECT run_id, workflow, title, status, detail, started_at, input_json, result_json, ended_at
+            FROM workflow_runs
+            WHERE (ended_at IS NULL AND status IN ('running', 'waiting', 'paused', 'failed', 'interrupted'))
+               OR (julianday(ended_at) >= julianday(?) AND
+                   (status IN ('failed', 'interrupted') OR
+                    CASE WHEN json_valid(result_json) THEN json_extract(result_json, '$.outcome') END
+                    IN ('incomplete', 'failed', 'interrupted', 'crashed')))
+            ORDER BY started_at DESC
+            """, (closed_since.isoformat(),)
         ):
-            if not ended or ((at := parse_time(ended)) and in_window(at, closed_since, until)):
-                failures.append("%s: failed %s" % (title or workflow, detail or ""))
-
-        active_runs = [
-            {"runId": rid, "workflow": wf, "title": title or rid, "status": status, "detail": detail, "startedAt": started_at,
-             "repo": request.get("repo"), "prs": request.get("prs") or [request.get("pr")]}
-            for rid, wf, title, status, detail, started_at, raw in con.execute(
-                """
-                SELECT run_id, workflow, title, status, detail, started_at, input_json
-                FROM workflow_runs
-                WHERE status IN ('running', 'waiting', 'paused') AND ended_at IS NULL
-                ORDER BY started_at DESC
-                """)
-            for request in (json_object(raw),)
-        ]
+            if ended and not in_window(parse_time(ended), closed_since, until):
+                continue
+            request, response = json_object(raw), json_object(result)
+            failed = ended or status in ("failed", "interrupted")
+            if failed and status == "completed":
+                status = response["outcome"]
+            run = {"runId": rid, "workflow": wf, "title": title or rid, "status": status,
+                   "detail": response.get("summary") or detail, "startedAt": started, "endedAt": ended,
+                   "repo": request.get("repo"), "prs": request.get("prs") or [request.get("pr")]}
+            (failed_runs if failed else active_runs).append(run)
         decisions_ended = []
         for rid, title, status, input_json, result_json, ended_at in con.execute(
             """
@@ -568,6 +573,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             "closed_leads": closed_leads,
             "active_runs": active_runs,
             "failures": failures,
+            "failed_runs": failed_runs,
             "decisions_ended": decisions_ended,
             "last_messages": last_messages,
             "elapsed_ms": (time.monotonic() - t0) * 1000.0,
@@ -580,7 +586,6 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
         con.close()
 
 
-CATCH_UP = re.compile(r"\bcatch\s+me\s+up\b", re.I)
 SAME_MOMENT = timedelta(minutes=15)
 CATCH_UP_STRETCH = timedelta(hours=6)
 QUOTE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s]*?[?&]text=([^&)\s]*)[^)\s]*\)")
@@ -603,89 +608,36 @@ def _message_text(payload):
     return QUOTE.sub(lambda m: "“%s”" % unquote_plus(m.group(1)), str(payload.get("text") or "")).strip()
 
 
-def _is_catch_up(payload):
-    return bool(CATCH_UP.search(QUOTE.sub("", str(payload.get("text") or ""))))
-
-
-def _previous_catch_up(con, thread_id, before_at, prefix):
-    for message_id, created_at, raw in con.execute(
-        """
-        SELECT message_id, created_at, payload_json
-        FROM orchestration_v2_projection_messages
-        WHERE thread_id = ? AND role = 'user' AND lower(payload_json) LIKE '%catch%me%up%'
-        ORDER BY created_at DESC
-        """,
-        (thread_id,),
-    ):
-        at, payload = parse_time(created_at), json_object(raw)
-        if at and at < before_at and _is_owner(message_id, "user", payload, prefix) and _is_catch_up(payload):
-            return at
-    return None
-
-
-def read_talk(db_path, thread_id, now, *, connect=connect_ro):
-    """What was said in a chat since the earlier of six hours ago or the previous catch-up (or the owner's previous burst when there was no earlier catch-up).
-
-    {since: the start time, None when there was no earlier owner message, said: [{at, owner, text}], oldest first}. `said` starts at `since` and
-    holds the owner's messages and the answers in the chat; what other agents wrote into it is left out. The rows are read newest first by T3's
-    index on thread and time, and only as far back as needed.
+def read_talk(db_path, thread_id, now, *, since=None, connect=connect_ro):
+    """Keep at least six hours and the owner’s whole burst across the start.
+    Without a supplied start, keep three days or more if the owner was away.
     """
+    start = min(since, now - CATCH_UP_STRETCH) if since else now - timedelta(days=3)
     prefix = owner_message_prefix()
-    floor = now - CATCH_UP_STRETCH
+    said, last_owner, previous = [], None, None
     con = connect(db_path)
     try:
-        said, owners, answered, moment = [], [], False, 0
-        target, prev_owner, has_prev_cu = None, None, False
         for message_id, role, created_at, raw in con.execute(
-            """
-            SELECT message_id, role, created_at, payload_json
-            FROM orchestration_v2_projection_messages
-            WHERE thread_id = ?
-            ORDER BY created_at DESC
-            """,
-            (thread_id,),
+            """SELECT message_id, role, created_at, payload_json
+               FROM orchestration_v2_projection_messages
+               WHERE thread_id = ? ORDER BY created_at DESC""", (thread_id,)
         ):
-            at, payload = parse_time(created_at), json_object(raw)
+            at = parse_time(created_at)
             if at is None or at > now:
                 continue
+            if at < start and (since or previous) and (not last_owner or last_owner - at > SAME_MOMENT):
+                break
+            payload = json_object(raw)
             owner = _is_owner(message_id, role, payload, prefix)
-            if not owner and role != "assistant":
-                continue
-            message = {"at": at, "owner": owner, "text": _message_text(payload)}
-            if target is not None:
-                if not has_prev_cu and prev_owner is not None and prev_owner - at <= SAME_MOMENT:
-                    if owner:
-                        prev_owner, target = at, min(target, at)
-                elif at < target:
-                    break
-            said.append(message)
-            if target is not None:
-                continue
             if owner:
-                owners.append((at, _is_catch_up(payload)))
-                if answered and owners[0][0] - at > SAME_MOMENT:
-                    asking = max((n for n, (_, is_cu) in enumerate(owners[:moment]) if is_cu), default=0)
-                    prev_cu = _previous_catch_up(con, thread_id, owners[asking][0], prefix)
-                    has_prev_cu = prev_cu is not None
-                    prev_owner = at
-                    target = min(floor, prev_cu) if has_prev_cu else min(floor, at)
-                    continue
-                moment = len(owners)
-            answered = not owner
-        if target is None:
-            asking = max((n for n, (_, is_cu) in enumerate(owners[:moment]) if is_cu), default=0)
-            if len(owners) > asking + 1:
-                prev = asking + 1
-                while prev + 1 < len(owners) and owners[prev][0] - owners[prev + 1][0] <= SAME_MOMENT:
-                    prev += 1
-                since = min(floor, owners[prev][0])
-            else:
-                since = None
-        else:
-            since = target
+                previous, last_owner = last_owner, at
+                start = min(start, at)
+            if owner or role == "assistant":
+                if text := _message_text(payload):
+                    said.append({"at": at, "owner": owner, "text": text})
     finally:
         con.close()
-    return {"since": since, "said": [m for m in reversed(said) if m["text"] and (since is None or m["at"] >= since)]}
+    return {"since": start, "said": [m for m in reversed(said) if m["at"] >= start]}
 
 
 def read_actions(actions_path, cutoff=None, *, until=None):

@@ -378,10 +378,10 @@ class CheckIn(FleetCase):
         self.assertIn("# Open changes\nNot known.", text)
         self.assertIn("Could not be read: changes being built.", text)
 
-    def test_github_is_asked_for_every_change_of_the_last_day(self):
+    def test_missing_start_collects_three_days(self):
         self.view()
         self.assertEqual(sorted(self.calls("gh")), [
-            "search prs --owner @me --limit 1000 --merged --merged-at >=2026-12-07T20:00:00Z --json number,title,repository,body,closedAt",
+            "search prs --owner @me --limit 1000 --merged --merged-at >=2026-12-05T20:00:00Z --json number,title,repository,body,closedAt",
             "search prs --owner @me --limit 1000 --state open --archived=false --json number,title,repository,body,isDraft"])
 
     def test_every_source_that_fails_is_said_and_the_others_still_show(self):
@@ -530,18 +530,55 @@ class CatchUp(FleetCase):
         self.assertIn("Hose helper", text)
         self.assertIn("failed Checking tap.", text)
         self.assertIn("interrupted", text)
-        self.assertIn("review Roof: failed out of space", text)
+        self.assertIn("review Roof failed out of space", text)
         self.assertIn("Garden / Drain helper: failed", text)
 
+    def test_a_completed_job_can_report_an_incomplete_review(self):
+        self.add_run("review", "review", "opaque", status="completed", ended_at=hours_ago(11),
+                     asked={"repo": "someone/garden", "pr": 18}, result={"outcome": "incomplete", "summary": "A reviewer timed out."})
+        self.add_run("check", "change", "Gate", status="completed", ended_at=hours_ago(1),
+                     result={"outcome": "failed", "summary": "No water."})
+        text = self.view("--since", hours_ago(13))
+        self.assertIn("review someone/garden #18 incomplete A reviewer timed out.", text)
+        self.assertIn("change Gate failed No water.", text)
+
+    def test_a_focused_catch_up_does_not_reset_overnight_results(self):
+        self.say("03:44", "catch me up", "owner")
+        self.say("03:45", "Finished the fence.")
+        self.say("05:00", "The survey arrived.")
+        self.say("07:26", "catch me up whats running now?", "owner")
+        self.say("07:27", "Planting the garden.")
+        self.say("16:44", "catch me up", "owner")
+        self.add_thread("survey", "Survey", "Two leaks.", settled_at=hours_ago(15))
+        self.add_run("broken", "review", "Roof", status="failed", ended_at=hours_ago(15))
+        self.gh["merged"]["stdout"] = json.dumps([merged_pr(1, "Paint fence", hours=15), merged_pr(2, "Late work", hours=1)])
+        for args in ((), ("--since", "2026-12-08T03:44:00Z")):
+            with self.subTest(args=args):
+                text = self.view(*args, HOME=self.home(), FLEET_VIEW_NOW="2026-12-08T16:45:00Z")
+                for words in ("The survey arrived.", "Two leaks.", "review Roof failed", "Paint fence"):
+                    self.assertIn(words, text)
+                self.assertNotIn("Late work", text)
+                if not args:
+                    self.assertIn("No start time supplied", text)
+
+    def test_missing_start_never_shortens_the_saved_window(self):
+        self.say("19:59", "status?", "owner")
+        self.add_thread("survey", "Survey", "Two leaks.", settled_at=hours_ago(90))
+        self.assertIn("Two leaks.", self.view("--since", hours_ago(96)))
+        self.assertIn("Two leaks.", self.material())
+        self.assertNotIn("Two leaks.", self.view("--since", hours_ago(1)))
+        for value in ("wrong", hours_ago(-2)):
+            self.assertNotEqual(self.run_view("--since", value).returncode, 0)
+
     def test_a_partial_reply_does_not_hide_other_results(self):
-        self.say("07:00", "catch me up", "owner")
+        self.say("07:00", "status?", "owner")
         self.say("07:01", "The pond is full.")
         self.say("18:00", "so whats currently in flight?", "owner")
         self.view(HOME=self.home(), FLEET_VIEW_NOW=hours_ago(2))
         self.say("18:01", "The fence is painted.")
         self.say("19:59", "catch me up", "owner")
-        self.gh["merged"]["stdout"] = json.dumps([merged_pr(1, "Paint fence", hours=3), merged_pr(2, "Fix roof", hours=1)])
-        self.add_thread("a", "Old survey", "Old result.", settled_at=hours_ago(3))
+        self.gh["merged"]["stdout"] = json.dumps([merged_pr(1, "Paint fence", hours=7), merged_pr(2, "Fix roof", hours=1)])
+        self.add_thread("a", "Old survey", "Old result.", settled_at=hours_ago(7))
         text = self.view(HOME=self.home())
         self.assertIn("Fix roof", text)
         self.assertIn("The fence is painted.", text)
@@ -569,7 +606,7 @@ class CatchUp(FleetCase):
         self.say("12:00", "Merged the hose change.", "agent")
         self.say("13:00", "The shed key is only with you:\n\n## Steps\n1. Bring it.")
         self.say("19:59", "catch me up", "owner")
-        text = self.material()
+        text = self.view("--since", hours_ago(11), HOME=self.home())
         self.assertIn("Chat material from: 8 December 09:00, 11 hours ago.", text)
         said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
         self.assertEqual(said, """
@@ -597,7 +634,8 @@ The owner, 8 December 19:59:
         self.say("19:59", "catch me up", "owner")
         text = self.material()
         self.assertIn("8 December 10:00", text)
-        for gone in ("Water the beds", "Delete the garden", "sign-in-1"):
+        self.assertIn("Water the beds", text)
+        for gone in ("Delete the garden", "sign-in-1"):
             self.assertNotIn(gone, text)
 
     def test_a_second_message_right_after_the_question_does_not_hide_what_came_before(self):
@@ -637,7 +675,7 @@ The owner, 8 December 19:59:
         text = self.material()
         self.assertIn("8 December 12:00", text)
         self.assertIn("> The well is dry.", text)
-        self.assertNotIn("Water the beds", text)
+        self.assertIn("Water the beds", text)
 
     def test_a_quote_is_its_words_and_not_its_address(self):
         self.say("09:00", "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=The+well%27s+dry+%281+%2B+1%29.&start=0&end=9&prefix=a&suffix=b) fix it", "owner")
@@ -654,9 +692,9 @@ The owner, 8 December 19:59:
                     "TextFold is a free tool from your reading list. Advice: skip it.", "agent")
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
-        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
         self.assertEqual(talk["since"], fs.parse_time("2026-12-25T07:50:44.409Z"))
-        text = self.view(HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
+        text = self.view("--since", "2026-12-25T08:05:49.843Z", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
         said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
         self.assertIn("Exactly fifteen minutes earlier", said)
         self.assertIn("what it's this?", said)
@@ -669,14 +707,14 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
-        no_reply = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        no_reply = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
         self.assertEqual(no_reply["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
         self.assertIn("what is TextFold?", [m["text"] for m in no_reply["said"]])
 
         add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
         add_message(self.con, "thread-main", "m-081500", "user", "2026-12-25T08:15:00.000Z", "catch me up", "user")
         self.con.commit()
-        soon = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T08:15:10Z"))
+        soon = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T08:15:10Z"), since=fs.parse_time("2026-12-25T08:05:44Z"))
         self.assertEqual(soon["since"], fs.parse_time("2026-12-25T02:15:10Z"))
         self.assertIn("what is TextFold?", [m["text"] for m in soon["said"]])
 
@@ -687,14 +725,14 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
-        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
         self.assertEqual(talk["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
         texts = [m["text"] for m in talk["said"]]
         self.assertIn("what is TextFold?", texts)
         self.assertIn("Checking what TextFold is.", texts)
         self.assertIn("TextFold folds papers.", texts)
 
-    def test_note_just_before_catch_up_keeps_previous_catch_up_or_six_hours(self):
+    def test_a_supplied_start_keeps_at_least_six_hours(self):
         add_message(self.con, "thread-main", "m-072650", "user", "2026-12-25T07:26:50.000Z", "catch me up", "user")
         add_message(self.con, "thread-main", "m-072710", "assistant", "2026-12-25T07:27:10.000Z", "Morning catch-up.", "agent")
         add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
@@ -703,7 +741,7 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-164100", "assistant", "2026-12-25T16:41:00.000Z", "Good morning!", "agent")
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
-        overnight = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        overnight = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T07:26:50Z"))
         self.assertEqual(overnight["since"], fs.parse_time("2026-12-25T07:26:50.000Z"))
         self.assertIn("TextFold folds papers.", [m["text"] for m in overnight["said"]])
 
@@ -712,11 +750,11 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-194900", "assistant", "2026-12-25T19:49:00.000Z", "Noted.", "agent")
         add_message(self.con, "thread-main", "m-195000", "user", "2026-12-25T19:50:00.000Z", "catch me up", "user")
         self.con.commit()
-        six_hour = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T19:50:10Z"))
+        six_hour = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T19:50:10Z"), since=fs.parse_time("2026-12-25T16:44:52Z"))
         self.assertEqual(six_hour["since"], fs.parse_time("2026-12-25T13:50:10Z"))
         self.assertIn("Afternoon catch-up.", [m["text"] for m in six_hour["said"]])
 
-    def test_quoted_assistant_catch_me_up_does_not_count_as_previous_catch_up(self):
+    def test_quoted_question_does_not_change_the_supplied_start(self):
         add_message(self.con, "thread-main", "m-072650", "user", "2026-12-25T07:26:50.000Z", "catch me up", "user")
         add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
         add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
@@ -725,7 +763,7 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-090100", "assistant", "2026-12-25T09:01:00.000Z", "Noted.", "agent")
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
-        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T07:26:50Z"))
         self.assertEqual(talk["since"], fs.parse_time("2026-12-25T07:26:50.000Z"))
         self.assertIn("TextFold folds papers.", [m["text"] for m in talk["said"]])
 
@@ -752,7 +790,7 @@ The owner, 8 December 19:59:
         self.gh["merged"]["stdout"] = json.dumps([
             merged_pr(1, body="New for you: The gate closes by itself.", hours=50), merged_pr(2, body="New for you: nothing new"), merged_pr(3, title="Oil the hinge"),
             merged_pr(4, title="Land #3", hours=1), merged_pr(5, body="New for you: Too old.", hours=80)])
-        text = self.material()
+        text = self.view("--since", hours_ago(59), HOME=self.home())
         self.assertIn("--merged-at >=2026-12-06T09:00:00Z", "\n".join(self.calls("gh")))
         self.assertIn("The pond is dry.", text)
         self.assertNotIn("Outside window.", text)
@@ -768,7 +806,7 @@ The owner, 8 December 19:59:
         self.oi["json"]["stdout"] = json.dumps([card_entry("r-key", "key: Bring the shed key? It is with you.")])
         self.say("19:59", "catch me up", "owner")
         text = self.material()
-        self.assertIn("Chat material from: none found.", text)
+        self.assertIn("No start time supplied", text)
         self.assertIn("Bring the shed key?", text)
 
     def test_a_source_that_fails_is_said_and_the_others_still_show(self):

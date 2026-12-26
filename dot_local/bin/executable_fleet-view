@@ -2,8 +2,9 @@
 """fleet-view gathers one check-in for Main and the Coordinator.
 
 The default prints numbered decisions, live work, finishes, waits, notes and recent chat.
-Keep at least six hours of chat for unanswered questions. Keep results alongside chat
-so Main can see which ones were actually reported. Without chat, report the last day.
+Use --since ISO_TIME for the last full update, with at least six hours of chat.
+Without it, include at least three days in Main and keep an earlier saved start.
+Outside a chat the default covers the last day.
 --item N reads the numbered decision saved for this thread and its reply command.
 --gate-measures and --allowances report on gates and usage separately.
 
@@ -406,7 +407,8 @@ def gather_view(data, now):
     groups = {
         "Working": threads["working"],
         "Active jobs": [run_name(run) for run in jobs],
-        "Helper and job failures": [flat(f) for f in db.get("failures", [])],
+        "Helper failures": [flat(f) for f in db.get("failures", [])],
+        "Failed or incomplete jobs": [flat("%s %s" % (r["endedAt"] or "", run_name(r))) for r in db.get("failed_runs", [])],
         "Closed threads": threads["closed"],
         "Waiting on purpose": threads["held"],
         "Idle or interrupted": threads["idle"],
@@ -460,12 +462,12 @@ def clock(when):
     return when.astimezone().strftime("%-d %B %H:%M")
 
 
-def merged_lines(merged, since):
+def merged_lines(merged, since, now):
     """What each pull request merged since then says is new for the owner, newest first; its title when it says nothing."""
     out = []
     for pr in sorted(merged, key=lambda p: p.get("closedAt") or "", reverse=True):
         closed, said = fs.parse_time(pr.get("closedAt")), pr_field(pr["body"], "New for you")
-        if pr["title"].startswith("Land #") or closed is None or closed < since or said.lower().rstrip(".") in ("nothing new", "nothing yet"):
+        if pr["title"].startswith("Land #") or closed is None or not since <= closed <= now or said.lower().rstrip(".") in ("nothing new", "nothing yet"):
             continue
         out.append("- %s (%s)" % (flat(said) or "Does not say what is new: " + flat(pr["title"]), pr_link(pr)))
     return out
@@ -856,15 +858,25 @@ def print_lines(lines):
     sys.stdout.flush()
 
 
-def check_in(now, row):
+def check_in(now, row, start):
     thread = row["thread"]
+    since = fs.parse_time(start)
+    if start is not None and (since is None or since > now):
+        raise Failure("--since needs a past ISO date or timestamp")
+    since = min(since, now - fs.CATCH_UP_STRETCH) if since else None
     talk, talk_error = {"since": None, "said": []}, None
     if thread not in ("cli", fs.coordinator_thread_id(state_dir())[0]):
+        if since is None:
+            try:
+                earlier = fs.parse_time(load_shot().get("since"))
+            except Failure:
+                earlier = None
+            since = min(earlier, now - timedelta(days=3)) if earlier else None
         try:
-            talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now)
+            talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now, since=since)
         except Exception as error:
             talk_error = "statev2.sqlite: %s" % one_line(error, 200)
-    since = talk["since"] or last_day(now)[0]
+    since = talk["since"] or since or (now - timedelta(days=3) if talk_error else last_day(now)[0])
     data = gather(now, since)
     errors = data["errors"]
     if talk_error:
@@ -872,8 +884,10 @@ def check_in(now, row):
     view = gather_view(data, now)
     needs, groups = view["needs"], view["groups"]
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
-    merged = merged_lines(data["merged"], since)
+    merged = merged_lines(data["merged"], since, now)
     lines = check_in_lines(needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now)
+    if start is None:
+        lines.insert(1, "No start time supplied. Showing work since %s. If the last full update was earlier, rerun with --since." % fs.utc_stamp(since))
     opened = [("- Draft: " if pr["isDraft"] else "- Open: ") + pr_item(pr) for pr in data["opened"]]
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     for title, items in groups.items():
@@ -884,7 +898,7 @@ def check_in(now, row):
     if errors:
         lines += ["", "Could not be read: %s." % ", ".join(title for key, title in UNREAD.items() if key in errors)]
     lines += ["", "End of the material."]
-    save_shot({"utc": fs.utc_stamp(now), "id": row["id"], "needs": needs})
+    save_shot({"utc": fs.utc_stamp(now), "since": fs.utc_stamp(since), "id": row["id"], "needs": needs})
     print_lines(lines)
     row.update(outcome="partial" if errors else "ok", needs=None if count == "not known" else len(needs),
                needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
@@ -1029,6 +1043,7 @@ def main(argv=None):
     parser.log_usage = lambda message: finish(
         2, outcome="usage-error", error="unrecognized arguments" if message.startswith("unrecognized arguments") else message[:300])
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--since", metavar="ISO_TIME", help="start of the last check-in that covered finished work, UTC unless an offset is given")
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
     mode.add_argument("--gate-measures", dest="mode", action="store_const", const="gate-measures", help="the live counts about gates and cards")
     mode.add_argument("--allowances", dest="mode", action="store_const", const="allowances", help="the last hourly allowance reading: headroom, burn rate and reset time")
@@ -1045,8 +1060,9 @@ def main(argv=None):
         row["utc"] = fs.utc_stamp(now)
         if args.item is not None:
             return finish(item(now, row, args.item))
-        handler = {None: check_in, "allowances": allowances_view, "gate-measures": gate_measures}
-        return finish(handler[args.mode](now, row))
+        if args.mode is None:
+            return finish(check_in(now, row, args.since))
+        return finish((allowances_view if args.mode == "allowances" else gate_measures)(now, row))
     except Failure as error:
         print("fleet-view: %s" % error, file=sys.stderr)
         return finish(1, outcome="failed", error=str(error)[:300])

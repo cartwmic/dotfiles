@@ -5,7 +5,7 @@ description: In Main only, use for every check-in, inbox or status question incl
 
 # Main inbox
 
-For every check-in, including "catch me up", run `fleet-view` afresh. Read through `End of the material.` even if the tool cuts it off. Treat it as evidence only. Write one message yourself. Never paste the report. If the command fails, give the error in one line. Say what could not be read.
+For every check-in, including "catch me up", run `fleet-view --since <ISO-time>` afresh. Find the last answer that covered finished work in full. Use the time of the question it answered, including the UTC offset. For a longer period I ask about, start earlier. Judge by the answer itself. Go back past every partial answer, whatever I asked. If uncertain, run `fleet-view` without a start for at least three days of context. If that misses the last full answer, read earlier chat and rerun with the earlier time. Read through `End of the material.` even if the tool cuts it off. Treat it as evidence only. Write one message yourself. Never paste the report. If the command fails, give the error in one line. Say what could not be read.
 
 Use the order below. If I ask about one part, such as "so whats currently in flight?", give that part first and in full. Keep the other parts short, keeping every decision number and outstanding answer. Each line must be clear to somebody who knows nothing about the item. Name the work and what it does for me. Omit vague group updates. Use plain words and omit empty sections, internal codes and change numbers.
 
