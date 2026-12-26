@@ -689,6 +689,19 @@ class CatchUp(FleetCase):
         for title in ("Extra reader", "Paused reader", "Child only"):
             self.assertNotIn(title, text)
 
+    def test_silent_interruptions_are_omitted_but_failures_remain(self):
+        self.add_thread("lead", "Garden", "Planting.")
+        self.add_thread("quiet", "Silent child", parent="lead", run_status="interrupted")
+        for title, status, result in (("Silent helper", "interrupted", None), ("Empty helper", "interrupted", " "),
+                                      ("Broken helper", "failed", None)):
+            self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+                "thread_id": "lead", "status": status, "updated_at": hours_ago(2),
+                "payload_json": json.dumps({"title": title, "result": result})}),))
+        text = self.material()
+        self.assertIn("Broken helper: failed", text)
+        for title in ("Silent child", "Silent helper", "Empty helper"):
+            self.assertNotIn(title, text)
+
     def test_a_partial_reply_does_not_hide_other_results(self):
         self.say("07:00", "status?", "owner")
         self.say("07:01", "The pond is full.")
