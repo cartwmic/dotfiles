@@ -96,7 +96,7 @@ class DoneRule(unittest.TestCase):
                 self.assertIn('plane-item transition <ITEM> --state Done --owner-has "', text)
         refused, text = call("workitem", {"action": "update", **write, "state": "s-gone"})
         self.assertTrue(refused, text)
-        self.assertIn("plane-item transition <ITEM> --state Cancelled", text)
+        self.assertIn("--state Cancelled and --goes-on", text)
         self.assertEqual(self.plane.writes, [], "a refused call writes nothing")
         for given in ({"state": "s-prog"}, {"priority": "high"}):
             refused, text = call("workitem", {"action": "update", **write, **given})
