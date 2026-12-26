@@ -111,6 +111,7 @@ def wait_for(what, fn, timeout=30.0, interval=0.4):
     """Poll fn() until it returns something truthy; fail with `what` if it never does within timeout."""
     end = time.monotonic() + timeout
     last = None
+    # safety-deadline: fail if the live desktop never reaches the requested state
     while True:
         try:
             last = fn()
@@ -206,6 +207,7 @@ class Device:
         try:
             p = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout)
             return Result(p.returncode, (p.stdout or "") + (p.stderr or ""))
+        # real-clock: report a hung device command as exit 124 to the live proof
         except subprocess.TimeoutExpired:
             return Result(124, "TIMEOUT after %ds" % timeout)
 
@@ -248,6 +250,7 @@ class Omarchy(Device):
         try:
             p = subprocess.run(["sh", "-c", cmd], input=stdin, capture_output=True, text=True, timeout=timeout, env=self.env())
             return Result(p.returncode, (p.stdout or "") + (p.stderr or ""))
+        # real-clock: report a hung remote shell as exit 124 to the live proof
         except subprocess.TimeoutExpired:
             return Result(124, "TIMEOUT after %ds" % timeout)
 
@@ -354,6 +357,7 @@ class G14(Device):
             "Remove-Item \"$d\\done.txt\",\"$d\\out.txt\" -ErrorAction SilentlyContinue\n"
             "schtasks /Create /TN rad-proof-job /TR \"powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $d\\runner.ps1\" /SC ONCE /ST 00:00 /RU $env:USERNAME /IT /F 2>$null | Out-Null\n"
             "schtasks /Run /TN rad-proof-job 2>$null | Out-Null\n"
+            # real-clock: the remote scheduled task signals completion through done.txt
             "$end = (Get-Date).AddSeconds(%d); while (-not (Test-Path \"$d\\done.txt\") -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 150 }\n"
             "if (Test-Path \"$d\\done.txt\") { Get-Content \"$d\\out.txt\" -Raw } else { 'TIMEOUT waiting for the desktop-session task' }\n"
             "schtasks /Delete /TN rad-proof-job /F 2>$null | Out-Null\n"
@@ -1125,7 +1129,9 @@ $a = New-ScheduledTaskAction -Execute 'rundll32.exe' -Argument 'user32.dll,LockW
 $p = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName rad-lock-once -Action $a -Principal $p -Force | Out-Null
 Start-ScheduledTask -TaskName rad-lock-once
-Start-Sleep 4
+$end = (Get-Date).AddSeconds(30)
+# real-clock: the lock is visible only when Windows starts LogonUI in a desktop session
+while (-not (Get-Process LogonUI -ErrorAction SilentlyContinue | Where-Object SessionId -gt 0) -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 100 }
 Unregister-ScheduledTask -TaskName rad-lock-once -Confirm:$false
 tasklist /FI 'IMAGENAME eq LogonUI.exe'
 """

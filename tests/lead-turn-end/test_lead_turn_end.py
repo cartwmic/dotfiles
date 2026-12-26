@@ -34,6 +34,7 @@ appendFileSync(process.env.STUB_RECORD, JSON.stringify(args) + "\\n");
 if (process.env.STUB_MODE === "garbage") { console.log("not json"); process.exit(0); }
 if (process.env.STUB_MODE === "crash") process.exit(1);
 if (process.env.STUB_MODE === "unknown") { console.error("unknown command: t3 turn-end"); process.exit(2); }
+// real-clock: keep Node alive until the hook kills the hung command
 if (process.env.STUB_MODE === "hang") await new Promise((resolve) => setTimeout(resolve, 20000));
 if (process.env.STUB_MODE === "real-refusal") { console.log(JSON.stringify({ answer: "refuse", message: ["Do not end this turn yet.", "Do one of these now:", "1. Do the work.", "3. Ask: record the decision with `ledger open` (a lead never asks Michael itself), then stop.", "4. Close the piece."].join("\\n") })); process.exit(0); }
 if (process.env.STUB_MODE === "always-refuse") { console.log(JSON.stringify({ answer: "refuse", message: "Do the work again." })); process.exit(0); }
@@ -111,7 +112,7 @@ class HookTest(unittest.TestCase):
         self.assertIn("--continued", self.asked()[0])
 
     def test_the_running_jobs_are_counted_and_passed(self):
-        sleeper = subprocess.Popen(["sleep", "60"], env={**os.environ, "RUN_AND_WAKE_JOB": "j1"})
+        sleeper = subprocess.Popen([sys.executable, "-c", "import signal; signal.alarm(60); signal.pause()"], env={**os.environ, "RUN_AND_WAKE_JOB": "j1"})
         self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
         rw = Path(self.tmp.name) / "rw"
         rw.mkdir()

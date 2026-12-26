@@ -10,11 +10,13 @@ def main():
   (base/(name+'.log')).write_text(r.stdout+r.stderr);assert r.returncode==code,(name,r.returncode,r.stderr);return base/name
  assert subprocess.run([str(CLI),'--help'],capture_output=True).returncode==0
  marker=base/'INJECTION'
+ # real-clock: the real recorder needs distinct frames before and after switching screens
  fixture=base/'fixture.py';fixture.write_text("import sys,time\nprint(repr(sys.argv[1:]),flush=True)\nprint('\\x1b[31mRED\\x1b[0m      GAP\\n界  X\\né  Y\\n<script></script>',flush=True)\ntime.sleep(1)\nprint('\\x1b[?1049hALTERNATE',flush=True)\ntime.sleep(1)\nprint('\\x1b[?1049lRESTORED',flush=True)\ntime.sleep(2)\n")
  out=call('fixture',['--',sys.executable,str(fixture),'space arg','; touch '+str(marker)]);assert not marker.exists()
  events=[json.loads(x) for x in (out/'record.cast').read_text().splitlines()];assert events[0]['version']==3 and not any(x[1]=='i' for x in events[1:])
  m=json.loads((out/'metadata.json').read_text());assert m['exit']==0 and abs(m['cast_duration']-m['movie_duration'])<.2
  for name,entry in m['files'].items():assert digest(out/name)==entry['sha256']
+ # real-clock: capture the error output in the movie before the failing command exits
  call('exit7',['--','sh','-c','printf FAILED; sleep 2; exit 7'],7)
  call('empty',['--','sh','-c','exit 0'],1)
  for version in (1,2):
