@@ -431,7 +431,6 @@ def _omit_interruption(con, child, result, at=None):
           AND run_id = (SELECT run_id FROM orchestration_v2_projection_runs
                         WHERE thread_id = ? AND (? IS NULL OR requested_at <= ?)
                         ORDER BY ordinal DESC LIMIT 1)
-          AND json_extract(payload_json, '$.message') LIKE 'Stopped by an agent%'
         LIMIT 1
     """, (child, child, at, at)).fetchone() is not None
 

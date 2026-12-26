@@ -668,6 +668,7 @@ class CatchUp(FleetCase):
         self.add_thread("lead", "Garden", "Planting.")
         for title, result, request, run in (
             ("Extra reader", "Reading.", "completed", "run-Extra reader"),
+            ("User stop", "Reading.\n\nStopped by user", "completed", "run-User stop"),
             ("Paused reader", "Run interrupted before provider start", "completed", "run-Paused reader"),
             ("Child only", None, "completed", "run-Child only"),
             ("Lost reader", "Reading.", None, None),
@@ -680,13 +681,14 @@ class CatchUp(FleetCase):
                     "thread_id": "lead", "child_thread_id": title, "status": "interrupted", "updated_at": hours_ago(2),
                     "payload_json": json.dumps({"title": title, "result": result})}),))
             if request:
+                reason = "Stopped by user" if title == "User stop" else "Stopped by an agent: duplicate"
                 self.con.execute("INSERT INTO fixture_rows VALUES ('turn_item', ?)", (json.dumps({
                     "thread_id": title, "run_id": run, "type": "run_interrupt_request", "status": request,
-                    "payload_json": json.dumps({"message": "Stopped by an agent: duplicate"})}),))
+                    "payload_json": json.dumps({"message": reason})}),))
         text = self.material()
         for title in ("Lost reader", "Old stop", "Rejected stop"):
             self.assertIn(title + ": interrupted", text)
-        for title in ("Extra reader", "Paused reader", "Child only"):
+        for title in ("Extra reader", "Paused reader", "Child only", "User stop"):
             self.assertNotIn(title, text)
 
     def test_remote_helper_stopped_with_its_parent_has_no_separate_line(self):
