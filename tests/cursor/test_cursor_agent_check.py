@@ -9,6 +9,7 @@ stub `agent-check` (AGENT_CHECK_BIN) that records its argv and stdin. The payloa
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import select
@@ -53,7 +54,7 @@ if mode == "refuse-exit1":  # the refusal line, but exit 1: not a refusal
     sys.stderr.write("agent-check [unverified-assertion / playbook:752e92b4]: flagged\\n")
     sys.exit(1)
 if mode == "hang":
-    signal.pause()
+    signal.alarm(60); signal.pause()
 sys.exit(1 if mode == "exit1" else 0)
 """
 
@@ -87,7 +88,11 @@ class RelayTests(unittest.TestCase):
         clock.monotonic.side_effect = lambda: sum(c.args[0] for c in clock.sleep.call_args_list)
         clock.sleep.return_value = None
         with mock.patch.dict(os.environ, {**self.env, "CURSOR_AGENT_CHECK_WAIT_S": seconds}), mock.patch.object(relay, "time", clock):
-            return relay.stop(payload), clock.sleep
+            output = io.StringIO()
+            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), mock.patch.object(sys, "stdout", output):
+                self.assertEqual(relay.main([str(RELAY), "stop"]), 0)
+            self.assertEqual(output.getvalue().count("\n"), 1, "exactly one JSON line")
+            return json.loads(output.getvalue()), clock.sleep
 
     def tearDown(self):
         self.tmp.cleanup()

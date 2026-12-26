@@ -316,7 +316,7 @@ class NotRunningTest(Base):
     def test_a_pid_that_another_program_now_holds_is_not_the_helper(self):
         relay = self.state / "relay"
         relay.mkdir(parents=True)
-        other = subprocess.Popen([_sys.executable, "-c", "import signal; signal.pause()"])
+        other = subprocess.Popen([_sys.executable, "-c", "import signal; signal.alarm(30); signal.pause()"])
         self.addCleanup(other.kill)
         (relay / "pid").write_text("%d\n" % other.pid)
         os.mkfifo(relay / "requests")

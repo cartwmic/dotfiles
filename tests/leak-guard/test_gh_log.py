@@ -112,7 +112,7 @@ class Pure(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp)
         script = os.path.join(tmp, "ci-main-status")
         with open(script, "w") as f:
-            f.write("#!%s\nimport signal\nprint('ready', flush=True)\nsignal.pause()\n" % sys.executable)
+            f.write("#!%s\nimport signal\nprint('ready', flush=True)\nsignal.alarm(60); signal.pause()\n" % sys.executable)
         os.chmod(script, 0o755)
         child = spawn_ready(self, [script, "--token=MARKER"])
         ppid, name = G.named(child.pid)                 # the child ran the script: argv is the interpreter, the script, the token
@@ -125,7 +125,7 @@ class Pure(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp)
         with open(os.path.join(tmp, "merge-pr.py"), "w") as f:
-            f.write("import signal\nprint('ready', flush=True)\nsignal.pause()\n")
+            f.write("import signal\nprint('ready', flush=True)\nsignal.alarm(60); signal.pause()\n")
         child = spawn_ready(self, [sys.executable, "merge-pr.py", "--token=MARKER"], cwd=tmp)
         _, argv = G.proc(child.pid)
         self.assertEqual(G.caller(argv), os.path.basename(sys.executable))           # from here the file is not there

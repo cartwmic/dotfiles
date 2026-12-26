@@ -76,10 +76,18 @@ class DownloadTest(unittest.TestCase):
                     if time.monotonic() >= deadline:
                         self.fail("no file check")
                     time.sleep(0.005)
-                for change in changes:
-                    change()
+                # Keep writes on their own schedule even when the downloader polls faster.
+                elapsed_ms = 0
+                while changes:
+                    delay_ms = round(float(self.clock.sleeps()[-1]) * 1000)
+                    self.assertGreater(delay_ms, 0)
+                    elapsed_ms += delay_ms
+                    while changes and changes[0][0] <= elapsed_ms:
+                        _, change = changes.pop(0)
+                        change()
                     self.clock.step(done=lambda: proc.poll() is not None)
-                    self.assertIsNone(proc.poll(), "returned before the download settled")
+                    if changes:
+                        self.assertIsNone(proc.poll(), "returned before the download settled")
                 self.clock.resume()
                 out, err = proc.communicate(timeout=30)
                 self.assertEqual((proc.returncode, out.strip()), (0, str(path)), err)
@@ -94,7 +102,7 @@ class DownloadTest(unittest.TestCase):
         partial = self.dl / "x.zip.crdownload"
         partial.write_bytes(b"part")
         path.write_bytes(b"half")
-        self.finish_during_wait(mark, path, [lambda: None, partial.unlink])
+        self.finish_during_wait(mark, path, [(1500, partial.unlink)])
 
     def test_a_file_still_growing_is_not_returned_until_its_size_settles(self):
         mark = self.mark()
@@ -105,7 +113,7 @@ class DownloadTest(unittest.TestCase):
             with path.open("ab") as file:
                 file.write(b"b")
 
-        self.finish_during_wait(mark, path, [grow] * 6)
+        self.finish_during_wait(mark, path, [(300 * i, grow) for i in range(1, 7)])
 
     def test_hidden_and_part_files_are_not_returned(self):
         mark = self.mark()

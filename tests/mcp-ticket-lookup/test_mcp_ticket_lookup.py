@@ -32,9 +32,9 @@ argv = sys.argv
 if os.environ.get('ARGV_FILE'):
     json.dump(argv, open(os.environ['ARGV_FILE'], 'w'))
 if os.environ.get('FAKE_PID_FILE'):
-    child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'])
+    child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.alarm(30); signal.pause()'])
     json.dump({'self': os.getpid(), 'child': child.pid}, open(os.environ['FAKE_PID_FILE'], 'w'))
-    signal.pause()
+    signal.alarm(30); signal.pause()
 tool = 'mcp__example__get_issue'
 try:
     i = argv.index('--allowedTools')

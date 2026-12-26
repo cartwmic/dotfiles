@@ -303,7 +303,7 @@ class SeatFileTest(unittest.TestCase):
             hooks.mkdir(parents=True)
             shutil.copy(HOOK, hooks / "stop_running_jobs.py")
             self.assertEqual(run("thread:none").returncode, 0)   # installed, nothing running
-            sleeper = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"], env={**os.environ, "RUN_AND_WAKE_JOB": "j1"})
+            sleeper = subprocess.Popen([sys.executable, "-c", "import signal; signal.alarm(60); signal.pause()"], env={**os.environ, "RUN_AND_WAKE_JOB": "j1"})
             self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
             os.makedirs(home + "/rw")
             Path(home + "/rw/log.jsonl").write_text(json.dumps({"event": "start", "job": "j1", "thread": "thread:t", "pid": sleeper.pid, "cmd": ["sleep", "60"], "ts": "t"}) + "\n")

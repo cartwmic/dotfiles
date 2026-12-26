@@ -123,7 +123,7 @@ FAKE_CLAUDE_PROCESS = FAKE_CLAUDE.replace('''elif mode == "hang":
     sys.exit("fake claude: FAKE_CLAUDE=hang needs the process fake: write FAKE_CLAUDE_PROCESS as claude")
 ''', '''elif mode == "hang":
     import signal
-    signal.pause()
+    signal.alarm(30); signal.pause()
 ''')
 
 FAKE_CHECKER = r'''#!/usr/bin/env python3

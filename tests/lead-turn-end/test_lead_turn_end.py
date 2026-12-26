@@ -112,7 +112,7 @@ class HookTest(unittest.TestCase):
         self.assertIn("--continued", self.asked()[0])
 
     def test_the_running_jobs_are_counted_and_passed(self):
-        sleeper = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"], env={**os.environ, "RUN_AND_WAKE_JOB": "j1"})
+        sleeper = subprocess.Popen([sys.executable, "-c", "import signal; signal.alarm(60); signal.pause()"], env={**os.environ, "RUN_AND_WAKE_JOB": "j1"})
         self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
         rw = Path(self.tmp.name) / "rw"
         rw.mkdir()

@@ -35,7 +35,7 @@ elif mode == "hang":
 '''
 FAKE_PI_PROCESS = FAKE_PI.replace('import json, os, sys\n', 'import json, os, sys, signal\n', 1).replace(
     '    sys.exit("fake pi: FAKE_PI=hang needs FAKE_PI_PROCESS")\n',
-    '    signal.pause()\n', 1)
+    '    signal.alarm(30); signal.pause()\n', 1)
 
 
 class PiBase(Base):

@@ -452,8 +452,11 @@ class WorkerTest(BridgeBase):
         self.assertLessEqual(int(wake.group(1)), 2, "an idle worker would sleep %s s between looks for a request" % wake.group(1))
         self.assertIn("Wait-Event -Timeout $WorkerWakeSeconds", text, "the worker's idle wait does not use the wake budget")
         # Observe the first empty queue check in the scratch copy, before the real wait.
-        wait = "[void](Wait-Event -Timeout $WorkerWakeSeconds)"
-        self.script.write_text(text.replace(wait, "Write-Log 'worker idle'; " + wait), encoding="utf-8")
+        wait = "Wait-Event -Timeout $WorkerWakeSeconds"
+        lines = text.splitlines(keepends=True)
+        index = next(i for i, line in enumerate(lines) if wait in line)
+        lines.insert(index, "Write-Log 'worker idle'\n")
+        self.script.write_text("".join(lines), encoding="utf-8")
         self.start_worker()
         self.box.wait_for("the worker to go idle", lambda: any("worker idle" in line for line in self.box.log_lines()))
         self.assertIsNone(self.worker.poll())

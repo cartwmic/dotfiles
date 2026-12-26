@@ -38,7 +38,7 @@ elif a[:2] == ["run", "list"]:
     else:
         print(json.dumps(state["runs"]))
 elif a[:2] == ["run", "watch"]:
-    if state.get("hang"): signal.pause()
+    if state.get("hang"): signal.alarm(30); signal.pause()
     sys.exit(0 if state["conclusion"] == "success" else 1)
 elif a[:2] == ["run", "view"]:
     if state.get("view_fails"):

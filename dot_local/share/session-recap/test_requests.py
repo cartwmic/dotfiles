@@ -107,7 +107,7 @@ class RequestCLI(unittest.TestCase):
         for cancel in (False, True):
             gate = self.root / 'gate'
             gate.unlink(missing_ok=True)
-            self.backend.write_text('import pathlib,signal\npathlib.Path(' + repr(str(gate)) + ').write_text("started")\nsignal.pause()\nprint("late")\n')
+            self.backend.write_text('import pathlib,signal\npathlib.Path(' + repr(str(gate)) + ').write_text("started")\nsignal.alarm(300); signal.pause()\nprint("late")\n')
             process, _ = self.start()
             self.wait_until(gate.exists, 'the backend did not start')
             if cancel:
@@ -121,7 +121,7 @@ class RequestCLI(unittest.TestCase):
 
     def test_timeout_and_one_retry(self):
         calls = self.root / 'calls'
-        self.backend.write_text('import pathlib,signal\np=pathlib.Path(' + repr(str(calls)) + ')\np.open("a").write("call\\n")\nsignal.pause()\n')
+        self.backend.write_text('import pathlib,signal\np=pathlib.Path(' + repr(str(calls)) + ')\np.open("a").write("call\\n")\nsignal.alarm(10); signal.pause()\n')
         process, _ = self.start(timeout_seconds=2)
         terminal = self.finish(process)
         self.assertEqual(terminal['status'], 'failed')
@@ -182,8 +182,8 @@ class RequestCLI(unittest.TestCase):
         # The descendant holds a lock for as long as it lives, so the test sees its end and measures no time.
         held, started = self.root / 'descendant-alive', self.root / 'descendant-started'
         child = ('import fcntl,pathlib,signal; f = open(' + repr(str(held)) + ', "w"); fcntl.flock(f, fcntl.LOCK_EX); '
-                 'pathlib.Path(' + repr(str(started)) + ').touch(); signal.pause()')
-        self.backend.write_text('import subprocess,sys,signal\nsubprocess.Popen([sys.executable,"-c",' + repr(child) + '])\nsignal.pause()\n')
+                 'pathlib.Path(' + repr(str(started)) + ').touch(); signal.alarm(300); signal.pause()')
+        self.backend.write_text('import subprocess,sys,signal\nsubprocess.Popen([sys.executable,"-c",' + repr(child) + '])\nsignal.alarm(300); signal.pause()\n')
         process, _ = self.start()
         self.wait_until(started.exists, 'the descendant did not start')
         with held.open() as probe, self.assertRaises(BlockingIOError):

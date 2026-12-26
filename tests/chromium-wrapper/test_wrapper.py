@@ -202,8 +202,14 @@ class NewWrapperTest(WrapperTest):
             env = {"PATH": f"{self.bin}:/usr/bin:/bin", "BUILD_DIR": str(build), "LOCK_DIR": str(lock)}
             clock = FakeClock(self.root, env)
             self.addCleanup(clock.close)
-            clock.set_on_sleep('mv "$LOCK_DIR/../staged" "$BUILD_DIR" && rm "$LOCK_DIR/pid" && rmdir "$LOCK_DIR"')
+            # The installer still holds the lock after one poll. Publish on the second.
+            finish = self.root / "finish-install"
+            finish.write_text('mv "$LOCK_DIR/../staged" "$BUILD_DIR" && rm "$LOCK_DIR/pid" && rmdir "$LOCK_DIR"')
+            env["FINISH"] = str(finish)
+            env["NEXT_POLL"] = str(clock.on_sleep_file)
+            clock.set_on_sleep('mv "$FINISH" "$NEXT_POLL"')
             r = self.run_wrapper(text, "--version", **env)
+            self.assertEqual(clock.sleeps(), ["1", "1"])
             self.assertTrue(build.exists(), "the second caller did not wait for the installer")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(self.calls(), ["browser --version"], "no second install")

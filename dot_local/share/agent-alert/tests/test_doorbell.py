@@ -588,7 +588,7 @@ class HeldRingTests(DoorbellTestCase):
     def test_reading_the_state_waits_for_a_rewrite_in_progress(self):
         # The held-ring process rewrites the state in place: truncate, then write, under the lock. A read that did not take the lock could land
         # between the two and see an empty state: no flusher, nothing held.
-        sleeper = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])    # a registered held-ring process: the cleanup kills the pid the state names
+        sleeper = subprocess.Popen([sys.executable, "-c", "import signal; signal.alarm(30); signal.pause()"])    # a registered held-ring process: the cleanup kills the pid the state names
         self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
         full = self.state_for(0, held=[["pane-4", "finished", "8"]], flusher={"pid": sleeper.pid, "until": time.time() + 40})
         self.put_state_text(full)
@@ -791,7 +791,7 @@ class HeldRingTests(DoorbellTestCase):
     def test_a_flusher_does_not_clear_a_replacements_registration(self):
         doorbell = self.load_doorbell()
         self.with_doorbell_env()
-        other = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+        other = subprocess.Popen([sys.executable, "-c", "import signal; signal.alarm(30); signal.pause()"])
         self.addCleanup(lambda: (other.kill(), other.wait()))
         self.write_state(10, flusher={"pid": other.pid, "until": time.time() + 40})
         doorbell.flush_held()  # another live flusher is registered: leave it alone

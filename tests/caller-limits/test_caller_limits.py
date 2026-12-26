@@ -568,7 +568,7 @@ class EndOfTurn(Home):
     def test_a_building_helper_ends_its_turn_while_its_job_runs(self):
         """No Stop hook of the shared settings holds it. The job is one that the job counter sees."""
         shutil.copy(SOURCE / "hooks/stop_running_jobs.py", self.home / HARNESS / "hooks/stop_running_jobs.py")
-        cmd = [sys.executable, "-c", "import signal; signal.pause()"]
+        cmd = [sys.executable, "-c", "import signal; signal.alarm(120); signal.pause()"]
         job = subprocess.Popen(cmd, env={**os.environ, "RUN_AND_WAKE_JOB": "job-1"})
         self.addCleanup(job.wait)
         self.addCleanup(job.kill)

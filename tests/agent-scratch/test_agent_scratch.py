@@ -185,13 +185,13 @@ class MoveScriptTest(unittest.TestCase):
         return d
 
     def hold_open(self, path):
-        p = subprocess.Popen([sys.executable, "-c", "import sys,signal; f=open(sys.argv[1]); print('r',flush=True); signal.pause()", str(path)],
+        p = subprocess.Popen([sys.executable, "-c", "import sys,signal; f=open(sys.argv[1]); print('r',flush=True); signal.alarm(60); signal.pause()", str(path)],
                              stdout=subprocess.PIPE, text=True)
         self.holders.append(p)
         p.stdout.readline()
 
     def hold_cwd(self, path):
-        p = subprocess.Popen([sys.executable, "-c", "import signal; print('r',flush=True); signal.pause()"], cwd=path, stdout=subprocess.PIPE, text=True)
+        p = subprocess.Popen([sys.executable, "-c", "import signal; print('r',flush=True); signal.alarm(60); signal.pause()"], cwd=path, stdout=subprocess.PIPE, text=True)
         self.holders.append(p)
         p.stdout.readline()
 
