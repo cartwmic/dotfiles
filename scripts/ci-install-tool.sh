@@ -94,11 +94,18 @@ case $member in
     ;;
 esac
 
+stage_file() {
+  if ! reason=$("$@" 2>&1); then
+    echo "ci-install-tool: $1 failed staging $file in $bin: $reason" >&2
+    exit 77
+  fi
+}
+
 case $file in
   *.zip) python3 -I -m zipfile -e "$scratch/$file" "$scratch" && [ -f "$scratch/$member" ] || fail "cannot unpack $member from $file" ;;
-  *) tar -xzf "$scratch/$file" -C "$scratch" "$member" || exit 77 ;;
+  *) stage_file tar -xzf "$scratch/$file" -C "$scratch" "$member" ;;
 esac
-mkdir -p "$bin" || exit 77
-cp "$scratch/$member" "$bin/$tool" || exit 77
-chmod 755 "$bin/$tool" || exit 77
+stage_file mkdir -p "$bin"
+stage_file cp "$scratch/$member" "$bin/$tool"
+stage_file chmod 755 "$bin/$tool"
 echo "ci-install-tool: installed $tool $version to $bin/$tool (sha256 $got)"
