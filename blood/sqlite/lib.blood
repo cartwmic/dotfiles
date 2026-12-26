@@ -23,7 +23,7 @@ pub struct DbErr {
 priv fn c_err_str(buf: [u8]) -> str {
     let end = 0u64
     while end < buf.len() && buf[end] != 0u8 { end = end + 1u64 }
-    try { std.text.from_utf8_slice(buf[0u64..end])? } catch { _ => "sqlite error" }
+    std.text.from_utf8_slice(buf[0u64..end]) ?? "sqlite error"
 }
 
 priv fn read_u32_le(b: [u8], pos: u64) -> u64 {
@@ -40,6 +40,7 @@ priv fn alloc_zero_vec(n: u64) -> std.Vec<u8> {
     v
 }
 
+/// Accepts a filesystem path or a file: URI. SQLite opens either read-only.
 pub fn query(db_path: str, sql: str, p1: str, p2: str, nparams: i32, ncols: i32) -> Vec<str> needs { SqlShim } fails { DbErr } {
     let fields: Vec<str> = []
     provide { std.mem.Arena } {
@@ -90,12 +91,9 @@ pub fn query(db_path: str, sql: str, p1: str, p2: str, nparams: i32, ncols: i32)
                 let flen = read_u32_le(bv, pos)
                 pos = pos + 4u64
                 if pos + flen > n { break }
-                fields.push(try { std.text.from_utf8_slice(bv[pos..(pos + flen)])? } catch { _ => "" })
+                fields.push(std.text.from_utf8_slice(bv[pos..(pos + flen)]) ?? "")
                 pos = pos + flen
             }
-        } else if handle != 0u64 {
-            let empty = alloc_zero_vec(1u64)
-            SqlShim.take_buf(handle, mut empty.slice_mut(0u64, 0u64))
         }
     }
     fields

@@ -302,6 +302,29 @@ class Measures(unittest.TestCase):
                 for path in files:
                     path.chmod(0o600)
 
+    def test_db_uri_matches_python_with_and_without_the_decoded_file(self):
+        self.write_log([
+            d(run="r", key="k", outcome="answered"),
+            d(run="r", key="k", outcome="reply-undelivered", thread="t", utc="2026-01-01T00:00:00Z"),
+        ])
+        path = self.write_db([], name="report%20copy.sqlite")
+        args = ["--log", str(self.log), "--db", str(path)]
+        for exists in (False, True):
+            with self.subTest(decoded_file_exists=exists):
+                if exists:
+                    self.write_db([
+                        ("mcp:t", "user", "2026-01-01T00:00:00Z", "Decision k: yes."),
+                        (MAIN, "user", "2026-01-01T00:00:00Z", "Coordinator: status"),
+                    ], name="report copy.sqlite")
+                reference = subprocess.run(
+                    [sys.executable, str(REPO / "scripts/decision-measures.py"), *args],
+                    capture_output=True, text=True, timeout=60,
+                    env={**os.environ, "XDG_STATE_HOME": str(self.dir)},
+                )
+                self.assertEqual(reference.returncode, 0 if exists else 1, reference.stderr)
+                actual = self.run_cmd(*args)
+                self.assertEqual((actual.returncode, actual.stdout), (reference.returncode, reference.stdout))
+
     @unittest.skipUnless(Path("/proc/self/io").is_file(), "Linux read counters")
     def test_thread_lookups_skip_unrelated_rows(self):
         def bytes_read():
@@ -319,22 +342,31 @@ class Measures(unittest.TestCase):
             self.assertGreater(bytes_read() - before, self.db.stat().st_size // 2,
                                "The unindexed control must detect the scan")
             con.execute(f"create index by_user on {table}(thread_id) where role = 'user'")
-            for partial_only in (True, False):
-                with self.subTest(partial_only=partial_only):
-                    if not partial_only:
-                        con.execute(f"create index by_thread on {table}(thread_id)")
-                    self.write_log([] if partial_only else [
-                        d(run="r", key="k", outcome="answered"),
-                        d(run="r", key="k", outcome="reply-undelivered", thread="t", utc="2026-01-01T00:00:00Z"),
-                    ])
-                    before = bytes_read()
-                    result = self.run_cmd("--log", str(self.log), "--db", str(self.db))
-                    read = bytes_read() - before
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    report = json.loads(result.stdout)
-                    self.assertEqual((report["m8_lost_answers"], report["m8_check"]), ([], []))
-                    self.assertLess(read, self.db.stat().st_size // 2,
-                                    "Check the IN/OR lookups and the partial user index for table scans")
+
+            def read_report():
+                before = bytes_read()
+                result = self.run_cmd("--log", str(self.log), "--db", str(self.db))
+                read = bytes_read() - before
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(result.stdout), read
+
+            limit = self.db.stat().st_size // 2
+            _, read = read_report()
+            self.assertLess(read, limit, "The daily user count must use the partial index")
+
+            # Thread existence checks include assistant messages. The user-only
+            # index cannot answer this question. Verify the control catches it.
+            self.write_log([
+                d(run="r", key="k", outcome="answered"),
+                d(run="r", key="k", outcome="reply-undelivered", thread="t", utc="2026-01-01T00:00:00Z"),
+            ])
+            unindexed, read = read_report()
+            self.assertGreater(read, limit, "The all-role lookup has no applicable index")
+            con.execute(f"create index by_thread on {table}(thread_id)")
+            indexed, read = read_report()
+            self.assertEqual(indexed, unindexed)
+            self.assertEqual((indexed["m8_lost_answers"], indexed["m8_check"]), ([], []))
+            self.assertLess(read, limit, "The two-name lookup must use the full thread index")
 
     def test_a_changed_schema_says_so_and_exits_non_zero(self):
         self.write_log([])

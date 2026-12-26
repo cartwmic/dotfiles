@@ -11,6 +11,7 @@ typedef struct sqlite3_stmt sqlite3_stmt;
 #define SQLITE_ROW 100
 #define SQLITE_DONE 101
 #define SQLITE_OPEN_READONLY 0x00000001
+#define SQLITE_OPEN_URI 0x00000040
 #define SQLITE_TRANSIENT ((void (*)(void *))-1)
 
 static struct {
@@ -104,7 +105,7 @@ int reader_query(
     *out_len = 0u;
     if (load_sqlite(err, err_cap) != 0) return -1;
     sqlite3 *db = NULL;
-    int rc = S.open_v2(path, &db, SQLITE_OPEN_READONLY, NULL);
+    int rc = S.open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
     if (rc != SQLITE_OK) {
         snprintf(err, err_cap, "%s", db ? S.errmsg(db) : "open failed");
         if (db) S.close(db);

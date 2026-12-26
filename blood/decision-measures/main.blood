@@ -277,10 +277,12 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     }
     let rows = parse_decision_rows(log_text, since_str)
     let has_db = is_regular_file(db_path)
+    // The Python command checks the literal path, then opens it as a SQLite URI.
+    let db_uri = "file:${db_path}?mode=ro"
 
     provide { sqlite.SqlShim } {
         let found = if has_db {
-            try { query_answers(db_path, rows.view_of())? } catch {
+            try { query_answers(db_uri, rows.view_of())? } catch {
                 sqlite.DbErr { op, detail } => {
                     std.sys.Stdio.eprintln(detail)
                     log_failed(timer, action_id, utc_z, "failed", since_opt, .Some(first), op, .Some(db_path), detail)
@@ -292,7 +294,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
 
         let days: Option<Vec<DayCount>> = if has_db {
-            let d = try { query_day_counts(db_path, main_thread)? } catch {
+            let d = try { query_day_counts(db_uri, main_thread)? } catch {
                 sqlite.DbErr { op, detail } => {
                     std.sys.Stdio.eprintln(detail)
                     log_failed(timer, action_id, utc_z, "failed", since_opt, .Some(first), op, .Some(db_path), detail)
