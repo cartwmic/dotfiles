@@ -702,17 +702,19 @@ def quotes_owner(text):
     return SIGNED in text or bool(OWNER.search(text) and QUOTE_MARK.search(text))
 
 
+QUOTATION = re.compile(r'"[^"\n]*"|“[^”\n]*”|' + QUOTE_MARK.pattern, re.M)
+BOARD_CHOICE = re.compile(r"^(?:Now|Later): (?:owner|Michael)['’]s choice, .*on the (?:board|backlog) page\.", re.M)
+
+
+def request_evidence(text):
+    sources = len(SAID_LINE.findall(text)) + len(BOARD_CHOICE.findall(text))
+    if quotes_owner(text):
+        sources += len(QUOTATION.findall(text)) + text.count(SIGNED)
+    return sources
+
+
 def handoff_fields(texts):
-    # The phone page and direct comments bypass this command. Read their evidence
-    # here, without writing back or treating routine notes as new requests.
-    choices = re.compile(r"^(?:Now|Later): (?:owner|Michael)['’]s choice, .*on the (?:board|backlog) page\.", re.M)
-    # The notice key tracks evidence, not the number of comments. One note can
-    # gain another source or choice, or a second quotation on the same line.
-    decisions = 0
-    for note in texts[1:]:
-        decisions += len(SAID_LINE.findall(note)) + len(choices.findall(note))
-        if quotes_owner(note):
-            decisions += len(QUOTE_MARK.findall(note)) + note.count(SIGNED)
+    decisions = sum(map(request_evidence, texts[1:]))
     request = texts[0].splitlines()[-1:] != [NO_REQUEST] or decisions > 0
     handoff = ""
     card = ""
@@ -723,8 +725,7 @@ def handoff_fields(texts):
                 card = ref[1] if ref else ""
             if line.startswith(("Given to:", "Waits for:")):
                 handoff = line.strip()
-    # Each add appends a Said line, even when the source is the same meeting.
-    words = str(len(SAID_LINE.findall(texts[0])) + decisions)
+    words = str(request_evidence(texts[0]) + decisions)
     return {"request": request, "handoff": handoff, "card": card, "words": words}
 
 

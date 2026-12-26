@@ -807,10 +807,17 @@ class PlaneItemTests(unittest.TestCase):
         prior = read()
         note["comment_html"] += "<p>Another request</p><p>Said: off-t3: meeting</p>"
         self.assertNotEqual(read()["words"], prior["words"])
-        note["comment_html"] = "<p>Michael: “Fix the leak”</p>"
-        prior = read()
-        note["comment_html"] += "<p>Michael: “Replace the valve too”</p>"
-        self.assertNotEqual(read()["words"], prior["words"])
+        for record, field in ((note, "comment_html"), (item, "description_html")):
+            with self.subTest(field=field):
+                record[field] = "<p>Michael: “Fix the leak”</p>"
+                prior = read()
+                record[field] = "<p>Michael: ‘Fix the leak’</p>"
+                self.assertEqual(read()["words"], prior["words"])
+                record[field] += "<p>Michael: ‘Replace the valve too’</p>"
+                second = read()
+                self.assertNotEqual(second["words"], prior["words"])
+                record[field] = '<p>Michael: "Fix the leak" "Replace the valve too"</p>'
+                self.assertEqual(read()["words"], second["words"])
         item["description_html"] = "<p>Fix the leak</p><p>Said: off-t3: meeting</p>"
         prior = read()
         item["description_html"] += "<p>Fix both</p><p>Said: off-t3: meeting</p>"
