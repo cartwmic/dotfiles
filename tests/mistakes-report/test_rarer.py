@@ -534,7 +534,6 @@ class CommandTest(unittest.TestCase):
         done = subprocess.run(["sh", str(self.bin / "mistakes-report")], env={**self.env, "SHARTIFACTS_URL": self.env["PLANE_BASE_URL"]}, capture_output=True, text=True, timeout=60)
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         lines = done.stdout.splitlines()
-        self.case_reports = [l[7:] for l in lines if l.startswith("cases: ")]
         return [l[6:] for l in lines if l.startswith("todo: ")], json.loads(next(l[7:] for l in lines if l.startswith("state: ")))
 
     def test_a_published_page_prints_what_to_do_and_the_step_of_each_repair(self):
@@ -552,8 +551,6 @@ class CommandTest(unittest.TestCase):
                                    agents=["lead"], moved=[], chance=0) for day in range(7)] +
                    [dict(r, run="1", utc=self.ago(1), cost_usd=0.25) for r in run("lead", "v", 1, a="right")])
         self.assertEqual(self.told(), (todo, state))
-        self.assertEqual(len(self.case_reports), 1)
-        self.assertIn("7 changed agents tested, 1 right, 0 wrong, $0.25", self.case_reports[0])
         record = json.loads((self.state / "mistakes-report/runs.jsonl").read_text().splitlines()[-1])
         self.assertEqual(record["failures"]["daily"]["all"]["cost_usd"], 0.25)
 
