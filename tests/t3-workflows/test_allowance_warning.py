@@ -52,44 +52,51 @@ def run(name, body):
 
 
 class AllowanceWarning(unittest.TestCase):
-    def test_a_pace_that_ends_before_the_reset_warns_on_pace_below_ten_percent_used_up_and_after_reset(self):
+    def test_the_coordinator_hears_a_pace_outside_its_range_and_its_return_and_main_only_when_it_stayed(self):
         run("pace", r"""
-const messages = [];
-const coordMessages = [];
-for (; hour <= 41; hour += 1) {   // 40% used at the start and 1.5 points an hour: empty at hour 40, and the reset is at hour 60
-  show({ driver: 'claudeAgent', used: Math.min(100, 40 + 1.5 * hour), reset: 60 });
+const heard = [];
+for (let i = 0; i <= 14 * 6; i += 1) {   // 3 points an hour are allowed; 8 are used from hour 2 to 4, and none from hour 8 to 12, then 3.2
+  hour = i / 6;
+  const used = 10 + 3 * Math.min(hour, 2) + 8 * Math.max(0, Math.min(hour, 4) - 2) + 2.5 * Math.max(0, Math.min(hour, 8) - 4) + 3.2 * Math.max(0, hour - 12);
+  show({ driver: 'codex', used: Math.floor(used + 1e-9), reset: 30 });
   const { texts, coord, result } = await scan();
   same([result.outcome, result.candidateCount], ['healthy', 0], 'an allowance is never a fault of the watchdog');
-  for (const t of texts) messages.push([hour, t]);
-  for (const t of coord) coordMessages.push([hour, t]);
+  for (const t of texts) heard.push([hour, 'main', t]);
+  for (const t of coord) heard.push([hour, 'coordinator', t]);
 }
-const expected = [
-  [1, "At the pace of the last hour, Claude's weekly allowance runs out on Tuesday 22 December at 04:00, before it resets on Wednesday 23 December at 00:00. It has 59% left; uses 1.5 points an hour, may use 1.0."],
-  [34, "At the pace of the last 2 hours, Claude's weekly allowance runs out on Tuesday 22 December at 04:00, before it resets on Wednesday 23 December at 00:00. It has 9% left; uses 1.5 points an hour, may use 0.3."],
-  [40, "Claude's weekly allowance is used up. It comes back on Wednesday 23 December at 00:00."],
-];
-same(messages, expected, 'one pace message from the first hour, one when below 10% with >24h left, then one when used up');
-same(coordMessages, expected, 'the Coordinator receives the exact same warnings');
-const warnedRow = logRows().filter((r) => r.action === 'allowances' && r.outcome === 'warned')[0];
-same([warnedRow.allowances[0].perHour, warnedRow.allowances[0].mayUsePerHour, warnedRow.allowances[0].headroomPerHour, warnedRow.allowances[0].basisHours], [1.5, 0.99, -0.51, 1], 'hourly pace, budget, headroom and basisHours are logged on the warned row');
-const quietRow = logRows().filter((r) => r.action === 'allowances' && r.outcome === 'ok')[2];
-same([quietRow.allowances[0].perHour, quietRow.allowances[0].mayUsePerHour, quietRow.allowances[0].headroomPerHour, quietRow.allowances[0].basisHours], [1.5, 0.97, -0.53, 2], 'hourly pace, budget, headroom and 2h basis are logged on non-warned hours too');
-hour = 100;
-show({ driver: 'claudeAgent', used: 95, reset: 60 + 168 });
-const afterReset = await scan();
-same([afterReset.texts.length, afterReset.coord.length], [1, 1], 'a new message to both after the reset');
-same([row().outcome, row().warnings.length, row().allowances[0].left, row().allowances[0].perHour, row().allowances[0].mayUsePerHour, row().allowances[0].headroomPerHour], ['warned', 1, 5, null, 0.04, null], 'the warning, left share and rate fields are on the row');
+const short = heard.map(([, to, t]) => `${to}: ${/is (back|still used too \w+|used too \w+)/.exec(t)[1]}`);
+same(short, ['coordinator: used too fast', 'coordinator: back', 'coordinator: used too slowly', 'main: still used too slowly', 'main: back', 'coordinator: back'], 'who hears what');
+if (heard[0][0] <= 2 || heard[0][0] > 3) fail(`too fast was told at hour ${heard[0][0]}`);
+if (!/points an hour over the last .*, may use .*Shift about .* points an hour away/.test(heard[0][2])) fail(heard[0][2]);
+const changes = logRows().filter((r) => r.action === 'allowances').flatMap((r) => r.paceChanges);
+same(changes.map((c) => c.to), ['too fast', 'in', 'too slow', 'in'], 'every change is on the log with its minutes');
 """)
 
-    def test_below_ten_percent_is_told_and_five_hours_old_or_short_allowances_are_not(self):
+    def test_an_expected_reset_and_the_part_to_keep_change_the_allowed_pace(self):
+        run("expected", r"""
+const file = path.join(process.env.XDG_STATE_HOME, 'steward-checks', 'allowances', 'expected.json');
+fs.mkdirSync(path.dirname(file), { recursive: true });
+fs.writeFileSync(file, JSON.stringify({ codex: { resetsAt: at(20), keep: 10 } }));
+show({ driver: 'codex', used: 30, reset: 160 });
+await scan();
+same([row().allowances[0].mayUsePerHour, row().allowances[0].expected.keep], [3, 10], '60 points in 20 hours');
+fs.writeFileSync(file, '{"codex": 1');
+hour = 0.2;
+await scan();
+same([row().expectedResets, row().allowances[0].mayUsePerHour], ['not understood', 0.44], 'a broken file is said on the row and stops nothing');
+""")
+
+    def test_below_ten_percent_is_told_and_used_up_and_five_hours_old_or_short_allowances_are_not(self):
         run("low", r"""
 show({ driver: 'codex', used: 92, reset: 48 }, { driver: 'cursor', used: 100, reset: 48, age: 3 }, { driver: 'antigravity', kind: 'session', label: 'Session', used: 100, reset: 3 });
-same((await scan()).texts, ["Codex's weekly allowance has 8% left and resets on Tuesday 22 December at 12:00. How long it will last is not known yet."], 'only Codex');
+const both = await scan();
+const text = ["Codex's weekly allowance has 8% left and resets on Tuesday 22 December at 12:00. How long it will last is not known yet."];
+same([both.texts, both.coord], [text, text], 'only Codex, to both');
 same(row().allowances.map((a) => [a.name, a.state, a.why]), [['Codex weekly allowance', 'low', undefined], ['Cursor weekly allowance', 'not known', 'the reading is 3.0 hours old']], 'the old reading is on the row');
-hour = 0.5;
+hour = 1 / 6;
 const rows = logRows().filter((r) => r.action === 'allowances').length;
-await scan();
-same(logRows().filter((r) => r.action === 'allowances').length, rows, 'one reading an hour, though the watchdog runs every ten minutes');
+same((await scan()).texts, [], 'told once');
+same(logRows().filter((r) => r.action === 'allowances').length, rows + 1, 'a reading with every ten-minute run');
 """)
 
     def test_quiet_hours_log_all_three_rates_for_claude_antigravity_and_codex(self):
@@ -196,7 +203,7 @@ hour = 7;
 show({ driver: 'codex', used: 94, reset: 100 });
 setSendMode('ok');
 const bothAgain = await scan();
-same([bothAgain.texts.length, bothAgain.coord.length], [1, 1], 'after free reset, both Main and Coordinator get the new warning');
+same([bothAgain.texts.length, bothAgain.coord.length], [1, 2], 'after free reset, both get the new warning, and the Coordinator also that 92 points in an hour is too fast');
 hour = 20;
 show({ driver: 'codex', used: 100, reset: 100 });
 const empty = await scan();

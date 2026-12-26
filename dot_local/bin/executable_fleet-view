@@ -7,7 +7,7 @@ usage: fleet-view                      screen one: at most 30 lines of 40 charac
        fleet-view --item N             for Main: item N in full, its exact choices and the command that sends the answer
        fleet-view --catch-up           for Main: what it writes the answer to "catch me up" from; never posted as it is
        fleet-view --gate-measures      the live counts about gates and cards (docs/gate-mover-run-b.md)
-       fleet-view --allowances         the last hourly allowance reading: headroom, burn rate and reset time
+       fleet-view --allowances         the last allowance reading: headroom, burn rate and reset time
 
 The rules of the text
   - No sentence is made up or cut. A sentence is shown when somebody wrote it and it passes plain_sentence.is_plain; else the thing is counted
@@ -1331,7 +1331,7 @@ LEAD_ALLOWANCE_ORDER = ("Claude weekly allowance", "Antigravity weekly allowance
 
 
 def allowances_lines(entry, now):
-    """Plain lines for the latest hourly allowance reading, with Claude, Antigravity (Google), and Codex weekly first."""
+    """Plain lines for the latest allowance reading, with Claude, Antigravity (Google), and Codex weekly first."""
     stamp = entry.get("utc") or ""
     parsed = fs.parse_time(stamp)
     scan_age_mins = max(0.0, (now - parsed).total_seconds() / 60) if parsed is not None else 0.0
@@ -1436,7 +1436,7 @@ def main(argv=None):
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
     mode.add_argument("--catch-up", action="store_true", help="what Main writes the answer to \"catch me up\" from: everything open, and chat since the earlier of 6h ago or the previous catch-up")
     mode.add_argument("--gate-measures", action="store_true", help="the live counts about gates and cards")
-    mode.add_argument("--allowances", action="store_true", help="the last hourly allowance reading: headroom, burn rate and reset time")
+    mode.add_argument("--allowances", action="store_true", help="the last allowance reading: headroom, burn rate and reset time")
     args = parser.parse_args(argv)
     row["action"] = "allowances" if args.allowances else "gate-measures" if args.gate_measures else "item" if args.item is not None else "more" if args.more is not None else "catch-up" if args.catch_up else "check-in"
     try:
