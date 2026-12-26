@@ -120,17 +120,20 @@ def managed(profile, os_name=None, extra_yaml=""):
 
 
 def _stand_in_archive(include):
-    """A .tar.gz with one file that `include` (for example `*/skills/review-map/**`) matches, under one top folder like a GitHub archive."""
+    """A .tar.gz with files that `include` (for example `*/skills/review-map/**`) matches, under one top folder like a GitHub archive."""
     if not (include.startswith("*/") and include.endswith("/**")):
         raise AssertionError("tests/support/source_tree.py cannot build an archive for include %r: teach _stand_in_archive its shape" % include)
     # SKILL.md is the name tests/profiles/test_formal_verification.py looks for in the statechart external: change both together.
-    member = "top/" + include[2:-2] + "/SKILL.md"
+    members = ["SKILL.md"]
+    if include == "*/skills/blood/**":
+        members.extend(["examples/hello.blood", "references/errors.md"])
     data = b"stand-in for the pinned archive; see tests/support/source_tree.py\n"
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        info = tarfile.TarInfo(member)
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
+        for member in members:
+            info = tarfile.TarInfo("top/" + include[2:-2] + member)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 
 
@@ -188,14 +191,26 @@ def _make_externals(root, final=None, tree=REPO):
     """The stand-in archives and the externals file that points at them, written into `root` (which `final`, when given, is renamed to).
     `tree` is the source whose .chezmoiexternal.toml is read (the repo, or another checkout for source_for)."""
     final = final or root
-    text = (tree / EXTERNALS).read_text()
+    text = _offline_archives((tree / EXTERNALS).read_text(), root, final)
+    (root / "externals.toml").write_text(text)
+
+
+def _offline_archives(text, root, final):
     for url, include in ARCHIVE.findall(text):
         name = _stand_in_name(url, include)
-        _write_atomic(root / name, _stand_in_archive(include))
+        if not (root / name).exists():
+            _write_atomic(root / name, _stand_in_archive(include))
         text = text.replace(url, (final / name).as_uri())
     if re.search(r'url\s*=\s*"https?://', text):
         raise AssertionError("%s still has an https URL after the stand-ins: a test would download it" % EXTERNALS)
-    (root / "externals.toml").write_text(text)
+    return text
+
+
+def offline_skills(copy, archives):
+    """A nested external lives alongside the skills it installs. Break the hard link before replacing URLs."""
+    path = copy / "dot_local/share/agent-harness/external-skills" / EXTERNALS
+    if path.is_file():
+        _write_atomic(path, _offline_archives(path.read_text(), archives, archives).encode())
 
 
 def _dir_id(path):
@@ -226,6 +241,7 @@ def _make_source(copy, externals, tree=REPO):
     shutil.copytree(tree, copy, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__"), copy_function=_link_or_copy, dirs_exist_ok=True)
     (copy / EXTERNALS).unlink(missing_ok=True)  # a hard link to the tree's file, so write a new one
     (copy / EXTERNALS).write_text(externals.read_text())
+    offline_skills(copy, externals.parent)
 
 
 def externals_file():
@@ -272,14 +288,7 @@ def source_for(tree):
     with _lock:
         if tree not in _trees:
             final = externals_file().parent
-            text = (tree / EXTERNALS).read_text()
-            for url, include in ARCHIVE.findall(text):
-                name = _stand_in_name(url, include)
-                if not (final / name).exists():
-                    _write_atomic(final / name, _stand_in_archive(include))
-                text = text.replace(url, (final / name).as_uri())
-            if re.search(r'url\s*=\s*"https?://', text):
-                raise AssertionError("%s still has an https URL after the stand-ins: a test would download it" % EXTERNALS)
+            text = _offline_archives((tree / EXTERNALS).read_text(), final, final)
             root = Path(tempfile.mkdtemp(prefix="dotfiles-tree-"))
             atexit.register(shutil.rmtree, root, ignore_errors=True)
             (root / "externals.toml").write_text(text)

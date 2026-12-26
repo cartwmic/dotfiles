@@ -17,6 +17,7 @@ import source_tree  # noqa: E402
 
 HARNESS = "dot_local/share/agent-harness"
 SOURCE = (".chezmoitemplates", ".chezmoiignore", ".chezmoidata.toml", "dot_local/share/plane-shared", "dot_local/bin/executable_plane-shared", "dot_local/bin/executable_plane-mcp", "dot_local/share/plane-mcp",
+          HARNESS + "/external-skills/dotfiles/blood-local/SKILL.md",
           HARNESS + "/canonical/mcp", HARNESS + "/adapters", HARNESS + "/seats/seats.json", HARNESS + "/external-skills/coordinator/symlink_model-fit.tmpl", "dot_local/user_scripts/executable_apply_harness_config.sh",
           "dot_local/user_scripts/executable_antigravity_bridge.py", "dot_local/bin/executable_pi-mcp-lazy", "dot_local/share/pi-mcp-lazy",
           "run_onchange_after_20_apply_harness_config.sh.tmpl", "run_after_95_plane_shared.sh")
