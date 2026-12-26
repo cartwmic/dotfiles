@@ -51,10 +51,6 @@ def cache_dir() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
 
 
-def retry_marker_path() -> Path:
-    return state_dir() / "prebuilt-retry"
-
-
 def host_platform() -> str | None:
     sys_name = platform.system()
     mach = platform.machine().lower()
@@ -218,34 +214,6 @@ def _unlink_stamp(dest_dir: Path, name: str) -> None:
 
 def _target_dir_for(meta_dict: dict, out_bin: Path, out_native: Path) -> Path:
     return out_native if meta_dict.get("install_dir") == "native" else out_bin
-
-
-def _read_retry_seq(marker: Path) -> int:
-    try:
-        first = marker.read_text(encoding="utf-8").splitlines()[0].strip()
-        return int(first)
-    except (OSError, IndexError, ValueError):
-        return 0
-
-
-def _set_retry_marker(needed: bool) -> None:
-    marker = retry_marker_path()
-    existed = marker.exists()
-    seq = _read_retry_seq(marker) if existed else 0
-    if needed:
-        body = f"{seq + 1}\npending\n"
-    elif existed:
-        # Keep line 1 (seq) unchanged so run_onchange_after_68_blood.sh.tmpl keeps the exact same hash on recovery.
-        body = f"{seq}\ncleared\n"
-    else:
-        return
-    try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        tmp = marker.parent / f".prebuilt-retry.tmp.{os.getpid()}"
-        tmp.write_text(body, encoding="utf-8")
-        os.replace(tmp, marker)
-    except OSError:
-        pass
 
 
 def reconcile_installed(
@@ -421,7 +389,6 @@ def _apply_prebuilt(
     apply_id = str(uuid.uuid4())
     if not pkgs:
         removed = reconcile_installed(installed_path, out_bin, out_native, expected)
-        _set_retry_marker(False)
         log_jsonl("install.jsonl", "blood_apply", "prebuilt-ok", start_ms, row_id=apply_id, installed=[], skipped=[], removed=removed, packages={})
         print(f"[blood] prebuilt ok: installed=[] removed={removed}")
         return 0
@@ -434,7 +401,6 @@ def _apply_prebuilt(
     skipped: list[str] = []
     pkg_outcomes: dict[str, str] = {}
     dropped_failed: list[str] = []
-    need_retry = False
 
     with tempfile.TemporaryDirectory(prefix="blood-prebuilt-") as scratch:
         scratch_dir = Path(scratch)
@@ -448,7 +414,6 @@ def _apply_prebuilt(
                 pkg_outcomes[name] = "prebuilt-unsupported"
                 if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
                     dropped_failed.append(name)
-                need_retry = True
                 skipped.append(name)
                 continue
 
@@ -470,7 +435,6 @@ def _apply_prebuilt(
                 pkg_outcomes[name] = "prebuilt-stale"
                 if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
                     dropped_failed.append(name)
-                need_retry = True
                 skipped.append(name)
                 continue
 
@@ -497,7 +461,6 @@ def _apply_prebuilt(
                 pkg_outcomes[name] = "prebuilt-failed"
                 if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
                     dropped_failed.append(name)
-                need_retry = True
                 skipped.append(name)
                 continue
 
@@ -508,7 +471,6 @@ def _apply_prebuilt(
                 pkg_outcomes[name] = "prebuilt-unsupported"
                 if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
                     dropped_failed.append(name)
-                need_retry = True
                 skipped.append(name)
                 continue
 
@@ -531,7 +493,6 @@ def _apply_prebuilt(
 
     # Clean up removed packages and any stale wrapped binaries (never standalone tools like lead-next).
     removed = sorted(set(dropped_failed) | set(reconcile_installed(installed_path, out_bin, out_native, expected, stale_removable=wrapped_names)))
-    _set_retry_marker(need_retry)
 
     outcomes_set = set(pkg_outcomes.values())
     if not skipped:
@@ -603,7 +564,6 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     ver = blood_version(blood_bin)
     if not pkgs:
         removed = reconcile_installed(installed_path, out_bin, out_native, expected)
-        _set_retry_marker(False)
         log_jsonl("install.jsonl", "blood_apply", "ok", start_ms, blood_version=ver, built=[], removed=removed)
         print(f"[blood] ok: built=[] removed={removed} ({ver})")
         return 0
@@ -651,7 +611,6 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
             )
 
     removed = reconcile_installed(installed_path, out_bin, out_native, expected)
-    _set_retry_marker(False)
     built = [name for name, _, _ in staged]
     log_jsonl("install.jsonl", "blood_apply", "ok", start_ms, blood_version=ver, built=built, removed=removed)
     print(f"[blood] ok: built={built} removed={removed} ({ver})")

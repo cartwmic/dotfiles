@@ -584,7 +584,6 @@ printf "LN=%s\\n" "$ln_out"
         self.assertFalse((self.home / ".local/bin/blood").exists(), "must not download blood compiler when Clang is missing")
         self.assertTrue((self.home / ".local/share/blood/bin/.native/decision-measures").is_file())
         self.assertTrue((self.home / ".local/share/blood/bin/lead-next").is_file())
-        self.assertFalse((self.tmp / "state/blood/prebuilt-retry").exists())
 
         log_rows = [json.loads(l) for l in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines()]
         summary_rows = [r for r in log_rows if r["action"] == "blood_apply"]
@@ -616,7 +615,6 @@ printf "LN=%s\\n" "$ln_out"
         self.assertEqual(r_fail.returncode, 0, r_fail.stderr)
         self.assertFalse((self.home / ".local/share/blood/bin/.native/decision-measures").exists(), "failed prebuilt refresh must remove old wrapped binary")
         self.assertTrue((self.home / ".local/share/blood/bin/lead-next").is_file())
-        self.assertEqual((self.tmp / "state/blood/prebuilt-retry").read_text(encoding="utf-8").splitlines()[1], "pending")
         all_rows = [json.loads(l) for l in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines()]
         summary_rows = [r for r in all_rows if r["action"] == "blood_apply"]
         self.assertEqual(summary_rows[-1]["outcome"], "prebuilt-failed")
@@ -657,21 +655,18 @@ printf "LN=%s\\n" "$ln_out"
         self.assertFalse((self.home / ".local/share/blood/bin/.native/.decision-measures.stamp").exists(), "stamp must be removed so blood-exec falls back to Python")
         local_dm.unlink()
 
-        # 3. prebuilt-stale alone (no checksum mismatch) sets retry marker and logs single blood_apply prebuilt-stale.
-        (self.tmp / "state/blood/prebuilt-retry").unlink()
+        # 3. prebuilt-stale alone (no checksum mismatch) logs single blood_apply prebuilt-stale.
         pins.write_text(
             f"lead-next {tag} {plat} cartwmic/dotfiles {ln_tar} {ln_sha} lead-next\n",
             encoding="utf-8",
         )
         r_stale = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r_stale.returncode, 0, r_stale.stderr)
-        self.assertEqual((self.tmp / "state/blood/prebuilt-retry").read_text(encoding="utf-8").splitlines()[1], "pending")
         summary_rows = [json.loads(l) for l in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines() if json.loads(l)["action"] == "blood_apply"]
         self.assertEqual(summary_rows[-1]["outcome"], "prebuilt-stale")
         self.assertEqual(summary_rows[-1]["packages"]["decision-measures"], "prebuilt-stale")
 
-        # 4. prebuilt-unsupported alone (--help exits non-zero, simulating old glibc/musl) sets retry marker and refuses install.
-        (self.tmp / "state/blood/prebuilt-retry").unlink()
+        # 4. prebuilt-unsupported alone (--help exits non-zero, simulating old glibc/musl) refuses install.
         mod._write_deterministic_tar_gz(rel_dir / dm_tar, "decision-measures", bad_bin_src)
         bad_sha = mod.sha256_file(rel_dir / dm_tar)
         pins.write_text(
@@ -682,13 +677,11 @@ printf "LN=%s\\n" "$ln_out"
         r_unsup = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r_unsup.returncode, 0, r_unsup.stderr)
         self.assertFalse((self.home / ".local/share/blood/bin/.native/decision-measures").exists())
-        self.assertEqual((self.tmp / "state/blood/prebuilt-retry").read_text(encoding="utf-8").splitlines()[1], "pending")
         summary_rows = [json.loads(l) for l in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines() if json.loads(l)["action"] == "blood_apply"]
         self.assertEqual(summary_rows[-1]["outcome"], "prebuilt-unsupported")
         self.assertEqual(summary_rows[-1]["packages"]["decision-measures"], "prebuilt-unsupported")
 
-        # 5. Re-install clean binaries: retry marker keeps seq on line 1 and marks line 2 cleared; rollback rm -rf bin switches back to Python.
-        seq_before = (self.tmp / "state/blood/prebuilt-retry").read_text(encoding="utf-8").splitlines()[0]
+        # 5. Re-install clean binaries and verify one-command rollback rm -rf ~/.local/share/blood/bin switches back to Python.
         mod._write_deterministic_tar_gz(rel_dir / dm_tar, "decision-measures", dm_bin_src)
         pins.write_text(
             f"decision-measures {tag} {plat} cartwmic/dotfiles {dm_tar} {dm_sha} decision-measures\n"
@@ -697,8 +690,6 @@ printf "LN=%s\\n" "$ln_out"
         )
         r_recover = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r_recover.returncode, 0, r_recover.stderr)
-        rec_lines = (self.tmp / "state/blood/prebuilt-retry").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(rec_lines, [seq_before, "cleared"], "recovery must keep line-1 seq stable and mark line 2 cleared")
         shutil.rmtree(self.home / ".local/share/blood/bin")
         r_rb2 = subprocess.run(["/bin/bash", "-c", f'decision-measures --log "{empty_log}" --db /dev/null'], env=run_env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r_rb2.returncode, 0, r_rb2.stderr)
@@ -849,24 +840,38 @@ printf "LN=%s\\n" "$ln_out"
                 self.assertEqual(r_dmat.returncode, 0, r_dmat.stderr)
                 self.assertIn("design_matrix.py", r_dmat.stdout)
 
-        # --- Route A: Steward pod plain `chezmoi apply` ---
+        # --- Route A: Steward pod plain `chezmoi apply` (offline failure + online clean apply + repeat no-op) ---
         state_online["online"] = False
         sh_home, sh_state, sh_env, sh_cm = setup_pod_home("steward")
         self.assertEqual(subprocess.run([*sh_cm, "apply"], env=sh_env, capture_output=True, text=True, timeout=60).returncode, 0)
-        self.assertEqual((sh_state / "blood/prebuilt-retry").read_text(encoding="utf-8").splitlines(), ["1", "pending"])
+        st_off = subprocess.run([*sh_cm, "status"], env=sh_env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(st_off.returncode, 0)
+        self.assertEqual(st_off.stdout.strip(), "", "offline failure must leave chezmoi status empty")
+        sh_rows = [json.loads(l) for l in (sh_state / "blood/install.jsonl").read_text(encoding="utf-8").splitlines() if json.loads(l)["action"] == "blood_apply"]
+        self.assertEqual(len(sh_rows), 1)
+        self.assertEqual(sh_rows[0]["outcome"], "prebuilt-failed")
         check_wrappers(sh_home, sh_env, expect_blood=False)
 
+        # Online apply on a fresh pod home downloads each package once, leaves status empty, and repeat apply is a no-op.
         state_online["online"] = True
-        self.assertEqual(subprocess.run([*sh_cm, "apply"], env=sh_env, capture_output=True, text=True, timeout=60).returncode, 0)
-        self.assertEqual((sh_state / "blood/prebuilt-retry").read_text(encoding="utf-8").splitlines(), ["1", "cleared"])
-        self.assertEqual(subprocess.run([*sh_cm, "status"], env=sh_env, capture_output=True, text=True, timeout=30).stdout.strip(), "")
-        check_wrappers(sh_home, sh_env, expect_blood=True)
+        on_home, on_state, on_env, on_cm = setup_pod_home("steward-online")
+        hits_before_on = state_online["hits"]
+        self.assertEqual(subprocess.run([*on_cm, "apply"], env=on_env, capture_output=True, text=True, timeout=60).returncode, 0)
+        self.assertEqual(state_online["hits"] - hits_before_on, 2, "online apply must download each package exactly once")
+        st_on = subprocess.run([*on_cm, "status"], env=on_env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(st_on.returncode, 0)
+        self.assertEqual(st_on.stdout.strip(), "")
+        on_rows = [json.loads(l) for l in (on_state / "blood/install.jsonl").read_text(encoding="utf-8").splitlines() if json.loads(l)["action"] == "blood_apply"]
+        self.assertEqual(len(on_rows), 1)
+        self.assertEqual(on_rows[0]["outcome"], "prebuilt-ok")
+        check_wrappers(on_home, on_env, expect_blood=True)
 
-        hits_after_steward = state_online["hits"]
-        self.assertEqual(subprocess.run([*sh_cm, "apply"], env=sh_env, capture_output=True, text=True, timeout=60).returncode, 0)
-        self.assertEqual(state_online["hits"], hits_after_steward, "third plain chezmoi apply must not re-download")
+        hits_after_on = state_online["hits"]
+        self.assertEqual(subprocess.run([*on_cm, "apply"], env=on_env, capture_output=True, text=True, timeout=60).returncode, 0)
+        self.assertEqual(state_online["hits"], hits_after_on, "repeat apply must not re-download")
+        self.assertEqual(len([l for l in (on_state / "blood/install.jsonl").read_text(encoding="utf-8").splitlines() if json.loads(l)["action"] == "blood_apply"]), 1)
 
-        # --- Route B: Agent-host real `dotfiles-apply --kept-commit` + named apply ---
+        # --- Route B: Agent-host real `dotfiles-apply --kept-commit` offline exits 0 with empty status ---
         state_online["online"] = False
         ah_home, ah_state, ah_env, ah_cm = setup_pod_home("agenthost")
         kept_file = ah_home / ".local/state/agent-host/dotfiles-commit"
@@ -878,43 +883,10 @@ printf "LN=%s\\n" "$ln_out"
 
         r_ah1 = subprocess.run(["dotfiles-apply", "--kept-commit"], env=ah_env, capture_output=True, text=True, timeout=90)
         self.assertEqual(r_ah1.returncode, 0, r_ah1.stdout + r_ah1.stderr)
-        self.assertEqual((ah_state / "blood/prebuilt-retry").read_text(encoding="utf-8").splitlines(), ["1", "pending"])
+        st_ah = subprocess.run([*ah_cm, "status"], env=ah_env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(st_ah.returncode, 0)
+        self.assertEqual(st_ah.stdout.strip(), "", "offline agent-host apply must leave chezmoi status empty")
         check_wrappers(ah_home, ah_env, expect_blood=False)
-
-        # Unrelated named apply on a personal host while prebuilt-retry is pending must NOT be blocked by other-pending.
-        (cm_src / "dot_hello").write_text("v2\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(cm_src), "add", "dot_hello"], env=git_env, check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(cm_src), "commit", "-m", "hello v2"], env=git_env, check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(cm_src), "push", "origin", "main"], env=git_env, check=True, capture_output=True)
-        commit2_sha = subprocess.run(["git", "-C", str(cm_src), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-        subprocess.run(["git", "-C", str(cm_src), "reset", "--hard", commit_sha], env=git_env, check=True, capture_output=True)
-        exe(self.tmp / "agenthost-tools/ci-main-status", f'echo "dotfiles: GREEN run-2 passed on main, which contains main; commit {commit2_sha}"')
-        kept_file.unlink()
-        r_named = subprocess.run(["dotfiles-apply", str(ah_home / ".hello")], env=ah_env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r_named.returncode, 0, r_named.stdout + r_named.stderr)
-        self.assertEqual((ah_home / ".hello").read_text(encoding="utf-8"), "v2\n")
-        kept_file.write_text(f"{commit2_sha}\n", encoding="utf-8")
-
-        # Deferring 68_blood.sh with --leave-pending must NOT run the retry even when online (4-astra-3).
-        state_online["online"] = True
-        hits_before_leave = state_online["hits"]
-        r_leave = subprocess.run(["dotfiles-apply", "--kept-commit", "--leave-pending", str(ah_home / "68_blood.sh")], env=ah_env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r_leave.returncode, 0, r_leave.stdout + r_leave.stderr)
-        self.assertEqual(state_online["hits"], hits_before_leave, "--leave-pending 68_blood.sh must not run Blood retry")
-        self.assertEqual((ah_state / "blood/prebuilt-retry").read_text(encoding="utf-8").splitlines(), ["1", "pending"])
-
-        # Online recovery through real `dotfiles-apply --kept-commit`: recovers both binaries and leaves status empty.
-        r_ah2 = subprocess.run(["dotfiles-apply", "--kept-commit"], env=ah_env, capture_output=True, text=True, timeout=90)
-        self.assertEqual(r_ah2.returncode, 0, r_ah2.stdout + r_ah2.stderr)
-        self.assertEqual((ah_state / "blood/prebuilt-retry").read_text(encoding="utf-8").splitlines(), ["1", "cleared"])
-        self.assertEqual(subprocess.run([*ah_cm, "status"], env=ah_env, capture_output=True, text=True, timeout=30).stdout.strip(), "")
-        check_wrappers(ah_home, ah_env, expect_blood=True)
-
-        # Repeat `dotfiles-apply --kept-commit` is a clean no-op with zero downloads.
-        hits_after_ah = state_online["hits"]
-        r_ah3 = subprocess.run(["dotfiles-apply", "--kept-commit"], env=ah_env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r_ah3.returncode, 0, r_ah3.stdout + r_ah3.stderr)
-        self.assertEqual(state_online["hits"], hits_after_ah, "repeat dotfiles-apply must not re-download")
 
     def test_package_subcommand_checks_help_and_linux_elf_compat(self):
         # Verify blood.py package enforces blood-bins-<commit12>, emits deterministic tarballs + pin rows,

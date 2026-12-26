@@ -464,19 +464,6 @@ def run_needed_scripts(named, applied, home):
     return said
 
 
-def is_blood_retry_pending(home, path):
-    """True when path is 68_blood.sh and ~/.local/state/blood/prebuilt-retry marks a pending prebuilt retry (line 2 == 'pending')."""
-    if path != os.path.join(home, "68_blood.sh"):
-        return False
-    state = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
-    try:
-        with open(os.path.join(state, "blood", "prebuilt-retry"), encoding="utf-8") as handle:
-            lines = handle.read().splitlines()
-        return len(lines) >= 2 and lines[1].strip() == "pending"
-    except OSError:
-        return False
-
-
 def apply_paths(named, entries, home, leave=(), guard=None, may_write=check_stop_file):
     """Apply the named paths that are pending, each as itself (a named directory also stands for the pending paths under it, unless --leave-pending names them), with the pending directories above them first; scripts through
     chezmoi so it records their run. Stops, applying nothing, when anything else is pending. `guard` is called with the paths about to be applied, before anything is shown or applied, and `may_write` directly before the writes. Returns the paths applied (none: all were current)."""
@@ -488,7 +475,7 @@ def apply_paths(named, entries, home, leave=(), guard=None, may_write=check_stop
         if not found:
             print("dotfiles-apply: %s is not pending (already current)" % path)
     parents = sorted({p for path in todo for p in listed if path.startswith(p + os.sep)} - set(todo), key=len)
-    others = sorted(p for p in (set(listed) - set(todo) - set(parents) - set(leave)) if not is_blood_retry_pending(home, p))
+    others = sorted(set(listed) - set(todo) - set(parents) - set(leave))
     if others:
         raise Stop("other-pending", "these are also pending, and you did not name them, so nothing was applied:\n  %s\n"
                    "Name them too, or pass --whole-commit to take everything pending." % "\n  ".join(others))
@@ -584,7 +571,7 @@ def apply(args, record, home, source, argv):
         record["outcome"] = "nothing-to-do"
         print("dotfiles-apply: " + ("no file to apply, and a script ran (see above)" if said else "nothing to do") + ": tested commit %s (%s) is in place and everything asked for is already current" % (commit[:12], run))
         return 0
-    left = [path for _, path in pending() if (path in applied or (record["whole"] and path not in leave)) and not is_blood_retry_pending(home, path)]
+    left = [path for _, path in pending() if path in applied or (record["whole"] and path not in leave)]
     if left:
         raise Stop("still-pending", "still pending after the apply:\n  %s" % "\n  ".join(left))
     record["outcome"] = "applied"
