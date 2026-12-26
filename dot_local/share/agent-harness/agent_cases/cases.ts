@@ -181,7 +181,8 @@ export function takeBuilding(lines: string, faults: Record<string, string[]>, ve
   if (!faults || typeof faults !== "object" || Array.isArray(faults)) throw Error("faults must be a JSON object");
   const known = new Set(there.map(row => row.run)), unread: string[] = [], rows = [];
   for (const line of lines.split("\n").filter(text)) {
-    const { arm, case: job, kgate_id: run, outcome, model, effort, seconds, cost_usd, parse, utc } = JSON.parse(line);
+    const { arm, case: job, kgate_id, run: t3Run, outcome, model, effort, seconds, cost_usd, steps, parse, utc } = JSON.parse(line);
+    const run = kgate_id ?? t3Run; // a job on the cluster has the first, one run through T3 the second
     if (known.has(run) || ["void", "dry-run"].includes(outcome)) continue;
     const answered = ["pass", "fail"].includes(outcome), found = faults[run];
     if (outcome === "pass" && !Array.isArray(found)) { if (!unread.includes(run)) unread.push(run); continue; }
@@ -189,7 +190,7 @@ export function takeBuilding(lines: string, faults: Record<string, string[]>, ve
     const agent = "building-" + arm;
     rows.push({ ...(text(utc) && { utc }), ...(actionId && { action_id: actionId }), run, why: "building", agent, case: job, control: false,
       key: createHash("sha256").update(JSON.stringify([agent, job, model, effort, version])).digest("hex"), model, effort, version,
-      outcome: !answered ? "no-answer" : outcome === "pass" && !found.length ? "right" : "wrong", seconds: number(seconds), cost_usd: number(cost_usd), steps: number(parse?.n_tool_calls),
+      outcome: !answered ? "no-answer" : outcome === "pass" && !found.length ? "right" : "wrong", seconds: number(seconds), cost_usd: number(cost_usd), steps: number(parse?.n_tool_calls ?? steps),
       answer: outcome === "pass" ? found.join("; ") : outcome });
   }
   return { rows, unread };
