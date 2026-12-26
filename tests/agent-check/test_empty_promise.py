@@ -669,6 +669,23 @@ print(json.dumps(prs[(repo, num)]))
         self.assertEqual(extract_named_references(link), ())
         self.assertEqual(extract_named_references(f"{link} on PROJ-105"), (NamedReference("plane", "PROJ-105"),))
 
+    def test_retry_reads_an_order_added_to_an_existing_item_after_refusal(self):
+        payload = {"session_id": "new-order", "last_assistant_message": "From now on we will reply less often."}
+        first = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
+        self.assertEqual(first.returncode, 2)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "refused")
+
+        payload.update(stop_hook_active=True, last_assistant_message="The lead has the order on PROJ-102.")
+        for comments, outcome in (
+            ([], "dodged-retry"),
+            ([{"text": "Batch routine wakes to reply less often.\nGiven to: lead"}], "followed-through"),
+        ):
+            board = {"title": "Delivery", "group": "started", "comments": comments}
+            self._write_script("plane-stub", f"#!/usr/bin/env python3\nprint({json.dumps(board)!r})\n")
+            result = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
+            self.assertEqual(result.returncode, 0 if comments else 2, result.stderr)
+            self.assertEqual(self._log_rows()[-1]["outcome"], outcome)
+
     def test_live_open_item_prs_short_bare_closed_cards_wrong_and_lookup_outage(self):
         for key in ("PROJ-104", "PROJ-105"):
             backed = self._run_cli("stop", "--rule", "empty-promise", stdin_obj={
