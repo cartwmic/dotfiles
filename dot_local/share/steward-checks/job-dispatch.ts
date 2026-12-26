@@ -184,9 +184,12 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const brief = readFileSync(path, "utf8").trim();
         if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item) || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
-        // Give the board picker this scan, even between watchdog writes.
+        // Rank the board with only accounts that can pay for this job.
+        // Otherwise a hard build can hide a runnable ordinary job.
+        const ready = available.filter(a => choose([a], kind));
+        const allowances = rows.filter(row => ready.some(a => a.key === account(row)));
         const snapshot = join(dir, "dispatch-reading.jsonl");
-        writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances: rows }) + "\n", { mode: 0o600 });
+        writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances }) + "\n", { mode: 0o600 });
         const board = await runCommandResult(picker, ["--json", "--project", item.split("-")[0]!], {
           timeout: 90000,
           env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot },
@@ -198,7 +201,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           return "Wait in Todo. " + report.summary;
         }
         const allowed = eligibleModels(roster, report.models, kind === "lead" && report.pick?.item.hard);
-        const candidates = available.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
+        const candidates = ready.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
         const pick = choose(candidates, kind);
         if (!pick) {
           log("wait", { item, kind });
@@ -239,7 +242,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           selected.model,
           ...selected.options.flatMap((o) => ["--option", o.id + "=" + o.value]),
         ];
-        const body = brief.replace(/^Seat: (?:Lead|(?:Test |Fresh )?Player)\b[^\n]*\n?/i, "");
+        const body = brief.replace(/^Seat: (?:Lead|(?:Test |Fresh )?Player)\b/i, "").trimStart();
         const text =
           "Seat: " +
           (kind === "lead" ? "Lead" : "Test Player") +

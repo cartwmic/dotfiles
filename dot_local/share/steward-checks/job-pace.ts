@@ -159,7 +159,8 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   // Before the first pair use measured weekly points per session point.
   // Google Claude: Dec 26 meter change. Gemini: sum of the paired changes
   // from the earlier allowance log. Replace each with its own live ratio.
-  const initial = a.driver !== "antigravity" ? 0 : a.scope === "Claude and GPT" ? 47.22 / 94.45 : 18 / 78.32;
+  // Without a measured conversion, budget one five-hour share of a week.
+  const initial = a.driver !== "antigravity" ? 5 / 168 : a.scope === "Claude and GPT" ? 47.22 / 94.45 : 18 / 78.32;
   const shortRoom = short ? a.sessionLeft! * (weekPoints ? weekPoints / sessionPoints : initial) : Infinity;
   function room(cost: number) {
     const recent = recentRate();

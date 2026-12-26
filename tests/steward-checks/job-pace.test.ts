@@ -157,6 +157,14 @@ it("a small unread chat does not consume the entire week", () => {
   assert.ok(a.pending > 0);
   assert.ok(choose([a], "lead"));
 });
+it("allows a small job in a fresh session before paired readings exist", () => {
+  const first = history.map(({ at, account, usedPercent, resetsAt }) => ({ at, account, usedPercent, resetsAt }));
+  for (const driver of ["codex", "claudeAgent"]) {
+    const fresh = { ...row, driver, perHour: 0, sessionResetsAt: time(5) };
+    assert.ok(choose([forecast({ ...fresh, sessionLeft: 100 }, [done], first, now)], "lead"));
+    assert.equal(choose([forecast({ ...fresh, sessionLeft: 50 }, [done], first, now)], "lead"), undefined);
+  }
+});
 it("uses the observed Google window ratio before the first paired readings", () => {
   const first = history.map(({ at, account, usedPercent, resetsAt }) => ({ at, account, usedPercent, resetsAt }));
   const google = { ...row, driver: "antigravity", scope: "Claude and GPT", sessionResetsAt: time(4) };

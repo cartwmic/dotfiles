@@ -68,6 +68,8 @@ class LeadNextCli(unittest.TestCase):
             root = Path(cls._build_dir.name) / "release"
             blood_release.stage(root)
             package = root / "blood/lead-next"
+            subprocess.run([blood_bin, "--db", str(db), "test", "lead-next", "--engine", "vm"],
+                           cwd=package.parent, check=True, timeout=180)
         r = subprocess.run(
             [blood_bin, "--db", str(db), "build", "--release", "-o", str(out)],
             cwd=package,
@@ -265,6 +267,26 @@ esac""")
             self.assertIn("lead-next "+flag+" JOB-1 BRIEF_FILE",hook.stderr)
         def start(flag="--start"):
             return self.run_cli(flag,"JOB-1",str(brief),now=at(0),extra_env=env)
+        # Positive hourly pace is insufficient while the last hard-capable
+        # account is still paying for a start. Let the ordinary item pass.
+        normal = self.plane_file.read_text()
+        hard = dict(json.loads(normal)[0], key="JOB-2", labels=["hard-build"], created_at=at(-200))
+        self.plane_file.write_text(json.dumps([hard, *json.loads(normal)]))
+        limits = (self.dir / "limits").read_text()
+        available = json.loads(limits)
+        available["accounts"][1]["limits"]["windows"][0]["usedPercent"] = 10
+        (self.dir / "limits").write_text(json.dumps(available))
+        (meters / "dispatch.json").write_text(json.dumps(dict(since=at(-120), starts=[
+            dict(key="claudeAgent", at=at(-1), cost=5, id="earlier", kind="lead", item="JOB-3")
+        ])))
+        blocked = self.run_cli("--start", "JOB-2", str(brief), now=at(0), extra_env=env)
+        self.assertIn("JOB-1", blocked.stdout)
+        self.assertFalse((self.dir / "received").exists())
+        ordinary = start()
+        self.assertIn("Started new", ordinary.stdout, ordinary.stderr)
+        (meters / "dispatch.json").unlink()
+        self.plane_file.write_text(normal)
+        (self.dir / "limits").write_text(limits)
         interrupted = self.dir / "interrupted"
         interrupted.touch()
         self.assertNotEqual(start().returncode, 0)
@@ -289,9 +311,13 @@ esac""")
         self.assertIn("Wait",start().stdout)
         # Independently replay the same readings without the new start.
         (meters/"dispatch.json").unlink()
+        original = brief.read_text()
+        brief.write_text("Seat: Fresh Player — Try the retry button and report the result here.\nBoard item: JOB-1")
         player=start("--player")
+        brief.write_text(original)
         self.assertIn("Started new",player.stdout,player.stderr)
         self.assertTrue((self.dir/"received").read_text().startswith("Seat: Test Player"))
+        self.assertIn("Try the retry button and report the result here.", (self.dir/"received").read_text())
         (meters/"dispatch.json").unlink()
         def scan(minutes=0):
             r=subprocess.run(["node","--experimental-strip-types",str(share/"steward-checks/allowance-check.ts"),"--t3",str(t3)],
@@ -326,7 +352,7 @@ esac""")
         costs = {part["key"]: part["points"] for part in reports()[-1]["parts"]}
         self.assertEqual(costs, {"codex": 2, "claudeAgent": 5})
         outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
-        self.assertEqual(outcomes.count("started"),3)
+        self.assertEqual(outcomes.count("started"),4)
         self.assertEqual(outcomes.count("refused"),1)
 
     def test_end_to_end_ranking_owner_waits_tail_read_and_action_log_privacy(self) -> None:
