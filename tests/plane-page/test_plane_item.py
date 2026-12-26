@@ -360,6 +360,21 @@ class PlaneItemTests(unittest.TestCase):
         self.assertNotIn("risks", self.log.read_text())
         self.assertEqual((self.asked()["owner_words"], self.asked()["finish_line"]), ("Compare both and explain the risks", "Finished when: Options compared"))
 
+    def test_a_hold_that_an_honest_try_does_not_clear_saves_the_task_with_the_open_part_named(self):
+        ask = ("--said", "off-t3: meeting", "--words", "Compare both and explain the risks")
+        held = self.reader("explain the risks")
+        for _ in range(2):
+            self.assertEqual((self.new(*ask, **held).returncode, len(self.state["items"])), (1, 5), "the same text again is no try")
+        r = self.new(*ask, finish="Options compared with their dangers", **held)
+        self.assertEqual((r.returncode, r.stdout), (0, "WORK-6 added\n"))
+        self.assertIn("explain the risks", r.stderr)
+        self.assertIn("<p>No place yet: explain the risks</p>", self.state["items"][-1]["description_html"])
+        self.assertEqual((self.rows()[-1]["comparison"], self.rows()[-1]["outcome"]), ("saved with open parts", "added"))
+        self.assertNotIn("risks", self.log.read_text())
+        self.assertEqual(self.new("--said", "off-t3: meeting", "--words", "Another ask", finish="Else", **held).returncode, 1, "other words start anew")
+        self.run_script("comment", "WORK-6", "--text", 'Michael said "explain the risks" again', **self.reader())
+        self.assertEqual(self.asked()["places"], "No place yet: explain the risks (named on the item as open)")
+
     def test_a_part_that_stands_elsewhere_is_checked_and_stays_readable_in_the_task(self):
         self.store(("user", "Why do tests sleep? Ban it. Also paint the shed and book a train."), ("agent", "They sleep because 246 old waits were **allowed** to stay."))
         told = ("--elsewhere", "why they sleep => answered: 246 old waits were allowed to stay", "--elsewhere", "the shed => WORK-2", "--elsewhere", "the train => left out: he took it back")

@@ -19,7 +19,7 @@ does it. `--parent` is the goal it belongs to, an item of the same project. It p
 
 Omit --words for a whole linked request. For one part of a message supply that exact excerpt. Outside T3 supply the original words.
 Every part of the owner's words needs a place, or nothing is saved (exit 1) and stderr names the parts without one, which Opus finds. A place is the finish line, or `--elsewhere "PART => PLACE"` (repeatable), where PLACE is
-another item (`WORK-12`), `answered: WORDS` (at least four words in a row of a reply the owner got in that chat after asking) or `left out: REASON`. The places are checked and stay readable in the item. `comment` refuses a `Said:` pointer, which goes with `add PROJECT-SEQ`,
+another item (`WORK-12`), `answered: WORDS` (at least four words in a row of a reply the owner got in that chat after asking) or `left out: REASON`. The places are checked and stay readable in the item. A hold keeps no task off the board: when the finish line or the places were changed after a refusal and a part still has none, the item is saved with a line `No place yet: PART`. `comment` refuses a `Said:` pointer, which goes with `add PROJECT-SEQ`,
 and a quote of the owner while a part of it has no place in the item. When Opus cannot be reached the item or comment is saved, and stderr says that it was not checked.
 The log records comparison status, count, reader time and cost. Disable with touch ~/.config/agent-harness/plane-compare.off.
 
@@ -49,6 +49,7 @@ Exit 0 done (`exists`: the item is there), 1 Plane or the key could not be had o
 3 (`show` only) no such project or item. The log never holds comment text, titles or the key: the command, the item, the state asked for and the outcome.
 """
 import argparse
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 import html
 import http.client
@@ -428,6 +429,9 @@ QUOTED = re.compile(r'\b(?:Michael|[Hh]e|[Hh]is)\b[^"\u201c\n]{0,160}["\u201c][^
 SEGMENT = re.compile(r" \[on: (.*?)\] (.*?)(?= \[on: |\Z)", re.S)
 
 
+OPEN_PART = "No place yet: "
+
+
 def words_check():
     folder = str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients")
     if folder not in sys.path:
@@ -523,6 +527,11 @@ def unplaced(words, answering, finish_line, elsewhere):
     return [check.flat(part) for part in missing], {"comparison": "missing" if missing else "covered", "missing_count": len(missing), "model": model, "cost_usd": cost, "reader_s": seconds}
 
 
+def tried_before(item, tried):
+    """Whether an earlier `add` of these words to this board or item was held, and the writer has changed the finish line or the places since."""
+    return any(row.get("item") == item and row.get("comparison") == "missing" and row.get("words_sha256") == tried["words_sha256"] and row.get("promise_sha256") != tried["promise_sha256"] for row in json_lines(log_path()))
+
+
 def finish_line(item):
     """The item's text from its first "Finished when" on, or all of it when it has none."""
     text = plain_text(item.get("description_html"))
@@ -554,10 +563,14 @@ def add(plane, args, extra):
     words, answering, source = owner_words(args)
     also = ("Finished when%s: %s" % (", also" if old else "", args.finished_when)) if args.finished_when else ""
     missing, record = unplaced(words, answering, "\n".join(filter(None, [finish_line(item) if old else "", also])), elsewhere)
-    extra.update(record, source=source, elsewhere=len(elsewhere))
-    if missing:
+    tried = {name: hashlib.sha256(text.encode()).hexdigest() for name, text in (("words_sha256", words), ("promise_sha256", "\n".join([also, *elsewhere])))}
+    extra.update(record, source=source, elsewhere=len(elsewhere), **tried)
+    if missing and tried_before(args.item, tried):
+        extra["comparison"] = "saved with open parts"
+        print("plane-item: saved, and these parts stand on the item as open:\n- " + "\n- ".join(missing), file=sys.stderr)
+    elif missing:
         raise Failure('nothing was saved: these parts of the owner\'s words have no place yet. Put each into --finished-when, or say where it stands with --elsewhere "PART => PLACE" (--help names the places):\n- ' + "\n- ".join(missing), "parts without a place")
-    text = "\n\n".join(filter(None, [args.words, "Said: " + args.said, also, "\n".join("Elsewhere: " + line for line in elsewhere), "Who does it: " + args.who if args.who else ""]))
+    text = "\n\n".join(filter(None, [args.words, "Said: " + args.said, also, "\n".join("Elsewhere: " + line for line in elsewhere), "\n".join(OPEN_PART + part for part in missing), "Who does it: " + args.who if args.who else ""]))
     if old:
         plane.set_text(project_id, item["id"], (item.get("description_html") or "") + comment_to_html(text))
         return args.item.upper()
@@ -645,7 +658,7 @@ def comment(plane, item_ref, text, extra):
         raise Usage("the owner's words go into the item, not into a comment: plane-item add %s --said REF [--words WORDS] [--finished-when WHAT THE ITEM NOW ALSO DELIVERS]" % item_ref)
     project_id, item = plane.lookup(item_ref)
     if QUOTED.search(text):
-        missing, record = unplaced("Only what the owner himself is quoted as saying in this note counts: " + text, "", finish_line(item), [])
+        missing, record = unplaced("Only what the owner himself is quoted as saying in this note counts: " + text, "", finish_line(item), [line + " (named on the item as open)" for line in finish_line(item).splitlines() if line.startswith(OPEN_PART)])
         extra.update(record)
         if missing:
             raise Failure("the comment was not saved: it quotes the owner, and these parts have no place in %s yet. Put their words and the wider finish line into the item first (plane-item add %s --help), then comment:\n- %s" % (
@@ -664,8 +677,12 @@ def read_text(args):
     return sys.stdin.read() if args.text == "-" else args.text
 
 
+def log_path():
+    return Path(os.environ.get("PLANE_ITEM_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/plane-item.jsonl")
+
+
 def log(args, started, outcome, error, extra=None):
-    path = Path(os.environ.get("PLANE_ITEM_LOG") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-harness/plane-item.jsonl")
+    path = log_path()
     record = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "action_id": uuid.uuid4().hex[:12], "script": "plane-item", "command": args.command, "item": args.item,
               "state": getattr(args, "state", None), "outcome": outcome, "duration_ms": round((time.monotonic() - started) * 1000), "error": error}
     if args.command == "list":
