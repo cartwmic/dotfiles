@@ -211,8 +211,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
             TurnToolEvent("tool", "Edit", path="/tmp/wt-fix/agent_check/adapters/cli.py", detail="enforce empty promise check", in_repo=True),
         ]
         found = extract_turn_creations(events)
-        self.assertEqual([c.kind for c in found], ["command", "command", "command", "command", "lead-launch", "code-edit"])
-        self.assertIn("Quiet routine wakes every 10 minutes", found[0].description)
+        self.assertEqual([c.kind for c in found], ["card-candidate", "command", "command", "command", "lead-launch", "code-edit"])
         self.assertIn("Card open: run 11111111", found[0].description)
         self.assertIn("enforce empty promise check", found[5].description)
         self.assertTrue(is_note_path("notes/draft.md"))
@@ -636,7 +635,7 @@ print(json.dumps(prs[(repo, num)]))
         t3_store.add(home, "orchestration_v2_projection_provider_threads", provider_thread_id="p", driver="codex",
                      payload_json=json.dumps({"nativeThreadRef": {"nativeId": "native"}}))
         for run, status in (("past", "completed"), ("now", "running")):
-            t3_store.add(home, "orchestration_v2_projection_runs", run_id=run, thread_id="t", provider_thread_id="p", status=status)
+            t3_store.add(home, "orchestration_v2_projection_runs", run_id=run, thread_id="t", provider_thread_id="p", status=status, requested_at="2026-12-26T12:00:00Z")
         for n, (run, command, code) in enumerate((
             ("past", "git commit -m old", 0), ("now", "git commit -m failed", 1), ("now", "plane-item add new", 0),
         )):
@@ -664,18 +663,32 @@ print(json.dumps(prs[(repo, num)]))
             self.assertEqual(result.returncode, expected, result.stderr)
             self.assertEqual(self._log_rows()[-1]["outcome"], "refused" if expected else "counted")
 
-    def test_pi_checks_card_outcome_before_shortening_output(self):
-        tools = [
-            {"name": "bash", "input": {"command": "decision-open --question 'never opened'"},
-             "output": "x" * 500 + "The decision inbox is off"},
-            {"name": "bash", "input": {"command": "change intent request.json --ask"},
-             "output": "x" * 500 + "\nCard: 11111111222222223333333344444444"},
-        ]
-        adapter = LiveTurnEvidenceAdapter(t3_db=self.t3_db, completed_tools=tools)
-        adapter.harness = "pi"
-        creations = adapter.read_turn_creations(None)
-        self.assertEqual(len(creations), 1)
-        self.assertIn("Batch routine wakes", creations[0].description)
+    def test_only_waiting_cards_started_in_this_turn_count_without_a_citation(self):
+        home = self.root / "cards"
+        t3_store.add(home, "orchestration_v2_projection_provider_threads", provider_thread_id="p", driver="pi", payload_json="{}")
+        t3_store.add(home, "orchestration_v2_projection_runs", run_id="now", thread_id="t", provider_thread_id="p",
+                     status="running", requested_at="2026-12-26T12:00:00Z")
+        t3_store.add(home, "orchestration_v2_projection_turn_items", run_id="now", type="command_execution",
+                     status="completed", ordinal=1, payload_json="{}")
+        tools = []
+        for n, (hour, status) in enumerate(((11, "waiting"), (12, "completed"), (12, "waiting")), 1):
+            rid = str(n) * 32
+            t3_store.add(home, "workflow_runs", run_id=rid, workflow="decision", status=status,
+                         input_json=json.dumps({"decision": f"Decision {n}"}), started_at=f"2026-12-26T{hour}:01:00Z")
+            tools.append({"name": "bash", "input": {"command": "change intent request.json --ask"},
+                          "output": "x" * 500 + "\nCard: " + rid})
+        tools.append({"name": "bash", "input": {"command": "decision-open < old.json"}, "output": "Card open: run 11111111."})
+        tools.append({"name": "bash", "input": {"command": "decision-open < failed.json"},
+                      "output": "x" * 500 + "The decision inbox is off"})
+        for session in (None, "t"):
+            adapter = LiveTurnEvidenceAdapter(session=session, t3_db=home / "userdata/statev2.sqlite", completed_tools=tools)
+            adapter.harness = "pi"
+            creations = adapter.read_turn_creations(None)
+            self.assertEqual(len(creations), int(session is not None))
+            if session:
+                self.assertIn("Decision 3", creations[0].description)
+            cited = adapter.lookup_open_references([NamedReference("card", "11111111")])
+            self.assertEqual(cited.open_refs[0].title, "Decision 1")
 
     def test_pi_successful_tool_result_supplies_the_missing_edit_on_retry(self):
         env = {"AGENT_CHECK_HARNESS": "pi"}
@@ -923,11 +936,9 @@ print(json.dumps(prs[(repo, num)]))
             encoding="utf-8",
         )
         agy_creations = ev.read_turn_creations(str(agy_log))
-        self.assertEqual([c.kind for c in agy_creations], ["command", "command", "code-edit"])
-        self.assertIn("Batch routine wakes every 10 minutes", agy_creations[0].description)
-        self.assertIn("Second card decision text", agy_creations[0].description)
-        self.assertIn("Async finished", agy_creations[1].description)
-        self.assertIn("enable check", agy_creations[2].description)
+        self.assertEqual([c.kind for c in agy_creations], ["command", "code-edit"])
+        self.assertIn("Async finished", agy_creations[0].description)
+        self.assertIn("enable check", agy_creations[1].description)
 
         expired = CodexPromiseJudgeAdapter(codex_bin=str(self.codex_stub), deadline_at=10.0, clock=lambda: 10.0)
         try:
