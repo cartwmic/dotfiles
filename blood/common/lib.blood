@@ -79,7 +79,7 @@ pub fn encode_jsonl_ascii<T: std.Json>(val: T) -> str {
 }
 
 pub fn jsonl_bytes(line: str) -> Vec<u8> {
-    let text = try { std.text.strip_suffix(line, "\r")? } catch { _ => line.clone() }
+    let text = std.text.strip_suffix(line, "\r") ?? line.clone()
     std.bytes.of_str(text)
 }
 

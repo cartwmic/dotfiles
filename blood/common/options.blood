@@ -1,5 +1,6 @@
 namespace common
 
+@derive(Copy)
 pub enum ValueMode {
     Text,
     UnsignedText,
@@ -31,9 +32,24 @@ pub fn take_opt(args: [str], mut i: u64, flag: str, mode: ValueMode) -> OptRes {
         let v = std.text.strip_prefix(a, "${flag}=")?
         i += 1
         OptRes.Val(v)
-    } catch { _ => OptRes.NoMatch }
+    } catch { std.NotFound => OptRes.NoMatch }
 }
 
 pub fn write_help(text: str) -> bool needs { std.sys.Stdio } {
-    try { std.sys.Stdio.write_out(text)?; true } catch { _ => false }
+    try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn long_option(word: str, flags: [str]) -> Option<str> {
+    let name = std.text.splitn(word, "=", 2)[0]
+    if name.len() <= 2 || !name.starts_with("--") { return .None }
+    let found: Option<str> = .None
+    let ambiguous = false
+    for flag in flags {
+        if name == flag { return .Some(flag.clone()) }
+        if flag.starts_with(name) {
+            ambiguous = found.is_some()
+            found = .Some(flag.clone())
+        }
+    }
+    if ambiguous { .None } else { found }
 }

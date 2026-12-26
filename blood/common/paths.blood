@@ -35,12 +35,12 @@ pub fn normalize_py_path(raw: str) -> str {
         if idx > 0u64 { out.push_byte(47u8) }
         out.push_str(parts[idx])
     }
-    try { out.to_str()? } catch { _ => raw.clone() }
+    out.to_str() ?? raw.clone()
 }
 
 pub fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
     try {
         let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
         st.kind == std.sys.FileKind.File
-    } catch { _ => false }
+    } catch { std.sys.IoError { .. } => false }
 }

@@ -125,7 +125,7 @@ pub fn utc_time(text: str) -> str fails { BadTime } {
 
 pub fn parse_since_with_python(input: str) -> Option<str> needs { std.sys.Process } {
     let args: Vec<str> = ["-I", "-c", "import datetime,sys;d=datetime.datetime.fromisoformat(sys.argv[1]);print((d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)).astimezone(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S'))", input.clone()]
-    let out = try { run_command("python3", args.view_of(), 5_000_000_000)? } catch { _ => return .None }
+    let out = run_command("python3", args.view_of(), 5_000_000_000) ?? return .None
     if out.timed_out { return .None }
     match out.status {
         .Code { code } if code == 0 => {

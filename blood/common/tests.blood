@@ -71,6 +71,14 @@ test "JSON lines keep object boundaries and strip CRLF" {
 
 test "a non-object record cannot become an empty object" {
     let bytes = jsonl_bytes("[]")
-    let refused = try { let _ = jsonl_object(bytes.view_of())?; false } catch { _ => true }
+    let refused = try { let _ = jsonl_object(bytes.view_of())?; false } catch { std.Malformed { .. } => true, _ => ? }
     assert refused
+}
+
+test "a full long option wins over prefixes and ambiguous abbreviations fail" {
+    let flags: Vec<str> = ["--after", "--as", "--as-found"]
+    assert long_option("--a", flags.view_of()).is_none()
+    assert long_option("--as=one", flags.view_of()) == .Some("--as")
+    assert long_option("--af=two", flags.view_of()) == .Some("--after")
+    assert long_option("--", flags.view_of()).is_none()
 }
