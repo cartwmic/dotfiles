@@ -53,29 +53,10 @@ priv fn c_err_str(buf: [u8]) -> str {
     try { std.text.from_utf8_slice(buf[0u64..end])? } catch { _ => "sqlite error" }
 }
 
-priv fn state_dir() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("XDG_STATE_HOME") is .Some(v) && !v.is_empty() { return v }
-    "${std.sys.Env.var("HOME") ?? ""}/.local/state"
-}
-
 priv fn log_run(row: LogRow) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let dir = "${state_dir()}/decision-measures"
-    let path = "${dir}/log.jsonl"
-    let line = "${std.json.encode(row)}\n"
-    let ok = try {
-        std.sys.Fs.make_dir_all(dir)?
-        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
-        let wrote = try {
-            std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
-            true
-        } catch { _ => false }
-        let closed = try {
-            std.sys.Fs.close(move fd)?
-            true
-        } catch { _ => false }
-        wrote && closed
-    } catch { _ => false }
-    if !ok { std.sys.Stdio.eprintln("decision-measures: could not write ${path}") }
+    if !common.append_state_jsonl("decision-measures", "log.jsonl", "${std.json.encode(row)}\n") {
+        std.sys.Stdio.eprintln("decision-measures: could not write ${common.state_dir()}/decision-measures/log.jsonl")
+    }
 }
 
 priv fn log_failed(
@@ -248,62 +229,16 @@ priv fn query_day_counts(db_path: str, thread: str) -> Vec<DayCount> needs { Sql
 
 priv const HELP_TEXT: str = "usage: decision-measures [-h] [--log LOG] [--db DB] [--main-thread MAIN_THREAD]\n                         [--first FIRST] [--since SINCE]\n\ndecision-measures: the numbers that say whether the decision inbox (dot_t3/workflows/decision.ts, AGENT-146) works. It only reads, and appends each result to its own log.\n\n    python3 scripts/decision-measures.py [--log workflows.jsonl] [--db statev2.sqlite] [--main-thread ID] [--first 20] [--since 2026-12-22]\n\nM1  wait per decision: stage `decision` rows `answered` (waitMs, per key).\nM2  share of answers that are `other` (a listed `other`, not a bad choice): the most in any 20 answers in a row (all of them when fewer than 20). Above 8: the cards are the wrong shape.\nM3  answers by `answeredBy` (the TITLE of the signalling thread, stamped by T3: the page user's name versus the chat thread's title; the first real card must show that the two doors read differently, DESIGN.md section 8). 0 page answers of the first 20: drop the page from the instructions.\nM6  bad answers that got past T3: `answered` rows with choiceValid:false or reasonMissing:true. 0 is expected by design: T3 refuses a choice that is not on the card and a choice that needs a reason with none\n    at signal time (exit 1, nothing reaches the workflow; proved on T3 0.1.16), so the workflow's own checks only see an answer that got past that.\n    What was probed: a bad choice, a missing required reason, a non-JSON value. That T3 refuses a bare string, null or array answer is an ASSUMPTION, not probed. A quiet M6 is therefore not a sign that the main-inbox skill is followed\n    (a refused signal leaves no row); there is no change-course number for it, and any non-zero count means T3's check changed: look at that row.\nM7  cards the owner merely dismissed: `answered` rows with the choice `dismissed`. A card that expired or that an agent withdrew is not one. Above 1 in 5 of the answered cards: change course.\nM8  lost answers: a failed reply (`reply-undelivered`, `reply-unconfirmed`) or a failed forward to a gate (`card-answer-forward-failed`) more than an hour old, whose thread is in T3's record without the answer. One is enough to change course.\n    A `reply-undelivered` whose warning also failed for the Coordinator and for Main (`told` names nobody who may have it) is lost after an hour even with no thread to look in.\n    An answer that arrived late or that someone passed on is in the record, so it is not lost. A failed row of a run with no `answered` row was a notice, not an answer, and is not counted.\n    m8_check: a failure nobody can judge from here: under an hour old, or somebody was told and there is no thread to look in, the thread is on another machine, or there is no T3 database. Look at each one; they do not change course.\nM9  cards whose message T3 did not confirm in the Coordinator's thread: `opened` rows with postedIn `main` (it went there instead) or `nowhere`.\nM4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.\nM5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; Michael's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.\nM4 and M5 come from T3's own database (the CLI has no timestamps). If T3 changes that table, this prints \"schema changed\" and exits 1.\nA restart in the middle of a step writes that step's row again, so `opened`, `answered`, `withdrawn` and `timeout` count once per run, and a failure once per run and thread (its last row).\nEvery run appends one JSON line to $$XDG_STATE_HOME/decision-measures/log.jsonl (default ~/.local/state): the UTC time, `action_id`, `first` (answer window), `outcome` (ok, change-course, failed, or usage-error), since, counts on success (answered, M7, M8), `operation`, `path` (when a file failed), and `error` on failure, and duration_ms.\n\noptions:\n  -h, --help            show this help message and exit\n  --log LOG\n  --db DB\n  --main-thread MAIN_THREAD\n  --first FIRST\n  --since SINCE         only log rows from this UTC time on (YYYY-MM-DD or\n                        YYYYMMDD, optional T/t/space + time, optional Z or\n                        +-HH[:MM])\n"
 
-priv fn is_flag_like(s: str) -> bool {
-    s.len() > 1u64 && std.text.starts_with(s, "-")
-}
-
-priv fn parse_opt_arg(args: [str], mut i: u64, flag: str, allow_neg: bool) -> Option<str> {
-    let a = args[i]
-    if a == flag && i + 1u64 < args.len() {
-        let next = args[i + 1u64]
-        if allow_neg || !is_flag_like(next) {
-            i = i + 2u64
-            return .Some(next.clone())
-        }
-    }
-    try {
-        let v = std.text.strip_prefix(a, "${flag}=")?
-        i = i + 1u64
-        .Some(v)
-    } catch { _ => .None }
-}
-
-priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
-        st.kind == std.sys.FileKind.File
-    } catch { _ => false }
-}
-
-priv fn parse_since_with_python(input: str) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("python3")
-    std.sys.arg(mut cmd, "-I")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "import datetime,sys;d=datetime.datetime.fromisoformat(sys.argv[1]);print((d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)).astimezone(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S'))")
-    std.sys.arg(mut cmd, input)
-    std.sys.timeout(mut cmd, 5_000_000_000)
-    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return .None }
-    if out.timed_out { return .None }
-    match out.status {
-        .Code { code } if code == 0 => {
-            let trimmed = out.stdout.trim()
-            if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
-        }
-        _ => .None,
-    }
-}
-
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let timer = std.time.Timer.start()
     let now_ns = std.sys.Clock.wall().ns
     let now_s = now_ns / 1_000_000_000
-    let utc_z = "${format_utc_secs(now_s)}Z"
-    let hour_ago = format_utc_secs(now_s - 3600)
-    let (pid, nonce) = std.sys.Fs.temp_seed("decision-measures")
-    let action_id = "${now_ns}-${pid}-${nonce}"
+    let utc_z = "${common.format_utc_secs(now_s)}Z"
+    let hour_ago = common.format_utc_secs(now_s - 3600)
+    let action_id = common.action_id("decision-measures", now_ns)
 
     let home = std.sys.Env.var("HOME") ?? ""
-    let log_path = "${state_dir()}/agent-ops/workflows.jsonl"
+    let log_path = "${common.state_dir()}/agent-ops/workflows.jsonl"
     let db_path = "${home}/.t3/userdata/statev2.sqlite"
     let main_thread = MAIN_THREAD
     let first = 20i64
@@ -312,13 +247,13 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     let args = std.os.args()
     let i = 0u64
     while i < args.len() {
-        if parse_opt_arg(args.view_of(), mut i, "--log", false) is .Some(v) {
+        if common.take_opt(args.view_of(), mut i, "--log", .Text) is .Val(v) {
             log_path = v
-        } else if parse_opt_arg(args.view_of(), mut i, "--db", false) is .Some(v) {
+        } else if common.take_opt(args.view_of(), mut i, "--db", .Text) is .Val(v) {
             db_path = v
-        } else if parse_opt_arg(args.view_of(), mut i, "--main-thread", false) is .Some(v) {
+        } else if common.take_opt(args.view_of(), mut i, "--main-thread", .Text) is .Val(v) {
             main_thread = v
-        } else if parse_opt_arg(args.view_of(), mut i, "--first", true) is .Some(v) {
+        } else if common.take_opt(args.view_of(), mut i, "--first", .Number) is .Val(v) {
             let parsed = try { std.num.parse_i64(v)? } catch {
                 _ => {
                     let msg = "decision-measures: invalid --first: ${v}"
@@ -328,10 +263,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
                 }
             }
             first = parsed
-        } else if parse_opt_arg(args.view_of(), mut i, "--since", false) is .Some(v) {
-            let norm = try { utc_time(v)? } catch {
-                BadTime { input } => {
-                    if parse_since_with_python(input) is .Some(py_norm) {
+        } else if common.take_opt(args.view_of(), mut i, "--since", .Text) is .Val(v) {
+            let norm = try { common.utc_time(v)? } catch {
+                common.BadTime { input } => {
+                    if common.parse_since_with_python(input) is .Some(py_norm) {
                         py_norm
                     } else {
                         let msg = "decision-measures: not a date or time: '${input}' (use 2026-12-22 or 2026-12-22T10:00Z)"
@@ -343,11 +278,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             }
             since_opt = .Some(norm)
         } else if args[i] == "-h" || args[i] == "--help" {
-            let ok = try {
-                std.sys.Stdio.write_out(HELP_TEXT)?
-                true
-            } catch { _ => false }
-            if !ok {
+            if !common.write_help(HELP_TEXT) {
                 let msg = "decision-measures: failed to write help to stdout"
                 std.sys.Stdio.eprintln(msg)
                 log_failed(timer, action_id, utc_z, "failed", .None, .None, "write_stdout", .None, msg)
@@ -362,11 +293,11 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
     }
 
-    log_path = normalize_py_path(log_path)
-    db_path = normalize_py_path(db_path)
+    log_path = common.normalize_py_path(log_path)
+    db_path = common.normalize_py_path(db_path)
     let since_str = match since_opt { .Some(s) => s.clone(), .None => "" }
 
-    let log_is_file = is_regular_file(log_path)
+    let log_is_file = common.is_regular_file(log_path)
     let log_text = if log_is_file {
         try { std.sys.Fs.read_text(log_path)? } catch {
             _ => {
@@ -380,7 +311,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         ""
     }
     let rows = parse_decision_rows(log_text, since_str)
-    let has_db = is_regular_file(db_path)
+    let has_db = common.is_regular_file(db_path)
 
     provide { dm.SqlShim } {
         let found = if has_db {

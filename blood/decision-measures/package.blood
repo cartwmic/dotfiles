@@ -4,6 +4,7 @@ Package {
     version: "0.1.0"
     src: "."
     entry: "dm.main"
+    deps: [Dep { name: "common", source: .Path { path: "../common" }, caps: [.Env, .Fs, .Process, .Stdio] }]
     ffi: Ffi {
         symbols: ["dm_sqlite_*", "dm_buf_take"]
         common: Link {

@@ -265,6 +265,29 @@ class DesignMatrixPythonParity(unittest.TestCase):
             finally:
                 os.chdir(old_cwd)
 
+    def test_record_identifies_inputs_and_failed_operation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src, missing = root / "matrix.md", root / "missing.md"
+            src.write_text(ORIG_TESTS.build([("FR1", "DP1")], ["DP1"]), encoding="utf-8")
+            for extra, code in (
+                (["--as-found", missing], 1),
+                (["--out", root], 2),
+                ([], 0),
+            ):
+                result = subprocess.run(
+                    [_BINARY, src, *extra], env={**os.environ, "XDG_STATE_HOME": td},
+                    capture_output=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+            log = root / "designing-the-smallest-version/log.jsonl"
+            rows = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(len({row["action_id"] for row in rows}), 3)
+            self.assertEqual([row["inputs"] for row in rows], [[str(src)]] * 3)
+            self.assertEqual([(r["operation"], r.get("path")) for r in rows], [
+                ("read", str(missing)), ("write", td), ("write_stdout", None),
+            ])
+
     def test_failed_stdout_write_exits_non_zero_and_logs_failed(self):
         assert _BINARY is not None
         devfull = Path("/dev/full")

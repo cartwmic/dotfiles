@@ -33,3 +33,44 @@ test "encode_pretty_ascii formats indented JSON matching Python ensure_ascii" {
     let s = PrettySample { empty: [], items: ["a", "b\"c"], uni: "café" }
     assert encode_pretty_ascii(s) == "{\n  \"empty\": [],\n  \"items\": [\n    \"a\",\n    \"b\\\"c\"\n  ],\n  \"uni\": \"caf\\u00e9\"\n}"
 }
+
+test "take_opt consumes only the matching flag and value" {
+    let args: Vec<str> = ["--label=", "--label=-a", "--first", "-1", "--out", "--json"]
+    let i = 0u64
+    assert take_opt(args.view_of(), mut i, "--lab", .Text) is .NoMatch
+    assert i == 0
+    let .Val(empty) = take_opt(args.view_of(), mut i, "--label", .Text) else { assert false; return }
+    assert empty.is_empty()
+    let .Val(label) = take_opt(args.view_of(), mut i, "--label", .Text) else { assert false; return }
+    assert label == "-a"
+    let .Val(n) = take_opt(args.view_of(), mut i, "--first", .Number) else { assert false; return }
+    assert n == "-1"
+    assert take_opt(args.view_of(), mut i, "--out", .Text) is .Missing
+    assert i == 4
+}
+
+test "take_opt distinguishes a lone dash from a missing value" {
+    let args: Vec<str> = ["--log", "-", "--db"]
+    let i = 0u64
+    assert take_opt(args.view_of(), mut i, "--log", .UnsignedText) is .Missing
+    assert take_opt(args.view_of(), mut i, "--log", .Text) is .Val(_)
+    assert take_opt(args.view_of(), mut i, "--db", .Text) is .Missing
+    assert i == 2
+}
+
+test "JSON lines keep object boundaries and strip CRLF" {
+    let rows: Vec<str> = []
+    for line in "{\"key\":\"a\"}\r\n\n{\"key\":\"b\"}".lines() {
+        let bytes = jsonl_bytes(line)
+        if bytes.is_empty() { continue }
+        let cursor = jsonl_object(bytes.view_of())?
+        rows.push(cursor.field("key")?.as_str()?)
+    }
+    assert rows.len() == 2 && rows[0] == "a" && rows[1] == "b"
+}
+
+test "a non-object record cannot become an empty object" {
+    let bytes = jsonl_bytes("[]")
+    let refused = try { let _ = jsonl_object(bytes.view_of())?; false } catch { _ => true }
+    assert refused
+}

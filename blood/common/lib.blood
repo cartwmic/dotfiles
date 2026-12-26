@@ -77,3 +77,16 @@ pub fn encode_jsonl_ascii<T: std.Json>(val: T) -> str {
         out.to_str()?
     } catch { _ => raw }
 }
+
+pub fn jsonl_bytes(line: str) -> Vec<u8> {
+    let text = try { std.text.strip_suffix(line, "\r")? } catch { _ => line.clone() }
+    std.bytes.of_str(text)
+}
+
+pub fn jsonl_object(bytes: [u8]) -> std.json.Cursor fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(bytes)
+    match root.kind()? {
+        .Object => root
+        _ => fail std.Malformed { at: 0 }
+    }
+}
