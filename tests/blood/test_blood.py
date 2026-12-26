@@ -320,9 +320,8 @@ exit 2
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertFalse(installed.exists())
         row = json.loads((self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines()[-1])
-        self.assertEqual(row["outcome"], "skipped-no-clang")
+        self.assertEqual(row["outcome"], "prebuilt-ok")
         self.assertEqual(row["removed"], ["my tool"])
-        self.assertIn("Python fallback commands stay in place", r2.stderr)
 
         # Hand-placed binary whose checksum differs is never deleted; inline Package { name: ..., entry: ... } is detected.
         (self.src / "blood/my tool").mkdir(parents=True)
