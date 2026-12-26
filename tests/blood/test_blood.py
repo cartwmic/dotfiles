@@ -127,10 +127,14 @@ class PinAndChangedTests(unittest.TestCase):
             "dot_local/bin/executable_blood-exec",
             "dot_local/bin/executable_decision-measures",
             "dot_local/bin/executable_design-matrix",
-            "dot_local/share/blood/expected.txt.tmpl",
+            "tests/designing-the-smallest-version/test_rust_edges.py",
+            "dot_local/share/agent-harness/canonical/skills/deriving-readable-docs/scripts/surfaces.py",
+            "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/rust_imports.py",
+            "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/test_repo_facts.py",
+            "dot_local/share/blood/expected.txt",
             ".github/workflows/blood-release.yml",
             "scripts/blood_release.py",
-            "scripts/blood-release/blood/repo-facts/main.blood",
+            "scripts/blood-release/repo-facts",
         ):
             with self.subTest(path=path):
                 self.assertTrue(BLOOD_CHANGED.paths_touch_blood([path]))
@@ -139,6 +143,7 @@ class PinAndChangedTests(unittest.TestCase):
             "+decision-measures blood-bins-abc linux-amd64 cartwmic/dotfiles ...\n",
             "+design-matrix blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
             "+lead-next blood-bins-abc darwin-arm64 cartwmic/dotfiles ...\n",
+            "+repo-facts blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
         ):
             self.assertTrue(BLOOD_CHANGED.paths_touch_blood(["scripts/ci-tool-pins.txt"], pin_line), pin_line)
         # Real git repo rename out of tests/blood/smoke must still report true (--no-renames).
@@ -545,6 +550,36 @@ printf "LN=%s\\n" "$ln_out"
         self.assertFalse(dm_stamp.exists())
         self.assertTrue(ln_bin.is_file())
 
+    def test_only_changed_packages_and_dependents_need_new_binaries(self):
+        spec = importlib.util.spec_from_file_location("blood_cli", BLOOD_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        tree = self.tmp / "workspace"
+        for name in ("common", "components", "sqlite", "decision-measures", "design-matrix", "repo-facts", "lead-next"):
+            shutil.copytree(ROOT / "blood" / name, tree / "blood" / name, ignore=shutil.ignore_patterns(".blood"))
+        for name in ("workspace.blood", "package.lock"):
+            shutil.copyfile(ROOT / "blood" / name, tree / "blood" / name)
+        before = mod.expected_source_hashes(tree)
+        lock = tree / "blood/package.lock"
+        original_lock = lock.read_text()
+        lock.write_text(original_lock.replace("pkg/graph", "pkg/graph-v2"))
+        updated = mod.expected_source_hashes(tree)
+        self.assertEqual({k for k in before if before[k] != updated[k]}, {"repo-facts", "design-matrix"})
+        lock.write_text(original_lock)
+        for path, changed in (
+            ("workspace.blood", set()),
+            ("sqlite/shim.c", {"decision-measures"}),
+            ("common/process.blood", {"decision-measures", "design-matrix", "repo-facts"}),
+            ("lead-next/package.blood", {"lead-next"}),
+        ):
+            with self.subTest(path=path):
+                file = tree / "blood" / path
+                original = file.read_bytes()
+                file.write_bytes(original + b"\n")
+                after = mod.expected_source_hashes(tree)
+                file.write_bytes(original)
+                self.assertEqual({k for k in before if before[k] != after[k]}, changed)
+
     def test_prebuilt_delivery_ok_stale_failed_unsupported_retry_and_rollback(self):
         # End-to-end zero-mock prebuilt delivery via real scripts/ci-install-tool.sh and a local HTTP server.
         import http.server
@@ -764,14 +799,13 @@ printf "LN=%s\\n" "$ln_out"
         if not plat:
             self.skipTest("unsupported test platform")
 
-        # Build a minimal git-backed chezmoi source tree containing the real 68_blood.sh hook, expected.txt.tmpl,
+        # Build a minimal git-backed chezmoi source tree containing the real 68_blood.sh hook, expected.txt,
         # blood-exec, both wrappers, blood.py, ci-install-tool.sh, an unrelated managed file, and two wrapped Blood packages.
         cm_src = self.tmp / "pod-src"
         (cm_src / "scripts").mkdir(parents=True)
         (cm_src / "dot_local/bin").mkdir(parents=True)
         (cm_src / "dot_local/share/blood").mkdir(parents=True)
         shutil.copy2(ROOT / "run_onchange_after_68_blood.sh.tmpl", cm_src / "run_onchange_after_68_blood.sh.tmpl")
-        shutil.copy2(ROOT / "dot_local/share/blood/expected.txt.tmpl", cm_src / "dot_local/share/blood/expected.txt.tmpl")
         shutil.copy2(ROOT / "scripts/blood.py", cm_src / "scripts/blood.py")
         shutil.copy2(ROOT / "scripts/ci-install-tool.sh", cm_src / "scripts/ci-install-tool.sh")
         for f in ("executable_blood-exec", "executable_decision-measures", "executable_design-matrix"):
@@ -799,6 +833,10 @@ printf "LN=%s\\n" "$ln_out"
             f"decision-measures {tag} {plat} cartwmic/dotfiles {dm_tar} {mod.sha256_file(rel_dir / dm_tar)} decision-measures\n"
             f"design-matrix {tag} {plat} cartwmic/dotfiles {dmat_tar} {mod.sha256_file(rel_dir / dmat_tar)} design-matrix\n",
             encoding="utf-8",
+        )
+
+        (cm_src / "dot_local/share/blood/expected.txt").write_bytes(
+            subprocess.check_output([sys.executable, "-I", cm_src / "scripts/blood.py", "stamps"])
         )
 
         # Initialize git repo + bare origin so dotfiles-apply --kept-commit works end-to-end.
@@ -980,33 +1018,12 @@ printf "LN=%s\\n" "$ln_out"
             self.assertEqual(r_glibc.returncode, 1)
             self.assertIn("GLIBC_2.38", r_glibc.stderr)
 
-    @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
-    def test_expected_txt_template_matches_blood_py_hashes(self):
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("blood_cli_mod", BLOOD_SCRIPT)
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        want = mod.expected_source_hashes(ROOT)
-        self.assertIn("decision-measures", want)
-        self.assertIn("design-matrix", want)
-
-        rendered = subprocess.run(
-            ["chezmoi", "execute-template", "--source", str(ROOT)],
-            input=(ROOT / "dot_local/share/blood/expected.txt.tmpl").read_text(encoding="utf-8"),
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=30,
-        ).stdout
-        got = {}
-        for line in rendered.splitlines():
-            if not line.strip() or line.lstrip().startswith("#"):
-                continue
-            h, name = line.split(" ", 1)
-            got[name] = h
-        self.assertEqual(got, want)
+    def test_installed_stamps_match_package_inputs(self):
+        # The live audit must be able to compare this file without running source commands.
+        manifest = ROOT / "dot_local/share/blood/expected.txt"
+        expected = subprocess.check_output([sys.executable, "-I", BLOOD_SCRIPT, "stamps"])
+        self.assertEqual(manifest.read_bytes(), expected,
+                         "Regenerate with python3 scripts/blood.py stamps > dot_local/share/blood/expected.txt")
 
     def test_failed_second_package_installs_neither_binary(self):
         # First install `my tool`, then rename it to a broken package: the failed build must keep `my tool` intact.

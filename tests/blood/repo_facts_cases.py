@@ -167,6 +167,41 @@ class Parity(unittest.TestCase):
                 os.close(master)
         self.assertEqual(*outputs)
 
+    def test_wrapper_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skills = root / ".local/share/agent-harness/canonical/skills"
+            skills.parent.mkdir(parents=True)
+            skills.symlink_to(SKILLS, target_is_directory=True)
+            repo = root / "example"
+            repo.mkdir()
+            suite.build_refs_repo(repo)
+            env = dict(os.environ, HOME=tmp, BLOOD_INSTALL_BIN=str(root / "absent"),
+                       BLOOD_EXEC=str(ROOT / "dot_local/bin/executable_blood-exec"))
+            for key in ("REPO_FACTS_SCRIPT", "BLOOD_INSTALL_NATIVE", "BLOOD_EXPECTED_STAMPS"):
+                env.pop(key, None)
+            result = subprocess.run([ROOT / "dot_local/bin/executable_repo-facts", repo],
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(normalize(result.stdout), normalize(python_cli(repo).stdout))
+
+            command = [ROOT / "dot_local/bin/executable_repo-facts", repo, "--out", root / "result"]
+            out = root / "result"
+            out.symlink_to("missing")
+            refused = subprocess.run(command, env=env, capture_output=True)
+            self.assertEqual(refused.returncode, 2)
+            self.assertEqual(os.readlink(out), "missing")
+            out.unlink()
+            writers = [subprocess.Popen(command, env=env, stderr=subprocess.PIPE) for _ in range(3)]
+            errors = [writer.communicate(timeout=60)[1] for writer in writers]
+            self.assertEqual(sorted(writer.returncode for writer in writers), [0, 2, 2], errors)
+            self.assertTrue(json.loads(out.read_text())["languages"])
+            out.unlink()
+            (repo / "link.py").symlink_to("../outside.py")
+            suite.commit(repo, "external link")
+            self.assertNotEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
+            self.assertFalse(out.exists())
+
     def test_scoped_history(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
