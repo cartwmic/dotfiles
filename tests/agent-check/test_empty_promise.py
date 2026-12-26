@@ -33,7 +33,6 @@ from agent_check.domain.promise_check import (  # noqa: E402
     TurnCreation,
     TurnToolEvent,
     build_backing_match_prompt,
-    chunk_backings,
     creation_keys,
     extract_named_references,
     extract_turn_creations,
@@ -314,9 +313,9 @@ class PureEmptyPromiseTests(unittest.TestCase):
         )
         out = self._run_uc("From now on do X; see PROJ-101.", judge=judge, evidence=ev, state=state, log=log)
         self.assertEqual(out.exit_code, 0)
-        self.assertIn("latest item", judge.match_calls[0][1][0])
-        self.assertIn("a.py", judge.match_calls[0][1][1])
-        self.assertTrue(judge.match_calls[0][1][2].startswith("Open plane PROJ-101"))
+        self.assertTrue(judge.match_calls[0][1][0].startswith("Open plane PROJ-101"))
+        self.assertIn("latest item", judge.match_calls[0][1][1])
+        self.assertIn("a.py", judge.match_calls[0][1][2])
 
         state2, log2 = _MemoryState(), _MemoryLog()
         out2 = self._run_uc(
@@ -422,8 +421,6 @@ if "BACKING:" in prompt:
         ans = "Batch routine wakes" in backing_part
     elif "empty promises" in focus:
         ans = "Catch empty promises" in backing_part
-    elif "finished when" in focus:
-        ans = "Finished when: batch routine wakes are live" in backing_part
     else:
         ans = False
     open(out_path, "w").write(json.dumps({"answer": ans}))
@@ -448,20 +445,6 @@ items = {
     "PROJ-101": {"key": "PROJ-101", "state": "In Progress", "group": "started", "title": "Catch empty promises when a reply ends"},
     "PROJ-102": {"key": "PROJ-102", "state": "In Progress", "group": "started", "title": "Check unproven factual claims"},
     "PROJ-103": {"key": "PROJ-103", "state": "Done", "group": "completed", "title": "Catch empty promises when a reply ends"},
-    "PROJ-104": {
-        "key": "PROJ-104",
-        "state": "In Progress",
-        "group": "started",
-        "title": "Routine wake batching",
-        "text": ("Background context " * 350) + "Finished when: batch routine wakes are live and verified.",
-        "comments": [
-            {"text": ("Long prior analysis " * 100) + "Older plan: Batch routine wakes every 10 minutes with one review per split"},
-            {"text": "Routine update " * 200},
-            {"text": "Given to lead " * 200},
-            {"text": "Waits for: next week " * 200},
-            {"text": "Merged #1"},
-        ],
-    },
 }
 if key not in items:
     sys.exit(3)
@@ -647,13 +630,6 @@ print(json.dumps(prs[(repo, num)]))
             stdin_obj={"session_id": "s2", "last_assistant_message": "From now on empty promises are caught (PROJ-101).", "stop_hook_active": False},
         )
         self.assertEqual(ok_plane.returncode, 0, ok_plane.stderr)
-        self.assertEqual(self._log_rows()[-1]["detail"], "backing-matched (creations=0 refs=1 open=1 cards=0)")
-
-        ok_plane_comment = self._run_cli(
-            "stop", "--rule", "empty-promise",
-            stdin_obj={"session_id": "s2-comment", "last_assistant_message": "It will now collect messages and reply less often; recorded on PROJ-104.", "stop_hook_active": False},
-        )
-        self.assertEqual(ok_plane_comment.returncode, 0, ok_plane_comment.stderr)
         self.assertEqual(self._log_rows()[-1]["detail"], "backing-matched (creations=0 refs=1 open=1 cards=0)")
 
         ok_pr = self._run_cli(
@@ -906,55 +882,21 @@ print(json.dumps(prs[(repo, num)]))
 
         retry_ok = self._run_cli(
             "stop", "--rule", "empty-promise",
-            stdin_obj={"session_id": "s-chat", "transcript_path": str(chat_only_tr), "last_assistant_message": "Covered by PROJ-104.", "stop_hook_active": True},
+            stdin_obj={"session_id": "s-chat", "transcript_path": str(chat_only_tr), "last_assistant_message": "From now on empty promises get caught; covered by PROJ-101.", "stop_hook_active": True},
         )
-        self.assertEqual(retry_ok.returncode, 0)
-        self.assertEqual(self._log_rows()[-1]["outcome"], "followed-through")
+        self.assertEqual(retry_ok.returncode, 2)
 
-        fw_ok = self._run_cli(
+        chat_ep = self._run_cli(
             "stop", "--rule", "empty-promise",
-            stdin_obj={"session_id": "s-fw", "last_assistant_message": "From now on we follow the finished when rule on PROJ-104.", "stop_hook_active": False},
+            stdin_obj={"session_id": "s-chat-ep", "transcript_path": str(chat_only_tr), "last_assistant_message": "From now on empty promises get caught.", "stop_hook_active": False},
         )
-        self.assertEqual(fw_ok.returncode, 0)
-        self.assertEqual(self._log_rows()[-1]["outcome"], "pass-backed")
-
-        big_backings = [f"Open plane PROJ-{i}: " + ("x" * 30_000) for i in range(4)]
-        chunks = chunk_backings(big_backings)
-        self.assertGreater(len(chunks), 1)
-        self.assertEqual("".join("".join(b) for b in chunks), "".join(big_backings))
-
-        class _LateChunkJudge(_FakeJudge):
-            def backing_matches(self, reply_text, backings, follow_up_reply="", promise=""):
-                self.match_calls.append((reply_text, list(backings), follow_up_reply))
-                return JudgeVerdict(answer=any("TARGET_CLAUSE" in b for b in backings), model=self.model)
-
-        late_judge = _LateChunkJudge(promise=True, promise_excerpt="From now on do X.")
-        late_state, late_log = _MemoryState(), _MemoryLog()
-        late_ev = _FakeEvidence(
-            creations=[TurnCreation("board-item", "New creation first")],
-            open_refs=[
-                OpenReference("plane", "PROJ-1", "a" * 35_000),
-                OpenReference("plane", "PROJ-2", "b" * 35_000 + " TARGET_CLAUSE"),
-            ],
+        self.assertEqual(chat_ep.returncode, 2)
+        retry_ep = self._run_cli(
+            "stop", "--rule", "empty-promise",
+            stdin_obj={"session_id": "s-chat-ep", "transcript_path": str(chat_only_tr), "last_assistant_message": "Covered by PROJ-101.", "stop_hook_active": True},
         )
-        late_res = run_empty_promise_check(
-            message_text="From now on do X (PROJ-1, PROJ-2).",
-            session="sess-chunk",
-            transcript_path=None,
-            stop_hook_active=False,
-            judge=late_judge,
-            evidence=late_ev,
-            state=late_state,
-            log=late_log,
-            now_utc=lambda: "2026-12-26T08:00:00+00:00",
-            now_ms=lambda: 1000,
-            now_epoch=lambda: 1000.0,
-            new_id=lambda: "a3",
-        )
-        self.assertEqual(late_res.exit_code, 0)
-        self.assertEqual(late_res.outcome, "pass-backed")
-        self.assertEqual(len(late_judge.match_calls), 2)
-        self.assertTrue(late_judge.match_calls[0][1][0].startswith("New board-item in this turn:"))
+        self.assertEqual(retry_ep.returncode, 0)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "followed-through")
 
         state = _MemoryState()
         log = _MemoryLog()
