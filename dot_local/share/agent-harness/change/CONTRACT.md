@@ -352,7 +352,7 @@ alone and nothing blocks a review or a merge. The watchdog flags each PR once pe
 episode until a later round logs `progress` (even if a scan was missed). Operators mark
 alerts `right` or `wrong` with `change circles-grade <pr> <round> right|wrong "<reason>"`
 (logged under `action: "circles-grade"`) and inspect per-source counts (`links` vs
-`model`, plus the `> 2` wrong in first 20 course-change check) with `change circles-counts`.
+`model`) and the latest grading reasons with `change circles-counts`. Use those reasons to investigate time wasted on false alerts or repeated reviews. A count alone decides nothing.
 
 The review is complete when the last round is for the PR's head and its
 approved text, every configured reviewer finished it, every finding that is not

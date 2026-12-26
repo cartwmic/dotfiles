@@ -150,7 +150,8 @@ else decision('card',question(record),'approve','  approve\n');
 const kit=path.join(scratchHome,'.local/share/agent-kit/bin/change');
 copy(path.join(repoRoot,'dot_local/share/agent-kit/bin/executable_change'),kit);
 const cli = (...args)=>command(kit,...args);
-cli('intent'); assert.deepEqual(JSON.parse(fs.readFileSync(file('intent.json'))).lines,['1. ']);
+assert.match(cli('intent'), /who pays for a false alarm and for a miss.*whether each can be undone.*why acting there is worth it.*use none/);
+assert.deepEqual(JSON.parse(fs.readFileSync(file('intent.json'))).lines,['1. ']);
 fs.writeFileSync(file('intent.json'),JSON.stringify(record));
 if (personal) assert(!cli('intent','intent.json').includes('Card:'));
 else assert.match(cli('intent','intent.json','--ask'),/Card: card/);
@@ -1248,6 +1249,9 @@ const only=async()=>{ fs.rmSync(recordDir(7),{recursive:true,force:true}); retur
 data.base=commit('main-marks',base,{'.gitattributes':'record.jsonl linguist-generated\n'}); git('switch','-q','price');
 data[7]=pin(commit('with-record',head,{'record.jsonl':'a long record\n'}));
 const brief=await only();
+assert(brief.includes('who pays for a false alarm and for a miss'));
+assert(brief.includes('Challenge a copied number'));
+assert(brief.includes('If the evidence supports no cutoff'));
 assert(brief.includes(principlesText)); assert(brief.includes('(its text is at the end)'));
 assert(brief.slice(brief.indexOf(start)).includes("price.py")); assert(!brief.includes('a long record')); assert(brief.includes(left));
 // The whole comes near T3's limit for a message: the reviewer reads the diff itself.
@@ -1899,7 +1903,9 @@ assert(cli('circles-grade','7','3','wrong','Distinct path').includes('Model: 1 a
 const gradeRows=log().filter(r=>r.action==='circles-grade');
 assert.deepEqual(gradeRows.map(r=>[r.stage,r.outcome,r.source,r.round]),[['result','right','links',2],['result','wrong','model',3]],'grades log under action circles-grade with explicit source');
 const counts=JSON.parse(cli('circles-counts','--json'));
-assert.deepEqual([counts.total,counts.right,counts.wrong,counts.bySource.links.right,counts.bySource.model.wrong,counts.courseChange],[2,1,1,1,1,false]);
+assert.deepEqual([counts.total,counts.right,counts.wrong,counts.bySource.links.right,counts.bySource.model.wrong,counts.ungraded],[2,1,1,1,1,0]);
+assert.deepEqual(counts.reasons[repo+'#7@3'], {grade:'wrong', reason:'Distinct path'});
+assert(cli('circles-counts').includes('#7@3 wrong: Distinct path'));
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
 cli('settle','7','6-'+first.name+'-1','fixed');
 says=name=>name===first.name?{findings:[note({key:'6-'+first.name+'-1',breaks:'Still unfixed on incomplete round.',serious:true})]}:{fault:'wrong-model'};
@@ -3132,7 +3138,7 @@ twoSeat = R.addReview(twoSeat, 3, done(b, {kind: 'fixes'}), [{...risk, key: '1-n
 same(R.circles(twoSeat, [a, b]), {kind: 'churn', source: 'links', reason: 'reviewer linked unfixed 1-nova-1', links: ['1-nova-1']}, 'incomplete round 2 did not reset cycle and linked finding alerts even before reviewer a finishes');
 """)
 
-    def test_summarize_circles_alerts_counts_per_source_and_flags_course_change(self):
+    def test_summarize_circles_alerts_counts_per_source_and_keeps_latest_reasons(self):
         self.check(r"""
 const alert = (pr, round, source) => ({action: 'review', stage: 'circles', outcome: 'churn', source, repo: 'o/r', pr, round});
 const grade = (pr, round, outcome, source) => ({action: 'circles-grade', stage: 'result', outcome, source, repo: 'o/r', pr, round});
@@ -3148,20 +3154,14 @@ same(s1.total, 5);
 same([s1.graded, s1.right, s1.wrong, s1.ungraded], [4, 2, 2, 1]);
 same(s1.bySource.links, {total: 3, right: 1, wrong: 1, ungraded: 1});
 same(s1.bySource.model, {total: 2, right: 1, wrong: 1, ungraded: 0});
-same([s1.first20Wrong, s1.courseChange], [2, false]);
-// Exactly 2 wrong in first 20 + 3rd wrong at position 21 stays within bar; 3rd wrong at position 20 triggers course change.
-const at21 = [];
-for (let i = 1; i <= 21; i++) {
-  at21.push(alert(i, 2, i % 2 ? 'links' : 'model'));
-  at21.push(grade(i, 2, i === 1 || i === 2 || i === 21 ? 'wrong' : 'right', i % 2 ? 'links' : 'model'));
-}
-same([R.summarizeCirclesAlerts(at21).first20Wrong, R.summarizeCirclesAlerts(at21).courseChange], [2, false]);
-const at20 = [];
-for (let i = 1; i <= 20; i++) {
-  at20.push(alert(i, 2, i % 2 ? 'links' : 'model'));
-  at20.push(grade(i, 2, i === 1 || i === 2 || i === 20 ? 'wrong' : 'right', i % 2 ? 'links' : 'model'));
-}
-same([R.summarizeCirclesAlerts(at20).first20Wrong, R.summarizeCirclesAlerts(at20).courseChange], [3, true]);
+rows.push({...grade(5, 3, 'wrong', 'links'), reason:'Different causes'});
+const three = R.summarizeCirclesAlerts(rows);
+same([three.wrong, three.ungraded], [3, 0]);
+same('courseChange' in three, false);
+rows.push({...grade(5, 3, 'right', 'links'), reason:'Same fault on replay'});
+const revised = R.summarizeCirclesAlerts(rows);
+same([revised.wrong, revised.right], [2, 3]);
+same(revised.reasons, {'o/r#5@3':{grade:'right',reason:'Same fault on replay'}});
 """)
 
     def test_a_small_finding_stops_nothing_and_an_unknown_one_is_serious(self):
