@@ -314,7 +314,7 @@ class DesignMatrixPythonParity(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
 class DesignMatrixProfileIsolation(unittest.TestCase):
-    def test_personal_profiles_use_blood_while_work_keeps_python(self):
+    def test_work_mac_gets_repo_facts_but_keeps_the_python_design_matrix(self):
         skill_tmpl = (SKILL_DIR / "SKILL.md.tmpl").read_text(encoding="utf-8")
         ref_tmpl = (SKILL_DIR / "references/axiomatic-design.md.tmpl").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory(prefix="dmat-skill-") as tmp:
@@ -335,8 +335,7 @@ class DesignMatrixProfileIsolation(unittest.TestCase):
                     ).stdout
                     self.assertIn(want, out, (label, name))
                     if name == "SKILL.md":
-                        facts = "repo-facts" if label != "work" else "python3 <skill-dir>/scripts/repo_facts.py"
-                        self.assertIn(f"`{facts} REPO --rev REV", out, label)
+                        self.assertIn("`repo-facts REPO --rev REV", out, label)
                     if forbid:
                         self.assertNotIn(forbid, out, (label, name))
 
@@ -352,7 +351,7 @@ class DesignMatrixProfileIsolation(unittest.TestCase):
             # Python copy stays in place on every profile so no machine loses design-matrix if Clang 16+ is missing.
             self.assertIn(py_rel, managed, label)
             self.assertIn(py_rel.replace("design_matrix.py", "repo_facts.py"), managed, label)
-            self.assertEqual(".local/bin/repo-facts" in managed, expect_shim, label)
+            self.assertIn(".local/bin/repo-facts", managed, label)
             if expect_shim:
                 self.assertIn(shim_rel, managed, label)
             else:

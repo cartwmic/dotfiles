@@ -185,7 +185,7 @@ class ProfileGateAndRenderTests(unittest.TestCase):
         cm = source_tree.ScratchChezmoi(profile)
         return cm.run("cat", "--override-data", json.dumps(data), cm.home / target, text=True, check=True).stdout
 
-    def test_only_personal_non_container_manages_blood_files_and_blood_source_is_never_deployed(self):
+    def test_work_mac_only_gets_report_and_blood_source_is_never_deployed(self):
         for os_name in ("linux", "darwin"):
             m = self.managed("personal", {"chezmoi": {"os": os_name}})
             self.assertIn(".config/mise/conf.d/blood-bin.toml", m)
@@ -199,7 +199,13 @@ class ProfileGateAndRenderTests(unittest.TestCase):
             with self.subTest(label=label):
                 m = self.managed(profile, data)
                 self.assertNotIn(".config/mise/conf.d/blood-bin.toml", m)
-                self.assertNotIn("68_blood.sh", m)
+                for name in ("decision-measures", "design-matrix", "lead-next"):
+                    self.assertNotIn(".local/bin/" + name, m)
+                if label == "work":
+                    for target in ("68_blood.sh", ".local/bin/blood-exec", ".local/bin/repo-facts", ".local/share/blood/expected.txt"):
+                        self.assertIn(target, m, target)
+                else:
+                    self.assertNotIn("68_blood.sh", m)
                 self.assertFalse(any(p == "blood" or p.startswith("blood/") for p in m))
 
         # Personal container pods enable 68_blood.sh, blood-exec, expected.txt, and wrappers,
@@ -210,6 +216,35 @@ class ProfileGateAndRenderTests(unittest.TestCase):
         self.assertIn(".local/bin/blood-exec", cm)
         self.assertIn(".local/share/blood/expected.txt", cm)
         self.assertFalse(any(p == "blood" or p.startswith("blood/") for p in cm))
+
+    def test_work_hook_uses_only_the_mac_report_download(self):
+        cm = source_tree.ScratchChezmoi("axon-work-computer")
+        body = cm.run("execute-template", "--override-data", json.dumps({"chezmoi": {"os": "darwin"}}),
+                      stdin=None, input=(ROOT / "run_onchange_after_68_blood.sh.tmpl").read_text(),
+                      text=True, check=True).stdout
+        self.assertEqual(body.count(".tar.gz"), 1)
+        self.assertIn(" darwin-arm64 ", body)
+        self.assertIn(" repo-facts ", body)
+        self.assertNotIn("Clang", body)
+        row = next(line.split() for line in PINS.read_text().splitlines()
+                   if line.startswith("repo-facts ") and " darwin-arm64 " in line)
+        bad = cm.root / row[3] / "releases/download" / row[1] / row[4]
+        bad.parent.mkdir(parents=True)
+        bad.write_bytes(b"corrupt")
+        state = cm.home / "state"
+        env = dict(os.environ, HOME=str(cm.home), XDG_STATE_HOME=str(state), CI_TOOL_BASE_URL=cm.root.as_uri(),
+                   CI_TOOL_PINS="/missing")
+        if sys.platform != "darwin" or os.uname().machine != "arm64":
+            result = subprocess.run(["sh"], input=body, text=True, env=env, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("STOP:", result.stderr)
+            self.assertIn("unsupported platform", result.stderr)
+            return
+        subprocess.run(["sh"], input=body, text=True, env=env, check=True)
+        rows = [json.loads(line) for line in (state / "blood/install.jsonl").read_text().splitlines()]
+        self.assertEqual(rows[-1]["packages"], {"repo-facts": "prebuilt-failed"})
+        self.assertFalse((cm.home / ".local/share/blood/bin/.native/repo-facts").exists())
+        self.assertFalse((cm.home / ".local/bin/blood").exists())
 
     def test_path_ordering_on_personal_and_omission_on_work_termux_and_container(self):
         # Personal shells put blood/bin on PATH and keep op-shim and gh-wrapper ahead of it.
@@ -693,6 +728,17 @@ printf "LN=%s\\n" "$ln_out"
         self.assertEqual(r_run.returncode, 0, r_run.stderr)
         self.assertEqual(r_run.stdout.strip(), "PREBUILT-DM-RUN")
 
+        record = self.tmp / "state/blood/installed.json"
+        record.unlink()
+        record.mkdir()
+        failed = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)],
+                                env=base_env, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("installed.json", failed.stderr)
+        self.assertFalse((self.home / ".local/share/blood/bin/.native/.decision-measures.stamp").exists())
+        record.rmdir()
+        subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, check=True, timeout=60)
+
         # 2. Failed pin refresh for unchanged sources drops existing wrapped binary so Python runs (3-astra-3),
         # while already-current lead-next is reused without re-downloading (4-opus-2).
         pins.write_text(
@@ -1092,7 +1138,7 @@ exit 2
         (src / "blood/demo").mkdir(parents=True)
         (src / "blood/demo/package.blood").write_text('Package { name: "demo", entry: "demo.main" }\n', encoding="utf-8")
         cfg = self.tmp / "cm.yaml"
-        cfg.write_text("{}\n", encoding="utf-8")
+        cfg.write_text("data:\n  profile: personal\n", encoding="utf-8")
         tmpl_text = tmpl_src.read_text(encoding="utf-8")
 
         def render() -> str:

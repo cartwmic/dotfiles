@@ -592,12 +592,13 @@ Library/**
 .local/share/agentsview
 .local/share/agentsview/**
 .config/mise/conf.d/blood-bin.toml
-68_blood.sh
-.local/bin/blood-exec
 .local/bin/decision-measures
 .local/bin/design-matrix
+{{- end }}
+{{- if not (or (eq .profile "personal") (and (eq .profile "axon-work-computer") (eq .chezmoi.os "darwin"))) }}
+68_blood.sh
+.local/bin/blood-exec
 .local/bin/repo-facts
-.local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/repo_facts_io.py
 .local/share/blood
 .local/share/blood/**
 {{- end }}

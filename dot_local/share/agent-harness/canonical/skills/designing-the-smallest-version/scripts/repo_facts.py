@@ -7,7 +7,7 @@
 Reads git only and never writes to REPO. The tree is read from `git archive`
 at REV, so the working tree is ignored. Prints one JSON object (or writes
 --out). --out exits 2 and leaves the file alone when it already exists, before any analysis, unless --force is given.
---summary alone writes no file. --out is written through a temp file and os.replace, so a failed write leaves the old file (exit 1). Exit 0 on success; exit 2 with one stderr line on bad arguments, an
+--summary alone writes no file. --out is written through a temp file and an atomic link or replacement, so a failed write leaves the old file (exit 1). Exit 0 on success; exit 2 with one stderr line on bad arguments, an
 unknown rev or a path that is not a git repo.
 
 Globs (--parts first column, --scope): `*` stays within one path segment, `**`
@@ -31,23 +31,29 @@ Log: each run appends one JSON line (runlog.py: script, action `repo-facts`, exi
 refused with its reason, or failed with its error). A run with --out also logs `out` and `force` (asked for). Only an ok run with --out logs `replaced`, true when --force
 overwrote a file.
 """
+import os
+import sys
+
+if __name__ == '__main__' and (dispatcher := os.environ.pop('REPO_FACTS_DISPATCHER', '')):
+    os.execv(dispatcher, [dispatcher, 'repo-facts', sys.executable, '-IB', __file__, '--', *sys.argv[1:]])
+
 import argparse
 import collections
 import dataclasses
 import datetime
 import itertools
 import json
-import os
 import posixpath
 import re
 import subprocess
-import sys
 import tarfile
+from pathlib import Path
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves the script's folder off the path
 sys.dont_write_bytecode = not sys.pycache_prefix  # the skill folder is deployed; leave no __pycache__ in it
 from runlog import log_run  # noqa: E402
+from repo_facts_io import unpack
 import rust_imports  # noqa: E402
 
 TS_EXTS = ('.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs')
@@ -283,12 +289,10 @@ def extract(repo, sha, tmp):
     if proc.returncode:
         raise RuntimeError('git archive failed: ' + proc.stderr.decode('utf-8', 'replace').strip())
     tree = os.path.join(tmp, 'tree')
-    os.mkdir(tree)
-    with tarfile.open(tar_path) as tf:
-        if hasattr(tarfile, 'data_filter'):
-            tf.extractall(tree, filter='data')
-        else:
-            tf.extractall(tree)
+    try:
+        unpack(Path(tar_path), Path(tree))
+    except (ValueError, OSError, tarfile.TarError) as error:
+        raise tarfile.ExtractError(str(error)) from error
     return tree
 
 
@@ -1007,7 +1011,7 @@ def analyse(repo, sha, args, rules, tmp):
 
 
 def publish(out, text, force):
-    """The only code that touches --out: write a temp file beside it, flush and fsync, then os.replace it over --out, so a failed write leaves the old file as it was.
+    """The only code that touches --out: write a temp file beside it, flush and fsync, then link it or replace with --force, so a failed write leaves the old file as it was.
     Written(replaced) when the file is in place (`replaced`: a file was there just before the replace), Refused when one is there and force is not given,
     Failed when the write or the replace fails."""
     tmp = None
@@ -1020,9 +1024,13 @@ def publish(out, text, force):
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        replaced = os.path.exists(out)
-        if replaced and not force:
-            return Refused(already_exists(out))
+        if not force:
+            try:
+                os.link(tmp, out)
+            except FileExistsError:
+                return Refused(already_exists(out))
+            return Written(False, {})
+        replaced = os.path.lexists(out)
         os.replace(tmp, out)
         tmp = None
         return Written(replaced, {})
@@ -1042,7 +1050,7 @@ def already_exists(out):
 
 def run(args):
     """Do the work; the outcome. A Refusal (die) anywhere inside ends it as Refused."""
-    if args.out and os.path.exists(args.out) and not args.force:
+    if args.out and os.path.lexists(args.out) and not args.force:
         return Refused(already_exists(args.out))  # before any analysis
     try:
         repo = git(args.repo, 'rev-parse', '--show-toplevel').strip()
@@ -1053,6 +1061,8 @@ def run(args):
     try:
         with tempfile.TemporaryDirectory(prefix='repo_facts-') as tmp:
             body = analyse(repo, sha, args, rules, tmp)
+    except tarfile.ExtractError as exc:
+        return Failed(str(exc))
     except RuntimeError as exc:
         die(str(exc))
     facts = {

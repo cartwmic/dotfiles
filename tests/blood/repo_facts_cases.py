@@ -111,7 +111,6 @@ class Parity(unittest.TestCase):
                     self.assertEqual(results[0], results[1], r.stderr)
 
     def test_native_refuses_dangling_link_and_competing_writers(self):
-        # Python follows a dangling link and replaces it. The native command must preserve it.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
@@ -202,13 +201,14 @@ class Parity(unittest.TestCase):
             log = root / "state/designing-the-smallest-version/log.jsonl"
             before = len(log.read_text().splitlines())
             result = subprocess.run(command, env=env, capture_output=True)
-            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.returncode, 1)
             self.assertFalse(out.exists())
             rows = log.read_text().splitlines()
             self.assertEqual(len(rows), before + 1)
             record = json.loads(rows[-1])
             self.assertEqual(record["exit"], result.returncode)
-            self.assertIn("outside revision", record["reason"])
+            self.assertEqual(record["outcome"], "failed")
+            self.assertIn("outside revision", record["error"])
 
     def test_scoped_history(self):
         with tempfile.TemporaryDirectory() as tmp:

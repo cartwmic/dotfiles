@@ -79,6 +79,22 @@ class BloodExecDispatchTests(unittest.TestCase):
             stamp_file.unlink()
         return exe
 
+    def test_reverting_report_restores_python_with_matching_native_stamps(self):
+        shutil.copy2(ROOT / "dot_local/bin/executable_repo-facts", self.local_bin / "repo-facts")
+        self._install_blood_binary("repo-facts", 'echo native')
+        script = Path(".local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/repo_facts.py")
+        report = self.home / script
+        report.parent.mkdir(parents=True)
+        shutil.copy2(ROOT / "dot_local" / script.relative_to(".local"), report)
+        paths = [str(self.local_bin), str(Path(sys.executable).parent)]
+        if sys.version_info >= (3, 11):
+            current = self._run_bash("repo-facts --summary", paths)
+            self.assertEqual(current.stdout, "native\n", current.stderr)
+        report.write_text("import sys\nprint('original', *sys.argv[1:])\n")
+        reverted = self._run_bash("repo-facts --summary", paths)
+        self.assertEqual(reverted.returncode, 0, reverted.stderr)
+        self.assertEqual(reverted.stdout, "original --summary\n")
+
     def test_blood_binary_wins_regardless_of_path_order(self) -> None:
         self._install_blood_binary(
             "demo-tool",
@@ -232,11 +248,13 @@ class BloodExecDispatchTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
 class BloodExecProfileIsolationTests(unittest.TestCase):
-    def test_only_personal_manages_blood_exec(self) -> None:
+    def test_personal_and_work_mac_manage_blood_exec(self) -> None:
         for label, profile, data, want in (
             ("personal-desktop", "personal", {"chezmoi": {"os": "linux"}}, True),
             ("personal-container", "personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}}, True),
-            ("work", "axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "darwin"}}, False),
+            ("work", "axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "darwin"}}, True),
+            ("work-linux", "axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "linux"}}, False),
+            ("termux", "termux", {"chezmoi": {"os": "linux"}}, False),
         ):
             cm = source_tree.ScratchChezmoi(profile)
             managed = set(cm.run("managed", "--override-data", json.dumps(data), "--path-style=relative", text=True, check=True).stdout.splitlines())
