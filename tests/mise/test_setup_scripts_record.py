@@ -21,7 +21,7 @@ REAL_CHEZMOI = os.environ.get("CI_OFFLINE_REAL_CHEZMOI") or shutil.which(
     "chezmoi", path=os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep) if not d.rstrip("/").endswith("scripts/ci-offline"))) or ""
 SETTING = re.search(r"<<'EOF'\n(interpreters:\n.*?)EOF\n", (REPO / "README.md").read_text(), re.S)
 MISE_SCRIPT = "run_onchange_after_10_mise_bootstrap.sh.tmpl"
-MISE_FILES = ["dot_config/mise/config.toml"] + ["dot_config/mise/conf.d/%s.toml" % n for n in ("qmd", "browse", "linux", "spotify")]
+MISE_FILES = ["dot_config/mise/config.toml"] + ["dot_config/mise/conf.d/%s.toml" % n for n in ("qmd", "browse", "linux", "macos", "spotify")]
 FAKE_MISE = """#!/bin/sh
 case "$1" in
   --version) echo "2026.12.0 linux-x64 (2026-12-01)" ;;

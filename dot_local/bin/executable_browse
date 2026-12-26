@@ -16,6 +16,14 @@ if [ -n "${BROWSE_PATH_WRAPPER:-}" ]; then
     echo "browse: mise did not resolve browse (run mise install; see the agent-harness README, \"Agent browser\")" >&2
     exit 127
 fi
+if [ -z "${PATH:-}" ]; then
+    PATH=/usr/local/bin:/usr/bin:/bin
+fi
+export PATH
+if [ -z "${HOME:-}" ] && command -v getent >/dev/null 2>&1; then
+    HOME=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)
+    export HOME
+fi
 shim=${MISE_DATA_DIR:-$HOME/.local/share/mise}/shims/browse
 if [ ! -x "$shim" ]; then
     echo "browse: $shim not found (run mise install; see the agent-harness README, \"Agent browser\")" >&2
@@ -65,6 +73,16 @@ ensure_relay() {
 }
 
 if { [ -z "${OPENCODE_BROWSER_PORT:-}" ] || [ -n "${BROWSE_RELAY_UNIT:-}" ]; } && [ -f "$unit_file" ] && command -v systemctl >/dev/null 2>&1; then
+    # Callers such as codex app-server strip XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS from MCP subprocesses;
+    # without them `systemctl --user` cannot reach the user bus and fails to manage browse-relay.service.
+    if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+        XDG_RUNTIME_DIR="/run/user/$(id -u)"
+        export XDG_RUNTIME_DIR
+    fi
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+        export DBUS_SESSION_BUS_ADDRESS
+    fi
     case ${1:-} in
         ''|serve|status|version|-v|--version|-h|--help|uninstall|update|extension|tools|set) ;;
         restart)

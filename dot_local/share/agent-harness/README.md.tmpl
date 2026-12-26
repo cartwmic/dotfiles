@@ -521,7 +521,7 @@ Agents drive one browser: Michael's daily browser, through the **OpenCode Browse
 | Piece | Source | Lands at |
 |---|---|---|
 | Daily browser | macOS: `install-google-chrome` task in `dot_config/mise/config.toml` (brew cask). Linux: Omarchy's Chromium (`/usr/bin/chromium`) | the browser Michael uses |
-| Browse pin | `dot_config/mise/conf.d/browse.toml`{{ if ne .profile "personal" }} (`"npm:@opencode/browse" = { version = "0.1.0", ... }`){{ end }} | the mise shim |
+| Browse pin | `dot_config/mise/conf.d/browse.toml` | the mise shim |
 | MCP entry `browse` (`browse mcp`) | `canonical/mcp/servers.json.tmpl` (both profiles, macOS and Linux, not container mode) | the agent configs |
 | `browse` on PATH | `dot_local/bin/executable_browse` | `~/.local/bin/browse`, a wrapper around the mise shim ([browse on PATH](#browse-on-path)) |
 | Setup | `run_onchange_after_91_browse_setup.sh.tmpl` | runs on apply when the pin changes: `browse update --mode off` |
