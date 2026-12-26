@@ -149,7 +149,7 @@ class IndexTemplateTest(unittest.TestCase):
         self.assertEqual(names[:3], ["notes", "notes-internal", "repo-dotfiles"])
         self.assertEqual(names[-6:], ["sessions", "claude-sessions", "codex-sessions", "cursor-sessions", "antigravity-sessions", "recaps"])
         for n in names:
-            self.assertTrue(n in ("notes", "notes-internal", "sessions", "claude-sessions", "codex-sessions", "cursor-sessions", "antigravity-sessions", "recaps") or n.startswith("repo-"), n)
+            self.assertTrue(n in ("notes", "notes-internal", "requests", "sessions", "claude-sessions", "codex-sessions", "cursor-sessions", "antigravity-sessions", "recaps") or n.startswith("repo-"), n)
         self.assertEqual(len(names), len(set(names)))
         home = str(self.home)
         # qmd does not follow links: `notes` reads the real directory on the Workshop SSD, `notes-internal` the ~/tmp that has not moved.
@@ -170,10 +170,11 @@ class IndexTemplateTest(unittest.TestCase):
                             self.out.split("\nmodels:")[0], re.M)
         by = {b[0]: b for b in blocks}
         self.assertEqual([b[0] for b in blocks if b[4]],
-                         ["sessions", "claude-sessions", "codex-sessions", "cursor-sessions", "antigravity-sessions"],
-                         "only the session transcripts are left out of a plain search")
-        self.assertEqual(self.out.count("includeByDefault"), 5)
+                         ["requests", "sessions", "claude-sessions", "codex-sessions", "cursor-sessions", "antigravity-sessions"],
+                         "requests and session transcripts are left out of a plain search")
+        self.assertEqual(self.out.count("includeByDefault"), 6)
         self.assertEqual(len(blocks), len(re.findall(r"^    path: ", self.out, re.M)), "every block parsed")
+        self.assertEqual(by["requests"][1:3], (str(self.home / ".local/share/qmd-corpus/requests"), '"*.md"'))
         self.assertEqual(by["notes"][2], '"*/*.md"')
         self.assertEqual(by["notes-internal"][2], '"*/*.md"')
         self.assertEqual(by["sessions"][2], '"**/*.md"')
@@ -222,6 +223,7 @@ class WorkIndexTemplateTest(unittest.TestCase):
         self.assertEqual(self.names(out), ["repo-dotfiles", "sessions", "claude-sessions", "codex-sessions", "recaps"])
         self.assertNotIn("cursor-sessions", out)
         self.assertNotIn("antigravity-sessions", out)
+        self.assertNotIn("  requests:", out)
         self.assertEqual(out.count("includeByDefault"), 3)
         self.assertTrue(out.startswith('global_context: "Michael\'s agent work: design notes, repo docs, Pi session recaps and Pi, Claude Code and Codex sessions"\n'))
         self.assertIn("    path: %s/.local/share/qmd-corpus/sessions\n" % home, out)
@@ -291,6 +293,7 @@ class SkillTest(unittest.TestCase):
     def test_it_is_keyword_only_and_names_the_full_path_and_the_fallback(self):
         # ask #1452: keyword-only. Run by full path; reword; then add the transcript collections; never query or vsearch.
         t = self.rendered["personal"]
+        self.assertLess(t.index("-c requests"), t.index("**Search:**"))
         self.assertIn('~/.local/bin/qmd search "', t)
         self.assertRegex(t, r"(?i)reword")
         self.assertIn("-c sessions -c claude-sessions -c codex-sessions -c cursor-sessions -c antigravity-sessions", t)
