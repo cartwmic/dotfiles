@@ -132,7 +132,7 @@ def real_clock_marked(lines, lineno, lang):
     return False
 
 
-def py_ast_sleep_lines(text, offset=0):
+def py_ast_sleep_lines(text, offset=0, fixed_line=None, max_line=None):
     """1-based line numbers of subprocess/asyncio calls in Python (and Python code inside string literals) whose command is sleep."""
     if "sleep" not in text:
         return []
@@ -143,21 +143,27 @@ def py_ast_sleep_lines(text, offset=0):
     hits = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and "sleep" in node.value:
-            hits.extend(py_ast_sleep_lines(node.value, offset=offset + node.lineno - 1))
+            start = fixed_line if fixed_line is not None else offset + node.lineno
+            end = fixed_line if fixed_line is not None else offset + (node.end_lineno or node.lineno)
+            inner_fixed = start if start == end else None
+            hits.extend(py_ast_sleep_lines(node.value, offset=start - 1, fixed_line=inner_fixed, max_line=end))
         if not isinstance(node, ast.Call):
             continue
         func = node.func
         name = func.attr if isinstance(func, ast.Attribute) else (func.id if isinstance(func, ast.Name) else None)
+        line = fixed_line if fixed_line is not None else offset + node.lineno
+        if max_line is not None and line > max_line:
+            line = max_line
         if name in SUBPROC_LIST_FUNCS:
             arg0 = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "args"), None)
             if isinstance(arg0, (ast.List, ast.Tuple)) and len(arg0.elts) >= 2:
                 if isinstance(arg0.elts[0], ast.Constant) and arg0.elts[0].value in SLEEP_PROGS:
                     if not (isinstance(arg0.elts[1], ast.Constant) and str(arg0.elts[1].value) in SLEEP_ZERO_ARGS):
-                        hits.append(offset + node.lineno)
+                        hits.append(line)
         elif name == "create_subprocess_exec" and len(node.args) >= 2:
             if isinstance(node.args[0], ast.Constant) and node.args[0].value in SLEEP_PROGS:
                 if not (isinstance(node.args[1], ast.Constant) and str(node.args[1].value) in SLEEP_ZERO_ARGS):
-                    hits.append(offset + node.lineno)
+                    hits.append(line)
     return hits
 
 
@@ -253,7 +259,7 @@ def py_text_findings(text):
     lines = text.splitlines()
     norm, indent, blank_line, in_doc = py_prepare(lines)
     out, pauses, bounded = [], [], {}
-    seen_pauses = set()
+    seen_sleeps = set()
     for i in range(len(lines)):
         if blank_line[i] or in_doc[i]:
             continue
@@ -263,11 +269,10 @@ def py_text_findings(text):
             if m and not code.lstrip().startswith(("def ", "async def ")):
                 if not real_clock_marked(lines, i + 1, "py"):
                     pauses.append((i, m.start()))
-                    seen_pauses.add(i)
+                    seen_sleeps.add(i)
         elif PY_TIMED.search(code) and ("timeout" in code or "select" in code or ".wait(" in code):
             if not real_clock_marked(lines, i + 1, "py"):
                 pauses.append((i, -1))
-                seen_pauses.add(i)
         if "assert" in code:
             if PY_WAIT_ASSERT.search(code) or PY_RAISES_TIMEOUT.search(code):
                 out.append((i + 1, "timeout-passes"))
@@ -286,9 +291,9 @@ def py_text_findings(text):
                 if body and all(PY_SWALLOW.match(b) for b in body):
                     out.append((i + 1, "timeout-passes"))
     for ln in py_ast_sleep_lines(text):
-        if (ln - 1) not in seen_pauses and not real_clock_marked(lines, ln, "py"):
+        if 1 <= ln <= len(lines) and (ln - 1) not in seen_sleeps and not real_clock_marked(lines, ln, "py"):
             pauses.append((ln - 1, 0))
-            seen_pauses.add(ln - 1)
+            seen_sleeps.add(ln - 1)
     for i, col in pauses:
         one = py_inline_loop(norm[i], col) if col != -1 else None
         if one:

@@ -437,7 +437,11 @@ class Repo(unittest.TestCase):
             ")",                                                   # line 20
             f'p.write_text("#!/bin/sh\\n{sl} 7\\n")',             # line 21: FAIL (shell script string)
             f'self.assertEqual(cmd, ["tini", "--", "{sl}", "30"])',  # line 22: ok (comparison, not a call)
+            "subprocess.run(timeout=10, args=[",                   # line 23: FAIL (timeout= on opening line of split sleep)
+            f'    "{sl}", "5"])',                                 # line 24
         ]) + "\n")
+        # Single-line string containing escaped newlines at the end of a short file must report line 2 without crashing.
+        self.put("tests/a/test_short_esc.py", f'import subprocess\np.write_text("import subprocess\\nsubprocess.run([\'{sl}\', \'5\'])\\n")\n')
         self.put("tests/a/test_sh.sh", f"#!/bin/sh\n/bin/{sl} 5\n/usr/bin/{sl} \"$n\"\n/bin/{sl} infinity\nrun -- {sl} 300\n")
         self.put("tests/a/test_browser.test.ts", "\n".join([
             f"await page.{wft}(200);",                                           # line 1: FAIL
@@ -453,8 +457,10 @@ class Repo(unittest.TestCase):
                 by_file.setdefault(m["path"], set()).add((int(m["line"]), m["kind"]))
         self.assertEqual(by_file["tests/a/test_sub.py"], {
             (2, "fixed-sleep"), (3, "fixed-sleep"), (4, "fixed-sleep"), (5, "fixed-sleep"),
-            (9, "fixed-sleep"), (10, "fixed-sleep"), (13, "fixed-sleep"), (17, "fixed-sleep"), (21, "fixed-sleep"),
+            (9, "fixed-sleep"), (10, "fixed-sleep"), (13, "fixed-sleep"), (17, "fixed-sleep"),
+            (21, "fixed-sleep"), (23, "fixed-sleep"),
         })
+        self.assertEqual(by_file["tests/a/test_short_esc.py"], {(2, "fixed-sleep")})
         self.assertEqual(by_file["tests/a/test_sh.sh"], {(2, "fixed-sleep"), (3, "fixed-sleep"), (5, "fixed-sleep")})
         self.assertEqual(by_file["tests/a/test_browser.test.ts"], {(1, "fixed-sleep"), (2, "fixed-sleep")})
 
