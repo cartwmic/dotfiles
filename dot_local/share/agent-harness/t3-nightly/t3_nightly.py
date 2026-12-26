@@ -405,6 +405,7 @@ def fresh(world, row, line, old):
     for _ in range(LOOKS):
         world.sleep(15)
         seen = world.call(row, "look") or {}
+        line["after"] = seen.get("answers")
         if seen.get("answers") and seen.get("launcher") not in (None, {}, old):
             line.update(launcher=seen["launcher"]["version"], launcher_minutes=round((world.now() - began) / 60, 1))
             return seen

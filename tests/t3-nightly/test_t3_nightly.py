@@ -109,7 +109,7 @@ class Nights(Case):
                 if what == "renew":
                     case.asked.append((name, "renew"))
                     if renewed:
-                        case.launchers[name] = {"version": case.versions[name], "since": "1", "until": clock[0] + 30}
+                        case.launchers[name] = {"version": case.versions[name], "since": "1", "until": clock[0] + (9e9 if renewed == "without T3" else 30)}
                     return None   # the container ended, and the link with it
                 if what == "update":
                     case.asked.append((name, *args))
@@ -121,7 +121,7 @@ class Nights(Case):
                     return {}
                 record, under = records[name], dict(case.launchers.get(name, {}))
                 if clock[0] < under.pop("until", 0):
-                    return None
+                    return {"answers": None, "launcher": under, **record} if renewed == "without T3" else None
                 if record["status"] == "pending" and clock[0] >= record["until"] and how != "never comes back":
                     record["status"] = "rolled-back" if how == "goes back" else "committed"
                     case.versions[name] = OLD if how == "goes back" else NEW
@@ -208,6 +208,11 @@ class Nights(Case):
         line, = self.night(launchers={"agent-host": "0.1.18-nightly.20261221.6587"}, renewed=False)
         self.assertEqual((line["result"], self.asked), ("failed", [("agent-host", "renew")]))
         self.assertIn("the launcher did not restart", self.told[0])
+
+    def test_a_t3_that_stays_away_after_the_renewal_stops_the_night_and_is_told_once(self):
+        line, = self.night(launchers=dict.fromkeys(ALL, "0.1.18-nightly.20261221.6587"), renewed="without T3")
+        self.assertEqual((line["result"], line["after"], self.asked, len(self.told)), ("failed", None, [("agent-host", "renew")], 1))
+        self.assertIn("It stopped at agent-host: T3 does not answer under a new launcher 30 minutes after its restart", self.told[0])
 
     def test_another_trouble_with_the_launcher_stops_the_night(self):
         for says in ("Could not ask the service launcher to activate the prepared update.",   # T3's own words too: it does not say that nothing was changed, or does not know the launcher's age
@@ -447,6 +452,7 @@ class Requests(WithT3):
     def test_the_look(self):
         self.assertEqual(self.there("look"), {"answers": OLD, "launcher": {}, "id": "one", "status": "committed"})
 
+    @unittest.skipUnless(sys.platform == "linux", "a Mac has no /proc")
     def test_the_launcher_of_this_t3_is_seen_and_ended_and_no_other(self):
         def start(base):   # its own words: <base>/runtime/versions/<version>/t3 __service-launcher
             self.put(base / "__service-launcher", "import signal\nprint(flush=True)\nsignal.pause()\n")
