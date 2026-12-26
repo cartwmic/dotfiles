@@ -756,18 +756,19 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(len([path for _, path in self.state["requests"] if path.endswith("/states/")]), 1, "the states are read once")
 
     def test_an_agent_report_can_gain_an_owner_request(self):
-        self.state["items"][0]["description_html"] = "<p>Not Michael's words: found in review</p><p>Said: off-t3: review</p>"
-
         def request():
             result = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)[0]["request"]
 
-        self.assertFalse(request())
-        added = self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "Show reports marked not Michael's words",
-                                "--finished-when", "The fix is live", **self.reader())
-        self.assertEqual(added.returncode, 0, added.stderr)
-        self.assertTrue(request())
+        for source in ("", "<p>Said: off-t3: review</p>"):
+            with self.subTest(source=source):
+                self.state["items"][0]["description_html"] = "<p>Not Michael's words: found in review</p>" + source
+                self.assertFalse(request())
+                added = self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "Show reports marked not Michael's words",
+                                        "--finished-when", "The reports are shown", **self.reader())
+                self.assertEqual(added.returncode, 0, added.stderr)
+                self.assertTrue(request())
 
     def test_handoffs_read_only_changed_open_items(self):
         self.state["states"] = [*STATES, {"id": "s-back", "name": "Backlog", "group": "backlog"}]
@@ -777,8 +778,8 @@ class PlaneItemTests(unittest.TestCase):
         self.state["items"][0]["state"] = "s-done"
         self.state["items"][1].update(state="s-back", description_html="<p>Said: off-t3: meeting</p>")
         self.state["items"][5]["description_html"] = "<p>Not Michael’s words</p><p>Said: off-t3: review</p>"
-        self.state["items"][6]["description_html"] = "<p>Said: off-t3: GitHub run 123</p>"
-        self.state["items"][7]["description_html"] = "<p>Said: off-t3: review of example #123</p>"
+        self.state["items"][6]["description_html"] = "<p>AssertionError: 1 != 2</p><p>Said: off-t3: GitHub run 123</p>"
+        self.state["items"][7]["description_html"] = "<p>Keep the existing key</p><p>Said: off-t3: review of example #123</p>"
         self.state["items"][8]["description_html"] = "<p>Said: off-t3: observation; not Michael's words</p>"
         self.state["items"][3]["state"] = "s-prog"
         self.state["items"][2]["description_html"] = "<p>Said: t3:thread/message:provider:reply</p>"
@@ -791,7 +792,7 @@ class PlaneItemTests(unittest.TestCase):
             return {row["key"]: row for row in json.loads(r.stdout)}
 
         first = scan({})
-        self.assertEqual([r["request"] for r in first.values()], [True, False, True, True, False, False, False, False])
+        self.assertEqual([r["request"] for r in first.values()], [True, False, True, True, False, False, True, False])
         self.assertEqual(first["WORK-5"]["handoff"], "Given to: first")
         self.state["requests"].clear()
         self.state["items"][4]["updated_at"] = "2026-01-02"

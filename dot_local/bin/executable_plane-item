@@ -695,10 +695,8 @@ def handoff_fields(texts):
     handoff = ""
     card = ""
     for text in texts:
-        disclaimed = False
-        for line in text.splitlines():
-            if re.match(r"\s*not Michael['’]s words(?:[.:]|$)", line, re.I):
-                disclaimed = True
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
             if not card and line.startswith("Waits for Michael:"):
                 ref = re.search(r"\(card ([a-f0-9]{8,32})\)", line)
                 card = ref[1] if ref else ""
@@ -712,14 +710,18 @@ def handoff_fields(texts):
                 if links:
                     words |= any(not message.startswith("message:provider:") for _, message in links)
                 elif outside := OFF_T3.match(source):
-                    # Bare review and build citations describe agent follow-ups.
-                    citation = re.match(r"(?:review of [\w./-]+ #\d+$|GitHub run \d+|https://github\.com/[^/]+/[^/]+/actions/runs/\d+)", outside[1], re.I)
-                    if not disclaimed and not citation and not re.search(r"not Michael['’]s words", source, re.I):
+                    # add writes the words immediately before their source. Older reports
+                    # on the same item need not have a source at all.
+                    words_line = lines[i - 1] if i else ""
+                    disclaimer = r"not Michael['’]s words\b"
+                    if re.match(disclaimer + r"(?:[.:]|$)", words_line.strip(), re.I) or re.search(disclaimer, source, re.I):
+                        continue
+                    # A run link alone says where, not who. Exclude machine failure reports.
+                    run = re.match(r"GitHub run \d+|https://github\.com/[^/]+/[^/]+/actions/runs/\d+", outside[1], re.I)
+                    if not (run and re.match(r"AssertionError:|tests/\S+, test_\w+:", words_line)):
                         words = True
                 elif not source.startswith("Card "):
                     words = True
-                # Each appended request has its own words followed by its own source.
-                disclaimed = False
     return {"request": words, "handoff": handoff, "card": card}
 
 
