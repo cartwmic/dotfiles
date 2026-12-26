@@ -1,0 +1,162 @@
+namespace rfacts
+
+pub fn sorted(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in items { out.push(s.clone()) }
+    out.sort()
+    out
+}
+
+pub fn ordered<T: std.Clone>(m: Map<str,T>) -> Map<str,T> {
+    let out = Map.new<str,T>()
+    for k in sorted(m.keys_view()) {
+        if m.lookup(k) is .Some(v) { out.insert(k.clone(), move v) }
+    }
+    out
+}
+
+pub fn inc(mut m: Map<str,u64>, key: str) {
+    let count = m.lookup(key) ?? 0u64
+    m.insert(key.clone(),count + 1)
+}
+
+pub fn rank(a: u64,b: u64,x: str,y: str) -> std.Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { std.text.cmp(x,y) }
+}
+
+pub fn top(m: Map<str,u64>, n: u64) -> Vec<str> {
+    let keys = sorted(m.keys_view())
+    keys.sort_by() { a,b => rank(m.lookup(a) ?? 0u64,m.lookup(b) ?? 0u64,a,b) }
+    keys.truncate(std.num.min(n,keys.len()))
+    keys
+}
+
+pub fn parent(path: str) -> str {
+    try { std.path.parent(path)? } catch { _ => "" }
+}
+
+pub fn base(path: str) -> str {
+    try { std.path.file_name(path)? } catch { _ => "" }
+}
+
+pub fn ext(path: str) -> str {
+    let name = base(path)
+    let i = try { std.text.rfind(name,".")? } catch { _ => return "(none)" }
+    if std.text.trim_matches(name[0u64..i].clone(),".").is_empty() { return "(none)" }
+    name[i..name.len()].clone()
+}
+
+pub fn stem(path: str) -> str {
+    let suffix = ext(path)
+    if suffix == "(none)" { path.clone() } else { path[0u64..path.len()-suffix.len()].clone() }
+}
+
+pub fn dir_key(path: str) -> str {
+    let dir = if path.ends_with("/") { path[0u64..path.len()-1u64].clone() } else { parent(path) }
+    if dir.is_empty() { return "(root)" }
+    let parts = std.text.splitn(dir,"/",3)
+    if parts.len() < 2 { dir } else { "${parts[0]}/${parts[1]}" }
+}
+
+pub fn pair(a: str,b: str) -> str { "${a}\x00${b}" }
+
+pub fn pairs(keys: [str]) -> Vec<Vec<str>> {
+    let result: Vec<Vec<str>> = []
+    for key in sorted(keys) { result.push(key.split("\x00")) }
+    result
+}
+
+@derive(std.Json)
+pub struct Cycle { pub size: u64, pub members: Vec<str>, pub truncated: bool }
+
+pub fn components(keys: [str]) -> Vec<Vec<str>> {
+    let edges: Vec<components.Edge> = []
+    let nodes = Set.new<str>()
+    for key in keys {
+        let p = key.split("\x00")
+        let _ = nodes.insert(p[0].clone())
+        let _ = nodes.insert(p[1].clone())
+        edges.push(components.Edge { from: p[0].clone(), to: p[1].clone() })
+    }
+    components.scc_components(nodes.items_view(),edges.view_of())
+}
+
+pub fn cycles(comps: Vec<Vec<str>>, scoped: bool, chosen: Set<str>) -> Vec<Cycle> {
+    let rows: Vec<Cycle> = []
+    for c in comps {
+        let keep = !scoped
+        for p in c { if chosen.contains(p) { keep = true; break } }
+        if keep { rows.push(Cycle { size: c.len(), members: c.slice(0,std.num.min(c.len(),50u64)), truncated: c.len() > 50 }) }
+    }
+    rows
+}
+
+@derive(std.Json)
+pub struct Group { pub from: str, pub to: str, pub count: u64 = 0, pub examples: Vec<Vec<str>> = [] }
+
+pub fn groups(keys: [str], mapping: Map<str,str>, parts: bool) -> Vec<Group> {
+    let by_key = Map.new<str,Group>()
+    for p in pairs(keys) {
+        let a = if parts { mapping.lookup(p[0]) ?? "" } else { dir_key(p[0]) }
+        let b = if parts { mapping.lookup(p[1]) ?? "" } else { dir_key(p[1]) }
+        if a == b || a.is_empty() || b.is_empty() { continue }
+        let key = pair(a,b)
+        let row = by_key.lookup(key) ?? Group { from: a.clone(), to: b.clone() }
+        row.count += 1
+        if row.count <= 3 { row.examples.push(p.clone()) }
+        by_key.insert(move key,move row)
+    }
+    let rows: Vec<Group> = []
+    for k in by_key.keys_view() { if by_key.lookup(k) is .Some(row) { rows.push(move row) } }
+    rows.sort_by() { a,b => rank(a.count,b.count,pair(a.from,a.to),pair(b.from,b.to)) }
+    rows
+}
+
+pub fn dir_cycles(rows: Vec<Group>) -> Vec<Cycle> {
+    let keys: Vec<str> = []
+    for row in rows { keys.push(pair(row.from,row.to)) }
+    cycles(components(keys.view_of()),false,Set.new<str>())
+}
+
+pub fn rx(pattern: str) -> regex.Matcher fails { Problem } {
+    try { regex.Matcher.compile(pattern,regex.CompileOptions {})? } catch { _ => fail Problem { msg: "invalid pattern $pattern" } }
+}
+
+pub struct Rule { pub matcher: regex.Matcher, pub name: str }
+
+pub fn glob(pattern: str) -> regex.Matcher fails { Problem } {
+    let s = "^"
+    let i = 0u64
+    while i < pattern.len() {
+        let tail = pattern[i..pattern.len()]
+        if tail.starts_with("**/") { s.push("(?:.*/)?"); i += 3 }
+        else if tail.starts_with("**") { s.push(".*"); i += 2 }
+        else if tail.starts_with("*") { s.push("[^/]*"); i += 1 }
+        else if tail.starts_with("?") { s.push("[^/]"); i += 1 }
+        else {
+            let start = i
+            i += 1
+            while !pattern.is_char_boundary(i) { i += 1 }
+            let c = pattern[start..i]
+            if ".^$+()[]{}|\\".contains(c) { s.push("\\") }
+            s.push(c)
+        }
+    }
+    s.push("$")
+    rx(s)?
+}
+
+pub fn read_parts(path: str) -> Vec<Rule> needs { std.sys.Fs } fails { Problem } {
+    let rules: Vec<Rule> = []
+    if path.is_empty() { return rules }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => fail Problem { msg: "cannot read --parts: $path" } }
+    let n = 0u64
+    for line in text.lines() {
+        n += 1
+        if line.trim().is_empty() || line.starts_with("#") { continue }
+        let fields = line.split("\t")
+        if fields.len() != 2 || fields[0].is_empty() || fields[1].is_empty() { fail Problem { msg: "bad --parts line $n: want GLOB<TAB>PART NAME" } }
+        rules.push(Rule { matcher: glob(fields[0])?, name: fields[1].clone() })
+    }
+    rules
+}

@@ -580,6 +580,7 @@ Library/**
 .local/bin/blood-exec
 .local/bin/decision-measures
 .local/bin/design-matrix
+.local/bin/repo-facts
 {{- end }}
 
 {{- if or (ne .profile "personal") (ne .chezmoi.os "darwin") (ne .chezmoi.hostname "cartwmic-server") }}
@@ -874,6 +875,7 @@ Library/Preferences/pnpm/**
 .local/bin/blood-exec
 .local/bin/decision-measures
 .local/bin/design-matrix
+.local/bin/repo-facts
 .config/mise/conf.d/browse.toml
 .local/bin/agent-download
 .local/bin/browse

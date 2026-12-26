@@ -1,0 +1,92 @@
+namespace rfacts
+
+@derive(std.Json)
+pub struct Largest { pub file: str, pub lines: u64, pub code_lines: u64 }
+@derive(std.Json)
+pub struct Fan { pub file: str, pub importers: u64 }
+@derive(std.Json)
+pub struct Skips { pub count: u64, pub by_reason: Map<str,u64> }
+
+pub fn analyse(repo: str,sha: str,tmp: str,a: Options,rules: Vec<Rule>,mut facts: Map<str,std.json.Value>,mut counts: Counts) needs { std.sys.Process,std.sys.Fs,std.sys.Env } fails { Problem } {
+    let skills = std.sys.Env.var("REPO_FACTS_SKILLS") ?? "${std.sys.Env.var("HOME") ?? ""}/.local/share/agent-harness/canonical/skills"
+    let t = load_tree(repo,sha,tmp)?
+    let sel = select_files(t,a.scope)?
+    let scan = imports(t,tmp,skills)?
+    let scoped = !a.scope.is_empty()
+    counts.files = t.files.len()
+    counts.edges = scan.edges.len()
+    let sizes = Map.new<str,Size>()
+    let langs = Map.new<str,u64>()
+    let known = Map.new<str,u64>()
+    let other = Map.new<str,u64>()
+    let lengths = Map.new<str,u64>()
+    for p in t.files.keys_view() {
+        let .Some(f) = t.files.get_view(p) else { continue }
+        let lang = ext(p)
+        inc(mut langs,lang)
+        if source(lang) { inc(mut known,lang) } else { inc(mut other,lang) }
+        add_size(mut sizes,dir_key(p),f)
+        lengths.insert(p.clone(),f.lines)
+    }
+    let inbound = Map.new<str,u64>()
+    let deps: Vec<str> = []
+    for k in scan.edges.items_view() {
+        inc(mut inbound,k.split("\x00")[1])
+        if !scan.mods.contains(k) { deps.push(k.clone()) }
+    }
+    let comps = components(deps.view_of())
+    let cycle_map = Map.new<str,Vec<Cycle>>()
+    let empty = Map.new<str,str>()
+    cycle_map.insert("dir",dir_cycles(groups(deps.view_of(),empty,false)))
+    cycle_map.insert("file",cycles(comps,false,sel.chosen))
+    let fan: Vec<Fan> = []
+    for p in top(inbound,20) { fan.push(Fan { file: p.clone(), importers: inbound.lookup(p) ?? 0u64 }) }
+    let largest: Vec<Largest> = []
+    for p in top(lengths,20) {
+        if t.files.get_view(p) is .Some(f) { largest.push(Largest { file: p.clone(), lines: f.lines, code_lines: f.code }) }
+    }
+    let live = flight(repo,sha)?
+    let (gates,docs) = inventory(t)?
+    let (proof,skipped) = proof_commands(t)?
+    facts.insert("notes",parsed(NOTES)?)
+    put(mut facts,"languages",ordered(langs))?
+    put(mut facts,"parsed",ordered(known))?
+    put(mut facts,"unparsed",ordered(other))?
+    put(mut facts,"excluded",ordered(t.excluded))?
+    put(mut facts,"sizes",ordered(sizes))?
+    put(mut facts,"external_test_imports",scan.tests)?
+    put(mut facts,"dir_edges",groups(scan.edges.items_view(),empty,false))?
+    put(mut facts,"cycles",cycle_map)?
+    put(mut facts,"fan_in",fan)?
+    put(mut facts,"top_files_by_size",largest)?
+    put(mut facts,"cochange",cochange(repo,sha,t,a,sel.chosen)?)?
+    put(mut facts,"proof_commands",proof)?
+    put(mut facts,"proof_commands_skipped",skipped)?
+    put(mut facts,"path_refs",path_refs(t,scoped,sel.chosen)?)?
+    put(mut facts,"gates",gates)?
+    let script = "$skills/deriving-readable-docs/scripts/surfaces.py"
+    if !common.is_regular_file(script) { fail Problem { msg: "surfaces.py not found at $script: install the deriving-readable-docs skill next to designing-the-smallest-version" } }
+    facts.insert("surfaces",parsed(invoke("python3",["-I",script.clone(),"$tmp/tree","--json"])?)?)
+    put(mut facts,"docs_found",docs)?
+    let total = 0u64
+    for k in t.skipped.keys_view() { total += t.skipped.lookup(k) ?? 0u64 }
+    put(mut facts,"skipped",Skips { count: total, by_reason: ordered(t.skipped) })?
+    if gates.is_empty() { put(mut facts,"gates_note","no architecture gate found; see proof_commands")? }
+    if scoped {
+        put(mut facts,"edge_count",scan.edges.len())?
+        put(mut facts,"mod_edge_count",scan.mods.len())?
+        put(mut facts,"external_package_count",scan.packages.len())?
+        let flight_counts = Map.new<str,u64>()
+        flight_counts.insert("branches_not_merged_into_rev",live.branches_not_merged_into_rev.len())
+        flight_counts.insert("worktrees",live.worktrees.len())
+        flight_counts.insert("plan_commits_14d",live.plan_commits_14d.len())
+        put(mut facts,"in_flight",flight_counts)?
+        put(mut facts,"scope",scope_report(repo,sha,a.scope,t,sel,scan.edges,comps,live)?)?
+    } else {
+        put(mut facts,"edges",pairs(scan.edges.items_view()))?
+        put(mut facts,"mod_edges",pairs(scan.mods.items_view()))?
+        put(mut facts,"external_packages",scan.external)?
+        put(mut facts,"in_flight",live)?
+    }
+    if !a.parts.is_empty() { put(mut facts,"parts",parts_report(t,rules,scan.edges.items_view())?)? }
+}

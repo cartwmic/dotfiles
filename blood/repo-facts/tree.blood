@@ -1,0 +1,134 @@
+namespace rfacts
+
+pub struct File {
+    pub lines: u64, pub code: u64, pub testing: bool, pub text: str,
+}
+
+@derive(std.Json)
+pub struct Excluded { pub reason: str, pub files: u64 = 0 }
+
+pub struct Tree {
+    pub names: Map<str,u64>, pub files: Map<str,File>, pub excluded: Map<str,Excluded>,
+    pub skipped: Map<str,u64>, pub dirs: Set<str>,
+}
+
+pub fn one_of(value: str, choices: Vec<str>) -> bool { choices.contains(value) }
+
+pub fn ts(extn: str) -> bool { one_of(extn,[".ts",".tsx",".js",".jsx",".mjs",".cjs"]) }
+pub fn source(extn: str) -> bool { ts(extn) || extn == ".rs" || extn == ".py" }
+
+pub fn is_test(path: str) -> bool {
+    let name = base(path)
+    if name.contains(".test.") || name.contains(".spec.") || name.contains("_test.") || name == "tests.rs" || (name.starts_with("test_") && name.ends_with(".py")) { return true }
+    let dirs = parent(path).split("/")
+    dirs.contains("tests") || dirs.contains("__tests__")
+}
+
+pub fn exclusion(path: str) -> Option<(str,str)> {
+    let prefix_path = ""
+    for part in parent(path).split("/") {
+        prefix_path = std.path.join(prefix_path,part)
+        if one_of(part,["fixtures","eval","vendor","node_modules","dist","build","target","generated","__snapshots__"]) {
+            return .Some((prefix_path,"$part directory"))
+        }
+    }
+    if path.ends_with(".lock") || one_of(base(path),["package-lock.json","pnpm-lock.yaml","npm-shrinkwrap.json"]) { return .Some((path.clone(),"lockfile")) }
+    .None
+}
+
+pub fn measure(path: str,text: str) -> File {
+    let raw = 0u64
+    let code = 0u64
+    let block = false
+    let lang = ext(path)
+    let py = lang == ".py"
+    let parsed_lang = source(lang)
+    if !text.contains("\x00") {
+        for i in 0u64..text.len() { if text.byte(i) == 10u8 { raw += 1 } }
+        for line in text.replace("\r\n","\n").replace("\r","\n").lines() {
+            let s = line.trim()
+            if parsed_lang {
+                if block || (!py && s.starts_with("/*")) {
+                    let pieces = std.text.splitn(s,"*/",2)
+                    block = pieces.len() < 2
+                    if block { continue }
+                    s = pieces[1].trim()
+                }
+                if s.starts_with("//") || (py && s.starts_with("#")) { continue }
+            }
+            if !s.is_empty() { code += 1 }
+        }
+    }
+    File { lines: raw, code, testing: is_test(path), text: text.clone() }
+}
+
+pub fn load_tree(repo: str,sha: str,tmp: str) -> Tree needs { std.sys.Fs,std.sys.Process } fails { Problem } {
+    let entries = git(repo,["ls-tree","-r","-l","-z",sha.clone()])?
+    let archive = "$tmp/archive.tar"
+    let _ = git(repo,["archive","--format=tar","--output=$archive",sha.clone()])?
+    let _ = invoke("python3",["-I","-c","import sys,tarfile\nwith tarfile.open(sys.argv[1]) as f: f.extractall(sys.argv[2],filter='data')",archive.clone(),"$tmp/tree"])?
+    let t = Tree { names: Map.new<str,u64>(), files: Map.new<str,File>(), excluded: Map.new<str,Excluded>(), skipped: Map.new<str,u64>(), dirs: Set.new<str>() }
+    for entry in entries.split("\x00") {
+        if entry.is_empty() { continue }
+        let parts = std.text.splitn(entry,"\t",2)
+        let meta = std.text.split_whitespace(parts[0])
+        let p = parts[1]
+        let size = try { std.num.parse_u64(meta[3])? } catch { _ => 0u64 }
+        t.names.insert(p.clone(),size)
+        let dir = parent(p)
+        while !dir.is_empty() && t.dirs.insert(dir.clone()) { dir = parent(dir) }
+        if meta[1] != "blob" { inc(mut t.skipped,"submodule"); continue }
+        if meta[0] == "120000" { inc(mut t.skipped,"symlink"); continue }
+        if exclusion(p) is .Some(ex) {
+            let (key,reason) = ex
+            let row = t.excluded.lookup(key) ?? Excluded { reason: reason.clone() }
+            row.files += 1
+            t.excluded.insert(key.clone(),move row)
+            continue
+        }
+        let path = "$tmp/tree/$p"
+        let data = try { std.sys.Fs.read(path)? } catch { _ => {
+            let exists = try { std.sys.Fs.exists(path)? } catch { _ => true }
+            inc(mut t.skipped,if exists { "unreadable" } else { "missing_from_archive" })
+            continue
+        } }
+        t.files.insert(p.clone(),measure(p,std.sys.decode_utf8_lossy(data)))
+    }
+    t
+}
+
+@derive(std.Json)
+pub struct Size { pub files: u64 = 0, pub code_lines: u64 = 0, pub test_lines: u64 = 0 }
+
+pub fn add_size(mut sizes: Map<str,Size>, key: str, f: File) {
+    let row = sizes.lookup(key) ?? Size {}
+    row.files += 1
+    if f.testing { row.test_lines += f.code } else { row.code_lines += f.code }
+    sizes.insert(key.clone(),move row)
+}
+
+pub fn parts_report(t: Tree, rules: Vec<Rule>, keys: [str]) -> Map<str,std.json.Value> fails { Problem } {
+    let by_part = Map.new<str,Size>()
+    let mapping = Map.new<str,str>()
+    let unmapped: Vec<str> = []
+    for rule in rules { by_part.insert(rule.name.clone(),Size {}) }
+    for p in sorted(t.files.keys_view()) {
+        let .Some(f) = t.files.get_view(p) else { continue }
+        for rule in rules {
+            if rule.matcher.matches(p) {
+                mapping.insert(p.clone(),rule.name.clone())
+                add_size(mut by_part,rule.name,f)
+                break
+            }
+        }
+        if !mapping.contains(p) { unmapped.push(p.clone()) }
+    }
+    let report = Map.new<str,std.json.Value>()
+    let missing = Map.new<str,std.json.Value>()
+    put(mut missing,"count",unmapped.len())?
+    put(mut missing,"samples",unmapped.slice(0,std.num.min(20u64,unmapped.len())))?
+    put(mut report,"by_part",by_part)?
+    put(mut report,"edges",groups(keys,mapping,true))?
+    put(mut report,"unmapped",missing)?
+    report
+}
