@@ -190,7 +190,10 @@ class RelayTests(unittest.TestCase):
         # writer that the reply was missing and block until publication.
         reader = """
 import os, runpy, sys, time
+original_sleep = time.sleep
 def poll(seconds):
+    # Only gate the first missing reply. Popen.wait also sleeps while reaping the checker.
+    time.sleep = original_sleep
     print("waiting", flush=True)
     with open(os.environ["RELEASE"]) as gate:
         gate.readline()
