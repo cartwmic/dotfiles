@@ -51,7 +51,20 @@ class Delivery(unittest.TestCase):
                                 text=True, input=text, capture_output=True)
         self.assertEqual(result.returncode == 0, ok, result.stderr)
 
+    def history(self):
+        data = self.home/'.t3/userdata'
+        data.mkdir()
+        db = data/'statev2.sqlite'
+        with sqlite3.connect(db) as conn:
+            conn.executescript("""
+                CREATE TABLE received(thread_id TEXT, created_at TEXT, payload_json TEXT);
+                CREATE VIEW orchestration_v2_projection_messages AS
+                    SELECT thread_id, 'user' role, created_at, payload_json FROM received;
+            """)
+        return db
+
     def test_retry_next_bundle_and_empty_flush(self):
+        self.history()
         self.send('main', 'routine', text='first')
         self.assertEqual(self.calls.read_text(), '')
         (self.home/'fail').touch()
@@ -63,15 +76,7 @@ class Delivery(unittest.TestCase):
         self.assertEqual(self.calls.read_text().replace('Agent update from source:\n','').splitlines(), ['main-chat', 'first', '', 'second'])
 
     def test_recorded_delivery_survives_lost_acknowledgement(self):
-        data = self.home/'.t3/userdata'
-        data.mkdir()
-        db = data/'statev2.sqlite'
-        with sqlite3.connect(db) as conn:
-            conn.executescript("""
-                CREATE TABLE received(thread_id TEXT, created_at TEXT, payload_json TEXT);
-                CREATE VIEW orchestration_v2_projection_messages AS
-                    SELECT thread_id, 'user' role, created_at, payload_json FROM received;
-            """)
+        db = self.history()
         # The destination accepted the bundle, but the client exited without confirmation.
         cli = self.home/'t3'
         cli.write_text("""#!/usr/bin/env python3
@@ -86,10 +91,19 @@ sys.exit(int(first))
 """)
         self.send('coordinator','routine',text='old estimate')
         self.send('coordinator','correction',text='new estimate',ok=False)
+        with sqlite3.connect(db) as conn:
+            self.assertIn('new estimate', conn.execute('select payload_json from received').fetchone()[0])
         self.send('coordinator','routine',text='later update')
+        from unittest.mock import patch
+        with patch.dict(os.environ, ASK_OWNER_T3_DB=str(self.home/'unavailable.sqlite')):
+            self.send('flush', ok=False)
+            self.send('main','now',text='urgent')
+        with sqlite3.connect(db) as conn:
+            self.assertEqual(conn.execute('select thread_id from received order by rowid').fetchall(),
+                             [('coord',), ('main-chat',)])
         self.send('flush')
         with sqlite3.connect(db) as conn:
-            rows = [json.loads(r[0])['text'] for r in conn.execute('select payload_json from received')]
+            rows = [json.loads(r[0])['text'] for r in conn.execute("select payload_json from received where thread_id='coord'")]
         self.assertEqual(len(rows), 2)
         self.assertIn('old estimate', rows[0])
         self.assertIn('new estimate', rows[0])
@@ -104,7 +118,7 @@ sys.exit(int(first))
             db.executescript("""
                 CREATE TABLE incoming(at TEXT);
                 CREATE VIEW orchestration_v2_projection_messages AS
-                    SELECT 'coord' thread_id,'user' role,at created_at,'turn' run_id FROM incoming;
+                    SELECT 'coord' thread_id,'user' role,at created_at,'turn' run_id,'{}' payload_json FROM incoming;
                 CREATE VIEW orchestration_v2_projection_runs AS
                     SELECT 'turn' run_id,'p' provider_thread_id,min(at) requested_at FROM incoming;
                 CREATE VIEW orchestration_v2_projection_provider_threads AS

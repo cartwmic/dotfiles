@@ -81,7 +81,7 @@ def unconfirmed(chat, pending):
                     log('notice', 'confirmed', chat=chat, ids=[item['id'] for item in pending[:end]])
                     return pending[end:]
     except (sqlite3.Error, OSError, ValueError):
-        pass  # When delivery is uncertain, keep the messages.
+        return None  # A failed read is not evidence that the send failed.
     return pending
 
 
@@ -146,15 +146,27 @@ def deliver(args):
         for chat in ([command] if command in CHATS else CHATS):
             queue = STATE/('waiting-'+chat+'.json')
             pending = json.loads(queue.read_text()) if queue.exists() else []
+            fresh_correction = False
             if command in CHATS:
                 # A workflow may replay the same opening while its first attempt is still queued.
                 if purpose != 'correction' or not any(item['text'] == text for item in pending):
+                    fresh_correction = purpose == 'correction'
                     pending.append(entry)
                     save(queue, json.dumps(pending))
                     log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
                 if purpose == 'routine':
                     continue
-            pending = unconfirmed(chat, pending)
+            remaining = unconfirmed(chat, pending)
+            if remaining is None:
+                # A new correction must still go immediately with its originals.
+                if not fresh_correction:
+                    log('notice', 'retry', chat=chat, error='history unavailable')
+                    if command == 'tick' and minutes:
+                        last.unlink(missing_ok=True)
+                    ok = False
+                    continue
+            else:
+                pending = remaining
             if not pending:
                 queue.unlink(missing_ok=True)
                 continue
