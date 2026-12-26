@@ -711,38 +711,40 @@ def cmd_init(args):
         print("Warning: the baseline already meets the bar. Pick a harder bar.")
 
 
-WORKTREE_LOCK = Lock()
+BATCH_LOCK = Lock()
 
 
 @contextmanager
-def experiment(base, commits):
+def experiment(base, commits, locks=()):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "repo"
-        with WORKTREE_LOCK:
+        with BATCH_LOCK:
             git("worktree", "add", "-q", "--detach", path, base)
         try:
+            if locks:
+                local = git("--literal-pathspecs", "ls-files", "-z", "--others", "--ignored",
+                            "--exclude-standard", "--", *locks)
+                for name in filter(None, local.split("\0")):
+                    target = path / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(name, target)
+                for name in locks:
+                    if Path(name).is_dir():
+                        (path / name).mkdir(parents=True, exist_ok=True)
             git("cherry-pick", "--no-commit", *commits, cwd=path)
             yield path
         finally:
-            with WORKTREE_LOCK:
+            with BATCH_LOCK:
                 git("worktree", "remove", "--force", path)
 
 
 def score_arm(card, base, commit, idea, record):
     record("running", why=idea)
-    with experiment(base, [commit]) as path:
+    with experiment(base, [commit], card["lock"]) as path:
         folder = path / ".hill-climb" / card["name"]
-        folder.mkdir(parents=True)
-        for lock in card["lock"]:
-            if not lock.startswith(".hill-climb/"):
-                continue
-            source, target = Path(lock), path / lock
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if source.is_dir():
-                shutil.copytree(source, target, dirs_exist_ok=True)
-            else:
-                shutil.copy2(source, target)
-        save(folder, {**card, "branch": "", "holdout": None, "max_hours": None})
+        folder.mkdir(parents=True, exist_ok=True)
+        limit = card.get("max_hours") if card.get("hard") else None
+        save(folder, {**card, "branch": "", "holdout": None, "max_hours": limit})
         run = subprocess.run([sys.executable, str(Path(__file__).resolve()), "try", idea],
                              cwd=path, capture_output=True, text=True)
         if run.returncode:
@@ -759,8 +761,9 @@ def cmd_batch(args):
     def record(kind, **fields):
         row = dict(kind=kind, batch=batch, utc=time.strftime("%FT%TZ", time.gmtime()),
                    elapsed=round(time.monotonic() - started, 3), **fields)
-        append(folder, row)
-        print(kind, fields["why"], flush=True)
+        with BATCH_LOCK:
+            append(folder, row)
+            print(kind, fields["why"], flush=True)
 
     try:
         if card.get("repos"):
@@ -813,7 +816,7 @@ def cmd_batch(args):
         raise
 
 
-def check_step(folder, card, roots):
+def check_step(folder, card, roots, continuing=False):
     for path, branch in zip(roots, [card["branch"], *(extra["branch"] for extra in card.get("repos", []))]):
         if git("branch", "--show-current", cwd=path) != branch:
             raise Fail(f"Switch {path} to {branch} first.")
@@ -823,10 +826,10 @@ def check_step(folder, card, roots):
         over.append(f"{len(steps)} of {card['max_steps']} steps")
     if card.get("max_hours") and hours(card) >= card["max_hours"]:
         over.append(f"{hours(card):.1f} of {number(card['max_hours'])} hours")
-    if over and (card.get("hard") or not gaining(steps)):
+    if over and (card.get("hard") or (not continuing and not gaining(steps))):
         why = "" if card.get("hard") else f" and no gain in the last hour or {PLATEAU} steps"
         raise Fail(f"Budget used: {' and '.join(over)}{why}. {MORE}")
-    if over:
+    if over and not continuing:
         print(f"Past the limit ({' and '.join(over)}), but still gaining, so the climb goes on.")
     if (folder / "pending-tree").exists():
         raise Fail(interrupted(folder))
@@ -842,7 +845,7 @@ def cmd_try(args, candidate=None):
     folder = resolve(args.name)
     card = load(folder)
     roots = checkouts(card)
-    step = check_step(folder, card, roots)
+    step = check_step(folder, card, roots, continuing=candidate is not None)
     if candidate is not None:
         git("read-tree", "-m", "-u", card["best"]["commit"], candidate)
     if not dirty(roots):
@@ -894,11 +897,15 @@ def scored_step(folder, card, args, roots, trees, step, best, row):
     regression = counter_regression(card, counts)
     failed = (regression, "") if regression else failing_guards(card["guards"], card["timeout"])
     holdout = None
-    if not failed and args.command == "batch" and reached(card, score):
+    if not failed and args.command == "batch" and card["holdout"] and reached(card, score):
+        baseline = next((r["score"] for r in rows(folder)
+                         if r["kind"] == "holdout" and r["why"] == "baseline"), None)
         try:
             holdout = run_holdout(folder, card, "bar reached", score)
+            if baseline is None or not better({**card, "min_gain": "0"}, holdout, baseline):
+                failed = (f"holdout did not improve ({baseline} -> {number(holdout)})", "")
         except Fail as error:
-            failed = ("holdout", str(error))
+            failed = ("holdout: " + str(error).splitlines()[0], str(error))
     if put_back(pins):
         failed = ("a guard moved HEAD", "")
     if failed:

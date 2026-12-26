@@ -38,8 +38,8 @@ Good moments for helpers:
 
 ## Several ideas at once
 
-Use one repository with relative checks. Commit fixtures or lock them under
-`.hill-climb/<name>/` so the script copies them into each worktree. Each check
+Use one repository with relative checks. The script copies ignored files under
+locked paths, including the holdout, into each scoring worktree. Each check
 must work in a fresh checkout and have its own outputs. Use `try` for linked
 repositories, shared mutable resources, or edits to the same lines.
 
@@ -63,7 +63,8 @@ A refused idea stays out of the combination while the others finish.
 
 The script combines winning changes in argument order in a temporary copy.
 A conflict stops the batch. Separate the edits and retry. The combination
-counts as one step against the budget. At the target, the holdout must
-run successfully before the batch commits. A loss leaves the best unchanged.
+counts as one step. A soft limit applies when starting the batch. A strict
+time limit also stops queued checks and the combined check. At the target,
+the holdout must improve over its baseline before the batch commits.
 Review the combined diff and remove the helpers' worktrees
 when finished. No experiment needs its own pull request.

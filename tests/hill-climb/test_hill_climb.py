@@ -125,6 +125,52 @@ echo $(($(cat value.txt) + $(test -e left && echo 1 || echo 0) + $(test -e right
             git("commit", "-qm", name)
             git("switch", "-q", "climb/speed")
 
+    def test_batch_carries_ignored_files_inside_locked_directories(self):
+        Path(".gitignore").write_text("*.pyc\n")
+        Path("tests").mkdir()
+        Path("tests/example.py").touch()
+        git("add", ".")
+        git("commit", "-qm", "tests")
+        Path("tests/cache.pyc").write_text("baseline cache")
+        self.start_pair("--lock", "tests")
+        self.make_pair()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertEqual(code, 0, output)
+        self.assertIn("Combined left, right: kept 5", output)
+        self.assertEqual(Path("tests/cache.pyc").read_text(), "baseline cache")
+
+    def test_batch_finishes_the_step_that_started_inside_the_budget(self):
+        card = Path(".hill-climb/speed/card.json").absolute()
+        self.start_pair("--max-hours", "1", "--guard",
+                        f"test ! -e left || sed -i.bak 's/\"started\": .*,/\"started\": 1,/' '{card}'")
+        self.make_pair()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertEqual(code, 0, output)
+        self.assertIn("Combined left, right: kept 5", output)
+
+    def test_batch_does_not_run_a_queued_check_past_a_hard_limit(self):
+        gate = self.repo.parent / "wait"
+        marker = self.repo.parent / "ran"
+        os.mkfifo(gate)
+        self.start_pair("--hard", "--timeout", "4", "--guard",
+                        f"if test -e left; then cat {gate}; elif test -e right; then touch {marker}; fi")
+        self.make_pair()
+        card = self.card()
+        card.update(started=time.time(), max_hours=3 / 3600)
+        Path(".hill-climb/speed/card.json").write_text(json.dumps(card))
+        code, output = self.run_climb("batch", "left", "right", "--jobs", "1")
+        self.assertIn("guard failed", output)
+        self.assertIn("Budget used", output)
+        self.assertFalse(marker.exists())
+
+    def test_batch_rejects_a_flat_holdout(self):
+        self.start_pair("--holdout", "echo 42")
+        self.make_pair()
+        before = self.card()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertEqual(self.card(), before)
+        self.assertIn("holdout", output.lower())
+
     def test_batch_uses_locked_local_files(self):
         hidden = Path(".hill-climb/speed/holdout")
         hidden.mkdir(parents=True)
@@ -133,7 +179,7 @@ echo $(($(cat value.txt) + $(test -e left && echo 1 || echo 0) + $(test -e right
         rubric.write_text("yes")
         self.start_pair("--lock", str(hidden), "--lock", str(rubric),
                         "--guard", f"test $(cat {rubric}) = yes",
-                        "--holdout", f"cat {hidden}/answer")
+                        "--holdout", f"if test -e right; then cat {hidden}/answer; else echo 41; fi")
         self.make_pair()
         code, output = self.run_climb("batch", "left", "right")
         self.assertEqual(code, 0, output)
@@ -188,7 +234,7 @@ for idea in one two three; do
 done
 echo "$score"
 """)
-        self.start("--target", "7", "--holdout", "echo 42", "--timeout", "10",
+        self.start("--target", "7", "--holdout", "if test -e one; then echo 42; else echo 40; fi", "--timeout", "10",
                    "--guard", f"test ! -e three && (test ! -e one || test ! -e two || test -e {shared}/allow)")
         for name in ("one", "two", "three", "tamper"):
             git("switch", "-qc", name)
