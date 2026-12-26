@@ -408,7 +408,7 @@ def visit(world, row, newest, line):
         if refused and app and re.search("already up to date|found no build of", refused):   # npm has a build before the app is offered it: T3 is as new as it can be, and its programs are next
             line.update(result="skipped", why=refused)
         elif refused:
-            raise (LeftOut if re.search("(service|old) launcher", refused) else Failed)("T3 refused the update to %s: %s" % (newest, refused))   # T3's own words
+            raise (LeftOut if re.search("service launcher cannot update safely|still runs an old launcher|service launcher speaks protocol", refused) else Failed)("T3 refused the update to %s: %s" % (newest, refused))   # T3's own words
         else:
             earlier, seen, looks = seen.get("id"), {}, 0
             while number(seen.get("answers") or "") < number(newest) if app else (seen.get("answers"), seen.get("status")) != (newest, "committed"):   # "accepted" is no success; from here on the job only looks
