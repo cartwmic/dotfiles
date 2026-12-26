@@ -1,57 +1,16 @@
 #!/usr/bin/env python3
-"""fleet-view: the owner's check-in. One phone screen: what needs you, what is new, what is stuck, what comes next. No model.
+"""fleet-view gathers one check-in for Main and the Coordinator.
 
-usage: fleet-view                      screen one: at most 30 lines of 40 characters
-       fleet-view --more               screen two: the rest of what waits for you, and what the one number of screen one is made of
-       fleet-view --more NAME          one group, one part (stuck, new, next, notes ...) or one numbered item (3, 3-8), in full
-       fleet-view --item N             for Main: item N in full, its exact choices and the command that sends the answer
-       fleet-view --catch-up           for Main: what it writes the answer to "catch me up" from; never posted as it is
-       fleet-view --gate-measures      the live counts about gates and cards (docs/gate-mover-run-b.md)
-       fleet-view --allowances         the last hourly allowance reading: headroom, burn rate and reset time
+The default prints numbered decisions, live work, finishes, waits, notes and recent chat.
+Use --since ISO_TIME for the last full update, with at least six hours of chat.
+Without it, reuse the saved start or cover three days of results with six hours of chat.
+Outside a chat the default covers the last day.
+--item N reads the numbered decision saved for this thread and its reply command.
+--gate-measures and --allowances report on gates and usage separately.
 
-The rules of the text
-  - No sentence is made up or cut. A sentence is shown when somebody wrote it and it passes plain_sentence.is_plain; else the thing is counted
-    as having no plain description. The only words of this script are the headings, the labels and the frames around counted facts.
-  - Needs you: every open card, every open gate whose mover is the owner or nobody (section_for), and every question of the last 24 hours that
-    could not reach the owner. With a plain sentence and a plain recommendation it can be shown; the others are one line per kind. The numbers
-    run on over both.
-  - New for you: the line `New for you: <sentence>` in the description of a pull request merged in the last 24 hours, read from GitHub (the
-    merge step's own log misses merges made another way). The heading counts the changes without a plain sentence too, and one line says how many
-    they are; what they are stays on screen two. Merged does not mean installed.
-  - Stuck: a lead thread idle for over 4 h, however long, that gave no reason (an `Idle:` line in its last message is one); an agent's gate open
-    for over 4 h; a paused job over 12 h old; an open pull request that is not a draft and has not moved for 24 h.
-  - Next: open pull requests whose `Intent:` is a request the owner approved, with the first line of that request.
-  - Everything else is counted in "Not shown", which is the sum of the lines under it on screen two.
-  - A source that cannot be read is named, and what depends on it says "not known" or "at least N", never 0.
-
---catch-up prints every open question in full, what was said in the chat since the earlier of six hours ago or the previous catch-up (or the
-owner's previous 15-minute burst when there was no earlier catch-up; owner messages and answers, not what other agents wrote there), and what
-was merged since then. The owner's messages are those typed in T3 and those of the sign-in in ~/.config/agent-harness/owner-sign-in.
-
-Each screen one, and each --catch-up, is saved before it is printed, for the thread that asked (T3CODE_THREAD_ID, else `cli`). --more and --item
-read only that file, so a number always means the list that was shown. If it cannot be saved, nothing is printed.
-
-Sources: `open-items --json`; T3's statev2.sqlite, read-only; `gh search prs`; coordinator/actions.jsonl (refused merges) and intents/;
-agent-ops/workflows.jsonl (alerts) and open-items.json (how long a job has been paused); STATE.md (the Coordinator's notes, never changed here).
-
-Environment: FLEET_VIEW_T3_DB, FLEET_VIEW_OPEN_ITEMS (command), GATE_MOVERS_PATH, FLEET_VIEW_STATE (agent-ops folder), FLEET_VIEW_COORDINATOR_DIR,
-FLEET_VIEW_STATE_MD, FLEET_VIEW_LOG, FLEET_VIEW_HQ_ROOT, FLEET_VIEW_NOW (clock, ISO 8601 UTC).
-
-Log: one JSON line per call in agent-ops/fleet.jsonl, never with a title or a message: utc, id, action, thread, outcome (`ok`, `partial` when a
-source failed, `failed`, `usage-error`), duration_ms, and errors {source: why}.
-  check-in       lines, needs, needs_no_recommendation, needs_no_plain, new, stuck, next, finished, finished_no_line, left_out, left_out_no_plain,
-                 groups {key: count}, leads_outside_hq, db_ms
-  catch-up       needs, needs_no_recommendation, said (messages), merged, chars, hours (span of the catch-up window; null when there is none), db_ms
-  more           check_in (the id of the check-in it belongs to), name (null for screen two itself)
-  item           check_in, item (the run of the question that the number meant)
-  gate-measures  the gate_* counts below
-
-The measures, over the last 20 check-ins of a thread (no_line takes the last one of each day, since two on one day count the same changes):
-  jq -s '[.[] | select(.thread == "ID")] as $r | [$r[] | select(.action == "check-in" and .outcome != "failed")][-20:] as $c
-    | [$c | group_by(.utc[:10])[] | last] as $d | {longest: ([$c[].lines] | max),
-       no_line: (([$d[].finished_no_line // 0] | add) / ([[$d[].finished // 0] | add, 1] | max)),
-       asked_more: ([$c[].id as $i | select(any($r[]; .action == "more" and .check_in == $i))] | length)}' fleet.jsonl
-Change course when longest is over 30, no_line is over 0.1, or asked_more is over 10 of 20.
+fleet.jsonl records UTC, thread, action, duration, outcome and source errors.
+Check-ins include decision and group counts, chat span, merges and output size.
+An item lookup records the check-in and run it refers to.
 
 Gate counts (null when the read behind one failed, never 0):
   gate_missed, gate_missed_max_age_h   owner gates the gate table misses, and the age of the oldest
@@ -85,33 +44,19 @@ except ImportError as error:
     fs = None
     SOURCE_ERROR = str(error)
 
-WIDTH, SCREEN = 40, 30  # one phone screen: characters in a line, lines
 WINDOW = timedelta(hours=24)
-SILENT_LIMIT = timedelta(hours=4)  # a lead that stopped without a reason is stuck after this long
-AGENT_GATE_LIMIT = timedelta(hours=4)  # an agent gate waits this long before it is stuck
-PAUSED_LIMIT = timedelta(hours=12)  # a paused run waits this long before it is stuck
-READY_LIMIT = timedelta(hours=24)  # a pull request that is ready and does not move is stuck after this long
 OPEN_ITEMS_TIMEOUT_SECONDS = 60
 GH_TIMEOUT_SECONDS = 60
 GH_LIMIT = 1000  # the most `gh search prs` gives
 KINDS = ("question", "request")
 OWNER_MOVERS = ("owner", "unknown", None)  # a gate with nobody named to answer it is the owner's, as in open-items
 
-# What the text says about a source that failed, and what it does to the numbers of each part.
-UNKNOWN, AT_LEAST = "not known", "at least"
 UNREAD = {
-    "open_items": ("questions and requests", {"needs": UNKNOWN, "stuck": AT_LEAST}),
-    "gate_table": ("who must answer each question", {"needs": UNKNOWN, "stuck": AT_LEAST}),
-    "merged": ("finished changes", {"new": UNKNOWN}),
-    "opened": ("changes being built", {"stuck": AT_LEAST, "next": UNKNOWN}),
-    "threads": ("threads and jobs", {"needs": AT_LEAST, "stuck": AT_LEAST, "next": UNKNOWN}),
-    "some_threads": ("some threads", {"stuck": AT_LEAST}),
-    "standing": ("which threads are the standing agents'", {}),
-    "actions": ("refused merges", {}),
-    "workflows": ("alerts", {}),
-    "notes": ("notes from the Coordinator", {}),
-    "paused_since": ("how long jobs were paused", {}),
-    "talk": ("what was said in this chat", {}),
+    "open_items": "questions and requests", "gate_table": "who must answer each question",
+    "merged": "finished changes", "opened": "changes being built", "threads": "threads and jobs",
+    "some_threads": "some threads", "standing": "which threads are the standing agents'",
+    "actions": "refused merges", "workflows": "alerts", "notes": "notes from the Coordinator",
+    "paused_since": "how long jobs were paused", "talk": "what was said in this chat",
 }
 
 
@@ -137,21 +82,9 @@ def flat(text):
 
 
 def one_line(text, limit):
-    """For error text only: the text on one line, cut to `limit` characters."""
+    """One line cut to `limit` characters."""
     line = flat(text)
     return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
-
-
-def phone_lines(lines):
-    """How many lines of WIDTH characters the text takes, broken at spaces as `fold -s` does."""
-    count = 0
-    for line in lines:
-        line = line.rstrip()
-        count += 1
-        while len(line) > WIDTH:
-            line = line[line.rfind(" ", 0, WIDTH) + 1 or WIDTH :]
-            count += 1
-    return count
 
 
 def markdown(lines):
@@ -171,21 +104,17 @@ def ago(age):
     return many(round(hours / 24), "day") if hours >= 36 else many(round(hours), "hour")
 
 
-def oldest(times, now):
-    """The age of the oldest of these times, or None when none of them reads."""
-    known = [t for t in times if t is not None]
-    return ago(now - min(known)) if known else None
-
-
 def link(label, url):
     safe = flat(label).replace("[", "(").replace("]", ")")
     return "[%s](%s)" % (safe, url) if url else safe
 
 
 def run_name(run):
-    title = str(run.get("title") or run.get("runId") or "")
-    workflow = str(run.get("workflow") or "")
-    return title[len(workflow) + 1 :] if workflow and title.startswith(workflow + " ") else title
+    repo, numbers = run.get("repo"), run.get("prs")
+    name = run["title"]
+    if isinstance(repo, str) and isinstance(numbers, list) and numbers and all(isinstance(n, int) for n in numbers):
+        name = " ".join([run["workflow"], repo, *("#%s" % n for n in numbers)])
+    return flat("%s %s %s" % (name, run["status"], run.get("detail") or ""))
 
 
 def parse_open_items(raw):
@@ -238,22 +167,7 @@ def entry_ts(entry):
     return fs.parse_time(entry.get("askedAt"))
 
 
-def section_for(entry, now):
-    """needs, waiting or stuck. A gate's mover decides: OWNER_MOVERS need you; agent gates wait 4 h, then are stuck.
-    A paused run waits 12 h, then is stuck. No time, or an unreadable one, counts as over the limit."""
-    if entry["kind"] == "card":
-        return "needs"
-    if entry["kind"] == "gate":
-        if entry.get("mover") in OWNER_MOVERS:
-            return "needs"
-        limit = AGENT_GATE_LIMIT
-    else:
-        limit = PAUSED_LIMIT
-    started = entry_ts(entry)
-    return "stuck" if started is None or now - started > limit else "waiting"
-
-
-def summary_entries(oi_entries, folds, paused, open_items, now):
+def summary_entries(oi_entries, folds, paused, open_items):
     """Every open gate, card and paused run, once, each with its `section`. `folds` {card run id: gate key}.
     A card folds onto its gate only when that gate is in oi_entries and needs the owner; otherwise it stays a card row.
     A paused run is dropped when an open gate has its run id, or when an open card's item is its paused-run item's key. Pure."""
@@ -279,7 +193,7 @@ def summary_entries(oi_entries, folds, paused, open_items, now):
             row = dict(e, folds=sorted(fold_onto.get(e["key"], [])))
         else:
             continue
-        row["section"] = section_for(row, now)
+        row["section"] = "needs" if e["kind"] == "card" or e.get("mover") in OWNER_MOVERS else "waiting"
         rows.append(row)
     for run in paused:
         found = match_open_item(open_items, "paused-run", run.get("runId"))
@@ -287,7 +201,7 @@ def summary_entries(oi_entries, folds, paused, open_items, now):
             continue
         row = {"kind": "paused", "runId": run["runId"], "name": run_name(run), "startedAt": run.get("startedAt"),
                "item": found[1] if found else None, "folds": []}
-        row["section"] = section_for(row, now)
+        row["section"] = "waiting"
         rows.append(row)
     return rows
 
@@ -354,8 +268,6 @@ def strip_card_key(question, card_key=None):
 
 
 def need_of(row):
-    """One thing that waits for the owner: its kind, first sentence and first sentence of the recommendation ("" for none), and all that
-    --more and --item show of it."""
     question, recommendation = str(row.get("question") or "").strip(), str(row.get("recommendation") or "").strip()
     missing = flat(row.get("missing")) if isinstance(row.get("missing"), str) and row.get("missing").strip() else ""
     also = [flat(a["text"]) for a in row.get("also_recommended") or [] if isinstance(a, dict) and a.get("text")]
@@ -432,34 +344,6 @@ def order_needs(needs):
     return sorted(needs, key=lambda n: (not showable(n), KINDS.index(n["kind"]), not n["rec"], n["askedAt"] or ""))
 
 
-def number_needs(needs, shown):
-    """The numbered list for a screen that shows the first `shown`: the rest go by kind, so each kind is one run of numbers."""
-    rest = sorted(needs[shown:], key=lambda n: (KINDS.index(n["kind"]), not n["rec"], n["askedAt"] or ""))
-    return [dict(need, n=n) for n, need in enumerate(needs[:shown] + rest, 1)]
-
-
-def rest_lines(rest):
-    """One line per kind for the needs that are not shown: `3–8. 6 requests, no recommendation yet`."""
-    out = []
-    for kind in KINDS:
-        group = [n for n in rest if n["kind"] == kind]
-        if not group:
-            continue
-        first, last = group[0]["n"], group[-1]["n"]
-        with_rec = sum(1 for n in group if n["rec"])
-        if not with_rec:
-            tail = "no recommendation yet"
-        elif with_rec < len(group):
-            tail = "%d with a recommendation" % with_rec
-        else:
-            tail = "with a recommendation" if len(group) == 1 else "each with a recommendation"
-        out.append("%s. %s, %s" % (first if first == last else "%d–%d" % (first, last), many(len(group), kind), tail))
-    return out
-
-
-# --- new, stuck, next. A part's line is {text, n, items}: a sentence, how many things it stands for, and each of them in full.
-
-
 def pr_field(body, name):
     """The value of a `Name: value` line of a pull request's description, "" when it has none."""
     found = re.search(r"^%s:[ \t]*(.*)$" % re.escape(name), str(body or ""), re.M | re.I)
@@ -471,83 +355,30 @@ def pr_link(pr):
 
 
 def pr_item(pr):
-    return "%s (%s)" % (flat(pr["title"]), pr_link(pr))
+    return "%s (%s)" % (flat(pr_field(pr.get("body"), "New for you") or pr["title"]), pr_link(pr))
 
 
-def sort_merged(merged):
-    """Merged pull requests by what they say: {new: lines, nothing: items, unplain: items, tests: items, no_line: how many lack the line}."""
-    out = {"new": [], "nothing": [], "unplain": [], "tests": [], "no_line": 0}
-    for pr in sorted(merged, key=lambda p: p.get("closedAt") or "", reverse=True):
-        said = pr_field(pr["body"], "New for you")
-        sentence = first_sentence(said)
-        if pr["title"].startswith("Land #"):
-            out["tests"].append(pr_item(pr))
-        elif said.lower().rstrip(".") == "nothing new":
-            out["nothing"].append(pr_item(pr))
-        elif is_plain(sentence):
-            out["new"].append({"text": sentence, "n": 1, "items": ["%s (%s)" % (flat(said), pr_link(pr))]})
-        else:
-            out["unplain"].append(pr_item(pr))
-            out["no_line"] += not said
-    return out
-
-
-def is_ready_and_still(pr, now):
-    moved = fs.parse_time(pr.get("updatedAt"))
-    return not pr["isDraft"] and moved is not None and now - moved > READY_LIMIT
-
-
-def sort_opened(opened, approved, request_line, now):
-    """Open pull requests: {ready: stuck lines, ready_unplain: items, next: lines, next_unplain: items, building: items}.
-    `approved` holds the sha256 of each approved request; request_line(sha) gives its first line, "" when it cannot be read."""
-    out = {"ready": [], "ready_unplain": [], "next": [], "next_unplain": [], "building": []}
-    requests = {}
-    for pr in sorted(opened, key=lambda p: p.get("updatedAt") or ""):
-        if is_ready_and_still(pr, now):
-            title = flat(pr["title"])
-            if is_plain(title):
-                text = "“%s” is ready but has not moved for %s." % (title, ago(now - fs.parse_time(pr["updatedAt"])))
-                out["ready"].append({"text": text, "n": 1, "items": [pr_item(pr)]})
-            else:
-                out["ready_unplain"].append(pr_item(pr))
-            continue
-        found = re.match(r"[0-9a-f]{64}\b", pr_field(pr["body"], "Intent"))
-        if found and found.group(0) in approved:
-            sentence = first_sentence(request_line(found.group(0)))
-            # A request approved again after a change is a new request with the same first sentence: one line, not two.
-            requests.setdefault(sentence if is_plain(sentence) else found.group(0), []).append(pr)
-        else:
-            out["building"].append(pr_item(pr))
-    # Nearest to done first: a request with a pull request that is ready, then the one that moved last.
-    for name, prs in sorted(reversed(requests.items()), key=lambda pair: all(pr["isDraft"] for pr in pair[1])):
-        links = ", ".join(pr_link(pr) for pr in sorted(prs, key=lambda pr: pr["number"]))
-        if is_plain(name):
-            out["next"].append({"text": "Being built: " + name, "n": 1, "items": ["Being built: %s (%s)" % (name, links)]})
-        else:
-            out["next_unplain"].append("%s (%s)" % (flat(prs[0]["title"]), links))
-    return out
-
-
-def idle_reason(text):
-    """What a lead wrote after `Idle:` at the start of a line of its last message (the last such line), or ""."""
-    found = re.findall(r"^Idle:[ \t]*(.*)$", text or "", re.M)
-    return flat(found[-1]) if found else ""
-
-
-def sort_threads(db, now):
-    """Open leads: {silent: threads idle too long without a reason, working, held: items}."""
-    out = {"silent": [], "working": [], "held": []}
-    for thread in db["threads"]:
+def sort_threads(db, compact=False, results_since=None):
+    out = {"working": [], "held": [], "idle": [], "closed": []}
+    for thread in db["threads"] + db["closed_leads"]:
         item = link(thread["title"], thread["link"])
-        reason = idle_reason(db["last_messages"].get(thread["threadId"]))
-        if not fs.is_idle_thread(thread):
-            out["working"].append(item)
-        elif reason:
-            out["held"].append("%s: %s" % (item, reason))
-        elif now - (fs.parse_time(thread["updatedAt"]) or now) > SILENT_LIMIT:
-            out["silent"].append(thread)
-        else:
-            out["working"].append(item)
+        message = db["last_messages"].get(thread["threadId"], "").strip()
+        key, detail = "working", flat(message)
+        status = thread["status"]
+        if thread.get("settledAt"):
+            at = fs.parse_time(thread["settledAt"])
+            if results_since and at < results_since and status not in ("failed", "interrupted"):
+                continue
+            if compact:
+                detail = one_line(detail, 160)
+            if status in ("failed", "interrupted", "cancelled"):
+                detail = "last run %s. %s" % (status, detail)
+            key, detail = "closed", clock(at) + " " + detail
+        elif status in ("failed", "interrupted", "cancelled"):
+            key, detail = "idle", flat(status + " " + detail)
+        elif fs.is_idle_thread(thread):
+            key = "held" if re.search(r"^Idle:[ \t]*\S", message, re.M) else "idle"
+        out[key].append(item + (": " + detail if detail else ""))
     return out
 
 
@@ -556,31 +387,6 @@ def row_item(row, now):
     started = entry_ts(row)
     what = flat(row.get("question")) if row["kind"] == "gate" else flat(row.get("name"))
     return "%s, %s (%s)" % (what or "No text", "%s old" % ago(now - started) if started else "age not known", handle_of(row))
-
-
-def stuck_lines(silent, rows, ready, now):
-    """What is stuck, one line per kind; a pull request that does not move has a line of its own."""
-    out = []
-
-    def add(things, items, one, more):
-        if things:
-            out.append({"text": one if len(things) == 1 else more % len(things), "n": len(things), "items": items})
-
-    ages = sorted((now - fs.parse_time(t["updatedAt"]), link(t["title"], t["link"])) for t in silent)
-    age, old = ago(ages[-1][0]) if ages else "", sum(1 for age, _ in ages if age > WINDOW)
-    since = "the first %s ago" % age if not old else "all over a day ago" if old == len(ages) else "%d of them over a day ago" % old
-    add(ages, ["%s, quiet for %s" % (name, ago(age)) for age, name in ages], "One task stopped %s ago and did not say why." % age,
-        "%%d tasks stopped and did not say why, %s." % since)
-    stuck = [row for row in rows if row["section"] == "stuck"]
-    agents = [r for r in stuck if r["kind"] == "gate"]
-    age = oldest(map(entry_ts, agents), now)
-    add(agents, [row_item(r, now) for r in agents], "One agent has not answered%s." % (" for " + age if age else ""),
-        "%%d questions wait for an agent%s." % (", the first for " + age if age else ""))
-    paused = [r for r in stuck if r["kind"] == "paused"]
-    age = oldest(map(entry_ts, paused), now)
-    add(paused, [row_item(r, now) for r in paused], "One paused job still waits%s." % (" after " + age if age else ""),
-        "%%d paused jobs still wait%s." % (", the first after " + age if age else ""))
-    return out + ready
 
 
 def refused_item(rec):
@@ -593,158 +399,44 @@ def answered_item(decision):
     return "%s: %s" % (key, decision["choice"] or decision["outcome"] or decision["status"])
 
 
-# --- the two screens. A view is {needs, parts {new, stuck, next: lines}, unplain {stuck, next: items}, groups,
-# unread: keys of UNREAD, finished and no_line: how many changes merged and how many of them lack their line}.
-
-
-def group(key, one, more, items, no_plain=False):
-    return {"key": key, "one": one, "more": more, "items": items, "count": len(items), "no_plain": no_plain}
-
-
-def gather_view(data, now):
+def gather_view(data, now, compact=False, results_since=None):
     """Sort every record that was read into the view. Each thing is in one place, so the numbers add up."""
     db, entries = data["db"], data["entries"] or []
     folds = {fold_key(card): e.get("key") for e in entries if e.get("kind") == "gate" for card in e.get("folded_cards") or [] if fold_key(card)}
     paused = [run for run in db["active_runs"] if run["status"] == "paused"]
-    rows = summary_entries(entries, folds, paused, data["paused_since"], now)
+    rows = summary_entries(entries, folds, paused, data["paused_since"])
     gate_runs = {e.get("runId") for e in entries}
     jobs = [run for run in db["active_runs"] if run["status"] != "paused" and run["workflow"] != "decision" and run["runId"] not in gate_runs]
-    merged = sort_merged(data["merged"])
-    opened = sort_opened(data["opened"], db["approved_intents"], data["request_line"], now)
-    threads = sort_threads(db, now)
+    threads = sort_threads(db, compact, results_since)
+    merged = {(pr["repository"]["nameWithOwner"], pr["number"]) for pr in data["merged"] if (at := fs.parse_time(pr.get("closedAt"))) and at <= now}
+    opened = {(pr["repository"]["nameWithOwner"], pr["number"]) for pr in data["opened"]}
+    failures = []
+    for run in db.get("failed_runs", []):
+        if run["workflow"] == "review":
+            change = (run["repo"], run["prs"][0])
+            if change in merged or (run.get("needsOpenChange") and change not in opened):
+                continue
+        failures.append(flat("%s %s" % (run["endedAt"] or "", run_name(run))))
     lost = [undelivered_row(d) for d in db["decisions_ended"] if d["outcome"] == "off-undelivered"]
     chat = [d for d in db["decisions_ended"] if d["outcome"] == "off"]
     answered = [d for d in db["decisions_ended"] if d["outcome"] not in ("off", "off-undelivered")]
-    return {
-        "needs": order_needs([need_of(row) for row in [r for r in rows if r["section"] == "needs"] + lost]),
-        "parts": {"new": merged["new"], "stuck": stuck_lines(threads["silent"], rows, opened["ready"], now), "next": opened["next"]},
-        "unplain": {"new": merged["unplain"], "stuck": opened["ready_unplain"], "next": opened["next_unplain"]},
-        "groups": [
-            group("finished", "finished change with no plain description yet", "finished changes with no plain description yet", merged["unplain"], True),
-            group("nothing-new", "finished change with nothing new for you", "finished changes with nothing new for you", merged["nothing"]),
-            group("building", "other change being built", "other changes being built", opened["building"]),
-            group("working", "thread working, or resting under 4 hours", "threads working, or resting under 4 hours", threads["working"]),
-            group("held", "thread waiting on purpose", "threads waiting on purpose", threads["held"]),
-            group("closed", "thread closed", "threads closed", [link(t["title"], t["link"]) for t in db["closed_leads"]]),
-            group("jobs", "job running now", "jobs running now", [flat(run_name(run)) for run in jobs]),
-            group("waiting", "agent or paused job waiting, not yet late", "agents and paused jobs waiting, not yet late",
-                  [row_item(row, now) for row in rows if row["section"] == "waiting"]),
-            group("answered", "question or request closed", "questions and requests closed", [answered_item(d) for d in answered]),
-            group("chat", "question sent to you in chat", "questions sent to you in chat", [flat(d["title"]) for d in chat]),
-            group("refused", "try to merge that was refused", "tries to merge that were refused", [refused_item(r) for r in data["refused"]]),
-            group("tests", "test merge made by the merge step", "test merges made by the merge step", merged["tests"]),
-            group("alerts", "alert sent to the Coordinator", "alerts sent to the Coordinator",
-                  [flat("%s: %s. %s" % (a["workflow"], a["outcome"], a["detail"])) for a in data["alerts"]]),
-            group("notes", "note from the Coordinator", "notes from the Coordinator", data["notes"]),
-        ],
-        "unread": [key for key in UNREAD if key in data["errors"]],
-        "finished": len(data["merged"]) - len(merged["tests"]),
-        "no_line": merged["no_line"],
+    needs = order_needs([need_of(row) for row in [r for r in rows if r["section"] == "needs"] + lost])
+    groups = {
+        "Working": threads["working"],
+        "Active jobs": [run_name(run) for run in jobs],
+        "Failed or interrupted helpers": [flat(f) for f in db.get("failures", [])],
+        "Failed or incomplete jobs": failures,
+        "Closed threads": threads["closed"],
+        "Waiting on purpose": threads["held"],
+        "Idle or interrupted": threads["idle"],
+        "Questions for agents and paused jobs": [row_item(r, now) for r in rows if r["section"] != "needs"],
+        "Questions sent in chat": [flat(d["title"]) for d in chat],
+        "Decisions closed": [answered_item(d) for d in answered],
+        "Refused merges": [refused_item(r) for r in data["refused"]],
+        "Alerts": [flat("%s: %s. %s" % (a["workflow"], a["outcome"], a["detail"])) for a in data["alerts"]],
+        "Notes from the Coordinator": data["notes"],
     }
-
-
-PARTS = (  # key, heading, one hidden, more hidden, one without a plain sentence, more
-    ("new", "New for you, merged in 24 h", "other thing new for you", "other things new for you", None, None),
-    ("stuck", "Stuck", "other stuck thing", "other stuck things", "stuck thing with no plain description", "stuck things with no plain description"),
-    ("next", "Next", "other thing coming next", "other things coming next", "thing being built with no plain description",
-     "things being built with no plain description"),
-)
-
-
-def part_size(view, key):
-    return sum(line["n"] for line in view["parts"][key]) + len(view["unplain"].get(key, []))
-
-
-def hidden_groups(view, pick):
-    """Every group of screen two when each part shows the first pick[key] of its lines. The group of a part counts what is hidden, and holds
-    the whole part for --more."""
-    out = []
-    for key, heading, one, more, one_unplain, more_unplain in PARTS:
-        lines, unplain = view["parts"][key], view["unplain"].get(key, [])
-        everything = [item for line in lines for item in line["items"]] + unplain
-        out.append(dict(group(key, one, more, everything), count=sum(line["n"] for line in lines[pick[key] :]), title="%s: %s" % (heading, number_text(view, key, len(everything)))))
-        if one_unplain:
-            out.append(group(key + "-no-plain", one_unplain, more_unplain, unplain, True))
-    return out + view["groups"]
-
-
-def number_text(view, key, n):
-    """A count, or what can be said of it when a source of this part failed."""
-    marks = {UNREAD[source][1].get(key) for source in view["unread"]}
-    return UNKNOWN if UNKNOWN in marks else "%s %d" % (AT_LEAST, n) if AT_LEAST in marks else str(n)
-
-
-def unread_line(view):
-    return ["Could not be read: %s." % ", ".join(UNREAD[key][0] for key in view["unread"])] if view["unread"] else []
-
-
-def render(view, pick):
-    """Screen one. `pick` says how many lines each part shows. Returns (lines, numbered needs, groups)."""
-    needs = number_needs(view["needs"], pick["needs"])
-    out = ["**Needs you: %s**" % number_text(view, "needs", len(needs))]
-    for need in needs[: pick["needs"]]:
-        out += ["%d. %s" % (need["n"], need["text"]), "→ %s" % need["rec"]]
-        if need.get("missing"):
-            out.append("Missing: %s" % need["missing"])
-    out += rest_lines(needs[pick["needs"] :])
-    for key, heading, *_ in PARTS:
-        out += ["", "**%s: %s**" % (heading, number_text(view, key, part_size(view, key)))]
-        out += ["- " + line["text"] for line in view["parts"][key][: pick[key]]]
-        silent = len(view["unplain"]["new"]) if key == "new" else 0
-        if silent:
-            out.append("- One finished change does not say plainly what is new for you." if silent == 1 else
-                       "- %d finished changes do not say plainly what is new for you." % silent)
-    groups = hidden_groups(view, pick)
-    total, unplain = sum(g["count"] for g in groups), sum(g["count"] for g in groups if g["no_plain"])
-    out.append("")
-    out += unread_line(view)
-    out.append("Not shown: %s%s%s." % ("at least " if view["unread"] else "", total, ", %d with no plain description" % unplain if unplain else ""))
-    if total or len(needs) > pick["needs"]:
-        out[-1] += " Say “more”."
-    return out, needs, groups
-
-
-def fit(view):
-    """How many lines of each part fit on the screen: first one of each, then more, in the order of the text."""
-    can = {"needs": sum(1 for need in view["needs"] if showable(need)), **{key: len(view["parts"][key]) for key, *_ in PARTS}}
-    pick = dict.fromkeys(can, 0)
-
-    def grow(key):
-        if pick[key] < can[key] and phone_lines(render(view, dict(pick, **{key: pick[key] + 1}))[0]) <= SCREEN:
-            pick[key] += 1
-            return True
-        return False
-
-    for key in can:
-        grow(key)
-    for key in can:
-        while grow(key):
-            pass
-    return pick
-
-
-def group_name(g):
-    return "%d %s" % (g["count"], g["one"] if g["count"] == 1 else g["more"])
-
-
-def screen_two(shot, now):
-    out = []
-    rest = shot["needs"][shot["shown"] :]
-    if rest:
-        out += ["**Waiting for you, the other %d**" % len(rest)]
-        for need in rest:
-            asked = fs.parse_time(need["askedAt"])
-            age = ", %s old" % ago(now - asked) if asked else ""
-            out.append("%d. %s" % (need["n"], need["text"] or "%s%s. No plain description yet." % (need["kind"].capitalize(), age)))
-            if need["rec"]:
-                out.append("→ %s" % (need["rec"] if is_plain(need["rec"]) else "Its recommendation is not one short plain sentence: say “%d”." % need["n"]))
-            if need.get("missing"):
-                out.append("Missing: %s" % need["missing"])
-        out.append("")
-    listed = [g for g in shot["groups"] if g["count"]]
-    if listed:
-        out += ["**Not shown (what happened: last 24 hours)**"] + ["- " + group_name(g) for g in listed] + [""]
-    return out + ["Name a line or a number to see all of it."] if out else ["That was all."]
+    return {"needs": [dict(need, n=n) for n, need in enumerate(needs, 1)], "groups": groups}
 
 
 def need_lines(need, now):
@@ -769,28 +461,6 @@ def need_lines(need, now):
     return out + (["", "Answers:"] + answers if answers else [])
 
 
-def group_lines(g):
-    return ["**%s**" % (g.get("title") or group_name(g))] + (["- " + item for item in g["items"]] or ["Nothing."])
-
-
-def resolve(shot, words):
-    """What a name after --more means on the shown check-in: (name for the log, numbered items, group), or None. A number is an item of the
-    list; else it is the size of a group. A name is a key, or words that only one label has."""
-    text = flat(words).lower().strip(" .“”\"'")
-    span = re.fullmatch(r"(\d+)(?:\s*[-–]\s*(\d+))?", text)
-    if span:
-        first, last = int(span.group(1)), int(span.group(2) or span.group(1))
-        if 1 <= first <= last <= len(shot["needs"]):
-            return "item", shot["needs"][first - 1 : last], None
-        found = [g for g in shot["groups"] if g["count"] == first == last]
-    else:
-        found = [g for g in shot["groups"] if g["key"] == text]
-        if not found:
-            parts = [w.rstrip("s") for w in re.findall(r"[a-z]+", text)]
-            found = [g for g in shot["groups"] if parts and all(w in g["more"].lower() for w in parts)]
-    return (found[0]["key"], [], found[0]) if len(found) == 1 else None
-
-
 def quote_shell(text):
     return "'%s'" % text.replace("'", "'\\''")
 
@@ -809,21 +479,21 @@ def clock(when):
     return when.astimezone().strftime("%-d %B %H:%M")
 
 
-def merged_lines(merged, since):
+def merged_lines(merged, since, now, compact=False):
     """What each pull request merged since then says is new for the owner, newest first; its title when it says nothing."""
     out = []
     for pr in sorted(merged, key=lambda p: p.get("closedAt") or "", reverse=True):
         closed, said = fs.parse_time(pr.get("closedAt")), pr_field(pr["body"], "New for you")
-        if pr["title"].startswith("Land #") or closed is None or closed < since or said.lower().rstrip(".") in ("nothing new", "nothing yet"):
+        if pr["title"].startswith("Land #") or closed is None or not since <= closed <= now or said.lower().rstrip(".") in ("nothing new", "nothing yet"):
             continue
-        out.append("- %s (%s)" % (flat(said) or "Does not say what is new: " + flat(pr["title"]), pr_link(pr)))
+        summary = flat(said) or "Does not say what is new: " + flat(pr["title"])
+        out.append("- %s (%s)" % (one_line(summary, 160) if compact else summary, pr_link(pr)))
     return out
 
 
-def catch_up_lines(needs, needs_count, talk, merged, now):
-    """The material for one answer to "catch me up". It is for Main to write from, so nothing is counted, shortened or left for a second screen."""
+def check_in_lines(needs, needs_count, talk, merged, now):
     since = talk["since"]
-    out = ["# Material for one catch-up. Write from it, do not post it.", "",
+    out = ["# Material for one check-in. Write from it, do not post it.", "",
            "Chat material from: %s. Judge from the chat what the owner has read or reacted to." % ("%s, %s ago" % (clock(since), ago(now - since)) if since else "none found")]
     out += ["", "# Waits for the owner: %s" % needs_count]
     for need in needs:
@@ -831,17 +501,15 @@ def catch_up_lines(needs, needs_count, talk, merged, now):
     out += ["", "# Said in this chat since then"]
     for message in talk["said"]:
         out += ["", "%s, %s:" % ("The owner" if message["owner"] else "You", clock(message["at"]))] + [("> " + line).rstrip() for line in message["text"].splitlines()]
-    return out + ["", "# Merged since then (merged does not mean installed)"] + merged
+    return out + ["", "# Merged since the start of finished work (merged does not mean installed)"] + merged
 
 
 # ---- the thin shell: read the sources, save and print, write the log ------------------------------------------------------------
 
 
 def state_dir():
-    given = os.environ.get("FLEET_VIEW_STATE")
-    if given:
-        return Path(given)
-    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-ops"
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return Path(os.environ.get("FLEET_VIEW_STATE") or root / "agent-ops")
 
 
 def last_day(now):
@@ -885,20 +553,11 @@ def read_prs(*query):
     return found
 
 
-def request_line(sha):
-    """The first line of a request the owner approved, "" when its file cannot be read."""
-    try:
-        request = json.loads((fs.coordinator_dir("FLEET_VIEW_COORDINATOR_DIR") / "intents" / (sha + ".json")).read_text(encoding="utf-8"))
-        return str(request["lines"][0])
-    except (OSError, ValueError, KeyError, IndexError, TypeError):
-        return ""
-
-
-NO_DB = {"threads": [], "closed_leads": [], "active_runs": [], "decisions_ended": [], "approved_intents": frozenset(), "last_messages": {},
+NO_DB = {"threads": [], "closed_leads": [], "active_runs": [], "decisions_ended": [], "last_messages": {},
          "threads_error": None, "elapsed_ms": None}
 
 
-def read_t3(now, errors):
+def read_t3(now, errors, closed_since=None):
     """T3's leads, runs and decisions. What could not be read goes into `errors`."""
     coordinator_id, coordinator_error = fs.coordinator_thread_id(state_dir())
     steward_ids, stewards_error = fs.load_steward_ids(state_dir())
@@ -907,7 +566,7 @@ def read_t3(now, errors):
     cutoff, until = last_day(now)
     try:
         db = fs.read_threads_db(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), now, cutoff,
-                                coordinator_id=coordinator_id or None, steward_ids=steward_ids, until=until)
+                                coordinator_id=coordinator_id or None, steward_ids=steward_ids, until=until, closed_since=closed_since)
     except Exception as error:  # a missing file, a locked or changed database: all mean the same to the reader
         errors["threads"] = "statev2.sqlite: %s" % one_line(error, 200)
         return NO_DB
@@ -916,18 +575,11 @@ def read_t3(now, errors):
     return db
 
 
-def leads_outside_hq(threads):
-    hq = Path(os.environ.get("FLEET_VIEW_HQ_ROOT") or fs.DEFAULT_HQ_ROOT).expanduser().resolve(strict=False)
-    inside = {root for root in {t["workspaceRoot"] for t in threads} if root and Path(root).expanduser().resolve(strict=False) == hq}
-    return sum(1 for t in threads if t["workspaceRoot"] not in inside)
-
-
 def gather(now, merged_since=None):
-    """Read every source of a check-in. The slow ones run side by side. What failed is in `errors`, by its key in UNREAD.
-    `merged_since` asks for merged pull requests from before the last day too."""
+    """Read sources together, including merges and closures since the previous update."""
     errors = {}
     cutoff, until = last_day(now)
-    since = min(cutoff, merged_since or cutoff).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    since = (merged_since or cutoff).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def prs(key, *query):
         try:
@@ -939,8 +591,8 @@ def gather(now, merged_since=None):
     with ThreadPoolExecutor(max_workers=4) as pool:
         entries = pool.submit(read_entries)
         merged = pool.submit(prs, "merged", "--merged", "--merged-at", ">=" + since, "--json", "number,title,repository,body,closedAt")
-        opened = pool.submit(prs, "opened", "--state", "open", "--archived=false", "--json", "number,title,repository,body,isDraft,updatedAt")
-        db = pool.submit(read_t3, now, errors)
+        opened = pool.submit(prs, "opened", "--state", "open", "--archived=false", "--json", "number,title,repository,body,isDraft")
+        db = pool.submit(read_t3, now, errors, merged_since)
     read = entries.result()
     if read["entries"] is None:
         errors["open_items"] = read["json_error"]
@@ -954,7 +606,7 @@ def gather(now, merged_since=None):
     errors.update({key: error for key, error in (("actions", actions_error), ("workflows", workflows_error), ("notes", notes_error),
                                                  ("paused_since", paused_error)) if error})
     return {"db": db.result(), "entries": read["entries"], "merged": merged.result(), "opened": opened.result(), "refused": actions["refused"],
-            "alerts": alerts, "notes": notes["fyis"], "paused_since": paused_since, "request_line": request_line, "errors": errors}
+            "alerts": alerts, "notes": notes["fyis"], "held": notes.get("held"), "paused_since": paused_since, "errors": errors}
 
 
 def asking_thread():
@@ -1108,9 +760,13 @@ def gate_fields(read, top_dups):
     }
 
 
+def log_path():
+    return Path(os.environ.get("FLEET_VIEW_LOG") or state_dir() / "fleet.jsonl")
+
+
 def log_row(row):
     try:
-        path = Path(os.environ.get("FLEET_VIEW_LOG") or state_dir() / "fleet.jsonl")
+        path = log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, sort_keys=True) + "\n")
@@ -1220,75 +876,60 @@ def print_lines(lines):
     sys.stdout.flush()
 
 
-def check_in(now, row):
-    data = gather(now)
-    view = gather_view(data, now)
-    pick = fit(view)
-    lines, needs, groups = render(view, pick)
-    save_shot({"utc": fs.utc_stamp(now), "id": row["id"], "shown": pick["needs"], "needs": needs, "groups": groups,
-               "unread": unread_line(view)})
-    print_lines(lines)
-    known = "merged" not in data["errors"]
-    row.update(
-        outcome="partial" if data["errors"] else "ok", lines=phone_lines(lines),
-        needs=None if number_text(view, "needs", 0) == UNKNOWN else len(needs),
-        needs_no_recommendation=sum(1 for n in needs if not n["rec"]), needs_no_plain=sum(1 for n in needs if not is_plain(n["text"])),
-        **{key: None if number_text(view, key, 0) == UNKNOWN else part_size(view, key) for key, *_ in PARTS},
-        finished=view["finished"] if known else None, finished_no_line=view["no_line"] if known else None,
-        left_out=sum(g["count"] for g in groups), left_out_no_plain=sum(g["count"] for g in groups if g["no_plain"]),
-        groups={g["key"]: g["count"] for g in groups}, leads_outside_hq=leads_outside_hq(data["db"]["threads"]), db_ms=data["db"]["elapsed_ms"],
-        errors=data["errors"])
-    return 0
-
-
-def catch_up(now, row):
-    thread, talk, talk_error = asking_thread(), {"since": None, "said": []}, None
-    if thread == "cli":
-        raise Failure("--catch-up reads the chat that asked: run it there (T3CODE_THREAD_ID names no thread)")
-    try:
-        talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now)
-    except Exception as error:  # a missing file, a locked or changed database: all mean the same to the reader
-        talk_error = "statev2.sqlite: %s" % one_line(error, 200)
-    cutoff = last_day(now)[0]
-    data = gather(now, talk["since"])
+def check_in(now, row, start):
+    thread = row["thread"]
+    since = fs.parse_time(start)
+    if start is not None and (since is None or since > now):
+        raise Failure("--since needs a past ISO date or timestamp")
+    talk, talk_error = {"since": None, "said": []}, None
+    main = thread not in ("cli", fs.coordinator_thread_id(state_dir())[0])
+    if main and since is None:
+        try:
+            since = fs.parse_time(load_shot().get("since"))
+        except Failure:
+            pass
+    compact = main and since is None
+    saved = fs.utc_stamp(since) if since else None
+    if main:
+        try:
+            talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now, since=since)
+        except Exception as error:
+            talk_error = "statev2.sqlite: %s" % one_line(error, 200)
+    # Keep the wider context for unresolved failures and the merges that clear them.
+    context = now - timedelta(days=3) if compact else talk["since"] or since or last_day(now)[0]
+    since = since or context
+    data = gather(now, context)
+    errors = data["errors"]
     if talk_error:
-        data["errors"]["talk"] = talk_error
-    merged = merged_lines(data["merged"], talk["since"] or cutoff)
-    merged_text = ["Not known."] if "merged" in data["errors"] else merged or ["Nothing."]
-    # What --more says afterwards is about the last day, like after every check-in.
-    view = gather_view(dict(data, merged=[pr for pr in data["merged"] if (fs.parse_time(pr.get("closedAt")) or cutoff) >= cutoff]), now)
-    needs = number_needs(view["needs"], len(view["needs"]))
-    lines = catch_up_lines(needs, number_text(view, "needs", len(needs)), talk, merged_text, now) + [""] + unread_line(view) + ["End of the material."]
-    save_shot({"utc": fs.utc_stamp(now), "id": row["id"], "shown": len(needs), "needs": needs,
-               "groups": hidden_groups(view, dict.fromkeys(view["parts"], 0)), "unread": unread_line(view)})
+        errors["talk"] = talk_error
+    view = gather_view(data, now, compact, since)
+    needs, groups = view["needs"], view["groups"]
+    count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
+    merged = merged_lines(data["merged"], since, now, compact)
+    lines = check_in_lines(needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now)
+    lines.insert(1, "Finished work from %s." % fs.utc_stamp(since))
+    if start is None:
+        lines.insert(1, "No start time supplied. If the last full update was earlier, rerun with --since.")
+    if compact:
+        lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
+    opened = [("- Draft: " if pr["isDraft"] else "- Open: ") + pr_item(pr) for pr in data["opened"]]
+    lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
+    for title, items in groups.items():
+        if compact and title in ("Failed or interrupted helpers", "Failed or incomplete jobs"):
+            items = [one_line(value, 180) for value in items]
+        if items:
+            lines += ["", "# " + title] + ["- " + value for value in items]
+    if data["held"]:
+        lines += ["", "# Held threads", data["held"]]
+    if errors:
+        lines += ["", "Could not be read: %s." % ", ".join(title for key, title in UNREAD.items() if key in errors)]
+    lines += ["", "End of the material."]
+    save_shot({"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs})
     print_lines(lines)
-    row.update(
-        outcome="partial" if data["errors"] else "ok", needs=None if number_text(view, "needs", 0) == UNKNOWN else len(needs),
-        needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
-        merged=None if "merged" in data["errors"] else len(merged), chars=len(markdown(lines)),
-        hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=data["errors"])
-    return 0
-
-
-def more(now, row, words):
-    shot = load_shot()
-    row.update(check_in=shot["id"], name=None)
-    if not words:
-        print_lines(screen_two(shot, now) + shot["unread"])
-        row["outcome"] = "ok"
-        return 0
-    found = resolve(shot, " ".join(words))
-    if found is None:
-        row.update(outcome="usage-error", error="no such name")
-        print("fleet-view: that name fits no line, or more than one. Use a number up to %d, or one of these names:\n%s"
-              % (len(shot["needs"]), "\n".join("  %-16s %s" % (g["key"], group_name(g)) for g in shot["groups"])), file=sys.stderr)
-        return 2
-    name, needs, group_found = found
-    lines = group_lines(group_found) if group_found else []
-    for need in needs:
-        lines += ([""] if lines else []) + need_lines(need, now)
-    print_lines(lines + (shot["unread"] if group_found else []))
-    row.update(outcome="ok", name=name)
+    row.update(outcome="partial" if errors else "ok", needs=None if count == "not known" else len(needs),
+               needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
+               merged=None if "merged" in errors else len(merged), chars=len(markdown(lines)), groups={k: len(v) for k, v in groups.items()},
+               hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=errors)
     return 0
 
 
@@ -1306,24 +947,20 @@ def item(now, row, n):
     return 0
 
 
-def read_last_allowances(path):
-    """(row, error): the newest non-test `action == "allowances"` row from workflows.jsonl, streamed line by line."""
-    last = None
+def last_allowances(path):
+    last = {}
     try:
-        with open(path, encoding="utf-8") as handle:
+        with path.open(encoding="utf-8") as handle:
             for line in handle:
-                if '"allowances"' not in line:
+                if "allowances" not in line:
                     continue
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(entry, dict) and entry.get("action") == "allowances" and not entry.get("test"):
+                entry = fs.json_object(line)
+                if entry.get("action") == "allowances" and not entry.get("test"):
                     last = entry
     except FileNotFoundError:
-        return None, None
-    except OSError as error:
-        return None, "workflows.jsonl: %s" % one_line(str(error), 200)
+        pass
+    except (OSError, UnicodeError) as error:
+        return {}, "%s: %s" % (path.name, one_line(error, 200))
     return last, None
 
 
@@ -1331,7 +968,7 @@ LEAD_ALLOWANCE_ORDER = ("Claude weekly allowance", "Antigravity weekly allowance
 
 
 def allowances_lines(entry, now):
-    """Plain lines for the latest hourly allowance reading, with Claude, Antigravity (Google), and Codex weekly first."""
+    """Plain lines for the latest allowance reading, with Claude, Antigravity (Google), and Codex weekly first."""
     stamp = entry.get("utc") or ""
     parsed = fs.parse_time(stamp)
     scan_age_mins = max(0.0, (now - parsed).total_seconds() / 60) if parsed is not None else 0.0
@@ -1382,10 +1019,10 @@ def allowances_lines(entry, now):
 
 
 def allowances_view(now, row):
-    entry, error = read_last_allowances(state_dir() / "workflows.jsonl")
+    entry, error = last_allowances(state_dir() / "workflows.jsonl")
     if error:
         raise Failure(error)
-    if entry is None:
+    if not entry:
         raise Failure("no allowance reading in workflows.jsonl yet")
     print_lines(allowances_lines(entry, now))
     items = entry.get("allowances") if isinstance(entry.get("allowances"), list) else []
@@ -1403,7 +1040,7 @@ def gate_measures(now, row):
         errors["paused_since"] = open_items_error
     read = read_gates()
     paused = [run for run in db["active_runs"] if run["status"] == "paused"]
-    top_dups, needs_dups = duplicate_counts(summary_entries(read["entries"] or [], read["folds"], paused, open_items, now))
+    top_dups, needs_dups = duplicate_counts(summary_entries(read["entries"] or [], read["folds"], paused, open_items))
     if read["entries"] is None:
         top_dups = needs_dups = None
     fields = gate_fields(read, top_dups)
@@ -1414,7 +1051,7 @@ def gate_measures(now, row):
         errors["workflows"] = rows_error or cleared_error
     sys.stdout.write(gate_measures_text(read, top_dups, fields))
     for key, error in errors.items():
-        print("(Could not be read: %s. %s)" % (UNREAD[key][0], one_line(error, 300)))
+        print("(Could not be read: %s. %s)" % (UNREAD[key], one_line(error, 300)))
     failed = bool(errors or read["json_error"] or read["measures_error"] or read["fold_errors"])
     row.update(fields, outcome="partial" if failed else "ok", errors=errors, db_ms=db["elapsed_ms"])
     return 1 if failed else 0
@@ -1428,17 +1065,16 @@ def main(argv=None):
         log_row({**row, **fields, "duration_ms": int((time.monotonic() - started) * 1000)})
         return code
 
-    parser = Parser(prog="fleet-view", description="The check-in: what needs you, what is new, what is stuck and what comes next, on one phone screen.")
+    parser = Parser(prog="fleet-view", description="Live material for one check-in.")
     parser.log_usage = lambda message: finish(
         2, outcome="usage-error", error="unrecognized arguments" if message.startswith("unrecognized arguments") else message[:300])
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--more", nargs="*", metavar="NAME", help="screen two; with a name or a number of the shown check-in, all of that")
+    mode.add_argument("--since", metavar="ISO_TIME", help="start of the last check-in that covered finished work, UTC unless an offset is given")
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
-    mode.add_argument("--catch-up", action="store_true", help="what Main writes the answer to \"catch me up\" from: everything open, and chat since the earlier of 6h ago or the previous catch-up")
-    mode.add_argument("--gate-measures", action="store_true", help="the live counts about gates and cards")
-    mode.add_argument("--allowances", action="store_true", help="the last hourly allowance reading: headroom, burn rate and reset time")
+    mode.add_argument("--gate-measures", dest="mode", action="store_const", const="gate-measures", help="the live counts about gates and cards")
+    mode.add_argument("--allowances", dest="mode", action="store_const", const="allowances", help="the last allowance reading: headroom, burn rate and reset time")
     args = parser.parse_args(argv)
-    row["action"] = "allowances" if args.allowances else "gate-measures" if args.gate_measures else "item" if args.item is not None else "more" if args.more is not None else "catch-up" if args.catch_up else "check-in"
+    row["action"] = "item" if args.item is not None else args.mode or "check-in"
     try:
         if fs is None:
             raise Failure("could not load fleet_sources: %s" % SOURCE_ERROR)
@@ -1447,15 +1083,12 @@ def main(argv=None):
         now = fs.parse_time(fixed) if fixed else datetime.now(timezone.utc)
         if now is None:
             raise Failure("invalid FLEET_VIEW_NOW")
-        if args.allowances:
-            return finish(allowances_view(now, row))
-        if args.gate_measures:
-            return finish(gate_measures(now, row))
+        row["utc"] = fs.utc_stamp(now)
         if args.item is not None:
             return finish(item(now, row, args.item))
-        if args.catch_up:
-            return finish(catch_up(now, row))
-        return finish(more(now, row, args.more) if args.more is not None else check_in(now, row))
+        if args.mode is None:
+            return finish(check_in(now, row, args.since))
+        return finish((allowances_view if args.mode == "allowances" else gate_measures)(now, row))
     except Failure as error:
         print("fleet-view: %s" % error, file=sys.stderr)
         return finish(1, outcome="failed", error=str(error)[:300])

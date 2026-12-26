@@ -1,0 +1,11 @@
+{{- if eq .profile "personal" }}
+{{- $pin := regexFind `(?m)^blood[ \t]+v[^ \t\n]+` (include "scripts/ci-tool-pins.txt") -}}
+{{- $version := last (regexSplit `[ \t]+` $pin -1) -}}
+{{- if not $version }}{{ fail "missing Blood compiler pin" }}{{ end }}
+["anomalyco"]
+  type = "archive"
+  url = "https://github.com/anomalyco/blood/archive/refs/tags/{{ $version }}.tar.gz"
+  exact = true
+  stripComponents = 2
+  include = ["*/skills/blood/**"]
+{{- end }}
