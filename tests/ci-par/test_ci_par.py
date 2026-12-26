@@ -57,6 +57,22 @@ class CiParTest(unittest.TestCase):
         r = subprocess.run([sys.executable, str(RUNNER), *args], cwd=self.root, capture_output=True, text=True, timeout=120)
         return r.returncode, r.stdout
 
+    def test_unlock_runs_after_the_pool_once_and_still_fails_the_check(self):
+        unlock = "tests/omarchy-remote-unlock"
+        (self.root / unlock).mkdir(parents=True)
+        marker = self.root / "finished"
+        (self.root / "good/test_good.py").write_text(
+            f"from pathlib import Path\n{PASS}        Path({str(marker)!r}).touch()\n")
+        (self.root / unlock / "test_unlock.py").write_text(
+            f"from pathlib import Path\n{PASS}        self.assertTrue(Path({str(marker)!r}).exists())\n"
+            "        self.fail('unlock ran after the pool')\n")
+        rc, out = self.run_runner(unlock, "good", "many")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("AssertionError: unlock ran after the pool", out)
+        self.assertEqual(out.count(f"FAIL {unlock} ("), 1, out)
+        self.assertIn("FAIL many (", out)
+        self.assertIn(f"{unlock}: 1 ran, 0 skipped", out)
+
     def test_all_passing_exits_zero_and_reports_wall_time(self):
         rc, out = self.run_runner("--per-test", "good", "good")
         self.assertEqual(rc, 0, out)
