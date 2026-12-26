@@ -542,6 +542,18 @@ class CatchUp(FleetCase):
         self.assertIn("review someone/garden #18 incomplete A reviewer timed out.", text)
         self.assertIn("change Gate failed No water.", text)
 
+    def test_an_open_change_keeps_its_failed_review_past_the_chat_window(self):
+        for number in (1, 2, 3):
+            self.add_run(str(number), "review", "old", status="completed", started_at=hours_ago(39), ended_at=hours_ago(38),
+                         asked={"repo": "someone/garden", "pr": number}, result={"outcome": "incomplete"})
+        self.add_run("retry", "review", "retry", status="completed", started_at=hours_ago(18), ended_at=hours_ago(17),
+                     asked={"repo": "someone/garden", "pr": 2}, result={"outcome": "reviewed"})
+        self.gh["opened"]["stdout"] = json.dumps([open_pr(1), open_pr(2)])
+        text = self.view("--since", hours_ago(2), HOME=self.home())
+        self.assertIn("garden #1 incomplete", text)
+        self.assertNotIn("garden #2 incomplete", text)
+        self.assertNotIn("garden #3 incomplete", text)
+
     def test_cancelled_or_refused_retries_do_not_clear_a_timeout(self):
         for number, retries in enumerate((("cancelled", "cancelled"), ("refused",), ("running",), ("waiting",)), 1):
             change = {"repo": "someone/garden", "pr": number}
@@ -654,11 +666,20 @@ class CatchUp(FleetCase):
 
     def test_deliberately_stopped_helper_is_not_a_failure_even_with_a_child_thread(self):
         self.add_thread("lead", "Garden", "Planting.")
-        self.add_thread("child", "Extra reader", "Reading.", parent="lead", run_status="interrupted")
-        self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
-            "thread_id": "lead", "child_thread_id": "child", "status": "interrupted", "updated_at": hours_ago(2),
-            "payload_json": json.dumps({"title": "Extra reader", "result": "Child task ended with status interrupted.\n\nStopped by an agent: duplicate"})}),))
-        self.assertNotIn("Extra reader", self.material())
+        for title, result in (
+            ("Extra reader", "Child task ended with status interrupted.\n\nStopped by an agent: duplicate"),
+            ("Paused reader", "Reading.\n\nStopped by an agent: paused by the lead"),
+            ("Replaced reader", "Checking.\n\nStopped by an agent"),
+            ("Lost reader", "Checking.\n\nRun interrupted before providing a result"),
+        ):
+            self.add_thread(title, title, "Reading.", parent="lead", run_status="interrupted")
+            self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+                "thread_id": "lead", "child_thread_id": title, "status": "interrupted", "updated_at": hours_ago(2),
+                "payload_json": json.dumps({"title": title, "result": result})}),))
+        text = self.material()
+        self.assertIn("Lost reader: interrupted", text)
+        for title in ("Extra reader", "Paused reader", "Replaced reader"):
+            self.assertNotIn(title, text)
 
     def test_a_partial_reply_does_not_hide_other_results(self):
         self.say("07:00", "status?", "owner")

@@ -409,8 +409,14 @@ def gather_view(data, now, compact=False, results_since=None):
     jobs = [run for run in db["active_runs"] if run["status"] != "paused" and run["workflow"] != "decision" and run["runId"] not in gate_runs]
     threads = sort_threads(db, compact, results_since)
     merged = {(pr["repository"]["nameWithOwner"], pr["number"]) for pr in data["merged"] if (at := fs.parse_time(pr.get("closedAt"))) and at <= now}
-    failures = [flat("%s %s" % (r["endedAt"] or "", run_name(r))) for r in db.get("failed_runs", [])
-                if r["workflow"] != "review" or (r["repo"], r["prs"][0]) not in merged]
+    opened = {(pr["repository"]["nameWithOwner"], pr["number"]) for pr in data["opened"]}
+    failures = []
+    for run in db.get("failed_runs", []):
+        if run["workflow"] == "review":
+            change = (run["repo"], run["prs"][0])
+            if change in merged or (run.get("needsOpenChange") and change not in opened):
+                continue
+        failures.append(flat("%s %s" % (run["endedAt"] or "", run_name(run))))
     lost = [undelivered_row(d) for d in db["decisions_ended"] if d["outcome"] == "off-undelivered"]
     chat = [d for d in db["decisions_ended"] if d["outcome"] == "off"]
     answered = [d for d in db["decisions_ended"] if d["outcome"] not in ("off", "off-undelivered")]

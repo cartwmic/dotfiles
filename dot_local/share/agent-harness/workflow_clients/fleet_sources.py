@@ -520,7 +520,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             if parent in parents:
                 recorded.add(child)
                 helper = json_object(raw)
-                if status == "interrupted" and str(helper.get("result")).startswith("Child task ended with status interrupted.\n\nStopped by an agent"):
+                if status == "interrupted" and re.search(r"\n\nStopped by an agent(?:: .*)?\Z", str(helper.get("result"))):
                     continue
                 title = helper.get("title") or "helper"
                 failures.append("%s / %s: %s at %s" % (parents[parent], title, status, updated))
@@ -533,14 +533,15 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             SELECT run_id, workflow, title, status, detail, started_at, input_json, result_json, ended_at
             FROM workflow_runs
             WHERE (ended_at IS NULL AND status IN ('running', 'waiting', 'paused', 'failed', 'interrupted'))
+               OR (workflow = 'review' AND ended_at IS NOT NULL)
                OR (julianday(ended_at) >= julianday(?) AND
-                   (workflow IN ('review', 'steward-obligations') OR status IN ('failed', 'interrupted') OR
+                   (workflow = 'steward-obligations' OR status IN ('failed', 'interrupted') OR
                     CASE WHEN json_valid(result_json) THEN json_extract(result_json, '$.outcome') END
                     IN ('incomplete', 'failed', 'interrupted', 'crashed')))
             ORDER BY started_at DESC
             """, (closed_since.isoformat(),)
         ):
-            if ended and not in_window(parse_time(ended), closed_since, until):
+            if ended and not in_window(parse_time(ended), None if wf == "review" else closed_since, until):
                 continue
             if until and (at := parse_time(started)) and at >= until:
                 continue
@@ -572,6 +573,8 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             run = {"runId": rid, "workflow": wf, "title": title or rid, "status": status,
                    "detail": detail, "startedAt": started, "endedAt": ended,
                    "repo": request.get("repo"), "prs": request.get("prs") or [request.get("pr")]}
+            if wf == "review" and ended and parse_time(ended) < closed_since:
+                run["needsOpenChange"] = True
             (failed_runs if failed else active_runs).append(run)
         decisions_ended = []
         for rid, title, status, input_json, result_json, ended_at in con.execute(
