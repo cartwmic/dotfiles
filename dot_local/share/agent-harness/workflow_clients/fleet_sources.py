@@ -542,23 +542,32 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             if until and (at := parse_time(started)) and at >= until:
                 continue
             request, response = json_object(raw), json_object(result)
-            if wf == "review" and request.get("repo") and request.get("pr"):
-                key = (request["repo"], request["pr"])
-                if key in later and ended:
-                    continue
-                later.add(key)
-            if wf == "steward-obligations":
-                if wf in later and ended:
-                    continue
-                if response.get("outcome") == "healthy":
-                    later.add(wf)
             if status == "completed":
                 status = response.get("outcome")
             failed = status in ("failed", "interrupted", "incomplete", "crashed")
+            if wf == "review" and request.get("repo") and request.get("pr"):
+                key = (request["repo"], request["pr"])
+                if key in later and failed:
+                    continue
+                if failed or status == "reviewed" or (not ended and status in ("running", "waiting")):
+                    later.add(key)
+            if wf == "steward-obligations":
+                if wf in later and ended:
+                    continue
+                if status == "healthy":
+                    later.add(wf)
             if ended and not failed:
                 continue
+            detail = response.get("summary") or detail
+            if failed and wf == "review":
+                reasons = ["%s: %s" % (name, reason) for name, reason in con.execute(
+                    """SELECT name, detail FROM workflow_steps
+                       WHERE run_id = ? AND kind = 'agent' AND status = 'failed' AND detail IS NOT NULL""", (rid,)
+                ) if reason]
+                if reasons:
+                    detail = " ".join([*reasons, detail or ""]).strip()
             run = {"runId": rid, "workflow": wf, "title": title or rid, "status": status,
-                   "detail": response.get("summary") or detail, "startedAt": started, "endedAt": ended,
+                   "detail": detail, "startedAt": started, "endedAt": ended,
                    "repo": request.get("repo"), "prs": request.get("prs") or [request.get("pr")]}
             (failed_runs if failed else active_runs).append(run)
         decisions_ended = []

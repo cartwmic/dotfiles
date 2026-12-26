@@ -542,6 +542,35 @@ class CatchUp(FleetCase):
         self.assertIn("review someone/garden #18 incomplete A reviewer timed out.", text)
         self.assertIn("change Gate failed No water.", text)
 
+    def test_cancelled_or_refused_retries_do_not_clear_a_timeout(self):
+        for number, retries in enumerate((("cancelled", "cancelled"), ("refused",), ("running",), ("waiting",)), 1):
+            change = {"repo": "someone/garden", "pr": number}
+            self.add_run("first-%d" % number, "review", "old", status="completed", started_at=hours_ago(5),
+                         ended_at=hours_ago(4), asked=change, result={"outcome": "incomplete"})
+            for n, retry in enumerate(retries):
+                self.add_run("retry-%d-%d" % (number, n), "review", "new", started_at=hours_ago(3-n),
+                             status="completed" if retry == "refused" else retry, asked=change,
+                             ended_at=None if retry in ("running", "waiting") else hours_ago(2-n),
+                             detail="agent review-one" if retry == "waiting" else None, result={"outcome": retry})
+        text = self.material()
+        for number in (1, 2):
+            with self.subTest(number=number):
+                self.assertIn("garden #%d incomplete" % number, text)
+        self.assertNotIn("garden #3 incomplete", text)
+        self.assertIn("garden #3 running", text)
+        self.assertNotIn("garden #4 incomplete", text)
+        self.assertIn("garden #4 waiting agent review-one", text)
+
+    def test_failed_agent_steps_explain_an_incomplete_review(self):
+        self.add_run("review", "review", "opaque", status="completed", ended_at=hours_ago(1),
+                     asked={"repo": "someone/garden", "pr": 18}, result={"outcome": "incomplete", "summary": "Not finished. " * 25})
+        for name, detail in (("one", "not done after 20m"), ("two", "interrupted")):
+            self.con.execute("INSERT INTO fixture_rows VALUES ('workflow_step', ?)", (json.dumps({
+                "run_id": "review", "kind": "agent", "status": "failed", "name": name, "detail": detail}),))
+        for text in (self.material(), self.view("--since", hours_ago(8))):
+            self.assertIn("one: not done after 20m", text)
+            self.assertIn("two: interrupted", text)
+
     def test_only_unresolved_reviews_and_failed_checks_remain(self):
         for number in (1, 2, 3):
             self.add_run(str(number), "review", "old", status="completed", started_at=hours_ago(5), ended_at=hours_ago(4),

@@ -59,6 +59,10 @@ def _empty_db():
                    data->>'$.updated_at' updated_at,
                    data->>'$.payload_json' payload_json
             FROM fixture_rows WHERE kind = 'provider_thread';
+        CREATE VIEW workflow_steps AS
+            SELECT data->>'$.run_id' run_id, data->>'$.kind' kind, data->>'$.name' name,
+                   data->>'$.status' status, data->>'$.detail' detail
+            FROM fixture_rows WHERE kind = 'workflow_step';
         CREATE VIEW workflow_runs AS
             SELECT data->>'$.run_id' run_id,
                    data->>'$.workflow' workflow,
