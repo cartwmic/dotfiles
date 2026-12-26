@@ -75,6 +75,7 @@ class ConnectFallback(ShimCase):
 
     def hung_connect_pid(self, shim, deadline):
         """The pid of the fake op's Connect call, once it has logged itself (it then execs sleep, so the pid is the hung process)."""
+        # safety-deadline: Fail if the Connect process never logs its PID.
         while time.monotonic() < deadline and shim.poll() is None:
             calls = self.calls() if self.log.exists() else []
             if calls and calls[0].get("pid", "").isdigit() and calls[0].get("connect") is not None:
@@ -92,6 +93,7 @@ class ConnectFallback(ShimCase):
             seen = time.monotonic()
             gone = None
             end = seen + 20  # a guard against a shim that never cuts off; the fake op hangs for 30 s
+            # safety-deadline: Fail if the alarm leaves the hung Connect process running.
             while time.monotonic() < end:
                 try:
                     os.kill(pid, 0)
@@ -99,12 +101,13 @@ class ConnectFallback(ShimCase):
                     gone = time.monotonic()
                     break
                 time.sleep(0.005)
+            else:
+                self.fail("the shim did not cut off Connect within 20 s")
             stdout, stderr = shim.communicate(timeout=60)
         finally:
             if shim.poll() is None:
                 shim.kill()
                 shim.communicate()
-        self.assertIsNotNone(gone, "the shim did not cut the hung Connect call off within 20 s")
         self.assertLessEqual(gone - seen, limit + margin, "the hung Connect call lived %.1f s; the limit is %d s" % (gone - seen, limit))
         self.assertEqual(shim.returncode, 0, stderr)
         self.assertEqual(stdout, "from-service-account")

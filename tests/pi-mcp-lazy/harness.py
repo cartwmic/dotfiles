@@ -57,11 +57,14 @@ def procs(marker):
 
 def wait_until(fn, timeout=15, step=0.1):
     end = time.time() + timeout
+    # safety-deadline: Callers check the result when the expected event never arrives.
     while time.time() < end:
         if fn():
             return True
         time.sleep(step)
-    return fn()
+    if fn():  # one last look: an event during the final step still counts
+        return True
+    return False
 
 
 def pid_alive(pid):
@@ -168,6 +171,7 @@ class Session:
 
     def answer_to(self, rid, what="the request", timeout=30):
         end = time.time() + timeout
+        # safety-deadline: A missing reply fails the request by name.
         while True:
             try:
                 msg = self.q.get(timeout=max(0.05, end - time.time()))

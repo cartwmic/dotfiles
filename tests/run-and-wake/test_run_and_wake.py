@@ -30,6 +30,7 @@ from test_heavy_gate import FAKES as GATE_FAKES, QUIET as GATE_QUIET  # noqa: E4
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from fake_clock import Hold
 import bin_render  # noqa: E402
 from old_suite import pruned  # noqa: E402
 
@@ -295,15 +296,14 @@ class RunAndWake(unittest.TestCase):
         until(final, f"job {job} getting a final record")
         return mine
 
-    def held_job(self, name="release", then="echo released"):
-        """A job that runs until the test releases it, then runs `then`."""
-        release = self.root / name
-        return ["sh", "-c", f"while [ ! -f {release} ]; do sleep 0.05; done; {then}"], release
+    def hold(self, name):
+        gate = Hold(self.root / name)
+        self.addCleanup(gate.close)
+        return gate
 
-    def held_job_then(self, body, name="release"):
-        """A job that runs until the test releases it, then runs `body`."""
-        release = self.root / name
-        return ["sh", "-c", f"while [ ! -f {release} ]; do sleep 0.05; done; {body}"], release
+    def held_job(self, name="release", then="echo released"):
+        gate = self.hold(name)
+        return ["sh", "-c", f"{gate.cmd}; {then}"], gate.release
 
     FAKE_TIME = {"PYTHONPATH": str(Path(__file__).resolve().parent / "fake_time")}  # see fake_time/sitecustomize.py
 
@@ -349,13 +349,13 @@ class RunAndWake(unittest.TestCase):
 
     # --- the journey ---
     def test_returns_at_once_then_wakes_the_launching_session_once(self):
-        cmd, release = self.held_job_then("echo job-output; exit 7")
+        cmd, release = self.held_job(then="echo job-output; exit 7")
         result = self.launch("--", *cmd, env=self.fake_clock(1000))
         job = self.job_id(result)
         self.assertEqual([r["event"] for r in self.records_of(job)], ["start"], "the launching call returns while the job still runs")
         self.assertIn(f"T3 thread {THREAD} gets one message tagged [run-and-wake k:{job}]", result.stdout)
         self.set_clock(1002)  # the job has run for two seconds
-        release.touch()
+        release()
         records = self.replay(job)
         self.assertReplay(records, "start", "end", "wake")
         start, end, wake = records
@@ -450,7 +450,7 @@ class RunAndWake(unittest.TestCase):
         until(lambda: self.log.exists() and self.log.read_text(), "the job's start record")
         job = json.loads(self.log.read_text().splitlines()[0])["job"]
         os.killpg(shell.pid, signal.SIGKILL)
-        release.write_text("")
+        release()
         records = self.replay(job)
         self.assertReplay(records, "start", "end", "wake")
         self.assertEqual(records[1]["exit"], 0, "the job ran to its end after the launcher's group was killed")
@@ -476,7 +476,7 @@ class RunAndWake(unittest.TestCase):
     def started_from_an_agent_session(self, env):
         """Launch a held job from a caller whose environment holds the agent marker, as in a T3 session; returns (job, the job's pid, the watcher's pid, what the job saw)."""
         cmd, release = self.held_job()
-        self.addCleanup(release.write_text, "")
+        self.addCleanup(release)
         result = self.launch("--", "sh", "-c", f'printf %s "${{{self.MARKER}-unset}}:$T3CODE_THREAD_ID" > {self.root}/seen; ' + cmd[2], env={**env, self.MARKER: "agent-uuid"})
         job = self.job_id(result)
         until(lambda: (self.root / "seen").exists(), "the job writing seen")
@@ -531,7 +531,7 @@ class RunAndWake(unittest.TestCase):
     def test_a_waiting_launcher_killed_with_its_process_group_leaves_the_job_running(self):
         """A caller's tool timeout kills the waiting launcher (and its process group): the job must finish anyway, and --wait must still get it."""
         done = self.root / "done"
-        cmd, release = self.held_job_then(f"touch {done}")
+        cmd, release = self.held_job(then=f"touch {done}")
         proc = subprocess.Popen([sys.executable, str(SCRIPT), "--", *cmd],
                                 env={**self.env, **self.NO_TARGET}, cwd=self.root, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
@@ -544,7 +544,7 @@ class RunAndWake(unittest.TestCase):
         self.assertIn("run-and-wake --wait %s" % job, "".join(lines))
         os.killpg(proc.pid, signal.SIGKILL)                     # the whole group the launcher started in
         proc.wait(timeout=10)
-        release.touch()  # the launcher and its group are dead; now the job may end
+        release()  # the launcher and its group are dead; now the job may end
         until(done.exists, "the job running to its end after its launcher's process group was killed")
         waited = subprocess.run([sys.executable, str(SCRIPT), "--wait", job], env={**self.env, **self.NO_TARGET}, cwd=self.root,
                                 text=True, capture_output=True, timeout=20)
@@ -578,8 +578,10 @@ class RunAndWake(unittest.TestCase):
         # record (the start record, written after the job starts and before the report) until the launcher is dead.
         self.log.parent.mkdir(parents=True)
         os.mkfifo(self.log)
-        started, release = self.root / "started", self.root / "release"
-        cmd = ["sh", "-c", f"touch {started}; while [ ! -f {release} ]; do sleep 0.05; done"]
+        started = self.root / "started"
+        gate = self.hold("release")
+        release = gate.release
+        cmd = ["sh", "-c", f"touch {started}; {gate.cmd}"]
         launcher = subprocess.Popen([sys.executable, str(SCRIPT), "--", *cmd], env=self.env, cwd=self.root,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         # Ready: the job runs, so the watcher has forked, left the launcher's session and started it. Its next step is the
@@ -588,7 +590,7 @@ class RunAndWake(unittest.TestCase):
         self.assertIsNone(launcher.poll(), "the launcher is still waiting for the report")
         os.killpg(launcher.pid, signal.SIGKILL)
         launcher.wait()
-        release.write_text("")
+        release()
         records = self.read_records_until_final()
         self.assertReplay(records, "start", "end", "wake")
         self.assertEqual(records[1]["exit"], 0)
@@ -606,13 +608,14 @@ class RunAndWake(unittest.TestCase):
                     "WORKSTREAM_RANK_FILE": str(self.root / "rank")}
         # The gate's first pressure read holds until the test writes the release file, so the job cannot end before launch returns: a launch that
         # waited for its job would run into its own 20 s timeout. A condition, not a clock (a 1.5 s bar failed at 1.513 s in a loaded pod).
-        release = self.root / "release"
-        (self.fake / "on_pressure").write_text(f"while [ ! -f '{release}' ]; do sleep 0.05; done\n")
+        gate = self.hold("release")
+        release = gate.release
+        (self.fake / "on_pressure").write_text(gate.cmd + "\n")
         result = self.launch("--", "heavy-gate", "--wait", "1", "--", "echo", "never-runs", env=gate_env)
         job = self.job_id(result)
         logged = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
         self.assertNotIn("end", [r["event"] for r in logged if r["job"] == job], "launch returned before its job ended")
-        release.touch()
+        release()
         records = self.replay(job)
         self.assertReplay(records, "start", "end", "wake")
         self.assertEqual(records[1]["exit"], 75)
@@ -626,13 +629,13 @@ class RunAndWake(unittest.TestCase):
         return {"T3CODE_THREAD_ID": THREAD, "T3CODE_CLI_PATH": str(self.bin / "t3"), **extra}
 
     def test_a_t3_thread_is_woken_with_the_same_text(self):
-        cmd, release = self.held_job_then("echo job-output; exit 7")
+        cmd, release = self.held_job(then="echo job-output; exit 7")
         result = self.launch("--", *cmd, env=self.t3_env(**self.fake_clock(1000)))
         job = self.job_id(result)
         self.assertIn(f"T3 thread {THREAD} gets one message tagged [run-and-wake k:{job}]", result.stdout)
         self.assertNotIn("WARN", result.stdout)
         self.set_clock(1001)  # the job has run for one second
-        release.touch()
+        release()
         records = self.replay(job)
         self.assertReplay(records, "start", "end", "wake")
         self.assertEqual(records[0]["thread"], THREAD)
@@ -801,11 +804,11 @@ class RunAndWake(unittest.TestCase):
         self.addCleanup(holder.wait)
         until(lambda: self.log.exists() and self.log.read_text(), "the job's start record")
         job = json.loads(self.log.read_text().splitlines()[0])["job"]
-        self.addCleanup(lambda: (release.write_text(""), subprocess.run(["systemctl", "--user", "stop", f"run-and-wake-{job}.scope"], capture_output=True)))
+        self.addCleanup(lambda: (release(), subprocess.run(["systemctl", "--user", "stop", f"run-and-wake-{job}.scope"], capture_output=True)))
         self.assertTrue(scope_active(f"{outer}.scope"))
         subprocess.run(["systemctl", "--user", "stop", f"{outer}.scope"], check=True)  # what T3 does when it releases the session
         self.assertFalse(scope_active(f"{outer}.scope"), "the session's scope is gone")
-        release.write_text("")
+        release()
         records = self.replay(job)
         self.assertReplay(records, "start", "end", "wake")
         self.assertEqual(records[1]["exit"], 0, "the job ran to its end after the session's scope was stopped")
@@ -1132,12 +1135,12 @@ class RunAndWake(unittest.TestCase):
         return mine
 
     def test_a_waiter_gets_the_result_and_the_job_sends_no_wake(self):
-        cmd, release = self.held_job_then("echo out; exit 7")
+        cmd, release = self.held_job(then="echo out; exit 7")
         job = self.job_id(self.launch("--", *cmd, env=self.t3_env()))
         waiter = subprocess.Popen([sys.executable, str(SCRIPT), "--wait", job], env={**self.env, **self.t3_env()}, cwd=self.root, text=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.wait_until_blocked(job)  # the waiter holds its lock before the job may end
-        release.touch()
+        release()
         stdout, _ = waiter.communicate(timeout=120)
         self.assertEqual(waiter.returncode, 7, "the waiter exits with the job's status")
         self.assertTrue(stdout.startswith(f"[run-and-wake k:{job}] job finished: exit 7 after "), stdout)
@@ -1155,7 +1158,7 @@ class RunAndWake(unittest.TestCase):
         until((self.state / f"run-and-wake/jobs/{job}.wait").exists, "the waiter creating its wait lock")
         waiter.kill()
         waiter.wait()
-        release.write_text("")
+        release()
         records = self.replay(job)
         self.assertReplay(records, "start", "end", "wake")
         self.assertEqual(len(self.t3_sends()), 1, "no waiter was alive when the job ended, so the wake goes out")
@@ -1313,7 +1316,7 @@ class RunAndWake(unittest.TestCase):
         result = self.launch("--", *cmd, env=self.t3_env(RUN_AND_WAKE_COALESCE="3600"))
         job = self.job_id(result)
         group = os.getpgid(int(result.stdout.split(", pid ")[1].split(",")[0]))  # the watcher's group, still there after the job is gone
-        release.touch()
+        release()
         self.final_records(job, "end")
         self.wait_until_queued(1)  # the watcher is in its window now: it asked the thread's state first, which can take a while on a slow host
         self.wait_until_caught(self.records_of(job)[0]["watcher"])  # and has put its signal handler in place
@@ -1355,7 +1358,7 @@ class RunAndWake(unittest.TestCase):
         other = subprocess.Popen([sys.executable, str(SCRIPT), "--wait", job], cwd=self.root, text=True, stdout=subprocess.PIPE,
                                  env={**self.env, **self.t3_env(T3CODE_THREAD_ID="lead-thread"), **self.FAKE_TIME, "FAKE_SLEEPING": str(polling)})
         until(polling.exists, "the other thread's --wait reaching its poll of the job")  # it has read the start record and found no end: it waits for the job
-        release.write_text("")
+        release()
         out = other.communicate(timeout=10)[0]
         self.assertEqual(other.returncode, 0)
         self.assertIn(f"[run-and-wake k:{job}] job finished: exit 0", out, "the lead gets the result printed")
@@ -1375,7 +1378,7 @@ class RunAndWake(unittest.TestCase):
         mine = subprocess.Popen([sys.executable, str(SCRIPT), "--wait", job], env=self.env, cwd=self.root, text=True, stdout=subprocess.PIPE)
         other = subprocess.Popen([sys.executable, str(SCRIPT), "--wait", job], env=stranger, cwd=self.root, text=True, stdout=subprocess.PIPE)
         self.wait_until_blocked(job)  # the owner's wait must hold its lock before the job ends, or the wake goes out
-        release.write_text("")
+        release()
         mine.communicate(timeout=10)
         other.communicate(timeout=10)
         records = self.final_records(job, "skip")
@@ -1430,7 +1433,7 @@ class RunAndWake(unittest.TestCase):
         self.assertTrue((self.state / f"run-and-wake/jobs/{running}.lock").exists())
         self.sweep_by_launching()
         self.assertEqual([r["event"] for r in self.records_of(running)], ["start"], "a live watcher holds its lock: no end, no wake")
-        release.write_text("go")
+        release()
         self.replay(running)
 
     def test_the_job_does_not_inherit_the_watchers_lock(self):
@@ -1441,7 +1444,7 @@ class RunAndWake(unittest.TestCase):
         start = self.records_of(job)[0]
         held = [os.readlink(f"/proc/{start['pid']}/fd/{fd}") for fd in os.listdir(f"/proc/{start['pid']}/fd") if os.path.exists(f"/proc/{start['pid']}/fd/{fd}")]
         self.assertFalse([h for h in held if h.endswith(f"{job}.lock")], held)
-        release.write_text("go")
+        release()
         self.replay(job)
 
     def test_a_dead_watcher_with_a_live_job_is_left_alone_until_the_job_is_gone_too(self):
