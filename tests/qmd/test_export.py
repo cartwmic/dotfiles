@@ -82,7 +82,7 @@ class Fx:
     def put(self, path, text, age_days=0):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
-        t = time.time() - age_days * DAY
+        t = time.time() - age_days * DAY - (1 if age_days == 0 else 0)
         os.utime(path, (t, t))
         return path
 
@@ -123,9 +123,6 @@ class Fx:
         if real:
             p = subprocess.run([sys.executable, str(SCRIPT), *argv], capture_output=True, text=True, timeout=120, env=env)
         else:
-            # A started process takes ~25 ms to come up. Called at once, a file it writes can get a (coarse) kernel mtime a few ms before the
-            # fixture's exact time.time() mtime and read as stale. Wait out that gap.
-            time.sleep(0.01)
             p = inproc.run_script(SCRIPT, *argv, env=env)
         self.p = p
         if check is not None:
@@ -652,8 +649,9 @@ class IncrementalTest(Base):
         f = self.f
         p = f.sess("s1")
         f.run()
-        time.sleep(0.05)
         f.put(p, session("s1", msgs=(("user", "hello world"), ("assistant", "hi there"), ("user", "a follow up"))))
+        newer = time.time() + 10
+        os.utime(p, (newer, newer))
         self.assertIn("sessions: 1 written", f.run().stdout)
         self.assertIn("a follow up", (f.out / "sessions/2026-10-20/s1.md").read_text())
 
@@ -672,8 +670,9 @@ class IncrementalTest(Base):
         p = f.sess("e", msgs=())
         f.run()
         self.assertEqual(f.files(), [])
-        time.sleep(0.05)
         f.put(p, session("e"))
+        newer = time.time() + 10
+        os.utime(p, (newer, newer))
         f.run()
         self.assertEqual(f.files("sessions"), ["sessions/2026-10-20/e.md"])
 
