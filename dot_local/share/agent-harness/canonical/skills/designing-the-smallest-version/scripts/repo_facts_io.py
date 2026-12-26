@@ -10,6 +10,7 @@ import tempfile
 def unpack(archive, tree):
     """Git archives contain files, directories and links. Never materialize a link for a reader."""
     tree.mkdir()
+    tree = tree.resolve()
     with tarfile.open(archive) as bundle:
         for member in bundle:
             path = Path(member.name)
@@ -17,7 +18,7 @@ def unpack(archive, tree):
                 raise ValueError("archive path outside revision")
             if member.issym():
                 target = Path(member.linkname)
-                if target.is_absolute() or tree not in (tree / path.parent / target).resolve().parents:
+                if target.is_absolute() or not (tree / path.parent / target).resolve().is_relative_to(tree):
                     raise ValueError("link outside revision")
                 continue
             if not (member.isfile() or member.isdir()):

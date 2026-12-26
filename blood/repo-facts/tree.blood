@@ -62,11 +62,11 @@ pub fn measure(path: str,text: str) -> File {
     File { lines: raw, code, testing: is_test(path), text: text.clone() }
 }
 
-pub fn load_tree(repo: str,sha: str,tmp: str) -> Tree needs { std.sys.Fs,std.sys.Process } fails { Problem } {
+pub fn load_tree(repo: str,sha: str,tmp: str,skills: str) -> Tree needs { std.sys.Fs,std.sys.Process } fails { Problem } {
     let entries = git(repo,["ls-tree","-r","-l","-z",sha.clone()])?
     let archive = "$tmp/archive.tar"
     let _ = git(repo,["archive","--format=tar","--output=$archive",sha.clone()])?
-    let extract = "${skills_dir()}/designing-the-smallest-version/scripts/repo_facts_io.py"
+    let extract = "${skills}/designing-the-smallest-version/scripts/repo_facts_io.py"
     let _ = try {
         invoke("python3",["-IB",extract,archive.clone(),"$tmp/tree"])?
     } catch { Problem { msg, .. } => fail Problem { msg, code: 1 } }
