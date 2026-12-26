@@ -1,0 +1,137 @@
+namespace common
+
+pub struct BadTime {
+    pub input: str,
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn all_digits(b: [u8], lo: u64, hi: u64) -> bool {
+    for i in lo..hi {
+        if !is_ascii_digit(b[i]) { return false }
+    }
+    true
+}
+
+/// Parse an ISO date or date-time (including compact YYYYMMDD, HH, HHMM, HHMMSS, and ±HH)
+/// using std.time.parse_date / std.time.parse_rfc3339 into YYYY-MM-DDTHH:MM:SS.
+pub fn utc_time(text: str) -> str fails { BadTime } {
+    let bv = std.bytes.of_str(text)
+    let b = bv.view_of()
+    let n = b.len()
+    let date_len = if n >= 10u64 && b[4u64] == 45u8 && b[7u64] == 45u8 {
+        10u64
+    } else if n >= 8u64 && all_digits(b, 0u64, 8u64) {
+        8u64
+    } else {
+        fail BadTime { input: text.clone() }
+    }
+    let date_str = if date_len == 10u64 {
+        text[0u64..10u64].clone()
+    } else {
+        "${text[0u64..4u64]}-${text[4u64..6u64]}-${text[6u64..8u64]}"
+    }
+    if n == date_len {
+        let d = try { std.time.parse_date(date_str)? } catch { _ => fail BadTime { input: text.clone() } }
+        if d.year < 1 || d.year > 9999 { fail BadTime { input: text.clone() } }
+        return "${std.time.format_date(d)}T00:00:00"
+    }
+    if n <= date_len + 1u64 || (b[date_len] != 84u8 && b[date_len] != 116u8 && b[date_len] != 32u8) {
+        fail BadTime { input: text.clone() }
+    }
+    let t_start = date_len + 1u64
+    let tz_at = n
+    if b[n - 1u64] == 90u8 {
+        tz_at = n - 1u64
+    } else {
+        for i in t_start..n {
+            if b[i] == 43u8 || b[i] == 45u8 {
+                tz_at = i
+                break
+            }
+        }
+    }
+    let t_len = tz_at - t_start
+    if t_len < 2u64 { fail BadTime { input: text.clone() } }
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    out.push_str(date_str)
+    out.push_byte(84u8) // 'T'
+    // Normalize time-of-day: HH, HH:MM, HH:MM:SS([.,]digits), HHMM, or HHMMSS([.,]digits).
+    // Sub-second digits are validated and truncated to 9 (output is whole seconds).
+    let has_colon = t_len >= 3u64 && b[t_start + 2u64] == 58u8
+    if has_colon {
+        if t_len == 5u64 {
+            out.push_bytes(b[t_start..tz_at])
+            out.push_str(":00")
+        } else if t_len == 8u64 {
+            out.push_bytes(b[t_start..tz_at])
+        } else if t_len >= 10u64 && (b[t_start + 8u64] == 46u8 || b[t_start + 8u64] == 44u8) && all_digits(b, t_start + 9u64, tz_at) {
+            let frac_end = std.num.min(tz_at, t_start + 18u64)
+            out.push_bytes(b[t_start..(t_start + 8u64)])
+            out.push_byte(46u8)
+            out.push_bytes(b[(t_start + 9u64)..frac_end])
+        } else {
+            fail BadTime { input: text.clone() }
+        }
+    } else if t_len == 2u64 {
+        out.push_bytes(b[t_start..tz_at])
+        out.push_str(":00:00")
+    } else if t_len == 4u64 {
+        out.push_bytes(b[t_start..(t_start + 2u64)])
+        out.push_byte(58u8)
+        out.push_bytes(b[(t_start + 2u64)..tz_at])
+        out.push_str(":00")
+    } else if t_len == 6u64 || (t_len >= 8u64 && (b[t_start + 6u64] == 46u8 || b[t_start + 6u64] == 44u8) && all_digits(b, t_start + 7u64, tz_at)) {
+        out.push_bytes(b[t_start..(t_start + 2u64)])
+        out.push_byte(58u8)
+        out.push_bytes(b[(t_start + 2u64)..(t_start + 4u64)])
+        out.push_byte(58u8)
+        out.push_bytes(b[(t_start + 4u64)..(t_start + 6u64)])
+        if t_len > 6u64 {
+            let frac_end = std.num.min(tz_at, t_start + 16u64)
+            out.push_byte(46u8)
+            out.push_bytes(b[(t_start + 7u64)..frac_end])
+        }
+    } else {
+        fail BadTime { input: text.clone() }
+    }
+    let tz_len = n - tz_at
+    if tz_len == 0u64 {
+        out.push_byte(90u8)
+    } else if tz_len == 1u64 && b[tz_at] == 90u8 {
+        out.push_byte(90u8)
+    } else if tz_len == 3u64 {
+        // ±HH -> ±HH:00
+        out.push_bytes(b[tz_at..n])
+        out.push_str(":00")
+    } else if tz_len == 5u64 {
+        // ±HHMM -> ±HH:MM
+        out.push_bytes(b[tz_at..(tz_at + 3u64)])
+        out.push_byte(58u8)
+        out.push_bytes(b[(tz_at + 3u64)..n])
+    } else if tz_len == 6u64 {
+        out.push_bytes(b[tz_at..n])
+    } else {
+        fail BadTime { input: text.clone() }
+    }
+    let norm = try { out.to_str()? } catch { _ => fail BadTime { input: text.clone() } }
+    let ts = try { std.time.parse_rfc3339(norm)? } catch { _ => fail BadTime { input: text.clone() } }
+    let secs = if ts.ns >= 0 { ts.ns / 1_000_000_000 } else { (ts.ns - 999_999_999) / 1_000_000_000 }
+    if secs < -62_135_596_800 || secs > 253_402_300_799 { fail BadTime { input: text.clone() } }
+    format_utc_secs(secs)
+}
+
+pub fn parse_since_with_python(input: str) -> Option<str> needs { std.sys.Process } {
+    let args: Vec<str> = ["-I", "-c", "import datetime,sys;d=datetime.datetime.fromisoformat(sys.argv[1]);print((d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)).astimezone(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S'))", input.clone()]
+    let out = run_command("python3", args.view_of(), 5_000_000_000) ?? return .None
+    if out.timed_out { return .None }
+    match out.status {
+        .Code { code } if code == 0 => {
+            let trimmed = out.stdout.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+        }
+        _ => .None,
+    }
+}
