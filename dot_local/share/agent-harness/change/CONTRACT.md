@@ -477,8 +477,13 @@ happens in two rare cases:
    was decided about them, and are marked as serious. A declined doubt that its
    reviewer took back or said again later is only
    counted, in one line for each PR. Main gets no such line. Main gets a message
-   only when a serious finding was declined or, after an override, not
-   marked. It names only those, with the reason. Log
+   in timed or direct mode only when a serious finding was declined or, after an override, not
+   marked. It names only those, with the reason. In catch-up mode, Main saves
+   every receipt with those reasons. Only unmarked serious findings from the
+   final review of the landed head count as fresh warnings. The Coordinator
+   and landing lead get those at once and assess urgency for Main. Declined
+   serious findings and follow-ups stay in the Coordinator's regular bundle
+   unless the merge also needs immediate attention. Log
    each declined serious finding as one `serious-declined` row. After an
    override, the first message says there was no review only when the PR has no review record.
    A failure here is logged and never changes the merge result. The messages
