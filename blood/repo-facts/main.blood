@@ -168,7 +168,9 @@ pub fn main() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env
         if a.help {
             // Let the installed parser wrap its own descriptions at the terminal width.
             let script = "${skills_dir()}/designing-the-smallest-version/scripts/repo_facts.py"
-            let help = invoke("python3",["-IB",script,"--help"])?
+            let help = if std.sys.Fs.exists(script) ?? false {
+                invoke("python3",["-IB",script,"--help"])?
+            } else { STANDALONE_HELP }
             return if common.write_help(help) { 0u8 } else { 1u8 }
         }
         run(a,mut counts)?

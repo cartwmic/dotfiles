@@ -67,6 +67,16 @@ class Parity(unittest.TestCase):
             with self.subTest("rejected archive"):
                 self.compare(repo)
 
+    def test_release_help_before_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, HOME=tmp, COLUMNS="80")
+            env.pop("REPO_FACTS_SKILLS", None)
+            result = subprocess.run([env["REPO_FACTS_BIN"], "--help"], env=env,
+                                    capture_output=True, text=True, cwd=tmp)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with patch.dict(os.environ, COLUMNS="80"):
+                self.assertEqual(result.stdout, python_cli("--help").stdout)
+
     def test_terminal_width(self):
         for cols in ("52", "120"):
             with self.subTest(cols=cols), patch.dict(os.environ, COLUMNS=cols):
@@ -83,7 +93,8 @@ class Parity(unittest.TestCase):
             suite.build_refs_repo(repo)
             env = dict(os.environ, HOME=tmp, BLOOD_INSTALL_BIN=str(root / "absent"),
                        BLOOD_EXEC=str(ROOT / "dot_local/bin/executable_blood-exec"))
-            env.pop("REPO_FACTS_SCRIPT", None)
+            for key in ("REPO_FACTS_SCRIPT", "BLOOD_INSTALL_NATIVE", "BLOOD_EXPECTED_STAMPS"):
+                env.pop(key, None)
             result = subprocess.run([ROOT / "dot_local/bin/executable_repo-facts", repo],
                                     env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)

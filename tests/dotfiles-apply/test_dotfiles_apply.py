@@ -578,6 +578,42 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertIn("nothing to do", r.stdout)  # chezmoi recorded the run: the script is no longer pending
         self.assertEqual(self.read("script-ran"), "ran\n")
 
+    def test_scoped_external_skill_install_links_both_guides(self):
+        import source_tree
+        script = "run_onchange_after_20_apply_harness_config.sh.tmpl"
+        template = (ROOT / script).read_text()
+        scratch = source_tree.ScratchChezmoi()
+        rendered = scratch.run("execute-template", template, text=True, check=True).stdout
+        # Record the old script as already applied. Only the new guide trigger can make it pending.
+        old = "".join(line for line in rendered.splitlines(keepends=True) if not line.startswith("# Blood companion:"))
+        self.write(script[:-5], old)
+        before = self.commit("existing harness")
+        self.set_green(before)
+        r = self.apply("--contains", before, "20_apply_harness_config.sh")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.write(script[:-5], rendered)
+        self.install("mise", '#!/bin/sh\nshift 2\nexec "$@"\n')
+        scripts = self.home / ".local/user_scripts"
+        scripts.mkdir(parents=True, exist_ok=True)
+        linker = scripts / "apply_harness_config.sh"
+        adapter = ROOT / "dot_local/user_scripts/executable_apply_harness_config.sh"
+        linker.write_text(f'#!/bin/sh\nexec sh "{adapter}" skills\n')
+        linker.chmod(0o755)
+        harness = self.home / ".local/share/agent-harness"
+        (harness / "canonical/skills").mkdir(parents=True)
+        (harness / "canonical/mcp").mkdir()
+        (harness / "canonical/mcp/antigravity-exclude.txt").touch()
+        for guide in ("anomalyco/blood", "dotfiles/blood-local"):
+            name = "dot_local/share/agent-harness/external-skills/" + guide + "/SKILL.md"
+            (self.author / name).parent.mkdir(parents=True)
+            self.write(name, guide)
+        change = self.commit("external skills")
+        self.set_green(change)
+        r = self.apply("--contains", change, ".local/share/agent-harness/external-skills", "20_apply_harness_config.sh")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for guide in ("blood", "blood-local"):
+            self.assertTrue((self.home / ".codex/skills" / guide / "SKILL.md").is_file(), guide)
+
     def test_naming_a_codex_file_also_runs_the_script_that_makes_codex_trust_its_hooks(self):
         (self.author / "dot_codex").mkdir()
         self.write("dot_codex/hooks.json", "{}\n")

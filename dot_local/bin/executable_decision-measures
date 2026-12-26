@@ -1,4 +1,4 @@
 #!/bin/sh
 set -eu
-# Dispatches to ~/.local/share/blood/bin/decision-measures when installed (regardless of PATH order), else Python.
+# Dispatches to ~/.local/share/blood/bin/.native/decision-measures when fresh, else Python.
 exec "${BLOOD_EXEC:-$HOME/.local/bin/blood-exec}" decision-measures python3 "${CHEZMOI_SOURCE_DIR:-$HOME/.local/share/chezmoi}/scripts/decision-measures.py" -- "$@"
