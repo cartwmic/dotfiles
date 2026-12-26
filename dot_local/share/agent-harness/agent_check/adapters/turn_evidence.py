@@ -29,7 +29,7 @@ _AGY_LINE_EXIT_RE = re.compile(r"(?:^|\n)\s*Command exited with code\s+([1-9]\d*
 _AGY_TASK_ID_RE = re.compile(r"task id:\s*(\S+)", re.IGNORECASE)
 _AGY_TASK_DONE_RE = re.compile(r'Task id\s+"([^"]+)"\s+finished with result:(.*)', re.DOTALL)
 _HEX_RE = re.compile(r"^[0-9a-f]{8,32}$")
-_CARD_OPEN_RUN_RE = re.compile(r"Card open:\s*run\s+([0-9a-f]{8,32})\b", re.IGNORECASE)
+_CARD_OPEN_RUN_RE = re.compile(r"\bCard(?: open:\s*run\s+|:\s*)([0-9a-f]{8,32})\b", re.IGNORECASE)
 _DECISION_NOT_CARD_RE = re.compile(r"The decision inbox is off|Not opened:", re.IGNORECASE)
 _REPO_HINT_RE = re.compile(r"(?:github\.com/|-R\s+|--repo(?:=|\s+))([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
 
@@ -355,6 +355,7 @@ class LiveTurnEvidenceAdapter:
         self,
         *,
         session: Optional[str] = None,
+        completed_tools: Optional[list] = None,
         plane_bin: Optional[str] = None,
         gh_bin: Optional[str] = None,
         t3_db: Optional[Path] = None,
@@ -362,8 +363,11 @@ class LiveTurnEvidenceAdapter:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.session = session
+        self.completed_tools = completed_tools
         self.harness = os.environ.get("AGENT_CHECK_HARNESS") or ("codex" if os.environ.get("CODEX_THREAD_ID") else "")
         self.can_verify_turn = False
+        self._turn_start: Optional[str] = None
+        self._thread_id: Optional[str] = None
         self.plane_bin = plane_bin or os.environ.get("AGENT_CHECK_PLANE_BIN") or "plane-item"
         self.gh_bin = gh_bin or os.environ.get("AGENT_CHECK_GH_BIN") or "gh"
         env_db = os.environ.get("AGENT_CHECK_T3_DB")
@@ -399,24 +403,36 @@ class LiveTurnEvidenceAdapter:
             pass
         return None
 
-    def _enrich_opened_cards(self, creations: Sequence[TurnCreation]) -> Tuple[TurnCreation, ...]:
+    def _verified_creations(self, creations: Sequence[TurnCreation]) -> Tuple[TurnCreation, ...]:
         out: List[TurnCreation] = []
-        for c in creations:
-            seen_ids = set()
-            notes = []
-            for m in _CARD_OPEN_RUN_RE.finditer(c.description):
-                rid = m.group(1).lower()
-                if rid in seen_ids:
-                    continue
-                seen_ids.add(rid)
-                card, _ = self._lookup_card(rid)
-                if card is not None and card.title not in c.description:
-                    notes.append(f"Card decision ({card.ref}): {card.title}")
-            if notes:
-                out.append(TurnCreation(c.kind, f"{c.description} | {' ; '.join(notes)}"))
-            else:
-                out.append(c)
+        for creation in creations:
+            if creation.kind != "card-candidate":
+                out.append(creation)
+            elif self._turn_start:
+                for rid in dict.fromkeys(_CARD_OPEN_RUN_RE.findall(creation.description)):
+                    card, _ = self._lookup_card(rid.lower(), since=self._turn_start)
+                    if card:
+                        out.append(TurnCreation("card", f"Card decision ({card.ref}): {card.title}"))
         return tuple(out)
+
+    def _pi_events(self) -> List[TurnToolEvent]:
+        events = []
+        for tool in self.completed_tools or ():
+            if not isinstance(tool, dict) or not isinstance(tool.get("input"), dict):
+                continue
+            name, args = tool.get("name"), tool["input"]
+            output = str(tool.get("output") or "")
+            if name in ("write", "edit"):
+                path = args.get("path")
+                if isinstance(path, str) and _path_in_git_repo(path):
+                    events.append(TurnToolEvent("file_change", "", path=path, detail=_edit_detail(args)))
+            elif name == "bash":
+                command = args.get("command")
+                if isinstance(command, str) and not _decision_open_failed_output(command, output):
+                    events.append(TurnToolEvent("command", "", command=command, output=_compact_output(output)))
+            elif isinstance(name, str) and output:
+                events.append(TurnToolEvent("tool", name, args_text=json.dumps(args), output=_compact_output(output)))
+        return events
 
     def _current_events(self) -> List[TurnToolEvent]:
         if not self.session or not self.t3_db.is_file():
@@ -425,7 +441,7 @@ class LiveTurnEvidenceAdapter:
         try:
             with closing(sqlite3.connect(self.t3_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
                 run = conn.execute("""
-                    SELECT r.run_id, p.driver FROM orchestration_v2_projection_runs r
+                    SELECT r.run_id, p.driver, json_extract(r.payload_json, '$.startedAt'), r.thread_id FROM orchestration_v2_projection_runs r
                     JOIN orchestration_v2_projection_provider_threads p USING (provider_thread_id)
                     WHERE r.status IN ('queued','preparing','starting','running','waiting')
                       AND r.status = 'running'
@@ -433,6 +449,7 @@ class LiveTurnEvidenceAdapter:
                 """, (self.session, self.session)).fetchone()
                 if not run or (self.harness and self.harness != run[1]):
                     return []
+                self._turn_start, self._thread_id = run[2:]
                 rows = conn.execute("""
                     SELECT type, payload_json FROM orchestration_v2_projection_turn_items
                     WHERE run_id = ? AND status = 'completed'
@@ -481,6 +498,9 @@ class LiveTurnEvidenceAdapter:
                     self.harness = harness
                     break
         events = self._current_events()
+        if self.harness == "pi" and isinstance(self.completed_tools, list):
+            self.can_verify_turn = os.environ.get("AGENT_CHECK_PI_INTERRUPTED") != "1"
+            events.extend(self._pi_events())
         if self.harness not in ("codex", "pi", "cursor"):
             self.can_verify_turn = True
         events.extend(self._transcript_events(transcript_path))
@@ -492,7 +512,7 @@ class LiveTurnEvidenceAdapter:
                     if r not in repos:
                         repos.append(r)
         self._turn_repos = repos
-        return self._enrich_opened_cards(extract_turn_creations(events))
+        return self._verified_creations(extract_turn_creations(events))
 
     def _transcript_events(self, transcript_path: Optional[str]) -> Sequence[TurnToolEvent]:
         if not transcript_path:
@@ -601,7 +621,7 @@ class LiveTurnEvidenceAdapter:
                 return found, err
         return self._run_gh_pr(num, None, ref, timeout, True)
 
-    def _lookup_card(self, prefix: str) -> Tuple[Optional[OpenReference], Optional[str]]:
+    def _lookup_card(self, prefix: str, *, since: Optional[str] = None) -> Tuple[Optional[OpenReference], Optional[str]]:
         if not _HEX_RE.fullmatch(prefix) or not self.t3_db.is_file():
             return None, None
         try:
@@ -610,14 +630,16 @@ class LiveTurnEvidenceAdapter:
                     "SELECT run_id, json_extract(input_json, '$.decision') "
                     "FROM workflow_runs "
                     "WHERE workflow = 'decision' AND status = 'waiting' AND run_id LIKE ? "
-                    "LIMIT 1",
-                    (prefix + "%",),
+                    + ("AND julianday(started_at) >= julianday(?) "
+                       "AND json_extract(input_json, '$.key') LIKE 'land-intent-%' "
+                       "AND json_extract(input_json, '$.replyThreadId') = ? " if since else "") + "LIMIT 1",
+                    (prefix + "%", since, self._thread_id) if since else (prefix + "%",),
                 ).fetchone()
         except sqlite3.Error as exc:
             return None, f"card lookup failed: {type(exc).__name__}"
         if not row or not isinstance(row[1], str) or not row[1].strip():
             return None, None
-        return OpenReference("card", str(row[0])[:12], row[1].strip()[:300]), None
+        return OpenReference("card", str(row[0])[:12], row[1].strip()), None
 
     def list_waiting_cards(self) -> Sequence[OpenReference]:
         if not self.t3_db.is_file():
@@ -635,7 +657,7 @@ class LiveTurnEvidenceAdapter:
         out = []
         for run_id, decision in rows:
             if isinstance(run_id, str) and isinstance(decision, str) and decision.strip():
-                out.append(OpenReference("card", run_id[:12], " ".join(decision.split())[:240]))
+                out.append(OpenReference("card", run_id[:12], decision.strip()))
         return tuple(out)
 
     def lookup_open_references(self, refs: Sequence[NamedReference]) -> LookupResult:
