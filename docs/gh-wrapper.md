@@ -231,7 +231,7 @@ Its lines in the log below have the tool in `class`, and `harness` and `duration
 - Refusals of the last seven days, by caller and reason: `jq -r 'select(.rule=="agent-header" and .outcome=="refused" and (.utc|fromdate) > (now-604800)) | "\(.who) \(.class) \(.reason)"' ~/.local/state/gh-wrapper/policy.jsonl | sort | uniq -c`
 - Failures of the check (should be none): `jq -r 'select(.rule=="agent-header" and .outcome=="failed") | "\(.utc) \(.reason)"' ~/.local/state/gh-wrapper/policy.jsonl`
 
-**Turn it off** when it refuses any post by the merge tools, or when a refusal leaves an agent with no way to make a legitimate post: both stop real work at once. No count of refusals is a reason on its own. A wrong refusal costs a retry and is fixed in the rule that refused, while the switch also turns off the work rules above. `echo off > ~/.config/gh-wrapper/policy` turns it off at once, together with the work rules above.
+**Turn it off** when it refuses any post by the merge tools, or when a refusal leaves an agent with no way to make a legitimate post: both stop real work at once. No count of refusals is a reason on its own. A wrong refusal costs a retry and is fixed in the rule that refused. `echo off > ~/.config/gh-wrapper/policy` turns it off at once, together with the work rules above and the check of later GitHub comments for private details, on every repository, until it is switched on again.
 
 Tests: `python3 tests/leak-guard/test_gh_comment.py` (whole calls) and `python3 tests/leak-guard/test_gh_comment_units.py` (one function at a time).
 
