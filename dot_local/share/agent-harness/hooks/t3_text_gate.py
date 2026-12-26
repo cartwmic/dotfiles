@@ -22,6 +22,7 @@ Exit status: 10 the call may go; 2 refused, with the reason on stderr; for Curso
 the 2 of a run past DEADLINE_S, means this script did not finish, and the hook command (.chezmoitemplates/t3_text_gate_command) or the Pi extension then refuses the calls that carry text, each with
 one row: action "error", rule "t3-text-gate", reason "did not run".
 """
+import re
 import importlib
 import json
 import os
@@ -41,6 +42,26 @@ if hasattr(vouch_adapter, "log_failure") and not hasattr(vouch_adapter, "log_row
     sys.exit(PASS)
 
 SERVER = "t3-code"
+STARTS = {"t3_thread_launch", "create_threads", "delegate_task"}
+
+
+def start_reason(tool, args):
+    manual = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "steward-checks/allowances/manual")
+    if os.path.exists(manual):
+        return None
+    briefs = [row.get("prompt") for row in args.get("threads", []) if isinstance(row, dict)] if tool == "create_threads" else [args.get("task" if tool == "delegate_task" else "message")]
+    for brief in briefs:
+        if not isinstance(brief, str):
+            continue
+        seat = re.match(r"^Seat: (Lead|(?:Fresh |Test )?Player)\b", brief, re.I)
+        if not seat:
+            continue
+        flag = "--start" if seat[1].lower() == "lead" else "--player"
+        item = re.search(r"\b[A-Z][A-Z0-9]*-[0-9]+\b", brief)
+        return "Save the brief in a file and run lead-next %s %s BRIEF_FILE. For an immediate request, use the ordinary direct call without the automatic job seat line." % (flag, item[0] if item else "ITEM")
+    return None
+
+
 # tool: the fields that hold text other people will read. `comments[].body` is the body of each entry of `comments`.
 TEXT_TOOLS = {
     "pull_request_create": ("title", "body"),
@@ -107,12 +128,14 @@ def find_texts(tool, args):
 def read_call(harness, raw):
     """The Call, or None when there is no public text in it. ValueError when a T3 text call cannot be read."""
     try:
-        payload = vouch_adapter.parse_payload(harness, raw, dict.fromkeys(TEXT_TOOLS, SERVER))
+        payload = vouch_adapter.parse_payload(harness, raw, dict.fromkeys([*TEXT_TOOLS, *STARTS], SERVER))
     except (ValueError, RecursionError):
         if any(tool in raw for tool in TEXT_TOOLS) and ("MCP:" in raw or SERVER in raw.replace("_", "-")):
             raise ValueError("the hook payload is not a complete JSON tool call")
         return None
     prefix, _, tool = (payload or {}).get("tool_name", "").rpartition("__")
+    if tool in STARTS and prefix.replace("_", "-") in ("mcp--t3-code", "mcp--t3-code-direct"):
+        return Call(harness, tool, [], payload["tool_input"], payload.get("cwd"))
     if tool not in TEXT_TOOLS or prefix.replace("_", "-") != "mcp--" + SERVER:  # Codex writes the server as t3_code
         return None
     texts = find_texts(tool, payload["tool_input"])
@@ -156,6 +179,11 @@ def decide(harness, raw):
         return "t3-text-gate: the call was not sent, because its text could not be read: %s. Send it again with plain text in the title and body fields." % exc
     if call is None:
         return None
+    if call.tool in STARTS:
+        reason = start_reason(call.tool, call.args)
+        if reason:
+            vouch_adapter.log_row({"action": "refuse", "rule": "lead-next", "tool": call.tool, "harness": harness})
+        return reason
     return "\n".join(filter(None, (run_check(name, call, check.log, check.on) for name, check in CHECKS.items() if call.tool in check.tools))) or None
 
 

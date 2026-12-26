@@ -3,7 +3,7 @@ namespace leadnext
 
 priv const CMD_TIMEOUT_NS: u64 = 30_000_000_000
 priv const WORKFLOWS_TAIL_BYTES: u64 = 2_097_152
-priv const LEAD_THREADS_SQL: str = "SELECT t.thread_id AS thread_id, COALESCE(json_extract(t.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.modelSelection.instanceId')) AS driver, t.created_at AS created_at, json_extract(t.payload_json, '$.settledAt') AS settled_at FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_json) AND json_extract(t.payload_json, '$.createdBy') = 'agent' AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL AND (SELECT json_extract(m.payload_json, '$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%';"
+priv const LEAD_THREADS_SQL: str = "SELECT t.thread_id AS thread_id, COALESCE(json_extract(t.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.modelSelection.instanceId')) AS driver, json_extract(t.payload_json, '$.modelSelection.model') AS model, t.created_at AS created_at, json_extract(t.payload_json, '$.settledAt') AS settled_at FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_json) AND json_extract(t.payload_json, '$.createdBy') = 'agent' AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL AND (SELECT json_extract(m.payload_json, '$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%';"
 
 pub struct CliArgs { pub as_json: bool = false, pub project: str = "AGENT", pub state: str = "Todo", pub show_help: bool = false }
 pub struct RunError { pub detail: str }
@@ -17,7 +17,7 @@ priv struct OpenItemRow { pub kind: str = "", pub item: Option<str>, pub folded_
 @derive(std.Json)
 priv struct WorkflowsRow { pub action: str = "", @std.Json(rename: "test") pub is_test: Option<bool>, pub utc: Option<str>, @std.Json(rename: "checkedAt") pub checked_at: Option<str>, pub allowances: Option<Vec<AllowanceRow>> }
 @derive(std.Json)
-priv struct SqlThreadRow { pub thread_id: str = "", pub driver: Option<str>, pub created_at: Option<str>, pub settled_at: Option<str> }
+priv struct SqlThreadRow { pub model: Option<str>, pub thread_id: str = "", pub driver: Option<str>, pub created_at: Option<str>, pub settled_at: Option<str> }
 @derive(std.Json)
 pub struct LogRow {
     pub utc: str
@@ -122,10 +122,11 @@ priv fn latest_allowances(jsonl: str) -> (Option<str>, Vec<AllowanceRow>) {
 pub fn reading_since_by_driver(allowances: Vec<AllowanceRow>, scan_ns: i64) -> Map<str, i64> {
     let out: Map<str, i64> = Map.new()
     for row in allowances {
-        if row.driver.is_empty() || row.kind != "weekly" || !row.scope.is_empty() || row.state == "not known" { continue }
+        if row.driver.is_empty() || row.kind != "weekly" || row.state == "not known" { continue }
         let rns = row_reading_ns(row, scan_ns)
-        let take = match out.lookup(row.driver) { .None => true, .Some(prev) => rns > prev }
-        if take { out.insert(row.driver.clone(), rns) }
+        let id = budget_id(row.driver, row.scope)
+        let take = match out.lookup(id) { .None => true, .Some(prev) => rns > prev }
+        if take { out.insert(id, rns) }
     }
     out
 }
@@ -136,7 +137,8 @@ pub fn net_new_from_sql(json_text: str, since_by_driver: Map<str, i64>, fallback
     let rows = try { std.json.decode<Vec<SqlThreadRow>>(json_text)? } catch { e => fail RunError { detail: "sqlite JSON: ${e.format()}" } }
     for r in rows {
         if r.thread_id.is_empty() || r.thread_id == coord_id || steward_ids.contains(r.thread_id) { continue }
-        let .Some(driver) = r.driver else { continue }
+        let .Some(instance) = r.driver else { continue }
+        let driver = budget_id(instance, allowance_scope(instance, r.model ?? ""))
         if driver.is_empty() { continue }
         let since_ns = since_by_driver.lookup(driver) ?? fallback_ns
         let delta: i64 = 0
@@ -285,6 +287,17 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     let (pid, nonce) = std.sys.Fs.temp_seed("lead-next")
     let action_id = env_or("LEAD_NEXT_ACTION_ID", "${now_ts.ns}-${pid}-${nonce}")
     let raw_args = std.os.args()
+    if raw_args.contains("--start") || raw_args.contains("--player") {
+        // The same allowance check as the watchdog owns the lock through the T3 start.
+        if raw_args.len() != 3 { std.sys.Stdio.eprintln("usage: lead-next --start|--player ITEM BRIEF_FILE"); return 2 }
+        let script = std.path.join(home, ".local/share/steward-checks/allowance-check.ts")
+        let cmd = std.sys.command("node")
+        for a in ["--experimental-strip-types", script, raw_args[0].clone(), raw_args[1].clone(), raw_args[2].clone()] { std.sys.arg(mut cmd, a) }
+        let out = try { std.sys.Process.run_status(cmd)? } catch { e => { std.sys.Stdio.eprintln(e.kind.message()); return 1 } }
+        if !out.stderr.is_empty() { std.sys.Stdio.eprintln(out.stderr) }
+        try { std.sys.Stdio.write_out(out.stdout)? } catch { std.sys.IoError { .. } => return 1 }
+        return match out.status { .Code { code } if code == 0 => 0, _ => 1 }
+    }
     let raw_fmt = if raw_args.contains("--json") { "json" } else { "text" }
 
     let cli = try { parse_args(raw_args)? } catch {
@@ -295,7 +308,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
     }
     if cli.show_help {
-        return try { std.sys.Stdio.write_out("usage: lead-next [--json] [--project AGENT] [--state Todo]\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+        return try { std.sys.Stdio.write_out("usage: lead-next [--json] [--project AGENT] [--state Todo] | lead-next --start|--player ITEM BRIEF_FILE\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
     }
     let fmt = if cli.as_json { "json" } else { "text" }
     let res: Result<PickReport, RunError> = try { .Ok(execute(cli, now_ts)?) } catch { e => .Err(e) }

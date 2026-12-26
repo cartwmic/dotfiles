@@ -50,8 +50,10 @@ function readExpected(file: string): { expected: Expected; why?: string } {
 
 const env = process.env;
 const home = env.HOME || homedir();
-const input = JSON.parse(readFileSync(0, "utf8")) as { now: number; marks: Marks; test?: boolean };
-const reply = await readT3(process.argv[process.argv.indexOf("--t3") + 1]!);
+const starting = ["--start","--player"].includes(process.argv[2] ?? "");
+const input = (starting ? { now: Date.now(), marks: {} } : JSON.parse(readFileSync(0,"utf8"))) as
+  { now: number; marks: Marks; test?: boolean; balance?: boolean };
+const reply = await readT3(starting ? join(home, ".local/bin/t3") : process.argv[process.argv.indexOf("--t3") + 1]!);
 const t3 = reply.why === "" ? fromT3(reply.text) : undefined;
 const hub = needsHub(t3, input.now) ? await readHub(env, home, input.now) : undefined;
 
@@ -61,5 +63,16 @@ const file = join(dir, "history.jsonl");
 const history = readHistory(file);
 const { expected, why: expectedWhy } = readExpected(join(dir, "expected.json"));
 const { keep, ...result } = judge({ now: input.now, t3, hub: hub?.allowances, history, marks: input.marks, expected, test: input.test });
-keepHistory(file, history, keep, new Date(input.now));
-process.stdout.write(`${JSON.stringify({ t3: t3 ? "read" : reply.why || "reply not understood", hub: hub?.status ?? "not asked", ...(expectedWhy ? { expectedResets: expectedWhy } : {}), ...result })}\n`);
+if (!starting) keepHistory(file, history, keep, new Date(input.now));
+let balance: string | undefined;
+if (starting || (input.balance && !input.test && existsSync(join(home, ".t3/userdata/statev2.sqlite")))) {
+  try {
+    const {dispatch} = await import("./job-dispatch.ts");
+    balance = await dispatch(home, dir, result.allowances, [...history,...keep], starting ? process.argv.slice(2) : [], input.now);
+  } catch (err) {
+    if (starting) throw err;
+    balance = "Balance unavailable: " + (err as Error).message.slice(0,160);
+  }
+}
+if (starting) console.log(balance);
+else process.stdout.write(`${JSON.stringify({ t3: t3 ? "read" : reply.why || "reply not understood", hub: hub?.status ?? "not asked", ...(expectedWhy ? { expectedResets: expectedWhy } : {}), ...result, balance })}\n`);

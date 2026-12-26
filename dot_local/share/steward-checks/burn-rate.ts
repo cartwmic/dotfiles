@@ -23,7 +23,7 @@ export type AccountReading =
   | { name: string; failure: string };
 
 /** One kept line of the history: a reading, or a failure, of one account. */
-export interface HistoryLine { at: string; account: string; usedPercent?: number; resetsAt?: string | null; failure?: string }
+export interface HistoryLine { sessionLeft?: number; sessionResetsAt?: string | null; at: string; account: string; usedPercent?: number; resetsAt?: string | null; failure?: string }
 
 export interface BurnInput {
   now: Date;

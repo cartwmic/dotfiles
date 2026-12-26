@@ -287,12 +287,17 @@ describe("the pace against its good range", () => {
     assert.ok(heard[0]!.h <= 12, `heard at ${heard[0]!.h}`);
   });
 
-  it("an expected reset that has passed, or is later than the account's, does not count; its mark ends with the real reset", () => {
+  it("the picker and warning share the promise and keep the cushion after a missed reset", () => {
     const reading = t3(account("codex", [{ used: 40 }]));
     const may = (resetsAt: string) => run(reading, { expected: { codex: { resetsAt, keep: 10 } }, history: earlier(reading, 6, 34, 1) }).allowances[0]!;
     assert.deepEqual([may(at(10)).range!.mayUsePerHour, may(at(10)).expected], [5, { resetsAt: at(10), keep: 10 }]);
-    assert.deepEqual([may(at(10)).mayUsePerHour, may(at(10)).headroomPerHour], [0.83, -0.17], "what work is picked by does not change");
-    for (const other of [at(-1), at(100)]) assert.deepEqual([may(other).range!.mayUsePerHour, may(other).expected], [0.83, undefined]);
+    assert.deepEqual([may(at(10)).mayUsePerHour, may(at(10)).headroomPerHour], [5, 4], "the picker uses the same earlier date");
+    assert.deepEqual([may(at(-1)).mayUsePerHour, may(at(-1)).range!.mayUsePerHour, may(at(-1)).heldBack], [0.69, 0.69, 10]);
+    const renewed = run(t3(account("codex", [{ used: 2 }])), { history: earlier(reading, 6, 34, 1), expected: { codex: { resetsAt: at(-1), keep: 10 } } });
+    assert.equal(renewed.allowances[0]!.mayUsePerHour, 1.36, "a measured drop releases the cushion");
+    const climbed = run(reading, { history: [...earlier(reading, 6, 34, 1), ...earlier(reading, 1, 2, 0)], expected: { codex: { resetsAt: at(-2), keep: 10 } } });
+    assert.equal(climbed.allowances[0]!.heldBack, undefined, "using the new allowance does not bring back the cushion");
+    for (const other of [at(-100), at(100)]) assert.deepEqual([may(other).range!.mayUsePerHour, may(other).expected], [0.83, undefined]);
   });
 
   it("a message that did not arrive is sent again with the numbers of now; when the pace is back by then, that is said", () => {
@@ -417,4 +422,13 @@ describe("the test message", () => {
     assert.deepEqual(texts(run(reading, { test: true })), ["TEST: nothing is wrong, this only shows that allowance warnings arrive here. Cursor's monthly allowance has 92% left and resets on Saturday 26 December at 12:00."]);
     assert.match(texts(run(undefined, { test: true }))[0]!, /^TEST: .* No allowance could be read just now\.$/);
   });
+});
+
+it("matches each Google weekly allowance to its own session", () => {
+  const result = run(t3(account("antigravity", [
+    { used: 44 }, { label: "Claude and GPT weekly", used: 52 },
+    { kind: "session", label: "Session", used: 16, resetsAt: at(1) },
+    { kind: "session", label: "Claude and GPT session", used: 97, resetsAt: at(2) },
+  ])));
+  assert.deepEqual(result.allowances.map(a => [a.scope, a.sessionLeft, a.sessionResetsAt]), [["",84,at(1)],["Claude and GPT",3,at(2)]]);
 });

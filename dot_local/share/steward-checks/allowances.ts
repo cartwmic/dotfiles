@@ -36,7 +36,7 @@ export interface Allowance {
   scope: string;
   usedPercent: number;
   resetsAt: string | null;
-  /** Five-hour session share left for the same account (overall weekly only); never triggers warnings. */
+  /** Five-hour session share left for the same account (matching weekly scope); never triggers warnings. */
   sessionLeft?: number | null;
   sessionResetsAt?: string | null;
   /** When it was read, in ms. */
@@ -92,13 +92,14 @@ export interface Judged {
   headroomPerHour?: number | null;
   /** Hours spanned by the two readings behind `perHour`; null when `perHour` is null. */
   basisHours?: number | null;
-  /** Five-hour session share left for the same account (overall weekly only); null when absent. */
+  /** Five-hour session share left for the same account (matching weekly scope); null when absent. */
   sessionLeft?: number | null;
   sessionResetsAt?: string | null;
   /** The pace against its good range, over the window that whole points need (`rangeOf`). */
   range?: { side: Side; perHour: number | null; hours: number | null; mayUsePerHour: number };
   /** The expected earlier reset that `range` counts to. */
   expected?: { resetsAt: string; keep: number };
+  heldBack?: number;
   runsOutAt?: string | null;
   resetsAt?: string | null;
   readingAt?: string;
@@ -141,13 +142,13 @@ export function fromT3(text: string): { allowances: Allowance[]; unread: { drive
     }
     const id = textOf(account.id);
     const owner = textOf(account.email).toLowerCase() || id;
-    const sessionWin = windows.find((w) => w.kind === "session" && /^session$/i.test(textOf(w.label)) && typeof w.usedPercent === "number" && Number.isFinite(w.usedPercent));
-    const sessionLeft = sessionWin ? Math.max(0, Number((100 - (sessionWin.usedPercent as number)).toFixed(2))) : null;
-    const sessionResetsAt = sessionWin ? timeOf(sessionWin.resetsAt) : null;
     for (const w of windows) {
       if ((w.kind !== "weekly" && w.kind !== "monthly") || typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) continue;
       const scope = scopeOf(textOf(w.label));
-      const session = w.kind === "weekly" && scope === "" ? { sessionLeft, sessionResetsAt } : {};
+      // Google has two independent pairs of windows on the same login.
+      const short = windows.find((x) => x.kind === "session" && textOf(x.label).replace(/\bsession$/i, "").trim() === scope && Number.isFinite(x.usedPercent));
+      const session = w.kind === "weekly" && (short || !scope)
+        ? { sessionLeft: short ? Math.max(0, Number((100 - Number(short.usedPercent)).toFixed(2))) : null, sessionResetsAt: short ? timeOf(short.resetsAt) : null } : {};
       allowances.push({ key: hash(driver, owner, w.kind, scope), driver, account: owner, provider, plan: textOf(account.plan).replace(/ (subscription|account)$/i, ""), kind: w.kind, scope, usedPercent: w.usedPercent, resetsAt: timeOf(w.resetsAt), ...session, at, source: "t3" });
       ids.push(id);
     }
@@ -328,17 +329,33 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, test =
     const left = rest === 0 ? 0 : Math.max(1, Math.round(rest)); // for the text: 0% only when nothing is left
     const resetMs = a.resetsAt === null ? null : Date.parse(a.resetsAt);
     const plan = a.kind === "weekly" && a.scope === "" ? expected[a.driver] : undefined;
-    const early = plan !== undefined && resetMs !== null && Date.parse(plan.resetsAt) > now && Date.parse(plan.resetsAt) < resetMs ? plan : undefined;
+    // A promise changes the spending horizon, never the identity of a measured week.
+    // If it passes without a renewal, protect the cushion through the old week.
+    const promised = plan && Date.parse(plan.resetsAt);
+    const inWeek = promised !== undefined && resetMs !== null && promised < resetMs && promised > resetMs - 7 * 24 * HOUR_MS;
+    // A free reset can lower usage without moving the weekly date.
+    let peak = 0;
+    let renewed = false;
+    if (inWeek && now >= promised) {
+      for (const h of history) {
+        if (h.account !== a.key || !sameReset(h.resetsAt, a.resetsAt) || h.usedPercent == null) continue;
+        if (Date.parse(h.at) >= promised && peak > h.usedPercent + RESET_FALL) renewed = true;
+        peak = Math.max(peak, h.usedPercent);
+      }
+      renewed ||= peak > a.usedPercent + RESET_FALL && a.at >= promised;
+    }
+    const current = inWeek && !renewed;
+    const early = current && promised > now ? plan : undefined;
+    const held = current ? plan!.keep : 0;
     const end = early ? Date.parse(early.resetsAt) : resetMs;
-    // What `lead-next` and the stewards pick work by: the account's own reset. The expected one only counts for the messages (`range`).
-    const mayUse = resetMs !== null && resetMs > a.at ? rest / ((resetMs - a.at) / HOUR_MS) : null;
+    const mayUse = end !== null && end > a.at ? Math.max(0, rest - held) / ((end - a.at) / HOUR_MS) : null;
     const headroom = mayUse !== null && burn.rate !== null ? mayUse - burn.rate : null;
     const paceKey = `${a.key}:pace`;
     const saved = marks[paceKey];
     const told = saved && "side" in saved && a.resetsAt !== null && sameReset(a.resetsAt, saved.resetsAt) && a.usedPercent >= saved.usedPercent - RESET_FALL ? saved : undefined;
     const over = saved && "side" in saved && saved.side !== "in" && !told && a.resetsAt !== null ? saved : undefined; // it was outside when its period ended
     const paced = end !== null && end > a.at && rest > 0;
-    const range = paced ? rangeOf({ a, history, end, keep: early?.keep ?? 0, was: told?.side ?? "in" }) : undefined;
+    const range = paced ? rangeOf({ a, history, end, keep: held, was: told?.side ?? "in" }) : undefined;
     const belowTen = resetMs !== null && rest > 0 && rest < LOW_PERCENT && resetMs - now > 24 * HOUR_MS;
     // With no reset time there is no "until its reset", so there is nothing to say.
     const stage: WarningStage | undefined = a.resetsAt === null ? undefined : rest === 0 ? "used up" : belowTen ? "below-10" : undefined;
@@ -350,9 +367,9 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, test =
       mayUsePerHour: mayUse === null ? null : Number(mayUse.toFixed(2)),
       headroomPerHour: headroom === null ? null : Number(headroom.toFixed(2)),
       basisHours: burn.basis === null ? null : Number(burn.basis.hours.toFixed(2)),
-      ...(a.kind === "weekly" && a.scope === "" ? { sessionLeft: a.sessionLeft ?? null, sessionResetsAt: a.sessionResetsAt ?? null } : {}),
+      ...(a.kind === "weekly" && (!a.scope || a.sessionLeft != null) ? { sessionLeft: a.sessionLeft ?? null, sessionResetsAt: a.sessionResetsAt ?? null } : {}),
       ...(range ? { range: { side: range.side, perHour: range.perHour === null ? null : Number(range.perHour.toFixed(2)), hours: range.hours === null ? null : Number(range.hours.toFixed(2)), mayUsePerHour: Number(range.mayUse.toFixed(2)) } } : {}),
-      ...(early ? { expected: early } : {}),
+      ...(early ? { expected: early } : held ? { heldBack: held } : {}),
       runsOutAt: burn.runOutAt, resetsAt: a.resetsAt, readingAt: new Date(a.at).toISOString(), ageMinutes: Math.round((now - a.at) / 60_000), source: a.source,
     };
     const name = `${owner}'s ${thing}`.replace(/^one /, "One ");
@@ -466,6 +483,6 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, test =
     marks: test ? marks : { ...kept, ...keptPace },
     paceChanges: test ? [] : paceChanges,
     ended: test ? [] : ended,
-    keep: test ? [] : usable.map((a): HistoryLine => ({ at: new Date(a.at).toISOString(), account: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt })).filter((h) => !seen.has(`${h.account} ${Date.parse(h.at)}`)),
+    keep: test ? [] : usable.map((a): HistoryLine => ({ at: new Date(a.at).toISOString(), account: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt, ...(a.sessionLeft != null ? { sessionLeft: a.sessionLeft, sessionResetsAt: a.sessionResetsAt } : {}) })).filter((h) => !seen.has(`${h.account} ${Date.parse(h.at)}`)),
   };
 }

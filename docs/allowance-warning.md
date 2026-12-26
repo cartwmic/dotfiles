@@ -10,15 +10,34 @@ The Coordinator gets a message when the pace of an allowance
 
 It says the pace, the allowed pace (what is left, spread evenly until the reset) and how many points an hour to shift. There is one message for each change, not one every ten minutes. When the reset comes while an allowance is outside its range, the Coordinator hears that it is over. Main hears nothing about the pace; the Coordinator passes on what shifting could not solve.
 
-Main and the Coordinator both get one message until the reset when an allowance has less than 10% left with more than a day to go, and one when it is used up. Five-hour allowances give none. It only warns: it stops no work and uses no free reset.
+Main and the Coordinator both get one message until the reset when an allowance has less than 10% left with more than a day to go, and one when it is used up. Five-hour allowances give none. Warnings use no free reset. Automatic job starts and moves use the same readings.
 
 ## A reset that comes earlier than the account shows
 
-Write it, and the percent to keep until then, into `expected.json`; the key is `codex`, `claudeAgent` or `antigravity`. The messages about the pace of that week then count to this time. The numbers that `lead-next` and the stewards pick work by, and the message for less than 10% left, keep the account's own reset. Once the time has passed, or when it is later than the account's own reset, the entry does nothing. A file that cannot be read is said on the log row (`expectedResets`).
+Write it, and the percent to keep until then, into `expected.json`; the key is `codex`, `claudeAgent` or `antigravity`. Warnings, starts and moves count to this time after setting the stated share aside. If the date passes without a measured renewal, they return to the provider’s date and keep that share until the account renews. A date outside the current week has no effect. The low balance notice keeps the account’s own date. A file that cannot be read is said on the log row (`expectedResets`).
 
 ```sh
 echo '{"codex":{"resetsAt":"2026-12-27T00:00:00Z","keep":10}}' > ~/.local/state/steward-checks/allowances/expected.json
 ```
+
+## Starting leads and test players
+
+The personal coordinator runs this on its own machine. The work profile has separate accounts and no coordinator. Run `lead-next` for the next ready item. Save its brief in a file. For a player include how to play and where to report the result. The first line can name the seat. The picker adds the selected model and board item.
+
+```sh
+lead-next --start "$item" "$brief"
+lead-next --player "$item" "$brief"
+```
+
+Each call checks the board and both limits, records the quote before asking T3 to start and returns the thread id. If no account fits, the work stays on the board. The check only redirects direct briefs whose first line explicitly names a lead or player. Other delegates still spend allowance. Keep immediate requests and personal chats direct.
+
+The provider reports a total. Split changes by active turn time, including other jobs in the total. Estimate each role from finished examples on that account. Allow for work since the reading, running jobs and the cost of the new job over the remaining session or its typical duration when there is no session. A missing estimate means wait. Google’s two pairs of windows are independent.
+
+The existing ten-minute check can change the provider on one idle lead. Prefer the greatest estimated relief after loading its history. Leave a lead alone if the remaining estimated work fits its last turn, it has a pull request, or it is busy. A move needs a completed turn and newer readings from both accounts before another move. Compare the time that the two allowances buy. Repeated commands and reviews and the uncached part of the first request are estimates of extra work. Stop moves and report if the loss reaches the estimated relief or the cache sample is missing. Keep starting new jobs where they fit.
+
+Read `job-pace` rows in `~/.local/state/agent-ops/workflows.jsonl`. Compare starts, waits, account pace, points estimated outside the picker and handoff costs over the week against the prior week. The reading includes chats and helpers. Avoid adding consecutive snapshots together. Correct estimates when waiting loses usable time or accepted work runs out early. To return to direct starts and stop moves, run `touch ~/.local/state/steward-checks/allowances/manual`. Remove that file to resume.
+
+The seat table is created only once. On an existing installation without a rotation, keep the current lead and reviewers and add Google’s Claude entry from the seed. Check the resulting table with `seat-models check` before enabling automatic starts.
 
 ## The range and the window
 

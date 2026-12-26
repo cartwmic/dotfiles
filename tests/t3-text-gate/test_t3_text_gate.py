@@ -377,6 +377,20 @@ class Refusals(Gate):
             self.assert_text_kept_out(KEY)
 
 
+class Starts(Gate):
+    def test_only_first_line_seats_are_redirected(self):
+        for harness in self.HARNESSES:
+            for tool, args, flag in [
+                ("t3_thread_launch", {"message": "Seat: Lead — model\nBoard item: JOB-3"}, "--start"),
+                ("delegate_task", {"task": "Seat: Fresh player — model\nJOB-3"}, "--player"),
+                ("create_threads", {"threads": [{"prompt": "Seat: Test player\nJOB-3"}]}, "--player"),
+            ]:
+                for why in self.call(harness, tool, args):
+                    self.assertIn("lead-next " + flag + " JOB-3 BRIEF_FILE", why)
+            for text in ["Seat: Reviewer", "Help me now\nSeat: Lead", "Seat: Leader"]:
+                self.assertEqual(set(self.call(harness, "delegate_task", {"task": text})), {None})
+
+
 class Untouched(Gate):
     def test_another_tool_and_a_call_with_no_text_pass_with_nothing_run_or_logged(self):
         self.checker.unlink()
@@ -1259,14 +1273,14 @@ class Installers(unittest.TestCase):
             self.assertEqual(timeout, 60)
             self.assertEqual([t for t in TOOL_FIELDS if not re.search(matcher, name % t)], [], harness)
             self.assertEqual([t for t in ("pull_request_merge", "pull_request_read", "t3_create_issue", "create_issues") if re.search(matcher, name % t)], [], harness)
-            self.assertEqual(sorted(re.search(r"\(((?:[a-z_]+\|)+[a-z_]+)\)", matcher).group(1).split("|")), sorted([*TOOL_FIELDS, *(["tool_call"] if harness == "antigravity" else [])]), harness)
+            self.assertEqual(sorted(re.search(r"\(((?:[a-z0-9_]+\|)+[a-z0-9_]+)\)", matcher).group(1).split("|")), sorted([*TOOL_FIELDS, "t3_thread_launch", "create_threads", "delegate_task", *(["tool_call"] if harness == "antigravity" else [])]), harness)
         # Cursor names a deferred call by this one tool, for every server
         self.assertEqual([n for n in ("CallDynamicTool", "CallDynamicTools", "MyCallDynamicTool", "Shell") if re.search(installed("cursor")[0][0], n)], ["CallDynamicTool"])
         # Antigravity names T3's wrapper tool, and one tool for every server from its settings file
         self.assertEqual([n for n in ("mcp_t3-code_tool_call", "mcp_t3-code_tool_search", "call_mcp_tool", "run_command") if re.search(installed("antigravity")[0][0], n)],
                          ["mcp_t3-code_tool_call", "call_mcp_tool"])
         pi = (ROOT / "dot_pi/private_agent/extensions/t3-text-gate/index.ts").read_text()
-        self.assertEqual(sorted(re.search(r"__\(([a-z_|]+)\)\$/", pi).group(1).split("|")), sorted(TOOL_FIELDS))
+        self.assertEqual(sorted(re.search(r"__\(([a-z0-9_|]+)\)\$/", pi).group(1).split("|")), sorted([*TOOL_FIELDS,"t3_thread_launch","create_threads","delegate_task"]))
         gate = (HOOKS / "t3_text_gate.py").read_text()
         self.assertEqual(sorted(re.findall(r'^    "([a-z_]+)": \(', gate, re.M)), sorted(TOOL_FIELDS))
 
