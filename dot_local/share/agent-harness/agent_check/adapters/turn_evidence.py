@@ -440,7 +440,7 @@ class LiveTurnEvidenceAdapter:
         try:
             with closing(sqlite3.connect(self.t3_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
                 run = conn.execute("""
-                    SELECT r.run_id, p.driver, r.requested_at FROM orchestration_v2_projection_runs r
+                    SELECT r.run_id, p.driver, json_extract(r.payload_json, '$.startedAt') FROM orchestration_v2_projection_runs r
                     JOIN orchestration_v2_projection_provider_threads p USING (provider_thread_id)
                     WHERE r.status IN ('queued','preparing','starting','running','waiting')
                       AND r.status = 'running'

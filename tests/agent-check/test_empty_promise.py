@@ -635,7 +635,7 @@ print(json.dumps(prs[(repo, num)]))
         t3_store.add(home, "orchestration_v2_projection_provider_threads", provider_thread_id="p", driver="codex",
                      payload_json=json.dumps({"nativeThreadRef": {"nativeId": "native"}}))
         for run, status in (("past", "completed"), ("now", "running")):
-            t3_store.add(home, "orchestration_v2_projection_runs", run_id=run, thread_id="t", provider_thread_id="p", status=status, requested_at="2026-12-26T12:00:00Z")
+            t3_store.add(home, "orchestration_v2_projection_runs", run_id=run, thread_id="t", provider_thread_id="p", status=status, requested_at="2026-12-26T11:00:00Z", payload_json=json.dumps({"startedAt": "2026-12-26T12:00:00Z"}))
         for n, (run, command, code) in enumerate((
             ("past", "git commit -m old", 0), ("now", "git commit -m failed", 1), ("now", "plane-item add new", 0),
         )):
@@ -667,7 +667,7 @@ print(json.dumps(prs[(repo, num)]))
         home = self.root / "cards"
         t3_store.add(home, "orchestration_v2_projection_provider_threads", provider_thread_id="p", driver="pi", payload_json="{}")
         t3_store.add(home, "orchestration_v2_projection_runs", run_id="now", thread_id="t", provider_thread_id="p",
-                     status="running", requested_at="2026-12-26T12:00:00Z")
+                     status="running", requested_at="2026-12-26T11:00:00Z", payload_json=json.dumps({"startedAt": "2026-12-26T12:00:00Z"}))
         t3_store.add(home, "orchestration_v2_projection_turn_items", run_id="now", type="command_execution",
                      status="completed", ordinal=1, payload_json="{}")
         tools = []
