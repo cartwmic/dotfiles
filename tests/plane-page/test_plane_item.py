@@ -64,7 +64,7 @@ class FakePlane(BaseHTTPRequestHandler):
                     return self.reply(200, dict(item, project=PROJECT))
             return self.reply(403, {})
         if parsed.path == BASE:
-            return self.reply(200, {"results": [{"id": PROJECT, "identifier": "WORK", "name": "Work stream"}, {"id": "other", "identifier": "OTH", "name": "Other"}]})
+            return self.reply(200, {"results": [{"id": PROJECT, "identifier": state.get("identifier", "WORK"), "name": "Work stream"}, {"id": "other", "identifier": "OTH", "name": "Other"}]})
         if parsed.path == BASE + PROJECT + "/states/":
             return self.reply(200, {"results": STATES})
         if parsed.path == BASE + PROJECT + "/labels/":
@@ -74,7 +74,11 @@ class FakePlane(BaseHTTPRequestHandler):
             everyone, size = state["items"], state["page_size"]
             start = int((query.get("cursor") or ["0"])[0])
             more = start + size < len(everyone)
-            return self.reply(200, {"results": everyone[start:start + size], "next_cursor": str(start + size), "next_page_results": more})
+            page = everyone[start:start + size]
+            if query.get("fields"):
+                fields = set(query["fields"][0].split(","))
+                page = [{key: value for key, value in item.items() if key in fields} for item in page]
+            return self.reply(200, {"results": page, "next_cursor": str(start + size), "next_page_results": more})
         if parsed.path == BASE + PROJECT + "/issues/" and method == "POST":
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
             if state.get("reject_add"):

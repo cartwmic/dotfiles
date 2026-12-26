@@ -26,3 +26,9 @@ def add(home, table, **row):
     db.execute(f"insert into {table} ({', '.join(row)}) values ({', '.join('?' * len(row))})", tuple(row.values()))
     db.commit()
     db.close()
+
+
+def message_run_index(home):
+    with sqlite3.connect(home / "userdata" / "statev2.sqlite") as db:
+        db.execute("CREATE INDEX orchestration_v2_projection_messages_run_idx ON orchestration_v2_projection_messages(run_id)")
+    db.close()
