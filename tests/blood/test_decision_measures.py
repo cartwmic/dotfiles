@@ -22,7 +22,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PKG_DIR = REPO / "blood/decision-measures"
-MAIN = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
+MAIN = "fixture-main"
 
 _spec = importlib.util.spec_from_file_location("blood_cli", REPO / "scripts/blood.py")
 BLOOD_CLI = importlib.util.module_from_spec(_spec)
@@ -98,6 +98,9 @@ class Measures(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self.dir = Path(self.td.name)
         self.addCleanup(self.td.cleanup)
+        workflow = self.dir / "dot_t3/workflows/decision.ts"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text(f'const MAIN_THREAD_ID = "{MAIN}"\n')
         self.log = self.dir / "workflows.jsonl"
         self.db = self.dir / "statev2.sqlite"
 
@@ -108,7 +111,7 @@ class Measures(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=60,
-            env={**os.environ, "XDG_STATE_HOME": self._state_dir.name},
+            env={**os.environ, "CHEZMOI_SOURCE_DIR": str(self.dir), "XDG_STATE_HOME": self._state_dir.name},
         )
 
     def write_log(self, rows) -> Path:
@@ -269,8 +272,8 @@ class Measures(unittest.TestCase):
             (MAIN, "user", "2026-12-07T13:00:00Z", "URGENT: plain"),
             (MAIN, "user", "2026-12-08T09:00:00Z", "Coordinator: today"),
             (MAIN, "user", "2026-12-08T09:05:00Z", "Coordinator, on #1456 the thing"),
-            (MAIN, "user", "2026-12-08T09:06:00Z", "urgent: Michael's own lowercase chat"),
-            (MAIN, "user", "2026-12-08T09:07:00Z", "coordinator: Michael's own lowercase chat"),
+            (MAIN, "user", "2026-12-08T09:06:00Z", "urgent: the owner's own lowercase chat"),
+            (MAIN, "user", "2026-12-08T09:07:00Z", "coordinator: the owner's own lowercase chat"),
             (MAIN, "assistant", "2026-12-08T09:01:00Z", "Coordinator: not a user message"),
             ("other-thread", "user", "2026-12-08T09:02:00Z", "Coordinator: another thread"),
         ])
@@ -292,7 +295,7 @@ class Measures(unittest.TestCase):
                 reference = subprocess.run(
                     [sys.executable, str(REPO / "scripts/decision-measures.py"), *args],
                     capture_output=True, text=True, check=True,
-                    env={**os.environ, "XDG_STATE_HOME": str(self.dir)},
+                    env={**os.environ, "CHEZMOI_SOURCE_DIR": str(self.dir), "XDG_STATE_HOME": str(self.dir)},
                 )
                 self.assertEqual(json.loads(reference.stdout)["m4_m5_per_day"][0]["m4"], 1)
                 actual = self.run_cmd(*args)
@@ -319,7 +322,7 @@ class Measures(unittest.TestCase):
                 reference = subprocess.run(
                     [sys.executable, str(REPO / "scripts/decision-measures.py"), *args],
                     capture_output=True, text=True, timeout=60,
-                    env={**os.environ, "XDG_STATE_HOME": str(self.dir)},
+                    env={**os.environ, "CHEZMOI_SOURCE_DIR": str(self.dir), "XDG_STATE_HOME": str(self.dir)},
                 )
                 self.assertEqual(reference.returncode, 0 if exists else 1, reference.stderr)
                 actual = self.run_cmd(*args)
