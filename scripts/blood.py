@@ -66,11 +66,11 @@ def host_platform() -> str | None:
     return plat if plat in ("linux-amd64", "linux-arm64", "darwin-arm64") else None
 
 
-def log_jsonl(filename: str, action: str, outcome: str, start_ms: int, **extra: object) -> None:
+def log_jsonl(filename: str, action: str, outcome: str, start_ms: int, row_id: str | None = None, **extra: object) -> None:
     path = state_dir() / filename
     row = {
         "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "id": str(uuid.uuid4()),
+        "id": row_id or str(uuid.uuid4()),
         "action": action,
         "outcome": outcome,
         "duration_ms": max(0, int(time.time() * 1000) - start_ms),
@@ -330,6 +330,18 @@ def _verify_help(binary: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _drop_wrapped_binary(installed: dict[str, dict], installed_path: Path, name: str, out_native: Path) -> bool:
+    removed = False
+    for p in (out_native / name, out_native / f".{name}.stamp"):
+        if p.exists() or p.is_symlink():
+            p.unlink()
+            removed = True
+    if name in installed:
+        installed.pop(name, None)
+        save_installed(installed_path, installed)
+    return removed
+
+
 def _apply_prebuilt(
     source_dir: Path,
     pkgs: list[Path],
@@ -341,10 +353,11 @@ def _apply_prebuilt(
     start_ms: int,
     cc_detail: str,
 ) -> int:
+    apply_id = str(uuid.uuid4())
     if not pkgs:
         removed = reconcile_installed(installed_path, out_bin, out_native, expected)
         _set_retry_marker(False)
-        log_jsonl("install.jsonl", "blood_apply", "prebuilt-ok", start_ms, installed=[], removed=removed)
+        log_jsonl("install.jsonl", "blood_apply", "prebuilt-ok", start_ms, row_id=apply_id, installed=[], skipped=[], removed=removed, packages={})
         print(f"[blood] prebuilt ok: installed=[] removed={removed}")
         return 0
 
@@ -354,6 +367,8 @@ def _apply_prebuilt(
     installed = load_installed(installed_path)
     installed_ok: list[str] = []
     skipped: list[str] = []
+    pkg_outcomes: dict[str, str] = {}
+    dropped_failed: list[str] = []
     need_retry = False
 
     with tempfile.TemporaryDirectory(prefix="blood-prebuilt-") as scratch:
@@ -364,7 +379,11 @@ def _apply_prebuilt(
             src12 = src_hash[:12]
             if not plat:
                 msg = f"unsupported platform {platform.system()}/{platform.machine()}"
-                log_jsonl("install.jsonl", "blood_apply", "prebuilt-unsupported", start_ms, package=name, error=msg)
+                log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-unsupported", start_ms, apply_id=apply_id, package=name, error=msg)
+                pkg_outcomes[name] = "prebuilt-unsupported"
+                if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_native):
+                    dropped_failed.append(name)
+                need_retry = True
                 skipped.append(name)
                 continue
 
@@ -373,15 +392,20 @@ def _apply_prebuilt(
             if pin is None or pin[2] != want_file:
                 log_jsonl(
                     "install.jsonl",
-                    "blood_apply",
+                    "blood_apply_package",
                     "prebuilt-stale",
                     start_ms,
+                    apply_id=apply_id,
                     package=name,
                     platform=plat,
                     expected_file=want_file,
                     pinned_file=pin[2] if pin else None,
                     error=cc_detail,
                 )
+                pkg_outcomes[name] = "prebuilt-stale"
+                if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_native):
+                    dropped_failed.append(name)
+                need_retry = True
                 skipped.append(name)
                 continue
 
@@ -397,7 +421,10 @@ def _apply_prebuilt(
             if dl.returncode != 0:
                 err_line = (dl.stderr or dl.stdout).strip().splitlines()
                 err_msg = err_line[-1] if err_line else f"ci-install-tool exit {dl.returncode}"
-                log_jsonl("install.jsonl", "blood_apply", "prebuilt-failed", start_ms, package=name, platform=plat, error=err_msg)
+                log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-failed", start_ms, apply_id=apply_id, package=name, platform=plat, error=err_msg)
+                pkg_outcomes[name] = "prebuilt-failed"
+                if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_native):
+                    dropped_failed.append(name)
                 need_retry = True
                 skipped.append(name)
                 continue
@@ -405,7 +432,11 @@ def _apply_prebuilt(
             staged_bin = stage_dir / name
             ok_help, help_detail = _verify_help(staged_bin)
             if not ok_help:
-                log_jsonl("install.jsonl", "blood_apply", "prebuilt-unsupported", start_ms, package=name, platform=plat, error=help_detail)
+                log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-unsupported", start_ms, apply_id=apply_id, package=name, platform=plat, error=help_detail)
+                pkg_outcomes[name] = "prebuilt-unsupported"
+                if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_native):
+                    dropped_failed.append(name)
+                need_retry = True
                 skipped.append(name)
                 continue
 
@@ -422,12 +453,35 @@ def _apply_prebuilt(
                 out_native,
                 {"pin_version": pin[0], "source": "prebuilt"},
             )
-            log_jsonl("install.jsonl", "blood_apply", "prebuilt-ok", start_ms, package=name, platform=plat, pin_version=pin[0], src12=src12)
+            log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-ok", start_ms, apply_id=apply_id, package=name, platform=plat, pin_version=pin[0], src12=src12)
+            pkg_outcomes[name] = "prebuilt-ok"
             installed_ok.append(name)
 
     # Clean up removed packages and any stale wrapped binaries (never standalone tools like lead-next).
-    removed = reconcile_installed(installed_path, out_bin, out_native, expected, stale_removable=wrapped_names)
+    removed = sorted(set(dropped_failed) | set(reconcile_installed(installed_path, out_bin, out_native, expected, stale_removable=wrapped_names)))
     _set_retry_marker(need_retry)
+
+    outcomes_set = set(pkg_outcomes.values())
+    if not skipped:
+        overall = "prebuilt-ok"
+    elif "prebuilt-failed" in outcomes_set:
+        overall = "prebuilt-failed"
+    elif "prebuilt-unsupported" in outcomes_set:
+        overall = "prebuilt-unsupported"
+    else:
+        overall = "prebuilt-stale"
+    log_jsonl(
+        "install.jsonl",
+        "blood_apply",
+        overall,
+        start_ms,
+        row_id=apply_id,
+        platform=plat,
+        installed=installed_ok,
+        skipped=skipped,
+        removed=removed,
+        packages=pkg_outcomes,
+    )
 
     if skipped:
         print(
@@ -612,6 +666,16 @@ def _write_deterministic_tar_gz(tar_path: Path, member_name: str, binary: Path) 
 
 
 def cmd_package(out_dir: Path, tag: str, source_dir: Path = REPO) -> int:
+    if not re.fullmatch(r"blood-bins-[0-9a-f]{12}", tag):
+        print(f"[blood] ERROR: tag must match blood-bins-<commit12> (got {tag!r})", file=sys.stderr)
+        return 1
+    if (source_dir / ".git").exists():
+        head = subprocess.run(["git", "-C", str(source_dir), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True)
+        if head.returncode == 0 and head.stdout.strip():
+            want_tag = f"blood-bins-{head.stdout.strip()}"
+            if tag != want_tag:
+                print(f"[blood] ERROR: tag {tag!r} does not match checkout HEAD {want_tag!r}", file=sys.stderr)
+                return 1
     plat = host_platform()
     if not plat:
         print(f"[blood] ERROR: unsupported platform {platform.system()}/{platform.machine()}", file=sys.stderr)

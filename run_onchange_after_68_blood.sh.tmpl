@@ -14,11 +14,6 @@
 # Hash (blood.py): {{ include "scripts/blood.py" | sha256sum }}
 {{- $cc := or (env "BLOOD_CC") (lookPath "clang") }}
 # Clang: {{ $cc }}{{ if $cc }} {{ output "/bin/sh" "-c" "\"$1\" --version 2>/dev/null | { IFS= read -r l || true; printf '%s' \"$l\"; }" "--" $cc | trim }}{{ end }}
-{{- $retry := joinPath (or (env "XDG_STATE_HOME") (joinPath .chezmoi.homeDir ".local/state")) "blood/prebuilt-retry" }}
-{{- $retryStat := stat $retry }}
-{{- if $retryStat }}
-# Retry: {{ $retryStat.modTime }} {{ $retryStat.size }}
-{{- end }}
 {{- range $p := (glob (joinPath .chezmoi.sourceDir "blood/**") | sortAlpha) }}
 {{-   if or (stat $p).isDir (contains "/.blood/" $p) (hasSuffix "/.blood" $p) }}{{ continue }}{{ end }}
 # Hash ({{ trimPrefix (printf "%s/" $.chezmoi.sourceDir) $p }}): {{ include $p | sha256sum }}

@@ -26,6 +26,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verify release tag matches commit12
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="blood-bins-$(git rev-parse --short=12 HEAD)"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "ERROR: tag '$GITHUB_REF_NAME' does not match expected '$expected'" >&2
+            exit 1
+          fi
+
       - name: Verify C compiler and readelf
         shell: bash
         run: |
@@ -68,6 +78,16 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Verify release tag matches commit12
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="blood-bins-$(git rev-parse --short=12 HEAD)"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "ERROR: tag '$GITHUB_REF_NAME' does not match expected '$expected'" >&2
+            exit 1
+          fi
 
       - name: Download platform artifacts
         uses: actions/download-artifact@v4

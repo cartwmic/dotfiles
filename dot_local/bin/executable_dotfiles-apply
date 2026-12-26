@@ -464,6 +464,22 @@ def run_needed_scripts(named, applied, home):
     return said
 
 
+def retry_blood_prebuilt(home, source, applied):
+    """If an earlier Blood prebuilt apply left a retry marker and 68_blood.sh did not just run, retry scripts/blood.py apply without making 68_blood.sh pending in chezmoi."""
+    if os.path.join(home, "68_blood.sh") in applied:
+        return []
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+    marker = os.path.join(state, "blood", "prebuilt-retry")
+    script = os.path.join(source, "scripts", "blood.py")
+    if not (os.path.isfile(marker) and os.path.isfile(script)):
+        return []
+    res = subprocess.run([sys.executable, script, "apply", source], env={**os.environ, "HOME": home}, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+    lines = [line for line in (res.stdout + res.stderr).splitlines() if line.strip()]
+    if lines:
+        print("\n".join(lines))
+    return lines or ["[blood] prebuilt retry ran"]
+
+
 def apply_paths(named, entries, home, leave=(), guard=None, may_write=check_stop_file):
     """Apply the named paths that are pending, each as itself (a named directory also stands for the pending paths under it, unless --leave-pending names them), with the pending directories above them first; scripts through
     chezmoi so it records their run. Stops, applying nothing, when anything else is pending. `guard` is called with the paths about to be applied, before anything is shown or applied, and `may_write` directly before the writes. Returns the paths applied (none: all were current)."""
@@ -563,8 +579,10 @@ def apply(args, record, home, source, argv):
     said = []
     if not record["whole"]:
         said = run_needed_scripts(named, applied, home)
-    elif not applied:   # with something pending, dotfiles-update has just run every script itself
-        said = run_needed_scripts([home], [], home)
+    else:
+        if not applied:   # with something pending, dotfiles-update has just run every script itself
+            said = run_needed_scripts([home], [], home)
+        said += retry_blood_prebuilt(home, source, applied)
     if said:
         record["scripts"] = said
     if not applied:
