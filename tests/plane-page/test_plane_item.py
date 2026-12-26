@@ -458,8 +458,9 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((self.rows()[-1]["comparison"], self.rows()[-1]["outcome"]), ("missing", "failed"))
         r = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", "He starts it. " + note, **self.reader("his wife can start it"))
         self.assertEqual((r.returncode, self.state["comments"].get("item-1", []), self.state["patches"]), (1, [], []), "nor can the closing comment")
-        r = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", "He starts it.", "--signed-off", 'Michael said "close it and add her phone too"', **self.reader("her phone"))
-        self.assertEqual((r.returncode, self.state["comments"].get("item-1", []), self.state["patches"]), (1, [], []), "nor can the sign-off")
+        for signed in ('Michael said "close it and add her phone too"', "close it and add her phone too, message 7"):
+            r = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", "He starts it.", "--signed-off", signed, **self.reader("her phone"))
+            self.assertEqual((r.returncode, self.state["comments"].get("item-1", []), self.state["patches"]), (1, [], []), "nor can the sign-off, with or without quotation marks")
         self.assertEqual(self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "my wife should be able to use it too", "--finished-when", "his wife starts it from hers", **self.reader()).returncode, 0)
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", note, **self.reader()).returncode, 0)
         self.assertIn("his wife starts it from hers", self.asked()["finish_line"])
@@ -485,7 +486,7 @@ class PlaneItemTests(unittest.TestCase):
     def test_a_passage_is_read_with_the_message_around_it_as_context_only(self):
         cite = "[quote](t3-citation://v1/x?text=%s&comment=%s)"
         self.store(("user", cite % ("Compare+options%3F", "Yes+both+of+them") + cite % ("Book+a+train%3F", "yes+please") + cite % ("Paint+it%3F", "no") + cite % ("Sell+it%3F", "no")))
-        for words in ("Yes both of them", "yes please (to the train)", "no"):
+        for words in ("Yes both of them", "yes please (to the train)", "yes please (to the train).", "no"):
             with self.subTest(words):
                 r = self.new("--said", "t3:t/m0", "--words", "-", stdin=words + "\n", **self.reader())
                 self.assertEqual((r.returncode, r.stderr), (0, ""))
