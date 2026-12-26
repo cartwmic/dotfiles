@@ -38,10 +38,11 @@ Good moments for helpers:
 
 ## Several ideas at once
 
-Use one repository with relative checks. Each copy gets the ignored files
-under the locked paths too. Links stay links, so give each check its own
-outputs. Use `try` for a holdout, inputs outside the repository, linked
-repositories, shared mutable resources, or edits to the same lines.
+Use one repository with relative checks that work in a fresh checkout.
+Each copy gets the locked inputs, including ignored files and the targets
+of relative links within the repository. Install other dependencies as part
+of the check. Give each copy its own outputs. Use `try` for outside inputs,
+absolute links, linked repositories, shared outputs or edits to the same lines.
 
 Start from the clean best commit. Give each helper its own worktree and a
 different edit. A delegated task with worktree isolation already has a copy.
@@ -65,5 +66,10 @@ The script combines winning changes in argument order in a temporary copy.
 A conflict stops the batch. Separate the edits and retry. The combination
 counts as one step. A soft limit applies when starting the batch. A strict
 time limit also stops queued checks and the combined check.
+
+A holdout runs on fresh copies of the current best and the combination,
+never on individual ideas. The combination must beat the current best on
+the hidden cases by more than `--min-gain`, even before the visible target.
+A failed check or an edit to tracked code during measurement rejects the win.
 Review the combined diff and remove the helpers' worktrees
 when finished. No experiment needs its own pull request.

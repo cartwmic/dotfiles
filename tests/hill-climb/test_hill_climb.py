@@ -147,19 +147,55 @@ echo $(($(cat value.txt) + $(test -e left && echo 1 || echo 0) + $(test -e right
         self.make_pair()
         self.assert_batch_kept()
 
+    def test_batch_copies_linked_fixture_only(self):
+        Path("tests").mkdir()
+        Path("tests/test.py").touch()
+        Path(".gitignore").write_text("tests/current.json\n")
+        git("add", ".")
+        git("commit", "-qm", "tests")
+        data = Path(".hill-climb/speed/data")
+        data.mkdir(parents=True)
+        (data / "current.json").write_text("42")
+        (data / "unrelated").touch()
+        Path("tests/current.json").symlink_to("../.hill-climb/speed/data/current.json")
+        self.start_pair("--lock", "tests", "--guard",
+                        'test "$(cat tests/current.json)" = 42 && (test ! -e left || test -e right || '
+                        'test ! -e .hill-climb/speed/data/unrelated)')
+        self.make_pair()
+        self.assert_batch_kept()
+
+    def test_batch_copies_only_the_named_rubric(self):
+        rubric = Path(".hill-climb/speed/rubric")
+        rubric.parent.mkdir(parents=True)
+        rubric.write_text("yes")
+        Path(".hill-climb/other").mkdir()
+        Path(".hill-climb/other/card.json").write_text("{}")
+        code, output = self.run_climb("init", "speed", "--goal", "raise", "--direction", "max",
+                                      "--check", "test $(cat .hill-climb/speed/rubric) = yes && echo $((3 + $(ls left right 2>/dev/null | wc -l)))",
+                                      "--guard", "test ! -e left || test -e right || test ! -e .hill-climb/other",
+                                      "--lock", str(rubric))
+        self.assertEqual(code, 0, output)
+        self.make_pair()
+        self.assert_batch_kept()
+
     def assert_batch_kept(self):
-        code, output = self.run_climb("batch", "left", "right")
+        code, output = self.run_climb("batch", "left", "right", "--name", "speed")
         self.assertEqual(code, 0, output)
         self.assertIn("left won 4", output)
         self.assertIn("right won 4", output)
         self.assertIn("Combined left, right: kept 5", output)
 
-    def assert_batch_refused(self):
+    def test_batch_stops_before_scoring_when_a_named_input_is_missing(self):
+        rubric = Path(".hill-climb/speed/rubric")
+        rubric.parent.mkdir(parents=True)
+        rubric.touch()
+        self.start_pair("--lock", str(rubric))
+        self.make_pair()
+        rubric.unlink()
         code, output = self.run_climb("batch", "left", "right")
         self.assertNotEqual(code, 0, output)
-        self.assertIn("Use try", output)
+        self.assertIn(f"Locked path does not exist: {rubric}", output)
         self.assertNotIn("running ", output)
-        self.assertEqual(self.card()["best"]["score"], 3)
 
     def test_batch_copies_empty_locked_folder(self):
         Path(".gitignore").write_text("regressions/\n")
@@ -170,10 +206,72 @@ echo $(($(cat value.txt) + $(test -e left && echo 1 || echo 0) + $(test -e right
         self.make_pair()
         self.assert_batch_kept()
 
-    def test_batch_refuses_a_holdout_before_starting(self):
+    def test_batch_with_locked_holdout(self):
+        hidden = Path(".hill-climb/speed/holdout")
+        hidden.mkdir(parents=True)
+        (hidden / "answer").write_text("42")
+        self.start_pair("--lock", str(hidden), "--holdout",
+                        f"if test -e right && test -e left; then cat {hidden}/answer; else echo 40; fi")
+        self.make_pair()
+        self.assert_batch_kept()
+        self.assertIn("42 (bar reached)", self.run_climb("status")[1])
+
+    def test_batch_holdout_cannot_edit_the_scored_tree(self):
         self.start_pair("--holdout", "if test -e right; then echo 5 > value.txt; fi; cat value.txt")
         self.make_pair()
-        self.assert_batch_refused()
+        before = self.card()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertIn("holdout: changed the scored code", output)
+        self.assertIn("undone", output)
+        self.assertEqual(before, self.card())
+        self.assertEqual(climb.git("status", "--porcelain"), "")
+
+    def test_batch_respects_the_hidden_minimum_gain(self):
+        self.start_pair("--min-gain", "3%", "--holdout", "if test -e right; then echo 101; else echo 100; fi")
+        self.make_pair()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertIn("guard failed: holdout", output)
+        self.assertEqual(self.card()["best"]["score"], 3)
+
+    def test_batch_compares_hidden_cases_with_current_best(self):
+        self.start_pair("--target", "6", "--holdout",
+                        "if test -e right; then echo 60; elif test -e first; then echo 75; else echo 50; fi")
+        Path("first").touch()
+        Path("value.txt").write_text("4")
+        self.run_climb("try", "first")
+        self.make_pair()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertIn("guard failed: holdout", output)
+        self.assertEqual(self.card()["best"]["score"], 4)
+
+    def test_batch_uses_the_corrected_hidden_check_on_both_versions(self):
+        Path("hidden.sh").write_text("echo 50")
+        self.start_pair("--holdout", "sh hidden.sh", "--lock", "hidden.sh")
+        Path("hidden.sh").write_text("if test -e right; then echo 60; else echo 75; fi")
+        code, output = self.run_climb("relock", "--why", "correct the hidden check")
+        self.assertEqual(code, 0, output)
+        self.make_pair()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertIn("guard failed: holdout did not improve enough (75 -> 60)", output)
+        self.assertEqual(self.card()["best"]["score"], 3)
+
+    def test_batch_rejects_a_flat_holdout(self):
+        self.start_pair("--target", "10", "--holdout", "echo 42")
+        self.make_pair()
+        before = self.card()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertEqual(self.card(), before)
+        self.assertIn("holdout did not improve enough", output)
+
+    def test_batch_holdout_failure_does_not_publish(self):
+        self.start_pair("--holdout", "test ! -e right && echo 42")
+        self.make_pair()
+        before = self.card()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertIn("guard failed: holdout", output)
+        self.assertEqual(self.card(), before)
+        self.assertEqual(climb.git("status", "--porcelain"), "")
+        self.assertEqual(climb.git("rev-parse", "HEAD"), before["best"]["commit"])
 
     def test_batch_finishes_the_step_that_started_inside_the_budget(self):
         card = Path(".hill-climb/speed/card.json").absolute()

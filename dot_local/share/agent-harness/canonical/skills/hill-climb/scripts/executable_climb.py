@@ -276,9 +276,9 @@ def ignored(files, folder):
     return set(found.splitlines())
 
 
-def fingerprint(paths):
+def fingerprint(paths, root=None):
     digest = hashlib.sha256()
-    root = repo()
+    root = root or repo()
     for name in paths:
         target = root / name
         if not target.exists():
@@ -716,20 +716,28 @@ BATCH_LOCK = Lock()
 
 def restore_inputs(path, locks):
     """Copy inputs missing from Git before applying the idea, so edits to locks stay visible."""
-    names = subprocess.check_output([
-        "git", "--literal-pathspecs", "ls-files", "-z", "--others", "--ignored",
-        "--exclude-standard", "--directory", "--", *locks,
-    ])
-    for name in os.fsdecode(names).split("\0")[:-1]:
-        source, dest = Path(name), path / name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if source.is_symlink() or not source.is_dir():
+    pending = list(map(Path, locks))
+    seen = set()
+    while pending:
+        source = pending.pop()
+        if source in seen or source == Path(".git"):
+            continue
+        seen.add(source)
+        dest = path / source
+        if source.is_symlink():
+            link = source.readlink()
+            target = Path(os.path.normpath(source.parent / link))
+            if link.is_absolute() or ".." in target.parts:
+                raise Fail(f"Use try for a link outside the copy: {source} -> {link}")
+            if os.path.lexists(target):
+                pending.append(target)
+        elif source.is_dir():
+            dest.mkdir(parents=True, exist_ok=True)
+            pending.extend(source.iterdir())
+            continue
+        if not os.path.lexists(dest):
+            dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, dest, follow_symlinks=False)
-        else:
-            shutil.copytree(source, dest, symlinks=True)
-    for name in locks:
-        if Path(name).is_dir() and not Path(name).is_symlink():
-            (path / name).mkdir(parents=True, exist_ok=True)
 
 
 @contextmanager
@@ -741,11 +749,28 @@ def experiment(base, commits, locks=()):
         try:
             if locks:
                 restore_inputs(path, locks)
-            git("cherry-pick", "--no-commit", *commits, cwd=path)
+            if commits:
+                git("cherry-pick", "--no-commit", *commits, cwd=path)
             yield path
         finally:
             with BATCH_LOCK:
                 git("worktree", "remove", "--force", path)
+
+
+def batch_holdout(folder, card, tree, label, visible):
+    """Measure both sides in fresh copies. Reject edits even if the check staged them."""
+    base = card["best"]["commit"]
+    with experiment(base, (), card["lock"]) as path:
+        git("read-tree", "--reset", "-u", tree, cwd=path)
+        command = f"cd {shlex.quote(str(path))} && sh -c {shlex.quote(card['holdout'])}"
+        value, _, _ = measure([command], card["runs"], card["timeout"])
+        if (head_of(path) != ("", base) or git("diff", "--name-only", tree, cwd=path)
+                or git("write-tree", cwd=path) != tree):
+            raise Fail("changed the scored code")
+        if card["lock"] and fingerprint(card["lock"], path) != card["fingerprint"]:
+            raise Fail("changed a locked input")
+        append(folder, {"kind": "holdout", "score": value, "visible": visible, "why": label})
+        return value
 
 
 def score_arm(card, base, commit, idea, record):
@@ -754,8 +779,8 @@ def score_arm(card, base, commit, idea, record):
         folder = path / ".hill-climb" / card["name"]
         folder.mkdir(parents=True, exist_ok=True)
         limit = card.get("max_hours") if card.get("hard") else None
-        save(folder, {**card, "branch": "", "max_hours": limit})
-        run = subprocess.run([sys.executable, str(Path(__file__).resolve()), "try", idea],
+        save(folder, {**card, "branch": "", "max_hours": limit, "holdout": None})
+        run = subprocess.run([sys.executable, str(Path(__file__).resolve()), "try", "--name", card["name"], "--", idea],
                              cwd=path, capture_output=True, text=True)
         if run.returncode:
             return {"idea": idea, "result": "refused", "why": run.stderr.strip()}
@@ -783,8 +808,6 @@ def cmd_batch(args):
             raise Fail(f"Start from a clean {card['branch']} at {base}. Run climb.py status.")
         if len(args.ideas) < 2 or (args.jobs is not None and args.jobs < 1):
             raise Fail("Use batch with at least two different commits and a positive --jobs count.")
-        if card["holdout"]:
-            raise Fail("Use try for single steps on a climb with a holdout.")
         if any(".." in Path(name).parts for name in card["lock"]):
             raise Fail("Use try for locked inputs outside this repository.")
         check_step(folder, card, [repo()])
@@ -803,7 +826,7 @@ def cmd_batch(args):
                 idea = tasks[task]
                 try:
                     step = task.result()
-                except (Fail, OSError, subprocess.CalledProcessError) as error:
+                except (Fail, OSError) as error:
                     step = {"idea": idea, "result": "broke", "why": str(error)}
                 if step["result"] == "kept":
                     wins.add(idea)
@@ -910,6 +933,15 @@ def scored_step(folder, card, args, roots, trees, step, best, row):
         return
     regression = counter_regression(card, counts)
     failed = (regression, "") if regression else failing_guards(card["guards"], card["timeout"])
+    holdout = None
+    if not failed and args.command == "batch" and card["holdout"]:
+        try:
+            baseline = batch_holdout(folder, card, git("rev-parse", "HEAD^{tree}"), "current best", best)
+            holdout = batch_holdout(folder, card, trees[str(repo())][0], "bar reached" if reached(card, score) else "combined", score)
+            if not better(card, holdout, baseline):
+                failed = (f"holdout did not improve enough ({number(baseline)} -> {number(holdout)})", "")
+        except (Fail, OSError) as error:
+            failed = ("holdout: " + str(error).splitlines()[0], str(error))
     if put_back(pins):
         failed = ("a guard moved HEAD", "")
     if failed:
@@ -941,7 +973,8 @@ def scored_step(folder, card, args, roots, trees, step, best, row):
     if made:
         print(f"Not committed, written by the check or a guard: {listed(made)}")
     if reached(card, score):
-        holdout = run_holdout(folder, card, "bar reached")
+        if args.command != "batch":
+            holdout = run_holdout(folder, card, "bar reached")
         print(f"BAR REACHED: {number(score)} meets {number(card['target'])}. The card says: {card['after']}.")
         if holdout is not None:
             print(f"Holdout now {number(holdout)}. Compare it with the holdout baseline before you claim a win.")
