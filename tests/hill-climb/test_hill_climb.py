@@ -125,19 +125,53 @@ echo $(($(cat value.txt) + $(test -e left && echo 1 || echo 0) + $(test -e right
             git("commit", "-qm", name)
             git("switch", "-q", "climb/speed")
 
-    def test_batch_carries_ignored_files_inside_locked_directories(self):
-        Path(".gitignore").write_text("*.pyc\n")
+    def test_batch_refuses_ignored_entries_before_starting(self):
+        Path(".gitignore").write_text("*.pyc\n/tests/lib64\n")
         Path("tests").mkdir()
         Path("tests/example.py").touch()
         git("add", ".")
         git("commit", "-qm", "tests")
         Path("tests/cache.pyc").write_text("baseline cache")
+        Path("tests/lib64").symlink_to(".", target_is_directory=True)
         self.start_pair("--lock", "tests")
         self.make_pair()
+        self.assert_batch_refused()
+
+    def assert_batch_refused(self):
         code, output = self.run_climb("batch", "left", "right")
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("Use try", output)
+        self.assertNotIn("running ", output)
+        self.assertEqual(self.card()["best"]["score"], 3)
+
+    def test_batch_respects_the_hidden_minimum_gain(self):
+        self.start_pair("--min-gain", "3%", "--holdout", "if test -e right; then echo 101; else echo 100; fi")
+        self.make_pair()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertIn("guard failed: holdout", output)
+        self.assertEqual(self.card()["best"]["score"], 3)
+
+    def test_batch_compares_hidden_cases_with_current_best(self):
+        self.start_pair("--target", "6", "--holdout",
+                        "if test -e right; then echo 60; elif test -e first; then echo 75; else echo 50; fi")
+        Path("first").touch()
+        Path("value.txt").write_text("4")
+        self.run_climb("try", "first")
+        self.make_pair()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertIn("guard failed: holdout", output)
+        self.assertEqual(self.card()["best"]["score"], 4)
+
+    def test_batch_uses_the_corrected_hidden_check_on_both_versions(self):
+        Path("hidden.sh").write_text("echo 50")
+        self.start_pair("--holdout", "sh hidden.sh", "--lock", "hidden.sh")
+        Path("hidden.sh").write_text("if test -e right; then echo 60; else echo 75; fi")
+        code, output = self.run_climb("relock", "--why", "correct the hidden check")
         self.assertEqual(code, 0, output)
-        self.assertIn("Combined left, right: kept 5", output)
-        self.assertEqual(Path("tests/cache.pyc").read_text(), "baseline cache")
+        self.make_pair()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertIn("guard failed: holdout did not improve enough (75 -> 60)", output)
+        self.assertEqual(self.card()["best"]["score"], 3)
 
     def test_batch_finishes_the_step_that_started_inside_the_budget(self):
         card = Path(".hill-climb/speed/card.json").absolute()
@@ -171,7 +205,7 @@ echo $(($(cat value.txt) + $(test -e left && echo 1 || echo 0) + $(test -e right
         self.assertEqual(self.card(), before)
         self.assertIn("holdout", output.lower())
 
-    def test_batch_uses_locked_local_files(self):
+    def test_batch_refuses_locked_local_files(self):
         hidden = Path(".hill-climb/speed/holdout")
         hidden.mkdir(parents=True)
         (hidden / "answer").write_text("42")
@@ -181,11 +215,7 @@ echo $(($(cat value.txt) + $(test -e left && echo 1 || echo 0) + $(test -e right
                         "--guard", f"test $(cat {rubric}) = yes",
                         "--holdout", f"if test -e right; then cat {hidden}/answer; else echo 41; fi")
         self.make_pair()
-        code, output = self.run_climb("batch", "left", "right")
-        self.assertEqual(code, 0, output)
-        self.assertIn("left won 4", output)
-        self.assertIn("Holdout now 42", output)
-        self.assertEqual(self.card()["best"]["score"], 5)
+        self.assert_batch_refused()
 
     def test_batch_holdout_failure_does_not_publish(self):
         self.start_pair("--holdout", "test ! -e right && echo 42")

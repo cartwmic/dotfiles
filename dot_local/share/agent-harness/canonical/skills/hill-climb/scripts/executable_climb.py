@@ -715,32 +715,30 @@ BATCH_LOCK = Lock()
 
 
 @contextmanager
-def experiment(base, commits, locks=()):
+def experiment(base, commits=()):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "repo"
         with BATCH_LOCK:
             git("worktree", "add", "-q", "--detach", path, base)
         try:
-            if locks:
-                local = git("--literal-pathspecs", "ls-files", "-z", "--others", "--ignored",
-                            "--exclude-standard", "--", *locks)
-                for name in filter(None, local.split("\0")):
-                    target = path / name
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(name, target)
-                for name in locks:
-                    if Path(name).is_dir():
-                        (path / name).mkdir(parents=True, exist_ok=True)
-            git("cherry-pick", "--no-commit", *commits, cwd=path)
+            if commits:
+                git("cherry-pick", "--no-commit", *commits, cwd=path)
             yield path
         finally:
             with BATCH_LOCK:
                 git("worktree", "remove", "--force", path)
 
 
+def batch_holdout(folder, card, tree, label, visible):
+    with experiment(card["best"]["commit"]) as path:
+        git("read-tree", "--reset", "-u", tree, cwd=path)
+        command = f"cd {shlex.quote(str(path))} && sh -c {shlex.quote(card['holdout'])}"
+        return run_holdout(folder, {**card, "holdout": command}, label, visible)
+
+
 def score_arm(card, base, commit, idea, record):
     record("running", why=idea)
-    with experiment(base, [commit], card["lock"]) as path:
+    with experiment(base, [commit]) as path:
         folder = path / ".hill-climb" / card["name"]
         folder.mkdir(parents=True, exist_ok=True)
         limit = card.get("max_hours") if card.get("hard") else None
@@ -773,6 +771,9 @@ def cmd_batch(args):
             raise Fail(f"Start from a clean {card['branch']} at {base}. Run climb.py status.")
         if len(args.ideas) < 2 or (args.jobs is not None and args.jobs < 1):
             raise Fail("Use batch with at least two different commits and a positive --jobs count.")
+        if card["lock"] and git("--literal-pathspecs", "ls-files", "-z", "--others", "--ignored",
+                                "--exclude-standard", "--", *card["lock"]):
+            raise Fail("A locked path includes ignored files. Use try for single steps on this climb.")
         check_step(folder, card, [repo()])
         commits = {}
         for idea in args.ideas:
@@ -898,13 +899,12 @@ def scored_step(folder, card, args, roots, trees, step, best, row):
     failed = (regression, "") if regression else failing_guards(card["guards"], card["timeout"])
     holdout = None
     if not failed and args.command == "batch" and card["holdout"] and reached(card, score):
-        baseline = next((r["score"] for r in rows(folder)
-                         if r["kind"] == "holdout" and r["why"] == "baseline"), None)
         try:
-            holdout = run_holdout(folder, card, "bar reached", score)
-            if baseline is None or not better({**card, "min_gain": "0"}, holdout, baseline):
-                failed = (f"holdout did not improve ({baseline} -> {number(holdout)})", "")
-        except Fail as error:
+            baseline = batch_holdout(folder, card, card["best"]["commit"], "current best", best)
+            holdout = batch_holdout(folder, card, trees[str(repo())][0], "bar reached", score)
+            if not better(card, holdout, baseline):
+                failed = (f"holdout did not improve enough ({number(baseline)} -> {number(holdout)})", "")
+        except (Fail, OSError) as error:
             failed = ("holdout: " + str(error).splitlines()[0], str(error))
     if put_back(pins):
         failed = ("a guard moved HEAD", "")

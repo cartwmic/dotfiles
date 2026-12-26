@@ -328,7 +328,8 @@ start if a guard already fails, and saves the check as a kit for next time.
 
 ## 4. Climb
 
-For one idea, use `try` as usual. When asked to try several independent ideas
+Use single steps with `try` for one idea or whenever a locked path contains
+files Git ignores. When asked to try several independent ideas
 at once, follow [the batch example](references/helpers.md#several-ideas-at-once).
 Start each from the same best commit. Leave the climb checkout free for the
 combined check. Keep the wins on the climb branch for one pull request.

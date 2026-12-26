@@ -38,8 +38,8 @@ Good moments for helpers:
 
 ## Several ideas at once
 
-Use one repository with relative checks. The script copies ignored files under
-locked paths, including the holdout, into each scoring worktree. Each check
+Use one repository with relative checks. If a locked path includes ignored
+files, including a local holdout, use single steps with `try`. Each check
 must work in a fresh checkout and have its own outputs. Use `try` for linked
 repositories, shared mutable resources, or edits to the same lines.
 
@@ -65,6 +65,7 @@ The script combines winning changes in argument order in a temporary copy.
 A conflict stops the batch. Separate the edits and retry. The combination
 counts as one step. A soft limit applies when starting the batch. A strict
 time limit also stops queued checks and the combined check. At the target,
-the holdout must improve over its baseline before the batch commits.
+the script measures the current best and the combination in fresh copies.
+The hidden score must beat the current best by more than `--min-gain`.
 Review the combined diff and remove the helpers' worktrees
 when finished. No experiment needs its own pull request.
