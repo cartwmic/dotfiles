@@ -51,13 +51,15 @@ class Examples(unittest.TestCase):
     def test_expiry_and_assignment_are_rechecked_without_a_board_edit(self):
         scenario("unclaimed-fields", r"""
 const {unclaimedRequests} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
-const row = (key, handoff = '', request = true) => ({key, handoff, request, created_at: key});
+const row = (key, handoff = '', request = true) => ({key, handoff, request, created_at: at(Number(key.split("-")[1] || 0))});
 const board = [row('AGENT-9'), row('AGENT-1', 'Given to: one for group A'), row('AGENT-2', 'Waits for: build, until ' + at(5)),
   row('AGENT-3', 'Waits for: '), row('AGENT-4', '', false), row('AGENT-5'), row('AGENT-6'), row('AGENT-7', 'Given to: closed')];
-const cards = [{kind: 'card', item: 'AGENT-5', folded_cards: [{item: 'AGENT-6'}]}];
+const cards = [{kind: 'card', item: 'Plane: agent-5-alerts'}, {kind: 'gate', folded_cards: [{item: 'AGENT-6'}]}];
 same(unclaimedRequests(board, [{thread_id:'one', title:'AGENT-90'}], cards, T0), ['AGENT-3','AGENT-7','AGENT-9'], 'only uncovered requests, oldest first');
 same(unclaimedRequests(board, [], [], T0 + 5*MIN), ['AGENT-1','AGENT-2','AGENT-3','AGENT-5','AGENT-6','AGENT-7','AGENT-9'], 'lead, date and cards ended');
 const linked = (from, to) => row(from, 'Waits for: build, until ' + to);
+same(unclaimedRequests([linked('AGENT-8', at(-5)), linked('AGENT-7','card closed'), linked('AGENT-6','missing')],
+  [{thread_id:'two',title:'(AGENT-8, 7, 6)'}], [], T0), [], 'active again after a wait');
 const chain = [linked('A','B'), linked('B','C'), row('C','Waits for: approval, until ' + at(10))];
 same(unclaimedRequests(chain, [], [], T0), [], 'a dated wait at the end of a chain');
 same(unclaimedRequests(chain.slice(0,2), [], [], T0), ['A','B'], 'finished job releases its dependants');
@@ -70,19 +72,25 @@ same(unclaimedRequests([linked('A','card open')], [], [], T0), ['A'], 'answered 
         scenario("unclaimed-backlog", r"""
 await begin();
 process.env.STEWARD_HOSTNAME = 'omarchy';
+const board = ['Backlog','In Progress','Todo'].map((state,i) => ({
+  key: 'AGENT-' + (41+i), state, request:true, handoff: i===2 ? 'Given to: assigned' : '', created_at:at(-100-i), updated_at:at(0)
+}));
 standIn('plane-item', `test "$*" = "list AGENT --handoffs" || exit 1
-echo '[{"key":"AGENT-41","request":true,"handoff":"","created_at":"2026-01-01","updated_at":"${at(0)}"}]'`);
-standIn('open-items', "echo '[]'");
-chats = {'AGENT-41': lead({turns: [[LEAD, 'running']]})};
-const alerts = async m => (await look(m)).filter(([,text]) => text.includes('AGENT-41')).map(([who]) => who);
-same(await alerts(0), [], 'lead running');
-chats = {'AGENT-41': lead({payload: {settledAt: at(1)}})};
-same(await alerts(10), ['coord-thread'], 'backlog with a settled lead');
+echo '${JSON.stringify(board)}'`);
+const running = lead({turns: [[LEAD, 'running']]});
+chats = {'AGENT-41': running, 'AGENT-42': running, assigned: running};
+const alerts = async m => (await look(m)).filter(([,text]) => text.includes('AGENT-')).map(([who,text]) => [who,text.match(/AGENT-\d+/g)]);
+same(await alerts(0), [], 'leads running');
+const pin = lead({payload: {pinnedAt: at(1)}});
+chats = {'AGENT-41': lead({payload: {settledAt: at(1)}}), 'AGENT-42': pin, assigned: pin};
+const notice = [['coord-thread',['AGENT-43','AGENT-42','AGENT-41']]];
+same(await alerts(10), notice, 'settled and pinned leads, all states, oldest first');
+same(wdRows().filter(r=>r.action==='watchdog-scan').at(-1).outcome, 'candidates', 'request counted');
 same(await alerts(20), [], 'one notice');
-chats = {'AGENT-41': lead({turns: [[LEAD, 'running']]})};
+chats = {'AGENT-41': running, 'AGENT-42': running, assigned: running};
 same(await alerts(30), [], 'taken again');
-chats = {};
-same(await alerts(40), ['coord-thread'], 'lost again');
+chats = {'AGENT-41': lead()};
+same(await alerts(40), notice, 'lost again');
 """)
 
     def test_a_lead_waiting_for_an_install_is_not_reminded_and_resumes_when_installed(self):
@@ -378,12 +386,15 @@ class Failures(unittest.TestCase):
         scenario("unclaimed-retry", r"""
 await begin();
 process.env.STEWARD_HOSTNAME = 'omarchy';
-const board = "echo '[{\"key\":\"AGENT-1\",\"request\":true,\"handoff\":\"\",\"created_at\":\"2026-01-01\"}]'";
-standIn('plane-item', board);
+const row = i => ({key:'AGENT-'+i,request:true,handoff:'',created_at:at(-i)});
+const board = `echo '${JSON.stringify([row(1),row(3)])}'`;
+standIn('plane-item', `echo '${JSON.stringify([row(1),row(2)])}'`);
 setSendMode('fail');
-same(await who(0), ['coord-thread'], 'attempt');
+const sent = async m => (await look(m)).map(([dest,text])=>[dest,text.match(/AGENT-\d+/g)]);
+same(await sent(0), [['coord-thread',['AGENT-2','AGENT-1']]], 'attempt');
+standIn('plane-item', board);
 setSendMode('ok');
-same(await who(10), ['coord-thread'], 'retry');
+same(await sent(10), [['coord-thread',['AGENT-3','AGENT-1']]], 'retry omits resolved work and includes older loss first');
 standIn('plane-item', 'exit 1');
 same(await who(20), ['coord-thread'], 'missing evidence');
 same(await who(30), [], 'not repeated');

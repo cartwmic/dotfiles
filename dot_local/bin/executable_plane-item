@@ -32,7 +32,7 @@ Cancelled gives something up, so it needs where that goes on (`--goes-on PROJECT
 `t3:<thread_id>/<message_id>` of their message, which is looked up). It becomes a comment. Whether the message means this item, nobody checks.
 
 With `list PROJECT --handoffs`, pass the previous open rows keyed by item on stdin as JSON ({} at first). The list reads only the number, state and timestamps on each page. It fetches the description and comments for new or changed open items.
-Use `Said: t3:<thread>/<message>` for an owner message or `Said: off-t3: owner <source>` outside chat. The latest assignment or wait goes on the item as a line of its own.
+Use `Said: t3:<thread>/<message>` for an owner message or `Said: off-t3: <where>` outside chat. The latest assignment or wait goes on the item as a line of its own.
 Use `Given to: <thread>` or `Waits for: <reason>, until <end>`. An end can be a UTC date or timestamp, a work item key, or `card <run id>`. A date expires at midnight UTC at the start of that date.
 The ten-minute watchdog checks live leads and open decisions again even when no items changed. Set STEWARD_WATCHDOG_REQUESTS=0 in watchdog.env to turn off this check.
 
@@ -708,8 +708,11 @@ def handoff_fields(texts):
                 links = parse_message_pointers(source)
                 if links:
                     words |= any(not message.startswith("message:provider:") for _, message in links)
-                elif OFF_T3.match(source):
-                    words |= bool(re.match(r"off-t3: (?:owner\b|Michael\b|Main, .*through his voice assistant)", source, re.I))
+                elif outside := OFF_T3.match(source):
+                    # Any place is valid. Exclude explicitly disowned quotes and CI run citations.
+                    run = re.match(r"(?:GitHub run \d+|https://github\.com/[^/]+/[^/]+/actions/runs/\d+)", outside[1], re.I)
+                    if not run and not re.search(r"not Michael['’]s words", text, re.I):
+                        words = True
                 elif not source.startswith("Card "):
                     words = True
     return {"request": words, "handoff": handoff, "card": card}
