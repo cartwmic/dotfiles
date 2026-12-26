@@ -44,7 +44,7 @@ Code writes the first line of the report: which computers were read, and which w
 
 `steward-retro-intent-replay` starts no helper: GitHub has the pull requests from every computer. Its report starts with that line, the model is told to start its page with it, and its rows name this computer.
 
-Measure: every row of these three jobs in `workflows.jsonl` has `read` and `not_read`, except when a run ends before it reads anything (switched off, not its day, or a list with a mistake). Two missed or failed runs in a week, or one computer in `not_read` three days in a row, change course. Way back: `look_back_computers: []` reads this computer only; to move the jobs back, revert #2391 first and then #2346.
+Measure: every row of these three jobs in `workflows.jsonl` has `read` and `not_read`, except when a run ends before it reads anything (switched off, not its day, or a list with a mistake). Read every missed or failed run, and every computer in `not_read`, for its reason the same day: a look costs a lead a few minutes, while a computer left unread drops its mistakes from the reports, and the owner sees that only when a known mistake comes back. Change course when a computer stays unread for a reason the repair did not reach; no count of days says more. Way back: `look_back_computers: []` reads this computer only; to move the jobs back, revert #2391 first and then #2346.
 
 ## Renewing links: `t3-link-renew`
 

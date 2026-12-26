@@ -31,4 +31,4 @@ The Plane program runs with its own output turned off once it serves, because it
 
 - `~/.local/state/agent-harness/plane-shared.jsonl`: each start, failed start, stop, refused caller and switch, with the time. Never what was sent, never the key.
 - The watchdog's scan log (`workflows.jsonl`, rows with the action `plane-copies`): the number of private copies and the memory of the shared one, once a scan.
-- Change course when it is down for more than a minute more than once in a week, or holds more than 1 GiB.
+- Change course when an agent's Plane call was lost because the server was down (an outage that only makes calls wait and retry costs nothing lasting), or when its memory takes the computer below what a review needs to start. A look costs a lead a few minutes; a lost board write is work the owner may have to ask for again.
