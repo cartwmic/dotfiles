@@ -666,19 +666,27 @@ class CatchUp(FleetCase):
 
     def test_deliberately_stopped_helper_is_not_a_failure_even_with_a_child_thread(self):
         self.add_thread("lead", "Garden", "Planting.")
-        for title, result in (
-            ("Extra reader", "Child task ended with status interrupted.\n\nStopped by an agent: duplicate"),
-            ("Paused reader", "Reading.\n\nStopped by an agent: paused by the lead"),
-            ("Replaced reader", "Checking.\n\nStopped by an agent"),
-            ("Lost reader", "Checking.\n\nRun interrupted before providing a result"),
+        for title, result, request, run in (
+            ("Extra reader", "Reading.", "completed", "run-Extra reader"),
+            ("Paused reader", "Run interrupted before provider start", "completed", "run-Paused reader"),
+            ("Child only", None, "completed", "run-Child only"),
+            ("Lost reader", "Reading.", None, None),
+            ("Old stop", "Reading.", "completed", "previous-run"),
+            ("Rejected stop", "Reading.", "failed", "run-Rejected stop"),
         ):
-            self.add_thread(title, title, "Reading.", parent="lead", run_status="interrupted")
-            self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
-                "thread_id": "lead", "child_thread_id": title, "status": "interrupted", "updated_at": hours_ago(2),
-                "payload_json": json.dumps({"title": title, "result": result})}),))
+            self.add_thread(title, title, "Reading.", parent="lead", run_status="interrupted", created_at=hours_ago(3))
+            if result:
+                self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+                    "thread_id": "lead", "child_thread_id": title, "status": "interrupted", "updated_at": hours_ago(2),
+                    "payload_json": json.dumps({"title": title, "result": result})}),))
+            if request:
+                self.con.execute("INSERT INTO fixture_rows VALUES ('turn_item', ?)", (json.dumps({
+                    "thread_id": title, "run_id": run, "type": "run_interrupt_request", "status": request,
+                    "payload_json": json.dumps({"message": "Stopped by an agent: duplicate"})}),))
         text = self.material()
-        self.assertIn("Lost reader: interrupted", text)
-        for title in ("Extra reader", "Paused reader", "Replaced reader"):
+        for title in ("Lost reader", "Old stop", "Rejected stop"):
+            self.assertIn(title + ": interrupted", text)
+        for title in ("Extra reader", "Paused reader", "Child only"):
             self.assertNotIn(title, text)
 
     def test_a_partial_reply_does_not_hide_other_results(self):

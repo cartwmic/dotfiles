@@ -418,6 +418,21 @@ def _latest_run_status(con, thread_id):
     return str(row[0]) if row and row[0] else "completed"
 
 
+def _stopped_by_agent(con, child, at=None):
+    """Check the run current at interruption, even if the helper was later resumed."""
+    if not child:
+        return False
+    return con.execute("""
+        SELECT 1 FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ? AND type = 'run_interrupt_request' AND status = 'completed'
+          AND run_id = (SELECT run_id FROM orchestration_v2_projection_runs
+                        WHERE thread_id = ? AND (? IS NULL OR requested_at <= ?)
+                        ORDER BY ordinal DESC LIMIT 1)
+          AND json_extract(payload_json, '$.message') LIKE 'Stopped by an agent%'
+        LIMIT 1
+    """, (child, child, at, at)).fetchone() is not None
+
+
 def _environment_id(db_path):
     """Read T3's sibling environment-id file for clickable t3-thread://v2 links, or '' if absent."""
     env_file = Path(db_path).resolve().parent / "environment-id"
@@ -520,12 +535,14 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             if parent in parents:
                 recorded.add(child)
                 helper = json_object(raw)
-                if status == "interrupted" and re.search(r"\n\nStopped by an agent(?:: .*)?\Z", str(helper.get("result"))):
+                if status == "interrupted" and _stopped_by_agent(con, child, updated):
                     continue
                 title = helper.get("title") or "helper"
                 failures.append("%s / %s: %s at %s" % (parents[parent], title, status, updated))
         for parent, tid, title in helpers:
             if tid not in recorded and parent in parents and (status := _latest_run_status(con, tid)) in ("failed", "interrupted"):
+                if status == "interrupted" and _stopped_by_agent(con, tid):
+                    continue
                 failures.append("%s / %s: %s %s" % (parents[parent], title or tid, status, _last_message_text(con, tid)))
         active_runs, failed_runs, later = [], [], set()
         for rid, wf, title, status, detail, started, raw, result, ended in con.execute(
