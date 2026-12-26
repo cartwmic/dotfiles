@@ -13,7 +13,7 @@ agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH]
 
 The result comes as one message to the thread that started it: a line for each agent and case, old against new, then the number of runs and the cost. It blocks nothing.
 
-`change review` starts the same comparison by itself, once for each head, when the pull request changes what an agent with a list is told. The models in `allModels` get the same text, so they run too: a changed reviewer's brief is tried on all three reviewers. On Mondays each of them runs that has no result for today's text and its own model.
+`change review` starts the same comparison by itself when the pull request changes what an agent with a list is told: for its first draft, and then for the version whose review leaves nothing to answer, which is about to land. The drafts between start none. The models in `allModels` get the same text, so they run too: a changed reviewer's brief is tried on all three reviewers. On Mondays each of them runs that has no result for today's text and its own model.
 
 On Mondays the job that makes the page of repeated failures runs `agent-cases run --all-models` first: every agent whose instructions or model changed without a run gets its answers. The result comes to the Coordinator.
 

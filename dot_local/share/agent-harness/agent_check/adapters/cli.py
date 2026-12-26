@@ -237,7 +237,7 @@ def main(
     parser = build_parser()
     args = parser.parse_args(argv)
     state = FileStateAdapter()
-    log = JsonlLogAdapter()
+    log = JsonlLogAdapter(by_hand=args.cmd == "stop" and bool(args.message_file or args.model))  # no hook names a file or a model
     session = _session_id()
 
     try:

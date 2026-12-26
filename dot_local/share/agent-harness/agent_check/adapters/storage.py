@@ -284,9 +284,12 @@ class JsonlLogAdapter:
         *,
         action_log: Path | None = None,
         guard_log: Path | None = None,
+        by_hand: bool = False,
     ) -> None:
-        self.action_log = action_log or _default_action_log()
-        self.guard_log = guard_log or _default_guard_log()
+        # A run by hand has two logs of its own, so that nobody counts it as a live refusal. A path named in the environment still wins.
+        own = _default_state_dir() / "by-hand"
+        self.action_log = action_log or (own / "agent-check.jsonl" if by_hand and not os.environ.get("AGENT_OPS_LOG") else _default_action_log())
+        self.guard_log = guard_log or (own / "guard.jsonl" if by_hand and not os.environ.get("AGENT_HARNESS_GUARD_LOG") else _default_guard_log())
 
     def _append(self, path: Path, obj: Dict) -> None:
         try:

@@ -304,6 +304,13 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(self._guard_logs()[-1]["action"], "refuse")
         self.assertEqual(self._guard_logs()[-1]["tool"], "agent-check")
 
+        # A run by hand (a file or a model is named) stays out of the live logs, which the page of repeating failures counts.
+        home = {**{k: v for k, v in self.env.items() if k not in ("AGENT_OPS_STATE_DIR", "AGENT_OPS_LOG", "AGENT_HARNESS_GUARD_LOG")}, "XDG_STATE_HOME": str(self.root / "xdg")}
+        self.assertEqual(self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "hand", env=home).returncode, 2)
+        self.assertEqual(self._run("stop", "--rule", "unverified-assertion", env=home, stdin_text=json.dumps({"last_assistant_message": msg.read_text(), "session_id": "live"})).returncode, 2)
+        rows = {f.relative_to(self.root / "xdg").as_posix(): len(f.read_text().splitlines()) for f in (self.root / "xdg").rglob("*.jsonl")}
+        self.assertEqual(rows, {"agent-ops/agent-check.jsonl": 1, "agent-harness/guard.jsonl": 1, "agent-ops/by-hand/agent-check.jsonl": 1, "agent-ops/by-hand/guard.jsonl": 1})
+
         # Second attempt with same turn-key lets through (exit 0) and logs let-through
         r2 = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--turn-key", "t1")
         self.assertEqual(r2.returncode, 0, r2.stderr)

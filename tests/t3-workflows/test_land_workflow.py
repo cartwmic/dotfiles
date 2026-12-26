@@ -2797,7 +2797,7 @@ data[7].body=data[7].body.replace(record.sha256,wished.sha256);
 assert.match((await review()).agents[0].brief,/Report a sentence this PR should deliver that has no test proving it:\nYou type a price and its spaces stay\./);
 """)
 
-    def test_a_change_to_what_an_agent_is_told_starts_its_cases_once_for_each_head(self):
+    def test_a_change_to_what_an_agent_is_told_starts_its_cases_for_the_first_draft_and_the_last(self):
         self.journey(r"""
 // A list in another repository, for an agent whose instructions are in this one.
 const lists=path.join(tmpRoot,'lists'), item={from:'then',given:'{{instructions}}',at:null,right:'It waits.'};
@@ -2812,7 +2812,7 @@ const noted=result=>result.trace.filter(r=>r.stage==='agent-cases').map(r=>r.out
 // A change that no agent is told of starts nothing.
 const plainOne=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
 assert.equal(plainOne.outcome,'reviewed'); same(noted(plainOne),['nothing','ok']); same(started(),[]);
-// A reviewer does not finish, so the round is repeated for the same head. Both starts carry one key, and T3 keeps one run for a key.
+// A later draft: a reviewer does not finish, so nothing starts yet. The round is repeated for the same head and leaves nothing to answer.
 const told=commit('told',base,{'README.md':'Wait.\n'}); data[7]=pin(told);
 says=()=>({fault:'wrong-model'});
 assert.equal((await review(7,{T3CODE_THREAD_ID:'lead-thread'})).outcome,'incomplete');
@@ -2820,15 +2820,20 @@ says=()=>({});
 const again=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
 assert.equal(again.outcome,'reviewed'); same(noted(again),['started','ok']);
 const ask=['agent-cases-'+repo.replace('/','-')+'-7-'+told,{repo,base,head:told,pr:7,why:'review',notifyThreadId:'lead-thread'}];
-assert.equal(started().length,2);
+assert.equal(started().length,1);
 for(const [key,sent] of started()) { assert.equal(key,ask[0]); assert.deepEqual(sent,{...ask[1],project:'p'}); }
+// The first draft starts them at once, whatever its review finds. A draft between with something to answer starts none.
+says=()=>({findings:[note({serious:true})]});
+data[9]=pin(commit('nine-1',base,{'README.md':'Wait here.\n'})); same(noted(await review(9)),['started','ok']);
+data[9]=pin(commit('nine-2',base,{'README.md':'Wait there.\n'})); same(noted(await review(9)),[]);
+fs.writeFileSync(file('cases'),fs.readFileSync(file('cases'),'utf8').split('\n').filter(line=>!line.includes('-9-')).join('\n')); says=()=>({}); delete data[9];
 // There is nothing to review: nothing starts.
 data[8]=pin(told); data.base=told; const nothing=await review(8);
 assert.match(nothing.summary,/Nothing to review/); same(noted(nothing),[]); data.base=base;
 // A start that fails is logged, and the review ends as it would.
 data[7]=pin(commit('told-2',base,{'README.md':'Do not wait.\n'})); fs.writeFileSync(file('no-cases'),'');
 const failed=await review();
-assert.equal(failed.outcome,'reviewed',failed.summary); same(noted(failed),['refused']); assert.equal(started().length,3);
+assert.equal(failed.outcome,'reviewed',failed.summary); same(noted(failed),['refused']); assert.equal(started().length,2);
 assert(!failed.summary.includes('agent-cases'));
 // A rendered brief that does not change starts nothing and sends no warning.
 fs.rmSync(file('no-cases'));
@@ -2838,7 +2843,7 @@ const renderBase=commit('render-base',base,{'render.cjs':'console.log("Same prom
 data.base=renderBase;
 data[7]=pin(commit('render-same',renderBase,{'README.md':'Unrelated.\n'}));
 const sameRender=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
-assert.equal(sameRender.outcome,'reviewed',sameRender.summary); same(noted(sameRender),['nothing','ok']); assert.equal(started().length,3);
+assert.equal(sameRender.outcome,'reviewed',sameRender.summary); same(noted(sameRender),['nothing','ok']); assert.equal(started().length,2);
 assert(!sameRender.sends[0].body.includes('Agent cases were not tried'));
 // When planning problems prevent any start (a broken head render script or malformed config), the review tells the lead and still blocks nothing.
 data[7]=pin(commit('broken-render',renderBase,{'render.cjs':'process.exit(5)\n'}));
