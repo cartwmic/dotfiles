@@ -454,7 +454,8 @@ class AntigravityCallerLimits(Home):
             with self.subTest(thread=thread):
                 decision, reason = self.ask(thread, "schedule", {}, "antigravity")
                 self.assertEqual(decision, "deny")
-                self.assertIn("run-and-wake -- sleep SECONDS", reason)
+                self.assertIn("`run-and-wake -- ", reason)
+                self.assertIn(" SECONDS`", reason)
                 self.assertIn("end your turn", reason)
         rows = self.lines("agent-harness/guard.jsonl")
         self.assertEqual([(r["thread"], r["tool"]) for r in rows if r["action"] == "refuse"], [("t", "schedule"), ("s", "schedule")])
