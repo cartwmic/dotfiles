@@ -81,6 +81,28 @@ the model table instead. A Claude model that Pi's own catalog lacks also needs a
 
 Pi reads its profile defaults from `pi_settings_desired`.
 
+### Fresh review storage
+
+On personal Linux outside containers, the ordinary Claude entry runs
+`review-cache-launch` unless a custom executable is set. It passes the
+original arguments to Claude. For review and vouch reviewer steps identified
+by the local workflow record it sets `CLAUDE_CODE_PROMPT_CACHE_TTL=5m`.
+A missing record leaves the ordinary setting in place. The three reviewers
+keep their models, tools, instructions and conversation history.
+
+Run `role-cost --review-cache YYYY-MM-DD` for reviews started that UTC day.
+It joins workflow records to Claude usage by session, counts each request
+once and prices five-minute writes against hour writes at the local list
+rates. It charges lost prefix tokens as reloads even if something else
+caused the miss. The JSON gives net dollars by workflow, the total and the
+fraction of later calls rewriting the full prefix. Missing receipts prevent
+an estimate. Check elapsed times and failures in the existing workflow logs.
+
+Run `touch ~/.config/agent-harness/disable-review-cache` to restore the
+ordinary lifetime on the next launch. Stop on a missed fault, a delay,
+more than 10% full rewrites or less than $50 net per day at the recorded
+volume of 644 sessions in 79 hours 10 minutes. Remove the file to resume.
+
 ### Moving to the shared set-up
 
 Do this on every personal machine and server **before merging** the change

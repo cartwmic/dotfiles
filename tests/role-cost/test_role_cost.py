@@ -78,6 +78,32 @@ class RoleCost(unittest.TestCase):
             t3_store.add(home, TABLES + "messages", message_id="m" + n + order, thread_id="t" + n, role=role, created_at="2026-12-01T00:00:0%sZ" % order,
                          payload_json=json.dumps({field: text}))
 
+    def test_cache_reload_and_duplicate_receipt(self):
+        self.sql(f"alter table {TABLES}provider_threads add column thread_id; alter table {TABLES}provider_threads add column payload_json;")
+        home = self.userdata.parent
+        t3_store.add(home, TABLES + "threads", thread_id="workflow:abc", created_at=DAY + "T12:00:00Z",
+                     payload_json=json.dumps({"workflowRun": {"workflow": "review", "step": "review-opus"}}))
+        t3_store.add(home, TABLES + "provider_threads", thread_id="workflow:abc", driver="claudeAgent",
+                     payload_json=json.dumps({"nativeThreadRef": {"nativeId": "one"}}))
+        (self.userdata / "usage-model-rates.json").write_text(json.dumps({"document": {"model": {
+            "cache_creation_input_token_cost_above_1hr": .000008, "cache_creation_input_token_cost": .000005,
+            "cache_read_input_token_cost": .0000002}}}))
+        args = ("--review-cache", DAY)
+        self.assertEqual(self.run_it(*args).returncode, 1)
+        folder = home / ".claude/projects/project"
+        folder.mkdir(parents=True)
+        def call(key, written, read):
+            return json.dumps({"type": "assistant", "requestId": key, "message": {"model": "model", "usage": {
+                "cache_read_input_tokens": read, "cache_creation_input_tokens": written,
+                "cache_creation": {"ephemeral_5m_input_tokens": written}}}}) + "\n"
+        (folder / "one.jsonl").write_text(call("a", 1000, 0) * 2 + call("b", 100, 1000) + call("c", 1300, 0))
+        result = self.run_it(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual((report["calls"], report["refill"], report["rewriteFraction"]), (3, 1100, 0.5))
+        self.assertTrue(report["stop"])
+        self.assertAlmostEqual(report["net"], (1300 * 3 - 1100 * 4.8) / 1e6)
+
     def cost(self, *buckets, **changes):
         answer = {"contractVersion": 6, "timeZone": "UTC", "costUsd": sum(b.get("costUsd", 0) for b in buckets), "unpricedRecords": 0, "buckets": list(buckets)}
         answer.update(changes)

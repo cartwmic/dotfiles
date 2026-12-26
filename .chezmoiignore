@@ -335,6 +335,7 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}
 # role-cost (header of the script): what each agent role cost, from `t3 usage cost` and T3's own database. Personal Linux only: that is where the agents' T3 runs.
 .local/bin/role-cost
+.local/bin/review-cache-launch
 {{- end }}
 
 {{- if not (and (eq .chezmoi.os "linux") (eq .profile "personal")) }}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """role-cost [--since DAY] [--until DAY]: what each agent role cost, from T3's own cost. DAY is a UTC day (YYYY-MM-DD); both count, and both default to today.
 
-An estimate. Every dollar comes from `t3 usage cost`; there is no price here. T3's cost for a day, provider and model is shared out over the roles by the
+For the role report, every dollar comes from `t3 usage cost`; there is no price here. T3's cost for a day, provider and model is shared out over the roles by the
 tokens of their finished turns that day, each kind of token (new input, cache read, cache write, output) by itself. A turn that names no model (Pi, Cursor) counts for
 every model of its provider. Cost with no matching turn is "not placed", so the rows always add up to T3's total.
 T3's `otherUsage` (helper work inside a turn) names no model or kind of token, so it is not used.
@@ -9,9 +9,12 @@ A thread's role is the `Seat:` line at the top of its first user message, else t
 
 role-cost --thread ID [--after TIME]: one line of JSON, what one thread cost, for a job that logs its own runs. With TIME, only turns that finished at or after it count. `dollarsWithoutHelpers` is the thread's own turns. `helperTokens` is T3's `otherUsage` of the same turns: helper work, for which T3 names no model, so it has no price here.
 
+role-cost --review-cache DAY: estimated list dollars saved on reviews started that UTC day. Reads Claude usage receipts and T3 prices. Charges every lost prefix as a reload.
+
 It reads T3's database without writing to it, and shows no message text. Exit 0: done, or T3 has no cost for those days. Exit 1: T3 is
 missing or keeps its records in another way; it says what is missing and prints no figure. Exit 2: a day it cannot read.
 """
+from pathlib import Path
 import argparse
 import collections
 import datetime
@@ -203,13 +206,71 @@ def today():
     return datetime.datetime.now(datetime.timezone.utc).date()
 
 
+def review_cache(day):
+    home = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3") / "userdata"
+    rates = json.loads((home / "usage-model-rates.json").read_text())["document"]
+    db = sqlite3.connect((home / "statev2.sqlite").as_uri() + "?mode=ro", uri=True)
+    sessions = dict(db.execute("""
+        select json_extract(p.payload_json, '$.nativeThreadRef.nativeId'), json_extract(t.payload_json, '$.workflowRun.workflow')
+        from orchestration_v2_projection_provider_threads p join orchestration_v2_projection_threads t using(thread_id)
+        where p.driver='claudeAgent' and p.thread_id glob 'workflow:*'
+        and json_extract(t.payload_json, '$.workflowRun.workflow') in ('review','vouch')
+        and t.created_at>=? and t.created_at<?""", (str(day), str(day + datetime.timedelta(days=1)))))
+    db.close()
+    count = len(sessions)
+    totals = collections.Counter()
+    seen = set()
+    for path in (Path.home() / ".claude/projects").glob("*/*.jsonl"):
+        if path.stem not in sessions:
+            continue
+        previous = 0
+        with path.open() as lines:
+            for line in lines:
+                row = json.loads(line)
+                if row.get("type") != "assistant" or row.get("isSidechain"):
+                    continue
+                msg = row["message"]
+                key = row.get("requestId") or msg["id"]
+                if key in seen or msg["model"] == "<synthetic>":
+                    continue
+                seen.add(key)
+                usage = msg["usage"]
+                read = usage["cache_read_input_tokens"]
+                written = usage["cache_creation_input_tokens"]
+                short = usage["cache_creation"]["ephemeral_5m_input_tokens"]
+                rate = rates[msg["model"]]
+                hour = rate["cache_creation_input_token_cost_above_1hr"]
+                refill = min(short, max(0, previous - read))
+                saving = short * (hour - rate["cache_creation_input_token_cost"]) - refill * (hour - rate["cache_read_input_token_cost"])
+                totals[sessions[path.stem]] += saving
+                totals.update(calls=1, later=int(previous > 0), rewrites=int(0 < previous == refill),
+                              short=short, other=written-short, refill=refill, net=saving)
+                previous = read + written
+        if previous:
+            sessions.pop(path.stem)
+    if sessions or not totals["calls"]:
+        raise Stop(f"{day}: {len(sessions)} missing review receipts or no measured reviews")
+    fraction = totals["rewrites"] / max(1, totals["later"])
+    at_volume = totals["net"] * 644 * 24 / ((79 + 10 / 60) * count)
+    return {"day": str(day), "sessions": count, **totals, "rewriteFraction": fraction,
+            "netAtRecordedVolume": at_volume, "stop": fraction > 0.10 or at_volume < 50}
+
+
 def main():
     parser = argparse.ArgumentParser(prog="role-cost", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name, text in (("--since", "first UTC day"), ("--until", "last UTC day")):
         parser.add_argument(name, metavar="DAY", type=datetime.date.fromisoformat, default=today(), help=text + ", YYYY-MM-DD (default: today)")
     parser.add_argument("--thread", metavar="ID", help="only this thread, as one line of JSON")
     parser.add_argument("--after", metavar="TIME", type=datetime.datetime.fromisoformat, help="with --thread: only turns that finished at or after TIME")
+    parser.add_argument("--review-cache", metavar="DAY", type=datetime.date.fromisoformat, help="fresh reviews started on this UTC day, net list dollars after reloads")
     days = parser.parse_args()
+    if days.review_cache:
+        try:
+            print(json.dumps(review_cache(days.review_cache)))
+            return 0
+        except (Stop, OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
+            print(f"role-cost: no review estimate: {error}", file=sys.stderr)
+            return 1
     one = None
     if days.after and not (days.thread and days.after.tzinfo):
         parser.error("--after needs --thread, and a time with its zone")

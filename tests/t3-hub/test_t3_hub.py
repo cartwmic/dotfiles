@@ -12,6 +12,7 @@ import shutil
 import stat
 import os
 import subprocess
+import sqlite3
 import sys
 import tempfile
 import tomllib
@@ -459,6 +460,9 @@ class LinuxSettingsTest(unittest.TestCase):
         script, home = self.render()
         out = json.loads(run_script(script, FIXTURE))
         self.assertEqual(out["worktreesDirectory"], home + "/t3-worktrees")
+        self.assertEqual(out["providerInstances"]["claudeAgent"]["config"]["binaryPath"], home + "/.local/bin/review-cache-launch")
+        out["providerInstances"]["claudeAgent"]["config"]["binaryPath"] = "/custom/claude"
+        self.assertEqual(json.loads(run_script(script, json.dumps(out)))["providerInstances"]["claudeAgent"]["config"]["binaryPath"], "/custom/claude")
         self.assertFalse(set(OURS) & set(out["providerInstances"]))
         self.assertEqual(out["providerInstances"]["codex"], json.loads(FIXTURE)["providerInstances"]["codex"], "the codex instance is left alone without the hub")
         for i in WINDOW_IDS:
@@ -588,6 +592,33 @@ class LinuxSettingsTest(unittest.TestCase):
             inst = json.loads(run_script(script, FIXTURE))["providerInstances"]
             got = {i: v["config"]["autoCompactWindow"] for i, v in inst.items() if "autoCompactWindow" in v.get("config", {})}
             self.assertEqual(got, {"claudeAgent": "500000"}, os_name)
+
+    def test_only_review_starts_change_the_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            store = home / ".t3/userdata"
+            store.mkdir(parents=True)
+            db = sqlite3.connect(store / "statev2.sqlite")
+            db.execute("create table orchestration_v2_projection_threads(thread_id text, payload_json text)")
+            for key, workflow, step in [("a", "review", "review-opus"), ("b", "vouch", "retry-opus"), ("c", "other", "review-opus")]:
+                db.execute("insert into orchestration_v2_projection_threads values (?,?)",
+                           ("workflow:" + key, json.dumps({"workflowRun": {"workflow": workflow, "step": step}})))
+            db.commit()
+            db.close()
+            cli = home / "claude"
+            cli.write_text('#!/bin/sh\nprintf "%s\\n" "$CLAUDE_CODE_PROMPT_CACHE_TTL" "$@"\n')
+            cli.chmod(0o755)
+            def launch(thread):
+                env = dict(HOME=tmp, PATH=tmp + os.pathsep + os.environ["PATH"], T3CODE_THREAD_ID=thread, CLAUDE_CODE_PROMPT_CACHE_TTL="1h")
+                return subprocess.check_output([REPO / "dot_local/bin/executable_review-cache-launch", "a b"], env=env, text=True)
+            for thread in ("workflow:a", "workflow:b"):
+                self.assertEqual(launch(thread), "5m\na b\n")
+            for thread in ("workflow:c", "workflow:dead", "lead"):
+                self.assertEqual(launch(thread), "1h\na b\n")
+            off = home / ".config/agent-harness/disable-review-cache"
+            off.parent.mkdir(parents=True)
+            off.touch()
+            self.assertEqual(launch("workflow:a"), "1h\na b\n")
 
     def test_the_mac_still_gets_workshop(self):
         script, _ = self.render("darwin")

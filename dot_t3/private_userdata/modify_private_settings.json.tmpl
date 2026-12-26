@@ -445,6 +445,11 @@ out=$(printf %s "$input" | MGMT_KEY=$MGMT_KEY jq --argjson want "$WANT" --argjso
     def setEnvVars: reduce ($envvars | keys[]) as $id (.; if (.providerInstances[$id]? | type) == "object" then
         .providerInstances[$id] |= reduce $envvars[$id][] as $e (.; .environment = upsertEnv($e)) else . end);
     setCompact | setIdle | setEnvVars
+{{- if and (eq .chezmoi.os "linux") (not (includeTemplate "container" . | fromJson).enabled) }}
+  | if .providerInstances.claudeAgent and ((.providerInstances.claudeAgent.config.binaryPath // "") == "")
+    then .providerInstances.claudeAgent.config.binaryPath = {{ printf "%s/.local/bin/review-cache-launch" $home | toJson }}
+    else . end
+{{- end }}
   | .worktreesDirectory = $worktrees
   | .workflowsEnabled = true
   | del(.backgroundCompactionEnabled)

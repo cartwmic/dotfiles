@@ -1,0 +1,19 @@
+#!/bin/sh
+thread=${T3CODE_THREAD_ID-}
+case "$thread" in
+  workflow:*[!0-9a-f]* | workflow:) ;;
+  workflow:*)
+    if [ ! -e "$HOME/.config/agent-harness/disable-review-cache" ]; then
+      db=${T3CODE_HOME:-"$HOME/.t3"}/userdata/statev2.sqlite
+      review=$(sqlite3 -init /dev/null -readonly -batch "$db" "
+        SELECT 1 FROM orchestration_v2_projection_threads
+        WHERE thread_id = '$thread'
+          AND json_extract(payload_json, '$.workflowRun.workflow') IN ('review','vouch')
+          AND (json_extract(payload_json, '$.workflowRun.step') GLOB 'review-*'
+            OR json_extract(payload_json, '$.workflowRun.step') GLOB 'retry-*')" 2>/dev/null)
+      if [ "$review" = 1 ]; then
+        export CLAUDE_CODE_PROMPT_CACHE_TTL=5m
+      fi
+    fi ;;
+esac
+exec claude "$@"
