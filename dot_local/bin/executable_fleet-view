@@ -3,7 +3,7 @@
 
 The default prints numbered decisions, live work, finishes, waits, notes and recent chat.
 Use --since ISO_TIME for the last full update, with at least six hours of chat.
-Without it, include at least three days in Main and keep an earlier saved start.
+Without it, reuse the saved start or cover three days of results with six hours of chat.
 Outside a chat the default covers the last day.
 --item N reads the numbered decision saved for this thread and its reply command.
 --gate-measures and --allowances report on gates and usage separately.
@@ -82,7 +82,7 @@ def flat(text):
 
 
 def one_line(text, limit):
-    """For error text only: the text on one line, cut to `limit` characters."""
+    """One line cut to `limit` characters."""
     line = flat(text)
     return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
 
@@ -358,13 +358,15 @@ def pr_item(pr):
     return "%s (%s)" % (flat(pr_field(pr.get("body"), "New for you") or pr["title"]), pr_link(pr))
 
 
-def sort_threads(db):
+def sort_threads(db, compact=False):
     out = {"working": [], "held": [], "idle": [], "closed": []}
     for thread in db["threads"] + db["closed_leads"]:
         item = link(thread["title"], thread["link"])
         message = db["last_messages"].get(thread["threadId"], "").strip()
         key, detail = "working", flat(message)
         if thread.get("settledAt"):
+            if compact:
+                detail = one_line(detail, 160)
             key, detail = "closed", clock(fs.parse_time(thread["settledAt"])) + " " + detail
         elif fs.is_idle_thread(thread):
             key = "held" if re.search(r"^Idle:[ \t]*\S", message, re.M) else "idle"
@@ -391,7 +393,7 @@ def answered_item(decision):
     return "%s: %s" % (key, decision["choice"] or decision["outcome"] or decision["status"])
 
 
-def gather_view(data, now):
+def gather_view(data, now, compact=False):
     """Sort every record that was read into the view. Each thing is in one place, so the numbers add up."""
     db, entries = data["db"], data["entries"] or []
     folds = {fold_key(card): e.get("key") for e in entries if e.get("kind") == "gate" for card in e.get("folded_cards") or [] if fold_key(card)}
@@ -399,7 +401,10 @@ def gather_view(data, now):
     rows = summary_entries(entries, folds, paused, data["paused_since"])
     gate_runs = {e.get("runId") for e in entries}
     jobs = [run for run in db["active_runs"] if run["status"] != "paused" and run["workflow"] != "decision" and run["runId"] not in gate_runs]
-    threads = sort_threads(db)
+    threads = sort_threads(db, compact)
+    merged = {(pr["repository"]["nameWithOwner"], pr["number"]) for pr in data["merged"] if (at := fs.parse_time(pr.get("closedAt"))) and at <= now}
+    failures = [flat("%s %s" % (r["endedAt"] or "", run_name(r))) for r in db.get("failed_runs", [])
+                if r["workflow"] != "review" or (r["repo"], r["prs"][0]) not in merged]
     lost = [undelivered_row(d) for d in db["decisions_ended"] if d["outcome"] == "off-undelivered"]
     chat = [d for d in db["decisions_ended"] if d["outcome"] == "off"]
     answered = [d for d in db["decisions_ended"] if d["outcome"] not in ("off", "off-undelivered")]
@@ -408,7 +413,7 @@ def gather_view(data, now):
         "Working": threads["working"],
         "Active jobs": [run_name(run) for run in jobs],
         "Helper failures": [flat(f) for f in db.get("failures", [])],
-        "Failed or incomplete jobs": [flat("%s %s" % (r["endedAt"] or "", run_name(r))) for r in db.get("failed_runs", [])],
+        "Failed or incomplete jobs": failures,
         "Closed threads": threads["closed"],
         "Waiting on purpose": threads["held"],
         "Idle or interrupted": threads["idle"],
@@ -462,14 +467,15 @@ def clock(when):
     return when.astimezone().strftime("%-d %B %H:%M")
 
 
-def merged_lines(merged, since, now):
+def merged_lines(merged, since, now, compact=False):
     """What each pull request merged since then says is new for the owner, newest first; its title when it says nothing."""
     out = []
     for pr in sorted(merged, key=lambda p: p.get("closedAt") or "", reverse=True):
         closed, said = fs.parse_time(pr.get("closedAt")), pr_field(pr["body"], "New for you")
         if pr["title"].startswith("Land #") or closed is None or not since <= closed <= now or said.lower().rstrip(".") in ("nothing new", "nothing yet"):
             continue
-        out.append("- %s (%s)" % (flat(said) or "Does not say what is new: " + flat(pr["title"]), pr_link(pr)))
+        summary = flat(said) or "Does not say what is new: " + flat(pr["title"])
+        out.append("- %s (%s)" % (one_line(summary, 160) if compact else summary, pr_link(pr)))
     return out
 
 
@@ -863,34 +869,39 @@ def check_in(now, row, start):
     since = fs.parse_time(start)
     if start is not None and (since is None or since > now):
         raise Failure("--since needs a past ISO date or timestamp")
-    since = min(since, now - fs.CATCH_UP_STRETCH) if since else None
     talk, talk_error = {"since": None, "said": []}, None
-    if thread not in ("cli", fs.coordinator_thread_id(state_dir())[0]):
-        if since is None:
-            try:
-                earlier = fs.parse_time(load_shot().get("since"))
-            except Failure:
-                earlier = None
-            since = min(earlier, now - timedelta(days=3)) if earlier else None
+    main = thread not in ("cli", fs.coordinator_thread_id(state_dir())[0])
+    if main and since is None:
+        try:
+            since = fs.parse_time(load_shot().get("since"))
+        except Failure:
+            pass
+    compact = main and since is None
+    saved = fs.utc_stamp(since) if since else None
+    if main:
         try:
             talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now, since=since)
         except Exception as error:
             talk_error = "statev2.sqlite: %s" % one_line(error, 200)
-    since = talk["since"] or since or (now - timedelta(days=3) if talk_error else last_day(now)[0])
+    since = now - timedelta(days=3) if compact else talk["since"] or since or last_day(now)[0]
     data = gather(now, since)
     errors = data["errors"]
     if talk_error:
         errors["talk"] = talk_error
-    view = gather_view(data, now)
+    view = gather_view(data, now, compact)
     needs, groups = view["needs"], view["groups"]
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
-    merged = merged_lines(data["merged"], since, now)
+    merged = merged_lines(data["merged"], since, now, compact)
     lines = check_in_lines(needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now)
     if start is None:
         lines.insert(1, "No start time supplied. Showing work since %s. If the last full update was earlier, rerun with --since." % fs.utc_stamp(since))
+    if compact:
+        lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
     opened = [("- Draft: " if pr["isDraft"] else "- Open: ") + pr_item(pr) for pr in data["opened"]]
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     for title, items in groups.items():
+        if compact and title in ("Helper failures", "Failed or incomplete jobs"):
+            items = [one_line(value, 180) for value in items]
         if items:
             lines += ["", "# " + title] + ["- " + value for value in items]
     if data["held"]:
@@ -898,7 +909,7 @@ def check_in(now, row, start):
     if errors:
         lines += ["", "Could not be read: %s." % ", ".join(title for key, title in UNREAD.items() if key in errors)]
     lines += ["", "End of the material."]
-    save_shot({"utc": fs.utc_stamp(now), "since": fs.utc_stamp(since), "id": row["id"], "needs": needs})
+    save_shot({"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs})
     print_lines(lines)
     row.update(outcome="partial" if errors else "ok", needs=None if count == "not known" else len(needs),
                needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),

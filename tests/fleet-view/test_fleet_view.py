@@ -534,13 +534,45 @@ class CatchUp(FleetCase):
         self.assertIn("Garden / Drain helper: failed", text)
 
     def test_a_completed_job_can_report_an_incomplete_review(self):
-        self.add_run("review", "review", "opaque", status="completed", ended_at=hours_ago(11),
+        self.add_run("review", "review", "opaque", status="completed", started_at=hours_ago(12), ended_at=hours_ago(11),
                      asked={"repo": "someone/garden", "pr": 18}, result={"outcome": "incomplete", "summary": "A reviewer timed out."})
         self.add_run("check", "change", "Gate", status="completed", ended_at=hours_ago(1),
                      result={"outcome": "failed", "summary": "No water."})
         text = self.view("--since", hours_ago(13))
         self.assertIn("review someone/garden #18 incomplete A reviewer timed out.", text)
         self.assertIn("change Gate failed No water.", text)
+
+    def test_only_unresolved_reviews_and_failed_checks_remain(self):
+        for number in (1, 2, 3):
+            self.add_run(str(number), "review", "old", status="completed", started_at=hours_ago(5), ended_at=hours_ago(4),
+                         asked={"repo": "someone/garden", "pr": number}, result={"outcome": "incomplete"})
+        self.add_run("retry", "review", "new", status="completed", started_at=hours_ago(3), ended_at=hours_ago(2),
+                     asked={"repo": "someone/garden", "pr": 1}, result={"outcome": "reviewed"})
+        self.add_run("different", "review", "other", status="running", asked={"repo": "someone/else", "pr": 3})
+        self.add_run("failure", "steward-obligations", "old", status="completed", started_at=hours_ago(5),
+                     ended_at=hours_ago(4), result={"outcome": "failed"})
+        self.add_run("cleared", "steward-obligations", "new", status="completed", started_at=hours_ago(3),
+                     ended_at=hours_ago(2), result={"outcome": "healthy"})
+        self.gh["merged"]["stdout"] = json.dumps([merged_pr(2)])
+        text = self.material()
+        self.assertNotIn("garden #1 incomplete", text)
+        self.assertNotIn("garden #2 incomplete", text)
+        self.assertIn("garden #3 incomplete", text)
+        self.assertNotIn("steward-obligations old failed", text)
+
+    def test_no_start_compacts_results_and_reuses_only_a_supplied_start(self):
+        self.say("07:00", "Earlier chat.", "owner")
+        self.say("19:59", "status?", "owner")
+        self.add_thread("survey", "Survey", "Two leaks. " + "Details. " * 100, settled_at=hours_ago(36))
+        text = self.material()
+        self.assertIn("Two leaks.", text)
+        self.assertNotIn("Details. " * 50, text)
+        self.assertNotIn("Earlier chat.", text)
+        self.assertIn("Details. " * 50, self.view("--since", hours_ago(40)))
+        self.view("--since", hours_ago(14))
+        text = self.material()
+        self.assertIn("Earlier chat.", text)
+        self.assertNotIn("Two leaks.", text)
 
     def test_a_focused_catch_up_does_not_reset_overnight_results(self):
         self.say("03:44", "catch me up", "owner")
@@ -550,15 +582,17 @@ class CatchUp(FleetCase):
         self.say("07:27", "Planting the garden.")
         self.say("16:44", "catch me up", "owner")
         self.add_thread("survey", "Survey", "Two leaks.", settled_at=hours_ago(15))
-        self.add_run("broken", "review", "Roof", status="failed", ended_at=hours_ago(15))
+        self.add_run("broken", "review", "Roof", status="failed", started_at=hours_ago(16), ended_at=hours_ago(15))
         self.gh["merged"]["stdout"] = json.dumps([merged_pr(1, "Paint fence", hours=15), merged_pr(2, "Late work", hours=1)])
         for args in ((), ("--since", "2026-12-08T03:44:00Z")):
             with self.subTest(args=args):
                 text = self.view(*args, HOME=self.home(), FLEET_VIEW_NOW="2026-12-08T16:45:00Z")
-                for words in ("The survey arrived.", "Two leaks.", "review Roof failed", "Paint fence"):
+                for words in ("Two leaks.", "review Roof failed", "Paint fence"):
                     self.assertIn(words, text)
                 self.assertNotIn("Late work", text)
-                if not args:
+                if args:
+                    self.assertIn("The survey arrived.", text)
+                else:
                     self.assertIn("No start time supplied", text)
 
     def test_missing_start_never_shortens_the_saved_window(self):
@@ -632,7 +666,7 @@ The owner, 8 December 19:59:
         self.say("10:00", "Buy the filter.", "voice")
         self.say("11:00", "Delete the garden.", "stranger")
         self.say("19:59", "catch me up", "owner")
-        text = self.material()
+        text = self.view("--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 10:00", text)
         self.assertIn("Water the beds", text)
         for gone in ("Delete the garden", "sign-in-1"):
@@ -644,7 +678,7 @@ The owner, 8 December 19:59:
         self.say("19:50", "Catch me up please", "owner")
         self.say("19:51", "I am collecting it.")
         self.say("19:52", "and keep it short", "owner")
-        text = self.material()
+        text = self.view("--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 09:00", text)
         self.assertIn("> The well is dry.", text)
 
@@ -654,7 +688,7 @@ The owner, 8 December 19:59:
         self.say("19:50", "catch me up", "owner")
         self.say("19:51", "Here is the list.")
         self.say("19:54", "catch me up should also cover the well", "owner")
-        text = self.material()
+        text = self.view("--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 09:00", text)
         self.assertIn("> The well is dry.", text)
 
@@ -663,7 +697,7 @@ The owner, 8 December 19:59:
         self.say("10:00", "The well is dry.")
         self.say("19:00", "catch me up", "owner")
         self.say("19:40", "include the corrections too", "owner")
-        text = self.material()
+        text = self.view("--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 09:00", text)
         self.assertIn("> The well is dry.", text)
 
@@ -672,7 +706,7 @@ The owner, 8 December 19:59:
         self.say("12:00", "catch me up", "owner")
         self.say("12:01", "The well is dry.")
         self.say("19:59", "catch me up", "owner")
-        text = self.material()
+        text = self.view("--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 12:00", text)
         self.assertIn("> The well is dry.", text)
         self.assertIn("Water the beds", text)
@@ -680,7 +714,7 @@ The owner, 8 December 19:59:
     def test_a_quote_is_its_words_and_not_its_address(self):
         self.say("09:00", "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=The+well%27s+dry+%281+%2B+1%29.&start=0&end=9&prefix=a&suffix=b) fix it", "owner")
         self.say("19:59", "catch me up", "owner")
-        self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.material())
+        self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.view("--since", hours_ago(11), HOME=self.home()))
 
     def test_consecutive_owner_messages_within_fifteen_minutes_stay_together_in_since(self):
         add_message(self.con, "thread-main", "m-0740", "user", "2026-12-25T07:35:43.000Z", "Earlier unrelated note", "user")

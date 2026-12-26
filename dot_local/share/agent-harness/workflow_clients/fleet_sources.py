@@ -524,14 +524,14 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
         for parent, tid, title in helpers:
             if tid not in recorded and parent in parents and (status := _latest_run_status(con, tid)) in ("failed", "interrupted", "cancelled"):
                 failures.append("%s / %s: %s %s" % (parents[parent], title or tid, status, _last_message_text(con, tid)))
-        active_runs, failed_runs = [], []
+        active_runs, failed_runs, later = [], [], set()
         for rid, wf, title, status, detail, started, raw, result, ended in con.execute(
             """
             SELECT run_id, workflow, title, status, detail, started_at, input_json, result_json, ended_at
             FROM workflow_runs
             WHERE (ended_at IS NULL AND status IN ('running', 'waiting', 'paused', 'failed', 'interrupted'))
                OR (julianday(ended_at) >= julianday(?) AND
-                   (status IN ('failed', 'interrupted') OR
+                   (workflow IN ('review', 'steward-obligations') OR status IN ('failed', 'interrupted') OR
                     CASE WHEN json_valid(result_json) THEN json_extract(result_json, '$.outcome') END
                     IN ('incomplete', 'failed', 'interrupted', 'crashed')))
             ORDER BY started_at DESC
@@ -539,10 +539,24 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
         ):
             if ended and not in_window(parse_time(ended), closed_since, until):
                 continue
+            if until and (at := parse_time(started)) and at >= until:
+                continue
             request, response = json_object(raw), json_object(result)
-            failed = ended or status in ("failed", "interrupted")
-            if failed and status == "completed":
-                status = response["outcome"]
+            if wf == "review" and request.get("repo") and request.get("pr"):
+                key = (request["repo"], request["pr"])
+                if key in later and ended:
+                    continue
+                later.add(key)
+            if wf == "steward-obligations":
+                if wf in later and ended:
+                    continue
+                if response.get("outcome") == "healthy":
+                    later.add(wf)
+            if status == "completed":
+                status = response.get("outcome")
+            failed = status in ("failed", "interrupted", "incomplete", "crashed")
+            if ended and not failed:
+                continue
             run = {"runId": rid, "workflow": wf, "title": title or rid, "status": status,
                    "detail": response.get("summary") or detail, "startedAt": started, "endedAt": ended,
                    "repo": request.get("repo"), "prs": request.get("prs") or [request.get("pr")]}
@@ -609,12 +623,10 @@ def _message_text(payload):
 
 
 def read_talk(db_path, thread_id, now, *, since=None, connect=connect_ro):
-    """Keep at least six hours and the owner’s whole burst across the start.
-    Without a supplied start, keep three days or more if the owner was away.
-    """
-    start = min(since, now - CATCH_UP_STRETCH) if since else now - timedelta(days=3)
+    """Keep six hours or more, including the owner’s whole burst across the start."""
+    start = min(since or now, now - CATCH_UP_STRETCH)
     prefix = owner_message_prefix()
-    said, last_owner, previous = [], None, None
+    said, last_owner = [], None
     con = connect(db_path)
     try:
         for message_id, role, created_at, raw in con.execute(
@@ -625,12 +637,12 @@ def read_talk(db_path, thread_id, now, *, since=None, connect=connect_ro):
             at = parse_time(created_at)
             if at is None or at > now:
                 continue
-            if at < start and (since or previous) and (not last_owner or last_owner - at > SAME_MOMENT):
+            if at < start and (not last_owner or last_owner - at > SAME_MOMENT):
                 break
             payload = json_object(raw)
             owner = _is_owner(message_id, role, payload, prefix)
             if owner:
-                previous, last_owner = last_owner, at
+                last_owner = at
                 start = min(start, at)
             if owner or role == "assistant":
                 if text := _message_text(payload):
