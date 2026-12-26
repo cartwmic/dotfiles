@@ -31,6 +31,7 @@ echo run >> "$FAKE_DIR/calls"
 trap 'echo term > "$FAKE_DIR/term"; exit 143' TERM
 : > "$FAKE_DIR/started"
 if [ -n "$FAKE_HOLD" ]; then
+  # real-clock: the test holds this process until cancellation or release through a file
   until [ -e "$FAKE_DIR/release" ]; do sleep 0.05; done
 fi
 while [ "$1" != "--" ]; do shift; done

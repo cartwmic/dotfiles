@@ -152,6 +152,7 @@ function heldCommand(name, after) {
   const released = path.join(tmpRoot, name + '-released');
   execFileSync('mkfifo', [up]);
   return {
+    // real-clock: a separate command waits for the test process to publish the release file
     bin: fakeBin(name, `[ -e '${released}' ] || echo up > '${up}'\nuntil [ -e '${released}' ]; do sleep 0.05; done\n${after}`),
     running: () => fs.promises.readFile(up),
     release: () => fs.writeFileSync(released, 'go\n'),
