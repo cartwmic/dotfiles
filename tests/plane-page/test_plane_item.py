@@ -764,20 +764,22 @@ class PlaneItemTests(unittest.TestCase):
             return json.loads(result.stdout)[0]["request"]
 
         self.assertFalse(request())
-        added = self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "Fix this too",
+        added = self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "Show reports marked not Michael's words",
                                 "--finished-when", "The fix is live", **self.reader())
         self.assertEqual(added.returncode, 0, added.stderr)
         self.assertTrue(request())
 
     def test_handoffs_read_only_changed_open_items(self):
         self.state["states"] = [*STATES, {"id": "s-back", "name": "Backlog", "group": "backlog"}]
-        self.state["items"] = items(7)
+        self.state["items"] = items(9)
         for n, row in enumerate(self.state["items"]):
             row.update(updated_at="2026-01-01", description_html="<p>Said: t3:thread/request</p>")
         self.state["items"][0]["state"] = "s-done"
         self.state["items"][1].update(state="s-back", description_html="<p>Said: off-t3: meeting</p>")
         self.state["items"][5]["description_html"] = "<p>Not Michael’s words</p><p>Said: off-t3: review</p>"
         self.state["items"][6]["description_html"] = "<p>Said: off-t3: GitHub run 123</p>"
+        self.state["items"][7]["description_html"] = "<p>Said: off-t3: review of example #123</p>"
+        self.state["items"][8]["description_html"] = "<p>Said: off-t3: observation; not Michael's words</p>"
         self.state["items"][3]["state"] = "s-prog"
         self.state["items"][2]["description_html"] = "<p>Said: t3:thread/message:provider:reply</p>"
         self.state["items"][3]["description_html"] = "<p>Michael, 1 January: &quot;please compare&quot;</p>"
@@ -789,7 +791,7 @@ class PlaneItemTests(unittest.TestCase):
             return {row["key"]: row for row in json.loads(r.stdout)}
 
         first = scan({})
-        self.assertEqual([r["request"] for r in first.values()], [True, False, True, True, False, False])
+        self.assertEqual([r["request"] for r in first.values()], [True, False, True, True, False, False, False, False])
         self.assertEqual(first["WORK-5"]["handoff"], "Given to: first")
         self.state["requests"].clear()
         self.state["items"][4]["updated_at"] = "2026-01-02"

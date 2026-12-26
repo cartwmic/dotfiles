@@ -697,7 +697,7 @@ def handoff_fields(texts):
     for text in texts:
         disclaimed = False
         for line in text.splitlines():
-            if re.search(r"not Michael['’]s words", line, re.I):
+            if re.match(r"\s*not Michael['’]s words(?:[.:]|$)", line, re.I):
                 disclaimed = True
             if not card and line.startswith("Waits for Michael:"):
                 ref = re.search(r"\(card ([a-f0-9]{8,32})\)", line)
@@ -712,9 +712,9 @@ def handoff_fields(texts):
                 if links:
                     words |= any(not message.startswith("message:provider:") for _, message in links)
                 elif outside := OFF_T3.match(source):
-                    # Any place is valid. Exclude explicitly disowned quotes and CI run citations.
-                    run = re.match(r"(?:GitHub run \d+|https://github\.com/[^/]+/[^/]+/actions/runs/\d+)", outside[1], re.I)
-                    if not run and not disclaimed:
+                    # Bare review and build citations describe agent follow-ups.
+                    citation = re.match(r"(?:review of [\w./-]+ #\d+$|GitHub run \d+|https://github\.com/[^/]+/[^/]+/actions/runs/\d+)", outside[1], re.I)
+                    if not disclaimed and not citation and not re.search(r"not Michael['’]s words", source, re.I):
                         words = True
                 elif not source.startswith("Card "):
                     words = True
