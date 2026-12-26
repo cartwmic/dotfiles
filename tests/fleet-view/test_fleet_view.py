@@ -746,6 +746,29 @@ class CatchUp(FleetCase):
         self.assertNotIn("Private notes.", text)
         self.assertNotIn("Digging.", text)
 
+    def test_broken_runs_show_their_state_even_with_an_older_wait_reason(self):
+        self.say("19:59", "status?", "owner")
+        self.add_thread("a", "Roof", "Idle: until morning", run_status="failed")
+        self.add_thread("b", "Fence", "Still painting.", run_status="interrupted")
+        text = self.view("--status", HOME=self.home())
+        self.assertIn("failed", text)
+        self.assertIn("interrupted", text)
+
+    def test_status_starts_at_the_previous_answered_check_in(self):
+        self.say("07:00", "catch me up", "owner")
+        self.say("07:01", "The pond is full.")
+        self.say("18:00", "so whats currently in flight?", "owner")
+        self.view("--status", HOME=self.home(), FLEET_VIEW_NOW=hours_ago(2))
+        self.say("18:01", "The fence is painted.")
+        self.say("19:59", "what’s moving?", "owner")
+        self.gh["merged"]["stdout"] = json.dumps([merged_pr(1, "Paint fence", hours=3), merged_pr(2, "Fix roof", hours=1)])
+        self.add_thread("a", "Old survey", "Old result.", settled_at=hours_ago(3))
+        text = self.view("--status", HOME=self.home())
+        self.assertIn("Fix roof", text)
+        self.assertIn("The fence is painted.", text)
+        for old in ("Paint fence", "Old result.", "The pond is full."):
+            self.assertNotIn(old, text)
+
     def test_status_preserves_the_last_numbered_inbox(self):
         self.oi["json"]["stdout"] = json.dumps([card_entry("first", "key: Bring the key?")])
         self.view()

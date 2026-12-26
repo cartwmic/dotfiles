@@ -540,7 +540,9 @@ def sort_threads(db):
             key, detail = "closed", clock(fs.parse_time(thread["settledAt"])) + " " + detail
         elif fs.is_idle_thread(thread):
             reasons = re.findall(r"^Idle:[ \t]*(.+)$", message, re.M)
-            key, detail = ("held", reasons[-1]) if reasons else ("idle", flat(thread["status"] + " " + detail))
+            key, detail = ("held", reasons[-1]) if reasons else ("idle", detail)
+        if thread["status"] in ("failed", "interrupted", "cancelled"):
+            key, detail = "idle", flat(thread["status"] + " " + detail)
         out[key].append(item + (": " + detail if detail else ""))
     return out
 
@@ -825,10 +827,8 @@ def catch_up_lines(needs, needs_count, talk, merged, now):
 
 
 def state_dir():
-    given = os.environ.get("FLEET_VIEW_STATE")
-    if given:
-        return Path(given)
-    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "agent-ops"
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return Path(os.environ.get("FLEET_VIEW_STATE") or root / "agent-ops")
 
 
 def last_day(now):
@@ -910,8 +910,7 @@ def leads_outside_hq(threads):
 
 
 def gather(now, merged_since=None):
-    """Read every source of a check-in. The slow ones run side by side. What failed is in `errors`, by its key in UNREAD.
-    `merged_since` asks for merged pull requests from before the last day too."""
+    """Read sources together, including merges and closures since the previous update."""
     errors = {}
     cutoff, until = last_day(now)
     since = min(cutoff, merged_since or cutoff).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1095,9 +1094,13 @@ def gate_fields(read, top_dups):
     }
 
 
+def log_path():
+    return Path(os.environ.get("FLEET_VIEW_LOG") or state_dir() / "fleet.jsonl")
+
+
 def log_row(row):
     try:
-        path = Path(os.environ.get("FLEET_VIEW_LOG") or state_dir() / "fleet.jsonl")
+        path = log_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, sort_keys=True) + "\n")
@@ -1232,8 +1235,11 @@ def catch_up(now, row):
     thread, talk, talk_error = row["thread"], {"since": None, "said": []}, None
     if thread == "cli":
         raise Failure("--%s reads the chat that asked: run it there (T3CODE_THREAD_ID names no thread)" % row["action"])
+    last = {}
+    if row["action"] == "status":
+        last, talk_error = last_log_entry(log_path(), ("status", "catch-up"), thread)
     try:
-        talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now)
+        talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now, previous=fs.parse_time(last.get("utc")))
     except Exception as error:  # a missing file, a locked or changed database: all mean the same to the reader
         talk_error = "statev2.sqlite: %s" % one_line(error, 200)
     cutoff = last_day(now)[0]
@@ -1242,7 +1248,6 @@ def catch_up(now, row):
         data["errors"]["talk"] = talk_error
     merged = merged_lines(data["merged"], talk["since"] or cutoff)
     merged_text = ["Not known."] if "merged" in data["errors"] else merged or ["Nothing."]
-    # What --more says afterwards is about the last day, like after every check-in.
     view = gather_view(dict(data, merged=[pr for pr in data["merged"] if (fs.parse_time(pr.get("closedAt")) or cutoff) >= cutoff]), now)
     needs = number_needs(view["needs"], len(view["needs"]))
     lines = catch_up_lines(needs, number_text(view, "needs", len(needs)), talk, merged_text, now)
@@ -1302,24 +1307,21 @@ def item(now, row, n):
     return 0
 
 
-def read_last_allowances(path):
-    """(row, error): the newest non-test `action == "allowances"` row from workflows.jsonl, streamed line by line."""
-    last = None
+def last_log_entry(path, actions, thread=None):
+    last = {}
     try:
-        with open(path, encoding="utf-8") as handle:
+        with path.open(encoding="utf-8") as handle:
             for line in handle:
-                if '"allowances"' not in line:
+                if not any(action in line for action in actions):
                     continue
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(entry, dict) and entry.get("action") == "allowances" and not entry.get("test"):
-                    last = entry
+                entry = fs.json_object(line)
+                if entry.get("action") in actions and not entry.get("test"):
+                    if thread is None or (entry.get("thread") == thread and entry.get("outcome") == "ok"):
+                        last = entry
     except FileNotFoundError:
-        return None, None
-    except OSError as error:
-        return None, "workflows.jsonl: %s" % one_line(str(error), 200)
+        pass
+    except (OSError, UnicodeError) as error:
+        return {}, "%s: %s" % (path.name, one_line(error, 200))
     return last, None
 
 
@@ -1378,10 +1380,10 @@ def allowances_lines(entry, now):
 
 
 def allowances_view(now, row):
-    entry, error = read_last_allowances(state_dir() / "workflows.jsonl")
+    entry, error = last_log_entry(state_dir() / "workflows.jsonl", ("allowances",))
     if error:
         raise Failure(error)
-    if entry is None:
+    if not entry:
         raise Failure("no allowance reading in workflows.jsonl yet")
     print_lines(allowances_lines(entry, now))
     items = entry.get("allowances") if isinstance(entry.get("allowances"), list) else []
@@ -1444,6 +1446,7 @@ def main(argv=None):
         now = fs.parse_time(fixed) if fixed else datetime.now(timezone.utc)
         if now is None:
             raise Failure("invalid FLEET_VIEW_NOW")
+        row["utc"] = fs.utc_stamp(now)
         if args.item is not None:
             return finish(item(now, row, args.item))
         if args.more is not None:

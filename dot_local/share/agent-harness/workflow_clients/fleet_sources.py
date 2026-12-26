@@ -598,14 +598,12 @@ def _previous_catch_up(con, thread_id, before_at, prefix):
         (thread_id,),
     ):
         at, payload = parse_time(created_at), json_object(raw)
-        if at is None or at >= before_at:
-            continue
-        if _is_owner(message_id, "user", payload, prefix) and _is_catch_up(payload):
+        if at and at < before_at and _is_owner(message_id, "user", payload, prefix) and _is_catch_up(payload):
             return at
     return None
 
 
-def read_talk(db_path, thread_id, now, *, connect=connect_ro):
+def read_talk(db_path, thread_id, now, *, previous=None, connect=connect_ro):
     """What was said in a chat since the earlier of six hours ago or the previous catch-up (or the owner's previous burst when there was no earlier catch-up).
 
     {since: the start time, None when there was no earlier owner message, said: [{at, owner, text}], oldest first}. `said` starts at `since` and
@@ -633,19 +631,18 @@ def read_talk(db_path, thread_id, now, *, connect=connect_ro):
             owner = _is_owner(message_id, role, payload, prefix)
             if not owner and role != "assistant":
                 continue
+            if previous and owners and role == "assistant" and previous <= at < owners[0][0]:
+                target, has_prev_cu = previous, True
             message = {"at": at, "owner": owner, "text": _message_text(payload)}
             if target is not None:
                 if not has_prev_cu and prev_owner is not None and prev_owner - at <= SAME_MOMENT:
-                    said.append(message)
                     if owner:
-                        prev_owner = at
-                        target = min(target, at)
-                    continue
-                if at < target:
+                        prev_owner, target = at, min(target, at)
+                elif at < target:
                     break
-                said.append(message)
-                continue
             said.append(message)
+            if target is not None:
+                continue
             if owner:
                 owners.append((at, _is_catch_up(payload)))
                 if answered and owners[0][0] - at > SAME_MOMENT:
