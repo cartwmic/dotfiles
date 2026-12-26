@@ -12,7 +12,7 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
-from blood import expected_source_hashes
+from blood import expected_source_hashes, sha256_file
 
 
 def check_release_text(archives: list[Path]) -> None:
@@ -72,27 +72,78 @@ check().catch(error => { console.error(error.message); process.exitCode = 1; });
                    cwd=REPO, check=True)
 
 
+def verify_downloads(root, build, head, stamps, downloads):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root, text=True)
+
+    pins = "scripts/ci-tool-pins.txt"
+    expected = "dot_local/share/blood/expected.txt"
+    if git("merge-base", build, head).strip() != build:
+        raise SystemExit("Use a release built from an ancestor of the reviewed commit")
+    changes = git("diff", "--raw", "--no-renames", build, head).splitlines()
+    for change in changes:
+        meta, path = change.split("\t", 1)
+        if path not in (pins, expected) or not meta.startswith(":100644 100644 "):
+            raise SystemExit(f"Rebuild after changing {path}")
+    if git("show", f"{head}:{expected}") != "".join(f"{stamp} {name}\n" for name, stamp in stamps.items()):
+        raise SystemExit("Regenerate expected.txt with python3 scripts/blood.py stamps")
+
+    tag = "blood-bins-" + build[:12]
+    selected = {parts[0] for line in git("show", f"{head}:{pins}").splitlines()
+                if len(parts := line.split()) >= 2 and parts[1] == tag and parts[0] in stamps}
+    if not selected:
+        raise SystemExit("No reviewed download rows for this build")
+
+    def split_rows(commit):
+        other, programs = [], []
+        for line in git("show", f"{commit}:{pins}").splitlines(keepends=True):
+            parts = line.split()
+            (programs if parts and parts[0] in selected else other).append(line)
+        return other, programs
+
+    other, rows = split_rows(head)
+    if other != split_rows(build)[0]:
+        raise SystemExit("Rebuild after changing unrelated pins")
+    downloads = [entry for entry in downloads if entry[0] in selected]
+    required = []
+    for name, platform, file in downloads:
+        member = "libexec/repo-facts" if name == "repo-facts" else name
+        archive = f"{name}-{stamps[name][:12]}-{platform}.tar.gz"
+        required.append(f"{name} {tag} {platform} cartwmic/dotfiles {archive} {sha256_file(file)} {member}\n")
+    if sorted(rows) != sorted(required):
+        raise SystemExit("Use the exact download rows from the reviewed release artifacts")
+    return downloads
+
+
 def publish_release(root: Path, run: str, pr: str) -> int:
-    """Publish only the checked files from the tag build of this checkout."""
+    """Publish only the checked files from the tag build verified against this reviewed checkout."""
     if not run.isdecimal():
         raise SystemExit("Expected the Blood Release workflow run number")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
-    tag = "blood-bins-" + head[:12]
+    subprocess.run(["git", "diff", "--exit-code", "--quiet", head], cwd=root, check=True)
     gh = ["gh", "--repo", "cartwmic/dotfiles"]
     info = json.loads(subprocess.check_output(gh + ["run", "view", run, "--json",
                       "headSha,headBranch,conclusion,workflowName,event"]))
-    if info != dict(headSha=head, headBranch=tag, conclusion="success", workflowName="Blood Release", event="push"):
-        raise SystemExit("Expected a successful Blood Release tag build for HEAD")
+    build = info["headSha"]
+    if not re.fullmatch("[0-9a-f]{40}", build):
+        raise SystemExit("Invalid build commit")
+    tag = "blood-bins-" + build[:12]
+    if info != dict(headSha=build, headBranch=tag, conclusion="success", workflowName="Blood Release", event="push"):
+        raise SystemExit("Expected a successful Blood Release tag build")
     with tempfile.TemporaryDirectory(prefix="blood-publish-") as tmp:
         subprocess.run(gh + ["run", "download", run, "--dir", tmp], check=True)
-        archives = []
+        downloads = []
+        stamps = expected_source_hashes(root)
         for plat in ("linux-amd64", "linux-arm64", "darwin-arm64"):
             folder = Path(tmp) / f"blood-bins-{plat}"
-            for name, stamp in expected_source_hashes(root).items():
+            for name, stamp in stamps.items():
                 file = folder / f"{name}-{stamp[:12]}-{plat}.tar.gz"
                 if not file.is_file() or file.is_symlink():
                     raise SystemExit(f"Missing release archive: {file.name}")
-                archives.append(file)
+                downloads.append((name, plat, file))
+        if build != head:
+            downloads = verify_downloads(root, build, head, stamps, downloads)
+        archives = [file for _, _, file in downloads]
         check_release_text(archives)
         require_reviewed_build(pr, head)
         subprocess.run(gh + ["release", "create", tag, "--verify-tag", "--title", tag,
