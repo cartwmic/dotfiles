@@ -621,6 +621,9 @@ def add(plane, args, extra):
     old = ITEM.fullmatch(args.item)
     if old:
         project_id, item = plane.lookup(args.item)
+        group = plane.group(project_id, item)
+        if group in ("completed", "cancelled"):
+            raise Usage("%s is %s, so nobody will deliver these words there: open it again first (transition --state \"In Progress\"), or make a new item" % (args.item, group))
     else:
         parent = ITEM.fullmatch(args.parent) if args.parent else None
         if args.parent and (not parent or parent.group(1).lower() != args.item.lower()):

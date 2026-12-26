@@ -452,6 +452,12 @@ class PlaneItemTests(unittest.TestCase):
                          "<p>Said: off-t3: meeting</p><p>Finished when, also: his wife starts it from hers</p>")
         self.assertEqual((len(self.state["items"]), self.state["comments"]), (5, {}))
         self.assertEqual(self.run_script(*words, "--title", "x").returncode, 2, "an item that exists keeps its title")
+        for state in ("s-done", "s-gone"):
+            self.state["items"][0]["state"] = state
+            before = len(self.state["patches"])
+            closed = self.run_script(*words, "--finished-when", "his wife starts it from hers", **self.reader())
+            self.assertEqual((closed.returncode, len(self.state["patches"]), self.asked()), (2, before, None), "nobody works on a closed item")
+            self.assertIn("open it again first", closed.stderr)
 
     def test_a_comment_cannot_hold_the_owners_words_while_the_finish_line_lacks_them(self):
         self.state["items"][0]["description_html"] = "<p>Finished when: he starts it from his phone</p>"
