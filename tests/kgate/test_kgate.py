@@ -1000,7 +1000,7 @@ case "${OP_SERVICE_ACCOUNT_TOKEN-}" in
 *) echo wrong >> "$FAKE/op-token-checks" ;;
 esac
 [ -n "$FAKE_OP_HANG" ] && exec sleep infinity
-# real-clock: a slow op holds the secret in flight for a while, so the test can look for it on disk during the call.
+# real-clock: the first op call stays open so the other reads of the same reference overlap it; the test then counts one op call.
 [ -n "$FAKE_OP_SLEEP" ] && sleep "$FAKE_OP_SLEEP"
 [ -n "$FAKE_OP_FAIL" ] && { echo "[ERROR] item not found" >&2; exit 1; }
 printf 'value-of-%s' "$(basename "$2")"
