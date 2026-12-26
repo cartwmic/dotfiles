@@ -267,15 +267,15 @@ describe("the pace against its good range", () => {
   const CODEX = { codex: { resetsAt: at(24), keep: 10 } }; // the free reset, long before the account's own
 
   it("Codex at 8 points an hour with 3.3 allowed until the expected reset: the Coordinator hears it within the hour, and once more when it is back", () => {
-    const { heard } = live("codex", { hours: 7, start: 10, resetHour: 160, expected: CODEX, rate: (h) => (h >= 2 && h < 4 ? 8 : 3) });
+    const { heard } = live("codex", { hours: 7, start: 10, resetHour: 165, expected: CODEX, rate: (h) => (h >= 2 && h < 4 ? 8 : 3) });
     assert.deepEqual(heard.map((m) => m.to), ["coordinator", "coordinator"], JSON.stringify(heard));
     assert.ok(heard[0]!.h > 2 && heard[0]!.h <= 3, `heard at ${heard[0]!.h}`);
-    assert.match(heard[0]!.text, /^Codex's weekly allowance is used too fast: \d\.\d points an hour over the last 1\.\d hours, may use 3\.\d\. Shift about \d\.\d points an hour away from it\. It has \d\d% left and runs out on .* at this pace; the reset expected on Thursday 24 December at 12:00 \(keeping 10%\)\.$/);
+    assert.match(heard[0]!.text, /^Codex's weekly allowance is used too fast: \d\.\d points an hour over the last 30 minutes, may use 3\.\d\. Shift about \d\.\d points an hour away from it\. It has \d\d% left and runs out on .* at this pace; the reset expected on Thursday 24 December at 12:00 \(keeping 10%\)\.$/);
     assert.match(heard[1]!.text, /^Codex's weekly allowance is back in its range: /);
   });
 
   it("too slow: the Coordinator hears how much room there is, and Main only after shifting had two windows to work", () => {
-    const { heard } = live("codex", { hours: 6, start: 10, resetHour: 160, expected: CODEX, rate: () => 0.5 });
+    const { heard } = live("codex", { hours: 6, start: 10, resetHour: 165, expected: CODEX, rate: () => 0.5 });
     assert.deepEqual(heard.map((m) => m.to), ["coordinator", "main"]);
     assert.match(heard[0]!.text, /is used too slowly: .* There is room for about \d\.\d points an hour more\. At this pace \d\d% is left over; /);
     assert.match(heard[1]!.text, /is still used too slowly/);
@@ -283,7 +283,7 @@ describe("the pace against its good range", () => {
   });
 
   it("Main hears that it is back only when Main had heard that it was outside", () => {
-    const { heard } = live("codex", { hours: 9, start: 10, resetHour: 160, expected: CODEX, rate: (h) => (h < 6 ? 0.5 : 4) });
+    const { heard } = live("codex", { hours: 9, start: 10, resetHour: 165, expected: CODEX, rate: (h) => (h < 6 ? 0.5 : 4) });
     assert.deepEqual(heard.map((m) => m.to), ["coordinator", "main", "coordinator+main"]);
   });
 
@@ -303,14 +303,14 @@ describe("the pace against its good range", () => {
   });
 
   it("a message that did not arrive is sent again with the numbers of now, and not at all when the pace is back", () => {
-    const base = { hours: 7, start: 10, resetHour: 160, expected: CODEX, rate: (h: number) => (h >= 2 && h < 4 ? 8 : 3) };
+    const base = { hours: 7, start: 10, resetHour: 165, expected: CODEX, rate: (h: number) => (h >= 2 && h < 4 ? 8 : 3) };
     const late = live("codex", { ...base, deliver: (h) => h > 3.4 });
     assert.deepEqual(late.heard.map((m) => [m.to, m.h > 3.4]), [["coordinator", true], ["coordinator", true]]);
     assert.deepEqual(live("codex", { ...base, deliver: (h) => h > 6.5 }).heard, []);
   });
 
   it("logs the minutes to each message, and what was left when a period ended", () => {
-    const { changes } = live("codex", { hours: 7, start: 10, resetHour: 160, expected: CODEX, rate: (h) => (h >= 2 && h < 4 ? 8 : 3) });
+    const { changes } = live("codex", { hours: 7, start: 10, resetHour: 165, expected: CODEX, rate: (h) => (h >= 2 && h < 4 ? 8 : 3) });
     assert.deepEqual(changes.map((c) => [c.from, c.to]), [["in", "too fast"], ["too fast", "in"]]);
     assert.ok(changes[0]!.minutes <= 40 && changes[1]!.minutes >= 60, JSON.stringify(changes));
     const now = t3(account("codex", [{ used: 1, resetsAt: at(168) }]));
@@ -325,6 +325,20 @@ describe("the pace against its good range", () => {
     const history = [{ at: new Date(now - 2 * HOUR).toISOString(), account: reading!.allowances[0]!.key, usedPercent: 1, resetsAt: "2027-01-01T22:50:30Z" }];
     const r = run(reading, { now, history, expected: { codex: { resetsAt: "2026-12-27T00:00:00Z", keep: 10 } } });
     assert.deepEqual(texts(r), ["Codex's weekly allowance is used too fast: 8.0 points an hour over the last 2 hours, may use 3.4. Shift about 4.6 points an hour away from it. It has 83% left and runs out on Saturday 26 December at 12:43 at this pace; the reset expected on Sunday 27 December at 00:00 (keeping 10%)."]);
+  });
+
+  it("a jump counts at once: Claude's first hour of the week of 26 December, 4% at 02:39 and 10% at 02:49", () => {
+    const reset = "2027-01-02T02:00:00.000Z";
+    const key = t3(account("claudeAgent", [{ used: 0 }]))!.allowances[0]!.key;
+    const seen = (time: string, used: number, before: [string, number][], marks: Marks = {}) => {
+      const day = (t: string) => `2026-12-26T${t}:00.000Z`;
+      return run(t3(account("claudeAgent", [{ used, resetsAt: reset }], { checkedAt: day(time) })), { now: Date.parse(day(time)), marks, history: before.map(([t, u]) => ({ at: day(t), account: key, usedPercent: u, resetsAt: reset })) });
+    };
+    assert.match(texts(seen("02:49", 10, [["02:39", 4]]))[0]!, /^Claude's weekly allowance is used too fast: /);
+    assert.match(texts(seen("02:10", 5, []))[0]!, /too fast/, "the first reading of a week is not blind");
+    assert.deepEqual(texts(seen("02:10", 2, [])), [], "two points can be rounding");
+    // After ten quiet hours the long windows still look fine; the jump does not.
+    assert.match(texts(seen("12:10", 10, [["12:00", 4], ["05:00", 4], ["03:00", 3]]))[0]!, /too fast: 36\.0 points an hour over the last 10 minutes/);
   });
 
   it("Claude on course to leave a third of its week: the Coordinator hears within a day how much more can be used", () => {
@@ -359,7 +373,7 @@ describe("the pace against its good range", () => {
   });
 
   it("Main's time to wait starts when the Coordinator heard it", () => {
-    const { heard } = live("codex", { hours: 9, start: 10, resetHour: 160, expected: CODEX, rate: () => 0.5, deliver: (h) => h > 5 });
+    const { heard } = live("codex", { hours: 9, start: 10, resetHour: 165, expected: CODEX, rate: () => 0.5, deliver: (h) => h > 5 });
     assert.deepEqual(heard.map((m) => m.to), ["coordinator", "main"]);
     assert.ok(heard[1]!.h - heard[0]!.h >= 2, JSON.stringify(heard.map((m) => m.h)));
   });

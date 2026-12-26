@@ -190,6 +190,8 @@ export function fromHub(accounts: readonly AccountLimits[], at: number): Allowan
  */
 const LOOKS = { short: { points: 4, slow: 0.67, fast: 1.4, most: 12 }, long: { points: 12, slow: 0.8, fast: 1.25, most: 24 } };
 const LEAST_WINDOW_HOURS = 0.75;
+/** A jump: this many points within about half an hour, however little was used before and however short the history is. Rounding is at most one of them. */
+const JUMP = { points: 4, hours: 0.6 };
 /** Not "too slow" while less than this would be left over at the reset. */
 const LEAST_LEFT_OVER = 10;
 const ESCALATE_MS = 2 * HOUR_MS;
@@ -201,12 +203,16 @@ export interface Range { side: Side; outside: boolean; perHour: number | null; h
  * A window is therefore as long as the allowed pace takes for some points. A heavy burst still shows at once, because its points add up within the window.
  */
 function rangeOf({ a, history, end, keep, was, back }: { a: Allowance; history: readonly HistoryLine[]; end: number; keep: number; was: Side; back?: number }): Range {
+  // A week starts at nothing used, seven days before its reset: so the first hours are not blind.
+  if (a.kind === "weekly") history = [...history, { at: new Date(Date.parse(a.resetsAt!) - 7 * 24 * HOUR_MS).toISOString(), account: a.key, usedPercent: 0, resetsAt: a.resetsAt }];
+  const pace = (hours: Pick<Parameters<typeof burnRate>[0], "lookBackHours" | "recentTargetHours" | "leastHistoryHours">, from = history) =>
+    burnRate({ now: new Date(a.at), accounts: [a.key], readings: [{ name: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt }], history: from, ...hours, resetFall: RESET_FALL }).accounts[0]!.basis;
   const hoursToEnd = (end - a.at) / HOUR_MS;
   const rest = Math.max(0, 100 - keep - a.usedPercent);
   const mayUse = rest / hoursToEnd;
   const look = ({ points: want, slow, fast, most }: (typeof LOOKS)["short"], history: readonly HistoryLine[]) => {
     const window = Math.min(most, Math.max(LEAST_WINDOW_HOURS, want / mayUse));
-    const { basis } = burnRate({ now: new Date(a.at), accounts: [a.key], readings: [{ name: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt }], history, lookBackHours: 36, recentTargetHours: window, leastHistoryHours: 0.5, resetFall: RESET_FALL }).accounts[0]!;
+    const basis = pace({ lookBackHours: 36, recentTargetHours: window, leastHistoryHours: 0.5 }, history);
     if (basis === null) return undefined;
     const { points, hours } = basis;
     const perHour = points / hours;
@@ -218,6 +224,9 @@ function rangeOf({ a, history, end, keep, was, back }: { a: Allowance; history: 
   };
   const short = look(LOOKS.short, history);
   const long = look(LOOKS.long, back === undefined ? history : history.filter((h) => Date.parse(h.at) >= back));
+  const jump = pace({ lookBackHours: JUMP.hours, leastHistoryHours: 0.05 });
+  if (jump && jump.points >= JUMP.points && (jump.points - 1) / jump.hours > mayUse * LOOKS.short.fast && short?.side !== "too fast")
+    return { side: "too fast", outside: true, perHour: jump.points / jump.hours, hours: jump.hours, window: short?.window ?? LEAST_WINDOW_HOURS, mayUse };
   if (!short) return { side: was, outside: false, perHour: null, hours: null, window: LEAST_WINDOW_HOURS, mayUse };
   const as = (from: typeof short, side: Side, outside: boolean): Range => ({ side, outside, perHour: from.perHour, hours: from.hours, window: from.window, mayUse });
   if (short.side !== "in") return as(short, short.side, true);
@@ -283,7 +292,8 @@ function paceText({ name, range, end, early, left, a }: { name: string; range?: 
   const rates = `${uses} points an hour${span}, may use ${may}`;
   const reset = early ? `the reset expected on ${day(end!)} (keeping ${early.keep}%)` : `it resets on ${day(end!)}`;
   if (mark.side === "in") return `${name} is ${(perHour ?? 0) < mayUse * LOOKS.short.slow ? "no longer outside its range, as little would be left over" : "back in its range"}: ${rates}. It has ${left}% left; ${reset}.`;
-  const shift = Math.abs((perHour ?? 0) - mayUse).toFixed(mayUse < 1 ? 2 : 1);
+  const off = Math.abs((perHour ?? 0) - mayUse);
+  const shift = off.toFixed(off < 1 ? 2 : 1);
   const still = mark.main ? "still " : "";
   if (mark.side === "too fast") {
     const out = perHour ? a.at + ((100 - a.usedPercent) / perHour) * HOUR_MS : end!;
