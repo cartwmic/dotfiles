@@ -85,7 +85,7 @@ export interface Candidates {
   hasInstallWaiters?: boolean;
 }
 
-export interface CircleAlert { threadId: string; prKey: string; line: string }
+export interface CircleAlert { threadId: string; line: string }
 
 // The watchdog tells the Coordinator when this many pull requests are open and not drafts, and nothing has merged for this many hours. Both settings are here.
 const MERGE_GAP = { hours: 3, openPullRequests: 3 };
@@ -563,8 +563,9 @@ async function tellCoordinator(main: string[], stuck: string[], gap?: MergeGap):
 function saveScan(file: string, alerted: Alerted, before: string, found: Candidates): string {
   const start = (JSON.parse(before) as Alerted).untold; // `found` already has the lines this scan started with
   const { untold: saved } = readAlerted(file);
-  const all = (key: "main" | "stuck") => [...new Set([...found[key], ...saved[key].filter((line) => !start[key].includes(line))])];
-  const [main, stuck] = [all("main"), all("stuck")];
+  const stuckNow = [...found.stuck, ...found.circlesToTell.map((c) => c.line)];
+  const main = [...new Set([...found.main, ...saved.main.filter((line) => !start.main.includes(line))])];
+  const stuck = [...new Set([...stuckNow, ...saved.stuck.filter((line) => !start.stuck.includes(line))])];
   alerted.untold = { main, stuck, marker: main.length + stuck.length > 0 ? saved.marker || newMarker("stuck-work") : "" };
   return JSON.stringify(alerted) === before ? "" : writeAlerted(file, alerted);
 }
@@ -1350,15 +1351,39 @@ async function openReviewLeads(dbPath: string, sqliteBin: string, runIds: string
   return leads;
 }
 
+async function isOpenThread(dbPath: string, sqliteBin: string, threadId: string): Promise<boolean> {
+  const bare = bareId(threadId);
+  if (!bare || !findOnPath(sqliteBin) || !fs.existsSync(dbPath)) return false;
+  const sql = `SELECT 1 AS ok FROM orchestration_v2_projection_threads
+    WHERE thread_id IN (${sqlQuote(bare)}, ${sqlQuote(`mcp:${bare}`)})
+      AND archived_at IS NULL AND deleted_at IS NULL
+      AND (NOT json_valid(payload_json) OR json_extract(payload_json,'$.settledAt') IS NULL)
+    LIMIT 1;`;
+  try {
+    return (await sqliteRows(sqliteBin, dbPath, sql)).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function clearUntoldLine(saved: Alerted, line: string): void {
+  saved.untold.stuck = saved.untold.stuck.filter((item) => item !== line);
+  if (saved.untold.main.length + saved.untold.stuck.length === 0) saved.untold.marker = "";
+}
+
 async function tellCirclesLeads(alerts: readonly CircleAlert[]): Promise<number> {
+  const p = commonPaths();
   let sent = 0;
   for (const { threadId, line } of alerts) {
-    const { ok } = await deliverNotice("review-circles", threadId, `Watchdog: ${line}\n${CIRCLES_RULE}`, { items: [line] });
-    if (ok) {
-      sent += 1;
-      continue;
+    const told = (saved: Alerted) => clearUntoldLine(saved, line);
+    if (await isOpenThread(p.t3Db, p.sqliteBin, threadId)) {
+      const { ok } = await deliverNotice("review-circles", threadId, `Watchdog: ${line}\n${CIRCLES_RULE}`, { items: [line], told });
+      if (ok) {
+        sent += 1;
+        continue;
+      }
     }
-    await deliverNotice("stuck-work", readThreadId().threadId, faultNotice([], [line]), { items: [line] });
+    await deliverNotice("stuck-work", readThreadId().threadId, faultNotice([], [line]), { items: [line], told });
   }
   return sent;
 }
@@ -1622,7 +1647,7 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
       for (const { prKey, run, line } of freshChurn) {
         const lead = run ? leadsByRun.get(run) : undefined;
         if (lead) {
-          found.circlesToTell.push({ threadId: lead, prKey, line });
+          found.circlesToTell.push({ threadId: lead, line });
           found.details.push(line);
         } else {
           noteStuck(found, line);

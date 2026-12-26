@@ -446,19 +446,13 @@ workflow("land", {
       };
       const warnings = new Set<number>();
       const routeReceipts = !toOwner && !override && !left.length && collectNotices();
-      const starter = readThreadId(p.notifyThreadId);
       const isOther = (id: string) => {
         const bare = bareId(id);
         return !!bare && bare !== bareId(usual) && bare !== bareId(main);
       };
       const openLead = async (review?: string) => {
         const fromReview = review ? await io.evidence("review-lead", review).catch(() => "") : "";
-        if (isOther(fromReview)) return fromReview;
-        if (pins.length === 1 && starter.source === "payload" && isOther(starter.threadId)) {
-          const open = await io.evidence("open-thread", starter.threadId).catch(() => "");
-          if (open) return open;
-        }
-        return "";
+        return isOther(fromReview) ? fromReview : "";
       };
       for (const item of pins) {
         const record = records.find(r => r.pr === item.pr);
@@ -491,7 +485,9 @@ workflow("land", {
           if (!await collectUpdate(ownerRun, chat, message)) failures.push("Could not save the merge for " + chat);
           continue;
         }
-        let sent = await sendToThread(ownerRun, target, message);
+        let sent = target !== usual && !(await io.evidence("open-thread", target).catch(() => ""))
+          ? { ok: false, detail: "lead chat closed before send" }
+          : await sendToThread(ownerRun, target, message);
         if (target !== usual) {
           safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : "fallback", thread_id: target, prs: items.map(item => item.pr) });
           if (!sent.ok) sent = await sendToThread(ownerRun, usual, message);

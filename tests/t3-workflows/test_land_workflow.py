@@ -500,9 +500,15 @@ const batch=await land('',[7,8],'',{change:r=>r.pr===7?r:{...r,rounds:r.rounds.m
 same(batch.sends.map(s=>s.thread).sort(),['my-lead','other-lead']);
 for(const m of batch.sends) assert.equal(m.body.match(/pull\//g).length,1);
 same((await land('',[7],'',{change:withFinding({serious:true,already:true})})).sends.map(s=>s.thread),['my-lead']);
-event('review',{id:'closed-run',request:{notifyThreadId:'closed-lead'}});
-openThread('closed-lead',{payload:JSON.stringify({settledAt:'2026-12-26T00:00:00Z'})});
-same((await land('',[7],'',{change:r=>withFinding({serious:true,already:true})({...r,rounds:r.rounds.map(x=>({...x,run:'closed-run'}))})})).sends.map(s=>s.thread),['coord-thread']);
+for (const [id, extra] of [
+  ['closed-lead', {payload:JSON.stringify({settledAt:'2026-12-26T00:00:00Z'})}],
+  ['archived-lead', {archivedAt:'2026-12-26T00:00:00Z'}],
+  ['deleted-lead', {deletedAt:'2026-12-26T00:00:00Z'}],
+]) {
+  event('review',{id:id+'-run',request:{notifyThreadId:id}});
+  openThread(id, extra);
+  same((await land('',[7],'',{notifyThreadId:'my-lead',change:r=>withFinding({serious:true,already:true})({...r,rounds:r.rounds.map(x=>({...x,run:id+'-run'}))})})).sends.map(s=>s.thread),['coord-thread']);
+}
 """)
 
     def test_catch_up_holds_receipts_and_warns_both_responsible_threads(self):
@@ -520,18 +526,28 @@ same(routine.sends,[]);
 const coordNews=()=>JSON.parse(fs.readFileSync(path.join(ops,'waiting-coordinator.json')));
 assert.match(coordNews()[0].text,/It loses a space/);
 assert.match(savedNews()[0].text,/Merged Price .*pull\/7/);
+const beforeLead=coordNews().length;
 const warning=await land('',[7],'',{notifyThreadId:'lead-thread',change:withFinding({serious:true,already:true})});
 same(warning.sends.map(s=>s.thread),['my-lead']);
 assert.match(warning.sends[0].body,/It loses a space/);
+same(coordNews().length,beforeLead);
 assert.equal(savedNews().length,2);
 const small=await land('',[7],'',{change:withFinding({breaks:'Small but unresolved.'})});
 same(small.sends.map(s=>s.thread),['my-lead']);
 assert.match(small.sends[0].body,/Findings nobody marked:[^]*Small but unresolved/);
+same(coordNews().length,beforeLead);
 event('review',{id:'closed-review',request:{notifyThreadId:'settled-lead'}});
 openThread('settled-lead',{payload:JSON.stringify({settledAt:'2026-12-26T00:00:00Z'})});
-const closedSerious=await land('',[7],'',{change:r=>withFinding({serious:true,already:true})({...r,rounds:r.rounds.map(x=>({...x,run:'closed-review'}))})});
+const closedSerious=await land('',[7],'',{notifyThreadId:'lead-thread',change:r=>withFinding({serious:true,already:true})({...r,rounds:r.rounds.map(x=>({...x,run:'closed-review'}))})});
 same(closedSerious.sends.map(s=>s.thread),['coord-thread']);
 assert.match(closedSerious.sends[0].body,/It loses a space/);
+const earlier=r=>{
+ const old=withFinding({serious:true,already:true})({...r,rounds:[{...r.rounds[0],head:base,run:'closed-review'}]});
+ return R.addReview(R.newRound(old,{...r.rounds[0],run:'closed-review',reviewers:[]}),2,answerOf(first),[]);
+};
+const stale=await land('',[7],'',{change:earlier});
+same(stale.sends,[]);
+assert.match(coordNews().at(-1).text,/Faults from before this change[^]*It loses a space/);
 const closedSmall=await land('',[7],'',{change:r=>withFinding({breaks:'Small for closed lead.'})({...r,rounds:r.rounds.map(x=>({...x,run:'closed-review'}))})});
 same(closedSmall.sends,[]);
 assert.match(coordNews().at(-1).text,/Findings nobody marked:[^]*Small for closed lead/);
