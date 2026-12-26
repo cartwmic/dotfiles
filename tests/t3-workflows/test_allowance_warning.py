@@ -55,7 +55,7 @@ class AllowanceWarning(unittest.TestCase):
     def test_the_coordinator_hears_a_pace_outside_its_range_and_its_return_and_main_only_when_it_stayed(self):
         run("pace", r"""
 const heard = [];
-for (let i = 0; i <= 14 * 6; i += 1) {   // 3 points an hour are allowed; 8 are used from hour 2 to 4, and none from hour 8 to 12, then 4
+for (let i = 0; i <= 16 * 6; i += 1) {   // 3 points an hour are allowed; 8 are used from hour 2 to 4, and none from hour 8 to 12, then 4
   hour = i / 6;
   const used = 10 + 3 * Math.min(hour, 2) + 8 * Math.max(0, Math.min(hour, 4) - 2) + 2.5 * Math.max(0, Math.min(hour, 8) - 4) + 4 * Math.max(0, hour - 12);
   show({ driver: 'codex', used: Math.floor(used + 1e-9), reset: 30 });
