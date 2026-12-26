@@ -43,8 +43,10 @@ class RequestCLI(unittest.TestCase):
 
     def wait_until(self, fact, what):
         end = time.monotonic() + HANG_GUARD
+        # safety-deadline: fail if the backend never reaches the requested state
         while not fact():
-            self.assertLess(time.monotonic(), end, what)
+            if time.monotonic() >= end:
+                self.fail(what)
             time.sleep(.01)
 
     def reserve(self):
@@ -105,7 +107,7 @@ class RequestCLI(unittest.TestCase):
         for cancel in (False, True):
             gate = self.root / 'gate'
             gate.unlink(missing_ok=True)
-            self.backend.write_text('import pathlib,time\npathlib.Path(' + repr(str(gate)) + ').write_text("started")\ntime.sleep(300)\nprint("late")\n')
+            self.backend.write_text('import pathlib,signal\npathlib.Path(' + repr(str(gate)) + ').write_text("started")\nsignal.alarm(300); signal.pause()\nprint("late")\n')
             process, _ = self.start()
             self.wait_until(gate.exists, 'the backend did not start')
             if cancel:
@@ -119,7 +121,7 @@ class RequestCLI(unittest.TestCase):
 
     def test_timeout_and_one_retry(self):
         calls = self.root / 'calls'
-        self.backend.write_text('import pathlib,time\np=pathlib.Path(' + repr(str(calls)) + ')\np.open("a").write("call\\n")\ntime.sleep(10)\n')
+        self.backend.write_text('import pathlib,signal\np=pathlib.Path(' + repr(str(calls)) + ')\np.open("a").write("call\\n")\nsignal.alarm(10); signal.pause()\n')
         process, _ = self.start(timeout_seconds=2)
         terminal = self.finish(process)
         self.assertEqual(terminal['status'], 'failed')
@@ -179,11 +181,13 @@ class RequestCLI(unittest.TestCase):
     def test_owned_descendant_cannot_finish_after_cancel(self):
         # The descendant holds a lock for as long as it lives, so the test sees its end and measures no time.
         held, started = self.root / 'descendant-alive', self.root / 'descendant-started'
-        child = ('import fcntl,pathlib,time; f = open(' + repr(str(held)) + ', "w"); fcntl.flock(f, fcntl.LOCK_EX); '
-                 'pathlib.Path(' + repr(str(started)) + ').touch(); time.sleep(300)')
-        self.backend.write_text('import subprocess,sys,time\nsubprocess.Popen([sys.executable,"-c",' + repr(child) + '])\ntime.sleep(300)\n')
+        child = ('import fcntl,pathlib,signal; f = open(' + repr(str(held)) + ', "w"); fcntl.flock(f, fcntl.LOCK_EX); '
+                 'pathlib.Path(' + repr(str(started)) + ').touch(); signal.alarm(300); signal.pause()')
+        self.backend.write_text('import subprocess,sys,signal\nsubprocess.Popen([sys.executable,"-c",' + repr(child) + '])\nsignal.alarm(300); signal.pause()\n')
         process, _ = self.start()
         self.wait_until(started.exists, 'the descendant did not start')
+        with held.open() as probe, self.assertRaises(BlockingIOError):
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.cli('cancel', '--key', 'arbitrary/key', '--json')
         self.assertEqual(self.finish(process)['status'], 'canceled')
         with held.open() as probe:
@@ -268,6 +272,7 @@ class RequestCLI(unittest.TestCase):
         calls = self.root / 'recursive-calls'
         self.backend.write_text('import pathlib,re,sys,time\nx=sys.stdin.read()\n'
                                'pathlib.Path(' + repr(str(calls)) + ').open("a").write("call\\n")\n'
+                               # real-clock: the combined delay across chunks exceeds the single attempt deadline
                                'time.sleep(.12)\nprint(" ".join(re.findall(r"FACT[0-9]+",x)))\n')
         material = ''.join('FACT%d ' % i + ' ' * 80 for i in range(20))
         process, _ = self.start(material=material, recursive=True, input_budget_bytes=350, timeout_seconds=.3)

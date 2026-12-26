@@ -19,7 +19,7 @@ Own one job, large or small, from the owner's request to the closeout: write the
 <!-- rule lead-cutoffs tier=4 -->
 - Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none.
 <!-- rule lead-players tier=4 target=1 -->
-- For a test player save the brief with `Seat: Test Player` first, the board item, how to play and where to report. Run `lead-next --player ITEM BRIEF_FILE`. If it says wait, keep the work on the board. Use ordinary delegation for other helpers.
+- For a test player save the brief with `Seat: Test Player` first, the board item, how to play and where to report. Run `lead-next --player ITEM BRIEF_FILE` when `lead-next --help` lists `--player`. Until then, delegate directly. If it says wait, keep the work on the board. Use ordinary delegation for other helpers.
 <!-- rule lead-examples tier=4 target=3 -->
 - Write a test for each of the `examples` from `change brief`. A helper's brief starts with them.
 <!-- rule lead-inventory tier=4 -->

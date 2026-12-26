@@ -60,9 +60,17 @@ class LeadNextCli(unittest.TestCase):
         out = Path(cls._build_dir.name) / "lead-next"
         db = Path(cls._build_dir.name) / "db"
         db.mkdir()
+        # Exercise the same overlay as the release without changing the installed picker.
+        package = PKG_DIR
+        if (REPO / "scripts/blood-release/blood/lead-next").is_dir():
+            sys.path.insert(0, str(REPO / "scripts"))
+            import blood_release
+            root = Path(cls._build_dir.name) / "release"
+            blood_release.stage(root)
+            package = root / "blood/lead-next"
         r = subprocess.run(
             [blood_bin, "--db", str(db), "build", "--release", "-o", str(out)],
-            cwd=PKG_DIR,
+            cwd=package,
             capture_output=True,
             text=True,
             timeout=180,

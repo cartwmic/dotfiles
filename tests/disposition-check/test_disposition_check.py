@@ -722,6 +722,7 @@ class Sweep(Scratch):
     def fake_git_that_hangs(self):
         bin_dir = Path(self.tmp) / "hang"
         bin_dir.mkdir()
+        # real-clock: exercise the one-second git timeout and its not-run log entry
         (bin_dir / "git").write_text("#!/bin/sh\nexec sleep 30\n")
         (bin_dir / "git").chmod(0o755)
         return dict(os.environ, DISPOSITION_CHECK_LOG=self.runlog, DISPOSITION_CHECK_GIT_TIMEOUT="1", PATH="%s:%s" % (bin_dir, os.environ["PATH"]))

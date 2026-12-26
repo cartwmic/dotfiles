@@ -1,0 +1,132 @@
+namespace rfacts
+
+pub struct Imports {
+    pub edges: Set<str>, pub mods: Set<str>, pub external: Map<str,Map<str,u64>>, pub packages: Set<str>, pub tests: u64 = 0,
+}
+
+pub fn external(mut result: Imports,p: str,testing: bool,pkg: str) {
+    if testing { result.tests += 1; return }
+    let d = dir_key(p)
+    let counts = result.external.remove(d) ?? Map.new<str,u64>()
+    inc(mut counts,pkg)
+    result.external.insert(move d,move counts)
+    let _ = result.packages.insert(pkg.clone())
+}
+
+pub fn resolve_ts(t: Tree,path: str,spec: str) -> str {
+    let joined = std.path.join(parent(path),spec)
+    let target = if joined == "." { "" } else { std.path.normalize(joined) }
+    if t.files.contains(target) { return target }
+    if one_of(ext(target),[".js",".jsx",".mjs",".cjs"]) {
+        for suffix in [".ts",".tsx"] {
+            let candidate = "${stem(target)}$suffix"
+            if t.files.contains(candidate) { return candidate }
+        }
+    }
+    for root in [target.clone(),std.path.join(target,"index")] {
+        for suffix in [".ts",".tsx",".js",".jsx",".mjs",".cjs"] {
+            let candidate = "$root$suffix"
+            if t.files.contains(candidate) { return candidate }
+        }
+    }
+    ""
+}
+
+pub fn resolve_py(t: Tree,path: str,level: u64,name: str) -> str {
+    let dir = parent(path)
+    if level > 1 { for i in 1u64..level { dir = parent(dir) } }
+    while true {
+        let target = std.path.normalize(std.path.join(dir,name.replace(".","/")))
+        for candidate in ["$target.py",std.path.join(target,"__init__.py")] {
+            if t.files.contains(candidate) { return candidate.clone() }
+        }
+        if level > 0 || dir.is_empty() { break }
+        dir = parent(dir)
+    }
+    ""
+}
+
+priv fn py_statement(t: Tree,mut result: Imports,p: str,testing: bool,level: u64,module_name: str,names: str) {
+    let targets: Vec<str> = [module_name.clone()]
+    for item in std.text.trim_matches(names.trim(),"()").split(",") {
+        let name = std.text.split_whitespace(item).get_cloned(0) ?? ""
+        if name.is_empty() || name == "*" { continue }
+        targets.push(if module_name.is_empty() { name.clone() } else { "$module_name.$name" })
+    }
+    let hit = false
+    for target in targets {
+        if target.is_empty() { continue }
+        let dest = resolve_py(t,p,level,target)
+        if !dest.is_empty() {
+            hit = true
+            if dest != p { let _ = result.edges.insert(pair(p,dest)) }
+        }
+    }
+    if level == 0 && !module_name.is_empty() && !hit { external(mut result,p,testing,module_name.split(".")[0]) }
+}
+
+@derive(std.Json)
+pub struct RustScan { pub edges: Vec<Vec<str>>, pub mods: Vec<Vec<str>>, pub packages: Vec<Vec<str>> }
+
+priv fn rust_scan(t: Tree,paths: Vec<str>,tmp: str,skills: str,mut result: Imports) needs { std.sys.Fs,std.sys.Process } fails { Problem } {
+    let input = "$tmp/rust.json"
+    try { std.sys.write_text(input,std.json.encode(paths))? } catch { _ => fail Problem { msg: "cannot write Rust file list", code: 1 } }
+    let adapter = "import json,sys,pathlib\nsys.path.insert(0,sys.argv[1])\nimport rust_imports\npaths=json.load(open(sys.argv[2]))\ntexts={p:(pathlib.Path(sys.argv[3])/p).read_bytes().decode('utf-8','replace') for p in paths}\ne,m,x=rust_imports.scan(set(paths),texts)\nprint(json.dumps(dict(edges=list(e),mods=list(m),packages=x)))"
+    let raw = invoke("python3",["-IB","-c",adapter,"$skills/designing-the-smallest-version/scripts",input,"$tmp/tree"])?
+    let scan = try { std.json.decode<RustScan>(raw)? } catch { _ => fail Problem { msg: "invalid Rust scan" } }
+    for edge in scan.edges { let _ = result.edges.insert(pair(edge[0],edge[1])) }
+    for edge in scan.mods { let _ = result.mods.insert(pair(edge[0],edge[1])) }
+    for edge in scan.packages { if t.files.get_view(edge[0]) is .Some(f) { external(mut result,edge[0],f.testing,edge[1]) } }
+}
+
+pub fn imports(t: Tree,tmp: str,skills: str) -> Imports needs { std.sys.Process,std.sys.Fs } fails { Problem } {
+    let result = Imports { edges: Set.new<str>(), mods: Set.new<str>(), external: Map.new<str,Map<str,u64>>(), packages: Set.new<str>() }
+    let py_from = rx("(?m)^\\s*from\\s+(\\.*)([\\w.]*)\\s+import\\s+(.*)$")?
+    let py_import = rx("(?m)^\\s*import\\s+(.+)$")?
+    let js = rx("(?m)^\\s*(?:import|export)\\b[^;'\"]*?\\bfrom\\s*['\"]([^'\"\\n]+)['\"]|^\\s*import\\s*['\"]([^'\"\\n]+)['\"]|\\b(?:import|require)\\(\\s*['\"]([^'\"\\n]+)['\"]\\s*\\)")?
+    let erased = rx("^\\s*(?:import|export)\\s+type\\b")?
+    let braces = rx("^\\s*(?:import|export)\\s*\\{([^}]*)\\}\\s*from")?
+    let type_name = rx("^\\s*type\\s")?
+    let rust: Vec<str> = []
+    for p in t.files.keys_view() {
+        let .Some(f) = t.files.get_view(p) else { continue }
+        if p.ends_with(".rs") || base(p) == "Cargo.toml" { rust.push(p.clone()); continue }
+        if p.ends_with(".py") {
+            for c in py_from.captures_all(f.text) {
+                py_statement(t,mut result,p,f.testing,(c.text(f.text,1) ?? "").len(),c.text(f.text,2) ?? "",c.text(f.text,3) ?? "")
+            }
+            for c in py_import.captures_all(f.text) {
+                for item in (c.text(f.text,1) ?? "").split(",") {
+                    let name = std.text.split_whitespace(item).get_cloned(0) ?? ""
+                    if !name.is_empty() { py_statement(t,mut result,p,f.testing,0,name,"") }
+                }
+            }
+        } else if ts(ext(p)) {
+            for c in js.captures_all(f.text) {
+                let statement = c.text(f.text,0) ?? ""
+                if erased.find_bytes_at(statement,0).is_some() { continue }
+                if braces.captures(statement) is .Some(b) {
+                    let names = b.text(statement,1) ?? ""
+                    let types = !names.trim().is_empty()
+                    for name in names.split(",") { if !name.trim().is_empty() && !type_name.find_bytes_at(name,0).is_some() { types = false } }
+                    if types { continue }
+                }
+                let spec = c.text(f.text,1) ?? (c.text(f.text,2) ?? (c.text(f.text,3) ?? ""))
+                if spec.starts_with(".") {
+                    let dest = resolve_ts(t,p,spec)
+                    if !dest.is_empty() && dest != p { let _ = result.edges.insert(pair(p,dest)) }
+                } else if !spec.starts_with("/") {
+                    let parts = spec.split("/")
+                    external(mut result,p,f.testing,if spec.starts_with("@") && parts.len() > 1 { "${parts[0]}/${parts[1]}" } else { parts[0].clone() })
+                }
+            }
+        }
+    }
+    if !rust.is_empty() { rust_scan(t,rust,tmp,skills,mut result)? }
+    let sorted_packages = Map.new<str,Map<str,u64>>()
+    for d in sorted(result.external.keys_view()) {
+        if result.external.get_view(d) is .Some(c) { sorted_packages.insert(d.clone(),ordered(c)) }
+    }
+    result.external = move sorted_packages
+    result
+}

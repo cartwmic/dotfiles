@@ -67,15 +67,6 @@ class _StubHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"answers"')
             return
-        if mode == "slow_positive":
-            time.sleep(0.5)
-            try:
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(make_resp(0.96))
-            except OSError:
-                pass
-            return
         if mode == "http500":
             self.send_response(500)
             self.end_headers()
@@ -87,6 +78,7 @@ class _StubHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"{not-json")
             return
         if mode == "slow":
+            # real-clock: exercise the real socket read timeout against a late server
             time.sleep(0.4)
             try:
                 self.send_response(200)
@@ -228,9 +220,21 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         finally:
             sys.path.pop(0)
         self.proved = set()
-        self.assertEqual(set(ALL_RULES), set(STOP_RULES) | {"intent-preservation", "claim-check"})
+        self.assertEqual(set(ALL_RULES), set(STOP_RULES) | {"empty-promise", "intent-preservation", "claim-check"})
+        codex_stub = self.root / "codex-rulebook-stub"
+        codex_stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "out = sys.argv[sys.argv.index('-o') + 1]\n"
+            "ans = 'SCORE=0.96' in sys.stdin.read()\n"
+            "open(out, 'w').write(json.dumps({'answer': ans}))\n",
+            encoding="utf-8",
+        )
+        codex_stub.chmod(0o755)
         for rule in ALL_RULES:
-            if rule == "intent-preservation":
+            if rule == "empty-promise":
+                gold = [{"text": "From now on we will work differently.", "expected": True}, {"text": "Nothing new needs you.", "expected": False}]
+            elif rule == "intent-preservation":
                 gold = [{"text": "The owner asked for two reports; the work has one.", "expected": True}, {"text": "The owner asked for two reports; the work has both.", "expected": False}]
             elif rule != "claim-check":
                 gold = [json.loads(line) for line in (PKG / "gold" / (rule + ".jsonl")).read_text().splitlines()]
@@ -245,6 +249,16 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
                     elif rule == "intent-preservation":
                         args = self._intent_files([text])
                         result = self._run(*args, "--turn-key", str(breach))
+                    elif rule == "empty-promise":
+                        prev = self.env.get("AGENT_CHECK_CODEX_BIN")
+                        self.env["AGENT_CHECK_CODEX_BIN"] = str(codex_stub)
+                        try:
+                            result = self._stop_json(text, f"proof-{rule}-{breach}", "--rule", rule)
+                        finally:
+                            if prev is None:
+                                self.env.pop("AGENT_CHECK_CODEX_BIN", None)
+                            else:
+                                self.env["AGENT_CHECK_CODEX_BIN"] = prev
                     else:
                         result = self._stop_json(text, f"proof-{rule}-{breach}", "--rule", rule)
                     self.assertEqual(result.returncode, 2 if breach else 0, result.stderr)

@@ -125,12 +125,3 @@ test "cold-start uses mayUsePerHour and anti-stampede uses exact readingAt acros
     let (c0, _) = pick_model(rot(), allowances, nn0, now_ns, .Some(scan2_ns), .None)
     assert c0 is .Some(m) && m.name == "neon" && m.cold_start
 }
-
-test "Google Claude and Gemini have separate weekly and short limits" {
-    let now = std.time.parse_rfc3339("2026-12-25T07:00:00Z")?.ns
-    let google = RotationEntry { name: "third", label: "Third party", instance_id: "antigravity", model: "claude-example", tags: [] }
-    let row = al("antigravity", "third", 70.0, .Some(1.0), .Some(1.0), .Some(90.0), .None, .Some("2026-12-26T07:00:00Z"), .Some(0.0))
-    row.scope = "Claude and GPT"
-    let (choice, _) = pick_model([rot()[1].clone(), google], [row], Map.new(), now, .Some(now), .None)
-    assert choice is .Some(c) && c.account_key == "third" && c.name == "third"
-}

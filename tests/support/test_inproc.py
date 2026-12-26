@@ -108,6 +108,7 @@ class InprocTest(unittest.TestCase):
         command = "forever-" + self.id()
         path, cwd, env = list(sys.path), os.getcwd(), dict(os.environ)
         for form in ("real start", "in process"):
+            # real-clock: exercise the real in-process alarm that interrupts an unresponsive call
             with self.assertRaises(subprocess.TimeoutExpired, msg=form):
                 inproc.run(self.dir / "forever.py", command=command, env={**os.environ, "MARKER": str(marker)}, timeout=0.5)
             self.assertFalse(marker.exists(), form)
@@ -278,6 +279,7 @@ class ChildrenTest(unittest.TestCase):
         (d / "sib" / "helper.py").write_text("NOTE = 'sibling'\n")
         (d / "sib" / "here.txt").write_text("sib file")
         (d / "sib" / "child.py").write_text("import helper, sys\nprint('child helper', helper.NOTE)\n")
+        # real-clock: zero-duration call identifies a sleeping child for process isolation
         (d / "sleeper.py").write_text("import time\ntime.sleep(0)\nprint('slept')\n")
         (d / "bin" / "fakegh").write_text(FAKEGH)
         (d / "bin" / "wrapped").write_text('#!/bin/sh\nexec python3 "%s" "$@"\n' % (d / "kid.py"))

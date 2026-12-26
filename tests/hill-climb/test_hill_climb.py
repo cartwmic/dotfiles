@@ -21,6 +21,7 @@ from unittest import mock
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from held_child import HeldChild  # noqa: E402
 import gitcopy  # noqa: E402
 import old_suite  # noqa: E402
 from old_suite import pruned  # noqa: E402
@@ -187,14 +188,14 @@ class ClimbTest(unittest.TestCase):
         self.assertEqual(Path("data.txt").read_text(), "a\n")
 
     def test_timed_out_check_cannot_write_after_undo(self):
-        Path("check.sh").write_text(
-            "if [ -f slow ]; then (sleep 2; echo 9 > value.txt) >/dev/null 2>&1 & exec sleep 9; fi\ncat value.txt\n"
-        )
+        child = HeldChild(self, self.repo.parent)
+        Path("check.sh").write_text(f"if [ -f slow ]; then exec >/dev/null 2>&1; ({child.command} && echo 9 > value.txt) & wait; fi\ncat value.txt\n")
         self.start("--timeout", "1")
         Path("value.txt").write_text("5\n")
         Path("slow").write_text("")
         self.assertIn("timed out", self.run_climb("try", "slow")[1])
-        time.sleep(2.5)
+        child.wait_started()
+        child.assert_gone()
         self.assertEqual(Path("value.txt").read_text(), "3\n")
 
     def test_runs_from_a_subfolder(self):

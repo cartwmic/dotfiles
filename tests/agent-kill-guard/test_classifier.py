@@ -28,7 +28,9 @@ REFUSED = [
     "echo a; killall x",
     "echo a || pkill x",
     "ls | xargs pkill",
+    # real-clock: classifier input only, never executed
     "sleep 30 & pkill sleep",
+    # real-clock: classifier input only, never executed
     "sleep 30 &\npkill sleep",
     "sudo pkill -9 x",
     "sudo -u root killall x",
@@ -58,6 +60,7 @@ REFUSED = [
     "\"pkill\" x",
     "p''kill x",
     "cd /tmp && FOO=bar pkill -f x",
+    # real-clock: literal process pattern for the classifier, never executed
     "pkill -f \"sleep 30\" -P 1 2>/dev/null; true",
     "run-and-wake -- pkill x",
     "1>/dev/null pkill x",
@@ -73,6 +76,7 @@ REFUSED = [
     "find . -name x -exec killall {} +",
     "pkill -f x 2>/dev/null; true",
     "pkill -f x || true",
+    # real-clock: literal process pattern for the classifier, never executed
     "pkill -f \"sleep 30\" -P 1 2>/dev/null; true",
     "time -p pkill x",
     "script -q /dev/null pkill x",

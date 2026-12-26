@@ -373,6 +373,7 @@ class PwshHost:
                                          stdout=log, stderr=log, start_new_session=True)
         self.owner = os.getpid()
         end = time.monotonic() + 120
+        # safety-deadline: stop if the host never opens the request FIFO
         while True:   # the host opens the requests FIFO first; a host that dies before then must fail the test, not hang it
             try:
                 fd = os.open(req, os.O_WRONLY | os.O_NONBLOCK)
@@ -402,6 +403,7 @@ class PwshHost:
         shutil.rmtree(self.dir, True)
 
     def _line(self, deadline):
+        # safety-deadline: fail if the host never finishes its response
         while b"\n" not in self.buf:
             left = deadline - time.monotonic()
             if left <= 0 or not select.select([self.res], [], [], left)[0]:
@@ -682,6 +684,7 @@ class Sandbox:
 
     def wait_for(self, what, check, timeout=60):
         end = time.monotonic() + timeout
+        # safety-deadline: fail if the worker never reaches the expected state
         while time.monotonic() < end:
             got = check()
             if got:

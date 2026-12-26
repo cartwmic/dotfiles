@@ -119,6 +119,7 @@ class InputJavaScriptTest(unittest.TestCase):
             cls.start_node()
         cls.node.stdin.write(line.encode() + b"\n")
         deadline = time.monotonic() + CASE_SECONDS
+        # safety-deadline: bound a stalled reply from the Node input driver
         while b"\n" not in cls.node_pending:
             left = deadline - time.monotonic()
             if left <= 0 or not select.select([cls.node.stdout], [], [], left)[0]:

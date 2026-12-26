@@ -81,9 +81,10 @@ export async function checkStop(options: { env: NodeJS.ProcessEnv; text: string;
 		last_assistant_message: options.text,
 		stop_hook_active: options.continued,
 	});
+	const env = { ...options.env, AGENT_CHECK_HARNESS: "pi" };
 	let done: { status: number | null; stderr: string };
 	try {
-		done = await (options.run ?? run)(agentCheckBin(options.env), ["stop"], input, options.env, STOP_TIMEOUT_MS);
+		done = await (options.run ?? run)(agentCheckBin(env), ["stop"], input, env, STOP_TIMEOUT_MS);
 	} catch (err) {
 		return { kind: "failed", reason: String((err as Error)?.message ?? err).slice(0, 200) };
 	}
@@ -113,12 +114,6 @@ interface Ctx {
 	ui?: { notify?: (message: string, level?: "info" | "warning" | "error") => void };
 }
 
-/**
- * The `agent_end` handler, with what it reads (environment, the runner) passed in so a test can drive it.
- * A refusal goes out at most once per user turn, as in lead-turn-end: `refusedText` is the refusal this turn has had, and only a real user input clears it (an input that is the
- * extension's own follow-up, `source: "extension"`, or that carries the refusal itself never does). While it is set the next end is checked with `stop_hook_active: true`,
- * which `agent-check stop` answers with a pass, so the follow-up cannot loop.
- */
 export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps: { env: NodeJS.ProcessEnv; run?: Run }): void {
 	let refusedText: string | undefined;
 	let asking = false;
