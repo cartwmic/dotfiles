@@ -107,6 +107,19 @@ class BloodWrapperEnforcementTests(unittest.TestCase):
                         "TMPDIR": str(tmp),
                         "XDG_STATE_HOME": str(tmp / f"state-{name}"),
                     }
+                    if name == "shx-waiting":
+                        # The wrapper passes the verified selector to Node. Let the entry
+                        # probe that exact executable without contacting a comment server.
+                        entry = home / ".local/share/shx/waiting.mjs"
+                        entry.parent.mkdir(parents=True)
+                        entry.write_text(
+                            'import { execFileSync } from "node:child_process";\n'
+                            'execFileSync(process.env.SHX_THREADS, process.argv.slice(2), {stdio: "inherit"});\n',
+                            encoding="utf-8",
+                        )
+                        node = shutil.which("node")
+                        self.assertIsNotNone(node)
+                        env["PATH"] += os.pathsep + str(Path(node).parent)
                     r = subprocess.run(
                         ["/bin/bash", "-c", f'{name} "arg one" --flag'],
                         env=env,

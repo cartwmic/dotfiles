@@ -603,8 +603,11 @@ def _apply_prebuilt(
         print(f"[blood] {', '.join(skipped)} download unavailable ({overall}). Using the original until the next update.", file=sys.stderr)
         return 0
     if skipped:
+        fallback = "Python fallback commands stay in place for wrapped tools"
+        if "shx-waiting" in skipped:
+            fallback += ". shx-waiting keeps its JavaScript selector"
         print(
-            f"[blood] WARN: {cc_detail}; skipping Blood builds ({', '.join(skipped)}) — fallback commands stay in place for wrapped tools (install with: {clang_hint()})",
+            f"[blood] WARN: {cc_detail}; skipping Blood builds ({', '.join(skipped)}) — {fallback} (install with: {clang_hint()})",
             file=sys.stderr,
         )
     if installed_ok or not skipped:

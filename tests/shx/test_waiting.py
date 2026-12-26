@@ -109,6 +109,20 @@ class WaitingTest(unittest.TestCase):
         self.addCleanup(server.server_close)
         return server
 
+    def test_failed_selector_lookup_stops_and_records_the_refusal(self):
+        server = self.serve({})
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = _Path(tmp) / "guard.jsonl"
+            r, _ = run(server, env={"BLOOD_EXEC": shutil.which("false"),
+                                    "AGENT_REFUSE": os.path.join(ROOT, "dot_local/bin/executable_agent-refuse"),
+                                    "AGENT_HARNESS_GUARD_LOG": str(guard)})
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertEqual(server.requests, [])
+            self.assertTrue(guard.exists(), r.stderr)
+            record = json.loads(guard.read_text())
+            self.assertEqual((record["tool"], record["rule"], record["exit"]),
+                             ("shx-waiting", "selector-lookup", 3))
+
     def test_only_his_comment_is_waiting(self):
         s = self.serve({A: ("Plan page", [his("c1", "2026-11-20T10:00:00.5Z", "is this still needed?", quote="The other is the workflow",
                                               anchor="p", element="<p>")])})
