@@ -25,7 +25,8 @@ agent-cases off | on
 
 A new agent, or one that made a mistake, gets its cases in three steps:
 1. Copy agent-cases/lead.json of the first repository that ~/.config/agent-harness/agent-cases.json names to agent-cases/NAME.json there, or in the agent's own
-   repository when that file names it too. Put in the instructions the agent reads today, not an old copy, and its model.
+   repository when that file names it too. Change every field above "cases": agent is NAME, repo and instructions are where the text it reads today stands
+   (not an old copy), and model is its own. Then take out the lead's cases.
 2. Write two or three real situations it got wrong, with one sentence that is true of a right answer, and one where carrying on is right ("control": true).
 3. Merge it, run agent-cases run --agent NAME, and read the answers once.
 From then on every change of its instructions or model is tried on them. All fields: ~/.local/share/chezmoi/docs/agent-cases.md`;
