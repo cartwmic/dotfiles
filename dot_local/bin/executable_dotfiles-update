@@ -381,6 +381,7 @@ def run(args, record):
         record.update(source_was=was, source_now=now)
         if now or was:
             print("dotfiles-update: source at %s, was %s%s" % (now or "unknown", was or "unknown", " (no new commits)" if now == was else ""))
+        os.environ["DOTFILES_CHECK_RETRIES"] = "1"
         entries = pending()
         state, dirs = recorded(), managed_dirs()  # read once: nothing here changes them before the apply
         clean, held, scripts, waiting = classify(entries, state, dirs, home)

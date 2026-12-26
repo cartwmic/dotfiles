@@ -95,6 +95,14 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: echo "changed=$(python3 scripts/blood-changed.py --base "$BASE_SHA" --head HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Keep rewritten commands on the same machines
+        if: steps.blood_changed.outputs.changed == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base=$(mktemp -d)
+          git archive "$BASE_SHA" | tar xf - -C "$base"
+          python3 -B tests/profiles/render_diff.py --base "$base" --commands
 
   # Is this exact tree already tested in full by a pull_request run? Only a push to main asks; the answer is the id of that run, or empty.
   # permissions: actions read for the artifact and run lookups; the checkout is only for the tree hash.

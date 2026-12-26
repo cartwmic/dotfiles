@@ -89,6 +89,17 @@ class PinAndChangedTests(unittest.TestCase):
                 if good is not None:
                     path.write_bytes(good)
 
+    def test_series_request_keeps_both_profiles_and_refuses_signed_edits(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import blood_release
+        draft = {"lines": ["Keep the original if results differ."]}
+        request = blood_release.prepare_rewrites("shx-waiting", draft)
+        self.assertIn("at home and at work", request["lines"][0])
+        self.assertIn("exactly the machines", request["lines"][1])
+        self.assertEqual(request["lines"][2], "3. Keep the original if results differ.")
+        with self.assertRaises(ValueError):
+            blood_release.prepare_rewrites("other", dict(request, card="approved"))
+
     def test_shipping_download_names_match_the_unmodified_installer(self):
         spec = importlib.util.spec_from_file_location("installer", BLOOD_SCRIPT)
         installer = importlib.util.module_from_spec(spec)
@@ -163,6 +174,9 @@ class PinAndChangedTests(unittest.TestCase):
             )
         )
         for path in (
+            "dot_local/bin/executable_shx-waiting",
+            "dot_local/share/shx/core/waiting.mjs",
+            "tests/shx/test_waiting.py",
             "blood/lead-next/main.blood",
             "dot_local/share/steward-checks/job-dispatch.ts",
             "dot_local/share/steward-checks/job-records.ts",
@@ -264,20 +278,22 @@ class ProfileGateAndRenderTests(unittest.TestCase):
         self.assertIn(".local/share/blood/expected.txt", cm)
         self.assertFalse(any(p == "blood" or p.startswith("blood/") for p in cm))
 
-    def test_work_hook_uses_only_the_mac_report_download(self):
+    def test_work_hook_downloads_only_report_and_comment_selector(self):
         cm = source_tree.ScratchChezmoi("axon-work-computer")
         body = cm.run("execute-template", "--override-data", json.dumps({"chezmoi": {"os": "darwin"}}),
                       stdin=None, input=(ROOT / "run_onchange_after_68_blood.sh.tmpl").read_text(),
                       text=True, check=True).stdout
-        self.assertEqual(body.count(".tar.gz"), 1)
+        self.assertEqual(body.count(".tar.gz"), 2)
+        self.assertIn(" shx-waiting ", body)
         self.assertIn(" darwin-arm64 ", body)
         self.assertIn(" repo-facts ", body)
         self.assertNotIn("Clang", body)
-        row = next(line.split() for line in PINS.read_text().splitlines()
-                   if line.startswith("repo-facts ") and " darwin-arm64 " in line)
-        bad = cm.root / row[3] / "releases/download" / row[1] / row[4]
-        bad.parent.mkdir(parents=True)
-        bad.write_bytes(b"corrupt")
+        for name in ("repo-facts", "shx-waiting"):
+            row = next(line.split() for line in PINS.read_text().splitlines()
+                       if line.startswith(name + " ") and " darwin-arm64 " in line)
+            bad = cm.root / row[3] / "releases/download" / row[1] / row[4]
+            bad.parent.mkdir(parents=True, exist_ok=True)
+            bad.write_bytes(b"corrupt")
         state = cm.home / "state"
         env = dict(os.environ, HOME=str(cm.home), XDG_STATE_HOME=str(state), CI_TOOL_BASE_URL=cm.root.as_uri(),
                    CI_TOOL_PINS="/missing")
@@ -286,10 +302,15 @@ class ProfileGateAndRenderTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("STOP:", result.stderr)
             self.assertIn("unsupported platform", result.stderr)
+            summary = json.loads((state / "blood/install.jsonl").read_text().splitlines()[-1])
+            self.assertEqual(summary["packages"], {"repo-facts": "prebuilt-unsupported"})
+            self.assertFalse((state / "blood/retry").exists())
             return
         subprocess.run(["sh"], input=body, text=True, env=env, check=True)
         rows = [json.loads(line) for line in (state / "blood/install.jsonl").read_text().splitlines()]
-        self.assertEqual(rows[-1]["packages"], {"repo-facts": "prebuilt-failed"})
+        self.assertEqual(rows[-1]["packages"], {"repo-facts": "prebuilt-failed", "shx-waiting": "prebuilt-failed"})
+        self.assertTrue((state / "blood/retry").is_file())
+        self.assertFalse((cm.home / ".local/share/blood/bin/.native/shx-waiting").exists())
         self.assertFalse((cm.home / ".local/share/blood/bin/.native/repo-facts").exists())
         self.assertFalse((cm.home / ".local/bin/blood").exists())
 
@@ -1055,6 +1076,10 @@ printf "LN=%s\\n" "$ln_out"
 
         # Online apply on a fresh pod home downloads each package once, leaves status empty, and repeat apply is a no-op.
         state_online["online"] = True
+        before_retry = state_online["hits"]
+        subprocess.run([*sh_cm, "apply"], env=sh_env, capture_output=True, text=True, check=True, timeout=60)
+        self.assertEqual(state_online["hits"] - before_retry, 2, "retry both downloads on the same pod")
+        check_wrappers(sh_home, sh_env, expect_blood=True)
         on_home, on_state, on_env, on_cm = setup_pod_home("steward-online")
         hits_before_on = state_online["hits"]
         self.assertEqual(subprocess.run([*on_cm, "apply"], env=on_env, capture_output=True, text=True, timeout=60).returncode, 0)
@@ -1088,6 +1113,11 @@ printf "LN=%s\\n" "$ln_out"
         self.assertEqual(st_ah.returncode, 0)
         self.assertEqual(st_ah.stdout.strip(), "", "offline agent-host apply must leave chezmoi status empty")
         check_wrappers(ah_home, ah_env, expect_blood=False)
+        state_online["online"] = True
+        retry = subprocess.run(["dotfiles-apply", "--kept-commit"], env=ah_env, capture_output=True, text=True, timeout=90)
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        check_wrappers(ah_home, ah_env, expect_blood=True)
+        self.assertEqual(subprocess.check_output([*ah_cm, "status"], env=ah_env).strip(), b"")
 
     def test_package_subcommand_checks_help_and_linux_elf_compat(self):
         # Verify blood.py package enforces blood-bins-<commit12>, emits deterministic tarballs + pin rows,

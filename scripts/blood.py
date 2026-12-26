@@ -8,7 +8,7 @@ Subcommands:
                           Without Clang 16+: skip downloading blood and install SHA-256-verified
                           prebuilt binaries from scripts/ci-tool-pins.txt after verifying src12
                           and --help, logging prebuilt-ok/stale/failed/unsupported and exiting 0.
-  work-report             Install only the pinned repository report on Apple silicon.
+  work-tools             Install the pinned report and comment selector on Apple silicon.
   build [SOURCE_DIR]      Same as apply without installing the blood compiler.
   stamps                  Print each command’s source hash and name for the launcher.
   check                   Ensure pinned blood (cached), require clang 16+, check/test/build
@@ -433,7 +433,7 @@ def _apply_prebuilt(
     start_ms: int,
     cc_detail: str,
     *,
-    work_report: bool = False,
+    work_tools: bool = False,
 ) -> int:
     apply_id = str(uuid.uuid4())
     if not pkgs:
@@ -444,7 +444,7 @@ def _apply_prebuilt(
 
     plat = host_platform()
     pins_path = source_dir / "scripts/ci-tool-pins.txt"
-    if work_report:
+    if work_tools:
         if plat != "darwin-arm64":
             plat = None
     else:
@@ -470,6 +470,8 @@ def _apply_prebuilt(
                 if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
                     dropped_failed.append(name)
                 skipped.append(name)
+                if work_tools and refusal:
+                    break
                 continue
 
             want_file = f"{name}-{src12}-{plat}.tar.gz"
@@ -519,6 +521,8 @@ def _apply_prebuilt(
                 if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
                     dropped_failed.append(name)
                 skipped.append(name)
+                if work_tools and refusal:
+                    break
                 continue
 
             staged_bin = stage_dir / name
@@ -530,6 +534,8 @@ def _apply_prebuilt(
                 if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
                     dropped_failed.append(name)
                 skipped.append(name)
+                if work_tools and refusal:
+                    break
                 continue
 
             try:
@@ -547,21 +553,21 @@ def _apply_prebuilt(
                     {"pin_version": pin[0], "pin_sha256": pin[3], "source": "prebuilt"},
                 )
             except OSError as exc:
-                if not work_report:
+                if not work_tools:
                     raise
                 refusal = str(exc)
                 pkg_outcomes[name] = "prebuilt-failed"
                 skipped.append(name)
                 log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-failed", start_ms,
                           apply_id=apply_id, package=name, platform=plat, error=refusal)
-                continue
+                break
             log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-ok", start_ms, apply_id=apply_id, package=name, platform=plat, pin_version=pin[0], src12=src12)
             pkg_outcomes[name] = "prebuilt-ok"
             installed_ok.append(name)
 
     # Clean up removed packages and any stale wrapped binaries (never standalone tools like lead-next).
     removed = dropped_failed
-    if not work_report:
+    if not work_tools:
         stale = reconcile_installed(installed_path, out_bin, out_native, expected, stale_removable=wrapped_names)
         removed = sorted(set(dropped_failed) | set(stale))
 
@@ -587,16 +593,18 @@ def _apply_prebuilt(
         packages=pkg_outcomes,
     )
 
-    if work_report and skipped:
+    if not (work_tools and refusal) and outcomes_set.intersection({"prebuilt-failed", "prebuilt-stale"}):
+        (state_dir() / "retry").write_text(apply_id)
+    if work_tools and skipped:
         if refusal:
-            print(f"[blood] repo-facts: {refusal}", file=sys.stderr)
+            print(f"[blood] {name}: {refusal}", file=sys.stderr)
             print("[blood] STOP: Report this failure. Do not bypass protection. Later setup steps did not run.", file=sys.stderr)
             return 1
-        print(f"[blood] repo-facts download unavailable ({overall}). Using Python. This step retries only when its inputs change.", file=sys.stderr)
+        print(f"[blood] {', '.join(skipped)} download unavailable ({overall}). Using the original until the next update.", file=sys.stderr)
         return 0
     if skipped:
         print(
-            f"[blood] WARN: {cc_detail}; skipping Blood builds ({', '.join(skipped)}) — Python fallback commands stay in place for wrapped tools (install with: {clang_hint()})",
+            f"[blood] WARN: {cc_detail}; skipping Blood builds ({', '.join(skipped)}) — fallback commands stay in place for wrapped tools (install with: {clang_hint()})",
             file=sys.stderr,
         )
     if installed_ok or not skipped:
@@ -946,19 +954,24 @@ def cmd_check() -> int:
 
 
 def main(argv: list[str]) -> int:
-    if argv == ["work-report"]:
+    if argv == ["work-tools"] or argv[:1] == ["apply"]:
+        retry = state_dir() / "retry"
+        if retry.is_file():
+            retry.replace(state_dir() / "last-attempt")
+    if argv == ["work-tools"]:
         start = int(time.time() * 1000)
-        packages = [REPO / "blood/repo-facts"]
+        names = ("repo-facts", "shx-waiting")
+        packages = [REPO / "blood" / name for name in names]
         out = Path.home() / ".local/share/blood/bin"
-        return _apply_prebuilt(REPO, packages, expected_source_hashes(REPO, packages), {"repo-facts"},
+        return _apply_prebuilt(REPO, packages, expected_source_hashes(REPO, packages), set(names),
                                out, out / ".native", state_dir() / "installed.json", start,
-                               "repository report download only", work_report=True)
+                               "work downloads only", work_tools=True)
     if argv == ["stamps"]:
         for name, stamp in expected_source_hashes(REPO).items():
             print(stamp, name)
         return 0
     if not argv or argv[0] not in ("apply", "build", "check", "package"):
-        print("usage: blood.py apply [SOURCE_DIR] | build [SOURCE_DIR] | work-report | check | stamps | package OUT_DIR TAG [SOURCE_DIR]", file=sys.stderr)
+        print("usage: blood.py apply [SOURCE_DIR] | build [SOURCE_DIR] | work-tools | check | stamps | package OUT_DIR TAG [SOURCE_DIR]", file=sys.stderr)
         return 2
     if argv[0] == "check":
         return cmd_check()

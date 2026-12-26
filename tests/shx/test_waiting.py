@@ -174,6 +174,8 @@ class WaitingTest(unittest.TestCase):
         self.assertTrue(r.stdout.rstrip().endswith("3 threads waiting on 2 pages (4 pages read, archived pages included)"), r.stdout)
         self.assertEqual([m for m, _ in s.requests if m != "GET"], [])  # it changes nothing on the server
         self.assertEqual(len(records), 1)
+        if os.getenv("SHX_EXPECT_NATIVE"):
+            self.assertGreater(records[0]["native_pages"], 0)
         self.assertEqual({k: records[0][k] for k in ("command", "scope", "pages", "waiting", "error")},
                          {"command": "waiting", "scope": "all", "pages": 4, "waiting": 3, "error": None})
 
@@ -260,6 +262,12 @@ class WaitingTest(unittest.TestCase):
                 r, _ = run(self.serve({A: ("P", bad)}))
                 self.assertEqual(r.returncode, 5, r.stderr)
                 self.assertEqual(r.stdout, "")
+
+    def test_orphan_and_cycle_with_unusable_dates_are_ignored(self):
+        s = self.serve({A: ("Page", [his("c1", "bad", parent="missing"), his("c2", "bad", parent="c2")])})
+        r, _ = run(s)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("none waiting", r.stdout)
 
     def test_bad_usage(self):
         s = self.serve({A: ("P", [])})

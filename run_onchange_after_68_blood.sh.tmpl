@@ -1,13 +1,20 @@
 #!/bin/sh
+{{- $state := joinPath (or (env "XDG_STATE_HOME") (joinPath .chezmoi.destDir ".local/state")) "blood" }}
+{{- $attempt := joinPath $state "last-attempt" }}
+{{- $pending := joinPath $state "retry" }}
+{{- if and (stat $pending) (or (has .chezmoi.command (list "apply" "update" "init")) (env "DOTFILES_CHECK_RETRIES")) }}
+{{- $attempt = $pending }}
+{{- end }}
+# Attempt: {{ if stat $attempt }}{{ include $attempt | sha256sum }}{{ end }}
 {{- if eq .profile "axon-work-computer" }}
 # {{ include "scripts/blood.py" | sha256sum }} {{ include "scripts/ci-install-tool.sh" | sha256sum }}
 {{- range (include "scripts/ci-tool-pins.txt" | splitList "\n") }}
-{{- if regexMatch "^repo-facts [^ ]+ darwin-arm64 " . }}
+{{- if regexMatch "^(repo-facts|shx-waiting) [^ ]+ darwin-arm64 " . }}
 # {{ . }}
 {{- end }}
 {{- end }}
 set -eu
-exec python3 -IB {{ joinPath .chezmoi.sourceDir "scripts/blood.py" | quote }} work-report
+exec python3 -IB {{ joinPath .chezmoi.sourceDir "scripts/blood.py" | quote }} work-tools
 {{- else }}
 # Chezmoi run_onchange script: build blood/* locally when Clang 16+ is present, else install SHA-256-verified prebuilt binaries into ~/.local/share/blood/bin.
 {{- $pkgNames := list "blood" }}

@@ -119,21 +119,27 @@ def main_default(args, base):
     return 1 if differ else 0
 
 
-def target_state(src, chezmoi_os, profile, cfg, scratch):
+def target_state(src, chezmoi_os, profile, cfg, scratch, container=None):
     """Every target chezmoi would write for this source as OS and PROFILE: {target path: (mode, bytes) | ("link", target)}. Raises GateFailed."""
     home = scratch / ("home-%s-%s" % (chezmoi_os, profile))   # shared by both trees: archive writes nothing there
     home.mkdir(exist_ok=True)
     # The OS marker: a template that prints the OS and profile it sees. If the override did not take, the render is not the one asked for.
-    marker = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "execute-template", "--override-data", overrides(profile, chezmoi_os)],
+    data = json.loads(overrides(profile, chezmoi_os))
+    env = source_tree.chezmoi_env(home)
+    if container:
+        data["container"] = {"enabled": True}
+        env["STEWARD_HOSTNAME"] = container
+    data["chezmoi"]["sourceDir"] = str(src) if container else "/source"
+    marker = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "execute-template", "--override-data", json.dumps(data)],
                             input="%s {{ .chezmoi.os }} {{ .profile }}" % MARKER, capture_output=True, text=True, timeout=120,
-                            env=source_tree.chezmoi_env(home))
+                            env=env)
     want = "%s %s %s" % (MARKER, chezmoi_os, profile)
     if marker.returncode != 0 or marker.stdout.strip() != want:
         raise GateFailed("the OS marker for %s as %s did not render (want %r, got %r, exit %d): %s" % (
             profile, chezmoi_os, want, marker.stdout.strip()[:200], marker.returncode, marker.stderr.strip()[-300:]))
     r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml", "--destination", str(home),
-                        "archive", "--format", "tar", "--exclude", "externals", "--override-data", overrides(profile, chezmoi_os)],
-                       capture_output=True, env=source_tree.chezmoi_env(home), timeout=600)
+                        "archive", "--format", "tar", "--exclude", "externals", "--override-data", json.dumps(data)],
+                       capture_output=True, env=env, timeout=600)
     if r.returncode != 0:
         raise GateFailed("chezmoi archive failed for %s as %s (exit %d): %s" % (profile, chezmoi_os, r.returncode, r.stderr.decode(errors="replace").strip()[-400:]))
     entries = {}
@@ -153,6 +159,11 @@ def target_state(src, chezmoi_os, profile, cfg, scratch):
     empty = sorted(n for n, v in entries.items() if v[0] != "link" and not v[1] and n not in ZERO_BYTE_ALLOWED)
     if empty:
         raise GateFailed("zero-byte files in the %s render as %s: %s" % (profile, chezmoi_os, ", ".join(empty)))
+    if container:
+        if (".config/mise/conf.d/container.toml" not in entries or
+                ("95_agent_host_coordinator_thread_id.sh" in entries) != (container == "agent-host")):
+            raise GateFailed(f"wrong container render for {container}")
+        return entries
     patterns = {line.strip() for line in (src / ".chezmoiignore").read_text(encoding="utf-8").splitlines() if line.strip() and not line.lstrip().startswith("#")}
     for os_name, target in OS_MARKERS.items():
         if target not in patterns:
@@ -226,6 +237,27 @@ def covers(spec, observed):
     return spec[0] == observed[0] and spec[1] == observed[1] and (spec[2] is None or spec[2] == observed[2])
 
 
+def commands(entries):
+    return {path for path, (mode, _) in entries.items()
+            if Path(path).parent == Path(".local/bin") and (mode == "link" or mode & 0o111)}
+
+
+def compare_commands(head, base, cfg, scratch):
+    cases = [(os_name, profile, None) for os_name in OS_NAMES for profile in PROFILES]
+    cases.extend(("linux", "personal", host) for host in ("steward", "agent-host"))
+    changed = False
+    for os_name, profile, host in cases:
+        label = f"{profile}/{os_name}/{host or 'desktop'}"
+        old, new = (commands(target_state(src, os_name, profile, cfg, scratch, host)) for src in (base, head))
+        if not old or not new:
+            raise GateFailed(f"no commands rendered for {label}")
+        print(f"{label}: {len(old)} commands before, {len(new)} after")
+        for path in sorted(old ^ new):
+            print(f"{label}: {'added' if path in new else 'removed'} {path}")
+            changed = True
+    return int(changed)
+
+
 def main_strict(args, base):
     unknown = [p for p in (args.profile or []) if p not in PROFILES]
     if unknown:
@@ -244,6 +276,8 @@ def main_strict(args, base):
             scratch = Path(tmp)
             cfg = scratch / "chezmoi.yaml"
             cfg.write_text("{}\n")
+            if args.commands:
+                return compare_commands(head_src, base_src, cfg, scratch)
             for chezmoi_os in oses:
                 for profile in profiles:
                     new = target_state(head_src, chezmoi_os, profile, cfg, scratch)
@@ -277,7 +311,10 @@ def main():
     ap.add_argument("--expect-differ", action="append", default=[], metavar="PROFILE:TARGET[:KEY]",
                     help="--strict: a difference that is allowed (repeatable): PROFILE is personal or axon-work-computer; KEY is a top-level JSON key; "
                          "a spec without KEY covers the whole target. It applies to both OSes. Nothing else may differ.")
+    ap.add_argument("--commands", action="store_true", help="compare installed command names on all desktops and containers")
     args = ap.parse_args()
+    if args.commands and (args.profile or args.os or args.expect_differ or args.strict):
+        ap.error("--commands compares all machines and takes only --base")
     if args.expect_differ and not args.strict:
         ap.error("--expect-differ needs --strict")
     try:
@@ -290,7 +327,7 @@ def main():
     if not base.is_dir():
         print("base is not a folder: %s" % base, file=sys.stderr)
         return GATE_FAILED
-    return main_strict(args, base) if args.strict else main_default(args, base)
+    return main_strict(args, base) if args.strict or args.commands else main_default(args, base)
 
 
 if __name__ == "__main__":

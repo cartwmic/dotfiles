@@ -216,7 +216,7 @@ class InstructionProfileTests(unittest.TestCase):
         principles = (ROOT / "dot_local" / "share" / "agent-harness" / "design-principles.md").read_text(encoding="utf-8")
         self.assertNotIn("blood", principles.lower())
 
-    def test_only_the_work_mac_report_install_and_launchers_reference_blood(self):
+    def test_only_the_approved_work_install_launchers_and_guide_reference_blood(self):
         for goos in ("darwin", "linux"):
             cm = source_tree.ScratchChezmoi("axon-work-computer")
             override = json.dumps({"profile": "axon-work-computer", "chezmoi": {"os": goos}, **WORK_DATA})
@@ -231,6 +231,7 @@ class InstructionProfileTests(unittest.TestCase):
                         if b"blood" in data.lower():
                             references.add(member.name)
             expected = {"68_blood.sh", ".local/bin/blood-exec", ".local/bin/repo-facts"} if goos == "darwin" else set()
+            expected.update({".local/bin/shx-waiting", ".local/share/shx/README.md"})
             self.assertEqual(references, expected, goos)
             self.assertGreater(len(names), 100)
             self.assertNotIn(".local/share/agent-harness/canonical/instructions/profile-personal.md", names, goos)
