@@ -325,6 +325,25 @@ class PlaneItemTests(unittest.TestCase):
         result = self.new("--said", "off-t3: meeting", "--words", words)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(words, json.loads(self.run_script("show", "WORK-6").stdout)["text"])
+        board = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+        row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-6")
+        self.assertEqual(row["handoff"], "")
+
+    def test_handoff_example_in_a_routed_part_is_not_a_wait(self):
+        example = "Waits for: our next try, until 2027-01-02"
+        result = self.new("--said", "off-t3: meeting", "--words", "Fix this example\n" + example,
+                          "--elsewhere", example + " => WORK-2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_handoff_indentation_is_ignored_when_writing_and_reading(self):
+        text = "Search failed.\n  Waits for: our next try, until 2027-01-02"
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", text).returncode, 1)
+        self.assertEqual(self.run_script("comment", "WORK-2", "--text", text).returncode, 1)
+        lead = "Given to: mcp:launch:active-lead"
+        self.assertEqual(self.run_script("comment", "WORK-2", "--text", "Missed: two of five\n  " + lead).returncode, 0)
+        board = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+        row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-2")
+        self.assertEqual(row["handoff"], lead)
 
     def test_missed_result_needs_a_started_try_or_a_real_wait(self):
         self.state["items"][1]["state"] = "s-prog"
@@ -340,14 +359,15 @@ class PlaneItemTests(unittest.TestCase):
         self.assertFalse(self.state["comments"])
         self.assertTrue(self.rows()[0]["missed"])
         self.assertNotIn("visible-source", self.log.read_text())
-        for handoff in ("Given to: mcp:launch:active-lead", "Waits for: replay, until WORK-2",
+        for handoff in ("Given to: mcp:launch:active-lead", "Given to: thread:delegated-task:command%3Amcp%3Aexample",
+                        "Waits for: replay, until WORK-2",
                         "Waits for: answer, until card " + "a" * 32,
                         "Waits for: count: two weeks of alerts, until 2027-01-09",
                         "Waits for: delivery: backup drive, until 2027-01-01T12:00Z",
                         "Waits for: renewal: model allowance, until 2027-01-01T12:00:00Z"):
             result = self.run_script("comment", "WORK-1", "--text", miss + "\n" + handoff)
             self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(self.state["comments"]["item-1"]), 6)
+        self.assertEqual(len(self.state["comments"]["item-1"]), 7)
         self.assertEqual(self.rows()[-1]["handoff"], "renewal")
 
     def test_add_cannot_start_with_an_empty_wait(self):
