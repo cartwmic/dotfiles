@@ -7,18 +7,25 @@ import type { SeatModels, LeadRotationEntry } from "../agent-harness/seats/load-
 import { loadSeatModels } from "../agent-harness/seats/load-seat-models.ts";
 import { appendWorkflowRow, setThreadModel, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
 import { runCommandResult } from "../agent-harness/workflow_clients/scheduled-runtime.ts";
-import { account, choose, forecast, nextMove, pool, assessHandoff, measuredTurn, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
+import { type Commitment, account, choose, forecast, nextMove, pool, assessHandoff, measuredTurn, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
 import { firstInput, recentTurns, repeats } from "./job-records.ts";
 import type { Judged } from "./allowances.ts";
 import type { HistoryLine } from "./burn-rate.ts";
 
 type Move = NonNullable<ReturnType<typeof nextMove>> & { at: string };
-type Start = { pending?: boolean; reported?: boolean; run: string; key: string; kind: string; at: string; item: string; cost: number; id: string };
+type Start = Commitment & {
+  pending?: boolean;
+  reported?: boolean;
+  run: string;
+  kind: string;
+  item: string;
+  id: string;
+};
 interface State {
   move?: Move;
   stopped?: string;
   starts: Start[];
-  transfers?: Record<string, { key: string; at: string; cost: number }>;
+  transfers?: Record<string, Commitment>;
   since: string;
 }
 
@@ -66,8 +73,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
   try {
     mutex.exec("BEGIN EXCLUSIVE");
     const state: State = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { starts: [], since: utc };
-    function save() {
-      writeFileSync(file + ".tmp", JSON.stringify(state), { mode: 0o600 });
+    function save(snapshot = JSON.stringify(state)) {
+      writeFileSync(file + ".tmp", snapshot, { mode: 0o600 });
       renameSync(file + ".tmp", file);
     }
     const db = new DatabaseSync(dbFile, { readOnly: true });
@@ -80,16 +87,35 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
       fillEstimates(measured);
       const accounts = measured.filter((a) => roster.some((r) => pool(r.instanceId, r.model) === a.key));
+      const activity = [...groups].map(([key, turns]) => ({ key, turns }));
       for (const s of state.starts) {
-        const a = accounts.find((a) => a.key === s.key);
-        const job = a?.jobs.get(s.id);
-        if (a && job?.turn.finished && job.turn.end && a.at > job.turn.end && !s.reported) {
-          const final = a.reflectedAt >= job.turn.end;
-          if (final || !s.pending)
-            log(final ? "finished" : "awaiting-meter", { startRun: s.run, id: s.id, kind: s.kind, account: s.key, estimate: s.cost, points: job.points });
-          s.pending = true;
-          s.reported = final;
-        }
+        if (s.reported || !s.id) continue;
+        const parts = activity
+          .filter((a) => a.turns.some((t) => t.id === s.id))
+          .map(({ key }) => {
+            const account = measured.find((a) => a.key === key);
+            const job = account?.jobs.get(s.id);
+            return {
+              key,
+              points: job?.points,
+              partial: job?.partial,
+              finished: job?.turn.finished,
+              paid: !!(account && job?.turn.end && account.reflectedAt >= job.turn.end),
+            };
+          });
+        if (!parts.length || parts.some((p) => !p.finished)) continue;
+        const final = parts.every((p) => p.paid);
+        if (final || !s.pending)
+          log(final ? (parts.some((p) => p.partial) ? "partial" : "finished") : "awaiting-meter", {
+            startRun: s.run,
+            id: s.id,
+            kind: s.kind,
+            account: s.key,
+            estimate: s.cost,
+            parts,
+          });
+        s.pending = true;
+        s.reported = final;
       }
       const summary = accounts.map((a) => {
         const started = [...a.jobs.values()].filter((j) => state.starts.some((s) => s.id === j.turn.id));
@@ -102,11 +128,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           rate: a.rate,
           recent: a.recent,
           pending: a.pending,
-
           estimates: a.estimates,
           started: started.length,
           startedPoints: started.reduce((n, j) => n + j.points, 0),
-
           outside: outside.length,
           outsidePoints: outside.reduce((n, j) => n + j.points, 0),
           otherPoints: a.other,
@@ -114,10 +138,28 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           measured: a.measured,
         };
       });
-      log("measured", { accounts: summary, periods: comparison(measured, Date.parse(state.since), Date.parse(history[0]!.at), now) });
+      log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), Date.parse(history[0]!.at), now) });
       const available = availableAccounts(accounts, [...state.starts, ...Object.values(state.transfers ?? {})]);
-      const t3 = async (argv: string[], input?: string) => {
-        const res = await runCommandResult(t3Bin(), ["thread", ...argv, "--json"], { timeout: 30000, input });
+      // A lost reply is not a refusal. Persist the attempt under the lock
+      // before T3 can accept it, even if this process dies during the call.
+      function reserve(change: () => void) {
+        const before = JSON.stringify(state);
+        change();
+        save();
+        return async (...args: Parameters<typeof runCommandResult>) => {
+          const result = await runCommandResult(...args);
+          if (
+            !result.timedOut &&
+            result.code > 0 &&
+            result.code < 128 &&
+            /^(?:rejected|refused|invalid arguments|unknown option)\b/i.test(result.stderr.trim())
+          )
+            save(before);
+          return result;
+        };
+      }
+      const t3 = async (argv: string[], input?: string, runCommand = runCommandResult) => {
+        const res = await runCommand(t3Bin(), ["thread", ...argv, "--json"], { timeout: 30000, input });
         if (res.code) throw Error("T3 thread " + argv[0] + " failed, check the thread before retrying");
         return JSON.parse(res.stdout);
       };
@@ -161,7 +203,16 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const caller = process.env.T3CODE_THREAD_ID;
         if (!caller) throw Error("Start from the requesting T3 thread");
         const project = (await t3(["show", caller, "--messages", "0"])).thread.projectId;
-        const start = { run, key: pick.key, kind, at: new Date().toISOString(), item, cost: pick.quote.cost, id: "" };
+        const start = {
+          run,
+          key: pick.key,
+          resetsAt: candidates.find((a) => a.key === pick.key)?.resetsAt,
+          kind,
+          at: new Date().toISOString(),
+          item,
+          cost: pick.quote.cost,
+          id: "",
+        };
         announce(start, selected.label, pick.quote.count, log);
         const modelArgs = [
           "--provider",
@@ -181,9 +232,12 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           (kind === "lead" && report.pick.item.hard ? " (hard-build)" : "") +
           "\n" +
           body;
-        const reply = await t3(["start", project, "-", ...modelArgs], text);
+        const reply = await t3(
+          ["start", project, "-", ...modelArgs],
+          text,
+          reserve(() => state.starts.push(start)),
+        );
         start.id = reply.threadId ?? reply.thread?.threadId ?? reply.id ?? "";
-        state.starts.push(start);
         save();
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
         log("started", { id: start.id, item, kind, account: pick.key, points: start.cost });
@@ -238,11 +292,12 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         return "Lead no longer available";
       const at = new Date().toISOString();
       log("move-estimate", { id: move.id, from: move.from, to: move.to, points: move.cost, reload: move.reload });
-      const changed = await setThreadModel(runCommandResult, move.id, target);
+      const attempt = reserve(() => {
+        state.move = { ...move, at };
+        (state.transfers ??= {})[move.to] = { key: move.to, at, cost: move.cost, resetsAt: available.find((a) => a.key === move.to)?.resetsAt };
+      });
+      const changed = await setThreadModel(attempt, move.id, target);
       if (!changed.ok) throw Error("Move unconfirmed. Check the thread before another move.");
-      state.move = { ...move, at };
-      (state.transfers ??= {})[move.to] = { key: move.to, at, cost: move.cost };
-      save();
       log("moved", { id: move.id, from: move.from, to: move.to, saved: move.saved, reload: move.reload });
       return "Moved one lead from " + move.from + " to " + move.to;
     } finally {

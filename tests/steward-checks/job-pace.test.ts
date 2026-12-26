@@ -118,7 +118,8 @@ it("a move waits for both meters and stops on costly repeated work or missing ca
   assert.equal(measuredTurn(move, src, { ...after, at: turn.end }), undefined);
   const ms = measuredTurn(move, src, after);
   assert.equal(ms, 0.06 * hour);
-  const costly = assessHandoff(move, src, after, ms, 400, 1);
+  const finished = forecast(row, [done, { ...turn, finished: true }], history, now);
+  const costly = assessHandoff(move, src, finished, ms, 400, 1);
   assert.equal(costly.reloaded, 100);
   assert.match(costly.stopped!, /repeating work/);
   assert.match(assessHandoff(move, src, after, ms, undefined, 0).stopped!, /missing cache/);
@@ -227,7 +228,10 @@ it("a short turn cannot cap a costly reload on a cheaper destination", () => {
   const src = forecast({ ...row, driver: "claudeAgent", perHour: 6 }, [done, lead("moving")], history, now);
   const dest = forecast(row, [done], history, now);
   const move = { ...nextMove([src, dest])!, at: time(-0.1) };
-  const result = assessHandoff(move, src, { ...dest, rate: dest.rate * 2 }, 1000, move.history, 1);
+  const unfinished = forecast(row, [done, lead("moving")], history, now);
+  assert.equal(assessHandoff(move, src, unfinished, 1000, move.history, 0).stopped, undefined);
+  const finished = forecast(row, [done, { ...lead("moving"), finished: true }], history, now);
+  const result = assessHandoff(move, src, { ...finished, rate: dest.rate * 2 }, 1000, move.history, 1);
   assert.ok(result.loss! > result.spent);
   assert.ok(result.stopped);
 });
@@ -249,13 +253,43 @@ it("counts a running helper after renewal and quotes a player when all player sa
   assert.equal(a.estimates.player?.cost, a.estimates.lead?.cost);
 });
 it("the comparison ignores chat starts and counts a lead crossing plans once", () => {
-  const a = forecast(row, [done, { ...lead("chat"), kind: "other" }], history, now);
+  const a = forecast(
+    row,
+    [done, { ...lead("chat"), kind: "other" }, { ...lead("already-open"), created: now - 3 * hour }, { ...lead("delayed"), created: now - 1.5 * hour }],
+    history,
+    now,
+  );
   const b = forecast({ ...row, driver: "claudeAgent" }, [lead("done"), lead("new")], history, now);
   assert.deepEqual(
     comparison([a, b], now - hour, now - 2 * hour, now).map((p) => [p.starts, p.moves]),
     [
-      [1, 0],
+      [2, 0],
       [1, 1],
     ],
   );
+});
+
+it("the first point after a reset pays for new work and a start keeps its new week's spacing", () => {
+  const samples = [
+    { ...history[0]!, resetsAt: time(-0.5), usedPercent: 96 },
+    { ...history[2]!, usedPercent: 1 },
+  ];
+  const late = { ...done, start: now - hour / 4 };
+  const a = forecast({ ...row, perHour: 0 }, [late], samples, now);
+  assert.equal(a.jobs.get("done")!.points, 1);
+  assert.equal(availableAccounts([a], [{ key: a.key, cost: 2, at: time(-0.25), resetsAt: time(120) }]).length, 0);
+});
+it("partial jobs cannot teach the price of a whole lead", () => {
+  for (const part of [
+    { ...done, priorMs: hour },
+    { ...done, created: now - 3 * hour },
+  ]) {
+    assert.equal(forecast(row, [part], history, now).estimates.lead, null);
+  }
+});
+it("ordinary work can establish a first price without a retained lead or player", () => {
+  const a = forecast(row, [{ ...done, kind: "other" }], history, now);
+  fillEstimates([a]);
+  assert.ok(choose([a], "lead"));
+  assert.ok(choose([a], "player"));
 });

@@ -225,13 +225,15 @@ case "$1 $2" in
   "thread show") echo '{"thread":{"projectId":"example","providerInstanceId":"claudeAgent","model":"example"}}' ;;
   "thread start")
     test "$3" = example && test "$4" = - && test "$6" = codex || exit 7
-    grep -q '"outcome":"estimate"' "$HOME/agent-ops/workflows.jsonl" || exit 8
+    tail -1 "$HOME/agent-ops/workflows.jsonl" | grep -q '"outcome":"estimate"' || exit 8
     cat > "$HOME/received"
-    if test -f "$HOME/refuse"; then exit 9; fi
+    if test -f "$HOME/interrupted"; then exit 130; fi
+    if test -f "$HOME/refuse"; then echo "refused" >&2; exit 9; fi
     echo '{"threadId":"new"}' ;;
   "thread configure")
     test "$3" = moving && test "$5" = codex || exit 10
-    echo "$3" >> "$HOME/moves" ;;
+    echo "$3" >> "$HOME/moves"
+    if test -f "$HOME/interrupted"; then exit 130; fi ;;
   *) exit 11 ;;
 esac""")
         env = dict(HOME=str(self.dir), XDG_STATE_HOME=str(self.dir), ASK_OWNER_T3_BIN=str(t3),
@@ -242,9 +244,16 @@ esac""")
             payload = dict(tool_name="mcp__"+name,tool_input={field:"Seat: "+seat+"\nJOB-1"})
             hook = subprocess.run([sys.executable,"-I",str(hooks/"t3_text_gate.py"),"--harness","codex"],
                                   env={**os.environ,**env},input=json.dumps(payload),text=True,capture_output=True)
-            self.assertIn("lead-next "+flag+" JOB-1 BRIEF_FILE",hook.stdout+hook.stderr)
+            self.assertEqual(hook.returncode, 2, hook.stderr)
+            self.assertIn("lead-next "+flag+" JOB-1 BRIEF_FILE",hook.stderr)
         def start(flag="--start"):
             return self.run_cli(flag,"JOB-1",str(brief),now=at(0),extra_env=env)
+        interrupted = self.dir / "interrupted"
+        interrupted.touch()
+        self.assertNotEqual(start().returncode, 0)
+        interrupted.unlink()
+        self.assertNotIn("Started new", start().stdout)
+        (meters / "dispatch.json").unlink()
         (self.dir / "refuse").touch()
         self.assertNotEqual(start().returncode,0)
         (self.dir / "refuse").unlink()
@@ -264,6 +273,13 @@ esac""")
                              input=json.dumps(dict(now=int(now.timestamp()*1000)+minutes*60000,marks={},balance=True)),
                              env={**os.environ,**env},text=True,capture_output=True,check=True)
             return json.loads(r.stdout)["balance"]
+        interrupted.touch()
+        self.assertIn("unconfirmed", scan())
+        interrupted.unlink()
+        self.assertIn("Awaiting", scan())
+        self.assertEqual((self.dir / "moves").read_text().splitlines(), ["moving"])
+        (self.dir / "moves").unlink()
+        (meters / "dispatch.json").unlink()
         self.assertIn("Moved one",scan())
         self.assertIn("Awaiting",scan())
         self.assertEqual((self.dir/"moves").read_text().splitlines(),["moving"])
@@ -278,10 +294,40 @@ esac""")
         for entry in accounts:
             entry["limits"]["checkedAt"] = at(10)
         (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
+        # Replay with a measured cache miss before testing a missing sample.
+        before = (meters / "dispatch.json").read_bytes()
+        event = self.t3_home / "userdata/logs/provider/events.moving.log"
+        event.parent.mkdir(parents=True)
+        usage = dict(inputTokens=150, cachedInputTokens=50)
+        event.write_text("[" + at(2) + "] " + json.dumps(dict(event=dict(payload=dict(params=dict(tokenUsage=dict(last=usage)))))))
+        self.assertEqual(scan(10), "Move measured")
+        rows = [json.loads(line) for line in self.workflows_log.read_text().splitlines()]
+        measured = next(r for r in rows if r["outcome"] == "handoff")
+        self.assertEqual((measured["reloaded"], measured["cached"], measured["work"]), (100, 50, 1))
+        self.assertGreater(measured["loss"], measured["spent"])
+        event.unlink()
+        (meters / "dispatch.json").write_bytes(before)
         self.assertIn("Moves stopped: missing cache", scan(10))
         self.assertIn("Moves stopped:", scan(10))
         (meters / "stop-delivered").touch()
         self.assertEqual(scan(10), "Moves disabled")
+        # A settled lead has a paid source turn and a flat destination.
+        state = json.loads((meters / "dispatch.json").read_text())
+        state["starts"] = [dict(key="claudeAgent", kind="lead", at=at(-240), cost=5, id="claudeAgent", run="early", item="JOB-2")]
+        (meters / "dispatch.json").write_text(json.dumps(state))
+        t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id="claudeAgent",
+                     provider_instance_id="codex", requested_at=at(3), completed_at=at(4),
+                     status="completed", payload_json=json.dumps(dict(startedAt=at(3))))
+        scan(10)
+        reports = lambda: [r for r in map(json.loads, self.workflows_log.read_text().splitlines()) if r.get("startRun") == "early"]
+        self.assertEqual([r["outcome"] for r in reports()], ["awaiting-meter"])
+        accounts[0]["limits"]["checkedAt"] = at(20)
+        accounts[0]["limits"]["windows"][0]["usedPercent"] += 1
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
+        scan(20)
+        self.assertEqual([r["outcome"] for r in reports()], ["awaiting-meter", "finished"])
+        costs = {part["key"]: part["points"] for part in reports()[-1]["parts"]}
+        self.assertEqual(costs, {"codex": 0.5, "claudeAgent": 5})
         outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
         self.assertEqual(outcomes.count("started"),2)
         self.assertEqual(outcomes.count("moved"),1)

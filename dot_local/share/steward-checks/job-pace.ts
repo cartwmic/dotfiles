@@ -15,6 +15,8 @@ export interface Turn {
   history: number | null;
   movable: boolean;
   priorMs?: number;
+  created?: number;
+  previousPool?: string;
 }
 export function pool(driver: string, model: string) {
   return driver === "antigravity" && /^(claude|gpt)-/.test(model) ? "antigravity/Claude and GPT" : driver;
@@ -33,9 +35,9 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   const samples = history
     .filter((h) => h.account === a.key && h.usedPercent != null && Date.parse(h.at) <= at)
     .sort((x, y) => Date.parse(x.at) - Date.parse(y.at));
-  const jobs = new Map<string, { turn: Turn; first: number; points: number; ms: number; calls: number; seen: boolean }>();
+  const jobs = new Map<string, { turn: Turn; first: number; points: number; ms: number; calls: number; seen: boolean; partial: boolean }>();
   for (const turn of turns) {
-    const job = jobs.get(turn.id) ?? { turn, first: turn.start, points: 0, ms: 0, calls: 0, seen: false };
+    const job = jobs.get(turn.id) ?? { turn, first: turn.start, points: 0, ms: 0, calls: 0, seen: false, partial: false };
     if (turn.start >= job.turn.start) job.turn = turn;
     job.ms += overlap(turn, 0, now);
     job.calls++;
@@ -50,11 +52,18 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   for (let i = 1; i < samples.length; i++) {
     const prev = samples[i - 1]!,
       next = samples[i]!;
-    const delta = next.usedPercent! - prev.usedPercent!;
+    let delta = next.usedPercent! - prev.usedPercent!;
     const to = Date.parse(next.at);
     if (!sameReset(prev.resetsAt, next.resetsAt) || delta < -1) {
-      renewedAt = reflectedAt = to;
-      continue;
+      // The old meter has no closing sample. Do not teach the picker
+      // a whole-job cost from only one side of that gap.
+      const deadline = Date.parse(prev.resetsAt ?? "");
+      const known = deadline >= Date.parse(prev.at) && deadline <= to;
+      renewedAt = known ? deadline : to;
+      for (const t of turns) if (overlap(t, reflectedAt, renewedAt)) jobs.get(t.id)!.partial = true;
+      reflectedAt = renewedAt;
+      if (!known) continue;
+      delta = next.usedPercent!;
     }
     // Whole-point meters can stay flat across several turns. Assign the
     // eventual jump over all that work, not just the final polling interval.
@@ -72,6 +81,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
       job.seen = true;
     }
     if (
+      sameReset(prev.resetsAt, next.resetsAt) &&
       prev.sessionLeft != null &&
       next.sessionLeft != null &&
       sameReset(prev.sessionResetsAt, next.sessionResetsAt) &&
@@ -86,7 +96,15 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   const entries = [...jobs.values()];
   function estimate(kind: Kind) {
     const done = entries.filter(
-      (j) => j.turn.kind === kind && j.turn.finished && j.turn.end != null && j.turn.end <= reflectedAt && j.seen && j.first >= Date.parse(samples[0]!.at),
+      (j) =>
+        j.turn.kind === kind &&
+        j.turn.finished &&
+        j.turn.end != null &&
+        j.turn.end <= reflectedAt &&
+        j.seen &&
+        !j.partial &&
+        !j.turn.priorMs &&
+        (j.turn.created ?? j.first) >= Date.parse(samples[0]!.at),
     );
     if (!done.length || !price) return null;
     const ms = done.reduce((sum, j) => sum + j.ms, 0) / done.length;
@@ -135,6 +153,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   }
   return {
     key: account(a),
+    resetsAt: a.resetsAt,
     reflectedAt,
     renewedAt,
     turns,
@@ -164,20 +183,22 @@ export function fillEstimates(accounts: Forecast[]) {
   for (const kind of ["lead", "player"] as const) {
     const samples = accounts.flatMap((a) => (a.estimates[kind]?.count ? [a.estimates[kind]!] : []));
     const count = samples.reduce((n, q) => n + q.count, 0);
-    if (!count) {
+    if (!count && kind === "player") {
       // With no players in the retained history, reserve a full local lead.
-      if (kind === "player") for (const a of accounts) if (a.estimates.lead) a.estimates.player = { ...a.estimates.lead, count: 0 };
+      for (const a of accounts) if (a.estimates.lead) a.estimates.player = { ...a.estimates.lead, count: 0 };
       continue;
     }
-    const ms = samples.reduce((n, q) => n + q.ms * q.count, 0) / count;
+    // Mean active time of 91 complete leads in the Dec 23–26 replay.
+    const ms = count ? samples.reduce((n, q) => n + q.ms * q.count, 0) / count : 62 * 60_000;
     for (const a of accounts) {
       if (!a.estimates[kind] && a.price > 0) a.estimates[kind] = { ms, cost: ms * a.price, count: 0 };
     }
   }
 }
 
-export function nextSlot(a: Forecast, cost: number, start: number) {
-  return start < a.renewedAt ? a.renewedAt : a.rate > a.recent ? start + (HOUR * cost) / (a.rate - a.recent) : Infinity;
+export function nextSlot(a: Forecast, cost: number, start: number, resetsAt?: string | null) {
+  if (resetsAt && a.resetsAt ? !sameReset(resetsAt, a.resetsAt) : start < a.renewedAt) return a.renewedAt;
+  return a.rate > a.recent ? start + (HOUR * cost) / (a.rate - a.recent) : Infinity;
 }
 
 export function choose(accounts: Forecast[], kind: Kind) {
@@ -226,7 +247,7 @@ type Move = NonNullable<ReturnType<typeof nextMove>> & { at: string };
 
 // Reprice the last commitment at each reading. A new week clears the
 // spacing debt, while the live turn still counts against both balances.
-export type Commitment = { key: string; at: string; cost: number };
+export type Commitment = { key: string; at: string; cost: number; resetsAt?: string | null };
 export function availableAccounts(accounts: Forecast[], commitments: Commitment[]) {
   const latest = new Map<string, Commitment>();
   for (const c of commitments) if ((latest.get(c.key)?.at ?? "") < c.at) latest.set(c.key, c);
@@ -234,7 +255,7 @@ export function availableAccounts(accounts: Forecast[], commitments: Commitment[
     const c = latest.get(a.key);
     if (!c) return true;
     const at = Date.parse(c.at);
-    return at < a.at && nextSlot(a, c.cost, at) <= a.now;
+    return at < a.at && nextSlot(a, c.cost, at, c.resetsAt) <= a.now;
   });
 }
 
@@ -245,19 +266,22 @@ export function measuredTurn(move: Move, src: Forecast, dest: Forecast) {
 }
 
 export function assessHandoff(move: Move, src: Forecast, dest: Forecast, ms: number, uncached: number | undefined, repeated: number) {
-  const saved = Math.min(move.saved, ms * src.price);
+  // A reload happens once. Until the lead finishes, compare it with the
+  // relief quoted for the entire remaining job, not just its first turn.
+  const finished = dest.jobs.get(move.id)?.turn.finished;
+  const saved = finished ? ms * src.price : move.saved;
   const spent = ms * dest.price;
   const reloaded = uncached == null ? null : Math.min(uncached, move.history);
   const loss = reloaded === null ? null : (move.reload * reloaded) / move.history + repeated * spent;
   let stopped: string | undefined;
   if (loss === null || !Number.isFinite(loss) || !spent || !saved) stopped = "Moves stopped: missing cache or usage reading for the last handoff";
   else if (loss * src.rate >= saved * dest.rate) stopped = "Moves stopped: reloading history and repeating work cost at least the estimated relief";
-  return { saved, spent, reloaded, loss, stopped };
+  return { saved, projected: !finished, spent, reloaded, loss, stopped };
 }
 
 // Assign a start to its first account and a switch to its receiving account.
 // Compare the same roles and report the actual coverage of each period.
-export function comparison(accounts: Forecast[], since: number, first: number, now: number) {
+export function comparison(accounts: Pick<Forecast, "key" | "turns">[], since: number, first: number, now: number) {
   const week = 7 * 24 * HOUR;
   const result = [
     { from: Math.max(first, since - week), to: since, starts: 0, moves: 0 },
@@ -266,9 +290,10 @@ export function comparison(accounts: Forecast[], since: number, first: number, n
   const last = new Map<string, string>();
   const turns = accounts.flatMap((a) => a.turns.filter((t) => t.kind !== "other").map((t) => ({ t, key: a.key }))).sort((a, b) => a.t.start - b.t.start);
   for (const { t, key } of turns) {
-    const previous = last.get(t.id);
+    const previous = last.get(t.id) ?? t.previousPool;
     last.set(t.id, key);
-    const period = result.find((p) => t.start >= p.from && t.start < p.to);
+    const at = previous ? t.start : (t.created ?? t.start);
+    const period = result.find((p) => at >= p.from && at < p.to);
     if (!period) continue;
     if (!previous) period.starts++;
     else if (previous !== key) period.moves++;
