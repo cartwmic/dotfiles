@@ -110,6 +110,7 @@ it("uses the original seat table without an installed rotation", () => {
   const defaults = seats.lead_rotation;
   delete seats.lead_rotation;
   assert.deepEqual(rotation({ ...seats, lead_rotation: defaults }).map(r => r.name), ["opus", "neon", "astra", "google-opus"]);
+  assert.equal(rotation(seats, defaults, "player")[0]!.model, seats.lead.model);
   const fallback = rotation(seats, defaults);
   assert.ok(fallback.some(r => r.name === "google-opus"));
   assert.equal(fallback[0]!.name, "opus");

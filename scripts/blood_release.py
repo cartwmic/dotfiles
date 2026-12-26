@@ -116,7 +116,7 @@ def verify_downloads(root, build, head, stamps, downloads):
 
 
 def publish_release(root: Path, run: str, pr: str) -> int:
-    """Publish only the checked files from the tag build of this checkout."""
+    """Publish only the checked files from the tag build verified against this reviewed checkout."""
     if not run.isdecimal():
         raise SystemExit("Expected the Blood Release workflow run number")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()

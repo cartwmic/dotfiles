@@ -27,12 +27,12 @@ interface State {
 }
 
 // Match build_rotation in lead-next for tables installed before lead_rotation.
-export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = []): LeadRotationEntry[] {
-  const leadModel = (r: LeadRotationEntry) => r.instanceId !== "claudeAgent" || r.model.startsWith("claude-opus-");
-  if (seats.lead_rotation?.length) return seats.lead_rotation.filter(leadModel);
+export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = [], kind: "lead" | "player" = "lead"): LeadRotationEntry[] {
+  const allowedModel = (r: LeadRotationEntry) => kind === "player" || r.instanceId !== "claudeAgent" || r.model.startsWith("claude-opus-");
+  if (seats.lead_rotation?.length) return seats.lead_rotation.filter(allowedModel);
   const result: LeadRotationEntry[] = [];
   for (const r of [{ name: "lead", ...seats.lead }, ...seats.reviewers]) {
-    if (!leadModel(r)) continue;
+    if (!allowedModel(r)) continue;
     if (result.some(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model))) continue;
     result.push(r);
   }
@@ -84,7 +84,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
   const log = jobLog(!!args.length, run, now);
   if (existsSync(join(dir, "manual"))) return "Manual starts enabled";
   const defaults = join(home, ".local/share/agent-harness/seats/lead-defaults.json");
-  const roster = rotation(loadSeatModels(), existsSync(defaults) ? JSON.parse(readFileSync(defaults, "utf8")) : []);
+  const kind = args[0] === "--player" ? "player" : "lead";
+  const roster = rotation(loadSeatModels(), existsSync(defaults) ? JSON.parse(readFileSync(defaults, "utf8")) : [], kind);
   // An OS lock releases on process death, including a watchdog timeout.
   const mutex = new DatabaseSync(lock);
   try {
@@ -178,8 +179,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), first, now) });
       const available = availableAccounts(accounts, state.starts);
       if (args.length) {
-        const [flag, item, path] = args as [string, string, string];
-        const kind = flag === "--player" ? "player" : "lead";
+        const [, item, path] = args as [string, string, string];
         const brief = readFileSync(path, "utf8").trim();
         if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item) || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
@@ -190,7 +190,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances }) + "\n", { mode: 0o600 });
         const board = await runCommandResult(picker, ["--json", "--project", item.split("-")[0]!], {
           timeout: 90000,
-          env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot },
+          env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot, LEAD_NEXT_JOB_KIND: kind },
         }).finally(() => unlinkSync(snapshot));
         if (board.code) throw Error("lead-next could not read the board");
         const report = JSON.parse(board.stdout);
