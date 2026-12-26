@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -1242,7 +1243,7 @@ class RequestTest(unittest.TestCase):
         payload = dict(createdBy="user", creationSource="mobile", text=text)
         payload.update(fields)
         t3_store.add(self.store, "orchestration_v2_projection_messages",
-                     message_id=key, created_at="2026-01-01", payload_json=json.dumps(payload),
+                     message_id=key, created_at=(datetime.now(timezone.utc) - timedelta(days=3)).isoformat(), payload_json=json.dumps(payload),
                      role=role, thread_id=thread, run_id="turn", streaming=0)
 
     def rows(self):
@@ -1254,9 +1255,60 @@ class RequestTest(unittest.TestCase):
     def export(self, db, dry=False):
         warnings = []
         stats = self.m.export_requests(db, self.folder, dry, warnings.append, self.home)
-        self.assertEqual(warnings, [] if dry else ["board unavailable, exporting requests without status"])
+        self.assertEqual(warnings, [] if dry else ["board unavailable (FileNotFoundError), retaining prior dated states"])
         self.assertEqual(stats["errors"], 0)
         return stats
+
+    def test_personal_request_journey(self):
+        plane = runpy.run_path(str(REPO / "tests/plane-page/test_plane_item.py"))
+        fixture = plane["PlaneItemTests"]()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.state["identifier"] = "AGENT"
+        fixture.state["items"][-1]["description_html"] = "<p>Said: t3:main/one</p>"
+        client = self.home / ".local/bin/plane-item"
+        client.parent.mkdir(parents=True)
+        client.symlink_to(REPO / "dot_local/bin/executable_plane-item")
+        t3_store.add(self.store, "projection_projects", project_id="p", title="project")
+        t3_store.add(self.store, "orchestration_v2_projection_threads", thread_id="main", project_id="p",
+                     title="Main", updated_at="now", payload_json="{}")
+        t3_store.add(self.store, "orchestration_v2_projection_provider_threads", thread_id="main",
+                     driver="codex", payload_json="{}")
+        self.add("one", "Where is the [quote](t3-citation://v1/a/b/c?text=other&comment=orion+handbook)")
+        self.add("reply", "Read docs/orion-handbook.md", "assistant")
+        self.rows()
+        config = self.home / ".config/qmd"
+        config.mkdir(parents=True)
+        env = dict(os.environ, HOME=str(self.home), QMD_CONFIG_DIR=str(config),
+                   QMD_EXPORT_T3_DB=str(self.store / "userdata/statev2.sqlite"),
+                   PLANE_API_KEY=plane["KEY"], PLANE_BASE_URL=fixture.env()["PLANE_BASE_URL"],
+                   INDEX_PATH=str(self.home / "test.sqlite"), XDG_STATE_HOME=str(self.home / "state"))
+        folder = self.home / ".local/share/qmd-corpus/requests"
+        renderer = EndToEndSearchJourneyTest()
+        for profile in ("axon-work-computer", "personal"):
+            index = renderer.render_template(REPO / "dot_config/qmd/index.yml.tmpl", profile, self.home)
+            (config / "index.yml").write_text(index)
+            subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, check=True)
+            if profile == "axon-work-computer":
+                self.assertFalse(folder.exists())
+                self.assertFalse(fixture.state["requests"])
+        body = (folder / "one.md").read_text()
+        self.assertIn("# Where is the orion handbook", body)
+        self.assertIn("Reply · Read docs/orion-handbook.md", body)
+        self.assertIn("Board · AGENT-5 Todo as of " + datetime.now(timezone.utc).date().isoformat(), body)
+        self.assertTrue(all(method == "GET" for method, path in fixture.state["requests"]))
+        qmd, mise_dir = find_qmd()
+        if qmd:
+            env["MISE_DATA_DIR"] = mise_dir
+            def command(*args):
+                return subprocess.run([qmd, *args], env=env, cwd=self.home, capture_output=True, text=True, check=True).stdout
+            command("update")
+            hits = json.loads(command("search", "orion handbook", "-c", "requests", "--json"))
+            self.assertEqual(hits[0]["file"], "qmd://requests/one.md")
+            self.assertIn(body.strip(), re.sub(r"(?m)^\d+: ", "", command("get", hits[0]["file"])))
+            self.assertEqual(json.loads(command("search", "orion handbook", "--json")), [])
+        subprocess.run([sys.executable, str(SCRIPT), "--days", "1"], env=env, capture_output=True, check=True)
+        self.assertFalse((folder / "one.md").exists())
 
     def test_matched_answer_board_and_pruning(self):
         self.add("one", "Where is the guide?")
@@ -1268,17 +1320,47 @@ class RequestTest(unittest.TestCase):
         self.assertEqual(self.export(db)["written"], 1)
         self.assertEqual(self.export(db)["unchanged"], 1)
         stats = dict(written=0, unchanged=0, pruned=0)
-        links = {"one": ["Item open as of 2026-01-01 UTC"]}
+        client = runpy.run_path(str(REPO / "dot_local/bin/executable_plane-item"))
+        items = [{"sequence_id": 7, "state": "open", "description_html": "<p>Said: t3:main/one</p>"},
+                 {"sequence_id": 8, "state": "open", "description_html": "<p>Said: t3:other/one</p>"}]
+        links = self.m.linked_states(client, "main", items, {"open": "Open"}, "2026-01-01")
+        self.assertEqual(links, {"one": ["AGENT-7 Open as of 2026-01-01 UTC"]})
         self.m.write_requests(db.execute(self.m.REQUESTS, ("main",)), links, self.folder, False, stats)
         path = self.folder / "one.md"
         body = path.read_text()
         self.assertIn("# Where is the guide?", body)
         self.assertIn("Reply · In the handbook", body)
-        self.assertIn("Board · Item open as of 2026-01-01 UTC", body)
+        self.assertIn("Board · AGENT-7 Open as of 2026-01-01 UTC", body)
         self.assertEqual(self.folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.export(db)["unchanged"], 1)
+        self.assertEqual(path.read_text(), body)
         self.m.write_requests([], {}, self.folder, False, stats)
         self.assertEqual(stats["pruned"], 1)
         self.assertFalse(path.exists())
+
+    def test_comments_belong_to_the_owner_but_quoted_words_do_not(self):
+        ref = "[quoted](t3-citation://v1/test/main/id?text=their+words&comment=keep%20this+idea)"
+        self.add("one", ref)
+        self.add("two", "Also " + ref + " please")
+        self.add("three", "[quoted](t3-citation://v1/test/main/id?text=their+words)")
+        self.add("four", ref.replace("keep%20this+idea", "my%20password%3Dprivate"))
+        self.assertEqual(self.export(self.rows())["written"], 2)
+        self.assertEqual((self.folder / "one.md").read_text().splitlines()[0], "# keep this idea")
+        self.assertEqual((self.folder / "two.md").read_text().splitlines()[0], "# Also keep this idea please")
+
+    def test_withheld_reply_is_distinct_from_missing(self):
+        self.add("one", "What changed?")
+        self.add("answer", "The password is private", "assistant")
+        self.export(self.rows())
+        self.assertIn("Reply · Withheld by privacy filter", (self.folder / "one.md").read_text())
+
+    def test_ordinary_identifiers_paths_dates_and_token_discussion(self):
+        self.add("one", "Review 202612 token usage and designing the sign-in page")
+        self.add("answer", "Read docs/request-search.md and @team notes", "assistant")
+        self.export(self.rows())
+        body = (self.folder / "one.md").read_text()
+        self.assertIn("Review 202612 token usage", body)
+        self.assertIn("Read docs/request-search.md and @team notes", body)
 
     def test_ambiguous_reply_and_no_board(self):
         self.add("one", "First")
@@ -1598,6 +1680,10 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
             self.assertEqual(len(files1), 5, files1)
             self.assertTrue((files1[0] or "").startswith("qmd://antigravity-sessions/2026-12-07/main-dec"), files1)
             self.assertTrue(all((f or "").startswith("qmd://claude-sessions/2026-12-10/comp-") for f in files1[1:]), files1)
+            for scope in (["-c", "requests"], []):
+                miss = subprocess.run([qmd, "search", "zebra", *scope, "--json"], env=qenv,
+                                      capture_output=True, text=True, check=True)
+                self.assertEqual(json.loads(miss.stdout), [])
             s2 = subprocess.run([qmd, "search", "zebra", *skill_c_flags, "-n", "5", "--format", "json"],
                                 env=qenv, capture_output=True, text=True, check=True)
             files2 = [x.get("file") for x in json.loads(s2.stdout)]

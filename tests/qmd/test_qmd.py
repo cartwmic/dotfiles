@@ -223,7 +223,6 @@ class WorkIndexTemplateTest(unittest.TestCase):
         self.assertEqual(self.names(out), ["repo-dotfiles", "sessions", "claude-sessions", "codex-sessions", "recaps"])
         self.assertNotIn("cursor-sessions", out)
         self.assertNotIn("antigravity-sessions", out)
-        self.assertNotIn("  requests:", out)
         self.assertEqual(out.count("includeByDefault"), 3)
         self.assertTrue(out.startswith('global_context: "Michael\'s agent work: design notes, repo docs, Pi session recaps and Pi, Claude Code and Codex sessions"\n'))
         self.assertIn("    path: %s/.local/share/qmd-corpus/sessions\n" % home, out)

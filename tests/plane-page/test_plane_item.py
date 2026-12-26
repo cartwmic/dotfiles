@@ -64,7 +64,7 @@ class FakePlane(BaseHTTPRequestHandler):
                     return self.reply(200, dict(item, project=PROJECT))
             return self.reply(403, {})
         if parsed.path == BASE:
-            return self.reply(200, {"results": [{"id": PROJECT, "identifier": "WORK", "name": "Work stream"}, {"id": "other", "identifier": "OTH", "name": "Other"}]})
+            return self.reply(200, {"results": [{"id": PROJECT, "identifier": state.get("identifier", "WORK"), "name": "Work stream"}, {"id": "other", "identifier": "OTH", "name": "Other"}]})
         if parsed.path == BASE + PROJECT + "/states/":
             return self.reply(200, {"results": STATES})
         if parsed.path == BASE + PROJECT + "/labels/":

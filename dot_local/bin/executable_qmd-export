@@ -54,7 +54,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
 MARKER = ".qmd-corpus"
 STATE = ".qmd-export-state.json"
@@ -1036,27 +1036,35 @@ def export_kind(kind, root, out_dir, cutoff, state, dry, log, t3=None):
 
 def request_text(text):
     text = (text or "").split("<assistant_citations>", 1)[0]
-    text = re.sub(r"\[[^\]]*\]\(t3-citation:[^)]*\)", "", text)
-    if re.search(r"@|beeper|work (?:computer|device|phone|pc|laptop|machine|mac)|at work|my work |"
-                 r"employer|customer|client project|company laptop|office laptop|corp\.|slack|oauth|sign-?in|"
-                 r"pass(?:word|wd|phrase|code)|credential|secret|token|private[- ]key|api[ _-]?key|bearer|"
-                 r"authorization|cookie|op://|ssh-|-----begin|keychain|session_?id|akia|gh[pousr]_|github_pat_|"
-                 r"xox|one-time|otp |pin code|recovery code|login code|auth code|access key|basic auth|"
-                 r"\bsk-|\d{6}|\x1b|t3-citation:", text, re.I):
-        return ""
-    if any(len(w) >= 16 and re.search("[a-z]", w, re.I) and re.search("[0-9=_+/]", w) for w in text.split()):
+    def comment(match):
+        fields = parse_qs(match[1] or "")
+        return " " + " ".join(fields.get("comment", [])) + " "
+
+    text = re.sub(r"\[[^\]\n]*\]\(t3-citation:[^)?\n]*(?:\?([^)\n]*))?\)", comment, text)
+    if re.search(r"\b(?:password|passwd|passphrase|passcode|credential|secret|token|api[ _-]?key|"
+                 r"auth code|login code|pin code|otp|recovery code)\s*(?:[:=]|is\s+)\s*\S+|"
+                 r"\b(?:bearer|basic auth)\s+\S+|-----BEGIN [^\n]*PRIVATE KEY|op://|"
+                 r"\b(?:gh[pousr]_|github_pat_|xox[baprs]-|sk-|AKIA)[A-Za-z0-9_-]{12,}|"
+                 r"\x1b|t3-citation:", text, re.I):
         return ""
     return " ".join(text.split())
 
 
 def request_states(thread, home):
     client = runpy.run_path(str(home / ".local/bin/plane-item"))
-    plane = client["Plane"](client["DEFAULT_BASE"], "personal", client["api_key"]())
+    base = client["DEFAULT_BASE"]
+    if os.environ.get("PLANE_API_KEY"):
+        base = os.environ.get("PLANE_BASE_URL", base)
+    plane = client["Plane"](base, "personal", client["api_key"]())
     project = plane.project("AGENT")
     states = {s["id"]: s["name"] for s in plane.states(project)}
+    items = plane.pages(project, "issues", per_page=1000, fields="sequence_id,state,description_html")
+    return linked_states(client, thread, items, states, datetime.now(timezone.utc).date().isoformat())
+
+
+def linked_states(client, thread, items, states, today):
     links = {}
-    today = datetime.now(timezone.utc).date().isoformat()
-    for item in plane.pages(project, "issues", per_page=1000, fields="sequence_id,state,description_html"):
+    for item in items:
         body = client["plain_text"](item.get("description_html") or "")
         pointers, _ = client["extract_said_messages"](body)
         for ref in pointers:
@@ -1085,7 +1093,7 @@ WHERE m.thread_id=? AND m.role='user' AND m.streaming=0
 """
 
 
-def export_requests(db, folder, dry, log, home):
+def export_requests(db, folder, dry, log, home, cutoff=0):
     stats = dict(written=0, unchanged=0, skipped=0, pruned=0, errors=0)
     workflow = home / ".t3/workflows/decision.ts"
     if folder.is_symlink():
@@ -1096,35 +1104,46 @@ def export_requests(db, folder, dry, log, home):
         folder.mkdir(mode=0o700, exist_ok=True)
         folder.chmod(0o700)
     if db is None or not workflow.is_file():
+        log("Main source unavailable, request collection skipped")
         if folder.exists() and any(folder.glob("*.md")):
-            log("Main source unavailable, keeping previous request files")
+            stats["errors"] += 1
         return stats
     try:
         thread, = re.findall(r'^const MAIN_THREAD_ID\s*=\s*"([a-zA-Z0-9._:-]+)"', workflow.read_text(), re.M)
         try:
-            links = request_states(thread, home) if not dry else {}
-        except Exception:
-            log("board unavailable, exporting requests without status")
-            links = {}
-        write_requests(db.execute(REQUESTS, (thread,)), links, folder, dry, stats)
+            links = request_states(thread, home) if not dry else None
+        except Exception as exc:
+            log(f"board unavailable ({type(exc).__name__}), retaining prior dated states")
+            links = None
+        write_requests(db.execute(REQUESTS, (thread,)), links, folder, dry, stats, cutoff)
     except (ValueError, OSError, sqlite3.Error):
         log("cannot refresh Main requests")
         stats["errors"] += 1
     return stats
 
 
-def write_requests(rows, links, folder, dry, stats):
+def write_requests(rows, links, folder, dry, stats, cutoff=0):
     keep = set()
     for mid, stamp, question, answer in rows:
+        if cutoff and (ms_of(stamp) or 0) < cutoff * 1000:
+            stats["skipped"] += 1
+            continue
         words = request_text(question)
         if not words or not re.fullmatch(r"[a-zA-Z0-9_-]+", mid):
             continue
-        reply = request_text(re.sub(r"\[([^\]]*)\]\([^)]+\)", r"\1", answer or "")) or "Unavailable"
-        board = ", ".join(sorted(links.get(mid, []))) or "Unavailable"
-        body = f"# {words}\n\nMain request · {stamp}\n\nReply · {reply}\n\nBoard · {board}\n"
+        reply = request_text(re.sub(r"\[([^\]]*)\]\([^)]+\)", r"\1", answer or ""))
+        if not reply:
+            reply = "Withheld by privacy filter" if answer else "Unavailable"
         path = folder / (mid + ".md")
+        old = path.read_text() if not path.is_symlink() and path.is_file() else ""
+        board = ", ".join(sorted((links or {}).get(mid, []))) or "Unavailable"
+        if links is None and old:
+            _, marker, previous = old.rstrip().rpartition("\n\nBoard · ")
+            if marker and "\n" not in previous:
+                board = previous
+        body = f"# {words}\n\nMain request · {stamp}\n\nReply · {reply}\n\nBoard · {board}\n"
         keep.add(path)
-        if not path.is_symlink() and path.is_file() and path.read_text() == body:
+        if old == body:
             stats["unchanged"] += 1
         else:
             if not dry:
@@ -1210,7 +1229,7 @@ def main(argv=None):
         # personal collections, independent of --cursor-root / --antigravity-root flags.
         codex_t3 = configured is not None and ("cursor-sessions" in configured or "antigravity-sessions" in configured)
         if configured and "requests" in configured:
-            res["requests"] = export_requests(t3_db, Path(out) / "requests", a.dry_run, log, Path(home))
+            res["requests"] = export_requests(t3_db, Path(out) / "requests", a.dry_run, log, Path(home), cutoff)
         for kind, root in roots.items():
             driver = T3_DRIVERS.get(kind)
             if kind == "codex-sessions" and not codex_t3:
