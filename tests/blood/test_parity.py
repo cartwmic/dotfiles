@@ -369,6 +369,22 @@ class BloodPythonParityTests(unittest.TestCase):
                     self.assertEqual((bl_row["outcome"], bl_row["operation"]), ("failed", "write_stdout"), mode)
                     self.assertEqual((py_row["outcome"], py_row["operation"]), ("failed", "write_stdout"), mode)
 
+            # Isolated python3 -I check: a poisoned datetime.py in cwd must not affect exotic --since parsing.
+            poison_dir = tmp / "poison-cwd"
+            poison_dir.mkdir()
+            (poison_dir / "datetime.py").write_text('raise RuntimeError("cwd shadowed stdlib datetime")\n', encoding="utf-8")
+            st_iso = tmp / "st-iso"
+            r_iso = subprocess.run(
+                [str(self._bins["decision-measures"]), "--log", str(log), "--db", "/dev/null", "--since", "2026W522"],
+                cwd=poison_dir,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env={**os.environ, "XDG_STATE_HOME": str(st_iso)},
+            )
+            self.assertEqual(r_iso.returncode, 0, r_iso.stderr)
+            self.assertEqual(json.loads(r_iso.stdout)["answered"], 6)
+
 
 if __name__ == "__main__":
     unittest.main()
