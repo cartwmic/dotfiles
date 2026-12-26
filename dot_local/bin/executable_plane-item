@@ -2,7 +2,7 @@
 """plane-item: put a request on the board of the personal Plane (https://plane.internal.cartwmic.com), and read, comment on and finish it.
 
 usage: plane-item add PROJECT --title TITLE [--words WORDS | --words -] --said REF [--said REF ...] --finished-when WHEN --who WHO [--parent PROJECT-SEQ] [--state STATE] [--priority PRIORITY]
-       plane-item transition PROJECT-SEQ --state STATE [--group GROUP] [--owner-has TEXT] [--signed-off WORDS]
+       plane-item transition PROJECT-SEQ --state STATE [--group GROUP] [--owner-has TEXT] [--goes-on PROJECT-SEQ] [--signed-off WORDS]
        plane-item exists PROJECT-SEQ
        plane-item show PROJECT-SEQ [--no-comments]
        plane-item list PROJECT [--state STATE] [--json]
@@ -24,6 +24,10 @@ A merge finishes nothing: `land` comments on the item and leaves it In Progress.
 (exit 1) while a part of it, at any depth, is not completed or cancelled; without `--owner-has`, one text on what the owner now has, checked against their words, which becomes a comment; and while an approved or merged
 request of the item has no final report (`change closeout`). An approved request that was replaced later is closed by a closeout that says so. A counted failure (a comment `Counted by:`) is also
 refused until the newest page "Failures that repeat" has seen it fall since its case (mistakes-report/README.md). The owner alone can finish one without that: `--signed-off` takes their words and the id of their message, which become a line of the comment. Cancelled needs none of this.
+
+A goal is not given up. Two closings need where it goes on (`--goes-on PROJECT-SEQ`, another item that is not cancelled, and for a miss one still open) or the owner's stop (`--signed-off` with their words and
+the pointer `t3:<thread_id>/<message_id>` of their message, which is looked up, or `off-t3: <where>`): any closing of an item whose newest `Missed:` comment (what fell short and why, and the next try) has no later `Met:` comment, and cancelling an item
+with a `Said:` line. Every other closing is asked for nothing. Nothing here notices a miss that nobody wrote down.
 
 `show` prints one JSON object, `{"key", "title", "text", "description", "state", "group", "parent", "children", "messages": [{"thread_id", "message_id"}], "off_t3", "comments": [{"id", "created_at", "text"}]}`, the item's own text (`text` / `description`, with its "Finished when"), the parent (or null) and each child as `{"key", "title", "state", "group"}`, `messages` as the ordered unique `t3:<thread_id>/<message_id>` pointers from `Said:` lines in the description and comments, `off_t3` true when `messages` is empty and a `Said:` line starts with `off-t3:`, comments oldest first and read page by page (`--no-comments` skips them;
 `text` is Plane's comment HTML with tags removed). Exit 0 read it, 3 the project or the item is not there, 1 Plane could not be read. `comment` adds one comment (HTML-escaped
@@ -70,6 +74,8 @@ ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
 MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:%-]{1,200})/([A-Za-z0-9._:%-]+)")
 SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
+MISS_LINE = re.compile(r"(?im)^(missed|met):[ \t]*\S")
+OPEN_GROUPS = ("backlog", "unstarted", "started")
 TIMEOUT_SECONDS = 30
 PAGE_SIZE = 100
 
@@ -373,6 +379,35 @@ def check_finished(item_ref, parts, owner_has):
         raise Failure("%s is not done until you say what the owner now has. Read their words in the item, check them against what is there, and add --owner-has TEXT" % item_ref, "no --owner-has")
 
 
+def given_up(plane, item_ref, item, comments, done, goes_on, signed_off):
+    """The line that says why a goal may be closed unmet: where it goes on, or the owner's stop. "" when no goal is given up. Refuses when one is and neither is there."""
+    texts = [plain_text(item.get("description_html"))] + [plain_text(c.get("comment_html")) for c in comments]
+    marks = [mark.lower() for text in texts for mark in MISS_LINE.findall(text)]
+    missed = marks[-1:] == ["missed"]
+    if not missed and (done or not any(SAID_LINE.search(text) for text in texts)):
+        return ""
+    why = "its newest `Missed:` comment has no `Met:` after it" if missed else "the owner asked for it"
+    if goes_on:
+        project_id, other = plane.lookup(goes_on)
+        group = next((s.get("group") for s in plane.states(project_id) if s.get("id") == other.get("state")), None)
+        if other["id"] == item["id"] or group not in OPEN_GROUPS + (() if missed else ("completed",)):
+            raise Failure("%s cannot be closed for %s, which is %s" % (item_ref, goes_on, "the same item" if other["id"] == item["id"] else group), "--goes-on names no item where it goes on")
+        return "Goes on in: " + goes_on.upper()
+    if not signed_off:
+        raise Failure("%s is not closed, because %s. Say where the goal goes on (--goes-on PROJECT-SEQ), or give the owner's stop: --signed-off with their words and t3:<thread_id>/<message_id>. After a miss, try a way that differs in kind first" % (item_ref, why), "a goal would be given up")
+    pointers = parse_message_pointers(signed_off)
+    if pointers:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
+        import words_check
+        try:
+            words_check.read_t3_messages(pointers)
+        except (words_check.CheckError, OSError, ValueError) as exc:
+            raise Failure("%s is not closed: the owner's message could not be confirmed (%s)" % (item_ref, exc), "the owner's message was not confirmed")
+    elif "off-t3:" not in signed_off.lower():
+        raise Failure("%s is not closed: --signed-off needs the pointer of the owner's message, t3:<thread_id>/<message_id>, or off-t3: <where>" % item_ref, "--signed-off names no message")
+    return SIGNED + " " + signed_off.strip()
+
+
 def really_moved(plane, project_id, item, state_id, comment_id):
     """After an error, which can also be a lost answer: whether the item is finished all the same. If it is not, nothing may say so, because a second try would take the comment for an earlier finish."""
     for pause in (0, 60):           # Plane answers 60 requests a minute
@@ -387,7 +422,7 @@ def really_moved(plane, project_id, item, state_id, comment_id):
     return False
 
 
-def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_off=None):
+def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_off=None, goes_on=None):
     """Moves the item; returns `moved` or `unchanged`."""
     project_id, item = plane.lookup(item_ref)
     states = plane.states(project_id)
@@ -395,20 +430,29 @@ def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_o
     done = state.get("group") == "completed"
     if owner_has is not None and not done:
         raise Usage("--owner-has goes with a state that finishes the item, and %s does not" % state["name"])
-    if signed_off is not None and not (done and signed_off.strip()):
-        raise Usage("--signed-off takes the owner's words and goes with a state that finishes the item")
+    closing = done or state.get("group") == "cancelled"
+    if signed_off is not None and not (closing and signed_off.strip()):
+        raise Usage("--signed-off takes the owner's words and goes with a state that closes the item")
+    if goes_on is not None and not (closing and ITEM.fullmatch(goes_on)):
+        raise Usage("--goes-on takes an item such as WORK-12 and goes with a state that closes the item")
     if done:
         item, _, _, _, parts = family(plane, project_id, item_ref, states)
     if item.get("state") == state["id"]:
         return "unchanged"
-    if done:
-        check_finished(item_ref, parts, owner_has)
-        proof = SIGNED + " " + signed_off.strip() if signed_off else measured_fall(item_ref, plane.comments(project_id, item["id"]))
-        said = plane.add_comment(project_id, item["id"], comment_to_html("\n".join(filter(None, [FINISHED + " " + owner_has.strip(), proof]))))
+    lines, said = [], None
+    if closing:
+        if done:
+            check_finished(item_ref, parts, owner_has)
+        comments = plane.comments(project_id, item["id"])
+        stop = given_up(plane, item_ref, item, comments, done, goes_on, signed_off)
+        proof = SIGNED + " " + signed_off.strip() if signed_off else measured_fall(item_ref, comments) if done else ""
+        lines = list(dict.fromkeys(filter(None, [FINISHED + " " + owner_has.strip() if done else "", stop, proof])))
+    if lines:
+        said = plane.add_comment(project_id, item["id"], comment_to_html("\n".join(lines)))
     try:
         plane.set_state(project_id, item["id"], state["id"])
     except Failure:
-        if not (done and really_moved(plane, project_id, item, state["id"], said["id"])):
+        if not (said and really_moved(plane, project_id, item, state["id"], said["id"])):
             raise
     return "moved"
 
@@ -619,7 +663,8 @@ def parser():
     p.add_argument("--state", required=True, help='the state\'s name, for example "In Progress"')
     p.add_argument("--group", help="when no state has that name: the project's first state in this group (started, unstarted, completed, cancelled; unstarted falls back to backlog)")
     p.add_argument("--owner-has", metavar="TEXT", help="needed for Done: what the owner now has, checked against their words; it becomes a comment")
-    p.add_argument("--signed-off", metavar="WORDS", help="finishes a counted failure that was not measured to have fallen: the owner's words, and the id of their message")
+    p.add_argument("--signed-off", metavar="WORDS", help="the owner's stop, or their yes to finish a counted failure that was not measured to have fallen: their words and t3:<thread_id>/<message_id>")
+    p.add_argument("--goes-on", metavar="PROJECT-SEQ", help="closes an item whose goal was missed, or cancels one the owner asked for: the item where the goal goes on")
     p = sub.add_parser("exists", help="exit 0 when PROJECT-SEQ is an item in Plane, 1 when it is not or Plane cannot be read")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     p = sub.add_parser("show", help="print the item's title, text, state, group and comments as JSON; exit 3 when the project or item is not there")
@@ -684,7 +729,7 @@ def main(argv=None):
             args.item, outcome = add(plane, args, extra), "added"
             print("%s %s" % (args.item, outcome))
         else:
-            outcome = transition(plane, args.item, args.state, args.group, args.owner_has, args.signed_off)
+            outcome = transition(plane, args.item, args.state, args.group, args.owner_has, args.signed_off, args.goes_on)
             print("%s %s: %s" % (args.item, outcome, args.state))
         log(args, started, outcome, None, extra)
         return 0

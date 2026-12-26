@@ -567,6 +567,56 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(done("--signed-off", "let it be, message 7").returncode, 0)
         self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Closed by the owner: let it be, message 7</p>"))
 
+    def close(self, state, *more, **env):
+        return self.run_script("transition", "WORK-1", "--state", state, *(HAS if state == "Done" else ()), *more, **env)
+
+    def note(self, text, item="WORK-1"):
+        self.assertEqual(self.run_script("comment", item, "--text", text).returncode, 0)
+
+    def test_a_missed_goal_closes_only_with_the_next_try_or_the_owners_stop(self):
+        self.note("Missed: 4 of 16 faults found, 16 needed. Next: check each part by itself")
+        for state in ("Done", "Cancelled"):
+            r = self.close(state)
+            self.assertEqual((r.returncode, "--goes-on" in r.stderr, "--signed-off" in r.stderr), (1, True, True), r.stderr)
+        self.assertEqual(self.close("Done", "--goes-on", "WORK-1").returncode, 1, "the same item is no next try")
+        self.assertEqual(self.close("Done", "--signed-off", "he said stop").returncode, 1, "no message is named")
+        self.assertEqual(self.close("Done", "--goes-on", "later").returncode, 2)
+        self.assertEqual(self.state["patches"], [])
+        self.assertEqual(self.close("Done", "--goes-on", "work-2").returncode, 0)
+        self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Goes on in: WORK-2</p>"))
+
+    def test_the_next_try_of_a_missed_goal_must_still_be_open(self):
+        self.note("Missed: too slow")
+        for gone in ("Done", "Cancelled"):
+            state = next(s["id"] for s in STATES if s["name"] == gone)
+            next(i for i in self.state["items"] if i["sequence_id"] == 2)["state"] = state
+            self.assertEqual(self.close("Done", "--goes-on", "WORK-2").returncode, 1, gone)
+
+    def test_a_goal_that_was_met_after_a_miss_and_an_item_without_a_miss_are_asked_for_nothing(self):
+        self.note("Missed: 144 s, 120 needed")
+        self.note("Met: 117 s in five runs")
+        self.assertEqual(self.close("Done").returncode, 0)
+        self.assertEqual(self.run_script("transition", "WORK-2", "--state", "Cancelled").returncode, 0)
+        self.assertEqual(self.state["comments"]["item-2"], [], "nothing is written either")
+        self.note("We nearly missed: no, the first test missed the bar, the second did not", "WORK-3")
+        self.assertEqual(self.run_script("transition", "WORK-3", "--state", "Done", *HAS).returncode, 0, "only a line that starts with the word counts")
+
+    def test_what_the_owner_asked_for_is_cancelled_only_with_a_place_or_their_stop(self):
+        self.note("Said: off-t3: at the desk")
+        self.assertEqual(self.close("Cancelled").returncode, 1)
+        self.assertEqual(self.state["patches"], [])
+        self.assertEqual(self.close("Cancelled", "--signed-off", "drop it, off-t3: at the desk").returncode, 0)
+        self.assertIn("Closed by the owner: drop it", self.state["comments"]["item-1"][-1]["comment_html"])
+        self.note("Said: off-t3: at the desk", "WORK-2")
+        next(i for i in self.state["items"] if i["sequence_id"] == 3)["state"] = next(s["id"] for s in STATES if s["name"] == "Done")
+        self.assertEqual(self.run_script("transition", "WORK-2", "--state", "Cancelled", "--goes-on", "WORK-3").returncode, 0, "a double of finished work")
+
+    def test_the_owners_stop_is_looked_up(self):
+        self.note("Said: t3:main/m1")
+        r = self.close("Cancelled", "--signed-off", "drop it t3:main/m1")
+        self.assertEqual((r.returncode, "could not be confirmed" in r.stderr), (1, True), r.stderr)
+        self.assertEqual(self.state["patches"], [])
+
     def records(self, closed=(), **requests):
         """What `change intent`, the owner's card, `land` and `change closeout` leave: each request with its item and the answer on its card ("" when it is still open, None without a card), and
         for a request that was sent to be merged how that went."""
