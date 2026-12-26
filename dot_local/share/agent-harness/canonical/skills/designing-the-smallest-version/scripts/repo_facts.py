@@ -288,7 +288,7 @@ def extract(repo, sha, tmp):
     try:
         unpack(Path(tar_path), Path(tree))
     except (ValueError, OSError, tarfile.TarError) as error:
-        raise RuntimeError(str(error)) from error
+        raise tarfile.ExtractError(str(error)) from error
     return tree
 
 
@@ -1057,6 +1057,8 @@ def run(args):
     try:
         with tempfile.TemporaryDirectory(prefix='repo_facts-') as tmp:
             body = analyse(repo, sha, args, rules, tmp)
+    except tarfile.ExtractError as exc:
+        return Failed(str(exc))
     except RuntimeError as exc:
         die(str(exc))
     facts = {
