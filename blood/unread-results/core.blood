@@ -1,6 +1,6 @@
 namespace ur
 
-pub const USAGE_TEXT: str = "unread-results: keep unread reports, pages, files and direct-question answers until seen.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all | --subject NAME) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results backlog-page [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results apply-ops [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n"
+pub const USAGE_TEXT: str = "unread-results: keep unread reports, pages, files and direct-question answers until seen.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results backlog-page [--before ISO] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n"
 
 @derive(std.Json)
 pub struct CursorEntry {
@@ -33,12 +33,14 @@ pub struct Item {
     pub asked_at: str = "",
     pub asked_message_id: str = "",
     pub updated_at: str = "",
+    pub recorded_at: str = "",
     pub source_message_id: str = "",
     pub in_backlog: bool = false,
     pub status: str = "unread",
     pub seen_at: Option<str> = .None,
     pub seen_message_id: Option<str> = .None,
     pub seen_how: Option<str> = .None,
+    pub restored_at: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -49,60 +51,6 @@ pub struct Store {
     pub backlog: Option<BacklogMeta> = .None,
     pub last_shown: Map<str, ShownShot> = Map.new(),
     pub items: Vec<Item> = [],
-}
-
-@derive(std.Json)
-pub struct AddOp {
-    pub subject: str = "General",
-    pub kind: str = "answer",
-    pub title: str = "",
-    pub request: str = "",
-    pub result: str = "",
-    pub links: Vec<str> = [],
-    pub asked_at: str = "",
-    pub asked_message_id: str = "",
-    pub updated_at: str = "",
-    pub source_message_id: str = "",
-    pub in_backlog: bool = false,
-}
-
-@derive(std.Json)
-pub struct UpdateOp {
-    pub id: str = "",
-    pub result: str = "",
-    pub links: Vec<str> = [],
-    pub updated_at: str = "",
-    pub source_message_id: str = "",
-}
-
-@derive(std.Json)
-pub struct ClearOp {
-    pub id: str = "",
-    pub seen_message_id: str = "",
-}
-
-@derive(std.Json)
-pub struct CursorOp {
-    pub thread_id: str = "",
-    pub created_at: str = "",
-    pub message_id: str = "",
-}
-
-@derive(std.Json)
-pub struct OpsInput {
-    pub adds: Vec<AddOp> = [],
-    pub updates: Vec<UpdateOp> = [],
-    pub clears: Vec<ClearOp> = [],
-    pub verified_owners: Map<str, str> = Map.new(),
-    pub cursor: Option<CursorOp> = .None,
-}
-
-@derive(std.Json)
-pub struct ApplyCounts {
-    pub added: u64 = 0,
-    pub cleared: u64 = 0,
-    pub rejected_clears: u64 = 0,
-    pub updated: u64 = 0,
 }
 
 pub struct RenderOut {
@@ -144,10 +92,58 @@ pub fn ascii_lower(s: str) -> str {
     std.text.ascii_lower_str(s)
 }
 
-pub fn strip_trailing_slash(s: str) -> str {
-    let cur = std.text.trim(s)
-    while cur.ends_with("/") {
-        cur = std.text.strip_suffix(cur, "/") ?? cur
+pub fn utf8_char_count(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let count = 0u64
+    for i in 0u64..b.len() {
+        if (b[i] & 192u8) != 128u8 {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+pub fn utf8_truncate_chars(s: str, max_chars: u64) -> str {
+    let b = std.bytes.of_str(s)
+    let count = 0u64
+    let cut = b.len()
+    for i in 0u64..b.len() {
+        if (b[i] & 192u8) != 128u8 {
+            if count == max_chars {
+                cut = i
+                break
+            }
+            count = count + 1u64
+        }
+    }
+    try { std.text.from_utf8_slice(b[0u64..cut])? } catch { _ => s.clone() }
+}
+
+pub fn scrub_sign_in_ids(s: str) -> str {
+    let marker = "message:mcp:client%3A"
+    let cur = s.clone()
+    while true {
+        let b = std.bytes.of_str(cur)
+        let mb = std.bytes.of_str(marker)
+        if b.len() < mb.len() { break }
+        let found: Option<u64> = .None
+        let limit = b.len() - mb.len() + 1u64
+        for i in 0u64..limit {
+            let matched = true
+            for j in 0u64..mb.len() {
+                if b[i + j] != mb[j] { matched = false; break }
+            }
+            if matched { found = .Some(i); break }
+        }
+        let .Some(pos) = found else { break }
+        let end = pos + mb.len()
+        while end < b.len() && b[end] != 58u8 && b[end] != 32u8 && b[end] != 39u8 && b[end] != 34u8 {
+            end = end + 1u64
+        }
+        if end < b.len() && b[end] == 58u8 { end = end + 1u64 }
+        let prefix = try { std.text.from_utf8_slice(b[0u64..pos])? } catch { _ => break }
+        let suffix = try { std.text.from_utf8_slice(b[end..b.len()])? } catch { _ => break }
+        cur = "${prefix}mcp-client:${suffix}"
     }
     cur
 }
@@ -180,8 +176,8 @@ pub fn first_sentence(text: str) -> str {
         i = i + 1u64
     }
     let head = try { std.text.from_utf8_slice(b[0u64..cut])? } catch { _ => s.clone() }
-    if head.len() > 120u64 {
-        let trunc = std.text.trim(head[0u64..119u64].clone())
+    if utf8_char_count(head) > 120u64 {
+        let trunc = std.text.trim(utf8_truncate_chars(head, 119u64))
         return "${trunc}…"
     }
     if head.ends_with(".") || head.ends_with("!") || head.ends_with("?") || head.ends_with("…") {
@@ -232,10 +228,10 @@ pub fn format_day_month(iso: str) -> str {
             }
         }
     }
-    if iso.is_empty() { "unknown date" } else if iso.len() >= 10u64 { iso[0u64..10u64].clone() } else { iso.clone() }
+    if iso.is_empty() { "unknown date" } else if utf8_char_count(iso) >= 10u64 { utf8_truncate_chars(iso, 10u64) } else { iso.clone() }
 }
 
-priv fn item_time(it: Item) -> str {
+pub fn item_time(it: Item) -> str {
     if !it.updated_at.is_empty() { it.updated_at.clone() } else { it.asked_at.clone() }
 }
 
@@ -246,13 +242,6 @@ priv fn item_asked_time(it: Item) -> str {
 priv fn cmp_item_desc(a: Item, b: Item) -> std.Ordering {
     let c = std.text.cmp(item_time(b), item_time(a))
     if c is .Equal { std.text.cmp(b.id, a.id) } else { c }
-}
-
-priv fn pad4(n: u64) -> str {
-    if n < 10u64 { "000${n}" }
-    else if n < 100u64 { "00${n}" }
-    else if n < 1000u64 { "0${n}" }
-    else { "${n}" }
 }
 
 priv fn join_links(links: [str]) -> str {
@@ -317,8 +306,9 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
     let old_ans: Vec<Item> = []
     for it in active {
         let upd = item_time(it)
+        let rec = it.recorded_at
         let is_new = match since {
-            .Some(s) if !s.is_empty() => std.text.cmp(upd, s) is .Greater,
+            .Some(s) if !s.is_empty() => (std.text.cmp(upd, s) is .Greater) || (!rec.is_empty() && (std.text.cmp(rec, s) is .Greater)),
             _ => true,
         }
         if is_doc_item(it) {
@@ -394,9 +384,9 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
         for it in backlog_unread { if is_doc_item(it) { b_docs = b_docs + 1u64 } }
         let b_other = backlog_unread.len() - b_docs
         let url_part = if url.is_empty() { "" } else { " — ${url}" }
-        lines.push("- ${label}: ${backlog_unread.len()} unread (${b_docs} pages/files/trials, ${b_other} answers & results)${url_part}; say \"seen <subject>\" or \"seen all\"")
+        lines.push("- ${label}: ${backlog_unread.len()} unread (${b_docs} pages/files/trials, ${b_other} answers & results)${url_part}; say \"seen <subject>\" or \"seen backlog\"")
     }
-    lines.push("Clear with \"seen 1\", \"seen all\" (this list only), \"seen <subject>\", \"show <subject>\", or \"bring back ...\".")
+    lines.push("Clear with \"seen 1\", \"seen all\" (this list only), \"seen <subject>\", \"seen backlog\", \"show <subject>\", or \"bring back ...\".")
     RenderOut { lines, shown_ids }
 }
 
@@ -468,9 +458,16 @@ pub fn render_show(store: Store, subject: Option<str>, show_all: bool, show_seen
     RenderOut { lines, shown_ids }
 }
 
-pub fn render_backlog_page(store: Store) -> Vec<str> {
+pub fn render_backlog_page(store: Store, before: Option<str>) -> Vec<str> {
     let unread: Vec<Item> = []
-    for it in store.items { if it.status == "unread" { unread.push(it.clone()) } }
+    for it in store.items {
+        if it.status != "unread" { continue }
+        let eligible = match before {
+            .Some(cut) if !cut.is_empty() => !(std.text.cmp(item_time(it), cut) is .Greater),
+            _ => true,
+        }
+        if eligible { unread.push(it.clone()) }
+    }
     let label = match store.backlog {
         .Some(m) if !flat(m.label).is_empty() => flat(m.label),
         _ => "19 December backlog",
@@ -517,58 +514,93 @@ pub fn render_backlog_page(store: Store) -> Vec<str> {
     lines
 }
 
+priv fn msg_names_other_subject(msg_text: str, shown_subjects: [str]) -> bool {
+    let low = ascii_lower(flat(msg_text))
+    if !low.starts_with("seen ") { return false }
+    let rest = std.text.trim(low[5u64..low.len()].clone())
+    if rest.is_empty() || rest == "all" || rest == "them" || rest == "both" || rest == "everything" || rest == "backlog" {
+        return false
+    }
+    if parse_u64_digits(rest).is_some() { return false }
+    for sub in shown_subjects {
+        let sl = ascii_lower(std.text.trim(sub))
+        if !sl.is_empty() && (rest == sl || rest.contains(sl)) { return false }
+    }
+    true
+}
+
 pub fn apply_seen(
     mut store: Store,
     thread: str,
     targets: [str],
     subject: Option<str>,
+    backlog: bool,
     owner_msg_id: str,
     seen_at: str,
-) -> u64 fails { DomainErr } {
+    owner_msg_text: str,
+) -> Vec<str> fails { DomainErr } {
     let clear_ids = Set.new<str>()
-    match subject {
-        .Some(sub) if !std.text.trim(sub).is_empty() => {
-            let want = ascii_lower(std.text.trim(sub))
-            for it in store.items {
-                if it.status == "unread" && ascii_lower(std.text.trim(it.subject)) == want {
-                    let _ = clear_ids.insert(it.id.clone())
+    if backlog {
+        for it in store.items {
+            if it.status == "unread" && it.in_backlog && !(std.text.cmp(item_time(it), seen_at) is .Greater) {
+                let _ = clear_ids.insert(it.id.clone())
+            }
+        }
+    } else if subject is .Some(sub) && !std.text.trim(sub).is_empty() {
+        let want = ascii_lower(std.text.trim(sub))
+        for it in store.items {
+            if it.status == "unread" && ascii_lower(std.text.trim(it.subject)) == want && !(std.text.cmp(item_time(it), seen_at) is .Greater) {
+                let _ = clear_ids.insert(it.id.clone())
+            }
+        }
+    } else {
+        let .Some(shot) = store.last_shown.lookup(thread) else {
+            fail DomainErr { detail: "nothing was shown in this thread yet: run render or show first", code: 2u8 }
+        }
+        let shown_ids = shot.ids.clone()
+        if shown_ids.is_empty() {
+            fail DomainErr { detail: "nothing was shown in this thread yet: run render or show first", code: 2u8 }
+        }
+        if !shot.utc.is_empty() && (std.text.cmp(seen_at, shot.utc) is .Less) {
+            fail DomainErr { detail: "owner message predates the last shown list", code: 2u8 }
+        }
+        if targets.len() == 1u64 && ascii_lower(targets[0u64]) == "all" {
+            let shown_subs: Vec<str> = []
+            for id in shown_ids {
+                for it in store.items {
+                    if it.id == id { shown_subs.push(it.subject.clone()); break }
                 }
             }
-        },
-        _ => {
-            let shown_ids: Vec<str> = match store.last_shown.lookup(thread) {
-                .Some(shot) => shot.ids.clone(),
-                .None => [],
+            if msg_names_other_subject(owner_msg_text, shown_subs.view_of()) {
+                fail DomainErr { detail: "owner message names a subject outside the last shown list", code: 2u8 }
             }
-            if shown_ids.is_empty() {
-                fail DomainErr { detail: "nothing was shown in this thread yet: run render or show first", code: 2u8 }
-            }
-            if targets.len() == 1u64 && ascii_lower(targets[0u64]) == "all" {
-                for id in shown_ids { let _ = clear_ids.insert(id.clone()) }
-            } else {
-                for tok in targets {
-                    let .Some(num) = parse_u64_digits(tok) else {
-                        fail DomainErr { detail: "expected item number or 'all', got '${tok}'", code: 2u8 }
-                    }
-                    if num < 1u64 || num > shown_ids.len() {
-                        fail DomainErr { detail: "item ${num} is out of range (last shown has 1..${shown_ids.len()})", code: 2u8 }
-                    }
-                    let _ = clear_ids.insert(shown_ids[num - 1u64].clone())
+            for id in shown_ids { let _ = clear_ids.insert(id.clone()) }
+        } else {
+            for tok in targets {
+                let .Some(num) = parse_u64_digits(tok) else {
+                    fail DomainErr { detail: "expected item number or 'all', got '${tok}'", code: 2u8 }
                 }
+                if num < 1u64 || num > shown_ids.len() {
+                    fail DomainErr { detail: "item ${num} is out of range (last shown has 1..${shown_ids.len()})", code: 2u8 }
+                }
+                let _ = clear_ids.insert(shown_ids[num - 1u64].clone())
             }
-        },
+        }
     }
-    let cleared = 0u64
+    let cleared_ids: Vec<str> = []
     for i in 0u64..store.items.len() {
         if store.items[i].status == "unread" && clear_ids.contains(store.items[i].id) {
+            if std.text.cmp(item_time(store.items[i]), seen_at) is .Greater {
+                continue
+            }
             store.items[i].status = "seen"
             store.items[i].seen_at = .Some(seen_at.clone())
             store.items[i].seen_message_id = .Some(owner_msg_id.clone())
             store.items[i].seen_how = .Some("explicit")
-            cleared = cleared + 1u64
+            cleared_ids.push(store.items[i].id.clone())
         }
     }
-    cleared
+    cleared_ids
 }
 
 pub fn apply_unseen(
@@ -576,8 +608,9 @@ pub fn apply_unseen(
     item_id: Option<str>,
     subject: Option<str>,
     match_text: Option<str>,
-) -> u64 {
-    let restored = 0u64
+    now_utc: str,
+) -> Vec<str> {
+    let restored_ids: Vec<str> = []
     for i in 0u64..store.items.len() {
         if store.items[i].status != "seen" { continue }
         let hit = match item_id {
@@ -598,148 +631,9 @@ pub fn apply_unseen(
             store.items[i].seen_at = .None
             store.items[i].seen_message_id = .None
             store.items[i].seen_how = .None
-            restored = restored + 1u64
+            store.items[i].restored_at = .Some(now_utc.clone())
+            restored_ids.push(store.items[i].id.clone())
         }
     }
-    restored
-}
-
-priv fn find_item_by_id(items: [Item], id: str) -> Option<u64> {
-    for i in 0u64..items.len() {
-        if items[i].id == id { return .Some(i) }
-    }
-    .None
-}
-
-priv fn find_item_by_link(items: [Item], links: [str]) -> Option<u64> {
-    for l in links {
-        let norm = strip_trailing_slash(l)
-        if norm.is_empty() { continue }
-        for i in 0u64..items.len() {
-            for ex in items[i].links {
-                if strip_trailing_slash(ex) == norm { return .Some(i) }
-            }
-        }
-    }
-    .None
-}
-
-priv fn merge_links(mut dst: Vec<str>, src: [str]) {
-    for raw in src {
-        let s = std.text.trim(raw)
-        if s.is_empty() { continue }
-        let has = false
-        for ex in dst { if ex == s { has = true; break } }
-        if !has { dst.push(s) }
-    }
-}
-
-pub fn apply_ops(mut store: Store, ops: OpsInput, verified_owners: Map<str, str>, now_utc: str) -> ApplyCounts {
-    let counts = ApplyCounts {}
-
-    for u in ops.updates {
-        let .Some(idx) = find_item_by_id(store.items.view_of(), u.id) else { continue }
-        let new_res = flat(u.result)
-        if !new_res.is_empty() { store.items[idx].result = new_res }
-        merge_links(mut store.items[idx].links, u.links.view_of())
-        if is_doc_item(store.items[idx]) { store.items[idx].kind = "doc" }
-        if !u.source_message_id.is_empty() { store.items[idx].source_message_id = u.source_message_id.clone() }
-        if !u.updated_at.is_empty() && std.text.cmp(u.updated_at, store.items[idx].updated_at) is .Greater {
-            store.items[idx].updated_at = u.updated_at.clone()
-        }
-        store.items[idx].status = "unread"
-        store.items[idx].in_backlog = false
-        store.items[idx].seen_at = .None
-        store.items[idx].seen_message_id = .None
-        store.items[idx].seen_how = .None
-        counts.updated = counts.updated + 1u64
-    }
-
-    for a in ops.adds {
-        let req = flat(a.request)
-        if req.is_empty() { continue }
-        let res = if flat(a.result).is_empty() { "Waiting — no answer yet." } else { flat(a.result) }
-        let clean_links: Vec<str> = []
-        merge_links(mut clean_links, a.links.view_of())
-        if find_item_by_link(store.items.view_of(), clean_links.view_of()) is .Some(didx) {
-            if res.len() >= store.items[didx].result.len() { store.items[didx].result = res }
-            merge_links(mut store.items[didx].links, clean_links.view_of())
-            if !a.updated_at.is_empty() && std.text.cmp(a.updated_at, store.items[didx].updated_at) is .Greater {
-                store.items[didx].updated_at = a.updated_at.clone()
-            }
-            counts.updated = counts.updated + 1u64
-            continue
-        }
-        store.seq = store.seq + 1u64
-        let new_id = "m-${pad4(store.seq)}"
-        let has_doc = a.kind == "doc"
-        let doc_link = false
-        for l in clean_links { if is_doc_url(l) { doc_link = true } }
-        let kind = if has_doc || doc_link { "doc" } else { "answer" }
-        let asked_at = if a.asked_at.is_empty() { now_utc.clone() } else { a.asked_at.clone() }
-        let upd_at = if a.updated_at.is_empty() { asked_at.clone() } else { a.updated_at.clone() }
-        let raw_sub = flat(a.subject)
-        let sub = if raw_sub.is_empty() { "General" } else if raw_sub.len() > 40u64 { raw_sub[0u64..40u64].clone() } else { raw_sub }
-        let raw_title = if flat(a.title).is_empty() { req.clone() } else { flat(a.title) }
-        let title = if raw_title.len() > 80u64 { raw_title[0u64..80u64].clone() } else { raw_title }
-        let src_id = if a.source_message_id.is_empty() { a.asked_message_id.clone() } else { a.source_message_id.clone() }
-        store.items.push(Item {
-            id: new_id,
-            subject: sub,
-            kind,
-            title,
-            request: req,
-            result: res,
-            links: move clean_links,
-            asked_at,
-            asked_message_id: a.asked_message_id.clone(),
-            updated_at: upd_at,
-            source_message_id: src_id,
-            in_backlog: a.in_backlog,
-            status: "unread",
-            seen_at: .None,
-            seen_message_id: .None,
-            seen_how: .None,
-        })
-        counts.added = counts.added + 1u64
-    }
-
-    for c in ops.clears {
-        let .Some(idx) = find_item_by_id(store.items.view_of(), c.id) else {
-            counts.rejected_clears = counts.rejected_clears + 1u64
-            continue
-        }
-        if store.items[idx].status != "unread" || c.seen_message_id.is_empty() {
-            counts.rejected_clears = counts.rejected_clears + 1u64
-            continue
-        }
-        let seen_at_opt: Option<str> = match ops.verified_owners.lookup(c.seen_message_id) {
-            .Some(t) => .Some(t.clone()),
-            .None => match verified_owners.lookup(c.seen_message_id) {
-                .Some(t) => .Some(t.clone()),
-                .None => .None,
-            },
-        }
-        let .Some(seen_at) = seen_at_opt else {
-            counts.rejected_clears = counts.rejected_clears + 1u64
-            continue
-        }
-        if std.text.cmp(seen_at, store.items[idx].updated_at) is .Less {
-            counts.rejected_clears = counts.rejected_clears + 1u64
-            continue
-        }
-        store.items[idx].status = "seen"
-        store.items[idx].seen_at = .Some(seen_at)
-        store.items[idx].seen_message_id = .Some(c.seen_message_id.clone())
-        store.items[idx].seen_how = .Some("reacted")
-        counts.cleared = counts.cleared + 1u64
-    }
-
-    if ops.cursor is .Some(cur) && !cur.thread_id.is_empty() && !cur.created_at.is_empty() {
-        store.cursors.insert(cur.thread_id.clone(), CursorEntry {
-            created_at: cur.created_at.clone(),
-            message_id: cur.message_id.clone(),
-        })
-    }
-    counts
+    restored_ids
 }

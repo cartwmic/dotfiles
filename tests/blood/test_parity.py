@@ -138,7 +138,7 @@ class BloodPythonParityTests(unittest.TestCase):
         cls._build_dir = tempfile.TemporaryDirectory(prefix="blood-parity-bins-")
         root = Path(cls._build_dir.name)
         cls._bins = {}
-        for name in ("decision-measures", "repo-facts"):
+        for name in ("decision-measures", "repo-facts", "unread-results"):
             pkg = REPO / "blood" / name
             if not BLOOD_CLI.fetch_locked_deps(blood_bin, pkg):
                 cls._build_dir.cleanup()
@@ -244,6 +244,13 @@ class BloodPythonParityTests(unittest.TestCase):
         subprocess.run(
             [sys.executable, str(REPO / "tests/blood/repo_facts_cases.py")],
             env={**os.environ, "REPO_FACTS_BIN": str(self._bins["repo-facts"])},
+            check=True, timeout=300,
+        )
+
+    def test_unread_results_matches_python(self) -> None:
+        subprocess.run(
+            [sys.executable, "-m", "unittest", "discover", "-s", str(REPO / "tests/unread-results")],
+            env={**os.environ, "UNREAD_RESULTS_BIN": str(self._bins["unread-results"])},
             check=True, timeout=300,
         )
 

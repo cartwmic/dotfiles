@@ -276,7 +276,7 @@ class FleetCase(unittest.TestCase):
                     T3CODE_THREAD_ID="thread-main", FLEET_VIEW_T3_DB=str(self.db), FLEET_VIEW_STATE=str(self.state), FLEET_VIEW_LOG=str(self.log),
                     FLEET_VIEW_NOW=NOW, FLEET_VIEW_COORDINATOR_DIR=str(self.dir), FLEET_VIEW_STATE_MD=str(self.state_md),
                     FLEET_VIEW_HQ_ROOT="/home/u/.local/share/coordinator-workspace", FLEET_VIEW_OPEN_ITEMS=str(self.bin / "open-items"),
-                    GATE_MOVERS_PATH=str(self.dir / "gate-movers.json"), **extra)
+                    FLEET_VIEW_UNREAD_SYNC="0", GATE_MOVERS_PATH=str(self.dir / "gate-movers.json"), **extra)
 
     def run_view(self, *args, **env):
         return inproc.run(SCRIPT, *args, env={**self.env(), **env}, isolated=False)
@@ -510,48 +510,123 @@ class CatchUp(FleetCase):
         (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
         (self.state / "notice-minutes").write_text("catch-up")
         queue = self.state / "waiting-main.json"
-        repo_root = Path(__file__).resolve().parents[2]
-        ur_state = self.state / "unread-results.json"
-        ur_state.write_text(json.dumps({
-            "version": 1, "seq": 1, "cursors": {"notice:rep-1": {"created_at": NOW, "message_id": "m-0001"}},
-            "backlog": None, "last_shown": {},
-            "items": [{
-                "id": "m-0001", "subject": "Audits", "kind": "doc", "title": "Garden audit",
-                "request": "Audit the garden", "result": "All clear.",
-                "links": ["https://shartifacts.example.invalid/view/aud1"],
-                "asked_at": NOW, "asked_message_id": "notice:rep-1",
-                "updated_at": NOW, "source_message_id": "notice:rep-1",
-                "in_backlog": False, "status": "unread",
-                "seen_at": None, "seen_message_id": None, "seen_how": None,
-            }],
-        }), encoding="utf-8")
+        fake_runner = self.dir / "scout-dedup.py"
+        fake_runner.write_text(
+            """#!/usr/bin/env python3
+import json, sys
+p = sys.stdin.read()
+adds = []
+if "notice:rep-1" in p:
+    adds.append({
+        "subject": "Audits", "kind": "doc", "title": "Garden audit",
+        "asked_message_id": "notice:rep-1", "request": "Audit the garden",
+        "result": "All clear.", "links": ["https://shartifacts.example.invalid/view/aud1"],
+        "source_message_id": "notice:rep-1",
+    })
+if "notice:mix-3" in p:
+    adds.append({
+        "subject": "Audits", "kind": "doc", "title": "Roof audit",
+        "asked_message_id": "notice:mix-3", "request": "Audit the roof",
+        "result": "Roof is sound.", "links": ["https://shartifacts.example.invalid/view/roof1"],
+        "source_message_id": "notice:mix-3",
+    })
+print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001}))
+""",
+            encoding="utf-8",
+        )
+        fake_runner.chmod(0o755)
         queue.write_text(json.dumps([
             dict(id="rep-1", at=10, sender="lead", text="Garden audit ready: https://shartifacts.example.invalid/view/aud1", routine=True),
-            dict(id="ord-2", at=11, sender="land", text="Background chore merged", routine=True),
+            dict(id="ord-2", at=11, sender="land", text="Background chore merged citing https://shartifacts.example.invalid/view/aud1", routine=True),
+            dict(id="mix-3", at=12, sender="lead", text="Roof audit ready: https://shartifacts.example.invalid/view/roof1. Unrelated backup job failed on north server.", routine=True),
         ]))
         env = dict(
             HOME=self.home(),
-            FLEET_VIEW_UNREAD_SYNC="0",
-            BLOOD_EXEC=str(repo_root / "dot_local/bin/executable_blood-exec"),
-            FLEET_VIEW_UNREAD_RESULTS=str(repo_root / "dot_local/bin/executable_unread-results"),
-            UNREAD_RESULTS_PY=str(repo_root / "dot_local/share/agent-harness/workflow_clients/unread_results.py"),
-            UNREAD_RESULTS_STATE=str(ur_state),
-            UNREAD_RESULTS_LOG=str(self.state / "unread-results.jsonl"),
+            FLEET_VIEW_UNREAD_SYNC="1",
+            UNREAD_RESULTS_RUNNER=f"{sys.executable} {fake_runner}",
+            UNREAD_RESULTS_MODEL="test-scout",
         )
         combined = self.view(**env)
         self.assertIn("Garden audit", combined)
-        self.assertIn("Background chore merged", combined)
-        self.assertEqual(combined.count("https://shartifacts.example.invalid/view/aud1"), 1)
-        self.assertEqual(self.rows()[-1]["notice_ids"], ["ord-2"])
+        self.assertIn("Background chore merged", combined, "ordinary saved news sharing a URL must never be deleted")
+        self.assertIn("Unrelated backup job failed on north server", combined, "mixed notice must not lose its routine news")
+        self.assertEqual(self.rows()[-1]["notice_ids"], ["ord-2", "mix-3"])
         self.assertEqual(self.rows()[-1]["deduped_notice_ids"], ["rep-1"])
         self.assertEqual(self.rows()[-1]["retired_notice_ids"], ["rep-1"])
         remaining = json.loads(queue.read_text())
-        self.assertEqual([e["id"] for e in remaining], ["ord-2"])
+        self.assertEqual([e["id"] for e in remaining], ["ord-2", "mix-3"])
 
         follow = self.view("--since", NOW, **env)
         self.assertIn("Garden audit", follow)
         self.assertNotIn("Background chore merged", follow)
         self.assertFalse(queue.exists())
+
+    def test_fresh_install_syncs_chat_preserves_since_isolates_other_threads_and_survives_new_main_chat(self):
+        workflows = Path(self.home()) / ".t3/workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
+        self.say("18:00", "what is TextFold?", "owner")
+        self.say("18:02", "TextFold shrinks long papers.", "main")
+        add_message(
+            self.con, "thread-main", "m-coord-omit", "user", "2026-12-26T18:10:00.000Z" if False else "2026-12-08T18:10:00.000Z",
+            "Agent update: Your slow-starts report went to the makers on 24 December.", "agent",
+        )
+        fake_runner = self.dir / "scout-e2e.py"
+        fake_runner.write_text(
+            """#!/usr/bin/env python3
+import json, sys
+p = sys.stdin.read()
+adds = []
+if "SAFETY CHECK" in p:
+    if "slow-starts report" in p:
+        adds.append({
+            "subject": "T3 reports", "kind": "answer", "title": "Slow starts report",
+            "asked_message_id": "m-coord-omit", "request": "Send slow-starts report",
+            "result": "Went to the makers on 24 December.", "links": [], "source_message_id": "m-coord-omit",
+        })
+else:
+    if "TextFold shrinks" in p:
+        adds.append({
+            "subject": "TextFold", "kind": "answer", "title": "What is TextFold",
+            "asked_message_id": "m-18:00", "request": "what is TextFold?",
+            "result": "TextFold shrinks long papers.", "links": [], "source_message_id": "m-18:02",
+        })
+    if "Late arrival" in p:
+        adds.append({
+            "subject": "Migration", "kind": "answer", "title": "Late report before new chat",
+            "asked_message_id": "m-late", "request": "Late report",
+            "result": "Late arrival before opening new Main chat.", "links": [], "source_message_id": "m-late",
+        })
+print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001}))
+""",
+            encoding="utf-8",
+        )
+        fake_runner.chmod(0o755)
+        env = dict(
+            HOME=self.home(),
+            FLEET_VIEW_UNREAD_SYNC="1",
+            UNREAD_RESULTS_RUNNER=f"{sys.executable} {fake_runner}",
+            UNREAD_RESULTS_MODEL="test-scout",
+        )
+        self.assertFalse((self.state / "unread-results.json").exists())
+        first = self.view("--since", hours_ago(3), **env)
+        self.assertTrue((self.state / "unread-results.json").exists())
+        self.assertIn("# Unread results and answers", first)
+        self.assertIn("What is TextFold", first)
+        self.assertIn("Slow starts report", first)
+
+        rerun = self.view("--since", hours_ago(3), **env)
+        self.assertIn("## New answers and results", rerun, "explicit --since rerun must keep new answers in full")
+        self.assertIn("What is TextFold", rerun)
+
+        other = self.view(T3CODE_THREAD_ID="thread-unrelated-project", **env)
+        self.assertNotIn("# Unread results and answers", other)
+        self.assertNotIn("What is TextFold", other)
+
+        add_message(self.con, "thread-main", "m-late", "assistant", "2026-12-08T19:30:00.000Z", "Late arrival before opening new Main chat.", "agent")
+        (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main-2";')
+        migrated = self.view("--since", hours_ago(3), T3CODE_THREAD_ID="thread-main-2", **env)
+        self.assertIn("Late report before new chat", migrated)
 
     def test_status_material_includes_work_changes_finishes_and_waits(self):
         self.say("19:59", "so whats currently in flight?", "owner")

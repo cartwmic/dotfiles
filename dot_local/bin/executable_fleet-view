@@ -31,6 +31,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -669,6 +670,16 @@ def unread_results_bin():
     return "unread-results"
 
 
+def is_main_thread(thread):
+    import notice_delivery as notices
+    if thread in ("cli", fs.coordinator_thread_id(state_dir())[0]):
+        return False
+    try:
+        return thread.removeprefix("mcp:") == notices.destination("main").removeprefix("mcp:")
+    except (OSError, ValueError):
+        return bool(os.environ.get("FLEET_VIEW_UNREAD_RESULTS") or os.environ.get("UNREAD_RESULTS_STATE"))
+
+
 def read_saved_news_snapshot(thread):
     import notice_delivery as notices
     state = state_dir()
@@ -684,61 +695,74 @@ def read_saved_news_snapshot(thread):
     return queue, pending
 
 
-def read_unread_results(thread, since, now, notices_file=None):
+def _run_unread_with_pgkill(argv, env, timeout_s):
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired as error:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.communicate()
+        raise error
+    return proc.returncode, stdout, stderr
+
+
+def read_unread_results(thread, since, now, sync_since=None, notices_file=None):
+    if not is_main_thread(thread):
+        return [], None, set(), None
     state_file = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
-    explicit = bool(os.environ.get("FLEET_VIEW_UNREAD_RESULTS") or os.environ.get("UNREAD_RESULTS_STATE"))
-    if not explicit and not state_file.exists():
-        return [], None, set(), set()
     cmd = unread_results_bin()
+    here = Path(__file__).resolve().parent
     env = dict(os.environ, UNREAD_RESULTS_STATE=str(state_file), UNREAD_RESULTS_NOW=fs.utc_stamp(now))
+    if not env.get("BLOOD_EXEC") and (here / "executable_blood-exec").is_file():
+        env["BLOOD_EXEC"] = str(here / "executable_blood-exec")
+    fallback_py = here.parent / "share/agent-harness/workflow_clients/unread_results.py"
+    if not env.get("UNREAD_RESULTS_PY") and fallback_py.is_file():
+        env["UNREAD_RESULTS_PY"] = str(fallback_py)
     sync_error = None
+    promoted = set()
     if os.environ.get("FLEET_VIEW_UNREAD_SYNC", "1") != "0":
         sync_argv = [cmd, "sync", "--thread", thread, "--state", str(state_file)]
+        if sync_since is not None and not state_file.exists():
+            sync_argv += ["--since", fs.utc_stamp(sync_since)]
         if notices_file is not None:
             sync_argv += ["--notices-file", str(notices_file)]
+        timeout_s = int(os.environ.get("FLEET_VIEW_UNREAD_SYNC_TIMEOUT") or 180)
         try:
-            done = subprocess.run(
-                sync_argv,
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False, env=env,
-            )
-            if done.returncode != 0:
-                sync_error = "unread-results sync exit %s: %s" % (done.returncode, one_line(done.stderr or done.stdout, 180))
+            rc, out, err = _run_unread_with_pgkill(sync_argv, env, timeout_s)
+            if rc != 0:
+                sync_error = "unread-results sync exit %s: %s" % (rc, one_line(err or out, 180))
+            else:
+                try:
+                    info = json.loads(out)
+                    for nid in info.get("promoted_notice_ids") or []:
+                        promoted.add(str(nid))
+                except (ValueError, TypeError):
+                    pass
         except (OSError, subprocess.TimeoutExpired) as error:
             sync_error = "unread-results sync: %s" % one_line(error, 180)
-    render_argv = [cmd, "render", "--thread", thread, "--save-shown", "--state", str(state_file)]
+    render_argv = [cmd, "render", "--thread", thread, "--state", str(state_file)]
     if since is not None:
         render_argv += ["--since", fs.utc_stamp(since)]
     try:
-        done = subprocess.run(render_argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False, env=env)
+        rc, out, err = _run_unread_with_pgkill(render_argv, env, 30)
     except (OSError, subprocess.TimeoutExpired) as error:
-        return [], "unread-results render: %s" % one_line(error, 180), set(), set()
-    if done.returncode != 0:
-        return [], "unread-results render exit %s: %s" % (done.returncode, one_line(done.stderr or done.stdout, 180)), set(), set()
-    rendered = [line.rstrip() for line in done.stdout.splitlines()]
-    promoted, unread_urls = set(), set()
-    url_re = re.compile(r"https?://[^\s)\]>\"']+")
-    for line in rendered:
-        for u in url_re.findall(line):
-            unread_urls.add(u.rstrip("/"))
-    if state_file.exists():
-        try:
-            st = json.loads(state_file.read_text(encoding="utf-8"))
-            for key, cur in (st.get("cursors") or {}).items():
-                if isinstance(key, str) and key.startswith("notice:") and isinstance(cur, dict) and cur.get("message_id"):
-                    promoted.add(key[7:])
-            for it in st.get("items") or []:
-                if it.get("status") != "unread":
-                    continue
-                for u in it.get("links") or []:
-                    if u:
-                        unread_urls.add(str(u).rstrip("/"))
-                for field in ("source_message_id", "asked_message_id"):
-                    val = str(it.get(field) or "")
-                    if val.startswith("notice:"):
-                        promoted.add(val[7:])
-        except (OSError, ValueError):
-            pass
-    return rendered, sync_error, promoted, unread_urls
+        return [], "unread-results render: %s" % one_line(error, 180), set(), None
+    if rc != 0:
+        return [], "unread-results render exit %s: %s" % (rc, one_line(err or out, 180)), set(), None
+    rendered = [line.rstrip() for line in out.splitlines()]
+    save_ctx = (render_argv + ["--save-shown"], env)
+    return rendered, sync_error, promoted, save_ctx
 
 
 def run_open_items(args, stdin_text=None):
@@ -963,14 +987,18 @@ def print_lines(lines):
     sys.stdout.flush()
 
 
-def print_check_in(lines, row, now, since, pending_queue, pending_news, promoted_notice_ids, unread_urls):
+def print_check_in(lines, row, now, since, pending_queue, pending_news, promoted_notice_ids, unread_save_ctx):
     import notice_delivery as notices
     state = state_dir()
     if pending_queue is None:
         print_lines(lines)
+        if unread_save_ctx is not None:
+            try:
+                _run_unread_with_pgkill(unread_save_ctx[0], unread_save_ctx[1], 30)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         return
     try:
-        url_re = re.compile(r"https?://[^\s)\]>\"']+")
         covered = {entry["id"] for entry in pending_news if since and entry.get("shown", float("inf")) <= since.timestamp()}
         deduped = set()
         news = []
@@ -978,23 +1006,28 @@ def print_check_in(lines, row, now, since, pending_queue, pending_news, promoted
             eid = str(entry["id"])
             if eid in covered:
                 continue
-            entry_urls = {u.rstrip("/") for u in url_re.findall(str(entry.get("text") or ""))}
-            if eid in promoted_notice_ids or (entry_urls and (entry_urls & unread_urls)):
+            if eid in promoted_notice_ids:
                 deduped.add(eid)
             else:
                 news.append(entry)
         if news:
             lines[-2:-2] = ["", "# Saved news for catch-up", *notices.body(news).splitlines()]
         print_lines(lines)
+        if unread_save_ctx is not None:
+            try:
+                _run_unread_with_pgkill(unread_save_ctx[0], unread_save_ctx[1], 30)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         row["notices"] = len(news)
         row["notice_ids"] = [entry["id"] for entry in news]
         row["notice_oldest_seconds"] = round(now.timestamp() - min(entry["at"] for entry in news), 3) if news else None
         if deduped:
             row["deduped_notice_ids"] = sorted(deduped)
-        if row["outcome"] != "ok":
+        non_unread_errors = set(row.get("errors") or {}) - {"unread_results"}
+        if non_unread_errors:
             return
         shown = set(row["notice_ids"])
-        retire = covered | deduped
+        retire = covered | (deduped if "unread_results" not in (row.get("errors") or {}) else set())
         with (state / "notice.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not pending_queue.exists() or notices.setting(state / "notice-minutes") != "catch-up":
@@ -1020,12 +1053,14 @@ def check_in(now, row, start):
     talk, talk_error = {"since": None, "said": []}, None
     main = thread not in ("cli", fs.coordinator_thread_id(state_dir())[0])
     prev_shot_utc = None
+    prev_shot_since = None
     if main:
         try:
             prev_shot = load_shot()
             prev_shot_utc = fs.parse_time(prev_shot.get("utc"))
+            prev_shot_since = fs.parse_time(prev_shot.get("since"))
             if since is None:
-                since = fs.parse_time(prev_shot.get("since"))
+                since = prev_shot_since
         except Failure:
             pass
     compact = main and since is None
@@ -1038,12 +1073,16 @@ def check_in(now, row, start):
     # Keep the wider context for unresolved failures and the merges that clear them.
     context = now - timedelta(days=3) if compact else talk["since"] or since or last_day(now)[0]
     since = since or context
-    unread_since = prev_shot_utc or (fs.parse_time(start) if start else None)
+    unread_since = fs.parse_time(start) if start is not None else (prev_shot_since or prev_shot_utc)
     pending_queue, pending_news = read_saved_news_snapshot(thread) if main else (None, None)
     data = gather(now, context)
-    unread_lines, unread_error, promoted_notice_ids, unread_urls = (
-        read_unread_results(thread, unread_since, now, notices_file=pending_queue if (pending_queue is not None and pending_news) else None)
-        if main else ([], None, set(), set())
+    unread_lines, unread_error, promoted_notice_ids, unread_save_ctx = (
+        read_unread_results(
+            thread, unread_since, now,
+            sync_since=since,
+            notices_file=pending_queue if (pending_queue is not None and pending_news) else None,
+        )
+        if main else ([], None, set(), None)
     )
     errors = data["errors"]
     if talk_error:
@@ -1077,7 +1116,7 @@ def check_in(now, row, start):
                needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
                merged=None if "merged" in errors else len(merged), groups={k: len(v) for k, v in groups.items()},
                hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=errors)
-    print_check_in(lines, row, now, since if start else None, pending_queue, pending_news, promoted_notice_ids, unread_urls)
+    print_check_in(lines, row, now, since if start else None, pending_queue, pending_news, promoted_notice_ids, unread_save_ctx)
     row["chars"] = len(markdown(lines))
     return 0
 

@@ -4,7 +4,13 @@ Package {
     src: "."
     entry: "ur.main"
     deps: [
-        Dep { name: "common", source: .Path { path: "../common" }, caps: [.Env, .Fs, .Process, .Stdio] }
-        Dep { name: "sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true }
+        Dep { name: "common", source: .Path { path: "../common" } }
+        Dep { name: "sqlite", source: .Path { path: "../sqlite" } }
     ]
+    ffi: Ffi {
+        symbols: ["ur_lock_open", "ur_lock_close"]
+        common: Link {
+            c_sources: ["lock.c"]
+        }
+    }
 }
