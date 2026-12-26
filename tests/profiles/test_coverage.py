@@ -54,6 +54,15 @@ class CoverageTest(unittest.TestCase):
                     "axon-work-computer": m["axon-work-computer"] - m["personal"]}
         cls.rows = rows()
 
+    def test_extension_clock_tests_are_source_only(self):
+        files = {"hindsight/index.test.ts"} | {
+            f"learnings-monitor/{name}.test.mjs" for name in ("capture", "memory", "runtime", "worker")
+        }
+        for profile in PROFILES:
+            installed = managed(profile)
+            self.assertIn(".pi/agent/extensions/hindsight/index.ts", installed)
+            self.assertEqual(installed.intersection(".pi/agent/extensions/" + f for f in files), set())
+
     def test_table_parses(self):
         self.assertTrue(self.rows, "no rows found in %s" % DOC)
         for paths, _, _, reason in self.rows:

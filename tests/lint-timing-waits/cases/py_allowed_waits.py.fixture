@@ -29,6 +29,7 @@ def is_not_a_sleep(proc):
     proc.wait(timeout=30)
     signal.pause()
     run(["sh", "-c", "sleep infinity"])
+    # real-clock: the child waits for the parent to create the file
     run(["sh", "-c", "until [ -e f ]; do sleep 0.1; done"])
     run(["python3", "-c", "import os,time\nwhile not os.path.exists('f'): time.sleep(0.02)\n"])
 

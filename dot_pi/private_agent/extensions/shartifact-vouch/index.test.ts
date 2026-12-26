@@ -71,6 +71,7 @@ test("a spawn failure (missing script) or a crashing adapter lets the call throu
 test("a hung adapter is killed at the time box and the call is refused, with a line in the guard log", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "vouch-hang-"));
 	const script = join(dir, "hang.py");
+	// real-clock: exercise the guard timeout with a Python process that stays alive
 	writeFileSync(script, "import time\ntime.sleep(60)\n");
 	const started = Date.now();
 	const log = join(dir, "state/guard.jsonl");
