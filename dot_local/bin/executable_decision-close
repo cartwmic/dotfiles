@@ -127,10 +127,11 @@ def main(argv=None):
         print("%s: the target and the reason must not be empty." % PROG, file=sys.stderr)
         record("card-close-usage", detail="empty target or reason")
         return EXIT_USAGE
+    target_fields = {"card": run_id} if run_id else {"item": item}
     cards, detail = open_decision_cards()
     if cards is None:
         print("%s: %s; nothing closed." % (PROG, detail), file=sys.stderr)
-        record("card-close-error", item=item, detail=detail)
+        record("card-close-error", detail=detail, **target_fields)
         return EXIT_ERROR
     targets = map(card_item, cards)
     if run_id:
@@ -139,12 +140,13 @@ def main(argv=None):
         matches = [run for run, other in targets if other == item and run is not None]
     if not matches:
         print("%s: no open decision card has %s %r." % (PROG, "run id" if run_id else "item", run_id or item), file=sys.stderr)
-        record("card-close-none", item=item, **({"card": run_id} if run_id else {}))
+        record("card-close-none", **target_fields)
         return EXIT_NONE
     failed = 0
     for run in matches:
         code, out, err = run_t3(["workflow", "withdraw", "--run", run, "--wait", "decision", "--reason", reason, "--json"])
-        if code == 0:
+        # A question answered since the lookup gives a warning but exits zero.
+        if code == 0 and "nothing to withdraw" not in err:
             record("card-closed", item=item, card=run)
             print("Closed card %s." % run)
         else:
