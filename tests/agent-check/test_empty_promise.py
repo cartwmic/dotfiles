@@ -631,13 +631,8 @@ print(json.dumps(prs[(repo, num)]))
         outcomes = [r["outcome"] for r in self._log_rows() if r["rule"] == "empty-promise"]
         self.assertEqual(outcomes, ["refused", "dodged-retry", "followed-through"])
 
-    def test_active_turn_and_linked_lead_are_verified(self):
+    def test_active_turn_verifies_new_launches(self):
         home = self.root / "t3"
-        for thread, archived in (("thread:delegated-task:command%3Aabc", None), ("closed", "today"), ("former", None)):
-            t3_store.add(home, "orchestration_v2_projection_threads", thread_id=thread, title="Lead (PROJ-105)",
-                         archived_at=archived, deleted_at=None, payload_json="{}")
-            t3_store.add(home, "orchestration_v2_projection_turn_items", thread_id=thread, run_id="brief", ordinal=1,
-                         type="user_message", status="completed", payload_json=json.dumps({"text": "Catch empty promises"}))
         t3_store.add(home, "orchestration_v2_projection_provider_threads", provider_thread_id="p", driver="codex",
                      payload_json=json.dumps({"nativeThreadRef": {"nativeId": "native"}}))
         for run, status in (("past", "completed"), ("now", "running")):
@@ -668,12 +663,11 @@ print(json.dumps(prs[(repo, num)]))
                                    stdin_obj={"session_id": harness, "last_assistant_message": "From now on we reply less often."})
             self.assertEqual(result.returncode, expected, result.stderr)
             self.assertEqual(self._log_rows()[-1]["outcome"], "refused" if expected else "counted")
-        refs = extract_named_references("[lead](t3-thread://v2/local/thread:delegated-task:command%3Aabc)")
-        board, = adapter.lookup_open_references(refs).open_refs
-        self.assertEqual(board.kind, "plane")
-        self.assertIn("Catch empty promises", board.title)
-        refs = extract_named_references("[lead](t3-thread://v2/local/closed) [former](t3-thread://v2/local/former)")
-        self.assertFalse(adapter.lookup_open_references(refs).open_refs)
+
+    def test_lead_link_alone_is_not_a_citation(self):
+        link = "[lead](t3-thread://v2/local/thread:delegated-task:command%3Aabc)"
+        self.assertEqual(extract_named_references(link), ())
+        self.assertEqual(extract_named_references(f"{link} on PROJ-105"), (NamedReference("plane", "PROJ-105"),))
 
     def test_live_open_item_prs_short_bare_closed_cards_wrong_and_lookup_outage(self):
         for key in ("PROJ-104", "PROJ-105"):

@@ -106,7 +106,6 @@ _PR_MD_LINK_RE = re.compile(
 _PR_QUALIFIED_RE = re.compile(r"(?<![/\w])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9]\d*)\b")
 _PR_REPO_SHORT_RE = re.compile(r"(?<![/\w.-])([A-Za-z][A-Za-z0-9_.-]{1,63})#([1-9]\d*)\b")
 _PR_BARE_RE = re.compile(r"(?<!\w)#([1-9]\d{1,5})\b")
-_LEAD_LINK_RE = re.compile(r"t3-thread://v2/[^/\s]+/([\w:%-]+)")
 _CARD_ID_RE = re.compile(r"(?:\bcard\s+(?:run\s+)?|\brun\s+)([0-9a-f]{8,32})\b", re.IGNORECASE)
 _CARD_MENTION_RE = re.compile(
     r"\b(card|decision|approval|waiting on you|question card|your yes|sign-?off)\b",
@@ -285,8 +284,6 @@ def extract_named_references(text: str) -> Tuple[NamedReference, ...]:
             continue
         add("pr", f"{m.group(1)}#{m.group(2)}")
         qualified_spans.append(m.span())
-    for m in _LEAD_LINK_RE.finditer(text):
-        add("lead", m.group(1))
     for m in _CARD_ID_RE.finditer(text):
         add("card", m.group(1).lower())
     for m in _PLANE_KEY_RE.finditer(text):
@@ -376,7 +373,7 @@ def parse_judge_verdict(raw: str) -> Tuple[bool, str]:
 def empty_promise_refusal(kind: str = "initial") -> str:
     if kind == "dodged-retry":
         return (
-            "Your follow-up did not start or cite a matching open task, card, lead, or pull request. "
+            "Your follow-up did not start matching work or cite a matching open task, card, or pull request. "
             "Saying it is only an intention, rewording the promise away, writing a memory note, or "
             "naming an unrelated item does not pass. Start the real change now at the highest layer "
             "of the inverted pyramid that works (code or design first, then static check or test, "
@@ -384,7 +381,7 @@ def empty_promise_refusal(kind: str = "initial") -> str:
             "or cite the open item, card, or pull request that covers it."
         )
     return (
-        "The reply promises we will work differently without a matching card, board item, lead, "
+        "The reply promises we will work differently without a matching card, board item, new lead launch, "
         "pull request, or code change behind it (memory notes and bare chat messages do not count). "
         "Never say it is only an intention and never reword the promise away. Follow through now "
         "in this same turn at the highest layer of the inverted pyramid that works (code or design "

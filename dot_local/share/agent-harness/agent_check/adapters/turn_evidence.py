@@ -18,7 +18,6 @@ from agent_check.domain.promise_check import (
     TurnCreation,
     TurnToolEvent,
     extract_turn_creations,
-    extract_named_references,
 )
 
 
@@ -524,17 +523,6 @@ class LiveTurnEvidenceAdapter:
             self._session_cwd = cwd
         return events
 
-    def _lead_board_keys(self, thread: str) -> List[str]:
-        if not self.t3_db.is_file():
-            return []
-        with closing(sqlite3.connect(self.t3_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
-            row = conn.execute("""
-                SELECT title FROM orchestration_v2_projection_threads
-                WHERE thread_id = ? AND deleted_at IS NULL AND archived_at IS NULL
-                  AND json_extract(payload_json, '$.settledAt') IS NULL
-            """, (thread,)).fetchone()
-        return [r.ref for r in extract_named_references(row[0]) if r.kind == "plane"] if row else []
-
     def _lookup_plane(self, key: str, timeout: float) -> Tuple[Optional[OpenReference], Optional[str]]:
         try:
             proc = subprocess.run(
@@ -659,17 +647,7 @@ class LiveTurnEvidenceAdapter:
                 repo = r.ref.split("#", 1)[0]
                 if repo not in candidate_repos:
                     candidate_repos.append(repo)
-        linked = {}
         for ref in refs:
-            if ref.kind == "lead":
-                try:
-                    for key in self._lead_board_keys(ref.ref):
-                        linked.setdefault(key, set()).add(ref.ref)
-                except sqlite3.Error as exc:
-                    errors.append(f"lead lookup failed: {type(exc).__name__}")
-        direct = [r for r in refs if r.kind != "lead"]
-        indirect = [NamedReference("plane", key) for key in linked if NamedReference("plane", key) not in direct]
-        for ref in direct + indirect:
             timeout = self._lookup_timeout()
             if timeout is None:
                 errors.append(f"lookup deadline exhausted before {ref.ref}")
@@ -678,11 +656,6 @@ class LiveTurnEvidenceAdapter:
             err: Optional[str] = None
             if ref.kind == "plane":
                 found, err = self._lookup_plane(ref.ref, timeout)
-                if found and ref in indirect:
-                    assignment = next((line.removeprefix("Given to: ").strip()
-                                       for line in reversed(found.title.splitlines()) if line.startswith("Given to: ")), None)
-                    if assignment not in linked[ref.ref]:
-                        found = None
             elif ref.kind == "pr":
                 found, err = self._lookup_pr(ref.ref, timeout, candidate_repos)
             elif ref.kind == "card":
