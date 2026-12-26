@@ -96,9 +96,9 @@ esac
 
 case $file in
   *.zip) python3 -I -m zipfile -e "$scratch/$file" "$scratch" && [ -f "$scratch/$member" ] || fail "cannot unpack $member from $file" ;;
-  *) tar -xzf "$scratch/$file" -C "$scratch" "$member" || fail "cannot unpack $member from $file" ;;
+  *) tar -xzf "$scratch/$file" -C "$scratch" "$member" || exit 77 ;;
 esac
-mkdir -p "$bin"
-cp "$scratch/$member" "$bin/$tool"
-chmod 755 "$bin/$tool"
+mkdir -p "$bin" || exit 77
+cp "$scratch/$member" "$bin/$tool" || exit 77
+chmod 755 "$bin/$tool" || exit 77
 echo "ci-install-tool: installed $tool $version to $bin/$tool (sha256 $got)"

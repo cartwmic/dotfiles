@@ -226,9 +226,6 @@ class ProfileGateAndRenderTests(unittest.TestCase):
         self.assertIn(" darwin-arm64 ", body)
         self.assertIn(" repo-facts ", body)
         self.assertNotIn("Clang", body)
-        self.assertIn("work-report", body)
-        if sys.platform != "darwin" or os.uname().machine != "arm64":
-            return
         row = next(line.split() for line in PINS.read_text().splitlines()
                    if line.startswith("repo-facts ") and " darwin-arm64 " in line)
         bad = cm.root / row[3] / "releases/download" / row[1] / row[4]
@@ -237,6 +234,12 @@ class ProfileGateAndRenderTests(unittest.TestCase):
         state = cm.home / "state"
         env = dict(os.environ, HOME=str(cm.home), XDG_STATE_HOME=str(state), CI_TOOL_BASE_URL=cm.root.as_uri(),
                    CI_TOOL_PINS="/missing")
+        if sys.platform != "darwin" or os.uname().machine != "arm64":
+            result = subprocess.run(["sh"], input=body, text=True, env=env, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("STOP:", result.stderr)
+            self.assertIn("unsupported platform", result.stderr)
+            return
         subprocess.run(["sh"], input=body, text=True, env=env, check=True)
         rows = [json.loads(line) for line in (state / "blood/install.jsonl").read_text().splitlines()]
         self.assertEqual(rows[-1]["packages"], {"repo-facts": "prebuilt-failed"})

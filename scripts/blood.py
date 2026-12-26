@@ -143,8 +143,11 @@ def load_installed(path: Path) -> dict[str, dict]:
 def save_installed(path: Path, data: dict[str, dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _blood_source_files(source_dir: Path) -> list[tuple[str, Path]]:
@@ -236,8 +239,11 @@ def read_pin(pins_path: Path, tool: str, plat: str) -> tuple[str, str, str, str,
 def _write_stamp(dest_dir: Path, name: str, src_hash: str) -> None:
     stamp = dest_dir / f".{name}.stamp"
     tmp = dest_dir / f".{name}.stamp.tmp.{os.getpid()}"
-    tmp.write_text(f"{src_hash}\n", encoding="utf-8")
-    os.replace(tmp, stamp)
+    try:
+        tmp.write_text(f"{src_hash}\n", encoding="utf-8")
+        os.replace(tmp, stamp)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _unlink_stamp(dest_dir: Path, name: str) -> None:
@@ -308,9 +314,12 @@ def _install_binary(
     prev_dir = _target_dir_for(prev_meta, out_bin, out_native) if prev_meta else dest_dir
 
     dest_tmp = dest_dir / f".{name}.tmp.{os.getpid()}"
-    shutil.copy2(staged_path, dest_tmp)
-    dest_tmp.chmod(0o755)
-    os.replace(dest_tmp, dest_dir / name)
+    try:
+        shutil.copy2(staged_path, dest_tmp)
+        dest_tmp.chmod(0o755)
+        os.replace(dest_tmp, dest_dir / name)
+    finally:
+        dest_tmp.unlink(missing_ok=True)
     _write_stamp(dest_dir, name, src_hash)
 
     # Remove legacy bin/<name> copy once a wrapped binary moves into bin/.native/<name>.
@@ -501,6 +510,8 @@ def _apply_prebuilt(
             if dl.returncode != 0:
                 err_line = (dl.stderr or dl.stdout).strip().splitlines()
                 err_msg = err_line[-1] if err_line else f"ci-install-tool exit {dl.returncode}"
+                if dl.returncode == os.EX_NOPERM:
+                    refusal = err_msg
                 log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-failed", start_ms, apply_id=apply_id, package=name, platform=plat, error=err_msg)
                 pkg_outcomes[name] = "prebuilt-failed"
                 if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
@@ -519,19 +530,29 @@ def _apply_prebuilt(
                 skipped.append(name)
                 continue
 
-            digest = sha256_file(staged_bin)
-            _install_binary(
-                installed,
-                installed_path,
-                name,
-                staged_bin,
-                digest,
-                src_hash,
-                name in wrapped_names,
-                out_bin,
-                out_native,
-                {"pin_version": pin[0], "pin_sha256": pin[3], "source": "prebuilt"},
-            )
+            try:
+                digest = sha256_file(staged_bin)
+                _install_binary(
+                    installed,
+                    installed_path,
+                    name,
+                    staged_bin,
+                    digest,
+                    src_hash,
+                    name in wrapped_names,
+                    out_bin,
+                    out_native,
+                    {"pin_version": pin[0], "pin_sha256": pin[3], "source": "prebuilt"},
+                )
+            except OSError as exc:
+                if not work_report:
+                    raise
+                refusal = str(exc)
+                pkg_outcomes[name] = "prebuilt-failed"
+                skipped.append(name)
+                log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-failed", start_ms,
+                          apply_id=apply_id, package=name, platform=plat, error=refusal)
+                continue
             log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-ok", start_ms, apply_id=apply_id, package=name, platform=plat, pin_version=pin[0], src12=src12)
             pkg_outcomes[name] = "prebuilt-ok"
             installed_ok.append(name)
@@ -566,9 +587,9 @@ def _apply_prebuilt(
 
     if work_report and skipped:
         if refusal:
-            print(f"[blood] STOP: repo-facts could not run ({refusal}). Report this refusal. Do not bypass protection.", file=sys.stderr)
+            print(f"[blood] STOP: repo-facts could not install or run ({refusal}). Later setup steps did not run. Report this failure. Do not bypass protection.", file=sys.stderr)
             return 1
-        print(f"[blood] repo-facts download unavailable ({overall}). Using Python.", file=sys.stderr)
+        print(f"[blood] repo-facts download unavailable ({overall}). Using Python. This step retries only when its inputs change.", file=sys.stderr)
         return 0
     if skipped:
         print(
