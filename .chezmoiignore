@@ -537,6 +537,11 @@ Library/LaunchAgents/local.t3-nightly.plist
 {{- end }}
 
 {{- if ne .chezmoi.os "darwin" }}
+# macOS-only mise settings (use npm instead of mise's aube backend, which fails TLS to sigstore on macOS).
+.config/mise/conf.d/macos.toml
+{{- end }}
+
+{{- if ne .chezmoi.os "darwin" }}
 # Library/ holds only macOS files (LaunchAgents, Preferences). Off macOS the directories themselves would show as "to add".
 Library
 Library/**
@@ -889,6 +894,7 @@ Library/Preferences/pnpm/**
 .config/qmd/**
 .config/mise/config.toml
 .config/mise/conf.d/linux.toml
+.config/mise/conf.d/macos.toml
 .config/mise/conf.d/qmd.toml
 .config/mise/conf.d/agentsview.toml
 .config/mise/conf.d/blood-bin.toml

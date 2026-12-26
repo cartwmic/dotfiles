@@ -127,8 +127,8 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual((r_status.returncode, r_status.stdout.splitlines()[0]), (7, "shim status autostart=unset"), r_status.stderr)
         self.assertFalse(log.exists(), "status must not start the relay service")
 
-    def test_mcp_proxy_restarts_relay_service_on_tools_call_after_idle_shutdown(self):
-        # Simulates a long-lived `browse mcp` session whose relay shuts down after 30 minutes idle, then receives tools/call.
+    def test_mcp_proxy_restarts_relay_service_on_tools_call_after_relay_stops(self):
+        # Simulates a long-lived `browse mcp` session whose relay service stops, then receives tools/call.
         self.shim(
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
@@ -145,7 +145,7 @@ class WrapperTest(unittest.TestCase):
             proc.stdin.flush()
             first = json.loads(proc.stdout.readline())
             self.assertEqual(first, {"id": 1, "method": "tools/list", "autostart": "0"})
-            # Relay shuts down after 30m idle.
+            # Relay service stops while the chat stays open.
             active_flag.unlink()
             log.unlink()
             # Next tools/call from the same open chat must start browse-relay.service before forwarding to browse mcp.
@@ -153,7 +153,7 @@ class WrapperTest(unittest.TestCase):
             proc.stdin.flush()
             second = json.loads(proc.stdout.readline())
             self.assertEqual(second, {"id": 2, "method": "tools/call", "autostart": "0"})
-            self.assertTrue(active_flag.exists(), "tools/call must restart browse-relay.service after idle shutdown")
+            self.assertTrue(active_flag.exists(), "tools/call must restart browse-relay.service after it stops")
             self.assertEqual(log.read_text().splitlines(), [
                 "--user is-active --quiet browse-relay.service",
                 "--user reset-failed browse-relay.service",
@@ -211,6 +211,48 @@ class WrapperTest(unittest.TestCase):
             "--user reset-failed browse-relay.service",
             "--user restart browse-relay.service",
         ])
+
+    def test_missing_session_bus_env_defaults_to_uid_runtime_dir_and_bus_socket(self):
+        # Reproduces callers like codex app-server that strip XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS.
+        self.shim('#!/bin/sh\necho "shim $*"\nexit 0\n')
+        fake_bin, _log, _flag = self._install_fake_systemctl(active=False)
+        env_log = self.home / "systemctl-env.log"
+        sc = fake_bin / "systemctl"
+        sc.write_text(
+            "#!/bin/sh\n"
+            f'printf "XDG=%s DBUS=%s ARGS=%s\\n" "${{XDG_RUNTIME_DIR:-UNSET}}" "${{DBUS_SESSION_BUS_ADDRESS:-UNSET}}" "$*" >> "{env_log}"\n'
+            'if [ "$2" = "is-active" ]; then exit 3; fi\n'
+            "exit 0\n"
+        )
+        sc.chmod(0o755)
+        uid = os.getuid()
+        expected_xdg = f"/run/user/{uid}"
+        expected_dbus = f"unix:path=/run/user/{uid}/bus"
+        # Minimal environment with neither XDG_RUNTIME_DIR nor DBUS_SESSION_BUS_ADDRESS set.
+        bare_env = {"HOME": str(self.home), "PATH": f"{fake_bin}:{BARE_PATH}"}
+        for subcmd, stdin_data in (("tabs", None), ("mcp", "")):
+            with self.subTest(subcmd=subcmd):
+                if env_log.exists():
+                    env_log.unlink()
+                r = subprocess.run([str(self.wrapper), subcmd], input=stdin_data, env=bare_env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                lines = env_log.read_text().splitlines()
+                self.assertTrue(lines, "systemctl --user must have been called")
+                for line in lines:
+                    self.assertIn(f"XDG={expected_xdg}", line)
+                    self.assertIn(f"DBUS={expected_dbus}", line)
+        # Existing values are preserved rather than overwritten.
+        env_log.unlink()
+        custom_env = dict(bare_env, XDG_RUNTIME_DIR="/tmp/custom-xdg", DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/custom-bus")
+        r = subprocess.run([str(self.wrapper), "tabs"], env=custom_env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for line in env_log.read_text().splitlines():
+            self.assertIn("XDG=/tmp/custom-xdg", line)
+            self.assertIn("DBUS=unix:path=/tmp/custom-bus", line)
+        # Missing PATH is defaulted and exported for child shims even when invoked with a minimal env.
+        self.shim('#!/bin/sh\nenv | grep -q "^PATH="\n')
+        r_no_path = subprocess.run([str(self.wrapper), "--version"], env={"HOME": str(self.home)}, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r_no_path.returncode, 0, r_no_path.stdout + r_no_path.stderr)
 
 
 if __name__ == "__main__":
