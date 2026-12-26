@@ -11,6 +11,8 @@ export type List = {
 // One line of the report: a case on one model. `old` and `now` are keys of results, and `old` is "" when there is no earlier version.
 export type Entry = { agent: string; id: string; control: boolean; label: string; old: string; oldLabel: string; now: string };
 export type Row = { utc?: string; run: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null; seconds?: number | null; steps?: number | null };
+// What main had on one morning: the key of a case on one model, with its three graded answers.
+export type Held = { agent: string; case: string; label: string; key: string };
 type Tally = { right: number; graded: number; noAnswer: number; noGrade: number };
 
 // What one run gave. A step is one turn of the model. null: not known.
@@ -200,18 +202,27 @@ export function planLines(entries: Entry[], jobs: { key: string; runs: number; l
     ...jobs.map(job => "To run: " + job.agent + ", " + job.id + ", " + job.label + " at " + job.version.slice(0, 9) + ": " + job.runs + " times")];
 }
 
-export function changes(entries: Entry[], rows: Row[], jobs: { agent: string; runs: number }[]) {
-  const agents = [...new Set(jobs.filter(job => job.runs === RUNS).map(job => job.agent))];
-  const moved = [];
+export function complete(rows: Row[], key: string): boolean {
+  return missing(rows, key) === 0;
+}
+
+export function heldNow(entries: Entry[], rows: Row[]): Held[] {
+  return entries.filter(entry => complete(rows, entry.now)).map(({ agent, id, label, now }) => ({ agent, case: id, label, key: now }));
+}
+
+// Only what has three graded answers on both sides. An agent counts when a case of it was compared with another text or model.
+export function changes(entries: Entry[], rows: Row[]) {
+  const moved = [], agents = new Set<string>();
   let chance = 0;
   for (const entry of entries) {
+    if (entry.old === entry.now || !complete(rows, entry.old) || !complete(rows, entry.now)) continue;
     const before = tally(rows, entry.old), now = tally(rows, entry.now);
-    if (before.graded !== RUNS || now.graded !== RUNS) continue;
+    agents.add(entry.agent);
     const difference = Math.abs(now.right - before.right);
     if (difference === 1) chance++;
     if (difference >= 2) moved.push({ agent: entry.agent, case: entry.id, model: entry.label, key: entry.now, before: before.right, now: now.right });
   }
-  return { agents, moved, chance };
+  return { agents: [...agents], moved, chance };
 }
 
 export function report(entries: Entry[], rows: Row[], run: string, problems: string[]): string {

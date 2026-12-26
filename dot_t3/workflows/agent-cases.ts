@@ -3,7 +3,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { changes, fill, report, tally } from "../../.local/share/agent-harness/agent_cases/cases.ts";
+import { changes, complete, fill, heldNow, report, shown, tally } from "../../.local/share/agent-harness/agent_cases/cases.ts";
 import type { Answer } from "../../.local/share/agent-harness/agent_cases/cases.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { askClaude, byClaude, caseRows, gradeAndLog, makeCopy, planCases } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
@@ -12,7 +12,7 @@ import { endNoticeOnce, readThreadId, safeWorkflowRow } from "../../.local/share
 import { steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 
 const { workflow, agent } = T3;
-type Payload = { why: string; repo?: string; base?: string; head?: string; agent?: string; allModels?: boolean; pr?: number; project?: string; notifyThreadId?: string };
+type Payload = { why: string; repo?: string; base?: string; head?: string; agent?: string; allModels?: boolean; project?: string; notifyThreadId?: string };
 
 // The copies of one run. The name does not say what they are for, because the agent sees it.
 const copies = (runId: string) => path.join(os.tmpdir(), "work-" + runId.replace(/[^\w-]/g, "-"));
@@ -22,7 +22,7 @@ async function finish(p: Payload, runId: string, outcome: string, text: string, 
   const daily = p.why === "daily";
   if (daily && outcome === "done" && !alert) return;
   const { threadId, source } = readThreadId(daily ? undefined : p.notifyThreadId);
-  const about = p.pr ? p.repo + "#" + p.pr : p.base ? p.repo + " " + p.base.slice(0, 9) + " to " + p.head!.slice(0, 9) : "main";
+  const about = p.base ? p.repo + " " + p.base.slice(0, 9) + " to " + p.head!.slice(0, 9) : "main";
   await endNoticeOnce(runCommand, "agent-cases", runId, { run: runId, threadId, threadSource: source },
     { outcome, message: alert + "[agent-cases, " + about + "] " + outcome + "\n" + text });
 }
@@ -31,7 +31,7 @@ workflow("agent-cases", {
   version: 1,
   payload: Schema.Struct({
     why: Schema.String, repo: Schema.optionalKey(Schema.String), base: Schema.optionalKey(Schema.String), head: Schema.optionalKey(Schema.String),
-    agent: Schema.optionalKey(Schema.String), allModels: Schema.optionalKey(Schema.Boolean), pr: Schema.optionalKey(Schema.Number),
+    agent: Schema.optionalKey(Schema.String), allModels: Schema.optionalKey(Schema.Boolean),
     project: Schema.optionalKey(Schema.String), notifyThreadId: Schema.optionalKey(Schema.String),
   }),
   returns: Schema.Struct({ outcome: Schema.String, summary: Schema.String }),
@@ -45,7 +45,7 @@ workflow("agent-cases", {
     }
   }),
 }, Effect.fn(function* (p: Payload, run: { id: string }) {
-  const from = { run: run.id, why: p.why, ...(p.pr && { pr: p.pr }) };
+  const from = { run: run.id, why: p.why };
   // Each try of a case has its own row already.
   const log = (stage: string, outcome: string, start: number, extra = {}) => {
     if (stage !== "case" || outcome !== "ok") safeWorkflowRow({ workflow: "agent-cases", ...from, stage, outcome, duration_ms: Date.now() - start, ...extra });
@@ -89,16 +89,15 @@ workflow("agent-cases", {
   const ended = yield* attempt("finish", "finish", async () => {
     const rows = caseRows();
     const summary = report(entries, rows, run.id, problems);
-    const result = changes(entries, rows, jobs);
-    log("result", outcome, Date.now(), { problems, ...result, ...(p.base && { repair: true }) });
+    const result = changes(entries, rows);
+    log("result", outcome, Date.now(), { problems, ...result, ...(p.base ? { repair: true } : { held: heldNow(entries, rows) }) });
     let alert = "";
     if (p.why === "daily") {
       for (const move of result.moved) if (move.now < move.before) {
         alert += `Worse: ${move.agent}, ${move.case}, ${move.model}: ${move.before} → ${move.now} right out of 3.\n`;
       }
       for (const entry of entries) {
-        const score = tally(rows, entry.now);
-        if (!score.graded || score.noGrade) alert += `Incomplete: ${entry.agent}, ${entry.id}, ${entry.label}.\n`;
+        if (!complete(rows, entry.now)) alert += `Incomplete: ${entry.agent}, ${entry.id}, ${entry.label}: ${shown(tally(rows, entry.now))}. The next morning asks again.\n`;
       }
     }
     await finish(p, run.id, outcome, summary, alert);

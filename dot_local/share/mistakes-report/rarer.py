@@ -209,7 +209,7 @@ def board(items, logs, wins, now):
 
 # ---------- the agents (pure) ----------
 
-Run = namedtuple("Run", "t agent version outcome run cost")
+Run = namedtuple("Run", "t agent version outcome daily cost")
 Result = namedtuple("Result", "t run repair agents moved chance")
 OUTCOMES = ("right", "wrong", "no-answer", "no-grade")
 
@@ -233,16 +233,15 @@ def pick_run(r):
     version = str(r["version"]) if type(r["version"]) is int else pw.text(r, "version")
     if not (pw.NAME.fullmatch(pw.text(r, "agent")) and version):
         raise ValueError("a run that does not say what was run")
-    return Run(pw.when(r.get("utc") or r["ts"]), r["agent"], version, pw.one_of(pw.text(r, "outcome"), OUTCOMES), pw.text(r, "run"), pw.number(r, "cost_usd"))
+    return Run(pw.when(r.get("utc") or r["ts"]), r["agent"], version, pw.one_of(pw.text(r, "outcome"), OUTCOMES), r.get("why") == "daily", pw.number(r, "cost_usd"))
 
 
 def movements(results):
     return list({(m["agent"], m["case"], m["model"], m["key"]): m for r in results for m in r.moved}.values())
 
 
-def totals(results, runs):
-    ids = {r.run for r in results}
-    answers = [r for r in runs if r.run in ids]
+def totals(results, answers):
+    """answers: those of the daily runs, also of one that was stopped, because the next run uses them."""
     n = Counter(r.outcome for r in answers)
     return dict(agents=sum(len(r.agents) for r in results), right=n["right"], wrong=n["wrong"],
                 cost_usd=round(sum(r.cost or 0 for r in answers), 6), unpriced=sum(r.cost is None for r in answers),
@@ -262,7 +261,7 @@ def daily_text(d):
     cost = "$%.2f" % d["cost_usd"]
     if d["unpriced"]:
         cost = "at least %s (%d unpriced)" % (cost, d["unpriced"])
-    return "%d changed agent%s tested, %d right, %d wrong, %s. %s %d differed by one answer, which can be chance." % (
+    return "%d changed agent%s tested, %d right, %d wrong, %s without the grading. %s %d differed by one answer, which can be chance." % (
         d["agents"], "" if d["agents"] == 1 else "s", d["right"], d["wrong"], cost, moves_text(d["moved"]), d["chance"])
 
 
@@ -286,8 +285,9 @@ def agents(log, wins):
     daily = [r for r in results if not r.repair]
     repairs = [r for r in results if r.repair]
     figures = None
-    if daily and not gaps:
-        figures = {"week": totals([r for r in daily if r.t >= start], runs), "all": totals(daily, runs)}
+    answers = [r for r in runs if r.daily]
+    if (daily or answers) and not gaps:
+        figures = {"week": totals([r for r in daily if r.t >= start], [r for r in answers if r.t >= start]), "all": totals(daily, answers)}
     return {"table": table, "daily": figures, "gaps": gaps,
             "repairs": None if gaps else {"runs": len(repairs), "moved": movements(repairs)}}
 

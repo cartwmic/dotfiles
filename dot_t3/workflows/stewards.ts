@@ -829,11 +829,11 @@ interface PrecheckResult {
 }
 
 
-// The cases of every agent whose instructions or model changed without a run (docs/agent-cases.md). It starts them before the page is made, which takes minutes, so most answers are on it.
+// The cases of every agent whose instructions or model changed without a run (docs/agent-cases.md). It waits for the answers, at most 30 minutes, so they are on the page that is made next.
 // -> a sentence when they could not start; the page is made all the same.
 async function startAgentCases(): Promise<string> {
   const bin = process.env.STEWARD_AGENT_CASES_BIN || path.join(os.homedir(), ".local/bin/agent-cases");
-  const r = await runCommandResult(bin, ["run", "--all-models", "--daily"], { timeout: 5 * 60_000, cwd: path.join(os.homedir(), ".local/share/chezmoi"), env: { ...process.env, PATH: checkPath() } });
+  const r = await runCommandResult(bin, ["run", "--all-models", "--daily"], { timeout: 40 * 60_000, cwd: path.join(os.homedir(), ".local/share/chezmoi"), env: { ...process.env, PATH: checkPath() } });
   return r.code === 0 ? "" : `Some agents' cases were not tried: ${lastLineOf(r.stderr) || `agent-cases exited ${r.code}`}`;
 }
 

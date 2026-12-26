@@ -6,7 +6,7 @@ const { parseArgs } = require("node:util");
 const { randomUUID } = require("node:crypto");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { compareBuilding, planLines, takeBuilding } = require(root + "/agent_cases/cases.ts");
-const { caseRows, planCases, startCases, switchCases } = require(root + "/workflow_clients/agent-cases.ts");
+const { caseRows, planCases, resultOf, startCases, switchCases } = require(root + "/workflow_clients/agent-cases.ts");
 const { appendWorkflowRow, safeWorkflowRow } = require(root + "/workflow_clients/ask-owner.ts");
 
 const USAGE = `agent-cases run [--agent NAME] [--all-models] [--dry-run]
@@ -14,7 +14,7 @@ const USAGE = `agent-cases run [--agent NAME] [--all-models] [--dry-run]
 agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH] [the options above]
     only the agents whose prompts differ between the two commits, the old and the new version
 agent-cases run --all-models --daily
-    check main and tell the Coordinator only about losses or incomplete tests
+    once a day: compare main with the last morning, wait for the answers, and tell the Coordinator only about losses or incomplete tests
 agent-cases compare SET-UP SET-UP
     two imported building set-ups (agent:version:model:effort) on the jobs both were given; with missing or unknown names, prints the building set-ups that have results and stops
 agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME
@@ -62,15 +62,17 @@ async function main() {
   const request = { ...(compare && { repo, base, head }), ...(checkout && { checkout: path.resolve(checkout) }), ...(agent && { agent }), ...(values["all-models"] && { allModels: true }) };
   const thread = (process.env.T3CODE_THREAD_ID || "").trim();
   const { plan, run } = values["dry-run"] ? { plan: await planCases(request), run: "" }
-    : await startCases({ ...request, key: randomUUID(), why: values.daily ? "daily" : "command", ...(!values.daily && thread && { notifyThreadId: thread }) });
+    : await startCases({ ...request, key: values.daily ? "daily-" + new Date().toISOString().slice(0, 10) : randomUUID(), why: values.daily ? "daily" : "command", ...(!values.daily && thread && { notifyThreadId: thread }) });
   for (const line of planLines(plan.entries, plan.jobs, caseRows())) console.log(line);
   for (const problem of plan.problems) console.error("Not tried: " + problem);
   if (plan.problems.length) process.exitCode = 1;
-  const nothing = compare ? !plan.entries.length : !plan.jobs.length;
+  const nothing = compare || values.daily ? !plan.entries.length : !plan.jobs.length;
   if (run) console.log((values.daily ? "Started. " : "Started. The result comes as one message. ") + "Read t3 workflow show " + run);
   else if (nothing && !plan.problems.length) console.log(compare ? "No prompt differs between the two commits. Nothing was started." : "Every case has its three answers. Nothing was started.");
   else if (nothing) console.log("No case was tried. Nothing was started.");
-  return { outcome: run ? "started" : nothing ? (plan.problems.length ? "failed" : "nothing") : "dry-run", ...(run && { started: run }), ...request, runs: plan.jobs.reduce((sum, job) => sum + job.runs, 0), problems: plan.problems };
+  // The page is made next and shows these results. The longest of seven runs took 15 minutes; a longer one is on the page of the next day.
+  for (const end = Date.now() + 30 * 60_000; values.daily && run && !resultOf(run) && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 5_000));
+  return { outcome: run ? "started" : nothing ? (plan.problems.length ? "failed" : "nothing") : "dry-run", ...(run && { started: run }), ...request, ...(values.daily && { daily: true }), runs: plan.jobs.reduce((sum, job) => sum + job.runs, 0), problems: plan.problems };
 }
 
 const start = Date.now();

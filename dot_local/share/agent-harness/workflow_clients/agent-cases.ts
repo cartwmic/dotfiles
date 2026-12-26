@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fill, gradeOf, keyOf, label, missing, parseList, readClaude, seatModel } from "../agent_cases/cases.ts";
-import type { Answer, Entry, List, Model, Row } from "../agent_cases/cases.ts";
+import type { Answer, Entry, Held, List, Model, Row } from "../agent_cases/cases.ts";
 import { agentCheckBin, runCommand } from "../agent_check/intent-check.ts";
 import { effortOptionOf, harnessOfInstance, loadSeatModels } from "../seats/load-seat-models.ts";
 import { appendWorkflowRow, workflowLogPath } from "./ask-owner.ts";
@@ -62,11 +62,13 @@ async function mainOf(repo: string): Promise<string> {
 }
 
 // The rows of all runs, oldest first. The kept results are these rows.
-export function caseRows(): Row[] {
+export function caseRows(): Row[] { return logged(row => row.action === "case"); }
+export function resultOf(run: string): any { return logged(row => row.stage === "result" && row.run === run)[0]; }
+function logged(wanted: (row: any) => boolean): any[] {
   let log = "";
   try { log = fs.readFileSync(workflowLogPath(), "utf8"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   return log.split("\n").filter(line => line.includes('"agent-cases"')).flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } })
-    .filter(row => row.workflow === "agent-cases" && row.action === "case");
+    .filter(row => row.workflow === "agent-cases" && wanted(row));
 }
 
 // The prompt of every case, as the instructions were at this commit.
@@ -108,7 +110,10 @@ async function planCases(request: CasesRequest): Promise<Plan> {
   });
   if (request.agent && !lists.some(list => list.agent === request.agent)) plan.problems.push("There is no list for " + request.agent);
   const wanted = lists.filter(list => (!request.agent || list.agent === request.agent) && (!request.repo || list.repo.toLowerCase() === request.repo.toLowerCase()));
-  const rows = wanted.length ? caseRows() : [], seats = wanted.length ? loadSeatModels() : null;
+  const rows = wanted.length ? caseRows() : [];
+  // What main had on each earlier morning, newest first. A commit cannot say it: a squash has another one than the branch that was tried, and main can go back to an old text.
+  const mornings: Held[] = wanted.length ? logged(row => row.stage === "result" && row.why === "daily" && Array.isArray(row.held)).reverse().flatMap(row => row.held) : [];
+  const seats = wanted.length ? loadSeatModels() : null;
   for (const list of wanted) await guarded(list.agent, async () => {
     // `allModels` get the same text, so a change of that text concerns them all.
     const models = [list.model, ...(request.allModels || request.base ? list.allModels ?? [] : [])].map(name => {
@@ -123,31 +128,24 @@ async function planCases(request: CasesRequest): Promise<Plan> {
     const made: string[][] = [];
     for (const sha of versions) made.push(await prompts(list, dir, sha));
     if (request.base && JSON.stringify(made[0]) === JSON.stringify(made[1])) return;
-    // What main had before: the newest result of this case from a commit that is part of main, first on the same model.
-    const earlier = async (id: string, key: string, model: string) => {
-      const others = rows.filter(row => row.agent === list.agent && row.case === id && row.key !== key).reverse();
-      for (const row of [...others.filter(row => row.model === model), ...others.filter(row => row.model !== model)]) {
-        const { code } = await runCommand("git", ["-C", dir, "merge-base", "--is-ancestor", row.version, versions[0]], { timeout: MINUTE });
-        if (code === 0) return { old: row.key, oldLabel: label(row.model, row.effort) };
-      }
-      return { old: "", oldLabel: "" };
+    // First on the same model.
+    const earlier = (id: string, label: string) => {
+      const mine = mornings.filter(held => held.agent === list.agent && held.case === id), held = mine.find(held => held.label === label) ?? mine[0];
+      return { old: held?.key ?? "", oldLabel: held?.label ?? "" };
     };
     for (const { model, effort, label } of models) {
       const group: Entry[] = [];
-      let ranAny = false;
       for (const [i, item] of list.cases.entries()) {
         const keys = made.map(all => keyOf(all[i], model.model, effort, item)), now = keys.at(-1)!;
-        const before = request.base ? { old: keys[0], oldLabel: label } : await earlier(item.id, now, model.model);
-        let runs = 0;
+        const before = request.base ? { old: keys[0], oldLabel: label } : earlier(item.id, label);
         for (const [v, key] of keys.entries()) if (missing(rows, key) && !plan.jobs.some(job => job.key === key)) {
-          runs += missing(rows, key);
           plan.jobs.push({ key, runs: missing(rows, key), agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
             tools: list.tools, repo: list.repo, version: versions[v], prompt: made[v][i], model, effort, label, ...(request.base && v === 0 && { old: true }) });
         }
-        ranAny ||= runs > 0;
-        group.push({ agent: list.agent, id: item.id, control: item.control, label, now, ...before });
+        // Without two commits, only what differs from the last morning is compared, so nothing is told or counted twice.
+        if (request.base || before.old !== now) group.push({ agent: list.agent, id: item.id, control: item.control, label, now, ...before });
       }
-      if (request.base || ranAny) plan.entries.push(...group);
+      plan.entries.push(...group);
     }
   });
   return plan;
@@ -163,15 +161,17 @@ function switchCases(on: boolean): void {
 
 // Start the workflow when there is something to compare or to run. The same key starts one run, however often it is asked for.
 // The commits are in the clone after the plan, so the run does not need the checkout they came from.
-async function startCases({ checkout, key, project, ...rest }: CasesRequest & { key: string; why: string; project?: string; pr?: number; notifyThreadId?: string }): Promise<{ plan: Plan; run: string }> {
+async function startCases({ checkout, key, ...rest }: CasesRequest & { key: string; why: string; notifyThreadId?: string }): Promise<{ plan: Plan; run: string }> {
   if (isOff()) throw Error("The cases are switched off. `agent-cases on` switches them on");
   let plan: Plan;
   try { plan = await planCases({ ...rest, checkout }); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") throw error;
     return { plan: { entries: [], jobs: [], problems: [(error as Error).message] }, run: "" };
   }
-  if (!(rest.base ? plan.entries : plan.jobs).length) return { plan, run: "" };
-  if (!project && plan.jobs.some(job => job.tools === "read" && !byClaude(job))) {
+  // A morning also compares a text whose answers are there already: a repair tried by hand that landed, or an old text that came back.
+  if (!(rest.base || rest.why === "daily" ? plan.entries : plan.jobs).length) return { plan, run: "" };
+  let project = "";
+  if (plan.jobs.some(job => job.tools === "read" && !byClaude(job))) {
     project = JSON.parse(await output("python3", ["-IB", path.join(os.homedir(), ".local/share/agent-harness/workflow_clients/land-evidence.py"), "project", checkout ?? process.cwd()])
       .catch(() => { throw Error("A case with tools read on a model that is not Claude needs a T3 project. Run this from the checkout of one"); }));
   }
@@ -204,7 +204,7 @@ async function askClaude({ prompt, model, effort }: Pick<Job, "prompt" | "model"
 }
 
 // Grade one answer and log the run. An empty answer is no answer.
-async function gradeAndLog(job: Job, from: { run: string; why: string; pr?: number }, start: number, { answer, cost, steps }: Answer): Promise<void> {
+async function gradeAndLog(job: Job, from: { run: string; why: string }, start: number, { answer, cost, steps }: Answer): Promise<void> {
   const seconds = Math.round((Date.now() - start) / 1000);
   const outcome = !answer.trim() ? "no-answer" : await inFolder(async folder => {
     const [claim, evidence] = ["claim", "evidence"].map(name => path.join(folder, name));

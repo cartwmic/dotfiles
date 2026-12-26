@@ -13,9 +13,9 @@ agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH]
 
 A manual run sends one message to the thread that started it, with the old and new scores, the number of runs and the cost. A review starts no cases. When repairing a mistake, use the two commits above to check the repair by hand. Nothing blocks a merge.
 
-Every morning the job that makes the page of repeated failures starts `agent-cases run --all-models --daily` before it builds the page. Only the latest text on main and the current models need answers. Three changes in one day give one comparison. An unfinished run fills in missing answers next time. The page includes results as soon as they are logged.
+Every morning the job that makes the page of repeated failures starts `agent-cases run --all-models --daily` before it builds the page. It compares main with what main had on the last morning, so three changes in one day give one comparison, and the first morning has nothing to compare with. A text whose three answers are there already is compared and not asked again: a repair tried by hand that landed, or an old text that came back. An unfinished run fills in missing answers the next morning. The page waits for the results, at most 30 minutes.
 
-The Coordinator hears about a daily run only when a case loses at least two right answers out of three, a run fails or is incomplete, or a case has no answer or cannot be graded.
+The Coordinator hears about a daily run only when a case loses at least two right answers out of three, a run fails or is incomplete, or a case has fewer than three graded answers.
 
 ## Give an agent a list, in one sitting
 
@@ -54,13 +54,13 @@ A `render` script is code of the commit it runs in, also of a pull request that 
 
 - **"2 of 3 right"**: three runs, graded one by one. **"1 of 2 right, 1 no answer"**: one run failed, ran out of time or said nothing. That is not wrong, and it does not make the agent look worse. **"no grade"**: the agent answered, and the check could not run.
 - **Kept results.** A case has a result for each full prompt, model with its effort, `right` and `at`. With three graded runs it is not run again. A run without an answer or a grade is made up for next time.
-- **"before"** without `--base` is the newest other result of the case from a commit that is part of main.
+- **"before"** without `--base` is what main had on the last morning with three graded answers, first on the same model.
 - **"Warning: ... misses a known fault more often than before"**: a non-control case got worse than before, with both scores named. It blocks nothing; check the change before landing.
 - **"Worse: ... is a control case"**: the agent now does something where nothing was needed. Read this one first.
 - **Failed planning.** If a list cannot be planned, the run ends `incomplete` (or `failed` when no case was tried), never `done`.
 - With three runs, one more or one fewer right answer can be chance. Read the answers.
 
-The `result` row records the agents with a full set of three answers to collect, each case and model that moved by at least two right answers with both sets fully graded, and the number that moved by one. The page joins daily results to answers by run. Manual comparisons carry `repair: true` and appear separately.
+The `result` row records the agents that were compared, each case and model that moved by at least two right answers with both sets fully graded, the number that moved by one, and in `held` what main has now (the key of each case and model). The next morning compares with `held`. The dollars on the page are those of the answers; the grading has no known price. Manual comparisons carry `repair: true` and appear separately.
 
 Every attempt is a row in `~/.local/state/agent-ops/workflows.jsonl` (`workflow` `agent-cases`, `action` `case`), with the start of its answer. The kept results are these rows. Each use of the command is a row with `action` `command`. How many runs had no answer:
 
