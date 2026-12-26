@@ -692,6 +692,7 @@ def arg_parser():
     ap.add_argument("--shards", nargs=2, action="append", default=[], metavar=("N", "DIR"))
     ap.add_argument("--hold", action="append", default=[], metavar="ID")
     ap.add_argument("--hold-file", metavar="FILE")
+    ap.add_argument("--finish-home", metavar="FILE", help="finish a full home run from its pool results")
     ap.add_argument("--change-path", action="append", metavar="DIR", help="run every test in tests/t3-workflows alone")
     ap.add_argument("suites", nargs="*", metavar="SUITE[:PATTERN]")
     return ap
@@ -748,8 +749,6 @@ def home_check(path):
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--finish-home":
-        return home_check(sys.argv[2])
     # Taken before any child starts, so no child (or nested ci-par run) inherits a shard name. Unsharded runs set none, so they pop nothing.
     pool_shard = os.environ.pop("CI_POOL_SHARD", "")
     if any(a.startswith("--change-shard") for a in sys.argv[1:]):   # the two-pod change check: exactly one of two argument lists, and no shard environment
@@ -760,6 +759,10 @@ def main():
         return run_change_shard(int(argv[1][0]))
     ap = arg_parser()
     args = ap.parse_intermixed_args()   # test-changed puts suites after a flag too
+    if args.finish_home is not None:
+        if sys.argv[1:] != ["--finish-home", args.finish_home] or pool_shard:
+            ap.error("--finish-home takes only the full pool result file")
+        return home_check(args.finish_home)
     if len(args.shards) > 1:
         ap.error(f"--shards takes one folder, not {len(args.shards)}: {' '.join(d for _, d in args.shards)}")
     flagged = flagged_suites(args)
@@ -1181,7 +1184,7 @@ def _run_pool(args, change):
         with open(home_fallback, "x") as pending:
             for tid in sorted(home_seen):
                 print("guest" if tid in session_skips else "pass", tid, file=pending)
-    elif session_skips:
+    elif not failed and session_skips:
         print("Home fallback not complete: no guest result destination.")
         return 1
     sys.stdout.flush()
