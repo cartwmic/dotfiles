@@ -382,7 +382,7 @@ class CheckIn(FleetCase):
         self.view()
         self.assertEqual(sorted(self.calls("gh")), [
             "search prs --owner @me --limit 1000 --merged --merged-at >=2026-12-07T20:00:00Z --json number,title,repository,body,closedAt",
-            "search prs --owner @me --limit 1000 --state open --archived=false --json number,title,repository,body,isDraft,updatedAt"])
+            "search prs --owner @me --limit 1000 --state open --archived=false --json number,title,repository,body,isDraft"])
 
     def test_every_source_that_fails_is_said_and_the_others_still_show(self):
         self.busy_day()
@@ -497,40 +497,56 @@ class CatchUp(FleetCase):
         self.add_thread("mcp:done", "Survey", "The pond leaked.\n\nReport sent.\nSettling this thread.", settled_at=hours_ago(1))
         self.oi["json"]["stdout"] = json.dumps([gate_entry("agent", "ask", "Which hose?", mover="agent", asked=hours_ago(8))])
         self.add_thread("mcp:garden", "Garden", "Digging.\nPlanting next.", run_status="running")
-        self.add_thread("mcp:pond", "Pond", "Idle: waiting for rain")
-        self.add_thread("mcp:shed", "Shed", "Paused.")
+        self.add_thread("mcp:pond", "Pond", "Correction: two leaks.\nIdle: waiting for rain")
+        self.add_thread("mcp:shed", "Shed", "Walls finished.\nPaused.")
         self.state_md.write_text("## Unsent FYIs\n- New hose.\n## Held threads (today)\n- `mcp:shed` until spring\n## Other\nPrivate notes.")
-        self.gh["opened"]["stdout"] = json.dumps([open_pr(1, "Repair roof"), open_pr(2, "Paint fence", draft=False)])
+        self.gh["opened"]["stdout"] = json.dumps([dict(open_pr(1), body="New for you: Repair roof"), open_pr(2, "Paint fence", draft=False)])
         self.gh["merged"]["stdout"] = json.dumps([merged_pr(3, "Replace gate")])
         text = self.material()
         for words in ("The pond leaked.", "sprinkler paused no water", "Which hose?", "review someone/garden #1 waiting agent proof",
                       "land someone/garden #2 #3 running tests", "Garden", "Planting next.", "waiting for rain", "Shed", "until spring", "Repair roof", "Paint fence", "Replace gate", "New hose."):
             self.assertIn(words, text)
         self.assertNotIn("Private notes.", text)
-        self.assertNotIn("Digging.", text)
+        self.assertIn("Digging. Planting next.", text)
+        self.assertIn("Correction: two leaks. Idle: waiting for rain", text)
+        self.assertIn("Walls finished. Paused.", text)
 
     def test_broken_runs_show_their_state_even_with_an_older_wait_reason(self):
         self.say("19:59", "status?", "owner")
-        self.add_thread("a", "Roof", "Idle: until morning", run_status="failed")
-        self.add_thread("b", "Fence", "Still painting.", run_status="interrupted")
+        self.add_thread("a", "Roof", "Tiles missing.\nIdle: until morning", run_status="failed")
+        self.add_thread("b", "Fence", "One coat finished.\nStill painting.", run_status="interrupted")
         text = self.view(HOME=self.home())
-        self.assertIn("failed", text)
-        self.assertIn("interrupted", text)
+        self.assertIn("failed Tiles missing. Idle: until morning", text)
+        self.assertIn("interrupted One coat finished. Still painting.", text)
 
-    def test_status_starts_at_the_previous_answered_check_in(self):
+    def test_crashes_survive_a_parent_still_working_and_a_lead_closing(self):
+        self.add_thread("lead", "Garden", "Still digging.", run_status="running")
+        self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+            "thread_id": "lead", "status": "failed", "updated_at": hours_ago(2), "payload_json": json.dumps({"title": "Drain helper"})}),))
+        self.add_thread("child", "Hose helper", "Checking tap.", parent="lead", run_status="failed")
+        self.add_thread("closed", "Pond", "Surveying.", run_status="interrupted", settled_at=hours_ago(1))
+        self.add_run("broken", "review", "Roof", status="failed", ended_at=hours_ago(1), detail="out of space")
+        text = self.material()
+        self.assertIn("Hose helper", text)
+        self.assertIn("failed Checking tap.", text)
+        self.assertIn("interrupted", text)
+        self.assertIn("review Roof: failed out of space", text)
+        self.assertIn("Garden / Drain helper: failed", text)
+
+    def test_a_partial_reply_does_not_hide_other_results(self):
         self.say("07:00", "catch me up", "owner")
         self.say("07:01", "The pond is full.")
         self.say("18:00", "so whats currently in flight?", "owner")
         self.view(HOME=self.home(), FLEET_VIEW_NOW=hours_ago(2))
         self.say("18:01", "The fence is painted.")
-        self.say("19:59", "what’s moving?", "owner")
+        self.say("19:59", "catch me up", "owner")
         self.gh["merged"]["stdout"] = json.dumps([merged_pr(1, "Paint fence", hours=3), merged_pr(2, "Fix roof", hours=1)])
         self.add_thread("a", "Old survey", "Old result.", settled_at=hours_ago(3))
         text = self.view(HOME=self.home())
         self.assertIn("Fix roof", text)
         self.assertIn("The fence is painted.", text)
-        for old in ("Paint fence", "Old result.", "The pond is full."):
-            self.assertNotIn(old, text)
+        self.assertIn("Old result.", text)
+        self.assertIn("Paint fence", text)
 
     def test_every_check_in_renews_the_numbered_list_and_keeps_six_hours_of_chat(self):
         self.say("15:00", "Is the well safe?", "owner")

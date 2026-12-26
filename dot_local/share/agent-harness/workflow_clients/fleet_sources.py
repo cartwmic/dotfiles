@@ -488,7 +488,9 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
         ).fetchall()
         unreadable = set(_unreadable_thread_ids(con))
 
-        def leads(rows, is_open):
+        helpers = []
+
+        def leads(rows):
             found = []
             for tid, title, updated_at, raw, root in rows:
                 try:
@@ -497,14 +499,36 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                     unreadable.add(tid)
                     continue
                 if is_lead_thread(tid, payload, coordinator_id=coordinator_id, steward_ids=steward_ids):
-                    status = _latest_run_status(con, tid) if is_open else "completed"
+                    status = _latest_run_status(con, tid)
                     found.append(_thread_dict(tid, title, updated_at, payload, root, status, env_id))
+                elif isinstance(payload, dict) and isinstance(lineage := payload.get("lineage"), dict) and lineage.get("parentThreadId"):
+                    helpers.append((lineage.get("rootThreadId") or lineage["parentThreadId"], tid, title))
             return found
 
-        threads = leads(unsettled_rows, True)
+        threads = leads(unsettled_rows)
         # SQLite's dates stop at milliseconds: filter again on the exact time.
-        closed_leads = [t for t in leads(settled_rows, False)
+        closed_leads = [t for t in leads(settled_rows)
                         if (dt := parse_time(t["settledAt"])) is not None and in_window(dt, closed_since, until)]
+
+        parents = {t["threadId"]: t["title"] for t in threads + closed_leads}
+        failures = []
+        recorded = set()
+        for parent, child, status, updated, raw in con.execute(
+            """SELECT thread_id, child_thread_id, status, updated_at, payload_json
+               FROM orchestration_v2_projection_subagents WHERE status IN ('failed', 'interrupted')"""
+        ):
+            if parent in parents:
+                title = json_object(raw).get("title") or "helper"
+                failures.append("%s / %s: %s at %s" % (parents[parent], title, status, updated))
+                recorded.add(child)
+        for parent, tid, title in helpers:
+            if tid not in recorded and parent in parents and (status := _latest_run_status(con, tid)) in ("failed", "interrupted", "cancelled"):
+                failures.append("%s / %s: %s %s" % (parents[parent], title or tid, status, _last_message_text(con, tid)))
+        for workflow, title, detail, ended in con.execute(
+            "SELECT workflow, title, detail, ended_at FROM workflow_runs WHERE status = 'failed'"
+        ):
+            if not ended or ((at := parse_time(ended)) and in_window(at, closed_since, until)):
+                failures.append("%s: failed %s" % (title or workflow, detail or ""))
 
         active_runs = [
             {"runId": rid, "workflow": wf, "title": title or rid, "status": status, "detail": detail, "startedAt": started_at,
@@ -543,6 +567,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             "unreadable_thread_ids": unreadable_ids,
             "closed_leads": closed_leads,
             "active_runs": active_runs,
+            "failures": failures,
             "decisions_ended": decisions_ended,
             "last_messages": last_messages,
             "elapsed_ms": (time.monotonic() - t0) * 1000.0,
@@ -598,7 +623,7 @@ def _previous_catch_up(con, thread_id, before_at, prefix):
     return None
 
 
-def read_talk(db_path, thread_id, now, *, previous=None, connect=connect_ro):
+def read_talk(db_path, thread_id, now, *, connect=connect_ro):
     """What was said in a chat since the earlier of six hours ago or the previous catch-up (or the owner's previous burst when there was no earlier catch-up).
 
     {since: the start time, None when there was no earlier owner message, said: [{at, owner, text}], oldest first}. `said` starts at `since` and
@@ -606,7 +631,7 @@ def read_talk(db_path, thread_id, now, *, previous=None, connect=connect_ro):
     index on thread and time, and only as far back as needed.
     """
     prefix = owner_message_prefix()
-    floor, reported = now - CATCH_UP_STRETCH, None
+    floor = now - CATCH_UP_STRETCH
     con = connect(db_path)
     try:
         said, owners, answered, moment = [], [], False, 0
@@ -626,8 +651,6 @@ def read_talk(db_path, thread_id, now, *, previous=None, connect=connect_ro):
             owner = _is_owner(message_id, role, payload, prefix)
             if not owner and role != "assistant":
                 continue
-            if previous and owners and role == "assistant" and previous <= at < owners[0][0]:
-                target, has_prev_cu, reported = min(floor, previous), True, previous
             message = {"at": at, "owner": owner, "text": _message_text(payload)}
             if target is not None:
                 if not has_prev_cu and prev_owner is not None and prev_owner - at <= SAME_MOMENT:
@@ -662,7 +685,7 @@ def read_talk(db_path, thread_id, now, *, previous=None, connect=connect_ro):
             since = target
     finally:
         con.close()
-    return {"since": since, "reported": reported, "said": [m for m in reversed(said) if m["text"] and (since is None or m["at"] >= since)]}
+    return {"since": since, "said": [m for m in reversed(said) if m["text"] and (since is None or m["at"] >= since)]}
 
 
 def read_actions(actions_path, cutoff=None, *, until=None):

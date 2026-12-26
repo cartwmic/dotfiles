@@ -2,8 +2,8 @@
 """fleet-view gathers one check-in for Main and the Coordinator.
 
 The default prints numbered decisions, live work, finishes, waits, notes and recent chat.
-Keep at least six hours of chat for unanswered questions. Use the previous answered
-check-in as the start for new results. Without chat, report the last day.
+Keep at least six hours of chat for unanswered questions. Keep results alongside chat
+so Main can see which ones were actually reported. Without chat, report the last day.
 --item N reads the numbered decision saved for this thread and its reply command.
 --gate-measures and --allowances report on gates and usage separately.
 
@@ -354,7 +354,7 @@ def pr_link(pr):
 
 
 def pr_item(pr):
-    return "%s (%s)" % (flat(pr["title"]), pr_link(pr))
+    return "%s (%s)" % (flat(pr_field(pr.get("body"), "New for you") or pr["title"]), pr_link(pr))
 
 
 def sort_threads(db):
@@ -362,12 +362,11 @@ def sort_threads(db):
     for thread in db["threads"] + db["closed_leads"]:
         item = link(thread["title"], thread["link"])
         message = db["last_messages"].get(thread["threadId"], "").strip()
-        key, detail = "working", message.rpartition("\n")[2]
+        key, detail = "working", flat(message)
         if thread.get("settledAt"):
-            key, detail = "closed", clock(fs.parse_time(thread["settledAt"])) + " " + flat(message)
+            key, detail = "closed", clock(fs.parse_time(thread["settledAt"])) + " " + detail
         elif fs.is_idle_thread(thread):
-            reasons = re.findall(r"^Idle:[ \t]*(.+)$", message, re.M)
-            key, detail = ("held", reasons[-1]) if reasons else ("idle", detail)
+            key = "held" if re.search(r"^Idle:[ \t]*\S", message, re.M) else "idle"
         if thread["status"] in ("failed", "interrupted", "cancelled"):
             key, detail = "idle", flat(thread["status"] + " " + detail)
         out[key].append(item + (": " + detail if detail else ""))
@@ -407,6 +406,7 @@ def gather_view(data, now):
     groups = {
         "Working": threads["working"],
         "Active jobs": [run_name(run) for run in jobs],
+        "Helper and job failures": [flat(f) for f in db.get("failures", [])],
         "Closed threads": threads["closed"],
         "Waiting on purpose": threads["held"],
         "Idle or interrupted": threads["idle"],
@@ -481,8 +481,6 @@ def check_in_lines(needs, needs_count, talk, merged, now):
     out += ["", "# Said in this chat since then"]
     for message in talk["said"]:
         out += ["", "%s, %s:" % ("The owner" if message["owner"] else "You", clock(message["at"]))] + [("> " + line).rstrip() for line in message["text"].splitlines()]
-    if talk.get("reported"):
-        out += ["", "Last check-in: " + clock(talk["reported"]) + ". Use earlier chat for context and outstanding questions."]
     return out + ["", "# Merged since then (merged does not mean installed)"] + merged
 
 
@@ -573,7 +571,7 @@ def gather(now, merged_since=None):
     with ThreadPoolExecutor(max_workers=4) as pool:
         entries = pool.submit(read_entries)
         merged = pool.submit(prs, "merged", "--merged", "--merged-at", ">=" + since, "--json", "number,title,repository,body,closedAt")
-        opened = pool.submit(prs, "opened", "--state", "open", "--archived=false", "--json", "number,title,repository,body,isDraft,updatedAt")
+        opened = pool.submit(prs, "opened", "--state", "open", "--archived=false", "--json", "number,title,repository,body,isDraft")
         db = pool.submit(read_t3, now, errors, merged_since)
     read = entries.result()
     if read["entries"] is None:
@@ -862,12 +860,11 @@ def check_in(now, row):
     thread = row["thread"]
     talk, talk_error = {"since": None, "said": []}, None
     if thread not in ("cli", fs.coordinator_thread_id(state_dir())[0]):
-        last, talk_error = last_log_entry(log_path(), ("check-in", "status", "catch-up"), thread)
         try:
-            talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now, previous=fs.parse_time(last.get("utc")))
+            talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now)
         except Exception as error:
             talk_error = "statev2.sqlite: %s" % one_line(error, 200)
-    since = talk.get("reported") or talk["since"] or last_day(now)[0]
+    since = talk["since"] or last_day(now)[0]
     data = gather(now, since)
     errors = data["errors"]
     if talk_error:
@@ -910,17 +907,16 @@ def item(now, row, n):
     return 0
 
 
-def last_log_entry(path, actions, thread=None):
+def last_allowances(path):
     last = {}
     try:
         with path.open(encoding="utf-8") as handle:
             for line in handle:
-                if not any(action in line for action in actions):
+                if "allowances" not in line:
                     continue
                 entry = fs.json_object(line)
-                if entry.get("action") in actions and not entry.get("test"):
-                    if thread is None or (entry.get("thread") == thread and entry.get("outcome") == "ok"):
-                        last = entry
+                if entry.get("action") == "allowances" and not entry.get("test"):
+                    last = entry
     except FileNotFoundError:
         pass
     except (OSError, UnicodeError) as error:
@@ -983,7 +979,7 @@ def allowances_lines(entry, now):
 
 
 def allowances_view(now, row):
-    entry, error = last_log_entry(state_dir() / "workflows.jsonl", ("allowances",))
+    entry, error = last_allowances(state_dir() / "workflows.jsonl")
     if error:
         raise Failure(error)
     if not entry:

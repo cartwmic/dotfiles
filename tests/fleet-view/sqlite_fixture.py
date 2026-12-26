@@ -40,6 +40,10 @@ def _empty_db():
                    CAST(data->>'$.ordinal' AS INTEGER) ordinal,
                    data->>'$.status' status
             FROM fixture_rows WHERE kind = 'run';
+        CREATE VIEW orchestration_v2_projection_subagents AS
+            SELECT data->>'$.thread_id' thread_id, data->>'$.child_thread_id' child_thread_id,
+                   data->>'$.status' status, data->>'$.updated_at' updated_at, data->>'$.payload_json' payload_json
+            FROM fixture_rows WHERE kind = 'helper';
         CREATE VIEW orchestration_v2_projection_messages AS
             SELECT data->>'$.message_id' message_id,
                    data->>'$.thread_id' thread_id,
