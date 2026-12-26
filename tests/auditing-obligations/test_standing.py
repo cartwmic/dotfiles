@@ -330,6 +330,15 @@ class T(unittest.TestCase):
         w.msg(iso(N0 + datetime.timedelta(hours=5, minutes=30)))
         self.assertEqual([r["reason"] for r in w.cycle(6 / 24, chat=False)[2]], ["changed"], "a run for his message judges it too")
 
+    def test_two_silent_days_get_one_look_each_also_when_the_last_run_ended_after_midnight(self):
+        w, late = self.w, -6 / 1440   # 23:54, as on 24 December; it ended at 00:05
+        w.cycle(late, new=[("in work", None)], verdicts={"in work": "GATED"}, now=w.day(late + 15 / 1440))
+        for day in (0, 1):
+            first = late + day + 1 / 24
+            w.cycle(first, verdicts={"in work": "GATED"}, chat=False)
+            for hour in (1, 22):
+                self.assertFalse(w.inputs(first + hour / 24)["wake"], "one look a day")
+
     def test_open_to_gated_clears_pending_and_sends_nothing_more(self):
         w = self.w
         w.cycle(0, new=[("x", None)], ack=False)

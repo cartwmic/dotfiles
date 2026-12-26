@@ -242,7 +242,7 @@ def cmd_inputs(a, stats):
         due = [r["id"] for r in rows if is_due(r, today)]
         unacked = [r["id"] for r in rows if r["state"] in ("open", "tracked") and r["pending"] and r["pending"] != run_id]
         tracked = [r["id"] for r in rows if r["state"] == "tracked"]
-        look = tracked and (not header.get("settled_at") or day_of(parse(header["settled_at"])) < today)   # once a day also without a message of the owner: work that has stopped makes none
+        look = tracked and day_of(parse(start)) < today   # once a day also without a message of the owner: work that has stopped makes none. `start` is when the last run looked, not when it ended, which can be after midnight
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), run_id=run_id)
         if not (threads or due or unacked or look):
             print(json.dumps({"wake": False, "text": f"the owner wrote nothing in [{start}, {end}), nothing due, nothing unacked, and the {len(tracked)} tracked were looked at today"}))
