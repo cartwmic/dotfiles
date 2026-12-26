@@ -232,6 +232,9 @@ def extract_turn_creations(events: Sequence[TurnToolEvent]) -> Tuple[TurnCreatio
             hit = _find_creation_command(ev.command)
             if hit is not None:
                 cmd_name, start_pos, end_pos = hit
+                if cmd_name.lower().startswith(("decision-open", "change")):
+                    out.append(TurnCreation("card-candidate", ev.output))
+                    continue
                 out.append(TurnCreation("command", _with_output(f"Ran {cmd_name}: {_command_excerpt(ev.command, start_pos, end_pos)}", ev.output)))
         elif ev.kind == "file_change":
             if ev.in_repo and ev.path and not is_note_path(ev.path):
