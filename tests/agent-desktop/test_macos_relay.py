@@ -51,7 +51,7 @@ case ${1:-} in
   bytes) printf 'out-no-newline'; printf 'err\\n\\n' >&2; exit 7 ;;
   pwd) pwd -P ;;
   env) printf '%s|%s|%s' "${AGENT_DESKTOP_IN_RELAY:-}" "${AGENT_DESKTOP_RUN_ID:-}" "${SSH_CONNECTION:-}" ;;
-  echo-after) sleep "$2"; printf '%s' "$3" ;;
+  echo-caller) printf '%s' "$2" ;;
   kill-helper)  # kill the helper this runs in, then hold until the test lets go (it never finishes by itself within the test)
     kill -9 "$(cat "$XDG_STATE_HOME/agent-desktop/relay/pid")"
     n=0
@@ -194,12 +194,14 @@ class RelayTest(Base):
         line = [l for l in (self.state / "agent-desktop.log").read_text().splitlines() if "relay call" in l][-1]
         self.assertIn("run=%s " % run_id, line)
 
-    @pruned
     def test_callers_at_the_same_time_each_get_their_own_output(self):
         results = {}
 
+        ready = threading.Barrier(8, timeout=30)
+
         def go(i):
-            results[i] = self.call("echo-after", "0.%d" % (9 - i), "caller-%d" % i)
+            ready.wait()
+            results[i] = self.call("echo-caller", "caller-%d" % i)
 
         threads = [threading.Thread(target=go, args=(i,)) for i in range(8)]
         [t.start() for t in threads]

@@ -16,6 +16,11 @@
 .local/share/workstream-rank/__pycache__/**
 .local/share/agent-alert/tests/**
 .local/share/passage-review/test_passage_review.py
+.pi/agent/extensions/hindsight/index.test.ts
+.pi/agent/extensions/learnings-monitor/capture.test.mjs
+.pi/agent/extensions/learnings-monitor/memory.test.mjs
+.pi/agent/extensions/learnings-monitor/runtime.test.mjs
+.pi/agent/extensions/learnings-monitor/worker.test.mjs
 .pi/agent/extensions/bash-default-timeout/*.test.*
 .pi/agent/extensions/refuse-pattern-kill/*.test.*
 .pi/agent/extensions/coordinator-helper-gate/*.test.*

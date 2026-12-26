@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""lint-timing-waits [--root DIR] [--info] [--summary] [--top N] [--jobs N] [--baseline FILE [--write-baseline]] [PATH ...]: find waits in test code whose result depends on the clock.
+"""lint-timing-waits [--root DIR] [--info] [--summary] [--top N] [--jobs N] [PATH ...]: find waits in test code whose result depends on the clock.
 
 The mistake: a test or a test fake waits for time to pass instead of for the thing it needs. It passes on a quiet machine and fails (or
-passes for the wrong reason) on a loaded one. Four kinds, one line each: `PATH:LINE KIND TEXT`.
+passes for the wrong reason) on a loaded one. Five kinds, one line each: `PATH:LINE KIND TEXT`.
 
   fixed-sleep      a sleep used as a wait: time.sleep, asyncio.sleep, Timer, `sleep N` in shell (also inside a Python string), setTimeout
-                   as a delay, Start-Sleep, usleep, Thread.sleep. Also a sleep in a loop that waits on nothing (`while True` with no exit,
+                   as a delay, fixed vim.wait in embedded Lua, Start-Sleep, usleep, Thread.sleep. Also a sleep in a loop that waits on nothing (`while True` with no exit,
                    a `for` over a list).
   deadline-wait    a loop that sleeps (or makes a timed call, timeout=...) and is bounded by a clock or a count: `while time.monotonic() <
                    deadline`, `for _ in range(50)`, `while tries < 50`, `if Date.now() > end { break }`; a timer that rejects or throws
@@ -32,16 +32,8 @@ and never counted.
 Test code: a file under a folder named tests, test, __tests__ or fake(s), or named test_*, test-*, *_test.*, *.test.*, *.spec.*, or one whose
 name has fake, harness or conftest in it. Skipped: git's own folder, node_modules, climb-holdout, .hill-climb and any folder named fixtures
 (sample data) and tests/live (manual live proofs that CI does not run). Languages: Python (syntax tree; the code and the shell or Python inside its strings), shell, JavaScript and TypeScript,
-PowerShell, C, Go and Rust (the last three: sleeps only). Files named on the command line are linted as test code wherever they are; a
+PowerShell, Lua (vim.wait), C, Go and Rust (the last three: sleeps only). Files named on the command line are linted as test code wherever they are; a
 `.fixture` suffix is ignored when picking the language.
-
-Ratchet: `--baseline FILE` compares each finding `(PATH, KIND, TEXT)` multiset with FILE (one `COUNT PATH KIND TEXT` per line, `#` comments)
-instead of failing on any finding. A new wait cannot take the place of an old one in the same file: it exits 1 when any `(PATH, KIND, TEXT)`
-appears more times than listed (or is not listed), and also when any listed wait appears fewer times (or is gone), so freed room cannot be
-reused. It prints the findings of each file with a new or risen wait, one `RATCHET PATH: ...` line per violation, and always the total.
-`--write-baseline` (with `--baseline FILE`, or alone for scripts/lint-timing-waits.baseline) lowers or removes cleared entries on an existing
-FILE (preserving per-file `#` comments on remaining files) and refuses to add unlisted waits or raise counts unless `--allow-add` is passed
-or FILE does not yet exist. A malformed FILE exits 2.
 
 Output: findings sorted by path and line, then (with --summary) a count per kind and per suite (--top N suites, default 30), then the last
 line `TIMING-WAITS N`. Exit 0 when N is 0, 1 otherwise, 2 for a bad root.
@@ -58,7 +50,7 @@ TEST_DIRS = {"tests", "test", "__tests__", "fake", "fakes"}
 MANUAL_PROOFS = "tests/live/"  # manual live proofs that CI does not run: not a test suite, so not linted
 TEST_NAME = re.compile(r"^(test[_-].*|.*_test\..*|.*\.(test|spec)\..*|.*(fake|harness).*|conftest\.py)$", re.I)
 LANGS = {"py": "py", "sh": "sh", "bash": "sh", "zsh": "sh", "mjs": "js", "cjs": "js", "js": "js", "ts": "js", "tsx": "js", "ps1": "ps",
-         "c": "c", "go": "c", "rs": "c", "tmpl": None}
+         "c": "c", "go": "c", "rs": "c", "lua": "lua", "tmpl": None}
 PRE_FILTER = re.compile(r"sleep|Sleep|setTimeout|Timer\b|timeout|Timeout|deadline|monotonic|time\.time|Date\.now|perf_counter|elapsed|within|wait|Atomics|nanosleep|usleep", re.I)
 
 MARKER = re.compile(r"safety-deadline:\s*\S")
@@ -83,9 +75,10 @@ PRODUCT_TIMEOUT = re.compile(r"\btime\.sleep\(|\basyncio\.sleep\(|\bsetTimeout\s
 # Read by lines and indentation, not by syntax tree: a parse of the repo's 600 Python files costs more than the whole time budget. Shell, Python
 # and JavaScript held in strings are read the same way as code, which is what a test's fake script usually is.
 
+VIM_WAIT = re.compile(r"\bvim\s*\.\s*wait\s*\(\s*[^,()]+\)")
 PY_SLEEP = re.compile(
     r"(?<![\w-])(?:[\w.]*\.)?u?sleep\s*\(|\bTimer\(|\bsetTimeout\s*\(|\bStart-Sleep\b"
-    r"|(?:^|\\n|[;&|(`{\"'])\s*(?:exec\s+)?(?:(?:/usr)?/bin/)?sleep\s+(?!infinity\b)[^\s;&|)\"']"
+    r"|(?:^|\\n|[;&|(`{\"')]|;\s*then\b)\s*(?:exec\s+)?(?:(?:/usr)?/bin/)?sleep\s+(?!infinity\b)(?:[^\s;&|)\"']|[\"'](?=[\d$]))"
     r"|\b(?:Popen|run|call|check_call|check_output)\s*\(\s*[\[(]\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
     r"|\bcreate_subprocess_exec\s*\(\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
 )
@@ -118,6 +111,9 @@ def real_clock_marked(lines, lineno, lang):
     if not (1 <= lineno <= len(lines)):
         return False
     line = lines[lineno - 1]
+    if lang == "lua":
+        return any(re.search(r"--\s*real-clock:\s*\S", ln) for ln in
+                   [line, lines[lineno - 2] if lineno > 1 and lines[lineno - 2].lstrip().startswith("--") else ""])
     if lang in ("js", "c"):
         comment = " ".join(m.group(0) for m in JS_TOKEN.finditer(line) if m.group(0)[0] == "/")
     else:
@@ -420,6 +416,8 @@ def shell_findings(text):
 
 
 def text_findings(text, lang):
+    if lang == "lua":
+        return []
     if lang == "sh":
         found = shell_findings(text)
         if PY_SLEEP_TEXT.search(text):
@@ -470,6 +468,9 @@ def lint_text(text, lang):
     if PRE_FILTER.search(text):
         found = py_text_findings(text) if lang == "py" else text_findings(text, lang)
     lines = text.splitlines()
+    if "vim" in text:
+        found.extend((i, "fixed-sleep") for i, line in enumerate(lines, 1)
+                     if not line.lstrip().startswith(("#", "--", "//")) and VIM_WAIT.search(line))
     return sorted({(ln, kind) for ln, kind in found + comment_findings(text) if kind in ("deadline-wait", "quiet-deadline") or not real_clock_marked(lines, ln, lang)})
 
 
@@ -524,141 +525,12 @@ def lint_file(job):
     return [], []
 
 
-DEFAULT_BASELINE = "scripts/lint-timing-waits.baseline"
-BASELINE_LINE = re.compile(r"(\d+) (\S+) (" + "|".join(KINDS) + r") (\S.*)")
-RATCHET_FIX_HINT = "use FakeClock (tests/support/fake_clock.py), an event wait, or mark with '# real-clock: <reason>'"
-
-
-def baseline_key(finding):
-    rel, _line, kind, text = finding
-    return rel, kind, " ".join(text.split()) or "<blank>"
-
-
-def read_baseline(path):
-    """{(path, kind, text): count} from a baseline file; ValueError names the bad line."""
-    counts = {}
-    with open(path) as fh:
-        for n, line in enumerate(fh, 1):
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            m = BASELINE_LINE.fullmatch(line)
-            if not m or int(m.group(1)) < 1:
-                raise ValueError("%s:%d: want `COUNT PATH KIND TEXT` (COUNT 1 or more, one line per unique wait): %s" % (path, n, line))
-            key = (m.group(2), m.group(3), " ".join(m.group(4).split()))
-            if key in counts:
-                raise ValueError("%s:%d: duplicate baseline entry for %s: %s" % (path, n, key[0], line))
-            counts[key] = int(m.group(1))
-    return counts
-
-
-def read_baseline_comments(path):
-    """{rel: [comment_lines]} for `# ...` comments immediately preceding a file's first entry (excluding headers)."""
-    comments, pending = {}, []
-    try:
-        with open(path) as fh:
-            for line in fh:
-                stripped = line.strip()
-                if not stripped:
-                    pending = []
-                elif stripped.startswith("#"):
-                    if not stripped.startswith(("# Timing waits", "# Regenerate ")):
-                        pending.append(line if line.endswith("\n") else line + "\n")
-                else:
-                    m = BASELINE_LINE.fullmatch(stripped)
-                    if m and pending:
-                        comments.setdefault(m.group(2), pending)
-                    pending = []
-    except OSError:
-        return {}
-    return comments
-
-
-def ratchet(findings, path, write, allow_add=False):
-    """The baseline check, or with write the baseline's ratchet-only rewrite. Returns the exit code."""
-    counts = {}
-    for f in findings:
-        key = baseline_key(f)
-        counts[key] = counts.get(key, 0) + 1
-    total = len(findings)
-    files = {k[0] for k in counts}
-    if write:
-        if os.path.exists(path) and not allow_add:
-            try:
-                allowed = read_baseline(path)
-            except (OSError, ValueError) as err:
-                print("lint-timing-waits: %s" % err, file=sys.stderr)
-                return 2
-            additions, shown = [], set()
-            for key, have in sorted(counts.items()):
-                rel, kind, text = key
-                entry = allowed.get(key)
-                if entry is None:
-                    additions.append("RATCHET %s: refusing to add %d unlisted wait(s) (%s %s) — %s" % (rel, have, kind, text, RATCHET_FIX_HINT))
-                    shown.add(rel)
-                elif have > entry:
-                    additions.append("RATCHET %s: refusing to raise baseline from %d to %d (%s %s) — %s" % (rel, entry, have, kind, text, RATCHET_FIX_HINT))
-                    shown.add(rel)
-            if additions:
-                for rel, line, kind, text in findings:
-                    if rel in shown:
-                        print("%s:%d %s %s" % (rel, line, kind, text[:110]))
-                for problem in additions:
-                    print(problem)
-                print("TIMING-WAITS %d" % total)
-                return 1
-        kept_comments = read_baseline_comments(path)
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        emitted_comment = set()
-        with open(path, "w") as fh:
-            fh.write("# Timing waits baseline (scripts/lint-timing-waits --baseline): one line per listed old wait (`COUNT PATH KIND TEXT`); no new wait may be added or swapped in.\n")
-            fh.write("# Regenerate after clearing waits with: python3 scripts/lint-timing-waits --baseline %s --write-baseline\n" % DEFAULT_BASELINE)
-            for (rel, kind, text), n in sorted(counts.items()):
-                if rel not in emitted_comment:
-                    for comment in kept_comments.get(rel, ()):
-                        fh.write(comment)
-                    emitted_comment.add(rel)
-                fh.write("%d %s %s %s\n" % (n, rel, kind, text))
-        print("wrote %s: %d findings in %d files" % (path, total, len(files)))
-        print("TIMING-WAITS %d" % total)
-        return 0
-    try:
-        allowed = read_baseline(path)
-    except (OSError, ValueError) as err:
-        print("lint-timing-waits: %s" % err, file=sys.stderr)
-        return 2
-    problems, shown = [], set()
-    for key in sorted(set(counts) | set(allowed)):
-        rel, kind, text = key
-        have, entry = counts.get(key, 0), allowed.get(key)
-        if entry is None:
-            problems.append("RATCHET %s: %d unlisted wait(s) (%s %s) — %s" % (rel, have, kind, text, RATCHET_FIX_HINT))
-            shown.add(rel)
-        elif have > entry:
-            problems.append("RATCHET %s: %d findings, baseline %d (rose by %d: %s %s) — %s" % (rel, have, entry, have - entry, kind, text, RATCHET_FIX_HINT))
-            shown.add(rel)
-        elif have < entry:
-            problems.append("RATCHET %s: %d findings, baseline %d (fell: lower the entry to %d, or remove it at 0, with --write-baseline: %s %s)" % (rel, have, entry, have, kind, text))
-    for rel, line, kind, text in findings:
-        if rel in shown:
-            print("%s:%d %s %s" % (rel, line, kind, text[:110]))
-    for problem in problems:
-        print(problem)
-    print("TIMING-WAITS %d" % total)
-    return 1 if problems else 0
-
-
 def main(argv):
     show_info = "--info" in argv
     summary = "--summary" in argv
-    root, top, paths, workers, baseline = None, 30, [], min(8, os.cpu_count() or 1), None
-    write_baseline = "--write-baseline" in argv
-    allow_add = "--allow-add" in argv
-    it = iter(a for a in argv if a not in ("--info", "--summary", "--write-baseline", "--allow-add"))
+    root, top, paths, workers = None, 30, [], min(8, os.cpu_count() or 1)
+    it = iter(a for a in argv if a not in ("--info", "--summary"))
     for a in it:
-        if a == "--baseline":
-            baseline = next(it, None)
-            continue
         if a == "--root":
             root = next(it, None)
         elif a == "--jobs":
@@ -668,6 +540,9 @@ def main(argv):
         elif a in ("-h", "--help"):
             print(__doc__)
             return 0
+        elif a.startswith("-"):
+            print("unknown option: " + a, file=sys.stderr)
+            return 2
         else:
             paths.append(a)
     base = root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -689,8 +564,6 @@ def main(argv):
     findings = [f for found, _ in results for f in found]
     info = [i for _, infos in results for i in infos]
     findings.sort()
-    if write_baseline or baseline:
-        return ratchet(findings, baseline or os.path.join(base, DEFAULT_BASELINE), write_baseline, allow_add=allow_add)
     for rel, line, text in info:
         print("info %s:%d product-timeout %s" % (rel, line, text))
     for rel, line, kind, text in findings:
@@ -703,6 +576,9 @@ def main(argv):
             suites.setdefault(suite_of(f[0]), {k: 0 for k in KINDS})[f[2]] += 1
         for suite, counts in sorted(suites.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))[:top]:
             print("suite %s %d %s" % (suite, sum(counts.values()), " ".join("%s=%d" % (k, v) for k, v in counts.items() if v)))
+    if findings:
+        print("Use FakeClock (tests/support/fake_clock.py) or wait for an event. For a necessary wait add "
+              "'# real-clock: <reason>' on the wait itself or immediately above it, inside any loop.", file=sys.stderr)
     print("TIMING-WAITS %d" % len(findings))
     return 1 if findings else 0
 

@@ -1,0 +1,8 @@
+lua = """
+vim.wait(200)  -- EXPECT: fixed-sleep
+vim.wait(1000, function() return vim.b.md_render end)
+"""
+shell = """
+exec /bin/sleep "$1"  # EXPECT: fixed-sleep
+sleep '2'  # EXPECT: fixed-sleep
+"""

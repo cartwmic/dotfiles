@@ -416,7 +416,6 @@ class HeavyGate(unittest.TestCase):
                 self.assertFalse(marker.exists())
                 self.assertFalse(self.lock.is_symlink(), "a refused start gives its slot back")
 
-    @pruned
     def test_the_two_readings_are_20_seconds_apart(self):
         # the real window, not the tests' 1 second: the pressure level is read at the start and the end of the check
         del self.env["HEAVY_GATE_CHECK_WINDOW"]

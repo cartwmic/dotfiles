@@ -335,6 +335,13 @@ def _deadline(seconds, cmd):
         signal.signal(signal.SIGALRM, before)
 
 
+def _clock_dir(env, isolated):
+    directory = (os.environ if env is None else env).get("FAKE_CLOCK_DIR")
+    if directory and isolated:
+        raise ValueError("isolated Python ignores FakeClock. Pass isolated=False or use clock.real_time(...)")
+    return directory
+
+
 def run_script(script, *args, input=None, env=None, cwd=None, argv0=None, isolated=True, bytecode=True):
     """Like `subprocess.run([python, "-I", script, *args], input=input, env=env, capture_output=True, text=True)`, in this process.
     `isolated=False` is `python script` instead: the script's folder first on sys.path (its sibling modules import), no module of the test's own.
@@ -343,7 +350,13 @@ def run_script(script, *args, input=None, env=None, cwd=None, argv0=None, isolat
     `env` is the whole environment the script sees (default: this process's own). `input` is text. Returns a CompletedProcess with text stdout and stderr.
     A Python program the script starts with subprocess.run is run in this process too (see `_children`).
     """
-    status, out, err = _execute(script, args, (input or "").encode("utf-8"), env, cwd, argv0, isolated=isolated, bytecode=bytecode)
+    clock_dir = _clock_dir(env, isolated)
+    context = contextlib.nullcontext()
+    if clock_dir:
+        import fake_clock
+        context = fake_clock.inproc_clock(clock_dir)
+    with context:
+        status, out, err = _execute(script, args, (input or "").encode("utf-8"), env, cwd, argv0, isolated=isolated, bytecode=bytecode)
     return subprocess.CompletedProcess([sys.executable, *(["-I"] if isolated else []), *([] if bytecode else ["-B"]), str(Path(script).resolve()), *map(str, args)], status,
                                        out.decode("utf-8", "replace"), err.decode("utf-8", "replace"))
 
@@ -499,6 +512,7 @@ def run(script, *args, input=None, env=None, cwd=None, command=None, timeout=Non
     `bytecode=False` runs `python -B` in both forms: nothing the script imports writes a .pyc.
     """
     script = str(script)
+    _clock_dir(env, isolated)
     key = command or script
     argv = [sys.executable, *(["-I"] if isolated else []), *([] if bytecode else ["-B"]), script, *map(str, args)]
     if key not in _STARTED:
