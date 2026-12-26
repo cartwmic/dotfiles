@@ -277,7 +277,7 @@ priv fn url_encode_segment(s: str) -> str {
 priv fn excerpt(body: str) -> str {
 
     let words: Vec<str> = []
-    let cur = std.bytes.Bytes.new()
+    let start: u64 = 0
     let i: u64 = 0
     while i < body.len() {
         let dec = std.text.decode_char(body, i)
@@ -286,24 +286,12 @@ priv fn excerpt(body: str) -> str {
             || (cp >= 28 && cp <= 31) || cp == 0x85 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A)
             || cp == 0x202F || cp == 0x205F || cp == 0x2028 || cp == 0x2029 || cp == 0x3000
         if is_ws {
-            if !cur.is_empty() {
-                let s = try { cur.to_str()? } catch { std.Malformed { .. } => "" }
-                words.push(s)
-                cur.clear()
-            }
-        } else {
-            let j = i
-            while j < i + dec.len {
-                cur.push_byte(body.byte(j))
-                j += 1
-            }
+            if start < i { words.push(body[start..i].clone()) }
+            start = i + dec.len
         }
         i += dec.len
     }
-    if !cur.is_empty() {
-        let s = try { cur.to_str()? } catch { std.Malformed { .. } => "" }
-        words.push(s)
-    }
+    if start < body.len() { words.push(body[start..body.len()].clone()) }
     let flat = std.text.join(words, " ")
 
     let count: u64 = 0
@@ -395,23 +383,17 @@ priv fn cursor_to_id_str(c: std.json.Cursor) -> Option<str> {
     }
 }
 
-priv fn cursor_to_str_lossy(c: std.json.Cursor) -> str {
-    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return "" }
-    match kind {
-        .Null => "",
-        .Str => try { c.as_str()? } catch { std.json.Bad { .. } => "" },
-        .Number => {
-            let raw = try { c.raw()? } catch { std.json.Bad { .. } => return "" }
-            try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "" }
-        },
-        .Bool => {
-            let b = try { c.as_bool()? } catch { std.json.Bad { .. } => return "" }
-            if b { "True" } else { "False" }
-        },
-        _ => {
-            let raw = try { c.raw()? } catch { std.json.Bad { .. } => return "" }
-            try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "" }
-        },
+priv fn cursor_text(c: std.json.Cursor) -> str fails { Problem } {
+    try {
+        match c.kind()? {
+            .Null => "",
+            .Str => c.as_str()?,
+            .Bool => if c.as_bool()? { "True" } else { "False" },
+            _ => std.text.from_utf8_slice(c.raw()?)?,
+        }
+    } catch {
+        std.json.Bad { .. } => fail unreadable_err("invalid JSON value", "invalid JSON value"),
+        std.Malformed { .. } => fail unreadable_err("invalid UTF-8 value", "invalid UTF-8 value"),
     }
 }
 
@@ -519,14 +501,14 @@ priv fn state_id_list(state: StateFile, key: str) -> Set<str> fails { Problem } 
         match el {
             .None => break,
             .Some(v) => {
-                let _ = out.insert(cursor_to_str_lossy(v))
+                let _ = out.insert(cursor_text(v)?)
             }
         }
     }
     out
 }
 
-priv fn state_list_vec(state: StateFile, key: str) -> Option<Vec<str>> {
+priv fn state_list_vec(state: StateFile, key: str) -> Option<Vec<str>> fails { Problem } {
     let raw = match state.raw_values.lookup(key) {
         .None => return .None,
         .Some(v) => v,
@@ -540,7 +522,7 @@ priv fn state_list_vec(state: StateFile, key: str) -> Option<Vec<str>> {
         let el = try { cur.next_elem()? } catch { std.json.Bad { .. } => return .None }
         match el {
             .None => break,
-            .Some(v) => out.push(cursor_to_str_lossy(v)),
+            .Some(v) => out.push(cursor_text(v)?),
         }
     }
     .Some(out)
@@ -695,25 +677,25 @@ priv fn gh_list(api_path: str) -> Vec<RawPrComment> needs { std.sys.Env, std.sys
                     if (try { uc.get_field("login")? } catch { std.json.Bad { .. } => .None }) is .Some(lc) {
                         let lk = try { lc.kind()? } catch { std.json.Bad { .. } => .Null }
                         if lk != .Null {
-                            user_login = cursor_to_str_lossy(lc)
+                            user_login = cursor_text(lc)?
                             has_user_login = true
                         }
                     }
                     if (try { uc.get_field("type")? } catch { std.json.Bad { .. } => .None }) is .Some(tc) {
-                        user_type = cursor_to_str_lossy(tc)
+                        user_type = cursor_text(tc)?
                     }
                 }
             }
             let body = match (try { item.get_field("body")? } catch { std.json.Bad { .. } => .None }) {
-                .Some(bc) => cursor_to_str_lossy(bc),
+                .Some(bc) => cursor_text(bc)?,
                 .None => "",
             }
             let created_at = match (try { item.get_field("created_at")? } catch { std.json.Bad { .. } => .None }) {
-                .Some(cc) => cursor_to_str_lossy(cc),
+                .Some(cc) => cursor_text(cc)?,
                 .None => "",
             }
             let updated_at = match (try { item.get_field("updated_at")? } catch { std.json.Bad { .. } => .None }) {
-                .Some(uc2) => cursor_to_str_lossy(uc2),
+                .Some(uc2) => cursor_text(uc2)?,
                 .None => "",
             }
             out.push(RawPrComment {
@@ -801,7 +783,7 @@ priv fn parse_review_page(raw_text: str) -> (Vec<RawPrComment>, Option<str>) fai
                 if ck != .Str {
                     fail unreadable_err("gh api graphql returned no cursor for the next reviews page", "gh api graphql returned no cursor for the next reviews page")
                 }
-                let s = try { cc.as_str()? } catch { std.json.Bad { .. } => "" }
+                let s = cursor_text(cc)?
                 if s.is_empty() {
                     fail unreadable_err("gh api graphql returned no cursor for the next reviews page", "gh api graphql returned no cursor for the next reviews page")
                 }
@@ -842,29 +824,29 @@ priv fn parse_review_page(raw_text: str) -> (Vec<RawPrComment>, Option<str>) fai
                 if (try { ac.get_field("login")? } catch { std.json.Bad { .. } => .None }) is .Some(lc) {
                     let lk = try { lc.kind()? } catch { std.json.Bad { .. } => .Null }
                     if lk != .Null {
-                        user_login = cursor_to_str_lossy(lc)
+                        user_login = cursor_text(lc)?
                         has_user_login = true
                     }
                 }
                 if (try { ac.get_field("__typename")? } catch { std.json.Bad { .. } => .None }) is .Some(tc) {
-                    user_type = cursor_to_str_lossy(tc)
+                    user_type = cursor_text(tc)?
                 }
             }
         }
         let state_val = match (try { node.get_field("state")? } catch { std.json.Bad { .. } => .None }) {
-            .Some(sc) => cursor_to_str_lossy(sc),
+            .Some(sc) => cursor_text(sc)?,
             .None => "",
         }
         let body = match (try { node.get_field("body")? } catch { std.json.Bad { .. } => .None }) {
-            .Some(bc) => cursor_to_str_lossy(bc),
+            .Some(bc) => cursor_text(bc)?,
             .None => "",
         }
         let submitted_at = match (try { node.get_field("submittedAt")? } catch { std.json.Bad { .. } => .None }) {
-            .Some(sc2) => cursor_to_str_lossy(sc2),
+            .Some(sc2) => cursor_text(sc2)?,
             .None => "",
         }
         let updated_at = match (try { node.get_field("updatedAt")? } catch { std.json.Bad { .. } => .None }) {
-            .Some(uc2) => cursor_to_str_lossy(uc2),
+            .Some(uc2) => cursor_text(uc2)?,
             .None => "",
         }
         comments.push(RawPrComment {
@@ -1019,12 +1001,12 @@ priv fn fetch_open_threads(ref_val: str, login: str) -> Vec<Comment> needs { std
                 .Some(s) => s,
                 .None => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read"),
             }
-            let created_at = try { cursor_to_str_lossy(first.field("createdAt")?) } catch {
+            let created_at = cursor_text(try { first.field("createdAt")? } catch {
                 std.json.Bad { .. } => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read")
-            }
-            let body = try { cursor_to_str_lossy(first.field("body")?) } catch {
+            })?
+            let body = cursor_text(try { first.field("body")? } catch {
                 std.json.Bad { .. } => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read")
-            }
+            })?
             let author_cur = try { first.field("author")? } catch {
                 std.json.Bad { .. } => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read")
             }
@@ -1035,7 +1017,7 @@ priv fn fetch_open_threads(ref_val: str, login: str) -> Vec<Comment> needs { std
                 if (try { author_cur.get_field("login")? } catch { std.json.Bad { .. } => .None }) is .Some(lc) {
                     let lk = try { lc.kind()? } catch { std.json.Bad { .. } => .Null }
                     if lk != .Null {
-                        user_login = cursor_to_str_lossy(lc)
+                        user_login = cursor_text(lc)?
                         has_user_login = true
                     }
                 }
@@ -1141,20 +1123,20 @@ priv fn fetch_shartifact_comments(page_id: str) -> Vec<Comment> needs { std.sys.
             fail unreadable_err("a comment from ${url} has no id", "a comment from (not logged) has no id")
         }
         let id_str = match (try { item.get_field("id")? } catch { std.json.Bad { .. } => .None }) {
-            .Some(fc) => cursor_to_str_lossy(fc),
+            .Some(fc) => cursor_text(fc)?,
             .None => fail unreadable_err("a comment from ${url} has no id", "a comment from (not logged) has no id"),
         }
         let author = match (try { item.get_field("author")? } catch { std.json.Bad { .. } => .None }) {
-            .Some(ac) => cursor_to_str_lossy(ac),
+            .Some(ac) => cursor_text(ac)?,
             .None => "?",
         }
         if author == AGENT_AUTHOR { continue }
         let at = match (try { item.get_field("created_at")? } catch { std.json.Bad { .. } => .None }) {
-            .Some(cc) => cursor_to_str_lossy(cc),
+            .Some(cc) => cursor_text(cc)?,
             .None => "",
         }
         let body = match (try { item.get_field("body")? } catch { std.json.Bad { .. } => .None }) {
-            .Some(bc) => cursor_to_str_lossy(bc),
+            .Some(bc) => cursor_text(bc)?,
             .None => "",
         }
         found.push(Comment {
@@ -1199,7 +1181,7 @@ priv fn decide(mut state: StateFile, key: str, comments: Vec<Comment>) -> (Vec<C
     }
     let observed = sorted_set_to_vec(obs_set)
     let pkey = "${PENDING_PREFIX}${key}"
-    let cur_pending = state_list_vec(state, pkey)
+    let cur_pending = state_list_vec(state, pkey)?
     let has_pkey = state.raw_values.contains(pkey)
     let same_pending = match cur_pending {
         .Some(v) => vec_eq(v, observed),
@@ -1208,7 +1190,7 @@ priv fn decide(mut state: StateFile, key: str, comments: Vec<Comment>) -> (Vec<C
     let changed = !same_pending && (!observed.is_empty() || has_pkey)
     if changed {
         if !observed.is_empty() {
-            set_state_list(mut state, pkey.clone(), observed.clone())
+            set_state_list(mut state, pkey, observed)
         } else {
             let _ = state.raw_values.remove(pkey)
         }
@@ -1231,7 +1213,7 @@ priv fn decide(mut state: StateFile, key: str, comments: Vec<Comment>) -> (Vec<C
         for u in upgrades.items_view() {
             let _ = next_seen.insert(u.clone())
         }
-        set_state_list(mut state, key.clone(), sorted_set_to_vec(next_seen))
+        set_state_list(mut state, key, sorted_set_to_vec(next_seen))
         changed = true
     }
     let unread: Vec<Comment> = []
@@ -1351,13 +1333,13 @@ priv fn acknowledge(mut state: StateFile, key: str, ids_opt: Option<str>) -> Set
         let s = seen_by_base.lookup(base) ?? Set.new()
         for tok in s.items_view() { let _ = all_seen.insert(tok.clone()) }
     }
-    set_state_list(mut state, key.clone(), sorted_set_to_vec(all_seen))
+    set_state_list(mut state, key, sorted_set_to_vec(all_seen))
     let left: Set<str> = Set.new()
     for tok in pending.items_view() {
         if !requested_tokens.contains(tok) { let _ = left.insert(tok.clone()) }
     }
     if !left.is_empty() {
-        set_state_list(mut state, pkey.clone(), sorted_set_to_vec(left))
+        set_state_list(mut state, pkey, sorted_set_to_vec(left))
     } else {
         let _ = state.raw_values.remove(pkey)
     }
