@@ -702,7 +702,7 @@ def quotes_owner(text):
     return SIGNED in text or bool(OWNER.search(text) and QUOTE_MARK.search(text))
 
 
-QUOTATION = re.compile(r'"[^"\n]*"|“[^”\n]*”|' + QUOTE_MARK.pattern, re.M)
+QUOTATION = re.compile(r'"[^"]*"|“[^“”]*”|' + QUOTE_MARK.pattern, re.M)
 BOARD_CHOICE = re.compile(r"^(?:Now|Later): (?:owner|Michael)['’]s choice, .*on the (?:board|backlog) page\.", re.M)
 
 
