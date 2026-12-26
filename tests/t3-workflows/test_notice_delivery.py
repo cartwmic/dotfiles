@@ -68,6 +68,20 @@ class Delivery(unittest.TestCase):
             """)
         return db
 
+    def test_catch_up_skips_main_until_rollback(self):
+        self.send('catch-up')
+        (self.state/'notice-hour').write_text(datetime.now(timezone.utc).isoformat())
+        self.send('main','routine',text='still saved')
+        self.send('coordinator','routine',text='due')
+        self.send('tick')
+        self.send('main','now',text='urgent')
+        self.send('main','correction',text='new\nOriginal: old')
+        self.assertEqual(self.deliveries(), ['coord','due','main-chat','urgent','main-chat','new','Correction. Original: old'])
+        self.send('20')
+        (self.state/'notice-last-check').unlink()
+        self.send('tick')
+        self.assertEqual(self.deliveries()[-2:], ['main-chat','still saved'])
+
     def test_retry_next_bundle_and_empty_flush(self):
         self.history()
         self.send('main', 'routine', text='first')

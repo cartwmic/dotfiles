@@ -24,12 +24,15 @@ def destination(chat):
     return thread
 
 
-def interval():
+def setting(path=INTERVAL):
     try:
-        value = INTERVAL.read_text().strip()
-        return int(value) if value in ('10', '20') else 0
+        return path.read_text().strip()
     except (OSError, ValueError):
-        return 0
+        return ''
+
+
+def interval():
+    return {'10': 10, '20': 20, 'catch-up': 20}.get(setting(), 0)
 
 
 def route(args):
@@ -110,7 +113,8 @@ def send(chat, purpose, entries):
 
 def save(path, text):
     draft = path.with_suffix('.tmp')
-    draft.write_text(text)
+    with open(draft, "w", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+        stream.write(text)
     draft.replace(path)
 
 
@@ -132,11 +136,11 @@ def deliver(args):
         entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text, sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent')
         if purpose != 'routine':
             return send(command, purpose, [entry])
-    elif args not in (['10'], ['20'], ['direct'], ['flush'], ['tick']):
-        raise ValueError('Use main|coordinator routine|correction|now with text on stdin, or 20|10|direct|flush|tick')
+    elif args not in (['10'], ['20'], ['catch-up'], ['direct'], ['flush'], ['tick']):
+        raise ValueError('Use main|coordinator routine|correction|now with text on stdin, or catch-up|20|10|direct|flush|tick')
     with (STATE/'notice.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if command in ('10','20'):
+        if command in ('10','20','catch-up'):
             save(INTERVAL, command)
             log('notice-setting', command)
             return True
@@ -152,6 +156,8 @@ def deliver(args):
             save(last, str(now))
         ok = True
         for chat in ([command] if command in CHATS else CHATS):
+            if command == 'tick' and chat == 'main' and setting() == 'catch-up':
+                continue
             queue = STATE/('waiting-'+chat+'.json')
             pending = json.loads(queue.read_text()) if queue.exists() else []
             if command in CHATS:

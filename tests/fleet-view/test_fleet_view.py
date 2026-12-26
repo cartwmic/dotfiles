@@ -489,6 +489,19 @@ class CatchUp(FleetCase):
     def material(self):
         return self.view(HOME=self.home())
 
+    def test_main_catch_up_preserves_news_outside_chat_and_across_rereads(self):
+        workflows = Path(self.home()) / ".t3/workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
+        (self.state / "notice-minutes").write_text("catch-up")
+        queue = self.state / "waiting-main.json"
+        queue.write_text(json.dumps([dict(id="a", at=1, sender="lead", text="Saved result", routine=True)]))
+        self.assertNotIn("Saved result", self.view(HOME=self.home(), T3CODE_THREAD_ID="other"))
+        for _ in range(2):
+            self.assertIn("Saved result", self.view("--since", hours_ago(1), HOME=self.home()))
+        self.assertNotIn("Saved result", self.view("--since", NOW, HOME=self.home()))
+        self.assertEqual(self.rows()[-1]["notices"], 0)
+
     def test_status_material_includes_work_changes_finishes_and_waits(self):
         self.say("19:59", "so whats currently in flight?", "owner")
         self.add_run("active", "review", "opaque", status="waiting", detail="agent proof", asked={"repo": "someone/garden", "pr": 1})
