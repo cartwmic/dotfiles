@@ -60,19 +60,9 @@ class LeadNextCli(unittest.TestCase):
         out = Path(cls._build_dir.name) / "lead-next"
         db = Path(cls._build_dir.name) / "db"
         db.mkdir()
-        # Exercise the same overlay as the release without changing the installed picker.
-        package = PKG_DIR
-        if (REPO / "scripts/blood-release/blood/lead-next").is_dir():
-            sys.path.insert(0, str(REPO / "scripts"))
-            import blood_release
-            root = Path(cls._build_dir.name) / "release"
-            blood_release.stage(root)
-            package = root / "blood/lead-next"
-            subprocess.run([blood_bin, "--db", str(db), "test", "lead-next", "--engine", "vm"],
-                           cwd=package.parent, check=True, timeout=180)
         r = subprocess.run(
             [blood_bin, "--db", str(db), "build", "--release", "-o", str(out)],
-            cwd=package,
+            cwd=PKG_DIR,
             capture_output=True,
             text=True,
             timeout=180,
@@ -190,6 +180,78 @@ class LeadNextCli(unittest.TestCase):
     def _log_rows(self) -> list[dict]:
         return [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
+    def test_fresh_install_after_report_edit_without_compiler(self):
+        plat = BLOOD_CLI.host_platform()
+        if not plat:
+            self.skipTest("unsupported download platform")
+        fresh = self.dir / "fresh"
+        for name in ("repo-facts", "components", "common", "lead-next"):
+            shutil.copytree(REPO / "blood" / name, fresh / "blood" / name, ignore=shutil.ignore_patterns(".blood"))
+        for name in ("workspace.blood", "package.lock"):
+            shutil.copyfile(REPO / "blood" / name, fresh / "blood" / name)
+        (fresh / "scripts").mkdir()
+        shutil.copy2(REPO / "scripts/ci-install-tool.sh", fresh / "scripts/ci-install-tool.sh")
+        pins = REPO / "scripts/ci-tool-pins.txt"
+        version, repo, filename, digest, _ = BLOOD_CLI.read_pin(pins, "lead-next", plat)
+        data = pins.read_text()
+        archive = self.dir / repo / "releases/download" / version / filename
+        archive.parent.mkdir(parents=True)
+        BLOOD_CLI._write_deterministic_tar_gz(archive, "lead-next", self._binary)
+        local = fresh / "scripts/ci-tool-pins.txt"
+        local.write_text(data.replace(digest, BLOOD_CLI.sha256_file(archive)))
+        with (fresh / "blood/repo-facts/main.blood").open("a") as report:
+            report.write("\n// report-only edit\n")
+        env = dict(HOME=str(fresh), PATH="/usr/bin:/bin", BLOOD_CC="/missing/clang",
+                   CI_TOOL_BASE_URL=self.dir.as_uri(), CI_TOOL_RETRY_DELAY="0")
+        self._binary = fresh / ".local/share/blood/bin/lead-next"
+        self.assertFalse(self._binary.exists())
+        subprocess.run([sys.executable, REPO / "scripts/blood.py", "apply", fresh], env=env, check=True, timeout=60)
+        log = fresh / ".local/state/blood/install.jsonl"
+        self.assertEqual(json.loads(log.read_text().splitlines()[-1])["packages"],
+                         {"repo-facts": "prebuilt-stale", "lead-next": "prebuilt-ok"})
+        self._add_thread("t", "antigravity", "2026-12-25T05:00:00Z")
+        self._write_allowances("2026-12-25T06:58:00Z", [])
+        result = self.run_cli("--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["actionId"])
+
+    def test_rendered_container_redirects_only_to_a_usable_picker(self):
+        import source_tree
+        cm = source_tree.ScratchChezmoi("personal")
+        cm.config.write_text("data:\n  profile: personal\n  container:\n    enabled: true\n")
+        hooks = cm.home / ".local/share/agent-harness/hooks"
+        rendered = cm.run("apply", "--exclude=scripts,externals", text=True)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        picker = cm.home / ".local/share/blood/bin/lead-next"
+        picker.parent.mkdir(parents=True, exist_ok=True)
+        picker.symlink_to(self._binary)
+        history = cm.home / ".local/state/steward-checks/allowances/history.jsonl"
+        history.parent.mkdir(parents=True, exist_ok=True)
+        path = str(cm.home / ".local/bin") + ":/usr/bin:/bin"
+        ready = str(picker.parent) + ":" + path
+        for tool, field, seat in (("t3_thread_launch", "message", "Lead"), ("delegate_task", "task", "Test Player")):
+            payload = dict(tool_name="mcp__t3_code__" + tool, tool_input={field: "Seat: " + seat + "\nJOB-1"})
+
+            def check(search, code):
+                result = subprocess.run([sys.executable, "-I", hooks / "t3_text_gate.py", "--harness", "codex"],
+                                        env=dict(HOME=str(cm.home), PATH=search), input=json.dumps(payload),
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+                if code == 2:
+                    self.assertIn("lead-next", result.stderr)
+
+            history.unlink(missing_ok=True)
+            with self.subTest(seat=seat, case="no local readings"):
+                check(ready, 10)
+            for raw in ("", "invalid", '{"at":"invalid","account":"example"}'):
+                history.write_text(raw + "\n")
+                with self.subTest(seat=seat, reading=raw):
+                    check(ready, 10)
+            history.write_text('{"at":"2026-12-25T06:58:00Z","account":"example"}\n')
+            with self.subTest(seat=seat, case="picker outside PATH"):
+                check(path, 10)
+            check(ready, 2)
+
     def test_compiled_launch_hook_and_starts(self):
         import datetime
         import hashlib
@@ -258,6 +320,7 @@ esac""")
         env = dict(HOME=str(self.dir), XDG_STATE_HOME=str(self.dir), ASK_OWNER_T3_BIN=str(t3),
                    T3CODE_THREAD_ID="parent", SEAT_MODELS_PATH=str(self.seat_models),
                    SEATS_POLICY_PATH=str(REPO / "dot_local/share/agent-harness/seats/seats.json"))
+        env["PATH"] = str(share / "blood/bin") + os.pathsep + os.environ["PATH"]
         for name, field, seat, flag in [("t3_code__t3_thread_launch","message","Lead","--start"),
                                         ("t3_code_direct__delegate_task","task","Test Player","--player")]:
             payload = dict(tool_name="mcp__"+name,tool_input={field:"Seat: "+seat+"\nJOB-1"})

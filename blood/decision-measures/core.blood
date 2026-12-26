@@ -2,7 +2,6 @@
 namespace dm
 
 pub const FORWARD_FAILED: str = "card-answer-forward-failed"
-pub const MAIN_THREAD: str = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
 pub const M6_NOTE: str = "0 expected: T3 refuses a bad choice, a missing required reason and a non-JSON value at signal time (probed on T3 0.1.16); it is an assumption, not probed, that a bare string, null or array answer is refused too; this only counts a bad answer that got past T3"
 
 pub enum WaitVal {

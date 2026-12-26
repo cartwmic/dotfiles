@@ -22,9 +22,9 @@ echo '{"codex":{"resetsAt":"2026-12-27T00:00:00Z","keep":10}}' > ~/.local/state/
 
 ## Starting leads and test players
 
-The release build takes the new picker from `scripts/blood-release/blood/lead-next`. Staging alone leaves starts manual. The Blood release maintainer activates it by moving the checked sources into `blood/lead-next` together with the matching download pins for all three platforms. After installation, verify that `lead-next --help` lists both `--start` and `--player` before using these commands.
+The release build uses `blood/lead-next`. Install the checked picker with the matching download pins for all three platforms. After installation, verify that `lead-next --help` lists both `--start` and `--player` before using these commands.
 
-The personal coordinator runs this on its own machine. The work profile has separate accounts and no coordinator. Run `lead-next` for the next ready item. Save its brief in a file. For a player include how to play and where to report the result. The first line can name the seat. The picker adds the selected model and board item.
+Use direct starts where the shell cannot find the installed picker or the machine has no local allowance readings. The personal coordinator runs this on its own machine. The work profile has separate accounts and no coordinator. Run `lead-next` for the next ready item. Save its brief in a file. For a player include how to play and where to report the result. The first line can name the seat. The picker adds the selected model and board item.
 
 ```sh
 lead-next --start "$item" "$brief"

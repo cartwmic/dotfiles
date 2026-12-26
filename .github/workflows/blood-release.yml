@@ -58,7 +58,7 @@ jobs:
           BLOOD_BIN: ${{ runner.temp }}/blood-bin/blood
         run: |
           set -euo pipefail
-          python3 scripts/blood_release.py package "$RUNNER_TEMP/dist" "$GITHUB_REF_NAME"
+          python3 scripts/blood.py package "$RUNNER_TEMP/dist" "$GITHUB_REF_NAME"
           ls -la "$RUNNER_TEMP/dist"
           cat "$RUNNER_TEMP/dist/pins-${{ matrix.plat }}.txt"
 
@@ -74,6 +74,10 @@ jobs:
           echo 'pub fn run() {}' > sample/lib.rs
           git -C sample add lib.rs
           git -C sample -c user.name=test -c user.email=test@example.invalid commit -qm sample
+          mkdir bin
+          ln -s ../repo-facts bin/report
+          ./bin/report sample --summary > summary
+          test -s summary
           ./repo-facts sample --out facts.json
           python3 -c 'import json; assert json.load(open("facts.json"))["languages"][".rs"] == 1'
           ln -s ../outside sample/linked.py

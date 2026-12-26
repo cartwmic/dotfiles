@@ -70,6 +70,7 @@ pub struct ModelStatus {
 
 @derive(std.Json)
 pub struct PickedItem {
+    pub hard: bool = false
     pub key: str
     pub title: str
     pub priority: str
@@ -222,6 +223,14 @@ priv fn mk_status(entry: RotationEntry, ok: bool, acct: str, score: Option<f64>,
     }
 }
 
+pub fn allowance_scope(driver: str, model: str) -> str {
+    if driver == "antigravity" && (model.starts_with("claude-") || model.starts_with("gpt-")) { "Claude and GPT" } else { "" }
+}
+
+pub fn budget_id(driver: str, scope: str) -> str {
+    if scope.is_empty() { driver.clone() } else { "$driver/$scope" }
+}
+
 priv fn eval_model(
     entry: RotationEntry,
     allowances: Vec<AllowanceRow>,
@@ -234,7 +243,7 @@ priv fn eval_model(
     let seen_score: Option<(f64, bool)> = .None
     let reason = "no weekly reading"
     for row in allowances {
-        if row.driver != entry.instance_id || row.kind != "weekly" || !row.scope.is_empty() { continue }
+        if row.driver != entry.instance_id || row.kind != "weekly" || row.scope != allowance_scope(entry.instance_id, entry.model) { continue }
         if row.state == "not known" { reason = "reading not known"; continue }
         if weekly_reset(row, now_ns) { reason = "weekly window reset; awaiting fresh scan"; continue }
         if scan_ns is .Some(sn) && now_ns - row_reading_ns(row, sn) > FRESH_NS { reason = "reading stale (>2h)"; continue }
@@ -253,7 +262,7 @@ priv fn eval_model(
     }
     let (sc, cd): (Option<f64>, bool) = match seen_score { .Some((s, c)) => (.Some(s), c), .None => (.None, false) }
     if required_tag is .Some(tag) && !entry.tags.contains(tag) { return mk_status(entry, false, "", sc, cd, "missing tag $tag") }
-    let nn = net_new.lookup(entry.instance_id) ?? 0
+    let nn = net_new.lookup(budget_id(entry.instance_id, allowance_scope(entry.instance_id, entry.model))) ?? 0
     if nn >= 1 { return mk_status(entry, false, "", sc, cd, "pending next reading ($nn new started since last scan)") }
     if best is .Some((s, cold, key)) {
         let mode = if cold { "cold-start" } else { "recent pace" }
@@ -287,7 +296,7 @@ pub fn pick_model(
 }
 
 priv fn to_picked(item: QueueItem) -> PickedItem {
-    PickedItem { key: item.key.clone(), title: item.title.clone(), priority: item.priority.clone(), target_date: item.target_date.clone(), waiting_since: item.created_at.clone() }
+    PickedItem { hard: item.labels.contains(HARD_BUILD_LABEL), key: item.key.clone(), title: item.title.clone(), priority: item.priority.clone(), target_date: item.target_date.clone(), waiting_since: item.created_at.clone() }
 }
 
 pub fn pick_next(
