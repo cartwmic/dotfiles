@@ -7,6 +7,7 @@ imports a sibling must not leave a __pycache__ there.
     python3 -m unittest discover -s tests/skill-scripts
 """
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import subprocess
@@ -57,24 +58,35 @@ class NoBytecodeInDeployedSkills(unittest.TestCase):
     def test_a_script_that_imports_a_sibling_writes_no_pycache_when_run_plainly(self):
         importers = [p for p in scripts() if sibling_imports(p)]
         env = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "PYTHONPATH")}
-        with tempfile.TemporaryDirectory() as shared:   # the skills tree is copied once; each run's bytecode is looked for and removed before the next script runs
-            skills = Path(shared) / "skills"
-            shutil.copytree(SKILLS, skills, ignore=shutil.ignore_patterns("__pycache__"))
-            for script in importers:
-                with self.subTest(script=str(script.relative_to(SKILLS))), tempfile.TemporaryDirectory() as tmp:
-                    home = Path(tmp) / "home"
-                    work = Path(tmp) / "work"
-                    home.mkdir()
-                    work.mkdir()
-                    run_env = dict(env, HOME=str(home), XDG_STATE_HOME=str(home / "state"))
-                    # Plain python3: no -I, no -B. The sibling is imported before the script reads its arguments, so a bare run is enough.
-                    subprocess.run([sys.executable, str(skills / script.relative_to(SKILLS)), "--help"], cwd=work, env=run_env,
-                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
-                    folders = [*Path(shared).rglob("__pycache__"), *Path(tmp).rglob("__pycache__")]
-                    stray = [str(p.relative_to(Path(p).anchor)) for p in folders]
-                    for folder in folders:
-                        shutil.rmtree(folder, ignore_errors=True)   # so the next script's check sees only its own
-                    self.assertEqual(stray, [], "running %s left bytecode behind" % script.name)
+        with tempfile.TemporaryDirectory() as shared, ThreadPoolExecutor(1) as first, ThreadPoolExecutor(1) as second:
+            runs = []
+            for i, worker in enumerate((first, second)):
+                skills = Path(shared) / str(i) / "skills"
+                shutil.copytree(SKILLS, skills, ignore=shutil.ignore_patterns("__pycache__"))
+                for script in importers[i::2]:
+                    runs.append((script, worker.submit(self.check_script, skills, script, env)))
+            self.assertCountEqual([script for script, _ in runs], importers)
+            for script, run in runs:
+                with self.subTest(script=str(script.relative_to(SKILLS))):
+                    self.assertEqual(run.result(), [], "running %s left bytecode behind" % script.name)
+
+    @staticmethod
+    def check_script(skills, script, env):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            work = Path(tmp) / "work"
+            home.mkdir()
+            work.mkdir()
+            run_env = dict(env, HOME=str(home), XDG_STATE_HOME=str(home / "state"))
+            try:
+                # Plain python3: the sibling is imported before the script reads its arguments.
+                subprocess.run([sys.executable, str(skills / script.relative_to(SKILLS)), "--help"], cwd=work, env=run_env,
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+            finally:
+                folders = [*skills.parent.rglob("__pycache__"), *Path(tmp).rglob("__pycache__")]
+                for folder in folders:
+                    shutil.rmtree(folder, ignore_errors=True)
+            return [str(p.relative_to(p.anchor)) for p in folders]
 
 
 if __name__ == "__main__":
