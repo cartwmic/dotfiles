@@ -69,12 +69,13 @@ class BloodWrapperEnforcementTests(unittest.TestCase):
         entry_pkgs = [p.name for p in BLOOD_CLI.find_packages(REPO) if BLOOD_CLI.has_entry(p)]
         wrapped = [name for name in entry_pkgs if (REPO / f"dot_local/bin/executable_{name}").exists()]
         self.assertIn("decision-measures", wrapped)
+        self.assertTrue(BLOOD_CLI.has_fallback_wrapper(REPO, "comment-sync"))
 
         with tempfile.TemporaryDirectory(prefix="blood-wrap-enforce-") as td:
             tmp = Path(td)
             home = tmp / "home"
             local_bin = home / ".local/bin"
-            blood_bin = home / ".local/share/blood/bin"
+            blood_bin = home / ".local/share/blood/bin/.native"
             local_bin.mkdir(parents=True)
             shutil.copy2(BLOOD_EXEC, local_bin / "blood-exec")
             (local_bin / "blood-exec").chmod(0o755)
@@ -93,6 +94,8 @@ class BloodWrapperEnforcementTests(unittest.TestCase):
                     shutil.copy2(wrapper_src, dst)
                     dst.chmod(0o755)
                     _make_probe(blood_bin / name, f"BLOOD:{name}")
+                    (home / ".local/share/blood/expected.txt").write_text(f"probe-{name} {name}\n", encoding="utf-8")
+                    (blood_bin / f".{name}.stamp").write_text(f"probe-{name}\n", encoding="utf-8")
 
                     # With ~/.local/share/blood/bin omitted from PATH, invoking the plain command
                     # from ~/.local/bin must still run the Blood binary through blood-exec.
@@ -172,7 +175,7 @@ class BloodPythonParityTests(unittest.TestCase):
     ) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str]]:
         home = tmp / f"home-{label}"
         local_bin = home / ".local/bin"
-        blood_bin = home / ".local/share/blood/bin"
+        blood_bin = home / ".local/share/blood/bin/.native"
         state_bl = tmp / f"state-bl-{label}"
         state_py = tmp / f"state-py-{label}"
         local_bin.mkdir(parents=True, exist_ok=True)
@@ -195,8 +198,11 @@ class BloodPythonParityTests(unittest.TestCase):
         if via_wrapper:
             shutil.copy2(self._bins[name], blood_bin / name)
             (blood_bin / name).chmod(0o755)
+            (home / ".local/share/blood/expected.txt").write_text(f"parity-{name} {name}\n", encoding="utf-8")
+            (blood_bin / f".{name}.stamp").write_text(f"parity-{name}\n", encoding="utf-8")
             r_bl = subprocess.run(["/bin/bash", "-c", f'{name} "$@"', "_", *argv], env=bl_env, capture_output=True, text=True, timeout=30)
             (blood_bin / name).unlink()
+            (blood_bin / f".{name}.stamp").unlink()
             r_py = subprocess.run(["/bin/bash", "-c", f'{name} "$@"', "_", *argv], env=py_env, capture_output=True, text=True, timeout=30)
         else:
             r_bl = subprocess.run([str(self._bins[name]), *argv], env=bl_env, capture_output=True, text=True, timeout=30)
@@ -244,7 +250,7 @@ class BloodPythonParityTests(unittest.TestCase):
             fallback = home / ".local/share/agent-harness/comment_sync.py"
             fallback.parent.mkdir(parents=True)
             shutil.copy2(fixtures.SCRIPT, fallback)
-            installed = home / ".local/share/blood/bin/comment-sync"
+            installed = home / ".local/share/blood/bin/.native/comment-sync"
             installed.parent.mkdir(parents=True)
             gh = home / "gh"
             gh.write_text(fixtures.FAKE_GH)
@@ -277,6 +283,12 @@ class BloodPythonParityTests(unittest.TestCase):
 
             python = journey()
             shutil.copy2(self._bins["comment-sync"], installed)
+            (home / ".local/share/blood/expected.txt").write_text("current comment-sync\n")
+            stamp = installed.parent / ".comment-sync.stamp"
+            stamp.write_text("old\n")
+            self.assertEqual(journey(), python)
+            stamp.write_text("current\n")
+            fallback.unlink()  # A second Python run must fail the comparison.
             self.assertEqual(journey(), python)
 
     def test_decision_measures_matches_python_direct_and_via_wrapper(self) -> None:

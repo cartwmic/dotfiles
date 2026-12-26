@@ -1459,38 +1459,21 @@ priv fn parse_cli(argv: Vec<str>) -> CliArgs fails { Problem } {
     let ids: Option<str> = .None
     let i: u64 = 1
     while i < argv.len() {
-        let flag = argv[i].clone()
-        if flag == "--pr" {
-            if i + 1 >= argv.len() { fail usage_err("--pr needs a value") }
-            pr = .Some(argv[i + 1].clone())
-            i += 2
-        } else if flag.starts_with("--pr=") {
-            pr = .Some(flag[5..flag.len()].clone())
-            i += 1
-        } else if flag == "--shartifact" {
-            if i + 1 >= argv.len() { fail usage_err("--shartifact needs a value") }
-            shartifact = .Some(argv[i + 1].clone())
-            i += 2
-        } else if flag.starts_with("--shartifact=") {
-            shartifact = .Some(flag[13..flag.len()].clone())
-            i += 1
-        } else if flag == "--from" && command == "check" {
-            if i + 1 >= argv.len() { fail usage_err("--from needs a value") }
-            login = .Some(argv[i + 1].clone())
-            i += 2
-        } else if flag.starts_with("--from=") && command == "check" {
-            login = .Some(flag[7..flag.len()].clone())
-            i += 1
-        } else if flag == "--ids" && command == "ack" {
-            if i + 1 >= argv.len() { fail usage_err("--ids needs a value") }
-            ids = .Some(argv[i + 1].clone())
-            i += 2
-        } else if flag.starts_with("--ids=") && command == "ack" {
-            ids = .Some(flag[6..flag.len()].clone())
-            i += 1
-        } else {
-            fail usage_err("unrecognized arguments: ${flag}")
+        let flag = std.text.splitn(argv[i], "=", 2)[0].clone()
+        if flag != "--pr" && flag != "--shartifact"
+            && !(flag == "--from" && command == "check")
+            && !(flag == "--ids" && command == "ack") {
+            fail usage_err("unrecognized arguments: ${argv[i]}")
         }
+        let value = match common.take_opt(argv.view_of(), mut i, flag, .Text) {
+            .Val(v) => v,
+            .Missing => fail usage_err("${flag} needs a value"),
+            .NoMatch => fail usage_err("unrecognized arguments: ${flag}"),
+        }
+        if flag == "--pr" { pr = .Some(value) }
+        else if flag == "--shartifact" { shartifact = .Some(value) }
+        else if flag == "--from" { login = .Some(value) }
+        else { ids = .Some(value) }
     }
     match (pr, shartifact) {
         (.Some(p), .None) => CliArgs { command, kind: "pr", ref_val: p, login, ids, show_help: false },

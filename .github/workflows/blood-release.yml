@@ -1,0 +1,121 @@
+name: Blood Release
+
+on:
+  push:
+    tags:
+      - 'blood-bins-*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.plat }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - plat: linux-amd64
+            os: ubuntu-24.04
+          - plat: linux-arm64
+            os: ubuntu-24.04-arm
+          - plat: darwin-arm64
+            os: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify release tag matches commit12
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="blood-bins-$(git rev-parse --short=12 HEAD)"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "ERROR: tag '$GITHUB_REF_NAME' does not match expected '$expected'" >&2
+            exit 1
+          fi
+
+      - name: Verify C compiler and readelf
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang --version
+          if [ "$(uname -s)" = "Linux" ]; then
+            readelf --version | head -n 1
+          fi
+
+      - name: Install pinned Blood compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh scripts/ci-install-tool.sh blood "$RUNNER_TEMP/blood-bin"
+          "$RUNNER_TEMP/blood-bin/blood" --version
+
+      - name: Build, verify, and package Blood binaries
+        shell: bash
+        env:
+          BLOOD_BIN: ${{ runner.temp }}/blood-bin/blood
+        run: |
+          set -euo pipefail
+          python3 scripts/blood.py package "$RUNNER_TEMP/dist" "$GITHUB_REF_NAME"
+          ls -la "$RUNNER_TEMP/dist"
+          cat "$RUNNER_TEMP/dist/pins-${{ matrix.plat }}.txt"
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-bins-${{ matrix.plat }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify release tag matches commit12
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="blood-bins-$(git rev-parse --short=12 HEAD)"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "ERROR: tag '$GITHUB_REF_NAME' does not match expected '$expected'" >&2
+            exit 1
+          fi
+
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release and print pin rows
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sort dist/pins-*.txt > dist/pins-all.txt
+          echo "=== scripts/ci-tool-pins.txt rows ==="
+          cat dist/pins-all.txt
+          {
+            echo "## Prebuilt Blood pin rows (\`$GITHUB_REF_NAME\`)"
+            echo '```'
+            cat dist/pins-all.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.tar.gz \
+              --title "$GITHUB_REF_NAME" \
+              --notes "Prebuilt Blood binaries for $GITHUB_REF_NAME (-Wl,-z,nopack-relative-relocs, glibc <= 2.34 on Linux)." \
+              --verify-tag
+          fi

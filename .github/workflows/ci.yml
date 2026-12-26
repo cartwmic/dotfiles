@@ -267,7 +267,7 @@ jobs:
           python3 -m unittest discover -s tests/instances -k ApplyTests -k CancellationTests -k IgnoreTests -k MarkerFailureTests -k MarkerShapeTests -k QuotingTests -k RenderTests -k SetupScriptTests -k RetiredClaudeFilesTest -k RetiredFilesTest -k FullSourceTest -k RetiredVibeTest -v
           python3 -m unittest discover -s tests/profiles -p test_gate_coverage.py -v
           python3 -m unittest discover -s tests/profiles -p test_personal_decoupled.py -v
-          python3 -m unittest discover -s tests/profiles -k CoverageTest -k CursorPaths -k FormalVerificationProfiles -k RecordOfOneRun -k ChangedFiles -k SavedRecords -k MacBackupRemovedTest -k ChezmoiDoesNotManageBytecode -k TrackedBytecode -k RetiredCommands -k SharedTextPaths -k CheckLogicTest -k RealTreeTest -v
+          python3 -m unittest discover -s tests/profiles -k CoverageTest -k CursorPaths -k BloodGuides -k FormalVerificationProfiles -k RecordOfOneRun -k ChangedFiles -k SavedRecords -k MacBackupRemovedTest -k ChezmoiDoesNotManageBytecode -k TrackedBytecode -k RetiredCommands -k SharedTextPaths -k CheckLogicTest -k RealTreeTest -v
           python3 -m unittest discover -s tests/agent-browser -p test_download.py -v
           python3 -m unittest discover -s tests/agent-browser -k AgentBrowserRenderTest -k RetireAgentChromeTest -k ChromiumPolicyInstallerTest -k Browser1Password -k UsingBrowseSkillTest -k ClaudeEnvTest -k ClaudeRetiredTest -k ClaudeReplaceTest -k PersonalSetupTest -k WorkSetupTest -k WrapperTest -v
           python3 -m unittest discover -s tests/t3-hub -p test_t3_hub.py -k FleetFilesTest -k WorkerInstructionsTest -k SeatInstanceTest -k HomelabChatSeatTest -k PickerCleanupTest -k RetiredInstancesTest -k SettingsScriptTest -k LinuxSettingsTest -v
