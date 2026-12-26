@@ -21,6 +21,7 @@ STATE = os.path.join(SCRATCH, "state")
 os.environ["HOME"] = SCRATCH
 os.environ["XDG_STATE_HOME"] = STATE
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+os.environ["SHARTIFACTS_URL"] = "http://127.0.0.1:9"   # no page server, unless a test starts one
 sys.dont_write_bytecode = True
 atexit.register(shutil.rmtree, SCRATCH, True)
 

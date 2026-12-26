@@ -4,6 +4,7 @@ Run: python3 tests/auditing-obligations/test_standing.py
 """
 import support  # first: keeps every run out of the real log and the real HOME
 import datetime
+import http.server
 import json
 import os
 import shlex
@@ -11,7 +12,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(support.SCRIPTS))
@@ -338,6 +341,33 @@ class T(unittest.TestCase):
             w.cycle(first, verdicts={"in work": "GATED"}, chat=False)
             for hour in (1, 22):
                 self.assertFalse(w.inputs(first + hour / 24)["wake"], "one look a day")
+
+    def test_a_comment_on_a_page_starts_a_run_like_a_message(self):
+        w = self.w
+        w.cycle(0, new=[("in work", None)], verdicts={"in work": "GATED"})
+        comments = [{"author": "agent", "created_at": "2030-01-03T00:20:00.5Z"}, {"author": "you", "created_at": "2030-01-02T23:59:59.9Z"}]
+
+        class Pages(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(comments if self.path == "/api/artifacts/p2/comments" else [] if "comments" in self.path else [{"id": "p1"}, {"id": "p2"}]).encode())
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Pages)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with unittest.mock.patch.dict(os.environ, SHARTIFACTS_URL=f"http://127.0.0.1:{server.server_port}"):
+            self.assertFalse(w.inputs(1 / 24)["wake"], "an agent's comment, and one from before the window")
+            comments.append({"author": "you", "created_at": "2030-01-03T00:00:00.123456789Z", "parent": "x"})
+            info = w.inputs(1 / 24)
+        self.assertTrue(info["wake"])
+        self.assertIn("comments of the owner on pages: 1", info["text"])
+        silent = w.inputs(1 / 24)
+        self.assertFalse(silent["wake"])
+        self.assertIn("could not be read", silent["text"], "the window stays open, so the next check sees the comment")
 
     def test_open_to_gated_clears_pending_and_sends_nothing_more(self):
         w = self.w
