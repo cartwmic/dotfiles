@@ -331,7 +331,9 @@ start if a guard already fails, and saves the check as a kit for next time.
 Use `try` by default. On both personal and work computers, run several ideas
 at once only when asked. The work computer gets this option with its normal
 update. Keep every check in place. If there is a holdout, the script runs it
-on the current best and the combination before keeping a batch.
+on the current best and the combination before keeping a batch. Use ordinary
+tracked inputs or explicitly locked files and directories under `.hill-climb/`.
+For locked links, submodules or other ignored inputs, use one `try` at a time.
 
 [Try a batch](references/helpers.md#several-ideas-at-once) when reaching a
 target soon matters and several independent ideas could reach it. If you

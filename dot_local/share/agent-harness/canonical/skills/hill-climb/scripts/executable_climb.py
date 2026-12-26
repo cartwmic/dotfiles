@@ -714,30 +714,25 @@ def cmd_init(args):
 BATCH_LOCK = Lock()
 
 
-def restore_inputs(path, locks):
-    """Copy inputs missing from Git before applying the idea, so edits to locks stay visible."""
-    pending = list(map(Path, locks))
-    seen = set()
-    while pending:
-        source = pending.pop()
-        if source in seen or source == Path(".git"):
-            continue
-        seen.add(source)
-        dest = path / source
-        if source.is_symlink():
-            link = source.readlink()
-            target = Path(os.path.normpath(source.parent / link))
-            if link.is_absolute() or ".." in target.parts:
-                raise Fail(f"Use try for a link outside the copy: {source} -> {link}")
-            if os.path.lexists(target):
-                pending.append(target)
-        elif source.is_dir():
-            dest.mkdir(parents=True, exist_ok=True)
-            pending.extend(source.iterdir())
-            continue
-        if not os.path.lexists(dest):
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, dest, follow_symlinks=False)
+def check_batch_inputs(locks):
+    """Only plain tracked inputs and explicitly locked local fixtures can be reproduced."""
+    modules = [Path(row.split("\t", 1)[1]) for row in git("ls-files", "--stage", "-z").split("\0")
+               if row.startswith("160000 ")]
+    for source in map(Path, locks):
+        reason = None
+        if source.is_absolute() or ".." in source.parts:
+            reason = "outside the repository"
+        elif any(part.is_symlink() for part in source.parents) or source.is_symlink():
+            reason = "a link"
+        elif any(source.is_relative_to(m) or m.is_relative_to(source) for m in modules):
+            reason = "a submodule"
+        elif any(p.is_symlink() for p in source.rglob("*")):
+            reason = "a link"
+        elif source.parts[:1] != (".hill-climb",) and git(
+                "--literal-pathspecs", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", source):
+            reason = "an ignored input outside an explicit .hill-climb lock"
+        if reason:
+            raise Fail(f"Locked path {source} uses {reason}, so run one try at a time.")
 
 
 @contextmanager
@@ -747,8 +742,15 @@ def experiment(base, commits, locks=()):
         with BATCH_LOCK:
             git("worktree", "add", "-q", "--detach", path, base)
         try:
-            if locks:
-                restore_inputs(path, locks)
+            for source in map(Path, locks):
+                dest = path / source
+                if source.is_dir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                    if source.parts[:1] == (".hill-climb",):
+                        shutil.copytree(source, dest, dirs_exist_ok=True)
+                elif source.parts[:1] == (".hill-climb",):
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, dest)
             if commits:
                 git("cherry-pick", "--no-commit", *commits, cwd=path)
             yield path
@@ -808,8 +810,7 @@ def cmd_batch(args):
             raise Fail(f"Start from a clean {card['branch']} at {base}. Run climb.py status.")
         if len(args.ideas) < 2 or (args.jobs is not None and args.jobs < 1):
             raise Fail("Use batch with at least two different commits and a positive --jobs count.")
-        if any(".." in Path(name).parts for name in card["lock"]):
-            raise Fail("Use try for locked inputs outside this repository.")
+        check_batch_inputs(card["lock"])
         check_step(folder, card, [repo()])
         commits = {}
         for idea in args.ideas:
@@ -937,7 +938,7 @@ def scored_step(folder, card, args, roots, trees, step, best, row):
     if not failed and args.command == "batch" and card["holdout"]:
         try:
             baseline = batch_holdout(folder, card, git("rev-parse", "HEAD^{tree}"), "current best", best)
-            holdout = batch_holdout(folder, card, trees[str(repo())][0], "bar reached" if reached(card, score) else "combined", score)
+            holdout = batch_holdout(folder, card, trees[str(repo())][0], "combined", score)
             if not better(card, holdout, baseline):
                 failed = (f"holdout did not improve enough ({number(baseline)} -> {number(holdout)})", "")
         except (Fail, OSError) as error:

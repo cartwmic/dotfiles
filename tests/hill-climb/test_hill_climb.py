@@ -126,28 +126,43 @@ echo $(($(cat value.txt) + $(test -e left && echo 1 || echo 0) + $(test -e right
             git("commit", "-qm", name)
             git("switch", "-q", "climb/speed")
 
-    def test_batch_copies_ignored_entries(self):
-        Path(".gitignore").write_text("*.pyc\n/tests/lib64\n/tests/local/\n")
+    def assert_single_steps(self, reason):
+        self.make_pair()
+        before = self.card()
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertNotEqual(code, 0, output)
+        self.assertIn(reason, output)
+        self.assertIn("one try at a time", output)
+        self.assertNotIn("running ", output)
+        self.assertEqual(self.card(), before)
+        self.assertEqual(climb.git("status", "--porcelain"), "")
+
+    def test_batch_excludes_ignored_cache(self):
+        Path(".gitignore").write_text("*.pyc\n")
         Path("tests").mkdir()
         Path("tests/example.py").touch()
         git("add", ".")
         git("commit", "-qm", "tests")
         Path("tests/cache.pyc").write_text("baseline cache")
-        Path("tests/lib64").symlink_to(".", target_is_directory=True)
-        local = Path("tests/local")
-        local.mkdir()
-        (local / "file").symlink_to("../example.py")
-        (local / "missing").symlink_to("absent")
-        git("init", "-q", "tests/local/sample")
-        (local / "sample" / "input").write_text("nested")
-        self.start_pair("--lock", "tests", "--guard",
-                        'test -L tests/lib64 && test -L tests/local/file && test -L tests/local/missing && '
-                        'test -d tests/local/sample/.git && test "$(cat tests/local/sample/input)" = nested && '
-                        'test "$(cat tests/cache.pyc)" = "baseline cache"')
-        self.make_pair()
-        self.assert_batch_kept()
+        self.start_pair("--lock", "tests")
+        self.assert_single_steps("ignored")
+        Path("left").touch()
+        self.assertEqual(self.run_climb("try", "one")[0], 0)
+        self.assertEqual(self.card()["best"]["score"], 4)
 
-    def test_batch_copies_linked_fixture_only(self):
+    def test_batch_excludes_link_through_a_directory_link(self):
+        data = Path(".hill-climb/speed/data")
+        data.mkdir(parents=True)
+        (data / "current.json").write_text("42")
+        Path("fixtures").symlink_to(data, target_is_directory=True)
+        Path("tests").mkdir()
+        Path("tests/current.json").symlink_to("../fixtures/current.json")
+        git("add", "tests", "fixtures")
+        git("commit", "-qm", "linked data")
+        self.start_pair("--lock", "tests", "--guard", "test $(cat tests/current.json) = 42")
+        self.assert_single_steps("link")
+
+    def test_batch_excludes_holdout_that_writes_through_an_ignored_link(self):
         Path("tests").mkdir()
         Path("tests/test.py").touch()
         Path(".gitignore").write_text("tests/current.json\n")
@@ -156,13 +171,17 @@ echo $(($(cat value.txt) + $(test -e left && echo 1 || echo 0) + $(test -e right
         data = Path(".hill-climb/speed/data")
         data.mkdir(parents=True)
         (data / "current.json").write_text("42")
-        (data / "unrelated").touch()
         Path("tests/current.json").symlink_to("../.hill-climb/speed/data/current.json")
-        self.start_pair("--lock", "tests", "--guard",
-                        'test "$(cat tests/current.json)" = 42 && (test ! -e left || test -e right || '
-                        'test ! -e .hill-climb/speed/data/unrelated)')
-        self.make_pair()
-        self.assert_batch_kept()
+        self.start_pair("--lock", "tests", "--holdout",
+                        "if test -e right; then echo 99 > tests/current.json; fi; cat tests/current.json")
+        self.assert_single_steps("link")
+        self.assertEqual((data / "current.json").read_text(), "42")
+
+    def test_batch_excludes_locked_submodule(self):
+        git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(self.repo), "tests/sub")
+        git("commit", "-qm", "fixture submodule")
+        self.start_pair("--lock", "tests", "--guard", "git -C tests/sub rev-parse HEAD")
+        self.assert_single_steps("submodule")
 
     def test_batch_copies_only_the_named_rubric(self):
         rubric = Path(".hill-climb/speed/rubric")
@@ -214,7 +233,7 @@ echo $(($(cat value.txt) + $(test -e left && echo 1 || echo 0) + $(test -e right
                         f"if test -e right && test -e left; then cat {hidden}/answer; else echo 40; fi")
         self.make_pair()
         self.assert_batch_kept()
-        self.assertIn("42 (bar reached)", self.run_climb("status")[1])
+        self.assertIn("42 (combined)", self.run_climb("status")[1])
 
     def test_batch_holdout_cannot_edit_the_scored_tree(self):
         self.start_pair("--holdout", "if test -e right; then echo 5 > value.txt; fi; cat value.txt")
