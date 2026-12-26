@@ -754,6 +754,15 @@ def main():
                 args.pooled_parts[d] = (n, by_leg[leg])
                 if d not in args.suites:
                     args.suites.append(d)
+        if os.environ.pop("CI_BUILD_COMMENT_SYNC", "") == "1" and (leg in WORKFLOW_LEGS or "tests/comment-sync" in args.suites):
+            import blood
+            compiler = blood.ensure_cached_blood(blood.REPO / "scripts/ci-tool-pins.txt")
+            pkg = blood.REPO / "blood/comment-sync"
+            target = os.path.join(tempfile.mkdtemp(dir=os.environ["RUNNER_TEMP"]), "comment-sync")
+            if not blood.fetch_locked_deps(compiler, pkg):
+                return 1
+            subprocess.run([compiler, "build", "--release", "-o", target], cwd=pkg, check=True)
+            os.environ["COMMENT_SYNC_TEST_BIN"] = target
         if leg in WORKFLOW_LEGS:
             wf_exec = cf.ThreadPoolExecutor(max_workers=1)
             wf_future = wf_exec.submit(run_workflow_shard, WORKFLOW_LEGS[leg], wf_lines.append)

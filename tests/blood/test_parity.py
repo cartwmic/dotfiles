@@ -133,7 +133,7 @@ class BloodPythonParityTests(unittest.TestCase):
         cls._build_dir = tempfile.TemporaryDirectory(prefix="blood-parity-bins-")
         root = Path(cls._build_dir.name)
         cls._bins = {}
-        for name in ("decision-measures",):
+        for name in ("decision-measures", "comment-sync"):
             pkg = REPO / "blood" / name
             if not BLOOD_CLI.fetch_locked_deps(blood_bin, pkg):
                 cls._build_dir.cleanup()
@@ -231,6 +231,53 @@ class BloodPythonParityTests(unittest.TestCase):
                 self.assertTrue(bl_row.get("error"), (name, label, bl_row))
                 self.assertTrue(py_row.get("error"), (name, label, py_row))
         return r_bl, r_py
+
+    def test_comment_sync_saved_answers(self):
+        fixtures = _load_module("comment_sync_cases", REPO / "tests/comment-sync/test_comment_sync.py")
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            local = home / ".local/bin"
+            local.mkdir(parents=True)
+            for src, name in ((BLOOD_EXEC, "blood-exec"), (REPO / ".chezmoitemplates/comment-sync", "comment-sync")):
+                shutil.copy2(src, local / name)
+                (local / name).chmod(0o755)
+            fallback = home / ".local/share/agent-harness/comment_sync.py"
+            fallback.parent.mkdir(parents=True)
+            shutil.copy2(fixtures.SCRIPT, fallback)
+            installed = home / ".local/share/blood/bin/comment-sync"
+            installed.parent.mkdir(parents=True)
+            gh = home / "gh"
+            gh.write_text(fixtures.FAKE_GH)
+            gh.chmod(0o755)
+            data = home / "answers"
+            answers = fixtures.GitHubData()
+            answers.gh_data = data
+            env = {"HOME": folder, "PATH": os.environ["PATH"], "COMMENT_SYNC_GH_BIN": str(gh), "FAKE_GH_DATA": str(data)}
+
+            def journey():
+                state, log = home / "state", home / "log"
+                env.update(COMMENT_SYNC_STATE_PATH=str(state), COMMENT_SYNC_LOG=str(log))
+                state.unlink(missing_ok=True)
+                log.unlink(missing_ok=True)
+                rows = []
+                for args in (["--help"], ["check", "--help"], ["ack", "--help"]):
+                    rows.append(subprocess.check_output([local / "comment-sync", *args], env=env))
+                for action, time, expected in (("check", fixtures.CREATED, 1), ("ack", None, 0),
+                                               ("check", fixtures.CREATED, 0), ("check", fixtures.T1, 1)):
+                    answers.set_gh(issue=[dict(fixtures.gh_comment(9), updated_at=time)],
+                                   review=[fixtures.gh_comment(9)], reviews=[fixtures.gh_review(7, "CHANGES_REQUESTED", "")])
+                    result = subprocess.run([local / "comment-sync", action, "--pr", fixtures.PR], env=env,
+                                            capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    event = json.loads(log.read_text().splitlines()[-1])
+                    for field in ("action_id", "ts", "duration_ms"):
+                        self.assertIsNotNone(event.pop(field))
+                    rows.append((result.stdout, result.stderr, state.read_bytes(), state.stat().st_mode, event))
+                return rows
+
+            python = journey()
+            shutil.copy2(self._bins["comment-sync"], installed)
+            self.assertEqual(journey(), python)
 
     def test_decision_measures_matches_python_direct_and_via_wrapper(self) -> None:
         py_script = REPO / "scripts/decision-measures.py"

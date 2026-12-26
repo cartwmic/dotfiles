@@ -174,6 +174,7 @@ bin/**
 
 {{- if ne .profile "personal" }}
 .local/bin/comment-sync
+.local/share/agent-harness/comment_sync.py
 .local/bin/change
 .local/bin/land
 # shartifacts Lock 3 and the Plane Pages ban: the publisher and the PreToolUse gate name the personal shartifacts host, so they are personal only.
