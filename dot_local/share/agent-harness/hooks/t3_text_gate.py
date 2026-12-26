@@ -22,6 +22,8 @@ Exit status: 10 the call may go; 2 refused, with the reason on stderr; for Curso
 the 2 of a run past DEADLINE_S, means this script did not finish, and the hook command (.chezmoitemplates/t3_text_gate_command) or the Pi extension then refuses the calls that carry text, each with
 one row: action "error", rule "t3-text-gate", reason "did not run".
 """
+import datetime
+import shutil
 import re
 import importlib
 import json
@@ -44,6 +46,23 @@ if hasattr(vouch_adapter, "log_failure") and not hasattr(vouch_adapter, "log_row
 
 SERVER = "t3-code"
 STARTS = {"t3_thread_launch", "create_threads", "delegate_task"}
+
+
+def has_local_reading():
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    try:
+        with open(os.path.join(state, "steward-checks/allowances/history.jsonl"), encoding="utf-8") as history:
+            for raw in history:
+                try:
+                    row = json.loads(raw)
+                    if isinstance(row, dict) and isinstance(row.get("account"), str) and isinstance(row.get("at"), str):
+                        datetime.datetime.fromisoformat(row["at"].replace("Z", "+00:00"))
+                        return True
+                except ValueError:
+                    continue
+    except (OSError, UnicodeError):
+        pass
+    return False
 
 
 def start_reason(tool, args):
@@ -188,9 +207,11 @@ def decide(harness, raw):
     if call.tool in STARTS:
         reason = start_reason(call.tool, call.args)
         if reason:
-            # Older prebuilt hosts can still use direct starts until their picker upgrades.
             picker = os.path.expanduser("~/.local/share/blood/bin/lead-next")
+            command = shutil.which("lead-next")
             try:
+                if not command or not os.path.samefile(command, picker) or not has_local_reading():
+                    return None
                 usage = subprocess.check_output([picker, "--help"], timeout=5, stderr=subprocess.DEVNULL)
             except (OSError, subprocess.SubprocessError):
                 return None

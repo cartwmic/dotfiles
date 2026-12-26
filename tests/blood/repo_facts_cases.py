@@ -176,7 +176,7 @@ class Parity(unittest.TestCase):
             repo = root / "example"
             repo.mkdir()
             suite.build_refs_repo(repo)
-            env = dict(os.environ, HOME=tmp, BLOOD_INSTALL_BIN=str(root / "absent"),
+            env = dict(os.environ, HOME=tmp, XDG_STATE_HOME=str(root / "state"), BLOOD_INSTALL_BIN=str(root / "absent"),
                        BLOOD_EXEC=str(ROOT / "dot_local/bin/executable_blood-exec"))
             for key in ("REPO_FACTS_SCRIPT", "BLOOD_INSTALL_NATIVE", "BLOOD_EXPECTED_STAMPS"):
                 env.pop(key, None)
@@ -199,8 +199,16 @@ class Parity(unittest.TestCase):
             out.unlink()
             (repo / "link.py").symlink_to("../outside.py")
             suite.commit(repo, "external link")
-            self.assertNotEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
+            log = root / "state/designing-the-smallest-version/log.jsonl"
+            before = len(log.read_text().splitlines())
+            result = subprocess.run(command, env=env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
             self.assertFalse(out.exists())
+            rows = log.read_text().splitlines()
+            self.assertEqual(len(rows), before + 1)
+            record = json.loads(rows[-1])
+            self.assertEqual(record["exit"], result.returncode)
+            self.assertIn("outside revision", record["reason"])
 
     def test_scoped_history(self):
         with tempfile.TemporaryDirectory() as tmp:

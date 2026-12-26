@@ -215,6 +215,43 @@ class LeadNextCli(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(result.stdout)["actionId"])
 
+    def test_rendered_container_redirects_only_to_a_usable_picker(self):
+        import source_tree
+        cm = source_tree.ScratchChezmoi("personal")
+        cm.config.write_text("data:\n  profile: personal\n  container:\n    enabled: true\n")
+        hooks = cm.home / ".local/share/agent-harness/hooks"
+        rendered = cm.run("apply", "--exclude=scripts,externals", text=True)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        picker = cm.home / ".local/share/blood/bin/lead-next"
+        picker.parent.mkdir(parents=True, exist_ok=True)
+        picker.symlink_to(self._binary)
+        history = cm.home / ".local/state/steward-checks/allowances/history.jsonl"
+        history.parent.mkdir(parents=True, exist_ok=True)
+        path = str(cm.home / ".local/bin") + ":/usr/bin:/bin"
+        ready = str(picker.parent) + ":" + path
+        for tool, field, seat in (("t3_thread_launch", "message", "Lead"), ("delegate_task", "task", "Test Player")):
+            payload = dict(tool_name="mcp__t3_code__" + tool, tool_input={field: "Seat: " + seat + "\nJOB-1"})
+
+            def check(search, code):
+                result = subprocess.run([sys.executable, "-I", hooks / "t3_text_gate.py", "--harness", "codex"],
+                                        env=dict(HOME=str(cm.home), PATH=search), input=json.dumps(payload),
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+                if code == 2:
+                    self.assertIn("lead-next", result.stderr)
+
+            history.unlink(missing_ok=True)
+            with self.subTest(seat=seat, case="no local readings"):
+                check(ready, 10)
+            for raw in ("", "invalid", '{"at":"invalid","account":"example"}'):
+                history.write_text(raw + "\n")
+                with self.subTest(seat=seat, reading=raw):
+                    check(ready, 10)
+            history.write_text('{"at":"2026-12-25T06:58:00Z","account":"example"}\n')
+            with self.subTest(seat=seat, case="picker outside PATH"):
+                check(path, 10)
+            check(ready, 2)
+
     def test_compiled_launch_hook_and_starts(self):
         import datetime
         import hashlib
@@ -283,6 +320,7 @@ esac""")
         env = dict(HOME=str(self.dir), XDG_STATE_HOME=str(self.dir), ASK_OWNER_T3_BIN=str(t3),
                    T3CODE_THREAD_ID="parent", SEAT_MODELS_PATH=str(self.seat_models),
                    SEATS_POLICY_PATH=str(REPO / "dot_local/share/agent-harness/seats/seats.json"))
+        env["PATH"] = str(share / "blood/bin") + os.pathsep + os.environ["PATH"]
         for name, field, seat, flag in [("t3_code__t3_thread_launch","message","Lead","--start"),
                                         ("t3_code_direct__delegate_task","task","Test Player","--player")]:
             payload = dict(tool_name="mcp__"+name,tool_input={field:"Seat: "+seat+"\nJOB-1"})

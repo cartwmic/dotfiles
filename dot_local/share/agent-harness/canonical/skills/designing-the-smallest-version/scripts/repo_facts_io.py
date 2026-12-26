@@ -47,9 +47,12 @@ def fallback():
     def extract(repo, sha, tmp):
         archive = Path(tmp) / "archive.tar"
         tree = Path(tmp) / "tree"
-        subprocess.run(["git", "-C", repo, "archive", "--format=tar", "--output=" + str(archive), sha],
-                       check=True)
-        unpack(archive, tree)
+        try:
+            subprocess.run(["git", "-C", repo, "archive", "--format=tar", "--output=" + str(archive), sha],
+                           check=True)
+            unpack(archive, tree)
+        except (ValueError, OSError, tarfile.TarError, subprocess.CalledProcessError) as error:
+            raise RuntimeError(str(error)) from error
         return str(tree)
 
     write = report.publish
