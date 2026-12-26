@@ -33,7 +33,7 @@ Cancelled gives something up, so it needs where that goes on (`--goes-on PROJECT
 
 With `list PROJECT --handoffs`, pass the previous open rows keyed by item on stdin as JSON ({} at first). The list reads only the number, state and timestamps on each page. It fetches the description and comments for new or changed open items.
 Every open item counts. For an unrelated item, `comment WORK-12 --text "Request: none"` puts that exact line at the end of its description instead of posting a comment. Adding a request clears it in the same save. A board-page Now or Later choice, a Said line or a recognized owner quote in a comment counts even on a marked item. The hourly check reads original messages and page feedback. Neither check finds a request written only in plain prose on a marked board item.
-Report a failed goal as `Missed: <result>` with the next try's `Given to: <thread>` or a wait in the same note.
+Report a failed goal as `Missed: <result>` with the next try's `Given to: mcp:<thread>` or a wait in the same note.
 Use `Waits for: <reason>, until WORK-2` for another item in progress or `Waits for: answer, until card <run id>`.
 For a date, use `Waits for: count: <what takes time>, until YYYY-MM-DD` (or `delivery:` or `renewal:`).
 A UTC timestamp is also valid. A date expires at midnight UTC at the start of that date.
@@ -467,6 +467,7 @@ def transition(plane, item_ref, state_name, group=None, owner_has=None, signed_o
     if item.get("state") == state["id"]:
         return "unchanged"
     if done:
+        check_handoff(plane, item_ref, owner_has or "", extra, finishing=True)
         check_finished(item_ref, parts, owner_has)
         proof = SIGNED + " " + signed_off.strip() if signed_off else measured_fall(item_ref, plane.comments(project_id, item["id"]))
         report = "\n".join(filter(None, [FINISHED + " " + owner_has.strip(), proof]))
@@ -655,6 +656,7 @@ def add(plane, args, extra):
             fields["state"] = state["id"]
         if args.priority:
             fields["priority"] = args.priority
+    check_handoff(plane, args.item, "\n".join(filter(None, [args.finished_when, args.who, *(args.elsewhere or [])])), extra)
     elsewhere, told = places(plane, args.elsewhere, parse_message_pointers(args.said), item["id"] if old else None)
     words, answering, source = owner_words(args)
     also = ("Finished when%s: %s" % (", also" if old else "", args.finished_when)) if args.finished_when else ""
@@ -664,7 +666,6 @@ def add(plane, args, extra):
     if first_hold(board, "\n".join([args.title or "", args.said, words]), "\n".join([also, *told]), extra) and missing:
         raise Failure('nothing was saved: these parts of the owner\'s words have no place yet. Put each into --finished-when, or say where it stands with --elsewhere "PART => PLACE" (--help names the places):\n- ' + "\n- ".join(missing), "parts without a place")
     text = "\n\n".join(filter(None, [args.words, "Said: " + args.said, also, "\n".join("Elsewhere: " + line for line in elsewhere), open_parts(missing), "Who does it: " + args.who if args.who else ""]))
-    check_handoff(plane, board, text.strip(), extra)
     if old:
         plane.append_text(args.item, text, request=True)
         key = board
@@ -835,20 +836,26 @@ def wait_kind(line):
     return None
 
 
-def check_handoff(plane, item_ref, text, extra):
-    missed = any(line.startswith("Missed:") for line in text.splitlines())
+def check_handoff(plane, item_ref, text, extra, *, finishing=False):
+    text = text.strip()
+    missed = any(line.strip().startswith("Missed:") for line in text.splitlines())
     handoff = last_handoff([text])
     if not missed and not handoff.startswith("Waits for:"):
         return
-    kind = "lead" if re.match(r"Given to: \S", handoff) else wait_kind(handoff)
+    if finishing:
+        extra.update(missed=missed, handoff="unfinished")
+        raise Failure("Keep the goal open. Report a miss or wait with plane-item comment instead of Done.")
+    lead = re.match(r"Given to: mcp:(?:launch:)?[a-zA-Z0-9_-]+(?:\s|$)", handoff)
+    kind = "lead" if lead else wait_kind(handoff)
     extra.update(missed=missed, handoff=kind or "invalid")
     if kind == "item":
         other = handoff.rsplit(", until ", 1)[1]
         project, item = plane.lookup(other)
-        if other == item_ref.upper() or plane.group(project, item) != "started":
+        current = ITEM.fullmatch(item_ref.upper())
+        if (current and other == f"{current[1]}-{int(current[2])}") or plane.group(project, item) != "started":
             kind = None
     if not kind:
-        raise Failure("Name the new try with 'Given to: THREAD' or use 'Waits for: REASON, until WORK-2' "
+        raise Failure("Name the new try with 'Given to: mcp:THREAD' or use 'Waits for: REASON, until WORK-2' "
                       "(another item in progress), 'Waits for: answer, until card FULL_RUN_ID' or "
                       "'Waits for: count: WHAT, until YYYY-MM-DD' (also delivery: or renewal:).",
                       "missing next try or outside wait")
@@ -861,7 +868,7 @@ def comment(plane, item_ref, text, extra):
     if not switched_off() and any(parse_message_pointers(line) for line in SAID_LINE.findall(text)):
         raise Usage("the owner's words go into the item, not into a comment: plane-item add %s --said REF [--words WORDS] [--finished-when WHAT THE ITEM NOW ALSO DELIVERS]" % item_ref)
     project_id, item = plane.lookup(item_ref)
-    check_handoff(plane, item_ref, text.strip(), extra)
+    check_handoff(plane, item_ref, text, extra)
     check_quote(plane, item_ref, item, text, extra)
     plane.add_comment(project_id, item["id"], comment_to_html(text))
     return "commented"

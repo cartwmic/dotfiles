@@ -305,6 +305,27 @@ class PlaneItemTests(unittest.TestCase):
                 self.assertEqual(r.returncode, code, r.stdout + r.stderr)
                 self.assertEqual(r.stdout.strip(), "", "nothing on stdout when it did not read")
 
+    def test_handoff_cannot_finish_an_unmet_goal(self):
+        for report in ("Missed: two of five", "Search results.\nMissed: two of five",
+                       "Waits for: our next try, until 2027-01-02"):
+            with self.subTest(report=report):
+                r = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", report)
+                self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertFalse(self.state["patches"])
+        self.assertFalse(self.state["comments"])
+
+    def test_handoff_date_is_not_a_lead(self):
+        for lead in ("2027-01-02", "our next try", "mcp:"):
+            with self.subTest(lead=lead):
+                r = self.run_script("comment", "WORK-1", "--text", "Missed: two of five\nGiven to: " + lead)
+                self.assertEqual(r.returncode, 1, r.stdout)
+
+    def test_handoff_example_in_owner_words_is_preserved(self):
+        words = "Fix this example\nWaits for: our next try, until 2027-01-02"
+        result = self.new("--said", "off-t3: meeting", "--words", words)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(words, json.loads(self.run_script("show", "WORK-6").stdout)["text"])
+
     def test_missed_result_needs_a_started_try_or_a_real_wait(self):
         self.state["items"][1]["state"] = "s-prog"
         miss = "Missed: evidence in only two of five cases."
@@ -315,10 +336,11 @@ class PlaneItemTests(unittest.TestCase):
                 result = self.run_script("comment", "WORK-1", "--text", text)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("Given to:", result.stderr)
+        self.assertNotEqual(self.run_script("comment", "WORK-02", "--text", "Waits for: replay, until WORK-2").returncode, 0)
         self.assertFalse(self.state["comments"])
         self.assertTrue(self.rows()[0]["missed"])
         self.assertNotIn("visible-source", self.log.read_text())
-        for handoff in ("Given to: active-lead", "Waits for: replay, until WORK-2",
+        for handoff in ("Given to: mcp:launch:active-lead", "Waits for: replay, until WORK-2",
                         "Waits for: answer, until card " + "a" * 32,
                         "Waits for: count: two weeks of alerts, until 2027-01-09",
                         "Waits for: delivery: backup drive, until 2027-01-01T12:00Z",
