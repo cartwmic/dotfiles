@@ -29,7 +29,7 @@ _AGY_LINE_EXIT_RE = re.compile(r"(?:^|\n)\s*Command exited with code\s+([1-9]\d*
 _AGY_TASK_ID_RE = re.compile(r"task id:\s*(\S+)", re.IGNORECASE)
 _AGY_TASK_DONE_RE = re.compile(r'Task id\s+"([^"]+)"\s+finished with result:(.*)', re.DOTALL)
 _HEX_RE = re.compile(r"^[0-9a-f]{8,32}$")
-_CARD_OPEN_RUN_RE = re.compile(r"Card open:\s*run\s+([0-9a-f]{8,32})\b", re.IGNORECASE)
+_CARD_OPEN_RUN_RE = re.compile(r"\bCard(?: open:\s*run\s+|:\s*)([0-9a-f]{8,32})\b", re.IGNORECASE)
 _DECISION_NOT_CARD_RE = re.compile(r"The decision inbox is off|Not opened:", re.IGNORECASE)
 _REPO_HINT_RE = re.compile(r"(?:github\.com/|-R\s+|--repo(?:=|\s+))([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
 
@@ -426,7 +426,7 @@ class LiveTurnEvidenceAdapter:
             if not isinstance(tool, dict) or not isinstance(tool.get("input"), dict):
                 continue
             name, args = tool.get("name"), tool["input"]
-            output = _compact_output(str(tool.get("output") or ""))
+            output = str(tool.get("output") or "")
             if name in ("write", "edit"):
                 path = args.get("path")
                 if isinstance(path, str) and _path_in_git_repo(path):
@@ -434,9 +434,9 @@ class LiveTurnEvidenceAdapter:
             elif name == "bash":
                 command = args.get("command")
                 if isinstance(command, str) and not _decision_open_failed_output(command, output):
-                    events.append(TurnToolEvent("command", "", command=command, output=output))
+                    events.append(TurnToolEvent("command", "", command=command, output=_compact_output(output)))
             elif isinstance(name, str) and output:
-                events.append(TurnToolEvent("tool", name, args_text=json.dumps(args), output=output))
+                events.append(TurnToolEvent("tool", name, args_text=json.dumps(args), output=_compact_output(output)))
         return events
 
     def _current_events(self) -> List[TurnToolEvent]:

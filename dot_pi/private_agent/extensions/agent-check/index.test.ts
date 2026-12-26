@@ -237,3 +237,44 @@ test("only successful nested writes from this run reach the checker", async () =
 	await r.end([reply("another")]);
 	assert.deepEqual(f.calls[1].input.completed_tools, []);
 });
+
+test("a retryable model error keeps the completed edits until the reply or a new user turn", async () => {
+	const f = fake([{ status: 0 }]);
+	const r = rig({}, f.run);
+	const edit = { toolName: "edit", input: { path: "notify.py", newText: "batch(messages)" }, isError: false };
+	r.result(edit);
+	await r.end([reply("", "error")]);
+	await r.end([reply("done")]);
+	assert.deepEqual(f.calls[0].input.completed_tools, [{ name: "edit", input: edit.input }]);
+	r.result(edit);
+	await r.end([reply("", "error")]);
+	await r.input({ source: "interactive", text: "a new request" });
+	await r.end([reply("done")]);
+	assert.deepEqual(f.calls[1].input.completed_tools, []);
+});
+
+test("standalone Pi relays the real promise refusal and accepts a matching write", async (t) => {
+	const dir = scratch(t);
+	const env = cliEnv(dir, await stubModel(t, 0));
+	delete env.T3CODE_THREAD_ID;
+	delete env.CODEX_THREAD_ID;
+	env.AGENT_CHECK_T3_DB = join(dir, "absent");
+	env.AGENT_CHECK_CODEX_BIN = join(dir, "judge");
+	writeFileSync(env.AGENT_CHECK_CODEX_BIN, `#!/usr/bin/env python3
+import json, sys
+prompt = sys.stdin.read()
+matched = "BACKING:" not in prompt or "batch(messages)" in prompt.split("BACKING:")[-1]
+with open(sys.argv[sys.argv.index("-o") + 1], "w") as f:
+    json.dump({"answer": matched}, f)
+`, { mode: 0o700 });
+	mkdirSync(join(dir, ".git"));
+	const r = rig(env, undefined as never);
+	await r.end([reply("From now on we batch messages.")]);
+	assert.equal(r.sent.length, 1);
+	assert.match(r.sent[0].text, /same turn at the highest layer/);
+	await r.input({ source: "extension", text: r.sent[0].text });
+	r.result({ toolName: "write", isError: false, input: { path: join(dir, "notify.py"), content: "batch(messages)" } });
+	await r.end([reply("From now on we batch messages.")]);
+	assert.equal(r.sent.length, 1);
+	assert.deepEqual(modeRows(dir).filter(row => row.rule === "empty-promise").map(row => row.outcome), ["refused", "followed-through"]);
+});

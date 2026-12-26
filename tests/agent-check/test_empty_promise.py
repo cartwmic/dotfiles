@@ -664,6 +664,19 @@ print(json.dumps(prs[(repo, num)]))
             self.assertEqual(result.returncode, expected, result.stderr)
             self.assertEqual(self._log_rows()[-1]["outcome"], "refused" if expected else "counted")
 
+    def test_pi_checks_card_outcome_before_shortening_output(self):
+        tools = [
+            {"name": "bash", "input": {"command": "decision-open --question 'never opened'"},
+             "output": "x" * 500 + "The decision inbox is off"},
+            {"name": "bash", "input": {"command": "change intent request.json --ask"},
+             "output": "x" * 500 + "\nCard: 11111111222222223333333344444444"},
+        ]
+        adapter = LiveTurnEvidenceAdapter(t3_db=self.t3_db, completed_tools=tools)
+        adapter.harness = "pi"
+        creations = adapter.read_turn_creations(None)
+        self.assertEqual(len(creations), 1)
+        self.assertIn("Batch routine wakes", creations[0].description)
+
     def test_pi_successful_tool_result_supplies_the_missing_edit_on_retry(self):
         env = {"AGENT_CHECK_HARNESS": "pi"}
         payload = {"session_id": "pi", "last_assistant_message": "From now on we reply less often.", "completed_tools": []}

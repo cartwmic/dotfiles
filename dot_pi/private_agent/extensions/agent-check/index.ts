@@ -118,9 +118,7 @@ interface Ctx {
 }
 
 export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps: { env: NodeJS.ProcessEnv; run?: Run }): void {
-	// Pi emits a result for the actual write even when a script invokes it.
 	let completed: CompletedTool[] = [];
-	pi.on("agent_start", () => { completed = []; });
 	pi.on("tool_result", (event) => {
 		if (event.isError !== false) return;
 		const { toolName: name, input } = event;
@@ -134,6 +132,7 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps:
 	let sentDodge = false;
 	let asking = false;
 	pi.on("input", async (event: { source?: string; text?: string }) => {
+		completed = [];
 		if (event.source !== "extension" && event.text !== refusedText) {
 			refusedText = undefined;
 			sentDodge = false;
@@ -141,9 +140,12 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps:
 		return { action: "continue" as const };
 	});
 	pi.on("agent_end", async (event: { messages?: unknown }, ctx: Ctx) => {
+		const reason = lastStopReason(event.messages);
+		// Pi may start another run after a transient error or compaction within this turn.
+		if (reason === "aborted") completed = [];
+		if (reason !== "stop" || asking) return;
 		const completedTools = completed;
 		completed = [];
-		if (lastStopReason(event.messages) !== "stop" || asking) return;
 		const text = lastAssistantText(event.messages);
 		if (!text.trim()) return;
 		asking = true;
