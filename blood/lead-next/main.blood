@@ -192,38 +192,27 @@ priv fn append_log(path: str, row: LogRow) needs { std.sys.Fs } {
 
 priv fn build_rotation(seats: SeatModelsFile, defaults: Vec<RotationEntry>) -> Vec<RotationEntry> {
     if seats.lead_rotation is .Some(rot) && !rot.is_empty() { return rot.clone() }
-    // Fallback before `lead_rotation` is populated: keep the owner's `lead` setting first, and add an Opus reviewer only if `lead` is not Opus.
+    // Keep the lead first. An Opus reviewer can cover hard builds even
+    // when the lead shares its allowance or another plan also has Opus.
     let fb: Vec<RotationEntry> = []
     let seen: Set<str> = Set.new()
-    let has_opus = false
-    if seats.lead is .Some(l) {
-        let is_opus = l.model.contains("opus")
-        let tags: Vec<str> = if is_opus { [HARD_BUILD_LABEL] } else { [] }
-        has_opus = is_opus
-        let _ = seen.insert(l.instance_id.clone())
-        fb.push(RotationEntry { name: if l.name.is_empty() { "lead" } else { l.name.clone() }, label: l.label.clone(), instance_id: l.instance_id.clone(), model: l.model.clone(), tags })
+    let hard: Set<str> = Set.new()
+    let candidates: Vec<RotationEntry> = []
+    if seats.lead is .Some(l) { candidates.push(l.clone()) }
+    if seats.reviewers is .Some(revs) { for r in revs { candidates.push(r.clone()) } }
+    for r in candidates {
+        let key = budget_id(r.instance_id, allowance_scope(r.instance_id, r.model))
+        let opus = r.model.contains("opus")
+        if seen.contains(key) && (!opus || hard.contains(key)) { continue }
+        let _ = seen.insert(key.clone())
+        if opus { let _ = hard.insert(key.clone()) }
+        let tags: Vec<str> = if opus { [HARD_BUILD_LABEL] } else { [] }
+        fb.push(RotationEntry { name: if r.name.is_empty() { "lead" } else { r.name.clone() }, label: r.label.clone(), instance_id: r.instance_id.clone(), model: r.model.clone(), tags })
     }
-    if seats.reviewers is .Some(revs) {
-        if !has_opus {
-            for r in revs {
-                if r.model.contains("opus") {
-                    has_opus = true
-                    let _ = seen.insert(r.instance_id.clone())
-                    fb.push(RotationEntry { name: if r.name.is_empty() { "opus" } else { r.name.clone() }, label: r.label.clone(), instance_id: r.instance_id.clone(), model: r.model.clone(), tags: [HARD_BUILD_LABEL] })
-                    break
-                }
-            }
-        }
-        for r in revs { if !seen.contains(r.instance_id) { let _ = seen.insert(r.instance_id.clone()); fb.push(r.clone()) } }
-    }
-    // The Google plans share a provider but have separate allowances.
     for r in defaults {
         if r.instance_id != "antigravity" { continue }
-        let present = false
-        for entry in fb {
-            if entry.instance_id == r.instance_id && allowance_scope(entry.instance_id, entry.model) == allowance_scope(r.instance_id, r.model) { present = true }
-        }
-        if !present { fb.push(r.clone()) }
+        let key = budget_id(r.instance_id, allowance_scope(r.instance_id, r.model))
+        if !seen.contains(key) { let _ = seen.insert(key.clone()); fb.push(r.clone()) }
     }
     fb
 }

@@ -1,4 +1,4 @@
-import { announce, jobLog, rotation, refused } from "../../dot_local/share/steward-checks/job-dispatch.ts";
+import { announce, jobLog, rotation, eligibleModels, refused } from "../../dot_local/share/steward-checks/job-dispatch.ts";
 import { readFileSync, mkdtempSync, rmSync, openSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -281,7 +281,7 @@ it("an unfinished lead still needs room between turns until it settles", () => {
   assert.equal(forecast(tight, [done, { ...waiting, finished: true }], history, now).pending, 0);
 });
 
-it("a paused lead beyond the mean still reserves the remaining work of longer peers", () => {
+it("a long pause reserves multiple turns only up to each renewal", () => {
   const samples = [-5, -4, -3, -2, -1, 0].map(n => ({ ...history[0]!, at: time(n), usedPercent: 40+n }));
   const jobs = [
     { ...done, id: "short", start: now - 5 * hour, end: now - 4 * hour },
@@ -290,8 +290,36 @@ it("a paused lead beyond the mean still reserves the remaining work of longer pe
   ];
   const a = forecast(row, jobs, samples, now);
   assert.equal(a.estimates.lead!.ms, 2.5 * hour);
-  assert.equal(a.pending, 0.625);
+  assert.equal(a.pending, 2.5 * hour * a.price);
+  const soon = forecast({ ...row, expected: undefined, resetsAt: time(1) }, jobs, samples, now);
+  assert.equal(soon.pending, 0.75 * hour * a.price);
+  const short = forecast({ ...row, driver: "antigravity", perHour: 0, sessionLeft: 8, sessionResetsAt: time(1) }, jobs, samples, now);
+  assert.ok(short.room(1) > 0);
+  assert.ok(short.room(1.5) < 0);
   const oldest = { ...jobs[2]!, start: now - 6 * hour };
-  assert.ok(forecast(row, [...jobs.slice(0, 2), oldest], samples, now).pending > 0);
+  const beyond = forecast(row, [...jobs.slice(0, 2), oldest], samples, now);
+  assert.equal(beyond.pending, 2.5 * hour * beyond.price);
   assert.equal(forecast(row, [...jobs.slice(0, 2), { ...jobs[2]!, movedAway: true }], samples, now).pending, 0);
+});
+
+it("matching reviewer names cannot transfer eligibility across Google plans", () => {
+  const seats = JSON.parse(readFileSync("tests/seat-models/fixtures/seat-models.json", "utf8"));
+  const defaults = seats.lead_rotation;
+  delete seats.lead_rotation;
+  const google = defaults.find((r: { name: string }) => r.name === "google-opus");
+  seats.reviewers = [{ ...google, name: "neon" }];
+  const entries = rotation(seats, defaults);
+  const statuses = entries.map(r => ({ ...r, eligible: r.model.startsWith("gemini-") }));
+  assert.equal(entries.filter(r => r.name === "neon").length, 2);
+  assert.deepEqual(eligibleModels(entries, statuses, false).map(r => r.model), [statuses.find(r => r.eligible)!.model]);
+});
+
+it("both Opus accounts can take hard builds without an explicit rotation", () => {
+  const seats = JSON.parse(readFileSync("tests/seat-models/fixtures/seat-models.json", "utf8"));
+  const defaults = seats.lead_rotation;
+  delete seats.lead_rotation;
+  seats.lead = defaults.find((r: { name: string }) => r.name === "google-opus");
+  const entries = rotation(seats, defaults);
+  const statuses = entries.map(r => ({ ...r, eligible: r.instanceId === "claudeAgent" }));
+  assert.deepEqual(eligibleModels(entries, statuses, true).map(r => r.name), ["opus"]);
 });

@@ -29,17 +29,25 @@ interface State {
 // Match build_rotation in lead-next for tables installed before lead_rotation.
 export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = []): LeadRotationEntry[] {
   if (seats.lead_rotation?.length) return seats.lead_rotation;
-  const lead = { name: "lead", ...seats.lead };
-  const result: LeadRotationEntry[] = [lead];
-  if (!lead.model.includes("opus")) {
-    const opus = seats.reviewers.find((r) => r.model.includes("opus"));
-    if (opus) result.push(opus);
+  const result: LeadRotationEntry[] = [];
+  for (const r of [{ name: "lead", ...seats.lead }, ...seats.reviewers]) {
+    const opus = r.model.includes("opus");
+    const same = result.filter(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model));
+    if (same.length && (!opus || same.some(entry => entry.tags?.includes("hard-build")))) continue;
+    result.push({ ...r, tags: opus ? ["hard-build"] : [] });
   }
-  for (const r of seats.reviewers) if (!result.some((entry) => entry.instanceId === r.instanceId)) result.push(r);
   for (const r of defaults) {
     if (r.instanceId === "antigravity" && !result.some(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model))) result.push(r);
   }
-  return result.map((r) => (r.model.includes("opus") ? { ...r, tags: ["hard-build"] } : r));
+  return result;
+}
+
+type Status = Pick<LeadRotationEntry, "name" | "instanceId" | "model"> & { eligible: boolean };
+export function eligibleModels(roster: LeadRotationEntry[], statuses: Status[], hard: boolean) {
+  return roster.filter(r =>
+    (!hard || r.tags?.includes("hard-build")) &&
+    statuses.some(m => m.eligible && m.name === r.name && m.instanceId === r.instanceId && m.model === r.model)
+  );
 }
 
 export function jobLog(starting: boolean, run: string, now: number) {
@@ -189,11 +197,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           log("wait", { item, kind, reason: "not next on board" });
           return "Wait in Todo. " + report.summary;
         }
-        const allowed = roster.filter(
-          (r) =>
-            (!report.pick?.item.hard || kind === "player" || r.tags?.includes("hard-build")) &&
-            report.models.some((m: { name: string; eligible: boolean }) => m.name === r.name && m.eligible),
-        );
+        const allowed = eligibleModels(roster, report.models, kind === "lead" && report.pick?.item.hard);
         const candidates = available.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
         const pick = choose(candidates, kind);
         if (!pick) {

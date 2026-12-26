@@ -411,6 +411,14 @@ esac""")
         p_lo = json.loads(r_lead_opus.stdout)["pick"]
         self.assertEqual((p_lo["item"]["key"], p_lo["model"]["label"]), ("AGENT-800", "Opus 5.6 low"))
 
+        # A Google Opus lead has no reading here. The other Opus can still take hard builds.
+        raw["lead"] = {"label": "Google Opus", "instanceId": "antigravity", "model": "claude-opus-5-5", "options": []}
+        self.seat_models.write_text(json.dumps(raw), encoding="utf-8")
+        other = self.run_cli("--json", now="2026-12-25T07:05:00Z")
+        self.assertEqual(other.returncode, 0, other.stderr)
+        pick = json.loads(other.stdout)["pick"]
+        self.assertEqual((pick["item"]["key"], pick["model"]["instanceId"]), ("AGENT-800", "claudeAgent"))
+
         # With Sonnet lead, hard-build still routes to Opus reviewer (never Sonnet).
         raw["lead"] = {"label": "Sonnet 5.5", "instanceId": "claudeAgent", "model": "claude-sonnet-5-5", "options": []}
         self.seat_models.write_text(json.dumps(raw), encoding="utf-8")
