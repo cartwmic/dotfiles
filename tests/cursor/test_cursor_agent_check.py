@@ -27,6 +27,7 @@ sys.path.insert(0, str(REPO / "tests/support"))
 from fake_clock import Hold  # noqa: E402
 import inproc  # noqa: E402
 import old_suite  # noqa: E402
+import t3_store  # noqa: E402
 
 RELAY = REPO / "dot_local/share/agent-harness/hooks/executable_cursor_agent_check.py"
 STORAGE_PKG = REPO / "dot_local/share/agent-harness"
@@ -132,6 +133,31 @@ class RelayTests(unittest.TestCase):
     def assert_reply_in_no_log(self):
         for p in self.state.rglob("*.jsonl"):
             self.assertNotIn("SECRET-REPLY-BODY", p.read_text(), p.name)
+
+    def test_missing_file_uses_only_a_finished_reply_at_the_end_of_the_live_cursor_run(self):
+        home = self.root / "t3"
+        self.env.update(T3CODE_HOME=str(home), CURSOR_AGENT_CHECK_WAIT_S="0")
+        t3_store.add(home, "orchestration_v2_projection_provider_threads", provider_thread_id="p", driver="cursor",
+                     payload_json=json.dumps({"nativeThreadRef": {"nativeId": "conv-1"}}))
+        for run, status in (("past", "completed"), ("now", "running")):
+            t3_store.add(home, "orchestration_v2_projection_runs", run_id=run, thread_id="t", provider_thread_id="p", status=status, payload_json=json.dumps({"startedAt": "2026-12-26T12:00:00Z"}))
+
+        def item(run, index, kind, text):
+            t3_store.add(home, "orchestration_v2_projection_turn_items", run_id=run, ordinal=index, type=kind,
+                         status="completed", payload_json=json.dumps({"text": text}))
+
+        item("past", 1, "assistant_message", "old")
+        item("now", 2, "assistant_message", "progress")
+        item("now", 3, "file_change", "")
+        self.relay("stop", self.stop_payload())
+        self.assertEqual(self.calls(), [])
+        item("now", 4, "assistant_message", REPLY)
+        self.relay("stop", self.stop_payload(conv="another"))
+        self.assertEqual(self.calls(), [])
+        out, _ = self.relay("stop", self.stop_payload(), STUB_MODE="refuse-promise")
+        self.assertIn("followup_message", out)
+        self.assertEqual(self.calls()[0]["stdin"]["last_assistant_message"], REPLY)
+        self.assert_reply_in_no_log()
 
     def test_a_refusal_comes_back_as_a_followup_message_with_the_deadline_and_a_claude_shaped_payload(self):
         self.after()

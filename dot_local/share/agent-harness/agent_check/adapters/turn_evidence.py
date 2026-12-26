@@ -434,19 +434,42 @@ class LiveTurnEvidenceAdapter:
                 events.append(TurnToolEvent("tool", name, args_text=json.dumps(args), output=_compact_output(output)))
         return events
 
+    def _running_turn(self, conn):
+        return conn.execute("""
+            SELECT r.run_id, p.driver, json_extract(r.payload_json, '$.startedAt'), r.thread_id FROM orchestration_v2_projection_runs r
+            JOIN orchestration_v2_projection_provider_threads p USING (provider_thread_id)
+            WHERE r.status IN ('queued','preparing','starting','running','waiting')
+              AND r.status = 'running'
+              AND (r.thread_id = ? OR json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?)
+        """, (self.session, self.session)).fetchone()
+
+    def cursor_reply(self) -> str:
+        """The last item must itself be a finished answer. Never search back past a tool or another prompt."""
+        if not self.session or not self.t3_db.is_file():
+            return ""
+        try:
+            with closing(sqlite3.connect(self.t3_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as conn:
+                run = self._running_turn(conn)
+                if not run or run[1] != "cursor":
+                    return ""
+                row = conn.execute("""
+                    SELECT type, status, json_extract(payload_json, '$.text')
+                    FROM orchestration_v2_projection_turn_items WHERE run_id = ?
+                    ORDER BY ordinal DESC LIMIT 1
+                """, (run[0],)).fetchone()
+                if row and row[:2] == ("assistant_message", "completed") and isinstance(row[2], str):
+                    return row[2]
+        except sqlite3.Error:
+            pass
+        return ""
+
     def _current_events(self) -> List[TurnToolEvent]:
         if not self.session or not self.t3_db.is_file():
             return []
         events = []
         try:
             with closing(sqlite3.connect(self.t3_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
-                run = conn.execute("""
-                    SELECT r.run_id, p.driver, json_extract(r.payload_json, '$.startedAt'), r.thread_id FROM orchestration_v2_projection_runs r
-                    JOIN orchestration_v2_projection_provider_threads p USING (provider_thread_id)
-                    WHERE r.status IN ('queued','preparing','starting','running','waiting')
-                      AND r.status = 'running'
-                      AND (r.thread_id = ? OR json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?)
-                """, (self.session, self.session)).fetchone()
+                run = self._running_turn(conn)
                 if not run or (self.harness and self.harness != run[1]):
                     return []
                 self._turn_start, self._thread_id = run[2:]
@@ -486,7 +509,7 @@ class LiveTurnEvidenceAdapter:
                         command = parts[2] if len(parts) == 3 and parts[1] in ("-lc", "-c") else args
                         if not _decision_open_failed_output(command, result):
                             events.append(TurnToolEvent("command", "", command=command, output=_compact_output(result)))
-                self.can_verify_turn = run[1] in ("codex", "pi")
+                self.can_verify_turn = run[1] in ("codex", "pi", "cursor")
         except (sqlite3.Error, ValueError):
             return []
         return events

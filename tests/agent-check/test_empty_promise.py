@@ -652,7 +652,7 @@ print(json.dumps(prs[(repo, num)]))
         creations = adapter.read_turn_creations(None)
         self.assertEqual([c.kind for c in creations], ["command", "lead-launch", "board-item"])
         self.assertIn("plane-item add new", creations[0].description)
-        for harness, expected in (("codex", 2), ("pi", 2), ("cursor", 0)):
+        for harness, expected in (("codex", 2), ("pi", 2), ("cursor", 2)):
             t3_store.add(home, "orchestration_v2_projection_provider_threads", provider_thread_id=harness, driver=harness,
                          payload_json=json.dumps({"nativeThreadRef": {"nativeId": harness}}))
             t3_store.add(home, "orchestration_v2_projection_runs", run_id=harness, thread_id=harness,
