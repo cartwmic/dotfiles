@@ -58,7 +58,7 @@ jobs:
           BLOOD_BIN: ${{ runner.temp }}/blood-bin/blood
         run: |
           set -euo pipefail
-          python3 scripts/blood.py package "$RUNNER_TEMP/dist" "$GITHUB_REF_NAME"
+          python3 scripts/blood_release.py package "$RUNNER_TEMP/dist" "$GITHUB_REF_NAME"
           ls -la "$RUNNER_TEMP/dist"
           cat "$RUNNER_TEMP/dist/pins-${{ matrix.plat }}.txt"
 
@@ -87,6 +87,13 @@ jobs:
           test "$status" = 2
           cmp before facts.json
 
+      - name: Compare the unpacked report with Python
+        if: matrix.plat == 'linux-amd64'
+        run: |
+          scratch=$(mktemp -d)
+          tar xzf "$RUNNER_TEMP"/dist/repo-facts-*.tar.gz -C "$scratch"
+          REPO_FACTS_BIN="$scratch/repo-facts" python3 -B tests/blood/repo_facts_cases.py -v
+
       - name: Upload platform artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -94,5 +101,5 @@ jobs:
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
 
-# Publish from the tagged checkout with python3 scripts/blood.py publish RUN PR.
+# Publish from the tagged checkout with python3 scripts/blood_release.py publish RUN PR.
 # The personal machine checks the text of each archive member before uploading.

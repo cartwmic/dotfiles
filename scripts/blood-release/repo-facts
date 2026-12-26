@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+export REPO_FACTS_SKILLS=${0%/*}/libexec
+exec "$REPO_FACTS_SKILLS/repo-facts" "$@"

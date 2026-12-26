@@ -1,6 +1,11 @@
 /// SCC via pkg/graph (DiGraph.tarjan_scc), deterministic natural-id topological sort, and Axiomatic Design classification.
 namespace dmat
 
+pub struct Edge {
+    pub from: str,
+    pub to: str,
+}
+
 @derive(std.Json)
 pub struct CellPair {
     pub dp: str,
@@ -44,15 +49,54 @@ pub fn map_push_str(mut m: Map<str, Vec<str>>, key: str, val: str) {
     m.insert(key.clone(), move v)
 }
 
+/// Strongly connected components (size > 1) via `pkg/graph` `DiGraph.tarjan_scc`,
+/// each component sorted lexicographically and ordered by (-len, first_member).
+pub fn scc_components(nodes: [str], edges: [Edge]) -> Vec<Vec<str>> {
+    let sorted_nodes: Vec<str> = []
+    for n in nodes { sorted_nodes.push(n.clone()) }
+    sorted_nodes.sort()
+    let id_of = Map.new<str, graph.NodeId>()
+    let g = graph.DiGraph.with_capacity<u64, ()>(sorted_nodes.len(), edges.len())
+    for i in 0u64..sorted_nodes.len() {
+        let nid = try { g.add_node(i)? } catch { _ => graph.NodeId.from_u32(i.to_u32()) }
+        id_of.insert(sorted_nodes[i].clone(), nid)
+    }
+    for e in edges {
+        let .Some(u) = id_of.lookup(e.from) else { continue }
+        let .Some(v) = id_of.lookup(e.to) else { continue }
+        let _ = try {
+            let _ = g.add_edge(u, v, ())?
+            true
+        } catch { _ => false }
+    }
+    let scc = g.tarjan_scc()
+    let comps: Vec<Vec<str>> = []
+    for c in 0u64..scc.len() {
+        let members = scc.component(c)
+        if members.len() > 1u64 {
+            let names: Vec<str> = []
+            for nid in members { names.push(sorted_nodes[nid.index()].clone()) }
+            names.sort()
+            comps.push(move names)
+        }
+    }
+    comps.sort_by() { a, b =>
+        if a.len() > b.len() { std.Ordering.Less }
+        else if a.len() < b.len() { std.Ordering.Greater }
+        else { std.text.cmp(a[0u64], b[0u64]) }
+    }
+    comps
+}
+
 pub struct TopoResult {
     pub order: Vec<Vec<str>>,
     pub coupled: Vec<Vec<str>>,
 }
 
 /// Condense SCCs and topologically order blocks, sources first, ties broken by natural id of each block's first member.
-pub fn topo_blocks(nodes: [str], edges: [components.Edge]) -> TopoResult {
+pub fn topo_blocks(nodes: [str], edges: [Edge]) -> TopoResult {
     let coupled: Vec<Vec<str>> = []
-    for c in components.scc_components(nodes, edges).view_of() {
+    for c in scc_components(nodes, edges).view_of() {
         let sc = c.clone()
         sort_strs_natural(mut sc)
         coupled.push(move sc)
@@ -220,10 +264,10 @@ pub fn analyse(model: Model) -> Analysis {
         }
     }
     sort_strs_natural(mut pair_dps)
-    let edges: Vec<components.Edge> = []
+    let edges: Vec<Edge> = []
     for c in xs.view_of() {
         let .Some(target_dp) = fr_dp.lookup(c.fr) else { continue }
-        if pair.lookup(c.dp).is_some() { edges.push(components.Edge { from: c.dp.clone(), to: target_dp.clone() }) }
+        if pair.lookup(c.dp).is_some() { edges.push(Edge { from: c.dp.clone(), to: target_dp.clone() }) }
     }
     let topo = topo_blocks(pair_dps.view_of(), edges.view_of())
     let order: Vec<str> = []

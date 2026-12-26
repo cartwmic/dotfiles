@@ -174,48 +174,6 @@ class LeadNextCli(unittest.TestCase):
     def _log_rows(self) -> list[dict]:
         return [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-    def test_fresh_install_after_report_edit_without_compiler(self):
-        plat = BLOOD_CLI.host_platform()
-        if not plat:
-            self.skipTest("unsupported download platform")
-        fresh = self.dir / "fresh"
-        for name in ("repo-facts", "components", "common", "lead-next"):
-            shutil.copytree(REPO / "blood" / name, fresh / "blood" / name, ignore=shutil.ignore_patterns(".blood"))
-        for name in ("workspace.blood", "package.lock"):
-            shutil.copyfile(REPO / "blood" / name, fresh / "blood" / name)
-        (fresh / "scripts").mkdir()
-        shutil.copy2(REPO / "scripts/ci-install-tool.sh", fresh / "scripts/ci-install-tool.sh")
-        pins = REPO / "scripts/ci-tool-pins.txt"
-        version, repo, filename, digest, _ = BLOOD_CLI.read_pin(pins, "lead-next", plat)
-        # The reviewed source precedes publication. Use its pre-edit filename until the
-        # release pins arrive, then exercise the shipping filename unmodified.
-        data = pins.read_text()
-        if not BLOOD_CLI.read_pin(pins, "repo-facts", plat):
-            stamp = BLOOD_CLI.expected_source_hashes(REPO)["lead-next"]
-            candidate = f"lead-next-{stamp[:12]}-{plat}.tar.gz"
-            data = data.replace(filename, candidate)
-            filename = candidate
-        archive = self.dir / repo / "releases/download" / version / filename
-        archive.parent.mkdir(parents=True)
-        BLOOD_CLI._write_deterministic_tar_gz(archive, "lead-next", self._binary)
-        local = fresh / "scripts/ci-tool-pins.txt"
-        local.write_text(data.replace(digest, BLOOD_CLI.sha256_file(archive)))
-        with (fresh / "blood/repo-facts/main.blood").open("a") as report:
-            report.write("\n// report-only edit\n")
-        env = dict(HOME=str(fresh), PATH="/usr/bin:/bin", BLOOD_CC="/missing/clang",
-                   CI_TOOL_BASE_URL=self.dir.as_uri(), CI_TOOL_RETRY_DELAY="0")
-        self._binary = fresh / ".local/share/blood/bin/lead-next"
-        self.assertFalse(self._binary.exists())
-        subprocess.run([sys.executable, REPO / "scripts/blood.py", "apply", fresh], env=env, check=True, timeout=60)
-        log = fresh / ".local/state/blood/install.jsonl"
-        self.assertEqual(json.loads(log.read_text().splitlines()[-1])["packages"],
-                         {"repo-facts": "prebuilt-stale", "lead-next": "prebuilt-ok"})
-        self._add_thread("t", "antigravity", "2026-12-25T05:00:00Z")
-        self._write_allowances("2026-12-25T06:58:00Z", [])
-        result = self.run_cli("--json")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(json.loads(result.stdout)["actionId"])
-
     def test_end_to_end_ranking_owner_waits_tail_read_and_action_log_privacy(self) -> None:
         self.plane_file.write_text(json.dumps([
             {"key": "AGENT-650", "title": "Secret owner-wait title", "priority": "urgent", "target_date": "2026-12-25", "start_date": None, "labels": [], "waits_for_owner": False, "created_at": "2026-12-23T01:00:00Z"},

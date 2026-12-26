@@ -1,5 +1,6 @@
 #!/bin/sh
 # Chezmoi run_onchange script: build blood/* locally when Clang 16+ is present, else install SHA-256-verified prebuilt binaries into ~/.local/share/blood/bin.
+# Personal profile only (.chezmoiignore excludes axon-work-computer and termux; runs on personal desktops, Mac mini, and personal container pods).
 {{- $pkgNames := list "blood" }}
 {{- range $pkgFile := (glob (joinPath .chezmoi.sourceDir "blood/*/package.blood") | sortAlpha) }}
 {{-   $pkgNames = append $pkgNames (base (dir $pkgFile)) }}
