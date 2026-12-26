@@ -91,4 +91,4 @@ jq -c 'select(.action=="allowances") | .utc as $utc | .paceChanges[]? | {$utc} +
 jq -c 'select(.action=="allowances") | .ended[]?' ~/.local/state/agent-ops/workflows.jsonl
 ```
 
-Change course when more than one message in ten is false over a week, when a jump to twice the allowed pace takes more than one short window to be told, or when a weekly allowance runs out, or ends with more than 15% left, without a message before it.
+Change course when a jump to twice the allowed pace takes more than one short window to be told, when a weekly allowance runs out without a message before it, or when it resets with enough left for a job that was waiting, without a message before it. Both are harm: a stopped week cannot be resumed, and paid allowance left at the reset is lost. A false message costs a few seconds of reading, so no share of false messages is a reason on its own; read why each was false and fix that.

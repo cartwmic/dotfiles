@@ -149,7 +149,7 @@ unit. The comparison takes at most a minute and has its own log.
 **Way back.** Set `enabled: false` on the `main-audit` row and run `dotfiles-apply` (the loader stops
 the timer), or revert the merge commit.
 
-**Measures.** Log line above. Change course on: a run over 60 s; a `drift` count that names a file
+**Measures.** Log line above. Change course on: a `drift` count that names a file
 chezmoi itself rewrites at apply time (a false alarm); exit 2 on two days in a row; a `skipped_paths`
 entry not in the expected table above.
 

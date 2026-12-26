@@ -23,11 +23,12 @@ Plan: the reliability root fix (umbrella cartwmic/dotfiles#1753). This change bu
 Every outcome is a row in `workflows.jsonl` with `id` and `duration_ms`; the counts are in the `gate-measures` row of `fleet.jsonl`.
 
 Numbers that change course:
-- a gate reaches 12 h with no recommendation;
 - `needs_you_dupes` above 0 (gate/card collisions; two distinct cards sharing a board item do not count);
 - any B1 `gate-track-miss` above 0;
 - `gate-park-error` that is not a T3 outage;
-- `dup-refused` after day 3.
+- `dup-refused` rows, read for their cause: a refused duplicate costs the owner nothing, but repeated ones mean a lead is redoing work.
+
+A duplicate card or a missed gate is something the owner sees or waits on, so one is enough. No age limit for a gate without a recommendation: no gate in the measures (15 `gate-measures` rows, largest missed age 0 h) has made the owner wait.
 
 Way back: `git revert` of this change's one merge commit. A watchdog restart picks up the revert; no switch to flip. Each part is on when this merges.
 
