@@ -695,7 +695,10 @@ def handoff_fields(texts):
     handoff = ""
     card = ""
     for text in texts:
+        disclaimed = False
         for line in text.splitlines():
+            if re.search(r"not Michael['’]s words", line, re.I):
+                disclaimed = True
             if not card and line.startswith("Waits for Michael:"):
                 ref = re.search(r"\(card ([a-f0-9]{8,32})\)", line)
                 card = ref[1] if ref else ""
@@ -711,10 +714,12 @@ def handoff_fields(texts):
                 elif outside := OFF_T3.match(source):
                     # Any place is valid. Exclude explicitly disowned quotes and CI run citations.
                     run = re.match(r"(?:GitHub run \d+|https://github\.com/[^/]+/[^/]+/actions/runs/\d+)", outside[1], re.I)
-                    if not run and not re.search(r"not Michael['’]s words", text, re.I):
+                    if not run and not disclaimed:
                         words = True
                 elif not source.startswith("Card "):
                     words = True
+                # Each appended request has its own words followed by its own source.
+                disclaimed = False
     return {"request": words, "handoff": handoff, "card": card}
 
 

@@ -755,6 +755,20 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS).returncode, 0)
         self.assertEqual(len([path for _, path in self.state["requests"] if path.endswith("/states/")]), 1, "the states are read once")
 
+    def test_an_agent_report_can_gain_an_owner_request(self):
+        self.state["items"][0]["description_html"] = "<p>Not Michael's words: found in review</p><p>Said: off-t3: review</p>"
+
+        def request():
+            result = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)[0]["request"]
+
+        self.assertFalse(request())
+        added = self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "Fix this too",
+                                "--finished-when", "The fix is live", **self.reader())
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.assertTrue(request())
+
     def test_handoffs_read_only_changed_open_items(self):
         self.state["states"] = [*STATES, {"id": "s-back", "name": "Backlog", "group": "backlog"}]
         self.state["items"] = items(7)
