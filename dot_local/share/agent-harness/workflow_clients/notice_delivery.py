@@ -125,6 +125,10 @@ def deliver(args):
         text = sys.stdin.read().strip()
         if not text:
             raise ValueError('Empty message')
+        if purpose == 'correction':
+            revised, _, original = text.partition('\nOriginal:')
+            quote = 'Correction. Original: ' + original.strip() if original.strip() else 'Correction (original not given).'
+            text = revised.rstrip() + '\n' + quote
         entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text, sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent')
         if purpose != 'routine':
             return send(command, purpose, [entry])

@@ -851,6 +851,17 @@ for (const v of [undefined, 'on', 'OFF', 1]) {
 }
 """)
 
+    def test_missing_original_is_visible_and_does_not_hold_a_correction(self):
+        scenario("decision-quote", r"""
+for (const original of [undefined, '   ']) {
+  fresh();
+  await sim.start('k1',base({correction:true,original}));
+  const sent = toThread('coord-thread');
+  same(sent.length,1,'immediate delivery');
+  if (!sent[0].stdin.includes('Correction (original not given).')) fail(sent[0].stdin);
+}
+""")
+
     def test_correction_card_quotes_original_without_draining_routine_updates(self):
         scenario("decision-correction", r"""
 fresh();

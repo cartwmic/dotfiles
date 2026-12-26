@@ -292,7 +292,9 @@ workflow(
     const key = String(payload.key);
     const runId = String(run?.id ?? key);
     const urgent = payload.urgent === true || payload.correction === true;
-    const decision = payload.correction ? `${payload.decision}\nCorrection. Original: ${payload.original || "original not supplied"}` : payload.decision;
+    const original = payload.original?.trim();
+    const quote = original ? `Correction. Original: ${original}` : "Correction (original not given).";
+    const decision = payload.correction ? `${payload.decision}\n${quote}` : payload.decision;
     // The open item this card is about (S1, stalled-items.ts): the watchdog reads it back from `request.data.item` and then sends nothing more about that item while the card is open.
     const itemKey = String(payload.item ?? "").trim();
     const missing = String(payload.missing ?? "").replace(/\s+/g, " ").trim();

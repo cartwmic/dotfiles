@@ -80,6 +80,12 @@ class Delivery(unittest.TestCase):
         self.send('flush')
         self.assertEqual(self.deliveries(), ['main-chat', 'first', '', 'second'])
 
+    def test_correction_reports_missing_quote_and_never_waits(self):
+        self.send('main','correction',text='Revised to four')
+        self.send('main','correction',text='Revised to five\nOriginal: Revised to four')
+        self.assertEqual(self.deliveries(), ['main-chat', 'Revised to four', 'Correction (original not given).',
+                                            'main-chat', 'Revised to five', 'Correction. Original: Revised to four'])
+
     def test_explicit_retry_during_lock(self):
         db = self.history()
         (self.home/'fail').touch()
@@ -95,10 +101,10 @@ class Delivery(unittest.TestCase):
         self.send('coordinator','routine',text='unrelated news')
         with sqlite3.connect(db) as locked:
             locked.execute('BEGIN EXCLUSIVE')
-            self.send('coordinator','correction',text='First correction to “old estimate”')
-            self.send('coordinator','correction',text='Second correction to “revised estimate”')
-        self.assertEqual(self.deliveries(), ['coord','First correction to “old estimate”',
-                                             'coord','Second correction to “revised estimate”'])
+            self.send('coordinator','correction',text='First correction\nOriginal: old estimate')
+            self.send('coordinator','correction',text='Second correction\nOriginal: revised estimate')
+        self.assertEqual(self.deliveries(), ['coord','First correction','Correction. Original: old estimate',
+                                             'coord','Second correction','Correction. Original: revised estimate'])
         self.send('flush')
         self.assertEqual(self.deliveries()[-2:], ['coord','unrelated news'])
 
@@ -182,11 +188,11 @@ sys.exit(int(first))
         self.send('direct', ok=False)
         self.assertEqual((self.state/'notice-minutes').read_text(), '20')
         (self.home/'fail').unlink()
-        self.send('coordinator', 'correction', text='correction of “original”')
-        self.assertEqual(self.deliveries(), ['coord','correction of “original”'])
+        self.send('coordinator', 'correction', text='revision\nOriginal: original')
+        self.assertEqual(self.deliveries(), ['coord','revision','Correction. Original: original'])
         self.send('flush')
         self.assertEqual(self.deliveries(),
-                         ['coord','correction of “original”','coord','original'])
+                         ['coord','revision','Correction. Original: original','coord','original'])
 
     def test_direct_and_correction(self):
         self.send('main', 'routine', text='original')

@@ -339,8 +339,6 @@ def do_open(call, separate=False, send_with_missing=False):
     call.rec.update(action="open", key=key)
     if "planRecord" in payload:
         return usage(call, "planRecord is retired: attach T3 message pointers to the board item (plane-item add PROJECT-SEQ --said t3:<thread>/<msg>) and pass item + shartifacts link")
-    if payload.get("correction") is True and not has_text(payload.get("original")):
-        return usage(call, 'Include the text being corrected in "original".')
     problem = fix_choices(payload)
     reply = payload.get("replyThreadId")
     if problem is None and reply not in (None, "") and not (isinstance(reply, str) and THREAD_ID_SHAPE.fullmatch(reply.strip())):
