@@ -44,7 +44,7 @@ async function warnAllowances(now: number, test = false): Promise<string> {
         if (!test && notice.mark?.side === "in" && (role === "coordinator" || role === "main") &&
             reading.paceChanges?.some((c: { name: string; to: string; reset?: boolean }) =>
               c.name === notice.name && c.to === "in" && !c.reset) &&
-            collectNotices() && await collectUpdate(runCommandResult, role, "routine", notice.text)) {
+            collectNotices() && await collectUpdate(runCommandResult, role, notice.text)) {
           remaining.delete(role);
           const latest = readAllowanceState();
           saveAllowanceState({ ...latest, marks: { ...latest.marks, [notice.key]: markFor() } });

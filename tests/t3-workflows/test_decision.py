@@ -851,7 +851,7 @@ for (const v of [undefined, 'on', 'OFF', 1]) {
 }
 """)
 
-    def test_correction_card_includes_waiting_text_and_identifies_original(self):
+    def test_correction_card_quotes_original_without_draining_routine_updates(self):
         scenario("decision-correction", r"""
 fresh();
 const sender = path.join(clients, 'notice_delivery.py');
@@ -859,15 +859,16 @@ fs.copyFileSync(path.resolve(wfDir, '../../dot_local/share/agent-harness/workflo
 process.env.PATH = fdir + ':' + process.env.PATH;
 const send = (args, input) => require('node:child_process').execFileSync('python3',['-IB', sender, ...args],{input});
 send(['20'],'');
-send(['coordinator','routine'],'Earlier estimate');
+send(['coordinator','routine'],'Prior card about cost');
 await sim.start('k1',base({correction:true,original:'Prior card about cost'}));
 const messages = toThread('coord-thread').map(c=>c.stdin);
 same(messages.length,1,'one delivery');
 const data = sim.questions('decision')[0].request.data;
 same([data.decision.split('\n')[0],data.urgent],['Merge PR 12?',true],'the phone gets the question first');
-if (!/Earlier estimate[\s\S]*Merge PR 12[\s\S]*Correction[\s\S]*Prior card about cost/.test(messages[0])) fail(messages[0]);
+if (!/Merge PR 12[\s\S]*Correction[\s\S]*Prior card about cost/.test(messages[0])) fail(messages[0]);
 send(['flush'],'');
-same(calls().length,1,'original does not follow the correction');
+same(calls().length,2,'routine delivery stays separate');
+if (!/Earlier update .*Later corrections take precedence.*[\s\S]*Prior card about cost/.test(calls()[1].stdin)) fail('missing historical context');
 """)
 
     def test_corrections_follow_recipient_and_do_not_repeat_after_failure(self):
@@ -890,7 +891,7 @@ for (const mode of ['explicit','off','failed','fallback']) {
   send([main ? 'main' : 'coordinator','routine'],'Earlier estimate');
   await sim.start('k1',base({correction:true,original:'Prior card',notifyThreadId:mode === 'explicit' ? id : undefined}));
   const sent = toThread(id);
-  if (!/Earlier estimate[\s\S]*Correction/.test(sent[0]?.stdin)) errors.push(mode+' missing original');
+  if (!/Correction. Original: Prior card/.test(sent[0]?.stdin) || sent[0].stdin.includes('Earlier estimate')) errors.push(mode+' missing original');
   if (mode === 'failed' && sent.length > 1) errors.push('second independent send');
   setFail([]);
   if (mode === 'explicit' || mode === 'failed') {
@@ -903,7 +904,7 @@ for (const mode of ['explicit','off','failed','fallback']) {
   }
   const count = calls().length;
   send(['flush'],'');
-  if (calls().length !== count) errors.push(mode+' stale retry');
+  if (calls().length !== count+1 || !calls().at(-1).stdin.endsWith('Earlier estimate\n') || calls().at(-1).stdin.includes('Prior card')) errors.push(mode+' stale retry');
 }
 same(errors,[],'all correction routes');
 """)

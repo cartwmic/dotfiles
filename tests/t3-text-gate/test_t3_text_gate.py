@@ -339,7 +339,7 @@ class Refusals(Gate):
         (state / "notice-minutes").write_text("20")
         for harness in self.HARNESSES:
             args = {"threadId":"coord", "message":"private"}
-            for fields, allowed in [({},True), ({"clientRequestId":"routine-123"},False), ({"message":"URGENT: help"},True), ({"clientRequestId":"now-123"},True),
+            for fields, allowed in [({},True), ({"clientRequestId":"routine-123"},False), ({"clientRequestId":"correction-123"},True), ({"message":"URGENT: help"},True), ({"clientRequestId":"now-123"},True),
                                     ({"message":"[coordinator-clear:run] Fresh start", "freshContext":True,
                                       "clientRequestId":"coordinator-clear-run"},True), ({"threadId":"peer"},True)]:
                 for refusal in self.call(harness, "t3_thread_send", {**args, **fields}, AGENT_COORDINATOR_THREAD_ID="coord"):

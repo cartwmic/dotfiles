@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import sqlite3
@@ -51,6 +52,10 @@ class Delivery(unittest.TestCase):
                                 text=True, input=text, capture_output=True)
         self.assertEqual(result.returncode == 0, ok, result.stderr)
 
+    def deliveries(self):
+        return re.sub(r'Earlier update \(.*?\). Later corrections take precedence. ', '',
+                      self.calls.read_text()).replace('Agent update from source:\n','').splitlines()
+
     def history(self):
         data = self.home/'.t3/userdata'
         data.mkdir()
@@ -73,7 +78,29 @@ class Delivery(unittest.TestCase):
         self.send('main', 'routine', text='second')
         self.send('flush')
         self.send('flush')
-        self.assertEqual(self.calls.read_text().replace('Agent update from source:\n','').splitlines(), ['main-chat', 'first', '', 'second'])
+        self.assertEqual(self.deliveries(), ['main-chat', 'first', '', 'second'])
+
+    def test_explicit_retry_during_lock(self):
+        db = self.history()
+        (self.home/'fail').touch()
+        self.send('coordinator','correction',text='updated',ok=False)
+        (self.home/'fail').unlink()
+        with sqlite3.connect(db) as locked:
+            locked.execute('BEGIN EXCLUSIVE')
+            self.send('coordinator','correction',text='updated')
+        self.assertEqual(self.calls.read_text().count('updated'),1)
+
+    def test_second_correction_during_lock(self):
+        db = self.history()
+        self.send('coordinator','routine',text='unrelated news')
+        with sqlite3.connect(db) as locked:
+            locked.execute('BEGIN EXCLUSIVE')
+            self.send('coordinator','correction',text='First correction to “old estimate”')
+            self.send('coordinator','correction',text='Second correction to “revised estimate”')
+        self.assertEqual(self.deliveries(), ['coord','First correction to “old estimate”',
+                                             'coord','Second correction to “revised estimate”'])
+        self.send('flush')
+        self.assertEqual(self.deliveries()[-2:], ['coord','unrelated news'])
 
     def test_recorded_delivery_survives_lost_acknowledgement(self):
         db = self.history()
@@ -94,7 +121,8 @@ with sqlite3.connect(Path.home()/'.t3/userdata/statev2.sqlite') as db:
 sys.exit(int(first))
 """)
         self.send('coordinator','routine',text='old estimate')
-        self.send('coordinator','correction',text='new estimate',ok=False)
+        self.send('coordinator','routine',text='new estimate')
+        self.send('flush',ok=False)
         with sqlite3.connect(db) as conn:
             self.assertIn('new estimate', conn.execute('select payload_json from received').fetchone()[0])
         self.send('coordinator','routine',text='later update')
@@ -109,7 +137,9 @@ sys.exit(int(first))
         self.assertEqual(len(rows), 2)
         self.assertIn('old estimate', rows[0])
         self.assertIn('new estimate', rows[0])
-        self.assertEqual(rows[1], 'Agent update from source:\nlater update\n')
+        self.assertTrue(rows[1].endswith('Agent update from source:\nlater update\n'))
+        self.assertNotIn('old estimate', rows[1])
+        self.assertNotIn('new estimate', rows[1])
 
     def test_real_tick_retries_and_measures_both_chats(self):
         data = self.home/'.t3/userdata'
@@ -140,36 +170,38 @@ sys.exit(int(first))
         self.send('main','routine',text='another')
         self.send('tick')
         self.send('tick')
-        self.assertEqual(self.calls.read_text().splitlines(), ['main-chat','Agent update from source:', 'waiting','','Agent update from source:', 'another'])
+        self.assertEqual(self.deliveries(), ['main-chat','waiting','','another'])
         rows = list(map(json.loads, (self.state/'workflows.jsonl').read_text().splitlines()))
         self.assertEqual([(r['chat'],r['turns'],r['estimated_usd']) for r in rows if r['action']=='notice-hour'],
                          [('main',0,0),('coordinator',1,.001)])
 
-    def test_failed_switch_does_not_split_a_correction(self):
+    def test_failed_switch_keeps_history_but_correction_goes_direct(self):
+        self.history()
         self.send('coordinator', 'routine', text='original')
         (self.home/'fail').touch()
         self.send('direct', ok=False)
         self.assertEqual((self.state/'notice-minutes').read_text(), '20')
         (self.home/'fail').unlink()
-        self.send('coordinator', 'correction', text='correction')
+        self.send('coordinator', 'correction', text='correction of “original”')
+        self.assertEqual(self.deliveries(), ['coord','correction of “original”'])
         self.send('flush')
-        self.assertEqual(self.calls.read_text().replace('Agent update from source:\n','').splitlines(),
-                         ['coord','original','','correction'])
+        self.assertEqual(self.deliveries(),
+                         ['coord','correction of “original”','coord','original'])
 
     def test_direct_and_correction(self):
         self.send('main', 'routine', text='original')
         self.send('coordinator', 'routine', text='later')
         self.send('coordinator', 'now', text='urgent')
-        self.assertEqual(self.calls.read_text().replace('Agent update from source:\n','').splitlines(), ['coord','urgent'])
-        self.send('main', 'correction', text='correction')
+        self.assertEqual(self.deliveries(), ['coord','urgent'])
+        self.send('main', 'now', text='correction of “original”')
         self.send('direct')
         self.send('coordinator', 'routine', text='direct')
         self.send('flush')
-        self.assertEqual(self.calls.read_text().replace('Agent update from source:\n','').splitlines(),
-                         ['coord','urgent','main-chat','original','','correction','coord','later','coord','direct'])
+        self.assertEqual(self.deliveries(),
+                         ['coord','urgent','main-chat','correction of “original”','main-chat','original','coord','later','coord','direct'])
         rows = (self.state/'workflows.jsonl').read_text()
         self.assertNotIn('original', rows)
-        self.assertTrue(any(json.loads(line).get('count') == 2 for line in rows.splitlines()))
+        self.assertIn('Later corrections take precedence', self.calls.read_text())
 
 
 if __name__ == "__main__":

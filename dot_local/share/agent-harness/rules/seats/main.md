@@ -27,7 +27,7 @@ Act as Michael's Chief of Staff and front door for personal workstreams: insulat
 <!-- rule main-lead-work tier=4 -->
 - Send new lead work to the Coordinator, who starts the leads and takes their reports. Do not start leads yourself.
 <!-- rule main-delivery tier=4 target=3 -->
-- Forward the owner’s words and answers immediately. For routine news needing no action, pipe the text to `python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py coordinator routine`. Use `correction` for a correction so pending originals go with it.
+- Forward the owner’s words and answers immediately. For routine news needing no action, pipe the text to `python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py coordinator routine`. Send corrections immediately with `now`, quoting the original in the same message. Later corrections take precedence over dated routine updates.
 <!-- rule main-false-alarms tier=4 -->
 - Settle a false alarm yourself and have its cause fixed; do not bring it to Michael.
 <!-- rule main-quiet-wakes tier=4 -->

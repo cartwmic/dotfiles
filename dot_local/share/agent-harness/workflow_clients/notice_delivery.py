@@ -43,7 +43,7 @@ def route(args):
         if args["threadId"] != target:
             continue
         purpose = str(args.get("clientRequestId", "")).partition("-")[0]
-        if args.get("freshContext") is True or purpose not in ("routine", "correction") or str(args["message"]).startswith("URGENT:"):
+        if args.get("freshContext") is True or purpose != "routine" or str(args["message"]).startswith("URGENT:"):
             log("notice-route", "immediate", chat=chat)
             return None
         log("notice-route", "redirect", chat=chat, purpose=purpose)
@@ -59,7 +59,11 @@ def log(action, outcome, **fields):
 
 
 def body(entries):
-    return '\n\n'.join('Agent update from '+entry['sender']+':\n'+entry['text'] for entry in entries)
+    def render(entry):
+        when = datetime.fromtimestamp(entry['at'], timezone.utc).isoformat(timespec='seconds')
+        label = f"Earlier update ({when}). Later corrections take precedence. " if entry.get('routine') else ''
+        return label + 'Agent update from ' + entry['sender'] + ':\n' + entry['text']
+    return '\n\n'.join(map(render, entries))
 
 
 def unconfirmed(chat, pending):
@@ -97,7 +101,7 @@ def send(chat, purpose, entries):
     ok = not error
     if error:
         print(error, file=sys.stderr)
-    outcome = 'retry' if purpose in ('bundle', 'correction') else 'failed'
+    outcome = 'retry' if purpose == 'bundle' else 'failed'
     log('notice', 'sent' if ok else outcome, error=error, chat=chat, purpose=purpose, count=len(entries),
         ids=[entry['id'] for entry in entries], oldest_seconds=round(started-entries[0]['at'], 3),
         duration_ms=round(1000*(time.time()-started)))
@@ -122,7 +126,7 @@ def deliver(args):
         if not text:
             raise ValueError('Empty message')
         entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text, sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent')
-        if purpose not in ('routine', 'correction'):
+        if purpose != 'routine':
             return send(command, purpose, [entry])
     elif args not in (['10'], ['20'], ['direct'], ['flush'], ['tick']):
         raise ValueError('Use main|coordinator routine|correction|now with text on stdin, or 20|10|direct|flush|tick')
@@ -146,33 +150,25 @@ def deliver(args):
         for chat in ([command] if command in CHATS else CHATS):
             queue = STATE/('waiting-'+chat+'.json')
             pending = json.loads(queue.read_text()) if queue.exists() else []
-            fresh_correction = False
             if command in CHATS:
-                # A workflow may replay the same opening while its first attempt is still queued.
-                if purpose != 'correction' or not any(item['text'] == text for item in pending):
-                    fresh_correction = purpose == 'correction'
-                    pending.append(entry)
-                    save(queue, json.dumps(pending))
-                    log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
-                if purpose == 'routine':
-                    continue
-            remaining = unconfirmed(chat, pending)
-            if remaining is None:
-                # A new correction must still go immediately with its originals.
-                if not fresh_correction:
-                    log('notice', 'retry', chat=chat, error='history unavailable')
-                    if command == 'tick' and minutes:
-                        last.unlink(missing_ok=True)
-                    ok = False
-                    continue
-            else:
-                pending = remaining
+                entry['routine'] = True
+                pending.append(entry)
+                save(queue, json.dumps(pending))
+                log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
+                return True
+            pending = unconfirmed(chat, pending)
+            if pending is None:
+                log('notice', 'retry', chat=chat, error='history unavailable')
+                if command == 'tick' and minutes:
+                    last.unlink(missing_ok=True)
+                ok = False
+                continue
             if not pending:
                 queue.unlink(missing_ok=True)
                 continue
             pending[-1].setdefault('attempted', datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z'))
             save(queue, json.dumps(pending))
-            if send(chat, 'correction' if command in CHATS else 'bundle', pending):
+            if send(chat, 'bundle', pending):
                 queue.unlink()
             else:
                 if command == 'tick' and minutes:

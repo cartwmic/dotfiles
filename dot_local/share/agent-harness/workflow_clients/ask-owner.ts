@@ -39,9 +39,9 @@ export function collectNotices(): boolean {
   }
 }
 
-export function collectUpdate(run: OwnerRunner, chat: string, purpose: "routine" | "correction", input: string): Promise<boolean> {
+export function collectUpdate(run: OwnerRunner, chat: string, input: string): Promise<boolean> {
   const script = path.join(os.homedir(), ".local/share/agent-harness/workflow_clients/notice_delivery.py");
-  return run("python3", ["-IB", script, chat, purpose], { input, timeout: 35_000 }).then(result => result.code === 0);
+  return run("python3", ["-IB", script, chat, "routine"], { input, timeout: 35_000 }).then(result => result.code === 0);
 }
 
 function stateDir(): string {
@@ -402,7 +402,7 @@ export function failedSendState(record: string, noAnswer: boolean): "delivered" 
  * `mayBeSent`: an earlier try may have sent it (a restart in the middle of a step). It is then sent only when the record can be read and does not show it.
  * `state`: "delivered"; "absent" (t3 said the send failed, and it is not in the record); "unknown" (it may be there or still arrive: the record cannot be read, or t3 gave no answer in time).
  */
-export function deliverToThread(run: OwnerRunner, threadId: string, message: string, mayBeSent = false, correctionMainId?: string): Promise<{ state: "delivered" | "absent" | "unknown"; detail: string }> {
+export function deliverToThread(run: OwnerRunner, threadId: string, message: string, mayBeSent = false): Promise<{ state: "delivered" | "absent" | "unknown"; detail: string }> {
   return (async () => {
     try {
       const before = await messageRecord(run, threadId, message);
@@ -414,16 +414,8 @@ export function deliverToThread(run: OwnerRunner, threadId: string, message: str
         if (res.code === null || res.code === STOPPED_EXIT) noAnswer = true;
         return res;
       };
-      // Resolve the actual recipient, including explicit ids. Only one sender owns retries.
-      let chat;
-      if (correctionMainId && collectNotices() && !isRelayTarget(threadId)) {
-        if (bareId(threadId) === bareId(correctionMainId)) chat = "main";
-        else if (bareId(threadId) === bareId(readThreadId().threadId)) chat = "coordinator";
-      }
-      const { ok, detail } = chat && fs.existsSync(path.join(stateDir(), `waiting-${chat}.json`))
-        ? { ok: await collectUpdate(watched, chat, "correction", message), detail: "correction delivery failed" }
-        : await sendToThread(watched, threadId, message);
-      if (ok) return { state: "delivered", detail: chat ? "" : detail };
+      const { ok, detail } = await sendToThread(watched, threadId, message);
+      if (ok) return { state: "delivered", detail };
       return { state: failedSendState(await messageRecord(run, threadId, message), noAnswer), detail };
     } catch (err) {
       return { state: "unknown", detail: String((err as Error)?.message ?? err).slice(0, 160) };

@@ -458,7 +458,7 @@ On personal hosts, chezmoi creates `~/.config/agent-harness/seat-models.json` on
 ## Workflow notices (personal profile)
 
 {{ if eq .profile "personal" -}}
-For routine updates, pipe the text to `python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py main routine` or use `coordinator` as the destination. Use `correction` to deliver waiting originals with a correction. Owner messages, warnings, review requests, answers and anything urgent or uncertain go straight through.
+For routine updates, pipe the text to `python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py main routine` or use `coordinator` as the destination. Send corrections immediately with `now`, quoting the original in the same message. Later corrections take precedence over dated routine updates. Owner messages, warnings, review requests, answers and anything urgent or uncertain go straight through.
 
 Run `python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py 20` to collect every other ten-minute check. Use `10` for every check or `direct` to drain both queues and restore direct delivery. Empty queues send nothing. A failed bundle stays for the next check. Compare the same UTC hours in the workflow log using the latest notice-hour rows. Turns count once at their start. A missing estimate is unknown. Check merge-receipt rows for work shifted to leads.
 {{ end -}}
