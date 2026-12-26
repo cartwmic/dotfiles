@@ -534,6 +534,8 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((r.returncode, r.stderr, self.asked(), self.rows()[-1]["comparison"]), (0, "", None, "off"))
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Said: t3:t/m0", **self.reader("a part")).returncode, 0, "off means that nothing new is refused")
         self.assertEqual(self.new(*args, "--elsewhere", "x => later", **self.reader("a part")).returncode, 0)
+        self.state["items"][0]["state"] = "s-done"
+        self.assertEqual(self.run_script("add", "WORK-1", *args, **self.reader("a part")).returncode, 0)
 
     def add(self, *more, project="WORK"):
         return self.run_script("add", project, "--title", "Refunds by text", "--words", "let me text <you> for a refund", "--said", "t3:thread-1/msg-1",
