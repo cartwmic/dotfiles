@@ -317,14 +317,19 @@ class Repo(unittest.TestCase):
 
     def test_spawning_a_sleeping_product_script_requires_fake_clock_or_a_reason(self):
         self.put("bin/worker.sh", "#!/bin/sh\n" + SH_WAIT)
+        self.put("dot_local/bin/executable_my-tool.tmpl", "#!/bin/sh\n" + SH_WAIT)
         self.put("tests/a/test_uncontrolled.py",
                  'import subprocess\nfrom pathlib import Path\nSCRIPT = Path("bin/worker.sh")\nsubprocess.run(["sh", str(SCRIPT)])\n')
         self.put("tests/a/test_controlled.py",
                  'import subprocess\nfrom pathlib import Path\nfrom fake_clock import FakeClock\nSCRIPT = Path("bin/worker.sh")\nclock = FakeClock(Path("."), env)\nsubprocess.run(["sh", str(SCRIPT)], env=env)\n')
+        self.put("tests/a/test_wrong_env.py",
+                 'import os, subprocess\nfrom pathlib import Path\nfrom fake_clock import FakeClock\nSCRIPT = Path("bin/worker.sh")\nclock = FakeClock(Path("."), clock_env)\nsubprocess.run(["sh", str(SCRIPT)], env=os.environ.copy())\n')
         self.put("tests/a/test_unused_import.py",
                  'import subprocess\nfrom pathlib import Path\nfrom fake_clock import FakeClock\nSCRIPT = Path("bin/worker.sh")\nsubprocess.run(["sh", str(SCRIPT)])\n')
         self.put("tests/a/test_self_attr.py",
                  'from subprocess import run\nfrom pathlib import Path\nclass T:\n    def f(self):\n        self.script = Path("bin/worker.sh")\n        run(["sh", str(self.script)])\n')
+        self.put("tests/a/test_bin_render.py",
+                 'import subprocess\nSCRIPT = bin_render.script("my-tool", tmp)\ndef launch(script=SCRIPT):\n    subprocess.run(["sh", str(script)])\n')
         self.put("tests/a/test_reasoned.py",
                  'import subprocess\nfrom pathlib import Path\nSCRIPT = Path("bin/worker.sh")\n# real-clock: tests --help without sleeping\nsubprocess.run(["sh", str(SCRIPT), "--help"])\n')
         self.put("tests/a/test_reader_only.py",
@@ -332,37 +337,43 @@ class Repo(unittest.TestCase):
         code, out, _ = self.lint()
         self.assertEqual(code, 1)
         self.assertEqual(out.splitlines(), [
+            'tests/a/test_bin_render.py:4 program-sleep subprocess.run(["sh", str(script)]) [dot_local/bin/executable_my-tool.tmpl]',
             'tests/a/test_self_attr.py:6 program-sleep run(["sh", str(self.script)]) [bin/worker.sh]',
             'tests/a/test_uncontrolled.py:4 program-sleep subprocess.run(["sh", str(SCRIPT)]) [bin/worker.sh]',
             'tests/a/test_unused_import.py:5 program-sleep subprocess.run(["sh", str(SCRIPT)]) [bin/worker.sh]',
-            "TIMING-WAITS 3",
+            'tests/a/test_wrong_env.py:6 program-sleep subprocess.run(["sh", str(SCRIPT)], env=os.environ.copy()) [bin/worker.sh]',
+            "TIMING-WAITS 5",
         ])
 
-    def test_spawning_a_sleeping_product_script_imported_from_a_sibling_is_caught(self):
+    def test_spawning_a_sleeping_product_script_imported_from_a_sibling_is_caught_in_single_file_mode_too(self):
         self.put("bin/runner.sh", "#!/bin/sh\n" + SH_WAIT)
         self.put("tests/a/test_one.py",
                  'from pathlib import Path\nfrom fake_clock import FakeClock\nRUNNER = Path("bin/runner.sh")\n')
-        self.put("tests/a/test_two.py",
-                 'import subprocess\nfrom test_one import RUNNER\nsubprocess.run(["sh", str(RUNNER)])\n')
+        two = self.put("tests/a/test_two.py",
+                       'import subprocess\nfrom test_one import RUNNER\nsubprocess.run(["sh", str(RUNNER)])\n')
         code, out, _ = self.lint()
         self.assertEqual(code, 1)
         self.assertEqual(out.splitlines(), [
             'tests/a/test_two.py:3 program-sleep subprocess.run(["sh", str(RUNNER)]) [bin/runner.sh]',
             "TIMING-WAITS 1",
         ])
+        code2, out2, _ = run("--root", str(self.root), str(two))
+        self.assertEqual(code2, 1)
+        self.assertIn("program-sleep", out2)
 
-    def test_direct_sleep_argv_is_caught_and_real_clock_reason_allows_a_justified_wait(self):
-        self.put("tests/a/test_argv.py",
-                 'import subprocess\nsubprocess.run(["s" "leep", "1"])\nsubprocess.run(["s" "leep", "infinity"])\n')
+    def test_direct_sleep_argv_is_caught_and_real_clock_reason_applies_to_one_wait_only(self):
+        s = "s" "leep"
         self.put("tests/a/test_argv_raw.py",
-                 'import subprocess\nsubprocess.run(["' + 's' + 'leep", "1"])\nsubprocess.run(["' + 's' + 'leep", "infinity"])\n')
+                 f'import subprocess\nsubprocess.run(["{s}", str(n)])\nsubprocess.run(["/bin/{s}", "5"])\nsubprocess.run(["{s}", "infinity"])\ndata = {{"cmd": ["{s}", "120"]}}\n')
         self.put("tests/a/test_justified.py",
-                 'import time\n# real-clock: probes kernel signal latency\n' + SLEEP + '(1)\n')
+                 f'import time\n# real-clock: probes kernel signal latency\n{SLEEP}(1)\n{SLEEP}(2)  # real-clock: probes second signal\n{SLEEP}(3)\n')
         code, out, _ = self.lint()
         self.assertEqual(code, 1)
         self.assertEqual(out.splitlines(), [
-            'tests/a/test_argv_raw.py:2 fixed-sleep subprocess.run(["' + 's' + 'leep", "1"])',
-            "TIMING-WAITS 1",
+            f'tests/a/test_argv_raw.py:2 fixed-sleep subprocess.run(["{s}", str(n)])',
+            f'tests/a/test_argv_raw.py:3 fixed-sleep subprocess.run(["/bin/{s}", "5"])',
+            f'tests/a/test_justified.py:5 fixed-sleep {SLEEP}(3)',
+            "TIMING-WAITS 3",
         ])
 
     def test_write_baseline_preserves_comments_above_entries(self):

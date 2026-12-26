@@ -202,6 +202,11 @@ class Env:
         for p in self.procs:
             if p.poll() is None:
                 p.kill()
+        for pid in procscan.with_environment("FAKE=%s" % self.fake):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         pid = self.fake / "qmd.pid"
         if pid.exists():
             try:
@@ -773,16 +778,21 @@ class SignalTest(Base):
         until(clear, 5)
 
     def test_a_signal_at_any_moment_of_startup_leaves_nothing_running(self):
-        for stage in ("before_job", "in_gate", "at_job_pid", "in_wait_loop"):
+        for stage in ("before_job", "before_setpgrp", "at_job_pid", "in_wait_loop"):
             with self.subTest(stage=stage):
+                nice_stub = self.e.bin / "nice"
                 try:
                     self.e.clock.reset(int(time.time()))
                     self.e.clock.pause()
-                    extra = dict(FAKE_GATE_SLEEP="1") if stage == "in_gate" else dict(FAKE_QMD_SLEEP="update")
-                    p = self.e.popen(FAKE_QMD_DEAF="1", QMD_REFRESH_GRACE="1", quiet=True, **extra)
-                    if stage == "in_gate":
-                        gate_pid = self.e.fake / "gate.pid"
-                        self.assertTrue(until(lambda: gate_pid.exists() and gate_pid.read_text().strip(), 30), "gate never started")
+                    if stage == "before_setpgrp":
+                        # Hold inside nice (after the wrapper forked child=$!, BEFORE perl starts and calls setpgrp), so only killtree/tree-KILL can stop it.
+                        nice_stub.write_text('#!/bin/sh\ntrap "" TERM\necho $$ > "$FAKE/nice.pid.tmp"; mv "$FAKE/nice.pid.tmp" "$FAKE/nice.pid"\nsleep infinity & wait\n')
+                        nice_stub.chmod(0o755)
+                    p = self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_DEAF="1", QMD_REFRESH_GRACE="1", quiet=True)
+                    if stage == "before_setpgrp":
+                        nice_pid = self.e.fake / "nice.pid"
+                        self.assertTrue(until(lambda: nice_pid.exists() and nice_pid.read_text().strip(), 30), "nice child never started")
+                        self.assertTrue(until(lambda: self.e.clock.sleep_count() >= 1, 30), "wrapper never entered wait loop")
                     elif stage == "at_job_pid":
                         self.assertIsNotNone(self.e.qmd_pid())
                     elif stage == "in_wait_loop":
@@ -793,11 +803,13 @@ class SignalTest(Base):
                     p.wait(timeout=30)   # the wrapper's exit, not the end of its pipes: a survivor that holds them must fail the assertion below, not a timeout
                     self.assertIn(p.returncode, (143, -signal.SIGTERM))
                     self.assertTrue(until(lambda: not self.job_pids(), 8), "a job process survived: %s" % self.job_pids())
+                    nice_stub.unlink(missing_ok=True)
                     self.assertEqual(self.e.run(), 0, "the lock is free again")
-                    for n in ("calls", "qmd.pid", "gate.pid"):
+                    for n in ("calls", "qmd.pid", "nice.pid"):
                         (self.e.fake / n).unlink(missing_ok=True)
                     self.e.stamp.unlink(missing_ok=True)
                 finally:
+                    nice_stub.unlink(missing_ok=True)
                     self.e.clock.resume()
                     self.kill_leftover_job()   # after the assertions: a failed subtest leaves nothing running for the next one
 

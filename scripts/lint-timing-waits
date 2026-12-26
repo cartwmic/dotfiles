@@ -14,11 +14,11 @@ passes for the wrong reason) on a loaded one. Four kinds, one line each: `PATH:L
   timeout-passes   a timeout whose expiry makes the test pass: assertFalse(wait_until(...)), `assert not wait_for(...)`,
                    assertRaises(TimeoutExpired), `except TimeoutError: pass`, and "nothing happened within N s" in a comment or message.
   elapsed-assert   a wall-clock bound the test asserts on: assertLess(time.monotonic() - started, 30), `assert elapsed < 2`.
-  program-sleep    a test file spawns a tracked product script that calls `sleep` without handing it a controlled clock (`FakeClock` from
-                   `tests/support/fake_clock.py`) or an inline `real-clock: <reason>` comment.
+  program-sleep    a test file spawns a tracked shell product script that calls `sleep` without handing it `FakeClock`'s environment
+                   (`tests/support/fake_clock.py`) or an inline `real-clock: <reason>` comment.
 
 Allowed (not reported):
-  - any fixed-sleep, elapsed-assert, timeout-passes or program-sleep that carries `real-clock: <reason>` on the same line or the line directly above it;
+  - any fixed-sleep, elapsed-assert, timeout-passes or program-sleep that carries `real-clock: <reason>` on the same line or on a comment-only line directly above it;
   - a loop that waits only on a condition and has no clock or count in it: `while not path.exists(): time.sleep(0.05)`,
     `until [ -e "$f" ]; do sleep 0.1; done`, `while (!fs.existsSync(p)) await new Promise(r => setTimeout(r, 20))`;
   - a safety deadline: a deadline-wait that carries the marker `safety-deadline: <reason>` in a comment on the loop line or within the two
@@ -45,6 +45,7 @@ exits 0. A malformed FILE exits 2.
 Output: findings sorted by path and line, then (with --summary) a count per kind and per suite (--top N suites, default 30), then the last
 line `TIMING-WAITS N`. Exit 0 when N is 0, 1 otherwise, 2 for a bad root.
 """
+import ast
 import multiprocessing
 import os
 import re
@@ -81,7 +82,7 @@ PRODUCT_TIMEOUT = re.compile(r"\btime\.sleep\(|\basyncio\.sleep\(|\bsetTimeout\s
 # Read by lines and indentation, not by syntax tree: a parse of the repo's 600 Python files costs more than the whole time budget. Shell, Python
 # and JavaScript held in strings are read the same way as code, which is what a test's fake script usually is.
 
-PY_SLEEP = re.compile(r"(?<![\w-])(?:[\w.]*\.)?u?sleep\s*\(|\bTimer\(|\bsetTimeout\s*\(|\bStart-Sleep\b|(?:^|[;&|(`{\"'])\s*(?:exec\s+)?sleep\s+(?!infinity\b)[^\s;&|)\"']|[\"']sleep[\"']\s*,\s*[\"'](?:\d|\$)")
+PY_SLEEP = re.compile(r"(?<![\w-])(?:[\w.]*\.)?u?sleep\s*\(|\bTimer\(|\bsetTimeout\s*\(|\bStart-Sleep\b|(?:^|[;&|(`{\"'])\s*(?:exec\s+)?sleep\s+(?!infinity\b)[^\s;&|)\"']|(?<!:\s)\[\s*(?:[^\]]*,\s*)?[\"'](?:[^\"']*/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf)[\"'])\s*[^\]]+")
 PY_TIMED = re.compile(r"\btimeout\s*=\s*[\w.]|\.wait\(\s*[\w.]+\s*\)|select\.select\(")
 PY_CLOCK = re.compile(r"\b(?:time\.(?:time|monotonic|perf_counter|time_ns|monotonic_ns)|monotonic|perf_counter|datetime\.(?:utc)?now|loop\.time)\(")
 PY_DEADLINE = re.compile(r"\b\w*deadline\w*\b|\btimed_?out\b|\bgive_?up\b|\bexpire\w*\b|[<>]=?\s*\w*timeout\w*\b|\b\w*timeout\w*\s*[<>]", re.I)
@@ -106,7 +107,12 @@ def marked(lines, lineno):
 
 
 def marked_real_clock(lines, lineno):
-    return any(REAL_CLOCK_MARKER.search(lines[i]) for i in range(max(0, lineno - 2), min(len(lines), lineno)))
+    """True if `real-clock: <reason>` is on line `lineno` itself or on a comment-only line directly above it."""
+    if 1 <= lineno <= len(lines) and REAL_CLOCK_MARKER.search(lines[lineno - 1]):
+        return True
+    if lineno >= 2 and lines[lineno - 2].lstrip().startswith(("#", "//")) and REAL_CLOCK_MARKER.search(lines[lineno - 2]):
+        return True
+    return False
 
 
 def py_prepare(lines):
@@ -494,11 +500,9 @@ def product_lang(rel, text):
 
 
 def product_sleeps(lang, text):
-    """True when a non-test shell or Python program contains a real sleep call."""
+    """True when a non-test shell product script contains a real sleep call (what FakeClock's PATH shims control)."""
     if lang == "sh":
         return any(SH_SLEEP.search(ln) for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-    if lang == "py":
-        return any(PY_SLEEP_TEXT.search(ln) for ln in text.splitlines() if not ln.lstrip().startswith("#"))
     return False
 
 
@@ -525,131 +529,267 @@ def lint_file(job):
     return [], [], sleeps
 
 
-SUBPROCESS_CALL = re.compile(r"\b(?:subprocess\.(?:run|Popen|check_output|check_call)|inproc\.run_script)\s*\(")
-BARE_SUBPROCESS_IMPORT = re.compile(r"^\s*from\s+subprocess\s+import\s+([^\n]+)", re.M)
-VAR_ASSIGN = re.compile(r"^((?:self\.)?[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$")
-SIBLING_IMPORT = re.compile(r"^from\s+(\w+)\s+import\s+([^\n]+)", re.M)
-FAKE_CLOCK_IMPORT = re.compile(r"^\s*(?:from\s+fake_clock\s+import\b|import\s+fake_clock\b)", re.M)
+def _match_prog_text(text, progs, bin_map):
+    """Return the matching sleeping product script path if `text` references it (by path, Path segments, or bin_render.script name)."""
+    for sp in progs:
+        cands = (sp, sp[:-5]) if sp.endswith(".tmpl") else (sp,)
+        for cand in cands:
+            if cand in text:
+                return sp
+            parts = cand.split("/")
+            if len(parts) >= 2 and all(f'"{p}"' in text or f"'{p}'" in text for p in parts[-2:]):
+                return sp
+    for m in re.finditer(r"""\b(?:bin_render\.)?script\s*\(\s*["']([^"']+)["']""", text):
+        if m.group(1) in bin_map:
+            return bin_map[m.group(1)]
+    return None
 
 
-def _path_mentioned(rhs, prog):
-    """True when rhs names prog either as a slash path or Path / segments (also matching .tmpl without suffix)."""
-    candidates = (prog, prog[:-5]) if prog.endswith(".tmpl") else (prog,)
-    for cand in candidates:
-        if cand in rhs:
-            return True
-        parts = cand.split("/")
-        if len(parts) >= 2 and all(f'"{p}"' in rhs or f"'{p}'" in rhs for p in parts[-2:]):
-            return True
+def _dotted(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        return f"{node.value.id}.{node.attr}"
+    return None
+
+
+def _names_in(node):
+    """All simple/dotted identifier names referenced inside an AST expression."""
+    out = set()
+    for sub in ast.walk(node):
+        d = _dotted(sub)
+        if d:
+            out.add(d)
+    return out
+
+
+def _py_bindings(tree, progs, bin_map):
+    """Collect {name: prog_path} bindings from module/class/method assignments and function default parameters."""
+    bound = {}
+
+    def match_expr(node):
+        if isinstance(node, ast.Call) and _dotted(node.func) in ("read_text", "read_bytes"):
+            return None
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("read_text", "read_bytes"):
+            return None
+        if isinstance(node, ast.Dict):
+            return None
+        src = ast.unparse(node)
+        return _match_prog_text(src, progs, bin_map)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            hit = match_expr(node.value)
+            if hit:
+                for tgt in node.targets:
+                    name = _dotted(tgt)
+                    if name:
+                        bound[name] = hit
+    # Propagate aliases (script = SCRIPT, self.script = SCRIPT), command lists (cmd = ["sh", str(script)]), and default params.
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                refs = _names_in(node.value)
+                is_alias = _dotted(node.value) in bound or (
+                    isinstance(node.value, ast.Call) and _dotted(node.value.func) in ("str", "Path") and bool(refs & set(bound))
+                )
+                is_cmd = isinstance(node.value, (ast.List, ast.Tuple)) and bool(refs & set(bound))
+                if not (is_alias or is_cmd):
+                    continue
+                hit = next(bound[r] for r in refs if r in bound)
+                for tgt in node.targets:
+                    name = _dotted(tgt)
+                    if name and name not in bound:
+                        bound[name] = hit
+                        changed = True
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                args = node.args.args[-len(node.args.defaults):] if node.args.defaults else []
+                for arg, default in zip(args, node.args.defaults):
+                    name = _dotted(default)
+                    if name in bound and arg.arg not in bound:
+                        bound[arg.arg] = bound[name]
+                        changed = True
+    return bound
+
+
+def _fake_clock_envs(tree):
+    """Set of env expression names passed to `FakeClock(root, <env>)` when `fake_clock` is imported."""
+    imported = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "fake_clock":
+            imported = True
+        elif isinstance(node, ast.Import) and any(a.name == "fake_clock" for a in node.names):
+            imported = True
+    if not imported:
+        return set()
+    envs = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _dotted(node.func) in ("FakeClock", "fake_clock.FakeClock"):
+            arg = node.args[1] if len(node.args) >= 2 else next((k.value for k in node.keywords if k.arg == "env"), None)
+            if arg is not None:
+                envs |= _names_in(arg)
+    return envs
+
+
+def _env_has_clock(call_node, clock_envs):
+    """True when `call_node` passes `env=<expr>` whose AST references an env variable given to `FakeClock`."""
+    if not clock_envs:
+        return False
+    env_kw = next((k.value for k in call_node.keywords if k.arg == "env"), None)
+    if env_kw is None:
+        return False
+    return bool(_names_in(env_kw) & clock_envs)
+
+
+def _is_shell_syntax_check(call_node):
+    if not call_node.args or not isinstance(call_node.args[0], (ast.List, ast.Tuple)):
+        return False
+    elts = call_node.args[0].elts
+    if len(elts) >= 2 and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in elts[:2]):
+        return bool(re.fullmatch(r"(?:[^\s]*/)?(?:ba|z|da|)?sh", elts[0].value)) and elts[1].value == "-n"
     return False
 
 
-def _call_uses_clock_env(call):
-    """True when a subprocess call in a FakeClock file forwards an env (not a raw PATH=/usr/bin:/bin literal)."""
-    if not re.search(r"\benv\s*=|\*\*extra\b|\*\*kw\b|\*\*kwargs\b", call):
-        return False
-    if re.search(r"""\benv\s*=\s*\{\s*["']PATH["']\s*:\s*["'](?:/usr/bin:/bin|/bin:/usr/bin)["']""", call):
-        return False
-    return True
+JS_LAUNCH = re.compile(r"\b(?:execFile|execFileSync|spawn|spawnSync)\s*\(")
 
 
 def program_sleep_findings(jobs, sleeping_progs):
-    """Find Python test files that spawn a sleeping product script without FakeClock or a `real-clock:` reason."""
+    """Find test files that spawn a sleeping shell product script without FakeClock's env or a `real-clock:` reason."""
     if not sleeping_progs:
         return []
     progs = sorted(sleeping_progs, key=len, reverse=True)
-    py_tests = {}
+    bin_map = {}
+    for sp in progs:
+        base = os.path.basename(sp)
+        if base.startswith("executable_"):
+            cmd = base[len("executable_"):]
+            if cmd.endswith(".tmpl"):
+                cmd = cmd[:-5]
+            bin_map[cmd] = sp
+    # Pass 1: only ast.parse Python test files that mention a sleeping script name/command (typically ~15 files).
+    tokens = {os.path.basename(sp) for sp in progs} | {os.path.basename(sp)[:-5] for sp in progs if sp.endswith(".tmpl")} | set(bin_map)
+    py_files = {}
+    trees = {}
     bindings = {}
+    pending_importers = []
     for rel, full, as_test, _, _ in jobs:
-        if not as_test or not rel.endswith(".py") or rel.endswith("tests/support/fake_clock.py"):
+        if not as_test or rel.endswith("tests/support/fake_clock.py"):
             continue
         text = read(full)
         if text is None:
             continue
-        py_tests[rel] = text
-        bound = {}
-        lines = text.splitlines()
-        for idx, raw in enumerate(lines):
-            m = VAR_ASSIGN.match(raw.strip())
-            if not m:
-                continue
-            var = m.group(1)
-            rhs = m.group(2)
-            if idx + 1 < len(lines) and rhs.rstrip().endswith(("\\", "(", "[", "/", "+", ",")):
-                rhs = rhs + " " + lines[idx + 1].strip()
-            if ".read_text(" in rhs or ".read_bytes(" in rhs or rhs.lstrip().startswith("{"):
-                continue
-            for sp in progs:
-                if _path_mentioned(rhs, sp):
-                    bound[var] = sp
-                    break
-        # Second pass: catch simple aliases (self.script = SCRIPT) and command lists built from a bound var (cmd = ["sh", str(script)]).
-        if bound:
-            for idx, raw in enumerate(lines):
-                m = VAR_ASSIGN.match(raw.strip())
-                if not m or m.group(1) in bound:
+        if rel.endswith(".py"):
+            if any(tok in text for tok in tokens):
+                py_files[rel] = (full, text)
+                try:
+                    tree = ast.parse(text)
+                except SyntaxError:
                     continue
-                var = m.group(1)
-                rhs = m.group(2)
-                if idx + 1 < len(lines) and rhs.rstrip().endswith(("\\", "(", "[", "/", "+", ",")):
-                    rhs = rhs + " " + lines[idx + 1].strip()
-                rhs_s = rhs.lstrip()
-                is_cmd_list = rhs_s.startswith(("[", "("))
-                for bvar, sp in list(bound.items()):
-                    if is_cmd_list and re.search(r"\b%s\b" % re.escape(bvar), rhs):
-                        bound[var] = sp
-                        break
-                    if re.fullmatch(r"(?:Path\()?(?:str\()?%s\)?\)?" % re.escape(bvar), rhs_s):
-                        bound[var] = sp
-                        break
-        bindings[rel] = bound
-    for rel, text in py_tests.items():
-        folder = os.path.dirname(rel)
-        for m in SIBLING_IMPORT.finditer(text):
-            sib = f"{folder}/{m.group(1)}.py" if folder else f"{m.group(1)}.py"
-            if sib in bindings:
-                for name in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", m.group(2)):
-                    if name in bindings[sib]:
-                        bindings[rel].setdefault(name, bindings[sib][name])
-    out = []
-    for rel, text in py_tests.items():
-        bare_names = []
-        for bm in BARE_SUBPROCESS_IMPORT.finditer(text):
-            bare_names += [n for n in re.findall(r"\b(?:run|Popen|check_output|check_call)\b", bm.group(1))]
-        call_re = SUBPROCESS_CALL
-        if bare_names:
-            call_re = re.compile(SUBPROCESS_CALL.pattern + r"|(?<![.\w])(?:" + "|".join(sorted(set(bare_names))) + r")\s*\(")
-        if not call_re.search(text):
+                trees[rel] = tree
+                bindings[rel] = _py_bindings(tree, progs, bin_map)
+            elif "from " in text and ("subprocess" in text or "inproc" in text):
+                pending_importers.append((rel, full, text))
+    # Pass 2: only ast.parse importer files that actually name a sibling module with bindings (or when single-file mode has no Pass 1).
+    bound_mods = {os.path.splitext(os.path.basename(r))[0] for r, b in bindings.items() if b}
+    explicit_mode = len(jobs) <= 16
+    for rel, full, text in pending_importers:
+        if not explicit_mode and not any(m in text for m in bound_mods):
             continue
-        has_clock = bool(FAKE_CLOCK_IMPORT.search(text) and "FakeClock(" in text)
-        lines = text.splitlines()
+        py_files[rel] = (full, text)
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        trees[rel] = tree
+        bindings[rel] = {}
+    # Resolve sibling imports (reading sibling from disk even when lint-timing-waits is called on a single named file).
+    for rel, (full, _text) in list(py_files.items()):
+        tree = trees.get(rel)
+        if tree is None:
+            continue
+        folder = os.path.dirname(full)
+        rel_dir = os.path.dirname(rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and "." not in node.module:
+                sib_rel = f"{rel_dir}/{node.module}.py" if rel_dir else f"{node.module}.py"
+                if sib_rel not in bindings:
+                    sib_full = os.path.join(folder, f"{node.module}.py")
+                    sib_text = read(sib_full)
+                    if sib_text is not None:
+                        try:
+                            bindings[sib_rel] = _py_bindings(ast.parse(sib_text), progs, bin_map)
+                        except SyntaxError:
+                            bindings[sib_rel] = {}
+                sib_b = bindings.get(sib_rel, {})
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    if alias.name in sib_b:
+                        bindings[rel].setdefault(local, sib_b[alias.name])
+    out = []
+    for rel, (_full, text) in py_files.items():
+        tree = trees.get(rel)
+        if tree is None:
+            continue
+        bare_sub = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+                for alias in node.names:
+                    if alias.name in ("run", "Popen", "check_output", "check_call"):
+                        bare_sub.add(alias.asname or alias.name)
+        launch_funcs = {"subprocess.run", "subprocess.Popen", "subprocess.check_output", "subprocess.check_call",
+                        "inproc.run_script", "inproc.run"} | bare_sub
+        clock_envs = _fake_clock_envs(tree)
         bound = bindings[rel]
-        for m in call_re.finditer(text):
-            end = match_close(text, m.end() - 1, "(", ")")
-            call = text[m.start():end + 1]
-            if re.search(r"""["'](?:[^\s"']*/)?(?:ba|z|da|)?sh["']\s*,\s*["']-n["']""", call):
+        lines = text.splitlines()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
                 continue
-            # Inspect the positional command argument (before keyword arguments like env=, cwd=, capture_output=).
-            cmd_part = re.split(r",\s*[A-Za-z_]\w*\s*=", call, maxsplit=1)[0]
+            if _dotted(node.func) not in launch_funcs or _is_shell_syntax_check(node):
+                continue
+            if not node.args:
+                continue
+            cmd_arg = node.args[0]
+            cmd_refs = _names_in(cmd_arg)
             hit = None
-            for var, sp in bound.items():
-                pat = r"(?<![.\w])%s\b" % re.escape(var) if "." in var else r"(?<![.\w])(?:self\.)?%s\b" % re.escape(var)
-                if re.search(pat, cmd_part):
-                    hit = sp
+            for ref in cmd_refs:
+                if ref in bound:
+                    hit = bound[ref]
+                    break
+                if ref.startswith("self.") and ref[5:] in bound:
+                    hit = bound[ref[5:]]
                     break
             if hit is None:
-                for sp in progs:
-                    if _path_mentioned(cmd_part, sp):
-                        hit = sp
-                        break
+                hit = _match_prog_text(ast.unparse(cmd_arg), progs, bin_map)
             if hit is None:
                 continue
-            if has_clock and _call_uses_clock_env(call):
+            if _env_has_clock(node, clock_envs):
                 continue
-            lineno = line_of(text, m.start())
+            lineno = node.lineno
             if marked_real_clock(lines, lineno):
                 continue
             out.append((rel, lineno, "program-sleep", f"{lines[lineno - 1].strip()[:80]} [{hit}]"[:110]))
+    # Also check shell and JavaScript/TypeScript test files for literal sleeping shell product paths.
+    for rel, full, as_test, _, _ in jobs:
+        if not as_test or rel.endswith(".py"):
+            continue
+        text = read(full)
+        if text is None:
+            continue
+        lang = language(rel, text)
+        if lang not in ("sh", "js"):
+            continue
+        lines = text.splitlines()
+        for i, ln in enumerate(lines, 1):
+            stripped = ln.strip()
+            if not stripped or stripped.startswith(("#", "//")):
+                continue
+            if lang == "js" and not JS_LAUNCH.search(ln):
+                continue
+            hit = _match_prog_text(ln, progs, bin_map)
+            if hit and not marked_real_clock(lines, i):
+                out.append((rel, i, "program-sleep", f"{stripped[:80]} [{hit}]"[:110]))
     return out
 
 
