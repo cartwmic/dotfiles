@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """decision-close: withdraw the open decision cards about one item, when the thing they ask about is settled (gate-mover run B, step B5).
 
+    decision-close --run RUN --reason 'why it is settled'
     decision-close ITEM --reason 'why it is settled'
 
 ITEM is the card's `item` (its topic key). Every open decision card whose `request.data.item` is the same text, after trimming, is withdrawn
-with `t3 workflow withdraw --run RUN --wait decision --reason R --json`. An empty ITEM is a usage error (64): a card with no item is never
-closed by this command.
+with `t3 workflow withdraw --run RUN --wait decision --reason R --json`. An empty ITEM is a usage error (64): use --run with the full run id to withdraw one card, even when it has no item.
 
 Exit codes: 0 closed (one card-closed row per card), 4 none open (card-close-none), 1 error (the card list or a withdraw failed:
 card-close-error; cards that did close stay closed), 64 usage (card-close-usage). Every outcome writes one row to workflows.jsonl with
@@ -62,7 +62,7 @@ def one_line(text):
 
 
 def topic_item(value):
-    """The item as its topic key: the stripped text, or None when it is blank. Only an exact match on a non-empty item closes a card."""
+    """The item as its topic key: the stripped text, or None when it is blank."""
     if not isinstance(value, str):
         return None
     return value.strip() or None
@@ -109,8 +109,10 @@ def main(argv=None):
         append_row({"workflow": PROG, "stage": PROG, "outcome": outcome, "id": row_id,
                     "duration_ms": int((time.monotonic() - started) * 1000), **fields})
 
-    parser = Parser(prog=PROG, description="Withdraw the open decision cards that have one item.")
-    parser.add_argument("item", help="the card's item: the same text decision-open was given")
+    parser = Parser(prog=PROG, description="Withdraw by item or exact run id.")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--run", help="full run id of one open decision card")
+    target.add_argument("item", nargs="?", help="the card's item: the same text decision-open was given")
     parser.add_argument("--reason", required=True, help="why it is settled; kept on each card")
     try:
         args = parser.parse_args(argv)
@@ -119,25 +121,32 @@ def main(argv=None):
         record("card-close-usage", detail=str(error)[:200])
         return EXIT_USAGE
     item = topic_item(args.item)
+    run_id = topic_item(args.run)
     reason = args.reason.strip()
-    if item is None or not reason:
-        print("%s: the item and the reason must not be empty; a card with no item is not closed by this command." % PROG, file=sys.stderr)
-        record("card-close-usage", detail="empty item or reason")
+    if not (item or run_id) or not reason:
+        print("%s: the target and the reason must not be empty." % PROG, file=sys.stderr)
+        record("card-close-usage", detail="empty target or reason")
         return EXIT_USAGE
+    target_fields = {"card": run_id} if run_id else {"item": item}
     cards, detail = open_decision_cards()
     if cards is None:
         print("%s: %s; nothing closed." % (PROG, detail), file=sys.stderr)
-        record("card-close-error", item=item, detail=detail)
+        record("card-close-error", detail=detail, **target_fields)
         return EXIT_ERROR
-    matches = [run for run, other in (card_item(card) for card in cards) if other == item and run is not None]
+    targets = map(card_item, cards)
+    if run_id:
+        matches = [run_id] if any(run == run_id for run, _ in targets) else []
+    else:
+        matches = [run for run, other in targets if other == item and run is not None]
     if not matches:
-        print("%s: no open decision card has item %r." % (PROG, item), file=sys.stderr)
-        record("card-close-none", item=item)
+        print("%s: no open decision card has %s %r." % (PROG, "run id" if run_id else "item", run_id or item), file=sys.stderr)
+        record("card-close-none", **target_fields)
         return EXIT_NONE
     failed = 0
     for run in matches:
         code, out, err = run_t3(["workflow", "withdraw", "--run", run, "--wait", "decision", "--reason", reason, "--json"])
-        if code == 0:
+        # A question answered since the lookup gives a warning but exits zero.
+        if code == 0 and "nothing to withdraw" not in err:
             record("card-closed", item=item, card=run)
             print("Closed card %s." % run)
         else:
