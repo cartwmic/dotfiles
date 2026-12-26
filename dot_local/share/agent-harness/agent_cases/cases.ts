@@ -200,6 +200,20 @@ export function planLines(entries: Entry[], jobs: { key: string; runs: number; l
     ...jobs.map(job => "To run: " + job.agent + ", " + job.id + ", " + job.label + " at " + job.version.slice(0, 9) + ": " + job.runs + " times")];
 }
 
+export function changes(entries: Entry[], rows: Row[], jobs: { agent: string; runs: number }[]) {
+  const agents = [...new Set(jobs.filter(job => job.runs === RUNS).map(job => job.agent))];
+  const moved = [];
+  let chance = 0;
+  for (const entry of entries) {
+    const before = tally(rows, entry.old), now = tally(rows, entry.now);
+    if (before.graded !== RUNS || now.graded !== RUNS) continue;
+    const difference = Math.abs(now.right - before.right);
+    if (difference === 1) chance++;
+    if (difference >= 2) moved.push({ agent: entry.agent, case: entry.id, model: entry.label, key: entry.now, before: before.right, now: now.right });
+  }
+  return { agents, moved, chance };
+}
+
 export function report(entries: Entry[], rows: Row[], run: string, problems: string[]): string {
   const mine = rows.filter(row => row.run === run), priced = mine.filter(row => typeof row.cost_usd === "number");
   const regressed = entries.filter(entry => entry.old && worse(tally(rows, entry.old), tally(rows, entry.now)));

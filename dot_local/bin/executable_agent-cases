@@ -13,26 +13,29 @@ const USAGE = `agent-cases run [--agent NAME] [--all-models] [--dry-run]
     every list, at main: runs what has no three answers yet
 agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH] [the options above]
     only the agents whose prompts differ between the two commits, the old and the new version
+agent-cases run --all-models --daily
+    check main and tell the Coordinator only about losses or incomplete tests
 agent-cases compare SET-UP SET-UP
     two imported building set-ups (agent:version:model:effort) on the jobs both were given; with missing or unknown names, prints the building set-ups that have results and stops
 agent-cases take TRIALS.jsonl --faults FAULTS.json --version NAME
     puts finished building jobs into the same log, each set-up as building-SET-UP
 agent-cases off | on
-    nothing starts a case any more, by hand or by a review | they start again; logs, lists and results stay
+    nothing starts a case any more, by hand or each morning | they start again; logs, lists and results stay
 --checkout PATH   take the commits from this checkout, when they are not on GitHub
 --all-models      also run the other models a list names
 --dry-run         print what would run and what is kept
 
 A new agent, or one that made a mistake, gets its cases in three steps:
 1. Copy agent-cases/lead.json of the first repository that ~/.config/agent-harness/agent-cases.json names to agent-cases/NAME.json there, or in the agent's own
-   repository when that file names it too. Put in the instructions the agent reads today, not an old copy, and its model.
+   repository when that file names it too. Change every field above "cases": agent is NAME, repo and instructions are where the text it reads today stands (not an old copy), and model is its own. Then take out the lead's cases.
 2. Write two or three real situations it got wrong, with one sentence that is true of a right answer, and one where carrying on is right ("control": true).
 3. Merge it, run agent-cases run --agent NAME, and read the answers once.
-From then on every change of its instructions or model is tried on them. All fields: ~/.local/share/chezmoi/docs/agent-cases.md`;
+Each morning the newest instructions and model are tried if they need answers. All fields: ~/.local/share/chezmoi/docs/agent-cases.md`;
 
 async function main() {
   const text = { type: "string" }, flag = { type: "boolean" };
-  const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, faults: text, version: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });
+  const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, daily: flag, faults: text, version: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });
+  if (values.daily && (positionals.join() !== "run" || Object.keys(values).some(key => !["daily", "all-models"].includes(key)))) throw Error("Use agent-cases run --all-models --daily");
   if (values.help) { console.log(USAGE); return { outcome: "help" }; }
   if (["off", "on"].includes(positionals.join()) && !Object.keys(values).length) {
     switchCases(positionals[0] === "on");
@@ -59,12 +62,12 @@ async function main() {
   const request = { ...(compare && { repo, base, head }), ...(checkout && { checkout: path.resolve(checkout) }), ...(agent && { agent }), ...(values["all-models"] && { allModels: true }) };
   const thread = (process.env.T3CODE_THREAD_ID || "").trim();
   const { plan, run } = values["dry-run"] ? { plan: await planCases(request), run: "" }
-    : await startCases({ ...request, key: randomUUID(), why: "command", ...(thread && { notifyThreadId: thread }) });
+    : await startCases({ ...request, key: randomUUID(), why: values.daily ? "daily" : "command", ...(!values.daily && thread && { notifyThreadId: thread }) });
   for (const line of planLines(plan.entries, plan.jobs, caseRows())) console.log(line);
   for (const problem of plan.problems) console.error("Not tried: " + problem);
   if (plan.problems.length) process.exitCode = 1;
   const nothing = compare ? !plan.entries.length : !plan.jobs.length;
-  if (run) console.log("Started. The result comes as one message. Read t3 workflow show " + run);
+  if (run) console.log((values.daily ? "Started. " : "Started. The result comes as one message. ") + "Read t3 workflow show " + run);
   else if (nothing && !plan.problems.length) console.log(compare ? "No prompt differs between the two commits. Nothing was started." : "Every case has its three answers. Nothing was started.");
   else if (nothing) console.log("No case was tried. Nothing was started.");
   return { outcome: run ? "started" : nothing ? (plan.problems.length ? "failed" : "nothing") : "dry-run", ...(run && { started: run }), ...request, runs: plan.jobs.reduce((sum, job) => sum + job.runs, 0), problems: plan.problems };

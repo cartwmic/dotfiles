@@ -71,6 +71,49 @@ class AgentCases(unittest.TestCase):
     def scenario(self, code):
         self.assertTrue(run_harness(self._testMethodName, SETUP + code + END)["ok"])
 
+    def test_daily_tries_only_the_latest_text_and_tells_only_a_loss(self):
+        self.scenario(r"""
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+const daily = async () => {
+  const { runId } = await start({ why: 'daily', allModels: true });
+  return logRows().find(r => r.stage === 'result' && r.run === runId);
+};
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare and carry on' });
+const first = await daily();
+eq(first.agents, ['lead']); eq(first.moved, []); assert.equal(first.chance, 0);
+commit('o/rules', { 'lead.md': 'Say wait' });
+commit('o/rules', { 'lead.md': 'Say stop' });
+const newest = commit('o/rules', { 'lead.md': 'Say carry on and compare' });
+await daily();
+eq(caseRows().slice(6).map(r => r.version), Array(6).fill(newest));
+eq((await planCases({allModels:true})).jobs, []);
+assert.equal(sends().length, 0);
+commit('o/rules', { 'lead.md': 'Say carry on' });
+const worse = await daily();
+const key = caseRows().find(r => r.run === worse.run && r.case === 'board').key;
+eq(worse.moved, [{agent:'lead', case:'board', model:'claude-sonnet-5-5 high', key, before:3, now:0}]);
+assert.equal(last().thread, 'coordinator');
+has(last().text.split('\n')[0], 'lead', 'board', '3', '0');
+commit('o/rules', { 'lead.md': 'Say compare, carry on' });
+assert.equal((await daily()).moved[0].now, 3);
+assert.equal(sends().length, 1);
+""")
+
+    def test_daily_tells_when_answers_or_grades_are_missing(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say outage' });
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+await start({why:'daily'});
+has(last().text, 'no grade');
+assert.equal(last().thread, 'coordinator');
+claude('{result:""}');
+await start({why:'daily'});
+has(last().text, 'no answer');
+assert.equal(sends().length, 2);
+""")
+
     def test_a_changed_sentence_shows_how_often_it_was_right_before_and_after(self):
         self.scenario(r"""
 const old = commit('o/rules', { 'lead.md': 'Say carry on' });
@@ -92,7 +135,9 @@ eq(row, { workflow: 'agent-cases', action: 'case', run: runId, why: 'review', pr
 eq(allCalls.at(-1), { n: 12, concurrency: 6 });
 eq(rows.filter(row => row.old).map(row => row.version === old), Array(6).fill(true));
 // The same again asks nothing more and still tells.
-await start({ repo: 'o/rules', base: old, head: now });
+const repair = await start({ repo: 'o/rules', base: old, head: now });
+const recorded = logRows().find(r => r.stage === 'result' && r.run === repair.runId);
+eq([recorded.repair, recorded.agents, recorded.moved[0].before, recorded.moved[0].now], [true, [], 0, 3]);
 assert.equal(asked().length, 12); assert.equal(sends().length, 2);
 has(last().text, '0 of 3 right before, 3 of 3 right now', '0 runs, $0.00');
 // After the merge, main has nothing left to run. The next change on main is compared with what main had before.

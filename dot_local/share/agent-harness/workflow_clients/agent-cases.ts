@@ -1,4 +1,4 @@
-// What the agent-cases command, its workflow and the review workflow share: reading the lists, making the prompts, starting the run, and one try
+// What the agent-cases command and its workflow share: reading the lists, making the prompts, starting the run, and one try
 // of a case. The rules are in agent_cases/cases.ts, and docs/agent-cases.md explains the whole.
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -153,7 +153,7 @@ async function planCases(request: CasesRequest): Promise<Plan> {
   return plan;
 }
 
-// `agent-cases off` stops the whole loop: no case starts, by hand or by a review. The logs, the lists and the results stay.
+// `agent-cases off` stops the whole loop: no case starts, by hand or each morning. The logs, the lists and the results stay.
 const offFile = () => path.join(path.dirname(workflowLogPath()), "agent-cases-off");
 const isOff = () => fs.existsSync(offFile());
 function switchCases(on: boolean): void {
