@@ -414,7 +414,7 @@ esac""")
         self.assertGreaterEqual(datetime.datetime.fromisoformat(saved["at"].replace("Z", "+00:00")).timestamp(),
                                 (self.dir / "received").stat().st_mtime_ns // 1_000_000 / 1000)
         self.assertIn("Do the work",(self.dir/"received").read_text())
-        self.assertIn("Wait",start().stdout)
+        self.assertIn("waiting for the previous start", start().stdout)
         # Independently replay the same readings without the new start.
         (meters/"dispatch.json").unlink()
         original = brief.read_text()

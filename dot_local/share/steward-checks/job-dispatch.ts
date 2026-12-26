@@ -40,11 +40,12 @@ export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = [], 
   return result;
 }
 
-type Status = Pick<LeadRotationEntry, "name" | "instanceId" | "model"> & { eligible: boolean };
+type Status = Pick<LeadRotationEntry, "name" | "instanceId" | "model"> & { eligible: boolean; reason?: string };
+export function modelStatus(r: LeadRotationEntry, statuses: Status[]) {
+  return statuses.find(m => m.name === r.name && m.instanceId === r.instanceId && m.model === r.model);
+}
 export function eligibleModels(roster: LeadRotationEntry[], statuses: Status[]) {
-  return roster.filter(r =>
-    statuses.some(m => m.eligible && m.name === r.name && m.instanceId === r.instanceId && m.model === r.model)
-  );
+  return roster.filter(r => modelStatus(r, statuses)?.eligible);
 }
 
 export function jobLog(starting: boolean, run: string, now: number) {
@@ -188,19 +189,19 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
         // Rank the board with only accounts that can pay for this job.
         const ready = available.filter(a => choose([a], kind));
-        function wait(statuses: (Status & { reason?: string })[] = []) {
+        function wait(statuses: Status[] = []) {
           const reasons = roster.map((r) => {
             const key = pool(r.instanceId, r.model);
             const a = accounts.find((f) => f.key === key);
-            const name = r.name + ": ";
+            const name = (roster.some(other => other !== r && other.name === r.name) ? r.name + " (" + r.model + ")" : r.name) + ": ";
             if (!a) return name + (weekly.some((w) => account(w) === key) ? "no usage history yet" : "weekly reading failed");
             if (!(a.expires > now)) return name + "waiting for a fresh reset time";
             if (a.recent >= a.rate) return name + "current use " + a.recent.toFixed(2) + " points/hour, budget " + a.rate.toFixed(2);
             if (!available.includes(a)) return name + "waiting for the previous start to clear its share of the budget";
             const quote = a.estimates[kind];
             if (!quote) return name + "no comparable jobs yet";
-            if (!ready.includes(a)) return name + "the estimated " + quote.cost.toFixed(2) + " points would exceed the weekly or five-hour limit";
-            return name + (statuses.find((m) => m.name === r.name)?.reason ?? "not eligible for this job");
+            if (!ready.includes(a)) return name + "after allowing for current work, the weekly or five-hour budget cannot cover " + quote.cost.toFixed(2) + " more points";
+            return name + (modelStatus(r, statuses)?.reason ?? "not eligible for this job");
           });
           log("wait", { item, kind, reasons });
           return "Wait in Todo. " + reasons.join(". ");
