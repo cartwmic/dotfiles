@@ -302,6 +302,15 @@ class Repo(unittest.TestCase):
         self.assertEqual(by_file["tests/a/test_sh.sh"], {(2, "fixed-sleep"), (3, "fixed-sleep"), (5, "fixed-sleep")})
         self.assertEqual(by_file["tests/a/test_browser.test.ts"], {(1, "fixed-sleep"), (2, "fixed-sleep")})
 
+    def test_pinned_preflight_ignores_even_a_recreated_exception_list(self):
+        script = self.put("scripts/lint-timing-waits", SCRIPT.read_text())
+        self.put("tests/a/test_a.py", SLEEPING)
+        old = "scripts/lint-timing-waits.baseline"
+        self.put(old, "1 tests/a/test_a.py fixed-sleep " + SLEEP + "(1)\n")
+        result = subprocess.run([sys.executable, str(script), "--baseline", old], cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("tests/a/test_a.py:2 fixed-sleep", result.stdout)
+
     def test_replacing_a_wait_in_the_same_file_still_fails(self):
         for duration in (1, 2):
             self.put("tests/a/test_a.py", SLEEP + f"({duration})\n")

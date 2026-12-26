@@ -526,6 +526,8 @@ def lint_file(job):
 
 
 def main(argv):
+    if argv == ["--baseline", "scripts/lint-timing-waits.baseline"]:
+        argv = []  # The pinned preflight command always scans the entire tree.
     show_info = "--info" in argv
     summary = "--summary" in argv
     root, top, paths, workers = None, 30, [], min(8, os.cpu_count() or 1)
