@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import Sequence, Tuple
 
@@ -9,7 +10,9 @@ from agent_check.domain.models import EMPTY_PROMISE_RULE
 
 
 DEFAULT_CODEX_MODEL = "gpt-6-luna"
-MAX_NAMED_REFS = 5
+MAX_NAMED_REFS = 15
+MAX_PROMPT_REPLY_CHARS = 16_000
+MAX_PROMPT_BACKING_CHARS = 8_000
 
 
 @dataclass(frozen=True)
@@ -19,6 +22,8 @@ class TurnToolEvent:
     command: str = ""
     args_text: str = ""
     path: str = ""
+    detail: str = ""
+    failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -41,10 +46,17 @@ class OpenReference:
 
 
 @dataclass(frozen=True)
+class LookupResult:
+    open_refs: Tuple[OpenReference, ...] = ()
+    had_error: bool = False
+    error_detail: str = ""
+
+
+@dataclass(frozen=True)
 class PendingPromise:
     session: str
     reply: str
-    pre_refusal_creations: int
+    pre_refusal_keys: Tuple[str, ...] = ()
     retries: int = 0
     created_epoch: float = 0.0
 
@@ -57,8 +69,8 @@ class JudgeVerdict:
 
 
 _NOTE_PATH_RE = re.compile(
-    r"(MEMORY\.md|/memory/|STATE\.md|NEXT\.md|OPEN-PRS\.md|MORNING-MESSAGE\.md"
-    r"|FACTS-FOR-MAIN|morning-list\.md|QUESTION-[^/\s]+\.md|^/tmp/|/tmp/)",
+    r"(?:^|/)(?:MEMORY\.md|STATE\.md|NEXT\.md|OPEN-PRS\.md|MORNING-MESSAGE\.md"
+    r"|FACTS-FOR-MAIN[^/]*|morning-list\.md|QUESTION-[^/\s]+\.md)$|/memory/",
     re.IGNORECASE,
 )
 
@@ -67,8 +79,12 @@ _CREATION_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PLANE_KEY_RE = re.compile(r"(?<!\w)([A-Z][A-Z0-9]+-[1-9]\d*)\b")
-_PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9]\d*)\b")
+_PLANE_KEY_RE = re.compile(r"(?<!\w)([A-Z][A-Z0-9]{1,12}-[1-9]\d*)\b")
+_NON_BOARD_PREFIXES = frozenset(
+    {"UTF", "SHA", "MD", "HTTP", "HTTPS", "ISO", "RFC", "TLS", "SSL", "AES", "RSA", "GPT", "EXIT", "CVE", "CWE", "POSIX", "ASCII", "ARM", "X86"}
+)
+_PR_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9]\d*)\b")
+_PR_QUALIFIED_RE = re.compile(r"(?<![/\w])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9]\d*)\b")
 _PR_HASH_RE = re.compile(r"(?<!\w)#([1-9]\d{1,5})\b")
 _CARD_ID_RE = re.compile(r"(?:\bcard\s+(?:run\s+)?|\brun\s+)([0-9a-f]{8,32})\b", re.IGNORECASE)
 
@@ -77,25 +93,52 @@ def is_note_path(text: str) -> bool:
     return bool(text and _NOTE_PATH_RE.search(text))
 
 
+def _command_excerpt(command: str, match: re.Match) -> str:
+    start = max(0, match.start() - 80)
+    return command[start : start + 1200]
+
+
 def extract_turn_creations(events: Sequence[TurnToolEvent]) -> Tuple[TurnCreation, ...]:
     out = []
     for ev in events:
+        if ev.failed:
+            continue
         if ev.kind == "tool":
             if ev.name in ("mcp__t3-code__t3_thread_launch", "t3_thread_launch"):
-                out.append(TurnCreation("lead-launch", f"Launched lead thread: {ev.args_text[:240]}"))
+                out.append(TurnCreation("lead-launch", f"Launched lead thread: {ev.args_text[:1200]}"))
             elif ev.name in ("mcp__plane__workitem", "plane__workitem") and '"create"' in ev.args_text:
-                out.append(TurnCreation("board-item", f"Created board item: {ev.args_text[:240]}"))
-            elif ev.name in ("Write", "Edit", "NotebookEdit", "write_file", "edit_file"):
+                out.append(TurnCreation("board-item", f"Created board item: {ev.args_text[:1200]}"))
+            elif ev.name in ("Write", "Edit", "NotebookEdit", "write_file", "edit_file", "apply_patch"):
                 if ev.path and not is_note_path(ev.path):
-                    out.append(TurnCreation("code-edit", f"Edited file: {ev.path[:200]}"))
+                    snippet = f" ({ev.detail[:400]})" if ev.detail else ""
+                    out.append(TurnCreation("code-edit", f"Edited file: {ev.path[:240]}{snippet}"))
+                elif ev.name == "apply_patch" and ev.detail and not is_note_path(ev.path):
+                    out.append(TurnCreation("code-edit", f"Applied patch: {ev.detail[:600]}"))
         elif ev.kind == "command":
             match = _CREATION_CMD_RE.search(ev.command)
             if match:
-                out.append(TurnCreation("command", f"Ran {match.group(1)}: {ev.command[:240]}"))
+                out.append(TurnCreation("command", f"Ran {match.group(1)}: {_command_excerpt(ev.command, match)}"))
         elif ev.kind == "file_change":
             if ev.path and not is_note_path(ev.path):
-                out.append(TurnCreation("code-edit", f"Changed file: {ev.path[:200]}"))
+                snippet = f" ({ev.detail[:400]})" if ev.detail else ""
+                out.append(TurnCreation("code-edit", f"Changed file: {ev.path[:240]}{snippet}"))
     return tuple(out)
+
+
+def creation_keys(creations: Sequence[TurnCreation]) -> Tuple[str, ...]:
+    return tuple(f"{c.kind}:{c.description}" for c in creations)
+
+
+def diff_new_creations(before_keys: Sequence[str], creations_now: Sequence[TurnCreation]) -> Tuple[TurnCreation, ...]:
+    remaining = Counter(before_keys)
+    added = []
+    for c in creations_now:
+        key = f"{c.kind}:{c.description}"
+        if remaining[key] > 0:
+            remaining[key] -= 1
+        else:
+            added.append(c)
+    return tuple(added)
 
 
 def extract_named_references(text: str) -> Tuple[NamedReference, ...]:
@@ -108,14 +151,18 @@ def extract_named_references(text: str) -> Tuple[NamedReference, ...]:
             seen.add(key)
             refs.append(NamedReference(kind, ref))
 
-    for m in _PLANE_KEY_RE.finditer(text):
-        add("plane", m.group(1))
     for m in _PR_URL_RE.finditer(text):
         add("pr", f"{m.group(1)}#{m.group(2)}")
-    for m in _PR_HASH_RE.finditer(text):
-        add("pr", f"#{m.group(1)}")
+    for m in _PR_QUALIFIED_RE.finditer(text):
+        add("pr", f"{m.group(1)}#{m.group(2)}")
     for m in _CARD_ID_RE.finditer(text):
         add("card", m.group(1).lower())
+    for m in _PLANE_KEY_RE.finditer(text):
+        prefix = m.group(1).split("-", 1)[0]
+        if prefix not in _NON_BOARD_PREFIXES:
+            add("plane", m.group(1))
+    for m in _PR_HASH_RE.finditer(text):
+        add("pr", f"#{m.group(1)}")
     return tuple(refs)
 
 
@@ -129,7 +176,7 @@ def build_promise_prompt(reply_text: str) -> str:
         "question, describes a proposal waiting for approval, reports a one-off task/order, or "
         "gives a one-off next step.\n"
         'Output ONLY a single JSON object: {"answer": true} or {"answer": false}, with no extra text.\n\n'
-        f"ASSISTANT MESSAGE:\n{reply_text[:4000]}"
+        f"ASSISTANT MESSAGE:\n{reply_text[:MAX_PROMPT_REPLY_CHARS]}"
     )
 
 
@@ -145,8 +192,8 @@ def build_backing_match_prompt(reply_text: str, backings: Sequence[str]) -> str:
         "umbrella theme (such as general efficiency, cleanup, or corrections) without covering "
         "this specific promised behavior change.\n"
         'Output ONLY a single JSON object: {"answer": true} or {"answer": false}, with no extra text.\n\n'
-        f"REPLY:\n{reply_text[:3000]}\n\n"
-        f"BACKING:\n{joined[:3000]}"
+        f"REPLY:\n{reply_text[:MAX_PROMPT_REPLY_CHARS]}\n\n"
+        f"BACKING:\n{joined[:MAX_PROMPT_BACKING_CHARS]}"
     )
 
 
@@ -158,7 +205,7 @@ def parse_judge_json(raw: str) -> bool:
         raise ValueError("judge response did not contain a JSON object")
     obj = json.loads(text[start : end + 1])
     if not isinstance(obj, dict) or not isinstance(obj.get("answer"), bool):
-        raise ValueError("judge response must be {\"answer\": true|false}")
+        raise ValueError('judge response must be {"answer": true|false}')
     return obj["answer"]
 
 

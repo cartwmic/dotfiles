@@ -120,6 +120,23 @@ test("a refusal goes back once per user turn, then the next end is checked as a 
 	assert.equal(r.sent.length, 2);
 });
 
+test("empty-promise allows one dodge-retry follow-up and caps a third refusal", async (t) => {
+	const env = { AGENT_OPS_STATE_DIR: scratch(t) };
+	const epMsg = "agent-check [empty-promise / playbook:9a4c2e17]: follow through";
+	const f = fake([{ status: 2, stderr: epMsg }, { status: 2, stderr: epMsg }, { status: 2, stderr: epMsg }]);
+	const r = rig(env, f.run);
+	await r.end([reply("From now on do X.")]);
+	assert.equal(r.sent.length, 1);
+	await r.input({ source: "extension", text: epMsg });
+	await r.end([reply("That is only an intention.")]);
+	assert.equal(r.sent.length, 2);
+	assert.equal(f.calls[1].input.stop_hook_active, true);
+	await r.input({ source: "extension", text: epMsg });
+	await r.end([reply("Still dodging.")]);
+	assert.equal(r.sent.length, 2);
+	assert.deepEqual(adapterLines(env).map((l) => [l.adapter, l.outcome, l.cause]), [["pi-extension", "allowed", "after-refusal"]]);
+});
+
 test("a check that cannot run lets the end stand, writes one line and warns only when there is a UI", async (t) => {
 	const env = { AGENT_OPS_STATE_DIR: scratch(t) };
 	const r = rig(env, fake([{ status: null }]).run);

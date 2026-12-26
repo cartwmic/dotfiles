@@ -482,9 +482,4 @@ def refusal_guidance(rule: str) -> str:
         ),
         "intent-preservation": "The work appears to miss part of the owner’s request. Compare it with the request and restore the missing part.",
         "claim-check": "The cited evidence does not support the claim. Supply a matching source or narrow the claim to what it proves.",
-        "empty-promise": (
-            "The reply promises we will work differently without a matching card, board item, lead, "
-            "pull request, or code change behind it. Follow through now at the highest working layer "
-            "of the inverted pyramid per design-principles.md, or cite the open item that covers it."
-        ),
     }[rule]

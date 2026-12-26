@@ -405,6 +405,7 @@ def main(
                 run_ep = not loopback_only
 
             deadline_at = started + float(args.deadline)
+            invocation_id = _new_id()
 
             if stop_hook_active:
                 if system1_rules:
@@ -420,6 +421,7 @@ def main(
                         confidence=None,
                         duration_ms=0,
                         session=session,
+                        invocation_id=invocation_id,
                     )
                 if run_ep and (state.get_pending_promise(session or "default") is not None or ep_only_stop):
                     ep_outcome = run_empty_promise_check(
@@ -435,6 +437,7 @@ def main(
                         now_ms=_ms_now,
                         now_epoch=time.time,
                         new_id=_new_id,
+                        invocation_id=invocation_id,
                     )
                     if ep_outcome.exit_code != 0:
                         print(ep_outcome.message, file=sys.stderr)
@@ -460,6 +463,7 @@ def main(
                         now_ms=_ms_now,
                         new_id=_new_id,
                         route=route,
+                        invocation_id=invocation_id,
                     )
                 )
             if run_ep:
@@ -477,6 +481,7 @@ def main(
                         now_ms=_ms_now,
                         now_epoch=time.time,
                         new_id=_new_id,
+                        invocation_id=invocation_id,
                     )
                 )
             refused = [o for o in outcomes if o.exit_code != 0]

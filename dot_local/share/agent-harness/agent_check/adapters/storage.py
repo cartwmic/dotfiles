@@ -1,6 +1,7 @@
 """Filesystem state, routing loader, and append-only JSONL log adapters for agent-check."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -133,7 +134,7 @@ class FileStateAdapter:
         self.state_dir = state_dir or _default_state_dir()
         self.modes_path = self.state_dir / "modes.json"
         self.seen_path = self.state_dir / "seen-refusals.json"
-        self.pending_promises_path = self.state_dir / "pending-promises.json"
+        self.pending_promises_dir = self.state_dir / "pending-promises"
 
     def _read_json(self, path: Path) -> Dict:
         if not path.exists() and not path.is_symlink():
@@ -209,43 +210,61 @@ class FileStateAdapter:
         data[key] = True
         self._write_json(self.seen_path, data)
 
-    def _prune_pending(self, data: Dict) -> Dict:
-        cutoff = time.time() - 3600.0
-        return {
-            k: v for k, v in data.items()
-            if isinstance(v, dict) and float(v.get("created_epoch") or 0.0) >= cutoff
-        }
+    def _pending_path(self, session: str) -> Path:
+        digest = hashlib.sha256(session.encode("utf-8")).hexdigest()[:24]
+        return self.pending_promises_dir / f"{digest}.json"
+
+    def _prune_pending_dir(self) -> None:
+        if not self.pending_promises_dir.is_dir():
+            return
+        cutoff = time.time() - 86400.0
+        for item in self.pending_promises_dir.glob("*.json"):
+            try:
+                if item.stat().st_mtime < cutoff:
+                    item.unlink()
+            except OSError:
+                pass
 
     def get_pending_promise(self, session: str) -> Optional[PendingPromise]:
-        data = self._prune_pending(self._read_json(self.pending_promises_path))
-        raw = data.get(session)
-        if not isinstance(raw, dict) or not isinstance(raw.get("reply"), str):
+        path = self._pending_path(session)
+        raw = self._read_json(path)
+        if not isinstance(raw.get("reply"), str):
             return None
+        created = float(raw.get("created_epoch") or 0.0)
+        if created < time.time() - 86400.0:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            return None
+        raw_keys = raw.get("pre_refusal_keys")
+        keys = tuple(str(k) for k in raw_keys if isinstance(k, str)) if isinstance(raw_keys, list) else ()
         return PendingPromise(
             session=session,
             reply=raw["reply"],
-            pre_refusal_creations=int(raw.get("pre_refusal_creations") or 0),
+            pre_refusal_keys=keys,
             retries=int(raw.get("retries") or 0),
-            created_epoch=float(raw.get("created_epoch") or 0.0),
+            created_epoch=created,
         )
 
     def set_pending_promise(self, pending: PendingPromise) -> None:
-        data = self._prune_pending(self._read_json(self.pending_promises_path))
-        data[pending.session] = {
-            "reply": pending.reply,
-            "pre_refusal_creations": pending.pre_refusal_creations,
-            "retries": pending.retries,
-            "created_epoch": pending.created_epoch or time.time(),
-        }
-        self._write_json(self.pending_promises_path, data)
+        self._prune_pending_dir()
+        self._write_json(
+            self._pending_path(pending.session),
+            {
+                "session": pending.session,
+                "reply": pending.reply,
+                "pre_refusal_keys": list(pending.pre_refusal_keys),
+                "retries": pending.retries,
+                "created_epoch": pending.created_epoch or time.time(),
+            },
+        )
 
     def clear_pending_promise(self, session: str) -> None:
-        if not self.pending_promises_path.exists() and not self.pending_promises_path.is_symlink():
-            return
-        data = self._prune_pending(self._read_json(self.pending_promises_path))
-        if session in data:
-            del data[session]
-            self._write_json(self.pending_promises_path, data)
+        try:
+            self._pending_path(session).unlink()
+        except OSError:
+            pass
 
 
 class JsonlLogAdapter:

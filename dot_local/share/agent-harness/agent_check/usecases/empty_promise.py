@@ -5,10 +5,14 @@ from typing import Callable, List, Optional, Protocol, Sequence
 from agent_check.domain.empty_promise import (
     EMPTY_PROMISE_RULE,
     JudgeVerdict,
+    LookupResult,
+    MAX_PROMPT_REPLY_CHARS,
     NamedReference,
     OpenReference,
     PendingPromise,
     TurnCreation,
+    creation_keys,
+    diff_new_creations,
     empty_promise_refusal,
     extract_named_references,
 )
@@ -30,7 +34,10 @@ class TurnEvidencePort(Protocol):
     def read_turn_creations(self, transcript_path: Optional[str]) -> Sequence[TurnCreation]:
         ...
 
-    def lookup_open_references(self, refs: Sequence[NamedReference]) -> Sequence[OpenReference]:
+    def lookup_open_references(self, refs: Sequence[NamedReference]) -> LookupResult:
+        ...
+
+    def list_waiting_cards(self) -> Sequence[OpenReference]:
         ...
 
 
@@ -48,12 +55,20 @@ class PendingPromiseStatePort(StatePort, Protocol):
 def _format_backings(
     creations: Sequence[TurnCreation],
     open_refs: Sequence[OpenReference],
+    waiting_cards: Sequence[OpenReference] = (),
 ) -> List[str]:
     out: List[str] = []
+    seen = set()
     for c in creations:
-        out.append(scrub_secrets(f"New {c.kind} in this turn: {c.description}"))
-    for r in open_refs:
-        out.append(scrub_secrets(f"Open {r.kind} {r.ref}: {r.title}"))
+        line = scrub_secrets(f"New {c.kind} in this turn: {c.description}")
+        if line not in seen:
+            seen.add(line)
+            out.append(line)
+    for r in (*open_refs, *waiting_cards):
+        line = scrub_secrets(f"Open {r.kind} {r.ref}: {r.title}")
+        if line not in seen:
+            seen.add(line)
+            out.append(line)
     return out
 
 
@@ -116,9 +131,10 @@ def run_empty_promise_check(
             return CheckOutcome(0, spec.name, spec.playbook_id, "pass-retry", "")
 
         creations_now = list(evidence.read_turn_creations(transcript_path))
-        new_creations = creations_now[pending.pre_refusal_creations :]
-        open_refs = list(evidence.lookup_open_references(extract_named_references(scrubbed_reply)))
-        backings = _format_backings(new_creations, open_refs)
+        new_creations = diff_new_creations(pending.pre_refusal_keys, creations_now)
+        lookup = evidence.lookup_open_references(extract_named_references(scrubbed_reply))
+        waiting_cards = list(evidence.list_waiting_cards())
+        backings = _format_backings(new_creations, lookup.open_refs, waiting_cards)
 
         if backings:
             try:
@@ -133,12 +149,18 @@ def run_empty_promise_check(
                 record("followed-through", confidence=0.0, model=match_verdict.model)
                 return CheckOutcome(0, spec.name, spec.playbook_id, "followed-through", "")
 
+        if lookup.had_error:
+            err = scrub_secrets(lookup.error_detail or "open reference lookup failed")[:240]
+            state.clear_pending_promise(session_key)
+            record("error-let-through", error=err)
+            return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err)
+
         if pending.retries == 0 and mode in (CheckMode.ONCE, CheckMode.ALWAYS):
             state.set_pending_promise(
                 PendingPromise(
                     session=session_key,
                     reply=pending.reply,
-                    pre_refusal_creations=len(creations_now),
+                    pre_refusal_keys=creation_keys(creations_now),
                     retries=1,
                     created_epoch=now_epoch(),
                 )
@@ -173,8 +195,9 @@ def run_empty_promise_check(
         return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
 
     creations = list(evidence.read_turn_creations(transcript_path))
-    open_refs = list(evidence.lookup_open_references(extract_named_references(scrubbed_reply)))
-    backings = _format_backings(creations, open_refs)
+    lookup = evidence.lookup_open_references(extract_named_references(scrubbed_reply))
+    waiting_cards = list(evidence.list_waiting_cards())
+    backings = _format_backings(creations, lookup.open_refs, waiting_cards)
 
     if backings:
         try:
@@ -187,6 +210,11 @@ def run_empty_promise_check(
             record("pass-backed", confidence=0.0, model=match_verdict.model)
             return CheckOutcome(0, spec.name, spec.playbook_id, "pass-backed", "")
 
+    if lookup.had_error:
+        err = scrub_secrets(lookup.error_detail or "open reference lookup failed")[:240]
+        record("error-let-through", error=err, model=promise_verdict.model)
+        return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err)
+
     if mode == CheckMode.COUNT:
         record("counted", confidence=1.0, model=promise_verdict.model)
         return CheckOutcome(0, spec.name, spec.playbook_id, "counted", "")
@@ -194,8 +222,8 @@ def run_empty_promise_check(
     state.set_pending_promise(
         PendingPromise(
             session=session_key,
-            reply=scrubbed_reply[:4000],
-            pre_refusal_creations=len(creations),
+            reply=scrubbed_reply[:MAX_PROMPT_REPLY_CHARS],
+            pre_refusal_keys=creation_keys(creations),
             retries=0,
             created_epoch=now_epoch(),
         )
