@@ -20,6 +20,9 @@ SEED_ROUTING = ROOT / "dot_config/private_agent-harness/create_system1-routing.j
 sys.path.insert(0, str(PKG.parent))
 sys.path.insert(0, str(ROOT / "dot_local/share/mistakes-report"))
 
+sys.path.insert(0, str(ROOT / "tests/support"))
+import t3_store
+
 from agent_check.adapters.codex_judge import CodexPromiseJudgeAdapter  # noqa: E402
 from agent_check.adapters.storage import FileStateAdapter  # noqa: E402
 from agent_check.adapters.turn_evidence import LiveTurnEvidenceAdapter, _path_in_git_repo  # noqa: E402
@@ -627,22 +630,22 @@ print(json.dumps(prs[(repo, num)]))
         self.assertEqual(outcomes, ["refused", "dodged-retry", "followed-through"])
 
     def test_active_turn_and_linked_lead_are_verified(self):
-        with sqlite3.connect(self.t3_db) as db:
-            db.executescript("""
-                CREATE TABLE orchestration_v2_projection_threads(thread_id, title, archived_at, deleted_at, payload_json);
-                CREATE TABLE orchestration_v2_projection_runs(run_id, thread_id, provider_thread_id, status);
-                CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id, payload_json);
-                CREATE TABLE orchestration_v2_projection_turn_items(thread_id, run_id, ordinal, type, status, payload_json);
-                INSERT INTO orchestration_v2_projection_threads VALUES ('lead','Lead (PROJ-105)',NULL,NULL,'{}');
-                INSERT INTO orchestration_v2_projection_provider_threads VALUES ('p','{"nativeThreadRef":{"nativeId":"native"}}');
-                INSERT INTO orchestration_v2_projection_runs VALUES ('past','t','p','completed'), ('now','t','p','running');
-                INSERT INTO orchestration_v2_projection_turn_items VALUES
-                    ('lead','brief',1,'user_message','completed','{"text":"Catch empty promises"}'),
-                    ('t','past',1,'command_execution','completed','{"input":"git commit -m old","exitCode":0}'),
-                    ('t','now',2,'command_execution','completed','{"input":"git commit -m failed","exitCode":1}'),
-                    ('t','now',3,'command_execution','completed','{"input":"plane-item add new","exitCode":0}');
-            """)
-        adapter = LiveTurnEvidenceAdapter(session="native", t3_db=self.t3_db, plane_bin=str(self.plane_stub))
+        home = self.root / "t3"
+        for thread, archived in (("lead", None), ("closed", "today")):
+            t3_store.add(home, "orchestration_v2_projection_threads", thread_id=thread, title="Lead (PROJ-105)",
+                         archived_at=archived, deleted_at=None, payload_json="{}")
+            t3_store.add(home, "orchestration_v2_projection_turn_items", thread_id=thread, run_id="brief", ordinal=1,
+                         type="user_message", status="completed", payload_json=json.dumps({"text": "Catch empty promises"}))
+        t3_store.add(home, "orchestration_v2_projection_provider_threads", provider_thread_id="p",
+                     payload_json=json.dumps({"nativeThreadRef": {"nativeId": "native"}}))
+        for run, status in (("past", "completed"), ("now", "running")):
+            t3_store.add(home, "orchestration_v2_projection_runs", run_id=run, thread_id="t", provider_thread_id="p", status=status)
+        for n, (run, command, code) in enumerate((
+            ("past", "git commit -m old", 0), ("now", "git commit -m failed", 1), ("now", "plane-item add new", 0),
+        )):
+            t3_store.add(home, "orchestration_v2_projection_turn_items", thread_id="t", run_id=run, ordinal=n,
+                         type="command_execution", status="completed", payload_json=json.dumps({"input": command, "exitCode": code}))
+        adapter = LiveTurnEvidenceAdapter(session="native", t3_db=home / "userdata/statev2.sqlite", plane_bin=str(self.plane_stub))
         creations = adapter.read_turn_creations(None)
         self.assertEqual(len(creations), 1)
         self.assertIn("plane-item add new", creations[0].description)
@@ -650,8 +653,7 @@ print(json.dumps(prs[(repo, num)]))
         lead, board = adapter.lookup_open_references(refs).open_refs
         self.assertIn("Catch empty promises", lead.title)
         self.assertIn("Catch empty promises", board.title)
-        with sqlite3.connect(self.t3_db) as db:
-            db.execute("UPDATE orchestration_v2_projection_threads SET archived_at = 'today'")
+        refs = extract_named_references("[lead](t3-thread://v2/local/closed)")
         self.assertFalse(adapter.lookup_open_references(refs).open_refs)
 
     def test_live_open_item_prs_short_bare_closed_cards_wrong_and_lookup_outage(self):
