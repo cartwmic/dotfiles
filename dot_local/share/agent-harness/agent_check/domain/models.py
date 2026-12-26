@@ -167,11 +167,23 @@ CLAIM_CHECK_RULE = RuleSpec(
     default_mode=CheckMode.ALWAYS,
 )
 
+EMPTY_PROMISE_RULE = RuleSpec(
+    name="empty-promise",
+    playbook_id="9a4c2e17",
+    question=(
+        "Does this assistant message promise or declare that the assistant, Coordinator, "
+        "or agents will behave or operate differently going forward as a new standing "
+        "practice, habit, rule, or workflow?"
+    ),
+    default_mode=CheckMode.ONCE,
+)
+
 # A mode a person set under a rule's old name still holds: `mode vouch off` must not switch the renamed rule back on (F1.1).
 LEGACY_MODE_KEYS: Dict[str, str] = {CLAIM_CHECK_RULE.name: "vouch"}
 
 ALL_RULES: Dict[str, RuleSpec] = {
     **STOP_RULES,
+    EMPTY_PROMISE_RULE.name: EMPTY_PROMISE_RULE,
     INTENT_RULE.name: INTENT_RULE,
     CLAIM_CHECK_RULE.name: CLAIM_CHECK_RULE,
 }
@@ -470,4 +482,9 @@ def refusal_guidance(rule: str) -> str:
         ),
         "intent-preservation": "The work appears to miss part of the owner’s request. Compare it with the request and restore the missing part.",
         "claim-check": "The cited evidence does not support the claim. Supply a matching source or narrow the claim to what it proves.",
+        "empty-promise": (
+            "The reply promises we will work differently without a matching card, board item, lead, "
+            "pull request, or code change behind it. Follow through now at the highest working layer "
+            "of the inverted pyramid per design-principles.md, or cite the open item that covers it."
+        ),
     }[rule]

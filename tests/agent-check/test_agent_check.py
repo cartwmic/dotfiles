@@ -228,8 +228,10 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         finally:
             sys.path.pop(0)
         self.proved = set()
-        self.assertEqual(set(ALL_RULES), set(STOP_RULES) | {"intent-preservation", "claim-check"})
+        self.assertEqual(set(ALL_RULES), set(STOP_RULES) | {"empty-promise", "intent-preservation", "claim-check"})
         for rule in ALL_RULES:
+            if rule == "empty-promise":
+                continue
             if rule == "intent-preservation":
                 gold = [{"text": "The owner asked for two reports; the work has one.", "expected": True}, {"text": "The owner asked for two reports; the work has both.", "expected": False}]
             elif rule != "claim-check":

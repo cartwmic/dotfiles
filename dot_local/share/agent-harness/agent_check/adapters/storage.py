@@ -5,12 +5,14 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from agent_check.usecases.utility_sample import recent_refusals, retries, Refusal, Retry
+from agent_check.domain.empty_promise import PendingPromise
 from agent_check.domain.models import ALL_RULES, LEGACY_CHURN_OSCILLATE_QUESTION, LEGACY_MODE_KEYS, CheckMode
 from agent_check.domain.routing import (
     RETIRED_ROLES,
@@ -131,6 +133,7 @@ class FileStateAdapter:
         self.state_dir = state_dir or _default_state_dir()
         self.modes_path = self.state_dir / "modes.json"
         self.seen_path = self.state_dir / "seen-refusals.json"
+        self.pending_promises_path = self.state_dir / "pending-promises.json"
 
     def _read_json(self, path: Path) -> Dict:
         if not path.exists() and not path.is_symlink():
@@ -205,6 +208,44 @@ class FileStateAdapter:
         data = self._read_json(self.seen_path)
         data[key] = True
         self._write_json(self.seen_path, data)
+
+    def _prune_pending(self, data: Dict) -> Dict:
+        cutoff = time.time() - 3600.0
+        return {
+            k: v for k, v in data.items()
+            if isinstance(v, dict) and float(v.get("created_epoch") or 0.0) >= cutoff
+        }
+
+    def get_pending_promise(self, session: str) -> Optional[PendingPromise]:
+        data = self._prune_pending(self._read_json(self.pending_promises_path))
+        raw = data.get(session)
+        if not isinstance(raw, dict) or not isinstance(raw.get("reply"), str):
+            return None
+        return PendingPromise(
+            session=session,
+            reply=raw["reply"],
+            pre_refusal_creations=int(raw.get("pre_refusal_creations") or 0),
+            retries=int(raw.get("retries") or 0),
+            created_epoch=float(raw.get("created_epoch") or 0.0),
+        )
+
+    def set_pending_promise(self, pending: PendingPromise) -> None:
+        data = self._prune_pending(self._read_json(self.pending_promises_path))
+        data[pending.session] = {
+            "reply": pending.reply,
+            "pre_refusal_creations": pending.pre_refusal_creations,
+            "retries": pending.retries,
+            "created_epoch": pending.created_epoch or time.time(),
+        }
+        self._write_json(self.pending_promises_path, data)
+
+    def clear_pending_promise(self, session: str) -> None:
+        if not self.pending_promises_path.exists() and not self.pending_promises_path.is_symlink():
+            return
+        data = self._prune_pending(self._read_json(self.pending_promises_path))
+        if session in data:
+            del data[session]
+            self._write_json(self.pending_promises_path, data)
 
 
 class JsonlLogAdapter:
