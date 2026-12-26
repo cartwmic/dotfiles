@@ -552,7 +552,10 @@ def apply(args, record, home, source, argv):
         return 0
     if here != commit:
         move_checkout(source, here, commit)
+    if record["whole"] or os.path.join(home, "68_blood.sh") in named:
+        os.environ["DOTFILES_CHECK_RETRIES"] = "1"
     entries = pending(refuse=leave if record["whole"] else ())
+    os.environ.pop("DOTFILES_CHECK_RETRIES", None)
 
     def guard(dests):   # a workflow file already pending (the checkout was at the tested commit, or it was left pending earlier) is checked too
         if not checked and workflow_paths_from_pending(dests, home):

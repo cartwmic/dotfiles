@@ -79,6 +79,17 @@ class BloodExecDispatchTests(unittest.TestCase):
             stamp_file.unlink()
         return exe
 
+    def test_resolve_only_reports_a_current_native_program(self):
+        def resolve():
+            result = self._run_bash("blood-exec --resolve true -- shx-waiting", [str(self.local_bin)])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+        self.assertEqual(resolve(), "")
+        self._install_blood_binary("shx-waiting", "exit 1", stamp_hash="old")
+        self.assertEqual(resolve(), "")
+        program = self._install_blood_binary("shx-waiting", "exit 1")
+        self.assertEqual(resolve(), str(program))
+
     def test_reverting_report_restores_python_with_matching_native_stamps(self):
         shutil.copy2(ROOT / "dot_local/bin/executable_repo-facts", self.local_bin / "repo-facts")
         self._install_blood_binary("repo-facts", 'echo native')

@@ -1,0 +1,76 @@
+namespace waiting
+
+@derive(std.Json)
+pub struct Comment {
+    pub id: str
+    pub parent: str = ""
+    pub owner: bool = false
+    pub resolved: bool = false
+    pub key: str
+}
+
+@derive(std.Json)
+pub struct Thread {
+    pub root: u64
+    pub messages: Vec<u64> = []
+}
+
+priv fn root_of(rows: Vec<Comment>, ids: Map<str,u64>, index: u64) -> Option<u64> {
+    let seen = Set.new<str>()
+    let at = index
+    while !rows[at].parent.is_empty() {
+        if seen.contains(rows[at].id) { return .None }
+        seen.insert(rows[at].id.clone())
+        at = ids.lookup(rows[at].parent) ?? return .None
+    }
+    .Some(ids.lookup(rows[at].id) ?? at)
+}
+
+pub fn unanswered(rows: Vec<Comment>) -> Vec<Thread> {
+    let ids = Map.new<str,u64>()
+    for i in 0u64..rows.len() { ids.insert(rows[i].id.clone(), i) }
+    let groups: Vec<Thread> = []
+    let slots = Map.new<u64,u64>()
+    for i in 0u64..rows.len() {
+        let root = root_of(rows, ids, i) ?? continue
+        if rows[root].resolved { continue }
+        if !slots.contains(root) {
+            slots.insert(root, groups.len())
+            groups.push(Thread { root })
+        }
+        let slot = slots.lookup(root) ?? continue
+        groups[slot].messages.push(i)
+    }
+    let result: Vec<Thread> = []
+    for group in groups {
+        let order = group.messages.clone()
+        order.sort_by() { a,b =>
+            if rows[a].key != rows[b].key { std.text.cmp(rows[a].key, rows[b].key) }
+            else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        }
+        let start = order.len()
+        while start > 0 && rows[order[start - 1]].owner { start -= 1 }
+        if start == order.len() { continue }
+        let messages: Vec<u64> = []
+        for k in start..order.len() { messages.push(order[k]) }
+        result.push(Thread { root: group.root, messages })
+    }
+    result
+}
+
+test "only the trailing owner messages wait, following nested replies and breaking ties by list order" {
+    let threads = unanswered([
+        Comment { id: "a", owner: true, key: "1" },
+        Comment { id: "b", parent: "a", key: "2" },
+        Comment { id: "c", parent: "b", key: "2", owner: true },
+        Comment { id: "d", parent: "a", key: "3", owner: true },
+        Comment { id: "e", parent: "missing", key: "1", owner: true },
+        Comment { id: "f", parent: "f", key: "1", owner: true },
+        Comment { id: "g", key: "1", owner: true, resolved: true },
+    ])
+    assert threads.len() == 1
+    assert threads[0].root == 0
+    assert threads[0].messages.len() == 2
+    assert threads[0].messages[0] == 2
+    assert threads[0].messages[1] == 3
+}
