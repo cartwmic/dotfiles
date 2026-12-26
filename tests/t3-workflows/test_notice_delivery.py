@@ -68,6 +68,40 @@ class Delivery(unittest.TestCase):
             """)
         return db
 
+    def test_catch_up_skips_main_until_rollback(self):
+        self.send('catch-up')
+        (self.state/'notice-hour').write_text(datetime.now(timezone.utc).isoformat())
+        self.send('main','routine',text='still saved')
+        self.send('coordinator','routine',text='due')
+        self.send('tick')
+        self.send('main','now',text='urgent')
+        self.send('main','correction',text='new\nOriginal: still saved')
+        self.assertEqual(self.deliveries(), ['coord','due','main-chat','urgent','main-chat','new','Correction. Original: still saved'])
+        self.send('20')
+        (self.state/'notice-last-check').unlink()
+        self.send('tick')
+        self.assertEqual(self.deliveries()[-5:], ['main-chat','still saved','','new','Correction. Original: still saved'])
+
+    def test_correction_stays_with_saved_news_after_clear(self):
+        self.send('catch-up')
+        self.send('main','routine',text='old')
+        self.send('main','correction',text='new\nOriginal: old')
+        self.assertEqual(self.deliveries(), ['main-chat','new','Correction. Original: old'])
+        self.calls.write_text('')
+        saved = json.loads((self.state/'waiting-main.json').read_text())
+        self.assertEqual([item['text'] for item in saved], ['old', 'new\nCorrection. Original: old'])
+
+    def test_correction_after_rollback_travels_with_waiting_news(self):
+        self.send('catch-up')
+        self.send('main','routine',text='old')
+        self.send('20')
+        self.send('main','correction',text='new\nOriginal: old')
+        self.assertEqual(self.deliveries(), ['main-chat','new','Correction. Original: old'])
+        self.calls.write_text('')
+        (self.state/'notice-hour').write_text(datetime.now(timezone.utc).isoformat())
+        self.send('tick')
+        self.assertEqual(self.deliveries(), ['main-chat','old','','new','Correction. Original: old'])
+
     def test_retry_next_bundle_and_empty_flush(self):
         self.history()
         self.send('main', 'routine', text='first')

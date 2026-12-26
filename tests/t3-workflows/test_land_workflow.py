@@ -69,7 +69,7 @@ for (const name of ['hooks/pr_plane_key.py','hooks/shartifact_vouch_gate.py','ca
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
-for (const name of ['land-evidence.py','land-flag.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
+for (const name of ['land-evidence.py','land-flag.py','notice_delivery.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
 Object.assign(process.env,{PATH:bin+':'+ghDirForLand+':'+process.env.PATH,
   MERGE_GATE_WAIT_MS:'5000',AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1',OPENROUTER_API_KEY:'test-land',AGENT_CHECK_DISABLE_OP:'1'});
 const server = require('node:http').createServer((req,res)=>{
@@ -495,6 +495,38 @@ const batch=await land('',[7,8],'',{change:r=>r.pr===7?r:{...r,rounds:r.rounds.m
 same(batch.sends.map(s=>s.thread).sort(),['my-lead','other-lead']);
 for(const m of batch.sends) assert.equal(m.body.match(/pull\//g).length,1);
 same((await land('',[7],'',{change:withFinding({serious:true,already:true})})).sends.map(s=>s.thread),['coord-thread']);
+""")
+
+    def test_catch_up_holds_receipts_and_warns_both_responsible_threads(self):
+        self.journey(r"""
+const ops=path.join(tmpState,'agent-ops');
+fs.mkdirSync(ops,{recursive:true});
+fs.writeFileSync(path.join(ops,'notice-minutes'),'catch-up');
+event('review',{id:'review-run',request:{notifyThreadId:'my-lead'}});
+const savedNews=()=>JSON.parse(fs.readFileSync(path.join(ops,'waiting-main.json')));
+const routine=await land('',[7],'',{change:marked('declined',{},{serious:true})});
+assert.match(savedNews()[0].text,/It loses a space\. \(It is meant to\.\)/);
+same(routine.sends,[]);
+const coordNews=()=>JSON.parse(fs.readFileSync(path.join(ops,'waiting-coordinator.json')));
+assert.match(coordNews()[0].text,/It loses a space/);
+assert.match(savedNews()[0].text,/Merged Price .*pull\/7/);
+const warning=await land('',[7],'',{notifyThreadId:'lead-thread',change:withFinding({serious:true,already:true})});
+same(warning.sends.map(s=>s.thread).sort(),['coord-thread','lead-thread']);
+for(const sent of warning.sends) assert.match(sent.body,/It loses a space/);
+assert.equal(savedNews().length,2);
+const earlier=r=>{
+ const old=withFinding({serious:true,already:true})({...r,rounds:[{...r.rounds[0],head:base}]});
+ return R.addReview(R.newRound(old,{...r.rounds[0],reviewers:[]}),2,answerOf(first),[]);
+};
+const stale=await land('',[7],'',{change:earlier});
+same(stale.sends,[]);
+assert.match(coordNews().at(-1).text,/Faults from before this change[^]*It loses a space/);
+const small=await land('',[7],'',{change:withFinding({breaks:'Small but unresolved.'})});
+same(small.sends,[]);
+assert.match(coordNews().at(-1).text,/Findings nobody marked:[^]*Small but unresolved/);
+const later=await land('',[7],'',{change:marked('follow-up')});
+same(later.sends,[]);
+assert.match(coordNews().at(-1).text,/Findings for a follow-up:[^]*It loses a space/);
 """)
 
     def test_unprotected_personal(self):
