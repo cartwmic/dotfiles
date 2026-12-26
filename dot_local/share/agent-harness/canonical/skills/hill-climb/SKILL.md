@@ -328,10 +328,17 @@ start if a guard already fails, and saves the check as a kit for next time.
 
 ## 4. Climb
 
-Use single steps with `try` for one idea, for climbs with a holdout, or when
-a locked path is empty or includes files Git ignores. Keep those checks in place.
-When asked to try several independent ideas
-at once, follow [the batch example](references/helpers.md#several-ideas-at-once).
+Use `try` by default. On both personal and work computers, run several ideas
+at once only when asked. The work computer gets this option with its normal
+update. Keep single steps for climbs with a holdout. Never drop a check to
+run a batch.
+
+[Try a batch](references/helpers.md#several-ideas-at-once) when reaching a
+target soon matters and several independent ideas could reach it. If you
+will try every idea anyway, prefer single steps. In one game comparison,
+five copies reached the target sooner, but trying all ten ideas used more
+computing time. The machines and edits differed, so the timing is only a hint.
+
 Start each from the same best commit. Leave the climb checkout free for the
 combined check. Keep the wins on the climb branch for one pull request.
 

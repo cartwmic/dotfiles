@@ -38,9 +38,9 @@ Good moments for helpers:
 
 ## Several ideas at once
 
-Use one repository with relative checks. Use single steps with `try` for a
-holdout or a locked path with no tracked files or any ignored files. Each check
-must work in a fresh checkout and have its own outputs. Use `try` for linked
+Use one repository with relative checks. Each copy gets the ignored files
+under the locked paths too. Links stay links, so give each check its own
+outputs. Use `try` for a holdout, inputs outside the repository, linked
 repositories, shared mutable resources, or edits to the same lines.
 
 Start from the clean best commit. Give each helper its own worktree and a

@@ -714,13 +714,33 @@ def cmd_init(args):
 BATCH_LOCK = Lock()
 
 
+def restore_inputs(path, locks):
+    """Copy inputs missing from Git before applying the idea, so edits to locks stay visible."""
+    names = subprocess.check_output([
+        "git", "--literal-pathspecs", "ls-files", "-z", "--others", "--ignored",
+        "--exclude-standard", "--directory", "--", *locks,
+    ])
+    for name in os.fsdecode(names).split("\0")[:-1]:
+        source, dest = Path(name), path / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if source.is_symlink() or not source.is_dir():
+            shutil.copy2(source, dest, follow_symlinks=False)
+        else:
+            shutil.copytree(source, dest, symlinks=True)
+    for name in locks:
+        if Path(name).is_dir() and not Path(name).is_symlink():
+            (path / name).mkdir(parents=True, exist_ok=True)
+
+
 @contextmanager
-def experiment(base, commits):
+def experiment(base, commits, locks=()):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "repo"
         with BATCH_LOCK:
             git("worktree", "add", "-q", "--detach", path, base)
         try:
+            if locks:
+                restore_inputs(path, locks)
             git("cherry-pick", "--no-commit", *commits, cwd=path)
             yield path
         finally:
@@ -730,7 +750,7 @@ def experiment(base, commits):
 
 def score_arm(card, base, commit, idea, record):
     record("running", why=idea)
-    with experiment(base, [commit]) as path:
+    with experiment(base, [commit], card["lock"]) as path:
         folder = path / ".hill-climb" / card["name"]
         folder.mkdir(parents=True, exist_ok=True)
         limit = card.get("max_hours") if card.get("hard") else None
@@ -765,10 +785,8 @@ def cmd_batch(args):
             raise Fail("Use batch with at least two different commits and a positive --jobs count.")
         if card["holdout"]:
             raise Fail("Use try for single steps on a climb with a holdout.")
-        for lock in card["lock"]:
-            if not git("--literal-pathspecs", "ls-files", "-z", "--", lock) or git(
-                    "--literal-pathspecs", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", lock):
-                raise Fail(f"Batch needs tracked files only under {lock}. Use try for single steps.")
+        if any(".." in Path(name).parts for name in card["lock"]):
+            raise Fail("Use try for locked inputs outside this repository.")
         check_step(folder, card, [repo()])
         commits = {}
         for idea in args.ideas:
@@ -785,7 +803,7 @@ def cmd_batch(args):
                 idea = tasks[task]
                 try:
                     step = task.result()
-                except (Fail, OSError) as error:
+                except (Fail, OSError, subprocess.CalledProcessError) as error:
                     step = {"idea": idea, "result": "broke", "why": str(error)}
                 if step["result"] == "kept":
                     wins.add(idea)

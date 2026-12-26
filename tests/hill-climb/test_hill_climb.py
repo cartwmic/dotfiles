@@ -126,17 +126,33 @@ echo $(($(cat value.txt) + $(test -e left && echo 1 || echo 0) + $(test -e right
             git("commit", "-qm", name)
             git("switch", "-q", "climb/speed")
 
-    def test_batch_refuses_ignored_entries_before_starting(self):
-        Path(".gitignore").write_text("*.pyc\n/tests/lib64\n")
+    def test_batch_copies_ignored_entries(self):
+        Path(".gitignore").write_text("*.pyc\n/tests/lib64\n/tests/local/\n")
         Path("tests").mkdir()
         Path("tests/example.py").touch()
         git("add", ".")
         git("commit", "-qm", "tests")
         Path("tests/cache.pyc").write_text("baseline cache")
         Path("tests/lib64").symlink_to(".", target_is_directory=True)
-        self.start_pair("--lock", "tests")
+        local = Path("tests/local")
+        local.mkdir()
+        (local / "file").symlink_to("../example.py")
+        (local / "missing").symlink_to("absent")
+        git("init", "-q", "tests/local/sample")
+        (local / "sample" / "input").write_text("nested")
+        self.start_pair("--lock", "tests", "--guard",
+                        'test -L tests/lib64 && test -L tests/local/file && test -L tests/local/missing && '
+                        'test -d tests/local/sample/.git && test "$(cat tests/local/sample/input)" = nested && '
+                        'test "$(cat tests/cache.pyc)" = "baseline cache"')
         self.make_pair()
-        self.assert_batch_refused()
+        self.assert_batch_kept()
+
+    def assert_batch_kept(self):
+        code, output = self.run_climb("batch", "left", "right")
+        self.assertEqual(code, 0, output)
+        self.assertIn("left won 4", output)
+        self.assertIn("right won 4", output)
+        self.assertIn("Combined left, right: kept 5", output)
 
     def assert_batch_refused(self):
         code, output = self.run_climb("batch", "left", "right")
@@ -145,14 +161,14 @@ echo $(($(cat value.txt) + $(test -e left && echo 1 || echo 0) + $(test -e right
         self.assertNotIn("running ", output)
         self.assertEqual(self.card()["best"]["score"], 3)
 
-    def test_batch_refuses_empty_locked_folder_before_starting(self):
+    def test_batch_copies_empty_locked_folder(self):
         Path(".gitignore").write_text("regressions/\n")
         git("add", ".gitignore")
         git("commit", "-qm", "ignore empty regression folder")
         Path("regressions").mkdir()
         self.start_pair("--lock", "regressions")
         self.make_pair()
-        self.assert_batch_refused()
+        self.assert_batch_kept()
 
     def test_batch_refuses_a_holdout_before_starting(self):
         self.start_pair("--holdout", "if test -e right; then echo 5 > value.txt; fi; cat value.txt")
@@ -183,13 +199,13 @@ echo $(($(cat value.txt) + $(test -e left && echo 1 || echo 0) + $(test -e right
         self.assertIn("Budget used", output)
         self.assertFalse(marker.exists())
 
-    def test_batch_refuses_locked_ignored_file_before_starting(self):
+    def test_batch_copies_locked_ignored_file(self):
         rubric = Path(".hill-climb/speed/rubric")
         rubric.parent.mkdir(parents=True)
         rubric.write_text("yes")
-        self.start_pair("--lock", str(rubric))
+        self.start_pair("--lock", str(rubric), "--guard", f"test $(cat {rubric}) = yes")
         self.make_pair()
-        self.assert_batch_refused()
+        self.assert_batch_kept()
 
     def test_batch_past_soft_limit_uses_the_parent_gain(self):
         self.start_pair()
