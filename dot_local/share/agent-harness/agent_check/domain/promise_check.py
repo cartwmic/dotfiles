@@ -101,6 +101,9 @@ _NON_BOARD_PREFIXES = frozenset(
     {"UTF", "SHA", "MD", "HTTP", "HTTPS", "ISO", "RFC", "TLS", "SSL", "AES", "RSA", "GPT", "EXIT", "CVE", "CWE", "POSIX", "ASCII", "ARM", "X86"}
 )
 _PR_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9]\d*)\b")
+_PR_MD_LINK_RE = re.compile(
+    r"\[#([1-9]\d{1,5})\]\(\s*https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\1\b[^)]*\)"
+)
 _PR_QUALIFIED_RE = re.compile(r"(?<![/\w])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9]\d*)\b")
 _PR_REPO_SHORT_RE = re.compile(r"(?<![/\w.-])([A-Za-z][A-Za-z0-9_.-]{1,63})#([1-9]\d*)\b")
 _PR_BARE_RE = re.compile(r"(?<!\w)#([1-9]\d{1,5})\b")
@@ -263,7 +266,7 @@ def extract_named_references(text: str) -> Tuple[NamedReference, ...]:
     seen = set()
     refs = []
     qualified_spans = []
-    qualified_pr_nums = set()
+    md_link_spans = [m.span() for m in _PR_MD_LINK_RE.finditer(text)]
 
     def add(kind: str, ref: str) -> None:
         key = (kind, ref)
@@ -274,16 +277,14 @@ def extract_named_references(text: str) -> Tuple[NamedReference, ...]:
     for m in _PR_URL_RE.finditer(text):
         add("pr", f"{m.group(1)}#{m.group(2)}")
         qualified_spans.append(m.span())
-        qualified_pr_nums.add(m.group(2))
     for m in _PR_QUALIFIED_RE.finditer(text):
         add("pr", f"{m.group(1)}#{m.group(2)}")
         qualified_spans.append(m.span())
-        qualified_pr_nums.add(m.group(2))
     for m in _PR_REPO_SHORT_RE.finditer(text):
         if any(s <= m.start() < e for s, e in qualified_spans):
             continue
         add("pr", f"{m.group(1)}#{m.group(2)}")
-        qualified_pr_nums.add(m.group(2))
+        qualified_spans.append(m.span())
     for m in _CARD_ID_RE.finditer(text):
         add("card", m.group(1).lower())
     for m in _PLANE_KEY_RE.finditer(text):
@@ -291,7 +292,7 @@ def extract_named_references(text: str) -> Tuple[NamedReference, ...]:
         if prefix not in _NON_BOARD_PREFIXES:
             add("plane", m.group(1))
     for m in _PR_BARE_RE.finditer(text):
-        if m.group(1) in qualified_pr_nums:
+        if any(s <= m.start() < e for s, e in qualified_spans) or any(s <= m.start() < e for s, e in md_link_spans):
             continue
         add("pr", f"#{m.group(1)}")
     return tuple(refs)
@@ -328,12 +329,14 @@ def build_backing_match_prompt(
     follow_block = f"\n\nFOLLOW-UP REPLY:\n{follow_up_reply[:MAX_PROMPT_REPLY_CHARS]}" if follow_up_reply else ""
     return (
         "You are a strict binary classifier. Decide whether any item under BACKING "
-        "(an open board item and its latest comments, decision card, pull request, or new task/code "
-        "change created in this turn) actually covers the SPECIFIC future change promised in "
-        "PROMISED CHANGE (or the standing promise in REPLY).\n"
-        "Answer true ONLY if a listed BACKING item (including its title, description, or latest comments) "
-        "specifically names, tracks, or implements that exact promised change.\n"
-        "An open item about a different topic mentioned elsewhere in REPLY does NOT count.\n"
+        "(an open board item with its description and comments, decision card, pull request, or "
+        "new task/code change created in this turn) actually covers the SPECIFIC future change "
+        "promised in PROMISED CHANGE (or the standing promise in REPLY).\n"
+        "Answer true ONLY if a listed BACKING item specifically tracks or implements concrete "
+        "work for that exact promised change within the item's real scope.\n"
+        "An open item about a different topic mentioned elsewhere in REPLY does NOT count, and "
+        "a bare promise note pasted as a comment onto an unrelated or broad umbrella item with "
+        "no concrete work behind it does NOT count.\n"
         "If a waiting decision card is listed under BACKING without being newly created in this turn, "
         "count it ONLY if REPLY or FOLLOW-UP REPLY actually cites or refers to that card for this decision.\n"
         "Answer false if every BACKING item is about a different feature or only shares a broad "
@@ -358,11 +361,6 @@ def parse_judge_verdict(raw: str) -> Tuple[bool, str]:
     raw_promise = obj.get("promise")
     promise = " ".join(raw_promise.split())[:500] if isinstance(raw_promise, str) else ""
     return obj["answer"], promise
-
-
-def parse_judge_json(raw: str) -> bool:
-    answer, _ = parse_judge_verdict(raw)
-    return answer
 
 
 def empty_promise_refusal(kind: str = "initial") -> str:

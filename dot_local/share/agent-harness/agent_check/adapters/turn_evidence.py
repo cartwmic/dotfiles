@@ -482,17 +482,27 @@ class LiveTurnEvidenceAdapter:
         if not title:
             return None, None
         parts = [title]
-        body = " ".join(str(data.get("text") or data.get("description") or "").split())[:220]
+        body = " ".join(str(data.get("text") or data.get("description") or "").split())[:4000]
         if body:
             parts.append(body)
         comments = data.get("comments")
         if isinstance(comments, list):
-            recent = []
-            for item in comments:
-                if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip():
-                    recent.append(" ".join(item["text"].split())[:600])
-            if recent:
-                parts.append("Latest comments: " + " | ".join(recent[-2:]))
+            kept: List[str] = []
+            used = 0
+            budget = 8000
+            for item in reversed(comments):
+                if not (isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip()):
+                    continue
+                cleaned = " ".join(item["text"].split())
+                if len(cleaned) > 1200:
+                    cleaned = cleaned[:1200]
+                if kept and used + len(cleaned) + 3 > budget:
+                    break
+                kept.append(cleaned)
+                used += len(cleaned) + 3
+            if kept:
+                kept.reverse()
+                parts.append("Comments: " + " | ".join(kept))
         summary = " — ".join(parts)
         return OpenReference("plane", key, summary), None
 

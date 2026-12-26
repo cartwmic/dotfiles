@@ -37,7 +37,6 @@ from agent_check.domain.promise_check import (  # noqa: E402
     extract_named_references,
     extract_turn_creations,
     is_note_path,
-    parse_judge_json,
     parse_judge_verdict,
 )
 from agent_check.domain.models import CheckMode  # noqa: E402
@@ -196,6 +195,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
             TurnToolEvent("command", "Bash", command="plane-item add PROJ --title 'Failed attempt'", failed=True),
             TurnToolEvent("command", "Bash", command="plane-item add PROJ --title 'Still running'", confirmed=False),
             TurnToolEvent("tool", "Write", path="/tmp/scratch.txt", detail="rule draft", in_repo=False),
+            TurnToolEvent("tool", "mcp__t3_code__t3_thread_send", args_text='{"threadId":"t1","text":"From now on reply less often"}'),
             TurnToolEvent("tool", "Write", path="notes/draft.md", detail="relative note", in_repo=True),
             TurnToolEvent("tool", "Write", path="/home/u/.claude/projects/main/memory/rule.md"),
             TurnToolEvent("command", "Bash", command=long_prefix + "timeout 110 decision-open < /tmp/c.json", output="Card open: run 11111111."),
@@ -235,12 +235,16 @@ class PureEmptyPromiseTests(unittest.TestCase):
             ),
         )
 
-    def test_parse_judge_json(self):
-        self.assertTrue(parse_judge_json('{"answer": true}'))
-        self.assertFalse(parse_judge_json('```json\n{"answer": false}\n```'))
+    def test_parse_judge_verdict(self):
+        self.assertEqual(parse_judge_verdict('{"answer": true}'), (True, ""))
+        self.assertEqual(parse_judge_verdict('```json\n{"answer": false}\n```'), (False, ""))
+        self.assertEqual(
+            parse_judge_verdict('{"answer": true, "promise": "  From now on   reply less often. "}'),
+            (True, "From now on reply less often."),
+        )
         for bad in ("yes", '{"answer": "true"}', '{"ok": true}', ""):
             with self.assertRaises(ValueError):
-                parse_judge_json(bad)
+                parse_judge_verdict(bad)
 
     def test_unbacked_empty_promise_refuses_with_inverted_pyramid_guidance_and_judge_error_fails_open(self):
         state, log = _MemoryState(), _MemoryLog()
@@ -409,15 +413,26 @@ assert os.environ.get("AGENT_CHECK_INTERNAL") == "1", "missing recursion sentine
 assert "features.codex_hooks=false" in args, "missing codex_hooks=false"
 if "BACKING:" in prompt:
     reply_part, backing_part = prompt.split("BACKING:", 1)
-    if "reply less often" in reply_part.lower() or "collect messages" in reply_part.lower():
+    if "PROMISED CHANGE:" in reply_part:
+        focus = reply_part.split("PROMISED CHANGE:", 1)[1].split("REPLY:", 1)[0].lower()
+    else:
+        focus = reply_part.lower()
+    if "reply less often" in focus or "collect messages" in focus:
         ans = "Batch routine wakes" in backing_part
-    elif "empty promises" in reply_part.lower():
+    elif "empty promises" in focus:
         ans = "Catch empty promises" in backing_part
+    elif "finished when" in focus:
+        ans = "Finished when: batch routine wakes are live" in backing_part
     else:
         ans = False
+    open(out_path, "w").write(json.dumps({"answer": ans}))
 else:
-    ans = ("from now on" in prompt.lower()) or ("reply less often" in prompt.lower())
-open(out_path, "w").write(json.dumps({"answer": ans}))
+    msg = prompt.split("ASSISTANT MESSAGE:", 1)[-1]
+    ans = ("from now on" in msg.lower()) or ("reply less often" in msg.lower())
+    out = {"answer": ans}
+    if ans:
+        out["promise"] = " ".join(msg.split())[:120]
+    open(out_path, "w").write(json.dumps(out))
 """,
         )
         self.plane_stub = self._write_script(
@@ -436,11 +451,13 @@ items = {
         "key": "PROJ-104",
         "state": "In Progress",
         "group": "started",
-        "title": "Broad umbrella initiative",
+        "title": "Routine wake batching",
+        "text": ("Background context " * 25) + "Finished when: batch routine wakes are live and verified.",
         "comments": [
-            {"text": "Old comment from last week"},
-            {"text": "Mid comment"},
-            {"text": "Latest plan: Batch routine wakes every 10 minutes with one review per split"},
+            {"text": "Older plan: Batch routine wakes every 10 minutes with one review per split"},
+            {"text": "Given to lead"},
+            {"text": "Waits for: next week"},
+            {"text": "Merged #1"},
         ],
     },
 }
@@ -859,8 +876,45 @@ print(json.dumps(prs[(repo, num)]))
         prompt = build_backing_match_prompt("Status on PROJ-1.\n\nIf I scan again, I will split it.", ["Open plane PROJ-1: Other"], promise=excerpt)
         self.assertIn("PROMISED CHANGE:\nIf I scan again, I will split it.", prompt)
 
-        refs = extract_named_references("See [#42](https://github.com/org/repo/pull/42) and #42 and #99.")
-        self.assertEqual(refs, (NamedReference("pr", "org/repo#42"), NamedReference("pr", "#99")))
+        refs = extract_named_references("See [#42](https://github.com/org/repo/pull/42) and separate #42 and #99.")
+        self.assertEqual(refs, (NamedReference("pr", "org/repo#42"), NamedReference("pr", "#42"), NamedReference("pr", "#99")))
+        link_only = extract_named_references("See [#42](https://github.com/org/repo/pull/42) only.")
+        self.assertEqual(link_only, (NamedReference("pr", "org/repo#42"),))
+
+        status_ok = self._run_cli(
+            "stop", "--rule", "empty-promise",
+            stdin_obj={"session_id": "s-status", "last_assistant_message": "All checks passed and the build is green.", "stop_hook_active": False},
+        )
+        self.assertEqual(status_ok.returncode, 0)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "pass")
+
+        chat_only_tr = self.root / "chat-only.jsonl"
+        chat_only_tr.write_text(
+            json.dumps({"type": "user", "message": {"role": "user", "content": "fix it"}}) + "\n"
+            + json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "mcp__t3_code__t3_thread_send", "input": {"threadId": "t1", "text": "Batch routine wakes"}}]}}) + "\n"
+            + json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "sent"}]}}) + "\n",
+            encoding="utf-8",
+        )
+        chat_refused = self._run_cli(
+            "stop", "--rule", "empty-promise",
+            stdin_obj={"session_id": "s-chat", "transcript_path": str(chat_only_tr), "last_assistant_message": "From now on it will reply less often.", "stop_hook_active": False},
+        )
+        self.assertEqual(chat_refused.returncode, 2)
+        self.assertEqual(self._log_rows()[-1]["detail"], "no-backing (creations=0 refs=0 open=0 cards=0)")
+
+        retry_ok = self._run_cli(
+            "stop", "--rule", "empty-promise",
+            stdin_obj={"session_id": "s-chat", "transcript_path": str(chat_only_tr), "last_assistant_message": "Covered by PROJ-104.", "stop_hook_active": True},
+        )
+        self.assertEqual(retry_ok.returncode, 0)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "followed-through")
+
+        fw_ok = self._run_cli(
+            "stop", "--rule", "empty-promise",
+            stdin_obj={"session_id": "s-fw", "last_assistant_message": "From now on we follow the finished when rule on PROJ-104.", "stop_hook_active": False},
+        )
+        self.assertEqual(fw_ok.returncode, 0)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "pass-backed")
 
         state = _MemoryState()
         log = _MemoryLog()
