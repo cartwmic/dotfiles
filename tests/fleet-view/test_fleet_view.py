@@ -542,6 +542,18 @@ class CatchUp(FleetCase):
         self.assertIn("review someone/garden #18 incomplete A reviewer timed out.", text)
         self.assertIn("change Gate failed No water.", text)
 
+    def test_an_open_change_keeps_its_failed_review_past_the_chat_window(self):
+        for number in (1, 2, 3):
+            self.add_run(str(number), "review", "old", status="completed", started_at=hours_ago(39), ended_at=hours_ago(38),
+                         asked={"repo": "someone/garden", "pr": number}, result={"outcome": "incomplete"})
+        self.add_run("retry", "review", "retry", status="completed", started_at=hours_ago(18), ended_at=hours_ago(17),
+                     asked={"repo": "someone/garden", "pr": 2}, result={"outcome": "reviewed"})
+        self.gh["opened"]["stdout"] = json.dumps([open_pr(1), open_pr(2)])
+        text = self.view("--since", hours_ago(2), HOME=self.home())
+        self.assertIn("garden #1 incomplete", text)
+        self.assertNotIn("garden #2 incomplete", text)
+        self.assertNotIn("garden #3 incomplete", text)
+
     def test_cancelled_or_refused_retries_do_not_clear_a_timeout(self):
         for number, retries in enumerate((("cancelled", "cancelled"), ("refused",), ("running",), ("waiting",)), 1):
             change = {"repo": "someone/garden", "pr": number}
@@ -632,6 +644,96 @@ class CatchUp(FleetCase):
         self.assertNotIn("Two leaks.", self.view("--since", hours_ago(1)))
         for value in ("wrong", hours_ago(-2)):
             self.assertNotEqual(self.run_view("--since", value).returncode, 0)
+
+    def test_second_full_answer_moves_results_but_keeps_chat_and_unresolved_failures(self):
+        self.say("15:00", "Is the well safe?", "owner")
+        self.say("18:00", "status?", "owner")
+        self.say("18:01", "The fence is painted.")
+        self.gh["merged"]["stdout"] = json.dumps([merged_pr(1, "Paint fence", hours=4), merged_pr(2, "Fix roof", hours=1)])
+        self.add_thread("a", "Old survey", "Old result.", settled_at=hours_ago(3))
+        self.add_thread("b", "New survey", "New result.", settled_at=hours_ago(1), run_status="cancelled")
+        self.add_run("broken", "review", "Gate", status="failed", ended_at=hours_ago(3), started_at=hours_ago(5))
+        first = self.view("--since", hours_ago(6), HOME=self.home())
+        for words in ("Paint fence", "Old result."):
+            self.assertIn(words, first)
+        for args in (("--since", hours_ago(2)), ()):
+            text = self.view(*args, HOME=self.home())
+            for words in ("Is the well safe?", "Fix roof", "review Gate failed"):
+                self.assertIn(words, text)
+            self.assertNotIn("Paint fence", text)
+            self.assertNotIn("Old result.", text)
+            self.assertIn("New result.", text.split("# Closed threads")[1].split("\n#")[0])
+
+    def test_deliberately_stopped_helper_is_not_a_failure_even_with_a_child_thread(self):
+        self.add_thread("lead", "Garden", "Planting.")
+        for title, result, request, run in (
+            ("Extra reader", "Reading.", "completed", "run-Extra reader"),
+            ("User stop", "Reading.\n\nStopped by user", "completed", "run-User stop"),
+            ("Paused reader", "Run interrupted before provider start", "completed", "run-Paused reader"),
+            ("Child only", None, "completed", "run-Child only"),
+            ("Lost reader", "Reading.", None, None),
+            ("Old stop", "Reading.", "completed", "previous-run"),
+            ("Rejected stop", "Reading.", "failed", "run-Rejected stop"),
+        ):
+            self.add_thread(title, title, "Reading.", parent="lead", run_status="interrupted", created_at=hours_ago(3))
+            if result:
+                self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+                    "thread_id": "lead", "child_thread_id": title, "status": "interrupted", "updated_at": hours_ago(2),
+                    "payload_json": json.dumps({"title": title, "result": result})}),))
+            if request:
+                reason = "Stopped by user" if title == "User stop" else "Stopped by an agent: duplicate"
+                self.con.execute("INSERT INTO fixture_rows VALUES ('turn_item', ?)", (json.dumps({
+                    "thread_id": title, "run_id": run, "type": "run_interrupt_request", "status": request,
+                    "payload_json": json.dumps({"message": reason})}),))
+        text = self.material()
+        for title in ("Lost reader", "Old stop", "Rejected stop"):
+            self.assertIn(title + ": interrupted", text)
+        for title in ("Extra reader", "Paused reader", "Child only", "User stop"):
+            self.assertNotIn(title, text)
+
+    def test_queued_followup_does_not_take_the_previous_tasks_stop(self):
+        self.add_thread("lead", "Garden", "Planting.")
+        for ordinal, task in ((6, "first"), (7, "next")):
+            self.con.execute("INSERT INTO fixture_rows VALUES ('run', ?)", (json.dumps({
+                "thread_id": "child", "run_id": task, "ordinal": ordinal, "requested_at": hours_ago(9-ordinal),
+                "payload_json": json.dumps({"delegatedTaskId": task})}),))
+            self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+                "thread_id": "lead", "child_thread_id": "child", "status": "interrupted", "updated_at": hours_ago(1),
+                "payload_json": json.dumps({"id": task, "title": task, "result": "Reading."})}),))
+        self.con.execute("INSERT INTO fixture_rows VALUES ('turn_item', ?)", (json.dumps({
+            "thread_id": "child", "run_id": "first", "type": "run_interrupt_request", "status": "completed"}),))
+        text = self.material()
+        self.assertNotIn("first: interrupted", text)
+        self.assertIn("next: interrupted", text)
+
+    def test_remote_helper_stopped_with_its_parent_has_no_separate_line(self):
+        self.add_thread("lead", "Garden", "Paused.")
+        self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+            "thread_id": "lead", "status": "interrupted", "updated_at": hours_ago(2),
+            "payload_json": json.dumps({"title": "Remote reader", "result": "Stopped with its parent."})}),))
+        text = self.material()
+        self.assertIn("Paused.", text)
+        self.assertNotIn("Remote reader", text)
+
+    def test_crashed_parent_stays_visible_when_the_helper_stopped_with_it(self):
+        self.add_thread("lead", "Garden", "Connection lost.", run_status="failed")
+        self.add_thread("child", "Remote reader", "Stopped with its parent: connection lost.", parent="lead", run_status="interrupted")
+        text = self.material()
+        self.assertIn("failed Connection lost.", text)
+        self.assertNotIn("Remote reader", text)
+
+    def test_silent_interruptions_are_omitted_but_failures_remain(self):
+        self.add_thread("lead", "Garden", "Planting.")
+        self.add_thread("quiet", "Silent child", parent="lead", run_status="interrupted")
+        for title, status, result in (("Silent helper", "interrupted", None), ("Empty helper", "interrupted", " "),
+                                      ("Broken helper", "failed", None)):
+            self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+                "thread_id": "lead", "status": status, "updated_at": hours_ago(2),
+                "payload_json": json.dumps({"title": title, "result": result})}),))
+        text = self.material()
+        self.assertIn("Broken helper: failed", text)
+        for title in ("Silent child", "Silent helper", "Empty helper"):
+            self.assertNotIn(title, text)
 
     def test_a_partial_reply_does_not_hide_other_results(self):
         self.say("07:00", "status?", "owner")
@@ -857,7 +959,7 @@ The owner, 8 December 19:59:
         self.assertIn("--merged-at >=2026-12-06T09:00:00Z", "\n".join(self.calls("gh")))
         self.assertIn("The pond is dry.", text)
         self.assertNotIn("Outside window.", text)
-        merged = text.split("# Merged since then")[1].split("# Open changes")[0]
+        merged = text.split("# Merged since the start of finished work")[1].split("# Open changes")[0]
         self.assertIn("- The gate closes by itself. (", merged)
         self.assertIn("- Does not say what is new: Oil the hinge (", merged)
         self.assertEqual(merged.count("\n- "), 2)
