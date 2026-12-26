@@ -37,7 +37,15 @@ it("shows a completed job estimate and distinguishes players from leads", () => 
   assert.equal(choose([a], "player"), undefined);
 });
 it("counts work spanning a renewal and sends the next job elsewhere or keeps it waiting", () => {
-  const busy = forecast({ ...row, perHour: null, mayUsePerHour: 1 }, [done, { ...lead("A"), end: null }], history, now);
+  const previous = history.map(h => ({ ...h, at: time((Date.parse(h.at) - now) / hour - 1), resetsAt: time(-0.05) }));
+  const readings = [...previous, { ...history[2]!, usedPercent: 0, resetsAt: time(168) }];
+  const renewed = { ...row, expected: undefined, left: 100, resetsAt: time(168), perHour: null, mayUsePerHour: 100 / 168 };
+  const past = { ...done, start: now - 5 * hour, end: now - hour };
+  const samples = [{ ...previous[0]!, at: time(-5) }, ...readings];
+  const idle = forecast(renewed, [past], samples, now);
+  const busy = forecast(renewed, [past, { ...lead("A"), end: null }], samples, now);
+  assert.equal(choose([idle], "lead")?.key, "codex");
+  assert.ok(busy.pending > 0);
   const spare = forecast({ ...row, driver: "claudeAgent" }, [done], history, now);
   assert.equal(choose([busy], "lead"), undefined);
   assert.equal(choose([busy, spare], "lead")?.key, "claudeAgent");
