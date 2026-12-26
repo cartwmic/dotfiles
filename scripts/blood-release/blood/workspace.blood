@@ -1,3 +1,0 @@
-Workspace {
-    members: ["common", "decision-measures", "design-matrix", "lead-next", "sqlite", "components", "repo-facts"]
-}
