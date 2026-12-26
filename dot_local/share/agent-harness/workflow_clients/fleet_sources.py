@@ -518,11 +518,14 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                FROM orchestration_v2_projection_subagents WHERE status IN ('failed', 'interrupted')"""
         ):
             if parent in parents:
-                title = json_object(raw).get("title") or "helper"
-                failures.append("%s / %s: %s at %s" % (parents[parent], title, status, updated))
                 recorded.add(child)
+                helper = json_object(raw)
+                if status == "interrupted" and str(helper.get("result")).startswith("Child task ended with status interrupted.\n\nStopped by an agent"):
+                    continue
+                title = helper.get("title") or "helper"
+                failures.append("%s / %s: %s at %s" % (parents[parent], title, status, updated))
         for parent, tid, title in helpers:
-            if tid not in recorded and parent in parents and (status := _latest_run_status(con, tid)) in ("failed", "interrupted", "cancelled"):
+            if tid not in recorded and parent in parents and (status := _latest_run_status(con, tid)) in ("failed", "interrupted"):
                 failures.append("%s / %s: %s %s" % (parents[parent], title or tid, status, _last_message_text(con, tid)))
         active_runs, failed_runs, later = [], [], set()
         for rid, wf, title, status, detail, started, raw, result, ended in con.execute(

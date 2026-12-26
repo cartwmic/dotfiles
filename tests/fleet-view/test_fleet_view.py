@@ -633,6 +633,33 @@ class CatchUp(FleetCase):
         for value in ("wrong", hours_ago(-2)):
             self.assertNotEqual(self.run_view("--since", value).returncode, 0)
 
+    def test_second_full_answer_moves_results_but_keeps_chat_and_unresolved_failures(self):
+        self.say("15:00", "Is the well safe?", "owner")
+        self.say("18:00", "status?", "owner")
+        self.say("18:01", "The fence is painted.")
+        self.gh["merged"]["stdout"] = json.dumps([merged_pr(1, "Paint fence", hours=4), merged_pr(2, "Fix roof", hours=1)])
+        self.add_thread("a", "Old survey", "Old result.", settled_at=hours_ago(3))
+        self.add_thread("b", "New survey", "New result.", settled_at=hours_ago(1), run_status="cancelled")
+        self.add_run("broken", "review", "Gate", status="failed", ended_at=hours_ago(3), started_at=hours_ago(5))
+        first = self.view("--since", hours_ago(6), HOME=self.home())
+        for words in ("Paint fence", "Old result."):
+            self.assertIn(words, first)
+        for args in (("--since", hours_ago(2)), ()):
+            text = self.view(*args, HOME=self.home())
+            for words in ("Is the well safe?", "Fix roof", "review Gate failed"):
+                self.assertIn(words, text)
+            self.assertNotIn("Paint fence", text)
+            self.assertNotIn("Old result.", text)
+            self.assertIn("New result.", text.split("# Closed threads")[1].split("\n#")[0])
+
+    def test_deliberately_stopped_helper_is_not_a_failure_even_with_a_child_thread(self):
+        self.add_thread("lead", "Garden", "Planting.")
+        self.add_thread("child", "Extra reader", "Reading.", parent="lead", run_status="interrupted")
+        self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+            "thread_id": "lead", "child_thread_id": "child", "status": "interrupted", "updated_at": hours_ago(2),
+            "payload_json": json.dumps({"title": "Extra reader", "result": "Child task ended with status interrupted.\n\nStopped by an agent: duplicate"})}),))
+        self.assertNotIn("Extra reader", self.material())
+
     def test_a_partial_reply_does_not_hide_other_results(self):
         self.say("07:00", "status?", "owner")
         self.say("07:01", "The pond is full.")
@@ -857,7 +884,7 @@ The owner, 8 December 19:59:
         self.assertIn("--merged-at >=2026-12-06T09:00:00Z", "\n".join(self.calls("gh")))
         self.assertIn("The pond is dry.", text)
         self.assertNotIn("Outside window.", text)
-        merged = text.split("# Merged since then")[1].split("# Open changes")[0]
+        merged = text.split("# Merged since the start of finished work")[1].split("# Open changes")[0]
         self.assertIn("- The gate closes by itself. (", merged)
         self.assertIn("- Does not say what is new: Oil the hinge (", merged)
         self.assertEqual(merged.count("\n- "), 2)

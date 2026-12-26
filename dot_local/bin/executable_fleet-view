@@ -358,20 +358,26 @@ def pr_item(pr):
     return "%s (%s)" % (flat(pr_field(pr.get("body"), "New for you") or pr["title"]), pr_link(pr))
 
 
-def sort_threads(db, compact=False):
+def sort_threads(db, compact=False, results_since=None):
     out = {"working": [], "held": [], "idle": [], "closed": []}
     for thread in db["threads"] + db["closed_leads"]:
         item = link(thread["title"], thread["link"])
         message = db["last_messages"].get(thread["threadId"], "").strip()
         key, detail = "working", flat(message)
+        status = thread["status"]
         if thread.get("settledAt"):
+            at = fs.parse_time(thread["settledAt"])
+            if results_since and at < results_since and status not in ("failed", "interrupted"):
+                continue
             if compact:
                 detail = one_line(detail, 160)
-            key, detail = "closed", clock(fs.parse_time(thread["settledAt"])) + " " + detail
+            if status in ("failed", "interrupted", "cancelled"):
+                detail = "last run %s. %s" % (status, detail)
+            key, detail = "closed", clock(at) + " " + detail
+        elif status in ("failed", "interrupted", "cancelled"):
+            key, detail = "idle", flat(status + " " + detail)
         elif fs.is_idle_thread(thread):
             key = "held" if re.search(r"^Idle:[ \t]*\S", message, re.M) else "idle"
-        if thread["status"] in ("failed", "interrupted", "cancelled"):
-            key, detail = "idle", flat(thread["status"] + " " + detail)
         out[key].append(item + (": " + detail if detail else ""))
     return out
 
@@ -393,7 +399,7 @@ def answered_item(decision):
     return "%s: %s" % (key, decision["choice"] or decision["outcome"] or decision["status"])
 
 
-def gather_view(data, now, compact=False):
+def gather_view(data, now, compact=False, results_since=None):
     """Sort every record that was read into the view. Each thing is in one place, so the numbers add up."""
     db, entries = data["db"], data["entries"] or []
     folds = {fold_key(card): e.get("key") for e in entries if e.get("kind") == "gate" for card in e.get("folded_cards") or [] if fold_key(card)}
@@ -401,7 +407,7 @@ def gather_view(data, now, compact=False):
     rows = summary_entries(entries, folds, paused, data["paused_since"])
     gate_runs = {e.get("runId") for e in entries}
     jobs = [run for run in db["active_runs"] if run["status"] != "paused" and run["workflow"] != "decision" and run["runId"] not in gate_runs]
-    threads = sort_threads(db, compact)
+    threads = sort_threads(db, compact, results_since)
     merged = {(pr["repository"]["nameWithOwner"], pr["number"]) for pr in data["merged"] if (at := fs.parse_time(pr.get("closedAt"))) and at <= now}
     failures = [flat("%s %s" % (r["endedAt"] or "", run_name(r))) for r in db.get("failed_runs", [])
                 if r["workflow"] != "review" or (r["repo"], r["prs"][0]) not in merged]
@@ -412,7 +418,7 @@ def gather_view(data, now, compact=False):
     groups = {
         "Working": threads["working"],
         "Active jobs": [run_name(run) for run in jobs],
-        "Helper failures": [flat(f) for f in db.get("failures", [])],
+        "Failed or interrupted helpers": [flat(f) for f in db.get("failures", [])],
         "Failed or incomplete jobs": failures,
         "Closed threads": threads["closed"],
         "Waiting on purpose": threads["held"],
@@ -489,7 +495,7 @@ def check_in_lines(needs, needs_count, talk, merged, now):
     out += ["", "# Said in this chat since then"]
     for message in talk["said"]:
         out += ["", "%s, %s:" % ("The owner" if message["owner"] else "You", clock(message["at"]))] + [("> " + line).rstrip() for line in message["text"].splitlines()]
-    return out + ["", "# Merged since then (merged does not mean installed)"] + merged
+    return out + ["", "# Merged since the start of finished work (merged does not mean installed)"] + merged
 
 
 # ---- the thin shell: read the sources, save and print, write the log ------------------------------------------------------------
@@ -883,24 +889,27 @@ def check_in(now, row, start):
             talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now, since=since)
         except Exception as error:
             talk_error = "statev2.sqlite: %s" % one_line(error, 200)
-    since = now - timedelta(days=3) if compact else talk["since"] or since or last_day(now)[0]
-    data = gather(now, since)
+    # Keep the wider context for unresolved failures and the merges that clear them.
+    context = now - timedelta(days=3) if compact else talk["since"] or since or last_day(now)[0]
+    since = since or context
+    data = gather(now, context)
     errors = data["errors"]
     if talk_error:
         errors["talk"] = talk_error
-    view = gather_view(data, now, compact)
+    view = gather_view(data, now, compact, since)
     needs, groups = view["needs"], view["groups"]
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
     merged = merged_lines(data["merged"], since, now, compact)
     lines = check_in_lines(needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now)
+    lines.insert(1, "Finished work from %s." % fs.utc_stamp(since))
     if start is None:
-        lines.insert(1, "No start time supplied. Showing work since %s. If the last full update was earlier, rerun with --since." % fs.utc_stamp(since))
+        lines.insert(1, "No start time supplied. If the last full update was earlier, rerun with --since.")
     if compact:
         lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
     opened = [("- Draft: " if pr["isDraft"] else "- Open: ") + pr_item(pr) for pr in data["opened"]]
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     for title, items in groups.items():
-        if compact and title in ("Helper failures", "Failed or incomplete jobs"):
+        if compact and title in ("Failed or interrupted helpers", "Failed or incomplete jobs"):
             items = [one_line(value, 180) for value in items]
         if items:
             lines += ["", "# " + title] + ["- " + value for value in items]
