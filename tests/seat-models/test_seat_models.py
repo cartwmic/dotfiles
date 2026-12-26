@@ -179,7 +179,7 @@ class CommandTest(ScratchFile):
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
         self.assertEqual(lines[0].split(), ["seat", "model", "effort", "instance", "harness"])
-        self.assertEqual(len(lines), 1 + len(SEATS) + 3)
+        self.assertEqual(len(lines), 1 + len(SEATS) + 3 + len(json.loads(FIXTURE.read_text())["lead_rotation"]))
         rows = {line.split()[0]: line.split() for line in lines[1:]}
         self.assertEqual(rows["coordinator"], ["coordinator", "claude-opus-5-6", "medium", "claudeAgent", "claude-code"])
         self.assertEqual(rows["main"], ["main", "gemini-4-neon", "medium", "antigravity", "antigravity"])
