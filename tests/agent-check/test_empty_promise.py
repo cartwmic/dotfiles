@@ -33,6 +33,7 @@ from agent_check.domain.promise_check import (  # noqa: E402
     TurnCreation,
     TurnToolEvent,
     build_backing_match_prompt,
+    chunk_backings,
     creation_keys,
     extract_named_references,
     extract_turn_creations,
@@ -313,9 +314,9 @@ class PureEmptyPromiseTests(unittest.TestCase):
         )
         out = self._run_uc("From now on do X; see PROJ-101.", judge=judge, evidence=ev, state=state, log=log)
         self.assertEqual(out.exit_code, 0)
-        self.assertTrue(judge.match_calls[0][1][0].startswith("Open plane PROJ-101"))
-        self.assertIn("latest item", judge.match_calls[0][1][1])
-        self.assertIn("a.py", judge.match_calls[0][1][2])
+        self.assertIn("latest item", judge.match_calls[0][1][0])
+        self.assertIn("a.py", judge.match_calls[0][1][1])
+        self.assertTrue(judge.match_calls[0][1][2].startswith("Open plane PROJ-101"))
 
         state2, log2 = _MemoryState(), _MemoryLog()
         out2 = self._run_uc(
@@ -452,11 +453,12 @@ items = {
         "state": "In Progress",
         "group": "started",
         "title": "Routine wake batching",
-        "text": ("Background context " * 25) + "Finished when: batch routine wakes are live and verified.",
+        "text": ("Background context " * 350) + "Finished when: batch routine wakes are live and verified.",
         "comments": [
-            {"text": "Older plan: Batch routine wakes every 10 minutes with one review per split"},
-            {"text": "Given to lead"},
-            {"text": "Waits for: next week"},
+            {"text": ("Long prior analysis " * 100) + "Older plan: Batch routine wakes every 10 minutes with one review per split"},
+            {"text": "Routine update " * 200},
+            {"text": "Given to lead " * 200},
+            {"text": "Waits for: next week " * 200},
             {"text": "Merged #1"},
         ],
     },
@@ -915,6 +917,44 @@ print(json.dumps(prs[(repo, num)]))
         )
         self.assertEqual(fw_ok.returncode, 0)
         self.assertEqual(self._log_rows()[-1]["outcome"], "pass-backed")
+
+        big_backings = [f"Open plane PROJ-{i}: " + ("x" * 30_000) for i in range(4)]
+        chunks = chunk_backings(big_backings)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual("".join("".join(b) for b in chunks), "".join(big_backings))
+
+        class _LateChunkJudge(_FakeJudge):
+            def backing_matches(self, reply_text, backings, follow_up_reply="", promise=""):
+                self.match_calls.append((reply_text, list(backings), follow_up_reply))
+                return JudgeVerdict(answer=any("TARGET_CLAUSE" in b for b in backings), model=self.model)
+
+        late_judge = _LateChunkJudge(promise=True, promise_excerpt="From now on do X.")
+        late_state, late_log = _MemoryState(), _MemoryLog()
+        late_ev = _FakeEvidence(
+            creations=[TurnCreation("board-item", "New creation first")],
+            open_refs=[
+                OpenReference("plane", "PROJ-1", "a" * 35_000),
+                OpenReference("plane", "PROJ-2", "b" * 35_000 + " TARGET_CLAUSE"),
+            ],
+        )
+        late_res = run_empty_promise_check(
+            message_text="From now on do X (PROJ-1, PROJ-2).",
+            session="sess-chunk",
+            transcript_path=None,
+            stop_hook_active=False,
+            judge=late_judge,
+            evidence=late_ev,
+            state=late_state,
+            log=late_log,
+            now_utc=lambda: "2026-12-26T08:00:00+00:00",
+            now_ms=lambda: 1000,
+            now_epoch=lambda: 1000.0,
+            new_id=lambda: "a3",
+        )
+        self.assertEqual(late_res.exit_code, 0)
+        self.assertEqual(late_res.outcome, "pass-backed")
+        self.assertEqual(len(late_judge.match_calls), 2)
+        self.assertTrue(late_judge.match_calls[0][1][0].startswith("New board-item in this turn:"))
 
         state = _MemoryState()
         log = _MemoryLog()

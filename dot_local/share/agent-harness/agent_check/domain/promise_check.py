@@ -318,6 +318,26 @@ def build_promise_prompt(reply_text: str) -> str:
     )
 
 
+def chunk_backings(backings: Sequence[str], limit: int = MAX_PROMPT_BACKING_CHARS) -> Tuple[Tuple[str, ...], ...]:
+    step = max(1, limit - 3)
+    batches: list[Tuple[str, ...]] = []
+    cur: list[str] = []
+    cur_len = 0
+    for item in backings:
+        pieces = [item[i : i + step] for i in range(0, len(item), step)] if len(item) > step else [item]
+        for piece in pieces:
+            added = len(piece) + 3
+            if cur and cur_len + added > limit:
+                batches.append(tuple(cur))
+                cur = []
+                cur_len = 0
+            cur.append(piece)
+            cur_len += added
+    if cur:
+        batches.append(tuple(cur))
+    return tuple(batches)
+
+
 def build_backing_match_prompt(
     reply_text: str,
     backings: Sequence[str],

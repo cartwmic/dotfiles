@@ -11,6 +11,7 @@ from agent_check.domain.promise_check import (
     OpenReference,
     PendingPromise,
     TurnCreation,
+    chunk_backings,
     creation_keys,
     diff_new_creations,
     empty_promise_refusal,
@@ -66,15 +67,15 @@ def _format_backings(
 ) -> List[str]:
     out: List[str] = []
     seen = set()
-    for r in (*open_refs, *waiting_cards):
-        line = scrub_secrets(f"Open {r.kind} {r.ref}: {r.title}")
-        if line not in seen:
-            seen.add(line)
-            out.append(line)
     priority = [c for c in reversed(creations) if c.kind != "code-edit"]
     edits = [c for c in reversed(creations) if c.kind == "code-edit"]
     for c in (*priority, *edits):
         line = scrub_secrets(f"New {c.kind} in this turn: {c.description}")
+        if line not in seen:
+            seen.add(line)
+            out.append(line)
+    for r in (*open_refs, *waiting_cards):
+        line = scrub_secrets(f"Open {r.kind} {r.ref}: {r.title}")
         if line not in seen:
             seen.add(line)
             out.append(line)
@@ -166,19 +167,24 @@ def run_empty_promise_check(
 
         fail_reason = "no-backing" if not named_refs else "refs-not-open"
         if backings:
+            matched_verdict: Optional[JudgeVerdict] = None
             try:
-                match_verdict = judge.backing_matches(pending.reply, backings, scrubbed_reply, promise=pending.promise)
+                for batch in chunk_backings(backings):
+                    verdict = judge.backing_matches(pending.reply, batch, scrubbed_reply, promise=pending.promise)
+                    if verdict.answer:
+                        matched_verdict = verdict
+                        break
             except Exception as exc:
                 err = scrub_secrets(str(exc))[:240]
                 state.clear_pending_promise(session_key)
                 record("error-let-through", error=err)
                 return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err)
-            if match_verdict.answer:
+            if matched_verdict is not None:
                 state.clear_pending_promise(session_key)
                 record(
                     "followed-through",
                     confidence=0.0,
-                    model=match_verdict.model,
+                    model=matched_verdict.model,
                     detail=backing_detail("backing-matched", len(new_creations), len(named_refs), len(lookup.open_refs), len(waiting_cards)),
                 )
                 return CheckOutcome(0, spec.name, spec.playbook_id, "followed-through", "")
@@ -239,17 +245,22 @@ def run_empty_promise_check(
 
     fail_reason = "no-backing" if not named_refs else "refs-not-open"
     if backings:
+        matched_verdict: Optional[JudgeVerdict] = None
         try:
-            match_verdict = judge.backing_matches(scrubbed_reply, backings, promise=promise_verdict.promise)
+            for batch in chunk_backings(backings):
+                verdict = judge.backing_matches(scrubbed_reply, batch, promise=promise_verdict.promise)
+                if verdict.answer:
+                    matched_verdict = verdict
+                    break
         except Exception as exc:
             err = scrub_secrets(str(exc))[:240]
             record("error-let-through", error=err)
             return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err)
-        if match_verdict.answer:
+        if matched_verdict is not None:
             record(
                 "pass-backed",
                 confidence=0.0,
-                model=match_verdict.model,
+                model=matched_verdict.model,
                 detail=backing_detail("backing-matched", len(creations), len(named_refs), len(lookup.open_refs), len(waiting_cards)),
             )
             return CheckOutcome(0, spec.name, spec.playbook_id, "pass-backed", "")
