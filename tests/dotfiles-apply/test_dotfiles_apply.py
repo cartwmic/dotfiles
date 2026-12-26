@@ -578,6 +578,33 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertIn("nothing to do", r.stdout)  # chezmoi recorded the run: the script is no longer pending
         self.assertEqual(self.read("script-ran"), "ran\n")
 
+    def test_scoped_external_skill_install_links_both_guides(self):
+        repo = Path(__file__).resolve().parents[2]
+        script = "run_after_21_link_skills_and_refresh_seat_files.sh"
+        self.write(script, (repo / script).read_text())
+        scripts = self.home / ".local/user_scripts"
+        scripts.mkdir(parents=True, exist_ok=True)
+        linker = scripts / "apply_harness_config.sh"
+        shutil.copyfile(repo / "dot_local/user_scripts/executable_apply_harness_config.sh", linker)
+        linker.chmod(0o755)
+        refresh = scripts / "refresh_seat_files.sh"
+        refresh.write_text("#!/bin/sh\nexit 0\n")
+        refresh.chmod(0o755)
+        harness = self.home / ".local/share/agent-harness"
+        (harness / "canonical/skills").mkdir(parents=True)
+        (harness / "canonical/mcp").mkdir()
+        (harness / "canonical/mcp/antigravity-exclude.txt").touch()
+        for guide in ("anomalyco/blood", "dotfiles/blood-local"):
+            name = "dot_local/share/agent-harness/external-skills/" + guide + "/SKILL.md"
+            (self.author / name).parent.mkdir(parents=True)
+            self.write(name, guide)
+        change = self.commit("external skills")
+        self.set_green(change)
+        r = self.apply("--contains", change, ".local/share/agent-harness/external-skills")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for guide in ("blood", "blood-local"):
+            self.assertTrue((self.home / ".codex/skills" / guide / "SKILL.md").is_file(), guide)
+
     def test_naming_a_codex_file_also_runs_the_script_that_makes_codex_trust_its_hooks(self):
         (self.author / "dot_codex").mkdir()
         self.write("dot_codex/hooks.json", "{}\n")

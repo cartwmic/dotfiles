@@ -120,17 +120,20 @@ def managed(profile, os_name=None, extra_yaml=""):
 
 
 def _stand_in_archive(include):
-    """A .tar.gz with one file that `include` (for example `*/skills/review-map/**`) matches, under one top folder like a GitHub archive."""
+    """A .tar.gz with files that `include` (for example `*/skills/review-map/**`) matches, under one top folder like a GitHub archive."""
     if not (include.startswith("*/") and include.endswith("/**")):
         raise AssertionError("tests/support/source_tree.py cannot build an archive for include %r: teach _stand_in_archive its shape" % include)
     # SKILL.md is the name tests/profiles/test_formal_verification.py looks for in the statechart external: change both together.
-    member = "top/" + include[2:-2] + "/SKILL.md"
+    members = ["SKILL.md"]
+    if include == "*/skills/blood/**":
+        members.extend(["examples/hello.blood", "references/errors.md"])
     data = b"stand-in for the pinned archive; see tests/support/source_tree.py\n"
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        info = tarfile.TarInfo(member)
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
+        for member in members:
+            info = tarfile.TarInfo("top/" + include[2:-2] + member)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 
 

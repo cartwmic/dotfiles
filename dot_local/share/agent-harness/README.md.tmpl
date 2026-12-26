@@ -597,6 +597,13 @@ that changes it re-links.
 Current: Accountable Review's `review-map` (wyeworks/accountable-review), both
 desktop profiles. To bump it, edit the sha in its URL and apply.
 
+{{ if eq .profile "personal" -}}
+The Blood guide is an exception to the commit pin. The archive declaration in
+`external-skills/.chezmoiexternal.toml` uses the compiler release in `scripts/ci-tool-pins.txt`.
+It installs the guide, examples and references under `anomalyco/blood`. The companion lives in
+`dotfiles/blood-local`. A scoped update of external skills also runs the skill linker.
+
+{{ end -}}
 pstack's `statechart` (cursor/plugins, pstack/skills/statechart, MIT), personal profile only: it extracts to
 `external-skills/pstack/statechart/` and is the guide behind `creating-formal-verification`. The work profile and Termux
 get neither (docs/profiles.md): the checker installs Java and a TLA+ jar on first use. To bump it, edit the sha in its

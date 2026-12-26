@@ -31,6 +31,8 @@ class BloodGuides(unittest.TestCase):
             for target in targets:
                 guide = scratch.home / harness / target.name / "SKILL.md"
                 self.assertTrue(guide.samefile(target / "SKILL.md"), guide)
+            for name in ("examples/hello.blood", "references/errors.md"):
+                self.assertTrue((scratch.home / harness / "blood" / name).samefile(targets[0] / name))
 
     def test_archive_follows_the_compiler(self):
         scratch = source_tree.ScratchChezmoi()
@@ -38,7 +40,6 @@ class BloodGuides(unittest.TestCase):
         versions = {line.split()[1] for line in pins.splitlines() if line.startswith("blood ")}
         version, = versions
         template = (source_tree.REPO / "dot_local/share/agent-harness/external-skills/.chezmoiexternal.toml").read_text()
-        # Use real pin files in a private source, without editing the shared hard-linked test tree.
         source = scratch.root / "source"
         (source / "scripts").mkdir(parents=True)
         for tag in (version, "v99.88.77"):

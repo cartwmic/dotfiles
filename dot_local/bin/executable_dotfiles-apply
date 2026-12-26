@@ -419,6 +419,7 @@ def check_open_runs(allow_ids, argv, record, home=None):
 
 # Scripts that run on every full apply and that an apply of only some paths needs too: (the script, the files that need it).
 NEEDED_SCRIPTS = (
+    ("21_link_skills_and_refresh_seat_files.sh", (".local/share/agent-harness/external-skills",)),
     ("90_codex_hook_trust.sh", (".codex",)),   # Codex skips a hook whose definition changed until it is trusted again
     ("95_plane_shared.sh", (".local/bin/plane-shared", ".local/bin/plane-mcp", ".local/share/plane-mcp", ".local/share/plane-shared")),   # turns on the one shared copy of the Plane tools
     ("98_t3_nightly_systemd.sh", (             # the timer of the nightly T3 update
