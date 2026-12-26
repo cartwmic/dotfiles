@@ -94,8 +94,11 @@ class DoneRule(unittest.TestCase):
                 refused, text = call(tool, given)
                 self.assertTrue(refused, text)
                 self.assertIn('plane-item transition <ITEM> --state Done --owner-has "', text)
+        refused, text = call("workitem", {"action": "update", **write, "state": "s-gone"})
+        self.assertTrue(refused, text)
+        self.assertIn("--state Cancelled and --goes-on", text)
         self.assertEqual(self.plane.writes, [], "a refused call writes nothing")
-        for given in ({"state": "s-prog"}, {"state": "s-gone"}, {"priority": "high"}):
+        for given in ({"state": "s-prog"}, {"priority": "high"}):
             refused, text = call("workitem", {"action": "update", **write, **given})
             self.assertFalse(refused, text)
             self.assertEqual(self.plane.writes.pop(), ("PATCH", ITEMS + "item-1/", given))

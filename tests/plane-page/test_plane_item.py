@@ -404,15 +404,21 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_a_part_that_stands_elsewhere_is_checked_and_stays_readable_in_the_task(self):
         self.store(("user", "Why do tests sleep? Ban it. Also paint the shed and book a train."), ("agent", "They sleep because 246 old waits were **allowed** to stay."))
+        self.state["items"][1]["description_html"] = "<p>private words</p><p>Finished when: the shed is blue</p>"
         told = ("--elsewhere", "why they sleep => answered: 246 old waits were allowed to stay", "--elsewhere", "the shed => WORK-2", "--elsewhere", "the train => left out: he took it back")
         r = self.new("--said", "t3:t/m0", *told, finish="No test sleeps in real time", **self.reader())
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Finished when: No test sleeps in real time", self.state["items"][-1]["description_html"])
-        self.assertIn("the shed => WORK-2", self.asked()["places"])
+        self.assertIn('the shed => WORK-2 (what that item delivers: "secret item title 2. Finished when: the shed is blue")', self.asked()["places"], "the reader sees whether the part is really there")
         saved = self.state["items"][-1]["description_html"]
         for line in ("Elsewhere: why they sleep =&gt; answered: 246 old waits were allowed to stay", "Elsewhere: the shed =&gt; WORK-2", "Elsewhere: the train =&gt; left out: he took it back"):
             self.assertIn(line, saved)
         self.assertEqual(self.rows()[-1]["elsewhere"], 3)
+        self.assertNotIn("the shed is blue", saved + self.log.read_text())
+        ask = ("--said", "off-t3: meeting", "--words", "paint it", "--elsewhere", "paint it => WORK-2")
+        self.assertEqual(self.new(*ask, **self.reader("paint it")).returncode, 1)
+        self.state["items"][1]["description_html"] += "<p>Finished when, also: the door is painted</p>"
+        self.assertEqual(self.new(*ask, **self.reader("paint it")).returncode, 0, "the named item was widened: that is a try too")
 
     def test_a_place_that_is_not_there_is_refused_before_the_reader_is_asked(self):
         self.store(("agent", "This was said before he asked it"), ("user", "Why do tests sleep?"), ("agent", "I will look into it. That is unsafe to use here."), ("agent", "Legacy test debt. Waits > 5 seconds go."))
@@ -586,6 +592,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.add("--parent", "WORK-99").returncode, 1)
         self.assertEqual(self.add("--words", " ").returncode, 2, "no words of the owner")
         self.assertEqual(self.add("--state", "Done").returncode, 2, "a new item is not finished")
+        self.assertEqual(self.add("--state", "Cancelled").returncode, 2, "nor given up")
         self.assertEqual(len(self.state["items"]), 6)
 
     def refused(self, *args, says):
@@ -602,7 +609,8 @@ class PlaneItemTests(unittest.TestCase):
             parts[n].update(parent="item-1", state=state)
         self.refused("Done", *HAS, says=["WORK-2", "secret item title 2", "In Progress"])
         self.refused("Finished", "--group", "completed", *HAS, says=["WORK-2"])
-        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Cancelled").returncode, 0, "Cancelled stays free")
+        self.store(("user", "Drop it"))
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Cancelled", "--signed-off", "drop it t3:t/m0").returncode, 0, "the owner may stop it with a part open")
         parts[1]["state"] = "s-gone"
         self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS).returncode, 0)
 
@@ -659,6 +667,33 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.state["patches"], [])
         self.assertEqual(done("--signed-off", "let it be, message 7").returncode, 0)
         self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Closed by the owner: let it be, message 7</p>"))
+
+    def cancel(self, item, *more):
+        return self.run_script("transition", item, "--state", "Cancelled", *more)
+
+    def test_an_item_is_cancelled_only_with_a_place_or_the_owners_stop(self):
+        r = self.cancel("WORK-1")
+        self.assertEqual((r.returncode, "--goes-on" in r.stderr, "--signed-off" in r.stderr), (1, True, True), r.stderr)
+        self.assertEqual(self.cancel("WORK-1", "--goes-on", "WORK-1").returncode, 1, "the same item")
+        for unnamed in ("dropped by the owner", "dropped by the owner, off-t3: in chat"):
+            self.assertEqual(self.cancel("WORK-1", "--signed-off", unnamed).returncode, 1, "no message is named")
+        self.store(("user", "Drop it"), ("agent", "Dropped"))
+        for wrong in ("t3:t/m1", "t3:t/m9"):
+            r = self.cancel("WORK-1", "--signed-off", "drop it " + wrong)
+            self.assertEqual((r.returncode, "could not be confirmed" in r.stderr), (1, True), "an agent's message, or none: " + r.stderr)
+        for wrong in (("--goes-on", "later"), ("--signed-off", " "), ("--goes-on", "WORK-2", "--signed-off", "drop it t3:t/m0")):
+            self.assertEqual(self.cancel("WORK-1", *wrong).returncode, 2, wrong)
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS, "--goes-on", "WORK-2").returncode, 2, "Done means that the goal is met")
+        self.assertEqual((self.state["patches"], self.state["comments"].get("item-1", [])), ([], []), "a refusal writes nothing")
+        self.assertEqual(self.cancel("WORK-1", "--goes-on", "work-2").returncode, 0)
+        self.assertEqual((self.state["comments"]["item-1"][-1]["comment_html"], self.rows()[-1]["closed_by"]), ("<p>Goes on in: WORK-2</p>", "goes-on"))
+        self.assertEqual(self.cancel("WORK-3", "--goes-on", "WORK-1").returncode, 1, "nothing goes on in a cancelled item")
+        self.assertEqual(self.run_script("transition", "WORK-2", "--state", "Done", *HAS).returncode, 0)
+        self.assertEqual(self.cancel("WORK-3", "--goes-on", "WORK-2").returncode, 1, "nothing goes on in a finished item")
+        self.state["items"][2]["parent"] = "item-4"
+        self.assertEqual(self.cancel("WORK-3", "--goes-on", "WORK-4").returncode, 1, "the goal itself is no next try")
+        self.assertEqual(self.cancel("WORK-3", "--signed-off", "drop it t3:t/m0").returncode, 0)
+        self.assertEqual((self.state["comments"]["item-3"][-1]["comment_html"], self.rows()[-1]["closed_by"]), ("<p>Closed by the owner: drop it t3:t/m0</p>", "owner"))
 
     def records(self, closed=(), **requests):
         """What `change intent`, the owner's card, `land` and `change closeout` leave: each request with its item and the answer on its card ("" when it is still open, None without a card), and
