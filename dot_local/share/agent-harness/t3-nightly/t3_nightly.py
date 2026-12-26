@@ -2,7 +2,8 @@
 """One run a night (t3-nightly.timer): each machine of t3-nightly.json updates T3 to its newest build, then its agent programs, one machine after the other. No model.
 
 For a machine it checks that no backup runs and that every cluster volume has a whole copy elsewhere, sends the request of T3's own Update button once, and waits until T3 answers on the
-new version with its own record at `committed`. T3 makes the copy and goes back by itself. The first failure stops the night and is told to the Coordinator. Guide: docs/t3-nightly.md.
+new version with its own record at `committed`. T3 makes the copy and goes back by itself. The first failure stops the night and is told to the Coordinator; only a machine whose launcher
+is too old for the new build is left out, and told, and the others go on. Guide: docs/t3-nightly.md.
 
     python3 -I - there look|copy|update VERSION|install TOKEN|programs     the half that runs on the machine itself; this file is sent to it over standard input
     t3_nightly.py mac                                   the same night on the work computer, for its own T3 and nothing else (local.t3-nightly.plist)
@@ -42,6 +43,10 @@ MISE = {"antigravity": "antigravity-cli", "cursor": "cursor-agent"}   # the prog
 
 class Failed(Exception):
     pass
+
+
+class LeftOut(Failed):
+    """T3 refused because of the launcher it runs under there, before it changed anything."""
 
 
 # --- on the machine itself -----------------------------------------------------------------------------------------------
@@ -403,7 +408,7 @@ def visit(world, row, newest, line):
         if refused and app and re.search("already up to date|found no build of", refused):   # npm has a build before the app is offered it: T3 is as new as it can be, and its programs are next
             line.update(result="skipped", why=refused)
         elif refused:
-            raise Failed("T3 refused the update to %s: %s" % (newest, refused))
+            raise (LeftOut if re.search("service launcher cannot update safely|still runs an old launcher|service launcher speaks protocol", refused) else Failed)("T3 refused the update to %s: %s" % (newest, refused))   # T3's own words
         else:
             earlier, seen, looks = seen.get("id"), {}, 0
             while number(seen.get("answers") or "") < number(newest) if app else (seen.get("answers"), seen.get("status")) != (newest, "committed"):   # "accepted" is no success; from here on the job only looks
@@ -437,12 +442,15 @@ def night(world, machines):
             else:
                 newest = newest or world.newest()
                 visit(world, row, newest, line)
+        except LeftOut as error:
+            line.update(result="left out", why=str(error))
+            told.append("%s was left out: %s The night went on with the others." % (row["name"], line["why"]))
         except Exception as error:
             line.update(result="failed", why=str(error) if isinstance(error, Failed) else "%s: %s" % (type(error).__name__, error))
             told.append("It stopped at %s: %s. Nothing more was updated that night." % (row["name"], line["why"]))
         told += ["%s could not be updated on %s: %s." % (p["program"], row["name"], p["why"]) for p in line.get("programs", []) if p["result"] == "failed"]
         log(line)
-        if line["result"] != "done":
+        if line["result"] not in ("done", "left out"):
             break
     return "\n".join(["The nightly update of %s:" % date, *told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
 
