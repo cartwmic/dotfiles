@@ -81,7 +81,6 @@ class Parity(unittest.TestCase):
             for args in [
                 ["--rev", "HEAD", "--out", "facts.json"],
                 ["--out", "sub/report", "--summary", "--scope", "*.js", "--parts", "parts.tsv"],
-                ["--out", "link"],
                 ["--parts", "invalid.tsv"],
                 ["--since-days", "1_000", "--max-commit-files", "+2"],
                 [],
@@ -90,16 +89,41 @@ class Parity(unittest.TestCase):
                     results = []
                     for command in ([sys.executable, SCRIPTS / "repo_facts.py"], [os.environ["REPO_FACTS_BIN"]]):
                         out = root / args[args.index("--out") + 1] if "--out" in args else None
-                        if out and out.name == "link":
-                            out.symlink_to("missing")
                         env = dict(os.environ, REPO_FACTS_SKILLS=str(SKILLS))
                         if "sub/report" in args:
                             env["TMPDIR"] = "sub"
                         r = subprocess.run([*command, "repo", *args], cwd=root, env=env, text=True, capture_output=True)
                         results.append((r.returncode, normalize(r.stdout), normalize(out.read_text()) if out and out.is_file() else None))
                         if out:
+                            self.assertEqual(r.returncode, 0, r.stderr)
+                            saved = out.read_bytes()
+                            self.assertTrue(saved)
+                            again = subprocess.run([*command, "repo", *args], cwd=root, env=env, capture_output=True)
+                            self.assertEqual(again.returncode, 2)
+                            self.assertEqual(out.read_bytes(), saved)
+                        if out:
                             out.unlink(missing_ok=True)
                     self.assertEqual(results[0], results[1], r.stderr)
+
+    def test_native_refuses_dangling_link_and_competing_writers(self):
+        # Python follows a dangling link and replaces it. The native command must preserve it.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            suite.build_refs_repo(repo)
+            out = root / "facts.json"
+            out.symlink_to("missing")
+            refused = native(repo, "--out", out)
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertEqual(os.readlink(out), "missing")
+            out.unlink()
+            command = [os.environ["REPO_FACTS_BIN"], repo, "--out", out]
+            env = dict(os.environ, REPO_FACTS_SKILLS=str(SKILLS))
+            writers = [subprocess.Popen(command, env=env, stderr=subprocess.PIPE) for _ in range(3)]
+            errors = [writer.communicate(timeout=60)[1] for writer in writers]
+            self.assertEqual(sorted(writer.returncode for writer in writers), [0, 2, 2], errors)
+            self.assertTrue(json.loads(out.read_text())["languages"])
 
     def test_help_before_and_after_install(self):
         with tempfile.TemporaryDirectory() as tmp:
