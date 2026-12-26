@@ -47,3 +47,7 @@ class BloodGuides(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('include = ["*/skills/blood/**"]', result.stdout)
             self.assertIn(f"https://github.com/anomalyco/blood/archive/refs/tags/{tag}.tar.gz", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
