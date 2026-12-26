@@ -232,11 +232,13 @@ class BloodExecDispatchTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
 class BloodExecProfileIsolationTests(unittest.TestCase):
-    def test_only_personal_manages_blood_exec(self) -> None:
+    def test_personal_and_work_mac_manage_blood_exec(self) -> None:
         for label, profile, data, want in (
             ("personal-desktop", "personal", {"chezmoi": {"os": "linux"}}, True),
             ("personal-container", "personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}}, True),
-            ("work", "axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "darwin"}}, False),
+            ("work", "axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "darwin"}}, True),
+            ("work-linux", "axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "linux"}}, False),
+            ("termux", "termux", {"chezmoi": {"os": "linux"}}, False),
         ):
             cm = source_tree.ScratchChezmoi(profile)
             managed = set(cm.run("managed", "--override-data", json.dumps(data), "--path-style=relative", text=True, check=True).stdout.splitlines())
