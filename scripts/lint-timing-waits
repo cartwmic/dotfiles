@@ -46,7 +46,6 @@ or FILE does not yet exist. A malformed FILE exits 2.
 Output: findings sorted by path and line, then (with --summary) a count per kind and per suite (--top N suites, default 30), then the last
 line `TIMING-WAITS N`. Exit 0 when N is 0, 1 otherwise, 2 for a bad root.
 """
-import ast
 import multiprocessing
 import os
 import re
@@ -84,10 +83,12 @@ PRODUCT_TIMEOUT = re.compile(r"\btime\.sleep\(|\basyncio\.sleep\(|\bsetTimeout\s
 # Read by lines and indentation, not by syntax tree: a parse of the repo's 600 Python files costs more than the whole time budget. Shell, Python
 # and JavaScript held in strings are read the same way as code, which is what a test's fake script usually is.
 
-PY_SLEEP = re.compile(r"(?<![\w-])(?:[\w.]*\.)?u?sleep\s*\(|\bTimer\(|\bsetTimeout\s*\(|\bStart-Sleep\b|(?:^|\\n|[;&|(`{\"'])\s*(?:exec\s+)?(?:(?:/usr)?/bin/)?sleep\s+(?!infinity\b)[^\s;&|)\"']")
-SUBPROC_LIST_FUNCS = {"Popen", "run", "call", "check_call", "check_output"}
-SLEEP_PROGS = {"sleep", "/bin/sleep", "/usr/bin/sleep"}
-SLEEP_ZERO_ARGS = {"0", "inf", "infinity"}
+PY_SLEEP = re.compile(
+    r"(?<![\w-])(?:[\w.]*\.)?u?sleep\s*\(|\bTimer\(|\bsetTimeout\s*\(|\bStart-Sleep\b"
+    r"|(?:^|\\n|[;&|(`{\"'])\s*(?:exec\s+)?(?:(?:/usr)?/bin/)?sleep\s+(?!infinity\b)[^\s;&|)\"']"
+    r"|\b(?:Popen|run|call|check_call|check_output)\s*\(\s*[\[(]\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
+    r"|\bcreate_subprocess_exec\s*\(\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
+)
 JS_TOKEN = re.compile(r"'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|`(?:\\.|[^`\\])*`|/\*.*?\*/|(?<![:\w])//[^\n]*", re.S)
 PY_TIMED = re.compile(r"\btimeout\s*=\s*[\w.]|\.wait\(\s*[\w.]+\s*\)|select\.select\(")
 PY_CLOCK = re.compile(r"\b(?:time\.(?:time|monotonic|perf_counter|time_ns|monotonic_ns)|monotonic|perf_counter|datetime\.(?:utc)?now|loop\.time)\(")
@@ -130,41 +131,6 @@ def real_clock_marked(lines, lineno, lang):
         if COMMENT_ONLY.match(above) and REAL_CLOCK.search(above):
             return True
     return False
-
-
-def py_ast_sleep_lines(text, offset=0, fixed_line=None, max_line=None):
-    """1-based line numbers of subprocess/asyncio calls in Python (and Python code inside string literals) whose command is sleep."""
-    if "sleep" not in text:
-        return []
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return []
-    hits = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and "sleep" in node.value:
-            start = fixed_line if fixed_line is not None else offset + node.lineno
-            end = fixed_line if fixed_line is not None else offset + (node.end_lineno or node.lineno)
-            inner_fixed = start if start == end else None
-            hits.extend(py_ast_sleep_lines(node.value, offset=start - 1, fixed_line=inner_fixed, max_line=end))
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        name = func.attr if isinstance(func, ast.Attribute) else (func.id if isinstance(func, ast.Name) else None)
-        line = fixed_line if fixed_line is not None else offset + node.lineno
-        if max_line is not None and line > max_line:
-            line = max_line
-        if name in SUBPROC_LIST_FUNCS:
-            arg0 = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "args"), None)
-            if isinstance(arg0, (ast.List, ast.Tuple)) and len(arg0.elts) >= 2:
-                if isinstance(arg0.elts[0], ast.Constant) and arg0.elts[0].value in SLEEP_PROGS:
-                    if not (isinstance(arg0.elts[1], ast.Constant) and str(arg0.elts[1].value) in SLEEP_ZERO_ARGS):
-                        hits.append(line)
-        elif name == "create_subprocess_exec" and len(node.args) >= 2:
-            if isinstance(node.args[0], ast.Constant) and node.args[0].value in SLEEP_PROGS:
-                if not (isinstance(node.args[1], ast.Constant) and str(node.args[1].value) in SLEEP_ZERO_ARGS):
-                    hits.append(line)
-    return hits
 
 
 def py_prepare(lines):
@@ -259,7 +225,6 @@ def py_text_findings(text):
     lines = text.splitlines()
     norm, indent, blank_line, in_doc = py_prepare(lines)
     out, pauses, bounded = [], [], {}
-    seen_sleeps = set()
     for i in range(len(lines)):
         if blank_line[i] or in_doc[i]:
             continue
@@ -269,7 +234,6 @@ def py_text_findings(text):
             if m and not code.lstrip().startswith(("def ", "async def ")):
                 if not real_clock_marked(lines, i + 1, "py"):
                     pauses.append((i, m.start()))
-                    seen_sleeps.add(i)
         elif PY_TIMED.search(code) and ("timeout" in code or "select" in code or ".wait(" in code):
             if not real_clock_marked(lines, i + 1, "py"):
                 pauses.append((i, -1))
@@ -290,10 +254,6 @@ def py_text_findings(text):
                     body.append(PY_COMMENT.sub("", norm[j]).strip())
                 if body and all(PY_SWALLOW.match(b) for b in body):
                     out.append((i + 1, "timeout-passes"))
-    for ln in py_ast_sleep_lines(text):
-        if 1 <= ln <= len(lines) and (ln - 1) not in seen_sleeps and not real_clock_marked(lines, ln, "py"):
-            pauses.append((ln - 1, 0))
-            seen_sleeps.add(ln - 1)
     for i, col in pauses:
         one = py_inline_loop(norm[i], col) if col != -1 else None
         if one:

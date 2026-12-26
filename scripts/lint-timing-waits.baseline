@@ -123,6 +123,7 @@
 4 tests/kgate/test_kgate.py fixed-sleep corpse = subprocess.Popen(["sleep", "300"])
 6 tests/kgate/test_kgate.py fixed-sleep holder = subprocess.Popen(["sleep", "60"])
 1 tests/kgate/test_kgate.py fixed-sleep stranger = subprocess.Popen(["sleep", "300"]) # alive, but not the process the entry was written for
+1 tests/kgate/test_kgate_test.py fixed-sleep start = "import subprocess; print(subprocess.Popen(['sleep', '600'], start_new_session=True, stdout=subprocess.DEVNULL).pid)"
 1 tests/le-verify-clean/test_le_verify_clean.py deadline-wait while alive(pid) and time.time() < deadline:
 1 tests/le-verify-clean/test_le_verify_clean.py deadline-wait while not path.exists():
 1 tests/le-verify-clean/test_le_verify_clean.py fixed-sleep trap 'sleep 0.3; : > "$FAKE_RUN/got-term"; exit 0' TERM # a handler that takes a moment, as verify's cleanup does
