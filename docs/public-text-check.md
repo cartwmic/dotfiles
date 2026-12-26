@@ -103,7 +103,7 @@ A private repository is not checked. A public one is, and so is one whose visibi
 
 ## Measure
 
-Every run appends a line to `${XDG_STATE_HOME:-~/.local/state}/public-text-check/log.jsonl`: `utc, caller, repo, outcome (pass|refused|skipped|not-checked|failed), exit, surfaces, classes (hit counts), local_terms, skip_reason, duration_s`. The count of `skipped` lines is the count of false hits passed. If skips pass 1 in 5 of the refusals, the table has a bad class: fix its pattern.
+Every run appends a line to `${XDG_STATE_HOME:-~/.local/state}/public-text-check/log.jsonl`: `utc, caller, repo, outcome (pass|refused|skipped|not-checked|failed), exit, surfaces, classes (hit counts), local_terms, skip_reason, duration_s`. The count of `skipped` lines is the count of false hits passed. Each skip is a false hit to fix in its pattern, as above; when several skips share one class, fix that class as a whole.
 
 To see the false-hit rate on a sample of recent merged descriptions: `scripts/public-text-sample.py OWNER/REPO [N]` runs the check over the N (default 50) merged pull requests that `gh pr list --state merged --limit N` returns, and prints, for each refused one, the class and line of each hit. A person then reads the refused ones: a real private detail is a catch, anything else is a false hit.
 
