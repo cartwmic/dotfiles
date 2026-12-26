@@ -30,6 +30,7 @@ test("fails open: a missing script, and a script that exits 2 for some other rea
 test("a classifier that hangs refuses the command, with a line in the guard log", () => {
 	const dir = mkdtempSync(join(tmpdir(), "rpk-hang-"));
 	const hang = join(dir, "hang.py");
+	// real-clock: keep the classifier alive past the guard timeout to check refusal and logging
 	writeFileSync(hang, "import time\ntime.sleep(60)\n");
 	const before = process.env.AGENT_HARNESS_GUARD_LOG;
 	process.env.AGENT_HARNESS_GUARD_LOG = join(dir, "guard.jsonl");

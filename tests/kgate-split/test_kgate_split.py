@@ -381,6 +381,7 @@ class Runs(Base):
         barrier = self.tmp / "lanes"
         barrier.mkdir()
         body = f"""touch "{barrier}/$KGATE_SPLIT_POD-$KGATE_SPLIT_LANE"
+# real-clock: separate worker processes rendezvous through files before any lane exits
 until [ "$(ls "{barrier}" | wc -l)" -eq 4 ]; do sleep 0.01; done
 """
         repo = write_repo(self.tmp, {f"t{i}.sh": body for i in range(8)}, "pods = 2\nlanes = 2\n")

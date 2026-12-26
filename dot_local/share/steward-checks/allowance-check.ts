@@ -3,7 +3,7 @@
 // `{t3, hub, allowances, notices, marks, paceChanges, ended}` as one JSON line. The rules are in allowances.ts.
 // The readings are kept in $XDG_STATE_HOME/steward-checks/allowances/history.jsonl (default ~/.local/state), without account names. Beside it, expected.json may name a reset that comes earlier than the account shows (docs/allowance-warning.md).
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fromHub, fromT3, judge, needsHub } from "./allowances.ts";
@@ -37,12 +37,12 @@ async function readHub(env: NodeJS.ProcessEnv, home: string, now: number): Promi
 }
 
 /** The expected resets. A file that cannot be understood is said on the log row and changes nothing else. */
-function readExpected(file: string): { expected: Expected; why?: string } {
+function readExpected(file: string): { expected: Expected; expectedSince?: number; why?: string } {
   if (!existsSync(file)) return { expected: {} };
   try {
     const all = JSON.parse(readFileSync(file, "utf8")) as Expected;
     const good = Object.values(all).every((e) => !Number.isNaN(Date.parse(e.resetsAt)) && e.keep >= 0 && e.keep < 100);
-    return good ? { expected: all } : { expected: {}, why: "not understood" };
+    return good ? { expected: all, expectedSince: statSync(file).mtimeMs } : { expected: {}, why: "not understood" };
   } catch {
     return { expected: {}, why: "not understood" };
   }
@@ -50,8 +50,10 @@ function readExpected(file: string): { expected: Expected; why?: string } {
 
 const env = process.env;
 const home = env.HOME || homedir();
-const input = JSON.parse(readFileSync(0, "utf8")) as { now: number; marks: Marks; test?: boolean };
-const reply = await readT3(process.argv[process.argv.indexOf("--t3") + 1]!);
+const starting = ["--start","--player"].includes(process.argv[2] ?? "");
+const input = (starting ? { now: Date.now(), marks: {} } : JSON.parse(readFileSync(0,"utf8"))) as
+  { now: number; marks: Marks; test?: boolean; balance?: boolean };
+const reply = await readT3(starting ? join(home, ".local/bin/t3") : process.argv[process.argv.indexOf("--t3") + 1]!);
 const t3 = reply.why === "" ? fromT3(reply.text) : undefined;
 const hub = needsHub(t3, input.now) ? await readHub(env, home, input.now) : undefined;
 
@@ -59,7 +61,18 @@ const dir = join(stateHomeOf(env, home), "steward-checks", "allowances");
 mkdirSync(dir, { recursive: true });
 const file = join(dir, "history.jsonl");
 const history = readHistory(file);
-const { expected, why: expectedWhy } = readExpected(join(dir, "expected.json"));
-const { keep, ...result } = judge({ now: input.now, t3, hub: hub?.allowances, history, marks: input.marks, expected, test: input.test });
-keepHistory(file, history, keep, new Date(input.now));
-process.stdout.write(`${JSON.stringify({ t3: t3 ? "read" : reply.why || "reply not understood", hub: hub?.status ?? "not asked", ...(expectedWhy ? { expectedResets: expectedWhy } : {}), ...result })}\n`);
+const { expected, expectedSince, why: expectedWhy } = readExpected(join(dir, "expected.json"));
+const { keep, ...result } = judge({ now: input.now, t3, hub: hub?.allowances, history, marks: input.marks, expected, expectedSince, test: input.test });
+if (!starting) keepHistory(file, history, keep, new Date(input.now));
+let balance: string | undefined;
+if (starting || (input.balance && !input.test && existsSync(join(home, ".t3/userdata/statev2.sqlite")))) {
+  try {
+    const {dispatch} = await import("./job-dispatch.ts");
+    balance = await dispatch(home, dir, result.allowances, [...history,...keep], starting ? process.argv.slice(2) : [], input.now);
+  } catch (err) {
+    if (starting) throw err;
+    balance = "Balance unavailable: " + (err as Error).message.slice(0,160);
+  }
+}
+if (starting) console.log(balance);
+else process.stdout.write(`${JSON.stringify({ t3: t3 ? "read" : reply.why || "reply not understood", hub: hub?.status ?? "not asked", ...(expectedWhy ? { expectedResets: expectedWhy } : {}), ...result, balance })}\n`);
