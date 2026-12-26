@@ -136,7 +136,7 @@ def deliver(args):
         entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text, sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent')
         if purpose != 'routine':
             sent = send(command, purpose, [entry])
-            if not sent or command != 'main' or purpose != 'correction' or setting() != 'catch-up':
+            if not sent or command != 'main' or purpose != 'correction':
                 return sent
     elif args not in (['10'], ['20'], ['catch-up'], ['direct'], ['flush'], ['tick']):
         raise ValueError('Use main|coordinator routine|correction|now with text on stdin, or catch-up|20|10|direct|flush|tick')
@@ -147,10 +147,8 @@ def deliver(args):
             log('notice-setting', command)
             return True
         minutes = interval()
-        if command in CHATS and purpose == 'correction' and setting() != 'catch-up':
-            return True
         if command in CHATS and not minutes:
-            return send(command, purpose, [entry])
+            return purpose == 'correction' or send(command, purpose, [entry])
         if command == 'tick' and minutes:
             last = STATE/'notice-last-check'
             previous = float(last.read_text()) if last.exists() else 0

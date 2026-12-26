@@ -91,6 +91,17 @@ class Delivery(unittest.TestCase):
         saved = json.loads((self.state/'waiting-main.json').read_text())
         self.assertEqual([item['text'] for item in saved], ['old', 'new\nCorrection. Original: old'])
 
+    def test_correction_after_rollback_travels_with_waiting_news(self):
+        self.send('catch-up')
+        self.send('main','routine',text='old')
+        self.send('20')
+        self.send('main','correction',text='new\nOriginal: old')
+        self.assertEqual(self.deliveries(), ['main-chat','new','Correction. Original: old'])
+        self.calls.write_text('')
+        (self.state/'notice-hour').write_text(datetime.now(timezone.utc).isoformat())
+        self.send('tick')
+        self.assertEqual(self.deliveries(), ['main-chat','old','','new','Correction. Original: old'])
+
     def test_retry_next_bundle_and_empty_flush(self):
         self.history()
         self.send('main', 'routine', text='first')
