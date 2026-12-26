@@ -74,6 +74,7 @@ state() { awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || echo gone; }
 pid=$(cat "$STUB_DIR/bgpid" 2>/dev/null)
 if [ -n "$pid" ]; then
   end=$(($(date +%s) + ${STUB_DU_WAIT:-30}))
+  # real-clock: observe process exit through the kernel with a guard on the shared test clock
   while sees=$(state); [ "$sees" != gone ] && [ "$sees" != Z ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.05; done
   echo "$sees" >> "$STUB_DIR/du_sees"
 fi
@@ -173,7 +174,9 @@ advance = time.sleep
 deadline = None
 def wait(proc, interval):
     global deadline, command
-    if proc.args[0] == 'sh' and deadline is None:
+    if proc.args[0] == os.environ["PRIOR_ART_GIT"]:
+        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+    elif deadline is None:
         command = proc
         deadline = time.monotonic() + {seconds}
         time.sleep = step
@@ -185,18 +188,10 @@ def step(delay):
         with open({str(hold.path)!r}, 'w') as gate:
             print('go', file=gate)
         os.waitid(os.P_PID, command.pid, os.WEXITED | os.WNOWAIT)
-run = mod.run_capped
-def capped(argv, watch, *args, **kwargs):
-    if argv[0] == "sh":
-        with open(os.environ["STUB_DIR"] + "/clone_walks", "w") as out:
-            print(watch.walks, file=out)
-    return run(argv, watch, *args, **kwargs)
-mod.run_capped = capped
 mod.wait_for = wait
 """
         done = self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", hold.cmd], **env)
         self.assertEqual(done.returncode, 0, done.stderr)
-        return int((self.stub / "clone_walks").read_text())
 
     def signal_inside_the_wait(self):
         """Signal the first command poll. Exit 99 only on a blocking reacquisition of its leaked lock."""
@@ -587,15 +582,15 @@ class PriorArtClone(Harness):
 
     def test_the_wait_between_size_reads_grows_with_how_long_a_read_took(self):
         # CMD runs 2 s and each read takes 0.3 s (a stub du): waits of max(0.05, 4 x 0.3) = 1.2 s, so two reads while it runs and one after.
-        clone_walks = self.run_for_virtual_seconds(2, PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
+        self.run_for_virtual_seconds(2, PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
         (rec,) = self.records()
-        self.assertLessEqual(rec["walks"] - clone_walks, 3)
+        self.assertLessEqual(rec["walks"], 4)
         self.assertGreaterEqual(rec["walk_seconds"], 0.3 * rec["walks"] * 0.9)
 
     def test_the_log_says_how_many_size_reads_there_were_and_how_long_they_took(self):
-        clone_walks = self.run_for_virtual_seconds(0.5)
+        self.run_for_virtual_seconds(0.5)
         (rec,) = self.records()
-        self.assertGreaterEqual(rec["walks"] - clone_walks, 2)
+        self.assertGreaterEqual(rec["walks"], 3)
         self.assertGreater(rec["walk_seconds"], 0)
 
     # --- no du, and a command killed by a signal
@@ -991,8 +986,8 @@ class RedControls(Harness):
 
     def test_without_the_backoff_the_size_is_read_far_more_often(self):
         self.mutant("self.interval = max(self.floor, 4 * took)", "self.interval = self.floor")
-        clone_walks = self.run_for_virtual_seconds(4, PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
-        self.assertGreaterEqual(self.records()[0]["walks"] - clone_walks, 5)
+        self.run_for_virtual_seconds(4, PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
+        self.assertGreaterEqual(self.records()[0]["walks"], 6)
 
     def test_without_the_signal_mask_a_signal_while_the_folder_is_made_leaks_it(self):
         self.mutant("signal.pthread_sigmask(signal.SIG_BLOCK, held)", "pass")

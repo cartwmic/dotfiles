@@ -1,0 +1,7 @@
+script("hang", "exec sleep 600"); // EXPECT: fixed-sleep
+const body = `#!/bin/sh
+while :; do sleep 1; done # EXPECT: fixed-sleep
+`;
+// real-clock: test the real process timeout
+script("hang", "exec sleep 600");
+// script("comment", "exec sleep 600");

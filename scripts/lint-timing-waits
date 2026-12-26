@@ -76,10 +76,21 @@ PRODUCT_TIMEOUT = re.compile(r"\btime\.sleep\(|\basyncio\.sleep\(|\bsetTimeout\s
 # and JavaScript held in strings are read the same way as code, which is what a test's fake script usually is.
 
 VIM_WAIT = re.compile(r"\bvim\s*\.\s*wait\s*\(\s*[^,()]+\)")
+EMBEDDED_SLEEP = r"(?:^|\\n|[;&|(`{\"')]|;\s*(?:then|do|else)\b|^(?:do|else|then)\b)\s*(?:exec\s+)?(?:(?:/usr)?/bin/)?(?P<command>sleep)\s+(?!infinity\b)(?:[^\s;&|)\"']|[\"'](?=[\d$]))"
+JS_SHELL = re.compile(EMBEDDED_SLEEP, re.M)
+SHELL_CONDITION = re.compile(r"\b(?:while|until)\s+(!?\s*(?:\[|test\b)[^;]*);\s*do\s*$")
+
+
+def condition_poll(prefix):
+    condition = SHELL_CONDITION.search(prefix)
+    return bool(condition and not COUNT_SH.search(condition[1]) and not CLOCK_SH.search(condition[1])
+                and not re.fullmatch(r"\[\s*1\s*\]", condition[1]))
+
+
 PY_SLEEP = re.compile(
     r"(?<![\w-])(?:[\w.]*\.)?u?sleep\s*\(|\bTimer\(|\bsetTimeout\s*\(|\bStart-Sleep\b"
-    r"|(?:^|\\n|[;&|(`{\"')]|;\s*then\b)\s*(?:exec\s+)?(?:(?:/usr)?/bin/)?sleep\s+(?!infinity\b)(?:[^\s;&|)\"']|[\"'](?=[\d$]))"
-    r"|\b(?:Popen|run|call|check_call|check_output)\s*\(\s*[\[(]\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
+    + "|" + EMBEDDED_SLEEP
+    + r"|\b(?:Popen|run|call|check_call|check_output)\s*\(\s*[\[(]\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
     r"|\bcreate_subprocess_exec\s*\(\s*[\"'](?:(?:/usr)?/bin/)?sleep[\"']\s*,(?!\s*[\"'](?:infinity|inf|0)[\"'])"
 )
 JS_TOKEN = re.compile(r"'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"|`(?:\\.|[^`\\])*`|/\*.*?\*/|(?<![:\w])//[^\n]*", re.S)
@@ -229,7 +240,11 @@ def py_text_findings(text):
             m = PY_SLEEP.search(code)
             if m and not code.lstrip().startswith(("def ", "async def ")):
                 if not real_clock_marked(lines, i + 1, "py"):
-                    pauses.append((i, m.start()))
+                    if m.group("command"):
+                        if not condition_poll(code[:m.start("command")]):
+                            out.append((i + 1, "fixed-sleep"))
+                    else:
+                        pauses.append((i, m.start()))
         elif PY_TIMED.search(code) and ("timeout" in code or "select" in code or ".wait(" in code):
             if not real_clock_marked(lines, i + 1, "py"):
                 pauses.append((i, -1))
@@ -428,7 +443,16 @@ def text_findings(text, lang):
         return brace_findings(text, PS_SLEEP, CLOCK_JS)
     if lang == "c":
         return brace_findings(text, C_SLEEP, CLOCK_JS)
-    return brace_findings(text, JS_SLEEP, CLOCK_JS)
+    found = brace_findings(text, JS_SLEEP, CLOCK_JS)
+    if "sleep" in text:
+        for token in JS_TOKEN.finditer(text):
+            if token.group()[0] != "/":
+                for m in JS_SHELL.finditer(token.group()):
+                    pos = token.start() + m.start("command")
+                    before = text[text.rfind("\n", 0, token.start()) + 1:token.start()]
+                    if not condition_poll(token.group()[:m.start("command")]) and not re.fullmatch(r"\s*assert\.(?:strictEqual|equal)\([^()]*,\s*", before):
+                        found.append((line_of(text, pos), "fixed-sleep"))
+    return found
 
 
 def comment_findings(text):
@@ -580,7 +604,8 @@ def main(argv):
             print("suite %s %d %s" % (suite, sum(counts.values()), " ".join("%s=%d" % (k, v) for k, v in counts.items() if v)))
     if findings:
         print("Use FakeClock (tests/support/fake_clock.py) or wait for an event. For a necessary wait add "
-              "'# real-clock: <reason>' on the wait itself or immediately above it, inside any loop.", file=sys.stderr)
+              "'real-clock: <reason>' in a comment (# for Python or shell, // for JavaScript, -- for Lua) "
+              "at the wait or immediately above it, inside any loop.", file=sys.stderr)
     print("TIMING-WAITS %d" % len(findings))
     return 1 if findings else 0
 

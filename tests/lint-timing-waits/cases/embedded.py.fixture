@@ -3,6 +3,8 @@ vim.wait(200)  -- EXPECT: fixed-sleep
 vim.wait(1000, function() return vim.b.md_render end)
 """
 shell = """
+for i in 1 2 3; do sleep 1; done  # EXPECT: fixed-sleep
+if false; then :; else sleep 9; fi  # EXPECT: fixed-sleep
 exec /bin/sleep "$1"  # EXPECT: fixed-sleep
 sleep '2'  # EXPECT: fixed-sleep
 """

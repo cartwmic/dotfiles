@@ -129,6 +129,7 @@ for (const [what, db, written] of [['settled', repliesDb, 'run-end-notified'], [
 EARLY = r"""
 // `t3 thread send --wait` returns when the relay's turn ends, which can be long after its reply. This stand-in never returns, so the real runner kills it (after 0.2 seconds here, for the 180).
 const bin = path.join(tmpRoot, 't3-waits');
+// real-clock: the command must handle TERM when the real relay timeout expires
 fs.writeFileSync(bin, "#!/bin/sh\ntrap 'exit 130' TERM\ncat > /dev/null\nwhile :; do sleep 0.1; done\n", {mode: 0o755});
 process.env.ASK_OWNER_T3_BIN = bin;
 fs.writeFileSync(path.join(opsDir, 'coordinator-thread-id'), 'coord-thread');

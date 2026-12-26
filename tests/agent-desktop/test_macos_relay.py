@@ -19,6 +19,7 @@ from pathlib import Path
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+from fake_clock import Hold
 from old_suite import pruned  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
@@ -55,6 +56,7 @@ case ${1:-} in
   kill-helper)  # kill the helper this runs in, then hold until the test lets go (it never finishes by itself within the test)
     kill -9 "$(cat "$XDG_STATE_HOME/agent-desktop/relay/pid")"
     n=0
+    # real-clock: wait for the test to release the orphan and bound its lifetime if cleanup fails
     while [ ! -e "$XDG_STATE_HOME/release" ] && [ "$n" -lt 1200 ]; do sleep 0.1; n=$((n + 1)); done
     : > "$XDG_STATE_HOME/script-finished" ;;
 esac
@@ -230,8 +232,9 @@ class RelayTest(Base):
         # a second helper starts after the first has its pid file and before it has made its FIFO
         self.relay_cmd("stop")
         fake = self.tmp / "agent-desktop-relay"  # a live process with the helper's name and no FIFO
-        # a script, not a copy of the sleep binary: a multi-call coreutils (Ubuntu 26.04) exits when run under another name
-        fake.write_text("#!/bin/sh\nwhile :; do sleep 1; done\n")
+        hold = Hold(self.tmp / "helper-start")
+        self.addCleanup(hold.close)
+        fake.write_text(f"#!/bin/sh\n{hold.cmd}\n")
         fake.chmod(0o755)
         other = subprocess.Popen([str(fake)])
         self.addCleanup(other.wait)

@@ -21,7 +21,8 @@ from unittest import mock
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
-from fake_clock import FakeClock, Hold  # noqa: E402
+from held_child import HeldChild
+from fake_clock import FakeClock  # noqa: E402
 import procscan
 import inproc  # noqa: E402  (the tick in this process after one real start)
 
@@ -679,25 +680,19 @@ class CommandCheckTest(unittest.TestCase):
         # R6-N1: a tick killed mid-refresh (an apply's launchctl bootout, a crash) must not lose the
         # refresh time, or the next tick refreshes again and breaks the 15-minute promise.
         probe = self.env.write_probe("aws", fail_first=99)
-        hold = Hold(self.env.fake / "refresh.hold")
-        self.addCleanup(hold.close)
-        refresh = self.env.write_refresh("aws", body=hold.cmd)
+        child = HeldChild(self, self.env.fake)
+        refresh = self.env.write_refresh("aws", body=child.command)
         self.configure(command_check("aws", probe, mode="refresh", refresh=refresh, refreshTimeoutSeconds=60))
         self.env.run()   # first failure
         p = subprocess.Popen([str(SCRIPT)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env=self.env.env, start_new_session=True)
         try:
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline and "refresh aws" not in self.env.joined_calls():  # safety-deadline: hang guard for refresh start
-                time.sleep(0.02)
-            if "refresh aws" not in self.env.joined_calls():
-                self.fail("refresh never started before deadline")
-            # Refresh is still held on `hold`; lastRefresh must already be persisted before the tick is killed.
+            child.wait_started()
+            self.assertIn("refresh aws", self.env.joined_calls())
             self.assertGreater(self.env.check_state("aws")["lastRefresh"], 0)
         finally:
             os.killpg(p.pid, signal.SIGKILL)
             p.wait()
-            hold.release()
         self.assertGreater(self.env.check_state("aws")["lastRefresh"], 0)
 
     def test_the_refresh_timeout_is_exit_124(self):
@@ -745,7 +740,8 @@ class IntervalTest(unittest.TestCase):
 
     def test_a_check_without_an_interval_runs_on_consecutive_ticks(self):
         # R4-B1: no lastRun gate at all, even when an earlier check takes most of the interval.
-        slow = self.env.write_probe("slow", body=self.env.clock.advance_cmd(1))
+        # real-clock: the shared shell shim advances the tick by one simulated second
+        slow = self.env.write_probe("slow", body="sleep 1")
         fast = self.env.write_probe("fast")
         self.configure(command_check("slow", slow), command_check("fast", fast))
         self.env.run()

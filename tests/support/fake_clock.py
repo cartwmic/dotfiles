@@ -25,6 +25,7 @@ Test-owned jobs that need to stay alive until released should block on a `Hold` 
 """
 import contextlib
 import os
+import operator
 import shutil
 import sys
 import threading
@@ -155,7 +156,7 @@ def _read_offset_ms(deltas_path):
     return total
 
 
-def _apply_python_clock(clock_dir, thread_id=None):
+def _apply_python_clock(clock_dir, host_threads=()):
     """Patch Python's `time` clock/sleep functions against `clock_dir` using the raw unpatched originals."""
     cdir = Path(clock_dir)
     deltas = cdir / "deltas"
@@ -164,7 +165,7 @@ def _apply_python_clock(clock_dir, thread_id=None):
     orig_sleep, orig_mono, orig_mono_ns, orig_time, orig_time_ns, orig_perf, orig_perf_ns = _REAL_TIME_FNS
 
     def _on_thread():
-        return thread_id is None or threading.get_ident() == thread_id
+        return threading.current_thread() not in host_threads
 
     def _fake_sleep(secs):
         if not _on_thread():
@@ -176,7 +177,9 @@ def _apply_python_clock(clock_dir, thread_id=None):
                 return orig_sleep(secs)
         except ValueError:
             pass
-        val = float(secs)
+        val = secs if isinstance(secs, float) else operator.index(secs)
+        if val < 0:
+            raise ValueError("negative sleep duration")
         ms = max(1, int(round(val * 1000))) if val > 0 else 0
         _append_line(sleeps, str(secs))
         if ms > 0:
@@ -216,7 +219,7 @@ def _activate_from_env():
 
 @contextlib.contextmanager
 def inproc_clock(clock_dir):
-    """Patch Python `time.*` in-process for `inproc.run_script`, safely handling nested calls."""
+    """Patch Python `time.*` in-process for `inproc.run_script`, including new workers but leaving existing host threads alone."""
     global _ACTIVE_CLOCK_DIR
     resolved = str(Path(clock_dir).resolve())
     if _ACTIVE_CLOCK_DIR == resolved:
@@ -232,7 +235,7 @@ def inproc_clock(clock_dir):
         time.perf_counter,
         time.perf_counter_ns,
     )
-    _apply_python_clock(resolved, thread_id=threading.get_ident())
+    _apply_python_clock(resolved, set(threading.enumerate()) - {threading.current_thread()})
     _ACTIVE_CLOCK_DIR = resolved
     try:
         yield
@@ -351,11 +354,6 @@ class FakeClock:
 
     def now(self):
         return self.now_ms() // 1000
-
-    def advance_cmd(self, seconds):
-        """Shell snippet that advances this virtual clock by `seconds` without calling `sleep`."""
-        ms = max(1, int(round(float(seconds) * 1000))) if float(seconds) > 0 else 0
-        return f"printf '%s\\n' {ms} >> {_sh_quote(self.deltas_file)}"
 
     def sleeps(self):
         try:

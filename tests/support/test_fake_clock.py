@@ -150,13 +150,28 @@ class FakeClockTests(unittest.TestCase):
         self.assertEqual(r.stderr, "")
         self.assertEqual(int(r.stdout.strip()), before + 4)
 
-    def test_worker_thread_advances_the_same_clock_as_the_shell(self):
+    def test_invalid_python_sleeps_fail_without_advancing(self):
+        clock = FakeClock(self.root)
+        self.addCleanup(clock.close)
+        with inproc_clock(clock.state_dir):
+            pause = time.sleep
+            with self.assertRaises(ValueError):
+                pause(-1)
+            with self.assertRaises(TypeError):
+                pause("1")
+        self.assertEqual(clock.sleeps(), [])
+
+    def test_worker_threads_use_the_clock_on_first_and_repeated_runs(self):
         env = dict(os.environ)
         clock = FakeClock(self.root, env, start=1000, python=True)
         self.addCleanup(clock.close)
         script = f"import threading,time; t=threading.Thread(target={PY_SLEEP},args=(60,)); t.start(); t.join()"
-        subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=10)
-        self.assertEqual(clock.now(), 1060)
+        program = self.root / "worker.py"
+        program.write_text(script)
+        for expected in (1060, 1120):
+            result = inproc.run(program, env=env, isolated=False, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(clock.now(), expected)
 
     def test_python_deadline_loops_advance_monotonic_time_and_perf_counter(self):
         env = dict(os.environ)

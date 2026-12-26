@@ -49,6 +49,7 @@ echo '{"verify":"ran"}'
 if [ -n "${FAKE_SLEEP:-}" ]; then
   # real-clock: TERM cleanup must overlap group shutdown to expose premature killing
   trap 'sleep 0.3; : > "$FAKE_RUN/got-term"; exit 0' TERM  # a handler that takes a moment, as verify's cleanup does
+  # real-clock: keep the shell responsive to TERM until the real process group is stopped
   while :; do sleep 0.05; done
 fi
 exit "${FAKE_EXIT:-0}"
