@@ -74,6 +74,7 @@ The same file runs in the pod as `kgate.py --pod JOB.json`: it verifies the tree
 runs CMD and reports peak memory. Needs python3 3.11+ in the image.
 """
 import argparse
+import ast
 import base64
 import datetime
 import fcntl
@@ -519,7 +520,29 @@ RECEIPT_EVENTS = ("push", "workflow_dispatch")
 
 
 def suite_matches(table, cmd):
-    return any(s in cmd for s in table["suites"])
+    matches = {s: cmd.count(s) for s in table["suites"] if s in cmd}
+    if not matches:
+        return False
+    try:
+        args = shlex.split(cmd)
+        if len(args) < 3 or os.path.basename(args[0]) not in ("python", "python3") or args[1] != "-c":
+            return True
+        tree = ast.parse(args[2])
+    except (ValueError, SyntaxError, RecursionError):
+        return True
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute) or node.func.attr != "read_text":
+            continue
+        path = node.func.value
+        if isinstance(path, ast.BinOp) and isinstance(path.op, ast.Div):
+            literal = path.right
+        elif isinstance(path, ast.Call) and isinstance(path.func, ast.Name) and path.func.id == "Path" and len(path.args) == 1:
+            literal = path.args[0]
+        else:
+            continue
+        if isinstance(literal, ast.Constant) and literal.value in matches and literal.value in ast.get_source_segment(args[2], literal):
+            matches[literal.value] -= 1
+    return any(matches.values())
 
 
 def ci_receipt(clean, cmd, table, runs, head):
@@ -3040,7 +3063,7 @@ class Job:
         found = ci_receipt(clean, self.rec["cmd"], table, runs, head)
         if found:
             self.receipt_refused = True
-            raise Unavailable("GitHub CI already ran this suite green on %s (%s): GitHub's run is the receipt (playbook 83fbe006)" % (head[:12], found.get("url")))
+            raise Unavailable("GitHub CI already ran this suite green on %s (%s): GitHub's run is the receipt (playbook 83fbe006). Stop and tell your lead, who can request a separate small benchmark with run-and-wake -- kgate -- python3 bench.py" % (head[:12], found.get("url")))
 
     def use_kubectl(self, image, prof, cpu):
         """The profile names a kubectl cluster: refuse what it cannot take."""

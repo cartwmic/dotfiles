@@ -69,6 +69,14 @@ class Decision(unittest.TestCase):
             with self.subTest(why):
                 self.assertIsNone(K.ci_receipt(*args))
 
+    def test_reading_the_suite_for_a_benchmark_is_not_running_it(self):
+        source = "su,ap=tc.ci_commands((R/'scripts/ci-linux.sh').read_text())"
+        cmd = K.shlex.join(["python3", "-c", source])
+        self.assertIsNone(K.ci_receipt(True, cmd, TABLE, [GREEN], SHA))
+        for run_suite in ("subprocess.run(['scripts/ci-linux.sh'])", "os.system('bash scripts/ci-linux.sh')"):
+            mixed = K.shlex.join(["python3", "-c", source + "; " + run_suite])
+            self.assertEqual(K.ci_receipt(True, mixed, TABLE, [GREEN], SHA), GREEN)
+
     def test_suite_is_matched_in_the_joined_command(self):
         cmd = K.shlex.join(["sh", "-c", "bash scripts/ci-linux.sh"])
         self.assertTrue(K.suite_matches(TABLE, cmd))
@@ -143,12 +151,13 @@ class Black(unittest.TestCase):
         self.assertIn("ran-the-suite", done.stdout)
         self.assertTrue(self.lines("calls.jsonl"))
 
-    @pruned
     def test_green_run_on_a_clean_tree_refuses_before_any_ssh_call(self):
         done = self.kgate(self.SUITE, self.GREEN_RUNS)
         self.assertEqual(done.returncode, 69, done.stdout)
         self.assertIn("GitHub CI already ran this suite green on %s (https://github.com/o/r/actions/runs/7): GitHub's run is the receipt (playbook 83fbe006)" % self.head[:12], done.stdout)
         self.assertIn("exit 69, CMD was not run on this Mac", done.stdout)
+        self.assertIn("Stop and tell your lead", done.stdout)
+        self.assertIn("run-and-wake -- kgate -- python3 bench.py", done.stdout)
         self.assertNotIn("ran-the-suite", done.stdout)
         self.assertEqual(self.lines("calls.jsonl"), [])          # not even the reachability probe
         call = self.lines("gh-calls.jsonl")[0]
