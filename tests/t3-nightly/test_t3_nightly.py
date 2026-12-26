@@ -76,10 +76,11 @@ class Case(unittest.TestCase):
 class Nights(Case):
     """`after` says what an update does on a machine: good, never comes back, goes back, refused, or what T3 says when it refuses."""
 
-    def night(self, after=None, versions=None, why=None, programs=None, takes=lambda now: None, begins=0.0):
+    def night(self, after=None, versions=None, why=None, programs=None, takes=lambda now: None, begins=0.0, launchers=None, renewed=True):
         after, clock, self.asked, self.told, self.slept = after or {}, [begins], [], [], []
         self.clock = clock
         self.versions = {**dict.fromkeys(self.names, OLD), **(versions or {})}
+        self.launchers = {name: {"version": version, "since": "0"} for name, version in (launchers or {}).items()}
         records, case = {name: {"id": "earlier", "status": "committed"} for name in self.names}, self
 
         class World(self.job.World):
@@ -105,6 +106,11 @@ class Nights(Case):
                 name, how = row["name"], after.get(row["name"], "good")
                 if what == "programs":
                     return programs or [{"program": "claudeAgent", "result": "done"}]
+                if what == "renew":
+                    case.asked.append((name, "renew"))
+                    if renewed:
+                        case.launchers[name] = {"version": case.versions[name], "since": "1", "until": clock[0] + 30}
+                    return None   # the container ended, and the link with it
                 if what == "update":
                     case.asked.append((name, *args))
                     if how == "refused":
@@ -113,11 +119,13 @@ class Nights(Case):
                         return {"refused": how}
                     records[name] = {"id": "ours", "status": "pending", "until": clock[0] + 240}
                     return {}
-                record = records[name]
+                record, under = records[name], dict(case.launchers.get(name, {}))
+                if clock[0] < under.pop("until", 0):
+                    return None
                 if record["status"] == "pending" and clock[0] >= record["until"] and how != "never comes back":
                     record["status"] = "rolled-back" if how == "goes back" else "committed"
                     case.versions[name] = OLD if how == "goes back" else NEW
-                return {"answers": None if record["status"] == "pending" else case.versions[name], **record}
+                return {"answers": None if record["status"] == "pending" else case.versions[name], "launcher": under, **record}
         self.job.main([], World())
         log = self.home / ".local/state/agent-ops/t3-nightly.jsonl"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -184,6 +192,21 @@ class Nights(Case):
                 self.assertNotIn("programs", lines[1])
                 self.assertEqual(len(self.told), 1)
                 self.assertIn("homelab-steward was left out: T3 refused the update to %s: %s The night went on with the others." % (NEW, says), self.told[0])
+
+    def test_a_launcher_older_than_its_t3_is_renewed_before_the_new_build_is_asked_for(self):
+        lines = self.night(launchers={**dict.fromkeys(ALL, "0.1.18-nightly.20261221.6587"), "omarchy": OLD})   # omarchy's fits
+        self.assertEqual(self.asked, [ask for name in ALL[:4] for ask in ((name, "renew"), (name, NEW))] + [("omarchy", NEW)])
+        self.assertEqual([(line["result"], line.get("launcher"), line.get("launcher_minutes"), line["minutes_away"]) for line in lines], [("done", OLD, 0.5, 4.0)] * 4 + [("done", None, None, 4.0)])
+        self.assertEqual(self.told, [])
+
+    def test_a_night_without_a_new_build_restarts_nothing(self):
+        self.night(versions=dict.fromkeys(ALL, NEW), launchers=dict.fromkeys(ALL, OLD))
+        self.assertEqual(self.asked, [])
+
+    def test_a_launcher_that_does_not_restart_stops_the_night_before_any_update(self):
+        line, = self.night(launchers={"agent-host": "0.1.18-nightly.20261221.6587"}, renewed=False)
+        self.assertEqual((line["result"], self.asked), ("failed", [("agent-host", "renew")]))
+        self.assertIn("the launcher did not restart", self.told[0])
 
     def test_a_volume_without_a_copy_elsewhere_stops_the_night_at_once_without_a_message(self):
         line, = self.night(why=lambda asked, now: "no whole copy on another machine: chats")
@@ -412,7 +435,22 @@ class Requests(WithT3):
         return json.loads(done.stdout)
 
     def test_the_look(self):
-        self.assertEqual(self.there("look"), {"answers": OLD, "id": "one", "status": "committed"})
+        self.assertEqual(self.there("look"), {"answers": OLD, "launcher": {}, "id": "one", "status": "committed"})
+
+    def test_the_launcher_of_this_t3_is_seen_and_ended_and_no_other(self):
+        def start(base):   # its own words: <base>/runtime/versions/<version>/t3 __service-launcher
+            self.put(base / "__service-launcher", "import time\nprint(flush=True)\ntime.sleep(60)\n")
+            process = subprocess.Popen([str(base / "runtime/versions" / OLD / "t3"), "__service-launcher"], executable=sys.executable, cwd=base, stdout=subprocess.PIPE)
+            self.addCleanup(process.stdout.close)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
+            process.stdout.readline()
+            return process
+        ours, other = start(self.base), start(self.home / "other")
+        seen = self.there("look")["launcher"]
+        self.assertEqual((seen["pid"], seen["version"]), (ours.pid, OLD))
+        self.there("renew")
+        self.assertEqual((ours.wait(10), other.poll()), (-signal.SIGTERM, None))
         self.t3.shutdown()
         self.t3.server_close()
         self.assertEqual(self.there("look")["answers"], None)
