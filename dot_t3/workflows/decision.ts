@@ -28,7 +28,7 @@
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
 import { URL } from "node:url";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, bareId, collectNotices, collectUpdate, deliverToThread, makeAskOwner, messageRecord, stageRows } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, bareId, collectNotices, deliverToThread, makeAskOwner, messageRecord, stageRows } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step } = T3;
@@ -291,8 +291,8 @@ workflow(
   ) {
     const key = String(payload.key);
     const runId = String(run?.id ?? key);
-    const urgent = payload.urgent === true;
-    const decision = payload.correction ? `Correction. Original: ${payload.original || "see accompanying update"}\n${payload.decision}` : payload.decision;
+    const urgent = payload.urgent === true || payload.correction === true;
+    const decision = payload.correction ? `${payload.decision}\nCorrection. Original: ${payload.original || "see accompanying update"}` : payload.decision;
     // The open item this card is about (S1, stalled-items.ts): the watchdog reads it back from `request.data.item` and then sends nothing more about that item while the card is open.
     const itemKey = String(payload.item ?? "").trim();
     const missing = String(payload.missing ?? "").replace(/\s+/g, " ").trim();
@@ -320,13 +320,17 @@ workflow(
     const replyBad = wantReply !== "" && !THREAD_ID_SHAPE.test(wantReply);
     const replyThreadId = replyBad ? "" : wantReply || thread.threadId;
 
+    // Every opening, including a fallback to Main, uses the same delivery and replay check.
+    const announce = (id: string, text: string) =>
+      deliverToThread(runCommand, id, text, false, payload.correction ? MAIN_THREAD_ID : undefined);
+
     if (sw.off) {
       const sent = yield* step(
         "off-notice",
         { returns: Schema.Struct({ delivered: Schema.Boolean, detail: Schema.String }) },
         Effect.gen(function* () {
           const text = offNoticeText({ key, decision, recommendation: payload.recommendation, ...(missing !== "" ? { missing } : {}), replyThreadId, links, choices: normChoices });
-          const res = yield* Effect.promise(() => deliverToThread(runCommand, mainThreadId, text));
+          const res = yield* Effect.promise(() => announce(mainThreadId, text));
           const delivered = res.state === "delivered";
           row({ outcome: "off", delivered, detail: res.detail });
           if (!delivered && replyThreadId !== "") {
@@ -344,21 +348,16 @@ workflow(
       "log-opened",
       { returns: Schema.Struct({ startedAtMs: Schema.Number }) },
       Effect.gen(function* () {
-        if (collectNotices() && payload.urgent === false && !payload.correction && !missing && !payload.notifyThreadId) {
+        if (collectNotices() && payload.urgent === false && !urgent && !missing && !payload.notifyThreadId) {
           row({ outcome: "opened", urgent, postedIn: "inbox", ...(itemKey !== "" ? { item: itemKey } : {}) });
           return { startedAtMs: Date.now() };
         }
         // A restart runs this step again, so each thread is searched for its own message before it is sent there. When the record cannot be read it is sent: a card shown twice is better than one not shown.
         const about = { key, runId, decision, recommendation: payload.recommendation, ...(missing !== "" ? { missing } : {}), links, choices: normChoices };
-        if (payload.correction && collectNotices() && !payload.notifyThreadId && thread.threadId &&
-            (yield* Effect.promise(() => collectUpdate(runCommand, "coordinator", "correction", newCardText(about))))) {
-          row({ outcome: "opened", urgent, postedIn: "coordinator", ...(itemKey !== "" ? { item: itemKey } : {}) });
-          return { startedAtMs: Date.now() };
-        }
-        const toCoordinator = thread.threadId === "" ? { state: "absent", detail: "no Coordinator thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, thread.threadId, newCardText(about)));
+        const toCoordinator = thread.threadId === "" ? { state: "absent", detail: "no Coordinator thread id" } : yield* Effect.promise(() => announce(thread.threadId, newCardText(about)));
         let postedIn = "coordinator";
         if (toCoordinator.state !== "delivered") {
-          const toMain = yield* Effect.promise(() => deliverToThread(runCommand, mainThreadId, newCardText(about, true)));
+          const toMain = yield* Effect.promise(() => announce(mainThreadId, newCardText(about, true)));
           postedIn = toMain.state === "delivered" ? "main" : "nowhere";
         }
         row({ outcome: "opened", urgent, postedIn, ...(postedIn === "coordinator" ? {} : { postDetail: toCoordinator.detail }), ...(droppedLinks > 0 ? { droppedLinks } : {}), ...(itemKey !== "" ? { item: itemKey } : {}) });

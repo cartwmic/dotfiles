@@ -121,9 +121,11 @@ def deliver(args):
             queue = STATE/('waiting-'+chat+'.json')
             pending = json.loads(queue.read_text()) if queue.exists() else []
             if command in CHATS:
-                pending.append(entry)
-                save(queue, json.dumps(pending))
-                log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
+                # A workflow may replay the same opening while its first attempt is still queued.
+                if purpose != 'correction' or not any(item['text'] == text for item in pending):
+                    pending.append(entry)
+                    save(queue, json.dumps(pending))
+                    log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
                 if purpose == 'routine':
                     continue
             if not pending:

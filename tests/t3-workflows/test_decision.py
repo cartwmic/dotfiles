@@ -863,9 +863,49 @@ send(['coordinator','routine'],'Earlier estimate');
 await sim.start('k1',base({correction:true,original:'Prior card about cost'}));
 const messages = toThread('coord-thread').map(c=>c.stdin);
 same(messages.length,1,'one delivery');
-if (!/Earlier estimate[\s\S]*Correction[\s\S]*Prior card about cost[\s\S]*Merge PR 12/.test(messages[0])) fail(messages[0]);
+const data = sim.questions('decision')[0].request.data;
+same([data.decision.split('\n')[0],data.urgent],['Merge PR 12?',true],'the phone gets the question first');
+if (!/Earlier estimate[\s\S]*Merge PR 12[\s\S]*Correction[\s\S]*Prior card about cost/.test(messages[0])) fail(messages[0]);
 send(['flush'],'');
 same(calls().length,1,'original does not follow the correction');
+""")
+
+    def test_corrections_follow_recipient_and_do_not_repeat_after_failure(self):
+        scenario("decision-correction-routes", r"""
+const sender = path.join(clients, 'notice_delivery.py');
+fs.copyFileSync(path.resolve(wfDir, '../../dot_local/share/agent-harness/workflow_clients/notice_delivery.py'),sender);
+process.env.PATH = fdir + ':' + process.env.PATH;
+const send = (args, input) => require('node:child_process').execFileSync('python3',['-IB', sender, ...args],{input});
+send(['20'],'');
+const workflows = path.join(require('node:os').homedir(),'.t3/workflows');
+fs.mkdirSync(workflows,{recursive:true});
+fs.copyFileSync(DEC_SRC,path.join(workflows,'decision.ts'));
+const errors = [];
+for (const mode of ['explicit','off','failed','fallback']) {
+  fresh();
+  const main = mode === 'off' || mode === 'fallback';
+  const id = main ? MAIN : 'coord-thread';
+  if (mode === 'off') script.store.set('decision-inbox','off');
+  if (mode === 'failed' || mode === 'fallback') setFail(['coord-thread']);
+  send([main ? 'main' : 'coordinator','routine'],'Earlier estimate');
+  await sim.start('k1',base({correction:true,original:'Prior card',notifyThreadId:mode === 'explicit' ? id : undefined}));
+  const sent = toThread(id);
+  if (!/Earlier estimate[\s\S]*Correction/.test(sent[0]?.stdin)) errors.push(mode+' missing original');
+  if (mode === 'failed' && sent.length > 1) errors.push('second independent send');
+  setFail([]);
+  if (mode === 'explicit' || mode === 'failed') {
+    const rec = recs[0];
+    const { 'log-opened': opened, ...journal } = JSON.parse(JSON.stringify({ ...rec.journal, ...script.journal }));
+    record(mode === 'explicit' ? sent : toThread(MAIN));
+    await resume({ ...rec, journal, ended: false }, () => {});
+    if (mode === 'explicit' && toThread(id).length !== 1) errors.push('sent again after restart');
+    if (mode === 'failed' && (toThread(id).length !== 2 || toThread(id).at(-1).stdin.split('Prior card').length !== 2)) errors.push('duplicated on retry');
+  }
+  const count = calls().length;
+  send(['flush'],'');
+  if (calls().length !== count) errors.push(mode+' stale retry');
+}
+same(errors,[],'all correction routes');
 """)
 
     def test_only_ordinary_cards_stay_in_the_inbox(self):
