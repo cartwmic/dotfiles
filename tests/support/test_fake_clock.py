@@ -94,12 +94,16 @@ class FakeClockTests(unittest.TestCase):
             )
             for _ in range(3)
         ]
+        self.addCleanup(lambda: [((p.kill() if p.poll() is None else None), p.wait()) for p in procs])
         prev = 1000
-        while any(p.poll() is None for p in procs):
+        end = time.monotonic() + 20
+        while any(p.poll() is None for p in procs) and time.monotonic() < end:  # safety-deadline: hang guard for concurrent shell sleepers
             cur = clock.now()
             self.assertGreaterEqual(cur, prev, "clock must never move backwards")
             prev = cur
             time.sleep(0.005)
+        if any(p.poll() is None for p in procs):
+            self.fail("concurrent shell sleepers did not finish within 20 s")
         for p in procs:
             _, err = p.communicate(timeout=20)
             self.assertEqual(p.returncode, 0, err)
