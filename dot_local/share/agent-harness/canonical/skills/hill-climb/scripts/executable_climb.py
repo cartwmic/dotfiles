@@ -757,7 +757,11 @@ def cmd_batch(args):
     clean()
     started = time.monotonic()
     jobs = min(args.jobs, len(ideas))
-    history = (folder / "log.jsonl").read_bytes()
+    log = folder / "log.jsonl"
+    history = log.read_bytes()
+    used = sum(row["kind"] == "step" for row in rows(folder))
+    if card.get("hard") and card.get("max_steps") and used + len(ideas) + 1 > card["max_steps"]:
+        raise Fail(f"Batch needs {len(ideas) + 1} steps including the combination. {MORE}")
 
     def report(message):
         append(folder, dict(kind="batch", why=message, elapsed=round(time.monotonic() - started, 3)))
@@ -770,6 +774,8 @@ def cmd_batch(args):
             state = path / folder.relative_to(root)
             (state / "log.jsonl").write_bytes(history)
             git("cherry-pick", "--no-commit", *commits, cwd=path)
+            # Present the same working changes as an ordinary, unstaged edit.
+            git("reset", "--mixed", "-q", "HEAD", cwd=path)
             command = [sys.executable, str(Path(__file__).resolve()), "try", "--name", card["name"], "--", name]
             result = subprocess.run(command, cwd=path, capture_output=True, text=True)
             if result.returncode:
@@ -798,6 +804,9 @@ def cmd_batch(args):
             return kept, f"{name}: {step['result']} {value}{extra} {step.get('why', '')}".rstrip()
 
     report(f"{jobs} at once: {', '.join(ideas)}")
+    # Reserve before starting workers so interruption cannot refund paid tries.
+    for index, name in enumerate(ideas, used + 1):
+        append(folder, dict(kind="step", step=index, idea=name, result="copy", why="batch attempt"))
     wins, failed = set(), []
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         tasks = {pool.submit(attempt, name, [commit]): name for name, commit in ideas.items()}
@@ -815,11 +824,14 @@ def cmd_batch(args):
     winners = [name for name in ideas if name in wins]
     if not winners:
         return report("No winners to combine.")
+    history = log.read_bytes()
+    combined = "Combined " + ", ".join(winners)
     try:
-        _, message = attempt("Combined " + ", ".join(winners), [ideas[i] for i in winners], True)
+        _, message = attempt(combined, [ideas[i] for i in winners], True)
         report(f"{message} in {time.monotonic() - started:.2f}s")
     except (Fail, OSError, subprocess.CalledProcessError) as error:
-        report("Combination failed. Check for conflicting edits or a failed check.")
+        append(folder, dict(kind="step", step=used + len(ideas) + 1, idea=combined, result="broke",
+                            why="Combination failed. Check for conflicting edits or a failed check."))
         raise Fail(str(error)) from error
 
 

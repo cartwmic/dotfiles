@@ -127,12 +127,33 @@ class ClimbTest(unittest.TestCase):
             git("switch", "-q", "climb/speed")
         return self.run_climb("batch", "left", "right", "flat", "--jobs", "3")
 
+    def test_batch_guard_sees_unstaged_diff(self):
+        self.start("--guard", "git diff --check")
+        for name, value in (("bad", "5 "), ("flat", "03")):
+            git("switch", "-qc", name)
+            Path("value.txt").write_text(value + "\n")
+            git("commit", "-qam", name)
+            git("switch", "-q", "climb/speed")
+        _, out = self.run_climb("batch", "bad", "flat")
+        self.assertIn("bad: undone 5 guard failed", out)
+        self.assertEqual(self.card()["best"]["score"], 3)
+
+    def test_batch_reserves_steps_and_counts_losers(self):
+        code, out = self.batch("--hard", "--max-steps", "1", check="echo 3")
+        self.assertNotEqual(code, 0)
+        self.assertIn("needs 4 steps", out)
+        self.assertNotIn("at once", out)
+        self.assertEqual(self.run_climb("budget", "--steps", "4")[0], 0)
+        self.assertIn("No winners", self.run_climb("batch", "left", "right", "flat")[1])
+        self.assertIn("Steps 3 of 4", self.run_climb("status")[1])
+        self.assertNotEqual(self.run_climb("batch", "left", "right")[0], 0)
+
     def test_batch_reports_the_real_hidden_regression_and_discards_reports(self):
         code, out = self.batch("--guard", "echo $PWD; touch report", "--paired", "--holdout",
                                "if test ! -e tests/data/private; then echo 2; elif test -e left && test -e right; then echo 0; else echo 1; fi")
         self.assertEqual(code, 0, out)
         status = self.run_climb("status", "--last", "20")[1]
-        for line in ("3 at once", "left: kept 4", "right: kept 4", "flat: undone 3",
+        for line in ("Steps 4, kept 1", "3 at once", "left: kept 4", "right: kept 4", "flat: undone 3",
                      "Combined left, right: kept 5", "1 (baseline), 0 (bar reached)"):
             self.assertIn(line, status)
         self.assertFalse(Path("report").exists())
