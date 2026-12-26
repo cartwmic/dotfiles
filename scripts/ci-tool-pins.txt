@@ -13,3 +13,12 @@ pwsh    v7.7.0 linux-amd64  PowerShell/PowerShell powershell-7.7.0-linux-x64.tar
 blood   v0.0.22 linux-amd64 anomalyco/blood blood-0.0.22-linux-x86_64.tar.gz f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b +blood
 blood   v0.0.22 linux-arm64 anomalyco/blood blood-0.0.22-linux-arm64.tar.gz  2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468 +blood
 blood   v0.0.22 darwin-arm64 anomalyco/blood blood-0.0.22-macos-arm64.tar.gz c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4 +blood
+decision-measures blood-bins-f96888fc2dd7 darwin-arm64 cartwmic/dotfiles decision-measures-6ccda5e9a084-darwin-arm64.tar.gz 9cde68d4a303c307315f0695831e81009e6fdbf1174f6a9bff0d281a00dc0879 decision-measures
+decision-measures blood-bins-f96888fc2dd7 linux-amd64 cartwmic/dotfiles decision-measures-6ccda5e9a084-linux-amd64.tar.gz 1b093800747ee823f002de70cd1a72dc197fe37c0cd8a97b7d54de1ff55275da decision-measures
+decision-measures blood-bins-f96888fc2dd7 linux-arm64 cartwmic/dotfiles decision-measures-6ccda5e9a084-linux-arm64.tar.gz 28c972afe9734c840a525eb48458fb58f7f117b7dc0bb4f109fab97b4af34efb decision-measures
+design-matrix blood-bins-f96888fc2dd7 darwin-arm64 cartwmic/dotfiles design-matrix-1673a794c5a1-darwin-arm64.tar.gz 189dfe59edb947cd9bba56740f513867231081e71f48757b7f795c86a95604c0 design-matrix
+design-matrix blood-bins-f96888fc2dd7 linux-amd64 cartwmic/dotfiles design-matrix-1673a794c5a1-linux-amd64.tar.gz ebabd74b61538c69b445157c3b197eb7fedc6b7c8921109c070608754e6890e1 design-matrix
+design-matrix blood-bins-f96888fc2dd7 linux-arm64 cartwmic/dotfiles design-matrix-1673a794c5a1-linux-arm64.tar.gz 553a51c9a5ba7b5ee279ffd65a7215c87ec6e1207684ea3c1d889cfea1c05d9e design-matrix
+lead-next blood-bins-f96888fc2dd7 darwin-arm64 cartwmic/dotfiles lead-next-122b027ff86c-darwin-arm64.tar.gz cf0a06ba1a91e3515c14b118139697783513cd04ae2fc3ae03d416cdbc175d0a lead-next
+lead-next blood-bins-f96888fc2dd7 linux-amd64 cartwmic/dotfiles lead-next-122b027ff86c-linux-amd64.tar.gz 427ac3ceb16b1eab9952954b067e775091e10ca7a9051d8ed27b42cbbeccdc5c lead-next
+lead-next blood-bins-f96888fc2dd7 linux-arm64 cartwmic/dotfiles lead-next-122b027ff86c-linux-arm64.tar.gz e5e875ad777fb65f97609584cb912e9d86e6d88241506baf486e2cebcdada59b lead-next

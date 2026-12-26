@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -31,13 +32,16 @@ _spec.loader.exec_module(BLOOD_CLI)
 def write_fixture_db(path: Path, messages, table: str = "orchestration_v2_projection_messages") -> Path:
     if path.exists():
         path.unlink()
-    con = sqlite3.connect(path)
+    with closing(sqlite3.connect(path)) as con:
+        populate_fixture(con, messages, table)
+    return path
+
+
+def populate_fixture(con, messages, table="orchestration_v2_projection_messages"):
     con.execute(f"create table {table} (thread_id text, role text, created_at text, payload_json text)")
     for thread, role, at, text in messages:
         con.execute(f"insert into {table} values (?,?,?,?)", (thread, role, at, json.dumps({"text": text})))
     con.commit()
-    con.close()
-    return path
 
 
 def _find_blood() -> str | None:
@@ -275,6 +279,95 @@ class Measures(unittest.TestCase):
         days = {x["day"]: (x["m4"], x["m5"]) for x in json.loads(r.stdout)["m4_m5_per_day"]}
         self.assertEqual(days, {"2026-12-07": (2, 2), "2026-12-08": (2, 0)})
 
+    def test_read_only_wal_matches_python_before_checkpoint(self):
+        self.write_log([])
+        args = ["--log", str(self.log), "--db", str(self.db)]
+        with closing(sqlite3.connect(self.db)) as writer:
+            self.assertEqual(writer.execute("pragma journal_mode=wal").fetchone(), ("wal",))
+            populate_fixture(writer, [(MAIN, "user", "2026-12-07T10:00:00Z", "Coordinator: pending")])
+            files = [Path(str(self.db) + suffix) for suffix in ("", "-wal", "-shm")]
+            for path in files:
+                path.chmod(0o444)
+            try:
+                reference = subprocess.run(
+                    [sys.executable, str(REPO / "scripts/decision-measures.py"), *args],
+                    capture_output=True, text=True, check=True,
+                    env={**os.environ, "XDG_STATE_HOME": str(self.dir)},
+                )
+                self.assertEqual(json.loads(reference.stdout)["m4_m5_per_day"][0]["m4"], 1)
+                actual = self.run_cmd(*args)
+                self.assertEqual(actual.returncode, 0, actual.stderr)
+                self.assertEqual(actual.stdout, reference.stdout)
+            finally:
+                for path in files:
+                    path.chmod(0o600)
+
+    def test_db_uri_matches_python_with_and_without_the_decoded_file(self):
+        self.write_log([
+            d(run="r", key="k", outcome="answered"),
+            d(run="r", key="k", outcome="reply-undelivered", thread="t", utc="2026-01-01T00:00:00Z"),
+        ])
+        path = self.write_db([], name="report%20copy.sqlite")
+        args = ["--log", str(self.log), "--db", str(path)]
+        for exists in (False, True):
+            with self.subTest(decoded_file_exists=exists):
+                if exists:
+                    self.write_db([
+                        ("mcp:t", "user", "2026-01-01T00:00:00Z", "Decision k: yes."),
+                        (MAIN, "user", "2026-01-01T00:00:00Z", "Coordinator: status"),
+                    ], name="report copy.sqlite")
+                reference = subprocess.run(
+                    [sys.executable, str(REPO / "scripts/decision-measures.py"), *args],
+                    capture_output=True, text=True, timeout=60,
+                    env={**os.environ, "XDG_STATE_HOME": str(self.dir)},
+                )
+                self.assertEqual(reference.returncode, 0 if exists else 1, reference.stderr)
+                actual = self.run_cmd(*args)
+                self.assertEqual((actual.returncode, actual.stdout), (reference.returncode, reference.stdout))
+
+    @unittest.skipUnless(Path("/proc/self/io").is_file(), "Linux read counters")
+    def test_thread_lookups_skip_unrelated_rows(self):
+        def bytes_read():
+            return int(dict(line.split(": ") for line in Path("/proc/self/io").read_text().splitlines())["rchar"])
+
+        table = "orchestration_v2_projection_messages"
+        rows = [(str(i), "assistant", "", "x" * 900) for i in range(20000)]
+        rows.append(("mcp:t", "user", "", "Decision k: yes."))
+        self.write_db(rows, table)
+        with closing(sqlite3.connect(self.db)) as con:
+            self.write_log([])
+            before = bytes_read()
+            control = self.run_cmd("--log", str(self.log), "--db", str(self.db))
+            self.assertEqual(control.returncode, 0, control.stderr)
+            self.assertGreater(bytes_read() - before, self.db.stat().st_size // 2,
+                               "The unindexed control must detect the scan")
+            con.execute(f"create index by_user on {table}(thread_id) where role = 'user'")
+
+            def read_report():
+                before = bytes_read()
+                result = self.run_cmd("--log", str(self.log), "--db", str(self.db))
+                read = bytes_read() - before
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(result.stdout), read
+
+            limit = self.db.stat().st_size // 2
+            _, read = read_report()
+            self.assertLess(read, limit, "The daily user count must use the partial index")
+
+            # Thread existence checks include assistant messages. The user-only
+            # index cannot answer this question. Verify the control catches it.
+            self.write_log([
+                d(run="r", key="k", outcome="answered"),
+                d(run="r", key="k", outcome="reply-undelivered", thread="t", utc="2026-01-01T00:00:00Z"),
+            ])
+            unindexed, read = read_report()
+            self.assertGreater(read, limit, "The all-role lookup has no applicable index")
+            con.execute(f"create index by_thread on {table}(thread_id)")
+            indexed, read = read_report()
+            self.assertEqual(indexed, unindexed)
+            self.assertEqual((indexed["m8_lost_answers"], indexed["m8_check"]), ([], []))
+            self.assertLess(read, limit, "The two-name lookup must use the full thread index")
+
     def test_a_changed_schema_says_so_and_exits_non_zero(self):
         self.write_log([])
         self.write_db([(MAIN, "user", "2026-12-08T09:00:00Z", "x")], table="some_other_table")
@@ -375,7 +468,7 @@ class Measures(unittest.TestCase):
             cfg.write_text("{}\n", encoding="utf-8")
             for label, override, want in (
                 ("personal-desktop", {"profile": "personal", "chezmoi": {"os": "linux"}}, "`decision-measures`."),
-                ("personal-container", {"profile": "personal", "chezmoi": {"os": "linux"}, "container": {"enabled": True}}, "`python3 scripts/decision-measures.py`."),
+                ("personal-container", {"profile": "personal", "chezmoi": {"os": "linux"}, "container": {"enabled": True}}, "`decision-measures`."),
                 ("work", {"profile": "axon-work-computer", "chezmoi": {"os": "darwin"}}, "`python3 scripts/decision-measures.py`."),
             ):
                 out = subprocess.run(

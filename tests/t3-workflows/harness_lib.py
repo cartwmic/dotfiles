@@ -1684,6 +1684,8 @@ function seatFile(edit) {
 WATCHDOG_SETUP = r"""
 runScenario(async () => {
 const WD = 'watchdog-hourly';
+standIn('plane-item', "echo '[]'");
+standIn('open-items', "echo '[]'");
 // Every command timer of the watchdog is the test's from here on: a stand-in that starts slowly on a loaded machine cannot be killed by a clock.
 timers.held = true;
 // A stand-in tells the test it is running by calling this server; the test waits on that call, never on the clock.

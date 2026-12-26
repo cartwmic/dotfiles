@@ -153,6 +153,7 @@ def _fill(out, files):
     placed = set(_specials()) | {source_tree.EXTERNALS}   # a text that includes the externals file reads the stand-in, never the real one
     for rel in sorted(files - placed):
         _link(rel, out / rel)
+    source_tree.offline_skills(out, source_tree.externals_file().parent)
 
 
 def source_for(*texts, keep=()):
@@ -186,7 +187,7 @@ def apply_source(*keep):
         if p.is_dir() and not p.is_symlink():
             for sub in sorted(_folder(rel) or ()):
                 expanded.append(sub)
-                if sub.endswith(".tmpl"):
+                if sub.endswith((".tmpl", "/" + source_tree.EXTERNALS)):
                     texts.append((REPO / sub).read_text(errors="replace"))
         else:
             expanded.append(str(rel))

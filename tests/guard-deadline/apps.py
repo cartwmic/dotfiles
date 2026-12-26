@@ -27,8 +27,10 @@ TEMPLATES = {"claude": "dot_claude/modify_settings.json.tmpl", "codex": "dot_cod
              "cursor": "dot_cursor/modify_hooks.json.tmpl", "antigravity": "dot_gemini/config/modify_hooks.json.tmpl"}
 EXTENSIONS = ("refuse-pattern-kill", "shartifact-vouch")
 HOOKS = ".local/share/agent-harness/hooks"
+# real-clock: exercise the app’s own deadline against a check that returns late
 SLOW = "import time\ntime.sleep(%g)\n"
 FOREVER = 60  # far past every limit a test here waits for; it ends by itself, so a program whose check was stopped does not stay behind
+# real-clock: outlast the real hook timeout but self-terminate if the app leaves an orphan
 HANGS = "exec sleep %d" % FOREVER  # a looked-up program that never answers in time
 WORDS = "Words to publish.\n"
 PAGE = {"title": "A page", "kind": "markdown", "content": "<!-- vouched-file: /vouched/page.md -->\n" + WORDS}

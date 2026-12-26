@@ -26,6 +26,7 @@ SCRIPT = Path(os.environ.get("HEAVY_GATE_SCRIPT") or Path(__file__).resolve().pa
 RANK_READER = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_workstream-rank"
 RANK_SHARE = Path(__file__).resolve().parents[2] / "dot_local/share"   # holds workstream-rank/thread_rank.py, which the reader finds at ../share from its bin folder
 # The gate as it was before the second slot (PR #69), frozen: jobs already running when the new version is installed still run it.
+# Kept unmodified under fixtures/ as sample data (not test code); the compatibility tests run it under FakeClock.
 OLD_SCRIPT = Path(__file__).resolve().parent / "fixtures/heavy-gate-v69.sh"
 
 # A fake prints a figure file without starting `cat`: the gate runs these tens of times a test, and each start is a process. rd FILE prints exactly

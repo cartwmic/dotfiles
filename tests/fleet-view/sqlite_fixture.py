@@ -37,9 +37,19 @@ def _empty_db():
         CREATE VIEW orchestration_v2_projection_runs AS
             SELECT data->>'$.run_id' run_id,
                    data->>'$.thread_id' thread_id,
+                   data->>'$.requested_at' requested_at,
+                   data->>'$.payload_json' payload_json,
                    CAST(data->>'$.ordinal' AS INTEGER) ordinal,
                    data->>'$.status' status
             FROM fixture_rows WHERE kind = 'run';
+        CREATE VIEW orchestration_v2_projection_turn_items AS
+            SELECT data->>'$.thread_id' thread_id, data->>'$.run_id' run_id, data->>'$.type' type,
+                   data->>'$.status' status, data->>'$.payload_json' payload_json
+            FROM fixture_rows WHERE kind = 'turn_item';
+        CREATE VIEW orchestration_v2_projection_subagents AS
+            SELECT data->>'$.thread_id' thread_id, data->>'$.child_thread_id' child_thread_id,
+                   data->>'$.status' status, data->>'$.updated_at' updated_at, data->>'$.payload_json' payload_json
+            FROM fixture_rows WHERE kind = 'helper';
         CREATE VIEW orchestration_v2_projection_messages AS
             SELECT data->>'$.message_id' message_id,
                    data->>'$.thread_id' thread_id,
@@ -55,6 +65,10 @@ def _empty_db():
                    data->>'$.updated_at' updated_at,
                    data->>'$.payload_json' payload_json
             FROM fixture_rows WHERE kind = 'provider_thread';
+        CREATE VIEW workflow_steps AS
+            SELECT data->>'$.run_id' run_id, data->>'$.kind' kind, data->>'$.name' name,
+                   data->>'$.status' status, data->>'$.detail' detail
+            FROM fixture_rows WHERE kind = 'workflow_step';
         CREATE VIEW workflow_runs AS
             SELECT data->>'$.run_id' run_id,
                    data->>'$.workflow' workflow,
@@ -103,7 +117,7 @@ def add_thread(con, tid, project_id, title, prov, updated_at, *, created_by="age
     )
     con.execute(
         "INSERT INTO fixture_rows VALUES ('run', ?)",
-        (json.dumps({"run_id": "run-" + tid, "thread_id": tid, "ordinal": 1, "status": run_status}),),
+        (json.dumps({"run_id": "run-" + tid, "thread_id": tid, "ordinal": 1, "requested_at": created_at or updated_at, "status": run_status}),),
     )
     if msg is not None:
         con.execute(

@@ -120,6 +120,7 @@ class Sched(Clock):
                 self.cond.notify_all()
             quiet = real_time.monotonic()
             try:
+                # safety-deadline: A stopped virtual clock must interrupt blocked clients.
                 while self.now() < wake:
                     if self.stopped:
                         raise Stopped()
@@ -150,6 +151,7 @@ class Sched(Clock):
             self.waiters.append(predicate)
             self.cond.notify_all()
             try:
+                # safety-deadline: A missing client event fails with its name.
                 while not predicate():
                     if self.stopped:
                         raise Stopped()
@@ -321,6 +323,7 @@ class FakeSsh:
         self.clock, self.script, self.program = clock, script, program
         self.started = []   # every `popen` stream, for settle()
         self.pods = []   # every pod side the streams ran, for settle()
+        # real-clock: This rewrites fixture source to use the injected clock.
         source = source.replace("time.sleep(", "_sleep(").replace("signal.pause()", "_sleep(10 ** 9)").replace("subprocess.call(", "_call(")   # a call that never answers lasts to the caller's timeout
         imports = {"ssh": "import json, os, sys, time", "kubectl": "import json, os, shutil, sys, time"}[program]
         assert imports in source, "the fake no longer imports what this expects"
@@ -339,8 +342,10 @@ class FakeSsh:
 
         def sleep(seconds):   # a fake that takes longer than the caller waits is cut off at the caller's timeout, as the process was
             if left[0] is not None and seconds > left[0]:
+                # real-clock: Advance the injected clock to the client deadline.
                 self.clock.sleep(left[0])
                 raise subprocess.TimeoutExpired(argv, timeout)
+            # real-clock: Advance the injected clock by the requested duration.
             self.clock.sleep(seconds)
             if left[0] is not None:
                 left[0] -= seconds
@@ -476,6 +481,7 @@ class RealClock:
 
     def sleep(self, seconds):
         if seconds > 0:
+            # real-clock: Separate clients must remain live for concurrent starts and external signals.
             real_time.sleep(seconds)
 
     def __getattr__(self, name):

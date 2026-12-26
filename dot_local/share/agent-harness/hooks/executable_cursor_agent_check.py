@@ -153,9 +153,10 @@ def run_check(conversation, generation, text, active):
     payload = {"hook_event_name": "Stop", "session_id": str(conversation), "turn_id": str(generation),
                "last_assistant_message": text, "stop_hook_active": active}
     stdin = json.dumps(payload)
+    env = {**os.environ, "AGENT_CHECK_HARNESS": "cursor"}
     try:
         done = subprocess.run([agent_check_bin(), "stop", "--deadline", f"{deadline:g}"], input=stdin, capture_output=True, text=True,
-                              timeout=deadline + KILL_SLACK_S)
+                              timeout=deadline + KILL_SLACK_S, env=env)
     except subprocess.TimeoutExpired:
         miss("stop", conversation, "subprocess-timeout", deadline_s=deadline)
         return {}

@@ -1,0 +1,42 @@
+namespace components
+
+pub struct Edge {
+    pub from: str,
+    pub to: str,
+}
+pub fn scc_components(nodes: [str], edges: [Edge]) -> Vec<Vec<str>> {
+    let sorted_nodes: Vec<str> = []
+    for n in nodes { sorted_nodes.push(n.clone()) }
+    sorted_nodes.sort()
+    let id_of = Map.new<str, graph.NodeId>()
+    let g = graph.DiGraph.with_capacity<u64, ()>(sorted_nodes.len(), edges.len())
+    for i in 0u64..sorted_nodes.len() {
+        let nid = try { g.add_node(i)? } catch { _ => graph.NodeId.from_u32(i.to_u32()) }
+        id_of.insert(sorted_nodes[i].clone(), nid)
+    }
+    for e in edges {
+        let .Some(u) = id_of.lookup(e.from) else { continue }
+        let .Some(v) = id_of.lookup(e.to) else { continue }
+        let _ = try {
+            let _ = g.add_edge(u, v, ())?
+            true
+        } catch { _ => false }
+    }
+    let scc = g.tarjan_scc()
+    let comps: Vec<Vec<str>> = []
+    for c in 0u64..scc.len() {
+        let members = scc.component(c)
+        if members.len() > 1u64 {
+            let names: Vec<str> = []
+            for nid in members { names.push(sorted_nodes[nid.index()].clone()) }
+            names.sort()
+            comps.push(move names)
+        }
+    }
+    comps.sort_by() { a, b =>
+        if a.len() > b.len() { std.Ordering.Less }
+        else if a.len() < b.len() { std.Ordering.Greater }
+        else { std.text.cmp(a[0u64], b[0u64]) }
+    }
+    comps
+}

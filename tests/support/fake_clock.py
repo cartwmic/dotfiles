@@ -1,22 +1,23 @@
-"""One shared controlled clock for tests whose programs call `sleep` and `date +%s`.
+"""One shared controlled clock for tests whose programs call shell `sleep` and `date +%s`.
 
-Install a `FakeClock` in a test's `setUp` to put `sleep` and `date` shims first on the child
-process's `PATH` without changing any installed product script:
+Install a `FakeClock` in a test's `setUp` to put `sleep` and `date` shims first on `PATH`
+without changing any installed product script:
 
-- Auto-advancing (default): `sleep N` (whole or fractional seconds) records `N`, advances the
-  millisecond clock immediately, runs an optional `on_sleep` hook, and returns 0. `date +%s`
-  reads the same clock. `sleep infinity` / `sleep inf` execs the real `sleep` so signal/kill
-  targets block until signalled.
-- Paused / stepped (`stepped=True` or `clock.pause()`): `sleep N` records `N`, waits for a
-  newline on the tick FIFO (`clock.step()`), then advances the clock and returns. `clock.resume()`
-  switches back to auto-advancing and unblocks any waiting sleepers; `pause()` and `reset()`
-  drain any unused ticks before pausing again.
+- Auto-advancing (default): `sleep N` records `N`, appends the millisecond delta atomically
+  (`O_APPEND`) to `deltas`, and returns immediately. Shell `date +%s` reads
+  `(start_ms + sum(deltas)) // 1000`.
+- Paused / stepped (`stepped=True` or `clock.pause()`): sleeps block on a per-generation tick
+  FIFO until `clock.step()` or `clock.resume()`. Each `pause()` creates a fresh FIFO, and
+  `resume()` unlinks and closes the old FIFO so every waiting sleeper wakes immediately with
+  no leftover ticks on a later `pause()`.
+- Lock-free clock state: appending to `deltas` needs no lock directory, so concurrent
+  processes cannot lose steps, move backwards, or leave a stale lock behind if killed with
+  `SIGKILL`.
 
 Test-owned jobs that need to stay alive until released should block on a `Hold` FIFO
 (`read _ < <fifo>`) instead of polling with `sleep`.
 """
 import os
-import select
 import shutil
 import time
 from pathlib import Path
@@ -47,8 +48,12 @@ case $sec$frac in
   *) ms=$((sec * 1000 + frac)) ;;
 esac
 printf '%s\n' "$raw" >> "$CLOCK_DIR/sleeps"
-if [ "$ms" -gt 0 ] && [ -f "$CLOCK_DIR/paused" ]; then
-  read _ < "$CLOCK_DIR/tick" || exit 1
+if [ "$ms" -gt 0 ]; then
+  tf=
+  {{ read tf < "$CLOCK_DIR/paused"; }} 2>/dev/null || tf=
+  if [ -n "$tf" ]; then
+    {{ read _ < "$CLOCK_DIR/$tf"; }} 2>/dev/null || :
+  fi
 fi
 if [ -f "$CLOCK_DIR/on_sleep" ]; then
   hook="$CLOCK_DIR/on_sleep.run.$$"
@@ -58,13 +63,7 @@ if [ -f "$CLOCK_DIR/on_sleep" ]; then
   fi
 fi
 if [ "$ms" -gt 0 ]; then
-  while ! mkdir "$CLOCK_DIR/lock" 2>/dev/null; do :; done
-  trap 'rmdir "$CLOCK_DIR/lock" 2>/dev/null' EXIT INT TERM HUP
-  read cur < "$CLOCK_DIR/clock_ms" 2>/dev/null || cur=0
-  next=$((cur + ms))
-  printf '%s\n' "$next" > "$CLOCK_DIR/clock_ms.tmp.$$" && mv "$CLOCK_DIR/clock_ms.tmp.$$" "$CLOCK_DIR/clock_ms"
-  rmdir "$CLOCK_DIR/lock" 2>/dev/null
-  trap - EXIT INT TERM HUP
+  printf '%s\n' "$ms" >> "$CLOCK_DIR/deltas"
 fi
 '''
 
@@ -72,8 +71,17 @@ _DATE_SHIM = r'''#!/bin/sh
 CLOCK_DIR={clock_dir}
 REAL_DATE={real_date}
 if [ "$#" -eq 1 ] && [ "$1" = "+%s" ]; then
-  read cur < "$CLOCK_DIR/clock_ms" 2>/dev/null || cur=0
-  echo $((cur / 1000))
+  start=0
+  {{ read start < "$CLOCK_DIR/start_ms"; }} 2>/dev/null || start=0
+  sum=0
+  if [ -f "$CLOCK_DIR/deltas" ]; then
+    {{
+      while IFS= read -r d; do
+        case $d in ''|*[!0-9]*) ;; *) sum=$((sum + d)) ;; esac
+      done < "$CLOCK_DIR/deltas"
+    }} 2>/dev/null || :
+  fi
+  echo $(((start + sum) / 1000))
 else
   exec "$REAL_DATE" "$@"
 fi
@@ -82,6 +90,20 @@ fi
 
 def _sh_quote(text):
     return "'" + str(text).replace("'", "'\"'\"'") + "'"
+
+
+def _read_offset_ms(deltas_path):
+    try:
+        data = deltas_path.read_text(encoding="ascii")
+    except OSError:
+        return 0
+    total = 0
+    for tok in data.split():
+        try:
+            total += int(tok)
+        except ValueError:
+            pass
+    return total
 
 
 class Hold:
@@ -119,16 +141,18 @@ class FakeClock:
         self.state_dir = self.root / f"{name}state"
         self.bin_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.clock_ms_file = self.state_dir / "clock_ms"
+        self.start_ms_file = self.state_dir / "start_ms"
+        self.deltas_file = self.state_dir / "deltas"
         self.sleeps_file = self.state_dir / "sleeps"
         self.paused_file = self.state_dir / "paused"
         self.on_sleep_file = self.state_dir / "on_sleep"
-        self.tick_fifo = self.state_dir / "tick"
-        self.clock_ms_file.write_text(f"{int(start) * 1000}\n")
-        os.mkfifo(self.tick_fifo)
-        self._tick_fd = os.open(self.tick_fifo, os.O_RDWR)
+        self._gen = 0
+        self._tick_fd = None
+        self._tick_path = None
+        self.start_ms_file.write_text(f"{int(start) * 1000}\n", encoding="ascii")
+        self.deltas_file.write_text("", encoding="ascii")
         if stepped:
-            self.paused_file.write_text("1\n")
+            self.pause()
 
         real_sleep = shutil.which("sleep") or "/bin/sleep"
         real_date = shutil.which("date") or "/bin/date"
@@ -141,23 +165,12 @@ class FakeClock:
         if env is not None:
             env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '')}"
 
-    def _drain_ticks(self):
-        """Discard unread newlines left in the tick FIFO by a prior `resume()`."""
-        if self._tick_fd is None:
-            return
-        while select.select([self._tick_fd], [], [], 0)[0]:
-            if not os.read(self._tick_fd, 4096):
-                break
-
     def close(self):
-        if self._tick_fd is not None:
-            try:
-                os.close(self._tick_fd)
-            finally:
-                self._tick_fd = None
+        self.resume()
 
     def now_ms(self):
-        return int(self.clock_ms_file.read_text().strip())
+        start = int(self.start_ms_file.read_text(encoding="ascii").strip())
+        return start + _read_offset_ms(self.deltas_file)
 
     def now(self):
         return self.now_ms() // 1000
@@ -172,23 +185,45 @@ class FakeClock:
         return len(self.sleeps())
 
     def pause(self):
-        self._drain_ticks()
-        self.paused_file.write_text("1\n")
+        """Block later sleeps on a fresh per-generation tick FIFO until `step()` or `resume()`."""
+        if self.paused_file.exists() and self._tick_fd is not None:
+            return
+        self._gen += 1
+        name = f"tick.{self._gen}"
+        fifo = self.state_dir / name
+        os.mkfifo(fifo)
+        self._tick_fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+        self._tick_path = fifo
+        tmp = self.state_dir / f"paused.tmp.{os.getpid()}"
+        tmp.write_text(f"{name}\n", encoding="ascii")
+        os.replace(tmp, self.paused_file)
 
     def is_paused(self):
         return self.paused_file.exists()
 
     def reset(self, start=1_000_000):
-        self.paused_file.unlink(missing_ok=True)
-        self._drain_ticks()
-        self.clock_ms_file.write_text(f"{int(start) * 1000}\n")
+        self.resume()
+        pid = os.getpid()
+        tmp_start = self.state_dir / f"start_ms.tmp.{pid}"
+        tmp_start.write_text(f"{int(start) * 1000}\n", encoding="ascii")
+        os.replace(tmp_start, self.start_ms_file)
+        tmp_deltas = self.state_dir / f"deltas.tmp.{pid}"
+        tmp_deltas.write_text("", encoding="ascii")
+        os.replace(tmp_deltas, self.deltas_file)
         self.sleeps_file.unlink(missing_ok=True)
         self.on_sleep_file.unlink(missing_ok=True)
 
-    def resume(self, unblock=32):
+    def resume(self):
+        """Switch back to auto-advancing and unblock every sleeper waiting on the current generation FIFO."""
         self.paused_file.unlink(missing_ok=True)
-        if self._tick_fd is not None and unblock > 0:
-            os.write(self._tick_fd, b"\n" * unblock)
+        if self._tick_path is not None:
+            self._tick_path.unlink(missing_ok=True)
+            self._tick_path = None
+        if self._tick_fd is not None:
+            try:
+                os.close(self._tick_fd)
+            finally:
+                self._tick_fd = None
 
     def tick(self, n=1):
         if self._tick_fd is not None and n > 0:

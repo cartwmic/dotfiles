@@ -8,7 +8,7 @@
 
 The helper gets the files of the last commit and BRIEF, and one secret, its key for the model proxy. It reaches the internet and that proxy, nothing else at home
 (kgate's class `kgate-builder`), and it cannot push. What comes back is change.patch and report.md. The model comes from `seat-models get builder`.
-The cluster's quota says how many run at once; one more waits in kgate's queue. After ten tasks with fewer than half usable, `start` refuses.
+The cluster's quota says how many run at once; one more waits in kgate's queue.
 
 Exit 0 ok, 1 refused or nothing came back, 2 a bad command line; `run`, which `start` puts under run-and-wake, ends with the helper's own exit code when that is not 0.
 Every command adds a JSON line to ~/.local/state/agent-harness/cluster-builder.jsonl (XDG_STATE_HOME moves the folder).
@@ -28,7 +28,6 @@ STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
 LOG = STATE / "agent-harness/cluster-builder.jsonl"
 RUNS = STATE / "cluster-builder"
 OFF = RUNS / "off"
-JUDGE_AFTER = 10   # tasks, before fewer than half usable stops new ones
 MACHINE = "ubuntu-server-k8s-r730xd-1"   # the homelab keeps helpers on this one: agent-4 records the cameras, and the G14 joins later
 QUEUE_S = 14400    # how long a helper waits for its turn: as long as another one may work
 # 2 cores and 8 GiB in all: kgate adds files_in_memory and /dev/shm (256 MiB) to the memory. The secret is read by kgate at the start of the job.
@@ -117,10 +116,6 @@ def out(*cmd, cwd=None):
 def start(brief):
     if OFF.exists():
         raise Refused("helpers on the cluster are switched off. `cluster-builder on` switches them on")
-    ran = have_run()
-    usable = sum(t["usable"] is True for t in ran)
-    if len(ran) >= JUDGE_AFTER and usable * 2 < len(ran):
-        raise Refused("only %d of the %d tasks that ran are marked usable, fewer than half, so no new one starts. `cluster-builder status` says what broke, and which ones nobody has judged yet" % (usable, len(ran)))
     try:
         task = Path(brief).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:

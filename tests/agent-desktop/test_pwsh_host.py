@@ -101,6 +101,7 @@ class PwshHostContractTest(unittest.TestCase):
     def test_a_call_past_its_timeout_raises_as_subprocess_run_does_and_the_next_call_gets_a_new_host(self):
         (self.d / "slow.ps1").write_text('Write-Output "started"\n[Console]::Out.Flush()\nStart-Sleep -Seconds 30\n')
         first = wt.PwshHost.get()
+        # real-clock: exercise host replacement after a real PowerShell request timeout
         with self.assertRaises(subprocess.TimeoutExpired):
             wt.Sandbox.run(types_box(self), self.d / "slow.ps1", env=self.base, cwd=self.d, timeout=0.5)
         r = wt.Sandbox.run(types_box(self), self.d / "c.ps1", "after", env=dict(self.base, FOO="1"), cwd=self.d)

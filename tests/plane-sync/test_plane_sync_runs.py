@@ -82,6 +82,7 @@ class PacerAndBudgetTest(unittest.TestCase):
         pacer, budget = plane_mod.Pacer(40, clock), plane_mod.Budget(10 ** 6, clock)
         stamps = []
         for _ in range(100):
+            # real-clock: these requests advance an in-memory clock only
             pacer.wait(budget)
             stamps.append(clock.t)
         self.assertEqual(stamps[9], 0.0, "a burst of 10 goes straight out")
@@ -95,6 +96,7 @@ class PacerAndBudgetTest(unittest.TestCase):
         pacer, budget = plane_mod.Pacer(40, clock), plane_mod.Budget(5, clock)
         with self.assertRaises(plane_mod.BudgetStop):
             for _ in range(40):
+                # real-clock: the simulated budget must stop this burst without any real delay
                 pacer.wait(budget)
         self.assertLess(clock.t, 5)
 
@@ -359,14 +361,17 @@ class LockAndSignalTest(Base):
     def test_sigterm_writes_one_timeout_line_and_stops_the_upstream_child(self):
         marker = self.e.dir / "started"
         shim = self.e.dir / "slow-gh"
+        # real-clock: send the signal while the git helper is still running
         shim.write_text("#!/bin/sh\ntouch %s\nexec sleep 60\n" % marker)
         shim.chmod(0o755)
         proc = subprocess.Popen([sys.executable, "-I", str(SCRIPT), "all", "--sources", "github"], env=self.e.env(PLANE_SYNC_GH_BIN=str(shim)),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         deadline = time.time() + 20
+        # safety-deadline: signal only after the sync has published its marker
         while not marker.exists() and time.time() < deadline:
             time.sleep(0.05)
-        self.assertTrue(marker.exists())
+        if not marker.exists():
+            self.fail("sync never started git")
         proc.send_signal(signal.SIGTERM)
         out, err = proc.communicate(timeout=20)
         self.assertEqual(proc.returncode, 1)

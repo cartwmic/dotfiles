@@ -184,6 +184,7 @@ class Rpc:
 
     def until(self, predicate):
         deadline = time.monotonic() + TIMEOUT
+        # safety-deadline: fail if the server never observes the expected request
         while time.monotonic() < deadline:
             try:
                 record = self.records.get(timeout=min(1, max(0.01, deadline - time.monotonic())))
@@ -236,6 +237,7 @@ def tui_proof(command, env, cwd, trace):
     output = bytearray()
     def wait(marker, start=0, predicate=None):
         deadline = time.monotonic() + TIMEOUT
+        # safety-deadline: abort if the terminal never displays the expected marker
         while time.monotonic() < deadline:
             ready = predicate() if predicate else marker in ANSI.sub("", output[start:].decode(errors="replace"))
             if ready:
@@ -265,7 +267,9 @@ def tui_proof(command, env, cwd, trace):
             # Keep draining the PTY: waiting without reading can block Pi's
             # final terminal writes and manufacture a shutdown hang.
             deadline = time.monotonic() + 10
+            # safety-deadline: stop draining the terminal if the child hangs
             while process.poll() is None and time.monotonic() < deadline:
+                # real-clock: drain PTY writes until child exit so a full pipe cannot block shutdown
                 if select.select([master], [], [], 0.1)[0]:
                     try:
                         output.extend(os.read(master, 65536))
@@ -405,12 +409,14 @@ def main():
                     return False
             pids = {row["pid"] for row in starts}
             deadline = time.monotonic() + 10
+            # safety-deadline: report any server processes still alive after shutdown
             while any(alive(pid) for pid in pids) and time.monotonic() < deadline:
                 time.sleep(0.05)
             remaining = {pid for pid in pids if alive(pid)}
             for pid in remaining:
                 os.kill(pid, signal.SIGTERM)  # Only this proof's own backends.
-            require(not remaining, f"Native MCP backend processes survived shutdown: {remaining}")
+            if remaining:
+                raise AssertionError(f"Native MCP backend processes survived shutdown: {remaining}")
             require(sum(row.get("name") == "echo" for row in calls) == 2, "Stored probe re-called MCP unexpectedly")
             require(not handler.errors, str(handler.errors))
             print("PASS: personal/work codemode-only settings; native CLI and /mcp; codemode discovery, parallel calls, filtering, nested events, stored-result coherence; script-only read/write/edit and shell failure; TUI manager.")

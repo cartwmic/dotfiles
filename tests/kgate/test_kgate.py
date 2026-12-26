@@ -61,6 +61,12 @@ echo v24.0.0
 """
 
 
+def live_client(test, **kwargs):
+    child = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, **kwargs)
+    test.addCleanup(child.communicate, timeout=10)
+    return child
+
+
 def render_script(profile):
     return _render_script(profile, TEMPLATE.read_text())
 
@@ -994,6 +1000,7 @@ case "${OP_SERVICE_ACCOUNT_TOKEN-}" in
 *) echo wrong >> "$FAKE/op-token-checks" ;;
 esac
 [ -n "$FAKE_OP_HANG" ] && exec sleep infinity
+# real-clock: the first op call stays open so the other reads of the same reference overlap it; the test then counts one op call.
 [ -n "$FAKE_OP_SLEEP" ] && sleep "$FAKE_OP_SLEEP"
 [ -n "$FAKE_OP_FAIL" ] && { echo "[ERROR] item not found" >&2; exit 1; }
 printf 'value-of-%s' "$(basename "$2")"
@@ -2379,7 +2386,7 @@ class Black(unittest.TestCase):
 
     def dead_entry(self, job_id, run_id, **kw):
         """An entry whose client was killed -9: the pid is gone."""
-        corpse = subprocess.Popen(["sleep", "300"])
+        corpse = live_client(self)
         self.add_entry(job_id, run_id, corpse.pid, **kw)
         corpse.kill()
         corpse.wait()
@@ -2431,8 +2438,7 @@ class Black(unittest.TestCase):
     @pruned
     def test_cancel_does_not_signal_the_process_group(self):
         a = self.fake_client("kgate-1700000001-111", "20261107T000000Z-aaaaaa")
-        bystander = subprocess.Popen(["sleep", "300"], preexec_fn=lambda: os.setpgid(0, a.pid))  # same group as a
-        self.addCleanup(lambda: (bystander.kill(), bystander.wait()))
+        bystander = live_client(self, preexec_fn=lambda: os.setpgid(0, a.pid))  # same group as a
         self.assertEqual(os.getpgid(bystander.pid), os.getpgid(a.pid))
         done = self.kgate("cancel", "kgate-1700000001-111")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -2481,8 +2487,7 @@ class Black(unittest.TestCase):
 
     @pruned
     def test_a_recycled_pid_is_not_signalled(self):
-        stranger = subprocess.Popen(["sleep", "300"])                 # alive, but not the process the entry was written for
-        self.addCleanup(lambda: (stranger.kill(), stranger.wait()))
+        stranger = live_client(self)                 # alive, but not the process the entry was written for
         self.add_entry("kgate-1700000004-444", "20261107T000000Z-dddddd", stranger.pid, tamper_start=True)
         done = self.kgate("cancel", "kgate-1700000004-444")
         self.assertEqual(done.returncode, 0, done.stdout)
@@ -3615,6 +3620,7 @@ class PodSh(unittest.TestCase):
 
     @pruned
     def test_the_commands_own_wall_time_is_the_two_clock_readings_around_it(self):
+        # real-clock: the two readings are wall-clock times around a real command; only a command that takes time shows they bracket it.
         done, _ = self.run_sh(argv=("sleep", "1"))
         t0, t1 = (float(x) for x in self.markers(done.stdout)["clock"].split())
         self.assertGreaterEqual(t1 - t0, 1.0)
@@ -5108,6 +5114,7 @@ class KubectlBlack(unittest.TestCase):
     def test_cpu_and_run_time_come_back_in_the_record(self):
         (self.fake / "cg").mkdir()
         (self.fake / "cg" / "cpu.stat").write_text("usage_usec 3141592\nuser_usec 3000000\nsystem_usec 141592\n")
+        # real-clock: run_s is the wall time of the command alone; only a command that takes time tells it apart from the pod wait.
         done = self.run_kgate("--", "sleep", "1", env={"KGATE_CGROUP": str(self.fake / "cg")})
         self.assertEqual(done.returncode, 0, done.stdout)
         rec = self.records()[-1]
@@ -5251,7 +5258,7 @@ class KubectlBlack(unittest.TestCase):
     @pruned
     def test_cancel_of_a_dead_kubectl_cluster_client_deletes_only_its_pod(self):
         job_id = "kgate-1700000009-999"
-        corpse = subprocess.Popen(["sleep", "300"])
+        corpse = live_client(self)
         start, command = K.proc_identity(corpse.pid)
         (self.state / "kgate" / "active").mkdir(parents=True)
         (self.state / "kgate" / "active" / (job_id + ".json")).write_text(json.dumps({
@@ -5872,7 +5879,7 @@ class KubectlBlack(unittest.TestCase):
 
     @pruned
     def test_cancel_of_a_dead_client_deletes_the_pod_it_was_on_not_the_first_one(self):
-        corpse = subprocess.Popen(["sleep", "300"])
+        corpse = live_client(self)
         job_id = "kgate-1700000003-333"
         start, command = K.proc_identity(corpse.pid)
         active = self.state / "kgate" / "active"
@@ -6448,8 +6455,7 @@ class QueueHomelab(OnThreads, unittest.TestCase):
 
     @pruned
     def test_an_older_live_ticket_that_asks_no_more_holds_the_job_back_until_it_goes(self):
-        holder = subprocess.Popen(["sleep", "60"])
-        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        holder = live_client(self)
         path = self.ticket("kgate-1-1", holder.pid)
         proc = self.start("--", "true")
         self.read_until(proc, "queued: behind kgate-1-1")
@@ -6461,8 +6467,7 @@ class QueueHomelab(OnThreads, unittest.TestCase):
 
     @pruned
     def test_a_lower_priority_ticket_does_not_hold_back_the_main_run_and_a_dead_one_holds_nobody(self):
-        holder = subprocess.Popen(["sleep", "60"])
-        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        holder = live_client(self)
         self.ticket("kgate-1-1", holder.pid)
         main = self.kgate("--", "true", env={"KGATE_PRIORITY_CLASS": "kgate-main"})
         self.assertEqual(main.returncode, 0, main.stdout)
@@ -6482,8 +6487,7 @@ class QueueHomelab(OnThreads, unittest.TestCase):
     def test_a_ticket_past_its_clients_wait_is_cleared_even_when_the_client_looks_alive(self):
         # another pid namespace (the pid cannot be checked) or a stopped client: its ticket must not hold later jobs until their --wait ends
         queue = self.state / "kgate" / "queue"
-        holder = subprocess.Popen(["sleep", "60"])
-        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        holder = live_client(self)
         foreign = self.ticket("kgate-1-1", 4194000)
         foreign.write_text(json.dumps({**json.loads(foreign.read_text()), "pidns": "pid:[4026539999]", "deadline": self.clock.time() - 1000}))
         stopped = self.ticket("kgate-2-2", holder.pid)
@@ -6564,8 +6568,7 @@ class QueueHomelab(OnThreads, unittest.TestCase):
 
     @pruned
     def test_a_wait_on_a_neighbour_that_lasts_is_reported_after_the_quiet_time(self):
-        holder = subprocess.Popen(["sleep", "60"])
-        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        holder = live_client(self)
         self.ticket("kgate-1-1", holder.pid)
         self.quiet = 1.5
         done = self.kgate("--wait", "4", "--", "true")
@@ -6755,8 +6758,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
     @pruned
     def test_a_small_job_does_not_wait_behind_a_job_the_quota_has_not_refused(self):
         # no refusal, no mark: a large job ahead that has not been refused yet is not a reason to wait (the older rule: only a job that asks no more holds one back)
-        holder = subprocess.Popen(["sleep", "60"])
-        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        holder = live_client(self)
         queue = self.state / "kgate" / "queue"
         queue.mkdir(parents=True)
         ident = K.proc_identity(holder.pid)
@@ -6770,8 +6772,7 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
     def test_a_job_ahead_refused_by_the_quota_after_the_first_look_is_still_waited_behind(self):
         # The job looks at the queue (nothing ahead), then asks for the flock. In between, a job ordered before it is refused by the quota and marks its ticket. The look
         # under the flock must see that ticket: the cluster shows no waiting pod (cluster_full is None), so without the second look the job would create its pod ahead of it.
-        holder = subprocess.Popen(["sleep", "60"])
-        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        holder = live_client(self)
         ident = K.proc_identity(holder.pid)
         race = self.tmp / "kgate-1-1.json"   # not in the queue yet: the stub moves it in when the client first asks for the flock
         race.write_text(json.dumps({"id": "kgate-1-1", "pid": holder.pid, "start": ident[0], "pidns": K.pid_namespace(), "t": 1.0, "quota": True,
@@ -7181,7 +7182,7 @@ class InterruptDeletesThePod:
     def test_a_cancel_whose_delete_fails_keeps_the_entry(self):
         stale = self.active()
         stale.mkdir(parents=True, exist_ok=True)
-        corpse = subprocess.Popen(["sleep", "300"])
+        corpse = live_client(self)
         start, command = K.proc_identity(corpse.pid)
         job_id = "kgate-1700000003-333"
         entry = {"id": job_id, "job": None, "pid": corpse.pid, "pidns": K.pid_namespace(), "start": start, "proc_cmd": command, "cwd": str(self.repo), "argv": ["kgate", "--", "sleep"],

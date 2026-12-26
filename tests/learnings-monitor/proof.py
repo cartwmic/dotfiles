@@ -156,6 +156,7 @@ class ScriptedBackends:
                         call_index = len(owner.recall_calls) - 1
                         owner.condition.notify_all()
                     if delay:
+                        # real-clock: hold the recall response past the primary turn to check that it can finish independently
                         threading.Event().wait(delay)
                     status = 503 if fail else 200
                     response = {"error": "scripted Hindsight failure"} if fail else {"results": []}
@@ -435,6 +436,7 @@ class ScriptedBackends:
         deadline = time.monotonic() + timeout
         with self.condition:
             values = getattr(self, collection)
+            # safety-deadline: fail if the backend never receives the expected calls
             while len(values) < count:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -496,6 +498,7 @@ class ForkedProcess:
 
     def wait(self, timeout: float | None = None) -> int:
         deadline = None if timeout is None else time.monotonic() + timeout
+        # safety-deadline: bound the wait for the actual process exit
         while True:
             result = self.poll()
             if result is not None:
@@ -879,6 +882,7 @@ def all_records(root: Path) -> list[tuple[Path, dict[str, Any], str]]:
 
 def wait_records(root: Path, count: int = 1, timeout: float = 15.0) -> list[tuple[Path, dict[str, Any], str]]:
     deadline = time.monotonic() + timeout
+    # safety-deadline: fail if the observer never publishes the records
     while time.monotonic() < deadline:
         records = all_records(root)
         if len(records) >= count:
@@ -898,6 +902,7 @@ def event_count(log: Path, kind: str, *, event_type: str | None = None, message:
 
 def wait_record(root: Path, predicate: Callable[[dict[str, Any], str], bool], timeout: float = 15.0) -> tuple[Path, dict[str, Any], str]:
     deadline = time.monotonic() + timeout
+    # safety-deadline: fail if no record matches the expected outcome
     while time.monotonic() < deadline:
         for item in all_records(root):
             if predicate(item[1], item[2]):
@@ -1093,6 +1098,7 @@ def wait_batch_processed(backend: ScriptedBackends, root: Path, sid: str, batch_
             owner,
         ) from error
     deadline = time.monotonic() + timeout
+    # safety-deadline: fail if the observer never finishes this batch
     while time.monotonic() < deadline:
         state = operational_state(root, sid)
         with backend.condition:
@@ -1144,6 +1150,7 @@ def parse_usage(session: Path) -> tuple[int, float, int, list[str]]:
 
 def wait_condition(predicate: Callable[[], bool], description: str, timeout: float = 15.0, owner: str = "T2") -> None:
     deadline = time.monotonic() + timeout
+    # safety-deadline: stop the proof if the requested condition never arrives
     while time.monotonic() < deadline:
         if predicate():
             return

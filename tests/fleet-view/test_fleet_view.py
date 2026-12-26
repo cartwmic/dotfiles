@@ -1,4 +1,4 @@
-"""fleet-view (dot_local/bin/executable_fleet-view): the owner's check-in on one phone screen, and the counts of --gate-measures.
+"""fleet-view (dot_local/bin/executable_fleet-view): the owner's check-in, and the counts of --gate-measures.
 
 The journeys run the real script against a private SQLite database, state folder and clock, with stand-ins for `gh` and, except in one test,
 for open-items. The rules of the text are tested on records in memory.
@@ -7,7 +7,6 @@ Run directly: python3 tests/fleet-view/test_fleet_view.py
 """
 import json
 import os
-import random
 import re
 import runpy
 import stat
@@ -107,8 +106,8 @@ def lost_question(run_id, **asked):
 
 def data(**over):
     """What gather() returns, with nothing in it."""
-    db = {"threads": [], "closed_leads": [], "active_runs": [], "decisions_ended": [], "approved_intents": frozenset(), "last_messages": {}, **over.pop("db", {})}
-    return {"db": db, "entries": [], "merged": [], "opened": [], "refused": [], "alerts": [], "notes": [], "paused_since": {}, "request_line": lambda sha: "",
+    db = {"threads": [], "closed_leads": [], "active_runs": [], "decisions_ended": [], "last_messages": {}, **over.pop("db", {})}
+    return {"db": db, "entries": [], "merged": [], "opened": [], "refused": [], "alerts": [], "notes": [], "paused_since": {},
             "errors": {}, **over}
 
 
@@ -116,121 +115,17 @@ def view_of(**over):
     return fleet_view.gather_view(data(**over), THEN)
 
 
-def screen(view):
-    """(lines of screen one, groups, how many lines each part shows)."""
-    pick = fleet_view.fit(view)
-    lines, _, groups = fleet_view.render(view, pick)
-    return lines, groups, pick
-
-
-def count_of(groups, key):
-    return next(g["count"] for g in groups if g["key"] == key)
-
-
 class Text(unittest.TestCase):
     """The rules of the text, on records in memory."""
-
-    def test_a_phone_breaks_a_line_at_spaces_and_a_long_word_at_the_edge(self):
-        for line, count in (("", 1), ("x" * 40, 1), ("x" * 41, 2), ("word " * 8, 1), ("word " * 8 + "x", 2), ("x" * 39 + " " + "y" * 81, 4), ("one  ", 1)):
-            with self.subTest(line=line):
-                self.assertEqual(fleet_view.phone_lines([line]), count)
 
     def test_every_line_break_survives_markdown(self):
         self.assertEqual(fleet_view.markdown(["**A: 1**", "- one", "", "**B: 0**"]), "**A: 1**  \n- one\n\n**B: 0**\n")
 
-    def test_a_merged_change_is_new_nothing_new_or_without_a_plain_line(self):
-        cases = {
-            "New for you: The pump stops when the tank is empty.": "new",
-            "Words first.\n\nnew for you:  The pump stops.  \nMore words": "new",
-            "New for you: nothing new": "nothing",
-            "New for you: Nothing new.": "nothing",
-            "": "no line",
-            "New for you:": "no line",
-            "New for you: See `pump.py` in src/pump.": "not plain",
-            "New for you: You can now stop the pump.": "not plain",  # merged is not installed
-            "New for you: " + "The pump stops " * 9: "not plain",  # over 120 characters
-        }
-        for body, sort in cases.items():
-            with self.subTest(body=body):
-                found = fleet_view.sort_merged([merged_pr(1, body=body)])
-                self.assertEqual({key: value for key, value in ((k, len(v) if isinstance(v, list) else v) for k, v in found.items()) if value},
-                                 {"new": {"new": 1}, "nothing": {"nothing": 1}, "no line": {"unplain": 1, "no_line": 1}, "not plain": {"unplain": 1}}[sort])
-
-    def test_a_test_merge_of_the_merge_step_is_no_finished_change(self):
-        view = view_of(merged=[merged_pr(1, title="Land #7 as tested"), merged_pr(2)])
-        self.assertEqual((view["finished"], view["no_line"], count_of(view["groups"], "tests"), count_of(view["groups"], "finished")), (1, 1, 1, 1))
-
-    def test_only_an_approved_request_is_next_and_it_starts_with_being_built(self):
-        lines = {SHA_A: "1. The garden is watered at seven.", SHA_B: "The pump stops `now`.", SHA_C: "Nobody approved this."}
-        opened = [open_pr(1, intent=SHA_A), open_pr(2, title="feat(pump): stop", intent=SHA_B), open_pr(3, intent=SHA_C), open_pr(4)]
-        found = fleet_view.sort_opened(opened, {SHA_A, SHA_B}, lines.get, THEN)
-        self.assertEqual([line["text"] for line in found["next"]], ["Being built: The garden is watered at seven."])
-        self.assertEqual(len(found["next_unplain"]), 1)
-        self.assertEqual(len(found["building"]), 2)
-
-    def test_a_request_approved_again_or_built_in_two_parts_is_one_line(self):
-        opened = [open_pr(1, intent=SHA_A), open_pr(2, intent=SHA_A), open_pr(3, intent=SHA_B)]
-        (line,) = fleet_view.sort_opened(opened, {SHA_A, SHA_B}, lambda sha: "The garden is watered at seven.", THEN)["next"]
-        self.assertEqual((line["n"], [re.findall(r"garden #(\d)", i) for i in line["items"]]), (1, [["1", "2", "3"]]))
-
-    def test_next_puts_what_is_ready_first_and_then_what_moved_last(self):
-        lines = {SHA_A: "The old one is a draft.", SHA_B: "The fresh one is a draft.", SHA_C: "This one is ready."}
-        opened = [open_pr(1, intent=SHA_A, hours=9), open_pr(2, intent=SHA_B, hours=1), open_pr(3, intent=SHA_C, hours=20, draft=False)]
-        found = fleet_view.sort_opened(opened, set(lines), lines.get, THEN)["next"]
-        self.assertEqual([line["text"] for line in found], ["Being built: " + lines[sha] for sha in (SHA_C, SHA_B, SHA_A)])
-
-    def test_a_ready_change_is_stuck_after_24_hours_and_a_draft_never(self):
-        for draft, hours, stuck in ((False, 24, 0), (False, 25, 1), (True, 99, 0)):
-            with self.subTest(draft=draft, hours=hours):
-                view = view_of(opened=[open_pr(1, title="Stop the pump at night", draft=draft, hours=hours)])
-                self.assertEqual([line["text"] for line in view["parts"]["stuck"]],
-                                 ["“Stop the pump at night” is ready but has not moved for 25 hours."] * stuck)
-        self.assertEqual(len(view_of(opened=[open_pr(1, title="fix(pump): stop", draft=False, hours=25)])["unplain"]["stuck"]), 1)
-
-    def test_a_lead_is_stuck_after_4_silent_hours_unless_it_wrote_why(self):
-        cases = {
-            "silent 5 h": (lead("t", hours=5), "Stopped.", "silent"),
-            "silent 4 h": (lead("t", hours=4), "Stopped.", "working"),
-            "a reason": (lead("t", hours=9), "Stopped.\nIdle: waits for the new pump", "held"),
-            "the word inside a sentence is no reason": (lead("t", hours=9), "I am Idle: yes", "silent"),
-            "a helper still works": (lead("t", hours=9, pendingBackgroundTasks=[{"kind": "agent"}]), "Stopped.", "working"),
-            "silent 50 h": (lead("t", hours=50), "Stopped.", "silent"),
-            "a reason, 50 h ago": (lead("t", hours=50), "Idle: waits for spring", "held"),
-        }
-        for name, (thread, message, place) in cases.items():
-            with self.subTest(name=name):
-                found = fleet_view.sort_threads({"threads": [thread], "last_messages": {"t": message}}, THEN)
-                self.assertEqual([key for key, value in found.items() if value], [place])
-
-    def test_work_that_stopped_over_a_day_ago_stays_stuck_and_is_counted(self):
-        cases = {(5,): ["One task stopped 5 hours ago and did not say why."], (24,): ["One task stopped 24 hours ago and did not say why."],
-                 (300,): ["One task stopped 12 days ago and did not say why."],
-                 (5, 9): ["2 tasks stopped and did not say why, the first 9 hours ago."],
-                 (50, 300): ["2 tasks stopped and did not say why, all over a day ago."],
-                 (5, 300, 9, 50): ["4 tasks stopped and did not say why, 2 of them over a day ago."]}
-        for hours, lines in cases.items():
-            with self.subTest(hours=hours):
-                view = view_of(db={"threads": [lead("t%d" % h, hours=h) for h in hours]})
-                self.assertEqual([line["text"] for line in view["parts"]["stuck"]], lines)
-                self.assertEqual(sum(line["n"] for line in view["parts"]["stuck"]), len(hours))
-        self.assertEqual(view["parts"]["stuck"][0]["items"],
-                         ["Lead t5, quiet for 5 hours", "Lead t9, quiet for 9 hours", "Lead t50, quiet for 2 days", "Lead t300, quiet for 12 days"])
-
-    def test_a_gate_or_job_is_stuck_past_its_limit_and_counted_as_waiting_before(self):
-        paused = [{"runId": "r-p", "workflow": "change", "title": "change pump", "status": "paused", "startedAt": hours_ago(20)}]
-        cases = {
-            "an agent for 4 h": ([gate_entry("r", "ask", "Q?", mover="agent", asked=hours_ago(4))], [], {}, "waiting"),
-            "an agent for 5 h": ([gate_entry("r", "ask", "Q?", mover="agent", asked=hours_ago(5))], [], {}, "One agent has not answered for 5 hours."),
-            "an agent, no time": ([gate_entry("r", "ask", "Q?", mover="agent", asked=None)], [], {}, "One agent has not answered."),
-            "a job for 20 h": ([], paused, {}, "One paused job still waits after 20 hours."),
-            "a job first seen 12 h ago": ([], paused, keyed(item("paused-run", "r-p:x", "r-p", hours_ago(12))), "waiting"),
-        }
-        for name, (entries, runs, since, expected) in cases.items():
-            with self.subTest(name=name):
-                view = view_of(entries=entries, db={"active_runs": runs}, paused_since=since)
-                self.assertEqual([line["text"] for line in view["parts"]["stuck"]] or ["waiting"], [expected])
-                self.assertEqual(count_of(view["groups"], "waiting"), expected == "waiting")
-                self.assertEqual(view["needs"], [])
+    def test_quiet_threads_are_not_evidence_of_stuck_work(self):
+        messages = {"a": "Paused.", "b": "Paused.", "install": "Alarm set for six.", "builder": "Finished."}
+        view = view_of(db={"threads": [lead(t, hours=25) for t in messages], "last_messages": messages})
+        self.assertEqual(view["groups"]["Working"], [])
+        self.assertEqual(len(view["groups"]["Idle or interrupted"]), 4)
 
     def test_a_question_nobody_is_named_for_or_that_could_not_reach_you_needs_you(self):
         lost = lost_question("r-lost", decision="Buy a new hose? The old one leaks.", recommendation="Yes: it is cheap.", choices=["yes", "no"])
@@ -238,7 +133,8 @@ class Text(unittest.TestCase):
         view = view_of(entries=[gate_entry("r-g", "ask", "Which hose?", mover="unknown")], db={"decisions_ended": ended})
         self.assertEqual([(need["runId"], need["text"], need["rec"]) for need in view["needs"]],
                          [("r-lost", "Buy a new hose?", "Yes: it is cheap."), ("r-g", "Which hose?", "")])
-        self.assertEqual((view["parts"]["stuck"], count_of(view["groups"], "chat"), count_of(view["groups"], "answered")), ([], 1, 1))
+        self.assertEqual(len(view["groups"]["Questions sent in chat"]), 1)
+        self.assertEqual(len(view["groups"]["Decisions closed"]), 1)
 
     def test_the_answer_to_a_question_that_could_not_reach_you_goes_to_the_thread_that_asked(self):
         for thread, words in (("mcp:asker", "Send the answer with t3_thread_send to mcp:asker."), (None, "to the Coordinator, who finds out who asked.")):
@@ -255,7 +151,7 @@ class Text(unittest.TestCase):
         for name, entry in (("its gate", gate_entry("r-p", "ask", "Go on?")), ("a card about it", card_entry("r-c", "k: Go on?", "r-p:x"))):
             with self.subTest(name=name):
                 view = view_of(entries=[entry], db={"active_runs": paused}, paused_since=keyed(item("paused-run", "r-p:x", "r-p", hours_ago(20))))
-                self.assertEqual((len(view["needs"]), view["parts"]["stuck"]), (1, []))
+                self.assertEqual((len(view["needs"]), view["groups"]["Questions for agents and paused jobs"]), (1, []))
 
     def test_what_needs_you_shows_its_own_words_or_only_its_kind(self):
         def shown(entry):
@@ -307,82 +203,6 @@ class Text(unittest.TestCase):
                 self.assertEqual((need["kind"], need["text"]), ("request", ""))
                 self.assertTrue(fleet_view.need_lines(dict(need, n=1), THEN))
 
-    def test_the_hidden_ones_are_one_line_per_kind_and_keep_their_numbers(self):
-        plain = card_entry("r-1", "k: Start the pump?", recommendation="Yes: it is dry.")
-        entries = [gate_entry("r-9", "plan", "x"), request_entry("r-2", ["`code`"]), request_entry("r-3", ["`code`"]),
-                   card_entry("r-4", "k: `code`?", recommendation="Yes: it is dry."), card_entry("r-5", "k: `code`?"), plain]
-        lines, _, _ = screen(view_of(entries=entries))
-        self.assertEqual(lines[:6], ["**Needs you: 6**", "1. Start the pump?", "→ Yes: it is dry.", "2–4. 3 questions, 1 with a recommendation",
-                                     "5–6. 2 requests, no recommendation yet", ""])
-
-    def test_any_check_in_fits_the_screen_and_its_numbers_add_up(self):
-        dice = random.Random(517)
-
-        def words(limit):
-            text = ""
-            while len(text) < limit:
-                text += dice.choice(("pump", "garden", "watering", "a", "extraordinarily", "of", "tank")) + " "
-            return text.strip().capitalize() + "."
-
-        def some(make, most):
-            return [make(n) for n in range(dice.randrange(most))]
-
-        for turn in range(300):
-            most = dice.choice((2, 5, 40))
-            texts = {("%x" % n) * 64: words(dice.randrange(1, 125)) for n in range(1, 16)}
-            entries = some(lambda n: card_entry("c%d" % n, "k: " + words(dice.randrange(1, 130)), recommendation=dice.choice((None, words(dice.randrange(1, 130))))), most)
-            entries += some(lambda n: request_entry("q%d" % n, [words(dice.randrange(1, 130))], dice.choice((None, "Yes: it is cheap."))), most)
-            entries += some(lambda n: gate_entry("g%d" % n, "plan", words(50), mover=dice.choice(("owner", None, "agent", "unknown")),
-                                                 asked=dice.choice((None, hours_ago(1), hours_ago(90)))), most)
-            merged = some(lambda n: merged_pr(n, title=dice.choice(("Land #3", "fix: x")), body=dice.choice(
-                ("", "New for you: nothing new", "New for you: " + words(dice.randrange(1, 130))))), most)
-            opened = some(lambda n: open_pr(n, title=dice.choice(("fix: x", words(dice.randrange(1, 130)))), intent=dice.choice((None, *texts)),
-                                            draft=dice.random() < 0.5, hours=dice.randrange(60)), most)
-            threads = some(lambda n: lead("t%d" % n, hours=dice.randrange(90)), most)
-            lost = some(lambda n: lost_question("l%d" % n, decision=words(dice.randrange(1, 130))), most)
-            errors = {key: "why" for key in fleet_view.UNREAD if dice.random() < 0.3}
-            view = view_of(entries=entries, merged=merged, opened=opened, errors=errors, request_line=texts.get,
-                           db={"threads": threads, "decisions_ended": lost, "approved_intents": set(list(texts)[:10])})
-            pick = fleet_view.fit(view)
-            lines, needs, groups = fleet_view.render(view, pick)
-            with self.subTest(turn=turn):
-                self.assertLessEqual(fleet_view.phone_lines(lines), 30, "\n".join(lines))
-                self.assertEqual([need["n"] for need in needs], list(range(1, len(needs) + 1)))
-                hidden = sum(int(b or a) - int(a) + 1 for a, b in re.findall(r"^(\d+)(?:–(\d+))?\. \d+ (?:question|request|alert)s?,", "\n".join(lines), re.M))
-                self.assertEqual(pick["needs"] + hidden, len(needs))
-                shown = {key: sum(line["n"] for line in view["parts"][key][: pick[key]]) for key, *_ in fleet_view.PARTS}
-                left_out = int(re.search(r"^Not shown: (?:at least )?(\d+)", lines[-1])[1])
-                self.assertEqual(left_out, sum(g["count"] for g in groups))
-                # every record is in one place: a need, a line that is shown, or the one number (an approved request joins its pull requests)
-                joined = sum(max(0, len(re.findall(r"\]\(", i)) - 1) for line in view["parts"]["next"] for i in line["items"])
-                joined += sum(len(re.findall(r"\]\(", i)) - 1 for i in view["unplain"]["next"])
-                self.assertEqual(len(needs) + sum(shown.values()) + left_out + joined, len(entries) + len(merged) + len(opened) + len(threads) + len(lost))
-
-    def test_a_count_whose_source_failed_is_never_a_plain_number(self):
-        cases = {"open_items": ("Needs you: not known", "Stuck: at least 0"), "gate_table": ("Needs you: not known", "Stuck: at least 0"),
-                 "merged": ("New for you, merged in 24 h: not known",), "opened": ("Stuck: at least 0", "Next: not known"),
-                 "threads": ("Needs you: at least 0", "Stuck: at least 0", "Next: not known"), "some_threads": ("Stuck: at least 0",)}
-        for key in fleet_view.UNREAD:
-            with self.subTest(source=key):
-                text = "\n".join(screen(view_of(errors={key: "why"}))[0])
-                self.assertIn("Could not be read: %s." % fleet_view.UNREAD[key][0], text)
-                self.assertIn("Not shown: at least 0.", text)
-                for heading in cases.get(key, ()):
-                    self.assertIn("**%s**" % heading, text)
-                self.assertEqual(text.count("not known") + text.count("at least"), len(cases.get(key, ())) + 1)
-
-    def test_a_name_means_one_item_one_group_or_nothing(self):
-        view = view_of(entries=[card_entry("r-1", "k: Go?"), card_entry("r-2", "k: Stop?")], merged=[merged_pr(n) for n in range(5)],
-                       notes=["A note."])
-        _, needs, groups = fleet_view.render(view, fleet_view.fit(view))
-        shot = {"needs": needs, "groups": groups}
-        for words, expected in (("2", ("item", ["r-2"])), ("1-2", ("item", ["r-1", "r-2"])), ("1–2", ("item", ["r-1", "r-2"])), ("5", ("finished", [])),
-                                ("notes", ("notes", [])), ("Notes from the coordinator.", ("notes", [])), ("stuck", ("stuck", [])), ("nothing new", ("nothing-new", [])),
-                                ("9", None), ("2-1", None), ("changes", None), ("nonsense", None), ("", None)):
-            with self.subTest(words=words):
-                found = fleet_view.resolve(shot, words)
-                self.assertEqual(found and (found[0], [need["runId"] for need in found[1]]), expected)
-
     def test_an_answer_command_survives_a_quote_in_a_name(self):
         need = {"runId": "it's", "name": "a b", "reply_to": None}
         self.assertIn("--run 'it'\\''s' --wait 'a b' --id ans-it's-<n>", fleet_view.answer_lines(need, {"utc": NOW})[-1])
@@ -413,9 +233,9 @@ class Text(unittest.TestCase):
         card = card_entry("r-c", "k: Card?")
         for mover, places in (("owner", ["needs"]), (None, ["needs"]), ("agent", ["waiting", "needs"]), ("unknown", ["needs"])):
             with self.subTest(mover=mover):
-                rows = fleet_view.summary_entries([gate_entry("r-g", "ask", "Q?", mover=mover), card], {"r-c": "r-g:ask"}, [], {}, THEN)
+                rows = fleet_view.summary_entries([gate_entry("r-g", "ask", "Q?", mover=mover), card], {"r-c": "r-g:ask"}, [], {})
                 self.assertEqual([row["section"] for row in rows], places)
-        rows = fleet_view.summary_entries([gate_entry("r-g", "ask", "Q?"), card], {"r-c": "r-gone:ask"}, [], {}, THEN)
+        rows = fleet_view.summary_entries([gate_entry("r-g", "ask", "Q?"), card], {"r-c": "r-gone:ask"}, [], {})
         self.assertEqual(len(rows), 2)
 
 
@@ -476,12 +296,6 @@ class FleetCase(unittest.TestCase):
     def add_run(self, rid, workflow, name, *, status="waiting", started_at="2026-12-08T18:00:00Z", **fields):
         add_workflow(self.con, rid, workflow, workflow + " " + name, status, started_at, **fields)
 
-    def approve(self, sha, first_line):
-        self.add_run("d-" + sha[:4], "decision", "request", status="completed", ended_at="2026-12-01T10:00:00Z",
-                     result={"key": "land-intent-%s" % sha, "outcome": "answered", "choice": "approve"})
-        (self.dir / "intents").mkdir(exist_ok=True)
-        (self.dir / "intents" / (sha + ".json")).write_text(json.dumps({"lines": [first_line]}), encoding="utf-8")
-
     def write_items(self, rows=None, raw=None):
         """open-items.json: the v1 document holding `rows` (items by key), or `raw` (bytes) exactly as given."""
         if raw is None:
@@ -500,7 +314,6 @@ class CheckIn(FleetCase):
         self.gh["merged"]["stdout"] = json.dumps(
             [merged_pr(1, body="New for you: The gate closes by itself after ten minutes."), merged_pr(2, body="New for you: nothing new")] + [merged_pr(n) for n in (3, 4, 5)])
         self.gh["opened"]["stdout"] = json.dumps([open_pr(6, intent=SHA_A, draft=False), open_pr(7), open_pr(8, title="Clean the pond filter", draft=False, hours=50)])
-        self.approve(SHA_A, "1. The garden is watered before the sun is up.")
         self.add_thread("mcp:lead-a", "Garden lead", "Planting.", run_status="running")
         self.add_thread("mcp:lead-b", "Shed lead", "Stopped.", updated_at="2026-12-08T14:00:00Z")
         self.add_thread("mcp:lead-c", "Pond lead", "Idle: waits for fish", updated_at="2026-12-08T14:00:00Z")
@@ -508,52 +321,13 @@ class CheckIn(FleetCase):
         self.add_run("r-job", "change", "hose", status="running")
         self.state_md.write_text("# Coordinator State\n\n## Unsent FYIs\n- The plumber came.\n- The bill is paid.\n", encoding="utf-8")
 
-    SCREEN = """\
-**Needs you: 7**
-1. Start the pump tonight?
-→ Yes: the tank is full.
-2. Paint the shed green?
-→ No: wait for spring.
-3–7. 5 requests, no recommendation yet
-
-**New for you, merged in 24 h: 4**
-- The gate closes by itself after ten minutes.
-- 3 finished changes do not say plainly what is new for you.
-
-**Stuck: 3**
-- One task stopped 6 hours ago and did not say why.
-- One agent has not answered for 10 hours.
-- “Clean the pond filter” is ready but has not moved for 2 days.
-
-**Next: 1**
-- Being built: The garden is watered before the sun is up.
-
-Not shown: 11, 3 with no plain description. Say “more”.
-"""
-
-    def test_the_whole_answer_is_read_without_scrolling(self):
+    def test_one_report_has_the_decisions_work_waits_and_notes(self):
         self.busy_day()
-        done = self.run_view()
-        self.assertEqual((done.returncode, done.stderr), (0, ""))
-        self.assertEqual(done.stdout.replace("  \n", "\n"), self.SCREEN)
-        self.assertLessEqual(fleet_view.phone_lines(done.stdout.splitlines()), 30)
-        (row,) = self.rows()
-        self.assertEqual({key: row[key] for key in ("action", "outcome", "thread", "needs", "needs_no_recommendation", "new", "stuck", "next", "finished",
-                                                    "finished_no_line", "left_out", "left_out_no_plain", "leads_outside_hq", "errors")},
-                         {"action": "check-in", "outcome": "ok", "thread": "thread-main", "needs": 7, "needs_no_recommendation": 5, "new": 4, "stuck": 3, "next": 1,
-                          "finished": 5, "finished_no_line": 3, "left_out": 11, "left_out_no_plain": 3, "leads_outside_hq": 0, "errors": {}})
-        self.assertEqual(row["lines"], fleet_view.phone_lines(done.stdout.splitlines()))
+        text = self.view()
+        for words in ("Waits for the owner: 7", "Garden lead", "Planting.", "Done.", "waits for fish", "Which hose?", "The plumber came.", "Clean the pond filter"):
+            self.assertIn(words, text)
+        self.assertNotIn("Not shown:", text)
         self.assertNotIn("plumber", self.log.read_text())
-
-    def test_more_says_what_the_one_number_is_made_of_and_the_parts_add_up(self):
-        self.busy_day()
-        self.view()
-        text = self.view("--more")
-        parts = [int(n) for n in re.findall(r"^- (\d+) ", text, re.M)]
-        self.assertEqual((sum(parts), len(parts)), (11, 8), text)
-        self.assertIn("**Waiting for you, the other 5**\n3. The beds are watered at seven.\n", text)
-        self.assertIn("- 3 finished changes with no plain description yet\n", text)
-        self.assertEqual({key: self.rows()[-1][key] for key in ("action", "name", "check_in")}, {"action": "more", "name": None, "check_in": self.rows()[0]["id"]})
 
     def test_an_item_in_full_says_what_each_answer_and_link_means(self):
         card = {"kind": "card", "runId": "r-1", "question": "Where does the pump go?", "askedAt": hours_ago(2), "links": [{"label": "The pump plan", "url": "https://example.org/plan"}],
@@ -570,26 +344,12 @@ Not shown: 11, 3 with no plain description. Say “more”.
         self.assertEqual(lines[1:9], ["1. Water the beds.", "", "Repository: someone/garden", "Needs your yes for: spend, work-machine", "", "→ No recommendation yet.",
                                       "Also: Plan:", "- Delete the old hose."])
 
-    def test_naming_a_line_or_a_number_shows_all_of_it(self):
-        self.busy_day()
-        self.view()
-        self.assertEqual(self.view("--more", "closed"), "**1 thread closed**\n- [Fence lead](t3-thread://v2/env-test/mcp:lead-done)\n")
-        self.assertIn("- [Pond lead](t3-thread://v2/env-test/mcp:lead-c): waits for fish\n", self.view("--more", "waiting", "on", "purpose"))
-        self.assertEqual(self.view("--more", "stuck").count("\n- "), 3)
-        self.assertEqual(self.view("--more", "3"), "**3. Request, 2 hours old**\n1. The beds are watered at seven.\n\nNot included:\n- No new pipes.\n\n"
-                                                   "Examples:\n- The beds are wet at seven.\n\n→ No recommendation yet.\n\nAnswers:\n- yes\n- no (needs a reason)\n")
-        self.assertEqual(self.view("--more", "1-2").count("Answers:"), 2)
-        bad = self.run_view("--more", "nonsense")
-        self.assertEqual((bad.returncode, bad.stdout), (2, ""))
-        self.assertIn("  closed           1 thread closed\n", bad.stderr)
-        self.assertEqual([row.get("name") for row in self.rows()[1:]], ["closed", "held", "stuck", "item", "item", None])
-
     def test_a_number_means_the_list_that_was_shown_also_after_a_new_question(self):
         self.busy_day()
         self.view()
         new = card_entry("r-new", "new: Call the plumber?", recommendation="Yes: it leaks.", asked="2026-12-01T09:00:00Z")
         self.oi["json"]["stdout"] = json.dumps([new] + json.loads(self.oi["json"]["stdout"]))
-        self.assertIn("1. Call the plumber?", self.view(T3CODE_THREAD_ID="thread-other"))
+        self.assertIn("Call the plumber?", self.view(T3CODE_THREAD_ID="thread-other"))
         text = self.view("--item", "1")
         self.assertIn("**1. Question, 11 hours old**\nStart the pump tonight? It is dry.\n\n→ Yes: the tank is full.\n", text)
         self.assertIn("From the check-in of 20:00.", text)
@@ -599,20 +359,8 @@ Not shown: 11, 3 with no plain description. Say “more”.
         for n in ("0", "8"):
             self.assertEqual(self.run_view("--item", n).returncode, 2)
 
-    def test_a_change_that_does_not_say_what_is_new_is_counted(self):
-        self.gh["merged"]["stdout"] = json.dumps([merged_pr(1), merged_pr(2, body="New for you: nothing new")])
-        self.assertIn("Not shown: 2, 1 with no plain description.", self.view())
-        self.assertEqual((self.rows()[0]["finished"], self.rows()[0]["finished_no_line"]), (2, 1))
-
-    def test_finished_changes_without_a_plain_sentence_are_never_shown_as_nothing_new(self):
-        for merged, number, line in ([merged_pr(1)], 1, "One finished change does not say"), ([merged_pr(n) for n in range(54)], 54, "54 finished changes do not say"):
-            self.gh["merged"]["stdout"] = json.dumps(merged)
-            self.assertIn("**New for you, merged in 24 h: %d**\n- %s plainly what is new for you.\n\n" % (number, line), self.view())
-            self.assertEqual(self.view("--more", "new").count("\n- "), number)
-
     def test_a_quiet_day_says_so(self):
-        self.assertEqual(self.view(), "**Needs you: 0**\n\n**New for you, merged in 24 h: 0**\n\n**Stuck: 0**\n\n**Next: 0**\n\nNot shown: 0.\n")
-        self.assertEqual(self.view("--more"), "That was all.\n")
+        self.assertIn("# Open changes\nNothing.", self.view())
         self.assertEqual(self.run_view("--item", "1").returncode, 2)
 
     def test_github_that_does_not_answer_is_said_and_never_counted_as_nothing(self):
@@ -623,22 +371,18 @@ Not shown: 11, 3 with no plain description. Say “more”.
             with self.subTest(name=name):
                 self.gh = {**good, "merged": spec}
                 text = self.view()
-                self.assertIn("**New for you, merged in 24 h: not known**", text)
-                self.assertIn("Could not be read: finished changes.\nNot shown: at least ", text)
-                row = self.rows()[-1]
-                self.assertEqual((row["outcome"], row["new"], row["finished"], row["finished_no_line"], list(row["errors"])), ("partial", None, None, None, ["merged"]))
-                self.assertEqual(self.view("--more", "new"), "**New for you, merged in 24 h: not known**\nNothing.\nCould not be read: finished changes.\n")
-                self.assertTrue(self.view("--more").endswith("\nCould not be read: finished changes.\n"))
+                self.assertIn("Could not be read: finished changes.", text)
+                self.assertIsNone(self.rows()[-1]["merged"])
         self.gh = {**good, "opened": {"exit": 1, "stderr": "no"}}
         text = self.view()
-        self.assertIn("**Next: not known**", text)
+        self.assertIn("# Open changes\nNot known.", text)
         self.assertIn("Could not be read: changes being built.", text)
 
-    def test_github_is_asked_for_every_change_of_the_last_day(self):
+    def test_missing_start_collects_three_days(self):
         self.view()
         self.assertEqual(sorted(self.calls("gh")), [
-            "search prs --owner @me --limit 1000 --merged --merged-at >=2026-12-07T20:00:00Z --json number,title,repository,body,closedAt",
-            "search prs --owner @me --limit 1000 --state open --archived=false --json number,title,repository,body,isDraft,updatedAt"])
+            "search prs --owner @me --limit 1000 --merged --merged-at >=2026-12-05T20:00:00Z --json number,title,repository,body,closedAt",
+            "search prs --owner @me --limit 1000 --state open --archived=false --json number,title,repository,body,isDraft"])
 
     def test_every_source_that_fails_is_said_and_the_others_still_show(self):
         self.busy_day()
@@ -648,34 +392,27 @@ Not shown: 11, 3 with no plain description. Say “more”.
         self.write_items(raw=b"\xff")
         self.state_md.unlink()
         text = self.view()
-        self.assertIn("1. Start the pump tonight?", text)
+        self.assertIn("Start the pump tonight?", text)
         self.assertIn("Could not be read: which threads are the standing agents', refused merges, alerts, notes from the Coordinator, how long jobs were paused.",
                       text)
-        self.assertLessEqual(fleet_view.phone_lines(text.splitlines()), 30)
         self.assertEqual(sorted(self.rows()[-1]["errors"]), ["actions", "notes", "paused_since", "standing", "workflows"])
         self.oi["json"] = {"exit": 1, "stderr": "boom"}
         text = self.view(FLEET_VIEW_T3_DB=str(self.dir / "gone.sqlite"))
-        for words in ("**Needs you: not known**", "**Stuck: at least 1**", "**Next: not known**", "questions and requests, threads and jobs"):
-            self.assertIn(words, text)
+        self.assertIn("Waits for the owner: not known", text)
+        self.assertIn("questions and requests, threads and jobs", text)
         self.assertIsNone(self.rows()[-1]["needs"])
 
     def test_a_missing_gate_table_is_said_and_its_gates_need_you(self):
         self.oi["json"] = {"exit": 2, "stdout": json.dumps([gate_entry("r-g", "ask", "Which hose?", mover="unknown")]), "stderr": "open-items: Gate table missing: /x\n"}
         text = self.view()
-        self.assertTrue(text.startswith("**Needs you: not known**\n1. 1 question, no recommendation yet\n"), text)
-        self.assertIn("**Stuck: at least 0**", text)
+        self.assertIn("Waits for the owner: not known", text)
+        self.assertIn("Which hose?", text)
         self.assertIn("Could not be read: who must answer each question.", text)
         self.assertEqual(self.rows()[0]["errors"], {"gate_table": "missing: /x"})
 
     def test_a_state_file_without_the_heading_for_notes_is_said(self):
         self.state_md.write_text("# Coordinator State\n\n- The plumber came.\n", encoding="utf-8")
         self.assertIn("Could not be read: notes from the Coordinator.", self.view())
-
-    def test_the_notes_are_those_of_the_check_in_that_was_shown(self):
-        self.busy_day()
-        self.view()
-        self.state_md.write_text(self.state_md.read_text() + "- A late note.\n", encoding="utf-8")
-        self.assertEqual(self.view("--more", "notes"), "**2 notes from the Coordinator**\n- The plumber came.\n- The bill is paid.\n")
 
     def test_a_check_in_that_cannot_be_saved_is_not_shown(self):
         self.busy_day()
@@ -685,8 +422,8 @@ Not shown: 11, 3 with no plain description. Say “more”.
         self.assertIn("nothing was printed", done.stderr)
         self.assertEqual(self.rows()[-1]["outcome"], "failed")
 
-    def test_the_saved_check_in_is_for_the_owner_only_and_more_needs_one(self):
-        for args in (("--more",), ("--item", "1")):
+    def test_the_saved_check_in_is_for_the_owner_only_and_item_needs_one(self):
+        for args in (("--item", "1"),):
             done = self.run_view(*args)
             self.assertEqual((done.returncode, done.stdout), (1, ""))
             self.assertIn("run fleet-view first", done.stderr)
@@ -700,11 +437,13 @@ Not shown: 11, 3 with no plain description. Say “more”.
         (self.state / "steward-threads.json").write_text(json.dumps({"a": "mcp:steward"}), encoding="utf-8")
         for tid in (COORDINATOR, "mcp:steward", "mcp:lead"):
             self.add_thread(tid, tid, "Words.", project="dot", updated_at="2026-12-08T10:00:00Z")
-        self.view()
-        self.assertEqual((self.rows()[0]["stuck"], self.rows()[0]["leads_outside_hq"]), (1, 1))
+        text = self.view()
+        self.assertIn("mcp:lead", text)
+        self.assertNotIn("mcp:steward", text)
+        self.assertNotIn(COORDINATOR, text)
 
     def test_bad_arguments_exit_2_and_read_nothing(self):
-        for args, error in ((("--nope",), "unrecognized arguments"), (("--more", "--gate-measures"), "argument --gate-measures: not allowed with argument --more")):
+        for args, error in ((("--nope",), "unrecognized arguments"), (("--allowances", "--gate-measures"), "argument --gate-measures: not allowed with argument --allowances")):
             with self.subTest(args=args):
                 done = self.run_view(*args)
                 self.assertEqual((done.returncode, done.stdout), (2, ""))
@@ -729,7 +468,7 @@ Not shown: 11, 3 with no plain description. Say “more”.
         (self.bin / "t3").chmod(0o755)
         text = self.view(FLEET_VIEW_OPEN_ITEMS=str(REAL_OPEN_ITEMS), DECISION_T3_BIN=str(self.bin / "t3"), DECISION_CLI_LOG=str(self.dir / "decision-cli.jsonl"),
                          XDG_STATE_HOME=str(self.dir / "xdg"), INPROC_CHILDREN="0")
-        self.assertIn("1. Start the pump tonight?\n→ Yes: the tank is full.\n", text)
+        self.assertIn("Start the pump tonight?\n\n→ Yes: the tank is full.\n", text)
 
 
 class CatchUp(FleetCase):
@@ -748,7 +487,282 @@ class CatchUp(FleetCase):
         return str(self.dir / "home")
 
     def material(self):
-        return self.view("--catch-up", HOME=self.home())
+        return self.view(HOME=self.home())
+
+    def test_status_material_includes_work_changes_finishes_and_waits(self):
+        self.say("19:59", "so whats currently in flight?", "owner")
+        self.add_run("active", "review", "opaque", status="waiting", detail="agent proof", asked={"repo": "someone/garden", "pr": 1})
+        self.add_run("batch", "land", "opaque", status="running", detail="tests", asked={"repo": "someone/garden", "prs": [2, 3]})
+        self.add_run("parked", "change", "sprinkler", status="paused", detail="no water")
+        self.add_thread("mcp:done", "Survey", "The pond leaked.\n\nReport sent.\nSettling this thread.", settled_at=hours_ago(1))
+        self.oi["json"]["stdout"] = json.dumps([gate_entry("agent", "ask", "Which hose?", mover="agent", asked=hours_ago(8))])
+        self.add_thread("mcp:garden", "Garden", "Digging.\nPlanting next.", run_status="running")
+        self.add_thread("mcp:pond", "Pond", "Correction: two leaks.\nIdle: waiting for rain")
+        self.add_thread("mcp:shed", "Shed", "Walls finished.\nPaused.")
+        self.state_md.write_text("## Unsent FYIs\n- New hose.\n## Held threads (today)\n- `mcp:shed` until spring\n## Other\nPrivate notes.")
+        self.gh["opened"]["stdout"] = json.dumps([dict(open_pr(1), body="New for you: Repair roof"), open_pr(2, "Paint fence", draft=False)])
+        self.gh["merged"]["stdout"] = json.dumps([merged_pr(3, "Replace gate")])
+        text = self.material()
+        for words in ("The pond leaked.", "sprinkler paused no water", "Which hose?", "review someone/garden #1 waiting agent proof",
+                      "land someone/garden #2 #3 running tests", "Garden", "Planting next.", "waiting for rain", "Shed", "until spring", "Repair roof", "Paint fence", "Replace gate", "New hose."):
+            self.assertIn(words, text)
+        self.assertNotIn("Private notes.", text)
+        self.assertIn("Digging. Planting next.", text)
+        self.assertIn("Correction: two leaks. Idle: waiting for rain", text)
+        self.assertIn("Walls finished. Paused.", text)
+
+    def test_broken_runs_show_their_state_even_with_an_older_wait_reason(self):
+        self.say("19:59", "status?", "owner")
+        self.add_thread("a", "Roof", "Tiles missing.\nIdle: until morning", run_status="failed")
+        self.add_thread("b", "Fence", "One coat finished.\nStill painting.", run_status="interrupted")
+        text = self.view(HOME=self.home())
+        self.assertIn("failed Tiles missing. Idle: until morning", text)
+        self.assertIn("interrupted One coat finished. Still painting.", text)
+
+    def test_crashes_survive_a_parent_still_working_and_a_lead_closing(self):
+        self.add_thread("lead", "Garden", "Still digging.", run_status="running")
+        self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+            "thread_id": "lead", "status": "failed", "updated_at": hours_ago(2), "payload_json": json.dumps({"title": "Drain helper"})}),))
+        self.add_thread("child", "Hose helper", "Checking tap.", parent="lead", run_status="failed")
+        self.add_thread("closed", "Pond", "Surveying.", run_status="interrupted", settled_at=hours_ago(1))
+        self.add_run("broken", "review", "Roof", status="failed", ended_at=hours_ago(1), detail="out of space")
+        text = self.material()
+        self.assertIn("Hose helper", text)
+        self.assertIn("failed Checking tap.", text)
+        self.assertIn("interrupted", text)
+        self.assertIn("review Roof failed out of space", text)
+        self.assertIn("Garden / Drain helper: failed", text)
+
+    def test_a_completed_job_can_report_an_incomplete_review(self):
+        self.add_run("review", "review", "opaque", status="completed", started_at=hours_ago(12), ended_at=hours_ago(11),
+                     asked={"repo": "someone/garden", "pr": 18}, result={"outcome": "incomplete", "summary": "A reviewer timed out."})
+        self.add_run("check", "change", "Gate", status="completed", ended_at=hours_ago(1),
+                     result={"outcome": "failed", "summary": "No water."})
+        text = self.view("--since", hours_ago(13))
+        self.assertIn("review someone/garden #18 incomplete A reviewer timed out.", text)
+        self.assertIn("change Gate failed No water.", text)
+
+    def test_an_open_change_keeps_its_failed_review_past_the_chat_window(self):
+        for number in (1, 2, 3):
+            self.add_run(str(number), "review", "old", status="completed", started_at=hours_ago(39), ended_at=hours_ago(38),
+                         asked={"repo": "someone/garden", "pr": number}, result={"outcome": "incomplete"})
+        self.add_run("retry", "review", "retry", status="completed", started_at=hours_ago(18), ended_at=hours_ago(17),
+                     asked={"repo": "someone/garden", "pr": 2}, result={"outcome": "reviewed"})
+        self.gh["opened"]["stdout"] = json.dumps([open_pr(1), open_pr(2)])
+        text = self.view("--since", hours_ago(2), HOME=self.home())
+        self.assertIn("garden #1 incomplete", text)
+        self.assertNotIn("garden #2 incomplete", text)
+        self.assertNotIn("garden #3 incomplete", text)
+
+    def test_cancelled_or_refused_retries_do_not_clear_a_timeout(self):
+        for number, retries in enumerate((("cancelled", "cancelled"), ("refused",), ("running",), ("waiting",)), 1):
+            change = {"repo": "someone/garden", "pr": number}
+            self.add_run("first-%d" % number, "review", "old", status="completed", started_at=hours_ago(5),
+                         ended_at=hours_ago(4), asked=change, result={"outcome": "incomplete"})
+            for n, retry in enumerate(retries):
+                self.add_run("retry-%d-%d" % (number, n), "review", "new", started_at=hours_ago(3-n),
+                             status="completed" if retry == "refused" else retry, asked=change,
+                             ended_at=None if retry in ("running", "waiting") else hours_ago(2-n),
+                             detail="agent review-one" if retry == "waiting" else None, result={"outcome": retry})
+        text = self.material()
+        for number in (1, 2):
+            with self.subTest(number=number):
+                self.assertIn("garden #%d incomplete" % number, text)
+        self.assertNotIn("garden #3 incomplete", text)
+        self.assertIn("garden #3 running", text)
+        self.assertNotIn("garden #4 incomplete", text)
+        self.assertIn("garden #4 waiting agent review-one", text)
+
+    def test_failed_agent_steps_explain_an_incomplete_review(self):
+        self.add_run("review", "review", "opaque", status="completed", ended_at=hours_ago(1),
+                     asked={"repo": "someone/garden", "pr": 18}, result={"outcome": "incomplete", "summary": "Not finished. " * 25})
+        for name, detail in (("one", "not done after 20m"), ("two", "interrupted")):
+            self.con.execute("INSERT INTO fixture_rows VALUES ('workflow_step', ?)", (json.dumps({
+                "run_id": "review", "kind": "agent", "status": "failed", "name": name, "detail": detail}),))
+        for text in (self.material(), self.view("--since", hours_ago(8))):
+            self.assertIn("one: not done after 20m", text)
+            self.assertIn("two: interrupted", text)
+
+    def test_only_unresolved_reviews_and_failed_checks_remain(self):
+        for number in (1, 2, 3):
+            self.add_run(str(number), "review", "old", status="completed", started_at=hours_ago(5), ended_at=hours_ago(4),
+                         asked={"repo": "someone/garden", "pr": number}, result={"outcome": "incomplete"})
+        self.add_run("retry", "review", "new", status="completed", started_at=hours_ago(3), ended_at=hours_ago(2),
+                     asked={"repo": "someone/garden", "pr": 1}, result={"outcome": "reviewed"})
+        self.add_run("different", "review", "other", status="running", asked={"repo": "someone/else", "pr": 3})
+        self.add_run("failure", "steward-obligations", "old", status="completed", started_at=hours_ago(5),
+                     ended_at=hours_ago(4), result={"outcome": "failed"})
+        self.add_run("cleared", "steward-obligations", "new", status="completed", started_at=hours_ago(3),
+                     ended_at=hours_ago(2), result={"outcome": "healthy"})
+        self.gh["merged"]["stdout"] = json.dumps([merged_pr(2)])
+        text = self.material()
+        self.assertNotIn("garden #1 incomplete", text)
+        self.assertNotIn("garden #2 incomplete", text)
+        self.assertIn("garden #3 incomplete", text)
+        self.assertNotIn("steward-obligations old failed", text)
+
+    def test_no_start_compacts_results_and_reuses_only_a_supplied_start(self):
+        self.say("07:00", "Earlier chat.", "owner")
+        self.say("19:59", "status?", "owner")
+        self.add_thread("survey", "Survey", "Two leaks. " + "Details. " * 100, settled_at=hours_ago(36))
+        text = self.material()
+        self.assertIn("Two leaks.", text)
+        self.assertNotIn("Details. " * 50, text)
+        self.assertNotIn("Earlier chat.", text)
+        self.assertIn("Details. " * 50, self.view("--since", hours_ago(40)))
+        self.view("--since", hours_ago(14))
+        text = self.material()
+        self.assertIn("Earlier chat.", text)
+        self.assertNotIn("Two leaks.", text)
+
+    def test_a_focused_catch_up_does_not_reset_overnight_results(self):
+        self.say("03:44", "catch me up", "owner")
+        self.say("03:45", "Finished the fence.")
+        self.say("05:00", "The survey arrived.")
+        self.say("07:26", "catch me up whats running now?", "owner")
+        self.say("07:27", "Planting the garden.")
+        self.say("16:44", "catch me up", "owner")
+        self.add_thread("survey", "Survey", "Two leaks.", settled_at=hours_ago(15))
+        self.add_run("broken", "review", "Roof", status="failed", started_at=hours_ago(16), ended_at=hours_ago(15))
+        self.gh["merged"]["stdout"] = json.dumps([merged_pr(1, "Paint fence", hours=15), merged_pr(2, "Late work", hours=1)])
+        for args in ((), ("--since", "2026-12-08T03:44:00Z")):
+            with self.subTest(args=args):
+                text = self.view(*args, HOME=self.home(), FLEET_VIEW_NOW="2026-12-08T16:45:00Z")
+                for words in ("Two leaks.", "review Roof failed", "Paint fence"):
+                    self.assertIn(words, text)
+                self.assertNotIn("Late work", text)
+                if args:
+                    self.assertIn("The survey arrived.", text)
+                else:
+                    self.assertIn("No start time supplied", text)
+
+    def test_missing_start_never_shortens_the_saved_window(self):
+        self.say("19:59", "status?", "owner")
+        self.add_thread("survey", "Survey", "Two leaks.", settled_at=hours_ago(90))
+        self.assertIn("Two leaks.", self.view("--since", hours_ago(96)))
+        self.assertIn("Two leaks.", self.material())
+        self.assertNotIn("Two leaks.", self.view("--since", hours_ago(1)))
+        for value in ("wrong", hours_ago(-2)):
+            self.assertNotEqual(self.run_view("--since", value).returncode, 0)
+
+    def test_second_full_answer_moves_results_but_keeps_chat_and_unresolved_failures(self):
+        self.say("15:00", "Is the well safe?", "owner")
+        self.say("18:00", "status?", "owner")
+        self.say("18:01", "The fence is painted.")
+        self.gh["merged"]["stdout"] = json.dumps([merged_pr(1, "Paint fence", hours=4), merged_pr(2, "Fix roof", hours=1)])
+        self.add_thread("a", "Old survey", "Old result.", settled_at=hours_ago(3))
+        self.add_thread("b", "New survey", "New result.", settled_at=hours_ago(1), run_status="cancelled")
+        self.add_run("broken", "review", "Gate", status="failed", ended_at=hours_ago(3), started_at=hours_ago(5))
+        first = self.view("--since", hours_ago(6), HOME=self.home())
+        for words in ("Paint fence", "Old result."):
+            self.assertIn(words, first)
+        for args in (("--since", hours_ago(2)), ()):
+            text = self.view(*args, HOME=self.home())
+            for words in ("Is the well safe?", "Fix roof", "review Gate failed"):
+                self.assertIn(words, text)
+            self.assertNotIn("Paint fence", text)
+            self.assertNotIn("Old result.", text)
+            self.assertIn("New result.", text.split("# Closed threads")[1].split("\n#")[0])
+
+    def test_deliberately_stopped_helper_is_not_a_failure_even_with_a_child_thread(self):
+        self.add_thread("lead", "Garden", "Planting.")
+        for title, result, request, run in (
+            ("Extra reader", "Reading.", "completed", "run-Extra reader"),
+            ("User stop", "Reading.\n\nStopped by user", "completed", "run-User stop"),
+            ("Paused reader", "Run interrupted before provider start", "completed", "run-Paused reader"),
+            ("Child only", None, "completed", "run-Child only"),
+            ("Lost reader", "Reading.", None, None),
+            ("Old stop", "Reading.", "completed", "previous-run"),
+            ("Rejected stop", "Reading.", "failed", "run-Rejected stop"),
+        ):
+            self.add_thread(title, title, "Reading.", parent="lead", run_status="interrupted", created_at=hours_ago(3))
+            if result:
+                self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+                    "thread_id": "lead", "child_thread_id": title, "status": "interrupted", "updated_at": hours_ago(2),
+                    "payload_json": json.dumps({"title": title, "result": result})}),))
+            if request:
+                reason = "Stopped by user" if title == "User stop" else "Stopped by an agent: duplicate"
+                self.con.execute("INSERT INTO fixture_rows VALUES ('turn_item', ?)", (json.dumps({
+                    "thread_id": title, "run_id": run, "type": "run_interrupt_request", "status": request,
+                    "payload_json": json.dumps({"message": reason})}),))
+        text = self.material()
+        for title in ("Lost reader", "Old stop", "Rejected stop"):
+            self.assertIn(title + ": interrupted", text)
+        for title in ("Extra reader", "Paused reader", "Child only", "User stop"):
+            self.assertNotIn(title, text)
+
+    def test_queued_followup_does_not_take_the_previous_tasks_stop(self):
+        self.add_thread("lead", "Garden", "Planting.")
+        for ordinal, task in ((6, "first"), (7, "next")):
+            self.con.execute("INSERT INTO fixture_rows VALUES ('run', ?)", (json.dumps({
+                "thread_id": "child", "run_id": task, "ordinal": ordinal, "requested_at": hours_ago(9-ordinal),
+                "payload_json": json.dumps({"delegatedTaskId": task})}),))
+            self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+                "thread_id": "lead", "child_thread_id": "child", "status": "interrupted", "updated_at": hours_ago(1),
+                "payload_json": json.dumps({"id": task, "title": task, "result": "Reading."})}),))
+        self.con.execute("INSERT INTO fixture_rows VALUES ('turn_item', ?)", (json.dumps({
+            "thread_id": "child", "run_id": "first", "type": "run_interrupt_request", "status": "completed"}),))
+        text = self.material()
+        self.assertNotIn("first: interrupted", text)
+        self.assertIn("next: interrupted", text)
+
+    def test_remote_helper_stopped_with_its_parent_has_no_separate_line(self):
+        self.add_thread("lead", "Garden", "Paused.")
+        self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+            "thread_id": "lead", "status": "interrupted", "updated_at": hours_ago(2),
+            "payload_json": json.dumps({"title": "Remote reader", "result": "Stopped with its parent."})}),))
+        text = self.material()
+        self.assertIn("Paused.", text)
+        self.assertNotIn("Remote reader", text)
+
+    def test_crashed_parent_stays_visible_when_the_helper_stopped_with_it(self):
+        self.add_thread("lead", "Garden", "Connection lost.", run_status="failed")
+        self.add_thread("child", "Remote reader", "Stopped with its parent: connection lost.", parent="lead", run_status="interrupted")
+        text = self.material()
+        self.assertIn("failed Connection lost.", text)
+        self.assertNotIn("Remote reader", text)
+
+    def test_silent_interruptions_are_omitted_but_failures_remain(self):
+        self.add_thread("lead", "Garden", "Planting.")
+        self.add_thread("quiet", "Silent child", parent="lead", run_status="interrupted")
+        for title, status, result in (("Silent helper", "interrupted", None), ("Empty helper", "interrupted", " "),
+                                      ("Broken helper", "failed", None)):
+            self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+                "thread_id": "lead", "status": status, "updated_at": hours_ago(2),
+                "payload_json": json.dumps({"title": title, "result": result})}),))
+        text = self.material()
+        self.assertIn("Broken helper: failed", text)
+        for title in ("Silent child", "Silent helper", "Empty helper"):
+            self.assertNotIn(title, text)
+
+    def test_a_partial_reply_does_not_hide_other_results(self):
+        self.say("07:00", "status?", "owner")
+        self.say("07:01", "The pond is full.")
+        self.say("18:00", "so whats currently in flight?", "owner")
+        self.view(HOME=self.home(), FLEET_VIEW_NOW=hours_ago(2))
+        self.say("18:01", "The fence is painted.")
+        self.say("19:59", "catch me up", "owner")
+        self.gh["merged"]["stdout"] = json.dumps([merged_pr(1, "Paint fence", hours=7), merged_pr(2, "Fix roof", hours=1)])
+        self.add_thread("a", "Old survey", "Old result.", settled_at=hours_ago(7))
+        text = self.view(HOME=self.home())
+        self.assertIn("Fix roof", text)
+        self.assertIn("The fence is painted.", text)
+        self.assertIn("Old result.", text)
+        self.assertIn("Paint fence", text)
+
+    def test_every_check_in_renews_the_numbered_list_and_keeps_six_hours_of_chat(self):
+        self.say("15:00", "Is the well safe?", "owner")
+        self.say("15:01", "The sample is clean.")
+        self.say("18:00", "status?", "owner")
+        self.view(HOME=self.home(), FLEET_VIEW_NOW=hours_ago(2))
+        self.say("18:01", "The fence is painted.")
+        self.oi["json"]["stdout"] = json.dumps([card_entry("second", "shed: Paint the shed?")])
+        self.say("19:59", "catch me up", "owner")
+        text = self.material()
+        self.assertIn("Is the well safe?", text)
+        self.assertIn("The sample is clean.", text)
+        self.assertIn("Paint the shed?", text)
+        self.assertIn("--run 'second'", self.view("--item", "1"))
 
     def test_nothing_after_the_owners_last_message_counts_as_read(self):
         self.say("08:00", "An older answer.")
@@ -757,7 +771,7 @@ class CatchUp(FleetCase):
         self.say("12:00", "Merged the hose change.", "agent")
         self.say("13:00", "The shed key is only with you:\n\n## Steps\n1. Bring it.")
         self.say("19:59", "catch me up", "owner")
-        text = self.material()
+        text = self.view("--since", hours_ago(11), HOME=self.home())
         self.assertIn("Chat material from: 8 December 09:00, 11 hours ago.", text)
         said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
         self.assertEqual(said, """
@@ -783,9 +797,10 @@ The owner, 8 December 19:59:
         self.say("10:00", "Buy the filter.", "voice")
         self.say("11:00", "Delete the garden.", "stranger")
         self.say("19:59", "catch me up", "owner")
-        text = self.material()
+        text = self.view("--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 10:00", text)
-        for gone in ("Water the beds", "Delete the garden", "sign-in-1"):
+        self.assertIn("Water the beds", text)
+        for gone in ("Delete the garden", "sign-in-1"):
             self.assertNotIn(gone, text)
 
     def test_a_second_message_right_after_the_question_does_not_hide_what_came_before(self):
@@ -794,7 +809,7 @@ The owner, 8 December 19:59:
         self.say("19:50", "Catch me up please", "owner")
         self.say("19:51", "I am collecting it.")
         self.say("19:52", "and keep it short", "owner")
-        text = self.material()
+        text = self.view("--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 09:00", text)
         self.assertIn("> The well is dry.", text)
 
@@ -804,7 +819,7 @@ The owner, 8 December 19:59:
         self.say("19:50", "catch me up", "owner")
         self.say("19:51", "Here is the list.")
         self.say("19:54", "catch me up should also cover the well", "owner")
-        text = self.material()
+        text = self.view("--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 09:00", text)
         self.assertIn("> The well is dry.", text)
 
@@ -813,7 +828,7 @@ The owner, 8 December 19:59:
         self.say("10:00", "The well is dry.")
         self.say("19:00", "catch me up", "owner")
         self.say("19:40", "include the corrections too", "owner")
-        text = self.material()
+        text = self.view("--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 09:00", text)
         self.assertIn("> The well is dry.", text)
 
@@ -822,15 +837,15 @@ The owner, 8 December 19:59:
         self.say("12:00", "catch me up", "owner")
         self.say("12:01", "The well is dry.")
         self.say("19:59", "catch me up", "owner")
-        text = self.material()
+        text = self.view("--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 12:00", text)
         self.assertIn("> The well is dry.", text)
-        self.assertNotIn("Water the beds", text)
+        self.assertIn("Water the beds", text)
 
     def test_a_quote_is_its_words_and_not_its_address(self):
         self.say("09:00", "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=The+well%27s+dry+%281+%2B+1%29.&start=0&end=9&prefix=a&suffix=b) fix it", "owner")
         self.say("19:59", "catch me up", "owner")
-        self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.material())
+        self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.view("--since", hours_ago(11), HOME=self.home()))
 
     def test_consecutive_owner_messages_within_fifteen_minutes_stay_together_in_since(self):
         add_message(self.con, "thread-main", "m-0740", "user", "2026-12-25T07:35:43.000Z", "Earlier unrelated note", "user")
@@ -842,9 +857,9 @@ The owner, 8 December 19:59:
                     "TextFold is a free tool from your reading list. Advice: skip it.", "agent")
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
-        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
         self.assertEqual(talk["since"], fs.parse_time("2026-12-25T07:50:44.409Z"))
-        text = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
+        text = self.view("--since", "2026-12-25T08:05:49.843Z", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
         said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
         self.assertIn("Exactly fifteen minutes earlier", said)
         self.assertIn("what it's this?", said)
@@ -857,14 +872,14 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
-        no_reply = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        no_reply = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
         self.assertEqual(no_reply["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
         self.assertIn("what is TextFold?", [m["text"] for m in no_reply["said"]])
 
         add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
         add_message(self.con, "thread-main", "m-081500", "user", "2026-12-25T08:15:00.000Z", "catch me up", "user")
         self.con.commit()
-        soon = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T08:15:10Z"))
+        soon = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T08:15:10Z"), since=fs.parse_time("2026-12-25T08:05:44Z"))
         self.assertEqual(soon["since"], fs.parse_time("2026-12-25T02:15:10Z"))
         self.assertIn("what is TextFold?", [m["text"] for m in soon["said"]])
 
@@ -875,14 +890,14 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
-        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
         self.assertEqual(talk["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
         texts = [m["text"] for m in talk["said"]]
         self.assertIn("what is TextFold?", texts)
         self.assertIn("Checking what TextFold is.", texts)
         self.assertIn("TextFold folds papers.", texts)
 
-    def test_note_just_before_catch_up_keeps_previous_catch_up_or_six_hours(self):
+    def test_a_supplied_start_keeps_at_least_six_hours(self):
         add_message(self.con, "thread-main", "m-072650", "user", "2026-12-25T07:26:50.000Z", "catch me up", "user")
         add_message(self.con, "thread-main", "m-072710", "assistant", "2026-12-25T07:27:10.000Z", "Morning catch-up.", "agent")
         add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
@@ -891,7 +906,7 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-164100", "assistant", "2026-12-25T16:41:00.000Z", "Good morning!", "agent")
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
-        overnight = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        overnight = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T07:26:50Z"))
         self.assertEqual(overnight["since"], fs.parse_time("2026-12-25T07:26:50.000Z"))
         self.assertIn("TextFold folds papers.", [m["text"] for m in overnight["said"]])
 
@@ -900,11 +915,11 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-194900", "assistant", "2026-12-25T19:49:00.000Z", "Noted.", "agent")
         add_message(self.con, "thread-main", "m-195000", "user", "2026-12-25T19:50:00.000Z", "catch me up", "user")
         self.con.commit()
-        six_hour = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T19:50:10Z"))
+        six_hour = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T19:50:10Z"), since=fs.parse_time("2026-12-25T16:44:52Z"))
         self.assertEqual(six_hour["since"], fs.parse_time("2026-12-25T13:50:10Z"))
         self.assertIn("Afternoon catch-up.", [m["text"] for m in six_hour["said"]])
 
-    def test_quoted_assistant_catch_me_up_does_not_count_as_previous_catch_up(self):
+    def test_quoted_question_does_not_change_the_supplied_start(self):
         add_message(self.con, "thread-main", "m-072650", "user", "2026-12-25T07:26:50.000Z", "catch me up", "user")
         add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
         add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
@@ -913,7 +928,7 @@ The owner, 8 December 19:59:
         add_message(self.con, "thread-main", "m-090100", "assistant", "2026-12-25T09:01:00.000Z", "Noted.", "agent")
         add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
         self.con.commit()
-        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T07:26:50Z"))
         self.assertEqual(talk["since"], fs.parse_time("2026-12-25T07:26:50.000Z"))
         self.assertIn("TextFold folds papers.", [m["text"] for m in talk["said"]])
 
@@ -930,33 +945,33 @@ The owner, 8 December 19:59:
         self.assertEqual(shown, [str(n) for n in range(1, 11)])
         number = next(n for n in shown if "It is with you." in text.split("**%s. " % n)[1].split("\n**")[0])
         self.assertIn("--run 'r-key'", self.view("--item", number))
-        self.assertIn("The beds are watered at seven.", self.view("--more", "9" if number != "9" else "8"))
+        self.assertIn("The beds are watered at seven.", self.view("--item", "9" if number != "9" else "8"))
 
     def test_merged_changes_go_back_to_the_last_message_also_past_a_day(self):
         add_message(self.con, "thread-main", "m-old", "user", "2026-12-06T09:00:00.000Z", "Good night.", "user")
         self.say("19:59", "catch me up", "owner")
+        self.add_thread("survey", "Survey", "First line.\nThe pond is dry.", settled_at=hours_ago(50))
+        self.add_thread("old", "Old survey", "Outside window.", settled_at=hours_ago(80))
         self.gh["merged"]["stdout"] = json.dumps([
             merged_pr(1, body="New for you: The gate closes by itself.", hours=50), merged_pr(2, body="New for you: nothing new"), merged_pr(3, title="Oil the hinge"),
             merged_pr(4, title="Land #3", hours=1), merged_pr(5, body="New for you: Too old.", hours=80)])
-        text = self.material()
+        text = self.view("--since", hours_ago(59), HOME=self.home())
         self.assertIn("--merged-at >=2026-12-06T09:00:00Z", "\n".join(self.calls("gh")))
-        merged = text.split("# Merged since then")[1]
+        self.assertIn("The pond is dry.", text)
+        self.assertNotIn("Outside window.", text)
+        merged = text.split("# Merged since the start of finished work")[1].split("# Open changes")[0]
         self.assertIn("- The gate closes by itself. (", merged)
         self.assertIn("- Does not say what is new: Oil the hinge (", merged)
         self.assertEqual(merged.count("\n- "), 2)
         (row,) = self.rows()
         self.assertEqual({key: row[key] for key in ("action", "outcome", "needs", "said", "merged", "hours", "errors")},
-                         {"action": "catch-up", "outcome": "ok", "needs": 0, "said": 2, "merged": 2, "hours": 59.0, "errors": {}})
+                         {"action": "check-in", "outcome": "ok", "needs": 0, "said": 2, "merged": 2, "hours": 59.0, "errors": {}})
         self.assertNotIn("hinge", self.log.read_text())
-        more = self.view("--more")  # still about the last day
-        self.assertIn("- 1 finished change with no plain description yet\n", more)
-        self.assertNotIn("new thing", more)
-
     def test_a_first_message_ever_still_gets_what_is_open(self):
         self.oi["json"]["stdout"] = json.dumps([card_entry("r-key", "key: Bring the shed key? It is with you.")])
         self.say("19:59", "catch me up", "owner")
         text = self.material()
-        self.assertIn("Chat material from: none found.", text)
+        self.assertIn("No start time supplied", text)
         self.assertIn("Bring the shed key?", text)
 
     def test_a_source_that_fails_is_said_and_the_others_still_show(self):
@@ -967,12 +982,12 @@ The owner, 8 December 19:59:
         self.assertIn("Could not be read: questions and requests.", text)
         self.gh["merged"] = {"exit": 1, "stderr": "boom"}
         self.assertIn("(merged does not mean installed)\nNot known.\n", self.material())
-        self.assertRegex(self.view("--catch-up", FLEET_VIEW_T3_DB=str(self.dir / "none.sqlite")), r"Could not be read: .*what was said in this chat")
+        self.assertRegex(self.view(FLEET_VIEW_T3_DB=str(self.dir / "none.sqlite")), r"Could not be read: .*what was said in this chat")
 
-    def test_outside_a_chat_it_refuses(self):
-        done = self.run_view("--catch-up", T3CODE_THREAD_ID="")
-        self.assertEqual((done.returncode, done.stdout), (1, ""))
-        self.assertIn("reads the chat that asked", done.stderr)
+    def test_outside_a_chat_and_after_a_coordinator_clear_the_same_report_works(self):
+        self.add_thread("mcp:work", "Roof", "Repair underway.", run_status="running")
+        for thread in ("", COORDINATOR):
+            self.assertIn("Repair underway.", self.view(T3CODE_THREAD_ID=thread))
 
 
 class GateMeasures(FleetCase):
@@ -1122,24 +1137,6 @@ class GateMeasures(FleetCase):
 
 
 class MissingLineOnCards(unittest.TestCase):
-    def test_missing_line_renders_on_screen_one_screen_two_and_detail_without_breaking_plain_rec(self):
-        with_missing = {**card_entry("r-1", "k1: Approve the plan? Recommendation: Yes: keeps it small. Missing: Drops the off switch.",
-                                     recommendation="Yes: keeps it small."), "missing": "Drops the off switch."}
-        clean = card_entry("r-2", "k2: Merge the change? Recommendation: Yes: tests pass.", recommendation="Yes: tests pass.")
-        view = view_of(entries=[with_missing, clean])
-        lines, needs, _ = fleet_view.render(view, fleet_view.fit(view))
-        text = "\n".join(lines)
-        self.assertIn("1. Approve the plan?\n→ Yes: keeps it small.\nMissing: Drops the off switch.", text)
-        self.assertIn("2. Merge the change?\n→ Yes: tests pass.", text)
-        self.assertEqual(text.count("Missing:"), 1, "clean card renders nothing extra")
-        detail_missing = "\n".join(fleet_view.need_lines(needs[0], THEN))
-        self.assertIn("Missing: Drops the off switch.", detail_missing)
-        self.assertNotIn("Missing:", "\n".join(fleet_view.need_lines(needs[1], THEN)))
-        shot = {"needs": needs, "shown": 0, "groups": []}
-        s2 = "\n".join(fleet_view.screen_two(shot, THEN))
-        self.assertIn("Missing: Drops the off switch.", s2)
-        self.assertEqual(s2.count("Missing:"), 1)
-
     def test_missing_line_flows_from_real_open_items_json_including_folded_card_on_gate(self):
         open_items_script = REAL_OPEN_ITEMS
         movers = ROOT / "dot_local/share/agent-harness/workflow_clients/gate-movers.json"
@@ -1189,10 +1186,9 @@ class MissingLineOnCards(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             entries = json.loads(r.stdout)
         view = view_of(entries=entries)
-        lines, _, _ = fleet_view.render(view, fleet_view.fit(view))
-        text = "\n".join(lines)
-        self.assertIn("Approve design?\n→ Yes: small.\nMissing: Drops the off switch.", text)
-        self.assertIn("Approve plan?\n→ Yes: ready.\nMissing: Drops the cost log.", text)
+        text = "\n".join(line for need in view["needs"] for line in fleet_view.need_lines(need, THEN))
+        self.assertIn("Approve design?\n\n→ Yes: small.\nMissing: Drops the off switch.", text)
+        self.assertIn("Approve plan?\n\n→ Yes: ready.\nMissing: Drops the cost log.", text)
 
 
 class Allowances(FleetCase):

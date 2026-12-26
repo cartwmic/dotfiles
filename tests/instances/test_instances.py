@@ -593,12 +593,11 @@ class MarkerShapeTests(unittest.TestCase):
 class CancellationTests(unittest.TestCase):
     def test_cancelling_the_apply_kills_a_running_setup_script_and_its_children(self):
         import signal
-        import time
+        from held_child import HeldChild
         s = Scratch()
         self.addCleanup(s.cleanup)
-        late = s.base / "late"
-        started = s.base / "started"
-        write_exec(s.co / "scripts" / "instance-setup.sh", '#!/bin/sh\n( sleep 3; echo late > "%s" ) &\necho up > "%s"\nsleep 30\n' % (late, started))
+        child = HeldChild(self, s.base)
+        write_exec(s.co / "scripts" / "instance-setup.sh", f"#!/bin/sh\n{child.command} & wait\n")
         env = dict(os.environ, HOME=str(s.home), PATH=str(s.bin) + os.pathsep + os.environ["PATH"], STUB_DIR=str(s.stub),
                    INSTANCES_UNIT_DIR=str(s.units), INSTANCES_TOOL_PATH=str(s.tools), TMPDIR=str(s.base),
                    INSTANCES_COORDINATOR_ENABLED="true", INSTANCES_COORDINATOR_REPO=str(s.co),
@@ -606,15 +605,10 @@ class CancellationTests(unittest.TestCase):
         s.have_config(s.work_state)
         proc = subprocess.Popen(["sh", str(SCRIPT)], env=env, cwd=str(s.base), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            for _ in range(100):
-                if started.exists():
-                    break
-                time.sleep(0.1)
-            self.assertTrue(started.exists(), "the setup script never started")
+            child.wait_started()
             os.killpg(proc.pid, signal.SIGINT)  # what Ctrl-C does: the apply's own process group, not the setup script's
             proc.wait(timeout=30)
-            time.sleep(4)
-            self.assertFalse(late.exists(), "the setup script's child survived the cancellation")
+            child.assert_gone()
             self.assertNotEqual(proc.returncode, 0, "a cancelled apply must not report success")
             self.assertEqual(s.calls(), [], "the next instance was reconciled after the cancellation")
         finally:

@@ -90,6 +90,7 @@ assert.match(key, /^[a-f0-9]{64}$/); assert.equal(typeof seconds, 'number');
 eq(row, { workflow: 'agent-cases', action: 'case', run: runId, why: 'review', pr: 7, agent: 'lead', case: 'board', control: false, model: 'claude-sonnet-5-5', effort: 'high',
   version: now, outcome: 'right', cost_usd: 0.01, steps: 2, answer: 'carry on compare $& them' });
 eq(allCalls.at(-1), { n: 12, concurrency: 6 });
+eq(rows.filter(row => row.old).map(row => row.version === old), Array(6).fill(true));
 // The same again asks nothing more and still tells.
 await start({ repo: 'o/rules', base: old, head: now });
 assert.equal(asked().length, 12); assert.equal(sends().length, 2);

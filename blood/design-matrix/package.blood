@@ -5,7 +5,7 @@ Package {
     src: "."
     entry: "dmat.main"
     deps: [
-        Dep { name: "common", source: .Path { path: "../common" }, caps: [.Env, .Fs] }
+        Dep { name: "common", source: .Path { path: "../common" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "regex", source: .Blood }
         Dep { name: "graph", source: .Blood }
     ]

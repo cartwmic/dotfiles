@@ -21,13 +21,15 @@ Do not run `qmd update`, `qmd embed`, `qmd pull` or `qmd mcp`. Refreshing the in
 {{ else -}}
 ---
 name: searching-with-qmd
-description: Search Michael's notes, repo docs and Pi session recaps with QMD keyword search, and past Pi, Claude Code, Codex, Cursor and Antigravity sessions when asked for by collection. Use to find what was written, designed or discussed before. Keyword only, no semantic search. Not for searching source code.
+description: Search Michael's Main requests, notes, repo docs and Pi session recaps with QMD keyword search, and past Pi, Claude Code, Codex, Cursor and Antigravity sessions when asked for by collection. Use to find what was written, designed or discussed before. Keyword only, no semantic search. Not for searching source code.
 ---
 
 QMD indexes markdown: scratch notes (`notes`: `$AGENT_TMP/*/*.md`; `notes-internal`: `~/tmp/*/*.md`), repo docs (`repo-*`) and session recaps (`recaps`). Session transcripts (user and assistant text only) live in `sessions` (Pi), `claude-sessions`, `codex-sessions`, `cursor-sessions` and `antigravity-sessions`; plain search leaves them out. Decisions and conventions: ask Hindsight first.
 
+For past requests, first run `~/.local/bin/qmd search "two distinctive words" -c requests`. Read the hit with `qmd get`. Check the heading for his words. Report the reply and dated board state only when present. If missing or irrelevant, continue below.
+
 **Search:** run `~/.local/bin/qmd search "heavy-gate sync"` by full path, so it works on any PATH.
-- 0.2-1 s, no models. Every word must match, so use two or three distinctive words. Cheap enough to repeat.
+- 0.2-1 s, no models. Every word must match, so use two or three distinctive words.
 - Nothing found? Reword and search again. Still nothing: add `-c sessions -c claude-sessions -c codex-sessions -c cursor-sessions -c antigravity-sessions`.
 - Never run `qmd query` or `qmd vsearch`: no embeddings are used, and they load models (1-5 GB).
 

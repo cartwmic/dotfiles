@@ -1,0 +1,105 @@
+name: Blood Release
+
+on:
+  push:
+    tags:
+      - 'blood-bins-*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.plat }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - plat: linux-amd64
+            os: ubuntu-24.04
+          - plat: linux-arm64
+            os: ubuntu-24.04-arm
+          - plat: darwin-arm64
+            os: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify release tag matches commit12
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="blood-bins-$(git rev-parse --short=12 HEAD)"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "ERROR: tag '$GITHUB_REF_NAME' does not match expected '$expected'" >&2
+            exit 1
+          fi
+
+      - name: Verify C compiler and readelf
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang --version
+          if [ "$(uname -s)" = "Linux" ]; then
+            readelf --version | head -n 1
+          fi
+
+      - name: Install pinned Blood compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh scripts/ci-install-tool.sh blood "$RUNNER_TEMP/blood-bin"
+          "$RUNNER_TEMP/blood-bin/blood" --version
+
+      - name: Build, verify, and package Blood binaries
+        shell: bash
+        env:
+          BLOOD_BIN: ${{ runner.temp }}/blood-bin/blood
+        run: |
+          set -euo pipefail
+          python3 scripts/blood_release.py package "$RUNNER_TEMP/dist" "$GITHUB_REF_NAME"
+          ls -la "$RUNNER_TEMP/dist"
+          cat "$RUNNER_TEMP/dist/pins-${{ matrix.plat }}.txt"
+
+      - name: Run the unpacked report without installed skills
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          export HOME="$scratch"
+          tar xzf "$RUNNER_TEMP"/dist/repo-facts-*.tar.gz -C "$scratch"
+          cd "$scratch"
+          git init -q sample
+          echo 'pub fn run() {}' > sample/lib.rs
+          git -C sample add lib.rs
+          git -C sample -c user.name=test -c user.email=test@example.invalid commit -qm sample
+          ./repo-facts sample --out facts.json
+          python3 -c 'import json; assert json.load(open("facts.json"))["languages"][".rs"] == 1'
+          ln -s ../outside sample/linked.py
+          git -C sample add linked.py
+          git -C sample -c user.name=test -c user.email=test@example.invalid commit -qm link
+          if ./repo-facts sample --out unsafe.json; then exit 1; fi
+          test ! -e unsafe.json
+          cp facts.json before
+          status=0
+          ./repo-facts sample --out facts.json || status=$?
+          test "$status" = 2
+          cmp before facts.json
+
+      - name: Compare the unpacked report with Python
+        if: matrix.plat == 'linux-amd64'
+        run: |
+          scratch=$(mktemp -d)
+          tar xzf "$RUNNER_TEMP"/dist/repo-facts-*.tar.gz -C "$scratch"
+          REPO_FACTS_BIN="$scratch/repo-facts" python3 -B tests/blood/repo_facts_cases.py -v
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-bins-${{ matrix.plat }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+
+# Publish from the tagged checkout with python3 scripts/blood_release.py publish RUN PR.
+# The personal machine checks the text of each archive member before uploading.

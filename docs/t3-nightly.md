@@ -5,10 +5,11 @@ Every night at 03:05 local time, `t3-nightly` has T3 update itself to its newest
 For each machine:
 
 1. **Two checks.** No volume backup and no backup of this computer runs. Every cluster volume has a whole copy on a machine other than this computer. If one says no, this machine and the ones after it wait for the next night, with a line in the log. When the checks cannot run, for example because the cluster does not answer, that is a failure, with a message.
-2. **T3.** It sends the request of T3's own Update button, once, and waits until T3 answers on the new version and its own record says `committed`. T3 makes a copy first and goes back by itself when the new version does not start. After 30 minutes the job reports and leaves T3 alone. A machine that has the newest build already skips this step.
-3. **The agent programs.** T3 updates each installation where it can. `mise upgrade` does it for the ones T3 cannot update. A program that agents are using waits for the next night: T3 says so for its programs, and for the others the job looks whether a process runs from their folder. A program that fails is told and does not stop the night.
+2. **T3's launcher.** The launcher starts T3 and swaps its versions. T3's own update leaves the running one as it is, so it would get older until a new build refuses it. When there is a new build and the launcher is older than the T3 that runs, the job ends it. systemd, or on a cluster machine the cluster, starts it again from the version T3 has noted. On a cluster machine that ends the whole container: what runs beside T3 there ends too, and a pod that takes the dotfiles at its start applies them. When T3 does not answer again within 30 minutes, the night stops. The desktop app has no launcher.
+3. **T3.** It sends the request of T3's own Update button, once, and waits until T3 answers on the new version and its own record says `committed`. T3 makes a copy first and goes back by itself when the new version does not start. After 30 minutes the job reports and leaves T3 alone. A machine that has the newest build already skips this step.
+4. **The agent programs.** T3 updates each installation where it can. `mise upgrade` does it for the ones T3 cannot update. A program that agents are using waits for the next night: T3 says so for its programs, and for the others the job looks whether a process runs from their folder. A program that fails is told and does not stop the night.
 
-The first failure stops the night, and the Coordinator's thread gets one message. The job never puts an old copy back. Going back after an update costs the chats since the last backup.
+The first failure stops the night, and the Coordinator's thread gets one message. One case does not stop it: T3 refuses the new build because the service launcher it runs under on that machine is too old. T3 has changed nothing then, so that machine is left out, with a message, and the others go on. Step 2 keeps that from happening, unless the T3 that runs there is too old itself: then renew it by hand, on a cluster machine with the homelab's offline upgrade. The job never puts an old copy back. Going back after an update costs the chats since the last backup.
 
 ## Switch it off
 
@@ -32,11 +33,12 @@ Put a row in `~/.config/agent-harness/t3-nightly.json` (source `dot_config/priva
 
 ## The work computer
 
-It runs T3 as a desktop app and updates itself. No other machine logs in there. `~/Library/LaunchAgents/local.t3-nightly.plist` starts the same script at 03:00 local time, and only T3 is updated.
+It runs T3 as a desktop app and updates itself. No other machine logs in there. `~/Library/LaunchAgents/local.t3-nightly.plist` starts the same script at 03:00 local time.
 
-1. If the Mac slept at 03:00, the job starts when it wakes and leaves the night out after 04:00: a line `skipped`. The same when T3 is not open, or when the app is not offered the new build yet.
+1. If the Mac slept at 03:00, the job starts when it wakes and leaves the night out after 04:00: a line `skipped`. The same when T3 is not open. When the app is not offered the new build yet, the line is `skipped` too, but the programs of step 4 are still updated.
 2. It copies the chats to `~/t3-copy/statev2.sqlite`, for that user only. T3 makes no copy before it updates a desktop app and cannot go back by itself. There is one copy, and a new one replaces it only when it is whole. No good copy, or less than 5 GB left beside it: no update.
-3. While it copies and updates, `caffeinate` keeps the Mac from dozing off, for two hours at most. It asks T3 to download the build and then to install it. At 05:00 local time or later it does not ask for the install, and the night is `skipped`: the Mac may have slept in between, for example with its lid closed. The app opens again by itself. Done means that it answers on that build or a newer one.
+3. While the job updates, `caffeinate` keeps the Mac from dozing off, for two hours at most. It asks T3 to download the build and then to install it. At 05:00 local time or later it does not ask for the install, and the night is `skipped`: the Mac may have slept in between, for example with its lid closed. The app opens again by itself. Done means that it answers on that build or a newer one.
+4. Then T3 updates the agent programs, also on a night without a new build for T3, and at any hour, because that restarts nothing. A night that was `skipped` because of the hour updates none. Only T3 does it there, never `mise` by this job. A program that lies outside the home folder may be the employer's, and is not touched; the job reads the place from T3's own update command. For `agy update`, which names none, it looks at `~/.local/bin/agy`. A copy that T3 downloaded itself has no such command, and T3 updates it, also while agents use it: running chats keep the old files. A program that lies elsewhere, and one that T3 cannot update, is `left` in the log, with the reason and without a message.
 
 After a failure a notice is on the screen at once. The message goes to that Mac's own Coordinator thread when T3 answers again. The job finds the thread in `~/.local/state/agent-ops/coordinator-thread-id`: one line with the thread's id. Without that file the message waits in `t3-nightly.unsent`. If the company switched updates off, T3 says no, and nothing else is tried that night.
 
@@ -44,6 +46,6 @@ The off file and the log are the same as here. What the job prints is in `~/Libr
 
 ## Where to look
 
-- `~/.local/state/agent-ops/t3-nightly.jsonl`: one line per machine and night (`run` is the same for one night): `done`, `skipped` or `failed` with the reason, the versions before and after, the minutes away, and each program (`done`, `left` for the next night, or `failed`).
+- `~/.local/state/agent-ops/t3-nightly.jsonl`: one line per machine and night (`run` is the same for one night): `done`, `skipped`, `left out` or `failed` with the reason, the versions before and after, the minutes away, the launcher's new version and how long its restart took when it was renewed, and each program (`done`, `left` for the next night, or `failed`).
 - `journalctl --user -u t3-nightly`. When this computer's own T3 is down, the message waits in `~/.local/state/agent-ops/t3-nightly.unsent`, and the journal says once why it was not sent. The job tries every minute until T3 takes it, for 23 hours at most, and then counts as failed. What is still in the file is tried again when the next night begins and after it. A waiting message never holds up an update. Each one names its night.
 - `~/.local/state/agent-ops/t3-nightly.lock` is held during a run. A job that touches the same machines takes the same lock. The nightly job waits a few minutes for it, then leaves the night out.

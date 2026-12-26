@@ -1,5 +1,3 @@
-/* Minimal read-only SQLite3 dlopen query runner for decision-measures.
- * Runs any read-only SELECT with 1-2 text params and packs columns as [u32_le len][bytes]. */
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,7 +10,8 @@ typedef struct sqlite3_stmt sqlite3_stmt;
 #define SQLITE_OK 0
 #define SQLITE_ROW 100
 #define SQLITE_DONE 101
-#define SQLITE_OPEN_RO_URI 0x00000041
+#define SQLITE_OPEN_READONLY 0x00000001
+#define SQLITE_OPEN_URI 0x00000040
 #define SQLITE_TRANSIENT ((void (*)(void *))-1)
 
 static struct {
@@ -33,7 +32,7 @@ typedef struct {
     char *data;
     size_t len;
     size_t cap;
-} dm_buf;
+} row_buffer;
 
 static int load_sqlite(char *err, size_t err_cap) {
     if (S.loaded) return 0;
@@ -43,7 +42,8 @@ static int load_sqlite(char *err, size_t err_cap) {
     void *h = NULL;
     for (int i = 0; libs[i] && !h; i++) h = dlopen(libs[i], RTLD_LAZY);
     if (!h) {
-        snprintf(err, err_cap, "cannot load libsqlite3: %s", dlerror() ? dlerror() : "not found");
+        const char *reason = dlerror();
+        snprintf(err, err_cap, "cannot load libsqlite3: %s", reason ? reason : "not found");
         return -1;
     }
     struct { void **dst; const char *name; } syms[] = {
@@ -69,7 +69,7 @@ static int load_sqlite(char *err, size_t err_cap) {
     return 0;
 }
 
-static int buf_push(dm_buf *b, const unsigned char *data, size_t len) {
+static int buf_push(row_buffer *b, const unsigned char *data, size_t len) {
     if (len > UINT32_MAX || b->len > SIZE_MAX - 4u - len) return -1;
     size_t need = b->len + 4u + len;
     if (need > b->cap) {
@@ -87,16 +87,16 @@ static int buf_push(dm_buf *b, const unsigned char *data, size_t len) {
     return 0;
 }
 
-void dm_buf_take(uint64_t handle, char *dst, size_t cap) {
+void reader_take(uint64_t handle, char *dst, size_t cap) {
     if (!handle) return;
-    dm_buf *b = (dm_buf *)(uintptr_t)handle;
+    row_buffer *b = (row_buffer *)(uintptr_t)handle;
     if (b->data && dst && b->len) memcpy(dst, b->data, b->len < cap ? b->len : cap);
     free(b->data);
     free(b);
 }
 
 /* Return codes: 0 ok, -1 open/oom error, -2 schema/sql error. */
-int dm_sqlite_query(
+int reader_query(
     const char *path, const char *sql, const char *p1, const char *p2,
     int32_t nparams, int32_t ncols, uint64_t *handle_out, size_t *out_len,
     char *err, size_t err_cap
@@ -104,16 +104,8 @@ int dm_sqlite_query(
     *handle_out = 0u;
     *out_len = 0u;
     if (load_sqlite(err, err_cap) != 0) return -1;
-    size_t ulen = strlen(path) + 16u;
-    char *uri = malloc(ulen);
-    if (!uri) {
-        snprintf(err, err_cap, "out of memory");
-        return -1;
-    }
-    snprintf(uri, ulen, "file:%s?mode=ro", path);
     sqlite3 *db = NULL;
-    int rc = S.open_v2(uri, &db, SQLITE_OPEN_RO_URI, NULL);
-    free(uri);
+    int rc = S.open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
     if (rc != SQLITE_OK) {
         snprintf(err, err_cap, "%s", db ? S.errmsg(db) : "open failed");
         if (db) S.close(db);
@@ -128,7 +120,7 @@ int dm_sqlite_query(
     }
     if (nparams >= 1) S.bind_text(st, 1, p1, -1, SQLITE_TRANSIENT);
     if (nparams >= 2) S.bind_text(st, 2, p2, -1, SQLITE_TRANSIENT);
-    dm_buf *buf = calloc(1u, sizeof(dm_buf));
+    row_buffer *buf = calloc(1u, sizeof(row_buffer));
     if (!buf) {
         S.finalize(st);
         S.close(db);

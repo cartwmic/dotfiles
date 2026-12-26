@@ -13,7 +13,7 @@ import { appendWorkflowRow, workflowLogPath } from "./ask-owner.ts";
 export type CasesRequest = { repo?: string; base?: string; head?: string; checkout?: string; agent?: string; allModels?: boolean };
 export type Job = {
   key: string; runs: number; agent: string; id: string; control: boolean; right: string; at: string | null; tools: List["tools"]; repo: string;
-  version: string; prompt: string; model: Model; effort: string | null; label: string;
+  version: string; prompt: string; model: Model; effort: string | null; label: string; old?: boolean;
 };
 export type Plan = { entries: Entry[]; jobs: Job[]; problems: string[] };
 
@@ -142,7 +142,7 @@ async function planCases(request: CasesRequest): Promise<Plan> {
         for (const [v, key] of keys.entries()) if (missing(rows, key) && !plan.jobs.some(job => job.key === key)) {
           runs += missing(rows, key);
           plan.jobs.push({ key, runs: missing(rows, key), agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
-            tools: list.tools, repo: list.repo, version: versions[v], prompt: made[v][i], model, effort, label });
+            tools: list.tools, repo: list.repo, version: versions[v], prompt: made[v][i], model, effort, label, ...(request.base && v === 0 && { old: true }) });
         }
         ranAny ||= runs > 0;
         group.push({ agent: list.agent, id: item.id, control: item.control, label, now, ...before });
@@ -215,7 +215,7 @@ async function gradeAndLog(job: Job, from: { run: string; why: string; pr?: numb
       { timeout: MINUTE, env: { ...process.env, AGENT_OPS_LOG: path.join(folder, "checks"), AGENT_HARNESS_GUARD_LOG: path.join(folder, "refusals") } }));
   });
   appendWorkflowRow({ workflow: "agent-cases", action: "case", ...from, agent: job.agent, case: job.id, control: job.control, key: job.key, model: job.model.model,
-    effort: job.effort, version: job.version, outcome, seconds, cost_usd: cost, steps, answer: answer.slice(0, 1500) });
+    effort: job.effort, version: job.version, ...(job.old && { old: true }), outcome, seconds, cost_usd: cost, steps, answer: answer.slice(0, 1500) });
 }
 
 export { askClaude, byClaude, gradeAndLog, isOff, makeCopy, planCases, startCases, switchCases };
