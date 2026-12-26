@@ -20,7 +20,7 @@ M4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordin
 M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; Michael's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
 M4 and M5 come from T3's own database (the CLI has no timestamps). If T3 changes that table, this prints "schema changed" and exits 1.
 A restart in the middle of a step writes that step's row again, so `opened`, `answered`, `withdrawn` and `timeout` count once per run, and a failure once per run and thread (its last row).
-Every run appends one JSON line to $XDG_STATE_HOME/decision-measures/log.jsonl (default ~/.local/state): the UTC time, `outcome` (ok, change-course, or failed when T3's database cannot be read), since, the counts of answered, M7 and M8, and duration_ms.
+Every run appends one JSON line to $XDG_STATE_HOME/decision-measures/log.jsonl (default ~/.local/state): the UTC time, `action_id`, `first` (answer window), `outcome` (ok, change-course, failed, or usage-error), since, counts on success (answered, M7, M8), `operation`, `path` (when a file failed), and `error` on failure, and duration_ms.
 """
 from __future__ import annotations
 
@@ -39,13 +39,39 @@ ANSWER_FAILED = ("reply-undelivered", "reply-unconfirmed", FORWARD_FAILED)
 MAIN_THREAD = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
 
 
+class _RunError(RuntimeError):
+    def __init__(self, operation: str, message: str, path: str | None = None) -> None:
+        super().__init__(message)
+        self.operation = operation
+        self.message = message
+        self.path = path
+
+
+class _Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.last_error = ""
+
+    def _print_message(self, message: str, file=None) -> None:
+        if message and file is sys.stdout:
+            file.write(message)
+            file.flush()
+            return
+        super()._print_message(message, file)
+
+    def error(self, message: str) -> None:
+        self.last_error = message
+        super().error(message)
+
+
 def utc_time(text: str) -> str:
     """A date or time as the log writes it (UTC). A time without a zone is UTC."""
     try:
         at = datetime.datetime.fromisoformat(text)
-    except ValueError:
+        utc = (at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)).astimezone(datetime.timezone.utc)
+    except (ValueError, OverflowError):
         raise argparse.ArgumentTypeError(f"not a date or time: {text!r} (use 2026-12-22 or 2026-12-22T10:00Z)")
-    return (at if at.tzinfo else at.replace(tzinfo=datetime.timezone.utc)).astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    return utc.strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def state_dir() -> Path:
@@ -76,7 +102,11 @@ def decision_rows(log: Path, since: str = "") -> list[dict]:
     rows: list[dict] = []
     if not log.is_file():
         return rows
-    for line in log.read_text(encoding="utf-8").splitlines():
+    try:
+        text = log.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as err:
+        raise _RunError("read_log", f"cannot read {log}: {err}", str(log))
+    for line in text.splitlines():
         try:
             row = json.loads(line)
         except ValueError:
@@ -152,12 +182,11 @@ def t3_rows(db: Path, queries: list[tuple[str, tuple]]) -> list[list[tuple]]:
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     except sqlite3.Error as err:
-        raise SystemExit(f"cannot open {db}: {err}")
+        raise _RunError("open_db", f"cannot open {db}: {err}", str(db))
     try:
         return [con.execute(sql, args).fetchall() for sql, args in queries]
     except sqlite3.Error as err:
-        print(f"schema changed: {err}", file=sys.stderr)
-        raise SystemExit(1)
+        raise _RunError("query_db", f"schema changed: {err}", str(db))
     finally:
         con.close()
 
@@ -195,26 +224,95 @@ def measure(args: argparse.Namespace, now: datetime.datetime) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    started = time.monotonic()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    action_id = f"{time.time_ns()}-{os.getpid()}"
+    parser_kw: dict[str, object] = {
+        "prog": "decision-measures",
+        "description": __doc__,
+        "formatter_class": lambda prog: argparse.RawDescriptionHelpFormatter(prog, width=80),
+    }
+    if sys.version_info >= (3, 14):
+        parser_kw["color"] = False
+    ap = _Parser(**parser_kw)
     ap.add_argument("--log", type=Path, default=default_log())
     ap.add_argument("--db", type=Path, default=default_db())
     ap.add_argument("--main-thread", default=MAIN_THREAD)
     ap.add_argument("--first", type=int, default=20)
-    ap.add_argument("--since", type=utc_time, help="only log rows from this UTC time on, as an ISO date or time")
-    args = ap.parse_args(argv)
-    started = time.monotonic()
-    now = datetime.datetime.now(datetime.timezone.utc)
+    ap.add_argument(
+        "--since",
+        type=utc_time,
+        help="only log rows from this UTC time on (YYYY-MM-DD or YYYYMMDD, optional T/t/space + time, optional Z or +-HH[:MM])",
+    )
 
-    def log(outcome: str, **counts: int) -> None:
-        log_run({"utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "action": "measure", "outcome": outcome, "since": args.since, **counts, "duration_ms": round((time.monotonic() - started) * 1000)})
+    def log(outcome: str, since: str | None, first: int | None, **extra: object) -> None:
+        row: dict[str, object] = {
+            "utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "action_id": action_id,
+            "action": "measure",
+            "outcome": outcome,
+            "since": since,
+            "duration_ms": round((time.monotonic() - started) * 1000),
+        }
+        if first is not None:
+            row["first"] = first
+        for k, v in extra.items():
+            if v is not None:
+                row[k] = v
+        log_run(row)
+
+    def _silence_broken_stdout() -> None:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
+
+    try:
+        args = ap.parse_args(argv)
+    except OSError as err:
+        msg = f"decision-measures: failed to write help to stdout: {err}"
+        print(msg, file=sys.stderr)
+        log("failed", None, None, operation="write_stdout", error=msg)
+        _silence_broken_stdout()
+        return 1
+    except SystemExit as exc:
+        if exc.code == 0:
+            try:
+                sys.stdout.flush()
+            except OSError as err:
+                msg = f"decision-measures: failed to write help to stdout: {err}"
+                print(msg, file=sys.stderr)
+                log("failed", None, None, operation="write_stdout", error=msg)
+                _silence_broken_stdout()
+                return 1
+            raise
+        log("usage-error", None, None, operation="parse_args", error=ap.last_error or "usage error")
+        raise
 
     try:
         out = measure(args, now)
-    except SystemExit:
-        log("failed")
-        raise
-    print(json.dumps(out, indent=2, sort_keys=True))
-    log("change-course" if out["change_course"] else "ok", answered=out["answered"], **{name: len(out[name]) for name in ("m7_dismissed", "m8_lost_answers", "m8_check")})
+    except _RunError as err:
+        print(err.message, file=sys.stderr)
+        log("failed", args.since, args.first, operation=err.operation, path=err.path, error=err.message)
+        return 1
+    try:
+        print(json.dumps(out, indent=2, sort_keys=True))
+        sys.stdout.flush()
+    except OSError as err:
+        msg = f"decision-measures: failed to write report to stdout: {err}"
+        print(msg, file=sys.stderr)
+        log("failed", args.since, args.first, operation="write_stdout", error=msg)
+        _silence_broken_stdout()
+        return 1
+    log(
+        "change-course" if out["change_course"] else "ok",
+        args.since,
+        args.first,
+        answered=out["answered"],
+        **{name: len(out[name]) for name in ("m7_dismissed", "m8_lost_answers", "m8_check")},
+    )
     return 0
 
 

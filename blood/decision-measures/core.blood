@@ -161,6 +161,7 @@ pub fn utc_time(text: str) -> str fails { BadTime } {
     }
     if n == date_len {
         let d = try { std.time.parse_date(date_str)? } catch { _ => fail BadTime { input: text.clone() } }
+        if d.year < 1 || d.year > 9999 { fail BadTime { input: text.clone() } }
         return "${std.time.format_date(d)}T00:00:00"
     }
     if n <= date_len + 1u64 || (b[date_len] != 84u8 && b[date_len] != 116u8 && b[date_len] != 32u8) {
@@ -183,13 +184,23 @@ pub fn utc_time(text: str) -> str fails { BadTime } {
     let out = std.bytes.Bytes.with_capacity(n + 16u64)
     out.push_str(date_str)
     out.push_byte(84u8) // 'T'
-    // Normalize time-of-day: HH, HH:MM, HHMM, HHMMSS(.frac), or HH:MM:SS(.frac) -> HH:MM:SS(.frac)
+    // Normalize time-of-day: HH, HH:MM, HH:MM:SS([.,]digits), HHMM, or HHMMSS([.,]digits).
+    // Sub-second digits are validated and truncated to 9 (output is whole seconds).
     let has_colon = t_len >= 3u64 && b[t_start + 2u64] == 58u8
     if has_colon {
-        for i in t_start..tz_at {
-            out.push_byte(if b[i] == 44u8 { 46u8 } else { b[i] })
+        if t_len == 5u64 {
+            out.push_bytes(b[t_start..tz_at])
+            out.push_str(":00")
+        } else if t_len == 8u64 {
+            out.push_bytes(b[t_start..tz_at])
+        } else if t_len >= 10u64 && (b[t_start + 8u64] == 46u8 || b[t_start + 8u64] == 44u8) && all_digits(b, t_start + 9u64, tz_at) {
+            let frac_end = std.num.min(tz_at, t_start + 18u64)
+            out.push_bytes(b[t_start..(t_start + 8u64)])
+            out.push_byte(46u8)
+            out.push_bytes(b[(t_start + 9u64)..frac_end])
+        } else {
+            fail BadTime { input: text.clone() }
         }
-        if t_len == 5u64 { out.push_str(":00") }
     } else if t_len == 2u64 {
         out.push_bytes(b[t_start..tz_at])
         out.push_str(":00:00")
@@ -198,14 +209,16 @@ pub fn utc_time(text: str) -> str fails { BadTime } {
         out.push_byte(58u8)
         out.push_bytes(b[(t_start + 2u64)..tz_at])
         out.push_str(":00")
-    } else if t_len >= 6u64 {
+    } else if t_len == 6u64 || (t_len >= 8u64 && (b[t_start + 6u64] == 46u8 || b[t_start + 6u64] == 44u8) && all_digits(b, t_start + 7u64, tz_at)) {
         out.push_bytes(b[t_start..(t_start + 2u64)])
         out.push_byte(58u8)
         out.push_bytes(b[(t_start + 2u64)..(t_start + 4u64)])
         out.push_byte(58u8)
         out.push_bytes(b[(t_start + 4u64)..(t_start + 6u64)])
-        for i in (t_start + 6u64)..tz_at {
-            out.push_byte(if b[i] == 44u8 { 46u8 } else { b[i] })
+        if t_len > 6u64 {
+            let frac_end = std.num.min(tz_at, t_start + 16u64)
+            out.push_byte(46u8)
+            out.push_bytes(b[(t_start + 7u64)..frac_end])
         }
     } else {
         fail BadTime { input: text.clone() }
@@ -224,12 +237,15 @@ pub fn utc_time(text: str) -> str fails { BadTime } {
         out.push_bytes(b[tz_at..(tz_at + 3u64)])
         out.push_byte(58u8)
         out.push_bytes(b[(tz_at + 3u64)..n])
-    } else {
+    } else if tz_len == 6u64 {
         out.push_bytes(b[tz_at..n])
+    } else {
+        fail BadTime { input: text.clone() }
     }
     let norm = try { out.to_str()? } catch { _ => fail BadTime { input: text.clone() } }
     let ts = try { std.time.parse_rfc3339(norm)? } catch { _ => fail BadTime { input: text.clone() } }
     let secs = if ts.ns >= 0 { ts.ns / 1_000_000_000 } else { (ts.ns - 999_999_999) / 1_000_000_000 }
+    if secs < -62_135_596_800 || secs > 253_402_300_799 { fail BadTime { input: text.clone() } }
     format_utc_secs(secs)
 }
 
@@ -590,6 +606,44 @@ priv fn sorted_wait_json(m: Map<str, WaitVal>) -> str {
     }
     out.push_byte(125u8)
     try { out.to_str()? } catch { _ => "{}" }
+}
+
+/// Normalize a POSIX path string like Python's str(pathlib.Path(p)):
+/// collapses redundant slashes and '.' segments while preserving leading '/' or '//'.
+pub fn normalize_py_path(raw: str) -> str {
+    if raw.is_empty() { return "." }
+    let bv = std.bytes.of_str(raw)
+    let b = bv.view_of()
+    let n = b.len()
+    let leading_slashes = 0u64
+    while leading_slashes < n && b[leading_slashes] == 47u8 { leading_slashes = leading_slashes + 1u64 }
+    let prefix = if leading_slashes == 0u64 {
+        ""
+    } else if leading_slashes == 2u64 {
+        "//"
+    } else {
+        "/"
+    }
+    let parts: Vec<str> = []
+    let i = leading_slashes
+    while i < n {
+        while i < n && b[i] == 47u8 { i = i + 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && b[i] != 47u8 { i = i + 1u64 }
+        let seg = raw[start..i].clone()
+        if seg != "." { parts.push(move seg) }
+    }
+    if parts.is_empty() {
+        return if prefix.is_empty() { "." } else { prefix }
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 2u64)
+    out.push_str(prefix)
+    for idx in 0u64..parts.len() {
+        if idx > 0u64 { out.push_byte(47u8) }
+        out.push_str(parts[idx])
+    }
+    try { out.to_str()? } catch { _ => raw.clone() }
 }
 
 /// Format Measures as sorted-key 2-space-indented JSON via std.json.encode_pretty_with.

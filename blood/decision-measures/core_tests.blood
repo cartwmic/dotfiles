@@ -173,13 +173,28 @@ test "exhaustive step-order check: all permutations of answer + reply retries + 
     }
 }
 
-test "utc_time rejects lowercase z matching Python fromisoformat" {
+test "utc_time accepts nanosecond fractions and rejects lowercase z matching Python fromisoformat" {
     let bad = try { let _ = utc_time("20261222T1030z")?; false } catch { BadTime { .. } => true }
     assert bad
     let bad2 = try { let _ = utc_time("2026-12-22T10:30z")?; false } catch { BadTime { .. } => true }
     assert bad2
     let ok = try { utc_time("20261222T1030Z")? } catch { BadTime { .. } => "" }
     assert ok == "2026-12-22T10:30:00"
+    let ns = try { utc_time("2026-12-22T10:15:30.123456789Z")? } catch { BadTime { .. } => "" }
+    assert ns == "2026-12-22T10:15:30"
+    let comma = try { utc_time("2026-12-22T10:15:30,5Z")? } catch { BadTime { .. } => "" }
+    assert comma == "2026-12-22T10:15:30"
+}
+
+test "normalize_py_path matches Python pathlib.Path string normalization" {
+    assert normalize_py_path("") == "."
+    assert normalize_py_path(".") == "."
+    assert normalize_py_path("./missing.sqlite") == "missing.sqlite"
+    assert normalize_py_path("a/./b//c/") == "a/b/c"
+    assert normalize_py_path("//host/share") == "//host/share"
+    assert normalize_py_path("///tmp//file.db") == "/tmp/file.db"
+    assert normalize_py_path("a/../b") == "a/../b"
+    assert normalize_py_path("/") == "/"
 }
 
 test "compute_measures negative and zero --first match Python slice semantics" {
