@@ -418,6 +418,24 @@ def _latest_run_status(con, thread_id):
     return str(row[0]) if row and row[0] else "completed"
 
 
+def _omit_interruption(con, child, result, at=None, task=None):
+    """Report a shared stop once, on the lead. Match the task before considering run order."""
+    text = str(result or "").strip()
+    if not text or text.startswith(("Stopped with its parent.", "Stopped with its parent:")):
+        return True
+    if not child:
+        return False
+    return con.execute("""
+        SELECT 1 FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = :child AND type = 'run_interrupt_request' AND status = 'completed'
+          AND run_id = (SELECT run_id FROM orchestration_v2_projection_runs
+                        WHERE thread_id = :child AND (:at IS NULL OR requested_at <= :at)
+                          AND (:task IS NULL OR COALESCE(json_extract(payload_json, '$.delegatedTaskId'), :task) = :task)
+                        ORDER BY json_extract(payload_json, '$.delegatedTaskId') = :task DESC, ordinal DESC LIMIT 1)
+        LIMIT 1
+    """, {"child": child, "at": at, "task": task}).fetchone() is not None
+
+
 def _environment_id(db_path):
     """Read T3's sibling environment-id file for clickable t3-thread://v2 links, or '' if absent."""
     env_file = Path(db_path).resolve().parent / "environment-id"
@@ -518,26 +536,33 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                FROM orchestration_v2_projection_subagents WHERE status IN ('failed', 'interrupted')"""
         ):
             if parent in parents:
-                title = json_object(raw).get("title") or "helper"
-                failures.append("%s / %s: %s at %s" % (parents[parent], title, status, updated))
                 recorded.add(child)
+                helper = json_object(raw)
+                if status == "interrupted" and _omit_interruption(con, child, helper.get("result"), updated, helper.get("id")):
+                    continue
+                title = helper.get("title") or "helper"
+                failures.append("%s / %s: %s at %s" % (parents[parent], title, status, updated))
         for parent, tid, title in helpers:
-            if tid not in recorded and parent in parents and (status := _latest_run_status(con, tid)) in ("failed", "interrupted", "cancelled"):
-                failures.append("%s / %s: %s %s" % (parents[parent], title or tid, status, _last_message_text(con, tid)))
+            if tid not in recorded and parent in parents and (status := _latest_run_status(con, tid)) in ("failed", "interrupted"):
+                message = _last_message_text(con, tid)
+                if status == "interrupted" and _omit_interruption(con, tid, message):
+                    continue
+                failures.append("%s / %s: %s %s" % (parents[parent], title or tid, status, message))
         active_runs, failed_runs, later = [], [], set()
         for rid, wf, title, status, detail, started, raw, result, ended in con.execute(
             """
             SELECT run_id, workflow, title, status, detail, started_at, input_json, result_json, ended_at
             FROM workflow_runs
             WHERE (ended_at IS NULL AND status IN ('running', 'waiting', 'paused', 'failed', 'interrupted'))
+               OR (workflow = 'review' AND ended_at IS NOT NULL)
                OR (julianday(ended_at) >= julianday(?) AND
-                   (workflow IN ('review', 'steward-obligations') OR status IN ('failed', 'interrupted') OR
+                   (workflow = 'steward-obligations' OR status IN ('failed', 'interrupted') OR
                     CASE WHEN json_valid(result_json) THEN json_extract(result_json, '$.outcome') END
                     IN ('incomplete', 'failed', 'interrupted', 'crashed')))
             ORDER BY started_at DESC
             """, (closed_since.isoformat(),)
         ):
-            if ended and not in_window(parse_time(ended), closed_since, until):
+            if ended and not in_window(parse_time(ended), None if wf == "review" else closed_since, until):
                 continue
             if until and (at := parse_time(started)) and at >= until:
                 continue
@@ -569,6 +594,8 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             run = {"runId": rid, "workflow": wf, "title": title or rid, "status": status,
                    "detail": detail, "startedAt": started, "endedAt": ended,
                    "repo": request.get("repo"), "prs": request.get("prs") or [request.get("pr")]}
+            if wf == "review" and ended and parse_time(ended) < closed_since:
+                run["needsOpenChange"] = True
             (failed_runs if failed else active_runs).append(run)
         decisions_ended = []
         for rid, title, status, input_json, result_json, ended_at in con.execute(
