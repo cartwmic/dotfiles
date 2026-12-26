@@ -3,6 +3,7 @@
 Everything here is made up: the session record, the register and the inputs hold no real text.
 """
 import atexit
+import http.server
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
@@ -97,3 +99,30 @@ def fake_executable(path, body):
     Path(path).write_text("#!/bin/sh\n" + body, encoding="utf-8")
     os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
     return path
+
+
+def page_server(case, pages, broken):
+    """A page server on this computer: `pages` is {id: comments}, `broken` {id, or None for the list: the HTTP code it answers, or "cut off"}. Gives its address; it ends with the test."""
+    class Pages(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            page = self.path.split("/")[3] if self.path.endswith("/comments") else None
+            cut = broken.get(page) == "cut off"
+            self.send_response(200 if cut else broken.get(page, 200))
+            if cut:
+                self.send_header("Content-Length", "9999")
+            self.end_headers()
+            self.wfile.write(json.dumps([{"id": p} for p in pages] if page is None else pages[page]).encode())
+
+        def log_message(self, *args):
+            pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Pages)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    if case is None:
+        atexit.register(server.shutdown)
+    else:
+        case.addCleanup(server.server_close)
+        case.addCleanup(server.shutdown)
+    return f"http://127.0.0.1:{server.server_port}"
+
+
+os.environ["SHARTIFACTS_URL"] = page_server(None, {}, {})   # no page at all, unless a test names its own
