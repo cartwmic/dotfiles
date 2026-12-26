@@ -1582,9 +1582,15 @@ def externals_standin(export, tmp):
     """No network for externals. Each archive table's url in the export's .chezmoiexternal.toml points at a local
     .tar.gz in the temp dir, holding one empty file per `include` pattern (`**` -> f, `*` -> x) under
     `stripComponents` top folders. The file itself stays, so an `include ".chezmoiexternal.toml"` still renders."""
-    path = os.path.join(export, ".chezmoiexternal.toml")
-    if not os.path.isfile(path):
-        return
+    for directory, _, files in os.walk(export):
+        if ".chezmoiexternal.toml" in files:
+            path = os.path.join(directory, ".chezmoiexternal.toml")
+            if not os.path.islink(path):
+                # Each source directory numbers its archive tables from zero.
+                _standin_file(path, tempfile.mkdtemp(dir=tmp))
+
+
+def _standin_file(path, tmp):
     with open(path, encoding="utf-8", errors="replace") as fh:
         text = fh.read()
     blocks = re.split(r"(?m)^(?=\[)", text)
