@@ -51,16 +51,27 @@ function readExpected(file: string): { expected: Expected; expectedSince?: numbe
 const env = process.env;
 const home = env.HOME || homedir();
 const starting = ["--start","--player"].includes(process.argv[2] ?? "");
+const dir = join(stateHomeOf(env, home), "steward-checks", "allowances");
+const file = join(dir, "history.jsonl");
+// Only the allowance watchdog stores readings. A launch cannot seed them.
+let history: ReturnType<typeof readHistory>;
+try {
+  history = readHistory(file);
+} catch (error) {
+  if (!starting) throw error;
+  history = [];
+}
+if (starting && !history.length) {
+  console.log("No local allowance readings. Use the direct launch on this machine.");
+  process.exit(0);
+}
 const input = (starting ? { now: Date.now(), marks: {} } : JSON.parse(readFileSync(0,"utf8"))) as
   { now: number; marks: Marks; test?: boolean; balance?: boolean };
 const reply = await readT3(starting ? join(home, ".local/bin/t3") : process.argv[process.argv.indexOf("--t3") + 1]!);
 const t3 = reply.why === "" ? fromT3(reply.text) : undefined;
 const hub = needsHub(t3, input.now) ? await readHub(env, home, input.now) : undefined;
 
-const dir = join(stateHomeOf(env, home), "steward-checks", "allowances");
 mkdirSync(dir, { recursive: true });
-const file = join(dir, "history.jsonl");
-const history = readHistory(file);
 const { expected, expectedSince, why: expectedWhy } = readExpected(join(dir, "expected.json"));
 const { keep, ...result } = judge({ now: input.now, t3, hub: hub?.allowances, history, marks: input.marks, expected, expectedSince, test: input.test });
 if (!starting) keepHistory(file, history, keep, new Date(input.now));

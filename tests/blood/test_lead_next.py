@@ -267,6 +267,17 @@ esac""")
             self.assertIn("lead-next "+flag+" JOB-1 BRIEF_FILE",hook.stderr)
         def start(flag="--start"):
             return self.run_cli(flag,"JOB-1",str(brief),now=at(0),extra_env=env)
+        history_file = meters / "history.jsonl"
+        history_file.rename(meters / "saved-history")
+        for contents in (None, "", "bad row\n", '{"account":"test","at":"invalid"}\n'):
+            if contents is not None:
+                history_file.write_text(contents)
+            for flag in ("--start", "--player"):
+                direct = start(flag)
+                self.assertEqual(direct.returncode, 0, direct.stderr)
+                self.assertIn("direct", direct.stdout, direct.stderr)
+                self.assertFalse((self.dir / "received").exists())
+        history_file.with_name("saved-history").rename(history_file)
         import sqlite3
         lock = sqlite3.connect(meters / "dispatch.lock")
         try:
