@@ -30,21 +30,28 @@ CHECK_MODES = {
     "shartifact-vouch": MODES,
     "t3-text-gate/leak": MODES,
     "t3-text-gate/header": MODES,
+    "t3-text-gate/job-start": MODES,
+    "t3-text-gate/chat": MODES,
     "caller-limits": ("t3",),
     "role-reminder": ("t3",),
     "agent-check/unverified-assertion": MODES,
     "agent-check/quantitative-show-work": MODES,
     "agent-check/empty-promise": MODES,
     "agent-check/empty-promise-backed": ("t3",),
+    "agent-check/cursor-reply-handoff": ("t3",),
 }
 
 BEHAVIORAL_CHECKS = tuple(CHECK_MODES)
 STOP_RULES = tuple(
     key.removeprefix("agent-check/")
     for key in CHECK_MODES
-    if key.startswith("agent-check/") and key != "agent-check/empty-promise-backed"
+    if key.startswith("agent-check/") and key not in ("agent-check/empty-promise-backed", "agent-check/cursor-reply-handoff")
 )
-T3_TEXT_CHECKS = tuple(key.removeprefix("t3-text-gate/") for key in CHECK_MODES if key.startswith("t3-text-gate/"))
+T3_TEXT_CHECKS = tuple(
+    key.removeprefix("t3-text-gate/")
+    for key in CHECK_MODES
+    if key.startswith("t3-text-gate/") and key not in ("t3-text-gate/job-start", "t3-text-gate/chat")
+)
 
 HOOK_SUPPORT_FILES = frozenset({
     "antigravity_payload.py",
@@ -77,8 +84,16 @@ TOOLS = {
               "chat": ("mcp__t3_code__t3_thread_send",),
               "public-text": tuple("mcp__t3_code__" + tool for _, tool in SERVER_TOOLS["public-text"])},
     "cursor": {"shell": ("Shell",), "search": ("Grep",), "read": ("Read",), "edit": ("Write",), **server_tools("MCP:{1}", "CallDynamicTool")},
-    "gemini": {"shell": ("run_command",), "search": ("grep_search", "find_by_name"), "read": ("read_file",), "edit": ("write_file", "edit_file"),
-               **server_tools("mcp_{}_{}", "call_mcp_tool", "mcp_t3-code_tool_call")},
+    "gemini": {
+        "shell": ("run_command",),
+        "search": ("grep_search", "find_by_name"),
+        "read": ("read_file",),
+        "edit": ("write_file", "edit_file"),
+        **server_tools("mcp_{}_{}", "call_mcp_tool"),
+        "job-start": (*("mcp_t3-code_" + tool for _, tool in SERVER_TOOLS["job-start"]), "call_mcp_tool", "mcp_t3-code_tool_call"),
+        "chat": ("mcp_t3-code_t3_thread_send", "call_mcp_tool", "mcp_t3-code_tool_call"),
+        "public-text": (*("mcp_t3-code_" + tool for _, tool in SERVER_TOOLS["public-text"]), "call_mcp_tool", "mcp_t3-code_tool_call"),
+    },
     "pi": {"shell": ('"bash"',), "read": ('"read"',), "edit": ('"write"', '"edit"'), **server_tools("mcp__{}__{}"), "server": ('"mcp__"',),
            "job-start": tuple(tool for _, tool in SERVER_TOOLS["job-start"]),
            "chat": ("t3_thread_send",),
@@ -130,6 +145,10 @@ LACKS = {
         ),
         "agent-check/empty-promise@standalone": Gap(
             reason="Standalone Cursor only counts empty promises until same-turn edits can be verified.",
+            item="AGENT-724",
+        ),
+        "agent-check/cursor-reply-handoff@t3": Gap(
+            reason="Cursor live turns can reach Stop with no saved reply file (no-reply-file), silencing all Stop rules.",
             item="AGENT-724",
         ),
     },
