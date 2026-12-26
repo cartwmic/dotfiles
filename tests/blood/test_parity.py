@@ -304,12 +304,13 @@ class BloodPythonParityTests(unittest.TestCase):
                 ("since-nanos", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T09:00:00.123456789Z"], False),
                 ("since-compact-tz", ["--log", str(log), "--db", "/dev/null", "--since", "20261222T100000+0100"], False),
                 ("since-lower-z", ["--log", str(log), "--db", "/dev/null", "--since", "20261222T1030z"], False),
-                # Exotic Python fromisoformat forms route to Python via the installed wrapper without narrowing Python.
-                ("since-underscore-sep", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22_10:30"], True),
-                ("since-week-date", ["--log", str(log), "--db", "/dev/null", "--since", "2026W522"], True),
-                ("since-hour-24", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T24:00:00Z"], True),
-                ("since-year-9999", ["--log", str(log), "--db", "/dev/null", "--since", "9999-12-31T00:00:00Z"], True),
-                ("since-submin-tz", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T10:15:30+01:00:00"], True),
+                # Exotic Python fromisoformat forms handled directly by the Blood binary via python3 fallback.
+                ("since-underscore-sep", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22_10:30"], False),
+                ("since-week-date", ["--log", str(log), "--db", "/dev/null", "--since", "2026W522"], False),
+                ("since-hour-24", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T24:00:00Z"], False),
+                ("since-year-9999", ["--log", str(log), "--db", "/dev/null", "--since", "9999-12-31T00:00:00Z"], False),
+                ("since-submin-tz", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T10:15:30+01:00:00"], False),
+                ("since-submin-compact-tz", ["--log", str(log), "--db", "/dev/null", "--since", "2026-12-22T10:15:30+010030"], False),
                 ("first-2", ["--log", str(log), "--db", str(db), "--first=2"], False),
                 ("first-neg1", ["--log", str(log), "--db", str(db), "--first", "-1"], True),
                 ("first-neg99", ["--log", str(log), "--db", str(db), "--first", "-99"], False),
@@ -346,7 +347,7 @@ class BloodPythonParityTests(unittest.TestCase):
                     elif label == "since-nanos":
                         self.assertEqual(r_bl.returncode, 0)
                         self.assertEqual(json.loads(r_bl.stdout)["answered"], 6)
-                    elif label in ("since-underscore-sep", "since-week-date", "since-hour-24", "since-year-9999", "since-submin-tz"):
+                    elif label in ("since-underscore-sep", "since-week-date", "since-hour-24", "since-year-9999", "since-submin-tz", "since-submin-compact-tz"):
                         self.assertEqual(r_bl.returncode, 0)
                     elif label == "first-neg1":
                         parsed = json.loads(r_bl.stdout)

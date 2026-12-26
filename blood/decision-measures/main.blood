@@ -275,7 +275,24 @@ priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
     } catch { _ => false }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn parse_since_with_python(input: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "import datetime,sys;d=datetime.datetime.fromisoformat(sys.argv[1]);print((d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)).astimezone(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S'))")
+    std.sys.arg(mut cmd, input)
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return .None }
+    if out.timed_out { return .None }
+    match out.status {
+        .Code { code } if code == 0 => {
+            let trimmed = out.stdout.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+        }
+        _ => .None,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let timer = std.time.Timer.start()
     let now_ns = std.sys.Clock.wall().ns
     let now_s = now_ns / 1_000_000_000
@@ -313,10 +330,14 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         } else if parse_opt_arg(args.view_of(), mut i, "--since", false) is .Some(v) {
             let norm = try { utc_time(v)? } catch {
                 BadTime { input } => {
-                    let msg = "decision-measures: not a date or time: '${input}' (use 2026-12-22 or 2026-12-22T10:00Z)"
-                    std.sys.Stdio.eprintln(msg)
-                    log_failed(timer, action_id, utc_z, "usage-error", .None, .None, "parse_args", .None, msg)
-                    return 2
+                    if parse_since_with_python(input) is .Some(py_norm) {
+                        py_norm
+                    } else {
+                        let msg = "decision-measures: not a date or time: '${input}' (use 2026-12-22 or 2026-12-22T10:00Z)"
+                        std.sys.Stdio.eprintln(msg)
+                        log_failed(timer, action_id, utc_z, "usage-error", .None, .None, "parse_args", .None, msg)
+                        return 2
+                    }
                 }
             }
             since_opt = .Some(norm)
