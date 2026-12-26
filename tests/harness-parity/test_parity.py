@@ -15,8 +15,9 @@ from pathlib import Path
 REPO = Path(os.environ.get("DOTFILES_ROOT", Path(__file__).resolve().parents[2]))
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/harness_parity.py"
 sys.dont_write_bytecode = True
-sys.path[:0] = [str(SCRIPT.parent), str(REPO / "tests/support")]
+sys.path[:0] = [str(SCRIPT.parent), str(REPO / "tests/support"), str(REPO / "dot_local/share/agent-harness/hooks"), str(REPO / "dot_local/share/agent-harness")]
 import harness_parity as hp
+import parity_table as pt
 import source_tree
 from work_data import WORK_DATA
 
@@ -123,7 +124,8 @@ class Core(unittest.TestCase):
 
     def everything(self):
         """What each harness has when it lacks only what its list says."""
-        return {name: sees(name, *hp.GUARDS) - set(hp.LACKS.get(name, {})) for name in hp.TOOLS}
+        wiring = hp.wiring_lacks(hp.LACKS)
+        return {name: sees(name, *hp.GUARDS) - set(wiring.get(name, {})) for name in hp.TOOLS}
 
     def test_only_guards_wired_somewhere_are_required_everywhere(self):
         self.assertEqual(list(hp.guard_failures(WORK, {"claude": set(), "pi": set()})), [])
@@ -132,15 +134,60 @@ class Core(unittest.TestCase):
 
     def test_a_missing_check_needs_a_reason_and_a_reason_needs_a_missing_check(self):
         table = self.everything()
+        wiring = hp.wiring_lacks(hp.LACKS)
         self.assertEqual(list(hp.guard_failures("personal", table)), [])
         for harness in table:
             with self.subTest(harness=harness):
-                lost, stale = sorted(table[harness])[0], sorted(hp.LACKS.get(harness, {}))[:1]
+                lost, stale = sorted(table[harness])[0], sorted(wiring.get(harness, {}))[:1]
                 found = hp.guard_failures("personal", {**table, harness: table[harness] - {lost} | set(stale)})
                 self.assertEqual([(f["harness"], f["item"]) for f in found], [(harness, item) for item in (lost, *stale)])
-        self.assertTrue(all(reason.strip() for lacks in hp.LACKS.values() for reason in lacks.values()))
-        for harness, lacks in hp.LACKS.items():
+        self.assertEqual(pt.validate_gaps(hp.LACKS), [])
+        for harness, lacks in wiring.items():
             self.assertEqual(set(lacks) - sees(harness, *hp.GUARDS), set(), harness)   # a reason for a check or tool that is gone, or misspelled
+
+    def test_parity_table_is_the_single_source_of_truth(self):
+        from agent_check.domain.models import EMPTY_PROMISE_RULE, STOP_RULES as AC_STOP_RULES
+
+        self.assertIs(hp.GUARDS, pt.GUARDS)
+        self.assertIs(hp.LACKS, pt.LACKS)
+        self.assertIs(hp.TOOLS, pt.TOOLS)
+        self.assertIs(hp.NOT_GUARDS, pt.NOT_GUARDS)
+        self.assertEqual(set(pt.STOP_RULES), set(AC_STOP_RULES) | {EMPTY_PROMISE_RULE.name})
+        covered_guards = {check.split("/", 1)[0] for check in pt.BEHAVIORAL_CHECKS}
+        self.assertEqual(covered_guards, set(pt.GUARDS))
+        for key in pt.STOP_RULES:
+            self.assertIn(f"agent-check/{key}", pt.BEHAVIORAL_CHECKS)
+
+    def test_gap_policy_requires_open_board_item_except_the_five_accepted_gaps(self):
+        self.assertEqual(len(pt.ACCEPTED_GAPS), 5)
+        bad_no_item = {"codex": {"agent-check/empty-promise@standalone": pt.Gap(reason="missing item")}}
+        self.assertEqual([p["kind"] for p in pt.validate_gaps(bad_no_item)], ["gap-policy"])
+        bad_card = {"codex": {"agent-check/empty-promise@standalone": pt.Gap(reason="wrong card", card=pt.ACCEPTED_CARD)}}
+        self.assertEqual([p["kind"] for p in pt.validate_gaps(bad_card)], ["gap-policy"])
+        valid_gap = {"codex": {"agent-check/empty-promise@standalone": pt.Gap(reason="open", item="AGENT-724")}}
+        self.assertEqual(pt.validate_gaps(valid_gap, item_states={"AGENT-724": "open"}), [])
+        self.assertEqual([p["kind"] for p in pt.validate_gaps(valid_gap, item_states={"AGENT-724": "closed"})], ["gap-item-closed"])
+        self.assertEqual([p["kind"] for p in pt.validate_gaps(valid_gap, item_states={"AGENT-724": "missing"})], ["gap-item-missing"])
+        self.assertEqual([p["kind"] for p in pt.validate_gaps(valid_gap, item_states={"AGENT-724": "not known"})], ["gap-item-unknown"])
+
+    def test_check_board_items_distinguishes_open_closed_missing_and_not_known(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = write_program(Path(tmp) / "plane-item", """#!/usr/bin/env python3
+import json, sys
+key = sys.argv[2]
+if key == "AGENT-1":
+    print(json.dumps({"group": "started"}))
+elif key == "AGENT-2":
+    print(json.dumps({"group": "completed"}))
+elif key == "AGENT-3":
+    sys.exit(3)
+else:
+    sys.exit(1)
+""")
+            states = hp.check_board_items({"AGENT-1", "AGENT-2", "AGENT-3", "AGENT-4"}, plane_bin=str(stub))
+            self.assertEqual(states, {"AGENT-1": "open", "AGENT-2": "closed", "AGENT-3": "missing", "AGENT-4": "not known"})
+            missing_bin = hp.check_board_items({"AGENT-1"}, plane_bin=str(Path(tmp) / "no-such-bin"))
+            self.assertEqual(missing_bin, {"AGENT-1": "not known"})
 
     def test_a_hook_that_no_list_names_is_reported(self):
         def names(harness, event, matcher, command):
@@ -513,7 +560,8 @@ class Home:
 
     def live(self, log, *flags, as_json=True):
         return subprocess.run([sys.executable, SCRIPT, "--live", "--home", self.home, "--source", self.source,
-                               "--log", log, *(["--json"] if as_json else []), *flags], env=self.env, cwd=self.home, text=True,
+                               "--log", log, *(["--json"] if as_json else []), *flags],
+                              env={**self.env, "HARNESS_PARITY_SKIP_BOARD": "1"}, cwd=self.home, text=True,
                               capture_output=True, timeout=60)
 
 
