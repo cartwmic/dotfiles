@@ -70,7 +70,7 @@ class Command(unittest.TestCase):
         log.parent.mkdir(parents=True)
         row = json.dumps({"workflow": "agent-cases", "run": "run-1", "stage": "result", "action": "stage", "outcome": "done"})
         with t3.open("a") as script:
-            print(f"(sleep 3; echo '{row}' >> '{log}') >/dev/null 2>&1 &", file=script)
+            print(f"(sleep 3; echo '{row}' >> '{log}') >/dev/null 2>&1 &", file=script)  # real-clock: the command is another process, and the result has to come after its start
         self.run_it("run", "--daily", "--all-models")
         self.assertEqual([row["action"] for row in map(json.loads, log.read_text().splitlines())], ["stage", "command"])
         self.assertIs(self.log()[-1]["daily"], True)
