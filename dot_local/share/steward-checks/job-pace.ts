@@ -14,6 +14,7 @@ export interface Turn {
   finished: boolean;
   history: number | null;
   movable: boolean;
+  priorMs?: number;
 }
 export function pool(driver: string, model: string) {
   return driver === "antigravity" && /^(claude|gpt)-/.test(model) ? "antigravity/Claude and GPT" : driver;
@@ -40,6 +41,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     job.calls++;
     jobs.set(turn.id, job);
   }
+  let reflectedAt = 0;
   let points = 0,
     runtime = 0,
     sessionPoints = 0,
@@ -48,6 +50,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     const prev = samples[i - 1]!,
       next = samples[i]!;
     const delta = next.usedPercent! - prev.usedPercent!;
+    if (delta > 0 || !sameReset(prev.resetsAt, next.resetsAt) || delta < -1) reflectedAt = Date.parse(next.at);
     if (!sameReset(prev.resetsAt, next.resetsAt) || delta < 0) continue;
     const from = Date.parse(prev.at),
       to = Date.parse(next.at);
@@ -87,32 +90,56 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   // Charge unobserved work even if it finished or crossed a reset. The recent
   // rate already includes measured turns, so never charge their full cost twice.
   const unmetered = turns.reduce((sum, t) => sum + overlap(t, at, now) * price, 0);
-  let pending = unmetered;
-  for (const { turn, ms } of entries) {
-    if (turn.finished || turn.kind === "other" || (turn.end != null && turn.end <= at)) continue;
-    const estimate = estimates[turn.kind];
-    if (!estimate) {
-      pending = Infinity;
-      break;
+  function pendingCost() {
+    let pending = unmetered;
+    for (const { turn, ms } of entries) {
+      if (turn.finished || turn.kind === "other" || (turn.end != null && turn.end <= at)) continue;
+      const estimate = estimates[turn.kind];
+      if (!estimate) {
+        pending = Infinity;
+        break;
+      }
+      // An overlong turn is still spending. Carry its observed cost per
+      // active hour until the next reading instead of assuming it is done.
+      pending += estimate.cost * Math.max(0, 1 - (ms + (turn.priorMs ?? 0)) / estimate.ms);
     }
-    pending += estimate.cost * Math.max(0, 1 - ms / estimate.ms);
+    return pending;
   }
-  const recent = a.perHour ?? a.range?.perHour ?? 0;
+  function recentRate() {
+    const activeRate = entries.reduce((sum, { turn, ms }) => {
+      if (turn.end || turn.finished || turn.kind === "other") return sum;
+      const q = estimates[turn.kind];
+      return q && ms + (turn.priorMs ?? 0) >= q.ms ? sum + (HOUR * q.cost) / q.ms : sum;
+    }, 0);
+    return Math.max(activeRate, a.perHour ?? a.range?.perHour ?? 0);
+  }
   const short = a.sessionLeft != null;
   const sessionHours = short ? (Date.parse(a.sessionResetsAt!) - now) / HOUR : Infinity;
   const shortRoom = short ? (weekPoints ? (a.sessionLeft! * weekPoints) / sessionPoints : 0) : Infinity;
   function room(cost: number, ms: number) {
-    const span = Math.min(hours, sessionHours, short ? Infinity : ms / HOUR);
-    if (!(span > 0 && rate > recent)) return -Infinity;
-    return Math.min(remaining, shortRoom, (rate - recent) * span) - pending - cost;
+    const recent = recentRate();
+    const spare = rate - recent;
+    if (!(hours > 0 && sessionHours > 0 && spare > 0 && cost > 0)) return -Infinity;
+    // A finite job can run faster than the weekly pace. Allow one whole
+    // quote, then space starts by its cost at the spare rate. Both windows
+    // must still cover background use, unfinished work and the quote.
+    const capacity = Math.max(cost, spare * Math.min(hours, sessionHours, ms / HOUR));
+    return Math.min(remaining - recent * hours, shortRoom - (short ? recent * sessionHours : 0), capacity) - pendingCost() - cost;
   }
   return {
     key: account(a),
+    reflectedAt,
+    turns,
     at,
     rate,
-    recent,
+    get recent() {
+      return recentRate();
+    },
     price,
-    pending,
+    get pending() {
+      return pendingCost();
+    },
+    now,
     jobs,
     estimates,
     room,
@@ -121,6 +148,25 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   };
 }
 export type Forecast = ReturnType<typeof forecast>;
+
+// Borrow duration, never points, across plans. An account without a local
+// role sample pays its own measured price for the observed role duration.
+// count=0 distinguishes these initial estimates from local measurements.
+export function fillEstimates(accounts: Forecast[]) {
+  for (const kind of ["lead", "player"] as const) {
+    const samples = accounts.flatMap((a) => (a.estimates[kind]?.count ? [a.estimates[kind]!] : []));
+    const count = samples.reduce((n, q) => n + q.count, 0);
+    if (!count) continue;
+    const ms = samples.reduce((n, q) => n + q.ms * q.count, 0) / count;
+    for (const a of accounts) {
+      if (!a.estimates[kind] && a.price > 0) a.estimates[kind] = { ms, cost: ms * a.price, count: 0 };
+    }
+  }
+}
+
+export function nextSlot(a: Forecast, cost: number, start: number) {
+  return start + (HOUR * cost) / (a.rate - a.recent);
+}
 
 export function choose(accounts: Forecast[], kind: Kind) {
   return accounts
@@ -134,18 +180,18 @@ export function choose(accounts: Forecast[], kind: Kind) {
 }
 
 // Compare hours of allowance, since a point on one plan is not a point on another.
-export function nextMove(accounts: Forecast[]) {
+export function nextMove(accounts: Forecast[], destinations = accounts) {
   return accounts
     .flatMap((source) => {
       const typical = source.estimates.lead;
       if (!typical || !(source.recent > source.rate && source.rate > 0)) return [];
       return [...source.jobs.values()].flatMap(({ turn, ms }) => {
         if (!turn.movable || turn.kind !== "lead" || turn.finished || !turn.end || !turn.history) return [];
-        const fraction = 1 - ms / typical.ms;
+        const fraction = 1 - (ms + (turn.priorMs ?? 0)) / typical.ms;
         // Do not move a lead with less than one normal turn of work left.
         if (fraction * typical.ms <= turn.end - turn.start) return [];
         const saved = fraction * typical.cost;
-        return accounts.flatMap((dest) => {
+        return destinations.flatMap((dest) => {
           const quote = dest.estimates.lead;
           if (dest === source || !quote || dest.rate <= 0) return [];
           const histories = [...dest.jobs.values()].filter((j) => j.turn.kind === "lead" && j.turn.finished && j.turn.history);
@@ -166,14 +212,19 @@ export function nextMove(accounts: Forecast[]) {
 
 type Move = NonNullable<ReturnType<typeof nextMove>> & { at: string };
 
-export function availableAccounts(accounts: Forecast[], starts: { key: string; at: string }[], move?: Move) {
-  return accounts.filter((a) => !starts.some((s) => s.key === a.key && Date.parse(s.at) >= a.at) && !(move?.to === a.key && Date.parse(move.at) >= a.at));
+export function availableAccounts(accounts: Forecast[], starts: { key: string; at: string }[], move?: Move, next: Record<string, number> = {}) {
+  return accounts.filter(
+    (a) =>
+      (next[a.key] ?? 0) <= a.now &&
+      !starts.some((s) => s.key === a.key && Date.parse(s.at) >= a.reflectedAt) &&
+      !(move?.to === a.key && Date.parse(move.at) >= a.reflectedAt),
+  );
 }
 
 export function measuredTurn(move: Move, src: Forecast, dest: Forecast) {
-  const turn = dest.jobs.get(move.id)?.turn;
-  if (!turn?.end || turn.start < Date.parse(move.at) || Math.min(src.at, dest.at) <= turn.end) return;
-  return turn.end - turn.start;
+  const turns = dest.turns.filter((t) => t.id === move.id && t.start >= Date.parse(move.at));
+  if (!turns.length || turns.some((t) => !t.end || Math.min(src.at, dest.at) <= t.end!)) return;
+  return turns.reduce((n, t) => n + t.end! - t.start, 0);
 }
 
 export function assessHandoff(move: Move, src: Forecast, dest: Forecast, ms: number, uncached: number | undefined, repeated: number) {

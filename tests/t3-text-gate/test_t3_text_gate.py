@@ -385,8 +385,8 @@ class Starts(Gate):
                 ("delegate_task", {"task": "Seat: Fresh player — model\nJOB-3"}, "--player"),
                 ("create_threads", {"threads": [{"prompt": "Seat: Test player\nJOB-3"}]}, "--player"),
             ]:
-                for why in self.call(harness, tool, args):
-                    self.assertIn("lead-next " + flag + " JOB-3 BRIEF_FILE", why)
+                # The previous installation has no start-capable picker yet.
+                self.assertEqual(set(self.call(harness, tool, args)), {None})
             for text in ["Seat: Reviewer", "Help me now\nSeat: Lead", "Seat: Leader"]:
                 self.assertEqual(set(self.call(harness, "delegate_task", {"task": text})), {None})
 
@@ -939,6 +939,13 @@ class Functions(unittest.TestCase):
     TOOLS = ("pull_request_create", "pull_request_update", "pull_request_respond", "pull_request_review", "create_issue", "comment_on_issue")
     UNKNOWN = "unknown.invalid/unknown"
     NOT_TEXT, NOT_COMMENTS, NOT_JSON = "a text field does not hold text", "comments is not a list of comments", "the hook payload is not a complete JSON tool call"
+
+    def test_only_automatic_leads_and_explicit_players_use_the_picker(self):
+        start = self.gate.start_reason
+        self.assertIn("lead-next --start JOB-3 BRIEF_FILE", start("t3_thread_launch", {"message":"Seat: Lead\nJOB-3"}))
+        self.assertIsNone(start("delegate_task", {"task":"Seat: Lead\nJOB-3"}))
+        self.assertIn("lead-next --player JOB-3 BRIEF_FILE", start("delegate_task", {"task":"Seat: Fresh Player\nJOB-3"}))
+        self.assertIn("lead-next --player JOB-3 BRIEF_FILE", start("create_threads", {"threads":[{"prompt":"Seat: Test Player\nJOB-3"}]}))
 
     @classmethod
     def setUpClass(cls):

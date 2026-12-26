@@ -15,9 +15,10 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
     if (!row || Date.parse(String(row.requested_at)) >= since) high = mid;
     else low = mid;
   }
-  const meta = db.prepare(`SELECT t.project_id, t.archived_at, t.deleted_at,
+  const meta = db.prepare(`SELECT t.archived_at, t.deleted_at,
     json_extract(t.payload_json,'$.settledAt') AS settled,
     json_extract(t.payload_json,'$.createdBy') AS author,
+    json_extract(t.payload_json,'$.lineage.parentThreadId') AS parent,
     json_extract(t.payload_json,'$.providerInstanceId') AS driver,
     json_extract(t.payload_json,'$.modelSelection.model') AS model,
     json_array_length(t.payload_json,'$.pullRequests') AS prs,
@@ -40,7 +41,7 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
     if (!metadata.has(id)) metadata.set(id, meta.get(id));
     const m = metadata.get(id);
     const brief = String(m?.brief).replace(/^Act as the test sub-agent for this task\.\n\n/, "");
-    const lead = starts.get(id) === "lead" || (m?.author === "agent" && /^Seat: Lead\b/i.test(brief));
+    const lead = !m?.parent && (starts.get(id) === "lead" || (m?.author === "agent" && /^Seat: Lead\b/i.test(brief)));
     const player = starts.get(id) === "player" || (m?.author === "agent" && /^Seat: (?:Test |Fresh )?Player\b/i.test(brief));
     const finished = !!(m?.settled || m?.archived_at || m?.deleted_at || (player && row.completed_at));
     turns.push({
@@ -53,6 +54,14 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
       movable: lead && !finished && !m?.prs && row.status === "completed" && !brief.includes("hard-build") && pool(String(m?.driver), String(m?.model)) === key,
     });
   }
+  // A switch changes the account, not the amount of work already done.
+  const total = new Map<string, number>();
+  for (const turns of groups.values()) for (const t of turns) total.set(t.id, (total.get(t.id) ?? 0) + ((t.end ?? t.start) - t.start));
+  for (const turns of groups.values()) {
+    const here = new Map<string, number>();
+    for (const t of turns) here.set(t.id, (here.get(t.id) ?? 0) + ((t.end ?? t.start) - t.start));
+    for (const t of turns) t.priorMs = total.get(t.id)! - here.get(t.id)!;
+  }
   return groups;
 }
 
@@ -60,22 +69,33 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
 export function repeats(db: DatabaseSync, id: string, moved: string) {
   const rows = db.prepare(`SELECT json_extract(payload_json,'$.input') AS cmd, updated_at FROM orchestration_v2_projection_turn_items
     WHERE thread_id=? AND type='command_execution' AND status='completed' ORDER BY ordinal`);
+  return repeatShare(rows.iterate(id), moved);
+}
+
+export function repeatShare(rows: Iterable<{ cmd?: unknown; updated_at?: unknown }>, moved: string) {
   const before = new Set<string>();
   let work = 0,
     reviews = 0,
-    commands = 0;
-  for (const row of rows.iterate(id)) {
+    commands = 0,
+    previous = 0,
+    duplicates = 0;
+  for (const row of rows) {
     if (!row.cmd) continue;
     const cmd = String(row.cmd);
-    if (String(row.updated_at) < moved) before.add(cmd);
-    else {
+    if (String(row.updated_at) < moved) {
+      previous++;
+      if (before.has(cmd)) duplicates++;
+      before.add(cmd);
+    } else {
       commands++;
       if (!before.has(cmd)) continue;
       if (/\bchange review\b/.test(cmd)) reviews++;
       else work++;
     }
   }
-  return { work, reviews, fraction: commands ? (work + reviews) / commands : 0 };
+  // The same lead's normal repeats before it changed accounts are the control.
+  const baseline = previous ? duplicates / previous : 0;
+  return { work, reviews, baseline, fraction: commands ? Math.max(0, (work + reviews) / commands - baseline) : 0 };
 }
 
 // The first request after a switch is the one that pays for reloading history.

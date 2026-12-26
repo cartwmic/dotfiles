@@ -292,6 +292,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         if raw_args.len() != 3 { std.sys.Stdio.eprintln("usage: lead-next --start|--player ITEM BRIEF_FILE"); return 2 }
         let script = std.path.join(home, ".local/share/steward-checks/allowance-check.ts")
         let cmd = std.sys.command("node")
+        cmd.stdout = .Inherit
         for a in ["--experimental-strip-types", script, raw_args[0].clone(), raw_args[1].clone(), raw_args[2].clone()] { std.sys.arg(mut cmd, a) }
         let out = try { std.sys.Process.run_status(cmd)? } catch { e => { std.sys.Stdio.eprintln(e.kind.message()); return 1 } }
         if !out.stderr.is_empty() { std.sys.Stdio.eprintln(out.stderr) }

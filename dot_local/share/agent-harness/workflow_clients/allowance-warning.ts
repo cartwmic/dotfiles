@@ -39,6 +39,7 @@ async function warnAllowances(now: number, test = false): Promise<string> {
         items: ["allowance-moves"], told: () => {},
       });
       if (!sent.ok) row("not-sent", "move report", reading);
+      else fs.writeFileSync(path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(),".local/state"), "steward-checks/allowances/stop-delivered"),"");
     }
     let unsent = 0;
     for (const notice of notices) {

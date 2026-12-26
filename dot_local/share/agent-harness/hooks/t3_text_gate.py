@@ -26,6 +26,7 @@ import re
 import importlib
 import json
 import os
+import subprocess
 import sys
 import time
 from collections import namedtuple
@@ -54,7 +55,7 @@ def start_reason(tool, args):
         if not isinstance(brief, str):
             continue
         seat = re.match(r"^Seat: (Lead|(?:Fresh |Test )?Player)\b", brief, re.I)
-        if not seat:
+        if not seat or (tool == "delegate_task" and seat[1].lower() == "lead"):
             continue
         flag = "--start" if seat[1].lower() == "lead" else "--player"
         item = re.search(r"\b[A-Z][A-Z0-9]*-[0-9]+\b", brief)
@@ -182,6 +183,14 @@ def decide(harness, raw):
     if call.tool in STARTS:
         reason = start_reason(call.tool, call.args)
         if reason:
+            # Older prebuilt hosts can still use direct starts until their picker upgrades.
+            picker = os.path.expanduser("~/.local/share/blood/bin/lead-next")
+            try:
+                usage = subprocess.check_output([picker, "--help"], timeout=5, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if b"--start" not in usage or b"--player" not in usage:
+                return None
             vouch_adapter.log_row({"action": "refuse", "rule": "lead-next", "tool": call.tool, "harness": harness})
         return reason
     return "\n".join(filter(None, (run_check(name, call, check.log, check.on) for name, check in CHECKS.items() if call.tool in check.tools))) or None
