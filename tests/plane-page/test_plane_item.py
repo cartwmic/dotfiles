@@ -404,15 +404,21 @@ class PlaneItemTests(unittest.TestCase):
 
     def test_a_part_that_stands_elsewhere_is_checked_and_stays_readable_in_the_task(self):
         self.store(("user", "Why do tests sleep? Ban it. Also paint the shed and book a train."), ("agent", "They sleep because 246 old waits were **allowed** to stay."))
+        self.state["items"][1]["description_html"] = "<p>private words</p><p>Finished when: the shed is blue</p>"
         told = ("--elsewhere", "why they sleep => answered: 246 old waits were allowed to stay", "--elsewhere", "the shed => WORK-2", "--elsewhere", "the train => left out: he took it back")
         r = self.new("--said", "t3:t/m0", *told, finish="No test sleeps in real time", **self.reader())
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Finished when: No test sleeps in real time", self.state["items"][-1]["description_html"])
-        self.assertIn("the shed => WORK-2", self.asked()["places"])
+        self.assertIn('the shed => WORK-2 (what that item delivers: "secret item title 2. Finished when: the shed is blue")', self.asked()["places"], "the reader sees whether the part is really there")
         saved = self.state["items"][-1]["description_html"]
         for line in ("Elsewhere: why they sleep =&gt; answered: 246 old waits were allowed to stay", "Elsewhere: the shed =&gt; WORK-2", "Elsewhere: the train =&gt; left out: he took it back"):
             self.assertIn(line, saved)
         self.assertEqual(self.rows()[-1]["elsewhere"], 3)
+        self.assertNotIn("the shed is blue", saved + self.log.read_text())
+        ask = ("--said", "off-t3: meeting", "--words", "paint it", "--elsewhere", "paint it => WORK-2")
+        self.assertEqual(self.new(*ask, **self.reader("paint it")).returncode, 1)
+        self.state["items"][1]["description_html"] += "<p>Finished when, also: the door is painted</p>"
+        self.assertEqual(self.new(*ask, **self.reader("paint it")).returncode, 0, "the named item was widened: that is a try too")
 
     def test_a_place_that_is_not_there_is_refused_before_the_reader_is_asked(self):
         self.store(("agent", "This was said before he asked it"), ("user", "Why do tests sleep?"), ("agent", "I will look into it. That is unsafe to use here."), ("agent", "Legacy test debt. Waits > 5 seconds go."))

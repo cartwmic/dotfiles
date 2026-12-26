@@ -19,7 +19,7 @@ does it. `--parent` is the goal it belongs to, an item of the same project. It p
 
 Omit --words for a whole linked request. For one part of a message supply that exact excerpt. Outside T3 supply the original words.
 Every part of the owner's words needs a place, or nothing is saved (exit 1) and stderr names the parts without one, which Opus finds. A place is the finish line, or `--elsewhere "PART => PLACE"` (repeatable), where PLACE is
-another item (`WORK-12`), `answered: WORDS` (copied from a reply the owner got in that chat after asking) or `left out: REASON`. The places are checked and stay readable in the item. A hold keeps no task off the board: when the finish line or the places were changed after a refusal and a part still has none, it is saved, and the item gets a line `No place yet: PART`. `comment` refuses a `Said:` pointer, which goes with `add PROJECT-SEQ`,
+another item (`WORK-12`), `answered: WORDS` (copied from a reply the owner got in that chat after asking) or `left out: REASON`. The places are checked, another item by what it delivers, and stay readable in the item. A hold keeps no task off the board: when the finish line or the places were changed after a refusal and a part still has none, it is saved, and the item gets a line `No place yet: PART`. `comment` refuses a `Said:` pointer, which goes with `add PROJECT-SEQ`,
 and it and the closing report (`--owner-has`, `--signed-off`) refuse a quote of the owner while a part of it has no place in the item. When Opus cannot be reached the item or comment is saved, and stderr says that it was not checked.
 The log records comparison status, count, reader time and cost. Disable with touch ~/.config/agent-harness/plane-compare.off.
 
@@ -503,10 +503,10 @@ def owner_words(args):
 
 
 def places(plane, given, pointers, own):
-    """The `--elsewhere` values as lines for the item. Each names a part and a place that is really there."""
+    """The `--elsewhere` values as lines for the item, and as the reader gets them: with what a named item delivers, so that a part it does not hold is still named. Each place is really there."""
     if switched_off():
-        return [" ".join(value.split()) for value in given or []]
-    lines = []
+        return [" ".join(value.split()) for value in given or []], []
+    lines, told = [], []
     for value in given or []:
         part, arrow, place = (" ".join(piece.split()) for piece in value.partition("=>"))
         answered = re.fullmatch(r"answered: *(.+)", place, re.I)
@@ -520,11 +520,15 @@ def places(plane, given, pointers, own):
                 raise Failure("cannot check the quoted answer: %s" % exc, exc.code)
             if not any(holds(plainly(reply), plainly(quote)) for reply in replies):
                 raise Usage("no reply to the owner in that chat after their message says the quoted answer; copy the words of the reply")
-        elif ITEM.fullmatch(place):
-            if plane.lookup(place)[1]["id"] == own:
-                raise Usage("%s is the item these words go into; a part that it delivers belongs in --finished-when" % place)
         lines.append("%s => %s" % (part, place))
-    return lines
+        if ITEM.fullmatch(place):
+            item = plane.lookup(place)[1]
+            if item["id"] == own:
+                raise Usage("%s is the item these words go into; a part that it delivers belongs in --finished-when" % place)
+            told.append('%s (what that item delivers: "%s. %s")' % (lines[-1], item.get("name"), " ".join(finish_line(item).split())))
+        else:
+            told.append(lines[-1])
+    return lines, told
 
 
 def unplaced(words, answering, finish_line, elsewhere):
@@ -596,13 +600,13 @@ def add(plane, args, extra):
             fields["state"] = state["id"]
         if args.priority:
             fields["priority"] = args.priority
-    elsewhere = places(plane, args.elsewhere, parse_message_pointers(args.said), item["id"] if old else None)
+    elsewhere, told = places(plane, args.elsewhere, parse_message_pointers(args.said), item["id"] if old else None)
     words, answering, source = owner_words(args)
     also = ("Finished when%s: %s" % (", also" if old else "", args.finished_when)) if args.finished_when else ""
-    missing, record = unplaced(words, answering, "\n".join(filter(None, [finish_line(item) if old else "", also])), elsewhere)
+    missing, record = unplaced(words, answering, "\n".join(filter(None, [finish_line(item) if old else "", also])), told)
     board = args.item.upper()
     extra.update(record, source=source, elsewhere=len(elsewhere))
-    if first_hold(board, "\n".join([args.title or "", args.said, words]), "\n".join([also, *elsewhere]), extra) and missing:
+    if first_hold(board, "\n".join([args.title or "", args.said, words]), "\n".join([also, *told]), extra) and missing:
         raise Failure('nothing was saved: these parts of the owner\'s words have no place yet. Put each into --finished-when, or say where it stands with --elsewhere "PART => PLACE" (--help names the places):\n- ' + "\n- ".join(missing), "parts without a place")
     text = "\n\n".join(filter(None, [args.words, "Said: " + args.said, also, "\n".join("Elsewhere: " + line for line in elsewhere), open_parts(missing), "Who does it: " + args.who if args.who else ""]))
     if old:
