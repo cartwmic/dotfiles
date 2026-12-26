@@ -664,6 +664,18 @@ print(json.dumps(prs[(repo, num)]))
             self.assertEqual(result.returncode, expected, result.stderr)
             self.assertEqual(self._log_rows()[-1]["outcome"], "refused" if expected else "counted")
 
+    def test_pi_successful_tool_result_supplies_the_missing_edit_on_retry(self):
+        env = {"AGENT_CHECK_HARNESS": "pi"}
+        payload = {"session_id": "pi", "last_assistant_message": "From now on we reply less often.", "completed_tools": []}
+        result = self._run_cli("stop", "--rule", "empty-promise", env_extra=env, stdin_obj=payload)
+        self.assertEqual(result.returncode, 2)
+        payload["stop_hook_active"] = True
+        for root, outcome in [(self.root, "dodged-retry"), (self.fake_repo, "followed-through")]:
+            payload["completed_tools"] = [{"name": "write", "input": {
+                "path": str(root / "notify.py"), "content": "Batch routine wakes"}}]
+            self._run_cli("stop", "--rule", "empty-promise", env_extra=env, stdin_obj=payload)
+            self.assertEqual(self._log_rows()[-1]["outcome"], outcome)
+
     def test_lead_link_alone_is_not_a_citation(self):
         link = "[lead](t3-thread://v2/local/thread:delegated-task:command%3Aabc)"
         self.assertEqual(extract_named_references(link), ())

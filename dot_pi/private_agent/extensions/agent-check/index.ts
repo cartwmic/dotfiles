@@ -69,17 +69,20 @@ export function agentCheckBin(env: NodeJS.ProcessEnv): string {
 	return env.AGENT_CHECK_BIN || join(homedir(), ".local", "bin", "agent-check");
 }
 
+type CompletedTool = { name: string; input: unknown; output?: string };
+
 /**
- * Hands the reply to `agent-check stop` the way Claude Code's Stop hook does: one JSON object on stdin (`last_assistant_message`, `session_id`, `turn_id` and
+ * Hands the reply to `agent-check stop` the way Claude Code's Stop hook does: one JSON object on stdin (`last_assistant_message`, `session_id`, `completed_tools` and
  * `stop_hook_active`). The CLI owns everything else: the rules, the modes and the kill switch (`agent-check mode all off` makes it exit 0 at once), the refuse-once memory,
  * its own log and its fail-open. Exit 0 lets the reply stand, exit 2 refuses it (the reason is on stderr), and anything else, or no answer, is a check that could not run.
  */
-export async function checkStop(options: { env: NodeJS.ProcessEnv; text: string; sessionId: string | undefined; continued: boolean; run?: Run }): Promise<StopResult> {
+export async function checkStop(options: { completedTools?: CompletedTool[]; env: NodeJS.ProcessEnv; text: string; sessionId: string | undefined; continued: boolean; run?: Run }): Promise<StopResult> {
 	const input = JSON.stringify({
 		hook_event_name: "Stop",
 		session_id: options.sessionId ?? "",
 		last_assistant_message: options.text,
 		stop_hook_active: options.continued,
+		completed_tools: options.completedTools,
 	});
 	const env = { ...options.env, AGENT_CHECK_HARNESS: "pi" };
 	let done: { status: number | null; stderr: string };
@@ -115,6 +118,18 @@ interface Ctx {
 }
 
 export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps: { env: NodeJS.ProcessEnv; run?: Run }): void {
+	// Pi emits a result for the actual write even when a script invokes it.
+	let completed: CompletedTool[] = [];
+	pi.on("agent_start", () => { completed = []; });
+	pi.on("tool_result", (event) => {
+		if (event.isError !== false) return;
+		const { toolName: name, input } = event;
+		if (name === "write" || name === "edit") completed.push({ name, input });
+		if (name === "bash" || name.endsWith("__workitem") || name.endsWith("__t3_thread_launch")) {
+			const output = event.content.filter(c => c.type === "text").map(c => c.text).join("\n");
+			completed.push({ name, input, output });
+		}
+	});
 	let refusedText: string | undefined;
 	let sentDodge = false;
 	let asking = false;
@@ -126,6 +141,8 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps:
 		return { action: "continue" as const };
 	});
 	pi.on("agent_end", async (event: { messages?: unknown }, ctx: Ctx) => {
+		const completedTools = completed;
+		completed = [];
 		if (lastStopReason(event.messages) !== "stop" || asking) return;
 		const text = lastAssistantText(event.messages);
 		if (!text.trim()) return;
@@ -133,7 +150,7 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps:
 		try {
 			const startedAt = Date.now();
 			const session = ctx?.sessionManager?.getSessionId?.();
-			const result = await checkStop({ env: deps.env, text, sessionId: session, continued: refusedText !== undefined, run: deps.run });
+			const result = await checkStop({ completedTools, env: deps.env, text, sessionId: session, continued: refusedText !== undefined, run: deps.run });
 			if (result.kind === "pass") return;
 			if (result.kind === "failed") {
 				logLine(deps.env, session, "check-failed", result.reason, startedAt);

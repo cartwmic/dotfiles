@@ -355,6 +355,7 @@ class LiveTurnEvidenceAdapter:
         self,
         *,
         session: Optional[str] = None,
+        completed_tools: Optional[list] = None,
         plane_bin: Optional[str] = None,
         gh_bin: Optional[str] = None,
         t3_db: Optional[Path] = None,
@@ -362,6 +363,7 @@ class LiveTurnEvidenceAdapter:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.session = session
+        self.completed_tools = completed_tools
         self.harness = os.environ.get("AGENT_CHECK_HARNESS") or ("codex" if os.environ.get("CODEX_THREAD_ID") else "")
         self.can_verify_turn = False
         self.plane_bin = plane_bin or os.environ.get("AGENT_CHECK_PLANE_BIN") or "plane-item"
@@ -417,6 +419,25 @@ class LiveTurnEvidenceAdapter:
             else:
                 out.append(c)
         return tuple(out)
+
+    def _pi_events(self) -> List[TurnToolEvent]:
+        events = []
+        for tool in self.completed_tools or ():
+            if not isinstance(tool, dict) or not isinstance(tool.get("input"), dict):
+                continue
+            name, args = tool.get("name"), tool["input"]
+            output = _compact_output(str(tool.get("output") or ""))
+            if name in ("write", "edit"):
+                path = args.get("path")
+                if isinstance(path, str) and _path_in_git_repo(path):
+                    events.append(TurnToolEvent("file_change", "", path=path, detail=_edit_detail(args)))
+            elif name == "bash":
+                command = args.get("command")
+                if isinstance(command, str) and not _decision_open_failed_output(command, output):
+                    events.append(TurnToolEvent("command", "", command=command, output=output))
+            elif isinstance(name, str) and output:
+                events.append(TurnToolEvent("tool", name, args_text=json.dumps(args), output=output))
+        return events
 
     def _current_events(self) -> List[TurnToolEvent]:
         if not self.session or not self.t3_db.is_file():
@@ -481,6 +502,9 @@ class LiveTurnEvidenceAdapter:
                     self.harness = harness
                     break
         events = self._current_events()
+        if self.harness == "pi" and isinstance(self.completed_tools, list):
+            self.can_verify_turn = True
+            events.extend(self._pi_events())
         if self.harness not in ("codex", "pi", "cursor"):
             self.can_verify_turn = True
         events.extend(self._transcript_events(transcript_path))

@@ -56,7 +56,8 @@ const rig = (env: NodeJS.ProcessEnv, run: Run) => {
 	const ctx = (hasUI: boolean) => ({ hasUI, sessionManager: { getSessionId: () => "sess-1" }, ui: { notify: (message: string, level?: string) => void notices.push({ message, level }) } });
 	const end = (messages: unknown[], hasUI = false) => (handlers.get("agent_end") as (e: unknown, c: unknown) => Promise<unknown>)({ messages }, ctx(hasUI));
 	const input = (event: { source?: string; text?: string }) => (handlers.get("input") as (e: unknown) => Promise<unknown>)(event);
-	return { end, input, sent, notices };
+	const result = (event: unknown) => (handlers.get("tool_result") as (e: unknown) => void)(event);
+	return { end, input, sent, notices, result };
 };
 
 const adapterLines = (env: NodeJS.ProcessEnv): Record<string, unknown>[] => {
@@ -221,4 +222,18 @@ test("real CLI: `agent-check mode all off` makes every end stand, with a skipped
 	assert.equal(r.sent.length, 0);
 	assert.deepEqual(modeRows(dir).filter((row) => row.action === "stop").map((row) => [row.rule, row.outcome]), [["unverified-assertion", "skipped-off"], ["quantitative-show-work", "skipped-off"]]);
 	assert.deepEqual(adapterLines(env), []);
+});
+
+test("only successful nested writes from this run reach the checker", async () => {
+	const f = fake([{ status: 0 }]);
+	const r = rig({}, f.run);
+	const write = { toolName: "write", parentToolCallId: "outer", input: { path: "notify.py", content: "batch(messages)" }, isError: false };
+	r.result({ ...write, isError: true });
+	r.result(write);
+	await r.end([reply("done")]);
+	assert.deepEqual(f.calls[0].input.completed_tools, [{ name: "write", input: write.input }]);
+	r.result(write);
+	await r.end([reply("cancelled", "aborted")]);
+	await r.end([reply("another")]);
+	assert.deepEqual(f.calls[1].input.completed_tools, []);
 });
