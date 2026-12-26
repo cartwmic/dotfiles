@@ -452,12 +452,11 @@ def _thread_dict(thread_id, title, updated_at, payload, workspace_root, status, 
 LAND_INTENT = re.compile(r"land-intent-([0-9a-f]{64})")
 
 
-def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_ids=frozenset(), until=None, connect=connect_ro):
+def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator_id=None, steward_ids=frozenset(), until=None, connect=connect_ro):
     """Read leads, runs and answered decisions from statev2.sqlite in read-only mode.
 
-    Closed leads and ended decisions are those with cutoff <= time < until; without `until` there is no upper bound.
-    `approved_intents` holds the sha256 of every request whose card ended with "approve", whenever that was.
-    `last_messages` holds the last message of each open lead.
+    Ended decisions start at cutoff, closed leads at closed_since or cutoff. Both exclude until.
+    `last_messages` holds the last message of each returned lead.
     An ended decision holds in `asked` what it was opened with: the question, its recommendation, choices and links, and the thread that asked.
     `unreadable_thread_ids` lists every live thread whose data could not be decoded, for the log; they are in no other list.
     `threads_error` is one short line about them, or None.
@@ -482,14 +481,16 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
             LEFT JOIN projection_projects p ON p.project_id = t.project_id
             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
         """
-        cutoff_iso = cutoff.astimezone(timezone.utc).isoformat()
+        closed_since = closed_since or cutoff
         unsettled_rows = con.execute(f"{thread_query} AND ({settled_at}) IS NULL").fetchall()
         settled_rows = con.execute(
-            f"{thread_query} AND julianday({settled_at}) >= julianday(?) ORDER BY julianday({settled_at}) DESC", (cutoff_iso,)
+            f"{thread_query} AND julianday({settled_at}) >= julianday(?) ORDER BY julianday({settled_at}) DESC", (closed_since.isoformat(),)
         ).fetchall()
         unreadable = set(_unreadable_thread_ids(con))
 
-        def leads(rows, is_open):
+        helpers = []
+
+        def leads(rows):
             found = []
             for tid, title, updated_at, raw, root in rows:
                 try:
@@ -498,26 +499,78 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
                     unreadable.add(tid)
                     continue
                 if is_lead_thread(tid, payload, coordinator_id=coordinator_id, steward_ids=steward_ids):
-                    status = _latest_run_status(con, tid) if is_open else "completed"
+                    status = _latest_run_status(con, tid)
                     found.append(_thread_dict(tid, title, updated_at, payload, root, status, env_id))
+                elif isinstance(payload, dict) and isinstance(lineage := payload.get("lineage"), dict) and lineage.get("parentThreadId"):
+                    helpers.append((lineage.get("rootThreadId") or lineage["parentThreadId"], tid, title))
             return found
 
-        threads = leads(unsettled_rows, True)
+        threads = leads(unsettled_rows)
         # SQLite's dates stop at milliseconds: filter again on the exact time.
-        closed_leads = [t for t in leads(settled_rows, False)
-                        if (dt := parse_time(t["settledAt"])) is not None and in_window(dt, cutoff, until)]
+        closed_leads = [t for t in leads(settled_rows)
+                        if (dt := parse_time(t["settledAt"])) is not None and in_window(dt, closed_since, until)]
 
-        active_runs = [
-            {"runId": rid, "workflow": wf, "title": title or rid, "status": status, "detail": detail, "startedAt": started_at}
-            for rid, wf, title, status, detail, started_at in con.execute(
-                """
-                SELECT run_id, workflow, title, status, detail, started_at
-                FROM workflow_runs
-                WHERE status IN ('running', 'waiting', 'paused') AND ended_at IS NULL
-                ORDER BY started_at DESC
-                """)
-        ]
-        decisions_ended, approved_intents = [], set()
+        parents = {t["threadId"]: t["title"] for t in threads + closed_leads}
+        failures = []
+        recorded = set()
+        for parent, child, status, updated, raw in con.execute(
+            """SELECT thread_id, child_thread_id, status, updated_at, payload_json
+               FROM orchestration_v2_projection_subagents WHERE status IN ('failed', 'interrupted')"""
+        ):
+            if parent in parents:
+                title = json_object(raw).get("title") or "helper"
+                failures.append("%s / %s: %s at %s" % (parents[parent], title, status, updated))
+                recorded.add(child)
+        for parent, tid, title in helpers:
+            if tid not in recorded and parent in parents and (status := _latest_run_status(con, tid)) in ("failed", "interrupted", "cancelled"):
+                failures.append("%s / %s: %s %s" % (parents[parent], title or tid, status, _last_message_text(con, tid)))
+        active_runs, failed_runs, later = [], [], set()
+        for rid, wf, title, status, detail, started, raw, result, ended in con.execute(
+            """
+            SELECT run_id, workflow, title, status, detail, started_at, input_json, result_json, ended_at
+            FROM workflow_runs
+            WHERE (ended_at IS NULL AND status IN ('running', 'waiting', 'paused', 'failed', 'interrupted'))
+               OR (julianday(ended_at) >= julianday(?) AND
+                   (workflow IN ('review', 'steward-obligations') OR status IN ('failed', 'interrupted') OR
+                    CASE WHEN json_valid(result_json) THEN json_extract(result_json, '$.outcome') END
+                    IN ('incomplete', 'failed', 'interrupted', 'crashed')))
+            ORDER BY started_at DESC
+            """, (closed_since.isoformat(),)
+        ):
+            if ended and not in_window(parse_time(ended), closed_since, until):
+                continue
+            if until and (at := parse_time(started)) and at >= until:
+                continue
+            request, response = json_object(raw), json_object(result)
+            if status == "completed":
+                status = response.get("outcome")
+            failed = status in ("failed", "interrupted", "incomplete", "crashed")
+            if wf == "review" and request.get("repo") and request.get("pr"):
+                key = (request["repo"], request["pr"])
+                if key in later and failed:
+                    continue
+                if failed or status == "reviewed" or (not ended and status in ("running", "waiting")):
+                    later.add(key)
+            if wf == "steward-obligations":
+                if wf in later and ended:
+                    continue
+                if status == "healthy":
+                    later.add(wf)
+            if ended and not failed:
+                continue
+            detail = response.get("summary") or detail
+            if failed and wf == "review":
+                reasons = ["%s: %s" % (name, reason) for name, reason in con.execute(
+                    """SELECT name, detail FROM workflow_steps
+                       WHERE run_id = ? AND kind = 'agent' AND status = 'failed' AND detail IS NOT NULL""", (rid,)
+                ) if reason]
+                if reasons:
+                    detail = " ".join([*reasons, detail or ""]).strip()
+            run = {"runId": rid, "workflow": wf, "title": title or rid, "status": status,
+                   "detail": detail, "startedAt": started, "endedAt": ended,
+                   "repo": request.get("repo"), "prs": request.get("prs") or [request.get("pr")]}
+            (failed_runs if failed else active_runs).append(run)
+        decisions_ended = []
         for rid, title, status, input_json, result_json, ended_at in con.execute(
             """
             SELECT run_id, title, status, input_json, result_json, ended_at
@@ -528,15 +581,12 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         ):
             res = json_object(result_json)
             key, outcome, choice = (value if isinstance(value, str) else "" for value in map(res.get, ("key", "outcome", "choice")))
-            intent = LAND_INTENT.match(key)
-            if intent and choice == "approve":
-                approved_intents.add(intent.group(1))
             ended = parse_time(ended_at)
             if ended is not None and in_window(ended, cutoff, until):
                 decisions_ended.append({"runId": rid, "title": title or rid, "status": status, "key": key, "outcome": outcome,
                                         "choice": choice, "endedAt": ended_at, "asked": json_object(input_json)})
 
-        last_messages = {thread["threadId"]: _last_message_text(con, thread["threadId"]) for thread in threads}
+        last_messages = {thread["threadId"]: _last_message_text(con, thread["threadId"]) for thread in threads + closed_leads}
 
         unreadable_ids = sorted(unreadable)
         return {
@@ -545,8 +595,9 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
             "unreadable_thread_ids": unreadable_ids,
             "closed_leads": closed_leads,
             "active_runs": active_runs,
+            "failures": failures,
+            "failed_runs": failed_runs,
             "decisions_ended": decisions_ended,
-            "approved_intents": approved_intents,
             "last_messages": last_messages,
             "elapsed_ms": (time.monotonic() - t0) * 1000.0,
         }
@@ -558,7 +609,6 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
         con.close()
 
 
-CATCH_UP = re.compile(r"\bcatch\s+me\s+up\b", re.I)
 SAME_MOMENT = timedelta(minutes=15)
 CATCH_UP_STRETCH = timedelta(hours=6)
 QUOTE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s]*?[?&]text=([^&)\s]*)[^)\s]*\)")
@@ -581,94 +631,34 @@ def _message_text(payload):
     return QUOTE.sub(lambda m: "“%s”" % unquote_plus(m.group(1)), str(payload.get("text") or "")).strip()
 
 
-def _is_catch_up(payload):
-    return bool(CATCH_UP.search(QUOTE.sub("", str(payload.get("text") or ""))))
-
-
-def _previous_catch_up(con, thread_id, before_at, prefix):
-    for message_id, created_at, raw in con.execute(
-        """
-        SELECT message_id, created_at, payload_json
-        FROM orchestration_v2_projection_messages
-        WHERE thread_id = ? AND role = 'user' AND lower(payload_json) LIKE '%catch%me%up%'
-        ORDER BY created_at DESC
-        """,
-        (thread_id,),
-    ):
-        at, payload = parse_time(created_at), json_object(raw)
-        if at is None or at >= before_at:
-            continue
-        if _is_owner(message_id, "user", payload, prefix) and _is_catch_up(payload):
-            return at
-    return None
-
-
-def read_talk(db_path, thread_id, now, *, connect=connect_ro):
-    """What was said in a chat since the earlier of six hours ago or the previous catch-up (or the owner's previous burst when there was no earlier catch-up).
-
-    {since: the start time, None when there was no earlier owner message, said: [{at, owner, text}], oldest first}. `said` starts at `since` and
-    holds the owner's messages and the answers in the chat; what other agents wrote into it is left out. The rows are read newest first by T3's
-    index on thread and time, and only as far back as needed.
-    """
+def read_talk(db_path, thread_id, now, *, since=None, connect=connect_ro):
+    """Keep six hours or more, including the owner’s whole burst across the start."""
+    start = min(since or now, now - CATCH_UP_STRETCH)
     prefix = owner_message_prefix()
-    floor = now - CATCH_UP_STRETCH
+    said, last_owner = [], None
     con = connect(db_path)
     try:
-        said, owners, answered, moment = [], [], False, 0
-        target, prev_owner, has_prev_cu = None, None, False
         for message_id, role, created_at, raw in con.execute(
-            """
-            SELECT message_id, role, created_at, payload_json
-            FROM orchestration_v2_projection_messages
-            WHERE thread_id = ?
-            ORDER BY created_at DESC
-            """,
-            (thread_id,),
+            """SELECT message_id, role, created_at, payload_json
+               FROM orchestration_v2_projection_messages
+               WHERE thread_id = ? ORDER BY created_at DESC""", (thread_id,)
         ):
-            at, payload = parse_time(created_at), json_object(raw)
+            at = parse_time(created_at)
             if at is None or at > now:
                 continue
+            if at < start and (not last_owner or last_owner - at > SAME_MOMENT):
+                break
+            payload = json_object(raw)
             owner = _is_owner(message_id, role, payload, prefix)
-            if not owner and role != "assistant":
-                continue
-            message = {"at": at, "owner": owner, "text": _message_text(payload)}
-            if target is not None:
-                if not has_prev_cu and prev_owner is not None and prev_owner - at <= SAME_MOMENT:
-                    said.append(message)
-                    if owner:
-                        prev_owner = at
-                        target = min(target, at)
-                    continue
-                if at < target:
-                    break
-                said.append(message)
-                continue
-            said.append(message)
             if owner:
-                owners.append((at, _is_catch_up(payload)))
-                if answered and owners[0][0] - at > SAME_MOMENT:
-                    asking = max((n for n, (_, is_cu) in enumerate(owners[:moment]) if is_cu), default=0)
-                    prev_cu = _previous_catch_up(con, thread_id, owners[asking][0], prefix)
-                    has_prev_cu = prev_cu is not None
-                    prev_owner = at
-                    target = min(floor, prev_cu) if has_prev_cu else min(floor, at)
-                    continue
-                moment = len(owners)
-            answered = not owner
-        if target is None:
-            asking = max((n for n, (_, is_cu) in enumerate(owners[:moment]) if is_cu), default=0)
-            if len(owners) > asking + 1:
-                prev = asking + 1
-                while prev + 1 < len(owners) and owners[prev][0] - owners[prev + 1][0] <= SAME_MOMENT:
-                    prev += 1
-                since = min(floor, owners[prev][0])
-            else:
-                since = None
-        else:
-            since = target
+                last_owner = at
+                start = min(start, at)
+            if owner or role == "assistant":
+                if text := _message_text(payload):
+                    said.append({"at": at, "owner": owner, "text": text})
     finally:
         con.close()
-    return {"since": since, "said": [m for m in reversed(said) if m["text"] and (since is None or m["at"] >= since)]}
+    return {"since": start, "said": [m for m in reversed(said) if m["at"] >= start]}
 
 
 def read_actions(actions_path, cutoff=None, *, until=None):
@@ -702,6 +692,7 @@ def read_state_fyis(state_md_path):
         text = Path(state_md_path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
         return {"fyis": [], "error": str(error), "heading_found": True}
-    return {"fyis": parse_unsent_fyis(text), "error": None,
+    held = re.search(r"^##[ \t]+Held threads\b[^\n]*(.*?)(?=^##\s|\Z)", text, re.M | re.S | re.I)
+    return {"fyis": parse_unsent_fyis(text), "held": held[1].strip() if held else "", "error": None,
             "heading_found": FYI_SECTION.search(text) is not None
             or [line.rstrip() for line in text.splitlines() if line.strip()] == EMPTY_STATE}
