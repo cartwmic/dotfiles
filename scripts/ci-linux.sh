@@ -519,6 +519,7 @@ python3 scripts/ci-par.py \
   tests/guard-deadline \
   tests/caller-limits \
   tests/fleet-view \
+  tests/unread-results \
   tests/session-keepalive \
   tests/kgate-split \
   tests/ci-main-status \
