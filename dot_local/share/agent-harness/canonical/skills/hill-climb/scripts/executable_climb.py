@@ -254,6 +254,10 @@ def paired(folder, card, snap, counts):
     for path in trees:
         git("read-tree", "HEAD", cwd=path)
     (folder / "pending-tree").unlink()
+    return paired_score(card, base, new, seconds)
+
+
+def paired_score(card, base, new, seconds):
     new, base = statistics.median(new), statistics.median(base)
     if base == 0:
         raise Fail("--paired needs a score that is never 0")
@@ -731,8 +735,16 @@ def cmd_batch(args):
     folder = resolve(args.name)
     card = load(folder)
     base, best = card["best"]["commit"], card["best"]["score"]
-    if card.get("repos") or card.get("paired"):
-        raise Fail("Use one try at a time for linked repositories or paired measurements.")
+    try:
+        batch_steps(args, folder, card, base, best)
+    except (Fail, OSError) as error:
+        append(folder, dict(kind="batch", why="Batch stopped: " + str(error).splitlines()[0]))
+        raise Fail(str(error)) from error
+
+
+def batch_steps(args, folder, card, base, best):
+    if card.get("repos"):
+        raise Fail("Use one try at a time for linked repositories.")
     step = check_step(folder, card, [repo()])
     if len(args.ideas) < 2 or (args.jobs is not None and args.jobs < 1):
         raise Fail("Give at least two different commits and a positive --jobs count.")
@@ -760,8 +772,9 @@ def cmd_batch(args):
     expected = fixtures(repo())
     if re.search(r"^160000 ", git("ls-files", "--stage"), re.M):
         raise Fail("For submodules run one try at a time.")
-    directories = [q for p in locks if p not in local for q in (p, *p.rglob("*"))
-                   if q.is_dir() and (q == p or not any(q.iterdir()))]
+    ordinary = [p for p in locks if p not in local]
+    directories = [q for p in ordinary for q in (p, *p.rglob("*")) if q.is_dir()]
+    generated = {}
     started = time.monotonic()
 
     def record(kind, why, **fields):
@@ -769,7 +782,10 @@ def cmd_batch(args):
             append(folder, dict(kind=kind, why=why, elapsed=round(time.monotonic() - started, 3), **fields))
             print(kind, why, flush=True)
 
-    def runner(commit):
+    ignored_inputs = git("--literal-pathspecs", "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+                         "--", *ordinary).split("\0") if ordinary else []
+
+    def runner(commit, original=False):
         def fresh(command, timeout):
             if card.get("hard") and card.get("max_hours") and hours(card) >= card["max_hours"]:
                 raise Fail("Budget used. " + MORE)
@@ -782,9 +798,19 @@ def cmd_batch(args):
                         shutil.copytree(p, path / p, dirs_exist_ok=True)
                     else:
                         shutil.copy2(p, path / p)
+                if original:
+                    for name in filter(None, ignored_inputs):
+                        (path / name).parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(name, path / name)
                 if fixtures(path) != expected:
                     raise Fail("Locked fixture changed")
                 result = run(command, timeout, cwd=path)
+                # Compare with the same command on the unedited commit, including ignored names.
+                after = fingerprint(locks, path)
+                if commit == base:
+                    generated.setdefault(command, after)
+                if after != (card["fingerprint"] if original else generated[command]):
+                    raise Fail("the command changed the locked cases")
                 if (head_of(path) != ("", commit) or git("diff", "--name-only", commit, cwd=path)
                         or git("diff", "--cached", "--name-only", commit, cwd=path) or fixtures(path) != expected):
                     raise Fail("changed the scored code")
@@ -794,8 +820,8 @@ def cmd_batch(args):
     def hidden(commit, label):
         try:
             n, _, _ = measure([card["holdout"]], card["runs"], card["timeout"], runner=runner(commit))
-        except Fail as exc:
-            raise Fail(f"guard failed: holdout: {exc}") from exc
+        except (Fail, OSError) as exc:
+            raise Fail("guard failed: holdout failed") from exc
         append(folder, dict(kind="holdout", score=n, why=label))
         return n
 
@@ -811,34 +837,67 @@ def cmd_batch(args):
                     raise Fail("Use ordinary files within the commit size limit")
             counts, fresh = {}, runner(commit)
             output = folder / "last.txt" if combined else None
-            value, _, seconds = measure(card["check"], card["runs"], card["timeout"], output, card["score"],
-                                        counter_patterns(card), counts, fresh)
+            if card.get("paired"):
+                samples, timings = {base: [], commit: []}, []
+                for turn in range(card["runs"] + card["runs"] % 2):
+                    for rev in ((base, commit) if turn % 2 else (commit, base)):
+                        n, _, took = measure(card["check"], 1, card["timeout"], output if rev == commit else None,
+                                             card["score"], counter_patterns(card) if rev == commit else None, counts, runner(rev))
+                        samples[rev].append(n)
+                        timings.append(took)
+                value, row["pair"], seconds = paired_score(card, samples[base], samples[commit], timings)
+            else:
+                value, _, seconds = measure(card["check"], card["runs"], card["timeout"], output, card["score"],
+                                            counter_patterns(card), counts, fresh)
             row.update(score=value, seconds=seconds, result="undone", counts=counts)
-            failed = counter_regression(card, counts) or failing_guards(card["guards"], card["timeout"], fresh)
-            if failed:
-                raise Fail(f"guard failed: {failed}")
-            if commit == base:
-                return row
+            if counter_regression(card, counts) or failing_guards(card["guards"], card["timeout"], fresh):
+                raise Fail("guard failed")
             if not all(better(card, value, old) for old in (baseline, best)):
                 raise Fail("no gain")
+            # A silent guard can skip a local case without changing the baseline output.
+            if combined and any(ignored_inputs):
+                ordinary_score, ordinary_counts, _ = check_inputs(runner(commit, original=True))
+                if not better(card, ordinary_score, working[0]) or counter_regression(card, ordinary_counts):
+                    raise Fail("no gain with the original locked inputs")
             if combined and card["holdout"]:
                 old, new = hidden(base, "current best"), hidden(commit, "combined")
                 if not better(card, new, old):
                     raise Fail(f"guard failed: holdout did not improve enough ({number(old)} -> {number(new)})")
             row.update(result="kept", gain=True)
         except (Fail, OSError) as exc:
-            row["why"] = str(exc)
-        if combined or commit == base:
+            row["why"] = str(exc).splitlines()[0]
+        if combined:
             return row
         result = "won" if row["result"] == "kept" else row["result"]
         value = number(row["score"]) if "score" in row else "-"
         record("arm", f"{idea} {result} {value} {row.get('why', '')}", outcome=row)
         return row
 
-    reference = evaluate("current best", base)
-    if "why" in reference:
-        raise Fail("Fresh baseline failed: " + reference["why"])
-    baseline = reference["score"]
+    def check_inputs(execute):
+        # A guard has only an exit status unless it reports its own coverage.
+        reports, counts = [], {}
+
+        def guard(command, timeout):
+            result = execute(command, timeout)
+            if result:
+                reports.append((result.stdout, result.stderr))
+            return result
+
+        value, _, _ = measure(card["check"], card["runs"], card["timeout"], None, card["score"],
+                              counter_patterns(card), counts, execute)
+        if failing_guards(card["guards"], card["timeout"], guard):
+            raise Fail("guard failed")
+        return value, counts, reports
+
+    try:
+        working = check_inputs(run)
+        clean()
+        reference = check_inputs(runner(base))
+    except (Fail, OSError) as exc:
+        raise Fail("A baseline failed, so run one try at a time.") from exc
+    if working != reference:
+        raise Fail("Baseline score, counts or guard output differ in a fresh copy, so run one try at a time.")
+    baseline = best if card.get("paired") else reference[0]
     jobs = min(args.jobs or len(commits), len(commits))
     record("batch", f"{jobs} at once: {', '.join(commits)}", base=base, commits=commits, baseline=baseline)
     with ThreadPoolExecutor(max_workers=jobs) as pool:

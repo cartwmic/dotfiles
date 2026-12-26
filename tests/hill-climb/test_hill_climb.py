@@ -150,8 +150,9 @@ print(99 if Path('right').exists() and Path('tests/score.cache').exists() else 3
         git("add", ".")
         git("commit", "-qm", "tests")
         Path("tests/score.cache").touch()
+        Path("tests/regressions/ignored.cache").touch()
         Path("check.sh").write_text("unset PYTHONPYCACHEPREFIX PYTHONDONTWRITEBYTECODE; python3 tests/score.py")
-        self.start("--lock", "tests", "--guard", "test ! -e left || test ! -d tests/__pycache__")
+        self.start("--lock", "tests", "--guard", "test -d tests/regressions")
         self.assertTrue(Path("tests/__pycache__").exists())
         self.make_pair()
         code, output = self.run_climb("batch", "left", "right")
@@ -159,6 +160,44 @@ print(99 if Path('right').exists() and Path('tests/score.cache').exists() else 3
         self.assertIn("right undone 3", output)
         self.assertIn("Combined left: kept 4", output)
         self.assertFalse(Path("right").exists())
+
+    def test_batch_checks_locked_cases_after_each_command(self):
+        Path("tests/smoke").mkdir(parents=True)
+        Path("tests/smoke/a.json").touch()
+        Path(".gitignore").write_text("tests/current/\n")
+        git("add", ".")
+        git("commit", "-qm", "one case")
+        Path("check.sh").write_text("if test -e left; then cp -r tests/smoke tests/current; fi; ls tests/*/*.json | wc -l")
+        self.start("--lock", "tests")
+        self.make_pair()
+        self.assertIn("changed the locked cases", self.run_climb("batch", "left", "right")[1])
+        self.assertEqual(self.card()["best"]["score"], 1)
+
+    def test_batch_stops_before_an_ignored_fixture_skips_a_guard(self):
+        Path("tests/data").mkdir(parents=True)
+        Path("tests/data/fixture").touch()
+        Path(".gitignore").write_text("tests/data/\n")
+        git("add", ".gitignore")
+        git("commit", "-qm", "fixture")
+        self.start_pair("--lock", "tests", "--guard",
+                        "if test -f tests/data/fixture; then echo '1 passed'; test ! -e left; else echo '1 skipped'; fi")
+        self.assert_single_steps("guard output")
+
+    def test_batch_silent_skip_cannot_publish_a_broken_combination(self):
+        Path("tests").mkdir()
+        Path("tests/fixture").touch()
+        Path(".gitignore").write_text("tests/fixture\n")
+        git("add", ".gitignore")
+        git("commit", "-qm", "local fixture")
+        self.start_pair("--lock", "tests", "--guard", "test ! -e tests/fixture || test ! -e left || test ! -e right")
+        self.make_pair()
+        self.assertIn("guard failed", self.run_climb("batch", "left", "right")[1])
+        self.assertEqual(self.card()["best"]["score"], 3)
+
+    def test_batch_paired(self):
+        self.start_pair("--paired")
+        self.make_pair()
+        self.assertIn("Combined left, right: kept 5", self.run_climb("batch", "left", "right")[1])
 
     def test_batch_rejects_link_made_during_hidden_check(self):
         Path("tests/smoke").mkdir(parents=True)
@@ -227,16 +266,18 @@ print(99 if Path('right').exists() and Path('tests/score.cache').exists() else 3
         self.make_pair()
         before = self.card()
         for command, reason in (
-            ("if test -e right; then echo 5 > value.txt; fi; cat value.txt", "changed the scored code"),
+            ("if test -e right; then echo 5 > value.txt; fi; cat value.txt", "holdout failed"),
             ("if test -e right; then echo 101; else echo 100; fi", "did not improve enough"),
             ("echo 42", "did not improve enough"),
-            ("test ! -e right && echo 42", "check exited"),
+            ("if test -e right; then echo dummy-answer >&2; exit 1; fi; echo 42", "holdout failed"),
         ):
             with self.subTest(command=command):
                 hidden.write_text(command)
                 code, output = self.run_climb("batch", "left", "right")
                 self.assertIn("guard failed: holdout", output)
                 self.assertIn(reason, output)
+                self.assertNotIn("dummy-answer", Path(".hill-climb/speed/log.jsonl").read_text())
+                self.assertNotIn("dummy-answer", self.run_climb("status")[1])
                 self.assertEqual(self.card(), before)
                 self.assertEqual(climb.git("status", "--porcelain"), "")
                 self.assertEqual(climb.git("rev-parse", "HEAD"), before["best"]["commit"])
@@ -373,6 +414,7 @@ echo "$score"
         self.assertNotEqual(code, 0)
         self.assertIn("left won 5", output)
         self.assertIn("right won 6", output)
+        self.assertIn("Batch stopped", self.run_climb("status")[1])
         self.assertEqual(self.card(), before)
         self.assertEqual(climb.git("status", "--porcelain"), "")
         self.assertEqual(len(climb.git("worktree", "list").splitlines()), 1)

@@ -333,7 +333,9 @@ at once only when asked. The work computer gets this option with its normal
 update. Keep every check in place. If there is a holdout, the script runs it
 on the current best and the combination before keeping a batch. Use ordinary
 tracked inputs or explicitly locked files and directories under `.hill-climb/`.
-Generated caches stay behind. Use `try` for linked inputs, submodules or paired timing.
+The script compares the current checkout with a fresh copy before scoring
+ideas. Keep guard output stable and report case counts with `--work`.
+Use `try` for linked inputs or submodules.
 
 [Try a batch](references/helpers.md#several-ideas-at-once) when reaching a
 target soon matters and several independent ideas could reach it. If you

@@ -38,11 +38,18 @@ Good moments for helpers:
 
 ## Several ideas at once
 
-Every command gets a fresh copy, including the baseline, each guard and
-each repeat. Keep checks self-contained. Lock tracked files and folders,
-and put local fixtures under `.hill-climb/` with an explicit lock. Other
-ignored files stay behind. Use `try` for paired timing, linked repositories,
-locked links, submodules, shared outputs or checks that need prior output.
+First the script compares the unchanged checkout with a fresh copy.
+Both must give the same score, counters and guard output. Report the
+number of checks run with `--work`. Keep guard output stable, since even
+a timing difference can stop the batch. Each idea, guard, repeat and
+hidden check starts fresh. The script compares locked files after each
+command against those from the same command on the unchanged copy.
+
+Lock tracked inputs and name any local fixtures under `.hill-climb/`.
+Other ignored files stay out of scoring copies. When a locked folder has
+ignored files, the combination must also win with those files restored
+and pass its guards there. Use `try` for linked repositories, locked links,
+submodules, shared outputs or checks that depend on earlier output.
 
 Start from the clean best commit. Give each helper its own worktree and a
 different edit. A delegated task with worktree isolation already has a copy.
@@ -57,7 +64,8 @@ python3 "$CLIMB" status
 ```
 
 Give each branch one commit. Each idea must beat both the saved score and
-the fresh baseline. They run together unless you set `--jobs N` to match available capacity. Watch
+the fresh baseline. Paired timing compares alternating runs against the
+current best. Set `--jobs N` to match available capacity. Watch
 `status` from another terminal. The log shows each result as it arrives.
 A refused idea stays out of the combination while the others finish.
 
