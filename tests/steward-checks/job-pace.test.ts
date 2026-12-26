@@ -385,7 +385,7 @@ it("both Opus accounts can take hard builds without an explicit rotation", () =>
   assert.deepEqual(eligibleModels(entries, statuses, true).map(r => r.name), ["opus"]);
 });
 
-it("measures all receiving turns and discounts the lead's ordinary repetition", () => {
+it("measures all receiving turns and counts the share of repeated commands", () => {
   const src = forecast({ ...row, driver: "claudeAgent", perHour: 6 }, [done, lead("moving")], history, now);
   const dest = forecast(row, [done], history, now);
   const choice = nextMove([src, dest])!;
@@ -393,7 +393,7 @@ it("measures all receiving turns and discounts the lead's ordinary repetition", 
   const after = forecast(row, [done, turn, { ...turn, start: now - hour * 0.02, end: now - 1 }], history, now);
   assert.equal(measuredTurn({ ...choice, at: time(-0.09) }, src, after), hour * 0.08 - 1);
   const rows = ["status", "status", "status", "new"].map((cmd, i) => ({ cmd, updated_at: time(i - 2) }));
-  assert.equal(repeatShare(rows, time(0)).fraction, 0);
+  assert.equal(repeatShare(rows, time(0)).fraction, 0.5);
 });
 
 it("a short turn cannot cap a costly reload on a cheaper destination", () => {

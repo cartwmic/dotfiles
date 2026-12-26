@@ -108,30 +108,19 @@ function commandText(text: string) {
 
 export function repeatShare(rows: Iterable<{ cmd?: unknown; updated_at?: unknown }>, moved: string) {
   const before = new Set<string>();
-  let work = 0,
-    commands = 0,
-    previous = 0,
-    duplicates = 0;
+  let work = 0, commands = 0;
   for (const row of rows) {
     if (!row.cmd) continue;
-    const body = commandText(String(row.cmd).trim()).trim();
-    const review = body.match(/(?:^|\s|[;&|])(?:\S*\/)?change\s+review\s+(\d+)\b/);
+    const cmd = commandText(String(row.cmd).trim()).trim();
     // Reviewer work is metered on the separate reviewer threads.
-    if (review) continue;
-    const cmd = body;
-    if (String(row.updated_at) < moved) {
-      previous++;
-      if (before.has(cmd)) duplicates++;
-      before.add(cmd);
-    } else {
+    if (/(?:^|\s|[;&|])(?:\S*\/)?change\s+review\s+\d+\b/.test(cmd)) continue;
+    if (String(row.updated_at) < moved) before.add(cmd);
+    else {
       commands++;
-      if (!before.has(cmd)) continue;
-      work++;
+      if (before.has(cmd)) work++;
     }
   }
-  // The same lead's normal repeats before it changed accounts are the control.
-  const baseline = previous ? duplicates / previous : 0;
-  return { work, baseline, fraction: commands && work === commands ? 1 : commands ? Math.max(0, work / commands - baseline) : 0 };
+  return { work, fraction: commands ? work / commands : 0 };
 }
 
 // A review of a new revision is new work. Count a second execution

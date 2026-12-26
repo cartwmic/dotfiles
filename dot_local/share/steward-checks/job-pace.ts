@@ -329,7 +329,7 @@ export function measuredTurn(move: Move, src: Forecast, dest: Forecast) {
 }
 
 export function assessHandoff(move: Move, src: Forecast, dest: Forecast, ms: number, uncached: number | undefined, repeated: number, reviewHours = 0) {
-  // A completed turn releases the next move. Only settlement gives us the whole cost.
+  // Fresh readings release the next move. Settlement gives us the whole cost.
   const job = dest.jobs.get(move.id);
   if (uncached != null && (!job?.turn.finished || !job.turn.end || dest.reflectedAt < job.turn.end)) return;
   const saved = ms * (1 - repeated) * src.price;
