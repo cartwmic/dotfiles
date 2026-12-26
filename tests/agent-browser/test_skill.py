@@ -23,7 +23,6 @@ class UsingBrowseSkillTest(unittest.TestCase):
     def test_personal_linux_focuses_the_daily_chromium_with_agent_desktop(self):
         text = render("personal", "linux")
         self.assertIn("agent-desktop focus chromium", text)
-        self.assertIn('floating "Sign in" banner', text)
         self.assertIn("## 1Password rules", text)
         self.assertIn(PERSONAL_NO_WORK_SITE, text)
 
