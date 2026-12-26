@@ -159,50 +159,113 @@ class Harness(unittest.TestCase):
 
 
     def run_for_virtual_seconds(self, seconds, **env):
-        """Run a held CMD until `seconds` of virtual clock time elapse on FakeClock, then release CMD."""
+        """Step FakeClock deterministically after CMD starts until `seconds` of virtual time elapse, then release CMD."""
+        started = self.root / "cmd.started"
         hold = Hold(self.root / "cmd.hold")
         self.addCleanup(hold.close)
-        t0 = self.clock.now_ms()
-        proc = self.start(["file:///x/one", "--", "sh", "-c", hold.cmd], **env)
+        self.clock.pause()
+        self.addCleanup(self.clock.resume)
+        proc = self.start(["file:///x/one", "--", "sh", "-c", f": > {started}; {hold.cmd}"], **env)
         try:
             end = time.monotonic() + 30
-            while self.clock.now_ms() - t0 < int(seconds * 1000) and proc.poll() is None and time.monotonic() < end:  # safety-deadline: hang guard waiting for virtual clock
+            while not started.exists() and proc.poll() is None and time.monotonic() < end:  # safety-deadline: hang guard waiting for CMD start
+                if self.clock.sleep_count() > 0:
+                    self.clock.tick(1)
                 time.sleep(0.005)
-            if self.clock.now_ms() - t0 < int(seconds * 1000) and proc.poll() is None:
-                raise AssertionError(f"virtual clock did not advance by {seconds}s")
+            if not started.exists():
+                raise AssertionError("CMD never started before deadline")
+            t0 = self.clock.now_ms()
+            want_ms = int(round(seconds * 1000))
+            while self.clock.now_ms() - t0 < want_ms and proc.poll() is None and time.monotonic() < end:  # safety-deadline: hang guard stepping virtual clock
+                before = self.clock.sleep_count()
+                self.clock.tick(1)
+                step_end = time.monotonic() + 10
+                while self.clock.sleep_count() == before and self.clock.now_ms() - t0 < want_ms and proc.poll() is None and time.monotonic() < step_end:  # safety-deadline: hang guard for one virtual step
+                    time.sleep(0.002)
+                if self.clock.sleep_count() == before and self.clock.now_ms() - t0 < want_ms and proc.poll() is None:
+                    raise AssertionError("virtual clock stalled during step")
+            elapsed_ms = self.clock.now_ms() - t0
+            if elapsed_ms < want_ms:
+                raise AssertionError(f"virtual clock only advanced {elapsed_ms}ms after CMD start, expected >= {want_ms}ms")
         finally:
             hold.release()
+            self.clock.resume()
         out, err = proc.communicate(timeout=30)
         return proc.returncode, out, err
 
     def signal_inside_the_wait(self):
         """Popen.wait(timeout) takes an internal lock, and a stop signal that raises inside it leaves the lock held, so the later wait for the group hung for
-        good (about 1 run in 100 under load). The patch makes that certain: the lock sleeps while held, and a timer sends SIGTERM into the sleep. Returns the
-        finished process (the run is cut off after 20 seconds if it hangs)."""
-        patch = ("import subprocess, threading, time\n"
-                 "class Lock:\n"
-                 "    def __init__(self): self.inner = threading.Lock()\n"
-                 "    def acquire(self, *a, **k):\n"
-                 "        got = self.inner.acquire(*a, **k)\n"
-                 "        if got: time.sleep(5)  # held; the signal lands here and raises out of acquire, as it can in Popen._wait\n"
-                 "        return got\n"
-                 "    def release(self): self.inner.release()\n"
-                 "    def __enter__(self): self.acquire(); return self\n"
-                 "    def __exit__(self, *exc): self.release()\n"
-                 "real = subprocess.Popen._execute_child\n"
-                 "def start(self, args, *a, **k):\n"
-                 "    real(self, args, *a, **k)\n"
-                 "    if args[0] == 'sh':\n"
-                 "        open(os.environ['STUB_DIR'] + '/cmdpid', 'w').write(str(self.pid))\n"
-                 "        self._waitpid_lock = Lock()\n"
-                 "        threading.Timer(1, os.kill, (os.getpid(), signal.SIGTERM)).start()\n"
-                 "subprocess.Popen._execute_child = start\n"
-                 "# Python 3.15 waits on a pidfd or kqueue and never takes the lock while CMD lives; turn that off so the lock path is the one under test\n"
-                 "subprocess._CAN_USE_PIDFD_OPEN = subprocess._CAN_USE_KQUEUE = False\n")
+        good (about 1 run in 100 under load). The patch triggers SIGTERM deterministically on the first wait poll (inside Lock.acquire if Popen._wait is used,
+        or inside os.waitpid for the non-locking implementation), and marks `$STUB_DIR/deadlocked` if a second acquire blocks on the leaked lock.
+        Returns (CompletedProcess_or_None, deadlocked_bool)."""
+        patch = (
+            "import os, signal, subprocess, threading\n"
+            "fired = [False]\n"
+            "cmd_pid = [None]\n"
+            "deadlocked_path = os.environ['STUB_DIR'] + '/deadlocked'\n"
+            "class Lock:\n"
+            "    def __init__(self): self.inner = threading.Lock()\n"
+            "    def acquire(self, *a, **k):\n"
+            "        if not self.inner.acquire(blocking=False):\n"
+            "            open(deadlocked_path, 'w').write('1')\n"
+            "            return self.inner.acquire(*a, **k)  # genuinely deadlocks on the leaked lock\n"
+            "        if not fired[0]:\n"
+            "            fired[0] = True\n"
+            "            os.kill(os.getpid(), signal.SIGTERM)  # raises out of acquire() while lock is held\n"
+            "        return True\n"
+            "    def release(self): self.inner.release()\n"
+            "    def __enter__(self): self.acquire(); return self\n"
+            "    def __exit__(self, *exc): self.release()\n"
+            "real_exec = subprocess.Popen._execute_child\n"
+            "def start(self, args, *a, **k):\n"
+            "    real_exec(self, args, *a, **k)\n"
+            "    if args[0] == 'sh':\n"
+            "        cmd_pid[0] = self.pid\n"
+            "        open(os.environ['STUB_DIR'] + '/cmdpid', 'w').write(str(self.pid))\n"
+            "        self._waitpid_lock = Lock()\n"
+            "subprocess.Popen._execute_child = start\n"
+            "real_waitpid = os.waitpid\n"
+            "def hook_waitpid(pid, opts):\n"
+            "    res = real_waitpid(pid, opts)\n"
+            "    if cmd_pid[0] and pid == cmd_pid[0] and (opts & os.WNOHANG) and not fired[0]:\n"
+            "        fired[0] = True\n"
+            "        os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    return res\n"
+            "os.waitpid = hook_waitpid\n"
+            "# Python 3.15 waits on a pidfd or kqueue and never takes the lock while CMD lives; turn that off so the lock path is the one under test\n"
+            "subprocess._CAN_USE_PIDFD_OPEN = subprocess._CAN_USE_KQUEUE = False\n"
+        )
+        deadlocked = self.stub / "deadlocked"
+        driver = (
+            "import importlib.machinery, importlib.util, os, signal, sys\n"
+            f"{patch}\n"
+            "loader = importlib.machinery.SourceFileLoader('pac', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('pac', loader))\n"
+            "loader.exec_module(mod)\n"
+            "sys.exit(mod.main(sys.argv[2:]))\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", driver, str(self.script), "file:///x/one", "--", "sh", "-c", "exec tail -f /dev/null >/dev/null 2>&1"],
+            env=dict(self.env, STUB_MIB="0"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
         try:
-            with self.clock.real_time(self.env, "reproduces SIGTERM landing inside Popen._wait while holding _waitpid_lock"):
-                return self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", "exec tail -f /dev/null >/dev/null 2>&1"], timeout=20, STUB_MIB="0")
+            end = time.monotonic() + 20
+            while proc.poll() is None and not deadlocked.exists() and time.monotonic() < end:  # safety-deadline: hang guard for signal_inside_the_wait
+                time.sleep(0.01)
+            if deadlocked.exists():
+                proc.kill()
+                proc.communicate(timeout=10)
+                return None, True
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=10)
+                raise AssertionError("signal_inside_the_wait neither exited nor recorded deadlock")
+            out, err = proc.communicate(timeout=10)
+            return subprocess.CompletedProcess(proc.args, proc.returncode, out, err), False
         finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
             cmdpid = self.stub / "cmdpid"
             if cmdpid.exists():
                 kill(int(cmdpid.read_text()))
@@ -464,7 +527,8 @@ class PriorArtClone(Harness):
 
     def test_a_signal_that_raises_inside_the_wait_for_the_command_cannot_hang_the_run(self):
         """The run must still stop the command, delete the folder and exit 143."""
-        done = self.signal_inside_the_wait()
+        done, deadlocked = self.signal_inside_the_wait()
+        self.assertFalse(deadlocked)
         self.assertEqual(done.returncode, 143)
         self.assertEqual(self.folders(), [])
 
@@ -893,8 +957,8 @@ class RedControls(Harness):
     def test_with_the_wait_that_holds_a_lock_a_signal_inside_it_hangs_the_run(self):
         self.mutant("        done, status = os.waitpid(proc.pid, os.WNOHANG)\n        if done:\n            proc.returncode = os.waitstatus_to_exitcode(status)\n            return proc.returncode\n",
                     "        try:\n            return proc.wait(timeout=seconds)\n        except subprocess.TimeoutExpired:\n            return None\n")
-        with self.assertRaises(subprocess.TimeoutExpired):
-            self.signal_inside_the_wait()
+        _done, deadlocked = self.signal_inside_the_wait()
+        self.assertTrue(deadlocked)
 
     def test_without_the_closing_flag_a_second_signal_skips_the_delete(self):
         self.mutant("        if not closing:\n            closing.append(True)  # the one signal that raises; a second one, wherever it lands (even as the group is being stopped), does nothing\n            raise Interrupted(128 + signum)",

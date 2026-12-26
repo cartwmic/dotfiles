@@ -26,6 +26,8 @@ Test-owned jobs that need to stay alive until released should block on a `Hold` 
 import contextlib
 import os
 import shutil
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -153,15 +155,27 @@ def _read_offset_ms(deltas_path):
     return total
 
 
-def _apply_python_clock(clock_dir):
+def _apply_python_clock(clock_dir, thread_id=None):
     """Patch Python's `time` clock/sleep functions against `clock_dir` using the raw unpatched originals."""
     cdir = Path(clock_dir)
     deltas = cdir / "deltas"
     sleeps = cdir / "sleeps"
     paused = cdir / "paused"
-    _, orig_mono, orig_mono_ns, orig_time, orig_time_ns, orig_perf, orig_perf_ns = _REAL_TIME_FNS
+    orig_sleep, orig_mono, orig_mono_ns, orig_time, orig_time_ns, orig_perf, orig_perf_ns = _REAL_TIME_FNS
+
+    def _on_thread():
+        return thread_id is None or threading.get_ident() == thread_id
 
     def _fake_sleep(secs):
+        if not _on_thread():
+            return orig_sleep(secs)
+        # Keep stdlib subprocess.Popen._wait(timeout=N) on real sleep so Python 3.14's polling
+        # fallback neither busy-spins nor pollutes the virtual clock.
+        try:
+            if sys._getframe(1).f_globals.get("__name__") == "subprocess":
+                return orig_sleep(secs)
+        except ValueError:
+            pass
         val = float(secs)
         ms = max(1, int(round(val * 1000))) if val > 0 else 0
         _append_line(sleeps, str(secs))
@@ -179,12 +193,12 @@ def _apply_python_clock(clock_dir):
             _append_line(deltas, str(ms))
 
     time.sleep = _fake_sleep
-    time.monotonic = lambda: orig_mono() + _read_offset_ms(deltas) / 1000.0
-    time.monotonic_ns = lambda: orig_mono_ns() + _read_offset_ms(deltas) * 1_000_000
-    time.time = lambda: orig_time() + _read_offset_ms(deltas) / 1000.0
-    time.time_ns = lambda: orig_time_ns() + _read_offset_ms(deltas) * 1_000_000
-    time.perf_counter = lambda: orig_perf() + _read_offset_ms(deltas) / 1000.0
-    time.perf_counter_ns = lambda: orig_perf_ns() + _read_offset_ms(deltas) * 1_000_000
+    time.monotonic = lambda: orig_mono() + (_read_offset_ms(deltas) / 1000.0 if _on_thread() else 0.0)
+    time.monotonic_ns = lambda: orig_mono_ns() + (_read_offset_ms(deltas) * 1_000_000 if _on_thread() else 0)
+    time.time = lambda: orig_time() + (_read_offset_ms(deltas) / 1000.0 if _on_thread() else 0.0)
+    time.time_ns = lambda: orig_time_ns() + (_read_offset_ms(deltas) * 1_000_000 if _on_thread() else 0)
+    time.perf_counter = lambda: orig_perf() + (_read_offset_ms(deltas) / 1000.0 if _on_thread() else 0.0)
+    time.perf_counter_ns = lambda: orig_perf_ns() + (_read_offset_ms(deltas) * 1_000_000 if _on_thread() else 0)
 
 
 def _activate_from_env():
@@ -196,7 +210,7 @@ def _activate_from_env():
     resolved = str(Path(clock_dir).resolve())
     if _ACTIVE_CLOCK_DIR == resolved:
         return
-    _apply_python_clock(resolved)
+    _apply_python_clock(resolved, thread_id=threading.get_ident())
     _ACTIVE_CLOCK_DIR = resolved
 
 
@@ -218,7 +232,7 @@ def inproc_clock(clock_dir):
         time.perf_counter,
         time.perf_counter_ns,
     )
-    _apply_python_clock(resolved)
+    _apply_python_clock(resolved, thread_id=threading.get_ident())
     _ACTIVE_CLOCK_DIR = resolved
     try:
         yield
@@ -337,11 +351,6 @@ class FakeClock:
 
     def now(self):
         return self.now_ms() // 1000
-
-    def advance(self, seconds):
-        ms = max(1, int(round(float(seconds) * 1000))) if float(seconds) > 0 else 0
-        if ms > 0:
-            _append_line(self.deltas_file, str(ms))
 
     def advance_cmd(self, seconds):
         """Shell snippet that advances this virtual clock by `seconds` without calling `sleep`."""

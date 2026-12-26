@@ -371,7 +371,7 @@ class RunnerTest(unittest.TestCase):
         self.addCleanup(self._cleanup_procs)
 
     def _cleanup_procs(self):
-        cleanup_procs(self.clock, self.procs, self.root, self.fake, extra_pid_files=(self.fake / "leftover.pid",))
+        cleanup_procs(self.clock, self.procs, self.root, self.fake)
 
     def popen(self, *args, **env):
         p = subprocess.Popen(["/bin/sh", str(RUNNER), *args], env=dict(self.env, **env), text=True,

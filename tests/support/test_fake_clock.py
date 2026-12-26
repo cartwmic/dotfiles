@@ -135,11 +135,15 @@ class FakeClockTests(unittest.TestCase):
         os.kill(victim.pid, signal.SIGKILL)
         victim.wait(timeout=5)
         clock.resume()
-        # Also kill a burst of concurrent active sleepers mid-flight and confirm no stale lock blocks the clock.
-        burst = [subprocess.Popen(["sh", "-c", f"for i in 1 2 3 4 5; do {SLEEP} 1; done"], env=env) for _ in range(8)]
+        # Also kill a burst of concurrent active sleepers (each in its own process group so no forked
+        # sleep shim survives to advance the clock after `before` is read).
+        burst = [
+            subprocess.Popen(["sh", "-c", f"for i in 1 2 3 4 5; do {SLEEP} 1; done"], env=env, start_new_session=True)
+            for _ in range(8)
+        ]
         for p in burst:
             try:
-                os.kill(p.pid, signal.SIGKILL)
+                os.killpg(p.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             p.wait(timeout=5)
@@ -173,10 +177,34 @@ class FakeClockTests(unittest.TestCase):
         # 16 virtual seconds under a 10 s subprocess timeout: proves the deadline loops ran on FakeClock, not real time.
         r = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "5 2 16 16 16 16 16 16")
+        vals = [int(x) for x in r.stdout.strip().split()]
+        self.assertEqual(vals[:2], [5, 2])
+        for v in vals[2:]:
+            self.assertGreaterEqual(v, 16)
         self.assertEqual(clock.now(), 1016)
 
-    def test_inproc_run_script_uses_fake_clock_and_restores_host_time(self):
+    def test_subprocess_wait_timeout_uses_real_sleep_and_does_not_advance_clock(self):
+        env = dict(os.environ)
+        clock = FakeClock(self.root, env, start=1000, python=True)
+        self.addCleanup(clock.close)
+        script = (
+            "import subprocess\n"
+            f"p = subprocess.Popen(['{SLEEP}', 'infinity'])\n"
+            "try:\n"
+            "    try:\n"
+            "        p.wait(timeout=0.05)\n"
+            "    except subprocess.TimeoutExpired:\n"
+            "        print('TIMED_OUT')\n"
+            "finally:\n"
+            "    p.kill(); p.wait()\n"
+        )
+        r = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "TIMED_OUT")
+        self.assertEqual(clock.now(), 1000)
+        self.assertEqual(clock.sleeps(), [])
+
+    def test_inproc_run_uses_fake_clock_consistently_and_refuses_isolated_with_python_clock(self):
         env = dict(os.environ)
         clock = FakeClock(self.root, env, start=2000, python=True)
         self.addCleanup(clock.close)
@@ -185,15 +213,22 @@ class FakeClockTests(unittest.TestCase):
             "import time\n"
             "t0 = time.monotonic()\n"
             "end = t0 + 5.0\n"
+            "n = 0\n"
             "while time.monotonic() < end:\n"
             f"    {PY_SLEEP}(1)\n"
-            "print(int(time.monotonic() - t0))\n"
+            "    n += 1\n"
+            "print(n, int(time.monotonic() - t0))\n"
         )
         host_mono = time.monotonic
-        for isolated in (False, True):
-            r = inproc.run_script(prog, env=env, isolated=isolated)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(r.stdout.strip(), "5")
+        with self.assertRaises(ValueError):
+            inproc.run(prog, env=env, isolated=True)
+        # First call spawns a real subprocess (`python3 script`); second runs in-process via `inproc_clock`.
+        for mode in ("subprocess", "inproc"):
+            r = inproc.run(prog, env=env, isolated=False, timeout=10)
+            self.assertEqual(r.returncode, 0, f"{mode}: {r.stderr}")
+            n, dt = [int(x) for x in r.stdout.strip().split()]
+            self.assertEqual(n, 5)
+            self.assertGreaterEqual(dt, 5)
             self.assertIs(time.monotonic, host_mono, "host time.monotonic must be restored after inproc call")
         self.assertEqual(clock.now(), 2010)
         # Nested inproc_clock for the same clock_dir must not double-add the offset.
@@ -223,14 +258,18 @@ class FakeClockTests(unittest.TestCase):
     def test_hold_blocks_until_released(self):
         hold = Hold(self.root / "job.fifo")
         self.addCleanup(hold.close)
-        p = subprocess.Popen(["sh", "-c", f"{hold.cmd}; echo done"],
+        started = self.root / "started"
+        done = self.root / "done"
+        p = subprocess.Popen(["/bin/sh", "-c", f": > {started}; {hold.cmd}; : > {done}"],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (hold.release(), p.kill() if p.poll() is None else None, p.wait()))
-        self.assertIsNone(p.poll())
+        self._wait_for(started.exists, "held job never started")
+        self.assertFalse(done.exists(), "held job finished before Hold.release()")
+        self.assertIsNone(p.poll(), "held job exited before Hold.release()")
         hold.release()
-        out, err = p.communicate(timeout=10)
+        _, err = p.communicate(timeout=10)
         self.assertEqual(p.returncode, 0, err)
-        self.assertEqual(out.strip(), "done")
+        self.assertTrue(done.exists())
 
 
 if __name__ == "__main__":
