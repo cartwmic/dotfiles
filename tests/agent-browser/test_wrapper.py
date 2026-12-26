@@ -78,6 +78,46 @@ class WrapperTest(unittest.TestCase):
         self.assertIn("browse", r.stderr)   # the shell names the command it could not find
         self.assertNotIn("0.1.0", r.stdout)
 
+    def _install_fake_systemctl(self, active=False):
+        unit = self.home / ".config/systemd/user/browse-relay.service"
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.write_text("[Unit]\nDescription=test\n")
+        fake_bin = self.home / "fake-bin"
+        fake_bin.mkdir(exist_ok=True)
+        log = self.home / "systemctl.log"
+        sc = fake_bin / "systemctl"
+        sc.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{log}"\n'
+            'if [ "$2" = "is-active" ]; then exit ' + ("0" if active else "3") + '; fi\n'
+            "exit 0\n"
+        )
+        sc.chmod(0o755)
+        return fake_bin, log
+
+    def test_when_relay_unit_exists_relay_commands_start_it_and_status_skips_it(self):
+        self.shim()
+        fake_bin, log = self._install_fake_systemctl(active=False)
+        env = self.env(PATH=f"{fake_bin}:{BARE_PATH}")
+        r = subprocess.run([str(self.wrapper), "mcp"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout.splitlines()[0]), (7, "shim mcp"), r.stderr)
+        self.assertEqual(log.read_text().splitlines(), [
+            "--user is-active --quiet browse-relay.service",
+            "--user start browse-relay.service",
+        ])
+        log.unlink()
+        r_status = subprocess.run([str(self.wrapper), "status"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual((r_status.returncode, r_status.stdout.splitlines()[0]), (7, "shim status"), r_status.stderr)
+        self.assertFalse(log.exists(), "status must not start the relay service")
+
+    def test_restart_restarts_the_relay_service_directly(self):
+        self.shim()
+        fake_bin, log = self._install_fake_systemctl(active=True)
+        env = self.env(PATH=f"{fake_bin}:{BARE_PATH}")
+        r = subprocess.run([str(self.wrapper), "restart"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(log.read_text().splitlines(), ["--user restart browse-relay.service"])
+
 
 if __name__ == "__main__":
     unittest.main()

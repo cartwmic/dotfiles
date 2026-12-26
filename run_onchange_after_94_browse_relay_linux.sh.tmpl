@@ -1,0 +1,16 @@
+{{- if and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") (not (includeTemplate "container" . | fromJson).enabled) -}}
+#!/bin/sh
+# unit: {{ include "dot_config/systemd/user/browse-relay.service" | sha256sum }}
+set -eu
+
+if [ -f /proc/sys/fs/binfmt_misc/WSLInterop ]; then exit 0; fi
+if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+  exit 0
+fi
+
+systemctl --user daemon-reload
+
+if systemctl --user is-active --quiet browse-relay.service; then
+  systemctl --user restart browse-relay.service
+fi
+{{ end -}}
