@@ -62,6 +62,39 @@ class Delivery(unittest.TestCase):
         self.send('flush')
         self.assertEqual(self.calls.read_text().replace('Agent update from source:\n','').splitlines(), ['main-chat', 'first', '', 'second'])
 
+    def test_recorded_delivery_survives_lost_acknowledgement(self):
+        data = self.home/'.t3/userdata'
+        data.mkdir()
+        db = data/'statev2.sqlite'
+        with sqlite3.connect(db) as conn:
+            conn.executescript("""
+                CREATE TABLE received(thread_id TEXT, created_at TEXT, payload_json TEXT);
+                CREATE VIEW orchestration_v2_projection_messages AS
+                    SELECT thread_id, 'user' role, created_at, payload_json FROM received;
+            """)
+        # The destination accepted the bundle, but the client exited without confirmation.
+        cli = self.home/'t3'
+        cli.write_text("""#!/usr/bin/env python3
+import json, sqlite3, sys
+from datetime import datetime, timezone
+from pathlib import Path
+with sqlite3.connect(Path.home()/'.t3/userdata/statev2.sqlite') as db:
+    db.execute('insert into received values(?,?,?)',
+               (sys.argv[3], datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z'), json.dumps({'text':sys.stdin.read()})))
+    first = db.execute('select count(*) from received').fetchone()[0] == 1
+sys.exit(int(first))
+""")
+        self.send('coordinator','routine',text='old estimate')
+        self.send('coordinator','correction',text='new estimate',ok=False)
+        self.send('coordinator','routine',text='later update')
+        self.send('flush')
+        with sqlite3.connect(db) as conn:
+            rows = [json.loads(r[0])['text'] for r in conn.execute('select payload_json from received')]
+        self.assertEqual(len(rows), 2)
+        self.assertIn('old estimate', rows[0])
+        self.assertIn('new estimate', rows[0])
+        self.assertEqual(rows[1], 'Agent update from source:\nlater update\n')
+
     def test_real_tick_retries_and_measures_both_chats(self):
         data = self.home/'.t3/userdata'
         data.mkdir()
@@ -95,6 +128,17 @@ class Delivery(unittest.TestCase):
         rows = list(map(json.loads, (self.state/'workflows.jsonl').read_text().splitlines()))
         self.assertEqual([(r['chat'],r['turns'],r['estimated_usd']) for r in rows if r['action']=='notice-hour'],
                          [('main',0,0),('coordinator',1,.001)])
+
+    def test_failed_switch_does_not_split_a_correction(self):
+        self.send('coordinator', 'routine', text='original')
+        (self.home/'fail').touch()
+        self.send('direct', ok=False)
+        self.assertEqual((self.state/'notice-minutes').read_text(), '20')
+        (self.home/'fail').unlink()
+        self.send('coordinator', 'correction', text='correction')
+        self.send('flush')
+        self.assertEqual(self.calls.read_text().replace('Agent update from source:\n','').splitlines(),
+                         ['coord','original','','correction'])
 
     def test_direct_and_correction(self):
         self.send('main', 'routine', text='original')

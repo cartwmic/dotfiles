@@ -58,9 +58,36 @@ def log(action, outcome, **fields):
                               action=action, outcome=outcome, **fields), separators=(',', ':')), file=stream)
 
 
+def body(entries):
+    return '\n\n'.join('Agent update from '+entry['sender']+':\n'+entry['text'] for entry in entries)
+
+
+def unconfirmed(chat, pending):
+    # An interrupted send may already be in this chat. Only discard a complete
+    # attempted prefix, never updates added after it or a copy in another chat.
+    attempts = [i for i, item in enumerate(pending, 1) if 'attempted' in item]
+    if not attempts:
+        return pending
+    try:
+        target = destination(chat).removeprefix('mcp:')
+        db = Path(os.environ.get('ASK_OWNER_T3_DB') or Path.home()/'.t3/userdata/statev2.sqlite')
+        with sqlite3.connect(db.as_uri()+'?mode=ro', uri=True, timeout=1) as conn:
+            for end in reversed(attempts):
+                found = conn.execute("""SELECT 1 FROM orchestration_v2_projection_messages
+                    WHERE thread_id IN (?,?) AND role='user' AND created_at>=?
+                    AND rtrim(json_extract(payload_json,'$.text'),char(10))=? LIMIT 1""",
+                    (target, 'mcp:'+target, pending[end-1]['attempted'], body(pending[:end]))).fetchone()
+                if found:
+                    log('notice', 'confirmed', chat=chat, ids=[item['id'] for item in pending[:end]])
+                    return pending[end:]
+    except (sqlite3.Error, OSError, ValueError):
+        pass  # When delivery is uncertain, keep the messages.
+    return pending
+
+
 def send(chat, purpose, entries):
     started = time.time()
-    text = '\n\n'.join('Agent update from '+entry['sender']+':\n'+entry['text'] for entry in entries)
+    text = body(entries)
     try:
         result = subprocess.run(['t3','thread','send',destination(chat),'-'], input=text+'\n',
                                 text=True, capture_output=True, timeout=15)
@@ -101,11 +128,10 @@ def deliver(args):
         raise ValueError('Use main|coordinator routine|correction|now with text on stdin, or 20|10|direct|flush|tick')
     with (STATE/'notice.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if command in ('10','20','direct'):
-            save(INTERVAL, '0' if command == 'direct' else command)
+        if command in ('10','20'):
+            save(INTERVAL, command)
             log('notice-setting', command)
-            if command != 'direct':
-                return True
+            return True
         minutes = interval()
         if command in CHATS and not minutes:
             return send(command, purpose, [entry])
@@ -128,14 +154,24 @@ def deliver(args):
                     log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
                 if purpose == 'routine':
                     continue
+            pending = unconfirmed(chat, pending)
             if not pending:
+                queue.unlink(missing_ok=True)
                 continue
+            pending[-1].setdefault('attempted', datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z'))
+            save(queue, json.dumps(pending))
             if send(chat, 'correction' if command in CHATS else 'bundle', pending):
                 queue.unlink()
             else:
                 if command == 'tick' and minutes:
                     last.unlink(missing_ok=True)
                 ok = False
+        if command == 'direct':
+            if ok:
+                save(INTERVAL, '0')
+                log('notice-setting', command)
+            else:
+                print('Could not drain queued notices. Delivery setting unchanged.', file=sys.stderr)
         return ok
 
 
