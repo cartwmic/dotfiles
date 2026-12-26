@@ -12,7 +12,7 @@ from agent_check.domain.promise_check import (
     JudgeVerdict,
     build_backing_match_prompt,
     build_promise_prompt,
-    parse_judge_json,
+    parse_judge_verdict,
 )
 
 
@@ -79,11 +79,12 @@ class CodexPromiseJudgeAdapter:
                 tail = (proc.stderr or "").strip().splitlines()
                 detail = tail[-1][:160] if tail else f"exit {proc.returncode}"
                 raise RuntimeError(f"codex exec failed: {detail}")
-            answer = parse_judge_json(raw)
+            answer, promise = parse_judge_verdict(raw)
             return JudgeVerdict(
                 answer=answer,
                 model=self.model,
                 duration_ms=int((self._clock() - t0) * 1000),
+                promise=promise,
             )
         finally:
             try:
@@ -94,5 +95,11 @@ class CodexPromiseJudgeAdapter:
     def is_standing_promise(self, reply_text: str) -> JudgeVerdict:
         return self._ask(build_promise_prompt(reply_text))
 
-    def backing_matches(self, reply_text: str, backings: Sequence[str], follow_up_reply: str = "") -> JudgeVerdict:
-        return self._ask(build_backing_match_prompt(reply_text, backings, follow_up_reply))
+    def backing_matches(
+        self,
+        reply_text: str,
+        backings: Sequence[str],
+        follow_up_reply: str = "",
+        promise: str = "",
+    ) -> JudgeVerdict:
+        return self._ask(build_backing_match_prompt(reply_text, backings, follow_up_reply, promise))

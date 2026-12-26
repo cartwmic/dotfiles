@@ -240,12 +240,14 @@ class FileStateAdapter:
             return None
         raw_keys = raw.get("pre_refusal_keys")
         keys = tuple(str(k) for k in raw_keys if isinstance(k, str)) if isinstance(raw_keys, list) else ()
+        raw_promise = raw.get("promise")
         return PendingPromise(
             session=session,
             reply=raw["reply"],
             pre_refusal_keys=keys,
             retries=int(raw.get("retries") or 0),
             created_epoch=created,
+            promise=raw_promise if isinstance(raw_promise, str) else "",
         )
 
     def set_pending_promise(self, pending: PendingPromise) -> None:
@@ -263,6 +265,7 @@ class FileStateAdapter:
                 "pre_refusal_keys": list(pending.pre_refusal_keys),
                 "retries": pending.retries,
                 "created_epoch": pending.created_epoch or time.time(),
+                "promise": pending.promise,
             },
             mode=0o600,
         )
@@ -281,9 +284,13 @@ class JsonlLogAdapter:
         *,
         action_log: Path | None = None,
         guard_log: Path | None = None,
+        by_hand: bool = False,
     ) -> None:
         self.action_log = action_log or _default_action_log()
         self.guard_log = guard_log or _default_guard_log()
+        # A run by hand refuses nobody: its rows say so, and the log of live refusals gets none, unless the environment names a log for it.
+        self.by_hand = by_hand
+        self.logs_refusals = bool(not by_hand or guard_log or os.environ.get("AGENT_HARNESS_GUARD_LOG"))
 
     def _append(self, path: Path, obj: Dict) -> None:
         try:
@@ -319,6 +326,7 @@ class JsonlLogAdapter:
         retries: Optional[int] = None,
         invocation_id: Optional[str] = None,
         attempts: Optional[int] = None,
+        detail: Optional[str] = None,
     ) -> None:
         row = {
             "action_id": action_id,
@@ -346,12 +354,15 @@ class JsonlLogAdapter:
             ("retries", retries),
             ("invocation_id", invocation_id),
             ("attempts", attempts),
+            ("detail", detail),
         ):
             if val is not None:
                 row[key] = val
         # The flag is written only as true: its absence means the response named no model (or the row predates this field).
         if returned_model_omitted:
             row["returned_model_omitted"] = True
+        if self.by_hand:
+            row["by_hand"] = True
         if action == "stop" and outcome == "refused" and os.environ.get("CODEX_THREAD_ID"):
             # The public session is the T3 thread when present. Codex names the local transcript separately.
             row["codex_session"] = os.environ["CODEX_THREAD_ID"]
@@ -366,6 +377,8 @@ class JsonlLogAdapter:
         exit_code: int,
         session: Optional[str],
     ) -> None:
+        if not self.logs_refusals:
+            return
         # Matches dot_local/bin/executable_agent-refuse guard.jsonl schema verbatim.
         self._append(
             self.guard_log,

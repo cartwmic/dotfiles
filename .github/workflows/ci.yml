@@ -317,6 +317,13 @@ jobs:
           key: blood-${{ steps.blood_pin.outputs.key }}-linux-x86_64
       - name: Check, test, and build Blood packages
         run: python3 scripts/blood.py check
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Install chezmoi for the launch hook
+        run: |
+          scripts/ci-install-tool.sh chezmoi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Run compiled Blood CLI integration tests
         run: |
           BLOOD_BIN="$(python3 -c 'import importlib.util; s=importlib.util.spec_from_file_location("b","scripts/blood.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.ensure_cached_blood(m.REPO/"scripts/ci-tool-pins.txt"))')"

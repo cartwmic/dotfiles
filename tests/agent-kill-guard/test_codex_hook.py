@@ -44,7 +44,7 @@ GATE_GROUP = {"matcher": "^(Bash|mcp__shartifacts__create_artifact|mcp__shartifa
 with tempfile.TemporaryDirectory() as _home:  # the check of public text in T3's own tools (tests/t3-text-gate covers it)
     T3_TEXT_COMMAND = subprocess.run(["chezmoi", "--source", str(source_slice.source_for('{{ includeTemplate "t3_text_gate_command" . }}')), "execute-template"], input='{{ includeTemplate "t3_text_gate_command" (dict "harness" "codex") }}',
                                      capture_output=True, text=True, check=True, env=dict(os.environ, HOME=_home, XDG_CONFIG_HOME=_home)).stdout
-T3_TEXT_GROUP = {"matcher": "^mcp__t3[-_]code__(%s)$" % (ROOT / ".chezmoitemplates/t3_text_tools").read_text(), "hooks": [{"type": "command", "command": T3_TEXT_COMMAND, "timeout": 60, "onFailure": "block"}]}
+T3_TEXT_GROUP = {"matcher": "^(mcp__t3[-_]code__(%s)|mcp__t3_code_direct__delegate_task)$" % (ROOT / ".chezmoitemplates/t3_text_tools").read_text(), "hooks": [{"type": "command", "command": T3_TEXT_COMMAND, "timeout": 60, "onFailure": "block"}]}
 OWNER_GROUP = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": "echo someone-elses-hook", "timeout": 5}]}
 OURS = {"matcher": "^Bash$", "hooks": [{"type": "command", "command": COMMAND, "timeout": 45, "onFailure": "block"}]}
 PERSONAL_HUB = {"profile": "personal", "hub": {"enabled": True}, "t3Hub": {"enabled": False}}
