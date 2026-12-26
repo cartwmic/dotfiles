@@ -133,12 +133,14 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage" | "even
 	let sentDodge = false;
 	let asking = false;
 	let resuming = false;
+	let interrupted = false;
 	pi.events.on(AUTO_COMPACT_WILL_RESUME_EVENT, () => { resuming = true; });
 	pi.on("input", async (event) => {
 		if (event.streamingBehavior) return { action: "continue" as const };
-		if (!resuming || event.source !== "extension") completed = [];
+		if (!resuming) completed = [];
+		if (event.source !== "extension") interrupted = resuming;
 		resuming = false;
-		if (event.source !== "extension" && event.text !== refusedText) {
+		if (!interrupted && event.source !== "extension" && event.text !== refusedText) {
 			refusedText = undefined;
 			sentDodge = false;
 		}
@@ -148,6 +150,8 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage" | "even
 		const reason = lastStopReason(event.messages);
 		if (reason === "aborted" && !resuming) completed = [];
 		if (reason !== "stop" || asking) return;
+		const env = interrupted ? { ...deps.env, AGENT_CHECK_PI_INTERRUPTED: "1" } : deps.env;
+		interrupted = false;
 		const completedTools = completed;
 		completed = [];
 		const text = lastAssistantText(event.messages);
@@ -156,7 +160,7 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage" | "even
 		try {
 			const startedAt = Date.now();
 			const session = ctx?.sessionManager?.getSessionId?.();
-			const result = await checkStop({ completedTools, env: deps.env, text, sessionId: session, continued: refusedText !== undefined, run: deps.run });
+			const result = await checkStop({ completedTools, env, text, sessionId: session, continued: refusedText !== undefined, run: deps.run });
 			if (result.kind === "pass") return;
 			if (result.kind === "failed") {
 				logLine(deps.env, session, "check-failed", result.reason, startedAt);

@@ -367,6 +367,7 @@ class LiveTurnEvidenceAdapter:
         self.harness = os.environ.get("AGENT_CHECK_HARNESS") or ("codex" if os.environ.get("CODEX_THREAD_ID") else "")
         self.can_verify_turn = False
         self._turn_start: Optional[str] = None
+        self._thread_id: Optional[str] = None
         self.plane_bin = plane_bin or os.environ.get("AGENT_CHECK_PLANE_BIN") or "plane-item"
         self.gh_bin = gh_bin or os.environ.get("AGENT_CHECK_GH_BIN") or "gh"
         env_db = os.environ.get("AGENT_CHECK_T3_DB")
@@ -440,7 +441,7 @@ class LiveTurnEvidenceAdapter:
         try:
             with closing(sqlite3.connect(self.t3_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
                 run = conn.execute("""
-                    SELECT r.run_id, p.driver, json_extract(r.payload_json, '$.startedAt') FROM orchestration_v2_projection_runs r
+                    SELECT r.run_id, p.driver, json_extract(r.payload_json, '$.startedAt'), r.thread_id FROM orchestration_v2_projection_runs r
                     JOIN orchestration_v2_projection_provider_threads p USING (provider_thread_id)
                     WHERE r.status IN ('queued','preparing','starting','running','waiting')
                       AND r.status = 'running'
@@ -448,7 +449,7 @@ class LiveTurnEvidenceAdapter:
                 """, (self.session, self.session)).fetchone()
                 if not run or (self.harness and self.harness != run[1]):
                     return []
-                self._turn_start = run[2]
+                self._turn_start, self._thread_id = run[2:]
                 rows = conn.execute("""
                     SELECT type, payload_json FROM orchestration_v2_projection_turn_items
                     WHERE run_id = ? AND status = 'completed'
@@ -498,7 +499,7 @@ class LiveTurnEvidenceAdapter:
                     break
         events = self._current_events()
         if self.harness == "pi" and isinstance(self.completed_tools, list):
-            self.can_verify_turn = True
+            self.can_verify_turn = os.environ.get("AGENT_CHECK_PI_INTERRUPTED") != "1"
             events.extend(self._pi_events())
         if self.harness not in ("codex", "pi", "cursor"):
             self.can_verify_turn = True
@@ -629,14 +630,16 @@ class LiveTurnEvidenceAdapter:
                     "SELECT run_id, json_extract(input_json, '$.decision') "
                     "FROM workflow_runs "
                     "WHERE workflow = 'decision' AND status = 'waiting' AND run_id LIKE ? "
-                    + ("AND julianday(started_at) >= julianday(?) " if since else "") + "LIMIT 1",
-                    (prefix + "%", since) if since else (prefix + "%",),
+                    + ("AND julianday(started_at) >= julianday(?) "
+                       "AND json_extract(input_json, '$.key') LIKE 'land-intent-%' "
+                       "AND json_extract(input_json, '$.replyThreadId') = ? " if since else "") + "LIMIT 1",
+                    (prefix + "%", since, self._thread_id) if since else (prefix + "%",),
                 ).fetchone()
         except sqlite3.Error as exc:
             return None, f"card lookup failed: {type(exc).__name__}"
         if not row or not isinstance(row[1], str) or not row[1].strip():
             return None, None
-        return OpenReference("card", str(row[0])[:12], row[1].strip()[:300]), None
+        return OpenReference("card", str(row[0])[:12], row[1].strip()), None
 
     def list_waiting_cards(self) -> Sequence[OpenReference]:
         if not self.t3_db.is_file():
@@ -654,7 +657,7 @@ class LiveTurnEvidenceAdapter:
         out = []
         for run_id, decision in rows:
             if isinstance(run_id, str) and isinstance(decision, str) and decision.strip():
-                out.append(OpenReference("card", run_id[:12], " ".join(decision.split())[:240]))
+                out.append(OpenReference("card", run_id[:12], decision.strip()))
         return tuple(out)
 
     def lookup_open_references(self, refs: Sequence[NamedReference]) -> LookupResult:

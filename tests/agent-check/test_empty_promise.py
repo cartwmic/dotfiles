@@ -671,10 +671,12 @@ print(json.dumps(prs[(repo, num)]))
         t3_store.add(home, "orchestration_v2_projection_turn_items", run_id="now", type="command_execution",
                      status="completed", ordinal=1, payload_json="{}")
         tools = []
-        for n, (hour, status) in enumerate(((11, "waiting"), (12, "completed"), (12, "waiting")), 1):
+        for n, (hour, status) in enumerate(((11, "waiting"), (12, "completed"), (12, "waiting"), (12, "waiting"), (12, "waiting")), 1):
             rid = str(n) * 32
             t3_store.add(home, "workflow_runs", run_id=rid, workflow="decision", status=status,
-                         input_json=json.dumps({"decision": f"Decision {n}"}), started_at=f"2026-12-26T{hour}:01:00Z")
+                         input_json=json.dumps({"decision": "Background. " * 40 + f"Decision {n}",
+                                                "replyThreadId": {4: "other", 5: None}.get(n, "t"),
+                                                "key": "land-intent-example"}), started_at=f"2026-12-26T{hour}:01:00Z")
             tools.append({"name": "bash", "input": {"command": "change intent request.json --ask"},
                           "output": "x" * 500 + "\nCard: " + rid})
         tools.append({"name": "bash", "input": {"command": "decision-open < old.json"}, "output": "Card open: run 11111111."})
@@ -688,7 +690,9 @@ print(json.dumps(prs[(repo, num)]))
             if session:
                 self.assertIn("Decision 3", creations[0].description)
             cited = adapter.lookup_open_references([NamedReference("card", "11111111")])
-            self.assertEqual(cited.open_refs[0].title, "Decision 1")
+            self.assertTrue(cited.open_refs[0].title.endswith("Decision 1"))
+            self.assertTrue(all(card.title.endswith(tuple(f"Decision {n}" for n in range(1, 6)))
+                                for card in adapter.list_waiting_cards()))
 
     def test_pi_successful_tool_result_supplies_the_missing_edit_on_retry(self):
         env = {"AGENT_CHECK_HARNESS": "pi"}

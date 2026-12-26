@@ -280,7 +280,17 @@ with open(sys.argv[sys.argv.index("-o") + 1], "w") as f:
 	r.result({ toolName: "write", isError: false, input: { path: join(dir, "notify.py"), content: "batch(messages)" } });
 	await r.end([reply("From now on we batch messages.")]);
 	assert.equal(r.sent.length, 1);
-	assert.deepEqual(modeRows(dir).filter(row => row.rule === "empty-promise").map(row => row.outcome), ["refused", "followed-through"]);
+	await r.input({ source: "interactive", text: "next request" });
+	r.events.emit(AUTO_COMPACT_WILL_RESUME_EVENT);
+	await r.end([reply("", "aborted")]);
+	await r.input({ source: "interactive", text: "a note queued during compaction" });
+	await r.end([reply("From now on we batch messages.")]);
+	assert.equal(r.sent.length, 1);
+	await r.input({ source: "interactive", text: "another request" });
+	await r.end([reply("From now on we batch messages.")]);
+	assert.equal(r.sent.length, 2);
+	assert.deepEqual(modeRows(dir).filter(row => row.rule === "empty-promise").map(row => row.outcome),
+		["refused", "followed-through", "counted", "refused"]);
 });
 
 for (const interruption of ["steer", "followUp", "compact"] as const) {
