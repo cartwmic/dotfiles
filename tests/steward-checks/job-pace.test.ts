@@ -112,7 +112,7 @@ it("uses the original seat table without an installed rotation", () => {
   const fallback = rotation(seats, defaults);
   assert.ok(fallback.some(r => r.name === "google-opus"));
   assert.equal(fallback[0]!.model, seats.lead.model);
-  assert.equal(fallback.filter(r => r.instanceId === "claudeAgent").length, 1);
+  assert.ok(fallback.some((r) => r.tags?.includes("hard-build")));
   assert.ok(fallback.some((r) => r.instanceId === "codex"));
 });
 it("the quote reaches the caller and the real workflow log before start, with the same run for later cost", () => {
@@ -319,15 +319,15 @@ it("matching reviewer names cannot transfer eligibility across Google plans", ()
   const entries = rotation(seats, defaults);
   const statuses = entries.map(r => ({ ...r, eligible: r.model.startsWith("gemini-") }));
   assert.equal(entries.filter(r => r.name === "neon").length, 2);
-  assert.deepEqual(eligibleModels(entries, statuses).map(r => r.model), [statuses.find(r => r.eligible)!.model]);
+  assert.deepEqual(eligibleModels(entries, statuses, false).map(r => r.model), [statuses.find(r => r.eligible)!.model]);
 });
 
-it("all eligible accounts remain available regardless of legacy hard-build tags", () => {
+it("both Opus accounts can take hard builds without an explicit rotation", () => {
   const seats = JSON.parse(readFileSync("tests/seat-models/fixtures/seat-models.json", "utf8"));
   const defaults = seats.lead_rotation;
   delete seats.lead_rotation;
   seats.lead = defaults.find((r: { name: string }) => r.name === "google-opus");
   const entries = rotation(seats, defaults);
-  const statuses = entries.map(r => ({ ...r, eligible: true }));
-  assert.deepEqual(eligibleModels(entries, statuses), entries);
+  const statuses = entries.map(r => ({ ...r, eligible: r.instanceId === "claudeAgent" }));
+  assert.deepEqual(eligibleModels(entries, statuses, true).map(r => r.name), ["opus"]);
 });

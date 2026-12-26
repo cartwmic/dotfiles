@@ -237,6 +237,7 @@ priv fn eval_model(
     net_new: Map<str, i64>,
     now_ns: i64,
     scan_ns: Option<i64>,
+    required_tag: Option<str>,
 ) -> ModelStatus {
     let best: Option<(f64, bool, str)> = .None
     let seen_score: Option<(f64, bool)> = .None
@@ -260,6 +261,7 @@ priv fn eval_model(
         if best is .None || (best is .Some((p, _, _)) && score > p) { best = .Some((score, cold, row.key.clone())) }
     }
     let (sc, cd): (Option<f64>, bool) = match seen_score { .Some((s, c)) => (.Some(s), c), .None => (.None, false) }
+    if required_tag is .Some(tag) && !entry.tags.contains(tag) { return mk_status(entry, false, "", sc, cd, "missing tag $tag") }
     let nn = net_new.lookup(budget_id(entry.instance_id, allowance_scope(entry.instance_id, entry.model))) ?? 0
     if nn >= 1 { return mk_status(entry, false, "", sc, cd, "pending next reading ($nn new started since last scan)") }
     if best is .Some((s, cold, key)) {
@@ -275,11 +277,12 @@ pub fn pick_model(
     net_new: Map<str, i64>,
     now_ns: i64,
     scan_ns: Option<i64>,
+    required_tag: Option<str>,
 ) -> (Option<ModelStatus>, Vec<ModelStatus>) {
     let statuses: Vec<ModelStatus> = []
     let best: Option<ModelStatus> = .None
     for entry in rotation {
-        let st = eval_model(entry, allowances, net_new, now_ns, scan_ns)
+        let st = eval_model(entry, allowances, net_new, now_ns, scan_ns, required_tag)
         if st.eligible {
             let take = match best {
                 .None => true,
@@ -312,15 +315,32 @@ pub fn pick_next(
     }
     let (ranked, held_owner_waits) = rank_waiting(items, owner_waits, today_date)
     let owner_wait_count = held_owner_waits.len()
-    let (any_choice, models) = pick_model(rotation, allowances, net_new, now_ns, scan_ns)
+    let (any_choice, models) = pick_model(rotation, allowances, net_new, now_ns, scan_ns, .None)
+    let hard_choice: Option<Option<ModelStatus>> = .None
     let skipped: Vec<SkippedItem> = []
     let picked: Option<PickedLead> = .None
     let waiting: Vec<PickedItem> = []
 
     for item in ranked {
         let pi = to_picked(item)
-        if picked.is_none() && any_choice is .Some(m) {
-            picked = .Some(PickedLead { item: pi.clone(), model: m.clone() })
+        if picked.is_none() {
+            if item.labels.contains(HARD_BUILD_LABEL) {
+                let hc = match hard_choice {
+                    .Some(cached) => cached.clone(),
+                    .None => {
+                        let (c, _) = pick_model(rotation, allowances, net_new, now_ns, scan_ns, .Some(HARD_BUILD_LABEL))
+                        hard_choice = .Some(c.clone())
+                        c
+                    },
+                }
+                if hc is .Some(m) {
+                    picked = .Some(PickedLead { item: pi.clone(), model: m })
+                } else {
+                    skipped.push(SkippedItem { key: pi.key.clone(), title: pi.title.clone(), required_tag: HARD_BUILD_LABEL, reason: "no hard-build model has spare room" })
+                }
+            } else if any_choice is .Some(m) {
+                picked = .Some(PickedLead { item: pi.clone(), model: m.clone() })
+            }
         }
         waiting.push(pi)
     }

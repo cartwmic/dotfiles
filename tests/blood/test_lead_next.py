@@ -267,10 +267,11 @@ esac""")
             self.assertIn("lead-next "+flag+" JOB-1 BRIEF_FILE",hook.stderr)
         def start(flag="--start"):
             return self.run_cli(flag,"JOB-1",str(brief),now=at(0),extra_env=env)
-        # A reserved Claude account must not block the first job on Codex.
+        # Positive hourly pace is insufficient while the last hard-capable
+        # account is still paying for a start. Let the ordinary item pass.
         normal = self.plane_file.read_text()
-        hard = dict(json.loads(normal)[0], labels=["hard-build"], created_at=at(-200))
-        self.plane_file.write_text(json.dumps([hard, dict(json.loads(normal)[0], key="JOB-2")]))
+        hard = dict(json.loads(normal)[0], key="JOB-2", labels=["hard-build"], created_at=at(-200))
+        self.plane_file.write_text(json.dumps([hard, *json.loads(normal)]))
         limits = (self.dir / "limits").read_text()
         available = json.loads(limits)
         available["accounts"][1]["limits"]["windows"][0]["usedPercent"] = 10
@@ -281,9 +282,8 @@ esac""")
         blocked = self.run_cli("--start", "JOB-2", str(brief), now=at(0), extra_env=env)
         self.assertIn("JOB-1", blocked.stdout)
         self.assertFalse((self.dir / "received").exists())
-        launched = start()
-        self.assertIn("Started new", launched.stdout, launched.stderr)
-        self.assertIn("JOB-1 (hard-build)", (self.dir / "received").read_text())
+        ordinary = start()
+        self.assertIn("Started new", ordinary.stdout, ordinary.stderr)
         (meters / "dispatch.json").unlink()
         self.plane_file.write_text(normal)
         (self.dir / "limits").write_text(limits)
@@ -420,7 +420,8 @@ esac""")
         self.assertEqual(json.loads(r2.stdout)["pick"]["model"]["name"], "neon")
 
     def test_hard_build_stale_reset_and_unnamed_sonnet_lead_fallback(self) -> None:
-        # Without a rotation, prefer the lead over a reviewer on the same account.
+        # Remove lead_rotation so fallback runs: (1) Opus lead keeps its own 'Opus 5.6 low' label ahead of 'Opus 5.6 high' reviewer;
+        # (2) Sonnet lead still covers normal jobs while Opus reviewer covers hard-build.
         raw = json.loads(self.seat_models.read_text(encoding="utf-8"))
         del raw["lead_rotation"]
         defaults = self.dir / ".local/share/agent-harness/seats/lead-defaults.json"
@@ -435,7 +436,7 @@ esac""")
             {"key": "AGENT-801", "title": "Normal task", "priority": "medium", "target_date": None, "start_date": None, "labels": [], "created_at": "2026-12-24T02:00:00Z"},
         ]), encoding="utf-8")
         self._write_allowances("2026-12-25T06:58:00Z", [
-            {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 40.0, "headroomPerHour": 0.90, "mayUsePerHour": 1.00, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "readingAt": "2026-12-25T06:56:00Z", "ageMinutes": 2},
+            {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 40.0, "headroomPerHour": 0.50, "mayUsePerHour": 1.00, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "readingAt": "2026-12-25T06:56:00Z", "ageMinutes": 2},
             {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "readingAt": "2026-12-25T06:56:00Z", "ageMinutes": 2},
         ])
         r_lead_opus = self.run_cli("--json", now="2026-12-25T07:05:00Z")
@@ -452,15 +453,15 @@ esac""")
         pick = json.loads(other.stdout)["pick"]
         self.assertEqual((pick["item"]["key"], pick["model"]["instanceId"]), ("AGENT-800", "claudeAgent"))
 
-        # A hard label does not override the configured lead.
+        # With Sonnet lead, hard-build still routes to Opus reviewer (never Sonnet).
         raw["lead"] = {"label": "Sonnet 5.5", "instanceId": "claudeAgent", "model": "claude-sonnet-5-5", "options": []}
         self.seat_models.write_text(json.dumps(raw), encoding="utf-8")
-        r_sonnet = self.run_cli("--json", now="2026-12-25T07:05:00Z")
-        self.assertEqual(r_sonnet.returncode, 0, r_sonnet.stderr)
-        p_sonnet = json.loads(r_sonnet.stdout)["pick"]
-        self.assertEqual((p_sonnet["item"]["key"], p_sonnet["model"]["model"]), ("AGENT-800", "claude-sonnet-5-5"))
+        r_opus = self.run_cli("--json", now="2026-12-25T07:05:00Z")
+        self.assertEqual(r_opus.returncode, 0, r_opus.stderr)
+        p_opus = json.loads(r_opus.stdout)["pick"]
+        self.assertEqual((p_opus["item"]["key"], p_opus["model"]["model"]), ("AGENT-800", "claude-opus-5-6"))
 
-        # Stale Claude (ageMinutes=110 at 06:58Z -> 127m old at 07:15Z) + reset Codex (07:00Z) -> Neon takes the hard job.
+        # Stale Claude (ageMinutes=110 at 06:58Z -> 127m old at 07:15Z) + reset Codex (07:00Z) -> AGENT-801 passes AGENT-800 onto Neon!
         self._write_allowances("2026-12-25T06:58:00Z", [
             {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 40.0, "headroomPerHour": 0.90, "mayUsePerHour": 1.00, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 110},
             {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 5},
@@ -469,11 +470,11 @@ esac""")
         r_stale = self.run_cli("--json", now="2026-12-25T07:15:00Z")
         self.assertEqual(r_stale.returncode, 0, r_stale.stderr)
         d_stale = json.loads(r_stale.stdout)
-        self.assertEqual(d_stale["pick"]["item"]["key"], "AGENT-800")
+        self.assertEqual(d_stale["pick"]["item"]["key"], "AGENT-801")
         self.assertEqual(d_stale["pick"]["model"]["name"], "neon")
-        self.assertEqual([s["key"] for s in d_stale["skipped"]], [])
+        self.assertEqual([s["key"] for s in d_stale["skipped"]], ["AGENT-800"])
 
-        # Both accounts are blocked. The watchdog still receives their readings.
+        # Over-budget Claude skips hard-build and picks normal job on Google; verify JSON contract fields read by watchdog even when 5h-blocked.
         self._write_allowances("2026-12-25T07:00:00Z", [
             {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "low", "left": 10.0, "headroomPerHour": -0.50, "mayUsePerHour": 0.84, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 2},
             {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 8.0, "sessionResetsAt": "2026-12-25T07:20:00Z", "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 2},
@@ -485,15 +486,15 @@ esac""")
         by_name = {m["name"]: m for m in d_5h["models"]}
         self.assertFalse(by_name["neon"]["eligible"])
         self.assertAlmostEqual(by_name["neon"]["headroomPerHour"], 0.74)
-        self.assertAlmostEqual(by_name["lead"]["headroomPerHour"], -0.50)
+        self.assertAlmostEqual(by_name["opus"]["headroomPerHour"], -0.50)
 
-        # After 5h reset at 07:20Z, Google becomes eligible and takes the first job.
+        # After 5h reset at 07:20Z, Google becomes eligible and picks normal job while skipping hard-build.
         r = self.run_cli("--json", now="2026-12-25T07:25:00Z")
         self.assertEqual(r.returncode, 0, r.stderr)
         data = json.loads(r.stdout)
-        self.assertEqual(data["pick"]["item"]["key"], "AGENT-800")
+        self.assertEqual(data["pick"]["item"]["key"], "AGENT-801")
         self.assertEqual(data["pick"]["model"]["name"], "neon")
-        self.assertEqual([s["key"] for s in data["skipped"]], [])
+        self.assertEqual([s["key"] for s in data["skipped"]], ["AGENT-800"])
 
         # Expired full scan (>2h elapsed) holds every model.
         r_exp = self.run_cli("--json", now="2026-12-25T09:30:00Z")

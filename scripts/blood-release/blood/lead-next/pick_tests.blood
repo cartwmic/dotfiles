@@ -54,7 +54,7 @@ test "Dec 25 06:58Z replay picks Google (+0.74) over Claude (+0.23) and Codex (-
     assert std.json.encode(rep).contains("\"AGENT-623\"")
 }
 
-test "hard builds keep queue priority and use any eligible account" {
+test "hard-build skips to normal item when Claude reading is stale (>2h via ageMinutes) or past weekly reset" {
     let now_ns = std.time.parse_rfc3339("2026-12-25T07:15:00Z")?.ns
     let allowances: Vec<AllowanceRow> = [
         al("claudeAgent", "kc", 40.0, .Some(0.90), .Some(1.00), .Some(80.0), .None, .Some("2026-12-26T02:00:00Z"), .Some(110.0)),
@@ -67,24 +67,16 @@ test "hard builds keep queue priority and use any eligible account" {
     ]
     let rep = pick_next(items, rot(), allowances, Set.new(), Map.new(), "2026-12-25", now_ns, .Some("2026-12-25T06:58:00Z"))
     let .Some(p) = rep.pick else { assert false; return }
-    assert p.item.key == "AGENT-500" && p.model.name == "neon" && rep.skipped.is_empty()
+    assert p.item.key == "AGENT-501" && p.model.name == "neon" && rep.skipped.len() == 1 && rep.skipped[0].key == "AGENT-500"
     assert rep.models[0].reason.contains("stale") && rep.models[2].reason.contains("reset")
 
-    // The old tag must not win even when Opus has room.
-    let spare: Vec<AllowanceRow> = [
-        al("claudeAgent", "kc", 40.0, .Some(0.90), .Some(1.00), .Some(80.0), .None, .Some("2026-12-26T02:00:00Z"), .Some(2.0)),
-        al("codex", "kx", 50.0, .Some(1.50), .Some(1.50), .Some(90.0), .None, .Some("2026-12-26T07:00:00Z"), .Some(2.0)),
-    ]
-    let best = pick_next(items, rot(), spare, Set.new(), Map.new(), "2026-12-25", now_ns, .Some("2026-12-25T06:58:00Z"))
-    assert best.pick is .Some(h) && h.item.key == "AGENT-500" && h.model.name == "astra"
-
-    // A negative Claude balance still leaves Google available until the scan expires.
+    // Over-budget Claude also lets a normal job pass hard-build onto Google, and an expired whole scan (>2h) holds all models.
     let over_budget: Vec<AllowanceRow> = [
         al("claudeAgent", "kc", 16.0, .Some(-1.20), .Some(0.84), .Some(80.0), .None, .Some("2026-12-26T02:00:00Z"), .Some(2.0)),
         al("antigravity", "kg", 54.4, .Some(0.74), .Some(1.39), .Some(50.0), .None, .Some("2026-12-26T22:04:19Z"), .Some(2.0)),
     ]
     let rep_ob = pick_next(items, rot(), over_budget, Set.new(), Map.new(), "2026-12-25", now_ns, .Some("2026-12-25T06:58:00Z"))
-    assert rep_ob.pick is .Some(po) && po.item.key == "AGENT-500" && po.model.name == "neon"
+    assert rep_ob.pick is .Some(po) && po.item.key == "AGENT-501" && po.model.name == "neon"
     let late_ns = std.time.parse_rfc3339("2026-12-25T09:30:00Z")?.ns
     let rep_exp = pick_next(items, rot(), over_budget, Set.new(), Map.new(), "2026-12-25", late_ns, .Some("2026-12-25T06:58:00Z"))
     assert rep_exp.pick.is_none()
@@ -97,12 +89,12 @@ test "5h session floor blocks <15% until reset and multi-account picks roomiest"
         al("claudeAgent", "kc2", 50.0, .Some(0.55), .Some(1.00), .Some(60.0), .None, .Some("2026-12-26T02:00:00Z"), .Some(5.0)),
         al("antigravity", "kg", 60.0, .Some(1.20), .Some(1.50), .Some(7.0), .Some("2026-12-25T08:00:00Z"), .Some("2026-12-26T22:00:00Z"), .Some(5.0)),
     ]
-    let (c1, st1) = pick_model(rot(), rows, Map.new(), now_ns, .Some(now_ns))
+    let (c1, st1) = pick_model(rot(), rows, Map.new(), now_ns, .Some(now_ns), .None)
     assert c1 is .Some(m) && m.name == "opus" && m.account_key == "kc2"
     assert !st1[1].eligible && st1[1].headroom_per_hour is .Some(h) && h > 1.1 && st1[1].instance_id == "antigravity"
 
     let after_ns = std.time.parse_rfc3339("2026-12-25T08:05:00Z")?.ns
-    let (c2, _) = pick_model(rot(), rows, Map.new(), after_ns, .Some(now_ns))
+    let (c2, _) = pick_model(rot(), rows, Map.new(), after_ns, .Some(now_ns), .None)
     assert c2 is .Some(m) && m.name == "neon"
 }
 
@@ -123,14 +115,14 @@ test "cold-start uses mayUsePerHour and anti-stampede uses exact readingAt acros
     let since_map = reading_since_by_driver(allowances, scan2_ns)
     let sql_one = "[{\"thread_id\":\"l1\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T06:58:15Z\",\"settled_at\":null}]"
     let nn1 = net_new_from_sql(sql_one, since_map, scan2_ns, "coord", Set.new())?
-    let (c1, st1) = pick_model(rot(), allowances, nn1, now_ns, .Some(scan2_ns))
+    let (c1, st1) = pick_model(rot(), allowances, nn1, now_ns, .Some(scan2_ns), .None)
     assert c1 is .Some(m) && m.name == "opus"
     assert st1[1].reason.contains("pending next reading") && st1[1].headroom_per_hour is .Some(h) && h > 1.0
 
     // Once an older Google lead settles after 06:58:00Z (1-for-1 replacement), cold-start Google unlocks.
     let sql_rep = "[{\"thread_id\":\"l1\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T06:58:15Z\",\"settled_at\":null},{\"thread_id\":\"l0\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T05:00:00Z\",\"settled_at\":\"2026-12-25T07:02:00Z\"}]"
     let nn0 = net_new_from_sql(sql_rep, since_map, scan2_ns, "coord", Set.new())?
-    let (c0, _) = pick_model(rot(), allowances, nn0, now_ns, .Some(scan2_ns))
+    let (c0, _) = pick_model(rot(), allowances, nn0, now_ns, .Some(scan2_ns), .None)
     assert c0 is .Some(m) && m.name == "neon" && m.cold_start
 }
 
@@ -139,6 +131,6 @@ test "Google Claude and Gemini have separate weekly and short limits" {
     let google = RotationEntry { name: "third", label: "Third party", instance_id: "antigravity", model: "claude-example", tags: [] }
     let row = al("antigravity", "third", 70.0, .Some(1.0), .Some(1.0), .Some(90.0), .None, .Some("2026-12-26T07:00:00Z"), .Some(0.0))
     row.scope = "Claude and GPT"
-    let (choice, _) = pick_model([rot()[1].clone(), google], [row], Map.new(), now, .Some(now))
+    let (choice, _) = pick_model([rot()[1].clone(), google], [row], Map.new(), now, .Some(now), .None)
     assert choice is .Some(c) && c.account_key == "third" && c.name == "third"
 }
