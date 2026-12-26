@@ -136,6 +136,32 @@ eq(moved(await daily()), [['board', 3, 0]]);
 assert.equal(asked().length, calls); assert.equal(sends().length, told + 2);
 """)
 
+    def test_daily_compares_a_place_with_itself_when_its_model_changes(self):
+        self.scenario(r"""
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+const daily = async () => {
+  const { runId } = await start({ why: 'daily', allModels: true });
+  const row = logRows().find(r => r.stage === 'result' && r.run === runId);
+  return [row.agents, row.moved.map(m => [m.case, m.model, m.before, m.now])];
+};
+const seats = (lead, opus) => { process.env.SEAT_MODELS_PATH = seatFile(m => {
+  m.lead = { ...m.lead, model: lead }; m.reviewers = m.reviewers.map(r => r.name === 'opus' ? { ...r, model: opus } : r); }); };
+// Every model but the weak one does what the text says.
+claude(`{ result: process.argv.includes('claude-weak') ? 'carry on' : said, total_cost_usd: 0.01 }`);
+commit('o/rules', { 'lead.md': 'Say compare and carry on' });
+commit('o/lists', { 'agent-cases/lead.json': list({ allModels: ['reviewers.opus'] }) });
+seats('claude-weak', 'claude-a'); await daily();
+// Another reviewer model is compared with the reviewer before it, not with the lead's.
+seats('claude-weak', 'claude-b'); eq(await daily(), [['lead'], []]);
+seats('claude-good', 'claude-b'); eq(await daily(), [['lead'], [['board', 'claude-good high', 0, 3]]]);
+const told = sends().length, calls = asked().length;
+seats('claude-weak', 'claude-b'); eq(await daily(), [['lead'], [['board', 'claude-weak high', 3, 0]]]);
+assert.equal(asked().length, calls); assert.equal(sends().length, told + 1);
+// The question gets other words: that is no change of the agent.
+commit('o/lists', { 'agent-cases/lead.json': list({ allModels: ['reviewers.opus'], cases: list().cases.map(item => ({ ...item, right: 'carry' })) }) });
+eq(await daily(), [[], []]); assert.equal(sends().length, told + 1);
+""")
+
     def test_daily_says_that_one_answer_is_missing_and_tells_a_loss_once(self):
         self.scenario(r"""
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';

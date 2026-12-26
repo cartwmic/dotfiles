@@ -9,10 +9,10 @@ export type List = {
   allModels?: List["model"][]; tools: "none" | "read"; cases: Case[];
 };
 // One line of the report: a case on one model. `old` and `now` are keys of results, and `old` is "" when there is no earlier version.
-export type Entry = { agent: string; id: string; control: boolean; label: string; old: string; oldLabel: string; now: string };
+export type Entry = { agent: string; id: string; control: boolean; label: string; old: string; oldLabel: string; now: string; slot?: string };
 export type Row = { utc?: string; run: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null; seconds?: number | null; steps?: number | null };
-// What main had on one morning: the key of a case on one model, with its three graded answers.
-export type Held = { agent: string; case: string; label: string; key: string };
+// What main had on one morning: the key of a case with its three graded answers. `slot` is what stays the same when the instructions or the model change (slotOf).
+export type Held = { agent: string; case: string; slot?: string; label: string; key: string };
 type Tally = { right: number; graded: number; noAnswer: number; noGrade: number };
 
 // What one run gave. A step is one turn of the model. null: not known.
@@ -79,6 +79,11 @@ export function label(model: string, effort: string | null): string {
 // Everything that can change an answer or its grade. The prompt still has {{repo}} in it: the folder of a copy is another one each time.
 export function keyOf(prompt: string, model: string, effort: string | null, { right, at }: Case): string {
   return createHash("sha256").update(JSON.stringify([prompt, model, effort, right, at ?? null])).digest("hex");
+}
+
+// A question and the place of the model that answers it: the agent's own, or another one of its list. A seat keeps its place when its model changes. A question with other words is another one.
+export function slotOf(agent: string, place: string, { id, given, right, at }: Case): string {
+  return createHash("sha256").update(JSON.stringify([agent, place, id, given, right, at ?? null])).digest("hex");
 }
 
 const graded = (row: Row) => ["right", "wrong"].includes(row.outcome);
@@ -207,7 +212,7 @@ export function complete(rows: Row[], key: string): boolean {
 }
 
 export function heldNow(entries: Entry[], rows: Row[]): Held[] {
-  return entries.filter(entry => complete(rows, entry.now)).map(({ agent, id, label, now }) => ({ agent, case: id, label, key: now }));
+  return entries.filter(entry => complete(rows, entry.now)).map(({ agent, id, slot, label, now }) => ({ agent, case: id, slot, label, key: now }));
 }
 
 // Only what has three graded answers on both sides. An agent counts when a case of it was compared with another text or model.

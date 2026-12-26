@@ -3,7 +3,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fill, gradeOf, keyOf, label, missing, parseList, readClaude, seatModel } from "../agent_cases/cases.ts";
+import { fill, gradeOf, keyOf, label, missing, parseList, readClaude, seatModel, slotOf } from "../agent_cases/cases.ts";
 import type { Answer, Entry, Held, List, Model, Row } from "../agent_cases/cases.ts";
 import { agentCheckBin, runCommand } from "../agent_check/intent-check.ts";
 import { effortOptionOf, harnessOfInstance, loadSeatModels } from "../seats/load-seat-models.ts";
@@ -116,34 +116,33 @@ async function planCases(request: CasesRequest): Promise<Plan> {
   const seats = wanted.length ? loadSeatModels() : null;
   for (const list of wanted) await guarded(list.agent, async () => {
     // `allModels` get the same text, so a change of that text concerns them all.
-    const models = [list.model, ...(request.allModels || request.base ? list.allModels ?? [] : [])].map(name => {
+    const models = [list.model, ...(request.allModels || request.base ? list.allModels ?? [] : [])].map((name, i) => {
       const model = seatModel(name, seats), harness = harnessOfInstance(model.instanceId);
       if (typeof name !== "string" && name.effort) model.options = [{ id: effortOptionOf(harness), value: name.effort }];
       if (list.tools === "none" && harness !== "claude") throw Error(model.model + " is not a Claude model, and a case without tools runs only on Claude");
       const effort = String(model.options.find(({ id }) => id === effortOptionOf(harness))?.value ?? "") || null;
-      return { model, effort, label: label(model.model, effort) };
+      return { model, effort, label: label(model.model, effort), place: !i ? "own" : typeof name === "string" ? name : "other " + i };
     });
     const dir = await clone(list.repo), versions = request.base ? [request.base, request.head!] : [await main(list.repo)];
     for (const sha of versions) await bring(dir, sha, request.checkout);
     const made: string[][] = [];
     for (const sha of versions) made.push(await prompts(list, dir, sha));
     if (request.base && JSON.stringify(made[0]) === JSON.stringify(made[1])) return;
-    // First on the same model.
-    const earlier = (id: string, label: string) => {
-      const mine = mornings.filter(held => held.agent === list.agent && held.case === id), held = mine.find(held => held.label === label) ?? mine[0];
+    const earlier = (slot: string) => {
+      const held = mornings.find(held => held.slot === slot);
       return { old: held?.key ?? "", oldLabel: held?.label ?? "" };
     };
-    for (const { model, effort, label } of models) {
+    for (const { model, effort, label, place } of models) {
       const group: Entry[] = [];
       for (const [i, item] of list.cases.entries()) {
-        const keys = made.map(all => keyOf(all[i], model.model, effort, item)), now = keys.at(-1)!;
-        const before = request.base ? { old: keys[0], oldLabel: label } : earlier(item.id, label);
+        const keys = made.map(all => keyOf(all[i], model.model, effort, item)), now = keys.at(-1)!, slot = slotOf(list.agent, place, item);
+        const before = request.base ? { old: keys[0], oldLabel: label } : earlier(slot);
         for (const [v, key] of keys.entries()) if (missing(rows, key) && !plan.jobs.some(job => job.key === key)) {
           plan.jobs.push({ key, runs: missing(rows, key), agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
             tools: list.tools, repo: list.repo, version: versions[v], prompt: made[v][i], model, effort, label, ...(request.base && v === 0 && { old: true }) });
         }
         // Without two commits, only what differs from the last morning is compared, so nothing is told or counted twice.
-        if (request.base || before.old !== now) group.push({ agent: list.agent, id: item.id, control: item.control, label, now, ...before });
+        if (request.base || before.old !== now) group.push({ agent: list.agent, id: item.id, control: item.control, label, now, slot, ...before });
       }
       plan.entries.push(...group);
     }
