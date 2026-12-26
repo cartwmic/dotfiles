@@ -220,19 +220,32 @@ def _target_dir_for(meta_dict: dict, out_bin: Path, out_native: Path) -> Path:
     return out_native if meta_dict.get("install_dir") == "native" else out_bin
 
 
+def _read_retry_seq(marker: Path) -> int:
+    try:
+        first = marker.read_text(encoding="utf-8").splitlines()[0].strip()
+        return int(first)
+    except (OSError, IndexError, ValueError):
+        return 0
+
+
 def _set_retry_marker(needed: bool) -> None:
     marker = retry_marker_path()
+    existed = marker.exists()
+    seq = _read_retry_seq(marker) if existed else 0
     if needed:
-        try:
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text(f"{time.time_ns()}\n", encoding="utf-8")
-        except OSError:
-            pass
+        body = f"{seq + 1}\npending\n"
+    elif existed:
+        # Keep line 1 (seq) unchanged so run_onchange_after_68_blood.sh.tmpl keeps the exact same hash on recovery.
+        body = f"{seq}\ncleared\n"
     else:
-        try:
-            marker.unlink()
-        except FileNotFoundError:
-            pass
+        return
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        tmp = marker.parent / f".prebuilt-retry.tmp.{os.getpid()}"
+        tmp.write_text(body, encoding="utf-8")
+        os.replace(tmp, marker)
+    except OSError:
+        pass
 
 
 def reconcile_installed(
@@ -330,16 +343,68 @@ def _verify_help(binary: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _drop_wrapped_binary(installed: dict[str, dict], installed_path: Path, name: str, out_native: Path) -> bool:
+def _drop_wrapped_binary(
+    installed: dict[str, dict],
+    installed_path: Path,
+    name: str,
+    out_bin: Path,
+    out_native: Path,
+) -> bool:
     removed = False
-    for p in (out_native / name, out_native / f".{name}.stamp"):
-        if p.exists() or p.is_symlink():
-            p.unlink()
-            removed = True
-    if name in installed:
+    meta = installed.get(name)
+    meta_dict = meta if isinstance(meta, dict) else {}
+    want = meta_dict.get("bin_sha256")
+    # Always remove the native stamp so blood-exec falls back to Python even when a locally replaced binary is preserved.
+    _unlink_stamp(out_native, name)
+    if meta_dict:
+        target_dir = _target_dir_for(meta_dict, out_bin, out_native)
+        target = target_dir / name
+        if target.is_file() and not target.is_symlink():
+            if want and sha256_file(target) == want:
+                target.unlink()
+                _unlink_stamp(target_dir, name)
+                removed = True
+            else:
+                print(f"[blood] WARN: leaving {target} untouched (checksum differs from installed.json)", file=sys.stderr)
+        else:
+            _unlink_stamp(target_dir, name)
         installed.pop(name, None)
         save_installed(installed_path, installed)
     return removed
+
+
+def _is_prebuilt_current(
+    meta_dict: dict,
+    name: str,
+    src_hash: str,
+    pin_version: str,
+    pin_sha256: str,
+    is_wrapped: bool,
+    out_bin: Path,
+    out_native: Path,
+) -> bool:
+    want_dir_tag = "native" if is_wrapped else "bin"
+    if (
+        meta_dict.get("src_sha256") != src_hash
+        or meta_dict.get("pin_version") != pin_version
+        or meta_dict.get("pin_sha256") != pin_sha256
+        or meta_dict.get("install_dir") != want_dir_tag
+    ):
+        return False
+    want_sha = meta_dict.get("bin_sha256")
+    if not want_sha:
+        return False
+    dest_dir = out_native if is_wrapped else out_bin
+    target = dest_dir / name
+    stamp = dest_dir / f".{name}.stamp"
+    if not (target.is_file() and not target.is_symlink() and os.access(target, os.X_OK) and stamp.is_file()):
+        return False
+    try:
+        if stamp.read_text(encoding="utf-8").strip() != src_hash:
+            return False
+    except OSError:
+        return False
+    return sha256_file(target) == want_sha
 
 
 def _apply_prebuilt(
@@ -381,7 +446,7 @@ def _apply_prebuilt(
                 msg = f"unsupported platform {platform.system()}/{platform.machine()}"
                 log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-unsupported", start_ms, apply_id=apply_id, package=name, error=msg)
                 pkg_outcomes[name] = "prebuilt-unsupported"
-                if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_native):
+                if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
                     dropped_failed.append(name)
                 need_retry = True
                 skipped.append(name)
@@ -403,10 +468,17 @@ def _apply_prebuilt(
                     error=cc_detail,
                 )
                 pkg_outcomes[name] = "prebuilt-stale"
-                if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_native):
+                if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
                     dropped_failed.append(name)
                 need_retry = True
                 skipped.append(name)
+                continue
+
+            cur_meta = installed.get(name) if isinstance(installed.get(name), dict) else {}
+            if _is_prebuilt_current(cur_meta, name, src_hash, pin[0], pin[3], name in wrapped_names, out_bin, out_native):
+                log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-ok", start_ms, apply_id=apply_id, package=name, platform=plat, pin_version=pin[0], src12=src12, reused=True)
+                pkg_outcomes[name] = "prebuilt-ok"
+                installed_ok.append(name)
                 continue
 
             stage_dir = scratch_dir / name
@@ -423,7 +495,7 @@ def _apply_prebuilt(
                 err_msg = err_line[-1] if err_line else f"ci-install-tool exit {dl.returncode}"
                 log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-failed", start_ms, apply_id=apply_id, package=name, platform=plat, error=err_msg)
                 pkg_outcomes[name] = "prebuilt-failed"
-                if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_native):
+                if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
                     dropped_failed.append(name)
                 need_retry = True
                 skipped.append(name)
@@ -434,7 +506,7 @@ def _apply_prebuilt(
             if not ok_help:
                 log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-unsupported", start_ms, apply_id=apply_id, package=name, platform=plat, error=help_detail)
                 pkg_outcomes[name] = "prebuilt-unsupported"
-                if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_native):
+                if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
                     dropped_failed.append(name)
                 need_retry = True
                 skipped.append(name)
@@ -451,7 +523,7 @@ def _apply_prebuilt(
                 name in wrapped_names,
                 out_bin,
                 out_native,
-                {"pin_version": pin[0], "source": "prebuilt"},
+                {"pin_version": pin[0], "pin_sha256": pin[3], "source": "prebuilt"},
             )
             log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-ok", start_ms, apply_id=apply_id, package=name, platform=plat, pin_version=pin[0], src12=src12)
             pkg_outcomes[name] = "prebuilt-ok"
