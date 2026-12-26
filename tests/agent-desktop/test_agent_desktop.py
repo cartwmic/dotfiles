@@ -41,12 +41,19 @@ case $name in
       cursorpos) cat "$FAKE_FIXTURES/cursorpos" ;;
       clients) cat "$FAKE_FIXTURES/clients.json" ;;
       activewindow) cat "$FAKE_FIXTURES/activewindow.json" ;;
+      binds) cat "$FAKE_FIXTURES/binds.json" ;;
       dispatch)
         if [ -n "${FAKE_DISPATCH_EXIT:-}" ]; then echo "error: lua syntax" >&2; exit "$FAKE_DISPATCH_EXIT"; fi
         case $2 in *hl.dsp.focus*) if [ -n "${FAKE_FOCUS_OUT:-}" ]; then printf '%s\\n' "$FAKE_FOCUS_OUT"; exit 0; fi ;; esac
         case $2 in *send_key_state*up*) if [ -n "${FAKE_KEY_UP_OUT:-}" ]; then printf '%s\\n' "$FAKE_KEY_UP_OUT"; exit 0; fi ;; esac
-        # Like Hyprland: a focus by address makes that window active; FAKE_MOVE_FOCUS is a window follow_mouse hands focus to
+        # Like Hyprland: a focus by address or class makes that window active; FAKE_MOVE_FOCUS is a window follow_mouse hands focus to
         case $2 in *hl.dsp.focus*address:*) a=${2#*address:}; a=${a%%\\"*}; printf '{"address": "%s", "class": "x"}' "$a" > "$FAKE_FIXTURES/activewindow.json" ;; esac
+        case $2 in *hl.dsp.focus*class:*)
+          if [ -z "${FAKE_FOCUS_KEEP_CLASS:-}" ]; then
+            c=${2#*class:}; c=${c%%\\"*};
+            a=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("address",""))' < "$FAKE_FIXTURES/activewindow.json" 2>/dev/null || :)
+            if [ -n "$a" ]; then printf '{"address": "%s", "class": "%s"}' "$a" "$c" > "$FAKE_FIXTURES/activewindow.json"; fi
+          fi ;; esac
         case $2 in *hl.dsp.cursor.move*) if [ -n "${FAKE_MOVE_FOCUS:-}" ]; then printf '{"address": "%s", "class": "x"}' "$FAKE_MOVE_FOCUS" > "$FAKE_FIXTURES/activewindow.json"; fi ;; esac
         printf '%s\\n' "${FAKE_DISPATCH_OUT:-ok}" ;;
       *) echo "fake hyprctl: unexpected $*" >&2; exit 99 ;;
@@ -122,6 +129,7 @@ class DesktopTest(unittest.TestCase):
             d.mkdir()
         (self.fixtures / "cursorpos").write_text("961, 553\n")
         (self.fixtures / "clients.json").write_text(json.dumps(CLIENTS))
+        (self.fixtures / "binds.json").write_text("[]")
         self.set_active(WIN_A)
         self.calls_file = self.tmp / "calls"
         self.env_file = self.tmp / "env"
@@ -151,10 +159,13 @@ class DesktopTest(unittest.TestCase):
         return subprocess.run(["/bin/sh", str(SCRIPT), *args], env=self.env(unset, **extra),
                               capture_output=True, text=True, timeout=30)
 
-    def set_active(self, address):
+    def set_active(self, address, cls="x"):
         """What `hyprctl activewindow -j` prints: a window object, `{}` (None) or nothing at all ("")."""
-        body = "" if address == "" else "{}" if address is None else json.dumps({"address": address, "class": "x", "pid": 1000})
+        body = "" if address == "" else "{}" if address is None else json.dumps({"address": address, "class": cls, "pid": 1000})
         (self.fixtures / "activewindow.json").write_text(body)
+
+    def set_binds(self, binds):
+        (self.fixtures / "binds.json").write_text(json.dumps(binds))
 
     def saved_file(self, caller=None):
         """The record: with no caller the shared one, otherwise the caller's own (the key goes after a dot)."""
@@ -222,6 +233,18 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("window not found", r.stderr)
 
+    def test_focus_refuses_when_active_window_class_does_not_match(self):
+        # Pointer follow_mouse hands focus to another window between hl.dsp.focus and activewindow -j.
+        self.assertEqual(self.run_script("save").returncode, 0)
+        self.set_active(WIN_A, cls="foot")
+        r = self.run_script("focus", "chromium", FAKE_FOCUS_KEEP_CLASS="1")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("does not match", r.stderr)
+        self.assertNotIn(f"agent_window={WIN_A}", self.saved_file().read_text())
+        r_type = self.run_script("type", "nope")
+        self.assertEqual(r_type.returncode, 1, r_type.stderr)
+        self.assertIn("no window raised by focus", r_type.stderr)
+
     # move
     @pruned
     def test_move_dispatches_cursor_move_in_logical_coordinates(self):
@@ -277,7 +300,7 @@ class DesktopTest(unittest.TestCase):
         self.assertIn("wlrctl pointer click left failed", r.stderr)
 
     def raise_window(self, addr=WIN_CHROME, cls="chromium", **extra):
-        self.set_active(addr)
+        self.set_active(addr, cls=cls)
         r = self.run_script("focus", cls, **extra)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.calls_file.unlink(missing_ok=True)
@@ -351,6 +374,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls(), [
             "hyprctl [activewindow] [-j]",
+            "hyprctl [binds] [-j]",
             f'hyprctl [dispatch] [hl.dsp.send_key_state({{mods="CTRL",key="comma",state="down",window="address:{WIN_CHROME}"}})]',
             f'hyprctl [dispatch] [hl.dsp.send_key_state({{mods="CTRL",key="comma",state="up",window="address:{WIN_CHROME}"}})]',
         ])
@@ -361,6 +385,7 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls(), [
             "hyprctl [activewindow] [-j]",
+            "hyprctl [binds] [-j]",
             f'hyprctl [dispatch] [hl.dsp.send_key_state({{mods="CTRL SHIFT",key="a",state="down",window="address:{WIN_CHROME}"}})]',
             f'hyprctl [dispatch] [hl.dsp.send_key_state({{mods="CTRL SHIFT",key="a",state="up",window="address:{WIN_CHROME}"}})]',
         ])
@@ -372,18 +397,50 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls(), [
             "hyprctl [activewindow] [-j]",
+            "hyprctl [binds] [-j]",
             f'hyprctl [dispatch] [hl.dsp.send_key_state({{mods="",key="Return",state="down",window="address:{WIN_CHROME}"}})]',
             f'hyprctl [dispatch] [hl.dsp.send_key_state({{mods="",key="Return",state="up",window="address:{WIN_CHROME}"}})]',
         ])
 
-    def test_key_refuses_compositor_and_unknown_modifiers(self):
+    def test_key_refuses_compositor_and_unknown_modifiers_and_logs_them(self):
         self.raise_window(WIN_CHROME)
+        self.log_file().unlink(missing_ok=True)
         for args in (("B", "logo", "shift"), ("B", "super", "shift"), ("B", "SUPER", "SHIFT"), ("a", "win"), ("a", "meta"), ("a", "bogus")):
             with self.subTest(args=args):
                 r = self.run_script("key", *args)
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertIn("key:", r.stderr)
         self.assertEqual(self.calls(), [])
+        log = "\n".join(self.log_lines())
+        self.assertIn("FAIL key unsupported modifier=logo", log)
+        self.assertIn("FAIL key unsupported modifier=super", log)
+        self.assertIn("FAIL key unknown modifier=bogus", log)
+
+    def test_key_refuses_live_compositor_bindings_and_allows_non_consuming_ones(self):
+        self.set_binds([
+            {"modmask": 8, "submap": "", "non_consuming": False, "mouse": False, "key": "TAB", "description": "Focus on next window"},
+            {"modmask": 9, "submap": "", "non_consuming": False, "mouse": False, "key": "TAB", "description": "Focus on previous window"},
+            {"modmask": 0, "submap": "", "non_consuming": False, "mouse": False, "key": "PRINT", "description": "Screenshot"},
+            {"modmask": 8, "submap": "", "non_consuming": False, "mouse": False, "key": "PRINT", "description": "Screenrecording"},
+            {"modmask": 0, "submap": "", "non_consuming": True, "mouse": False, "key": "Escape", "description": "Superwhisper: cancel"},
+            {"modmask": 4, "submap": "", "non_consuming": True, "mouse": False, "key": "SPACE", "description": "Terminal prefix"},
+        ])
+        self.raise_window(WIN_CHROME)
+        for args in (("Tab", "alt"), ("Tab", "alt", "shift"), ("Print",), ("Print", "alt")):
+            with self.subTest(refused=args):
+                self.calls_file.unlink(missing_ok=True)
+                r = self.run_script("key", *args)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("compositor binding", r.stderr)
+                self.assertEqual(self.dispatches("send_key_state"), [])
+        log = "\n".join(self.log_lines())
+        self.assertIn("FAIL key compositor bind key=Tab mods=ALT", log)
+        for args in (("Escape",), ("space", "ctrl")):
+            with self.subTest(allowed=args):
+                self.calls_file.unlink(missing_ok=True)
+                r = self.run_script("key", *args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(self.dispatches("send_key_state")), 2)
 
     def test_key_succeeds_and_clears_raised_window_when_key_closes_it(self):
         self.raise_window(WIN_CHROME)

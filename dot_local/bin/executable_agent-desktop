@@ -104,6 +104,7 @@ find_session() {  # fill in WAYLAND_DISPLAY and HYPRLAND_INSTANCE_SIGNATURE when
 }
 
 start_log() {
+  if [ -n "${LOG:-}" ]; then return 0; fi
   state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-desktop"
   mkdir -p "$state_dir"
   LOG="$state_dir/agent-desktop.log"
@@ -202,12 +203,28 @@ note_agent() {  # note_agent LINE: when save left a record, add LINE to it (what
   fi
 }
 
+CLASS_MATCH_PY='
+import re, sys
+pattern, actual = sys.argv[1], sys.argv[2]
+if not actual:
+    sys.exit(1)
+try:
+    ok = re.search(pattern, actual) is not None
+except re.error:
+    ok = pattern == actual
+sys.exit(0 if ok else 1)
+'
+
 cmd_focus() {  # CLASS
   dispatch "hl.dsp.focus({window=\"class:$1\"})"
   active_address focus
   if [ -z "$ADDR" ]; then
     record "FAIL focus no active window class:$1"
     fail 1 "focus failed: no active window after focusing $1"
+  fi
+  if ! python3 -c "$CLASS_MATCH_PY" "$1" "$ACTIVE_CLASS"; then
+    record "FAIL focus class mismatch expected=$1 active_class=${ACTIVE_CLASS:-none} window=$ADDR"
+    fail 1 "focus failed: active window class '${ACTIVE_CLASS:-none}' does not match '$1'"
   fi
   printf '%s\n' "$ADDR" >"$(raised_file)"
   note_agent "agent_window=$ADDR"
@@ -262,31 +279,42 @@ cmd_type() {  # TEXT
 }
 
 KEY_CHECK_PY='
-import ctypes, re, sys
-name = sys.argv[1]
-try:
-    lib = ctypes.CDLL("libxkbcommon.so.0")
-    lib.xkb_keysym_from_name.argtypes = [ctypes.c_char_p, ctypes.c_int]
-    lib.xkb_keysym_from_name.restype = ctypes.c_uint32
-    ok = lib.xkb_keysym_from_name(name.encode("ascii"), 0) != 0
-except OSError:
-    KNOWN = {
-        "Return", "BackSpace", "Tab", "ISO_Left_Tab", "Escape", "space",
-        "Delete", "Insert", "Home", "End", "Prior", "Next", "Page_Up", "Page_Down",
-        "Left", "Right", "Up", "Down", "comma", "period", "slash", "backslash",
-        "minus", "equal", "plus", "semicolon", "colon", "apostrophe", "quotedbl",
-        "grave", "asciitilde", "bracketleft", "bracketright", "braceleft", "braceright",
-        "underscore", "exclam", "at", "numbersign", "dollar", "percent", "asciicircum",
-        "ampersand", "asterisk", "parenleft", "parenright", "less", "greater", "question",
-        "bar", "KP_Add", "KP_Subtract", "KP_Multiply", "KP_Divide", "KP_Enter", "KP_Equal",
-    }
-    ok = (
-        name in KNOWN
-        or re.fullmatch(r"[A-Za-z0-9]", name) is not None
-        or re.fullmatch(r"F([1-9]|1[0-9]|2[0-4])", name) is not None
-        or re.fullmatch(r"KP_[0-9]", name) is not None
-    )
-sys.exit(0 if ok else 1)
+import ctypes, sys
+lib = ctypes.CDLL("libxkbcommon.so.0")
+lib.xkb_keysym_from_name.argtypes = [ctypes.c_char_p, ctypes.c_int]
+lib.xkb_keysym_from_name.restype = ctypes.c_uint32
+sys.exit(0 if lib.xkb_keysym_from_name(sys.argv[1].encode("ascii"), 0) != 0 else 1)
+'
+
+BIND_CHECK_PY='
+import ctypes, json, sys
+key, mods_str = sys.argv[1], sys.argv[2]
+bits = {"SHIFT": 1, "CTRL": 4, "ALT": 8}
+want_mask = 0
+for m in mods_str.split():
+    want_mask |= bits.get(m, 0)
+lib = ctypes.CDLL("libxkbcommon.so.0")
+lib.xkb_keysym_from_name.argtypes = [ctypes.c_char_p, ctypes.c_int]
+lib.xkb_keysym_from_name.restype = ctypes.c_uint32
+def norm(name):
+    ks = lib.xkb_keysym_from_name(name.encode("ascii", "ignore"), 1)
+    return ks if ks else name.lower()
+want_key = norm(key)
+binds = json.load(sys.stdin)
+if not isinstance(binds, list):
+    sys.exit(0)
+for b in binds:
+    if not isinstance(b, dict):
+        continue
+    if b.get("submap") or b.get("non_consuming") or b.get("mouse"):
+        continue
+    if b.get("modmask") != want_mask:
+        continue
+    bkey = b.get("key")
+    if isinstance(bkey, str) and bkey and norm(bkey) == want_key:
+        print(b.get("description") or bkey)
+        sys.exit(2)
+sys.exit(0)
 '
 
 normalize_mods() {
@@ -297,8 +325,10 @@ normalize_mods() {
       shift|SHIFT) norm=SHIFT ;;
       alt|ALT) norm=ALT ;;
       super|SUPER|logo|LOGO|win|WIN|meta|META)
+        record "FAIL key unsupported modifier=$m"
         fail 2 "key: modifier '$m' is not supported (compositor shortcuts cannot be sent to a window)" ;;
       *)
+        record "FAIL key unknown modifier=$m"
         fail 2 "key: unknown modifier '$m' (use ctrl, shift or alt)" ;;
     esac
     case " $HY_MODS " in
@@ -316,6 +346,19 @@ cmd_key() {  # KEY [MOD...]
     fail 2 "key: unknown key '$key'"
   fi
   require_raised_window key
+  if ! binds_json=$(hyprctl binds -j 2>&1); then
+    record "FAIL key (binds)"
+    fail 1 "hyprctl binds failed: $binds_json"
+  fi
+  bind_rc=0
+  bind_desc=$(printf '%s' "$binds_json" | python3 -c "$BIND_CHECK_PY" "$key" "$HY_MODS") || bind_rc=$?
+  if [ "$bind_rc" -eq 2 ]; then
+    record "FAIL key compositor bind key=$key mods=${HY_MODS:-none} desc=${bind_desc:-bind}"
+    fail 2 "key: '$key' with modifiers '${HY_MODS:-none}' is a desktop compositor binding (${bind_desc:-bind}) and cannot be sent to a window"
+  elif [ "$bind_rc" -ne 0 ]; then
+    record "FAIL key (binds parse)"
+    fail 1 "could not read hyprctl binds output"
+  fi
   down_ok=1
   try_dispatch "hl.dsp.send_key_state({mods=\"$HY_MODS\",key=\"$key\",state=\"down\",window=\"address:$ADDR\"})" || down_ok=0
   down_rc=$rc down_out=$out
@@ -372,18 +415,24 @@ try:
 except ValueError:
     w = {}
 a = w.get("address", "") if isinstance(w, dict) else ""
-print(a if isinstance(a, str) and re.fullmatch(r"0x[0-9a-fA-F]+", a) else "")
+c = w.get("class", "") if isinstance(w, dict) else ""
+a = a if isinstance(a, str) and re.fullmatch(r"0x[0-9a-fA-F]+", a) else ""
+c = str(c).replace("\t", " ").replace("\n", " ") if isinstance(c, str) else ""
+print(a + "\t" + c)
 '
 
-active_address() {  # active_address STEP: set ADDR to the active window's address, or "" when no window is active
+active_address() {  # active_address STEP: set ADDR and ACTIVE_CLASS from hyprctl activewindow -j
   if ! json=$(hyprctl activewindow -j 2>&1); then
     record "FAIL $1 (activewindow)"
     fail 1 "hyprctl activewindow failed: $json"
   fi
-  if ! ADDR=$(printf '%s' "$json" | python3 -c "$ACTIVE_PY"); then
+  if ! info=$(printf '%s' "$json" | python3 -c "$ACTIVE_PY"); then
     record "FAIL $1 (parse)"
     fail 1 "could not read hyprctl activewindow output"
   fi
+  tab=$(printf '\t')
+  ADDR=${info%%"$tab"*}
+  ACTIVE_CLASS=${info#*"$tab"}
 }
 
 caller_key() {
@@ -575,6 +624,7 @@ case $cmd in
     done
     key_arg=$1
     shift
+    start_log
     normalize_mods "$@"
     prepare hyprctl python3
     cmd_key "$key_arg" "$@" ;;

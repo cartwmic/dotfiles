@@ -1,6 +1,7 @@
 {{- if and (eq (printf "%v" (dig "profile" "" .)) "personal") (eq .chezmoi.os "linux") (not (includeTemplate "container" . | fromJson).enabled) -}}
 #!/bin/sh
 # unit: {{ include "dot_config/systemd/user/browse-relay.service" | sha256sum }}
+# wait: {{ include "dot_local/share/browse-wrapper/wait-relay.py" | sha256sum }}
 set -eu
 
 if [ -f /proc/sys/fs/binfmt_misc/WSLInterop ]; then exit 0; fi

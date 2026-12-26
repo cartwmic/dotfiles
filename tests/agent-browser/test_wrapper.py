@@ -1,6 +1,7 @@
 """~/.local/bin/browse (dot_local/bin/executable_browse): the real wrapper in a scratch HOME with a fake mise shim.
 The last case is the gap it closes: a non-interactive `bash -c` started from a zsh that has only what ~/.zshenv gives it (the Mac agent shell: ~/.local/bin,
 no mise shims, no mise install directory) must find `browse`. It uses the real ~/.zshenv from this source."""
+import json
 import os
 import shutil
 import subprocess
@@ -78,41 +79,102 @@ class WrapperTest(unittest.TestCase):
         self.assertIn("browse", r.stderr)   # the shell names the command it could not find
         self.assertNotIn("0.1.0", r.stdout)
 
-    def _install_fake_systemctl(self, active=False):
+    def _install_fake_systemctl(self, active=False, start_rc=0):
         unit = self.home / ".config/systemd/user/browse-relay.service"
         unit.parent.mkdir(parents=True, exist_ok=True)
         unit.write_text("[Unit]\nDescription=test\n")
         fake_bin = self.home / "fake-bin"
         fake_bin.mkdir(exist_ok=True)
         log = self.home / "systemctl.log"
+        active_flag = self.home / "relay-active"
+        if active:
+            active_flag.write_text("1\n")
         sc = fake_bin / "systemctl"
         sc.write_text(
             "#!/bin/sh\n"
             f'echo "$*" >> "{log}"\n'
-            'if [ "$2" = "is-active" ]; then exit ' + ("0" if active else "3") + '; fi\n'
+            'if [ "$2" = "is-active" ]; then [ -f "' + str(active_flag) + '" ] && exit 0 || exit 3; fi\n'
+            'if [ "$2" = "start" ]; then\n'
+            f'  if [ "{start_rc}" -ne 0 ]; then echo "unit start failed" >&2; exit {start_rc}; fi\n'
+            f'  echo 1 > "{active_flag}"\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$2" = "restart" ]; then\n'
+            f'  if [ "{start_rc}" -ne 0 ]; then echo "unit restart failed" >&2; exit {start_rc}; fi\n'
+            f'  echo 1 > "{active_flag}"\n'
+            '  exit 0\n'
+            'fi\n'
             "exit 0\n"
         )
         sc.chmod(0o755)
-        return fake_bin, log
+        return fake_bin, log, active_flag
 
     def test_when_relay_unit_exists_relay_commands_start_it_and_status_skips_it(self):
-        self.shim()
-        fake_bin, log = self._install_fake_systemctl(active=False)
+        self.shim('#!/bin/sh\necho "shim $* autostart=${OPENCODE_BROWSER_AUTOSTART:-unset}"\nexit 7\n')
+        fake_bin, log, _ = self._install_fake_systemctl(active=False)
         env = self.env(PATH=f"{fake_bin}:{BARE_PATH}")
-        r = subprocess.run([str(self.wrapper), "mcp"], env=env, capture_output=True, text=True, timeout=30)
-        self.assertEqual((r.returncode, r.stdout.splitlines()[0]), (7, "shim mcp"), r.stderr)
+        r = subprocess.run([str(self.wrapper), "mcp"], input="", env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout.splitlines()[0]), (7, "shim mcp autostart=0"), r.stderr)
         self.assertEqual(log.read_text().splitlines(), [
             "--user is-active --quiet browse-relay.service",
             "--user start browse-relay.service",
         ])
         log.unlink()
         r_status = subprocess.run([str(self.wrapper), "status"], env=env, capture_output=True, text=True, timeout=30)
-        self.assertEqual((r_status.returncode, r_status.stdout.splitlines()[0]), (7, "shim status"), r_status.stderr)
+        self.assertEqual((r_status.returncode, r_status.stdout.splitlines()[0]), (7, "shim status autostart=unset"), r_status.stderr)
         self.assertFalse(log.exists(), "status must not start the relay service")
+
+    def test_mcp_proxy_restarts_relay_service_on_tools_call_after_idle_shutdown(self):
+        # Simulates a long-lived `browse mcp` session whose relay shuts down after 30 minutes idle, then receives tools/call.
+        self.shim(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "assert os.environ.get('OPENCODE_BROWSER_AUTOSTART') == '0'\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    print(json.dumps({'id': msg.get('id'), 'method': msg.get('method'), 'autostart': os.environ['OPENCODE_BROWSER_AUTOSTART']}), flush=True)\n"
+        )
+        fake_bin, log, active_flag = self._install_fake_systemctl(active=False)
+        env = self.env(PATH=f"{fake_bin}:{BARE_PATH}")
+        proc = subprocess.Popen([str(self.wrapper), "mcp"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n")
+            proc.stdin.flush()
+            first = json.loads(proc.stdout.readline())
+            self.assertEqual(first, {"id": 1, "method": "tools/list", "autostart": "0"})
+            # Relay shuts down after 30m idle.
+            active_flag.unlink()
+            log.unlink()
+            # Next tools/call from the same open chat must start browse-relay.service before forwarding to browse mcp.
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "tabs"}}) + "\n")
+            proc.stdin.flush()
+            second = json.loads(proc.stdout.readline())
+            self.assertEqual(second, {"id": 2, "method": "tools/call", "autostart": "0"})
+            self.assertTrue(active_flag.exists(), "tools/call must restart browse-relay.service after idle shutdown")
+            self.assertEqual(log.read_text().splitlines(), [
+                "--user is-active --quiet browse-relay.service",
+                "--user start browse-relay.service",
+            ])
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream:
+                    stream.close()
+            proc.wait(timeout=15)
+
+    def test_cli_relay_command_fails_loudly_and_logs_when_service_start_fails(self):
+        self.shim()
+        fake_bin, _log, _flag = self._install_fake_systemctl(active=False, start_rc=1)
+        env = self.env(PATH=f"{fake_bin}:{BARE_PATH}")
+        r = subprocess.run([str(self.wrapper), "tabs"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("failed to start browse-relay.service", r.stderr)
+        self.assertEqual(r.stdout, "", "must not silently fall back to spawning an in-chat relay")
+        wrapper_log = (self.home / ".local/state/browse/logs/relay-wrapper.log").read_text()
+        self.assertIn("action=start reason=tabs unit=browse-relay.service rc=1", wrapper_log)
 
     def test_restart_restarts_the_relay_service_directly(self):
         self.shim()
-        fake_bin, log = self._install_fake_systemctl(active=True)
+        fake_bin, log, _ = self._install_fake_systemctl(active=True)
         env = self.env(PATH=f"{fake_bin}:{BARE_PATH}")
         r = subprocess.run([str(self.wrapper), "restart"], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)

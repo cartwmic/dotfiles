@@ -3,6 +3,23 @@ set -eu
 
 real_bin="${OMARCHY_REAL_NOTIFY:-/usr/bin/omarchy-notification-send}"
 state_dir="${OMARCHY_CRASH_ID_DIR:-${XDG_RUNTIME_DIR:-/tmp}/omarchy-crash-watch-ids}"
+log_file="${OMARCHY_CRASH_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/crash-watch-shim.log}"
+
+log_crash() {
+  mkdir -p "$(dirname "$log_file")" 2>/dev/null || return 0
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$log_file" 2>/dev/null || :
+}
+
+sanitize_name() {
+  k=$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')
+  case $k in
+    ''|.|..|*[!/]*/*) k="unknown" ;;
+  esac
+  case $k in
+    .*|'') k="_$k" ;;
+  esac
+  printf '%s' "$k"
+}
 
 program=""
 state=0
@@ -19,17 +36,27 @@ if [ -z "$program" ]; then
   exec "$real_bin" "$@"
 fi
 
-key=$(printf '%s' "$program" | tr -c 'A-Za-z0-9._-' '_')
-case $key in
-  ''|.|..|*[!/]*/*) key="unknown" ;;
-esac
-case $key in
-  .*|'') key="_$key" ;;
-esac
+owner="${OMARCHY_NOTIFY_OWNER:-}"
+if [ -z "$owner" ] && command -v busctl >/dev/null 2>&1; then
+  owner=$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.freedesktop.Notifications 2>/dev/null | sed -n 's/^s "\(.*\)"$/\1/p' || :)
+fi
+owner_key=$(sanitize_name "${owner:-default}")
 
-mkdir -p "$state_dir"
+dnd="${OMARCHY_NOTIFY_DND:-}"
+if [ -z "$dnd" ] && command -v omarchy-shell >/dev/null 2>&1; then
+  dnd=$(omarchy-shell notifications isDnd 2>/dev/null || :)
+fi
+if [ "$dnd" = "on" ]; then
+  app_name="omarchy-action"
+else
+  app_name="omarchy-crash"
+fi
+
+key=$(sanitize_name "$program")
+ns_dir="$state_dir/$owner_key/$app_name"
+mkdir -p "$ns_dir"
 chmod 700 "$state_dir" 2>/dev/null || :
-id_file="$state_dir/$key"
+id_file="$ns_dir/$key"
 
 prev_id=""
 if [ -f "$id_file" ]; then
@@ -39,13 +66,23 @@ case $prev_id in
   ''|*[!0-9]*|0) prev_id="" ;;
 esac
 
+rc=0
+new_id=""
 if [ -n "$prev_id" ]; then
-  new_id=$("$real_bin" -p --app-name omarchy-crash -r "$prev_id" "$@")
+  new_id=$("$real_bin" -p --app-name "$app_name" -r "$prev_id" "$@") || rc=$?
 else
-  new_id=$("$real_bin" -p --app-name omarchy-crash "$@")
+  new_id=$("$real_bin" -p --app-name "$app_name" "$@") || rc=$?
+fi
+
+if [ "$rc" -ne 0 ]; then
+  log_crash "program=$key app=$app_name owner=$owner_key replaced=${prev_id:-none} new_id=fail rc=$rc"
+  exit "$rc"
 fi
 
 case $new_id in
-  ''|*[!0-9]*|0) ;;
-  *) printf '%s\n' "$new_id" >"$id_file" ;;
+  ''|*[!0-9]*|0)
+    log_crash "program=$key app=$app_name owner=$owner_key replaced=${prev_id:-none} new_id=none rc=0" ;;
+  *)
+    printf '%s\n' "$new_id" >"$id_file"
+    log_crash "program=$key app=$app_name owner=$owner_key replaced=${prev_id:-none} new_id=$new_id rc=0" ;;
 esac

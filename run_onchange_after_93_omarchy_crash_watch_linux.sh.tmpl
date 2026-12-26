@@ -15,7 +15,18 @@ if systemctl --user is-active --quiet omarchy-crash-watch.service; then
   systemctl --user restart omarchy-crash-watch.service
 fi
 
-if systemctl --user is-active --quiet graphical-session.target && command -v omarchy-notification-dismiss >/dev/null 2>&1; then
-  omarchy-notification-dismiss "Process crashed:" || :
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy"
+stamp="$state_dir/crash-watch-pile-cleared"
+log_file="$state_dir/crash-watch-shim.log"
+
+if [ ! -f "$stamp" ] && systemctl --user is-active --quiet graphical-session.target && command -v omarchy-notification-dismiss >/dev/null 2>&1; then
+  mkdir -p "$state_dir"
+  if omarchy-notification-dismiss "Process crashed:"; then
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    printf '%s\n' "$ts" >"$stamp"
+    printf '%s dismiss-pile-once ok\n' "$ts" >>"$log_file" 2>/dev/null || :
+  else
+    printf '%s dismiss-pile-once failed\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$log_file" 2>/dev/null || :
+  fi
 fi
 {{ end -}}
