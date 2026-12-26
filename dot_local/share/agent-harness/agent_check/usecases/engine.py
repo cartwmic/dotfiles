@@ -123,6 +123,7 @@ class LogPort(Protocol):
         retries: Optional[int] = None,
         invocation_id: Optional[str] = None,
         attempts: Optional[int] = None,
+        detail: Optional[str] = None,
     ) -> None:
         ...
 

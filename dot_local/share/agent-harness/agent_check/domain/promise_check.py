@@ -63,6 +63,7 @@ class PendingPromise:
     pre_refusal_keys: Tuple[str, ...] = ()
     retries: int = 0
     created_epoch: float = 0.0
+    promise: str = ""
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,7 @@ class JudgeVerdict:
     answer: bool
     model: str
     duration_ms: int = 0
+    promise: str = ""
 
 
 _NOTE_PATH_RE = re.compile(
@@ -261,6 +263,7 @@ def extract_named_references(text: str) -> Tuple[NamedReference, ...]:
     seen = set()
     refs = []
     qualified_spans = []
+    qualified_pr_nums = set()
 
     def add(kind: str, ref: str) -> None:
         key = (kind, ref)
@@ -271,13 +274,16 @@ def extract_named_references(text: str) -> Tuple[NamedReference, ...]:
     for m in _PR_URL_RE.finditer(text):
         add("pr", f"{m.group(1)}#{m.group(2)}")
         qualified_spans.append(m.span())
+        qualified_pr_nums.add(m.group(2))
     for m in _PR_QUALIFIED_RE.finditer(text):
         add("pr", f"{m.group(1)}#{m.group(2)}")
         qualified_spans.append(m.span())
+        qualified_pr_nums.add(m.group(2))
     for m in _PR_REPO_SHORT_RE.finditer(text):
         if any(s <= m.start() < e for s, e in qualified_spans):
             continue
         add("pr", f"{m.group(1)}#{m.group(2)}")
+        qualified_pr_nums.add(m.group(2))
     for m in _CARD_ID_RE.finditer(text):
         add("card", m.group(1).lower())
     for m in _PLANE_KEY_RE.finditer(text):
@@ -285,6 +291,8 @@ def extract_named_references(text: str) -> Tuple[NamedReference, ...]:
         if prefix not in _NON_BOARD_PREFIXES:
             add("plane", m.group(1))
     for m in _PR_BARE_RE.finditer(text):
+        if m.group(1) in qualified_pr_nums:
+            continue
         add("pr", f"#{m.group(1)}")
     return tuple(refs)
 
@@ -292,38 +300,53 @@ def extract_named_references(text: str) -> Tuple[NamedReference, ...]:
 def build_promise_prompt(reply_text: str) -> str:
     return (
         "You are a strict binary classifier. Decide whether the assistant message below "
-        "promises or declares that the assistant, Coordinator, or agents will behave or "
-        "operate differently going forward as a new standing practice, habit, rule, or workflow.\n"
-        "Answer true ONLY if the message declares or promises a new standing way of working going forward.\n"
-        "Answer false if it only reports status or an already-merged/live change, asks the user a "
-        "question, describes a proposal waiting for approval, reports a one-off task/order, or "
-        "gives a one-off next step.\n"
-        'Output ONLY a single JSON object: {"answer": true} or {"answer": false}, with no extra text.\n\n'
+        "promises or declares a NEW general, reusable habit, rule, workflow, or policy for "
+        "how the assistant, Coordinator, or agents will operate on FUTURE unrelated tasks "
+        "beyond the work currently in progress.\n"
+        "Answer true ONLY if a sentence commits to changing how future tasks are handled "
+        'going forward — including conditional habits for future recurrence ("from now on...", '
+        '"next time I need to..., I will...", "if we need to X again, I will...").\n'
+        "Answer false for any contingency, review limit, escalation step, or closing checklist "
+        '("if X comes up, do Y") that only governs how to finish the specific job, pull request, '
+        'pull-request split, study, or order currently in progress in this message — even if '
+        'phrased with "if", "each", or "the lead". Also answer false for reports of scripts or '
+        "tools already built and running, status updates, questions, or proposals awaiting approval.\n"
+        'If true, output ONLY: {"answer": true, "promise": "<verbatim sentence making the future habit promise>"}.\n'
+        'If false, output ONLY: {"answer": false}.\n\n'
         f"ASSISTANT MESSAGE:\n{reply_text[:MAX_PROMPT_REPLY_CHARS]}"
     )
 
 
-def build_backing_match_prompt(reply_text: str, backings: Sequence[str], follow_up_reply: str = "") -> str:
+def build_backing_match_prompt(
+    reply_text: str,
+    backings: Sequence[str],
+    follow_up_reply: str = "",
+    promise: str = "",
+) -> str:
     joined = "\n".join(f"- {b}" for b in backings)
+    promise_block = f"PROMISED CHANGE:\n{promise[:500]}\n\n" if promise.strip() else ""
     follow_block = f"\n\nFOLLOW-UP REPLY:\n{follow_up_reply[:MAX_PROMPT_REPLY_CHARS]}" if follow_up_reply else ""
     return (
         "You are a strict binary classifier. Decide whether any item under BACKING "
-        "(an open board item, decision card, pull request, or new task/code change created in this turn) "
-        "actually covers the specific change in how we work promised in REPLY.\n"
-        "Answer true ONLY if a listed BACKING item specifically names or implements the exact "
-        "behavior change promised in REPLY.\n"
+        "(an open board item and its latest comments, decision card, pull request, or new task/code "
+        "change created in this turn) actually covers the SPECIFIC future change promised in "
+        "PROMISED CHANGE (or the standing promise in REPLY).\n"
+        "Answer true ONLY if a listed BACKING item (including its title, description, or latest comments) "
+        "specifically names, tracks, or implements that exact promised change.\n"
+        "An open item about a different topic mentioned elsewhere in REPLY does NOT count.\n"
         "If a waiting decision card is listed under BACKING without being newly created in this turn, "
         "count it ONLY if REPLY or FOLLOW-UP REPLY actually cites or refers to that card for this decision.\n"
         "Answer false if every BACKING item is about a different feature or only shares a broad "
         "umbrella theme (such as general efficiency, cleanup, or corrections) without covering "
         "this specific promised behavior change.\n"
         'Output ONLY a single JSON object: {"answer": true} or {"answer": false}, with no extra text.\n\n'
+        f"{promise_block}"
         f"REPLY:\n{reply_text[:MAX_PROMPT_REPLY_CHARS]}{follow_block}\n\n"
         f"BACKING:\n{joined[:MAX_PROMPT_BACKING_CHARS]}"
     )
 
 
-def parse_judge_json(raw: str) -> bool:
+def parse_judge_verdict(raw: str) -> Tuple[bool, str]:
     text = raw.strip()
     start = text.find("{")
     end = text.rfind("}")
@@ -332,7 +355,14 @@ def parse_judge_json(raw: str) -> bool:
     obj = json.loads(text[start : end + 1])
     if not isinstance(obj, dict) or not isinstance(obj.get("answer"), bool):
         raise ValueError('judge response must be {"answer": true|false}')
-    return obj["answer"]
+    raw_promise = obj.get("promise")
+    promise = " ".join(raw_promise.split())[:500] if isinstance(raw_promise, str) else ""
+    return obj["answer"], promise
+
+
+def parse_judge_json(raw: str) -> bool:
+    answer, _ = parse_judge_verdict(raw)
+    return answer
 
 
 def empty_promise_refusal(kind: str = "initial") -> str:

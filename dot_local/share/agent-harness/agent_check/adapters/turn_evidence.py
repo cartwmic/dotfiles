@@ -445,7 +445,9 @@ class LiveTurnEvidenceAdapter:
             for src in (ev.command, ev.args_text, ev.output):
                 for m in _REPO_HINT_RE.finditer(src):
                     r = m.group(1).rstrip(".")
-                    if r not in repos:
+                    if r.endswith(".git"):
+                        r = r[:-4]
+                    if r and r not in repos:
                         repos.append(r)
         self._turn_repos = repos
         return self._enrich_opened_cards(extract_turn_creations(events))
@@ -479,8 +481,19 @@ class LiveTurnEvidenceAdapter:
         title = str(data.get("title") or "").strip()
         if not title:
             return None, None
+        parts = [title]
         body = " ".join(str(data.get("text") or data.get("description") or "").split())[:220]
-        summary = f"{title} — {body}" if body else title
+        if body:
+            parts.append(body)
+        comments = data.get("comments")
+        if isinstance(comments, list):
+            recent = []
+            for item in comments:
+                if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip():
+                    recent.append(" ".join(item["text"].split())[:600])
+            if recent:
+                parts.append("Latest comments: " + " | ".join(recent[-2:]))
+        summary = " — ".join(parts)
         return OpenReference("plane", key, summary), None
 
     def _run_gh_pr(self, num: str, repo_part: Optional[str], ref: str, timeout: float, is_bare: bool) -> Tuple[Optional[OpenReference], Optional[str]]:
