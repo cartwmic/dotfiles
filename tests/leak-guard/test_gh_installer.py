@@ -121,6 +121,13 @@ class GhInstaller(unittest.TestCase):
                 self.install(data, profile)
                 self.assertEqual((self.home / ".config" / "gh-wrapper" / "policy").read_text(), want + "\n")
 
+    def test_the_shartifacts_link_file_is_on_for_work_and_off_for_personal(self):
+        for profile, data, want in (("personal", "", "off"), ("axon-work-computer", "", "on"), ("personal", "  ghBudget:\n    enabled: false\n", "off"),
+                                    ("axon-work-computer", "  ghBudget:\n    enabled: true\n", "on")):
+            with self.subTest(profile=profile, data=data):
+                self.install(data, profile)
+                self.assertEqual((self.home / ".config" / "gh-wrapper" / "shartifacts-link").read_text(), want + "\n")
+
     def test_an_issue_by_hand_needs_no_headings_and_no_label_on_personal(self):
         self.install()
         real = self.tmp / "real"
@@ -297,6 +304,244 @@ class GhJourney(unittest.TestCase):
         done = self.gh("pr", "comment", "5", "--body", PLANTED)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(len(self.calls()), 1)
+
+
+class WorkShartifactsLinkJourney(unittest.TestCase):
+    """Installed work-profile gh-wrapper refuses internal shartifacts links in agent sessions, including piped pr-open/issue-open bodies and query-string API calls."""
+
+    LINK = "https://shartifacts.internal.cartwmic.com/a/1234"
+
+    def setUp(self):
+        import bin_render
+        self.tmp = Path(tempfile.mkdtemp(prefix="wlink-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.fake, self.realbin, self.tools = self.tmp / "fake", self.tmp / "realbin", self.tmp / "tools"
+        for d in (self.fake, self.realbin, self.tools):
+            d.mkdir()
+        fake_gh = FAKE_GH.replace(
+            'stdin = sys.stdin.read() if os.environ.get("FAKE_GH_STDIN") else ""',
+            'stdin = sys.stdin.read() if os.environ.get("FAKE_GH_STDIN") else ""\n'
+            'body_text = ""\n'
+            'for idx, a in enumerate(sys.argv[1:]):\n'
+            '    if a == "--body-file" and idx + 2 < len(sys.argv) and sys.argv[idx + 2] != "-":\n'
+            '        body_text = open(sys.argv[idx + 2], encoding="utf-8", errors="replace").read()\n',
+        ).replace(
+            '"prompt_disabled": os.environ.get("GH_PROMPT_DISABLED")})',
+            '"prompt_disabled": os.environ.get("GH_PROMPT_DISABLED"), "body_text": body_text})',
+        ).replace(
+            'sys.stdout.write("real gh out\\n")',
+            'sys.stdout.write("https://github.com/acme/app/%s/42\\n" % ("issues" if sys.argv[1:2] == ["issue"] else "pull"))',
+        )
+        (self.realbin / "gh").write_text(fake_gh)
+        (self.realbin / "gh").chmod(0o755)
+        ran = run_script(self.tmp, render(self.tmp, "", profile="axon-work-computer").stdout, self.home)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.pr_open = bin_render.script("pr-open", bin_render.WORK)
+        self.issue_open = bin_render.script("issue-open", bin_render.WORK)
+        for name, body in (
+            ("known-limits-check", "#!/bin/sh\nexit 0\n"),
+            ("public-text-check", "#!/bin/sh\nexit 0\n"),
+            ("pr-body-check", '#!/bin/sh\nout=; prev=\nfor a in "$@"; do [ "$prev" = --claims-out ] && out=$a; prev=$a; done\nwhile [ $# -gt 0 ]; do [ "$1" = --body-file ] && body=$2; shift; done\n[ -z "$out" ] || cp "$body" "$out"\nexit 0\n'),
+            ("claims", '#!/bin/sh\ncat "$2"\n'),
+        ):
+            p = self.tools / name
+            p.write_text(body)
+            p.chmod(0o755)
+        self.origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(self.origin)], check=True)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        subprocess.run(["git", "-C", str(self.repo), "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "remote", "add", "origin", "https://github.com/acme/app.git"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "remote", "set-url", "--push", "origin", str(self.origin)], check=True)
+        (self.repo / "f.txt").write_text("hi\n")
+        subprocess.run(["git", "-C", str(self.repo), "add", "f.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "init"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "push", "-q", "-u", "origin", "main"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "checkout", "-q", "-b", "feat"], check=True)
+        self.path = "%s:%s:%s:/usr/bin:/bin" % (self.home / ".local" / "share" / "gh-wrapper" / "bin", self.tools, self.realbin)
+
+    def _env(self, agent=True, stdin_record=False):
+        env = {k: v for k, v in os.environ.items() if k not in ("LEAK_GUARD_BIN", "LEAK_GUARD_SKIP", "GH_REPO", "XDG_STATE_HOME", *HARNESS_MARKERS)}
+        env.update(HOME=str(self.home), FAKE=str(self.fake), PATH=self.path, XDG_STATE_HOME=str(self.tmp / "state"),
+                   KNOWN_LIMITS_CHECK=str(self.tools / "known-limits-check"))
+        if agent:
+            env["CLAUDECODE"] = "1"
+        if stdin_record:
+            env["FAKE_GH_STDIN"] = "1"
+        return env
+
+    def calls(self):
+        path = self.fake / "gh-calls.jsonl"
+        return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+    def clear_calls(self):
+        (self.fake / "gh-calls.jsonl").unlink(missing_ok=True)
+
+    def test_piped_and_redirected_pr_open_and_issue_open_bodies_are_checked(self):
+        bad = self.tmp / "bad.md"
+        bad.write_text("Summary\nsee %s\n" % self.LINK)
+        clean = self.tmp / "clean.md"
+        clean.write_text("Summary\nplain notes only\n")
+        # Piped into pr-open with bad link: refused before real gh runs
+        r = subprocess.run(["sh", "-c", 'cat "$1" | "$2" --title "t" --body-file - --base main', "sh", str(bad), str(self.pr_open)],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("shartifacts-link", r.stderr)
+        self.assertEqual(self.calls(), [])
+        # Redirected into issue-open with bad link: refused before real gh runs
+        r = subprocess.run(["sh", "-c", '"$2" --title "t" --body-file - < "$1"', "sh", str(bad), str(self.issue_open)],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("shartifacts-link", r.stderr)
+        self.assertEqual(self.calls(), [])
+        # Clean piped body into pr-open and issue-open: both succeed with the exact body intact
+        r = subprocess.run(["sh", "-c", 'cat "$1" | "$2" --title "t" --body-file - --base main', "sh", str(clean), str(self.pr_open)],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.calls()[0]["body_text"], clean.read_text())
+        self.clear_calls()
+        r = subprocess.run(["sh", "-c", 'cat "$1" | "$2" --title "t" --body-file -', "sh", str(clean), str(self.issue_open)],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.calls()[0]["body_text"], clean.read_text())
+
+    def test_query_string_api_comment_and_stdin_are_checked_and_clean_passes(self):
+        gh_bin = str(self.home / ".local" / "share" / "gh-wrapper" / "bin" / "gh")
+        bad = self.tmp / "bad.md"
+        bad.write_text("see %s\n" % self.LINK)
+        # Query-string API comment with inline link and @file link: both refused
+        r = subprocess.run([gh_bin, "api", "repos/acme/app/issues/5/comments?per_page=1", "-f", "body=see " + self.LINK],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("shartifacts-link", r.stderr)
+        self.assertNotIn(self.LINK, r.stderr)
+        r = subprocess.run([gh_bin, "api", "repos/acme/app/pulls/5/comments?x=1", "-F", "body=@" + str(bad)],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("shartifacts-link", r.stderr)
+        # Direct stdin body with link: refused; clean stdin body: replayed to real gh
+        r = subprocess.run([gh_bin, "api", "repos/acme/app/issues/5/comments?per_page=1", "--input", "-"],
+                           input='{"body":"see %s"}\n' % self.LINK, cwd=str(self.repo), capture_output=True, text=True, env=self._env(stdin_record=True), timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.calls(), [])
+        clean_json = '{"body":"clean note"}\n'
+        r = subprocess.run([gh_bin, "api", "repos/acme/app/issues/5/comments?per_page=1", "--input", "-"],
+                           input=clean_json, cwd=str(self.repo), capture_output=True, text=True, env=self._env(stdin_record=True), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.calls()[0]["stdin"], clean_json)
+        # File descriptor path fails closed without consuming it
+        self.clear_calls()
+        r = subprocess.run([gh_bin, "issue", "comment", "5", "--body-file", "/dev/fd/3"],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("shartifacts-link", r.stderr)
+        self.assertEqual(self.calls(), [])
+        # Non-agent (human) session and personal switch-off stay allowed
+        self.clear_calls()
+        r = subprocess.run([gh_bin, "api", "repos/acme/app/issues/5/comments?per_page=1", "-f", "body=see " + self.LINK],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(agent=False), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.clear_calls()
+        (self.home / ".config" / "gh-wrapper" / "shartifacts-link").write_text("off\n")
+        r = subprocess.run([gh_bin, "api", "repos/acme/app/issues/5/comments?per_page=1", "-f", "body=see " + self.LINK],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(agent=True), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_guarded_repos_keep_clean_stdin_and_leading_repo_flag_and_repo_id_are_checked(self):
+        gh_bin = str(self.home / ".local" / "share" / "gh-wrapper" / "bin" / "gh")
+        # Install with leakGuard.repos set (a guarded repo that is NOT acme/app)
+        ran = run_script(self.tmp, render(self.tmp, DATA, profile="axon-work-computer").stdout, self.home)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        clean_json = '{"body":"clean note with guarded repos configured"}\n'
+        r = subprocess.run([gh_bin, "api", "repos/acme/app/issues/5/comments?per_page=1", "--input", "-"],
+                           input=clean_json, cwd=str(self.repo), capture_output=True, text=True, env=self._env(stdin_record=True), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.calls()[0]["stdin"], clean_json)
+        self.clear_calls()
+        clean_comment = "clean comment from stdin\n"
+        r = subprocess.run([gh_bin, "pr", "comment", "5", "--body-file", "-"],
+                           input=clean_comment, cwd=str(self.repo), capture_output=True, text=True, env=self._env(stdin_record=True), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.calls()[0]["stdin"], clean_comment)
+        # Leading -R before command words still checks --body-file
+        self.clear_calls()
+        bad = self.tmp / "bad-flag-first.md"
+        bad.write_text("see %s\n" % self.LINK)
+        clean = self.tmp / "clean-flag-first.md"
+        clean.write_text("plain comment\n")
+        r = subprocess.run([gh_bin, "-R", "acme/app", "issue", "comment", "5", "--body-file", str(bad)],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("shartifacts-link", r.stderr)
+        self.assertEqual(self.calls(), [])
+        r = subprocess.run([gh_bin, "-R", "acme/app", "issue", "comment", "5", "--body-file", str(clean)],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        # Numeric repository id API comment is checked too (when no leakGuard.repos blocks numeric ids)
+        (self.home / ".config" / "leak-guard" / "repos").unlink(missing_ok=True)
+        self.clear_calls()
+        r = subprocess.run([gh_bin, "api", "repositories/12345/issues/5/comments", "-f", "body=see " + self.LINK],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("shartifacts-link", r.stderr)
+        self.assertEqual(self.calls(), [])
+        r = subprocess.run([gh_bin, "api", "repositories/12345/issues/5/comments", "-f", "body=plain note"],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_unreadable_composed_or_unparsed_writes_fail_closed(self):
+        gh_bin = str(self.home / ".local" / "share" / "gh-wrapper" / "bin" / "gh")
+        bad = self.tmp / "changes.md"
+        bad.write_text("see %s\n" % self.LINK)
+        clean = self.tmp / "clean-edit.md"
+        clean.write_text("clean status update\n")
+        for argv in (
+            ["pr", "create", "--fill"],
+            ["pr", "create", "-d=true", "--title", "t", "--body-file", str(bad)],
+            ["pr", "create", "-d=true", "-F" + str(bad), "-t", "t"],
+            ["pr", "create", "-d=true", "-Ralpha/h-app", "--title", "t", "--body-file", str(bad)],
+            ["pr", "create", "-d=true", "--help=false", "--title", "t", "--body-file", str(bad)],
+            ["api", "repos/acme/app/issues/5/comments", "--unknown-flag", "-F", "body=@" + str(bad)],
+            ["--unknown-flag", "issue", "comment", "5", "--body-file", str(bad)],
+            ["pr", "comment", "5", "--edit-last"],
+        ):
+            with self.subTest(argv=argv):
+                self.clear_calls()
+                r = subprocess.run([gh_bin, *argv], cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("shartifacts-link", r.stderr)
+                self.assertEqual(self.calls(), [])
+        # Clean --edit-last with --body-file, clean --attach, clean --help, and unrelated API endpoints stay allowed
+        for argv in (
+            ["pr", "comment", "5", "--edit-last", "--body-file", str(clean)],
+            ["pr", "comment", "5", "--attach", "shot.png", "--body-file", str(clean)],
+            ["pr", "create", "--fill", "--help"],
+            ["api", "repos/acme/app/actions/runs", "--unknown-flag"],
+        ):
+            with self.subTest(allowed=argv):
+                self.clear_calls()
+                r = subprocess.run([gh_bin, *argv], cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+        # --edit-last with a bad body file is still refused
+        self.clear_calls()
+        r = subprocess.run([gh_bin, "pr", "comment", "5", "--edit-last", "--body-file", str(bad)],
+                           cwd=str(self.repo), capture_output=True, text=True, env=self._env(), timeout=60)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("shartifacts-link", r.stderr)
 
 
 if __name__ == "__main__":

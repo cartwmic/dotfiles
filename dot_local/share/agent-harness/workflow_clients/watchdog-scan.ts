@@ -5,10 +5,11 @@ import { execFile } from "node:child_process";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
 import type { RelayRead } from "./ask-owner.ts";
 import { appendWorkflowRow, deliverToThread, isRelayTarget, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
+import { planeItemBin } from "./plane-item.ts";
 import { trackGates } from "./stalled-items.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
-import { approvalsPath, scheduleApproval, scheduleApprovalNow, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "./schedule-approval.ts";
+import { approvalsPath, scheduleApproval, scheduleApprovalNow, scheduleEntries, scheduleEntryNames, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "./schedule-approval.ts";
 import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, lastLineOf, readLines, rowTime } from "./scheduled-runtime.ts";
 
 // ---- watchdog-hourly: crash-aware, deterministic scan (F1.3) ----
@@ -57,6 +58,10 @@ export interface Candidates {
   threadCheckStreak: number;
   orphanSubagents: number;
   stewardFaults: number;
+  // AGENT-506: delta of app-t3code.slice memory.events `high` hits since the last scan, consecutive >1000 streak, and Coordinator-only alert count.
+  memoryLimitHits?: number;
+  memoryLimitStreak?: number;
+  memoryLimitAlerts: number;
   threadsInfo: string;
   stewardsInfo: string;
   // New read errors only. One that lasts is told once and counted in ongoingSourceErrors until a good read clears it.
@@ -70,6 +75,7 @@ export interface Candidates {
   stuck: string[];
   // The `stuck` lines that an earlier scan found and nobody was told, because that scan stopped or its message was not sent (see Untold).
   carriedOver?: number;
+  requestAlerts?: number;
   // A new gap between merges (see mergeGapLine). Not a candidate: nothing stopped.
   mergeGap?: MergeGap;
   // The leads that stopped without an alarm and get a reminder after the scan (see scanLeads). Not a candidate.
@@ -94,7 +100,7 @@ export function mergeGapLine(facts: MergeFacts, now: number, lastTry: string): s
 }
 
 function emptyCandidates(): Candidates {
-  return { main: [], sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, mistakesPageStale: 0, churnAlerts: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, threadsInfo: "", stewardsInfo: "", leadsToRemind: [], details: [], stuck: [] };
+  return { main: [], sourceErrors: 0, agentCheckErrors: 0, workflowFailures: 0, crashedRuns: 0, notifyFailures: 0, traceErrors: 0, planeSyncFailures: 0, planeSyncStale: 0, linksExpiring: 0, missedWakes: 0, mistakesPageStale: 0, churnAlerts: 0, incompleteApprovals: 0, stalledThreads: 0, threadCheckFailures: 0, threadCheckStreak: 0, orphanSubagents: 0, stewardFaults: 0, memoryLimitAlerts: 0, threadsInfo: "", stewardsInfo: "", leadsToRemind: [], details: [], stuck: [] };
 }
 
 function noteStuck(found: Candidates, ...lines: string[]): void {
@@ -110,9 +116,11 @@ const ACTION_LOG_TAIL_BYTES = 512 * 1024;
 const LINK_EXPIRY_ALERT_MS = 5 * 86_400_000;
 
 // Gate tracking (gate mover B1): records every open gate in open-items.json and sends nothing. Run inside scan-recent-logs; the result is the optional `gates` field.
-async function trackGatesNow(): Promise<{ ran: boolean; ok: boolean; trackedAt: string; waitingThreads: string[] }> {
+async function trackGatesNow() {
+  let decisions: DecisionRow[] | undefined;
   const p = commonPaths();
   const r = await trackGates(watchdogNow(), {
+    onList: items => { decisions = items; },
     runCmd: runIntentCommand,
     t3Bin: p.t3Bin,
     openItemsBin: process.env.WATCHDOG_OPEN_ITEMS_BIN || path.join(os.homedir(), ".local/bin/open-items"),
@@ -120,7 +128,7 @@ async function trackGatesNow(): Promise<{ ran: boolean; ok: boolean; trackedAt: 
     openItemsPath: p.openItemsPath,
     coordinatorThreadId: readThreadId().threadId,
   });
-  return { ran: r.ran, ok: r.ok, trackedAt: r.trackedAt, waitingThreads: r.waitingThreads };
+  return { decisions, gates: { ran: r.ran, ok: r.ok, trackedAt: r.trackedAt, waitingThreads: r.waitingThreads } };
 }
 
 // Every path and command can be replaced by an env var, so tests run the whole watchdog without the real T3 server or trace.
@@ -248,9 +256,25 @@ function pendingAsks(): Map<string, number> {
   return pending;
 }
 
-// Only failed runs are stuck here. A paused run is an open item (stalled-items.ts, processOpenItems): it is told to its owner and laddered there, not counted here.
-function stuckRuns(text: string): RunRow[] {
-  return parseRuns(text).filter((r) => r.id && r.status === "failed");
+function stuckRuns(rows: RunRow[]): RunRow[] {
+  return rows.filter((r) => r.id && r.status === "failed");
+}
+const WORKFLOW_LIST_LIMIT = 50;
+const WORKFLOW_LIST_QUERIES: readonly (readonly string[])[] = [
+  ["workflow", "list", "--status", "running", "--json"],
+  ["workflow", "list", "--status", "waiting", "--json"],
+  ["workflow", "list", "--status", "paused", "--json"],
+  ["workflow", "list", "--limit", String(WORKFLOW_LIST_LIMIT), "--json"],
+];
+export function mergeRuns(lists: readonly RunRow[][]): RunRow[] {
+  const byId = new Map<string, RunRow>();
+  for (const list of lists) for (const row of list) if (row.id && !byId.has(row.id)) byId.set(row.id, row);
+  return [...byId.values()];
+}
+async function readWorkflowRuns(p: ReturnType<typeof watchdogPaths>): Promise<RunRow[]> {
+  if (p.t3ListFile) return parseRuns(fs.readFileSync(p.t3ListFile, "utf8"));
+  const texts = await Promise.all(WORKFLOW_LIST_QUERIES.map((args) => runText(p.t3Bin, [...args], { timeout: 5_000 })));
+  return mergeRuns(texts.map(parseRuns));
 }
 const describeRun = (r: RunRow) => `run ${r.name} ${r.id.slice(0, 8)} is ${r.status}`;
 
@@ -376,6 +400,8 @@ interface Untold {
 interface Alerted {
   sourceErrors: Record<string, string>;
   // A check of this watchdog that does not work -> its error when it was told. Told once until the check works again.
+  handoffs?: Record<string, Handoff>;
+  requests: Record<string, string>;
   crashes: Record<string, string>;
   main: Record<string, string>;
   plane: Record<string, string>;
@@ -395,6 +421,7 @@ interface Alerted {
   orphans: Record<string, string>;
   stewards: Record<string, string>;
   failures: Record<string, string>;
+  circles: Record<string, string>;
   // Leads that were reminded (thread id -> the stop).
   leads: Record<string, LeadMark>;
   // Hold id -> first seen in ms.
@@ -405,12 +432,15 @@ interface Alerted {
   allowances?: AllowanceState;
   // The slot-open wake (allowance-warning.ts): newest settled lead timestamp, last allowance scan ms, per-model weekly room polarity from `lead-next`, and last woke pick key.
   slotWake?: SlotWakeState;
+  // AGENT-506: app-t3code.slice cgroup memory.events `high` counter state across 10-minute scans.
+  memoryLimit?: MemoryLimitState;
 }
 export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
 export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number; lastModelRoom: Record<string, boolean>; lastPickKey: string; pendingTrigger: string }
+export interface MemoryLimitState { lastHigh: number | null; streak: number }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
+  const empty: Alerted = { sourceErrors: {}, requests: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, circles: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -422,7 +452,13 @@ function readAlerted(file: string): Alerted {
     const lines = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
     // A state file from before 2026-12-24 can hold untold lines under `lostNotices` too. Only the keys named here are kept, so what an older version saved beside them drops out.
     const untold = { main: lines(raw.untold?.main), stuck: [...lines(raw.untold?.stuck), ...lines(raw.untold?.lostNotices)], marker: typeof raw.untold?.marker === "string" ? raw.untold.marker : "" };
-    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(raw.slotWake ? { slotWake: raw.slotWake } : {}), untold, sourceErrors: map(raw.sourceErrors), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), leads: leadMarks(raw.leads)};
+    const memoryLimit: MemoryLimitState | undefined = raw.memoryLimit && typeof raw.memoryLimit === "object" && !Array.isArray(raw.memoryLimit)
+      ? {
+          lastHigh: typeof raw.memoryLimit.lastHigh === "number" && Number.isFinite(raw.memoryLimit.lastHigh) && raw.memoryLimit.lastHigh >= 0 ? raw.memoryLimit.lastHigh : null,
+          streak: Number.isInteger(raw.memoryLimit.streak) && raw.memoryLimit.streak >= 0 ? raw.memoryLimit.streak : 0,
+        }
+      : undefined;
+    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(raw.slotWake ? { slotWake: raw.slotWake } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), handoffs: raw.handoffs, requests: map(raw.requests), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), circles: map(raw.circles), leads: leadMarks(raw.leads)};
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -476,7 +512,8 @@ function updateAlerted(change: (saved: Alerted) => void): void {
 
 function takeUntold(alerted: Alerted, found: Candidates): void {
   found.main.push(...alerted.untold.main);
-  noteStuck(found, ...alerted.untold.stuck);
+  found.stuck.unshift(...alerted.untold.stuck);
+  found.details.unshift(...alerted.untold.stuck);
   found.carriedOver = alerted.untold.stuck.length;
 }
 
@@ -639,12 +676,12 @@ async function scanLinkExpiry(p: ReturnType<typeof watchdogPaths>, now: number, 
 // Read the approved cadence even if a workflow has gone missing entirely.
 export function wakePeriods(raw: string) {
   const periods = new Map<string, { everyMs?: number; dailyMs: number; dailyAt?: string }>();
-  for (const entry of raw.split(/^  (?=[\w-]+:\s*$)/m)) {
-    const name = /^([\w-]+):/.exec(entry)?.[1];
-    if (!name || name === "watchdog-hourly" || !/^    kind: t3-workflow\s*$/m.test(entry)) continue;
-    const interval = /^    schedule:\s*["']?every (\d+) (minutes|hours)\b/m.exec(entry);
+  for (const { name, lines } of scheduleEntries(raw)) {
+    const block = lines.join("\n");
+    if (name === "watchdog-hourly" || !/^    kind: t3-workflow(?:\s+#.*|\s*)$/m.test(block)) continue;
+    const interval = /^    schedule:\s*["']?every (\d+) (minutes|hours)\b/m.exec(block);
     const everyMs = interval ? Number(interval[1]) * (interval[2] === "hours" ? 3_600_000 : 60_000) : undefined;
-    const dailyAt = /^    schedule:\s*["']?daily (\d\d:\d\d)["']?\s*$/m.exec(entry)?.[1];
+    const dailyAt = /^    schedule:\s*["']?daily (\d\d:\d\d)["']?\s*$/m.exec(block)?.[1];
     periods.set(name, { everyMs, dailyMs: DAY_MS, dailyAt });
   }
   return periods;
@@ -680,7 +717,7 @@ function scanMissedWakes(now: number, alerted: Alerted, found: Candidates, start
     return; // no approvals file: nothing is approved here
   }
   const host = stewardHostname();
-  const entries = [...raw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);
+  const entries = scheduleEntryNames(raw);
   const periods = wakePeriods(raw);
   // The job of the page of repeated failures has its own warning, also for a day it did not start (scanMistakesPage): one gap is told once.
   const names = entries.filter((n) => periods.has(n) && n !== MISTAKES_PAGE_JOB && scheduleApproval(raw, n, host).ok);
@@ -752,7 +789,7 @@ function scanOwnIncompleteApproval(): Candidates {
   takeUntold(alerted, found);
   try {
     const raw = fs.readFileSync(approvalsPath(), "utf8");
-    const entries = [...raw.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);
+    const entries = scheduleEntryNames(raw);
     scanIncompleteApprovals(raw, stewardHostname(), entries, alerted, found);
   } catch {
     // no readable approvals file: nothing to alert about
@@ -1076,7 +1113,7 @@ const LEAD_LINE = /^lead (\S+) ".*" has been idle for (\d+) min with an open cha
 const leadLine = ({ threadId, minutes }: LeadStop, title = ""): string => `lead ${threadId} "${title}" has been idle for ${minutes} min with an open chat, and set no alarm after a reminder`;
 interface LeadMark { stop: string; remindedAt: number; told: boolean }
 interface LeadStop { threadId: string; stop: string; minutes: number }
-interface LeadRow { thread_id: string; title: string; stop: string; ended: string; excused: number }
+interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; excused: number }
 
 function leadMarks(v: unknown): Record<string, LeadMark> {
   const out: Record<string, LeadMark> = {};
@@ -1086,12 +1123,11 @@ function leadMarks(v: unknown): Record<string, LeadMark> {
   return out;
 }
 
-// True for a thread `t` that is pinned, snoozed or at work, or that something will wake: a watched pull request, a scheduled task, an open card or workflow run that answers into it, a running helper, a launched thread, or a
+// True for a thread `t` that is snoozed or at work, or that something will wake: a watched pull request, a scheduled task, an open card or workflow run that answers into it, a running helper, a launched thread, or a
 // command in the background (T3 ends the others when it releases an idle session). T3's store does not say whether a launched thread was asked for a finish notice, so each one in its first run counts; when that run
 // ends without a notice, the lead is reminded then.
-const WILL_WAKE_SQL = (nowIso: string, helperSince: string) => `(json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL
-  OR COALESCE(json_extract(t.payload_json,'$.snoozedUntil') > ${sqlQuote(nowIso)}, 0)
-  OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL})
+const WILL_WAKE_SQL = (nowIso: string, helperSince: string) => `(COALESCE(json_extract(t.payload_json,'$.snoozedUntil') > ${sqlQuote(nowIso)}, 0)
+  OR EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND ${OPEN_RUN_SQL} AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL))
   OR EXISTS (SELECT 1 FROM json_each(t.payload_json,'$.pullRequests') pr WHERE json_type(pr.value,'$.watch') = 'object' AND COALESCE(json_extract(pr.value,'$.snapshot.state'),'open') = 'open')
   OR EXISTS (SELECT 1 FROM scheduled_tasks s WHERE s.thread_id = t.thread_id AND s.enabled = 1)
   OR EXISTS (SELECT 1 FROM workflow_runs w WHERE w.ended_at IS NULL AND t.thread_id IN (json_extract(w.input_json,'$.replyThreadId'), json_extract(w.input_json,'$.notifyThreadId')))
@@ -1102,9 +1138,10 @@ const WILL_WAKE_SQL = (nowIso: string, helperSince: string) => `(json_extract(t.
   OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads p, json_each(p.payload_json,'$.pendingBackgroundTasks') WHERE p.provider_thread_id = json_extract(t.payload_json,'$.activeProviderThreadId')))`;
 
 // Every open chat whose first message makes it a lead (LIKE takes `Seat: lead` too).
-const LEADS_SQL = (nowIso: string, helperSince: string) => `SELECT t.thread_id, substr(t.title,1,80) AS title,
-  (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 ORDER BY m.created_at DESC LIMIT 1) AS stop,
-  (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id) AS ended,
+const LEADS_SQL = (nowIso: string, helperSince: string) => `SELECT t.thread_id, t.title AS title,
+  (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS stop,
+  (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)) AS ended,
+  json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL AS pinned,
   ${WILL_WAKE_SQL(nowIso, helperSince)} AS excused
 FROM orchestration_v2_projection_threads t
 WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%'
@@ -1190,15 +1227,86 @@ async function deliverInstallWakes(): Promise<boolean> {
 }
 
 // Read-only against the database; it changes only `alerted` and `found`, and nothing when the query fails.
-async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>): Promise<void> {
+interface Handoff { key: string; created_at: string; updated_at: string; request: boolean; handoff: string; card?: string; words?: string }
+interface DecisionRef { item?: string; runId?: string }
+export interface DecisionRow extends DecisionRef { kind: string; folded_cards?: DecisionRef[] }
+
+export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title" | "thread_id">[], cards: DecisionRow[], now: number): string[] {
+  const threads = new Set(leads.map(row => row.thread_id));
+  const titles = new Set<string>();
+  for (const lead of leads) {
+    for (const [group] of lead.title.matchAll(/\bAGENT-\d+\b(?:,\s*\d+\b)*/gi)) {
+      for (const [id] of group.matchAll(/\d+/g)) titles.add("AGENT-" + id);
+    }
+  }
+  const decisions = cards.flatMap(row => row.kind === "card" ? [row] : row.folded_cards ?? []);
+  const waiting = new Set(decisions.map(d => d.item?.match(/\bAGENT-\d+\b/i)?.[0].toUpperCase()));
+  const open = new Map(board.map(row => [row.key, row]));
+  const covered = (start: Handoff) => {
+    const seen = new Set<string>();
+    let row: Handoff | undefined = start;
+    while (row && !seen.has(row.key)) {
+      const { key, handoff, card } = row;
+      seen.add(key);
+      if (titles.has(key) || waiting.has(key) || (card && decisions.some(d => d.runId?.startsWith(card)))) return true;
+      const given = /^Given to: (\S+)/.exec(handoff);
+      if (given) return threads.has(given[1]);
+      const end = /^Waits for: \S.*, until (.+)$/.exec(handoff)?.[1];
+      if (!end) return false;
+      if (end.startsWith("card ")) return decisions.some(d => d.runId === end.slice(5));
+      if (/^\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z)?$/.test(end)) return Date.parse(end) > now;
+      row = open.get(end);
+    }
+    return false;
+  };
+  return board.filter(row => row.request && !covered(row)).sort((a, b) => a.created_at.localeCompare(b.created_at)).map(row => row.key);
+}
+
+const REQUEST_NOTICE = "Check for a lead or a named wait, oldest first: ";
+async function scanRequests(now: number, leads: LeadRow[], alerted: Alerted, found: Candidates, cards?: DecisionRow[]) {
+  if (stewardHostname() !== "omarchy" || watchdogCheckOff("STEWARD_WATCHDOG_REQUESTS")) return;
+  const started = Date.now();
+  if (!cards) throw Error("open-items returned no decision list");
+  const result = await runCommandResult(planeItemBin(process.env.WATCHDOG_PLANE_ITEM_BIN), ["list", "AGENT", "--handoffs"],
+    { input: JSON.stringify(alerted.handoffs ?? {}), timeout: WATCHDOG_PERIOD_MS });
+  if (result.timedOut || result.code !== 0) throw Error(result.timedOut ? "plane-item timed out" : `plane-item exited ${result.code}`);
+  let board: Handoff[];
+  try {
+    board = JSON.parse(result.stdout);
+    if (!board.every(row => typeof row.request === "boolean" && typeof row.handoff === "string")) throw Error();
+  } catch {
+    throw Error("plane-item returned invalid handoffs");
+  }
+  const gaps = unclaimedRequests(board, leads, cards, now);
+  const changed = board.filter(row => alerted.handoffs?.[row.key]?.updated_at !== row.updated_at).length;
+  alerted.handoffs = Object.fromEntries(board.map(row => [row.key, row]));
+  // A second request can arrive while the first is still unclaimed. Ignore metadata edits.
+  const fresh = raiseFaults(alerted.requests, new Map(gaps.map(key => [key + ":" + (alerted.handoffs?.[key].words ?? ""), key])));
+  // A failed send can be joined by an older loss. Rebuild just this line, in current board order.
+  const pending = new Set(fresh);
+  alerted.untold.stuck = alerted.untold.stuck.filter(line => {
+    if (!line.startsWith(REQUEST_NOTICE)) return true;
+    for (const key of line.match(/AGENT-\d+/g) ?? []) pending.add(key);
+    return false;
+  });
+  const due = gaps.filter(key => pending.has(key));
+  if (due.length) noteStuck(found, REQUEST_NOTICE + due.join(", ") +
+    ". Record “Given to: THREAD” or “Waits for: REASON, until YYYY-MM-DD”. A job key or “card RUN” can replace the date. For unrelated work use plane-item comment ITEM --text 'Request: none'.");
+  found.requestAlerts = due.length;
+  appendWorkflowLog("watchdog-hourly", "ok", "", { action: "watchdog-requests", changed, gaps, fresh, duration_ms: Date.now() - started });
+}
+
+async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>): Promise<LeadRow[]> {
   const rows = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString()))) as unknown as LeadRow[];
   const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
-  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.excused || held.has(r.thread_id) || working.has(r.thread_id) || installWaiters.has(r.thread_id) ? 1 : 0 })), alerted.leads, now);
+  const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
+  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.pinned || live(r) || held.has(r.thread_id) ? 1 : 0 })), alerted.leads, now);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
     alerted.leads[stop.threadId].told = true;
     noteStuck(found, leadLine(stop, rows.find((r) => r.thread_id === stop.threadId)?.title));
   }
+  return rows.filter(live);
 }
 
 const LEAD_REMINDER = "Watchdog: you stopped with an open chat, and nothing will wake you: no watched pull request, open card, running helper, timer, install alarm or running job. If you wait for something, look whether it is already done and set an alarm for it if not (`watch_pull_request`, `dotfiles-apply --wake-when-installed`, or a one-off `schedule_task`); if you owe nothing, settle this thread.";
@@ -1306,7 +1414,7 @@ async function deliverNotice(kind: string, dest: string, text: string, extra: { 
 
 type MainCheck = (now: number, state: Record<string, string>) => Promise<string[]>;
 type MergeGapCheck = (now: number, told?: string) => Promise<MergeGap | undefined>;
-async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck, mergeGapCheck?: MergeGapCheck): Promise<Candidates> {
+async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, mainCheck: MainCheck, mergeGapCheck?: MergeGapCheck, cards?: DecisionRow[]): Promise<Candidates> {
   const cutoff = now - WATCHDOG_WINDOW_MS;
   const found = emptyCandidates();
   const alerted = readAlerted(p.alertedPath);
@@ -1321,7 +1429,6 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   };
 
   found.main.push(...(await mainCheck(now, alerted.main)));
-  takeUntold(alerted, found);
   found.mergeGap = await mergeGapCheck?.(now, alerted.main.mergeGapTold);
 
   const readErrors = new Map<string, string>();
@@ -1419,15 +1526,40 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
     crash("cannot read workflows.jsonl", err);
   }
 
-  // Reviews that are going in circles, from the review workflow's own rows in the action log.
   try {
     const log = path.join(path.dirname(LOG_PATH), "../coordinator/actions.jsonl");
+    const circlesRetainCutoff = now - 7 * DAY_MS;
+    for (const [prKey, saved] of Object.entries(alerted.circles)) {
+      if (!(Number(saved) >= circlesRetainCutoff)) delete alerted.circles[prKey];
+    }
+    const latest = new Map<string, { outcome: string; at: number; line: string; cleared: boolean }>();
     for (const row of fs.existsSync(log) ? readJsonlRows(log, ACTION_LOG_TAIL_BYTES) : []) {
       const at = Date.parse(String(row.ts));
-      if (row.action !== "review" || row.stage !== "circles" || row.outcome !== "churn" || !(at >= cutoff)) continue;
-      if (!firstSight(alerted, `circles|${row.run}`, at)) continue;
-      found.churnAlerts += 1;
-      noteStuck(found, `going in circles: ${row.repo}#${row.pr}, review round ${row.round}: ${row.reason}`);
+      if (row.action !== "review" || row.stage !== "circles" || !(at >= circlesRetainCutoff)) continue;
+      if (row.outcome !== "churn" && row.outcome !== "progress") continue;
+      const prKey = `${row.repo}#${row.pr}`;
+      const prev = latest.get(prKey);
+      const alertedAt = Number(alerted.circles[prKey]);
+      if (row.outcome === "progress") {
+        if (Number.isFinite(alertedAt) && at <= alertedAt) continue;
+        const cleared = (prev?.cleared ?? false) || Number.isFinite(alertedAt);
+        latest.set(prKey, { outcome: "progress", at, line: "", cleared });
+      } else if (at >= cutoff) {
+        const cleared = prev?.cleared ?? false;
+        const sourceTag = row.source === "links" || row.source === "model" ? ` (${row.source})` : "";
+        latest.set(prKey, { outcome: "churn", at, line: `going in circles${sourceTag}: ${prKey}, review round ${row.round}: ${row.reason}`, cleared });
+      }
+    }
+    for (const [prKey, state] of latest) {
+      if (state.outcome === "progress") {
+        delete alerted.circles[prKey];
+      } else if (alerted.circles[prKey] === undefined || state.cleared) {
+        alerted.circles[prKey] = String(state.at);
+        found.churnAlerts += 1;
+        noteStuck(found, state.line);
+      } else {
+        alerted.circles[prKey] = String(Math.max(Number(alerted.circles[prKey]) || 0, state.at));
+      }
     }
   } catch (err) {
     crash("cannot read actions.jsonl", err);
@@ -1436,9 +1568,9 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   // 3. live T3 workflow runs: a failed run is stuck and counted here. A paused run is an open item (processOpenItems), not counted here. If the list itself cannot be had, that is a crash.
   let starts: Map<string, number> | undefined;
   try {
-    const text = p.t3ListFile ? fs.readFileSync(p.t3ListFile, "utf8") : await runText(p.t3Bin, ["workflow", "list", "--json"], { timeout: 5_000 });
-    starts = newestStarts(parseRuns(text));
-    newStuckRuns(stuckRuns(text), alerted, found);
+    const runs = await readWorkflowRuns(p);
+    starts = newestStarts(runs);
+    newStuckRuns(stuckRuns(runs), alerted, found);
   } catch (err) {
     crash("`t3 workflow list` failed", err);
   }
@@ -1504,12 +1636,20 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   if (installWaiters.size > 0) found.hasInstallWaiters = true;
   if (found.threadCheckStreak === 0) {
     try {
-      await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, holds.threads, installWaiters);
+      const leads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, holds.threads, installWaiters);
+      await scanRequests(now, leads, alerted, found, cards).catch(err => {
+        crash("cannot check open requests", err);
+        appendWorkflowLog("watchdog-hourly", "unavailable", found.details.at(-1) ?? "", { action: "watchdog-requests" });
+      });
     } catch (err) {
       crash("cannot read which leads have an alarm", err);
     }
   }
 
+  // 11. AGENT-506: count how often agents hit their memory limit (app-t3code.slice memory.events `high`) since the last scan; alert Coordinator after 3 scans in a row > 1,000.
+  scanMemoryLimit(alerted, found);
+
+  takeUntold(alerted, found);
   // Every check has run by now, so one that is not in `broken` works. A broken one stays a candidate on every scan and is told once.
   found.stuck.push(...raiseFaults(alerted.crashes, broken).map((line) => `a watchdog check does not work: ${line}`));
 
@@ -1548,10 +1688,53 @@ async function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, no
   return found;
 }
 
+const MEMORY_LIMIT_THRESHOLD = 1000;
+const MEMORY_LIMIT_STREAK = 3;
+
+function memoryEventsPath(): string {
+  if (process.env.WATCHDOG_MEMORY_EVENTS_PATH !== undefined) return process.env.WATCHDOG_MEMORY_EVENTS_PATH;
+  if (stewardHostname() !== "omarchy" || process.platform !== "linux" || typeof process.getuid !== "function") return "";
+  const uid = process.getuid();
+  return `/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/app.slice/app-t3code.slice/memory.events`;
+}
+
+// Reads `high <N>` from app-t3code.slice's cgroup memory.events (AGENT-506). Logs the delta on every scan and notifies Coordinator (never Main) once when 3 consecutive scans exceed 1,000.
+function scanMemoryLimit(alerted: Alerted, found: Candidates): void {
+  const eventsFile = memoryEventsPath();
+  if (!eventsFile) return;
+  let text = "";
+  try {
+    text = fs.readFileSync(eventsFile, "utf8");
+  } catch {
+    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
+    return;
+  }
+  const match = /^high\s+(\d+)\s*$/m.exec(text);
+  if (!match) {
+    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
+    return;
+  }
+  const currentHigh = Number(match[1]);
+  if (!Number.isFinite(currentHigh) || currentHigh < 0) {
+    if (alerted.memoryLimit) alerted.memoryLimit = { lastHigh: null, streak: 0 };
+    return;
+  }
+  const prev = alerted.memoryLimit ?? { lastHigh: null, streak: 0 };
+  const delta = prev.lastHigh === null || currentHigh < prev.lastHigh ? 0 : currentHigh - prev.lastHigh;
+  const streak = delta > MEMORY_LIMIT_THRESHOLD ? prev.streak + 1 : 0;
+  found.memoryLimitHits = delta;
+  found.memoryLimitStreak = streak;
+  if (streak === MEMORY_LIMIT_STREAK) {
+    found.memoryLimitAlerts += 1;
+    noteStuck(found, `agents hit their memory limit (app-t3code.slice) above ${MEMORY_LIMIT_THRESHOLD.toLocaleString("en-US")} times for ${streak} scans in a row (since the previous scan: ${delta.toLocaleString("en-US")})`);
+  }
+  alerted.memoryLimit = { lastHigh: currentHigh, streak };
+}
+
 // How many faults a scan found. Diagnostics and faults told before never enter it.
 function candidateCountOf(c: Candidates): number {
   return c.main.length + (c.agentCheckErrors >= AGENT_CHECK_ERROR_THRESHOLD ? c.agentCheckErrors : 0) + c.sourceErrors + c.workflowFailures + c.crashedRuns + c.traceErrors + c.planeSyncFailures + c.planeSyncStale
-    + c.linksExpiring + c.missedWakes + c.mistakesPageStale + c.churnAlerts + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + (c.carriedOver ?? 0);
+    + c.linksExpiring + c.missedWakes + c.mistakesPageStale + c.churnAlerts + c.incompleteApprovals + c.stalledThreads + c.threadCheckFailures + c.orphanSubagents + c.stewardFaults + c.memoryLimitAlerts + (c.carriedOver ?? 0) + (c.requestAlerts ?? 0);
 }
 
 export { candidateCountOf, scanCandidates, scanThreadsProof, remindLeads, deliverInstallWakes, WILL_WAKE_SQL, watchdogNow, watchdogPaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval };

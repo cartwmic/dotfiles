@@ -57,6 +57,11 @@ class LiveHashJourney(unittest.TestCase):
         for name, text in files.items():
             with open(os.path.join(cls.src, name), "w") as fh:
                 fh.write(text)
+        # The personal Blood guide has its own archive beside the skills.
+        skills = os.path.join(cls.src, "dot_local/share/agent-harness/external-skills")
+        os.makedirs(skills)
+        with open(os.path.join(skills, ".chezmoiexternal.toml"), "w") as fh:
+            fh.write(files[".chezmoiexternal.toml"].replace("x.tar.gz", "guide.tar.gz"))
         os.chmod(os.path.join(cls.src, "executable_dot_run"), 0o755)
         sh(["git", "init", "-q", "-b", "main", cls.src], cls.root)
         sh(["git", "init", "-q", "--bare", cls.origin], cls.root)

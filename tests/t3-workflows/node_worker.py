@@ -88,6 +88,7 @@ def _ask(request, timeout):
         _start()
     os.write(_state["req"], (json.dumps(request) + "\n").encode())
     deadline = time.monotonic() + timeout
+    # safety-deadline: fail if the worker never returns a complete line
     while b"\n" not in _state["buf"]:
         left = deadline - time.monotonic()
         if left <= 0:

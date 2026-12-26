@@ -43,7 +43,8 @@ def decide(raw):
     if isinstance(data.get("conversationId"), str):
         payload["session_id"] = data["conversationId"]
     try:
-        result = subprocess.run([sys.executable, "-I", script], input=json.dumps(payload), capture_output=True, text=True, timeout=GUARD_LIMIT_S, cwd=cwd)
+        py_flags = ["-I", "-B"] if sys.dont_write_bytecode else ["-I"]
+        result = subprocess.run([sys.executable, *py_flags, script], input=json.dumps(payload), capture_output=True, text=True, timeout=GUARD_LIMIT_S, cwd=cwd)
     except subprocess.TimeoutExpired:
         return {"decision": "deny", "reason": runpy.run_path(os.path.join(here, "guard_deadline.py"))["expired"]("shell command check", GUARD_LIMIT_S, "antigravity")}
     if result.returncode == 2:

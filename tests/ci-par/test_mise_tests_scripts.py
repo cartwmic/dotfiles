@@ -66,9 +66,11 @@ class PoolRunnerTest(unittest.TestCase):
         self.assertRegex(r.stdout, r"(?m)^--- 2 commands, .* 4 cpu-s$")
 
     def test_the_table_lists_the_slowest_command_first(self):
+        # real-clock: make the measured duration distinguishable from the fast command
         r = run([PAR], "true\nsleep 1.2\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         table = r.stdout.split("--- 2 commands")[1].splitlines()[1:]
+        # real-clock: the assertion matches the exact timed command in the output
         self.assertTrue(table[0].endswith("sleep 1.2") and table[1].endswith("true"), table)
 
     def test_all_passing_exits_0_and_honours_the_job_count(self):
@@ -140,8 +142,7 @@ class MacTimesTest(unittest.TestCase):
 
 class CoverTest(unittest.TestCase):
     SUITES = ("tests/agent-browser", "tests/agent-docker", "tests/agent-events", "tests/agent-scratch", "tests/hub", "tests/instances",
-              "tests/launchd-reload", "tests/mise", "tests/pnpm-store", "tests/profiles", "tests/spotlight-workshop", "tests/t3-hub",
-              "tests/work-mac-instances")
+              "tests/launchd-reload", "tests/mise", "tests/pnpm-store", "tests/profiles", "tests/spotlight-workshop", "tests/t3-hub")
     POOL = [DISCOVER + " -s tests/mise -k AlphaTest -v",
             DISCOVER + " -s tests/mise -k BetaTest -v",
             DISCOVER + " -s tests/hub -p " + "test_hub_one.py -v",

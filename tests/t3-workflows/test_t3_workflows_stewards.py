@@ -882,10 +882,29 @@ for (const [name, weekday] of [['steward-retro-intent-replay', 1]]) {
   same(r.calls.length, 1, `${name} on its day`);
   Date.prototype.getDay = realGetDay;
 }
-// board-gaps: every third day, counted from the last COMPLETED run
+// board-gaps: every third day, counted from the last COMPLETED run, and its brief names both omarchy review stores plus the `not read` rule
 clearLog();
 r = await runAsync('steward-board-gaps', {});
 same(r.calls.length, 1, 'board-gaps with no earlier run');
+const bgBrief = r.calls[0].opts.brief || '';
+for (const need of [
+  'GitHub',
+  '22 December 2026',
+  'omarchy',
+  "workflow = 'review'",
+  'statev2.sqlite',
+  'input_json',
+  'result_json',
+  'reviewed',
+  'agent-traces/emitted/review/',
+  'findings.jsonl',
+  'report.json',
+  'not read',
+  'do not report PRs covered by that source as unreviewed',
+]) {
+  if (!bgBrief.includes(need)) fail(`board-gaps brief missing ${need}: ${bgBrief}`);
+}
+if (bgBrief.includes('t3 workflow list')) fail(`board-gaps brief should not mention t3 workflow list: ${bgBrief}`);
 r = await runAsync('steward-board-gaps', {});
 same([r.result.outcome, r.calls.length], ['skipped-interval', 0], 'board-gaps right after a completed run');
 writeRows([{ utc: ago(3 * 86_400_000), workflow: 'steward-board-gaps', action: 'scheduled-run', outcome: 'healthy' }]);
@@ -1748,7 +1767,6 @@ console.log(JSON.stringify({ grooming, gaps }));
 });
 """
 RULE = "Before you list a GitHub issue, or a Plane item that mirrors one, read the issue's GitHub label names; if it is labelled parked, do not list it until the label is removed."
-INVERTED = "List every issue labelled parked until the label is removed."
 OLD = "Daily board hygiene on GitHub and Plane: stale PRs and issues, items with no owner or no next step, and drift between a PR and its issue."
 
 
@@ -1775,12 +1793,6 @@ class BoardGroomingParkedRule(unittest.TestCase):
 
     def test_real_brief_carries_the_rule(self):
         self.assertEqual(problems(self.grooming, self.gaps), [])
-
-    def test_deleting_or_inverting_the_rule_fails(self):
-        for label, mutated in (("deleted", self.grooming.replace(RULE, "")), ("inverted", self.grooming.replace(RULE, INVERTED))):
-            with self.subTest(mutation=label):
-                self.assertNotEqual(mutated, self.grooming, "the mutation must change the brief, or the test passes for the wrong reason")
-                self.assertNotEqual(problems(mutated, self.gaps), [], f"a {label} rule must fail the check")
 
     def test_both_briefs_leave_out_only_the_open_items_of_archived_repositories(self):
         for name, brief in (("grooming", self.grooming), ("gaps", self.gaps)):

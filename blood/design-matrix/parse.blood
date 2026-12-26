@@ -1,0 +1,647 @@
+/// Markdown table parsing, natural-id sorting, and validation for design-matrix.
+namespace dmat
+
+pub const MAX_LEVEL1_FRS: u64 = 9u64
+pub const EVIDENCE_HELP: str = "path:line, cochange:<a>+<b>, commit:<hex sha> or a finding id (F-n, DF-n, U-n; a register's F-n and U-n may carry its label: <label>:F-n)"
+pub const TARGET_HELP: str = "path:line, cochange:<a>+<b>, commit:<hex sha> or a finding id (F-n, DF-n, U-n; a register's F-n and U-n may carry its label: <label>:F-n), or (target) a design id (D<n>, G<n>, T<n>, OR-<n>, IR-<n>) or a requirement row (R-<n>, <label>:R-<n>)"
+
+pub struct ParseErr {
+    pub msg: str,
+}
+
+pub struct RawFr {
+    pub id: str,
+    pub text: str,
+    pub dp: str,
+}
+
+pub struct RawDp {
+    pub id: str,
+    pub text: str,
+    pub parts: str,
+}
+
+pub struct RawX {
+    pub fr: str,
+    pub dp: str,
+    pub reason: str,
+    pub evidence: str,
+}
+
+pub struct RawRemoved {
+    pub fr: str,
+    pub dp: str,
+    pub by: str,
+}
+
+pub struct RawShared {
+    pub dp1: str,
+    pub dp2: str,
+    pub reason: str,
+}
+
+pub struct RawData {
+    pub frs: Vec<RawFr>,
+    pub dps: Vec<RawDp>,
+    pub xs: Vec<RawX>,
+    pub removed: Vec<RawRemoved>,
+    pub shared: Vec<RawShared>,
+}
+
+@derive(std.Json)
+pub struct FrItem {
+    pub dp: str,
+    pub id: str,
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct DpItem {
+    pub id: str,
+    pub parts: Vec<str>,
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct XItem {
+    pub dp: str,
+    pub evidence: Vec<str>,
+    pub fr: str,
+    pub reason: str,
+}
+
+@derive(std.Json)
+pub struct SharedItem {
+    pub dp1: str,
+    pub dp2: str,
+    pub reason: str,
+}
+
+pub struct Model {
+    pub frs: Vec<FrItem>,
+    pub dps: Vec<DpItem>,
+    pub xs: Vec<XItem>,
+    pub shared: Vec<SharedItem>,
+}
+
+@derive(std.Json)
+pub struct RemovedItem {
+    pub by: str,
+    pub dp: str,
+    pub fr: str,
+    pub reason: str,
+}
+
+@derive(std.Json)
+pub struct AddedItem {
+    pub dp: str,
+    pub evidence: Vec<str>,
+    pub fr: str,
+    pub reason: str,
+}
+
+@derive(std.Json)
+pub struct Changes {
+    pub added: Vec<AddedItem>,
+    pub removed: Vec<RemovedItem>,
+}
+
+pub struct Patterns {
+    pub id: regex.Matcher,
+    pub path_line: regex.Matcher,
+    pub cochange: regex.Matcher,
+    pub commit: regex.Matcher,
+    pub finding: regex.Matcher,
+    pub design: regex.Matcher,
+    pub decision: regex.Matcher,
+    pub heading: regex.Matcher,
+    pub sep_cell: regex.Matcher,
+    pub ev_tok: regex.Matcher,
+}
+
+priv fn compile_rx(pat: str) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile(pat, regex.CompileOptions { unicode: true })?
+}
+
+pub fn make_patterns() -> Patterns fails { regex.Refused } {
+    Patterns {
+        id: compile_rx("^[A-Za-z][A-Za-z0-9_.-]*$")?,
+        path_line: compile_rx("^[^\\s:]+:\\d+(?:-\\d+)?$")?,
+        cochange: compile_rx("^cochange:[^\\s+]+\\+[^\\s+]+$")?,
+        commit: compile_rx("^commit:[0-9a-f]{7,40}$")?,
+        finding: compile_rx("^(?:DF-\\d+|(?:([a-z][a-z0-9_-]*):)?[FU]-\\d+)$")?,
+        design: compile_rx("^(?:[DGT]\\d+|(?:OR|IR)-\\d+|(?:([a-z][a-z0-9_-]*):)?R-\\d+)$")?,
+        decision: compile_rx("^D\\d+$")?,
+        heading: compile_rx("^#{1,6}\\s*(.*)$")?,
+        sep_cell: compile_rx("^:?-{2,}:?$")?,
+        ev_tok: compile_rx("[^;,\\s]+")?,
+    }
+}
+
+priv fn is_py_ws(cp: u32) -> bool {
+    if cp >= 28u32 && cp <= 31u32 { return true }
+    match std.text.Char.check(cp) {
+        .Some(c) => std.text.is_whitespace(c)
+        .None => false
+    }
+}
+
+/// Trim leading and trailing Unicode whitespace matching Python `str.strip()`.
+/// (`std.text.trim` trims ASCII spaces/tabs/CR/LF only and leaves NBSP `\u{00a0}` and `\u{000b}`.)
+pub fn trim_str(s: str) -> str {
+    let n = s.len()
+    let lo = 0u64
+    let end_after_non_ws = 0u64
+    let seen_non_ws = false
+    let pos = 0u64
+    while pos < n {
+        let dec = std.text.decode_char(s, pos)
+        let next = pos + dec.len
+        if !is_py_ws(dec.c) {
+            if !seen_non_ws {
+                lo = pos
+                seen_non_ws = true
+            }
+            end_after_non_ws = next
+        }
+        pos = next
+    }
+    if !seen_non_ws { "" } else { s[lo..end_after_non_ws].clone() }
+}
+
+/// Compare two strings by natural order matching Python's `[int(t) if t.isdigit() else t for t in re.split(r'(\d+)', text)]`.
+pub fn natural_cmp(a: str, b: str) -> std.Ordering {
+    let av = std.bytes.of_str(a)
+    let bv = std.bytes.of_str(b)
+    let ab = av.view_of()
+    let bb = bv.view_of()
+    let ia = 0u64
+    let ib = 0u64
+    let na = ab.len()
+    let nb = bb.len()
+    let expect_digits = false
+    while ia < na || ib < nb {
+        if !expect_digits {
+            let sa = ia
+            while ia < na && !std.text.is_ascii_digit(ab[ia]) { ia = ia + 1u64 }
+            let sb = ib
+            while ib < nb && !std.text.is_ascii_digit(bb[ib]) { ib = ib + 1u64 }
+            let c = std.text.cmp(a[sa..ia], b[sb..ib])
+            if c != std.Ordering.Equal { return c }
+            expect_digits = true
+        } else {
+            let sa = ia
+            while ia < na && std.text.is_ascii_digit(ab[ia]) { ia = ia + 1u64 }
+            let sb = ib
+            while ib < nb && std.text.is_ascii_digit(bb[ib]) { ib = ib + 1u64 }
+            let has_a = ia > sa
+            let has_b = ib > sb
+            if !has_a && !has_b {
+                expect_digits = false
+                continue
+            }
+            if !has_a { return std.Ordering.Less }
+            if !has_b { return std.Ordering.Greater }
+            let za = sa
+            while za + 1u64 < ia && ab[za] == 48u8 { za = za + 1u64 }
+            let zb = sb
+            while zb + 1u64 < ib && bb[zb] == 48u8 { zb = zb + 1u64 }
+            let la = ia - za
+            let lb = ib - zb
+            if la != lb { return if la < lb { std.Ordering.Less } else { std.Ordering.Greater } }
+            let c = std.text.cmp(a[za..ia], b[zb..ib])
+            if c != std.Ordering.Equal { return c }
+            expect_digits = false
+        }
+    }
+    std.Ordering.Equal
+}
+
+pub fn sort_strs_natural(mut items: Vec<str>) {
+    items.sort_by() { a, b => natural_cmp(a, b) }
+}
+
+pub fn py_repr(s: str) -> str {
+    let q: u8 = if s.contains("'") && !s.contains("\"") { 34u8 } else { 39u8 }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte(q)
+    for c in std.bytes.of_str(s).view_of() {
+        if c == 92u8 { out.push_str("\\\\") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else if c == q {
+            out.push_byte(92u8)
+            out.push_byte(q)
+        }
+        else { out.push_byte(c) }
+    }
+    out.push_byte(q)
+    try { out.to_str()? } catch { _ => "'${s}'" }
+}
+
+priv fn is_reserved_label(label: str) -> bool {
+    label == "commit" || label == "cochange" || label == "pr" || label == "issue" || label == "owner"
+}
+
+priv fn match_prefixed_id(m: regex.Matcher, s: str) -> bool {
+    let .Some(caps) = m.captures(s) else { return false }
+    match caps.text(s, 1u64) {
+        .Some(lbl) => !is_reserved_label(lbl)
+        .None => true
+    }
+}
+
+priv fn split_row(line: str) -> Vec<str> {
+    let body = std.text.trim_matches(trim_str(line), "|")
+    let out: Vec<str> = []
+    for cell in body.split("|") { out.push(trim_str(cell)) }
+    out
+}
+
+priv fn is_separator_row(rx: Patterns, cells: [str]) -> bool {
+    let any_non_empty = false
+    for c in cells {
+        if !c.is_empty() {
+            any_non_empty = true
+            if !rx.sep_cell.matches(c) { return false }
+        }
+    }
+    any_non_empty
+}
+
+priv fn section_for_heading(rx: Patterns, stripped: str) -> Option<str> {
+    let .Some(caps) = rx.heading.captures(stripped) else { return .None }
+    let raw = trim_str(caps.text(stripped, 1u64) ?? "")
+    let hi = raw.len()
+    while hi > 0u64 && raw.byte(hi - 1u64) == 58u8 { hi = hi - 1u64 }
+    let up = std.text.ascii_upper_str(trim_str(raw[0u64..hi].clone()))
+    if up == "FR" || up == "FRS" { .Some("FRs") }
+    else if up == "DP" || up == "DPS" { .Some("DPs") }
+    else if up == "X" { .Some("X") }
+    else if up == "REMOVED" { .Some("Removed") }
+    else if up == "SHARED" { .Some("Shared") }
+    else { .Some("") }
+}
+
+priv fn check_header(section: str, header: [str]) -> () fails { ParseErr } {
+    let need_list: Vec<str> = if section == "FRs" { ["id", "text", "dp"] }
+        else if section == "DPs" { ["id", "text"] }
+        else if section == "X" { ["fr", "dp", "reason", "evidence"] }
+        else if section == "Removed" { ["fr", "dp", "by"] }
+        else { ["dp1", "dp2", "reason"] }
+    let may_list: Vec<str> = if section == "DPs" { ["parts"] } else { [] }
+    let allowed = Set.new<str>()
+    for k in need_list.view_of() { let _ = allowed.insert(k.clone()) }
+    for k in may_list.view_of() { let _ = allowed.insert(k.clone()) }
+
+    let counts = Map.new<str, u64>()
+    for h in header { counts.insert(h.clone(), (counts.lookup(h) ?? 0u64) + 1u64) }
+
+    let problems: Vec<str> = []
+    let dupes: Vec<str> = []
+    for k in counts.keys_view() { if (counts.lookup(k) ?? 0u64) > 1u64 { dupes.push(k.clone()) } }
+    if !dupes.is_empty() {
+        dupes.sort()
+        problems.push("repeated column(s) ${std.text.join(dupes, ", ")}")
+    }
+    let missing: Vec<str> = []
+    for k in need_list.view_of() { if counts.lookup(k).is_none() { missing.push(k.clone()) } }
+    if !missing.is_empty() {
+        missing.sort()
+        problems.push("missing column(s) ${std.text.join(missing, ", ")}")
+    }
+    let unknown: Vec<str> = []
+    for k in counts.keys_view() { if !allowed.contains(k) { unknown.push(k.clone()) } }
+    if !unknown.is_empty() {
+        unknown.sort()
+        problems.push("unknown column(s) ${std.text.join(unknown, ", ")}")
+    }
+    if !problems.is_empty() {
+        let all_cols: Vec<str> = []
+        for k in need_list.view_of() { all_cols.push(k.clone()) }
+        for k in may_list.view_of() { all_cols.push(k.clone()) }
+        all_cols.sort()
+        fail ParseErr { msg: "${section} table: ${std.text.join(problems, "; ")} (columns: ${std.text.join(all_cols, ", ")})" }
+    }
+}
+
+/// Split lines matching Python `str.splitlines()` (incl. CR, CRLF, VT, FF, FS..RS, NEL, LS, PS).
+priv fn split_py_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start = 0u64
+    let pos = 0u64
+    while pos < n {
+        let dec = std.text.decode_char(text, pos)
+        let cp = dec.c
+        let brk = if cp == 13u32 {
+            if pos + 1u64 < n && text.byte(pos + 1u64) == 10u8 { 2u64 } else { 1u64 }
+        } else if cp == 10u32 || cp == 11u32 || cp == 12u32 || (cp >= 28u32 && cp <= 30u32) || cp == 0x85u32 || cp == 0x2028u32 || cp == 0x2029u32 {
+            dec.len
+        } else {
+            0u64
+        }
+        if brk > 0u64 {
+            out.push(text[start..pos].clone())
+            pos = pos + brk
+            start = pos
+        } else {
+            pos = pos + dec.len
+        }
+    }
+    if start < n { out.push(text[start..n].clone()) }
+    out
+}
+
+pub fn parse_markdown(rx: Patterns, text: str) -> RawData fails { ParseErr } {
+    let has_frs = false
+    let has_dps = false
+    let frs: Vec<RawFr> = []
+    let dps: Vec<RawDp> = []
+    let xs: Vec<RawX> = []
+    let removed: Vec<RawRemoved> = []
+    let shared: Vec<RawShared> = []
+    let current = ""
+    let has_header = false
+    let header: Vec<str> = []
+
+    for line in split_py_lines(text) {
+        let stripped = trim_str(line)
+        if section_for_heading(rx, stripped) is .Some(sec) {
+            current = sec.clone()
+            has_header = false
+            header = []
+            if sec == "FRs" {
+                has_frs = true
+                frs = []
+            } else if sec == "DPs" {
+                has_dps = true
+                dps = []
+            } else if sec == "X" {
+                xs = []
+            } else if sec == "Removed" {
+                removed = []
+            } else if sec == "Shared" {
+                shared = []
+            }
+            continue
+        }
+        if current.is_empty() || !stripped.starts_with("|") { continue }
+        let cells = split_row(stripped)
+        if is_separator_row(rx, cells.view_of()) { continue }
+        if !has_header {
+            let h: Vec<str> = []
+            for c in cells.view_of() { h.push(std.text.ascii_lower_str(c)) }
+            check_header(current, h.view_of())?
+            header = move h
+            has_header = true
+            continue
+        }
+        if cells.len() != header.len() {
+            fail ParseErr { msg: "${current} table: row has ${cells.len()} cells, header has ${header.len()}: ${stripped}" }
+        }
+        let row_map = Map.new<str, str>()
+        for i in 0u64..header.len() { row_map.insert(header[i].clone(), cells[i].clone()) }
+        if current == "FRs" {
+            frs.push(RawFr { id: row_map.lookup("id") ?? "", text: row_map.lookup("text") ?? "", dp: row_map.lookup("dp") ?? "" })
+        } else if current == "DPs" {
+            dps.push(RawDp { id: row_map.lookup("id") ?? "", text: row_map.lookup("text") ?? "", parts: row_map.lookup("parts") ?? "" })
+        } else if current == "X" {
+            xs.push(RawX { fr: row_map.lookup("fr") ?? "", dp: row_map.lookup("dp") ?? "", reason: row_map.lookup("reason") ?? "", evidence: row_map.lookup("evidence") ?? "" })
+        } else if current == "Removed" {
+            removed.push(RawRemoved { fr: row_map.lookup("fr") ?? "", dp: row_map.lookup("dp") ?? "", by: row_map.lookup("by") ?? "" })
+        } else if current == "Shared" {
+            shared.push(RawShared { dp1: row_map.lookup("dp1") ?? "", dp2: row_map.lookup("dp2") ?? "", reason: row_map.lookup("reason") ?? "" })
+        }
+    }
+
+    let missing: Vec<str> = []
+    if !has_frs { missing.push("FRs") }
+    if !has_dps { missing.push("DPs") }
+    if !missing.is_empty() {
+        fail ParseErr { msg: "no `## ${std.text.join(missing, "` or `## ")}` section found" }
+    }
+    RawData { frs: move frs, dps: move dps, xs: move xs, removed: move removed, shared: move shared }
+}
+
+priv fn split_evidence_tokens(rx: Patterns, s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let spans = regex.find_all(rx.ev_tok, s)
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        out.push(s[sp.lo..sp.hi].clone())
+    }
+    out
+}
+
+priv fn split_parts_sorted(s: str) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for part in s.split(";") {
+        let p = trim_str(part)
+        if !p.is_empty() && seen.insert(p.clone()) { out.push(move p) }
+    }
+    out.sort()
+    out
+}
+
+pub struct Validated {
+    pub model: Model,
+    pub errors: Vec<str>,
+}
+
+pub fn validate(rx: Patterns, data: RawData, target: bool) -> Validated {
+    let errors: Vec<str> = []
+    let frs: Vec<FrItem> = []
+    let dps: Vec<DpItem> = []
+    let xs: Vec<XItem> = []
+    if data.frs.is_empty() { errors.push("no FRs: a matrix needs at least one FR") }
+
+    let seen_fr = Set.new<str>()
+    for i in 0u64..data.frs.len() {
+        let row = data.frs[i]
+        let rid = trim_str(row.id)
+        if !rx.id.matches(rid) {
+            errors.push("FR row ${i + 1u64}: id ${py_repr(rid)} is empty or not a plain id")
+            continue
+        }
+        if !seen_fr.insert(rid.clone()) {
+            errors.push("FR ${rid}: listed twice")
+            continue
+        }
+        let text = trim_str(row.text)
+        if text.is_empty() { errors.push("FR ${rid}: text is empty") }
+        frs.push(FrItem { dp: trim_str(row.dp), id: rid, text })
+    }
+
+    let seen_dp = Set.new<str>()
+    for i in 0u64..data.dps.len() {
+        let row = data.dps[i]
+        let rid = trim_str(row.id)
+        if !rx.id.matches(rid) {
+            errors.push("DP row ${i + 1u64}: id ${py_repr(rid)} is empty or not a plain id")
+            continue
+        }
+        if !seen_dp.insert(rid.clone()) {
+            errors.push("DP ${rid}: listed twice")
+            continue
+        }
+        let text = trim_str(row.text)
+        if text.is_empty() { errors.push("DP ${rid}: text is empty") }
+        dps.push(DpItem { id: rid, parts: split_parts_sorted(row.parts), text })
+    }
+
+    let own = Map.new<str, str>()
+    for f in frs.view_of() {
+        if !f.dp.is_empty() && !seen_dp.contains(f.dp) {
+            errors.push("FR ${f.id}: dp ${f.dp} is not in the DP table")
+        }
+        own.insert(f.id.clone(), f.dp.clone())
+    }
+
+    let seen_cells = Set.new<str>()
+    for i in 0u64..data.xs.len() {
+        let row = data.xs[i]
+        let fr = trim_str(row.fr)
+        let dp = trim_str(row.dp)
+        let where = "X row ${i + 1u64} (${fr}, ${dp})"
+        if !seen_fr.contains(fr) || !seen_dp.contains(dp) {
+            let missing_id = if !seen_fr.contains(fr) { fr.clone() } else { dp.clone() }
+            let missing_tbl = if !seen_fr.contains(fr) { "FR" } else { "DP" }
+            errors.push("${where}: ${missing_id} is not in the ${missing_tbl} table")
+            continue
+        }
+        if (own.lookup(fr) ?? "") == dp {
+            errors.push("${where}: FR ${fr} is delivered by ${dp}; the diagonal is implied, do not list it")
+            continue
+        }
+        if !seen_cells.insert("${fr}\t${dp}") {
+            errors.push("${where}: listed twice")
+            continue
+        }
+        let reason = trim_str(row.reason)
+        if reason.is_empty() { errors.push("${where}: reason is missing") }
+        else if reason.contains("\n") { errors.push("${where}: reason is more than one line") }
+        let tokens = split_evidence_tokens(rx, trim_str(row.evidence))
+        if tokens.is_empty() { errors.push("${where}: evidence is missing; give ${EVIDENCE_HELP}") }
+        let all_path_line = !tokens.is_empty()
+        for t in tokens.view_of() {
+            let is_pl = rx.path_line.matches(t)
+            if !is_pl { all_path_line = false }
+            let is_des = match_prefixed_id(rx.design, t)
+            let is_base = is_pl || rx.cochange.matches(t) || rx.commit.matches(t) || match_prefixed_id(rx.finding, t)
+            if is_des && !target {
+                errors.push("${where}: evidence ${py_repr(t)} is a design id, which only a target matrix may cite: run with --target (or --as-found)")
+            } else if !is_base && !(target && is_des) {
+                let help = if target { TARGET_HELP } else { EVIDENCE_HELP }
+                errors.push("${where}: evidence ${py_repr(t)} is none of ${help}")
+            }
+        }
+        if target && all_path_line {
+            errors.push("${where}: a target X needs a reason, not only code: the target design has no code yet, so also cite the decision or requirement that creates the dependency (D<n>, OR-<n>, ...)")
+        }
+        xs.push(XItem { dp, evidence: move tokens, fr, reason })
+    }
+
+    let part_dps = Map.new<str, Vec<str>>()
+    for d in dps.view_of() {
+        for p in d.parts.view_of() { map_push_str(mut part_dps, p, d.id) }
+    }
+    let shared: Vec<SharedItem> = []
+    let seen_pairs = Set.new<str>()
+    for i in 0u64..data.shared.len() {
+        let row = data.shared[i]
+        let r1 = trim_str(row.dp1)
+        let r2 = trim_str(row.dp2)
+        let a = if natural_cmp(r1, r2) == std.Ordering.Greater { r2.clone() } else { r1.clone() }
+        let b = if natural_cmp(r1, r2) == std.Ordering.Greater { r1.clone() } else { r2.clone() }
+        let where = "Shared row ${i + 1u64} (${a}, ${b})"
+        let shares_any = false
+        for pk in part_dps.keys_view() {
+            let .Some(vs) = part_dps.get_view(pk) else { continue }
+            if vs.contains(a) && vs.contains(b) {
+                shares_any = true
+                break
+            }
+        }
+        let reason = trim_str(row.reason)
+        if !seen_dp.contains(a) || !seen_dp.contains(b) || a == b {
+            errors.push("${where}: two different DPs of the DP table are needed")
+        } else if !shares_any {
+            errors.push("${where}: these DPs share no part")
+        } else if reason.is_empty() {
+            errors.push("${where}: reason is missing")
+        } else if !seen_pairs.insert("${a}\t${b}") {
+            errors.push("${where}: listed twice")
+        } else {
+            shared.push(SharedItem { dp1: a, dp2: b, reason })
+        }
+    }
+
+    Validated { model: Model { frs: move frs, dps: move dps, xs: move xs, shared: move shared }, errors: move errors }
+}
+
+pub struct RemovedCheck {
+    pub changes: Changes,
+    pub errors: Vec<str>,
+}
+
+pub fn check_removed(rx: Patterns, as_found: Model, target_model: Model, removed_rows: [RawRemoved]) -> RemovedCheck {
+    let errors: Vec<str> = []
+    let before = Map.new<str, XItem>()
+    for c in as_found.xs.view_of() {
+        before.insert("${c.fr}\t${c.dp}", XItem { dp: c.dp.clone(), evidence: c.evidence.clone(), fr: c.fr.clone(), reason: c.reason.clone() })
+    }
+    let after = Map.new<str, XItem>()
+    for c in target_model.xs.view_of() {
+        after.insert("${c.fr}\t${c.dp}", XItem { dp: c.dp.clone(), evidence: c.evidence.clone(), fr: c.fr.clone(), reason: c.reason.clone() })
+    }
+    let by = Map.new<str, str>()
+    for i in 0u64..removed_rows.len() {
+        let row = removed_rows[i]
+        let fr = trim_str(row.fr)
+        let dp = trim_str(row.dp)
+        let who = trim_str(row.by)
+        let where = "Removed row ${i + 1u64} (${fr}, ${dp})"
+        let ck = "${fr}\t${dp}"
+        if before.get_view(ck).is_none() { errors.push("${where}: the as-found matrix has no such X") }
+        else if after.get_view(ck).is_some() { errors.push("${where}: the target still has this X") }
+        else if !rx.decision.matches(who) { errors.push("${where}: `by` must be a decision id of DESIGN.md (D<n>, ...), not ${py_repr(who)}") }
+        else { by.insert(move ck, move who) }
+    }
+    let rem_keys: Vec<str> = []
+    for k in before.keys_view() { if after.get_view(k).is_none() { rem_keys.push(k.clone()) } }
+    rem_keys.sort_by() { ka, kb =>
+        let .Some(xa) = before.get_view(ka) else { return std.Ordering.Equal }
+        let .Some(xb) = before.get_view(kb) else { return std.Ordering.Equal }
+        let c1 = natural_cmp(xa.fr, xb.fr)
+        if c1 != std.Ordering.Equal { c1 } else { natural_cmp(xa.dp, xb.dp) }
+    }
+    let removed: Vec<RemovedItem> = []
+    for k in rem_keys.view_of() {
+        let .Some(x) = before.get_view(k) else { continue }
+        let who = match by.lookup(k) {
+            .Some(w) => w.clone()
+            .None => {
+                errors.push("X (${x.fr}, ${x.dp}) is in the as-found matrix and gone from the target: list it under `## Removed` with the decision that removes it")
+                ""
+            }
+        }
+        removed.push(RemovedItem { by: who, dp: x.dp.clone(), fr: x.fr.clone(), reason: x.reason.clone() })
+    }
+    let add_keys: Vec<str> = []
+    for k in after.keys_view() { if before.get_view(k).is_none() { add_keys.push(k.clone()) } }
+    add_keys.sort_by() { ka, kb =>
+        let .Some(xa) = after.get_view(ka) else { return std.Ordering.Equal }
+        let .Some(xb) = after.get_view(kb) else { return std.Ordering.Equal }
+        let c1 = natural_cmp(xa.fr, xb.fr)
+        if c1 != std.Ordering.Equal { c1 } else { natural_cmp(xa.dp, xb.dp) }
+    }
+    let added: Vec<AddedItem> = []
+    for k in add_keys.view_of() {
+        let .Some(x) = after.get_view(k) else { continue }
+        added.push(AddedItem { dp: x.dp.clone(), evidence: x.evidence.clone(), fr: x.fr.clone(), reason: x.reason.clone() })
+    }
+    RemovedCheck { changes: Changes { added: move added, removed: move removed }, errors: move errors }
+}

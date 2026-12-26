@@ -174,6 +174,11 @@ class ReviewBrief(unittest.TestCase):
         self.assertIn('git -C "{{repo}}" diff g1 h1', fixes)
         self.assertIn("This change was reviewed before.", fixes)
         self.assertIn("1-x-1: a.py:1 It is slow.", fixes)
+        for text in (first, fixes):
+            brief = text.split("=== The design principles ===")[0]
+            self.assertIn("command -v when permitted", brief)
+            self.assertIn('git -C "{{repo}}" show h1:<folder>/', brief)
+            self.assertIn("whole home", brief)
 
 
 class Rules(unittest.TestCase):

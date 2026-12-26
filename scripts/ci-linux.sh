@@ -431,8 +431,7 @@ node_tests() {
     tests/steward-checks/burn-check.test.ts \
     tests/steward-checks/burn-check-process.test.ts \
     tests/change-closeout/intent.test.ts \
-    tests/pi-trim/runtime.test.mjs \
-    dot_pi/private_agent/extensions/browse-only/index.test.ts >"$iso_log" 2>&1 &
+    tests/pi-trim/runtime.test.mjs >"$iso_log" 2>&1 &
   iso_pid=$!
   node_rc=0
   node --experimental-strip-types --disable-warning=ExperimentalWarning --test-isolation=none --import ./scripts/node-test-leak-guard.mjs --test \
@@ -450,8 +449,8 @@ node_tests() {
     dot_pi/private_agent/extensions/passage-review/index.test.ts \
     dot_pi/private_agent/extensions/refuse-pattern-kill/index.test.ts \
     dot_pi/private_agent/extensions/role-reminder/index.test.ts \
-    dot_pi/private_agent/extensions/web-search/codex.test.ts \
-    dot_pi/private_agent/extensions/web-search/config.test.ts \
+    tests/web-search/codex.test.mjs \
+    tests/web-search/config.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/guard.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/hub-key.test.mjs \
     dot_pi/private_agent/extensions/claude-compat-guard/shared-auth.test.mjs \
@@ -612,7 +611,7 @@ python3 scripts/ci-par.py \
   tests/deriving-readable-docs \
   tests/axon-playbook \
   tests/log-probe \
-  tests/browse-only \
+  tests/browse-only-retired \
   tests/plane-shared \
   tests/plane-sync \
   tests/shartifact-vouch \
@@ -648,6 +647,7 @@ python3 scripts/ci-par.py \
   tests/schedules-check \
   tests/config-show \
   tests/ssh-probe \
+  tests/beeper \
   tests/op-install \
   tests/seed-op-connect-token \
   tests/seat-context \

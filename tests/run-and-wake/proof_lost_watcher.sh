@@ -17,6 +17,7 @@ cat >> "$dir/delivered"
 EOT
 chmod +x "$dir/bin/t3"
 env_run() { env -u HERDR_PANE_ID -u PI_SESSION_FILE XDG_STATE_HOME="$dir/state" T3CODE_THREAD_ID=proof-thread T3CODE_CLI_PATH="$dir/bin/t3" RUN_AND_WAKE_COALESCE=0 "$@"; }
+# real-clock: Keep the job alive until the proof kills it and its watcher together.
 env_run python3 "$script" -- sleep 300 >/dev/null
 log=$dir/state/run-and-wake/log.jsonl
 job=$(python3 -c "import json,sys; print(next(json.loads(l)['job'] for l in open('$log')))")
@@ -25,9 +26,21 @@ pids="$(ps -o ppid= -p "$jobpid" | tr -d ' ') $jobpid"   # the watcher is the jo
 echo "job $job started; killing its watcher and the job together (pids: $pids)"
 # shellcheck disable=SC2086
 kill -KILL $pids
-sleep 1
+python3 - $pids <<'PYTHON'
+import subprocess, sys, time
+deadline = time.monotonic() + 30
+for pid in sys.argv[1:]:
+    # safety-deadline: The sweep must see both processes dead.
+    while time.monotonic() < deadline:
+        state = subprocess.run(["ps", "-o", "stat=", "-p", pid], capture_output=True, text=True)
+        if state.returncode == 1 or state.stdout.strip().startswith("Z"):
+            break
+        # real-clock: Poll the kernel for the two exits before the recovery sweep.
+        time.sleep(0.02)
+    else:
+        raise AssertionError(f"process {pid} survived KILL")
+PYTHON
 env_run python3 "$script" -- true >/dev/null   # any later call: the next agent that starts a job
-sleep 1
 python3 - "$log" "$job" "$dir/delivered" "$expect" <<'PY'
 import json, sys
 log, job, delivered, expect = sys.argv[1:5]

@@ -24,7 +24,6 @@
 .local/share/agent-harness/hooks/__pycache__/**
 .pi/agent/extensions/axon-playbook/*.test.*
 .pi/agent/extensions/agent-check/*.test.*
-.pi/agent/extensions/browse-only/*.test.*
 .pi/agent/extensions/shartifact-vouch/*.test.*
 .pi/agent/extensions/t3-text-gate/*.test.*
 .pi/agent/extensions/role-reminder/*.test.*
@@ -195,6 +194,8 @@ bin/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
+.local/share/agent-harness/external-skills/dotfiles
+.local/share/agent-harness/external-skills/dotfiles/**
 # creating-formal-verification: personal only (docs/profiles.md). It tells agents to install and run statechart (a third-party tool that
 # fetches Java and a TLA+ jar), which is asked about before it goes on the employer's machine; Termux has no Java. The statechart external
 # itself (.chezmoiexternal.toml) is gated the same way, so there is nothing to ignore for it here.
@@ -204,6 +205,7 @@ bin/**
 
 {{- if ne .profile "personal" }}
 # Minimal T3-native coordination stack (per-seat playbooks, System One agent-check CLI, standalone vouch CLI, native T3 workflows, and schedule approvals): personal only (docs/profiles.md; WORK-1 keeps all new coordination tooling off axon-work-computer).
+.local/share/agent-harness/canonical/instructions/profile-personal.md
 .local/share/agent-harness/seats
 .local/share/agent-harness/seats/**
 .local/share/agent-harness/agents.json
@@ -470,6 +472,11 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 97_main_audit_systemd.sh
 {{- end }}
 {{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
+.local/bin/beeper-desktop
+.local/bin/beeper-install
+.local/bin/beeper-read
+.config/systemd/user/beeper.service
+92_beeper_linux.sh
 # t3-nightly (the nightly update of T3 and the agent programs, docs/t3-nightly.md): the script, its settings, its timer units and the loader. It runs on the personal desktop and reaches the pods from there.
 .config/agent-harness/t3-nightly.json
 .config/systemd/user/t3-nightly.service
@@ -552,7 +559,7 @@ Library/**
 .gemini
 .gemini/**
 .local/share/agent-harness/hooks/antigravity_guard.py
-.local/share/agent-harness/hooks/browse_only_antigravity.py
+.local/share/agent-harness/hooks/antigravity_payload.py
 .local/share/agent-harness/hooks/antigravity_agent_check.py
 .local/share/agent-harness/canonical/mcp/antigravity-exclude.txt
 .local/user_scripts/antigravity_bridge.py
@@ -572,6 +579,11 @@ Library/**
 # Blood toolchain setup and compiled-binary PATH entry: personal non-container machines only; never installed on the work computer without explicit approval.
 .config/mise/conf.d/blood-bin.toml
 68_blood.sh
+.local/bin/blood-exec
+.local/bin/decision-measures
+.local/bin/design-matrix
+.local/share/blood
+.local/share/blood/**
 {{- end }}
 
 {{- if or (ne .profile "personal") (ne .chezmoi.os "darwin") (ne .chezmoi.hostname "cartwmic-server") }}
@@ -787,9 +799,9 @@ Library/Preferences/pnpm/**
 {{- if (includeTemplate "container" . | fromJson).enabled }}
 # Container mode. Everything above that is not left out stays. This leaves out what needs a desktop, systemd or launchd, and the files of tools the container does not install
 # (the lean set is dot_config/mise/conf.d/container.toml.tmpl). A new path is in the pod unless it is listed here; tests/container-mode names the exact set that stays.
-# Run scripts: only the eight below run (the tools, the harness config, agent-kit, the gh wrapper, the two git settings a pod needs to push and commit, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
+# Run scripts: only the nine below run (the tools, the harness config, agent-kit, the gh wrapper, Blood prebuilt/local installs, the two git settings a pod needs to push and commit, and the removal of the retired research install a pod from before its retirement still holds). A script nobody listed is left out, so a new one never reaches the pod unseen, and plain `chezmoi verify` has no always-pending run_after
 # script to fail on (c6). The list is computed, not written: every run_ script in the source root, minus these.
-{{- $keep := list "05_container_tools.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" }}
+{{- $keep := list "05_container_tools.sh" "20_apply_harness_config.sh" "47_install-gh-wrapper.sh" "64_retire_rust_lean_change_skill.sh" "65_agent_kit_install.sh" "68_blood.sh" "76_git_credential_linux.sh" "69_retire_research_mise_install.sh" "77_git_identity_linux.sh" }}
 {{- /* Two more run only on the agent host itself (its T3 container, not a steward's pod). The second installs Codex.
      Nothing of Codex is there while the agent host does not follow this computer (agentHostSync.follow, docs/agent-host-sync.md). */}}
 {{- $agentHost := eq (includeTemplate "on_agent_host" .) "true" }}

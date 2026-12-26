@@ -159,6 +159,45 @@ class PhoneNoticeTests(unittest.TestCase):
         self.assertEqual(req["headers"]["click"], self.f.main_url)
         self.assertEqual(req["headers"]["priority"], "default")
 
+    def test_structured_intent_and_unprefixed_colon_card_read_cleanly(self):
+        structured = {
+            "key": "r3:decision", "kind": "card", "mover": "card", "runId": "r3", "name": "decision",
+            "card_key": f"land-intent-{'b' * 64}",
+            "question": "1. Replace raw JSON titles. Keeps full terms readable.\nRepository: example/repo. Recommendation: Yes.",
+            "intent": {"repo": "example/repo", "lines": ["1. Replace raw JSON titles. Keeps full terms readable."]},
+            "recommendation": "Yes.", "askedAt": iso_at(self.t0), "urgent": False,
+        }
+        colon_card = {
+            "key": "r4:decision", "kind": "card", "mover": "card", "runId": "r4", "name": "decision",
+            "card_key": "battery-1",
+            "question": "Urgent: replace the battery? Recommendation: Yes.",
+            "recommendation": "Yes.", "askedAt": iso_at(self.t0 + 60_000), "urgent": False,
+        }
+        self.f.set_items([structured])
+        r = self.f.run("check", "--json", now_ms=self.t0 + 12 * 60_000)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.f.ntfy.requests[0]["body"], "Replace raw JSON titles.")
+        t_later = self.t0 + 6 * 3600_000
+        colon_card["askedAt"] = iso_at(t_later - 12 * 60_000)
+        self.f.set_items([colon_card])
+        r2 = self.f.run("check", "--json", now_ms=t_later)
+        self.assertEqual(r2.returncode, 0)
+        self.assertEqual(self.f.ntfy.requests[1]["body"], "Urgent: replace the battery?")
+        r3 = self.f.run("check", "--json", "--urgent", "--key", "r5:decision",
+                        "--question", "Homelab: delete the old backups? Recommendation: Yes.", now_ms=t_later + 60_000)
+        self.assertEqual(r3.returncode, 0)
+        self.assertEqual(self.f.ntfy.requests[2]["body"], "Homelab: delete the old backups?")
+        r4 = self.f.run("check", "--json", "--urgent", "--key", "r6:decision",
+                        "--card-key", "rollback-20261225-1",
+                        "--question", "dotfiles: roll back now? Recommendation: Yes.", now_ms=t_later + 120_000)
+        self.assertEqual(r4.returncode, 0)
+        self.assertEqual(self.f.ntfy.requests[3]["body"], "dotfiles: roll back now?")
+        r5 = self.f.run("check", "--json", "--urgent", "--key", "r7:approve-plan",
+                        "--kind", "gate",
+                        "--question", "dotfiles: deploy the fix?", now_ms=t_later + 180_000)
+        self.assertEqual(r5.returncode, 0)
+        self.assertEqual(self.f.ntfy.requests[4]["body"], "dotfiles: deploy the fix?")
+
     # Example 3: An old question already notified is never repeated.
     def test_already_notified_old_question_is_never_repeated(self):
         old_card = make_card("r-old", "photos", "Sort old photos? Can wait.", self.t0)
@@ -322,8 +361,16 @@ same(fs.existsSync(callsFile), false, 'non-urgent cards, agent gates, merge noti
 
 seenSteps = new Set();
 await runEffectSync(askOwner('decision', { title: 'k: Urgent?\n--- private reasons (not for notices) ---\nHidden', kind: 'decision', data: { urgent: true }, notify: false }, owner));
+seenSteps = new Set();
+await runEffectSync(askOwner('decision', { title: 'dotfiles: roll back now? Recommendation: Yes.', kind: 'decision', data: { urgent: true, key: 'rollback-20261225-1' }, notify: false }, owner));
+seenSteps = new Set();
+await runEffectSync(askOwner('approve-plan', { title: 'dotfiles: deploy now?', data: { urgent: true }, notify: false }, owner));
 const calls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-same(calls, [['check', '--json', '--urgent', '--key', 'r-test:decision', '--question', 'k: Urgent?']], 'urgent decision calls phone-notice directly');
+same(calls, [
+  ['check', '--json', '--urgent', '--key', 'r-test:decision', '--question', 'k: Urgent?'],
+  ['check', '--json', '--urgent', '--key', 'r-test:decision', '--question', 'dotfiles: roll back now? Recommendation: Yes.', '--card-key', 'rollback-20261225-1'],
+  ['check', '--json', '--urgent', '--key', 'r-test:approve-plan', '--question', 'dotfiles: deploy now?', '--kind', 'gate'],
+], 'urgent decision passes card key and urgent owner gate passes gate kind');
 console.log(JSON.stringify({ ok: true }));
 });
 """

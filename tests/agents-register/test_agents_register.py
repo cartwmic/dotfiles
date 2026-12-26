@@ -700,6 +700,20 @@ class TestRetiredHook(Case):
         self.bad_input(retired_hook=self.tmp / "nope.py")
 
 
+class TestApprovalHeadingComments(unittest.TestCase):
+    def test_parse_approvals_reads_commented_headings_and_stops_at_indent2(self):
+        raw = "\n".join([
+            "version: 1",
+            "schedules: # section comment",
+            "  first:",
+            "  second: # trailing comment",
+            "    schedule: \"daily 07:00\"",
+            "  third:#no-space",
+            "    schedule: \"daily 08:00\"",
+        ]) + "\n"
+        self.assertEqual(checker.parse_approvals(raw), {"first": None, "second": "daily 07:00"})
+
+
 @unittest.skipUnless(LIVE, "set AGENTS_REGISTER_LIVE=1 to check the real homelab and coordinator repos")
 class TestLiveRealTrees(Case):
     """The measure, in full: against git archives of origin/main of the real repos (never a working tree)."""

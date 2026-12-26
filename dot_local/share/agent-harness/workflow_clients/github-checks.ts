@@ -4,7 +4,6 @@ import { execFile } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import * as timers from "node:timers/promises";
 
 export type CheckRunner = (bin: string, args: string[], opts: { timeout: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>;
 export type BudgetVerdict = { state: "ok" | "pending" | "refuse"; kind: string; runId: string | null; detail: string };
@@ -15,7 +14,6 @@ export type FullRunEvidence = {
   jobsTotalCount?: number;
   jobsPages?: Array<Record<string, unknown>>;
 };
-const TARGET_BRANCH = "main";
 const DOTFILES = "cartwmic/dotfiles";
 // Historical heads can still be read by pr-body-check. Only the old workflow
 // published advisory jobs. Current PRs require the aggregate and PR checks together.
@@ -66,16 +64,6 @@ function parseRunJobUrl(url: unknown, repo = DOTFILES): { runId: number; jobId: 
   return { runId, jobId };
 }
 
-function repoOf(prUrl: string): string {
-  const pr = parsePr(prUrl);
-  return pr ? `${pr.owner}/${pr.repo}`.toLowerCase() : "";
-}
-
-function envMs(name: string, fallback: number): number {
-  const n = Number(process.env[name]);
-  return process.env[name] !== undefined && Number.isFinite(n) && n >= 0 ? n : fallback;
-}
-
 function isPending(c: Record<string, unknown>): boolean {
   if ("state" in c && c.state !== undefined) return ["PENDING", "EXPECTED"].includes(upper(c.state));
   return upper(c.status) !== "COMPLETED";
@@ -89,19 +77,6 @@ async function ghJson(run: CheckRunner, args: string[]): Promise<{ ok: true; dat
   } catch (err) {
     return { ok: false, err: String(err).slice(0, 200) };
   }
-}
-
-/** Parses owner, repo, and number from a GitHub pull request URL. */
-export function parsePr(url: string): { owner: string; repo: string; number: string } | null {
-  const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)/.exec(url);
-  return m ? { owner: m[1], repo: m[2], number: m[3] } : null;
-}
-
-/** Checks that a PR targets main; returns an execution-failure or wrong-target problem otherwise. */
-export function targetProblem(branch: unknown): { kind: "execution-failure" | "wrong-target"; detail: string } | null {
-  if (typeof branch !== "string" || !branch.trim()) return { kind: "execution-failure", detail: "PR target unreadable" };
-  if (branch !== TARGET_BRANCH) return { kind: "wrong-target", detail: `The gate handles main only. This PR targets ${branch}.` };
-  return null;
 }
 
 /** A check that the gate itself posted: its own status must never count for or against it. */
@@ -350,13 +325,6 @@ function ciForRows(rollup: unknown[], runs: Row[]): BudgetVerdict {
   return requiredBudget([...mapped, ...summary]);
 }
 
-/** AGENT-323: reads the head's check list (every page) and returns its same-run pair. "unreadable" when gh fails or answers no JSON. A head that is not hex never reaches gh, and nothing falls back to the summary or another head. */
-async function headCi(run: CheckRunner, head: string, rollup: unknown): Promise<BudgetVerdict | "unreadable"> {
-  if (!HEX_HEAD.test(head)) return ambiguousCi();
-  const got = await ghJson(run, ["api", "--paginate", "--slurp", `repos/${DOTFILES}/commits/${head}/check-runs?filter=all&per_page=100`]);
-  return got.ok ? budgetFromChecks(rollup, got.data, head) : "unreadable";
-}
-
 /** True when any non-advisory check other than the gate's own is still running; on dotfiles, also while its same-run pair is pending. */
 export function checksPending(rollup: unknown, repo?: string, ci?: BudgetVerdict): boolean {
   if (!Array.isArray(rollup)) return false;
@@ -382,46 +350,6 @@ export function checksAreClean(rollup: unknown, repo?: string, ci?: BudgetVerdic
   if (others.length === 0) return { ok: false, detail: "no-checks" };
   const bad = others.filter(checkFailed);
   return bad.length > 0 ? { ok: false, detail: `${bad.length} failing/pending check(s)` } : { ok: true, detail: `${others.length} check(s) passed` };
-}
-
-/** Waits for every check except the gate's own to finish. Returns only `{ state, detail }` and keeps no head or verdict cache across calls. */
-export function waitForChecks(run: CheckRunner, prUrl: string): Promise<{ state: "ready" | "closed" | "timeout" | "error" | "no-checks" | "wrong-target"; detail: string }> {
-  return (async () => {
-    const poll = envMs("MERGE_GATE_POLL_MS", 30_000);
-    const settle = envMs("MERGE_GATE_SETTLE_MS", 60_000);
-    const max = envMs("MERGE_GATE_WAIT_MS", 30 * 60_000);
-    const t0 = Date.now();
-    const repo = repoOf(prUrl);
-    const fields = isDotfiles(repo) ? "state,statusCheckRollup,baseRefName,headRefOid" : "state,statusCheckRollup,baseRefName";
-    let lastPending = "";
-    let failures = 0;
-    for (;;) {
-      const got = await ghJson(run, ["pr", "view", prUrl, "--json", fields]);
-      const parsed = got.ok ? (got.data as Record<string, unknown> | null) : null;
-      const badRollup = !parsed || (parsed.state === "OPEN" && !Array.isArray(parsed.statusCheckRollup));
-      // On dotfiles the same-run pair is read from the head's own check list (AGENT-323). Unreadable resets only when both reads succeed.
-      const ci = !badRollup && parsed!.state === "OPEN" && isDotfiles(repo)
-        ? await headCi(run, String(parsed!.headRefOid ?? ""), parsed!.statusCheckRollup)
-        : null;
-      if (badRollup || ci === "unreadable") {
-        if (++failures >= 3) return { state: "error", detail: !parsed ? "gh pr view failed 3 times" : "check list unreadable 3 times" };
-      } else {
-        failures = 0;
-        if (parsed!.state !== "OPEN") return { state: "closed", detail: `state=${parsed!.state}` };
-        const target = targetProblem(parsed!.baseRefName);
-        if (target) return { state: target.kind === "wrong-target" ? "wrong-target" : "error", detail: target.detail };
-        const rollup = parsed!.statusCheckRollup as unknown[];
-        // Keep reserved checks in `others` here so a pair-only PR advances to readPrChecks (`pr-not-ready`: `no-checks`) rather than blocking early as `no-checks`.
-        const others = trackedChecks(rollup, repo);
-        const settling = others.length === 0 && Date.now() - t0 < settle;
-        if (others.length === 0 && !settling) return { state: "no-checks", detail: "no-checks" };
-        if (!checksPending(rollup, repo, ci ?? undefined) && !settling) return { state: "ready", detail: `${others.length} check(s)` };
-        lastPending = ci && ci.state === "pending" ? ci.detail : "";
-      }
-      if (Date.now() - t0 >= max) return { state: "timeout", detail: lastPending || "checks did not finish" };
-      await timers.setTimeout(poll);
-    }
-  })();
 }
 
 /** Log only overrides actually accepted at an I/O boundary. One record per run. */
@@ -483,29 +411,6 @@ export function readHeadChecks(run: CheckRunner, repo: string, head: string, rol
     if (ordinaryChecks(selected.checks, repo, includeGate).some(checkFailed)) return fail("head-check-failed-or-pending");
     recordRetryOverrides(repo, head, selected.overrides);
     return result;
-  })();
-}
-
-/** Performs a fresh, standalone GitHub PR and exact-head check verification independent of polling. */
-export function readPrChecks(run: CheckRunner, prUrl: string): Promise<{ ok: boolean; detail: string; head: string; body: string }> {
-  return (async () => {
-    const fail = (detail: string) => ({ ok: false, detail, head: "", body: "" });
-    const got = await ghJson(run, ["pr", "view", prUrl, "--json", "mergeable,state,statusCheckRollup,headRefOid,baseRefName,body"]);
-    if (!got.ok) return fail(got.err);
-    try {
-      const parsed = got.data as Record<string, unknown>;
-      const head = String(parsed.headRefOid ?? "");
-      const body = String(parsed.body ?? "");
-      if (parsed.state !== "OPEN") return fail(`state=${parsed.state}`);
-      const target = targetProblem(parsed.baseRefName);
-      if (target) return fail(target.detail);
-      if (parsed.mergeable !== "MERGEABLE") return fail(`mergeable=${parsed.mergeable}`);
-      const repo = repoOf(prUrl);
-      const chk = await readHeadChecks(run, repo, head, parsed.statusCheckRollup);
-      return chk.ok ? { ok: true, detail: `mergeable; ${chk.detail}`, head, body } : fail(chk.detail);
-    } catch (err) {
-      return fail(String(err).slice(0, 200));
-    }
   })();
 }
 

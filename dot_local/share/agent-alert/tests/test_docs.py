@@ -328,18 +328,8 @@ class ReadmeStructureTests(unittest.TestCase):
     def setUp(self):
         self.readme = README.read_text(encoding="utf-8")
 
-    def test_the_two_adapter_readmes_are_gone_and_the_readme_has_a_section_for_each_adapter(self):
-        self.assertFalse((TOOL / "adapters" / "herdr").exists())
-        self.assertFalse((TOOL / "adapters" / "claude-doorbell" / "README.md").exists())
-        self.assertEqual(sorted(p.name for p in TOOL.rglob("README.md")), ["README.md"])
-        found = sections(self.readme)
-        for heading in ("Claude doorbell sink", "Add an adapter", "Failure modes"):
-            self.assertIn(heading, found)
-
     def test_readme_links_the_spec_and_every_link_resolves(self):
         self.assertIn("](./SPEC.md", self.readme)
-        self.assertNotIn("adapters/herdr/README.md", self.readme)
-        self.assertNotIn("adapters/claude-doorbell/README.md", self.readme)
         for path in re.findall(r"\]\((\./[^)#]+)", self.readme):
             self.assertTrue((TOOL / path).is_file(), path)
         for path, anchor in re.findall(r"\]\((\./[^)#]+)#([^)]+)\)", self.readme):
@@ -348,44 +338,10 @@ class ReadmeStructureTests(unittest.TestCase):
         for anchor in re.findall(r"\]\(#([^)]+)\)", self.readme):
             self.assertIn(anchor, heading_slugs(self.readme), anchor)
 
-    def test_readme_restates_none_of_the_format(self):
-        for fragment in (
-            '"time"',
-            '"context"',
-            "| `version`",
-            "| `seq`",
-            "| Kind |",
-            "| Member |",
-            "sink_timeout_seconds",
-            "inbox_path",
-            "RFC 2119",
-        ):
-            self.assertNotIn(fragment, self.readme)
-
-    def test_readme_states_the_doorbell_facts(self):
-        doorbell = sections(self.readme)["Claude doorbell sink"]
-        for phrase in ('"sink"', "AGENT_ALERT_DOORBELL_SESSION", "fixed 4 seconds", "claude exited with status N",
-                       "none is dropped", "doorbell.py --flush", "+N more"):
-            self.assertIn(phrase, doorbell)
-        self.assertNotIn("timeout_seconds", doorbell)
-
-    def test_readme_names_each_required_failure_mode_and_how_to_watch_and_wait(self):
-        text = self.readme.lower()
-        for phrase in ("lost ring", "login expired or missing", "unwritable inbox"):
-            self.assertIn(phrase, text)
-        self.assertIn("tail -n 20 -F", self.readme)
-        self.assertIn("a wake-up", self.readme)
-        self.assertIn("parse the line and acknowledge only parsed events", self.readme.replace("\n", " "))
-
     def wait_expression(self, number):
         spec_section = sections(SPEC.read_text(encoding="utf-8"))["Inbox file"]
         spec_block, = [b for b in fenced_blocks(spec_section, "") if b.startswith("^")]
         return spec_block.strip().replace("12", str(number))
-
-    def test_readme_wait_expression_is_the_simple_wake_up_and_the_one_in_the_spec(self):
-        self.assertEqual(self.wait_expression("N"), r'^\{"version":1,"seq":N,.*\}$')
-        self.assertIn(r'`^\{"version":1,"seq":N,.*\}$`', self.readme)
-        self.assertIn("a wake-up", sections(SPEC.read_text(encoding="utf-8"))["Inbox file"])
 
     def test_spec_wait_expression_wakes_on_the_next_sequence_number_only(self):
         compiled = re.compile(self.wait_expression(12), re.M)

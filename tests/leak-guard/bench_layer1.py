@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Step 0 timing gate for the leak guard's layer 1 (AGENT-219). Times layer1() alone on the added lines of
-tests/golden-effects/work-mac.jsonl and docs/profiles.md against made-up terms. Prints counts and seconds only, never a term.
+tests/golden-effects/work-mode.jsonl and docs/profiles.md against made-up terms. Prints counts and seconds only, never a term.
 
     bench_layer1.py make-terms OUT --seed N --dots K --shape A|B   write 2,119 made-up terms to OUT (keep OUT out of git)
     bench_layer1.py time TERMS                                      layer1() on the two files: hit count and seconds
@@ -25,7 +25,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 GUARD = os.path.join(REPO, "dot_local", "bin", "executable_leak-guard")
-FILES = ["tests/golden-effects/work-mac.jsonl", "docs/profiles.md"]
+FILES = ["tests/golden-effects/work-mode.jsonl", "docs/profiles.md"]
 TOTAL = 2119
 SHARES = (0, 5, 15, 30)
 

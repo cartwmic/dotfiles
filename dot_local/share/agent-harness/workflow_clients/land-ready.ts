@@ -2,7 +2,7 @@
 // Nothing here merges, and no question for the owner opens unless the caller gives a way to open one.
 import * as path from "node:path";
 import * as timers from "node:timers/promises";
-import { answered, reservedQuestion } from "../change/intent.ts";
+import { answered, legacyReservedDecision, reservedQuestion } from "../change/intent.ts";
 import type { overrideTarget } from "../change/override.ts";
 import { fitsKey, fitsQuestion, markKey, markQuestion, openReasons, refusedBefore, shownDoubts } from "../change/review.ts";
 import { loadSeatModels } from "../seats/load-seat-models.ts";
@@ -31,10 +31,13 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     return id;
   };
   // With `read`, the card may be worded another way, as long as the owner read each of these texts on it.
-  const approved = async (id: string, request: Question, read?: string[]) => {
+  const approved = async (id: string, request: Question, read?: string[], altDecision?: string) => {
     const card = await evidence("card", id).catch(() => { throw Error("Await owner decision " + id + ", then retry land"); });
     answered(card, id, request.key, "approve");
-    if (read ? !read.every(text => card.decision.includes(text)) : card.decision !== request.decision) throw Error("Owner decision " + id + " does not match this request");
+    const matches = read
+      ? read.every(text => card.decision.includes(text))
+      : card.decision === request.decision || (altDecision !== undefined && card.decision === altDecision);
+    if (!matches) throw Error("Owner decision " + id + " does not match this request");
   };
   // An override wins over a missing answer and over an earlier "no". Only a "no" after it, or without a time, stops the merge.
   const laterNo = async (key: string, override: NonNullable<Override>) => {
@@ -76,7 +79,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     // A card without an answer does not stop the try, so that it opens every card. A "no" does.
     const waiting: string[] = [];
     const request = reservedQuestion(loaded.intent, pr, head);
-    if (request) await asked(pr, request).then(id => approved(id, request)).catch(error => {
+    if (request) await asked(pr, request).then(id => approved(id, request, undefined, legacyReservedDecision(loaded.intent, pr, head))).catch(error => {
       if (!unanswered(error.message)) throw error;
       waiting.push("#" + pr + ": " + error.message + ".");
     });

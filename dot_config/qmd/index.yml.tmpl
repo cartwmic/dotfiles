@@ -47,6 +47,14 @@ collections:
       /: Docs of the {{ $name }} repository
 {{- end }}
 {{- end }}
+{{- if eq .profile "personal" }}
+  requests:
+    path: {{ .chezmoi.homeDir }}/.local/share/qmd-corpus/requests
+    pattern: "*.md"
+    context:
+      /: Main requests with replies and linked board states when known
+    includeByDefault: false
+{{- end }}
   sessions:
     path: {{ .chezmoi.homeDir }}/.local/share/qmd-corpus/sessions
     pattern: "**/*.md"

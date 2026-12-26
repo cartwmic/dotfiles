@@ -6,10 +6,6 @@
 /** The shape of runCommand's result that this reader uses. */
 type RunCommand = (bin: string, args: string[], opts: { timeout: number }) => Promise<{ code: number | null; stdout: string; stderr: string }>;
 
-/** What the owner's waiver looks like in a refusal: the command, and the rule that the same intent file stays. */
-export function waiveHint(): string {
-  return 'If the owner waived the findings, run vouch waive FILE --by owner --decision <ask-id> --reason "..." (the option the owner picked, or his own words, must name the file\'s SHA-256 and start with Waive or Yes) and keep the same ownerIntentFile; do not switch to inline ownerIntent.';
-}
 
 export interface VouchVerify {
   /** The exit code of `vouch verify --json`, or null when it did not run to an exit. */

@@ -23,7 +23,6 @@ tests/agents-register 18.6
 tests/antigravity 47.8
 tests/auditing-obligations 22.4
 tests/axon-playbook 20.5
-tests/browse-only 30.7
 tests/chromium-wrapper 17.4
 tests/ci-coverage 14.0
 tests/ci-main-status 51.9

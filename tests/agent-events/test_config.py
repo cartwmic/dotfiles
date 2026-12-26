@@ -441,7 +441,7 @@ class GateTest(unittest.TestCase):
             self.assertEqual(p["EnvironmentVariables"]["AGENT_EVENTS_MACHINE"], "personal")
             if Path("/usr/bin/plutil").exists():
                 subprocess.run(["/usr/bin/plutil", "-lint", str(c.home / DEST_PLIST)], check=True, capture_output=True)
-            self.assertEqual(c.run("diff", "--exclude=scripts", str(agents)).stdout, "")
+            self.assertEqual(c.run("diff", "-r", "--exclude=scripts", str(agents)).stdout, "")
             c.set(data="agentEvents: {enabled: false}")
             c.run("apply", "--exclude=scripts", str(agents))
             self.assertTrue((c.home / DEST_PLIST).exists(), "disabled: chezmoi does not delete it; the load script does, after the unload")

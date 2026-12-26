@@ -275,7 +275,8 @@ const qs = sim.questions('decision');
 if (qs.length !== 1) fail(`expected exactly one card, got ${qs.length}`);
 const q = qs[0];
 same([q.kind, q.name], ['decision', 'decision'], 'the card kind and ask name');
-for (const want of ['k1', 'Merge PR 12?', 'Recommendation: merge']) if (!q.request.title.includes(want)) fail(`title lacks ${want}: ${q.request.title}`);
+for (const want of ['Merge PR 12?', 'Recommendation: merge']) if (!q.request.title.includes(want)) fail(`title lacks ${want}: ${q.request.title}`);
+if (q.request.title.startsWith('k1:')) fail(`title should not start with machine key: ${q.request.title}`);
 same(q.request.data.choices.map((c) => c.value), ['pick', 'merge', 'dismissed', 'other'], 'choices on the card = the caller\'s plus dismissed and other');
 same(q.request.data.choices.map((c) => c.requireReason === true), [false, true, false, true], 'which choices need a reason');
 same(q.request.choices, q.request.data.choices, 'the card choices are the data choices');
@@ -850,6 +851,86 @@ for (const v of [undefined, 'on', 'OFF', 1]) {
 }
 """)
 
+    def test_missing_original_is_visible_and_does_not_hold_a_correction(self):
+        scenario("decision-quote", r"""
+for (const original of [undefined, '   ']) {
+  fresh();
+  await sim.start('k1',base({correction:true,original}));
+  const sent = toThread('coord-thread');
+  same(sent.length,1,'immediate delivery');
+  if (!sent[0].stdin.includes('Correction (original not given).')) fail(sent[0].stdin);
+}
+""")
+
+    def test_correction_card_quotes_original_without_draining_routine_updates(self):
+        scenario("decision-correction", r"""
+fresh();
+const sender = path.join(clients, 'notice_delivery.py');
+fs.copyFileSync(path.resolve(wfDir, '../../dot_local/share/agent-harness/workflow_clients/notice_delivery.py'),sender);
+process.env.PATH = fdir + ':' + process.env.PATH;
+const send = (args, input) => require('node:child_process').execFileSync('python3',['-IB', sender, ...args],{input});
+send(['20'],'');
+send(['coordinator','routine'],'Prior card about cost');
+await sim.start('k1',base({correction:true,original:'Prior card about cost'}));
+const messages = toThread('coord-thread').map(c=>c.stdin);
+same(messages.length,1,'one delivery');
+const data = sim.questions('decision')[0].request.data;
+same([data.decision.split('\n')[0],data.urgent],['Merge PR 12?',true],'the phone gets the question first');
+if (!/Merge PR 12[\s\S]*Correction[\s\S]*Prior card about cost/.test(messages[0])) fail(messages[0]);
+send(['flush'],'');
+same(calls().length,2,'routine delivery stays separate');
+if (!/Earlier update .*Later corrections take precedence.*[\s\S]*Prior card about cost/.test(calls()[1].stdin)) fail('missing historical context');
+""")
+
+    def test_corrections_follow_recipient_and_do_not_repeat_after_failure(self):
+        scenario("decision-correction-routes", r"""
+const sender = path.join(clients, 'notice_delivery.py');
+fs.copyFileSync(path.resolve(wfDir, '../../dot_local/share/agent-harness/workflow_clients/notice_delivery.py'),sender);
+process.env.PATH = fdir + ':' + process.env.PATH;
+const send = (args, input) => require('node:child_process').execFileSync('python3',['-IB', sender, ...args],{input});
+send(['20'],'');
+const workflows = path.join(require('node:os').homedir(),'.t3/workflows');
+fs.mkdirSync(workflows,{recursive:true});
+fs.copyFileSync(DEC_SRC,path.join(workflows,'decision.ts'));
+const errors = [];
+for (const mode of ['explicit','off','failed','fallback']) {
+  fresh();
+  const main = mode === 'off' || mode === 'fallback';
+  const id = main ? MAIN : 'coord-thread';
+  if (mode === 'off') script.store.set('decision-inbox','off');
+  if (mode === 'failed' || mode === 'fallback') setFail(['coord-thread']);
+  send([main ? 'main' : 'coordinator','routine'],'Earlier estimate');
+  await sim.start('k1',base({correction:true,original:'Prior card',notifyThreadId:mode === 'explicit' ? id : undefined}));
+  const sent = toThread(id);
+  if (!/Correction. Original: Prior card/.test(sent[0]?.stdin) || sent[0].stdin.includes('Earlier estimate')) errors.push(mode+' missing original');
+  if (mode === 'failed' && sent.length > 1) errors.push('second independent send');
+  setFail([]);
+  if (mode === 'explicit' || mode === 'failed') {
+    const rec = recs[0];
+    const { 'log-opened': opened, ...journal } = JSON.parse(JSON.stringify({ ...rec.journal, ...script.journal }));
+    record(mode === 'explicit' ? sent : toThread(MAIN));
+    await resume({ ...rec, journal, ended: false }, () => {});
+    if (mode === 'explicit' && toThread(id).length !== 1) errors.push('sent again after restart');
+    if (mode === 'failed' && (toThread(id).length !== 2 || toThread(id).at(-1).stdin.split('Prior card').length !== 2)) errors.push('duplicated on retry');
+  }
+  const count = calls().length;
+  send(['flush'],'');
+  if (calls().length !== count+1 || !calls().at(-1).stdin.endsWith('Earlier estimate\n') || calls().at(-1).stdin.includes('Prior card')) errors.push(mode+' stale retry');
+}
+same(errors,[],'all correction routes');
+""")
+
+    def test_only_ordinary_cards_stay_in_the_inbox(self):
+        scenario("decision-quiet", r"""
+fs.mkdirSync(path.join(tmpState, 'agent-ops'), {recursive:true});
+fs.writeFileSync(path.join(tmpState, 'agent-ops', 'notice-minutes'), '20');
+for (const [over, count] of [[{},0],[{urgent:true},1],[{urgent:undefined,key:'land-finding-risk'},1],[{urgent:undefined,key:'land-fits-change'},1]]) {
+  fresh();
+  await sim.start('k1', base(over));
+  same([sim.questions('decision').length, calls().length], [1,count], 'only ordinary cards are quiet');
+}
+""")
+
     def test_a_new_card_is_posted_in_the_coordinators_thread_and_in_main_only_when_that_fails(self):
         scenario("decision-new-card", r"""
 fresh();
@@ -858,7 +939,7 @@ const got = toThread('coord-thread').map((c) => c.stdin);
 same([got.length, toThread(MAIN).length], [1, 0], 'one message to the Coordinator, none to Main');
 const lines = got[0].split('\n');
 same(lines.slice(0, 5), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: pick; merge (needs a reason); dismissed — Set the card aside with no answer; other (needs a reason) — None of these: say what you want', 'Link — PR: https://example.test/pr/12', ''], 'the decision first, in the caller\'s words');
-for (const want of ['bring this card to Main if Michael must decide, together with others where possible', 'never choose', `runId ${s.runId}, name decision`]) if (!lines[5].includes(want)) fail(`the note for the agent lacks "${want}": ${lines[5]}`);
+for (const want of ['ping Main right away only if this card is urgent or materially corrects a choice or recommendation already shown in chat; leave other non-urgent cards in the inbox for catch-up', 'never choose', `runId ${s.runId}, name decision`]) if (!lines[5].includes(want)) fail(`the note for the agent lacks "${want}": ${lines[5]}`);
 if (/\(answered by/.test(got[0])) fail('the notice looks like an answer');
 
 // The Coordinator cannot be reached: the card still opens, one message goes to Main, and the row says so
@@ -934,6 +1015,13 @@ const q2 = sim.questions('decision')[0];
 if ('missing' in q2.request.data) fail('clean card must not carry missing');
 if (q2.request.title.includes('Missing:')) fail(`clean title had Missing: ${q2.request.title}`);
 if (newCards('coord-thread')[0].stdin.includes('Missing:')) fail(`clean newCardText had Missing: ${newCards('coord-thread')[0].stdin}`);
+// structured intent card keeps readable plain title and carries intent in request.data
+fresh();
+const sampleIntent = { repo: 'example/repo', lines: ['1. First line.', '2. Second line.'], exclusions: ['No extra hooks'], examples: ['First example.', 'Second example.'], exceptions: [] };
+await sim.start('land-intent-' + 'a'.repeat(64), base({ key: 'land-intent-' + 'a'.repeat(64), decision: '1. First line.\n2. Second line.\nNot included:\n- No extra hooks\nExamples:\n- First example.\n- Second example.', intent: sampleIntent }));
+const qi = sim.questions('decision')[0];
+if (qi.request.title.includes('{') || qi.request.title.includes('a'.repeat(64))) fail(`intent title leaked machine data: ${qi.request.title}`);
+same(qi.request.data.intent, sampleIntent, 'structured intent stored in request.data');
 """)
 
     def test_a_failed_reply_is_a_separate_row_and_no_outcome_ends_in_failed(self):
@@ -987,8 +1075,8 @@ for (const [what, failing, db, replyThreadId, outcome, told] of [
     def test_the_new_card_message_word_for_word(self):
         scenario("decision-new-card-text", r"""
 const p = { key: 'k1', runId: 'run-7', decision: 'Merge PR 12?', recommendation: 'merge', links: [{ label: 'PR', url: 'https://example.test/pr/12' }], choices: [{ value: 'yes-1', description: 'yes' }, { value: 'other', requireReason: true }] };
-const NOTE = '(For the Coordinator: bring this card to Main if Michael must decide, together with others where possible. This message is not an answer: never choose for Michael. Card k1, runId run-7, name decision.)';
-const MAIN_NOTE = '(For the agent in Main: the Coordinator could not be told about this card. Reply with this decision and its recommendation in one to three plain sentences, then ask which choice. This message is not an answer: never choose, and answer no card until Michael answers in this chat. Then answer the card with the main-inbox skill. If Michael only waves the card away, answer it "dismissed". Card k1, runId run-7, name decision.)';
+const NOTE = '(For the Coordinator: ping Main right away only if this card is urgent or materially corrects a choice or recommendation already shown in chat; leave other non-urgent cards in the inbox for catch-up. This message is not an answer: never choose for Michael. Card k1, runId run-7, name decision.)';
+const MAIN_NOTE = '(For the agent in Main: the Coordinator could not be told about this card. Use the main-inbox check-in guidance for this decision and advice. Ask which choice. This message is not an answer: never choose, and answer no card until Michael answers in this chat. Then answer the card with the main-inbox skill. If Michael only waves the card away, answer it "dismissed". Card k1, runId run-7, name decision.)';
 same(decMod.newCardText(p).split('\n'), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: yes-1 — yes; other (needs a reason)', 'Link — PR: https://example.test/pr/12', '', NOTE], 'with a link');
 same(decMod.newCardText({ ...p, links: [] }, true).split('\n'), ['New decision: Merge PR 12?', 'Recommendation: merge', 'Choices: yes-1 — yes; other (needs a reason)', '', MAIN_NOTE], 'for Main, without a link');
 """)

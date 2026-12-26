@@ -108,9 +108,9 @@ class Deadline(LogCase):
         """An older or half-applied install: the check has no limit of its own then, and does everything else."""
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder, True)
-        for name in ("refuse_pattern_kill.py", "browse_only_hook.py", "browse_only.py"):
+        for name in ("refuse_pattern_kill.py",):
             shutil.copy(RENDERED / name, folder)
-        for name, args, command in (("refuse_pattern_kill.py", [], "pkill x"), ("browse_only_hook.py", ["--harness", "claude"], "open -a 'Google Chrome'")):
+        for name, args, command in (("refuse_pattern_kill.py", [], "pkill x"),):
             done = subprocess.run([sys.executable, str(folder / name), *args], input=json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}), capture_output=True, text=True,
                                   timeout=60, env=dict(os.environ, HOME=str(folder)))
             self.assertEqual(done.returncode, 2, name + done.stderr)
@@ -202,8 +202,6 @@ class LimitOrder(unittest.TestCase):
         for check, adapters in {
                 "refuse_pattern_kill.py": [self.adapter("dot_cursor/hooks/executable_shell_guard.py"), self.adapter(hooks + "executable_antigravity_guard.py"),
                                            self.adapter(extensions + "refuse-pattern-kill/index.ts", "GUARD_LIMIT_MS")],
-                "browse_only_hook.py": [self.adapter("dot_cursor/hooks/executable_browse_only_guard.py"), self.adapter(hooks + "executable_browse_only_antigravity.py"),
-                                        self.adapter(extensions + "browse-only/index.ts", "GUARD_LIMIT_MS")],
                 "shartifact_vouch_gate.py": [self.adapter(hooks + "executable_vouch_adapter.py", "GATE_TIMEOUT_S")]}.items():
             for limit in adapters:
                 self.assertGreaterEqual(limit, self.own(check) + self.START_S, check)
@@ -212,28 +210,26 @@ class LimitOrder(unittest.TestCase):
 
     def test_each_app_waits_longer_than_what_its_entry_runs_and_refuses_after_that_where_it_can(self):
         """The rendered entries. An entry that runs several checks one after the other must outlast their sum, and the start of each. Cursor's two shell entries have no limit in the file: Cursor's own holds."""
-        inner = {name: self.own(name) for name in ("refuse_pattern_kill.py", "browse_only_hook.py", "shartifact_vouch_gate.py", "t3_text_gate.py")}
+        inner = {name: self.own(name) for name in ("refuse_pattern_kill.py", "shartifact_vouch_gate.py", "t3_text_gate.py")}
         hooks = ROOT / HOOKS.replace(".local", "dot_local", 1)
         inner["antigravity_guard.py"] = number(hooks / "executable_antigravity_guard.py", "GUARD_LIMIT_S")
-        inner["browse_only_antigravity.py"] = number(hooks / "executable_browse_only_antigravity.py", "GUARD_LIMIT_S")
         inner["vouch_adapter.py"] = number(hooks / "executable_vouch_adapter.py", "GATE_TIMEOUT_S")
-        first = {"antigravity": number(hooks / "caller_limits.py", "DEADLINE_S")}  # there the caller check goes on to the browse-only one in the same program: two limits, one start
         seen = []
         for app in ("claude", "codex", "cursor", "antigravity"):
             for profile in ("personal", "axon-work-computer"):
                 for _, handler in entries(app, profile):
                     names = sorted(name for name in inner if "hooks/" + name in handler["command"])
                     if app == "cursor" and not names:
-                        self.assertRegex(handler["command"], r"cursor/hooks/(shell_guard|browse_only_guard)\.py")
+                        self.assertRegex(handler["command"], r"cursor/hooks/shell_guard\.py")
                         self.assertNotIn("timeout", handler)
                         continue
                     if not names:
-                        continue  # another hook of the harness, not one of the four checks
+                        continue  # another hook of the harness, not one of the checks
                     with self.subTest(app=app, profile=profile, names=names):
-                        self.assertGreaterEqual(handler["timeout"], sum(inner[name] + self.START_S for name in names) + first.get(app, 0) * ("hooks/caller_limits.py" in handler["command"]))
+                        self.assertGreaterEqual(handler["timeout"], sum(inner[name] + self.START_S for name in names))
                         self.assertEqual(handler.get("onFailure"), "block" if app in ("claude", "codex") else None)
                     seen.append((app, profile, *names))
-        for app, shell in (("claude", [("refuse_pattern_kill.py",), ("browse_only_hook.py",)]), ("codex", [("browse_only_hook.py", "refuse_pattern_kill.py")])):
+        for app, shell in (("claude", [("refuse_pattern_kill.py",)]), ("codex", [("refuse_pattern_kill.py",)])):
             for profile in ("personal", "axon-work-computer"):
                 for names in shell:
                     self.assertIn((app, profile, *names), seen)
@@ -249,7 +245,7 @@ class Adapters(LogCase):
     def setUp(self):
         super().setUp()
         self.machine = Machine(self)
-        for name in ("refuse_pattern_kill.py", "browse_only_hook.py", "shartifact_vouch_gate.py"):
+        for name in ("refuse_pattern_kill.py", "shartifact_vouch_gate.py"):
             (self.machine.hooks / name).write_text(SLOW % FOREVER)
         setenv(self, HOME=self.machine.home)
 
@@ -262,7 +258,7 @@ class Adapters(LogCase):
         self.assertEqual([(l["rule"], l["check"], l["limit"], l["timed_out_s"]) for l in self.lines()], [("timed-out", check, app, 0.5)])
 
     def test_cursor(self):
-        for name, check in (("shell_guard", "shell command check"), ("browse_only_guard", "browse-only check")):
+        for name, check in (("shell_guard", "shell command check"),):
             with self.subTest(name):
                 self.log.unlink(missing_ok=True)
                 answer = self.adapter(".cursor/hooks/%s.py" % name).decide(self.payload("cursor"))
@@ -272,7 +268,7 @@ class Adapters(LogCase):
                 self.assert_logged(check, "cursor")
 
     def test_antigravity(self):
-        for name, check in (("antigravity_guard", "shell command check"), ("browse_only_antigravity", "browse-only check")):
+        for name, check in (("antigravity_guard", "shell command check"),):
             with self.subTest(name):
                 self.log.unlink(missing_ok=True)
                 answer = self.adapter("%s/%s.py" % (HOOKS, name)).decide(self.payload("antigravity"))

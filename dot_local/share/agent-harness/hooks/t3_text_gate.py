@@ -107,12 +107,17 @@ def find_texts(tool, args):
 def read_call(harness, raw):
     """The Call, or None when there is no public text in it. ValueError when a T3 text call cannot be read."""
     try:
-        payload = vouch_adapter.parse_payload(harness, raw, dict.fromkeys(TEXT_TOOLS, SERVER))
+        payload = vouch_adapter.parse_payload(harness, raw, dict.fromkeys((*TEXT_TOOLS, "t3_thread_send"), SERVER))
     except (ValueError, RecursionError):
         if any(tool in raw for tool in TEXT_TOOLS) and ("MCP:" in raw or SERVER in raw.replace("_", "-")):
             raise ValueError("the hook payload is not a complete JSON tool call")
         return None
     prefix, _, tool = (payload or {}).get("tool_name", "").rpartition("__")
+    if tool == "t3_thread_send" and prefix.replace("_", "-") == "mcp--" + SERVER:
+        args = payload["tool_input"]
+        if args.get("threadId") and args.get("message") and not args.get("environmentId"):
+            return Call(harness, tool, [], args, payload.get("cwd"))
+        return None
     if tool not in TEXT_TOOLS or prefix.replace("_", "-") != "mcp--" + SERVER:  # Codex writes the server as t3_code
         return None
     texts = find_texts(tool, payload["tool_input"])
@@ -156,6 +161,13 @@ def decide(harness, raw):
         return "t3-text-gate: the call was not sent, because its text could not be read: %s. Send it again with plain text in the title and body fields." % exc
     if call is None:
         return None
+    if call.tool == "t3_thread_send":
+        folder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "workflow_clients")
+        if not os.path.isfile(os.path.join(folder, "notice_delivery.py")):
+            return None
+        sys.path.insert(0, folder)
+        import notice_delivery
+        return notice_delivery.route(call.args)
     return "\n".join(filter(None, (run_check(name, call, check.log, check.on) for name, check in CHECKS.items() if call.tool in check.tools))) or None
 
 

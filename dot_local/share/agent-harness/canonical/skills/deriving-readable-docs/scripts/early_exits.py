@@ -285,8 +285,6 @@ RS_STRING = re.compile(r"(?:[bc]?r(#*)\"|[bc]\")")  # r"..", r#".."#, b"..", br#
 NUM = re.compile(r"\d\w*(?:\.\d\w*)?")
 GO_TWO = {":=", "<-", "++", "--", "&&", "||"}
 RS_TWO = {"::", "->", "=>", "||", "&&", "|="}
-# `process.exit` and its kin: these end the program from wherever they sit, so one inside a closure still leaves the function around it.
-PROCESS_EXITS = {"panic", "log.Fatal", "os.Exit", "process::exit"}
 RS_PANICS = {"panic", "unreachable", "todo", "unimplemented"}
 RS_RETURNS = {"bail": "bail!", "ensure": "ensure!"}  # anyhow macros that return an Err from the function (or closure) around them
 

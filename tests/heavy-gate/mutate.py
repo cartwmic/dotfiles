@@ -125,7 +125,7 @@ GATE_MUTATIONS = [
     ("an unreadable memory free counts as fine", MEMORY, '  v=$(mem_free_pct);   meets "${v:-100}" ge "$MEM_FREE_MIN_PCT"  || {'),
     ("the first reading is skipped", TRY, "  if wait_window && host_rules && {"),
     ("the second reading is skipped", TRY, "  if host_rules && wait_window && {"),
-    ("the readings are not apart", WAIT, '  sleep 0 || { refuse "x"; return 1; }'),
+    ("the readings are not apart", WAIT, WAIT.replace('"$CHECK_WINDOW"', "0")),
     ("the readings are 60 seconds apart", "CHECK_WINDOW=${HEAVY_GATE_CHECK_WINDOW:-20}", "CHECK_WINDOW=${HEAVY_GATE_CHECK_WINDOW:-60}"),
     ("the check mode does not say the rule", '  log INFO "check: a start is admitted on free disk space', '  : log INFO "check: a start is admitted on free disk space'),
     ("the disk floor is not checked", '  disk_rule || { DISK_REFUSED=1; return 1; }', '  true || { DISK_REFUSED=1; return 1; }'),

@@ -177,6 +177,7 @@ class Live(unittest.TestCase):
         """One prompt over Antigravity's own protocol, every permission granted: the text of its tool calls."""
         work, texts = str(machine.home / "work"), []
         with subprocess.Popen(command, cwd=work, env=machine.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as run:
+            # real-clock: kill a stalled live ACP session even if its output pipe never closes
             stop = threading.Timer(90, run.kill)
             stop.start()
 

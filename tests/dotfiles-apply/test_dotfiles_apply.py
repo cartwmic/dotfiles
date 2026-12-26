@@ -179,7 +179,7 @@ class DotfilesApply(unittest.TestCase):
         self.env = dict(os.environ, HOME=str(self.home), PATH="%s:%s" % (self.bin, os.environ["PATH"]), CHEZMOI_REAL=shutil.which("chezmoi"),
                         GATE_GREEN=str(self.green), GATE_CURATED=str(self.curated), GATE_TIP=str(self.tip), MAIN_BATCH_MEASURES=str(self.measures), GATE_LOG=str(self.gate_log), GATE_REMOTE=str(self.bare), XDG_STATE_HOME=str(self.home / ".local/state"),
                         DOTFILES_APPLY_CHEZMOI_ARGS="--config %s --config-format yaml --source %s --destination %s" % (self.cfg, self.src, self.home))
-        for name in ("T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
+        for name in ("T3CODE_HOME", "T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
             self.env.pop(name, None)
         self.set_green(self.base)
 
@@ -577,6 +577,42 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         r = self.apply("--contains", change)
         self.assertIn("nothing to do", r.stdout)  # chezmoi recorded the run: the script is no longer pending
         self.assertEqual(self.read("script-ran"), "ran\n")
+
+    def test_scoped_external_skill_install_links_both_guides(self):
+        import source_tree
+        script = "run_onchange_after_20_apply_harness_config.sh.tmpl"
+        template = (ROOT / script).read_text()
+        scratch = source_tree.ScratchChezmoi()
+        rendered = scratch.run("execute-template", template, text=True, check=True).stdout
+        # Record the old script as already applied. Only the new guide trigger can make it pending.
+        old = "".join(line for line in rendered.splitlines(keepends=True) if not line.startswith("# Blood companion:"))
+        self.write(script[:-5], old)
+        before = self.commit("existing harness")
+        self.set_green(before)
+        r = self.apply("--contains", before, "20_apply_harness_config.sh")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.write(script[:-5], rendered)
+        self.install("mise", '#!/bin/sh\nshift 2\nexec "$@"\n')
+        scripts = self.home / ".local/user_scripts"
+        scripts.mkdir(parents=True, exist_ok=True)
+        linker = scripts / "apply_harness_config.sh"
+        adapter = ROOT / "dot_local/user_scripts/executable_apply_harness_config.sh"
+        linker.write_text(f'#!/bin/sh\nexec sh "{adapter}" skills\n')
+        linker.chmod(0o755)
+        harness = self.home / ".local/share/agent-harness"
+        (harness / "canonical/skills").mkdir(parents=True)
+        (harness / "canonical/mcp").mkdir()
+        (harness / "canonical/mcp/antigravity-exclude.txt").touch()
+        for guide in ("anomalyco/blood", "dotfiles/blood-local"):
+            name = "dot_local/share/agent-harness/external-skills/" + guide + "/SKILL.md"
+            (self.author / name).parent.mkdir(parents=True)
+            self.write(name, guide)
+        change = self.commit("external skills")
+        self.set_green(change)
+        r = self.apply("--contains", change, ".local/share/agent-harness/external-skills", "20_apply_harness_config.sh")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for guide in ("blood", "blood-local"):
+            self.assertTrue((self.home / ".codex/skills" / guide / "SKILL.md").is_file(), guide)
 
     def test_naming_a_codex_file_also_runs_the_script_that_makes_codex_trust_its_hooks(self):
         (self.author / "dot_codex").mkdir()
@@ -1068,17 +1104,77 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         if shutil.which("t3", path="/usr/bin:/bin"):
             self.skipTest("a t3 is installed in /usr/bin or /bin, so it cannot be missing for this test")
         change = self.workflow_commit("change.ts")
-        cases = (("missing", None, {"PATH": "%s:/usr/bin:/bin" % self.bin}), ("exits non-zero", "fail", {}), ("prints what is not JSON", "garbage", {}),
+        cases = (("missing with T3 data", None, {"PATH": "%s:/usr/bin:/bin" % self.bin}), ("exits non-zero", "fail", {}), ("prints what is not JSON", "garbage", {}),
                  ("prints an object, not a list", "object", {}), ("lists one page and says more runs follow", "more", {}))
         for name, mode, env in cases:
             with self.subTest(name):
                 if mode is None:
                     (self.bin / "t3").unlink(missing_ok=True)
+                    (self.home / ".t3/userdata").mkdir(parents=True, exist_ok=True)
+                    (self.home / ".t3/userdata/statev2.sqlite").write_text("db\n")
                 else:
                     self.install_t3([("scratch-1", "change", "running", "scratch run")], mode=mode)
                 r = self.apply("--contains", change, self.WF, "--allow-open-run", "scratch-1", **env)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertEqual((self.log()[-1]["outcome"], self.checkout(), self.read_or_none(self.WF)), ("t3-error", self.base, None), r.stdout + r.stderr)
+
+    def test_a_workflow_apply_goes_ahead_when_t3_is_absent_and_userdata_is_missing_or_empty(self):
+        if shutil.which("t3", path="/usr/bin:/bin"):
+            self.skipTest("a t3 is installed in /usr/bin or /bin, so it cannot be missing for this test")
+        (self.bin / "t3").unlink(missing_ok=True)
+        change = self.workflow_commit("change.ts")
+        clean_path = "%s:/usr/bin:/bin" % self.bin
+        # Missing ~/.t3/userdata: dry run succeeds with note.
+        r = self.apply("--contains", change, self.WF, "--dry-run", PATH=clean_path)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("no t3 command and no T3 data in ~/.t3/userdata", r.stdout)
+        self.assertEqual((self.log()[-1]["outcome"], self.checkout()), ("dry-run", self.base))
+        # Empty ~/.t3/userdata with managed ~/.t3/workflows: real apply succeeds.
+        (self.home / ".t3/userdata").mkdir(parents=True, exist_ok=True)
+        (self.home / ".t3/workflows").mkdir(parents=True, exist_ok=True)
+        (self.home / ".t3/workflows/old.ts").write_text("v1\n")
+        r = self.apply("--contains", change, self.WF, PATH=clean_path)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.log()[-1]["outcome"], self.checkout(), self.read(self.WF)), ("applied", change, "v2\n"))
+
+    def test_a_workflow_apply_refuses_when_t3_data_or_bin_or_home_var_exists_without_command(self):
+        if shutil.which("t3", path="/usr/bin:/bin"):
+            self.skipTest("a t3 is installed in /usr/bin or /bin, so it cannot be missing for this test")
+        change = self.workflow_commit("change.ts")
+        clean_path = "%s:/usr/bin:/bin" % self.bin
+        cases = (
+            ("userdata file", lambda: (self.home / ".t3/userdata").mkdir(parents=True, exist_ok=True) or (self.home / ".t3/userdata/statev2.sqlite").write_text("db\n"), {}),
+            ("t3 at ~/.t3/bin/t3", lambda: (self.home / ".t3/bin").mkdir(parents=True, exist_ok=True) or (self.home / ".t3/bin/t3").write_text("#!/bin/sh\n"), {}),
+            ("T3CODE_HOME set", lambda: None, {"T3CODE_HOME": str(self.home / ".t3")}),
+        )
+        for name, setup, extra_env in cases:
+            with self.subTest(name):
+                shutil.rmtree(self.home / ".t3", ignore_errors=True)
+                (self.bin / "t3").unlink(missing_ok=True)
+                setup()
+                r = self.apply("--contains", change, self.WF, PATH=clean_path, **extra_env)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual((self.log()[-1]["outcome"], self.checkout(), self.read_or_none(self.WF)), ("t3-error", self.base, None), r.stdout + r.stderr)
+
+    def test_a_workflow_apply_refuses_when_t3_userdata_cannot_be_read(self):
+        if shutil.which("t3", path="/usr/bin:/bin"):
+            self.skipTest("a t3 is installed in /usr/bin or /bin, so it cannot be missing for this test")
+        change = self.workflow_commit("change.ts")
+        clean_path = "%s:/usr/bin:/bin" % self.bin
+        (self.bin / "t3").unlink(missing_ok=True)
+        (self.home / ".t3").mkdir(parents=True, exist_ok=True)
+        (self.home / ".t3/userdata").write_text("not a directory\n")
+        r = self.apply("--contains", change, self.WF, PATH=clean_path)
+        self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.checkout()), (1, "t3-error", self.base), r.stdout + r.stderr)
+        if os.geteuid() != 0:
+            shutil.rmtree(self.home / ".t3")
+            ud = self.home / ".t3/userdata"
+            ud.mkdir(parents=True)
+            ud.chmod(0o000)
+            self.addCleanup(lambda: ud.exists() and ud.chmod(0o700))
+            r = self.apply("--contains", change, self.WF, PATH=clean_path)
+            ud.chmod(0o700)
+            self.assertEqual((r.returncode, self.log()[-1]["outcome"], self.checkout()), (1, "t3-error", self.base), r.stdout + r.stderr)
 
     def test_a_partial_override_names_the_run_still_open_and_a_run_that_is_not_open_is_noted_not_allowed(self):
         self.install_t3([("r1", "change", "running", "first"), ("r2", "merge-gate", "waiting", "second")])

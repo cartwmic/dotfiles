@@ -1,0 +1,8 @@
+namespace common
+
+pub fn run_command(program: str, args: [str], timeout_ns: u64) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, timeout_ns)
+    std.sys.Process.run_status(cmd)?
+}

@@ -52,7 +52,9 @@ on this host: running, waiting or paused, read with `t3 workflow list --status S
 before the checkout moves, so a refusal moves and applies nothing. A dry run checks the same, from the files that differ between the checkout and the tested
 commit. It stops with outcome open-runs (exit 1): it names each run (run id, workflow, status, title) and prints the command to go ahead anyway, with
 --allow-open-run RUN_ID for every stopped run. The override is per run and repeatable; there is no blanket flag. An id that is not an open run in scope is
-ignored, with a note. If t3 is missing, exits non-zero, prints what is not a list of runs, or says more runs follow than it listed, the run stops with outcome t3-error (exit 1) and does not go ahead.
+ignored, with a note. If t3 is missing from PATH, the run goes ahead (with a note) only when there is no t3 at ~/.t3/bin/t3, T3CODE_HOME is unset, and ~/.t3/userdata is missing or
+empty (no T3 database means no open runs). Anything there, an error while looking, or a t3 that exits non-zero, prints what is not a list of runs, or says more
+runs follow stops with outcome t3-error (exit 1) and does not go ahead.
 
 Exit 0: applied, or nothing to do. Exit 1: refused or failed (the line before it says why; the outcome below names it). Exit 2: wrong usage.
 It refuses on any profile but personal: no agent applies on the work Mac, and the owner takes the merged commit there with his own `chezmoi update`.
@@ -81,6 +83,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -349,14 +352,47 @@ def format_open_runs_stop(blocked, argv):
     return "\n".join(lines)
 
 
-def read_open_runs():
-    """The runs in scope that are running, waiting or paused: `t3 workflow list --status STATUS --json` for each status (read only, no model). Stops with
-    t3-error when t3 cannot be run, exits non-zero, or prints what is not a list of runs."""
+def t3_has_no_database(home):
+    """True only when this host has no T3 database: no t3 on PATH or at ~/.t3/bin/t3, T3CODE_HOME unset, and ~/.t3/userdata missing or empty.
+    Open runs live in T3's database (default ~/.t3/userdata/statev2.sqlite); anything there, a non-directory, or any error while looking returns False."""
+    if os.environ.get("T3CODE_HOME", "").strip() or shutil.which("t3"):
+        return False
+    try:
+        os.lstat(os.path.join(home, ".t3", "bin", "t3"))
+        return False
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        return False
+    userdata = os.path.join(home, ".t3", "userdata")
+    try:
+        st = os.lstat(userdata)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    try:
+        return os.listdir(userdata) == []
+    except OSError:
+        return False
+
+
+def read_open_runs(home=None):
+    """The runs in scope that are running, waiting or paused: `t3 workflow list --status STATUS --json` for each status (read only, no model). When t3 is missing
+    from PATH and t3_has_no_database(home) holds, returns []. Otherwise stops with t3-error when t3 cannot be run, exits non-zero, or prints what is not a list of runs."""
+    home = home or os.path.expanduser("~")
     runs = []
-    for status in OPEN_RUN_STATUSES:
+    for index, status in enumerate(OPEN_RUN_STATUSES):
         try:
             result = subprocess.run(["t3", "workflow", "list", "--status", status, "--limit", "500", "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                     errors="replace")
+        except FileNotFoundError as error:
+            if index == 0 and t3_has_no_database(home):
+                print("dotfiles-apply: no t3 command and no T3 data in ~/.t3/userdata, so there are no open runs to protect")
+                return []
+            raise Stop("t3-error", "cannot run t3 to read the open runs (%s), so nothing was moved or applied." % error)
         except OSError as error:
             raise Stop("t3-error", "cannot run t3 to read the open runs (%s), so nothing was moved or applied." % error)
         if result.returncode != 0:
@@ -371,9 +407,9 @@ def read_open_runs():
     return runs
 
 
-def check_open_runs(allow_ids, argv, record):
+def check_open_runs(allow_ids, argv, record, home=None):
     """Stops with open-runs when a change, merge-gate or vouch run is open and no --allow-open-run names it. Records the stopped and the overridden run ids."""
-    blocked, allowed, ignored = evaluate_open_runs(read_open_runs(), allow_ids)
+    blocked, allowed, ignored = evaluate_open_runs(read_open_runs(home), allow_ids)
     for run_id in ignored:
         print("dotfiles-apply: --allow-open-run %s: no open change, merge-gate or vouch run has that id, so it is ignored" % run_id)
     record.update(open_runs=[run["runId"] for run in blocked], allowed_runs=allowed)
@@ -506,7 +542,7 @@ def apply(args, record, home, source, argv):
     if here != commit:   # the checkout has not moved yet: the workflow files this run would change are the ones that differ from the tested commit
         changed = git(source, "diff", "--name-only", "--no-renames", here, commit).stdout
         if targets_workflow_files(workflow_paths_from_diff(changed, home), record["whole"], named, leave):
-            check_open_runs(args.allow_open_run, argv, record)
+            check_open_runs(args.allow_open_run, argv, record, home)
             checked = True
     if args.dry_run:
         if here != commit:
@@ -520,7 +556,7 @@ def apply(args, record, home, source, argv):
 
     def guard(dests):   # a workflow file already pending (the checkout was at the tested commit, or it was left pending earlier) is checked too
         if not checked and workflow_paths_from_pending(dests, home):
-            check_open_runs(args.allow_open_run, argv, record)
+            check_open_runs(args.allow_open_run, argv, record, home)
 
     applied = apply_whole(entries, leave, guard, may_write, [normalize(path, home) for path in args.take_source]) if record["whole"] else apply_paths(named, entries, home, leave, guard, may_write)
     record["paths"] = [path.replace(home, "~", 1) if path.startswith(home + os.sep) else path for path in applied]

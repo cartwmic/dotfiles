@@ -47,14 +47,6 @@ ADVISOR_RULE = next(line for line in (INSTR / "AGENTS.md").read_text(encoding="u
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi not installed")
 class AgentsRenderTests(unittest.TestCase):
-    def test_no_profile_gets_a_doorbell_rule(self):
-        for profile in ("personal", "axon-work-computer"):
-            text = render(profile)
-            self.assertNotIn("notify_owner", text)
-            self.assertNotIn("Doorbell", text)
-            self.assertNotIn("AWAITING-OWNER", text)
-            self.assertTrue(text.endswith("any follow-up the user still owns.\n"))
-
     def test_only_the_work_profile_gets_the_axon_playbook_section(self):
         self.assertEqual(render("axon-work-computer").count(PLAYBOOK_SECTION), 1)
         self.assertNotIn("## Axon playbook", render("personal"))

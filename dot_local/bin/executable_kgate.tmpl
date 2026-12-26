@@ -1901,8 +1901,39 @@ def pod_main(jobfile):
     if job.get("mise"):
         t0 = time.monotonic()
         try:
-            extra, names = fetch_languages(job["languages"], job["node"], job["mise"], os.path.dirname(os.path.abspath(jobfile)), env, as_user, out)
+{{- if eq .profile "personal" }}
+            install_env = env
+            if space:
+                tools = tempfile.mkdtemp(dir=TMP_PATH)
+                if "user" in as_user:
+                    os.chown(tools, as_user["user"], as_user["group"])
+                env.update(MISE_DATA_DIR=tools + "/data", MISE_CACHE_DIR=tools + "/cache")
+                if any(name.startswith("rust@") for name in job["languages"]):
+                    env["RUSTUP_HOME"] = tools + "/rustup"
+                    install_env = {**env, "CARGO_HOME": tools + "/cargo"}
+{{- end }}
+            extra, names = fetch_languages(job["languages"], job["node"], job["mise"], os.path.dirname(os.path.abspath(jobfile)), {{ if eq .profile "personal" }}install_env{{ else }}env{{ end }}, as_user, out)
+{{- if eq .profile "personal" }}
+            if install_env is not env:
+                extra.pop("CARGO_HOME", None)
+                cargo_home = env.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
+                bins = extra.get("PATH", env["PATH"]).split(os.pathsep)
+                compiler = install_env["CARGO_HOME"] + "/bin"
+                bins.insert(bins.index(compiler) + 1 if compiler in bins else len(bins), cargo_home + "/bin")
+                extra["PATH"] = os.pathsep.join(bins)
+            if space:
+                space.sample()
+                if space.full:
+                    raise ValueError("no file space left after fetching languages")
+{{- end }}
         except (OSError, ValueError, subprocess.SubprocessError) as e:
+{{- if eq .profile "personal" }}
+            if space:
+                space.stop()
+                if not space.full and isinstance(e, ValueError) and "No space left on device" in str(e):
+                    space.full = True
+                files_line(space)
+{{- end }}
             out("kgate: languages FAILED %s\n" % json.dumps(str(e)[-600:]))
             return 73
         env.update(extra)
@@ -2435,12 +2466,6 @@ class KubectlCluster(Cluster):
 
     def argv(self, kargs):
         return ["kubectl", "--kubeconfig", self.cfg["kubeconfig"], "--context", self.cfg["context"], "-n", self.cfg["namespace"], *kargs]
-
-    def run(self, kargs, stdin=b"", timeout=None):
-        return subprocess.run(self.argv(kargs), input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-
-    def popen(self, kargs, stdin, stdout):
-        return subprocess.Popen(self.argv(kargs), stdin=stdin, stdout=stdout, stderr=subprocess.STDOUT)
 
     def configured(self):
         return os.path.exists(self.cfg["kubeconfig"])
@@ -3678,6 +3703,10 @@ class Job:
         own_files = self.files_reason()   # also when Docker's space is the reason: the record has both
         trouble = docker_full or own_files
         if trouble and "running" not in seen:
+{{- if eq .profile "personal" }}
+            if self.rec["files_full"] and seen.get("languages", "").startswith("FAILED"):
+                trouble = "The job ran out of file space while fetching a language. " + trouble
+{{- end }}
             raise Unavailable(trouble + " (CMD not run)")
         if "hash" in seen and seen["hash"].startswith("MISMATCH"):
             raise Unavailable("tree hash differs: " + seen["hash"].replace("MISMATCH", "").strip() + " (CMD not run)")
@@ -4422,12 +4451,23 @@ def age(entry):
     return "%dh%02dm" % (secs // 3600, secs % 3600 // 60) if secs >= 3600 else "%dm%02ds" % (secs // 60, secs % 60)
 
 
+def needs_exit_record(entry):
+    # Pre-namespace entries have no reliable process identity. Only a recorded exit proves they ended.
+    return "pidns" not in entry and not entry.get("locked")
+
+
+def active_client_gone(state, entry):
+    if needs_exit_record(entry):
+        return end_line(state, entry["id"])[0] is not None
+    return client_gone(state, entry)
+
+
 def list_active(state):
     entries = active_entries(state)
     if not entries:
         print("no kgate jobs running")
     for e in entries:
-        gone = "" if proc_identity(e["pid"]) == (e.get("start"), e.get("proc_cmd")) else " (client gone)"
+        gone = " (client gone)" if active_client_gone(state, e) else ""
         print("%s job=%s pid=%d%s node=%s age=%s cwd=%s cmd=%s" % (e["id"], e.get("job") or "-", e["pid"], gone, e.get("node") or "-", age(e),
                                                                   e.get("cwd"), e.get("cmd")))
     return 0
@@ -4512,7 +4552,7 @@ def reap_gone(state, cluster, me, note):
     for e in active_entries(state):
         if e["id"] == me or (e.get("cluster") or "homelab") != cluster.name:
             continue
-        if not client_gone(state, e):
+        if not active_client_gone(state, e):
             continue
         entry = os.path.join(state, "active", e["id"] + ".json")
         try:
@@ -4566,7 +4606,12 @@ def cancel_live(state, e, wait):
             return report_end(rec)
         if proc_identity(e["pid"]) != ident:  # the client is gone; its end line is written before it exits
             rec, offset = end_line(state, e["id"], offset)
-            return report_end(rec) if rec else cancel_orphan(state, e)
+            if rec:
+                return report_end(rec)
+            if client_gone(state, e):
+                return cancel_orphan(state, e)
+            print("kgate cancel: client identity changed but the job is still held", file=sys.stderr)
+            return UNAVAILABLE
         if time.time() >= resend:   # the client may have lost the first one (see main(): Python drops an interrupt raised inside a __del__); once it has the stop it ignores this
             resend += CANCEL_RESEND_S
             try:
@@ -4611,9 +4656,16 @@ def cancel_main(argv):
     if rec and rec.get("cleanup") is not False:  # it ended; only its registry entry was left behind
         forget(os.path.join(state, "active", e["id"] + ".json"), os.path.join(state, "active", e["id"] + ".cancel"))
         return report_end(rec)
-    if proc_identity(e["pid"]) == (e.get("start"), e.get("proc_cmd")):
+    if client_gone(state, e) or (rec and needs_exit_record(e)):
+        return cancel_orphan(state, e, rec)
+    if ("pidns" in e and e["pidns"] == pid_namespace()
+            and proc_identity(e["pid"]) == (e.get("start"), e.get("proc_cmd"))):
         return cancel_live(state, e, o.wait)
-    return cancel_orphan(state, e, rec)
+    if "pidns" not in e:
+        print("kgate cancel: cannot verify this older client without a namespace or end record; nothing changed", file=sys.stderr)
+    else:
+        print("kgate cancel: cannot verify the live client here; cancel from its original environment", file=sys.stderr)
+    return UNAVAILABLE
 
 
 # kgate report: a read-only summary of the job log, per repo and command (docs/kgate.md, "Report"). The report_* functions
@@ -5178,7 +5230,18 @@ def nodes_main(argv):
         print("usage: kgate nodes [--all]      (prints the machines that take ordinary jobs, one per line; --all: every machine, its label, and why it takes none)", file=sys.stderr)
         return USAGE
     try:
-        nodes = read_nodes(Cluster(HOSTS, KEY))
+        cluster = Cluster(HOSTS, KEY)
+        # A timeout sends SIGTERM. Unwind through close even during the first host probe.
+        previous = signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
+        try:
+            cluster.pick()
+            nodes = read_nodes(cluster)
+        finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            try:
+                cluster.close()
+            finally:
+                signal.signal(signal.SIGTERM, previous)
     except Unavailable as e:
         print("kgate nodes: %s" % e, file=sys.stderr)
         return UNAVAILABLE

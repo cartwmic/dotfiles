@@ -14,6 +14,7 @@ reset();
 setSendMode('ok');
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
 process.env.STEWARD_HOSTNAME = 'omarchy'; // the one host that checks main
+process.env.WATCHDOG_MEMORY_EVENTS_PATH = ''; // isolate unrelated tests from live host cgroup memory.events
 const home = require('node:os').homedir();
 if (!home.startsWith(tmpRoot)) fail('the test would use the real home');
 const binHome = path.join(home, '.local/bin');
@@ -421,6 +422,69 @@ class Measure(unittest.TestCase):
         ]
         done = subprocess.run(["jq", "-rs", program], input="\n".join(json.dumps(r) for r in others + unsent), capture_output=True, text=True, check=True)
         self.assertEqual([(line.split("\t")[1], line.split("\t")[4]) for line in done.stdout.splitlines()], [(r["workflow"], r["outcome"]) for r in unsent])
+
+
+class MemoryLimit(unittest.TestCase):
+    def test_memory_limit_hits_logged_and_three_scans_over_1000_alert_coordinator_once(self):
+        scenario("memory-limit-hits", r"""
+const memFile = path.join(tmpRoot, 'memory.events');
+const setHigh = (n) => fs.writeFileSync(memFile, `low 0\nhigh ${n}\nmax 0\noom 0\n`);
+process.env.WATCHDOG_MEMORY_EVENTS_PATH = memFile;
+
+// 1. Baseline seeds lastHigh -> delta 0, streak 0, quiet.
+setHigh(5000);
+same(await look(), ['healthy'], 'baseline scan is quiet');
+same([scans().at(-1).memoryLimitHits, scans().at(-1).memoryLimitStreak], [0, 0], 'baseline logs 0 hits');
+
+// 2. Exactly 1,000 is not above 1,000 -> streak stays 0.
+setHigh(6000);
+same(await look(), ['healthy'], 'exactly 1000 does not advance streak');
+same([scans().at(-1).memoryLimitHits, scans().at(-1).memoryLimitStreak], [1000, 0], 'equality boundary logged');
+
+// 3. Two high scans followed by an unreadable gap reset baseline/streak so combined intervals never false-alert.
+setHigh(7200);
+same(await look(), ['healthy'], 'streak 1 is quiet');
+same([scans().at(-1).memoryLimitHits, scans().at(-1).memoryLimitStreak], [1200, 1], 'streak 1 logged');
+
+setHigh(8500);
+same(await look(), ['healthy'], 'streak 2 is quiet');
+same([scans().at(-1).memoryLimitHits, scans().at(-1).memoryLimitStreak], [1300, 2], 'streak 2 logged');
+
+fs.unlinkSync(memFile);
+same(await look(), ['healthy'], 'missing memory.events resets baseline and streak');
+setHigh(10500);
+same(await look(), ['healthy'], 'first scan after gap starts fresh baseline (delta 0)');
+same([scans().at(-1).memoryLimitHits, scans().at(-1).memoryLimitStreak], [0, 0], 'fresh baseline after gap');
+
+// 4. Three uninterrupted scans > 1,000 alert Coordinator once (never Main); fourth stays quiet.
+setHigh(11700);
+same(await look(), ['healthy'], 'new streak 1 quiet');
+setHigh(13000);
+same(await look(), ['healthy'], 'new streak 2 quiet');
+setHigh(14400);
+const third = await look();
+same(third[0], 'told', 'streak 3 alerts Coordinator');
+if (!third[1].includes('agents hit their memory limit (app-t3code.slice) above 1,000 times for 3 scans in a row (since the previous scan: 1,400)')) fail(`unexpected notice: ${third[1]}`);
+
+setHigh(16000);
+same(await look(), ['healthy'], 'streak 4 stays quiet during same episode');
+same([scans().at(-1).memoryLimitHits, scans().at(-1).memoryLimitStreak], [1600, 4], 'streak 4 logged');
+
+// 5. Dropping to <= 1,000 resets streak so a second episode alerts again; counter reset logs 0.
+setHigh(16100);
+same(await look(), ['healthy'], 'drop below 1000 resets streak');
+setHigh(50);
+same(await look(), ['healthy'], 'cgroup counter reset logs 0 and stays quiet');
+same([scans().at(-1).memoryLimitHits, scans().at(-1).memoryLimitStreak], [0, 0], 'counter reset delta 0');
+
+setHigh(1150);
+same(await look(), ['healthy'], 'second episode streak 1');
+setHigh(2350);
+same(await look(), ['healthy'], 'second episode streak 2');
+setHigh(3650);
+const secondEp = await look();
+same(secondEp[0], 'told', 'second episode alerts Coordinator again on streak 3');
+""")
 
 
 class SameThread(unittest.TestCase):

@@ -579,9 +579,8 @@ HOOK_MODIFIERS = {
 # shown exactly that ("*" is everything). In Pi a check is the extension of that name.
 GUARDS = {
     "refuse-pattern-kill": ("pretooluse", ("refuse_pattern_kill.py", "shell_guard.py", "antigravity_guard.py"), ("shell", "search")),
-    "browse-only": ("pretooluse", ("browse_only_hook.py", "browse_only_guard.py", "browse_only_antigravity.py"), ("shell", "read", "server")),
     "shartifact-vouch": ("pretooluse", ("shartifact_vouch_gate.py", "vouch_adapter.py"), ("shell", "edit", "page")),
-    "t3-text-gate": ("pretooluse", ("t3_text_gate.py",), ("public-text",)),
+    "t3-text-gate": ("pretooluse", ("t3_text_gate.py",), ("public-text", "chat")),
     "caller-limits": ("pretooluse", ("caller_limits.py",), "*"),
     "agent-check": ("stop", ("bin/agent-check", "cursor_agent_check.py", "antigravity_agent_check.py"), "*"),
     "role-reminder": ("sessionstart", ("caller_limits.py",), "compact"),
@@ -590,6 +589,7 @@ GUARDS = {
 SERVER_TOOLS = {
     "server": (("any-server", "any_tool"),),
     "page": (("shartifacts", "create_artifact"), ("shartifacts", "update_artifact"), ("plane", "page")),
+    "chat": (("t3-code", "t3_thread_send"),),
     "public-text": tuple(("t3-code", tool) for tool in ("pull_request_create", "pull_request_update", "pull_request_respond", "pull_request_review", "create_issue", "comment_on_issue")),
 }
 
@@ -605,11 +605,13 @@ TOOLS = {
     "claude": {"shell": ("Bash", "Monitor"), "search": ("Glob", "Grep"), "read": ("Read",), "edit": ("Write", "Edit", "NotebookEdit"), **server_tools("mcp__{}__{}")},
     # Codex writes an underscore in the name of T3's server.
     "codex": {"shell": ("Bash",), "edit": ("apply_patch",), **server_tools("mcp__{}__{}"),
+              "chat": ("mcp__t3_code__t3_thread_send",),
               "public-text": tuple("mcp__t3_code__" + tool for _, tool in SERVER_TOOLS["public-text"])},
     "cursor": {"shell": ("Shell",), "search": ("Grep",), "read": ("Read",), "edit": ("Write",), **server_tools("MCP:{1}", "CallDynamicTool")},
     "gemini": {"shell": ("run_command",), "search": ("grep_search", "find_by_name"), "read": ("read_file",), "edit": ("write_file", "edit_file"),
                **server_tools("mcp_{}_{}", "call_mcp_tool", "mcp_t3-code_tool_call")},
     "pi": {"shell": ('"bash"',), "read": ('"read"',), "edit": ('"write"', '"edit"'), **server_tools("mcp__{}__{}"), "server": ('"mcp__"',),
+           "chat": ("t3_thread_send",),
            "public-text": tuple(tool for _, tool in SERVER_TOOLS["public-text"])},
 }
 PI_TOOLS = {name for names in TOOLS["pi"].values() for name in names}
@@ -626,7 +628,6 @@ LACKS = {
     },
     "codex": {
         "shartifact-vouch/apply_patch": "Open. Its edit tool can make the file that switches the page check off.",
-        "browse-only/mcp__any-server__any_tool": "Open. Codex can hook server tools (mcp__...).",
         "caller-limits": NO_JOBS,
     },
     "cursor": {
@@ -663,7 +664,7 @@ NOT_GUARDS = {
     "web-search": "a tool Pi does not bring along", "winnow-local": "a tool for Pi",
 }
 PI_EXTENSIONS = Path("dot_pi/private_agent/extensions")
-WHOLE_FOLDERS = ("browse-only", "refuse-pattern-kill", "shartifact-vouch")   # Pi extensions of which every installed file is compared, not only index.ts
+WHOLE_FOLDERS = ("refuse-pattern-kill", "shartifact-vouch")   # Pi extensions of which every installed file is compared, not only index.ts
 
 
 def hook_files(source, profile, variants):
@@ -671,7 +672,7 @@ def hook_files(source, profile, variants):
     files = {}
     excluded = set()
     if "gemini" not in variants:
-        excluded.update(("antigravity_guard.py", "browse_only_antigravity.py", "antigravity_agent_check.py"))
+        excluded.update(("antigravity_guard.py", "antigravity_payload.py", "antigravity_agent_check.py"))
     if profile == WORK:
         excluded.update(("caller_limits.py", "homelab_chat_allowlist.py", "pr_plane_key.py", "shartifact_vouch_gate.py", "vouch_adapter.py", "t3_text_gate.py", "t3_text_leak.py", "t3_text_header.py"))
     if profile in (WORK, POD):

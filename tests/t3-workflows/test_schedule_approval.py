@@ -67,6 +67,44 @@ class ScheduleApprovalCases(unittest.TestCase):
         self.assertEqual(mismatches, [], "helper answers that differ from the shared table")
         self.assertEqual([g["id"] for g in got], [c["id"] for c in table])
 
+    def test_heading_comment_stays_recognised_by_entry_names_and_watchdog_periods(self):
+        yaml_text = "\n".join([
+            "version: 1",
+            "schedules:",
+            "  unapproved:",
+            "    kind: t3-workflow",
+            "    schedule: \"daily 07:00\"",
+            "    enabled: true",
+            "    hosts: [omarchy]",
+            "  approved: # trailing comment",
+            "    kind: t3-workflow",
+            "    schedule: \"every 30 minutes\"",
+            "    enabled: true",
+            "    hosts: [omarchy]",
+            "    approved_by: michael",
+            "    approved_at: \"2026-12-02\"",
+        ]) + "\n"
+        watchdog = REPO / "dot_local/share/agent-harness/workflow_clients/watchdog-scan.ts"
+        script = r"""
+const { loadTs } = require(process.argv[1]);
+const sa = loadTs(process.argv[2]);
+const wd = loadTs(process.argv[3]);
+const raw = process.argv[4];
+process.stdout.write(JSON.stringify({
+  names: sa.scheduleEntryNames(raw),
+  unapproved: sa.scheduleApproval(raw, 'unapproved', 'omarchy'),
+  approved: sa.scheduleApproval(raw, 'approved', 'omarchy'),
+  periods: Object.fromEntries(wd.wakePeriods(raw)),
+}));
+"""
+        with tempfile.TemporaryDirectory() as td:
+            got = json.loads(run_js(script, [str(watchdog), yaml_text], {"XDG_CONFIG_HOME": td}))
+        self.assertEqual(got["names"], ["unapproved", "approved"])
+        self.assertEqual(got["unapproved"], {"ok": False, "reason": "approval-incomplete"})
+        self.assertEqual(got["approved"], {"ok": True, "reason": "ok"})
+        self.assertEqual(got["periods"]["approved"]["everyMs"], 30 * 60_000)
+        self.assertEqual(got["periods"]["unapproved"]["dailyAt"], "07:00")
+
 
 class KillSwitch(unittest.TestCase):
     def switch_off(self, env: dict[str, str], watchdog_env: str | None) -> bool:

@@ -65,6 +65,9 @@ def _lex_py(text):
     offset = lambda rc: starts[rc[0] - 1] + rc[1]  # noqa: E731
     toks, fstart, depth = [], None, 0  # depth counts open f-strings: 3.12 emits a nested f-string's own start and end tokens inside the outer one
     for tt in tokenize.generate_tokens(io.StringIO(text).readline):
+        # DEDENT and ENDMARKER can refer to a synthetic line past EOF.
+        if tt.type in (tokenize.DEDENT, tokenize.ENDMARKER):
+            continue
         s, e = offset(tt.start), offset(tt.end)
         if FSTRING_START is not None and tt.type == FSTRING_START:
             if depth == 0:

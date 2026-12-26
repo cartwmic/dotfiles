@@ -39,7 +39,7 @@ _GENUINE_POPEN = subprocess.Popen
 _REAL_HOOK_RAN = set()  # harnesses whose rendered shell command has already run in a real subprocess in this process
 _REAL_CHECKER_RAN = False
 _CHECKER_BYTES = (ROOT / "dot_local/bin/executable_public-text-check").read_bytes()
-_HOOK_MODULES = ("t3_text_gate", "t3_text_leak", "t3_text_header", "t3_text_other", "vouch_adapter", "guard_deadline", "browse_only_antigravity", "gh_agent_header", "gh_comment_check")
+_HOOK_MODULES = ("t3_text_gate", "t3_text_leak", "t3_text_header", "t3_text_other", "vouch_adapter", "guard_deadline", "antigravity_payload", "gh_agent_header", "gh_comment_check")
 
 
 class _InprocPopen:
@@ -160,7 +160,7 @@ class Gate(unittest.TestCase):
         for name in ("t3_text_gate.py", "t3_text_leak.py", "t3_text_header.py", "guard_deadline.py"):
             shutil.copy(HOOKS / name, self.hooks / name)
         shutil.copy(HOOKS / "executable_vouch_adapter.py", self.hooks / "vouch_adapter.py")
-        shutil.copy(HOOKS / "executable_browse_only_antigravity.py", self.hooks / "browse_only_antigravity.py")  # how Antigravity's calls are read
+        shutil.copy(HOOKS / "antigravity_payload.py", self.hooks / "antigravity_payload.py")  # how Antigravity's calls are read
         (self.hooks.parent / "public-text-classes.json").write_text(public_text_table.render())
         self.lib = self.home / ".local/share/gh-wrapper/lib"
         shutil.copytree(ROOT / "scripts/gh-wrapper-lib", self.lib, ignore=shutil.ignore_patterns("__pycache__"))
@@ -330,6 +330,26 @@ class Gate(unittest.TestCase):
 
 
 class Refusals(Gate):
+    def test_local_chat_delivery_asks_for_purpose_and_passes_an_immediate_send(self):
+        clients = self.hooks.parent / "workflow_clients"
+        clients.mkdir()
+        shutil.copy(ROOT / "dot_local/share/agent-harness/workflow_clients/notice_delivery.py", clients)
+        state = self.home / ".local/state/agent-ops"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "notice-minutes").write_text("20")
+        for harness in self.HARNESSES:
+            args = {"threadId":"coord", "message":"private"}
+            for fields, allowed in [({},True), ({"clientRequestId":"routine-123"},False), ({"clientRequestId":"correction-123"},True), ({"message":"URGENT: help"},True), ({"clientRequestId":"now-123"},True),
+                                    ({"message":"[coordinator-clear:run] Fresh start", "freshContext":True,
+                                      "clientRequestId":"coordinator-clear-run"},True), ({"threadId":"peer"},True)]:
+                for refusal in self.call(harness, "t3_thread_send", {**args, **fields}, AGENT_COORDINATOR_THREAD_ID="coord"):
+                    if allowed:
+                        self.assertIsNone(refusal)
+                    else:
+                        self.assertIn("notice_delivery.py coordinator routine", refusal)
+        self.assertNotIn("private", (state/"workflows.jsonl").read_text())
+
+
     def test_a_key_in_each_text_field_is_refused_in_every_harness_and_named_by_field_and_line_only(self):
         for harness in self.HARNESSES:
             for tool, (args, fields) in TOOL_FIELDS.items():
@@ -545,6 +565,7 @@ class Broken(Gate):
         os.mkfifo(self.home / "alive")
         alive = os.open(self.home / "alive", os.O_RDONLY | os.O_NONBLOCK)
         self.addCleanup(os.close, alive)
+        # real-clock: only killing the live command closes the pipe before the check expires
         (self.home / "bin/gh").write_text('#!/bin/sh\nexec 9>"$HOME/alive"\necho up >&9\nexec sleep 300\n')
         self.assertIn("did not finish", self.call("claude", "pull_request_respond", {"body": CLEAN})[0])
         self.assertEqual(os.read(alive, 100), b"up\n")
@@ -939,7 +960,7 @@ class Functions(unittest.TestCase):
             spec.loader.exec_module(sys.modules[name])
         installed_names = tempfile.TemporaryDirectory()  # the adapter reads this file by its installed name
         cls.addClassCleanup(installed_names.cleanup)
-        shutil.copy(HOOKS / "executable_browse_only_antigravity.py", Path(installed_names.name) / "browse_only_antigravity.py")
+        shutil.copy(HOOKS / "antigravity_payload.py", Path(installed_names.name) / "antigravity_payload.py")
         sys.modules["vouch_adapter"].HERE = installed_names.name
         cls.gate, cls.leak, cls.header = (sys.modules["t3_text_" + name] for name in ("gate", "leak", "header"))
 
@@ -1115,6 +1136,7 @@ class Functions(unittest.TestCase):
         # git is missing, fails, or does not finish (this one takes the 5 s of the time limit). The last two do print an address, which must not count.
         os.environ["PATH"] = str(self.home / "bin")
         (self.home / "bin").mkdir()
+        # real-clock: git must outlast the five-second subprocess timeout yet exit if the timeout is removed
         for git in (None, "exit 1", "exec /bin/sleep 8"):
             with self.subTest(git=git):
                 if git:
@@ -1259,14 +1281,14 @@ class Installers(unittest.TestCase):
             self.assertEqual(timeout, 60)
             self.assertEqual([t for t in TOOL_FIELDS if not re.search(matcher, name % t)], [], harness)
             self.assertEqual([t for t in ("pull_request_merge", "pull_request_read", "t3_create_issue", "create_issues") if re.search(matcher, name % t)], [], harness)
-            self.assertEqual(sorted(re.search(r"\(((?:[a-z_]+\|)+[a-z_]+)\)", matcher).group(1).split("|")), sorted([*TOOL_FIELDS, *(["tool_call"] if harness == "antigravity" else [])]), harness)
+            self.assertEqual(sorted(re.search(r"\(((?:[a-z0-9_]+\|)+[a-z0-9_]+)\)", matcher).group(1).split("|")), sorted([*TOOL_FIELDS, "t3_thread_send", *(["tool_call"] if harness == "antigravity" else [])]), harness)
         # Cursor names a deferred call by this one tool, for every server
         self.assertEqual([n for n in ("CallDynamicTool", "CallDynamicTools", "MyCallDynamicTool", "Shell") if re.search(installed("cursor")[0][0], n)], ["CallDynamicTool"])
         # Antigravity names T3's wrapper tool, and one tool for every server from its settings file
         self.assertEqual([n for n in ("mcp_t3-code_tool_call", "mcp_t3-code_tool_search", "call_mcp_tool", "run_command") if re.search(installed("antigravity")[0][0], n)],
                          ["mcp_t3-code_tool_call", "call_mcp_tool"])
         pi = (ROOT / "dot_pi/private_agent/extensions/t3-text-gate/index.ts").read_text()
-        self.assertEqual(sorted(re.search(r"__\(([a-z_|]+)\)\$/", pi).group(1).split("|")), sorted(TOOL_FIELDS))
+        self.assertEqual(sorted(re.search(r"__\(([a-z0-9_|]+)\)\$/", pi).group(1).split("|")), sorted([*TOOL_FIELDS, "t3_thread_send"]))
         gate = (HOOKS / "t3_text_gate.py").read_text()
         self.assertEqual(sorted(re.findall(r'^    "([a-z_]+)": \(', gate, re.M)), sorted(TOOL_FIELDS))
 

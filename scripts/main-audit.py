@@ -44,7 +44,6 @@ DISCREPANCY = {
     "waiver-reuse", "contract-mismatch", "plane-key-conflict", "deployment-regression", "premature-closure",
 }
 INCOMPLETE = {"incomplete", "tip-moved", "range-unbound", "producer-unverified", "ambiguous"}
-ESCALATE = {"foreign-status", "forged-record"}
 COUNT_OF = {
     "uncovered-update": "uncovered", "stale-approval": "stale", "waiver-reuse": "waiver_reuse",
     "foreign-status": "foreign", "forged-record": "forged", "live-unverified": "outstanding_live",
@@ -531,12 +530,10 @@ class Ctx:
         self.files = man.get("files", {})
         self.run = run
         self.pin = pin
-        self.producer_id = producer_id
         self.journal = journal
         self.jrows = journal["rows"] if journal["ok"] else []
         # Foreign-status rows count even from an incomplete journal: a row that exists is evidence.
         self.foreign_rows = [r for r in journal.get("any_rows", []) if r.get("action") == "foreign-status"]
-        self.waivers = waivers
         self.repo = man.get("repo")
 
 
@@ -1231,7 +1228,6 @@ def check(a):
 
 
 def finish(run, man, journal, waivers, a, checked, n_req, n_post, observed, absent, forced=None):
-    root = os.path.dirname(run.dir)
     with open(os.path.join(run.dir, "events.jsonl"), "w") as f:
         for ev in run.events:
             f.write(json.dumps(ev, sort_keys=True) + "\n")
@@ -1586,9 +1582,15 @@ def externals_standin(export, tmp):
     """No network for externals. Each archive table's url in the export's .chezmoiexternal.toml points at a local
     .tar.gz in the temp dir, holding one empty file per `include` pattern (`**` -> f, `*` -> x) under
     `stripComponents` top folders. The file itself stays, so an `include ".chezmoiexternal.toml"` still renders."""
-    path = os.path.join(export, ".chezmoiexternal.toml")
-    if not os.path.isfile(path):
-        return
+    for directory, _, files in os.walk(export):
+        if ".chezmoiexternal.toml" in files:
+            path = os.path.join(directory, ".chezmoiexternal.toml")
+            if not os.path.islink(path):
+                # Each source directory numbers its archive tables from zero.
+                _standin_file(path, tempfile.mkdtemp(dir=tmp))
+
+
+def _standin_file(path, tmp):
     with open(path, encoding="utf-8", errors="replace") as fh:
         text = fh.read()
     blocks = re.split(r"(?m)^(?=\[)", text)

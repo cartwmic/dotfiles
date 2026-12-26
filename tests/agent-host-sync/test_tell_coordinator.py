@@ -20,6 +20,7 @@ echo "$*" >> "$HOME/calls"
 case $3 in
   short) echo 'No thread short. Did you mean `mcp:launch:full`?' >&2; exit 1 ;;
   gone) echo "starting" >&2; echo "t3: not running" >&2; exit 1 ;;
+  # real-clock: exercise the send timeout against a command that stays alive
   slow) exec sleep 30 ;;
 esac
 cat >> "$HOME/messages"

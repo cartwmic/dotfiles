@@ -38,7 +38,6 @@ recording hook (dot_local/share/test-ledger/hook/sitecustomize.py, tested by tes
 """
 import argparse
 import datetime
-import glob
 import json
 import os
 import re

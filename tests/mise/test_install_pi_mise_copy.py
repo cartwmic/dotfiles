@@ -93,6 +93,7 @@ class InstallPiMiseCopyTests(unittest.TestCase):
                    "MISE_TRUSTED_CONFIG_PATHS": str(project), "MISE_YES": "1"}
             outputs = []
             for _ in range(runs):
+                # real-clock: each independent install has a hang guard, including the idempotence run
                 done = subprocess.run([MISE, "run", "install-pi"], cwd=project, env=env, text=True, capture_output=True, timeout=60)
                 outputs.append(done)
             calls = (t / "calls").read_text().splitlines() if (t / "calls").exists() else []

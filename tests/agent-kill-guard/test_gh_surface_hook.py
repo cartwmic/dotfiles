@@ -273,7 +273,7 @@ class GhSurfaceIsInstalledWithTheRules(unittest.TestCase):
 
     def test_the_source_directory_has_the_module_beside_the_rules(self):
         self.assertTrue((HOOKS / "gh_surface.py").is_file())
-        self.assertIn("import gh_surface", (HOOKS / "bash_rules.py").read_text())
+        self.assertIn("gh_surface.py", (HOOKS / "bash_rules.py").read_text())
 
 
 if __name__ == "__main__":

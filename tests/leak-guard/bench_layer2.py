@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Step 0, layer 2 alone (AGENT-219): times a real pre-push on a work-mac.jsonl-sized diff, through the installed hook. Prints counts and seconds only.
+"""Step 0, layer 2 alone (AGENT-219): times a real pre-push on a work-mode.jsonl-sized diff, through the installed hook. Prints counts and seconds only.
 
     bench_layer2.py [--exact-flags]
 
-Makes a temp bare remote and a clone, adds tests/golden-effects/work-mac.jsonl and docs/profiles.md in one commit, installs a pre-push hook that
+Makes a temp bare remote and a clone, adds tests/golden-effects/work-mode.jsonl and docs/profiles.md in one commit, installs a pre-push hook that
 runs this checkout's guard, and pushes. Terms: 2,119 made-up plain terms (bench_layer1.py make-terms, none hit). Context: one made-up line.
 LEAK_GUARD_CONFIG_DIR and XDG_STATE_HOME point into the temp dir, so ~/.local/state/leak-guard/log.jsonl is not touched. The run reads
 duration_s, claude_s and chunks from the temp log.jsonl. Each chunk is a real claude call (public repo content only).
@@ -25,7 +25,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 GUARD = os.path.join(REPO, "dot_local", "bin", "executable_leak-guard")
-FILES = ["tests/golden-effects/work-mac.jsonl", "docs/profiles.md"]
+FILES = ["tests/golden-effects/work-mode.jsonl", "docs/profiles.md"]
 SHIM = '''#!/usr/bin/env python3
 # Bench shim (AGENT-219): drops the guard's `--setting-sources ""` pair; every other argument passes unchanged.
 import os, sys
@@ -109,7 +109,7 @@ def main():
             raise SystemExit("no pre-push record in the temp log; push exit %d" % push.returncode)
         e = pre[-1]
         print("flags: %s" % ("the guard's own" if args.exact_flags else "guard's flags minus --setting-sources (shim)"))
-        print("terms: 2119 made-up plain terms, none hit; diff: work-mac.jsonl + profiles.md, one commit; context: %s" % ("default" if args.context == CONTEXT else "custom"))
+        print("terms: 2119 made-up plain terms, none hit; diff: work-mode.jsonl + profiles.md, one commit; context: %s" % ("default" if args.context == CONTEXT else "custom"))
         print("verdict=%s layer=%s findings=%s" % (e.get("verdict"), e.get("layer"), e.get("findings")))
         print("duration_s=%s claude_s=%s chunks=%s wall_s=%s push_exit=%d" % (e.get("duration_s"), e.get("claude_s"), e.get("chunks"), wall,
                                                                              push.returncode))

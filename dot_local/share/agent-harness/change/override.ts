@@ -6,7 +6,9 @@ export function overrideTarget(card: Card & { answeredAt?: string }, id: string)
   if (!match) throw Error("Expected land-override:OWNER/REPO#N@HEAD card");
   const [, repo, pr, head] = match;
   answered(card, id, card.key, "override");
-  if (card.decision !== "Override review for " + repo + "#" + pr + "@" + head + "?") {
+  const plain = "Override review for " + repo + "#" + pr + "?";
+  const legacy = "Override review for " + repo + "#" + pr + "@" + head + "?";
+  if (card.decision !== plain && card.decision !== legacy) {
     throw Error("Owner must approve this exact PR head");
   }
   requireText(card.reason, "owner override reason");

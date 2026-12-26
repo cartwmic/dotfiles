@@ -1,0 +1,67 @@
+#!/bin/sh
+# Shared dispatcher for Blood rewrites with a Python fallback.
+# Usage: blood-exec <name> <fallback-cmd> [fallback-arg ...] -- [user-arg ...]
+# Runs ${BLOOD_INSTALL_NATIVE:-${BLOOD_INSTALL_BIN:-$HOME/.local/share/blood/bin}/.native}/<name>
+# only when it exists, is executable, and its built source stamp (.<name>.stamp) matches the
+# installed source stamp in ${BLOOD_EXPECTED_STAMPS:-$HOME/.local/share/blood/expected.txt}.
+# Wrapped binaries live under bin/.native (off PATH, removed by rm -rf ~/.local/share/blood/bin)
+# so every shell enters via ~/.local/bin/<name> -> blood-exec and falls back to Python when
+# the Blood binary is absent or stale.
+set -eu
+
+refuse() {
+  rule=$1
+  shift
+  PATH="${0%/*}:$PATH" exec "${AGENT_REFUSE:-agent-refuse}" blood-exec "$rule" 2 "$*"
+}
+
+[ "$#" -ge 3 ] || refuse usage "usage: blood-exec <name> <fallback...> -- [args...]"
+name=$1
+case "$name" in ""|*/*|.|..) refuse invalid-name "invalid program name: $name" ;; esac
+shift
+
+fb_n=0
+found=0
+for arg in "$@"; do
+  if [ "$arg" = "--" ]; then
+    found=1
+    break
+  fi
+  fb_n=$((fb_n + 1))
+done
+[ "$found" -eq 1 ] && [ "$fb_n" -ge 1 ] || refuse usage "missing fallback command or -- separator"
+
+bin_root=${BLOOD_INSTALL_BIN:-${HOME:+${HOME}/.local/share/blood/bin}}
+dir=${BLOOD_INSTALL_NATIVE:-${bin_root:+${bin_root}/.native}}
+stamps=${BLOOD_EXPECTED_STAMPS:-${HOME:+${HOME}/.local/share/blood/expected.txt}}
+expected=
+if [ -n "$stamps" ] && [ -r "$stamps" ]; then
+  while IFS=' ' read -r s_hash s_name; do
+    case "$s_hash" in ""|\#*) continue ;; esac
+    if [ "$s_name" = "$name" ]; then
+      expected=$s_hash
+      break
+    fi
+  done < "$stamps"
+fi
+actual=
+if [ -n "$expected" ] && [ -n "$dir" ] && [ -r "$dir/.$name.stamp" ]; then
+  IFS= read -r actual < "$dir/.$name.stamp" || :
+fi
+
+if [ "${BLOOD_EXEC_SEEN:-}" != "$name" ] && [ -n "$expected" ] && [ "$actual" = "$expected" ] && [ -n "$dir" ] && [ -f "$dir/$name" ] && [ -x "$dir/$name" ]; then
+  shift $((fb_n + 1))
+  BLOOD_EXEC_SEEN=$name exec "$dir/$name" "$@"
+fi
+
+total=$#
+i=0
+while [ "$i" -lt "$total" ]; do
+  a=$1
+  shift
+  if [ "$i" -ne "$fb_n" ]; then
+    set -- "$@" "$a"
+  fi
+  i=$((i + 1))
+done
+exec "$@"

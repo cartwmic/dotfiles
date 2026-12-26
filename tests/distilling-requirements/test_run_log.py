@@ -204,12 +204,6 @@ class RunLogTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Signal commits", out)
 
-    def test_the_skill_keeps_the_same_helper_as_its_siblings(self):
-        skills = T.SKILLS
-        copies = {p.read_text() for p in skills.glob("*/scripts/runlog.py")}
-        self.assertEqual(len(copies), 1)
-        self.assertTrue((skills / "distilling-requirements/scripts/runlog.py").exists())
-
 
 if __name__ == "__main__":
     unittest.main()

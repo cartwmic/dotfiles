@@ -331,17 +331,20 @@ def parse_approvals(text):
     """{row key: schedule text or None} for every two-space key under `schedules:`; the key rule is the one scheduleApproval() in stewards.ts uses."""
     rows, inside, current = {}, False, None
     for line in text.splitlines():
-        if re.match(r"^schedules:\s*$", line):
+        if re.match(r"^schedules:(?:\s+#.*|\s*)$", line):
             inside = True
             continue
         if inside and re.match(r"^\S", line) and not line.startswith("#"):
             break
         if not inside:
             continue
-        m = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        m = re.match(r"^  ([A-Za-z0-9_-]+):(?:\s+#.*|\s*)$", line)
         if m:
             current = m.group(1)
             rows[current] = None
+            continue
+        if re.match(r"^ {0,2}[^ \t#]", line):
+            current = None
             continue
         m = re.match(r'^    schedule:\s*"?(.*?)"?\s*$', line)
         if m and current:

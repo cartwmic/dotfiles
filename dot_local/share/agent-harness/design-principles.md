@@ -56,6 +56,7 @@ An answer belongs to the request. A later step may refuse because of a fact a ma
 ## 9. Fix the cause; no arbitrary caps or unrequested defense in depth
 - Don't add budgets, caps, rate limits or thresholds to cover for behavior that is incorrect. If something is noisy, wrong or too frequent, fix its cause. Do not paper over it with an arbitrary limit.
 - Don't add layered safeguards (defense in depth) unless explicitly asked, when the problem would be visible and easy to fix. Prefer visibility and fast fixes over redundant guards.
+- Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none. A fresh reviewer checks the reasoning against the request and the actual behavior. Challenge a copied number even if it was set before the test. A retry costs time, but switching off a check can let requests disappear. Ask for the missing reasoning, never a replacement number by default.
 - Limits that reflect a real external constraint (an API's message size or rate limit) are fine; they are part of the contract.
 
 ## 10. Good enough for personal software
@@ -108,6 +109,8 @@ The two lanes of §12 have different shapes. The pure base is wide and instant: 
 Every change should leave the system easier to understand and change than it found it. Small scope is not licence for shortcuts: build only what the need requires (§4), and build that properly, with clear organization, the right layer and the repo's established patterns. No workarounds, duplicated logic, special cases bolted on, or "clean up later" left behind. When a change makes code, configuration, docs or tests unused, delete them in the same change. When the existing structure no longer fits the change, fix the structure instead of working around it. Scope this to what the change touches; do not retrofit the rest, except Loop Engine, which is brought in line once, fully.
 
 §4 decides how much to build; §16 decides how well. A design that is smaller only because it takes a shortcut fails §16. §10's "good enough" is about scale and hardening, not code quality.
+
+Write no code comments. A comment you need is a smell: rename the code, split the function, or move the reason into a test or contract so the code explains itself. A review finding about a comment alone is a note and never blocks.
 
 **Test:** a reviewer who knows the repo finds nothing in the change that someone will have to clean up later.
 

@@ -15,8 +15,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 # The suites the macOS job runs. A suite whose every pool line is deleted would otherwise drop out of this check too.
 SUITES = ("tests/agent-browser", "tests/agent-docker", "tests/agent-events", "tests/agent-scratch", "tests/hub", "tests/instances",
-          "tests/launchd-reload", "tests/mise", "tests/pnpm-store", "tests/profiles", "tests/spotlight-workshop", "tests/t3-hub",
-          "tests/work-mac-instances")
+          "tests/launchd-reload", "tests/mise", "tests/pnpm-store", "tests/profiles", "tests/spotlight-workshop", "tests/t3-hub")
 
 
 def ci_and_pool():

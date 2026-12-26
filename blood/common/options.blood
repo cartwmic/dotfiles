@@ -1,0 +1,55 @@
+namespace common
+
+@derive(Copy)
+pub enum ValueMode {
+    Text,
+    UnsignedText,
+    Number,
+}
+
+pub enum OptRes {
+    NoMatch,
+    Missing,
+    Val(str),
+}
+
+pub fn take_opt(args: [str], mut i: u64, flag: str, mode: ValueMode) -> OptRes {
+    if i >= args.len() { return .NoMatch }
+    let a = args[i]
+    if a == flag {
+        if i + 1 >= args.len() { return .Missing }
+        let next = args[i + 1]
+        let reject = match mode {
+            .Text => next.len() > 1 && next.starts_with("-")
+            .UnsignedText => next.starts_with("-")
+            .Number => false
+        }
+        if reject { return .Missing }
+        i += 2
+        return .Val(next.clone())
+    }
+    try {
+        let v = std.text.strip_prefix(a, "${flag}=")?
+        i += 1
+        OptRes.Val(v)
+    } catch { std.NotFound => OptRes.NoMatch }
+}
+
+pub fn write_help(text: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn long_option(word: str, flags: [str]) -> Option<str> {
+    let name = std.text.splitn(word, "=", 2)[0]
+    if name.len() <= 2 || !name.starts_with("--") { return .None }
+    let found: Option<str> = .None
+    let ambiguous = false
+    for flag in flags {
+        if name == flag { return .Some(flag.clone()) }
+        if flag.starts_with(name) {
+            ambiguous = found.is_some()
+            found = .Some(flag.clone())
+        }
+    }
+    if ambiguous { .None } else { found }
+}

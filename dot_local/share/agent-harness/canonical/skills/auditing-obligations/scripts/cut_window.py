@@ -45,7 +45,6 @@ from logged import logged  # noqa: E402
 
 CHUNK = 45000
 WRAP = 1500
-NOTICE = re.compile(r"^\s*<(system-reminder|command-name|command-message|command-args|local-command-stdout|local-command-caveat)\b")
 AGENT = [r"Delegated task\b", r"Coordinator\b", r"mcp:", r"<task-notification"]
 NO_TIME = "no time"
 

@@ -1,0 +1,182 @@
+namespace rfacts
+
+@derive(std.Json)
+pub struct PairCount { pub a: str, pub b: str, pub commits: u64 }
+
+pub fn top_pairs(counts: Map<str,u64>) -> Vec<PairCount> {
+    let rows: Vec<PairCount> = []
+    for k in top(counts,30) {
+        let p = k.split("\x00")
+        rows.push(PairCount { a: p[0].clone(), b: p[1].clone(), commits: counts.lookup(k) ?? 0u64 })
+    }
+    rows
+}
+
+pub fn combinations(mut counts: Map<str,u64>, paths: Set<str>, scoped: bool, chosen: Set<str>) {
+    let items = sorted(paths.items_view())
+    for i in 0u64..items.len() {
+        for j in (i+1u64)..items.len() {
+            if !scoped || chosen.contains(items[i]) || chosen.contains(items[j]) { inc(mut counts,pair(items[i],items[j])) }
+        }
+    }
+}
+
+@derive(std.Json)
+pub struct Changes {
+    pub window_days: u64, pub commits_used: u64 = 0, pub commits_skipped: u64 = 0,
+    pub top_file_pairs: Vec<PairCount> = [], pub top_dir_pairs: Vec<PairCount> = [],
+}
+
+pub fn cochange(repo: str,sha: str,t: Tree,a: Options,chosen: Set<str>) -> Changes needs { std.sys.Process } fails { Problem } {
+    let log = git(repo,["-c","core.quotepath=off","log","--since=${a.days}.days.ago","--name-only","--format=@@%H",sha.clone()])?
+    let result = Changes { window_days: a.days }
+    let files = Map.new<str,u64>()
+    let dirs = Map.new<str,u64>()
+    let scoped = !a.scope.is_empty()
+    let active = false
+    let count = 0u64
+    let keep = !scoped
+    let paths = Set.new<str>()
+    let groups_seen = Set.new<str>()
+    for line in "$log\n@@".lines() {
+        if line.starts_with("@@") {
+            if active && keep {
+                if count > a.limit { result.commits_skipped += 1 }
+                else {
+                    result.commits_used += 1
+                    combinations(mut files,paths,scoped,chosen)
+                    combinations(mut dirs,groups_seen,false,chosen)
+                }
+            }
+            active = true
+            count = 0
+            keep = !scoped
+            paths = Set.new<str>()
+            groups_seen = Set.new<str>()
+        } else if !line.trim().is_empty() {
+            count += 1
+            if chosen.contains(line) { keep = true }
+            if t.names.contains(line) {
+                let _ = paths.insert(line.clone())
+                let _ = groups_seen.insert(dir_key(line))
+            }
+        }
+    }
+    result.top_file_pairs = top_pairs(files)
+    result.top_dir_pairs = top_pairs(dirs)
+    result
+}
+
+@derive(std.Json)
+pub struct Branch { pub ref: str, pub last_commit: str }
+@derive(std.Json)
+pub struct Worktree { pub path: Option<str>, pub head: Option<str>, pub branch: Option<str>, pub detached: bool }
+@derive(std.Json)
+pub struct Commit { pub commit: str, pub date: str, pub subject: str }
+@derive(std.Json)
+pub struct Flight {
+    pub branches_not_merged_into_rev: Vec<Branch> = [],
+    pub worktrees: Vec<Worktree> = [],
+    pub plan_commits_14d: Vec<Commit> = [],
+}
+
+pub fn flight(repo: str,sha: str) -> Flight needs { std.sys.Process } fails { Problem } {
+    let result = Flight {}
+    let refs = git(repo,["for-each-ref","--no-merged=$sha","--format=%(refname)%09%(committerdate:iso-strict)","refs/heads","refs/remotes"])?
+    for line in refs.lines() {
+        let f = line.split("\t")
+        if f.len() == 2 && !f[0].ends_with("/HEAD") { result.branches_not_merged_into_rev.push(Branch { ref: f[0].clone(), last_commit: f[1].clone() }) }
+    }
+    let pattern = rx("(?i:\\b(lane|step|phase|move|migrate|refactor|split))|\\bS[1-9]\\b")?
+    for line in git(repo,["log","--since=14.days.ago","--format=%H%x09%cI%x09%s",sha.clone()])?.lines() {
+        let f = std.text.splitn(line,"\t",3)
+        if f.len() == 3 && pattern.find_bytes_at(f[2],0).is_some() { result.plan_commits_14d.push(Commit { commit: f[0].clone(), date: f[1].clone(), subject: f[2].clone() }) }
+    }
+    for block in git(repo,["worktree","list","--porcelain"])?.trim().split("\n\n") {
+        let fields = Map.new<str,str>()
+        for line in block.lines() {
+            let f = std.text.splitn(line," ",2)
+            fields.insert(f[0].clone(),f.get_cloned(1) ?? "")
+        }
+        let branch = (fields.lookup("branch") ?? "").replace("refs/heads/","")
+        result.worktrees.push(Worktree { path: fields.lookup("worktree"), head: fields.lookup("HEAD"), branch: if branch.is_empty() { .None } else { .Some(branch) }, detached: fields.contains("detached") })
+    }
+    result
+}
+
+pub fn changed(repo: str,mut args: Vec<str>,globs: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Problem } {
+    args.push("--")
+    for g in globs { args.push(":(glob)$g") }
+    git(repo,args)?.lines()
+}
+
+pub fn samples(mut row: Map<str,std.json.Value>,files: Vec<str>) fails { Problem } {
+    put(mut row,"files_changed",files.len())?
+    put(mut row,"files",files.slice(0,std.num.min(20u64,files.len())))?
+}
+
+pub fn branches(repo: str,sha: str,globs: Vec<str>,live: Flight) -> Vec<Map<str,std.json.Value>> needs { std.sys.Process } fails { Problem } {
+    let refs = git(repo,["for-each-ref","--format=%(refname)%09%(objectname)%09%(committerdate:iso-strict)","refs/heads","refs/remotes"])?
+    let heads = Map.new<str,str>()
+    let dates = Map.new<str,str>()
+    let twins = Map.new<str,str>()
+    for line in refs.lines() {
+        let f = line.split("\t")
+        if f.len() != 3 || f[0].ends_with("/HEAD") { continue }
+        let parts = std.text.splitn(f[0],"/",4)
+        if f[0].starts_with("refs/remotes/") && parts.len() == 4 {
+            let local = "refs/heads/${parts[3]}"
+            if (heads.lookup(local) ?? "") == f[1] { twins.insert(local.clone(),f[0].clone()); continue }
+        }
+        heads.insert(f[0].clone(),f[1].clone())
+        dates.insert(f[0].clone(),f[2].clone())
+    }
+    for wt in live.worktrees {
+        if wt.head is .Some(obj) && wt.branch.is_none() {
+            let key = "worktree:${wt.path ?? ""}"
+            heads.insert(key.clone(),obj.clone())
+            dates.insert(key.clone(),git(repo,["log","-1","--format=%cI",obj.clone()])?.trim())
+        }
+    }
+    let rows: Vec<Map<str,std.json.Value>> = []
+    for key in sorted(heads.keys_view()) {
+        let obj = heads.lookup(key) ?? ""
+        let range = "$sha...$obj"
+        let row = Map.new<str,std.json.Value>()
+        put(mut row,"ref",key)?
+        put(mut row,"last_commit",dates.lookup(key) ?? "")?
+        let cmd: Vec<str> = ["-c","core.quotepath=off","diff","--name-only",range.clone()]
+        let files = try { changed(repo,mut cmd,globs)? } catch { Problem { msg,.. } => {
+            put(mut row,"error",msg)?
+            rows.push(move row)
+            continue
+        } }
+        if files.is_empty() { continue }
+        let counts = std.text.split_whitespace(git(repo,["rev-list","--left-right","--count",range.clone()])?)
+        let n = 0u64
+        for line in git(repo,["cherry",sha.clone(),obj.clone()])?.lines() { if line.starts_with("+") { n += 1 } }
+        row.insert("ahead",parsed(counts[1])?)
+        row.insert("behind",parsed(counts[0])?)
+        put(mut row,"unmerged_patches",n)?
+        samples(mut row,files)?
+        if twins.lookup(key) is .Some(remote) { put(mut row,"remote_ref",remote)? }
+        rows.push(move row)
+    }
+    rows
+}
+
+pub fn plans(repo: str,globs: Vec<str>,live: Flight) -> Vec<Map<str,std.json.Value>> needs { std.sys.Process } fails { Problem } {
+    let rows: Vec<Map<str,std.json.Value>> = []
+    for c in live.plan_commits_14d {
+        let cmd: Vec<str> = ["diff-tree","--no-commit-id","--name-only","-r","--root",c.commit.clone()]
+        let files = changed(repo,mut cmd,globs)?
+        if files.is_empty() { continue }
+        let row = Map.new<str,std.json.Value>()
+        put(mut row,"commit",c.commit)?
+        put(mut row,"date",c.date)?
+        put(mut row,"subject",c.subject)?
+        samples(mut row,files)?
+        rows.push(move row)
+    }
+    rows
+}

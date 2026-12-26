@@ -6,7 +6,7 @@ repository (docs/leak-guard.md).
 Order: `gh auth ...` and `gh --version` go straight to the real gh. Every other command is then classified (lib/gh_classify.py) and run through the layers in
 lib/ (lib/gh_layers.py). With ~/.config/gh-wrapper/budget saying `on`, that is every layer (rewrite, budget, log, each present only when its file is). With the
 budget file missing or `off`, only the layers in gh_layers.ALWAYS run (the watch-interval default, on every profile); the budget and log layers are not read.
-Then the leak-guard check below, then the real gh.
+Then the work-profile `shartifacts-link` check when `~/.config/gh-wrapper/shartifacts-link` says `on` in an agent session, then the leak-guard check below, then the real gh.
 
 The guarded repositories are the lines of ~/.config/leak-guard/repos (`owner/name`, or `host/owner/name` off github.com); with no such file the check does
 nothing. For a command aimed at a guarded repository it gathers the text the command sends (titles, bodies, notes, comments, `gh api` fields and
@@ -29,6 +29,7 @@ import posixpath
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -974,18 +975,163 @@ def run_child(real, args, stdin_data, env):
     return proc.returncode
 
 
+SHARTIFACTS_HOST_BYTES = re.compile(rb"(?<![\w-])shartifacts\.internal\.cartwmic\.com", re.I)
+SHARTIFACTS_API_REST = re.compile(
+    r"(?:api/v3/)?(?:repos/[^/]+/[^/]+|repositories/\d+)/(?:pulls|issues)(?:/\d+)?(?:/(?:comments(?:/\d+(?:/replies)?)?|reviews(?:/\d+(?:/events)?)?))?")
+SHARTIFACTS_VERBS = {("pr", "create"), ("pr", "edit"), ("pr", "comment"), ("pr", "review"), ("pr", "close"), ("pr", "reopen"),
+                     ("issue", "create"), ("issue", "edit"), ("issue", "comment"), ("issue", "close"), ("issue", "reopen")}
+AGENT_MARKERS = ("CLAUDECODE", "CODEX_THREAD_ID", "CURSOR_AGENT", "PI_CODING_AGENT", "ANTIGRAVITY_AGENT")
+SHARTIFACTS_LINK_MSG = (
+    "A link to shartifacts.internal.cartwmic.com in pull request or issue text is refused in agent sessions on the work profile (the `shartifacts-link` rule): "
+    "this command would put that internal host in a pull request or issue title, body or comment, and readers of the pull request cannot open an internal host; the link shows the host too. "
+    "Describe the result in words or paste the content instead of linking it."
+)
+SHARTIFACTS_UNREADABLE_MSG = (
+    "This command is refused in agent sessions on the work profile (the `shartifacts-link` rule): the wrapper cannot read the text it would post (%s), so it cannot check it for a link to "
+    "shartifacts.internal.cartwmic.com, which readers of the pull request cannot open. Write the text to a file the wrapper can read, or describe the result in words or paste the content."
+)
+
+
+def in_agent_session():
+    return any(os.environ.get(name) for name in AGENT_MARKERS)
+
+
+def _read_link_source(texts, path):
+    """Read a text source for the work-profile link check: `-` buffers stdin for replay; non-regular files and fd aliases fail closed without consuming them."""
+    if path == "-":
+        return texts.read("-")
+    if re.match(r"/dev/(?:stdin$|fd/)|/proc/[^/]+/fd/", os.path.abspath(path)):
+        raise Refuse("a pipe or file descriptor path")
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise Refuse("a non-regular file")
+    except OSError as e:
+        raise Refuse("cannot read a text file the command names (%s)" % e.strerror)
+    return texts.read(path)
+
+
+def check_shartifacts_link(args, texts, real=None, depth=0):
+    """Work profile, agent sessions only: refuse PR/issue/comment writes whose actual text names shartifacts.internal.cartwmic.com (see AGENT-283). Returns (message, reason) or None."""
+    if not args or args in (["-h"], ["--help"], ["--version"]):
+        return None
+    args = words_first(args) or args
+    if args[0] in NOT_REPO:
+        return None
+    if args[0][:1] in ("", "-"):
+        if any(SHARTIFACTS_HOST_BYTES.search(a.encode()) for a in args):
+            return SHARTIFACTS_LINK_MSG, "shartifacts-link"
+        words = [a for a in args if a and not a.startswith("-")]
+        if any(w in ("pr", "issue", "api") for w in words):
+            return SHARTIFACTS_UNREADABLE_MSG % "flags before the command words prevented reading the post", "unreadable-text"
+        return None
+    group = args[0]
+    if group == "api":
+        method, endpoint, fields, inputs, _, helped, unknown, missing = parse_api(args[1:])
+        if helped:
+            return None
+        if unknown is not None or missing is not None:
+            if any(SHARTIFACTS_HOST_BYTES.search(a.encode()) for a in args):
+                return SHARTIFACTS_LINK_MSG, "shartifacts-link"
+            ep = address_path(endpoint) if endpoint else ""
+            if not endpoint or is_graphql(endpoint) or SHARTIFACTS_API_REST.fullmatch(ep):
+                return SHARTIFACTS_UNREADABLE_MSG % "an unrecognised or incomplete `gh api` flag prevented reading the request", "unreadable-text"
+            return None
+        write = (method or ("POST" if fields or inputs else "GET")).upper() not in ("GET", "HEAD")
+        if not write:
+            return None
+        ep = address_path(endpoint)
+        graphql = is_graphql(endpoint)
+        if not graphql and not SHARTIFACTS_API_REST.fullmatch(ep):
+            return None
+        from urllib.parse import parse_qsl
+        all_fields = fields + [(False, "%s=%s" % pair) for pair in parse_qsl(endpoint.partition("?")[2], keep_blank_values=True)]
+        payloads, query = [], None
+        try:
+            for typed, kv in all_fields:
+                key, _, val = kv.partition("=")
+                data = _read_link_source(texts, val[1:]) if typed and val.startswith("@") else val.encode()
+                payloads.append(data)
+                if key == "query":
+                    query = (query or b"") + data
+            for path in inputs:
+                data = _read_link_source(texts, path)
+                payloads.append(data)
+                if graphql:
+                    try:
+                        doc = json.loads(data.decode())
+                    except (ValueError, UnicodeDecodeError):
+                        doc = None
+                    if isinstance(doc, dict) and isinstance(doc.get("query"), str):
+                        query = (query or b"") + doc["query"].encode()
+        except Refuse as r:
+            return SHARTIFACTS_UNREADABLE_MSG % r, "unreadable-text"
+        if graphql and (query is None or not is_mutation(query)):
+            return None
+        if any(SHARTIFACTS_HOST_BYTES.search(data) for data in payloads):
+            return SHARTIFACTS_LINK_MSG, "shartifacts-link"
+        return None
+    if group not in BUILTIN:
+        if real and depth == 0:
+            try:
+                expansion = lookup_alias(real, group)
+            except Refuse:
+                expansion = None
+            if expansion and not expansion.startswith("!"):
+                try:
+                    return check_shartifacts_link(expand_alias(expansion, args), texts, real, depth + 1)
+                except Refuse:
+                    pass
+        return None
+    norm = normalize_group_flags(args) or args
+    group, verb, _ = split_command(norm)
+    if group in ("pr", "issue") and verb == "new":
+        verb = "create"
+        norm = [group, "create"] + norm[2:]
+    if (group, verb) in SHARTIFACTS_VERBS:
+        flags, _, unknown, missing = parse_flags(norm[1:], group, verb)
+        if unknown is None and missing is None and last_help(flags):
+            return None
+        if unknown is not None or missing is not None:
+            if any(SHARTIFACTS_HOST_BYTES.search(a.encode()) for a in args):
+                return SHARTIFACTS_LINK_MSG, "shartifacts-link"
+            return SHARTIFACTS_UNREADABLE_MSG % "an unrecognised or incomplete flag prevented reading the post", "unreadable-text"
+        kinds = TEXT[(group, verb)]
+        found = [(kinds[name], val, kinds[name] in FROM_FILE) for name, val in flags if name in kinds and val is not None]
+        composed = {name for name, _ in flags} & COMPOSED.get((group, verb), set())
+        if found:
+            composed.discard("edit-last")
+        if composed:
+            return SHARTIFACTS_UNREADABLE_MSG % ("--%s lets gh compose text the wrapper cannot read" % sorted(composed)[0]), "unreadable-text"
+        try:
+            for _, val, from_file in found:
+                data = _read_link_source(texts, val) if from_file else val.encode()
+                if SHARTIFACTS_HOST_BYTES.search(data):
+                    return SHARTIFACTS_LINK_MSG, "shartifacts-link"
+        except Refuse as r:
+            return SHARTIFACTS_UNREADABLE_MSG % r, "unreadable-text"
+    return None
+
+
 def checked_run(real, args, t0, wait):
     """Check the texts a command sends to a guarded repository, then run the real gh. Returns the exit code (or replaces this process with gh)."""
+    texts = Texts()
+    if layers_on("shartifacts-link") and in_agent_session():
+        refused = check_shartifacts_link(args, texts, real)
+        if refused:
+            message, reason = refused
+            log(command_name(args) or "unrecognised", "block", "shartifacts-link", 0, t0, reason=reason)
+            print(message, file=sys.stderr)
+            return 1
     repos = guarded_repos()
     if not repos:
-        return run_real(real, args, None, wait=wait)
+        return run_real(real, args, texts.stdin, wait=wait)
     command = command_name(args) or "unrecognised"
     skip = os.environ.get("LEAK_GUARD_SKIP", "").strip()
-    texts = Texts()
     try:
-        name, texts, targets = decide(args, repos, texts, real)
+        name, decided, targets = decide(args, repos, texts, real)
+        stdin_data = decided.stdin if decided and decided.stdin is not None else texts.stdin
         if not name:
-            return run_real(real, args, texts.stdin if texts else None, wait=wait)
+            return run_real(real, args, stdin_data, wait=wait)
         command = name
         if skip:
             ask = approve_skip(skip, command, t0)
@@ -993,17 +1139,17 @@ def checked_run(real, args, t0, wait):
                 return 1
             log(command, "skip", "override", 0, t0, ask=ask)
             print("leak-guard gh: check skipped (ask %d); logged." % ask, file=sys.stderr)
-            return run_real(real, args, texts.stdin, wait=wait)
-        if not texts.items:
+            return run_real(real, args, stdin_data, wait=wait)
+        if not decided.items:
             log(command, "pass", "none", 0, t0)
-            return run_real(real, args, texts.stdin, True, wait)
-        ok, layer, findings, verdict = run_guard(texts, t0, command, targets[0] if len(targets) == 1 else None)
+            return run_real(real, args, stdin_data, True, wait)
+        ok, layer, findings, verdict = run_guard(decided, t0, command, targets[0] if len(targets) == 1 else None)
         if not ok:
             log(command, "block", layer, findings, t0)
             print("leak-guard gh: BLOCKED. `gh %s` was not run." % command, file=sys.stderr)
             return 1
         log(command, "pass", layer, findings, t0)
-        return run_real(real, args, texts.stdin, True, wait)
+        return run_real(real, args, stdin_data, True, wait)
     except Help as h:
         if h.note:
             print(h.note, flush=True)

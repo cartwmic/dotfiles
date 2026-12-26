@@ -200,7 +200,7 @@ exit 124
         self.command("on")
         self.assertEqual(self.start()[0].returncode, 0)
 
-    def test_fewer_than_half_usable_after_ten_stops_new_ones(self):
+    def test_past_grades_and_unjudged_work_do_not_stop_new_helpers(self):
         log = self.state / "agent-harness/cluster-builder.jsonl"
         log.parent.mkdir(parents=True)
         def ran(good, bad, unjudged=0):
@@ -209,12 +209,10 @@ exit 124
                 rows += [{"action": "start", "id": "t%d" % n, "repo": "r"}, {"action": "end", "id": "t%d" % n, "ran": True, "files": 1, "trouble": None}]
                 rows += [{"action": "mark", "id": "t%d" % n, "usable": n < good, "why": "w"}] if n < good + bad else []
             log.write_text("".join(json.dumps(r) + "\n" for r in rows))
-        for few in ((4, 6), (4, 5, 1)):
-            ran(*few)
-            self.refused(self.start()[0], "only 4 of the 10 tasks that ran are marked usable")
-        for enough in ((5, 5), (0, 9)):
-            ran(*enough)
-            self.assertEqual(self.start()[0].returncode, 0, enough)
+        for history in ((4, 6), (4, 5, 1), (0, 0, 10), (5, 5), (0, 9)):
+            ran(*history)
+            self.assertIn("%d usable" % history[0], self.command("status").stdout)
+            self.assertEqual(self.start()[0].returncode, 0, history)
 
     def test_another_program_than_claude_code_an_empty_brief_and_an_unknown_task_are_refused(self):
         self.refused(self.command("mark", "nobody", "usable", "x"), "no task nobody")

@@ -20,6 +20,13 @@ def all_lines(text):
 
 
 class RuleTable(unittest.TestCase):
+    def test_python_eof_without_newline(self):
+        for text in ("x = 1", "if True:\n    x = 1"):
+            with self.subTest(text=text):
+                tokens = lex.lex("py", text).toks
+                self.assertEqual(tokens, lex.lex("py", text + "\n").toks)
+                self.assertEqual(tokens[-1].end, len(text))
+
     def test_pi_stand_in_is_refused_on_the_port_line(self):
         index = lex.lex("ts", fixture("pi/dot_pi/private_agent/extensions/seat-guard/index.ts"))
         test_text = fixture("pi/dot_pi/private_agent/extensions/seat-guard/index.test.ts")

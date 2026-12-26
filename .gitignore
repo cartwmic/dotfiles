@@ -21,3 +21,6 @@ dot_local/bin/__pycache__/
 
 # runtime log written by the auto-compact extension
 dot_pi/private_agent/extensions/auto-compact/auto-compact.log
+
+# Blood downloaded dependency cache (pinned in blood/package.lock)
+blood/.blood/

@@ -294,7 +294,7 @@ class CleanupTest(Base):
         self.assertEqual({c.split(" |")[0] for c in self.cleanups}, {"qmd cleanup"}, "no flags, never --dry-run or anything else")
 
     def test_held_lock_exits_75_and_does_not_clean(self):
-        p = self.e.popen(FAKE_QMD_SLEEP="update", FAKE_QMD_SECS="30")
+        p = self.e.popen(FAKE_QMD_SLEEP="update")
         self.assertIsNotNone(self.e.qmd_pid())
         self.assertEqual(self.e.run(), 75)
         self.assertEqual(self.cleanups, [])

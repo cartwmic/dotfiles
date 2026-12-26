@@ -17,6 +17,9 @@ from pathlib import Path
 from test_schedule import Chezmoi, RUNNER, SYS, render
 from test_qmd import REPO
 
+sys.path.insert(0, str(REPO / "tests/support"))
+from fake_clock import FakeClock  # noqa: E402
+
 SERVICE = REPO / "dot_config/systemd/user/qmd-refresh.service.tmpl"
 TIMER = REPO / "dot_config/systemd/user/qmd-refresh.timer.tmpl"
 LOADER = REPO / "run_onchange_after_93_qmd_refresh_systemd.sh.tmpl"
@@ -386,8 +389,12 @@ class RunnerOn75Test(unittest.TestCase):
             fake = root / "qmd-refresh"
             fake.write_text("#!/bin/sh\necho 'qmd-refresh: another refresh is running' >&2\nexit 75\n")
             fake.chmod(0o755)
-            p = subprocess.run(["/bin/sh", str(RUNNER), "--wait", "3600"], capture_output=True, text=True, timeout=60,
-                               env=dict(HOME=str(root), PATH=SYS, QMD_REFRESH_BIN=str(fake), QMD_REFRESH_LOG_DIR=str(root / "logs")))
+            env = dict(HOME=str(root), PATH=SYS, QMD_REFRESH_BIN=str(fake), QMD_REFRESH_LOG_DIR=str(root / "logs"))
+            clock = FakeClock(root, env)
+            try:
+                p = subprocess.run(["/bin/sh", str(RUNNER), "--wait", "3600"], capture_output=True, text=True, timeout=60, env=env)
+            finally:
+                clock.close()
             self.assertEqual(p.returncode, 75, p.stderr)
 
 

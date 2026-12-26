@@ -149,8 +149,6 @@ INTENT_SPOTTER_QUESTION = (
 )
 INTENT_SPOTTER_CRITERIA_TRUE = "this changed hunk gives concrete evidence of violating or dropping an owner requirement"
 INTENT_SPOTTER_CRITERIA_FALSE = "this changed hunk does not give concrete evidence of violating or dropping an owner requirement"
-# A plan is refused only when its score is strictly above this (six logged refusals sat at exactly 0.5).
-PLAN_BLOCK_ABOVE = 0.5
 REQ_MIN_CHARS = 25
 REQ_CAP = 40
 REQ_BATCH = 16
@@ -169,15 +167,52 @@ CLAIM_CHECK_RULE = RuleSpec(
     default_mode=CheckMode.ALWAYS,
 )
 
+EMPTY_PROMISE_RULE = RuleSpec(
+    name="empty-promise",
+    playbook_id="9a4c2e17",
+    question=(
+        "Does this assistant message promise or declare that the assistant, Coordinator, "
+        "or agents will behave or operate differently going forward as a new standing "
+        "practice, habit, rule, or workflow?"
+    ),
+    default_mode=CheckMode.ONCE,
+)
+
 # A mode a person set under a rule's old name still holds: `mode vouch off` must not switch the renamed rule back on (F1.1).
 LEGACY_MODE_KEYS: Dict[str, str] = {CLAIM_CHECK_RULE.name: "vouch"}
 
 ALL_RULES: Dict[str, RuleSpec] = {
     **STOP_RULES,
+    EMPTY_PROMISE_RULE.name: EMPTY_PROMISE_RULE,
     INTENT_RULE.name: INTENT_RULE,
     CLAIM_CHECK_RULE.name: CLAIM_CHECK_RULE,
 }
 
+
+LEGACY_CHURN_REPEAT_INSTRUCTIONS = "Do the findings of the CURRENT round substantially repeat the findings of an earlier round?"
+CHURN_REPEAT_QUESTION = QuestionSpec(
+    id="repeat",
+    instructions=(
+        "Read the chronological review rounds below (each line is a stopping finding with its file/location). "
+        "Does the latest round show a concrete defect from an earlier round persisting after an attempted repair, "
+        "returning in new wording or a nearby location, or being undone by a regression?"
+    ),
+    criteria_true=(
+        "YES: At least one concrete defect from an earlier round survived repair, came back, or a fix undid earlier "
+        "progress — even if the total number of findings dropped or the wording changed."
+    ),
+    criteria_false=(
+        "NO: Earlier concrete defects were fixed and the latest round only reports genuinely new, distinct defects. "
+        "Touching the same file, subsystem, or general topic with a different bug does NOT count. "
+        "Multiple reviewers reporting the same bug within a single round does NOT count."
+    ),
+)
+LEGACY_CHURN_OSCILLATE_QUESTION = QuestionSpec(
+    id="oscillate",
+    instructions="Does the diff of the CURRENT round reverse or undo a change made in an earlier round?",
+    criteria_true="the current round's diff reverses or undoes a change made in an earlier round",
+    criteria_false="the current round's diff moves forward without reverting or undoing an earlier round's change",
+)
 
 # The questions of the retired `agent-check triage`. Only the unused role in the routing file still names them (OPTIONAL_ROLES in routing.py).
 TRIAGE_Q_CRITICAL = (

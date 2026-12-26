@@ -98,24 +98,14 @@ EMPTY_HOME = SCRATCH / "home-without-active-json"
 EMPTY_HOME.mkdir()
 
 
-def source():
-    """A copy of the data and templates (a small source tree: chezmoi reads only what the tests need). The gates are the real ones."""
-    dest = SCRATCH / "src"
-    if not dest.exists():
-        shutil.copytree(ROOT / ".chezmoitemplates", dest / ".chezmoitemplates")
-        shutil.copytree(ROOT / ".texts", dest / ".texts")
-        shutil.copy(ROOT / ".chezmoidata.toml", dest / ".chezmoidata.toml")
-    return dest
-
-
 def chezmoi(src, data, *args, stdin=None, home=None, cwd=None):
-    if args[0] == "execute-template" and stdin is not None and src in (ROOT, source()):
+    if args[0] == "execute-template" and stdin is not None and src == ROOT:
         src = source_slice.source_for(stdin)  # only the templates this text reaches
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "chezmoi.yaml"
         cfg.write_text(json.dumps({"data": data}))
         r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml", *args],
-                           input=stdin, capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home or HOME)))
+                           input=stdin, capture_output=True, text=True, timeout=120, env=source_tree.chezmoi_env(home or HOME))
     assert r.returncode == 0, r.stderr
     return r.stdout
 
@@ -133,7 +123,7 @@ def render(path, case, home=None):
     # a missing coordinator repo keeps the T3 hook out of the Claude settings
     data = dict({"profile": profile, "instances": {"coordinator": {"repo": "/nonexistent/coordinator"}}}, **extra)
     # the pretend OS reaches the gates (hub, t3_hub) and the template's own .chezmoi.os (the T3 script's worktrees directory depends on it)
-    text = chezmoi(source(), data, "execute-template", "--override-data", json.dumps({"chezmoi": {"os": os_name}}), stdin=(ROOT / path).read_text(), home=home)
+    text = chezmoi(ROOT, data, "execute-template", "--override-data", json.dumps({"chezmoi": {"os": os_name}}), stdin=(ROOT / path).read_text(), home=home)
     # These tests are about the hub and the names. The "Auto-compact after" values and the "Compact idle threads" mode the T3 script also sets
     # are tests/t3-hub's; blank them here (an empty value adds nothing) so the fixture comparisons stay about the hub.
     if path != T3:
@@ -149,6 +139,7 @@ def render(path, case, home=None):
     text = re.sub(r"(?m)^AUTO_COMPACT_WINDOWS=.*$", "AUTO_COMPACT_WINDOWS='{}'", text)
     text = re.sub(r"(?m)^ENV_VARS=.*$", "ENV_VARS='{}'", text)  # the CLAUDE_CODE_FIZZY_GROVE environment entry is tests/t3-hub's too
     text = text.replace("\n  | .workflowsEnabled = true", "")  # the personal merge's workflows switch is tests/t3-hub's too
+    text = text.replace("\n  | del(.backgroundCompactionEnabled)", "")  # AGENT-506: tests/t3-hub covers it
     out = re.sub(r"(?m)^IDLE_COMPACTION=.*$", "IDLE_COMPACTION=''", text)
     if os.environ.get("CI_OLD_SUITE") != "1":
         _RENDER_CACHE[key] = out
@@ -262,6 +253,7 @@ class ClaudeTest(unittest.TestCase):
                    OP_READ_CACHE_DIR=str(SCRATCH / "cache"), OP_SERVICE_ACCOUNT_TOKEN="ops_fake-token-for-tests-only")
         for _ in range(2):
             r = subprocess.run(["sh", str(ROOT / "dot_local/user_scripts/executable_op_read_cached.sh"), "op://vault/x/y"],
+                               # real-clock: run both cold and cached reads with a subprocess hang guard on each
                                capture_output=True, text=True, timeout=30, env=env)
             self.assertEqual((r.returncode, r.stdout), (0, "sk-test-key"))
 
@@ -680,7 +672,7 @@ class GateTest(unittest.TestCase):
 
     def gate(self, profile, os_name, **extra):
         data = dict({"profile": profile}, **extra)
-        return chezmoi(source(), data, "execute-template", "--override-data", json.dumps({"chezmoi": {"os": os_name}}),
+        return chezmoi(ROOT, data, "execute-template", "--override-data", json.dumps({"chezmoi": {"os": os_name}}),
                        stdin='{{ includeTemplate "hub" . }}').strip()
 
     def test_personal_is_on_on_linux_and_darwin(self):

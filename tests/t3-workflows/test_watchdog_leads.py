@@ -48,6 +48,58 @@ def scenario(name, body):
 
 
 class Examples(unittest.TestCase):
+    def test_expiry_and_assignment_are_rechecked_without_a_board_edit(self):
+        scenario("unclaimed-fields", r"""
+const {unclaimedRequests} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const row = (key, handoff = '', request = true) => ({key, handoff, request, created_at: at(Number(key.split("-")[1] || 0))});
+const board = [row('AGENT-9'), row('AGENT-1', 'Given to: one for group A'), row('AGENT-2', 'Waits for: build, until ' + at(5)),
+  row('AGENT-3', 'Waits for: '), row('AGENT-4', '', false), row('AGENT-5'), row('AGENT-6'), row('AGENT-7', 'Given to: closed')];
+const cards = [{kind: 'card', item: 'Plane: agent-5-alerts'}, {kind: 'gate', folded_cards: [{item: 'AGENT-6'}]}];
+same(unclaimedRequests(board, [{thread_id:'one', title:'AGENT-90'}], cards, T0), ['AGENT-3','AGENT-7','AGENT-9'], 'only uncovered requests, oldest first');
+same(unclaimedRequests(board, [], [], T0 + 5*MIN), ['AGENT-1','AGENT-2','AGENT-3','AGENT-5','AGENT-6','AGENT-7','AGENT-9'], 'lead, date and cards ended');
+const linked = (from, to) => row(from, 'Waits for: build, until ' + to);
+same(unclaimedRequests([linked('AGENT-8', at(-5)), linked('AGENT-7','card closed'), linked('AGENT-6','missing')],
+  [{thread_id:'two',title:'(AGENT-8, 7, 6)'}], [], T0), [], 'active again after a wait');
+const chain = [linked('A','B'), linked('B','C'), row('C','Waits for: approval, until ' + at(10))];
+same(unclaimedRequests(chain, [], [], T0), [], 'a dated wait at the end of a chain');
+same(unclaimedRequests(chain.slice(0,2), [], [], T0), ['A','B'], 'finished job releases its dependants');
+same(unclaimedRequests([...chain.slice(0,2),linked('C','A')], [], [], T0), ['A','B','C'], 'circular wait');
+same(unclaimedRequests([linked('A','card open')], [], [{kind:'card',runId:'open'}], T0), [], 'named card');
+same(unclaimedRequests([linked('A','card open')], [], [], T0), ['A'], 'answered card');
+""")
+
+    def test_unclaimed_backlog_returns_after_a_lead_settles(self):
+        scenario("unclaimed-backlog", r"""
+await begin();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const board = ['Backlog','In Progress','Todo'].map((state,i) => ({
+  key: 'AGENT-' + (41+i), state, request:true, handoff: i===2 ? 'Given to: assigned' : '', created_at:at(-100-i), updated_at:at(0)
+}));
+standIn('plane-item', `test "$*" = "list AGENT --handoffs" || exit 1
+echo '${JSON.stringify(board)}'`);
+const running = lead({turns: [[LEAD, 'running']]});
+chats = {'AGENT-41': running, 'AGENT-42': running, assigned: running};
+const alerts = async m => (await look(m)).filter(([,text]) => text.includes('AGENT-')).map(([who,text]) => [who,text.match(/AGENT-\d+/g)]);
+same(await alerts(0), [], 'leads running');
+const pin = lead({payload: {pinnedAt: at(1)}});
+chats = {'AGENT-41': lead({payload: {settledAt: at(1)}}), 'AGENT-42': pin, assigned: pin};
+const notice = [['coord-thread',['AGENT-43','AGENT-42','AGENT-41']]];
+same(await alerts(10), notice, 'settled and pinned leads, all states, oldest first');
+same(wdRows().filter(r=>r.action==='watchdog-scan').at(-1).outcome, 'candidates', 'request counted');
+same(await alerts(20), [], 'one notice');
+chats = {'AGENT-41': running, 'AGENT-42': running, assigned: running};
+same(await alerts(30), [], 'taken again');
+chats = {'AGENT-41': lead()};
+same(await alerts(40), notice, 'lost again');
+board[0].updated_at = at(45);
+standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+same(await alerts(50), [], 'metadata edit');
+board[0].words = 'new request';
+standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+same(await alerts(60), [['coord-thread',['AGENT-41']]], 'new words on an already reported item');
+same(await alerts(70), [], 'new words reported once');
+""")
+
     def test_a_lead_waiting_for_an_install_is_not_reminded_and_resumes_when_installed(self):
         """Example 1 end to end: real dotfiles-apply registers the wait, watchdog stays quiet while it waits, install wakes the lead so it resumes its next turn, and a later idle stop is reminded."""
         scenario("lead-install-wake", r"""
@@ -197,6 +249,37 @@ chats.one.turns.push('Go on.');
 same(await who(2010), ['one'], 'a new message starts afresh');
 """)
 
+    def test_idle_compaction_does_not_delay_or_restart_lead_reminder(self):
+        scenario("lead-idle-compaction", r"""
+await begin();
+const makeCompactDb = (compactAt, extraTurns = []) => {
+  const rows = {threads: [{id: 'one', title: 'Title one'}], runs: [{id: 'r0', thread: 'one', ordinal: 1, status: 'completed', done: true}], messages: []};
+  rows.messages.push({id: 'm0', thread: 'one', role: 'user', at: T0 - 5 * MIN, text: LEAD});
+  extraTurns.forEach(([text, m], i) => {
+    rows.messages.push({id: `mx${i}`, thread: 'one', role: 'user', at: T0 + m * MIN, text});
+  });
+  if (compactAt !== null) {
+    rows.messages.push({id: 'mc', thread: 'one', role: 'user', at: T0 + compactAt * MIN, text: '/compact', extra: {idleCompaction: 'beforeCacheExpires'}});
+  }
+  makeT3Db(t3DbFile, rows);
+};
+const scanAt = async (m) => {
+  process.env.WATCHDOG_NOW = String(T0 + m * MIN);
+  const before = sends().length;
+  await runAsync(WD, {});
+  return sends().slice(before).map((s) => [s.args[2], s.stdin]);
+};
+makeCompactDb(40);
+same((await scanAt(43)).map(([t]) => t), [], '44 min after real end');
+const rem = await scanAt(45);
+same(rem.map(([t]) => t), ['one'], 'compaction at 40 min did not delay reminder at 45 min');
+makeCompactDb(null, [[rem[0][1], 45]]);
+const escalated = await scanAt(95);
+same(escalated.map(([t]) => t), ['coord-thread'], 'coordinator told once');
+makeCompactDb(150, [[rem[0][1], 45]]);
+for (const m of [200, 300, 500]) same((await scanAt(m)).map(([t]) => t), [], `no restart after compaction at ${m}`);
+""")
+
     def test_the_row_that_the_coordinator_was_told_is_written_only_when_the_line_arrived(self):
         scenario("lead-unsent", r"""
 await begin();
@@ -306,6 +389,26 @@ console.log(JSON.stringify({ok: true}));
 
 
 class Failures(unittest.TestCase):
+    def test_unclaimed_notice_survives_failed_send_and_board_outage(self):
+        scenario("unclaimed-retry", r"""
+await begin();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const row = i => ({key:'AGENT-'+i,request:true,handoff:'',created_at:at(-i)});
+const board = `echo '${JSON.stringify([row(1),row(3)])}'`;
+standIn('plane-item', `echo '${JSON.stringify([row(1),row(2)])}'`);
+setSendMode('fail');
+const sent = async m => (await look(m)).map(([dest,text])=>[dest,text.match(/AGENT-\d+/g)]);
+same(await sent(0), [['coord-thread',['AGENT-2','AGENT-1']]], 'attempt');
+standIn('plane-item', board);
+setSendMode('ok');
+same(await sent(10), [['coord-thread',['AGENT-3','AGENT-1']]], 'retry omits resolved work and includes older loss first');
+standIn('plane-item', 'exit 1');
+same(await who(20), ['coord-thread'], 'missing evidence');
+same(await who(30), [], 'not repeated');
+standIn('plane-item', board);
+same(await who(40), [], 'no second alert for the same missing lead');
+""")
+
     def test_a_query_that_fails_reminds_nobody_and_is_told_once(self):
         scenario("lead-query", r"""
 await begin();

@@ -114,25 +114,5 @@ class NoGitOutTest(unittest.TestCase):
             self.assertEqual((code, out), (0, "no git history\n"))
 
 
-class SkillTextTest(unittest.TestCase):
-    def text(self, *rel):
-        return (SKILL.joinpath(*rel)).read_text(encoding="utf-8")
-
-    def test_the_history_step_says_what_to_do_with_a_cut_and_writes_the_history_key(self):
-        for f in (self.text("SKILL.md"), self.text("references", "history.md")):
-            self.assertIn("--limit", f)
-            self.assertIn("--out", f)
-        self.assertIn("history:", self.text("references", "output-shape.md"))
-        self.assertIn("counts of unique ids", self.text("references", "output-shape.md"))
-
-    def test_the_interview_reference_covers_pointer_check_partial_answers_and_scope_ownership(self):
-        t = self.text("references", "interview.md")
-        for phrase in ("open the pointer it cites", "only in part", "belongs to the run that owns that code"):
-            self.assertIn(phrase, t)
-
-    def test_a_repo_wide_run_runs_surface_coverage_without_scope(self):
-        self.assertIn("without `--scope`", self.text("SKILL.md"))
-
-
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """phone-notice: send one ntfy phone notice when owner questions wait in Main.
 
-    phone-notice check [--json] [--urgent --key KEY --question TEXT]
+    phone-notice check [--json] [--urgent --key KEY --question TEXT [--card-key CARD_KEY] [--kind card|gate]]
     phone-notice off | on | status [--json]
 
 Config: ${XDG_CONFIG_HOME:-~/.config}/agent-harness/phone-notice.json (or PHONE_NOTICE_CONFIG):
@@ -18,7 +18,7 @@ DELAY_SEC, QUIET_SEC = 600, 18000  # 10 minutes wait; 5 hours quiet
 PRUNE_AFTER_MS, HTTP_TIMEOUT_SEC = 14 * 86400 * 1000, 10
 OWNER_GATE_MOVERS = ("owner", None)
 TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-CARD_KEY_RE = re.compile(r"^\S+:\s+")
+CARD_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*:\s+")
 LAND_REQUEST_RE = re.compile(r"^(?:land-intent-[0-9a-f]{64}:\s+)?Approve this intent\?\s+")
 PRIVATE_MARKER = "\n--- private reasons (not for notices) ---\n"
 MAIN_BASE, DEFAULT_SENTENCE = "https://app.t3.codes", "Open Main to answer."
@@ -168,6 +168,10 @@ def is_owner_item(item: object) -> bool:
 
 
 def question_first_sentence(item: dict) -> str:
+    intent = item.get("intent")
+    if isinstance(intent, dict) and isinstance(intent.get("lines"), list) and intent["lines"]:
+        if sent := _first_sentence(intent["lines"][0]).strip():
+            return sent
     raw = str(item.get("question") or "")
     raw = (raw[:raw.find(PRIVATE_MARKER)] if PRIVATE_MARKER in raw else raw).strip()
     if not raw:
@@ -181,7 +185,12 @@ def question_first_sentence(item: dict) -> str:
         except ValueError:
             pass
     if item.get("kind") == "card":
-        text = CARD_KEY_RE.sub("", raw)
+        card_key = item.get("card_key")
+        if isinstance(card_key, str) and card_key.strip():
+            prefix = card_key.strip() + ": "
+            text = raw[len(prefix):] if raw.startswith(prefix) else raw
+        else:
+            text = CARD_KEY_RE.sub("", raw)
         missing = str(item.get("missing") or "").strip()
         if missing and text.endswith(" Missing: " + missing):
             text = text[:-len(" Missing: " + missing)].strip()
@@ -256,7 +265,7 @@ def send_ntfy(cfg: dict, title: str, body: str, urgent: bool) -> tuple[bool, str
         return False, str(exc)[:200]
 
 
-def cmd_check(as_json: bool, urgent_direct: bool, direct_key: str, direct_question: str) -> int:
+def cmd_check(as_json: bool, urgent_direct: bool, direct_key: str, direct_question: str, direct_card_key: str = "", direct_kind: str = "card") -> int:
     def out(code: int, payload: dict) -> int:
         if as_json:
             print(json.dumps(payload, sort_keys=True))
@@ -286,7 +295,14 @@ def cmd_check(as_json: bool, urgent_direct: bool, direct_key: str, direct_questi
             if urgent_direct and direct_key:
                 if direct_key in st["notifiedKeys"]:
                     return out(0, {"outcome": "none"})
-                direct_item = {"key": direct_key, "kind": "card", "mover": "card", "question": direct_question, "urgent": True}
+                direct_item = {
+                    "key": direct_key,
+                    "kind": direct_kind,
+                    "mover": "card" if direct_kind == "card" else "owner",
+                    "question": direct_question,
+                    "urgent": True,
+                    **({"card_key": direct_card_key} if direct_card_key else {}),
+                }
                 items, _ = read_open_items()
                 if items is not None:
                     merged = [direct_item] + [it for it in items if isinstance(it, dict) and str(it.get("key") or "") != direct_key]
@@ -386,13 +402,15 @@ def main(argv: list[str] | None = None) -> int:
     pc.add_argument("--urgent", action="store_true")
     pc.add_argument("--key", default="")
     pc.add_argument("--question", default="")
+    pc.add_argument("--card-key", default="")
+    pc.add_argument("--kind", choices=("card", "gate"), default="card")
     sub.add_parser("off", help="Turn phone notices off immediately without restarting T3.")
     sub.add_parser("on", help="Turn phone notices back on.")
     ps = sub.add_parser("status", help="Show switch state, config status, quiet time, and last 24h counts.")
     ps.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
     if args.cmd == "check":
-        return cmd_check(args.json, args.urgent, args.key, args.question)
+        return cmd_check(args.json, args.urgent, args.key, args.question, args.card_key, args.kind)
     return cmd_switch(args.cmd == "on") if args.cmd in ("on", "off") else cmd_status(args.json)
 
 

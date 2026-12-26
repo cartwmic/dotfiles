@@ -72,7 +72,7 @@ if os.environ.get("FAKE_KGATE_NOSTART") == pod and not os.path.exists(marker):
     record(75, ran=False)
     sys.exit(75)
 if os.environ.get("FAKE_KGATE_HANG"):
-    child = subprocess.Popen(["sleep", "300"], start_new_session=True)
+    child = subprocess.Popen(["cat"], stdin=subprocess.PIPE, start_new_session=True)
     open(os.path.join(state, "hanging-" + kid), "w").write("x")   # the TERM handler is set and the job is up: safe to stop
     child.wait()
     sys.exit(0)
@@ -212,7 +212,7 @@ class QueueTest(unittest.TestCase):
     def test_a_capped_pod_gets_nothing_after_its_cap_but_the_leftover_pod_does(self):
         q = self.queue(cap=0.05)
         self.assertEqual(q.claim(1)["item"], "a")
-        time.sleep(0.1)
+        q.first[1] -= q.cap * 2   # 0.1 s past a 0.05 s cap: a cap rounded up to a whole second would still claim
         self.assertIsNone(q.claim(1)["item"])
         self.assertEqual(q.claim(3)["item"], "b")   # pod 3 is the leftover pod of a 2-pod run: no cap
 
@@ -288,15 +288,26 @@ class PodWorker(Base):
     def test_a_test_over_its_limit_is_killed_with_the_message_and_its_group_ends(self):
         out = self.tmp / "out"
         (out / "logs").mkdir(parents=True)
-        marker = self.tmp / "survivor"
+        marker = self.tmp / "child.pid"
         claimed = {"item": "stuck", "limit_s": 1, "recorded_s": 0.5}
         t0 = time.time()
-        r = K.run_one(claimed, 1, 0, 1, out, self.tmp, f"sh -c 'sleep 1.5; touch {marker}' & sleep 60", 1.0)
+        # real-clock: A live child must outlast the worker deadline unless the whole group is killed.
+        r = K.run_one(claimed, 1, 0, 1, out, self.tmp, f"sleep 60 & echo $! > {marker}; wait", 1.0)
+        # real-clock: A worker that waits for the stuck command violates the live process timeout.
         self.assertLess(time.time() - t0, 20)
         self.assertEqual((r["exit"], r["killed"]), (124, True))
         self.assertRegex(r["message"], r"^killed after \d+ s; its recorded time is 0\.5 s$")
-        time.sleep(2)
-        self.assertFalse(marker.exists(), "a child of the killed test survived")
+        child = int(marker.read_text())
+        deadline = time.monotonic() + 10
+        # safety-deadline: Fail if the child remains live after group cleanup.
+        while time.monotonic() < deadline:
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True, check=False)
+            if state.returncode == 1 or state.stdout.strip().startswith("Z"):
+                break
+            time.sleep(0.02)
+        else:
+            os.kill(child, signal.SIGKILL)
+            self.fail("a child of the killed test survived")
 
     def test_the_command_gets_the_id_in_the_file_and_its_pod_and_lane_in_the_environment(self):
         out = self.tmp / "out"
@@ -367,7 +378,12 @@ class Runs(Base):
         self.assertTrue(all(f[-2:] == ["--node", "cartwmic-g14-wsl"] for f in self.shard_flags()))
 
     def test_a_green_run_over_two_pods_and_two_lanes_reports_every_id_once(self):
-        repo = write_repo(self.tmp, {f"t{i}.sh": "sleep 0.2\n" for i in range(8)}, "pods = 2\nlanes = 2\n")
+        barrier = self.tmp / "lanes"
+        barrier.mkdir()
+        body = f"""touch "{barrier}/$KGATE_SPLIT_POD-$KGATE_SPLIT_LANE"
+until [ "$(ls "{barrier}" | wc -l)" -eq 4 ]; do sleep 0.01; done
+"""
+        repo = write_repo(self.tmp, {f"t{i}.sh": body for i in range(8)}, "pods = 2\nlanes = 2\n")
         done = self.run_split(repo, "run", "--seed", "11")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("VERDICT: PASS: 8 PASS, 0 FAIL of 8", done.stdout)
@@ -441,6 +457,7 @@ class Runs(Base):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
     def test_a_pod_stops_claiming_after_the_cap_and_a_leftover_pod_runs_the_rest(self):
+        # real-clock: the claim cap is read from kgate-split's own Python clock, which the shared clock does not reach yet.
         repo = write_repo(self.tmp, {f"t{i}.sh": "sleep 0.6\n" for i in range(6)}, "claim_seconds = 1\n")
         done = self.run_split(repo, "run")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -470,9 +487,13 @@ class Runs(Base):
         proc = subprocess.Popen([sys.executable, str(SCRIPT), "run"], cwd=repo, env=dict(self.env, FAKE_KGATE_HANG="1"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         # Stop only once both fake pods are up and hold their TERM handler; a pod still starting up would be killed by the default action, unrecorded.
         deadline = time.time() + 20
+        # safety-deadline: Both pods must install their signal handlers before TERM.
         while time.time() < deadline and len(list((self.state / "kgate").glob("hanging-*"))) < 2:
             time.sleep(0.05)
-        self.assertEqual(len(list((self.state / "kgate").glob("hanging-*"))), 2, "both pods should be up before TERM")
+        if len(list((self.state / "kgate").glob("hanging-*"))) != 2:
+            proc.terminate()
+            proc.communicate(timeout=30)
+            self.fail("both pods should be up before TERM")
         proc.send_signal(signal.SIGTERM)
         out, err = proc.communicate(timeout=30)
         self.assertEqual(proc.returncode, 143, out + err)
@@ -483,15 +504,23 @@ class Runs(Base):
 
 class Durations(Base):
     def test_it_refits_the_file_from_green_runs_with_the_median_per_id(self):
+        # real-clock: the worker times each job with its own clock; only a job that takes time shows it records the time.
         repo = write_repo(self.tmp, {"slow.sh": "sleep 0.6\n", "fast.sh": "exit 0\n"}, 'durations = "d.json"\n')
-        for _ in range(2):
+        for slow in (2, 6):
+            previous = set((self.state / "kgate").glob("split-*-*"))
             self.assertEqual(self.run_split(repo, "run").returncode, 0)
-            time.sleep(1.1)   # run directories are named by the second
+            run, = set((self.state / "kgate").glob("split-*-*")) - previous
+            path = run / "pods" / "1" / "results.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertGreater(next(r["seconds"] for r in rows if r["id"] == "slow.sh"), 0.5, rows)
+            for row in rows:
+                row["seconds"] = slow if row["id"] == "slow.sh" else 1
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
         done = self.run_split(repo, "durations")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         fitted = json.loads((repo / "d.json").read_text())
         self.assertEqual(list(fitted), ["slow.sh", "fast.sh"])
-        self.assertGreater(fitted["slow.sh"], 0.5)
+        self.assertEqual(fitted, {"slow.sh": 4.0, "fast.sh": 1.0})
         self.assertIn("plan against actual", done.stdout)
         self.assertIn("pod 1/1", done.stdout)
 

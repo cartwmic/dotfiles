@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Measure-only (AGENT-219): time the leak guard's own pre-push collection and layer 1 on a push of many commits, each one changing lines of
-tests/golden-effects/work-mac.jsonl. Made-up terms only; prints counts and seconds, never a term. Layer 2 is not called: its chunk count
+tests/golden-effects/work-mode.jsonl. Made-up terms only; prints counts and seconds, never a term. Layer 2 is not called: its chunk count
 (from the guard's own chunk_prompts) is printed, and layer 2 time is chunks x the per-chunk time measured elsewhere.
 
     bench_multicommit.py N CHURN_PERCENT [SPECS] [--compare]    (for example: 20 100 A:0,B:5)
@@ -78,7 +78,7 @@ def main():
         sh("git", "clone", "-q", remote, work, cwd=d)
         os.environ.update(GIT_AUTHOR_NAME="Bench Author", GIT_AUTHOR_EMAIL="bench.author@benchmail.test",
                           GIT_COMMITTER_NAME="Bench Author", GIT_COMMITTER_EMAIL="bench.author@benchmail.test")
-        path = os.path.join(work, "work-mac.jsonl")
+        path = os.path.join(work, "work-mode.jsonl")
         lines = list(base_lines)
         with open(path, "w") as f:
             f.write("\n".join(lines) + "\n")

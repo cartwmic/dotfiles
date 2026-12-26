@@ -1,13 +1,13 @@
 // Reads the weekly and monthly allowances T3 shows and says which need a warning: `node --experimental-strip-types allowance-check.ts --t3 <t3 command>`.
-// The watchdog runs it once an hour (workflow_clients/allowance-warning.ts). It sends nothing and remembers no message: it gets the marks on stdin (`{now, marks, test?}`) and prints
-// `{t3, hub, allowances, notices, marks}` as one JSON line. The rules are in allowances.ts.
-// The readings are kept in $XDG_STATE_HOME/steward-checks/allowances/history.jsonl (default ~/.local/state), without account names.
+// The watchdog runs it every ten minutes (workflow_clients/allowance-warning.ts). It sends nothing and remembers no message: it gets the marks on stdin (`{now, marks, test?}`) and prints
+// `{t3, hub, allowances, notices, marks, paceChanges, ended}` as one JSON line. The rules are in allowances.ts.
+// The readings are kept in $XDG_STATE_HOME/steward-checks/allowances/history.jsonl (default ~/.local/state), without account names. Beside it, expected.json may name a reset that comes earlier than the account shows (docs/allowance-warning.md).
 import { execFile } from "node:child_process";
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fromHub, fromT3, judge, needsHub } from "./allowances.ts";
-import type { Allowance, Marks } from "./allowances.ts";
+import type { Allowance, Expected, Marks } from "./allowances.ts";
 import { hubStatusOf } from "./burn-check.ts";
 import { keepHistory, readHistory } from "./history.ts";
 import { createLimitsReader } from "./limits-hub.ts";
@@ -36,6 +36,18 @@ async function readHub(env: NodeJS.ProcessEnv, home: string, now: number): Promi
   return { status: hubStatusOf(outcome), ...(outcome.kind === "read" ? { allowances: fromHub(outcome.accounts, now) } : {}) };
 }
 
+/** The expected resets. A file that cannot be understood is said on the log row and changes nothing else. */
+function readExpected(file: string): { expected: Expected; why?: string } {
+  if (!existsSync(file)) return { expected: {} };
+  try {
+    const all = JSON.parse(readFileSync(file, "utf8")) as Expected;
+    const good = Object.values(all).every((e) => !Number.isNaN(Date.parse(e.resetsAt)) && e.keep >= 0 && e.keep < 100);
+    return good ? { expected: all } : { expected: {}, why: "not understood" };
+  } catch {
+    return { expected: {}, why: "not understood" };
+  }
+}
+
 const env = process.env;
 const home = env.HOME || homedir();
 const input = JSON.parse(readFileSync(0, "utf8")) as { now: number; marks: Marks; test?: boolean };
@@ -47,6 +59,7 @@ const dir = join(stateHomeOf(env, home), "steward-checks", "allowances");
 mkdirSync(dir, { recursive: true });
 const file = join(dir, "history.jsonl");
 const history = readHistory(file);
-const { keep, ...result } = judge({ now: input.now, t3, hub: hub?.allowances, history, marks: input.marks, test: input.test });
+const { expected, why: expectedWhy } = readExpected(join(dir, "expected.json"));
+const { keep, ...result } = judge({ now: input.now, t3, hub: hub?.allowances, history, marks: input.marks, expected, test: input.test });
 keepHistory(file, history, keep, new Date(input.now));
-process.stdout.write(`${JSON.stringify({ t3: t3 ? "read" : reply.why || "reply not understood", hub: hub?.status ?? "not asked", ...result })}\n`);
+process.stdout.write(`${JSON.stringify({ t3: t3 ? "read" : reply.why || "reply not understood", hub: hub?.status ?? "not asked", ...(expectedWhy ? { expectedResets: expectedWhy } : {}), ...result })}\n`);

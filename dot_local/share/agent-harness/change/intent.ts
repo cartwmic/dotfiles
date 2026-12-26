@@ -104,25 +104,44 @@ export function checkAsk(intent: Intent): void {
   }
 }
 
+function intentSummary(intent: Intent): string {
+  return [
+    ...intent.lines,
+    ...(intent.exclusions.length ? ["Not included:\n" + intent.exclusions.map(line => "- " + line).join("\n")] : []),
+    ...(intent.examples?.length ? ["Examples:\n" + intent.examples.map(line => "- " + line).join("\n")] : []),
+    ...(intent.exceptions.length ? ["Needs your yes for: " + intent.exceptions.join(", ")] : []),
+    "Repository: " + intent.repo + " (" + intent.plane + ").",
+  ].join("\n");
+}
+
 export function question(intent: Intent) {
-  const key = "land-intent-" + hashIntent(intent);
+  const body = intentBody(intent);
+  const key = "land-intent-" + createHash("sha256").update(body).digest("hex");
   return {
-    key, decision: "Approve this intent? " + intentBody(intent),
+    key,
+    decision: intentSummary(intent),
+    intent: JSON.parse(body),
     recommendation: intent.recommendation,
     choices: ["approve", "reject"],
   };
 }
 
-export function reservedQuestion(intent: RecordFile, pr: number, head: string) {
-  // The owner's yes to the request covers the work computer and safety-check files (protected-paths):
-  // merging puts nothing on the work computer, and review and tests already check edits to safety-check files.
+export function legacyReservedDecision(intent: RecordFile, pr: number, head: string): string | undefined {
   const reserved = intent.exceptions.filter(action => action !== "work-machine" && action !== "protected-paths");
   if (!reserved.length) return;
+  return "Approve " + reserved.join(", ") + " for " + intent.repo + "#" + pr +
+    "@" + head + " under intent " + intent.sha256 + "?";
+}
+
+export function reservedQuestion(intent: RecordFile, pr: number, head: string) {
+  const reserved = intent.exceptions.filter(action => action !== "work-machine" && action !== "protected-paths");
+  if (!reserved.length) return;
+  const actions = reserved.join(", ");
   return {
     key: "land-intent-reserved-" + intent.sha256 + "-" + pr + "-" + head,
-    decision: "Approve " + reserved.join(", ") + " for " + intent.repo + "#" + pr +
-      "@" + head + " under intent " + intent.sha256 + "?",
-    recommendation: "Check the reserved actions on this exact head. Independent review still applies.",
+    decision: "Approve " + actions + " for " + intent.repo + "#" + pr +
+      " (commit " + head.slice(0, 8) + ", intent " + intent.sha256.slice(0, 8) + ")?",
+    recommendation: "Check " + actions + " on " + intent.repo + "#" + pr + " before approving; independent review still applies.",
     choices: ["approve", "reject"],
   };
 }
@@ -144,7 +163,8 @@ export function authorize(record: RecordFile, card: Card): void {
   verifyIntent(record);
   const request = question(record);
   answered(card, record.card, request.key, "approve");
-  if (card.decision !== request.decision) throw Error("Card does not contain the approved intent");
+  const legacy = "Approve this intent? " + intentBody(record);
+  if (card.decision !== request.decision && card.decision !== legacy) throw Error("Card does not contain the approved intent");
 }
 
 // Closing out: the owner's ask, checked against the approved record. The change command reads files and Git and writes the logs.
