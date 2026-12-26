@@ -65,9 +65,7 @@ export interface PaceMark {
   usedPercent: number;
   /** When this side was told, in ms. */
   since: number;
-  /** Since when the pace itself is outside, before whole points could prove it; for measuring how fast a message comes. */
-  outSince?: number;
-  /** When the pace last came back into its range: the long look starts there, so the time before a shift is not told again. */
+  /** When the pace last came back into its range: LONG starts there, so the time before a shift is not told again. */
   back?: number;
   /** Main was told too. */
   main?: true;
@@ -111,7 +109,7 @@ export interface Judged {
   ageMinutes?: number;
   source?: "t3" | "hub";
 }
-/** One change of side that was judged, for the log. `minutes`: from leaving the range to this message, or for "in" how long it was outside. */
+/** One change of side that was judged, for the log. `minutes`: from the start of the window that shows it to the message (at most so long it was outside unheard); for "in" since the message that it was outside; for a retry since the first try. */
 export interface PaceChange { name: string; from: Side; to: Side; minutes: number; /** Sent again: the earlier row was not sent. */ retry?: true; /** Back before anybody heard that it was outside. */ heard?: false; /** Its reset ended it. */ reset?: true }
 /** What was left when a period ended. */
 export interface Ended { name: string; left: number; readingAt: string; resetsAt: string | null }
@@ -184,19 +182,19 @@ export function fromHub(accounts: readonly AccountLimits[], at: number): Allowan
 }
 
 /**
- * Two looks at the pace. `points`: what the allowed pace uses in the window; `slow` and `fast`: the range as factors of the allowed pace; `most`: the most hours of the window.
- * The short one shows a jump soon. The long one shows a small, steady miss that whole points hide from the short one, such as a third of Claude's week left over.
- * Chosen by a replay of 23 to 26 December 2026 (docs/allowance-warning.md).
+ * The good range as factors of the allowed pace. `points`: what the allowed pace uses in the window; `most`: the most hours of the window. Chosen by a replay of 23 to 26 December 2026 (docs/allowance-warning.md).
+ * LONG only finds a small steady "too slow", such as a third of Claude's week left over, which whole points hide from the shorter window. A small "too fast" has no long look: the allowed pace falls as the allowance empties, so it grows into the range's edge days before the reset.
  */
-const LOOKS = { short: { points: 4, slow: 0.67, fast: 1.4, most: 12 }, long: { points: 12, slow: 0.8, fast: 1.15, most: 24 } };
+const RANGE = { points: 4, most: 12, slow: 0.67, fast: 1.4 };
+const LONG = { points: 12, most: 24, slow: 0.8 };
 const LEAST_WINDOW_HOURS = 0.75;
-/** A jump: this many points within about half an hour, however short the history is. Not when the long look still shows too little use with the jump in it: then nothing is lost by it. Rounding is at most one of them. */
+/** A jump: this many points within about half an hour, however short the history is. Rounding is at most one of them. */
 const JUMP = { points: 4, hours: 0.6 };
 /** Not "too slow" while less than this would be left over at the reset. */
 const LEAST_LEFT_OVER = 10;
 const ESCALATE_MS = 2 * HOUR_MS;
 
-export interface Range { side: Side; outside: boolean; perHour: number | null; hours: number | null; window: number; mayUse: number }
+export interface Range { side: Side; perHour: number | null; hours: number | null; window: number; mayUse: number }
 
 /**
  * On which side of its range the pace is. The readings are whole points, so a change of N points can be anything from N-1 to N+1: outside counts only when that whole span is outside.
@@ -210,35 +208,29 @@ function rangeOf({ a, history, end, keep, was, back }: { a: Allowance; history: 
   const hoursToEnd = (end - a.at) / HOUR_MS;
   const rest = Math.max(0, 100 - keep - a.usedPercent);
   const mayUse = rest / hoursToEnd;
-  const windowOf = ({ points, most }: { points: number; most: number }): number => Math.min(most, Math.max(LEAST_WINDOW_HOURS, points / mayUse));
-  const look = ({ points: want, slow, fast, most }: (typeof LOOKS)["short"], history: readonly HistoryLine[]) => {
-    const window = windowOf({ points: want, most });
-    const basis = pace({ lookBackHours: 36, recentTargetHours: window, leastHistoryHours: 0.5 }, history);
-    if (basis === null) return undefined;
-    const { points, hours } = basis;
-    const perHour = points / hours;
-    // Shorter than the short window it could be a pause.
-    const maySlow = hours >= Math.min(window, windowOf(LOOKS.short)) && rest - perHour * hoursToEnd >= LEAST_LEFT_OVER;
-    const inside = perHour <= mayUse * fast && !(maySlow && perHour < mayUse * slow);
-    const side: Side = (points - 1) / hours > mayUse * fast ? "too fast" : maySlow && (points + 1) / hours < mayUse * slow ? "too slow" : "in";
-    return { side, inside, perHour, hours, window };
+  const over = ({ points, most }: { points: number; most: number }, from = history) => {
+    const window = Math.min(most, Math.max(LEAST_WINDOW_HOURS, points / mayUse));
+    const basis = pace({ lookBackHours: 36, recentTargetHours: window, leastHistoryHours: 0.5 }, from);
+    return basis && { points: basis.points, hours: basis.hours, perHour: basis.points / basis.hours, window };
   };
-  const short = look(LOOKS.short, history);
-  const long = look(LOOKS.long, back === undefined ? history : history.filter((h) => Date.parse(h.at) >= back));
+  const as = (side: Side, basis: { points: number; hours: number }, window: number): Range => ({ side, perHour: basis.points / basis.hours, hours: basis.hours, window, mayUse });
+  const short = over(RANGE);
+  const window = short?.window ?? LEAST_WINDOW_HOURS;
+  const long = over(LONG, back === undefined ? history : history.filter((h) => Date.parse(h.at) >= back));
+  const leavesMuch = (x: { perHour: number }): boolean => rest - x.perHour * hoursToEnd >= LEAST_LEFT_OVER;
+  // Shorter than the window it could be a pause.
+  const tooSlow = (x: typeof short, factor: number): x is NonNullable<typeof short> => x !== null && x.hours >= window && leavesMuch(x) && (x.points + 1) / x.hours < mayUse * factor;
+  const tooFast = (x: { points: number; hours: number }): boolean => (x.points - 1) / x.hours > mayUse * RANGE.fast;
+  if (short && tooFast(short)) return as("too fast", short, window);
   const jump = pace({ lookBackHours: JUMP.hours, leastHistoryHours: 0.05 });
-  if (jump && jump.points >= JUMP.points && (jump.points - 1) / jump.hours > mayUse * LOOKS.short.fast && short?.side !== "too fast" && long?.side !== "too slow")
-    return { side: "too fast", outside: true, perHour: jump.points / jump.hours, hours: jump.hours, window: short?.window ?? LEAST_WINDOW_HOURS, mayUse };
-  if (!short) return { side: was, outside: false, perHour: null, hours: null, window: LEAST_WINDOW_HOURS, mayUse };
-  const as = (from: typeof short, side: Side, outside: boolean): Range => ({ side, outside, perHour: from.perHour, hours: from.hours, window: from.window, mayUse });
-  if (short.side !== "in") return as(short, short.side, true);
-  // The long look still holds the hours before a shift: once the short pace is on the other side of the allowed one, the shift has worked.
-  const shifted = (side: Side): boolean => (side === "too slow" ? short.perHour >= mayUse : side === "too fast" && short.perHour <= mayUse);
-  const longSide: Side = long && long.perHour > mayUse ? "too fast" : "too slow";
-  const longOutside = long !== undefined && !long.inside && !shifted(longSide);
-  if (long && long.side !== "in" && longOutside) return as(long, long.side, true);
-  if (was !== "in" && shifted(was)) return as(short, "in", false);
-  const outside = !short.inside || longOutside;
-  return as(long && longOutside && short.inside ? long : short, outside ? was : "in", outside);
+  if (jump && jump.points >= JUMP.points && tooFast(jump)) return as("too fast", jump, window);
+  if (!short) return { side: was, perHour: null, hours: null, window, mayUse };
+  if (tooSlow(short, RANGE.slow)) return as("too slow", short, window);
+  // LONG still holds the hours before a shift: a short pace at the allowed one or above means that the shift has worked. Nor does it turn a jump into its opposite.
+  if (was !== "too fast" && short.perHour < mayUse && tooSlow(long, LONG.slow)) return as("too slow", long, long.window);
+  // Back only at the allowed pace itself, not at the edge of the range, where whole points would send it to and fro.
+  const isBack = was === "too fast" ? short.perHour <= mayUse : was === "too slow" ? short.perHour >= mayUse || !leavesMuch(short) : true;
+  return as(isBack ? "in" : was, short, window);
 }
 
 function repeated(all: readonly Allowance[]): Set<string> {
@@ -286,16 +278,16 @@ function ownerOf(a: Allowance, all: readonly Allowance[]): string {
 }
 
 /** The message about the pace: the pace, the allowed one, how much to shift, and what happens otherwise. */
-function paceText({ name, range, end, early, left, a }: { name: string; range?: Range; end: number | null; early?: Expected[string]; left: number; a: Allowance }, mark: PaceMark): string {
+function paceText({ name, range, end, early, left, a }: { name: string; range?: Range; end: number | null; early?: Expected[string]; left: number; a: Allowance }, mark: PaceMark, again: boolean): string {
   const { perHour, hours, mayUse } = range!;
   const [uses, may] = fmtRates(perHour ?? 0, mayUse);
   const span = hours === null ? "" : hours < 0.95 ? ` over the last ${Math.round(hours * 60)} minutes` : ` over the last ${hours.toFixed(1).replace(/\.0$/, "")} hours`;
   const rates = `${uses} points an hour${span}, may use ${may}`;
   const reset = early ? `the reset expected on ${day(end!)} (keeping ${early.keep}%)` : `it resets on ${day(end!)}`;
-  if (mark.side === "in") return `${name} is ${(perHour ?? 0) < mayUse * LOOKS.short.slow ? "no longer outside its range, as little would be left over" : "back in its range"}: ${rates}. It has ${left}% left; ${reset}.`;
+  if (mark.side === "in") return `${name} is ${(perHour ?? 0) < mayUse * RANGE.slow ? "no longer outside its range, as little would be left over" : "back in its range"}: ${rates}. It has ${left}% left; ${reset}.`;
   const off = Math.abs((perHour ?? 0) - mayUse);
   const shift = off.toFixed(off < 1 ? 2 : 1);
-  const still = mark.main ? "still " : "";
+  const still = again ? "still " : "";
   if (mark.side === "too fast") {
     const out = perHour ? a.at + ((100 - a.usedPercent) / perHour) * HOUR_MS : end!;
     return `${name} is ${still}used too fast: ${rates}. Shift about ${shift} points an hour away from it. It has ${left}% left and runs out on ${day(out)} at this pace; ${reset}.`;
@@ -446,16 +438,15 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, test =
     }
     const was = told?.side ?? "in";
     const { pending, ...before } = told ?? { side: "in" as const, since: a.at };
-    const { outSince: _, ...rest } = before;
-    // Straight from one side to the other: the new side is outside only since now.
-    const flipped = was !== "in" && range.side !== "in" && range.side !== was;
-    const mark: PaceMark = { ...rest, resetsAt: a.resetsAt!, usedPercent: a.usedPercent, ...(range.outside ? { outSince: (flipped ? undefined : before.outSince) ?? a.at } : {}) };
-    // Nobody heard that it was outside, so nobody hears that it is back.
-    const unheard = range.side === "in" && was !== "in" && pending?.includes("coordinator");
+    const mark: PaceMark = { ...before, resetsAt: a.resetsAt!, usedPercent: a.usedPercent };
+    let again = false;
+    // Who never heard that it was outside does not hear that it is back.
+    const heard = (["coordinator", ...(mark.main ? ["main" as const] : [])] as NoticeRole[]).filter((role) => !pending?.includes(role));
+    const unheard = range.side === "in" && heard.length === 0;
     let targets: NoticeRole[] | undefined;
     if (range.side !== was) {
-      paceChanges.push({ name: j.log.name, from: was, to: range.side, ...(unheard ? { heard: false as const } : {}), minutes: Math.round((now - (range.side === "in" ? mark.since : mark.outSince ?? a.at)) / 60_000) });
-      if (!unheard) targets = mark.main && !pending?.includes("main") ? ["coordinator", "main"] : ["coordinator"];
+      paceChanges.push({ name: j.log.name, from: was, to: range.side, ...(unheard ? { heard: false as const } : {}), minutes: Math.round((now - (range.side === "in" ? mark.since : a.at - range.hours! * HOUR_MS)) / 60_000) });
+      if (!unheard) targets = range.side === "in" ? heard : [...new Set<NoticeRole>(["coordinator", ...heard])];
       mark.side = range.side;
       mark.since = now;
       if (range.side === "in") mark.back = a.at;
@@ -464,17 +455,18 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, test =
     } else if (pending?.length) {
       targets = pending;
       if (pending.includes("coordinator")) {
-        paceChanges.push({ name: j.log.name, from: was, to: was, retry: true, minutes: Math.round((now - (mark.outSince ?? mark.since)) / 60_000) });
+        paceChanges.push({ name: j.log.name, from: was, to: was, retry: true, minutes: Math.round((now - mark.since) / 60_000) });
         mark.since = now; // the time to shift starts when it was heard
       }
     }
-    else if (was !== "in" && !mark.main && a.kind === "weekly" && a.scope === "" && now - mark.since >= Math.max(ESCALATE_MS, 2 * range.window * HOUR_MS)) {
+    else if (was !== "in" && !mark.main && a.kind === "weekly" && a.scope === "" && a.at - mark.since >= Math.max(ESCALATE_MS, 2 * range.window * HOUR_MS)) {
       mark.main = true;
+      again = true;
       targets = ["main"];
     }
-    if (targets) paceNotices.push({ key: paceKey, name: j.log.name, mark, targets, text: paceText(j, mark) });
+    if (targets) paceNotices.push({ key: paceKey, name: j.log.name, mark, targets, text: paceText(j, mark, again) });
     if (targets) keptPace[paceKey] = { ...mark, pending: targets };
-    else if (mark.side !== "in" || mark.outSince !== undefined || mark.back !== undefined) keptPace[paceKey] = mark;
+    else if (mark.side !== "in" || mark.back !== undefined) keptPace[paceKey] = mark;
   }
   const notices = [...stageNotices, ...retryNotices, ...paceNotices];
 

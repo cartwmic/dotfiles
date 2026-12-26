@@ -22,26 +22,26 @@ echo '{"codex":{"resetsAt":"2026-12-27T00:00:00Z","keep":10}}' > ~/.local/state/
 
 ## The range and the window
 
-Claude and Codex give whole points, so a change of 5 points can be anything from 4 to 6. A pace is outside only when that whole span is outside the range. Two looks judge it, each over the time that the allowed pace takes for some points:
+Claude and Codex give whole points, so a change of 5 points can be anything from 4 to 6. A pace is outside only when that whole span is outside the range. It is measured over the time that the allowed pace takes for some points:
 
 | Look | Window | At 3.4 points an hour allowed | At 0.6 | Outside |
 |---|---|---|---|---|
 | short, for a jump | 4 points, 45 minutes to 12 hours | a little over an hour | about 7 hours | below 0.67 or above 1.4 times the allowed pace |
-| long, for a small steady miss | 12 points, at most 24 hours | about 3.5 hours | about 20 hours | below 0.8 or above 1.15 times |
+| long, only for a small steady "too slow" | 12 points, at most 24 hours | about 3.5 hours | about 20 hours | below 0.8 times |
 
-A jump counts at once, whatever the windows say: 4 points or more within about half an hour, when that is above 1.4 times the allowed pace even with one point less for rounding. A week starts at nothing used seven days before its reset, so its first hours are judged too: on 26 December Claude went from 4% to 10% in the first 50 minutes of its week, and these rules tell it at the reading of minute 39. A jump inside a week that is used too slowly even with it is not told. "Too slow" needs at least the short window; before that it could be a pause. When the short pace is on the other side of the allowed one, the shift has worked and the long look starts anew.
+A jump counts at once, whatever the windows say: 4 points or more within about half an hour, when that is above 1.4 times the allowed pace even with one point less for rounding. A week starts at nothing used seven days before its reset, so its first hours are judged too: on 26 December Claude went from 4% to 10% in the first 50 minutes of its week, and these rules tell it at the reading of minute 39. "Too slow" needs at least the short window; before that it could be a pause. The pace is back only when the short look reaches the allowed pace itself; at the edge of the range whole points would send it to and fro.
 
-What that means for Claude (played through with whole points): 3 points an hour after an even start is told after about 40 minutes, 1 point an hour after 4 hours, and 0.4 an hour, which leaves a third of the week, after about 7 hours at the start of a week and 14 after an even start. Whole points cannot show such a small miss much sooner. The logged minutes count from the first reading that looks outside, so for a small miss they are too low. T3's token cost would be finer, but it is per day and only for this computer.
+What that means for Claude (played through with whole points): 3 points an hour after an even start is told after about an hour, 1 point an hour after 6, and 0.4 an hour, which leaves a third of the week, after about 7 hours at the start of a week and 15 after an even start. A pace only a little too high (0.7 an hour, empty a day early) is told days before the reset, not at once: as the allowance empties, less is allowed, and the miss grows into the edge of the range. T3's token cost would be finer, but it is per day and only for this computer.
 
 These numbers come from a replay of the kept readings of 23 to 26 December 2026 for Claude, Codex and Antigravity. The readings were hourly; for "every 10 min" the steps between them were filled in evenly, so that row is an estimate.
 
-| Rule | Readings | Messages | To Main | Gone within an hour | Longest time to the message |
-|---|---|---|---|---|---|
-| both looks (chosen) | hourly | 28 | 7 | 0 | 130 min |
-| both looks (chosen) | every 10 min | 35 | 7 | 2 | 69 min |
-| short look only | every 10 min | 32 | 6 | 3 | 69 min |
-| 2 points, 0.75 to 1.25 | every 10 min | 48 | 13 | 4 | 261 min |
-| always the last hour, 0.75 to 1.25 | every 10 min | 49 | 24 | 2 | 180 min |
+| Rule | Readings | Messages | To Main | Gone within an hour |
+|---|---|---|---|---|
+| both looks (chosen) | hourly | 27 | 7 | 0 |
+| both looks (chosen) | every 10 min | 33 | 7 | 2 |
+| short look only | every 10 min | 32 | 6 | 3 |
+| 2 points, 0.75 to 1.25 | every 10 min | 48 | 13 | 4 |
+| always the last hour, 0.75 to 1.25 | every 10 min | 49 | 24 | 2 |
 
 The short look alone misses a Claude week that ends with a third left, for days.
 
@@ -88,7 +88,7 @@ While omarchy is off, or T3 there is stopped, there is no warning at all.
 `~/.local/state/agent-ops/workflows.jsonl`, rows with the action `allowances`: one every ten minutes with every reading, its age and source, the pace, and the text of each message. Outcomes: `ok`, `warned`, `not-sent`, `unavailable`, `off`. The sends are the rows with the action `watchdog-delivery` and the kind `allowance`.
 
 ```sh
-# every change: from and to which side, and the minutes from leaving the range to the message (for "in": how long it was outside; under 60 counts as a false message, unless `heard` is false or `reset` is true). `retry` is a message sent again, with the minutes until then
+# every change: from and to which side, and the minutes from the start of the window that shows it to the message, so at most that long it was outside unheard (for "in": how long it was outside; under 60 counts as a false message, unless `heard` is false or `reset` is true). `retry` is a message sent again, with the minutes since the first try
 jq -c 'select(.action=="allowances") | .utc as $utc | .paceChanges[]? | {$utc} + .' ~/.local/state/agent-ops/workflows.jsonl
 # what was left at each reset
 jq -c 'select(.action=="allowances") | .ended[]?' ~/.local/state/agent-ops/workflows.jsonl
