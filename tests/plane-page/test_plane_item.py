@@ -779,6 +779,14 @@ class PlaneItemTests(unittest.TestCase):
                 self.assertNotIn("Request: none", item["description_html"])
                 self.assertIn(original, item["description_html"])
 
+    def test_a_new_comment_reopens_a_marked_report(self):
+        item = self.state["items"][0]
+        item["description_html"] = "<p>Report</p><p>Request: none</p>"
+        result = self.run_script("comment", "WORK-1", "--text", "Fix both leaks.\nSaid: off-t3: meeting")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(item["description_html"], "<p>Report</p>")
+        self.assertIn("Fix both leaks", self.state["comments"]["item-1"][0]["comment_html"])
+
     def test_handoffs_read_only_changed_open_items(self):
         self.state["states"] = [*STATES, {"id": "s-back", "name": "Backlog", "group": "backlog"}]
         self.state["items"] = items(6)
@@ -804,6 +812,7 @@ class PlaneItemTests(unittest.TestCase):
         self.state["items"][4]["updated_at"] = "2026-01-02"
         self.state["comments"]["item-5"].append({"id": "2", "created_at": "2", "comment_html": "<p>Waits for: report, until 2026-01-03</p>"})
         second = scan(first)
+        self.assertNotEqual(first["WORK-5"]["words"], second["WORK-5"]["words"])
         self.assertEqual(second["WORK-5"]["handoff"], "Waits for: report, until 2026-01-03")
         self.assertEqual(second["WORK-4"], first["WORK-4"])
         self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [BASE + PROJECT + "/issues/item-5/comments/"])

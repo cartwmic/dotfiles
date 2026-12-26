@@ -32,7 +32,7 @@ Cancelled gives something up, so it needs where that goes on (`--goes-on PROJECT
 `t3:<thread_id>/<message_id>` of their message, which is looked up). It becomes a comment. Whether the message means this item, nobody checks.
 
 With `list PROJECT --handoffs`, pass the previous open rows keyed by item on stdin as JSON ({} at first). The list reads only the number, state and timestamps on each page. It fetches the description and comments for new or changed open items.
-Every open item counts. For an unrelated item, `comment WORK-12 --text "Request: none"` puts that exact line at the end of its description instead of posting a comment. Adding a request with `add WORK-12 --said …` clears it in the same save.
+Every open item counts. For an unrelated item, `comment WORK-12 --text "Request: none"` puts that exact line at the end of its description instead of posting a comment. Adding a request clears it in the same save. A new comment also clears it, since a comment can record a decision.
 Use `Given to: <thread>` or `Waits for: <reason>, until <end>`. An end can be a UTC date or timestamp, a work item key, or `card <run id>`. A date expires at midnight UTC at the start of that date.
 The ten-minute watchdog checks live leads and open decisions again even when no items changed. Set STEWARD_WATCHDOG_REQUESTS=0 in watchdog.env to turn off this check.
 
@@ -51,7 +51,7 @@ Credentials: the 1Password item "Plane API token" (field credential) through ~/.
 Environment (the tests use these): PLANE_BASE_URL, PLANE_WORKSPACE_SLUG (default personal), PLANE_API_KEY (skips 1Password),
 PLANE_ITEM_OP_HELPER (another helper), PLANE_ITEM_LOG (another log file).
 Log: one JSON line per run in $XDG_STATE_HOME/agent-harness/plane-item.jsonl (default ~/.local/state/agent-harness/): time, command, item, state, outcome
-(`moved`, `unchanged`, `exists`, `shown`, `commented`, `added` or `failed`), duration in milliseconds and the error (for an HTTP refusal only the method, path and status, never what Plane sent
+(`moved`, `unchanged`, `exists`, `shown`, `commented`, `marked`, `added` or `failed`), duration in milliseconds and the error (for an HTTP refusal only the method, path and status, never what Plane sent
 back; that goes to stderr). Never the key or an item's text. A failure to write the log never changes the outcome.
 Exit 0 done (`exists`: the item is there), 1 Plane or the key could not be had or reached, or `exists` found no such item (nothing is retried), 2 bad arguments,
 3 (`show` only) no such project or item. The log never holds comment text, titles or the key: the command, the item, the state asked for and the outcome.
@@ -300,7 +300,8 @@ class Plane:
                 if request:
                     before, _, after = description.rpartition(comment_to_html(NO_REQUEST))
                     description = before + after
-            self.change(project_id, now["id"], {"description_html": description + comment_to_html(text)})
+            if text or description != now.get("description_html"):
+                self.change(project_id, now["id"], {"description_html": description + (comment_to_html(text) if text else "")})
 
     def change(self, project_id, item_id, fields):
         self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (quote(self.workspace), quote(project_id), quote(item_id)), fields)
@@ -709,7 +710,9 @@ def handoff_fields(texts):
                 card = ref[1] if ref else ""
             if line.startswith(("Given to:", "Waits for:")):
                 handoff = line.strip()
-    return {"request": request, "handoff": handoff, "card": card}
+    # Remember what was reported without copying private text into the watchdog state.
+    words = hashlib.sha256(json.dumps(texts).encode()).hexdigest()
+    return {"request": request, "handoff": handoff, "card": card, "words": words}
 
 
 def read_handoffs(plane, project_id, rows, prior):
@@ -717,7 +720,7 @@ def read_handoffs(plane, project_id, rows, prior):
         cached = prior.get(row["key"], {})
         if (row["updated_at"] and cached.get("updated_at") == row["updated_at"]
                 and cached.get("key") == row["key"] and isinstance(cached.get("request"), bool)
-                and isinstance(cached.get("handoff"), str)):
+                and isinstance(cached.get("handoff"), str) and cached.get("words")):
             return cached
         _, entry = plane.lookup(row["key"])
         texts = [plain_text(entry.get("description_html"))]
@@ -791,6 +794,8 @@ def comment(plane, item_ref, text, extra):
         raise Usage("the owner's words go into the item, not into a comment: plane-item add %s --said REF [--words WORDS] [--finished-when WHAT THE ITEM NOW ALSO DELIVERS]" % item_ref)
     project_id, item = plane.lookup(item_ref)
     check_quote(plane, item_ref, item, text, extra)
+    if plain_text(item.get("description_html")).splitlines()[-1:] == [NO_REQUEST]:
+        plane.append_text(item_ref, "", request=True)
     plane.add_comment(project_id, item["id"], comment_to_html(text))
     return "commented"
 

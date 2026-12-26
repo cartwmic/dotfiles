@@ -1227,7 +1227,7 @@ async function deliverInstallWakes(): Promise<boolean> {
 }
 
 // Read-only against the database; it changes only `alerted` and `found`, and nothing when the query fails.
-interface Handoff { key: string; created_at: string; updated_at: string; request: boolean; handoff: string; card?: string }
+interface Handoff { key: string; created_at: string; updated_at: string; request: boolean; handoff: string; card?: string; words?: string }
 interface DecisionRef { item?: string; runId?: string }
 export interface DecisionRow extends DecisionRef { kind: string; folded_cards?: DecisionRef[] }
 
@@ -1280,7 +1280,8 @@ async function scanRequests(now: number, leads: LeadRow[], alerted: Alerted, fou
   const gaps = unclaimedRequests(board, leads, cards, now);
   const changed = board.filter(row => alerted.handoffs?.[row.key]?.updated_at !== row.updated_at).length;
   alerted.handoffs = Object.fromEntries(board.map(row => [row.key, row]));
-  const fresh = raiseFaults(alerted.requests, new Map(gaps.map(key => [key, key])));
+  // A second request can arrive while the first is still unclaimed. Ignore metadata edits.
+  const fresh = raiseFaults(alerted.requests, new Map(gaps.map(key => [key + ":" + (alerted.handoffs?.[key].words ?? ""), key])));
   // A failed send can be joined by an older loss. Rebuild just this line, in current board order.
   const pending = new Set(fresh);
   alerted.untold.stuck = alerted.untold.stuck.filter(line => {
@@ -1290,7 +1291,7 @@ async function scanRequests(now: number, leads: LeadRow[], alerted: Alerted, fou
   });
   const due = gaps.filter(key => pending.has(key));
   if (due.length) noteStuck(found, REQUEST_NOTICE + due.join(", ") +
-    ". Record “Given to: THREAD” or “Waits for: REASON, until YYYY-MM-DD”. A job key or “card RUN” can replace the date.");
+    ". Record “Given to: THREAD” or “Waits for: REASON, until YYYY-MM-DD”. A job key or “card RUN” can replace the date. For unrelated work use plane-item comment ITEM --text 'Request: none'.");
   found.requestAlerts = due.length;
   appendWorkflowLog("watchdog-hourly", "ok", "", { action: "watchdog-requests", changed, gaps, fresh, duration_ms: Date.now() - started });
 }

@@ -91,6 +91,13 @@ chats = {'AGENT-41': running, 'AGENT-42': running, assigned: running};
 same(await alerts(30), [], 'taken again');
 chats = {'AGENT-41': lead()};
 same(await alerts(40), notice, 'lost again');
+board[0].updated_at = at(45);
+standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+same(await alerts(50), [], 'metadata edit');
+board[0].words = 'new request';
+standIn('plane-item', `echo '${JSON.stringify(board)}'`);
+same(await alerts(60), [['coord-thread',['AGENT-41']]], 'new words on an already reported item');
+same(await alerts(70), [], 'new words reported once');
 """)
 
     def test_a_lead_waiting_for_an_install_is_not_reminded_and_resumes_when_installed(self):
