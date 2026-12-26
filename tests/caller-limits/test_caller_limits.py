@@ -208,11 +208,15 @@ class Callers(Home):
     def test_example_3_a_helper_whose_brief_forgot_the_word_scout_cannot_change_a_file(self):
         self.assertEqual(self.ask(self.thread("t", "Read the log.", SCOUT_MODEL), *WRITES[0][:2])[0], "deny")
 
-    def test_example_4_a_builder_can_do_everything_as_before(self):
+    def test_example_4_a_builder_can_do_everything_except_antigravity_schedule(self):
         computer = apps.Machine(self)  # with every check we install, the one for shell commands too
         for app in ("claude", "antigravity"):
             with self.subTest(app=app):
-                self.assertEqual(self.answers(self.thread("b-" + app, "Seat: Builder"), READS + WRITES + OPENS_A_PULL_REQUEST, app), PASSES[app])
+                thread = self.thread("b-" + app, "Seat: Builder")
+                for call in READS + WRITES + OPENS_A_PULL_REQUEST:
+                    tool, args = call[:2] if app == "claude" else call[2:]
+                    expected = {"schedule": "deny", "run_command": "allow"}.get(tool, "")
+                    self.assertEqual(self.ask(thread, tool, args, app)[0], expected, tool)
                 self.assertIsNone(computer.refused(app, "shell", PR_OPEN))
                 self.assertIn("pr-open", computer.refused(app, "shell", "gh pr create --fill"))
 
@@ -444,6 +448,33 @@ class AntigravityCallerLimits(Home):
 
     def hook(self, name, text):
         (self.home / HARNESS / "hooks" / name).write_text(text)
+
+    def test_schedule_in_t3_directs_the_thread_to_end_its_turn(self):
+        for thread in (self.thread("t", model="gemini"), self.thread("s", "Seat: Scout")):
+            with self.subTest(thread=thread):
+                decision, reason = self.ask(thread, "schedule", {}, "antigravity")
+                self.assertEqual(decision, "deny")
+                self.assertIn("run-and-wake -- sleep SECONDS", reason)
+                self.assertIn("end your turn", reason)
+        rows = self.lines("agent-harness/guard.jsonl")
+        self.assertEqual([(r["thread"], r["tool"]) for r in rows if r["action"] == "refuse"], [("t", "schedule"), ("s", "schedule")])
+
+    def test_schedule_keeps_the_chat_and_unknown_refusals(self):
+        refusal = runpy.run_path(str(SOURCE / "hooks/caller_limits.py"))["refusal"]
+        call = {"tool_name": "schedule", "tool_input": {}}
+        for kind, reason in (("homelab-chat", "homelab-chat tool list"), ("unknown", "T3's record")):
+            self.assertIn(reason, refusal(kind, call, "antigravity"))
+
+    def test_schedule_outside_t3_passes(self):
+        self.assertEqual(self.ask("", "schedule", {}, "antigravity"), ("", ""))
+
+    def test_only_antigravitys_own_schedule_is_refused(self):
+        thread = self.thread("t")
+        self.assertEqual(self.ask(thread, "schedule", {}, "claude"), ("", ""))
+        for tool in ("list_schedules", "mcp_t3-code_schedule_task"):
+            self.assertEqual(self.ask(thread, tool, {}, "antigravity"), ("", ""))
+        done = self.run_command(self.in_scratch(command("antigravity")), thread, "{")
+        self.assertEqual(json.loads(done.stdout), {})
 
     def test_allowed_calls_pass_and_blocked_calls_are_denied(self):
         self.thread("t")

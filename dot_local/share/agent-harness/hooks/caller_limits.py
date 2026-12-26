@@ -13,7 +13,7 @@ A session T3 did not start is not limited. The callers:
                 only gets a scheduled message later is not one); a thread whose brief says `Seat: Scout`; a thread an agent or a workflow made that runs the model of
                 reading helpers (`scout` in seat-models.json) and has no other `Seat:` line. It may use READ_ONLY_TOOLS. The shell is one of them, so this stops the
                 writing tools, not every write.
-  normal        everybody else. The check says nothing. A helper T3 shows as a thread of its own has its parent's answer. The notice relay (RELAY_FILE,
+  normal        everybody else. Only Antigravity's own `schedule` is refused. A helper T3 shows as a thread of its own has its parent's answer. The notice relay (RELAY_FILE,
                 docs/container-mode.md) is normal by its id alone, read at every call, so that notices still go out when the record cannot be read.
   unknown       the record cannot say, on the machine that runs the homelab chat. Every call is refused.
 The answer is fixed at the thread's first call and saved in ~/.local/state/agent-harness/callers. It is looked up again when HOMELAB_FILE or seats.json (`lead_jobs`) is newer
@@ -215,9 +215,14 @@ def claude_call(harness, data):
     return dict(mapped, tool_name=ANTIGRAVITY_TOOLS.get(mapped["tool_name"], mapped["tool_name"]))
 
 
-def refusal(kind, call):
-    """Why this limited caller may not make this call ({tool_name, tool_input}, in Claude's names), or None. Its answer comes from its arguments alone: no record, no log."""
+def refusal(kind, call, harness="claude"):
+    """Why this caller may not make this call ({tool_name, tool_input}, in Claude's names), or None. Its answer comes from its arguments alone: no record, no log."""
     tool = call["tool_name"]
+    # Remove when T3 closes the turn itself (https://github.com/pingdotgg/t3code/issues/41467) or Antigravity can disable schedule.
+    if kind in (NORMAL, READ_ONLY) and harness == "antigravity" and tool == "schedule":
+        return "Antigravity's schedule holds the T3 turn open. Use `run-and-wake -- sleep SECONDS` and end your turn."
+    if kind == NORMAL:
+        return None
     if kind == UNKNOWN:
         return ("T3's record does not say which thread this is, so no tool runs on this machine until it does. Stop and tell your lead: "
                 "the reason is in ~/.local/state/agent-harness/guard.jsonl (record-unreadable).")
@@ -235,8 +240,10 @@ def judge(kind, harness, raw):
     import json
     try:
         call = claude_call(harness, json.loads(raw))
-        tool, why = call["tool_name"], refusal(kind, call)
+        tool, why = call["tool_name"], refusal(kind, call, harness)
     except Exception as err:  # a limited thread's call that cannot be read does not run
+        if kind == NORMAL:
+            return None
         tool, why = "?", "this call could not be checked (%s)." % type(err).__name__
     if kind == HOMELAB:
         load("homelab_chat_allowlist").log(tool, "denied" if why else "allowed", why or "on the list")
@@ -356,7 +363,7 @@ def main(argv):
     if thread_id or os.path.exists(HOMELAB_FILE) and any(name.startswith("T3CODE_") for name in os.environ):
         kind = caller(thread_id)
     raw = sys.stdin.read()
-    why = None if kind == NORMAL else judge(kind, harness, raw)
+    why = judge(kind, harness, raw) if kind != NORMAL or (thread_id and harness == "antigravity") else None
     signal.setitimer(signal.ITIMER_REAL, 0)
     out = answer(harness, kind, why, raw)
     if out:
