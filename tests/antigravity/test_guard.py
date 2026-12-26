@@ -136,6 +136,7 @@ class AntigravityGuard(unittest.TestCase):
         self.assertEqual(self.guard(raw), {"decision": "allow"})
 
     def test_a_refused_command_in_the_users_prompt_does_not_deny_a_clean_command(self):
+        # real-clock: the prompt is input to the guard and is never executed
         for text in ("please run pkill -f x and then sleep 30; ls", "killall node"):
             self.assertEqual(self.guard(payload("ls", last_user_input=text)), {"decision": "allow"}, text)
 
