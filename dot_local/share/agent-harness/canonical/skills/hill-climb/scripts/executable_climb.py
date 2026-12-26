@@ -19,8 +19,10 @@ import statistics
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.dont_write_bytecode = not sys.pycache_prefix
@@ -708,10 +710,90 @@ def cmd_init(args):
         print("Warning: the baseline already meets the bar. Pick a harder bar.")
 
 
-def cmd_try(args):
+@contextmanager
+def experiment(base, commits):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "repo"
+        git("worktree", "add", "-q", "--detach", path, base)
+        try:
+            git("cherry-pick", "--no-commit", *commits, cwd=path)
+            yield path
+        finally:
+            git("worktree", "remove", "--force", path)
+
+
+def score_arm(card, base, commit, idea):
+    with experiment(base, [commit]) as path:
+        folder = path / ".hill-climb" / card["name"]
+        folder.mkdir(parents=True)
+        save(folder, {**card, "branch": "", "holdout": None})
+        run = subprocess.run([sys.executable, str(Path(__file__).resolve()), "try", idea],
+                             cwd=path, capture_output=True, text=True)
+        if run.returncode:
+            raise Fail(f"{idea}: {run.stderr.strip()}")
+        return rows(folder)[-1]
+
+
+def cmd_batch(args):
     folder = resolve(args.name)
     card = load(folder)
-    roots = checkouts(card)
+    started = time.monotonic()
+    batch = time.time_ns()
+
+    def record(kind, **fields):
+        row = dict(kind=kind, batch=batch, utc=time.strftime("%FT%TZ", time.gmtime()),
+                   elapsed=round(time.monotonic() - started, 3), **fields)
+        append(folder, row)
+        print(kind, fields["why"], flush=True)
+
+    try:
+        if card.get("repos"):
+            raise Fail("Batch needs one repository. Use try for linked repositories.")
+        base = card["best"]["commit"]
+        if dirty([repo()]) or head_of(repo()) != (card["branch"], base):
+            raise Fail(f"Start from a clean {card['branch']} at {base}. Run climb.py status.")
+        if len(args.ideas) < 2 or (args.jobs is not None and args.jobs < 1):
+            raise Fail("Use batch with at least two different commits and a positive --jobs count.")
+        check_step(folder, card, [repo()])
+        commits = {}
+        for idea in args.ideas:
+            commit = git("rev-parse", "--verify", "--end-of-options", f"{idea}^{{commit}}")
+            if git("show", "-s", "--format=%P", commit) != base or commit in commits.values():
+                raise Fail(f"Give each idea one distinct commit directly on {base}. Check {idea}.")
+            commits[idea] = commit
+        jobs = min(args.jobs or len(commits), len(commits))
+        record("batch", why=f"{jobs} at once: {', '.join(commits)}", base=base, commits=commits, jobs=jobs)
+        wins = set()
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            tasks = {pool.submit(score_arm, card, base, commit, idea): idea for idea, commit in commits.items()}
+            for task in as_completed(tasks):
+                idea = tasks[task]
+                step = task.result()
+                if step["result"] == "kept":
+                    wins.add(idea)
+                score = number(step["score"]) if "score" in step else "-"
+                result = "won" if idea in wins else step["result"]
+                record("arm", why=f"{idea} {result} {score} {step.get('why', '')}".rstrip(), outcome=step)
+        if not wins:
+            record("batch", why="No winners to combine.")
+            return
+        winners = [idea for idea in commits if idea in wins]
+        with experiment(base, [commits[idea] for idea in winners]) as path:
+            tree = git("write-tree", cwd=path)
+        if dirty([repo()]) or head_of(repo()) != (card["branch"], base):
+            raise Fail("Checkout changed during batch. Set aside edits and rerun batch.")
+        args.idea = "Combined " + ", ".join(winners)
+        args.fix = False
+        cmd_try(args, tree)
+        step = next(row for row in reversed(rows(folder)) if row["kind"] == "step")
+        score = number(step["score"]) if "score" in step else "-"
+        record("batch", why=f"{args.idea}: {step['result']} {score} in {time.monotonic() - started:.2f}s", outcome=step)
+    except Fail as error:
+        record("batch", why=str(error), result="failed")
+        raise
+
+
+def check_step(folder, card, roots):
     for path, branch in zip(roots, [card["branch"], *(extra["branch"] for extra in card.get("repos", []))]):
         if git("branch", "--show-current", cwd=path) != branch:
             raise Fail(f"Switch {path} to {branch} first.")
@@ -733,9 +815,18 @@ def cmd_try(args):
             "Locked files changed. Undo those edits, or if the check itself is wrong, "
             "run: climb.py relock --why '<reason>'"
         )
+    return len(steps) + 1
+
+
+def cmd_try(args, candidate=None):
+    folder = resolve(args.name)
+    card = load(folder)
+    roots = checkouts(card)
+    step = check_step(folder, card, roots)
+    if candidate is not None:
+        git("read-tree", "-m", "-u", card["best"]["commit"], candidate)
     if not dirty(roots):
         raise Fail("No change to try. Edit the code first.")
-    step = len(steps) + 1
     best = card["best"]["score"]
     row = {"kind": "step", "step": step, "idea": args.idea}
     big = too_big(changed_files(roots))
@@ -1073,6 +1164,11 @@ def parse(argv):
                       help="score each step against the best commit in alternating runs, for checks the machine's load moves")
     init.add_argument("--here", action="store_true", help="climb on the current branch")
 
+    batch = sub.add_parser("batch", help="score independent commits together and retry the winners as one step")
+    batch.add_argument("ideas", nargs="+")
+    batch.add_argument("--jobs", type=int)
+    batch.add_argument("--name")
+
     attempt = sub.add_parser("try", help="score the current edit, keep it or undo it")
     attempt.add_argument("idea")
     attempt.add_argument("--fix", action="store_true", help="keep a fix that holds the score, for a break the guards missed")
@@ -1135,7 +1231,7 @@ def main(argv=None):
         print(error, file=sys.stderr)
         return 1
     handlers = {
-        "init": cmd_init, "try": cmd_try, "status": cmd_status, "holdout": cmd_holdout,
+        "init": cmd_init, "try": cmd_try, "batch": cmd_batch, "status": cmd_status, "holdout": cmd_holdout,
         "raise": cmd_raise, "relock": cmd_relock, "review": cmd_review, "budget": cmd_budget, "drop": cmd_drop, "list": cmd_list,
         "save": cmd_save, "kits": cmd_kits, "reuse": cmd_reuse,
     }
