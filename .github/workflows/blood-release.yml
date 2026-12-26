@@ -105,5 +105,5 @@ jobs:
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
 
-# Publish from the tagged checkout with python3 scripts/blood_release.py publish RUN PR.
+# Publish from the reviewed checkout containing the download pins with python3 scripts/blood_release.py publish RUN PR.
 # The personal machine checks the text of each archive member before uploading.
