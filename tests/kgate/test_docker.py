@@ -598,8 +598,7 @@ class DockerQueue(TK.OnThreads, unittest.TestCase):
 
     def planted(self, quota):
         """A live ticket from an older job that asks for more than any job here, so only its quota mark can hold a job back. Replaces the one before."""
-        holder = subprocess.Popen(["sleep", "60"])
-        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        holder = TK.live_client(self)
         queue = self.state / "kgate" / "queue"
         queue.mkdir(parents=True, exist_ok=True)
         entry = {"id": "kgate-1-1", "pid": holder.pid, "start": K.proc_identity(holder.pid)[0], "pidns": K.pid_namespace(), "t": 1.0, "quota": quota,

@@ -12,25 +12,30 @@ mkdir -p "$dir/bin" "$dir/state"
 cat > "$dir/bin/t3" <<EOF
 #!/bin/sh
 if ! systemctl --user is-active --quiet $unit.service; then
+  touch "$dir/attempted"
   echo "Could not reach the T3 Code server at http://127.0.0.1:3773. fetch failed" >&2
   exit 1
 fi
 cat >> "$dir/delivered"
 EOF
 chmod +x "$dir/bin/t3"
+# real-clock: The scratch service must stay up until systemd stops it during the outage.
 up() { systemd-run --user --quiet --unit="$unit" sleep 3600; }
 env_run() { env -u HERDR_PANE_ID -u PI_SESSION_FILE XDG_STATE_HOME="$dir/state" T3CODE_THREAD_ID=proof-thread T3CODE_CLI_PATH="$dir/bin/t3" RUN_AND_WAKE_T3_RETRY=1:60 "$@"; }
 up
-out=$(env_run python3 "$script" -- sh -c "while [ ! -e $dir/go ]; do sleep 0.2; done; echo done")
+mkfifo "$dir/go"
+out=$(env_run python3 "$script" -- sh -c "read -r _ < $dir/go; echo done")
 job=$(echo "$out" | sed -n 's/.* job \([^ ]*\) started.*/\1/p')
 echo "job $job started; scope: $(systemctl --user is-active "run-and-wake-$job.scope")"
 systemctl --user stop "$unit.service"                       # T3 goes away (a restart)
 echo "T3 stopped; job scope still: $(systemctl --user is-active "run-and-wake-$job.scope")"
-touch "$dir/go"                                             # the job ends while T3 is down
-sleep 3
+timeout 30 sh -c 'echo go > "$1"' sh "$dir/go"
+# safety-deadline: Observe a failed delivery while the service is down.
+timeout 30 sh -c 'until [ -e "$1" ]; do sleep 0.02; done' sh "$dir/attempted" || exit 1
 echo "while T3 is down, delivered: $(cat "$dir/delivered" 2>/dev/null | grep -c . || true) message(s)"
 up                                                          # T3 is back
-sleep 4
+# safety-deadline: Observe the retry after the service restarts.
+timeout 60 sh -c 'until [ -s "$1" ]; do sleep 0.02; done' sh "$dir/delivered" || exit 1
 echo "after T3 is back, delivered: $(cat "$dir/delivered" 2>/dev/null | grep -c . || true) message(s)"
 python3 - "$dir/state/run-and-wake/log.jsonl" "$job" <<'PY'
 import json, sys

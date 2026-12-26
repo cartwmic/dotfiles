@@ -264,6 +264,7 @@ class C(unittest.TestCase):
     def test_slow(self):
         if not os.environ.get("KGATE_OUT"):   # here: say it passed, leave a process in a session of its own whose parent is gone, and never end
             print("PASSED HERE", flush=True)
+            # real-clock: The orphan must survive its parent and have a finite lifetime if cleanup fails.
             start = "import subprocess; print(subprocess.Popen(['sleep', '600'], start_new_session=True, stdout=subprocess.DEVNULL).pid)"
             pid = subprocess.check_output([sys.executable, "-c", start], text=True)
             with open(%r, "w") as f:

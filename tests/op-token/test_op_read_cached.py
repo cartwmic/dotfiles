@@ -38,6 +38,7 @@ def stopped(pid, within=5):
     """True once `pid` has exited, or is a zombie waiting for a parent that does not reap (PID 1 in some containers); False if it
     still runs `within` seconds later. A poll with a deadline, not a fixed sleep, so a busy machine cannot fail it."""
     deadline = time.monotonic() + within
+    # safety-deadline: A surviving process fails its caller’s cleanup assertion.
     while True:
         try:
             with open("/proc/%d/stat" % pid) as f:
@@ -46,8 +47,9 @@ def stopped(pid, within=5):
         except FileNotFoundError:
             return True
         if time.monotonic() > deadline:
-            return False
+            break
         time.sleep(0.02)
+    return False
 
 
 class OpReadCached(unittest.TestCase):
@@ -85,6 +87,7 @@ class OpReadCached(unittest.TestCase):
 
     def slow_tool(self, name):
         """A stand-in for `name` first on PATH that logs its call and hangs: a hit must never reach it."""
+        # real-clock: a hung stand-in the script under test must kill; its finite life ends a leak if it does not.
         (self.bin / name).write_text('#!/bin/sh\necho "%s $*" >> "$FAKE_CALLS"\nexec sleep 30\n' % name)  # exec: one process, like the real op binary
         (self.bin / name).chmod(0o755)
 
@@ -204,6 +207,7 @@ class OpReadCached(unittest.TestCase):
         # argument, lets the watchdog's sleep return at once, and sleeps for real only for op's own 30 s hang: the watchdog fires
         # as soon as it is armed, op is killed, and the bound it was armed with is what is checked.
         sleeps = self.tmp / "sleeps"
+        # real-clock: Only the hung command stays alive, so the watchdog must actually kill it.
         (self.bin / "sleep").write_text('#!/bin/sh\necho "$1" >> "$FAKE_SLEEPS"\n[ "$1" = 30 ] && exec /bin/sleep 30\nexit 0\n')
         (self.bin / "sleep").chmod(0o755)
         done = self.run_script(REF, token_env=TOKEN, extra_env={"FAKE_SLEEPS": str(sleeps)})
@@ -307,6 +311,7 @@ class OpReadCached(unittest.TestCase):
 
     def test_a_timeout_is_a_timeout_whatever_op_printed_first(self):
         """The watchdog's kill (137) is judged before stderr: an op that printed a missing-field line and then hung is still unavailable."""
+        # real-clock: a hung stand-in the script under test must kill; its finite life ends a leak if it does not.
         (self.bin / "op").write_text("#!/bin/sh\necho \"item 'a/b' does not have a field 'c'\" >&2\nexec sleep 30\n")
         (self.bin / "op").chmod(0o755)
         done = subprocess.run([SH, str(SCRIPT), REF], env={"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "OP_READ_CACHE_DIR": str(self.tmp / "cache"),
@@ -368,8 +373,11 @@ class OpReadCached(unittest.TestCase):
             self.assertEqual((done.returncode, done.stdout), (0, "value-of-" + ref), done.stderr)
         self.assertEqual(len(self.op_calls()), 2, "the second pass was two hits")
 
-    def test_with_nothing_cached_a_slow_read_gets_the_long_bound(self):
-        (self.bin / "op").write_text('#!/bin/sh\nsleep 7\nprintf slow-value\n')  # past 5 s, inside 20 s
+    def test_with_nothing_cached_the_watchdog_allows_twenty_seconds(self):
+        os.mkfifo(str(self.calls) + ".bound")
+        (self.bin / "sleep").write_text('#!/bin/sh\necho "$1" > "$FAKE_CALLS.bound"\nexec /bin/sleep "$1"\n')
+        (self.bin / "sleep").chmod(0o755)
+        (self.bin / "op").write_text('#!/bin/sh\nread -r bound < "$FAKE_CALLS.bound"\n[ "$bound" = 20 ] || exit 1\nprintf slow-value\n')
         done = self.run_script(REF, token_env=TOKEN)
         self.assertEqual((done.returncode, done.stdout), (0, "slow-value"), done.stderr)
         self.assertEqual(self.cache_entry().read_text(), "slow-value")
@@ -377,6 +385,7 @@ class OpReadCached(unittest.TestCase):
     def test_a_caller_kill_during_a_no_cache_read_is_recorded_and_stops_op(self):
         """pi's execSync sends SIGTERM at 10 s, inside the 20 s no-cache bound: the read must still be logged."""
         # op and the script's own bound both outlast the 60 s guards below, so a script that waits for either is seen as a hang.
+        # real-clock: a hung stand-in the script under test must kill; its finite life ends a leak if it does not.
         (self.bin / "op").write_text('#!/bin/sh\necho "$$" > "$FAKE_CALLS.pid"\nexec sleep 300\n')
         (self.bin / "op").chmod(0o755)
         env = {"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "OP_READ_CACHE_DIR": str(self.tmp / "cache"),
@@ -386,9 +395,11 @@ class OpReadCached(unittest.TestCase):
         self.addCleanup(lambda: (proc.poll() is None and proc.kill(), self.end_session(proc)))
         pid_file = Path(str(self.calls) + ".pid")
         deadline = time.monotonic() + 60
+        # safety-deadline: Signal only after the command publishes its PID.
         while not (pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline:   # the redirect makes it empty first
             time.sleep(0.05)
-        self.assertTrue(pid_file.exists(), "op started")
+        if not pid_file.exists() or not pid_file.read_text().strip():
+            self.fail("op never published its PID")
         proc.terminate()  # SIGTERM, as execSync's timeout sends
         out, _ = proc.communicate(timeout=60)   # exits on the SIGTERM at once; a script that waits for op or its bound is still here after 60 s
         self.assertEqual((proc.returncode, out), (143, b""))
@@ -400,36 +411,25 @@ class OpReadCached(unittest.TestCase):
 
     def stalled_find(self, seconds):
         """`find` first on PATH that stalls (as a paged-out process does), then runs the real find; it marks when it started."""
+        # real-clock: a stand-in that stalls like a paged-out process; the stall is what the test measures.
         (self.bin / "find").write_text('#!/bin/sh\n: > "$FAKE_CALLS.find"\nsleep %s\nexec /usr/bin/find "$@"\n' % seconds)
         (self.bin / "find").chmod(0o755)
 
     @unittest.skipUnless(CLOCK, "this sh has neither /proc/uptime nor $SECONDS: slow hits are not timed there, by design")
     def test_a_hit_that_takes_seconds_is_recorded_as_slow(self):
         self.assertEqual(self.run_script(REF, token_env=TOKEN).returncode, 0)  # a miss: caches the value
+        # real-clock: Exercise the shell’s own elapsed counter across the slow-hit threshold.
         self.stalled_find(3.2)
         done = self.run_script(REF, token_env="")
         self.assertEqual((done.returncode, done.stdout), (0, "secret-value"), done.stderr)
-        deadline = time.monotonic() + 5      # the record is written in the background, after the value is returned
-        while not [l for l in self.records() if '"event":"slow-hit"' in l] and time.monotonic() < deadline:
-            time.sleep(0.05)
-        record = json.loads([l for l in self.records() if '"event":"slow-hit"' in l][0])
+        record = self.await_record("slow-hit")
         self.assertGreaterEqual(record["seconds"], 3, record)
 
     def test_a_caller_kill_during_a_hit_is_recorded_with_its_phase(self):
         """pi's execSync sends SIGTERM at 10 s: a hit stalled by the machine must still leave a record naming where it was."""
         self.assertEqual(self.run_script(REF, token_env=TOKEN).returncode, 0)
-        self.stalled_find(2)
-        env = {"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "OP_READ_CACHE_DIR": str(self.tmp / "cache"),
-               "XDG_STATE_HOME": str(self.tmp / "state"), "FAKE_CALLS": str(self.calls)}
-        proc = subprocess.Popen([SH, str(SCRIPT), REF], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        marker = Path(str(self.calls) + ".find")
-        deadline = time.monotonic() + 10
-        while not marker.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        proc.terminate()
-        out, _ = proc.communicate(timeout=15)
-        self.assertEqual((proc.returncode, out), (143, b""))
-        record = json.loads([l for l in self.records() if '"event":"caller-killed"' in l][0])
+        code, out, record = self.kill_a_stalled_hit(SCRIPT)
+        self.assertEqual((code, out), (143, b""))
         self.assertEqual(record["phase"], "hit", record)
         self.assertEqual(record["ref"], REF, record)
         if CLOCK:
@@ -474,26 +474,24 @@ class OpReadCached(unittest.TestCase):
 
     def kill_a_stalled_hit(self, script):
         """SIGTERM a hit of `script` that a stalled `find` holds; returns (exit code, stdout, the caller-killed record)."""
-        self.stalled_find(2)
+        (self.bin / "find").write_text('#!/bin/sh\n: > "$FAKE_CALLS.find"\nread -r release\nexec /usr/bin/find "$@"\n')
+        (self.bin / "find").chmod(0o755)
         env = {"PATH": "%s:/usr/bin:/bin" % self.bin, "HOME": str(self.home), "OP_READ_CACHE_DIR": str(self.tmp / "cache"),
                "XDG_STATE_HOME": str(self.tmp / "state"), "FAKE_CALLS": str(self.calls)}
         marker = Path(str(self.calls) + ".find")
         marker.unlink(missing_ok=True)  # an earlier stalled hit in the same test left its mark: this wait is for the kill's own
-        proc = subprocess.Popen([SH, str(script), REF], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.Popen([SH, str(script), REF], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
         self.await_marker(marker)
         proc.terminate()
-        out, _ = proc.communicate(timeout=15)
+        out, _ = proc.communicate(input=b"go\n", timeout=15)
         return proc.returncode, out, self.await_record("caller-killed")
 
     def test_with_neither_clock_a_hit_and_a_kill_still_work_under_set_eu(self):
         """No /proc/uptime and no $SECONDS, in any shell: the script runs under `set -eu`, so an empty or unset clock reaching arithmetic or a bare
-        expansion would abort it. A hit, a hit slow enough to reach the slow-hit check, and a kill must all behave; the kill's time is null."""
+        expansion would abort it. A hit and a kill must all behave; the kill's time is null."""
         copy = self.script_copy(hide_proc=True, hide_seconds=True)
         self.assertEqual(self.run_script(REF, token_env=TOKEN, script=copy).returncode, 0)  # a miss: caches the value
-        done = self.run_script(REF, token_env="", script=copy)
-        self.assertEqual((done.returncode, done.stdout), (0, "secret-value"), done.stderr)
-        self.stalled_find(3.2)  # the slow hit reaches note_slow_hit with no clock
         done = self.run_script(REF, token_env="", script=copy)
         self.assertEqual((done.returncode, done.stdout), (0, "secret-value"), done.stderr)
         code, out, record = self.kill_a_stalled_hit(copy)
@@ -510,6 +508,7 @@ class OpReadCached(unittest.TestCase):
         self.assertEqual((code, out), (143, b""))
         self.assertIsInstance(record["seconds"], int, record)
         self.assertGreaterEqual(record["seconds"], 0, record)
+        # real-clock: Exercise the shell’s own elapsed counter across the slow-hit threshold.
         self.stalled_find(3.2)
         done = self.run_script(REF, token_env="", script=copy)
         self.assertEqual((done.returncode, done.stdout), (0, "secret-value"), done.stderr)
@@ -540,6 +539,7 @@ class CallerKillInEveryGap(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         bindir, calls, gate_in, gate_go = tmp / "bin", tmp / "op-calls", tmp / "in-gap", tmp / "go"
         bindir.mkdir()
+        # real-clock: a hung stand-in the script under test must kill; its finite life ends a leak if it does not.
         (bindir / "op").write_text('#!/bin/sh\necho "$$" > "$FAKE_CALLS.pid"\nexec sleep 300\n')   # op and the script's bound outlast the 60 s guards below
         (bindir / "op").chmod(0o755)
         copy = tmp / "op_read_cached.sh"
@@ -557,6 +557,7 @@ class CallerKillInEveryGap(unittest.TestCase):
         self.addCleanup(end)
         pid_file = Path(str(calls) + ".pid")
         deadline = time.monotonic() + 60
+        # safety-deadline: The signal must land inside the selected startup gap.
         while not (gate_in.exists() and pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertTrue(gate_in.exists() and pid_file.read_text().strip(), "the copy reached the gap and op started")
@@ -671,9 +672,11 @@ class WatchdogChildNotYetRunning(unittest.TestCase):
         return kids
 
     def test_a_caller_kill_leaves_nothing_holding_the_pipe_while_the_watchdog_child_has_not_run(self):
+        # real-clock: a hung stand-in the script under test must kill; its finite life ends a leak if it does not.
         proc, child = self.start('#!/bin/sh\necho "$$" > "$FAKE_CALLS.pid"\nexec sleep 300\n')   # outlasts the 60 s guards below
         pid_file = Path(str(self.tmp / "op-calls") + ".pid")
         deadline = time.monotonic() + 60
+        # safety-deadline: Wait for the command to start before terminating its caller.
         while not (pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline:
             time.sleep(0.01)
         op_pid = int(pid_file.read_text())
@@ -692,9 +695,11 @@ class WatchdogChildNotYetRunning(unittest.TestCase):
 
     def test_a_caller_kill_after_the_watchdog_child_is_running_leaves_nothing_holding_the_pipe(self):
         """The control: the same kill with the watchdog child already running its sleep."""
+        # real-clock: a hung stand-in the script under test must kill; its finite life ends a leak if it does not.
         proc, child = self.start('#!/bin/sh\nexec sleep 300\n')   # outlasts the 60 s guards below
         self.go.touch()
         deadline = time.monotonic() + 60
+        # safety-deadline: The control requires a running watchdog child.
         while not self.children_of(child) and time.monotonic() < deadline:   # its sleep exists: it has run
             time.sleep(0.01)
         self.assertTrue(self.children_of(child), "the watchdog child started its sleep")

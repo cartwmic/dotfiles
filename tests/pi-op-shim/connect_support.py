@@ -47,6 +47,7 @@ if [ -n "${OP_CONNECT_TOKEN-}" ]; then
       printf '%s' "${FAKE_CONNECT_PARTIAL-}"
       echo "[ERROR] ${FAKE_CONNECT_ERROR:-connection refused}" >&2
       exit "${FAKE_CONNECT_EXIT:-1}" ;;
+    # real-clock: stands in for a silent Connect host; the shim's own 4 s alarm must end it, and 30 s ends a leak if that alarm fails.
     hang) exec sleep 30 ;;
   esac
 fi

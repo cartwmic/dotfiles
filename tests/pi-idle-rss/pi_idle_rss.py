@@ -76,6 +76,7 @@ def pressure_ok(min_free: int = 30) -> bool:
 def gate(label: str, min_free: int = 30, wait_max: int = 900, poll: int = 15, log=print) -> dict:
     """Block until memory pressure is normal and headroom is sufficient, else abort the run."""
     start = time.time()
+    # safety-deadline: Abort if the host never has enough free memory.
     while True:
         level, free = pressure_level(), free_percent()
         if level == 1 and free >= min_free:
@@ -189,7 +190,7 @@ def kill_owned(marker_value: str, root_pid: int | None, grace: float = 10.0) -> 
         while time.time() < end:
             if not owned_set(ps_table(), marker_value, root_pid):
                 return
-            time.sleep(0.5)
+            time.sleep(0.5)  # real-clock: real processes leave the kernel table after a signal; escalates to KILL, then fails.
     left = owned_set(ps_table(), marker_value, root_pid)
     if left:
         raise Fatal(f"owned processes survived teardown: {[r['pid'] for r in left]}")
@@ -841,7 +842,7 @@ class Session:
         while time.time() < end:
             if abort is not None and abort.is_set():
                 return False
-            r, _, _ = select.select([self.master], [], [], 0.5)
+            r, _, _ = select.select([self.master], [], [], 0.5)  # real-clock: the live memory probe drains terminal output through each sampling interval.
             if r:
                 try:
                     data = os.read(self.master, 65536)
@@ -917,19 +918,18 @@ class Session:
                 except OSError:
                     pass
         finally:
-            if self.proc:
-                try:
-                    kill_owned(self.marker, self.proc.pid)
-                finally:
+            try:
+                if self.proc:
                     try:
+                        kill_owned(self.marker, self.proc.pid)
+                    finally:
                         self.proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
+            finally:
+                if self.master is not None:
+                    try:
+                        os.close(self.master)
+                    except OSError:
                         pass
-            if self.master is not None:
-                try:
-                    os.close(self.master)
-                except OSError:
-                    pass
 
 
 def wait_settled(session: Session, abort: threading.Event, window: int = 3, gap: float = 10.0, tol: float = 0.03, max_s: float = 300.0):
@@ -1128,8 +1128,6 @@ def run_sample(v, root, store, backend, node_dir, settle, out_file, tag="fresh",
                 f.write(json.dumps(row) + "\n")
         if not record.get("aborted"):
             return record
-        if record["aborted"] == "pressure":
-            time.sleep(60)
     raise Fatal(f"sample {v['name']} discarded three times; last reason: {record.get('aborted')}")
 
 

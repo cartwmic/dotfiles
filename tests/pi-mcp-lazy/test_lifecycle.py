@@ -48,10 +48,12 @@ class LifecycleTests(unittest.TestCase):
         return s
 
     def test_idle_stop_kills_server_and_grandchild_then_restarts(self):
-        s = self.sess(2)
+        clock = IdleClock(self.e)
+        s = self.sess(2, extra_env=clock.env())
         self.assertEqual(text_of(s.call("echo", {"text": "1"})), "echo:1")
         first = self.e.server_pid()
         self.assertEqual(len(procs(self.e.marker)), 2, procs(self.e.marker))
+        clock.advance(2)
         self.assertTrue(wait_until(lambda: procs(self.e.marker) == [], timeout=EXIT_HANG_GUARD), procs(self.e.marker))
         self.assertTrue(wait_until(lambda: not pid_alive(first), timeout=EXIT_HANG_GUARD), "server process not reaped")
         self.assertEqual(text_of(s.call("echo", {"text": "2"})), "echo:2")
@@ -128,7 +130,7 @@ class LifecycleTests(unittest.TestCase):
     def _send_hang_call(self, s):
         s.n += 1
         rid = s.n
-        s.send({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": "hang", "arguments": {"seconds": 0.3}}})
+        s.send({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": "hang", "arguments": {}}})
         return rid
 
     def test_cancelled_call_with_no_reply_does_not_keep_the_server_up(self):
@@ -191,6 +193,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(len(procs(self.e.marker)), 2)
         s.p.stdin.close()
         if send_sigterm:
+            # real-clock: Reproduce Pi’s half-second gap between closing stdin and sending TERM.
             time.sleep(0.5)
             s.p.send_signal(signal.SIGTERM)
         self._wait_for_exit(s.p, "the stand-in", "closing its stdin")
@@ -261,11 +264,13 @@ class LifecycleTests(unittest.TestCase):
     def test_exit_during_idle_stop_still_kills_a_sigterm_ignoring_server(self):
         # --hold-on-eof: see test_second_stop_still_reaches_a_helper_reparented_by_the_first
         write_copy(self.e.state, "fake", self.e.key("--grandchild", "--ignore-term", "--hold-on-eof"))
-        s = Session(self.e, "fake", 1, "--grandchild", "--ignore-term", "--hold-on-eof", extra_env=self._held_in_grace())
+        clock = IdleClock(self.e)
+        s = Session(self.e, "fake", 1, "--grandchild", "--ignore-term", "--hold-on-eof", extra_env={**self._held_in_grace(), **clock.env()})
         self.addCleanup(s.close)
         s.initialize()
         self.assertEqual(text_of(s.call("echo", {"text": "x"})), "echo:x")
         self.assertEqual(len(procs(self.e.marker)), 2)
+        clock.advance(1)
         self._signal_during_cleanup(s, "idle stop")
 
     def test_exit_between_spawn_and_registration_still_kills_the_server(self):
@@ -294,11 +299,13 @@ class LifecycleTests(unittest.TestCase):
         # always reaches it; without it a server that ends on EOF can be gone before the SIGTERM is sent and the marker never appears.
         # The server has its SIGTERM handler and wake-up pipe in place before it answers the first call, and the stop only follows that answer.
         write_copy(self.e.state, "fake", self.e.key("--escaped-helper", "--hold-on-eof"))
-        s = Session(self.e, "fake", 1, "--escaped-helper", "--hold-on-eof", extra_env=self._held_in_grace())
+        clock = IdleClock(self.e)
+        s = Session(self.e, "fake", 1, "--escaped-helper", "--hold-on-eof", extra_env={**self._held_in_grace(), **clock.env()})
         self.addCleanup(s.close)
         s.initialize()
         self.assertEqual(text_of(s.call("echo", {"text": "x"})), "echo:x")
         self.assertTrue(wait_until(lambda: (self.e.fdir / "helper.pid").exists(), timeout=EXIT_HANG_GUARD))
+        clock.advance(1)
         self._signal_during_cleanup(s, "idle stop with an escaped helper")
 
     def test_interrupted_refresh_does_not_leave_the_server_running(self):
@@ -306,8 +313,7 @@ class LifecycleTests(unittest.TestCase):
         p = subprocess.Popen(cmd, env=self.e.env(PI_MCP_LAZY_GRACE=None), stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.addCleanup(lambda: p.poll() is None and p.kill())
-        self.assertTrue(wait_until(lambda: len(procs(self.e.marker)) >= 1, timeout=EXIT_HANG_GUARD), "refresh did not start the server")
-        time.sleep(0.5)
+        self.assertTrue(wait_until((self.e.fdir / "starting").exists, timeout=EXIT_HANG_GUARD), "refresh never installed the TERM handler")
         p.send_signal(signal.SIGTERM)
         self._wait_for_exit(p, "the interrupted refresh")
         left = procs(self.e.marker)
@@ -338,6 +344,7 @@ class LifecycleTests(unittest.TestCase):
         t0 = time.time()
         s.p.stdin.close()
         for sig, at in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 2.5)):
+            # real-clock: Run Pi’s actual TERM and KILL schedule against the live process group.
             time.sleep(max(0, at - (time.time() - t0)))
             try:
                 os.killpg(s.p.pid, sig)
@@ -401,15 +408,7 @@ class LifecycleTests(unittest.TestCase):
         s.send({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": "slow", "arguments": {"seconds": 30}}})
         self.assertTrue(wait_until((self.e.fdir / "slow.started").exists, timeout=EXIT_HANG_GUARD), "the server never began the call")  # killed under the call, not before it
         os.kill(pid, signal.SIGKILL)
-        r = None
-        end = time.time() + EXIT_HANG_GUARD
-        while time.time() < end and r is None:
-            try:
-                m = s.q.get(timeout=0.5)
-                if m.get("id") == rid:
-                    r = m
-            except Exception:
-                pass
+        r = s.answer_to(rid, "the interrupted call", EXIT_HANG_GUARD)
         self.assertIsNotNone(r)
         self.assertIn("exited unexpectedly", r["error"]["message"])
         self.assertEqual(text_of(s.call("echo", {"text": "after"})), "echo:after")
