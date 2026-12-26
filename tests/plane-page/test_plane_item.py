@@ -8,7 +8,6 @@ Run directly: python3 tests/plane-page/test_plane_item.py
 """
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -347,13 +346,9 @@ class PlaneItemTests(unittest.TestCase):
 
     def store(self, *rows):
         """A made-up chat `t`: (author, text) in order, m0, m1, ... An agent's turn is a reply."""
-        t3_store.make(Path(self.tmp.name) / ".t3", [("t", "2026-12-25T01:%02d:00.000Z" % n, by, text) for n, (by, text) in enumerate(rows)])
-        db = sqlite3.connect(Path(self.tmp.name) / ".t3/userdata/statev2.sqlite")
-        for n, (by, _) in enumerate(rows):
-            if by == "agent":
-                db.execute("update orchestration_v2_projection_messages set role='assistant' where message_id=?", ("m%d" % n,))
-        db.commit()
-        db.close()
+        for n, (by, text) in enumerate(rows):
+            t3_store.add(Path(self.tmp.name) / ".t3", "orchestration_v2_projection_messages", message_id="m%d" % n, thread_id="t", role="assistant" if by == "agent" else "user",
+                         created_at="2026-12-25T01:%02d:00.000Z" % n, payload_json=json.dumps({"createdBy": by, "text": text}))
 
     def test_a_part_without_a_place_keeps_the_task_from_being_saved_and_goes_to_the_writer_only(self):
         r = self.new("--said", "off-t3: meeting", "--words", "Compare both and explain the risks", **self.reader("explain the risks"))
