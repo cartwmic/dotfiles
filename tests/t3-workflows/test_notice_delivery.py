@@ -67,14 +67,15 @@ class Delivery(unittest.TestCase):
         at = past.isoformat()
         with sqlite3.connect(data/'statev2.sqlite') as db:
             db.executescript("""
-                CREATE TABLE orchestration_v2_projection_messages(thread_id, role, created_at, run_id);
-                CREATE TABLE orchestration_v2_projection_runs(run_id, provider_thread_id);
-                CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id, payload_json);
-                INSERT INTO orchestration_v2_projection_runs VALUES('turn','p');
-                INSERT INTO orchestration_v2_projection_provider_threads VALUES('p','{"nativeThreadRef":{"nativeId":"abc"}}');
+                CREATE TABLE incoming(at TEXT);
+                CREATE VIEW orchestration_v2_projection_messages AS
+                    SELECT 'coord' thread_id,'user' role,at created_at,'turn' run_id FROM incoming;
+                CREATE VIEW orchestration_v2_projection_runs AS
+                    SELECT 'turn' run_id,'p' provider_thread_id;
+                CREATE VIEW orchestration_v2_projection_provider_threads AS
+                    SELECT 'p' provider_thread_id,'{"nativeThreadRef":{"nativeId":"abc"}}' payload_json;
             """)
-            for _ in range(2):
-                db.execute("INSERT INTO orchestration_v2_projection_messages VALUES('coord','user',?,'turn')", (at,))
+            db.executemany("INSERT INTO incoming VALUES(?)", [(at,), (at,)])
         project = self.home/'.claude/projects/sample'
         project.mkdir(parents=True)
         row = dict(type='assistant',timestamp=at,message=dict(id='a',usage=dict(input_tokens=100,output_tokens=20)))
