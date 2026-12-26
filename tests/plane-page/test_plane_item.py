@@ -432,6 +432,10 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(other.returncode, 2, "the message is not of that chat")
         own = self.run_script("add", "WORK-2", "--said", "off-t3: meeting", "--words", "her phone too", "--elsewhere", "her phone => work-2", **self.reader())
         self.assertEqual((own.returncode, self.state["patches"]), (2, []), "an item is not its own other place")
+        self.state["items"][2]["state"] = "s-gone"
+        gone = self.new("--said", "off-t3: meeting", "--words", "her phone too", "--elsewhere", "her phone => WORK-3", **self.reader())
+        self.assertEqual((gone.returncode, len(self.state["items"]), self.asked()), (2, 5, None), "nobody delivers a part on a cancelled item")
+        self.assertIn("WORK-3 is cancelled", gone.stderr)
         self.assertEqual(self.new("--said", "t3:t/m1", "--elsewhere", "why => answered: Legacy test debt.", **self.reader()).returncode, 0, "a short answer out of a longer reply")
 
     def test_later_words_go_into_the_item_with_the_wider_finish_line(self):
