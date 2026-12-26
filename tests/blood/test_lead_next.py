@@ -187,12 +187,19 @@ class LeadNextCli(unittest.TestCase):
         shutil.copy2(REPO / "scripts/ci-install-tool.sh", fresh / "scripts/ci-install-tool.sh")
         pins = REPO / "scripts/ci-tool-pins.txt"
         version, repo, filename, digest, _ = BLOOD_CLI.read_pin(pins, "lead-next", plat)
-        # Keep the shipping filename. Only the checksum changes for this locally compiled picker.
+        # The reviewed source precedes publication. Use its pre-edit filename until the
+        # release pins arrive, then exercise the shipping filename unmodified.
+        data = pins.read_text()
+        if not BLOOD_CLI.read_pin(pins, "repo-facts", plat):
+            stamp = BLOOD_CLI.expected_source_hashes(REPO)["lead-next"]
+            candidate = f"lead-next-{stamp[:12]}-{plat}.tar.gz"
+            data = data.replace(filename, candidate)
+            filename = candidate
         archive = self.dir / repo / "releases/download" / version / filename
         archive.parent.mkdir(parents=True)
         BLOOD_CLI._write_deterministic_tar_gz(archive, "lead-next", self._binary)
         local = fresh / "scripts/ci-tool-pins.txt"
-        local.write_text(pins.read_text().replace(digest, BLOOD_CLI.sha256_file(archive)))
+        local.write_text(data.replace(digest, BLOOD_CLI.sha256_file(archive)))
         with (fresh / "blood/repo-facts/main.blood").open("a") as report:
             report.write("\n// report-only edit\n")
         env = dict(HOME=str(fresh), PATH="/usr/bin:/bin", BLOOD_CC="/missing/clang",

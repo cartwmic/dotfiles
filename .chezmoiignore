@@ -582,6 +582,7 @@ Library/**
 .local/bin/decision-measures
 .local/bin/design-matrix
 .local/bin/repo-facts
+.local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/repo_facts_io.py
 .local/share/blood
 .local/share/blood/**
 {{- end }}

@@ -6,4 +6,5 @@ if [ -x "$bundle/repo-facts" ]; then
     REPO_FACTS_SKILLS=$bundle exec "$bundle/repo-facts" "$@"
 fi
 # Dispatches to ~/.local/share/blood/bin/.native/repo-facts when fresh, else Python.
-exec "${BLOOD_EXEC:-$HOME/.local/bin/blood-exec}" repo-facts python3 -I "${REPO_FACTS_SCRIPT:-$HOME/.local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/repo_facts.py}" -- "$@"
+original="${REPO_FACTS_SCRIPT:-$HOME/.local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/repo_facts.py}"
+exec "${BLOOD_EXEC:-$HOME/.local/bin/blood-exec}" repo-facts python3 -IB "${original%/*}/repo_facts_io.py" --fallback -- "$@"

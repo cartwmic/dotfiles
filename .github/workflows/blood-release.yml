@@ -76,6 +76,11 @@ jobs:
           git -C sample -c user.name=test -c user.email=test@example.invalid commit -qm sample
           ./repo-facts sample --out facts.json
           python3 -c 'import json; assert json.load(open("facts.json"))["languages"][".rs"] == 1'
+          ln -s ../outside sample/linked.py
+          git -C sample add linked.py
+          git -C sample -c user.name=test -c user.email=test@example.invalid commit -qm link
+          if ./repo-facts sample --out unsafe.json; then exit 1; fi
+          test ! -e unsafe.json
           cp facts.json before
           status=0
           ./repo-facts sample --out facts.json || status=$?
@@ -89,5 +94,5 @@ jobs:
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
 
-# Publish from the tagged checkout with python3 scripts/blood.py publish RUN.
+# Publish from the tagged checkout with python3 scripts/blood.py publish RUN PR.
 # The personal machine checks the text of each archive member before uploading.

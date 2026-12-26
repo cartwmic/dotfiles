@@ -9,7 +9,7 @@ Subcommands:
                           prebuilt binaries from scripts/ci-tool-pins.txt after verifying src12
                           and --help, logging prebuilt-ok/stale/failed/unsupported and exiting 0.
   build [SOURCE_DIR]      Same as apply without installing the blood compiler.
-  publish RUN             Check the three platform builds locally and publish the verified archives.
+  publish RUN PR             Check the three platform builds locally and publish the verified archives.
   stamps                  Print each command’s source hash and name for the launcher.
   check                   Ensure pinned blood (cached), require clang 16+, check/test/build
                           tests/blood/smoke and every blood/*/ package, and run the smoke binary.
@@ -822,7 +822,8 @@ def cmd_package(out_dir: Path, tag: str, source_dir: Path = REPO) -> int:
                 extra[name] = source_dir / "dot_local/bin/executable_repo-facts"
                 skills = source_dir / "dot_local/share/agent-harness/canonical/skills"
                 for script in ("deriving-readable-docs/scripts/surfaces.py",
-                               "designing-the-smallest-version/scripts/rust_imports.py"):
+                               "designing-the-smallest-version/scripts/rust_imports.py",
+                               "designing-the-smallest-version/scripts/repo_facts_io.py"):
                     extra[f"libexec/{script}"] = skills / script
             _write_deterministic_tar_gz(tar_path, member, out_exe, extra)
             digest = sha256_file(tar_path)
@@ -930,7 +931,35 @@ def check_release_text(archives: list[Path]) -> None:
                         raise SystemExit(f"Text check skipped for {archive.name}")
 
 
-def publish_release(run: str) -> int:
+def require_reviewed_build(pr: str, head: str) -> None:
+    """Use the installed landing rules for this exact build, before any public upload."""
+    if not re.fullmatch(r"[1-9][0-9]*", pr):
+        raise SystemExit("Expected the reviewed pull request number")
+    check = """
+const [root, number, head] = process.argv.slice(1);
+const { readRecord } = require(root + "/workflow_clients/land-io.ts");
+const { landReady } = require(root + "/workflow_clients/land-ready.ts");
+const { openReasons } = require(root + "/change/review.ts");
+const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
+const repo = "cartwmic/dotfiles", pr = Number(number);
+async function check() {
+  const record = readRecord(repo, pr);
+  const round = record?.rounds.at(-1);
+  if (!round || round.head !== head) throw Error("No review of this commit");
+  const reasons = openReasons(record, head, round.intent, loadSeatModels().reviewers);
+  if (reasons.length) throw Error("Review is incomplete");
+  const gate = landReady({repo, projectPath: process.cwd()});
+  const target = {pr, head};
+  await gate.ci(target, {names: ["ci-ok"], strict: true}, [target], 0);
+  await gate.ci(target, null, [target], 0);
+}
+check().catch(error => { console.error(error.message); process.exitCode = 1; });
+"""
+    subprocess.run(["node", "-e", check, Path.home() / ".local/share/agent-harness", pr, head],
+                   cwd=REPO, check=True)
+
+
+def publish_release(run: str, pr: str) -> int:
     """Publish only the checked files from the tag build of this checkout."""
     if not run.isdecimal():
         raise SystemExit("Expected the Blood Release workflow run number")
@@ -952,21 +981,22 @@ def publish_release(run: str) -> int:
                     raise SystemExit(f"Missing release archive: {file.name}")
                 archives.append(file)
         check_release_text(archives)
+        require_reviewed_build(pr, head)
         subprocess.run(gh + ["release", "create", tag, "--verify-tag", "--title", tag,
-                        "--notes", "Prebuilt commands for Linux and macOS. Extract the full archive before running. The repository report needs Git and Python 3.",
+                        "--notes", "Prebuilt commands for Linux and macOS. Extract the full archive before running. The repository report needs Git and Python 3. Use Python 3.11 or later for Cargo manifests.",
                         *archives], check=True)
     return 0
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) == 2 and argv[0] == "publish":
-        return publish_release(argv[1])
+    if len(argv) == 3 and argv[0] == "publish":
+        return publish_release(argv[1], argv[2])
     if argv == ["stamps"]:
         for name, stamp in expected_source_hashes(REPO).items():
             print(stamp, name)
         return 0
     if not argv or argv[0] not in ("apply", "build", "check", "package"):
-        print("usage: blood.py apply [SOURCE_DIR] | build [SOURCE_DIR] | check | stamps | publish RUN | package OUT_DIR TAG [SOURCE_DIR]", file=sys.stderr)
+        print("usage: blood.py apply [SOURCE_DIR] | build [SOURCE_DIR] | check | stamps | publish RUN PR | package OUT_DIR TAG [SOURCE_DIR]", file=sys.stderr)
         return 2
     if argv[0] == "check":
         return cmd_check()
