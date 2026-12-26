@@ -322,8 +322,8 @@ class AgentsTest(unittest.TestCase):
         same = [run("lead" if n % 2 else "scout", "v%d" % n, 40 - n, a="right", b="wrong") for n in range(1, 8)]        # 3 changes to each agent at most: 5 in all
         a = agents(*same)
         self.assertEqual((a["changes"], a["differed"], a["same"]), (5, 0, True))
-        self.assertEqual(rarer.first_lines(None, a), ["The newest 5 changes to agents made no difference to any case. The owner decides whether this goes on."])
-        self.assertIn("since the start: 5; in 0 of them a case came out differently. The newest 5 all came out the same. The owner decides", page(None, "", a))
+        self.assertEqual(rarer.first_lines(None, a), ["The newest 5 changes to agents that still got a case wrong made no difference to any case. The owner decides whether this goes on."])
+        self.assertIn("since the start: 5, each pull request once; in 0 of them a case came out differently. The newest 5 that had a wrong answer before or after all came out the same. The owner decides", page(None, "", a))
         self.assertFalse(agents(*same[:-1])["same"])
         a = agents(*same, run("lead", "v8", 1, a="wrong", b="wrong"))
         self.assertEqual((a["changes"], a["differed"], a["same"], rarer.first_lines(None, a)), (6, 1, False, []))
@@ -340,6 +340,28 @@ class AgentsTest(unittest.TestCase):
         a = agents(run("lead", "v1", 1, a="right"), building)
         self.assertEqual([row[0] for row in a["table"]], ["lead"])
         self.assertEqual(a["changes"], 0)
+
+    def test_the_drafts_of_one_pull_request_are_one_change(self):
+        def pr(n, *versions):
+            return [{**r, "pr": n} for version, day, b in versions for r in run("lead", version, day, a="right", b=b)]
+        drafts = pr(7, ("base", 30, "wrong"), ("d1", 29, "wrong"), ("d2", 28, "wrong"), ("d3", 27, "wrong"), ("d4", 26, "wrong"), ("d5", 25, "wrong"), ("d6", 24, "wrong"))
+        a = agents(drafts)
+        self.assertEqual((a["changes"], a["differed"], a["same"]), (1, 0, False))
+        a = agents(drafts, pr(8, ("e1", 20, "wrong"), ("e2", 18, "right")), pr(9, ("f1", 19, "wrong")))                # two at the same time: 9 ended first and left it wrong, 8 ended with it right
+        self.assertEqual((a["changes"], a["differed"]), (3, 1))
+
+    def test_a_change_with_every_answer_right_before_and_after_is_not_one_of_the_five(self):
+        right = [run("lead", "v%d" % n, 40 - n, a="right") for n in range(1, 9)]
+        a = agents(*right)
+        self.assertEqual((a["changes"], a["same"], a["all_right"]), (7, False, 7))
+        self.assertIn("In 7 every answer was right before and after.", page(None, "", a))
+        wrong = [run("scout", "v%d" % n, 60 - n, a="wrong") for n in range(1, 7)]
+        self.assertTrue(agents(*wrong, *right)["same"], "they do not hide five that left a wrong answer as it was")
+
+    def test_each_model_is_compared_with_itself(self):
+        def both(version, day, times):
+            return [{**r, "model": m, "key": m + version} for m, o, n in (("x", "wrong", times), ("y", "right", 3)) for _ in range(n) for r in run("reviewer", version, day, a=o)]
+        self.assertEqual(agents(both("v1", 9, 3), both("v2", 8, 6))["differed"], 0)
 
     def test_what_is_a_change(self):
         first = run("lead", "v1", 9, a="right")
@@ -570,14 +592,14 @@ class CommandTest(unittest.TestCase):
         self.server.comments["i3"].append({"id": "e", "created_at": datetime.now(timezone.utc).isoformat(), "comment_html": "<p>Seen again: secret words</p>"})
         self.write("agent-harness/guard.jsonl", [{"ts": self.ago(d), "action": "refuse", "rule": "poll", "tool": "Bash"} for d in (30, 9, 2, 1)])
         self.write("coordinator/actions.jsonl", [{**landing(5, 0), "ts": self.ago(1)}])
-        self.write(pw.CLOCK, [{**r, "utc": self.ago(9 - n)} for n in range(1, 8) for r in run("lead", "v%d" % n, 0, a="right")] + [{"utc": self.ago(0), "workflow": "hourly"}])
+        self.write(pw.CLOCK, [{**r, "utc": self.ago(9 - n)} for n in range(1, 8) for r in run("lead", "v%d" % n, 0, a="right", b="wrong")] + [{"utc": self.ago(0), "workflow": "hourly"}])
         self.gh('case "$1" in pr) echo \'[{"number": 5, "title": "t", "body": "", "deletions": 0}]\';; *) echo \'[[{"filename": "tests/a.py", "status": "added"}]]\';; esac\n')
         text, record = self.run_command()
         self.assertTrue(text.startswith("The most frequent failure has not moved for a week: “Agents <wait> in a loop” happened 2 times this week and once the week before, and nobody is working on it. "
-                                        "The newest 5 changes to agents made no difference to any case. The owner decides whether this goes on. "
+                                        "The newest 5 changes to agents that still got a case wrong made no difference to any case. The owner decides whether this goes on. "
                                         "Failures that have a case and came back: 1 (“Fixed & gone”). The owner decides whether this goes on. Every day"), text[:600])
         self.assertLess(text.index("Do failures get rarer?"), text.index("How the process did"))
-        for words in ("Agents <wait> in a loop 2 1 ", "“Fixed & gone” came back: once this week after it was finished on ", "The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week.", "lead 1 of 1; 0 with no answer 1 of 1; 0 with no answer", "the cause of a fault: 1 10 in a row are needed", "since the start: 6; in 0 of them"):
+        for words in ("Agents <wait> in a loop 2 1 ", "“Fixed & gone” came back: once this week after it was finished on ", "The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week.", "lead 1 of 2; 0 with no answer 1 of 2; 0 with no answer", "the cause of a fault: 1 10 in a row are needed", "since the start: 6, each pull request once; in 0 of them"):
             self.assertIn(words, text)
         self.assertNotIn("secret", text)
         failures = record["failures"]

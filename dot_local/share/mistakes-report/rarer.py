@@ -17,7 +17,7 @@ import process_week as pw
 
 REPO = "cartwmic/dotfiles"
 NEEDED = 10                   # changes in a row that only added tests, before the owner is asked
-SAME = 5                      # changes to agents in a row that made no difference, before the owner is asked
+SAME = 5                      # changes to agents in a row that left a wrong answer as it was, before the owner is asked
 LISTED = 1000                 # merged PRs that are asked of GitHub, newest first
 CALL_SECONDS = 60             # one call of plane-item or gh
 BOARD_SECONDS = 300           # after this no further item is read: the whole report has 15 minutes
@@ -211,7 +211,7 @@ def board(items, logs, wins, now):
 
 # ---------- the agents (pure) ----------
 
-Run = namedtuple("Run", "t agent case version key outcome")
+Run = namedtuple("Run", "t agent case version key outcome model pr")
 OUTCOMES = ("right", "wrong", "no-answer", "no-grade")
 
 
@@ -219,7 +219,7 @@ def pick_run(r):
     if pw.text(r, "workflow") != "agent-cases" or pw.text(r, "action") != "case" or pw.text(r, "why") == "building":
         return None
     version = str(r["version"]) if type(r["version"]) is int else pw.text(r, "version")
-    row = Run(pw.when(r.get("utc") or r["ts"]), pw.text(r, "agent"), pw.text(r, "case"), version, pw.text(r, "key"), pw.one_of(pw.text(r, "outcome"), OUTCOMES))
+    row = Run(pw.when(r.get("utc") or r["ts"]), pw.text(r, "agent"), pw.text(r, "case"), version, pw.text(r, "key"), pw.one_of(pw.text(r, "outcome"), OUTCOMES), pw.text(r, "model"), r.get("pr"))
     if not (pw.NAME.fullmatch(row.agent) and row.case and row.version and row.key):
         raise ValueError("a run that does not say what was run")
     return row
@@ -233,22 +233,36 @@ def by_version(runs):
     return out
 
 
+def changes_of(runs):
+    """One agent's runs, one list for each change: the drafts of one pull request are one change, and a run without one is a change of its own version. The change that was run last comes last."""
+    out = {}
+    for r in sorted(runs, key=lambda r: r.t):
+        out.setdefault(r.pr or r.version, []).append(r)
+    return sorted(out.values(), key=lambda mine: mine[-1].t)
+
+
 def differences(runs):
-    """One agent's changes, oldest first: [(when, whether a case was right more or less often, or None when no case was answered both before and after)].
-    A change is a version with another key for a case than the version before it. A version with no answer is passed over."""
+    """One agent's changes, oldest first: [(when, whether a case was right more or less often, or None when no case was answered both before and after, whether any of those answers was wrong)].
+    Before is the change before it; for a case that has none, the first version this one ran. After is its newest answer. Each model is compared with itself. A change with no answer is passed over."""
     out, keys, results = [], {}, {}
-    for mine in by_version(runs).values():
-        new_keys, answers = {r.case: r.key for r in mine}, {}
-        for r in mine:
-            if r.outcome in ("right", "wrong"):
-                answers.setdefault(r.case, []).append(r.outcome == "right")
-        new = {c: Fraction(sum(a), len(a)) for c, a in answers.items()}
+    for mine in changes_of(runs):
+        old_keys, old, new_keys, new = dict(keys), dict(results), {}, {}
+        for version in by_version(mine).values():
+            answers = {}
+            for r in version:
+                new_keys[r.case, r.model] = r.key
+                old_keys.setdefault((r.case, r.model), r.key)
+                if r.outcome in ("right", "wrong"):
+                    answers.setdefault((r.case, r.model), []).append(r.outcome == "right")
+            for c, a in answers.items():
+                new[c] = Fraction(sum(a), len(a))
+                if old_keys[c] == new_keys[c]:
+                    old.setdefault(c, new[c])
         if not new:
             continue
-        if any(new_keys[c] != keys[c] for c in new_keys.keys() & keys.keys()):
-            both = new.keys() & results.keys()
-            out.append((mine[0].t, any(new[c] != results[c] for c in both) if both else None))
-            keys, results = {}, {}
+        if any(new_keys[c] != old_keys[c] for c in new_keys):
+            both = {c for c in new.keys() & old.keys() if c in results or new_keys[c] != old_keys[c]}
+            out.append((mine[-1].t, any(new[c] != old[c] for c in both) if both else None, any(min(new[c], old[c]) < 1 for c in both)))
         keys, results = {**keys, **new_keys}, {**results, **new}
     return out
 
@@ -266,10 +280,11 @@ def agents(log, wins):
             answered = n["right"] + n["wrong"]
             cells.append(pw.joined("%d of %d" % (n["right"], answered) if answered else "no answered run", "%d with no answer" % n["no-answer"], n["no-grade"] and "%d not graded" % n["no-grade"]) if part else none)
         table.append((name, *cells))
-    changes = [same for _, same in sorted((c for runs in each.values() for c in differences(runs)), key=lambda c: c[0])]
+    each_change = sorted((c for runs in each.values() for c in differences(runs)), key=lambda c: c[0])
+    changes, could = [differed for _, differed, _ in each_change], [differed for _, differed, wrong in each_change if wrong or differed is None]      # with every answer right there was nothing to repair, and nothing broke
     bad = sum(len(p.bad) for p in log.parts)
     gaps = ["%s %s" % (p.log, p.problem) for p in log.parts if p.problem] + (["%d rows of %s could not be read" % (bad, CASES[1])] if bad else [])
-    return {"table": table, "changes": len(changes), "differed": changes.count(True), "unknown": changes.count(None), "same": len(changes) >= SAME and set(changes[-SAME:]) == {False}, "gaps": gaps}
+    return {"table": table, "changes": len(changes), "differed": changes.count(True), "unknown": changes.count(None), "all_right": len(changes) - len(could), "same": len(could) >= SAME and set(could[-SAME:]) == {False}, "gaps": gaps}
 
 
 # ---------- changes that only added tests ----------
@@ -332,7 +347,7 @@ def first_lines(b, a):
         out.append("The %s has not moved for a week: “%s” happened %s this week and %s the week before, and %s." % (
             "most frequent failure" if b["most"] else "failure at the top of the list", f.title, times(cells["this"]["value"]), times(cells["last"]["value"]), "its repair is not finished" if taken(f) else "nobody is working on it"))
     if a["same"]:
-        out.append("The newest %d changes to agents made no difference to any case. %s" % (SAME, DECIDES))
+        out.append("The newest %d changes to agents that still got a case wrong made no difference to any case. %s" % (SAME, DECIDES))
     if b and b["returned"]:
         out.append("Failures that have a case and came back: %d (%s). %s" % (len(b["returned"]), named(b["returned"]), DECIDES))
     return out
@@ -380,8 +395,8 @@ def render(b, why, a, added, since):
 
     out.append("<h3>When it comes back to the owner</h3>")
     if a["table"]:
-        out.append("<p>Changes to agents with cases since the start: %d; in %d of them a case came out differently.%s%s</p>" % (
-            a["changes"], a["differed"], " In %d no case was answered both before and after." % a["unknown"] if a["unknown"] else "", " The newest %d all came out the same. %s" % (SAME, DECIDES) if a["same"] else ""))
+        out.append("<p>Changes to agents with cases since the start: %d, each pull request once; in %d of them a case came out differently.%s%s%s</p>" % (
+            a["changes"], a["differed"], " In %d every answer was right before and after." % a["all_right"] if a["all_right"] else "", " In %d no case was answered both before and after." % a["unknown"] if a["unknown"] else "", " The newest %d that had a wrong answer before or after all came out the same. %s" % (SAME, DECIDES) if a["same"] else ""))
     else:
         out.append("<p>Changes to agents with cases since the start: %s.</p>" % ("not measured" if a["gaps"] else "no cases run yet"))
     if b is None:
