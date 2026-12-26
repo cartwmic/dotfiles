@@ -227,6 +227,10 @@ class Plane:
     def states(self, project_id):
         return self.results(self.call("GET", "/api/v1/workspaces/%s/projects/%s/states/" % (quote(self.workspace), quote(project_id))))
 
+    def group(self, project_id, item):
+        """The group of the item's state (backlog, unstarted, started, completed, cancelled), or None."""
+        return next((s.get("group") for s in self.states(project_id) if s.get("id") == item.get("state")), None)
+
     def labels(self, project_id):
         return list(self.pages(project_id, "labels"))
 
@@ -397,7 +401,7 @@ def given_up(plane, item_ref, item, goes_on, signed_off):
     """The comment that a cancelled item gets: where it goes on, or the owner's stop. Refuses when neither is there."""
     if goes_on:
         project_id, other = plane.lookup(goes_on)
-        group = next((s.get("group") for s in plane.states(project_id) if s.get("id") == other.get("state")), None)
+        group = plane.group(project_id, other)
         wrong = "the same item" if other["id"] == item["id"] else "the goal it is a part of" if other["id"] == item.get("parent") else group or "in no known state"
         if wrong not in ("backlog", "unstarted", "started"):
             raise Failure("%s does not go on in %s, which is %s: name another open item. When the owner already has it, finish it with --state Done --owner-has" % (item_ref, goes_on, wrong), "--goes-on names no item where it goes on")
@@ -552,9 +556,11 @@ def places(plane, given, pointers, own):
                 raise Usage("no reply to the owner in that chat after their message says the quoted answer; copy the words of the reply")
         lines.append("%s => %s" % (part, place))
         if ITEM.fullmatch(place):
-            item = plane.lookup(place)[1]
+            project_id, item = plane.lookup(place)
             if item["id"] == own:
                 raise Usage("%s is the item these words go into; a part that it delivers belongs in --finished-when" % place)
+            if plane.group(project_id, item) == "cancelled":
+                raise Usage("%s is cancelled, so nobody will deliver the part there; name an open item" % place)
             told.append('%s (what that item delivers: "%s. %s")' % (lines[-1], item.get("name"), " ".join(finish_line(item).split())))
         else:
             told.append(lines[-1])
@@ -615,6 +621,9 @@ def add(plane, args, extra):
     old = ITEM.fullmatch(args.item)
     if old:
         project_id, item = plane.lookup(args.item)
+        group = None if switched_off() else plane.group(project_id, item)
+        if group in ("completed", "cancelled"):
+            raise Usage("%s is %s, so nobody will deliver these words there: open it again first (transition --state \"In Progress\"), or make a new item" % (args.item, group))
     else:
         parent = ITEM.fullmatch(args.parent) if args.parent else None
         if args.parent and (not parent or parent.group(1).lower() != args.item.lower()):

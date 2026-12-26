@@ -8,7 +8,7 @@ Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py close ID --why TEXT [--false] [--miss]
 inputs  gives the window [start, end) (end is now, start is the last settled end, or 24 hours before now when there is none) and writes, into OUT, one file for each T3 thread the owner wrote a message in: the
         owner's messages and the answers to them, nothing else (MESSAGES_SQL). The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
-        "wake": false (and nothing written) when the owner wrote nothing, no finding is due for its line of the day, nothing sent is unacknowledged and the tracked ones were already judged today.
+        "wake": false (and nothing written) when the owner wrote nothing in T3 or on a shartifacts page, no finding is due for its line of the day, nothing sent is unacknowledged and the tracked ones were already judged today. When nothing starts a run and a page could not be read, it exits 1: that is no quiet hour.
 carry   writes OUT/carry.tsv: the findings this run judges again (tracked ones; open ones when their line of the day is due or was not delivered) as register rows, to be merged with the extract output by merge_obligations.py.
 settle  reads OUT/OBLIGATIONS.tsv and OUT/VERDICTS.tsv, writes OUT/NEW.tsv (what to send), rewrites the ledger and moves the window end, all or nothing. Twice is the same as once.
 ack     the message was delivered: clears the `pending` mark of that run.
@@ -21,6 +21,7 @@ import argparse
 import contextlib
 import datetime
 import fcntl
+import http.client
 import json
 import os
 import re
@@ -28,6 +29,8 @@ import shlex
 import sqlite3
 import sys
 import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
@@ -203,6 +206,24 @@ def safe(name):
     return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")[:80] or "thread"
 
 
+# ---- the pages ----
+
+def page_comments(start, end):
+    """How many comments the owner wrote on shartifacts pages in the window, answered or not, and why a page could not be read ("" when all were). A comment does not change the time of its page, so every page is asked."""
+    pages = os.environ.get("SHARTIFACTS_URL", "https://shartifacts.internal.cartwmic.com").rstrip("/") + "/api/artifacts"
+
+    def read(path, found):
+        try:
+            with urllib.request.urlopen(pages + path, timeout=20) as answer:
+                return found(json.load(answer)), ""
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as e:
+            return [], "" if path.endswith("/comments") and getattr(e, "code", None) == 404 else f"{path}: {e}"   # 404: deleted since the list was read
+    ids, unread = read("?archived=include", lambda listed: [page["id"] for page in listed])
+    with ThreadPoolExecutor(12) as pool:
+        asked = list(pool.map(lambda page: read(f"/{page}/comments", lambda comments: [c for c in comments if c["author"] == "you" and start[:19] <= c["created_at"][:19] < end[:19]]), ids))
+    return sum(len(mine) for mine, _ in asked), next(filter(None, [unread, *(error for _, error in asked)]), "")
+
+
 # ---- inputs ----
 
 def day_of(when):
@@ -244,7 +265,11 @@ def cmd_inputs(a, stats):
         tracked = [r["id"] for r in rows if r["state"] == "tracked"]
         look = tracked and day_of(parse(start)) < today   # once a day also without a message of the owner: work that has stopped makes none. `start` is when the last run looked, not when it ended, which can be after midnight
         stats.update(threads=len(threads), due=len(due), unacked=len(unacked), tracked=len(tracked), run_id=run_id)
-        if not (threads or due or unacked or look):
+        comments, unread = (0, "") if threads or due or unacked or look or start >= end else page_comments(start, end)   # any run reads the pages itself
+        stats["page_comments"] = comments
+        if not (threads or due or unacked or look or comments):
+            if unread:
+                raise Refused(f"the comments on pages could not all be read, and the next check looks at this window again: {unread}")
             print(json.dumps({"wake": False, "text": f"the owner wrote nothing in [{start}, {end}), nothing due, nothing unacked, and the {len(tracked)} tracked were looked at today"}))
             return 0
         out = os.path.join(state_dir(), "runs", run_id)
@@ -266,7 +291,7 @@ def cmd_inputs(a, stats):
             f.write(" ".join(f"--thread {shlex.quote(t['file'])}" for t in tsv) + "\n")
         open(os.path.join(out, "NOT-READ.txt"), "w").close()   # for the auditing agent: what it could not fetch
         text = "\n".join([f"OUT: {out}", f"window: [{start}, {end})",
-                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
+                          f"messages of the owner: {sum(t['messages'] for t in tsv)}, answers to them: {sum(t['answers'] for t in tsv)}, in {len(tsv)} threads; " + (f"comments of the owner on pages: {comments}; " if comments else "") + f"findings due for their line of the day: {len(due)}; sent but not acknowledged: {len(unacked)}"])
         print(json.dumps({"wake": True, "out": out, "text": text, "counts": {"threads": len(threads), "due": len(due), "unacked": len(unacked)}}))
         return 0
     finally:
