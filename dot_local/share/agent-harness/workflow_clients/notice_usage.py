@@ -15,11 +15,13 @@ def usage(db, target, start, end):
     costs = defaultdict(float)
     sessions = defaultdict(set)
     for at, run, session in db.execute("""
-        SELECT m.created_at,m.run_id,json_extract(p.payload_json,'$.nativeThreadRef.nativeId')
+        SELECT r.requested_at,m.run_id,json_extract(p.payload_json,'$.nativeThreadRef.nativeId')
         FROM orchestration_v2_projection_messages m
-        LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=m.run_id
+        JOIN orchestration_v2_projection_runs r ON r.run_id=m.run_id
         LEFT JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id=r.provider_thread_id
         WHERE m.thread_id=? AND m.role='user' AND m.created_at>=? AND m.created_at<?""", (target, start, end)):
+        if not start <= at < end:
+            continue
         hour = at[:13]
         turns[hour].add(run)
         sessions[session].add(hour)

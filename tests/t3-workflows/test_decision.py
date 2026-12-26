@@ -851,11 +851,28 @@ for (const v of [undefined, 'on', 'OFF', 1]) {
 }
 """)
 
+    def test_correction_card_includes_waiting_text_and_identifies_original(self):
+        scenario("decision-correction", r"""
+fresh();
+const sender = path.join(clients, 'notice_delivery.py');
+fs.copyFileSync(path.resolve(wfDir, '../../dot_local/share/agent-harness/workflow_clients/notice_delivery.py'),sender);
+process.env.PATH = fdir + ':' + process.env.PATH;
+const send = (args, input) => require('node:child_process').execFileSync('python3',['-IB', sender, ...args],{input});
+send(['20'],'');
+send(['coordinator','routine'],'Earlier estimate');
+await sim.start('k1',base({correction:true,original:'Prior card about cost'}));
+const messages = toThread('coord-thread').map(c=>c.stdin);
+same(messages.length,1,'one delivery');
+if (!/Earlier estimate[\s\S]*Correction[\s\S]*Prior card about cost[\s\S]*Merge PR 12/.test(messages[0])) fail(messages[0]);
+send(['flush'],'');
+same(calls().length,1,'original does not follow the correction');
+""")
+
     def test_only_ordinary_cards_stay_in_the_inbox(self):
         scenario("decision-quiet", r"""
 fs.mkdirSync(path.join(tmpState, 'agent-ops'), {recursive:true});
 fs.writeFileSync(path.join(tmpState, 'agent-ops', 'notice-minutes'), '20');
-for (const [over, count] of [[{},0],[{urgent:true},1],[{correction:true},1]]) {
+for (const [over, count] of [[{},0],[{urgent:true},1],[{urgent:undefined,key:'land-finding-risk'},1],[{urgent:undefined,key:'land-fits-change'},1]]) {
   fresh();
   await sim.start('k1', base(over));
   same([sim.questions('decision').length, calls().length], [1,count], 'only ordinary cards are quiet');

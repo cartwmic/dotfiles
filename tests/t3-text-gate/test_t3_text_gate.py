@@ -339,12 +339,14 @@ class Refusals(Gate):
         (state / "notice-minutes").write_text("20")
         for harness in self.HARNESSES:
             args = {"threadId":"coord", "message":"private"}
-            for fields, allowed in [({},False), ({"message":"URGENT: help"},True), ({"clientRequestId":"now-123"},True), ({"threadId":"peer"},True)]:
+            for fields, allowed in [({},True), ({"clientRequestId":"routine-123"},False), ({"message":"URGENT: help"},True), ({"clientRequestId":"now-123"},True),
+                                    ({"message":"[coordinator-clear:run] Fresh start", "freshContext":True,
+                                      "clientRequestId":"coordinator-clear-run"},True), ({"threadId":"peer"},True)]:
                 for refusal in self.call(harness, "t3_thread_send", {**args, **fields}, AGENT_COORDINATOR_THREAD_ID="coord"):
                     if allowed:
                         self.assertIsNone(refusal)
                     else:
-                        self.assertIn("notice_delivery.py coordinator now", refusal)
+                        self.assertIn("notice_delivery.py coordinator routine", refusal)
         self.assertNotIn("private", (state/"workflows.jsonl").read_text())
 
 

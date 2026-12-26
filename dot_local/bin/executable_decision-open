@@ -339,6 +339,8 @@ def do_open(call, separate=False, send_with_missing=False):
     call.rec.update(action="open", key=key)
     if "planRecord" in payload:
         return usage(call, "planRecord is retired: attach T3 message pointers to the board item (plane-item add PROJECT-SEQ --said t3:<thread>/<msg>) and pass item + shartifacts link")
+    if payload.get("correction") is True and not has_text(payload.get("original")):
+        return usage(call, 'Include the text being corrected in "original".')
     problem = fix_choices(payload)
     reply = payload.get("replyThreadId")
     if problem is None and reply not in (None, "") and not (isinstance(reply, str) and THREAD_ID_SHAPE.fullmatch(reply.strip())):
@@ -416,7 +418,7 @@ Notes:
   - A choice is a string or {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
   - Required: "decision" (first sentence at most 120 characters) and "recommendation" (advice and why).
   - Both appear as written. Assume no context. Say what changed and why it matters. Quote and answer the owner's questions. Explain each choice, including no, cost or risk and every step for chores.
-  - Set "correction":true for a correction or "urgent":true for an urgent or uncertain notice so the Coordinator hears immediately.
+  - Use "urgent":false only for routine cards. For a correction set "correction":true and include the earlier text in "original".
   - Links need a non-blank label and an http or https url.
   - When "item" names a Plane board item (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and "links" includes one or more shartifacts pages, a fresh reader compares the linked page(s) together against the board item's T3 owner messages. What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card. If the reader fails or takes over 60 seconds, the card opens and the log records it.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".

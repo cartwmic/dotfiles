@@ -6,7 +6,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { readThreadId } from "./ask-owner.ts";
+import { collectNotices, collectUpdate, readThreadId } from "./ask-owner.ts";
 import { stewardHostname, isEnvSwitchOff } from "./schedule-approval.ts";
 import { appendWorkflowLog, checkPath, lastLineOf, runCommandResult, runStewardCheck, stewardCheckPath } from "./scheduled-runtime.ts";
 import { MAIN_THREAD_ID, deliverNotice, readAllowanceState, readSlotWakeState, runText, saveAllowanceState, saveSlotWakeState, watchdogPaths } from "./watchdog-scan.ts";
@@ -41,6 +41,15 @@ async function warnAllowances(now: number, test = false): Promise<string> {
       const markFor = () => (remaining.size === 0 ? notice.mark : { ...notice.mark, pending: [...remaining], pendingText: notice.text, pendingName: notice.name });
       for (const role of roles) {
         const dest = resolveRole(role);
+        if (!test && notice.mark?.side === "in" && (role === "coordinator" || role === "main") &&
+            reading.paceChanges?.some((c: { name: string; to: string; reset?: boolean }) =>
+              c.name === notice.name && c.to === "in" && !c.reset) &&
+            collectNotices() && await collectUpdate(runCommandResult, role, "routine", notice.text)) {
+          remaining.delete(role);
+          const latest = readAllowanceState();
+          saveAllowanceState({ ...latest, marks: { ...latest.marks, [notice.key]: markFor() } });
+          continue;
+        }
         const sent = await deliverNotice("allowance", dest, notice.text, {
           items: [notice.name],
           // Save progress as each role receives the notice; any missed role stays in `mark.pending` for the next scan.

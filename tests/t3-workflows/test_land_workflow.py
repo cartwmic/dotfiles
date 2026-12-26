@@ -490,6 +490,10 @@ fs.writeFileSync(path.join(tmpState,'agent-ops','notice-minutes'),'20');
 same((await land()).sends.map(s=>s.thread),['coord-thread']);
 event('review',{id:'review-run',request:{notifyThreadId:'my-lead'}});
 same((await land()).sends.map(s=>s.thread),['my-lead']);
+event('review',{id:'second-run',request:{notifyThreadId:'other-lead'}});
+const batch=await land('',[7,8],'',{change:r=>r.pr===7?r:{...r,rounds:r.rounds.map(x=>({...x,run:'second-run'}))}});
+same(batch.sends.map(s=>s.thread).sort(),['my-lead','other-lead']);
+for(const m of batch.sends) assert.equal(m.body.match(/pull\//g).length,1);
 same((await land('',[7],'',{change:withFinding({serious:true,already:true})})).sends.map(s=>s.thread),['coord-thread']);
 """)
 

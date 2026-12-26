@@ -435,25 +435,35 @@ workflow("land", {
       if (mergeStatusForRun(run.id).told) return;
       // An override needs no review, but the message still says what a review found.
       const records = pins.flatMap(item => readRecord(p.repo, item.pr, run.id) ?? []);
-      const open = leftOpen(records, toOwner);
-      if (toOwner && !open.length) return;
+      if (toOwner && !leftOpen(records, true).length) return;
       const usual = await thread();
-      const routine = !toOwner && !left.length && records.length === pins.length && records.every(record =>
-        !withMark(record).length && !withMark(record, "follow-up").length && !withMark(record, "declined").some(f => f.serious));
-      const leads = routine && collectNotices() ? await Promise.all(records.map(record =>
-        io.evidence("review-lead", record.rounds.at(-1)?.run || "").catch(() => ""))) : [];
-      const lead = leads[0] && leads.every(id => id === leads[0]) ? leads[0] : "";
-      const message = [
-        "Merged " + pins.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
-        ...(left.length && !toOwner ? [said(left)] : []),
-        ...open,
-      ].join("\n");
-      let sent = await sendToThread(ownerRun, lead || usual, message);
-      if (lead && lead !== usual) {
-        safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : "fallback", thread_id: lead });
-        if (!sent.ok) sent = await sendToThread(ownerRun, usual, message);
+      const groups = new Map<string, ReturnType<typeof noteOf>[]>();
+      const routeReceipts = !toOwner && !override && !left.length && collectNotices();
+      for (const item of pins) {
+        const record = records.find(r => r.pr === item.pr);
+        const review = record?.rounds.at(-1)?.run;
+        const routine = routeReceipts && record && review && !withMark(record).length &&
+          !withMark(record, "follow-up").length && !withMark(record, "declined").some(f => f.serious);
+        const lead = routine ? await io.evidence("review-lead", review).catch(() => "") : "";
+        const target = lead || usual;
+        if (!groups.has(target)) groups.set(target, []);
+        groups.get(target)!.push(item);
       }
-      if (!sent.ok) throw Error("The message was not sent: " + sent.detail);
+      const failures: string[] = [];
+      for (const [target, items] of groups) {
+        const message = [
+          "Merged " + items.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
+          ...(left.length && !toOwner ? [said(left)] : []),
+          ...leftOpen(records.filter(r => items.some(item => item.pr === r.pr)), toOwner),
+        ].join("\n");
+        let sent = await sendToThread(ownerRun, target, message);
+        if (target !== usual) {
+          safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : "fallback", thread_id: target, prs: items.map(item => item.pr) });
+          if (!sent.ok) sent = await sendToThread(ownerRun, usual, message);
+        }
+        if (!sent.ok) failures.push(sent.detail);
+      }
+      if (failures.length) throw Error("The message was not sent: " + failures.join(", "));
     });
     // Without the payload's thread: that can be the lead's own.
     yield* tell("tell-coordinator", async () => readThreadId().threadId, false);

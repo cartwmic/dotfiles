@@ -39,6 +39,11 @@ export function collectNotices(): boolean {
   }
 }
 
+export function collectUpdate(run: OwnerRunner, chat: string, purpose: "routine" | "correction", input: string): Promise<boolean> {
+  const script = path.join(os.homedir(), ".local/share/agent-harness/workflow_clients/notice_delivery.py");
+  return run("python3", ["-IB", script, chat, purpose], { input, timeout: 35_000 }).then(result => result.code === 0);
+}
+
 function stateDir(): string {
   return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops");
 }

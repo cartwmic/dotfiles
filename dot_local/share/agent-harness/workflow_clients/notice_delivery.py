@@ -42,14 +42,13 @@ def route(args):
             continue
         if args["threadId"] != target:
             continue
-        immediate = str(args.get("clientRequestId", "")).startswith("now-") or str(args["message"]).startswith("URGENT:")
-        log("notice-route", "immediate" if immediate else "choose", chat=chat)
-        if immediate:
+        purpose = str(args.get("clientRequestId", "")).partition("-")[0]
+        if args.get("freshContext") is True or purpose not in ("routine", "correction") or str(args["message"]).startswith("URGENT:"):
+            log("notice-route", "immediate", chat=chat)
             return None
-        return (f"Pipe the message to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py {chat} now "
-                "for owner words, anything urgent or uncertain, answers, blocked leads, review requests, warnings or serious findings. "
-                "Use correction to include pending originals, routine only for catch-up needing no action. "
-                "For immediate native delivery set clientRequestId to now- followed by a unique value.")
+        log("notice-route", "redirect", chat=chat, purpose=purpose)
+        return (f"Pipe the message to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py {chat} {purpose}. "
+                "For urgent or uncertain messages use ordinary thread delivery.")
     return None
 
 
@@ -65,10 +64,14 @@ def send(chat, purpose, entries):
     try:
         result = subprocess.run(['t3','thread','send',destination(chat),'-'], input=text+'\n',
                                 text=True, capture_output=True, timeout=15)
-        ok = result.returncode == 0
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        ok = False
-    log('notice', 'sent' if ok else 'retry', chat=chat, purpose=purpose, count=len(entries),
+        error = '' if result.returncode == 0 else f't3 exit {result.returncode}'
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        error = type(exc).__name__
+    ok = not error
+    if error:
+        print(error, file=sys.stderr)
+    outcome = 'retry' if purpose in ('bundle', 'correction') else 'failed'
+    log('notice', 'sent' if ok else outcome, error=error, chat=chat, purpose=purpose, count=len(entries),
         ids=[entry['id'] for entry in entries], oldest_seconds=round(started-entries[0]['at'], 3),
         duration_ms=round(1000*(time.time()-started)))
     return ok
@@ -80,8 +83,8 @@ def save(path, text):
     draft.replace(path)
 
 
-def due(queued, now, minutes):
-    return queued // (60 * minutes) < now // (60 * minutes)
+def due(previous, now, minutes):
+    return not previous or round((now - previous) / 600) >= minutes // 10
 
 
 def deliver(args):
@@ -106,6 +109,13 @@ def deliver(args):
         minutes = interval()
         if command in CHATS and not minutes:
             return send(command, purpose, [entry])
+        if command == 'tick' and minutes:
+            last = STATE/'notice-last-check'
+            previous = float(last.read_text()) if last.exists() else 0
+            now = time.time()
+            if not due(previous, now, minutes):
+                return True
+            save(last, str(now))
         ok = True
         for chat in ([command] if command in CHATS else CHATS):
             queue = STATE/('waiting-'+chat+'.json')
@@ -118,11 +128,11 @@ def deliver(args):
                     continue
             if not pending:
                 continue
-            if command == 'tick' and minutes and not due(pending[0]['at'], time.time(), minutes):
-                continue
             if send(chat, 'correction' if command in CHATS else 'bundle', pending):
                 queue.unlink()
             else:
+                if command == 'tick' and minutes:
+                    last.unlink(missing_ok=True)
                 ok = False
         return ok
 

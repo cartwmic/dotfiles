@@ -13,14 +13,16 @@ HOOK = Path(__file__).resolve().parents[2]/"dot_local/share/agent-harness/workfl
 
 sys.path.insert(0, str(HOOK.parent))
 from notice_delivery import due
-from notice_usage import rates
+from notice_usage import rates, usage
 
 
 class Policy(unittest.TestCase):
     def test_windows_and_price(self):
         self.assertFalse(due(1, 600, 20))
         self.assertTrue(due(1, 600, 10))
-        self.assertTrue(due(1199, 1200, 20))
+        self.assertTrue(due(480, 1680, 20))
+        self.assertTrue(due(480, 1080, 10))
+        self.assertFalse(due(480, 1081, 20))
         self.assertEqual(rates(dict(input_tokens=1, cache_read_input_tokens=2,
                                     cache_creation_input_tokens=3, output_tokens=4)), 136/1e6)
 
@@ -71,20 +73,18 @@ class Delivery(unittest.TestCase):
                 CREATE VIEW orchestration_v2_projection_messages AS
                     SELECT 'coord' thread_id,'user' role,at created_at,'turn' run_id FROM incoming;
                 CREATE VIEW orchestration_v2_projection_runs AS
-                    SELECT 'turn' run_id,'p' provider_thread_id;
+                    SELECT 'turn' run_id,'p' provider_thread_id,min(at) requested_at FROM incoming;
                 CREATE VIEW orchestration_v2_projection_provider_threads AS
                     SELECT 'p' provider_thread_id,'{"nativeThreadRef":{"nativeId":"abc"}}' payload_json;
             """)
-            db.executemany("INSERT INTO incoming VALUES(?)", [(at,), (at,)])
+            later = (past+timedelta(hours=1)).isoformat()
+            db.executemany("INSERT INTO incoming VALUES(?)", [(at,), (at,), (later,)])
+            self.assertEqual(list(usage(db,'coord',later[:13],(past+timedelta(hours=2)).isoformat()[:13])), [])
         project = self.home/'.claude/projects/sample'
         project.mkdir(parents=True)
         row = dict(type='assistant',timestamp=at,message=dict(id='a',usage=dict(input_tokens=100,output_tokens=20)))
         (project/'abc.jsonl').write_text((json.dumps(row)+'\n')*2)
         self.send('main','routine',text='waiting')
-        q = self.state/'waiting-main.json'
-        pending = json.loads(q.read_text())
-        pending[0]['at'] = past.timestamp()
-        q.write_text(json.dumps(pending))
         (self.home/'fail').touch()
         self.send('tick',ok=False)
         (self.home/'fail').unlink()
