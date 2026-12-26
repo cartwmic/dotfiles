@@ -33,7 +33,7 @@ Cancelled gives something up, so it needs where that goes on (`--goes-on PROJECT
 
 With `list PROJECT --handoffs`, pass the previous open rows keyed by item on stdin as JSON ({} at first). The list reads only the number, state and timestamps on each page. It fetches the description and comments for new or changed open items.
 Every open item counts. For an unrelated item, `comment WORK-12 --text "Request: none"` puts that exact line at the end of its description instead of posting a comment. Adding a request clears it in the same save. A board-page Now or Later choice, a Said line or a recognized owner quote in a comment counts even on a marked item. The hourly check reads original messages and page feedback. Neither check finds a request written only in plain prose on a marked board item.
-Report a failed goal as `Missed: <result>` with the next try's `Given to: <thread>` or a wait in the same note. Use the full thread id starting with mcp: or thread:.
+Report a failed goal as `Missed: <result>` with the next try's `Given to: <thread>` or a wait in the same note. Use the full thread id (UUID, mcp: or thread:).
 Use `Waits for: <reason>, until WORK-2` for another item in progress or `Waits for: answer, until card <run id>`.
 For a date, use `Waits for: count: <what takes time>, until YYYY-MM-DD` (or `delivery:` or `renewal:`).
 A UTC timestamp is also valid. A date expires at midnight UTC at the start of that date.
@@ -846,7 +846,7 @@ def check_handoff(plane, item_ref, text, extra, *, finishing=False):
     if finishing:
         extra.update(missed=missed, handoff="unfinished")
         raise Failure("Keep the goal open. Report a miss or wait with plane-item comment instead of Done.")
-    lead = re.match(r"Given to: (?:mcp:|thread:)[\w.:%-]+(?:\s|$)", handoff)
+    lead = re.match(r"Given to: (?:(?:mcp:|thread:)[\w.:%-]+|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})(?:\s|$)", handoff)
     kind = "lead" if lead else wait_kind(handoff)
     extra.update(missed=missed, handoff=kind or "invalid")
     if kind == "item":

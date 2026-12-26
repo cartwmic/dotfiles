@@ -359,7 +359,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertFalse(self.state["comments"])
         self.assertTrue(self.rows()[0]["missed"])
         self.assertNotIn("visible-source", self.log.read_text())
-        for handoff in ("Given to: mcp:launch:active-lead", "Given to: thread:delegated-task:command%3Amcp%3Aexample",
+        for handoff in ("Given to: " + PROJECT, "Given to: mcp:launch:active-lead", "Given to: thread:delegated-task:command%3Amcp%3Aexample",
                         "Waits for: replay, until WORK-2",
                         "Waits for: answer, until card " + "a" * 32,
                         "Waits for: count: two weeks of alerts, until 2027-01-09",
@@ -367,7 +367,7 @@ class PlaneItemTests(unittest.TestCase):
                         "Waits for: renewal: model allowance, until 2027-01-01T12:00:00Z"):
             result = self.run_script("comment", "WORK-1", "--text", miss + "\n" + handoff)
             self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(self.state["comments"]["item-1"]), 7)
+        self.assertEqual(len(self.state["comments"]["item-1"]), 8)
         self.assertEqual(self.rows()[-1]["handoff"], "renewal")
 
     def test_add_cannot_start_with_an_empty_wait(self):
