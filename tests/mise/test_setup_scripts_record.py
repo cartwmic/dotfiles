@@ -119,6 +119,7 @@ class SetupScriptsRecordTest(unittest.TestCase):
 
     def test_a_service_that_a_script_leaves_running_does_not_hold_the_setup(self):
         script = self.src / "01_y.sh"
+        # real-clock: a background service must outlive setup while holding its output open
         script.write_text('#!/bin/sh\nsleep 30 &\necho $! > "$HOME/pid"\necho started\n')
         script.chmod(0o755)
         self.addCleanup(lambda: subprocess.run(["kill", (self.home / "pid").read_text().strip()], capture_output=True))

@@ -34,6 +34,7 @@ if sys.argv[1:3] == ["api", "rate_limit"]:
 ''', 1)
 FAKE_RATE_GH_PROCESS = FAKE_RATE_GH.replace('    if os.environ.get("FAKE_RATE_FAIL"):\n', '''    if os.environ.get("FAKE_RATE_SLEEP"):
         import time
+        # real-clock: the budget probe must time out even when the remote never answers
         time.sleep(float(os.environ["FAKE_RATE_SLEEP"]))
     if os.environ.get("FAKE_RATE_FAIL"):
 ''', 1)

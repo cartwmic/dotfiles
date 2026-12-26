@@ -43,6 +43,7 @@ test("script prints text: it is injected once, as a hidden tagged message, for c
 
 test("script fails, times out, or prints nothing: nothing is injected, and it is not retried every turn", async () => {
 	const counter = join(dir, "runs");
+	// real-clock: the late response must be discarded by the real subprocess deadline
 	for (const [name, body, timeoutMs] of [["fails", 'echo "partial"; exit 3', 5000], ["silent", "exit 0", 5000], ["blank", 'echo "  "', 5000], ["slow", "sleep 5; echo late", 300]] as const) {
 		const { before_agent_start } = load({ script: script(name, `echo x >> ${counter}-${name}\n${body}`), timeoutMs });
 		assert.equal(await before_agent_start!({}, ctxWith()), undefined, name);
@@ -58,7 +59,9 @@ test("runPlaybookContext kills a script that outlives the timeout", async () => 
 	let guard: ReturnType<typeof setTimeout> | undefined;
 	try {
 		const result = await Promise.race([
+			// real-clock: the command must still be alive when the timeout fires
 			runPlaybookContext(script("hang", "exec sleep 600"), "/", 300),
+			// safety-deadline: reject if the child survives cancellation
 			new Promise<never>((_, reject) => { guard = setTimeout(() => reject(new Error(`the script was not killed: no result ${hangGuardMs} ms after a 300 ms timeout`)), hangGuardMs); }),
 		]);
 		assert.equal(result, "");

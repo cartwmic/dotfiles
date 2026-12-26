@@ -4,13 +4,13 @@ const fs=require('fs'),path=require('path'),assert=require('assert'),{chromium}=
  const browser=await chromium.launch({executablePath:process.env.CHROMIUM,headless:true}),context=await browser.newContext({viewport:{width:800,height:800},permissions:['clipboard-read','clipboard-write']}),page=await context.newPage(),errors=[],requests=[];
  page.on('pageerror',e=>errors.push(e.message));page.on('request',r=>requests.push(r.url()));await page.route(/^https?:/,r=>r.abort());
  const url='file://'+dir+'/phone.html';await page.goto(url);await page.evaluate(()=>player.play());await page.evaluate(()=>player.pause());
- async function seek(t){await page.evaluate(t=>player.seek(t),t);await page.waitForTimeout(200);await page.evaluate(()=>snapshot());return page.locator('#input-keys').textContent();}
+ async function seek(t){await page.evaluate(t=>player.seek(t),t);await page.evaluate(()=>new Promise(requestAnimationFrame));await page.evaluate(()=>snapshot());return page.locator('#input-keys').textContent();}
  const typed=await seek(actions[0].time+.1);assert(typed.includes('Typed: '+actions[0].value));assert(!typed.includes('Key: Enter'));
  const key=await seek(actions[1].time+.1);assert(key.includes('Typed: '+actions[0].value)&&key.includes('Key: Enter'));
  assert.equal(await seek(actions[0].time+.1),typed,'backward seek restores exact input annotation');
  const expired=await seek(meta.cast_duration-.001);assert(expired.includes('No recent input'));
  await seek(actions[1].time+.1);await page.screenshot({path:path.join(root,'overlay-browser.png')});
- await page.locator('button').filter({hasText:'Copy text'}).click();await page.waitForTimeout(100);assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),await page.locator('#frame').textContent());assert((await page.locator('#frame').textContent()).includes('RESPONSE STAYS VISIBLE'));
+ await page.locator('button').filter({hasText:'Copy text'}).click();await page.waitForFunction(async()=>await navigator.clipboard.readText()===document.querySelector('#frame').textContent);assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),await page.locator('#frame').textContent());assert((await page.locator('#frame').textContent()).includes('RESPONSE STAYS VISIBLE'));
  assert.equal(errors.length,0);assert(requests.every(r=>r===url));
  await browser.close();
  // Decode actual movie pixels: the dedicated action band changes, while it stays below the terminal.

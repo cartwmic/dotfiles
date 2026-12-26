@@ -258,8 +258,11 @@ class Layers(WrapperBase):
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 pidfile = self.fake / "gh.pid"
                 deadline = time.time() + 20
+                # safety-deadline: signal the wrapper only after gh has started
                 while not pidfile.exists() and time.time() < deadline:
                     time.sleep(0.02)
+                if not pidfile.exists():
+                    self.fail("gh never published its pid")
                 gh_pid = int(pidfile.read_text())
                 proc.send_signal(sig)
                 proc.communicate(timeout=20)

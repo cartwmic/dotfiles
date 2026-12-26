@@ -280,6 +280,7 @@ class RunLogTest(unittest.TestCase):
         self.assertFalse((self.home / "started").exists())
 
     def test_a_session_that_times_out_exits_2_and_is_logged_with_the_model(self):
+        # real-clock: the real command timeout must terminate a hung CLI
         self.fake_claude("exec sleep 30")
         self.install()
         r = self.run_check("--model", "m", "--timeout", "1")

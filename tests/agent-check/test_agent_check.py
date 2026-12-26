@@ -67,15 +67,6 @@ class _StubHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"answers"')
             return
-        if mode == "slow_positive":
-            time.sleep(0.5)
-            try:
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(make_resp(0.96))
-            except OSError:
-                pass
-            return
         if mode == "http500":
             self.send_response(500)
             self.end_headers()
@@ -87,6 +78,7 @@ class _StubHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"{not-json")
             return
         if mode == "slow":
+            # real-clock: exercise the real socket read timeout against a late server
             time.sleep(0.4)
             try:
                 self.send_response(200)

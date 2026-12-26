@@ -53,10 +53,12 @@ class HookTest(unittest.TestCase):
         return inproc.run(HOOK, *args, input="{}", env=env, timeout=30)
 
     def start_process(self, seconds=120, **env):
+        # real-clock: the process table must contain a real sleep command with the requested lifetime
         p = subprocess.Popen(["sleep", str(seconds)], env={**os.environ, **env}, start_new_session=True)
         self.procs.append(p)
         if LINUX:   # between fork and exec the child still shows the test runner's command line and environment; record only the settled process
             deadline = time.monotonic() + 10
+            # safety-deadline: verify exec completed before checking the process environment
             while time.monotonic() < deadline:
                 try:
                     settled = Path("/proc/%d/cmdline" % p.pid).read_bytes().startswith(b"sleep\0") and all(
@@ -301,7 +303,7 @@ class SeatFileTest(unittest.TestCase):
             hooks.mkdir(parents=True)
             shutil.copy(HOOK, hooks / "stop_running_jobs.py")
             self.assertEqual(run("thread:none").returncode, 0)   # installed, nothing running
-            sleeper = subprocess.Popen(["sleep", "60"], env={**os.environ, "RUN_AND_WAKE_JOB": "j1"})
+            sleeper = subprocess.Popen([sys.executable, "-c", "import signal; signal.alarm(60); signal.pause()"], env={**os.environ, "RUN_AND_WAKE_JOB": "j1"})
             self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
             os.makedirs(home + "/rw")
             Path(home + "/rw/log.jsonl").write_text(json.dumps({"event": "start", "job": "j1", "thread": "thread:t", "pid": sleeper.pid, "cmd": ["sleep", "60"], "ts": "t"}) + "\n")
