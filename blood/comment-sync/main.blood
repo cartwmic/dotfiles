@@ -1,0 +1,1601 @@
+namespace commentsync
+
+priv const DEFAULT_SHARTIFACTS: str = "https://shartifacts.internal.cartwmic.com/api/artifacts"
+priv const HELP: str = "usage: comment-sync [-h] {check,ack} ...\n\ncomment-sync: check and acknowledge unread comments on a pull request or\nartifact.\n\npositional arguments:\n  {check,ack}\n\noptions:\n  -h, --help   show this help message and exit\n"
+priv const CHECK_HELP: str = "usage: comment-sync check [-h] (--pr OWNER/REPO#N | --shartifact ID)\n                          [--from LOGIN]\n\noptions:\n  -h, --help         show this help message and exit\n  --pr OWNER/REPO#N\n  --shartifact ID\n  --from LOGIN       with --pr: only this person's comments, and the review\n                     threads they started that are still open\n"
+priv const ACK_HELP: str = "usage: comment-sync ack [-h] (--pr OWNER/REPO#N | --shartifact ID)\n                        [--ids ID,ID]\n\noptions:\n  -h, --help         show this help message and exit\n  --pr OWNER/REPO#N\n  --shartifact ID\n  --ids ID,ID        ack pending revisions by id, or exact revisions by id@rev\n                     (rev is a GitHub time)\n"
+priv const PENDING_PREFIX: str = "pending:"
+priv const EXCERPT_LIMIT: u64 = 100
+priv const AGENT_AUTHOR: str = "agent"
+priv const DEFAULT_CALL_TIMEOUT_S: u64 = 120
+priv const SHARTIFACT_TIMEOUT_S: u64 = 30
+
+priv const REVIEWS_QUERY: str = "\nquery($$owner:String!, $$name:String!, $$number:Int!, $$cursor:String) {\n  repository(owner:$$owner, name:$$name) {\n    pullRequest(number:$$number) {\n      reviews(first:100, after:$$cursor) {\n        nodes { fullDatabaseId state body submittedAt updatedAt author { __typename login } }\n        pageInfo { hasNextPage endCursor }\n      }\n    }\n  }\n}\n"
+
+priv const THREADS_QUERY: str = "query($$owner: String!, $$name: String!, $$pr: Int!, $$endCursor: String) {\n  repository(owner: $$owner, name: $$name) { pullRequest(number: $$pr) { reviewThreads(first: 100, after: $$endCursor) {\n    pageInfo { hasNextPage endCursor }\n    nodes { isResolved comments(first: 1) { nodes { fullDatabaseId createdAt body author { login } } } } } } } }"
+
+pub struct Problem {
+    pub code: u8,
+    pub msg: str,
+    pub for_log: str,
+}
+
+priv struct CliArgs {
+    pub command: str,
+    pub kind: str,
+    pub ref_val: str,
+    pub login: Option<str>,
+    pub ids: Option<str>,
+    pub show_help: bool,
+}
+
+priv struct Comment {
+    pub id: str,
+    pub token: str,
+    pub author: str,
+    pub at: str,
+    pub body: str,
+    pub one_time: bool,
+}
+
+priv struct RawPrComment {
+    pub id: str,
+    pub user_login: str,
+    pub user_type: str,
+    pub has_user_login: bool,
+    pub state: str,
+    pub body: str,
+    pub created_at: str,
+    pub submitted_at: str,
+    pub updated_at: str,
+}
+
+priv struct RunOutcome {
+    pub code: u8,
+    pub outcome: str,
+    pub seen: Option<u64>,
+    pub unread: Option<u64>,
+    pub unread_ids: Option<Vec<str>>,
+    pub acked_ids: Option<Vec<str>>,
+}
+
+priv fn usage_err(msg: str) -> Problem {
+    Problem { code: 2, msg: msg.clone(), for_log: msg.clone() }
+}
+
+priv fn unreadable_err(msg: str, for_log: str) -> Problem {
+    Problem { code: 3, msg: msg.clone(), for_log: for_log.clone() }
+}
+
+priv fn unavailable_err(msg: str, for_log: str) -> Problem {
+    Problem { code: 4, msg: msg.clone(), for_log: for_log.clone() }
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !v.is_empty() => v,
+        _ => fallback,
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_pr_seg_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95 || b == 46 || b == 45
+}
+
+priv fn is_shartifact_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95 || b == 45
+}
+
+priv fn is_comment_token_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 46 || b == 95 || b == 58 || b == 64 || b == 43 || b == 45
+}
+
+priv fn is_login_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95 || b == 45
+}
+
+priv fn is_valid_login(s: str) -> bool {
+    let core = if s.ends_with("[bot]") { s[0..(s.len() - 5)].clone() } else { s.clone() }
+    if core.is_empty() || core.len() > 39 { return false }
+    let i: u64 = 0
+    while i < core.len() {
+        if !is_login_char(core.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_valid_comment_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_comment_token_char(s.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_pr_ref(ref_val: str) -> Option<(str, str, str)> {
+    let slash = try { ref_val.find("/")? } catch { NotFound { .. } => return .None }
+    let hash = try { ref_val.find_from("#", slash + 1)? } catch { NotFound { .. } => return .None }
+    let owner = ref_val[0..slash].clone()
+    let repo = ref_val[(slash + 1)..hash].clone()
+    let num = ref_val[(hash + 1)..ref_val.len()].clone()
+    if owner.is_empty() || repo.is_empty() || num.is_empty() { return .None }
+    let i: u64 = 0
+    while i < owner.len() { if !is_pr_seg_char(owner.byte(i)) { return .None }; i += 1 }
+    i = 0
+    while i < repo.len() { if !is_pr_seg_char(repo.byte(i)) { return .None }; i += 1 }
+    i = 0
+    while i < num.len() { if !is_ascii_digit(num.byte(i)) { return .None }; i += 1 }
+    .Some((owner, repo, num))
+}
+
+priv fn ref_problem(kind: str, ref_val: str) -> Option<str> {
+    if kind == "shartifact" {
+        if ref_val.is_empty() || ref_val.len() > 64 {
+            return .Some("--shartifact must be a page id (letters, digits, - or _)")
+        }
+        let i: u64 = 0
+        while i < ref_val.len() {
+            if !is_shartifact_char(ref_val.byte(i)) {
+                return .Some("--shartifact must be a page id (letters, digits, - or _)")
+            }
+            i += 1
+        }
+        return .None
+    }
+    match parse_pr_ref(ref_val) {
+        .None => .Some("--pr must look like OWNER/REPO#123"),
+        .Some((owner, repo, _)) => {
+            if owner == "." || owner == ".." || repo == "." || repo == ".." {
+                .Some("--pr owner and repo must not be . or ..")
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn key_of(kind: str, ref_val: str) -> str {
+    if kind == "pr" { "pr:$ref_val" } else { "shartifact:$ref_val" }
+}
+
+priv fn is_live_key(key: str) -> bool {
+    if key.starts_with("pr:") {
+        ref_problem("pr", key[3..key.len()].clone()).is_none()
+    } else if key.starts_with("shartifact:") {
+        ref_problem("shartifact", key[11..key.len()].clone()).is_none()
+    } else {
+        false
+    }
+}
+
+priv fn is_pr_comment_id(s: str) -> bool {
+    let rest = if s.starts_with("issue:") { s[6..s.len()].clone() }
+        else if s.starts_with("review:") { s[7..s.len()].clone() }
+        else if s.starts_with("reviewsum:") { s[10..s.len()].clone() }
+        else { return false }
+    if rest.is_empty() { return false }
+    let i: u64 = 0
+    while i < rest.len() {
+        if !is_ascii_digit(rest.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_revision(s: str) -> bool {
+
+    if s.len() != 20 { return false }
+    if s.byte(4) != 45 || s.byte(7) != 45 || s.byte(10) != 84 || s.byte(13) != 58 || s.byte(16) != 58 || s.byte(19) != 90 {
+        return false
+    }
+    let idx: Vec<u64> = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+    for p in idx {
+        if !is_ascii_digit(s.byte(p)) { return false }
+    }
+    try {
+        let ts = std.time.parse_rfc3339(s)?
+        std.time.format_rfc3339(ts) == s
+    } catch { std.Malformed { .. } => false }
+}
+
+priv fn split_at_first(s: str) -> (str, bool, str) {
+    let found: Option<u64> = try { .Some(s.find("@")?) } catch { NotFound { .. } => .None }
+    match found {
+        .Some(pos) => (s[0..pos].clone(), true, s[(pos + 1)..s.len()].clone()),
+        .None => (s.clone(), false, ""),
+    }
+}
+
+priv fn is_pr_token(s: str) -> bool {
+    let (cid, has_at, rev) = split_at_first(s)
+    if !is_pr_comment_id(cid) { return false }
+    if !has_at { return true }
+    is_revision(rev)
+}
+
+priv fn is_token(key: str, text: str) -> bool {
+    if key.starts_with("pr:") { is_pr_token(text) } else { is_valid_comment_token(text) }
+}
+
+priv fn token_id(key: str, token: str) -> str {
+    if key.starts_with("pr:") {
+        let (cid, _, _) = split_at_first(token)
+        cid
+    } else {
+        token.clone()
+    }
+}
+
+priv fn is_transient_gh(stderr: str) -> bool {
+    let low = std.text.ascii_lower_str(stderr)
+    if low.contains("http 429") || low.contains("connection refused") || low.contains("connection reset")
+        || low.contains("timed out") || low.contains("could not resolve host")
+        || low.contains("i/o timeout") || low.contains("tls handshake") {
+        return true
+    }
+
+    let from: u64 = 0
+    while from < low.len() {
+        let pos = try { low.find_from("http 5", from)? } catch { NotFound { .. } => break }
+        if pos + 8 <= low.len() && is_ascii_digit(low.byte(pos + 6)) && is_ascii_digit(low.byte(pos + 7)) {
+            return true
+        }
+        from = pos + 6
+    }
+    false
+}
+
+priv fn url_encode_segment(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if is_ascii_alpha(b) || is_ascii_digit(b) || b == 45 || b == 46 || b == 95 || b == 126 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        }
+        i += 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn excerpt(body: str) -> str {
+
+    let words: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < body.len() {
+        let dec = std.text.decode_char(body, i)
+        let cp = dec.c
+        let is_ws = cp == 32 || cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13
+            || (cp >= 28 && cp <= 31) || cp == 0x85 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A)
+            || cp == 0x202F || cp == 0x205F || cp == 0x2028 || cp == 0x2029 || cp == 0x3000
+        if is_ws {
+            if start < i { words.push(body[start..i].clone()) }
+            start = i + dec.len
+        }
+        i += dec.len
+    }
+    if start < body.len() { words.push(body[start..body.len()].clone()) }
+    let flat = std.text.join(words, " ")
+
+    let count: u64 = 0
+    let cut_byte: u64 = 0
+    let k: u64 = 0
+    while k < flat.len() {
+        let dec = std.text.decode_char(flat, k)
+        if count == EXCERPT_LIMIT - 1 {
+            cut_byte = k
+        }
+        count += 1
+        k += dec.len
+    }
+    if count <= EXCERPT_LIMIT {
+        flat
+    } else {
+        let prefix = flat[0..cut_byte].clone()
+        "${prefix}\u{2026}"
+    }
+}
+
+priv fn is_bot(c: RawPrComment) -> bool {
+    std.text.ascii_lower_str(c.user_type) == "bot" || c.user_login.ends_with("[bot]")
+}
+
+priv fn strip_leading_crlf(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == 10 || s.byte(i) == 13) {
+        i += 1
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn is_agent_note(c: RawPrComment) -> bool {
+    if !c.has_user_login || c.user_login.is_empty() { return false }
+    let norm = strip_leading_crlf(c.body.replace("\r\n", "\n"))
+    let with_nl = "${norm}\n"
+    let note = "> [!NOTE]\n> \u{1F916} Agent-assisted reply for @${c.user_login}\n"
+    std.text.ascii_lower_str(with_nl).starts_with(std.text.ascii_lower_str(note))
+}
+
+priv fn is_ignored_pr_comment(kind: str, c: RawPrComment) -> bool {
+    is_bot(c) || (kind != "reviewsum" && is_agent_note(c))
+}
+
+priv fn is_from_login(c: RawPrComment, login: str) -> bool {
+    c.has_user_login && std.text.ascii_lower_str(c.user_login) == std.text.ascii_lower_str(login)
+}
+
+priv fn build_pr_comment(kind: str, c: RawPrComment) -> Option<Comment> {
+    if is_ignored_pr_comment(kind, c) { return .None }
+    let body = c.body.clone()
+    let at = c.created_at.clone()
+    if kind == "reviewsum" {
+        if c.state == "PENDING" || (c.state == "COMMENTED" && body.trim().is_empty()) {
+            return .None
+        }
+        let trimmed = body.trim()
+        let show_body = if trimmed.is_empty() { "(no text)" } else { trimmed }
+        body = "[${c.state}] ${show_body}"
+        at = if !c.submitted_at.is_empty() { c.submitted_at.clone() }
+             else if !c.updated_at.is_empty() { c.updated_at.clone() }
+             else { c.created_at.clone() }
+    }
+    let posted = if !c.submitted_at.is_empty() { c.submitted_at.clone() } else { c.created_at.clone() }
+    let updated = c.updated_at.clone()
+    let base_id = "${kind}:${c.id}"
+    let rev = if !updated.is_empty() { updated.clone() } else { at.clone() }
+    let token = if !rev.is_empty() { "${base_id}@${rev}" } else { base_id.clone() }
+    let author = if c.has_user_login { c.user_login.clone() } else { "?" }
+    let one_time = updated.is_empty() || updated == posted
+    .Some(Comment { id: base_id, token, author, at, body, one_time })
+}
+
+priv fn cursor_to_id_str(c: std.json.Cursor) -> Option<str> {
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
+    match kind {
+        .Null => .None,
+        .Str => {
+            let s = try { c.as_str()? } catch { std.json.Bad { .. } => return .None }
+            if s.is_empty() { .None } else { .Some(s) }
+        },
+        .Number => {
+            let raw = try { c.raw()? } catch { std.json.Bad { .. } => return .None }
+            let s = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return .None }
+            if s.is_empty() { .None } else { .Some(s) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn cursor_text(c: std.json.Cursor) -> str fails { Problem } {
+    try {
+        match c.kind()? {
+            .Null => "",
+            .Str => c.as_str()?,
+            .Bool => if c.as_bool()? { "True" } else { "False" },
+            _ => std.text.from_utf8_slice(c.raw()?)?,
+        }
+    } catch {
+        std.json.Bad { .. } => fail unreadable_err("invalid JSON value", "invalid JSON value"),
+        std.Malformed { .. } => fail unreadable_err("invalid UTF-8 value", "invalid UTF-8 value"),
+    }
+}
+
+priv fn state_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("COMMENT_SYNC_STATE_PATH") {
+        .Some(p) if !p.is_empty() => p,
+        _ => {
+            let xdg = common.state_dir()
+            std.path.join(xdg, "agent-ops/comment-sync-state.json")
+        }
+    }
+}
+
+priv fn log_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("COMMENT_SYNC_LOG") {
+        .Some(p) if !p.is_empty() => p,
+        _ => {
+            let xdg = common.state_dir()
+            std.path.join(xdg, "agent-harness/comment-sync.jsonl")
+        }
+    }
+}
+
+
+priv struct StateFile {
+    pub raw_values: Map<str, str>,
+}
+
+priv fn read_state(path: str) -> StateFile needs { std.sys.Fs } fails { Problem } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound {
+                return StateFile { raw_values: Map.new() }
+            }
+            fail unreadable_err("state file unreadable: OSError", "state file unreadable: OSError")
+        },
+        std.Malformed { .. } => fail unreadable_err("state file unreadable: UnicodeDecodeError", "state file unreadable: UnicodeDecodeError"),
+    }
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes)
+    let root = try { cur.next_doc()? } catch {
+        std.json.Bad { .. } => fail unreadable_err("state file is not JSON (${path}): move it away to start again", "state file is not JSON ((not logged)): move it away to start again")
+    }
+    let doc = match root {
+        .Some(d) => d,
+        .None => fail unreadable_err("state file is not JSON (${path}): move it away to start again", "state file is not JSON ((not logged)): move it away to start again"),
+    }
+    let kind = try { doc.kind()? } catch {
+        std.json.Bad { .. } => fail unreadable_err("state file is not JSON (${path}): move it away to start again", "state file is not JSON ((not logged)): move it away to start again")
+    }
+    if kind != .Object {
+        fail unreadable_err("state file is not a JSON object (${path})", "state file is not a JSON object ((not logged))")
+    }
+    let map: Map<str, str> = Map.new()
+    let iter = doc
+    loop {
+        let nf = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail unreadable_err("state file is not JSON (${path}): move it away to start again", "state file is not JSON ((not logged)): move it away to start again")
+        }
+        match nf {
+            .None => break,
+            .Some(f) => {
+                let k = try { f.key_str()? } catch {
+                    std.json.Bad { .. } => fail unreadable_err("state file is not JSON (${path}): move it away to start again", "state file is not JSON ((not logged)): move it away to start again")
+                }
+                let raw = try { f.value.raw()? } catch {
+                    std.json.Bad { .. } => fail unreadable_err("state file is not JSON (${path}): move it away to start again", "state file is not JSON ((not logged)): move it away to start again")
+                }
+                let raw_s = try { std.text.from_utf8_slice(raw)? } catch {
+                    std.Malformed { .. } => fail unreadable_err("state file is not JSON (${path}): move it away to start again", "state file is not JSON ((not logged)): move it away to start again")
+                }
+                map.insert(k, raw_s)
+            }
+        }
+    }
+
+    let extra = try { cur.next_doc()? } catch {
+        std.json.Bad { .. } => fail unreadable_err("state file is not JSON (${path}): move it away to start again", "state file is not JSON ((not logged)): move it away to start again")
+    }
+    if extra.is_some() {
+        fail unreadable_err("state file is not JSON (${path}): move it away to start again", "state file is not JSON ((not logged)): move it away to start again")
+    }
+    StateFile { raw_values: map }
+}
+
+priv fn state_id_list(state: StateFile, key: str) -> Set<str> fails { Problem } {
+    let out: Set<str> = Set.new()
+    let raw = match state.raw_values.lookup(key) {
+        .None => return out,
+        .Some(v) => v,
+    }
+    let log_key = if is_live_key(key) { key.clone() } else { "(not logged)" }
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes)
+    let kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => fail unreadable_err("state for ${key} is not a list", "state for ${log_key} is not a list")
+    }
+    if kind != .Array {
+        fail unreadable_err("state for ${key} is not a list", "state for ${log_key} is not a list")
+    }
+    loop {
+        let el = try { cur.next_elem()? } catch {
+            std.json.Bad { .. } => fail unreadable_err("state for ${key} is not a list", "state for ${log_key} is not a list")
+        }
+        match el {
+            .None => break,
+            .Some(v) => {
+                let _ = out.insert(cursor_text(v)?)
+            }
+        }
+    }
+    out
+}
+
+priv fn state_list_vec(state: StateFile, key: str) -> Option<Vec<str>> fails { Problem } {
+    let raw = match state.raw_values.lookup(key) {
+        .None => return .None,
+        .Some(v) => v,
+    }
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes)
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind != .Array { return .None }
+    let out: Vec<str> = []
+    loop {
+        let el = try { cur.next_elem()? } catch { std.json.Bad { .. } => return .None }
+        match el {
+            .None => break,
+            .Some(v) => out.push(cursor_text(v)?),
+        }
+    }
+    .Some(out)
+}
+
+priv fn set_state_list(mut state: StateFile, key: str, items: Vec<str>) {
+    let encoded = std.json.encode_pretty_with(items, std.json.PrettyOptions { indent: 1, max_output: 0, escape_non_ascii: true }).replace("\n", "\n ")
+    state.raw_values.insert(key.clone(), encoded)
+}
+
+priv fn write_state(path: str, state: StateFile) needs { std.sys.Fs } fails { Problem } {
+    let keys: Vec<str> = []
+    for k in state.raw_values.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let buf = std.bytes.Bytes.new()
+    if keys.is_empty() {
+        buf.push_str("{}\n")
+    } else {
+        buf.push_str("{\n")
+        let i: u64 = 0
+        while i < keys.len() {
+            let k = keys[i].clone()
+            let v = state.raw_values.lookup(k) ?? "[]"
+            buf.push_str(" ")
+            common.push_json_str(mut buf, k)
+            buf.push_str(": ")
+            buf.push_str(v)
+            if i + 1 < keys.len() { buf.push_str(",\n") } else { buf.push_str("\n") }
+            i += 1
+        }
+        buf.push_str("}\n")
+    }
+    let _ = try {
+        let parent = std.path.parent(path)?
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        true
+    } catch {
+        NotFound { .. } => true,
+        std.sys.IoError { .. } => fail unreadable_err("state file not written: OSError", "state file not written: OSError"),
+    }
+    try {
+        std.sys.Fs.write(path, buf.into_vec())?
+    } catch {
+        std.sys.IoError { .. } => fail unreadable_err("state file not written: OSError", "state file not written: OSError")
+    }
+}
+
+priv fn call_timeout_ns() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("COMMENT_SYNC_CALL_TIMEOUT_S") {
+        .Some(raw) if !raw.trim().is_empty() => {
+            let secs = try { std.num.parse_u64(raw.trim())? } catch {
+                std.Malformed { .. } => DEFAULT_CALL_TIMEOUT_S,
+                std.Overflow { .. } => DEFAULT_CALL_TIMEOUT_S,
+            }
+            secs * 1_000_000_000
+        },
+        _ => DEFAULT_CALL_TIMEOUT_S * 1_000_000_000,
+    }
+}
+
+priv fn gh_api(api_path: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let gh = env_or("COMMENT_SYNC_GH_BIN", "gh")
+    let cmd = std.sys.command(gh)
+    std.sys.arg(mut cmd, "api")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, call_timeout_ns())
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut {
+                fail unavailable_err("gh api ${api_path} timed out", "gh api ${api_path} timed out")
+            }
+            fail unreadable_err("gh could not be run: FileNotFoundError", "gh could not be run: FileNotFoundError")
+        }
+    }
+    if out.timed_out {
+        fail unavailable_err("gh api ${api_path} timed out", "gh api ${api_path} timed out")
+    }
+    match out.status {
+        .Code { code } if code == 0 => out.stdout,
+        .Code { code } => {
+            if is_transient_gh(out.stderr) {
+                fail unavailable_err("gh api ${api_path} failed with a transient error (exit ${code})", "gh api ${api_path} failed with a transient error (exit ${code})")
+            }
+            fail unreadable_err("gh api ${api_path} failed (exit ${code})", "gh api ${api_path} failed (exit ${code})")
+        },
+        _ => {
+            if is_transient_gh(out.stderr) {
+                fail unavailable_err("gh api ${api_path} failed with a transient error (exit -1)", "gh api ${api_path} failed with a transient error (exit -1)")
+            }
+            fail unreadable_err("gh api ${api_path} failed (exit -1)", "gh api ${api_path} failed (exit -1)")
+        }
+    }
+}
+
+priv fn gh_list(api_path: str) -> Vec<RawPrComment> needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let raw_text = gh_api(api_path, ["--paginate", api_path.clone()])?
+    let bytes = std.bytes.of_str(raw_text)
+    let cur = std.json.Cursor.new(bytes)
+    let out: Vec<RawPrComment> = []
+    let pages: u64 = 0
+    loop {
+        let doc_opt = try { cur.next_doc()? } catch {
+            std.json.Bad { .. } => fail unreadable_err("gh api ${api_path} did not answer JSON", "gh api ${api_path} did not answer JSON")
+        }
+        let doc = match doc_opt {
+            .None => break,
+            .Some(d) => d,
+        }
+        pages += 1
+        let kind = try { doc.kind()? } catch {
+            std.json.Bad { .. } => fail unreadable_err("gh api ${api_path} did not answer JSON", "gh api ${api_path} did not answer JSON")
+        }
+        if kind != .Array {
+            fail unreadable_err("gh api ${api_path} answered something that is not a list", "gh api ${api_path} answered something that is not a list")
+        }
+        let iter = doc
+        loop {
+            let el = try { iter.next_elem()? } catch {
+                std.json.Bad { .. } => fail unreadable_err("gh api ${api_path} did not answer JSON", "gh api ${api_path} did not answer JSON")
+            }
+            let item = match el {
+                .None => break,
+                .Some(v) => v,
+            }
+            let ik = try { item.kind()? } catch {
+                std.json.Bad { .. } => fail unreadable_err("a comment from ${api_path} has no id", "a comment from ${api_path} has no id")
+            }
+            if ik != .Object {
+                fail unreadable_err("a comment from ${api_path} has no id", "a comment from ${api_path} has no id")
+            }
+            let id_field = try { item.get_field("id")? } catch { std.json.Bad { .. } => .None }
+            let id_str = match id_field {
+                .Some(fc) => match cursor_to_id_str(fc) {
+                    .Some(s) => s,
+                    .None => fail unreadable_err("a comment from ${api_path} has no id", "a comment from ${api_path} has no id"),
+                },
+                .None => fail unreadable_err("a comment from ${api_path} has no id", "a comment from ${api_path} has no id"),
+            }
+            let user_login = ""
+            let user_type = ""
+            let has_user_login = false
+            let uf = try { item.get_field("user")? } catch { std.json.Bad { .. } => .None }
+            if uf is .Some(uc) {
+                let uk = try { uc.kind()? } catch { std.json.Bad { .. } => .Null }
+                if uk == .Object {
+                    if (try { uc.get_field("login")? } catch { std.json.Bad { .. } => .None }) is .Some(lc) {
+                        let lk = try { lc.kind()? } catch { std.json.Bad { .. } => .Null }
+                        if lk != .Null {
+                            user_login = cursor_text(lc)?
+                            has_user_login = true
+                        }
+                    }
+                    if (try { uc.get_field("type")? } catch { std.json.Bad { .. } => .None }) is .Some(tc) {
+                        user_type = cursor_text(tc)?
+                    }
+                }
+            }
+            let body = match (try { item.get_field("body")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(bc) => cursor_text(bc)?,
+                .None => "",
+            }
+            let created_at = match (try { item.get_field("created_at")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(cc) => cursor_text(cc)?,
+                .None => "",
+            }
+            let updated_at = match (try { item.get_field("updated_at")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(uc2) => cursor_text(uc2)?,
+                .None => "",
+            }
+            out.push(RawPrComment {
+                id: id_str,
+                user_login,
+                user_type,
+                has_user_login,
+                state: "",
+                body,
+                created_at,
+                submitted_at: "",
+                updated_at,
+            })
+        }
+    }
+    if pages == 0 {
+        fail unreadable_err("gh api ${api_path} returned no JSON", "gh api ${api_path} returned no JSON")
+    }
+    out
+}
+
+priv fn parse_review_page(raw_text: str) -> (Vec<RawPrComment>, Option<str>) fails { Problem } {
+    let bytes = std.bytes.of_str(raw_text)
+    let cur = std.json.Cursor.new(bytes)
+    let doc_opt = try { cur.next_doc()? } catch {
+        std.json.Bad { .. } => fail unreadable_err("gh api graphql did not answer JSON for reviews", "gh api graphql did not answer JSON for reviews")
+    }
+    let doc = match doc_opt {
+        .Some(d) => d,
+        .None => fail unreadable_err("gh api graphql did not answer JSON for reviews", "gh api graphql did not answer JSON for reviews"),
+    }
+    let dk = try { doc.kind()? } catch {
+        std.json.Bad { .. } => fail unreadable_err("gh api graphql returned an invalid response or errors for reviews", "gh api graphql returned an invalid response or errors for reviews")
+    }
+    if dk != .Object {
+        fail unreadable_err("gh api graphql returned an invalid response or errors for reviews", "gh api graphql returned an invalid response or errors for reviews")
+    }
+    if (try { doc.get_field("errors")? } catch { std.json.Bad { .. } => .None }) is .Some(ec) {
+        let ek = try { ec.kind()? } catch { std.json.Bad { .. } => .Null }
+        let has_err = match ek {
+            .Null => false,
+            .Bool => try { ec.as_bool()? } catch { std.json.Bad { .. } => true },
+            .Array => {
+                let it = ec
+                (try { it.next_elem()? } catch { std.json.Bad { .. } => .None }).is_some()
+            },
+            .Str => !(try { ec.as_str()? } catch { std.json.Bad { .. } => "x" }).is_empty(),
+            _ => true,
+        }
+        if has_err {
+            fail unreadable_err("gh api graphql returned an invalid response or errors for reviews", "gh api graphql returned an invalid response or errors for reviews")
+        }
+    }
+    let reviews = try {
+        doc.field("data")?.field("repository")?.field("pullRequest")?.field("reviews")?
+    } catch {
+        std.json.Bad { .. } => fail unreadable_err("gh api graphql returned incomplete reviews", "gh api graphql returned incomplete reviews")
+    }
+    let nodes = try { reviews.field("nodes")? } catch {
+        std.json.Bad { .. } => fail unreadable_err("gh api graphql returned incomplete reviews", "gh api graphql returned incomplete reviews")
+    }
+    let info = try { reviews.field("pageInfo")? } catch {
+        std.json.Bad { .. } => fail unreadable_err("gh api graphql returned incomplete reviews", "gh api graphql returned incomplete reviews")
+    }
+    let has_next_cur = try { info.field("hasNextPage")? } catch {
+        std.json.Bad { .. } => fail unreadable_err("gh api graphql returned incomplete reviews", "gh api graphql returned incomplete reviews")
+    }
+    let nk = try { nodes.kind()? } catch {
+        std.json.Bad { .. } => fail unreadable_err("gh api graphql returned malformed reviews", "gh api graphql returned malformed reviews")
+    }
+    let hnk = try { has_next_cur.kind()? } catch {
+        std.json.Bad { .. } => fail unreadable_err("gh api graphql returned malformed reviews", "gh api graphql returned malformed reviews")
+    }
+    if nk != .Array || hnk != .Bool {
+        fail unreadable_err("gh api graphql returned malformed reviews", "gh api graphql returned malformed reviews")
+    }
+    let more = try { has_next_cur.as_bool()? } catch {
+        std.json.Bad { .. } => fail unreadable_err("gh api graphql returned malformed reviews", "gh api graphql returned malformed reviews")
+    }
+    let next_cursor: Option<str> = if more {
+        let ec = try { info.get_field("endCursor")? } catch { std.json.Bad { .. } => .None }
+        match ec {
+            .Some(cc) => {
+                let ck = try { cc.kind()? } catch { std.json.Bad { .. } => .Null }
+                if ck != .Str {
+                    fail unreadable_err("gh api graphql returned no cursor for the next reviews page", "gh api graphql returned no cursor for the next reviews page")
+                }
+                let s = cursor_text(cc)?
+                if s.is_empty() {
+                    fail unreadable_err("gh api graphql returned no cursor for the next reviews page", "gh api graphql returned no cursor for the next reviews page")
+                }
+                .Some(s)
+            },
+            .None => fail unreadable_err("gh api graphql returned no cursor for the next reviews page", "gh api graphql returned no cursor for the next reviews page"),
+        }
+    } else {
+        .None
+    }
+    let comments: Vec<RawPrComment> = []
+    let iter = nodes
+    loop {
+        let el = try { iter.next_elem()? } catch {
+            std.json.Bad { .. } => fail unreadable_err("gh api graphql returned malformed reviews", "gh api graphql returned malformed reviews")
+        }
+        let node = match el {
+            .None => break,
+            .Some(v) => v,
+        }
+        let node_k = try { node.kind()? } catch { std.json.Bad { .. } => .Null }
+        if node_k != .Object {
+            fail unreadable_err("a review from gh api graphql has no fullDatabaseId", "a review from gh api graphql has no fullDatabaseId")
+        }
+        let id_str = match (try { node.get_field("fullDatabaseId")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(fc) => match cursor_to_id_str(fc) {
+                .Some(s) => s,
+                .None => fail unreadable_err("a review from gh api graphql has no fullDatabaseId", "a review from gh api graphql has no fullDatabaseId"),
+            },
+            .None => fail unreadable_err("a review from gh api graphql has no fullDatabaseId", "a review from gh api graphql has no fullDatabaseId"),
+        }
+        let user_login = ""
+        let user_type = ""
+        let has_user_login = false
+        if (try { node.get_field("author")? } catch { std.json.Bad { .. } => .None }) is .Some(ac) {
+            let ak = try { ac.kind()? } catch { std.json.Bad { .. } => .Null }
+            if ak == .Object {
+                if (try { ac.get_field("login")? } catch { std.json.Bad { .. } => .None }) is .Some(lc) {
+                    let lk = try { lc.kind()? } catch { std.json.Bad { .. } => .Null }
+                    if lk != .Null {
+                        user_login = cursor_text(lc)?
+                        has_user_login = true
+                    }
+                }
+                if (try { ac.get_field("__typename")? } catch { std.json.Bad { .. } => .None }) is .Some(tc) {
+                    user_type = cursor_text(tc)?
+                }
+            }
+        }
+        let state_val = match (try { node.get_field("state")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(sc) => cursor_text(sc)?,
+            .None => "",
+        }
+        let body = match (try { node.get_field("body")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(bc) => cursor_text(bc)?,
+            .None => "",
+        }
+        let submitted_at = match (try { node.get_field("submittedAt")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(sc2) => cursor_text(sc2)?,
+            .None => "",
+        }
+        let updated_at = match (try { node.get_field("updatedAt")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(uc2) => cursor_text(uc2)?,
+            .None => "",
+        }
+        comments.push(RawPrComment {
+            id: id_str,
+            user_login,
+            user_type,
+            has_user_login,
+            state: state_val,
+            body,
+            created_at: "",
+            submitted_at,
+            updated_at,
+        })
+    }
+    let extra = try { cur.next_doc()? } catch {
+        std.json.Bad { .. } => fail unreadable_err("gh api graphql did not answer JSON for reviews", "gh api graphql did not answer JSON for reviews")
+    }
+    if extra.is_some() {
+        fail unreadable_err("gh api graphql did not answer JSON for reviews", "gh api graphql did not answer JSON for reviews")
+    }
+    (comments, next_cursor)
+}
+
+priv fn gh_reviews(owner: str, repo: str, number: str) -> Vec<RawPrComment> needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let out: Vec<RawPrComment> = []
+    let cursors: Set<str> = Set.new()
+    let cursor: Option<str> = .None
+    loop {
+        let args: Vec<str> = [
+            "graphql",
+            "-f", "query=${REVIEWS_QUERY}",
+            "-f", "owner=${owner}",
+            "-f", "name=${repo}",
+            "-F", "number=${number}",
+        ]
+        if cursor is .Some(cv) {
+            args.push("-f")
+            args.push("cursor=${cv}")
+        }
+        let raw = gh_api("graphql reviews", args)?
+        let (page_items, next_c) = parse_review_page(raw)?
+        for item in page_items { out.push(item.clone()) }
+        match next_c {
+            .None => break,
+            .Some(nc) => {
+                if cursors.contains(nc) {
+                    fail unreadable_err("gh api graphql repeated a reviews cursor", "gh api graphql repeated a reviews cursor")
+                }
+                let _ = cursors.insert(nc.clone())
+                cursor = .Some(nc)
+            }
+        }
+    }
+    out
+}
+
+priv fn checked_pr(ref_val: str, comments: Vec<Comment>) -> Vec<Comment> fails { Problem } {
+    let key = key_of("pr", ref_val)
+    for c in comments {
+        if !is_pr_token(c.token) {
+            fail unreadable_err("a comment on ${key} has an id or a time that is not in the usual form", "a comment on ${key} has an id or a time that is not in the usual form")
+        }
+    }
+    comments.clone()
+}
+
+priv fn fetch_pr_comments(ref_val: str, login: Option<str>) -> Vec<Comment> needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let (owner, repo, number) = match parse_pr_ref(ref_val) {
+        .Some(t) => t,
+        .None => fail usage_err("--pr must look like OWNER/REPO#123"),
+    }
+    let base = "repos/${owner}/${repo}"
+    let found: Vec<Comment> = []
+    let issues = gh_list("${base}/issues/${number}/comments")?
+    for raw in issues {
+        if login is .Some(lg) && !lg.is_empty() && !is_from_login(raw, lg) { continue }
+        if build_pr_comment("issue", raw) is .Some(c) { found.push(c) }
+    }
+    let reviews_inline = gh_list("${base}/pulls/${number}/comments")?
+    for raw in reviews_inline {
+        if login is .Some(lg) && !lg.is_empty() && !is_from_login(raw, lg) { continue }
+        if build_pr_comment("review", raw) is .Some(c) { found.push(c) }
+    }
+    let reviews_sum = gh_reviews(owner, repo, number)?
+    for raw in reviews_sum {
+        if login is .Some(lg) && !lg.is_empty() && !is_from_login(raw, lg) { continue }
+        if build_pr_comment("reviewsum", raw) is .Some(c) { found.push(c) }
+    }
+    checked_pr(ref_val, found)?
+}
+
+priv fn fetch_open_threads(ref_val: str, login: str) -> Vec<Comment> needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let (owner, repo, number) = match parse_pr_ref(ref_val) {
+        .Some(t) => t,
+        .None => fail usage_err("--pr must look like OWNER/REPO#123"),
+    }
+    let key = key_of("pr", ref_val)
+    let raw_text = gh_api("graphql review threads", [
+        "--paginate",
+        "-f", "query=${THREADS_QUERY}",
+        "-f", "owner=${owner}",
+        "-f", "name=${repo}",
+        "-F", "pr=${number}",
+        "graphql",
+    ])?
+    let bytes = std.bytes.of_str(raw_text)
+    let cur = std.json.Cursor.new(bytes)
+    let found: Vec<Comment> = []
+    let pages: u64 = 0
+    loop {
+        let doc_opt = try { cur.next_doc()? } catch {
+            std.json.Bad { .. } => fail unreadable_err("gh api graphql review threads did not answer JSON", "gh api graphql review threads did not answer JSON")
+        }
+        let doc = match doc_opt {
+            .None => break,
+            .Some(d) => d,
+        }
+        pages += 1
+        let nodes = try {
+            doc.field("data")?.field("repository")?.field("pullRequest")?.field("reviewThreads")?.field("nodes")?
+        } catch {
+            std.json.Bad { .. } => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read")
+        }
+        let nk = try { nodes.kind()? } catch {
+            std.json.Bad { .. } => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read")
+        }
+        if nk != .Array {
+            fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read")
+        }
+        let iter = nodes
+        loop {
+            let el = try { iter.next_elem()? } catch {
+                std.json.Bad { .. } => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read")
+            }
+            let thread = match el {
+                .None => break,
+                .Some(t) => t,
+            }
+            let resolved = try { thread.field("isResolved")?.as_bool()? } catch {
+                std.json.Bad { .. } => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read")
+            }
+            let cnodes = try { thread.field("comments")?.field("nodes")? } catch {
+                std.json.Bad { .. } => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read")
+            }
+            let first = try { cnodes.index(0)? } catch {
+                std.json.Bad { .. } => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read")
+            }
+            let fid_cur = try { first.field("fullDatabaseId")? } catch {
+                std.json.Bad { .. } => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read")
+            }
+            let fid = match cursor_to_id_str(fid_cur) {
+                .Some(s) => s,
+                .None => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read"),
+            }
+            let created_at = cursor_text(try { first.field("createdAt")? } catch {
+                std.json.Bad { .. } => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read")
+            })?
+            let body = cursor_text(try { first.field("body")? } catch {
+                std.json.Bad { .. } => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read")
+            })?
+            let author_cur = try { first.field("author")? } catch {
+                std.json.Bad { .. } => fail unreadable_err("the review threads of ${key} could not be read", "the review threads of ${key} could not be read")
+            }
+            let user_login = ""
+            let has_user_login = false
+            let ak = try { author_cur.kind()? } catch { std.json.Bad { .. } => .Null }
+            if ak == .Object {
+                if (try { author_cur.get_field("login")? } catch { std.json.Bad { .. } => .None }) is .Some(lc) {
+                    let lk = try { lc.kind()? } catch { std.json.Bad { .. } => .Null }
+                    if lk != .Null {
+                        user_login = cursor_text(lc)?
+                        has_user_login = true
+                    }
+                }
+            }
+            let raw_c = RawPrComment {
+                id: fid,
+                user_login,
+                user_type: "",
+                has_user_login,
+                state: "",
+                body,
+                created_at,
+                submitted_at: "",
+                updated_at: "",
+            }
+            if build_pr_comment("review", raw_c) is .Some(item) {
+                if !resolved && is_from_login(raw_c, login) {
+                    found.push(item)
+                }
+            }
+        }
+    }
+    if pages == 0 {
+        fail unreadable_err("gh api graphql review threads returned no JSON", "gh api graphql review threads returned no JSON")
+    }
+    checked_pr(ref_val, found)?
+}
+
+priv fn fetch_shartifact_comments(page_id: str) -> Vec<Comment> needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let base0 = env_or("COMMENT_SYNC_SHARTIFACTS_URL", DEFAULT_SHARTIFACTS)
+    let base = base0.clone()
+    while base.ends_with("/") {
+        base = base[0..(base.len() - 1)].clone()
+    }
+    let url = "${base}/${url_encode_segment(page_id)}/comments"
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        fail unreadable_err("GET ${url} failed: ValueError", "GET (not logged) failed: ValueError")
+    }
+    let cmd = std.sys.command("curl")
+    for a in ["-q", "-sSL", "--proto", "=http,https", "--globoff", "--max-time", "${SHARTIFACT_TIMEOUT_S}", "-H", "Accept: application/json", "-w", "\n%{http_code}", url.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, (SHARTIFACT_TIMEOUT_S + 5) * 1_000_000_000)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail unavailable_err("GET ${url} failed: OSError", "GET (not logged) failed: OSError")
+    }
+    if out.timed_out {
+        fail unavailable_err("GET ${url} failed: TimeoutError", "GET (not logged) failed: TimeoutError")
+    }
+    let ok_exit = match out.status { .Code { code } => code == 0, _ => false }
+    if !ok_exit {
+        fail unavailable_err("GET ${url} failed: URLError", "GET (not logged) failed: URLError")
+    }
+
+    let body_raw = out.stdout
+    let last_nl: Option<u64> = .None
+    let idx: u64 = 0
+    while idx < body_raw.len() {
+        if body_raw.byte(idx) == 10 { last_nl = .Some(idx) }
+        idx += 1
+    }
+    let (body_json, status_str) = match last_nl {
+        .Some(pos) => (body_raw[0..pos].clone(), body_raw[(pos + 1)..body_raw.len()].clone().trim()),
+        .None => ("", body_raw.trim()),
+    }
+    let status = try { std.num.parse_u64(status_str)? } catch {
+        std.Malformed { .. } => fail unavailable_err("GET ${url} failed: URLError", "GET (not logged) failed: URLError"),
+        std.Overflow { .. } => fail unavailable_err("GET ${url} failed: URLError", "GET (not logged) failed: URLError"),
+    }
+    if status == 429 || status >= 500 {
+        fail unavailable_err("GET ${url} answered ${status}", "GET (not logged) answered ${status}")
+    }
+    if status < 200 || status >= 300 {
+        fail unreadable_err("GET ${url} answered ${status}", "GET (not logged) answered ${status}")
+    }
+    let bytes = std.bytes.of_str(body_json)
+    let cur = std.json.Cursor.new(bytes)
+    let doc_opt = try { cur.next_doc()? } catch {
+        std.json.Bad { .. } => fail unreadable_err("GET ${url} failed: JSONDecodeError", "GET (not logged) failed: JSONDecodeError")
+    }
+    let doc = match doc_opt {
+        .Some(d) => d,
+        .None => fail unreadable_err("GET ${url} failed: JSONDecodeError", "GET (not logged) failed: JSONDecodeError"),
+    }
+    let dk = try { doc.kind()? } catch {
+        std.json.Bad { .. } => fail unreadable_err("GET ${url} failed: JSONDecodeError", "GET (not logged) failed: JSONDecodeError")
+    }
+    if dk != .Array {
+        fail unreadable_err("GET ${url} answered something that is not a list", "GET (not logged) answered something that is not a list")
+    }
+    let found: Vec<Comment> = []
+    let iter = doc
+    loop {
+        let el = try { iter.next_elem()? } catch {
+            std.json.Bad { .. } => fail unreadable_err("GET ${url} failed: JSONDecodeError", "GET (not logged) failed: JSONDecodeError")
+        }
+        let item = match el {
+            .None => break,
+            .Some(v) => v,
+        }
+        let ik = try { item.kind()? } catch { std.json.Bad { .. } => .Null }
+        if ik != .Object {
+            fail unreadable_err("a comment from ${url} has no id", "a comment from (not logged) has no id")
+        }
+        let id_str = match (try { item.get_field("id")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(fc) => cursor_text(fc)?,
+            .None => fail unreadable_err("a comment from ${url} has no id", "a comment from (not logged) has no id"),
+        }
+        let author = match (try { item.get_field("author")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(ac) => cursor_text(ac)?,
+            .None => "?",
+        }
+        if author == AGENT_AUTHOR { continue }
+        let at = match (try { item.get_field("created_at")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(cc) => cursor_text(cc)?,
+            .None => "",
+        }
+        let body = match (try { item.get_field("body")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(bc) => cursor_text(bc)?,
+            .None => "",
+        }
+        found.push(Comment {
+            id: id_str.clone(),
+            token: id_str,
+            author,
+            at,
+            body,
+            one_time: true,
+        })
+    }
+    if (try { cur.next_doc()?.is_some() } catch { std.json.Bad { .. } => true }) {
+        fail unreadable_err("GET ${url} failed: JSONDecodeError", "GET (not logged) failed: JSONDecodeError")
+    }
+    found
+}
+
+priv fn sorted_set_to_vec(s: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in s.items_view() {
+        out.push(x.clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn decide(mut state: StateFile, key: str, comments: Vec<Comment>) -> (Vec<Comment>, bool) fails { Problem } {
+    let seen = state_id_list(state, key)?
+    let obs_set: Set<str> = Set.new()
+    for c in comments {
+        let _ = obs_set.insert(c.token.clone())
+    }
+    let observed = sorted_set_to_vec(obs_set)
+    let pkey = "${PENDING_PREFIX}${key}"
+    let cur_pending = state_list_vec(state, pkey)?
+    let has_pkey = state.raw_values.contains(pkey)
+    let same_pending = match cur_pending {
+        .Some(v) => vec_eq(v, observed),
+        .None => false,
+    }
+    let changed = !same_pending && (!observed.is_empty() || has_pkey)
+    if changed {
+        if !observed.is_empty() {
+            set_state_list(mut state, pkey, observed)
+        } else {
+            let _ = state.raw_values.remove(pkey)
+        }
+    }
+    let upgrades: Set<str> = Set.new()
+    let upgraded_bases: Set<str> = Set.new()
+    for c in comments {
+        if seen.contains(c.id) && c.token != c.id && c.one_time {
+            let _ = upgrades.insert(c.token.clone())
+            let _ = upgraded_bases.insert(token_id(key, c.token))
+        }
+    }
+    if !upgrades.is_empty() {
+        let next_seen: Set<str> = Set.new()
+        for s in seen.items_view() {
+            if !upgraded_bases.contains(s) {
+                let _ = next_seen.insert(s.clone())
+            }
+        }
+        for u in upgrades.items_view() {
+            let _ = next_seen.insert(u.clone())
+        }
+        set_state_list(mut state, key, sorted_set_to_vec(next_seen))
+        changed = true
+    }
+    let unread: Vec<Comment> = []
+    for c in comments {
+        if !seen.contains(c.token) && !upgrades.contains(c.token) {
+            unread.push(c.clone())
+        }
+    }
+    (unread, changed)
+}
+
+priv fn pick_revision(existing: Set<str>, candidates: Set<str>) -> str {
+    let best_ver: Option<(str, str)> = .None
+    for t in existing.items_view() {
+        let (_, has_at, rev) = split_at_first(t)
+        if has_at && is_revision(rev) {
+            match best_ver {
+                .None => best_ver = .Some((rev, t.clone())),
+                .Some((br, _)) if rev > br => best_ver = .Some((rev, t.clone())),
+                _ => {}
+            }
+        }
+    }
+    for t in candidates.items_view() {
+        let (_, has_at, rev) = split_at_first(t)
+        if has_at && is_revision(rev) {
+            match best_ver {
+                .None => best_ver = .Some((rev, t.clone())),
+                .Some((br, _)) if rev > br => best_ver = .Some((rev, t.clone())),
+                _ => {}
+            }
+        }
+    }
+    match best_ver {
+        .Some((_, tok)) => tok,
+        .None => {
+            let cs = sorted_set_to_vec(candidates)
+            if cs.is_empty() { "" } else { cs[0].clone() }
+        }
+    }
+}
+
+priv fn acknowledge(mut state: StateFile, key: str, ids_opt: Option<str>) -> Set<str> fails { Problem } {
+    let seen = state_id_list(state, key)?
+    let pkey = "${PENDING_PREFIX}${key}"
+    let pending = state_id_list(state, pkey)?
+    let requested_tokens: Set<str> = Set.new()
+    match ids_opt {
+        .None => {
+            if pending.is_empty() {
+                fail usage_err("nothing to ack on ${key}: run `comment-sync check` first (or pass --ids)")
+            }
+            for t in pending.items_view() { let _ = requested_tokens.insert(t.clone()) }
+        },
+        .Some(ids_raw) => {
+            let requested: Set<str> = Set.new()
+            for part in ids_raw.split(",") {
+                if !part.is_empty() { let _ = requested.insert(part.clone()) }
+            }
+            if requested.is_empty() {
+                fail usage_err("--ids needs at least one comment id")
+            }
+            if key.starts_with("pr:") {
+                for item in requested.items_view() {
+                    if !is_pr_token(item) {
+                        fail usage_err("--ids on a pull request takes ID or ID@REVISION, where ID is as `check` prints it, such as issue:123, and REVISION is a GitHub time such as 2026-01-31T09:30:00Z")
+                    }
+                }
+            }
+            let matched_ids: Set<str> = Set.new()
+            for tok in pending.items_view() {
+                let tid = token_id(key, tok)
+                if requested.contains(tid) {
+                    let _ = requested_tokens.insert(tok.clone())
+                    let _ = matched_ids.insert(tid)
+                }
+            }
+            for item in requested.items_view() {
+                if !matched_ids.contains(item) {
+                    let _ = requested_tokens.insert(item.clone())
+                }
+            }
+        }
+    }
+    let by_base: Map<str, Set<str>> = Map.new()
+    for tok in requested_tokens.items_view() {
+        let base = token_id(key, tok)
+        let cur = by_base.lookup(base) ?? Set.new()
+        let _ = cur.insert(tok.clone())
+        by_base.insert(base, cur)
+    }
+    let seen_by_base: Map<str, Set<str>> = Map.new()
+    for tok in seen.items_view() {
+        let base = token_id(key, tok)
+        let cur = seen_by_base.lookup(base) ?? Set.new()
+        let _ = cur.insert(tok.clone())
+        seen_by_base.insert(base, cur)
+    }
+    let acked: Set<str> = Set.new()
+    for base in by_base.keys_view() {
+        let cands = by_base.lookup(base) ?? Set.new()
+        let ex = seen_by_base.lookup(base) ?? Set.new()
+        let chosen = pick_revision(ex, cands)
+        let next_s: Set<str> = Set.new()
+        let _ = next_s.insert(chosen.clone())
+        seen_by_base.insert(base.clone(), next_s)
+        for tok in cands.items_view() {
+            if tok == base {
+                let _ = acked.insert(chosen.clone())
+            } else {
+                let _ = acked.insert(tok.clone())
+            }
+        }
+    }
+    let all_seen: Set<str> = Set.new()
+    for base in seen_by_base.keys_view() {
+        let s = seen_by_base.lookup(base) ?? Set.new()
+        for tok in s.items_view() { let _ = all_seen.insert(tok.clone()) }
+    }
+    set_state_list(mut state, key, sorted_set_to_vec(all_seen))
+    let left: Set<str> = Set.new()
+    for tok in pending.items_view() {
+        if !requested_tokens.contains(tok) { let _ = left.insert(tok.clone()) }
+    }
+    if !left.is_empty() {
+        set_state_list(mut state, pkey, sorted_set_to_vec(left))
+    } else {
+        let _ = state.raw_values.remove(pkey)
+    }
+    acked
+}
+
+priv fn format_log_ids(key: str, tokens: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let live = is_live_key(key)
+    for tok in tokens {
+        if live && is_token(key, tok) {
+            out.push("${key}:${tok}")
+        } else {
+            out.push("(not logged)")
+        }
+    }
+    out
+}
+
+priv fn write_log_line(
+    path: str,
+    ts: str,
+    action_id: str,
+    command: str,
+    target_key: str,
+    from_login: Option<str>,
+    outcome: str,
+    seen: Option<u64>,
+    unread: Option<u64>,
+    duration_ms: u64,
+    error_str: Option<str>,
+    unread_ids: Option<Vec<str>>,
+    acked_ids: Option<Vec<str>>,
+) needs { std.sys.Fs } {
+    let safe_target = if is_live_key(target_key) {
+        target_key.clone()
+    } else {
+        let colon = try { target_key.find(":")? } catch { NotFound { .. } => target_key.len() }
+        "${target_key[0..colon].clone()}:(invalid)"
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"ts\": ")
+    buf.push_str(std.json.encode(ts))
+    buf.push_str(", \"script\": \"comment-sync\", \"action_id\": ")
+    buf.push_str(std.json.encode(action_id))
+    buf.push_str(", \"command\": ")
+    buf.push_str(std.json.encode(command))
+    buf.push_str(", \"target\": ")
+    buf.push_str(std.json.encode(safe_target))
+    buf.push_str(", \"from\": ")
+    match from_login {
+        .None => buf.push_str("null"),
+        .Some(lg) => {
+            let safe_lg = if is_valid_login(lg) { lg } else { "(invalid)" }
+            buf.push_str(std.json.encode(safe_lg))
+        }
+    }
+    buf.push_str(", \"outcome\": ")
+    buf.push_str(std.json.encode(outcome))
+    buf.push_str(", \"seen\": ")
+    match seen {
+        .None => buf.push_str("null"),
+        .Some(n) => buf.push_u64(n),
+    }
+    buf.push_str(", \"unread\": ")
+    match unread {
+        .None => buf.push_str("null"),
+        .Some(n) => buf.push_u64(n),
+    }
+    buf.push_str(", \"duration_ms\": ")
+    buf.push_u64(duration_ms)
+    buf.push_str(", \"error\": ")
+    match error_str {
+        .None => buf.push_str("null"),
+        .Some(e) => buf.push_str(std.json.encode(e)),
+    }
+    if unread_ids is .Some(uids) {
+        buf.push_str(", \"unread_ids\": ")
+        buf.push_str(std.json.encode(uids))
+    }
+    if acked_ids is .Some(aids) {
+        buf.push_str(", \"acked_ids\": ")
+        buf.push_str(std.json.encode(aids))
+    }
+    buf.push_str("}\n")
+    let _ = try {
+        let parent = std.path.parent(path)?
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        let fd = std.sys.Fs.open(path, .Append)?
+        let w = try { std.sys.Fs.write_all(fd, buf.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let c = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+        w && c
+    } catch {
+        NotFound { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn parse_cli(argv: Vec<str>) -> CliArgs fails { Problem } {
+    if argv.is_empty() {
+        fail usage_err("usage: comment-sync {check,ack} ...")
+    }
+    for a in argv {
+        if a == "-h" || a == "--help" {
+            return CliArgs { command: "", kind: "", ref_val: "", login: .None, ids: .None, show_help: true }
+        }
+    }
+    let command = argv[0].clone()
+    if command != "check" && command != "ack" {
+        fail usage_err("invalid choice: ${command} (choose from 'check', 'ack')")
+    }
+    let pr: Option<str> = .None
+    let shartifact: Option<str> = .None
+    let login: Option<str> = .None
+    let ids: Option<str> = .None
+    let i: u64 = 1
+    while i < argv.len() {
+        let flag = std.text.splitn(argv[i], "=", 2)[0].clone()
+        if flag != "--pr" && flag != "--shartifact"
+            && !(flag == "--from" && command == "check")
+            && !(flag == "--ids" && command == "ack") {
+            fail usage_err("unrecognized arguments: ${argv[i]}")
+        }
+        let value = match common.take_opt(argv.view_of(), mut i, flag, .Text) {
+            .Val(v) => v,
+            .Missing => fail usage_err("${flag} needs a value"),
+            .NoMatch => fail usage_err("unrecognized arguments: ${flag}"),
+        }
+        if flag == "--pr" { pr = .Some(value) }
+        else if flag == "--shartifact" { shartifact = .Some(value) }
+        else if flag == "--from" { login = .Some(value) }
+        else { ids = .Some(value) }
+    }
+    match (pr, shartifact) {
+        (.Some(p), .None) => CliArgs { command, kind: "pr", ref_val: p, login, ids, show_help: false },
+        (.None, .Some(s)) => CliArgs { command, kind: "shartifact", ref_val: s, login, ids, show_help: false },
+        (.Some(_), .Some(_)) => fail usage_err("argument --shartifact: not allowed with argument --pr"),
+        (.None, .None) => fail usage_err("one of the arguments --pr --shartifact is required"),
+    }
+}
+
+priv fn execute(cli: CliArgs) -> RunOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    if ref_problem(cli.kind, cli.ref_val) is .Some(prob) {
+        fail usage_err(prob)
+    }
+    let key = key_of(cli.kind, cli.ref_val)
+    let spath = state_path()
+    let state = read_state(spath)?
+    let _ = state_id_list(state, key)?
+    if cli.command == "ack" {
+        let acked = acknowledge(mut state, key, cli.ids)?
+        let acked_sorted = sorted_set_to_vec(acked)
+        let acked_bases: Set<str> = Set.new()
+        for t in acked_sorted { let _ = acked_bases.insert(token_id(key, t)) }
+        write_state(spath, state)?
+        return RunOutcome {
+            code: 0,
+            outcome: "acked",
+            seen: .Some(acked_bases.len()),
+            unread: .Some(0),
+            unread_ids: .None,
+            acked_ids: .Some(format_log_ids(key, acked_sorted)),
+        }
+    }
+    if cli.login is .Some(lg) && !lg.is_empty() && cli.kind != "pr" {
+        fail usage_err("--from needs --pr")
+    }
+    let comments = if cli.kind == "pr" {
+        fetch_pr_comments(cli.ref_val, cli.login)?
+    } else {
+        fetch_shartifact_comments(cli.ref_val)?
+    }
+    let threads: Vec<Comment> = match cli.login {
+        .Some(lg) if !lg.is_empty() => fetch_open_threads(cli.ref_val, lg)?,
+        _ => [],
+    }
+    let (unread, changed) = decide(mut state, key, comments)?
+    if changed {
+        write_state(spath, state)?
+    }
+    if unread.is_empty() && threads.is_empty() {
+        return RunOutcome {
+            code: 0,
+            outcome: "clean",
+            seen: .Some(comments.len()),
+            unread: .Some(0),
+            unread_ids: .None,
+            acked_ids: .None,
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    if !unread.is_empty() {
+        out.push_str("comment-sync: ${unread.len()} unread comment(s) on ${key}; read them, then `comment-sync ack`:\n")
+        for c in unread {
+            out.push_str("  ${c.id}  ${c.author}  ${c.at}  ${excerpt(c.body)}\n")
+        }
+    }
+    if !threads.is_empty() {
+        let lg = cli.login ?? ""
+        out.push_str("comment-sync: ${threads.len()} open review thread(s) from ${lg} on ${key}; answer and resolve them on GitHub:\n")
+        for c in threads {
+            out.push_str("  ${c.id}  ${c.at}  ${excerpt(c.body)}\n")
+        }
+    }
+    let _ = try { std.sys.Stdio.write_out(out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    let waiting: Map<str, str> = Map.new()
+    for c in threads { waiting.insert(c.id.clone(), c.token.clone()) }
+    for c in unread { waiting.insert(c.id.clone(), c.token.clone()) }
+    let w_tokens: Vec<str> = []
+    for k in waiting.keys_view() {
+        if waiting.lookup(k) is .Some(v) { w_tokens.push(v) }
+    }
+    w_tokens.sort()
+    RunOutcome {
+        code: 1,
+        outcome: "unread",
+        seen: .Some(comments.len()),
+        unread: .Some(waiting.len()),
+        unread_ids: .Some(format_log_ids(key, w_tokens)),
+        acked_ids: .None,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    let now_raw = std.sys.Clock.wall()
+    let whole_sec = std.time.Timestamp { ns: (now_raw.ns / 1_000_000_000) * 1_000_000_000 }
+    let ts = std.time.format_rfc3339(whole_sec)
+    let (pid, nonce) = std.sys.Fs.temp_seed("comment-sync")
+    let action_id = "${now_raw.ns}-${pid}-${nonce}"
+    let raw_args = std.os.args()
+    let cli = try { parse_cli(raw_args)? } catch {
+        p => {
+            std.sys.Stdio.eprintln("comment-sync: ${p.msg}")
+            return p.code
+        }
+    }
+    if cli.show_help {
+        let help = if raw_args[0] == "check" { CHECK_HELP } else if raw_args[0] == "ack" { ACK_HELP } else { HELP }
+        let _ = try { std.sys.Stdio.write_out(help)?; true } catch { std.sys.IoError { .. } => false }
+        return 0
+    }
+    let target_key = key_of(cli.kind, cli.ref_val)
+    let lpath = log_path()
+    let res: Result<RunOutcome, Problem> = try { .Ok(execute(cli)?) } catch { p => .Err(p) }
+    match res {
+        .Ok(ro) => {
+            write_log_line(lpath, ts, action_id, cli.command, target_key, cli.login, ro.outcome, ro.seen, ro.unread, timer.elapsed_ms(), .None, ro.unread_ids, ro.acked_ids)
+            ro.code
+        },
+        .Err(p) => {
+            write_log_line(lpath, ts, action_id, cli.command, target_key, cli.login, "failed", .None, .None, timer.elapsed_ms(), .Some(p.for_log), .None, .None)
+            std.sys.Stdio.eprintln("comment-sync: ${p.msg}")
+            p.code
+        }
+    }
+}

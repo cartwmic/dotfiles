@@ -1,0 +1,20 @@
+namespace commentsync
+
+test "revision times must be real UTC calendar times" {
+    assert is_pr_token("issue:4@2024-02-29T23:59:59Z")
+    assert !is_pr_token("issue:4@2025-02-29T23:59:59Z")
+    assert !is_pr_token("review:1@2024-02-29T23:59:60Z")
+    assert !is_pr_token("reviewsum:42@old")
+}
+
+test "a page id containing an at sign is indivisible" {
+    assert token_id("shartifact:page", "word@other") == "word@other"
+    assert token_id("pr:a/b#1", "review:42@2026-01-01T00:00:00Z") == "review:42"
+}
+
+test "excerpts collapse unicode spaces and count characters" {
+    assert excerpt("  a\u{2007}b\u{202F} c  ") == "a b c"
+    let line = "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678"
+    assert excerpt("${line}é") == "${line}é"
+    assert excerpt("${line}é!") == "${line}…"
+}

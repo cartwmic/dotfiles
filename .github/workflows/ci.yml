@@ -181,6 +181,7 @@ jobs:
         env:
           TIER0_PUSH_BASE: ${{ github.event.before }}
           CI_POOL_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          CI_BUILD_COMMENT_SYNC: "1"
         run: mkdir -p /dev/shm/ci-tmp && TMPDIR=/dev/shm/ci-tmp scripts/ci-linux.sh
       - name: Fail when a test called one of those packages where it is not installed
         if: ${{ !cancelled() && matrix.shard != 7 }}

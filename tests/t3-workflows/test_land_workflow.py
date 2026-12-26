@@ -63,7 +63,16 @@ exit "\${rc:-1}"
 const writeClient = to => { fs.mkdirSync(path.dirname(to), {recursive:true}); fs.writeFileSync(to, backendClient); fs.chmodSync(to, 0o755); };
 writeClient(path.join(ghDirForLand,'gh'));
 for (const name of ['t3','plane-item']) writeClient(path.join(bin,name));
-for (const name of ['comment-sync','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
+copy(path.join(repoRoot,'.chezmoitemplates/comment-sync'),path.join(bin,'comment-sync'));
+if (process.env.COMMENT_SYNC_TEST_BIN) {
+  const blood = path.join(scratchHome,'.local/share/blood');
+  copy(process.env.COMMENT_SYNC_TEST_BIN,path.join(blood,'bin/.native/comment-sync'));
+  fs.writeFileSync(path.join(blood,'expected.txt'),'fixture comment-sync\n');
+  fs.writeFileSync(path.join(blood,'bin/.native/.comment-sync.stamp'),'fixture\n');
+} else {
+  copy(path.join(harnessDir,'comment_sync.py'),path.join(installed,'comment_sync.py'));
+}
+for (const name of ['blood-exec','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
 for (const name of ['hooks/pr_plane_key.py','hooks/shartifact_vouch_gate.py','canonical/skills/auditing-obligations/scripts/authors.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts','workflow_clients/words_check.py']) copy(path.join(harnessDir,name),path.join(installed,name));
 // the personal render of the table: every class, so only the template marks go

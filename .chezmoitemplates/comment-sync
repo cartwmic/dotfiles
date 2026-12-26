@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+exec "$HOME/.local/bin/blood-exec" comment-sync python3 -I "$HOME/.local/share/agent-harness/comment_sync.py" -- "$@"

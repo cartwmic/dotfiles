@@ -15,7 +15,7 @@ import source_slice  # noqa: E402
 MODIFY = ROOT / "dot_claude/modify_settings.json.tmpl"
 IGNORE = ROOT / ".chezmoiignore"
 HOOKS = ".local/share/agent-harness/hooks/"
-PERSONAL_ONLY = (".local/bin/comment-sync",
+PERSONAL_ONLY = (".local/bin/comment-sync", ".local/share/agent-harness/comment_sync.py",
                  ".local/bin/shartifact-publish", HOOKS + "shartifact_vouch_gate.py")
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
@@ -100,10 +100,19 @@ class Settings(unittest.TestCase):
         self.assertNotIn("comment_sync", json.dumps(fresh))
         self.assertNotIn("UserPromptSubmit", fresh.get("hooks", {}))
 
+    def test_container_keeps_python_and_desktop_dispatches(self):
+        template = ROOT / "dot_local/bin/executable_comment-sync.tmpl"
+        for enabled, source in ((True, "dot_local/share/agent-harness/comment_sync.py"), (False, ".chezmoitemplates/comment-sync")):
+            data = {"profile": "personal", "container": {"enabled": enabled}, "chezmoi": {"os": "linux"}}
+            result = subprocess.run(["chezmoi", "--source", str(ROOT), "execute-template", "--override-data", json.dumps(data)],
+                                    input=template.read_text(), text=True, capture_output=True, env=dict(os.environ, HOME=str(self.root)))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), (ROOT / source).read_text().strip())
+
     def test_the_registered_scripts_exist_and_only_the_personal_profile_deploys_them(self):
         for path in PERSONAL_ONLY:
             source = ROOT / path.replace(".local/bin/", "dot_local/bin/executable_").replace(".local/share/", "dot_local/share/")
-            self.assertTrue(source.exists(), source)
+            self.assertTrue(source.exists() or source.with_suffix(".tmpl").exists(), source)
             for profile, os_name in (("personal", "linux"), ("personal", "darwin"), ("axon-work-computer", "darwin"), ("axon-work-computer", "linux"), ("termux", "linux")):
                 ignored = {line.strip() for line in self.render(IGNORE, profile, os_name).splitlines() if line.strip() and not line.startswith("#")}
                 self.assertEqual(path in ignored, profile != "personal", (path, profile, os_name))

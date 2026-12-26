@@ -1,13 +1,12 @@
-"""comment-sync: words from outside never reach its log (dot_local/bin/executable_comment-sync).
+"""comment-sync: words from outside never reach its log (dot_local/share/agent-harness/comment_sync.py).
 
-The real script runs in this process, once as a child process. `gh` is a stand-in that answers from files the test writes and notes each call;
+Each case starts the command. `gh` is a stand-in that answers from files the test writes and notes each call;
 no network. The other cases are in test_comment_sync.py.
 
 Run directly: python3 tests/comment-sync/test_log_words.py
 """
 import json
 import os
-import runpy
 import subprocess
 import sys
 import tempfile
@@ -17,13 +16,9 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tests/support"))
-import inproc  # noqa: E402
-import old_suite  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_comment_sync import CREATED, FAKE_GH as FAKE_API, SCRIPT, GitHubData, Shartifacts, gh_comment, gh_review  # noqa: E402
+from test_comment_sync import CREATED, FAKE_GH as FAKE_API, COMMAND, GitHubData, Shartifacts, gh_comment, gh_review  # noqa: E402
 
-_CONTRACT_RAN = False
 GONE = "http://127.0.0.1:9/api"  # nothing listens: a shartifacts fetch fails fast
 PR = "octo/repo#7"
 FAKE_GH = """#!/usr/bin/env python3
@@ -57,12 +52,8 @@ class Base(GitHubData, unittest.TestCase):
         return env
 
     def run_script(self, *args, stdin=None, cwd=None, **env):
-        global _CONTRACT_RAN
-        run_env = self.env(**env)
-        if old_suite.OLD or not _CONTRACT_RAN:
-            _CONTRACT_RAN = True
-            return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, timeout=60, env=run_env, input=stdin, cwd=cwd or self.work)
-        return inproc.run_script(SCRIPT, *args, input=stdin, env=run_env, cwd=cwd or self.work)
+        return subprocess.run([*COMMAND, *args], capture_output=True, text=True, timeout=60,
+                              env=self.env(**env), input=stdin, cwd=cwd or self.work)
 
     def calls_text(self):
         return self.calls.read_text()
@@ -171,22 +162,24 @@ class PlantedWords(Base):
                                        ("SHARTIFACTS_URL", "repos/planted/words/issues", ["--shartifact", "5"])):
             with self.subTest(setting, value=value):
                 self.seed()
-                r = inproc.run(SCRIPT, "check", *target, cwd=str(self.dir), env=self.env(**{"COMMENT_SYNC_" + setting: value}))
+                r = self.run_script("check", *target, cwd=self.dir, **{"COMMENT_SYNC_" + setting: value})
                 self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
                 self.assertIn("planted", r.stderr, "the terminal still names it")
                 self.assertIn("(not logged)", self.log_rows()[0]["error"])
                 self.assertNotIn("planted", self.log.read_text())
 
     def test_the_log_check_covers_every_field_that_can_hold_text(self):
-        script, words = runpy.run_path(str(SCRIPT)), self.WORDS
-        self.addCleanup(os.environ.update, dict(os.environ))
-        self.addCleanup(os.environ.clear)  # runs first
-        os.environ.update(self.env())
-        script["log_record"]({"command": "check", "target": "pr:" + words, "error": script["Unreadable"]("read %s: %s, %d", words, ValueError, 7),
-                              "unread_ids": [("pr:" + PR, words), ("pr:" + words, "issue:1"), ("pr:" + PR, "issue:1")]})
-        row = self.log_rows()[0]
-        self.assertEqual((row["target"], row["error"], row["unread_ids"]),
-                         ("pr:(invalid)", "read (not logged): ValueError, 7", ["(not logged)", "(not logged)", "pr:%s:issue:1" % PR]))
+        self.seed()
+        self.assertEqual(self.run_script("check", "--pr", self.WORDS, "--from", self.WORDS).returncode, 2)
+        self.server.comments["/api/page/comments"] = [{"id": i} for i in ("issue:1", self.WORDS)]
+        self.assertEqual(self.run_script("check", "--shartifact", "page").returncode, 1)
+        self.assertEqual(self.run_script("ack", "--shartifact", "page").returncode, 0)
+        invalid, read, ack = self.log_rows()
+        self.assertEqual((invalid["target"], invalid["from"], invalid["error"]),
+                         ("pr:(invalid)", "(invalid)", "--pr must look like OWNER/REPO#123"))
+        for ids in (read["unread_ids"], ack["acked_ids"]):
+            self.assertCountEqual(ids, ["(not logged)", "shartifact:page:issue:1"])
+        self.assertNotIn(self.WORDS, self.log.read_text())
 
 
 if __name__ == "__main__":

@@ -1,0 +1,7 @@
+Package {
+    name: "comment-sync"
+    version: "0.1.0"
+    src: "."
+    deps: [Dep { name: "common", source: .Path { path: "../common" }, caps: [.Env, .Fs] }]
+    entry: "commentsync.main"
+}

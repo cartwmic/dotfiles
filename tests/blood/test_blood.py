@@ -78,6 +78,9 @@ class PinAndChangedTests(unittest.TestCase):
             "dot_local/bin/executable_blood-exec",
             "dot_local/bin/executable_decision-measures",
             "dot_local/bin/executable_design-matrix",
+            "dot_local/bin/executable_comment-sync.tmpl",
+            ".chezmoitemplates/comment-sync",
+            "dot_local/share/agent-harness/comment_sync.py",
             "dot_local/share/blood/expected.txt.tmpl",
             ".github/workflows/blood-release.yml",
         ):
@@ -85,6 +88,7 @@ class PinAndChangedTests(unittest.TestCase):
                 self.assertTrue(BLOOD_CHANGED.paths_touch_blood([path]))
         for pin_line in (
             "+blood   v0.0.23 linux-amd64 anomalyco/blood ...\n",
+            "+comment-sync blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
             "+decision-measures blood-bins-abc linux-amd64 cartwmic/dotfiles ...\n",
             "+design-matrix blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
             "+lead-next blood-bins-abc darwin-arm64 cartwmic/dotfiles ...\n",

@@ -1,0 +1,5 @@
+{{- if (includeTemplate "container" . | fromJson).enabled -}}
+{{ include "dot_local/share/agent-harness/comment_sync.py" }}
+{{- else -}}
+{{ include ".chezmoitemplates/comment-sync" }}
+{{- end -}}
