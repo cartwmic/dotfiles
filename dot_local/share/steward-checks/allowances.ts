@@ -67,6 +67,8 @@ export interface PaceMark {
   since: number;
   /** Since when the pace itself is outside, before whole points could prove it; for measuring how fast a message comes. */
   outSince?: number;
+  /** When the pace last came back into its range: the long look starts there, so the time before a shift is not told again. */
+  back?: number;
   /** Main was told too. */
   main?: true;
   pending?: NoticeRole[];
@@ -100,8 +102,8 @@ export interface Judged {
   sessionLeft?: number | null;
   sessionResetsAt?: string | null;
   /** The pace against its good range, over the window that whole points need (`rangeOf`). */
-  range?: { side: Side; perHour: number | null; hours: number | null };
-  /** The expected earlier reset that the allowed pace counts to. */
+  range?: { side: Side; perHour: number | null; hours: number | null; mayUsePerHour: number };
+  /** The expected earlier reset that `range` counts to. */
   expected?: { resetsAt: string; keep: number };
   runsOutAt?: string | null;
   resetsAt?: string | null;
@@ -110,7 +112,7 @@ export interface Judged {
   source?: "t3" | "hub";
 }
 /** One change of side that was judged, for the log. `minutes`: from leaving the range to this message, or for "in" how long it was outside. */
-export interface PaceChange { name: string; from: Side; to: Side; minutes: number }
+export interface PaceChange { name: string; from: Side; to: Side; minutes: number; /** Sent again: the earlier row was not sent. */ retry?: true; /** Back before anybody heard that it was outside. */ heard?: false; /** Its reset ended it. */ reset?: true }
 /** What was left when a period ended. */
 export interface Ended { name: string; left: number; readingAt: string; resetsAt: string | null }
 export interface Notice { key: string; mark: Mark | PaceMark; name: string; text: string; targets?: NoticeRole[] }
@@ -181,30 +183,52 @@ export function fromHub(accounts: readonly AccountLimits[], at: number): Allowan
   return found.filter((a) => !shared.has(a.key));
 }
 
-/** The good range as factors of the even pace; the points the allowed pace uses in one window; the least hours of a window. Chosen by a replay of 23 to 26 December 2026 (docs/allowance-warning.md). */
-const RANGE = { slow: 0.67, fast: 1.4, points: 4, least: 0.75 };
+/**
+ * Two looks at the pace. `points`: what the allowed pace uses in the window; `slow` and `fast`: the range as factors of the allowed pace; `most`: the most hours of the window.
+ * The short one shows a jump soon. The long one shows a small, steady miss that whole points hide from the short one, such as a third of Claude's week left over.
+ * Chosen by a replay of 23 to 26 December 2026 (docs/allowance-warning.md).
+ */
+const LOOKS = { short: { points: 4, slow: 0.67, fast: 1.4, most: 12 }, long: { points: 12, slow: 0.8, fast: 1.25, most: 24 } };
+const LEAST_WINDOW_HOURS = 0.75;
 /** Not "too slow" while less than this would be left over at the reset. */
 const LEAST_LEFT_OVER = 10;
 const ESCALATE_MS = 2 * HOUR_MS;
 
+export interface Range { side: Side; outside: boolean; perHour: number | null; hours: number | null; window: number; mayUse: number }
+
 /**
  * On which side of its range the pace is. The readings are whole points, so a change of N points can be anything from N-1 to N+1: outside counts only when that whole span is outside.
- * The window is therefore as long as the allowed pace takes for four points: a little over an hour when 3.4 points an hour are allowed, about 7 hours at 0.6. A heavy burst still shows at once, because its points add up within the window.
+ * A window is therefore as long as the allowed pace takes for some points. A heavy burst still shows at once, because its points add up within the window.
  */
-export function rangeOf({ a, history, end, keep, was }: { a: Allowance; history: readonly HistoryLine[]; end: number; keep: number; was: Side }): { side: Side; outside: boolean; perHour: number | null; hours: number | null; window: number; mayUse: number } {
+function rangeOf({ a, history, end, keep, was, back }: { a: Allowance; history: readonly HistoryLine[]; end: number; keep: number; was: Side; back?: number }): Range {
   const hoursToEnd = (end - a.at) / HOUR_MS;
   const rest = Math.max(0, 100 - keep - a.usedPercent);
   const mayUse = rest / hoursToEnd;
-  const window = Math.min(12, Math.max(RANGE.least, RANGE.points / mayUse));
-  const { basis } = burnRate({ now: new Date(a.at), accounts: [a.key], readings: [{ name: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt }], history, lookBackHours: 24, recentTargetHours: window, leastHistoryHours: 0.5, resetFall: RESET_FALL }).accounts[0]!;
-  if (basis === null) return { side: was, outside: false, perHour: null, hours: null, window, mayUse };
-  const { points, hours } = basis;
-  const pace = points / hours;
-  const leftOver = rest - pace * hoursToEnd;
-  const slow = hours >= window && leftOver >= LEAST_LEFT_OVER;
-  const inside = pace <= mayUse * RANGE.fast && !(slow && pace < mayUse * RANGE.slow);
-  const side = (points - 1) / hours > mayUse * RANGE.fast ? "too fast" : slow && (points + 1) / hours < mayUse * RANGE.slow ? "too slow" : inside ? "in" : was;
-  return { side, outside: !inside, perHour: pace, hours, window, mayUse };
+  const look = ({ points: want, slow, fast, most }: (typeof LOOKS)["short"], history: readonly HistoryLine[]) => {
+    const window = Math.min(most, Math.max(LEAST_WINDOW_HOURS, want / mayUse));
+    const { basis } = burnRate({ now: new Date(a.at), accounts: [a.key], readings: [{ name: a.key, usedPercent: a.usedPercent, resetsAt: a.resetsAt }], history, lookBackHours: 36, recentTargetHours: window, leastHistoryHours: 0.5, resetFall: RESET_FALL }).accounts[0]!;
+    if (basis === null) return undefined;
+    const { points, hours } = basis;
+    const perHour = points / hours;
+    // Claude's part for one model is inside its whole week: what is left of it is no loss.
+    const maySlow = !(a.driver === "claudeAgent" && a.scope !== "") && hours >= window && rest - perHour * hoursToEnd >= LEAST_LEFT_OVER;
+    const inside = perHour <= mayUse * fast && !(maySlow && perHour < mayUse * slow);
+    const side: Side = (points - 1) / hours > mayUse * fast ? "too fast" : maySlow && (points + 1) / hours < mayUse * slow ? "too slow" : "in";
+    return { side, inside, perHour, hours, window };
+  };
+  const short = look(LOOKS.short, history);
+  const long = look(LOOKS.long, back === undefined ? history : history.filter((h) => Date.parse(h.at) >= back));
+  if (!short) return { side: was, outside: false, perHour: null, hours: null, window: LEAST_WINDOW_HOURS, mayUse };
+  const as = (from: typeof short, side: Side, outside: boolean): Range => ({ side, outside, perHour: from.perHour, hours: from.hours, window: from.window, mayUse });
+  if (short.side !== "in") return as(short, short.side, true);
+  // The long look still holds the hours before a shift: once the short pace is on the other side of the allowed one, the shift has worked.
+  const shifted = (side: Side): boolean => (side === "too slow" ? short.perHour >= mayUse : side === "too fast" && short.perHour <= mayUse);
+  const longSide: Side = long && long.perHour > mayUse ? "too fast" : "too slow";
+  const longOutside = long !== undefined && !long.inside && !shifted(longSide);
+  if (long && long.side !== "in" && longOutside) return as(long, long.side, true);
+  if (was !== "in" && shifted(was)) return as(short, "in", false);
+  const outside = !short.inside || longOutside;
+  return as(long && longOutside && short.inside ? long : short, outside ? was : "in", outside);
 }
 
 function repeated(all: readonly Allowance[]): Set<string> {
@@ -252,13 +276,13 @@ function ownerOf(a: Allowance, all: readonly Allowance[]): string {
 }
 
 /** The message about the pace: the pace, the allowed one, how much to shift, and what happens otherwise. */
-function paceText({ name, range, end, early, left, a }: { name: string; range?: ReturnType<typeof rangeOf>; end: number | null; early?: Expected[string]; left: number; a: Allowance }, mark: PaceMark): string {
+function paceText({ name, range, end, early, left, a }: { name: string; range?: Range; end: number | null; early?: Expected[string]; left: number; a: Allowance }, mark: PaceMark): string {
   const { perHour, hours, mayUse } = range!;
   const [uses, may] = fmtRates(perHour ?? 0, mayUse);
   const span = hours === null ? "" : hours < 0.95 ? ` over the last ${Math.round(hours * 60)} minutes` : ` over the last ${hours.toFixed(1).replace(/\.0$/, "")} hours`;
   const rates = `${uses} points an hour${span}, may use ${may}`;
   const reset = early ? `the reset expected on ${day(end!)} (keeping ${early.keep}%)` : `it resets on ${day(end!)}`;
-  if (mark.side === "in") return `${name} is ${(perHour ?? 0) < mayUse * RANGE.slow ? "no longer outside its range, as little would be left over" : "back in its range"}: ${rates}. It has ${left}% left; ${reset}.`;
+  if (mark.side === "in") return `${name} is ${(perHour ?? 0) < mayUse * LOOKS.short.slow ? "no longer outside its range, as little would be left over" : "back in its range"}: ${rates}. It has ${left}% left; ${reset}.`;
   const shift = Math.abs((perHour ?? 0) - mayUse).toFixed(mayUse < 1 ? 2 : 1);
   const still = mark.main ? "still " : "";
   if (mark.side === "too fast") {
@@ -312,15 +336,16 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, test =
     const plan = a.kind === "weekly" && a.scope === "" ? expected[a.driver] : undefined;
     const early = plan !== undefined && resetMs !== null && Date.parse(plan.resetsAt) > now && Date.parse(plan.resetsAt) < resetMs ? plan : undefined;
     const end = early ? Date.parse(early.resetsAt) : resetMs;
-    const mayUse = end !== null && end > a.at ? Math.max(0, rest - (early?.keep ?? 0)) / ((end - a.at) / HOUR_MS) : null;
+    // What `lead-next` and the stewards pick work by: the account's own reset. The expected one only counts for the messages (`range`).
+    const mayUse = resetMs !== null && resetMs > a.at ? rest / ((resetMs - a.at) / HOUR_MS) : null;
     const headroom = mayUse !== null && burn.rate !== null ? mayUse - burn.rate : null;
     const paceKey = `${a.key}:pace`;
     const saved = marks[paceKey];
     const told = saved && "side" in saved && a.resetsAt !== null && sameReset(a.resetsAt, saved.resetsAt) && a.usedPercent >= saved.usedPercent - RESET_FALL ? saved : undefined;
-    // Claude's part for one model is inside its whole week, so it has no pace of its own. One with nothing used yet has none either.
-    const paced = end !== null && end > a.at && rest > 0 && a.usedPercent > 0 && !(a.driver === "claudeAgent" && a.scope !== "");
-    const range = paced ? rangeOf({ a, history, end, keep: early?.keep ?? 0, was: told?.side ?? "in" }) : undefined;
-    const belowTen = end !== null && rest > 0 && rest < LOW_PERCENT && end - now > 24 * HOUR_MS;
+    const over = saved && "side" in saved && saved.side !== "in" && !told && a.resetsAt !== null ? saved : undefined; // it was outside when its period ended
+    const paced = end !== null && end > a.at && rest > 0;
+    const range = paced ? rangeOf({ a, history, end, keep: early?.keep ?? 0, was: told?.side ?? "in", back: told?.back }) : undefined;
+    const belowTen = resetMs !== null && rest > 0 && rest < LOW_PERCENT && resetMs - now > 24 * HOUR_MS;
     // With no reset time there is no "until its reset", so there is nothing to say.
     const stage: WarningStage | undefined = a.resetsAt === null ? undefined : rest === 0 ? "used up" : belowTen ? "below-10" : undefined;
     const state: Judged["state"] = stage === "used up" ? "used up" : stage !== undefined || range?.side === "too fast" ? "low" : "ok";
@@ -332,7 +357,7 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, test =
       headroomPerHour: headroom === null ? null : Number(headroom.toFixed(2)),
       basisHours: burn.basis === null ? null : Number(burn.basis.hours.toFixed(2)),
       ...(a.kind === "weekly" && a.scope === "" ? { sessionLeft: a.sessionLeft ?? null, sessionResetsAt: a.sessionResetsAt ?? null } : {}),
-      ...(range ? { range: { side: range.side, perHour: range.perHour === null ? null : Number(range.perHour.toFixed(2)), hours: range.hours === null ? null : Number(range.hours.toFixed(2)) } } : {}),
+      ...(range ? { range: { side: range.side, perHour: range.perHour === null ? null : Number(range.perHour.toFixed(2)), hours: range.hours === null ? null : Number(range.hours.toFixed(2)), mayUsePerHour: Number(range.mayUse.toFixed(2)) } } : {}),
       ...(early ? { expected: early } : {}),
       runsOutAt: burn.runOutAt, resetsAt: a.resetsAt, readingAt: new Date(a.at).toISOString(), ageMinutes: Math.round((now - a.at) / 60_000), source: a.source,
     };
@@ -340,10 +365,9 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, test =
     const amount = `${name} has ${left}% left${a.resetsAt === null ? "" : ` and resets on ${day(a.resetsAt)}`}.`;
     const spanHours = burn.basis !== null ? Math.round(burn.basis.hours) : 0;
     const period = burn.basis !== null && burn.basis.hours < 18 ? (spanHours <= 1 ? "the last hour" : `the last ${spanHours} hours`) : "the last day";
-    const short = burn.runOutAt !== null && end !== null && Date.parse(burn.runOutAt) < end;
     const text = rest === 0 ? `${name} is used up. It comes back on ${day(a.resetsAt ?? now)}.`
-      : `${amount} ${burn.rate === null ? "How long it will last is not known yet." : `At the pace of ${period} it ${short ? `runs out on ${day(burn.runOutAt!)}` : "lasts until then"}.`}`;
-    return { a, log, stage, text, amount, name, range, told, paceKey, end, early, left };
+      : `${amount} ${burn.rate === null ? "How long it will last is not known yet." : `At the pace of ${period} it ${burn.shortByHours !== null ? `runs out on ${day(burn.runOutAt!)}` : "lasts until then"}.`}`;
+    return { a, log, stage, text, amount, name, range, told, over, paceKey, end, early, left };
   });
 
   // A mark holds until the allowance's reset. A reading that is missing now changes nothing; a moved reset or a fall in use ends it.
@@ -351,7 +375,7 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, test =
   const keptPace: Record<string, PaceMark> = {};
   for (const [key, mark] of Object.entries(marks)) {
     if ("side" in mark) {
-      if (!usable.some((u) => `${u.key}:pace` === key) && Date.parse(mark.resetsAt) > now) keptPace[key] = mark;
+      if (!usable.some((u) => `${u.key}:pace` === key) && Date.parse(mark.resetsAt) > now - 24 * HOUR_MS) keptPace[key] = mark;
       continue;
     }
     if (!(mark.stage in STAGE_RANK)) continue; // a "pace" or "low" mark of the hourly check
@@ -365,7 +389,7 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, test =
 
   // Cursor shows one allowance under two names while they are equal: the plain one speaks for both, unless only one of them needs a warning.
   const equal = (x: Allowance, y: Allowance): boolean => x.driver === "cursor" && y.driver === "cursor" && x.account === y.account && x.kind === y.kind && x.usedPercent === y.usedPercent && x.resetsAt === y.resetsAt;
-  const speaks = judged.filter(({ a, stage }) => !judged.some(({ a: b, stage: other }) => b !== a && equal(a, b) && stage === other && (b.scope === "" ? a.scope !== "" : a.scope !== "" && b.scope < a.scope)));
+  const speaks = judged.filter(({ a, stage, log }) => !judged.some(({ a: b, stage: other, log: otherLog }) => b !== a && equal(a, b) && stage === other && log.range?.side === otherLog.range?.side && (b.scope === "" ? a.scope !== "" : a.scope !== "" && b.scope < a.scope)));
   const stageNotices = speaks
     .filter(({ a, stage }) => stage !== undefined && (kept[a.key] === undefined || STAGE_RANK[stage] > STAGE_RANK[kept[a.key]!.stage]))
     .map(({ a, log, stage, text }): Notice => ({ key: a.key, name: log.name, text, mark: { stage: stage!, resetsAt: a.resetsAt!, usedPercent: a.usedPercent } }));
@@ -373,7 +397,7 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, test =
   const retryNotices: Notice[] = [];
   for (const [key, mark] of Object.entries(kept)) {
     if (!mark.pending?.length || freshKeys.has(key)) continue;
-    const current = judged.find(({ a, stage }) => a.key === key && stage === mark.stage);
+    const current = judged.find(({ a, stage }) => a.key === key && (stage === mark.stage || (mark.stage === "below-10" && a.usedPercent > 100 - LOW_PERCENT && a.usedPercent < 100)));
     const text = current?.text ?? mark.pendingText;
     if (!text) continue;
     retryNotices.push({
@@ -387,9 +411,20 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, test =
 
   const paceNotices: Notice[] = [];
   const paceChanges: PaceChange[] = [];
-  for (const j of speaks) {
-    const { a, range, told, paceKey } = j;
-    if (!range) {
+  for (const j of judged) {
+    const { a, range, told, over, paceKey } = j;
+    if (over) {
+      // Its reset came: the last word was to shift, so say that this is over. Whoever never heard that word hears nothing.
+      const heard = (["coordinator", ...(over.main ? ["main" as const] : [])] as NoticeRole[]).filter((role) => !over.pending?.includes(role));
+      paceChanges.push({ name: j.log.name, from: over.side, to: "in", reset: true, minutes: Math.round((a.at - over.since) / 60_000) });
+      const mark: PaceMark = { side: "in", since: a.at, resetsAt: a.resetsAt!, usedPercent: a.usedPercent };
+      if (heard.length === 0) continue;
+      paceNotices.push({ key: paceKey, name: j.log.name, mark, targets: heard, text: `${j.name} has reset: ${j.left}% left${range ? `, may use ${range.mayUse.toFixed(range.mayUse < 1 ? 2 : 1)} points an hour` : ""}. What was said about its pace is over.` });
+      keptPace[paceKey] = { ...mark, pending: heard };
+      continue;
+    }
+    // No pace to judge, or its twin speaks for it: what was told stays.
+    if (!range || range.perHour === null || !speaks.includes(j)) {
       if (told) keptPace[paceKey] = told;
       continue;
     }
@@ -401,19 +436,27 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, test =
     const unheard = range.side === "in" && was !== "in" && pending?.includes("coordinator");
     let targets: NoticeRole[] | undefined;
     if (range.side !== was) {
-      paceChanges.push({ name: j.log.name, from: was, to: range.side, minutes: Math.round((a.at - (range.side === "in" ? mark.since : mark.outSince ?? a.at)) / 60_000) });
-      if (!unheard) targets = range.side === "in" && mark.main ? ["coordinator", "main"] : ["coordinator"];
+      paceChanges.push({ name: j.log.name, from: was, to: range.side, ...(unheard ? { heard: false as const } : {}), minutes: Math.round((a.at - (range.side === "in" ? mark.since : mark.outSince ?? a.at)) / 60_000) });
+      if (!unheard) targets = range.side === "in" && mark.main && !pending?.includes("main") ? ["coordinator", "main"] : ["coordinator"];
       mark.side = range.side;
       mark.since = a.at;
+      if (range.side === "in") mark.back = a.at;
+      else delete mark.back;
       delete mark.main;
-    } else if (pending?.length) targets = pending;
+    } else if (pending?.length) {
+      targets = pending;
+      if (pending.includes("coordinator")) {
+        paceChanges.push({ name: j.log.name, from: was, to: was, retry: true, minutes: Math.round((a.at - (mark.outSince ?? mark.since)) / 60_000) });
+        mark.since = a.at; // the time to shift starts when it was heard
+      }
+    }
     else if (was !== "in" && !mark.main && a.kind === "weekly" && a.scope === "" && a.at - mark.since >= Math.max(ESCALATE_MS, 2 * range.window * HOUR_MS)) {
       mark.main = true;
       targets = ["main"];
     }
     if (targets) paceNotices.push({ key: paceKey, name: j.log.name, mark, targets, text: paceText(j, mark) });
     if (targets) keptPace[paceKey] = { ...mark, pending: targets };
-    else if (mark.side !== "in" || mark.outSince !== undefined) keptPace[paceKey] = mark;
+    else if (mark.side !== "in" || mark.outSince !== undefined || mark.back !== undefined) keptPace[paceKey] = mark;
   }
   const notices = [...stageNotices, ...retryNotices, ...paceNotices];
 

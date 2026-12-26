@@ -31,7 +31,7 @@ describe("when a message is due", () => {
     assert.deepEqual(r.allowances, [{
       name: "Claude weekly allowance", key: reading!.allowances[0]!.key, driver: "claudeAgent", kind: "weekly", scope: "",
       state: "low", left: 40, perDay: 24, perHour: 1, mayUsePerHour: 0.56, headroomPerHour: -0.44, basisHours: 2,
-      sessionLeft: 78, sessionResetsAt: at(3), range: { side: "too fast", perHour: 1, hours: 8 }, runsOutAt: at(40), resetsAt: RESET, readingAt: at(0), ageMinutes: 0, source: "t3",
+      sessionLeft: 78, sessionResetsAt: at(3), range: { side: "too fast", perHour: 1, hours: 8, mayUsePerHour: 0.56 }, runsOutAt: at(40), resetsAt: RESET, readingAt: at(0), ageMinutes: 0, source: "t3",
     }]);
   });
 
@@ -296,9 +296,10 @@ describe("the pace against its good range", () => {
 
   it("an expected reset that has passed, or is later than the account's, does not count; its mark ends with the real reset", () => {
     const reading = t3(account("codex", [{ used: 40 }]));
-    const may = (resetsAt: string) => run(reading, { expected: { codex: { resetsAt, keep: 10 } } }).allowances[0]!;
-    assert.deepEqual([may(at(10)).mayUsePerHour, may(at(10)).expected], [5, { resetsAt: at(10), keep: 10 }]);
-    for (const other of [at(-1), at(100)]) assert.deepEqual([may(other).mayUsePerHour, may(other).expected], [0.83, undefined]);
+    const may = (resetsAt: string) => run(reading, { expected: { codex: { resetsAt, keep: 10 } }, history: earlier(reading, 6, 34, 1) }).allowances[0]!;
+    assert.deepEqual([may(at(10)).range!.mayUsePerHour, may(at(10)).expected], [5, { resetsAt: at(10), keep: 10 }]);
+    assert.deepEqual([may(at(10)).mayUsePerHour, may(at(10)).headroomPerHour], [0.83, -0.17], "what work is picked by does not change");
+    for (const other of [at(-1), at(100)]) assert.deepEqual([may(other).range!.mayUsePerHour, may(other).expected], [0.83, undefined]);
   });
 
   it("a message that did not arrive is sent again with the numbers of now, and not at all when the pace is back", () => {
@@ -318,11 +319,62 @@ describe("the pace against its good range", () => {
     assert.deepEqual(run(now, { history: [{ ...last, usedPercent: 1, resetsAt: at(168) }] }).ended, []);
   });
 
-  it("Claude's Fable week and an allowance nobody uses have no pace of their own", () => {
-    const fable = t3(account("claudeAgent", [{ label: "Fable", used: 5 }]));
-    assert.equal(run(fable, { history: earlier(fable, 24, 5, 0) }).allowances[0]!.range, undefined);
+  it("Codex at 8 points an hour, may use 3.4 until Saturday 4 pm Pacific with 10% kept: the exact words", () => {
+    const now = Date.parse("2026-12-26T02:21:00Z");
+    const reading = t3(account("codex", [{ used: 17, resetsAt: "2027-01-01T22:50:30Z" }], { checkedAt: new Date(now).toISOString() }));
+    const history = [{ at: new Date(now - 2 * HOUR).toISOString(), account: reading!.allowances[0]!.key, usedPercent: 1, resetsAt: "2027-01-01T22:50:30Z" }];
+    const r = run(reading, { now, history, expected: { codex: { resetsAt: "2026-12-27T00:00:00Z", keep: 10 } } });
+    assert.deepEqual(texts(r), ["Codex's weekly allowance is used too fast: 8.0 points an hour over the last 2 hours, may use 3.4. Shift about 4.6 points an hour away from it. It has 83% left and runs out on Saturday 26 December at 12:43 at this pace; the reset expected on Sunday 27 December at 00:00 (keeping 10%)."]);
+  });
+
+  it("Claude on course to leave a third of its week: the Coordinator hears within a day how much more can be used", () => {
+    const { heard } = live("claudeAgent", { hours: 30, start: 0, resetHour: 168, rate: () => 0.4 });
+    assert.equal(heard.length, 1);
+    assert.ok(heard[0]!.h <= 24, `heard at ${heard[0]!.h}`);
+    assert.match(heard[0]!.text, /^Claude's weekly allowance is used too slowly: 0\.\d\d? points an hour over the last \d\d(\.\d)? hours, may use 0\.\d\d?\. There is room for about 0\.\d\d points an hour more\. At this pace 3\d% is left over; it resets on /);
+  });
+
+  it("an expected reset leaves the message for less than 10% as it was", () => {
+    const text = (expected: JudgeInput["expected"]) => texts(run(t3(account("codex", [{ used: 91, resetsAt: at(100) }])), { expected }));
+    assert.equal(text({}).length, 1);
+    for (const hours of [20, 30]) assert.deepEqual(text({ codex: { resetsAt: at(hours), keep: 10 } }), text({}));
+  });
+
+  it("a reset ends what was said: whoever heard it hears that once", () => {
+    const now = t3(account("codex", [{ used: 0, resetsAt: at(168) }]));
+    const key = `${now!.allowances[0]!.key}:pace`;
+    const mark = { side: "too fast" as const, since: NOW - 5 * HOUR, resetsAt: at(-0.1), usedPercent: 80 };
+    const said = run(now, { marks: { [key]: { ...mark, main: true } } });
+    assert.deepEqual(said.notices.map((n) => [n.targets, n.text]), [[["coordinator", "main"], "Codex's weekly allowance has reset: 100% left, may use 0.60 points an hour. What was said about its pace is over."]]);
+    assert.deepEqual(texts(run(now, { marks: marksOf(said) })), []);
+    assert.deepEqual(texts(run(now, { marks: { [key]: { ...mark, pending: ["coordinator"] } } })), [], "nobody had heard it");
+  });
+
+  it("after a gap without readings nothing is said about a pace that is not known", () => {
+    const now = t3(account("codex", [{ used: 40 }]));
+    const key = `${now!.allowances[0]!.key}:pace`;
+    const mark = { side: "too fast" as const, since: NOW - 30 * HOUR, resetsAt: RESET, usedPercent: 40 };
+    const r = run(now, { marks: { [key]: mark } });
+    assert.deepEqual([texts(r), r.marks], [[], { [key]: mark }]);
+  });
+
+  it("Main's time to wait starts when the Coordinator heard it", () => {
+    const { heard } = live("codex", { hours: 9, start: 10, resetHour: 160, expected: CODEX, rate: () => 0.5, deliver: (h) => h > 5 });
+    assert.deepEqual(heard.map((m) => m.to), ["coordinator", "main"]);
+    assert.ok(heard[1]!.h - heard[0]!.h >= 2, JSON.stringify(heard.map((m) => m.h)));
+  });
+
+  it("Claude's Fable week is told when it is too fast, and never when it is too slow; an unused month is told", () => {
+    const fable = t3(account("claudeAgent", [{ label: "Fable", used: 60 }]));
+    assert.match(texts(run(fable, { history: earlier(fable, 24, 36, 1) }))[0]!, /^Claude's weekly Fable allowance is used too fast/);
+    assert.deepEqual(texts(run(fable, { history: earlier(fable, 24, 60, 0) })), []);
     const unused = t3(account("codex", [{ used: 0, kind: "monthly", label: "Monthly" }]));
-    assert.deepEqual(texts(run(unused, { history: earlier(unused, 24, 0, 0) })), []);
+    assert.match(texts(run(unused, { history: earlier(unused, 24, 0, 0) }))[0]!, /too slowly/);
+  });
+
+  it("Cursor's two names each count when only one of them is too fast", () => {
+    const pair = t3(account("cursor", [{ kind: "monthly", label: "Cursor Models", used: 60 }, { kind: "monthly", label: "Overall", used: 60 }]));
+    assert.deepEqual(run(pair, { history: earlier(pair, 24, 36, 1) }).notices.map((n) => n.name), ["Cursor monthly Cursor Models allowance"]);
   });
 });
 

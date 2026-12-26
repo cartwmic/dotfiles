@@ -8,13 +8,13 @@ The Coordinator gets a message when the pace of an allowance
 - is too slow: at least 10% would be left over at the reset, or
 - is back in its range.
 
-It says the pace, the allowed pace (what is left, spread evenly until the reset) and how many points an hour to shift. There is one message for each change, not one every ten minutes. Main hears only when the week of a whole account stayed outside for two windows (below), at least two hours, after the Coordinator was told, and then once more when it is back.
+It says the pace, the allowed pace (what is left, spread evenly until the reset) and how many points an hour to shift. There is one message for each change, not one every ten minutes. When the reset comes while an allowance is outside its range, whoever was told hears that it is over. Main hears only when the week of a whole account stayed outside for two windows (below), at least two hours, after the Coordinator was told, and then once more when it is back.
 
-Main and the Coordinator both get one message until the reset when an allowance has less than 10% left with more than a day to go, and one when it is used up. Five-hour allowances give none. It only warns: it stops no work and uses no free reset.
+Main and the Coordinator both get one message until the reset when an allowance has less than 10% left with more than a day to go, and one when it is used up. Five-hour allowances give none, and Claude's part for one model is never "too slow", since it lies inside the whole week. It only warns: it stops no work and uses no free reset.
 
 ## A reset that comes earlier than the account shows
 
-Write it, and the percent to keep until then, into `expected.json`; the key is `codex`, `claudeAgent` or `antigravity`. The allowed pace of that week then counts to this time. Once the time has passed, or when it is later than the account's own reset, the entry does nothing. A file that cannot be read is said on the log row (`expectedResets`).
+Write it, and the percent to keep until then, into `expected.json`; the key is `codex`, `claudeAgent` or `antigravity`. The messages about the pace of that week then count to this time. The numbers that `lead-next` and the stewards pick work by, and the message for less than 10% left, keep the account's own reset. Once the time has passed, or when it is later than the account's own reset, the entry does nothing. A file that cannot be read is said on the log row (`expectedResets`).
 
 ```sh
 echo '{"codex":{"resetsAt":"2026-12-27T00:00:00Z","keep":10}}' > ~/.local/state/steward-checks/allowances/expected.json
@@ -22,18 +22,28 @@ echo '{"codex":{"resetsAt":"2026-12-27T00:00:00Z","keep":10}}' > ~/.local/state/
 
 ## The range and the window
 
-Claude and Codex give whole points, so a change of 5 points can be anything from 4 to 6. A pace is outside only when that whole span is outside 0.67 to 1.4 times the allowed pace, and it is back when the pace itself is inside again. The window it is measured over is as long as the allowed pace takes for 4 points, between 45 minutes and 12 hours: a little over an hour for Codex at 3.4 points an hour, about 7 hours for Claude at 0.6. Ten minutes, or even an hour, cannot show 0.6 points an hour. A heavy burst still shows early, because its points add up inside the window; "too slow" needs the full window.
+Claude and Codex give whole points, so a change of 5 points can be anything from 4 to 6. A pace is outside only when that whole span is outside the range. Two looks judge it, each over the time that the allowed pace takes for some points:
 
-These numbers come from a replay of the kept readings of 23 to 26 December 2026 (hourly ones, and the same with ten-minute steps filled in evenly between them, so the second row is an estimate), for Claude, Codex and Antigravity:
+| Look | Window | At 3.4 points an hour allowed | At 0.6 | Outside |
+|---|---|---|---|---|
+| short, for a jump | 4 points, 45 minutes to 12 hours | a little over an hour | about 7 hours | below 0.67 or above 1.4 times the allowed pace |
+| long, for a small steady miss | 12 points, at most 24 hours | about 3.5 hours | about 20 hours | below 0.8 or above 1.25 times |
+
+A heavy burst shows early, because its points add up inside the window; "too slow" needs the full window. When the short pace is on the other side of the allowed one, the shift has worked and the long look starts anew.
+
+What that means for Claude (played through with whole points): 3 points an hour after an even start is told after 1 hour, 1 point an hour after 5, and 0.4 an hour, which leaves a third of the week, after 14 to 20 hours. Whole points cannot show such a small miss sooner. T3's token cost would be finer, but it is per day and only for this computer.
+
+These numbers come from a replay of the kept readings of 23 to 26 December 2026 for Claude, Codex and Antigravity. The readings were hourly; for "every 10 min" the steps between them were filled in evenly, so that row is an estimate.
 
 | Rule | Readings | Messages | To Main | Gone within an hour | Longest time to the message |
 |---|---|---|---|---|---|
-| 4 points, 0.67 to 1.4 (chosen) | hourly | 24 | 6 | 0 | 61 min |
-| 4 points, 0.67 to 1.4 (chosen) | every 10 min | 32 | 6 | 3 | 69 min |
-| 3 points, 0.75 to 1.25 | every 10 min | 38 | 10 | 2 | 145 min |
+| both looks (chosen) | hourly | 29 | 7 | 0 | 145 min |
+| both looks (chosen) | every 10 min | 34 | 7 | 2 | 145 min |
+| short look only | every 10 min | 32 | 6 | 3 | 69 min |
 | 2 points, 0.75 to 1.25 | every 10 min | 48 | 13 | 4 | 261 min |
-| 6 points, 0.75 to 1.25 | every 10 min | 21 | 5 | 0 | 145 min |
 | always the last hour, 0.75 to 1.25 | every 10 min | 49 | 24 | 2 | 180 min |
+
+The short look alone misses a Claude week that ends with a third left, for days.
 
 ## Switches
 
@@ -78,10 +88,10 @@ While omarchy is off, or T3 there is stopped, there is no warning at all.
 `~/.local/state/agent-ops/workflows.jsonl`, rows with the action `allowances`: one every ten minutes with every reading, its age and source, the pace, and the text of each message. Outcomes: `ok`, `warned`, `not-sent`, `unavailable`, `off`. The sends are the rows with the action `watchdog-delivery` and the kind `allowance`.
 
 ```sh
-# every change: from and to which side, and the minutes from leaving the range to the message (for "in": how long it was outside; under 60 counts as a false message)
+# every change: from and to which side, and the minutes from leaving the range to the message (for "in": how long it was outside; under 60 counts as a false message, unless `heard` is false or `reset` is true). `retry` is a message sent again, with the minutes until then
 jq -c 'select(.action=="allowances") | .utc as $utc | .paceChanges[]? | {$utc} + .' ~/.local/state/agent-ops/workflows.jsonl
 # what was left at each reset
 jq -c 'select(.action=="allowances") | .ended[]?' ~/.local/state/agent-ops/workflows.jsonl
 ```
 
-Change course when more than one message in ten is false over a week, when a message takes more than 90 minutes, or when a weekly allowance runs out, or ends with more than 15% left, without a message before it.
+Change course when more than one message in ten is false over a week, when a jump to twice the allowed pace takes more than one short window to be told, or when a weekly allowance runs out, or ends with more than 15% left, without a message before it.
