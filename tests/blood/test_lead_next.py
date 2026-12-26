@@ -286,17 +286,20 @@ class LeadNextCli(unittest.TestCase):
                 readings.append(dict(at=at(offset), account=key, usedPercent=value, resetsAt=at(48*60)))
             accounts.append(dict(driver=driver, id="example", limits=dict(checkedAt=at(0), windows=[
                 dict(kind="weekly", label="Weekly", usedPercent=used, resetsAt=at(48*60))])))
-            self._add_thread(driver, driver, at(-240), at(-120))
         (meters / "history.jsonl").write_text("".join(json.dumps(r)+"\n" for r in sorted(readings, key=lambda r:r["at"])))
         (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
-        self._add_thread("moving", "claudeAgent", at(-6))
-        for tid, driver, start, end in [("codex","codex",-240,-120), ("claudeAgent","claudeAgent",-240,-120),
-                                        ("moving","claudeAgent",-6,-1)]:
-            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=tid, provider_instance_id=driver,
-                         requested_at=at(start), completed_at=at(end), status="completed", payload_json=json.dumps(dict(startedAt=at(start))))
-            t3_store.add(self.t3_home, "orchestration_v2_projection_provider_threads", provider_thread_id=tid,
-                         thread_id=tid, provider_instance_id=driver, updated_at=at(end),
-                         payload_json=json.dumps(dict(contextUsage=dict(usedTokens=5000 if tid=="moving" else 10000))))
+        def snapshot(settled=None):
+            for driver in ("codex", "claudeAgent"):
+                self._add_thread(driver, driver, at(-240), at(-120))
+            self._add_thread("moving", "claudeAgent", at(-6), settled)
+            for tid, driver, start, end in [("codex","codex",-240,-120), ("claudeAgent","claudeAgent",-240,-120),
+                                            ("moving","claudeAgent",-6,-1)]:
+                t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=tid, provider_instance_id=driver,
+                             requested_at=at(start), completed_at=at(end), status="completed", payload_json=json.dumps(dict(startedAt=at(start))))
+                t3_store.add(self.t3_home, "orchestration_v2_projection_provider_threads", provider_thread_id=tid,
+                             thread_id=tid, provider_instance_id=driver, updated_at=at(end),
+                             payload_json=json.dumps(dict(contextUsage=dict(usedTokens=5000 if tid=="moving" else 10000))))
+        snapshot()
         (self.dir / ".local/bin").mkdir()
         # A committed launch can still lose its reply. Simulate that in the fixture store.
         (self.dir / "accept.py").write_text(f"""
@@ -441,14 +444,15 @@ esac""")
         self.assertIn("Moved one",scan())
         self.assertIn("Awaiting",scan())
         self.assertEqual((self.dir/"moves").read_text().splitlines(),["moving"])
-        # A receiving turn with no cache sample must stop further moves.
-        t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id="moving",
-                     provider_instance_id="codex", requested_at=at(21), completed_at=at(22),
-                     status="completed", payload_json=json.dumps(dict(startedAt=at(21))))
-        for ordinal, minute in enumerate([-3, 22]):
-            t3_store.add(self.t3_home, "orchestration_v2_projection_turn_items", thread_id="moving",
-                         ordinal=ordinal, type="command_execution", status="completed",
-                         updated_at=at(minute), payload_json=json.dumps(dict(input="status")))
+        def receiving_turn():
+            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id="moving",
+                         provider_instance_id="codex", requested_at=at(21), completed_at=at(22),
+                         status="completed", payload_json=json.dumps(dict(startedAt=at(21))))
+            for ordinal, minute in enumerate([-3, 22]):
+                t3_store.add(self.t3_home, "orchestration_v2_projection_turn_items", thread_id="moving",
+                             ordinal=ordinal, type="command_execution", status="completed",
+                             updated_at=at(minute), payload_json=json.dumps(dict(input="status")))
+        receiving_turn()
         self.assertIn("Awaiting", scan())
         for entry in accounts:
             entry["limits"]["checkedAt"] = at(25)
@@ -460,8 +464,10 @@ esac""")
         usage = dict(inputTokens=5050, cachedInputTokens=50)
         event.write_text("[" + at(22) + "] " + json.dumps(dict(event=dict(payload=dict(params=dict(tokenUsage=dict(last=usage)))))))
         self.assertEqual(scan(25), "Receiving turn measured")
-        with sqlite3.connect(self.t3_home / "userdata/statev2.sqlite") as db:
-            db.execute("UPDATE orchestration_v2_projection_threads SET archived_at=? WHERE thread_id='moving'", (at(23),))
+        # Replay the same turns against the final, settled snapshot.
+        self.t3_db.rename(self.dir / "before-settlement.sqlite")
+        snapshot(at(23))
+        receiving_turn()
         self.assertIn("Moves stopped: reloading", scan(25))
         rows = [json.loads(line) for line in self.workflows_log.read_text().splitlines()]
         measured = next(r for r in rows if r["outcome"] == "handoff")
