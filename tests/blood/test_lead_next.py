@@ -49,6 +49,10 @@ class LeadNextCli(unittest.TestCase):
     _binary: Path | None = None
 
     @classmethod
+    def package(cls, blood_bin: str, db: Path) -> Path:
+        return PKG_DIR
+
+    @classmethod
     def setUpClass(cls) -> None:
         blood_bin = _find_blood()
         cc_ok, _, cc_detail = BLOOD_CLI.check_clang()
@@ -62,7 +66,7 @@ class LeadNextCli(unittest.TestCase):
         db.mkdir()
         r = subprocess.run(
             [blood_bin, "--db", str(db), "build", "--release", "-o", str(out)],
-            cwd=PKG_DIR,
+            cwd=cls.package(blood_bin, db),
             capture_output=True,
             text=True,
             timeout=180,
@@ -333,6 +337,27 @@ class LeadNextCli(unittest.TestCase):
         self.assertTrue(rows[0]["wait_reasons"])
         self.assertEqual(rows[1]["action_id"], "caller-corr-123")
         self.assertEqual(len({r["action_id"] for r in rows}), 3)
+
+
+class ReleasePicker(LeadNextCli):
+    """Run the same CLI cases against the exact picker prepared for publication."""
+
+    @classmethod
+    def package(cls, blood_bin: str, db: Path) -> Path:
+        import runpy
+
+        release = runpy.run_path(str(REPO / "scripts/blood_release.py"))
+        root = db.parent / "release"
+        release["stage"](root)
+        workspace = root / "blood"
+        subprocess.run([blood_bin, "--db", str(db), "test", "lead-next", "--engine", "vm"],
+                       cwd=workspace, check=True, timeout=180)
+        return workspace / "lead-next"
+
+    def test_release_help_names_both_launch_modes(self):
+        result = self.run_cli("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--start|--player ITEM BRIEF_FILE", result.stdout)
 
 
 if __name__ == "__main__":
