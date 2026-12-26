@@ -74,7 +74,7 @@ def shown(b):
     return [(f.title, c["this"]["value"], c["last"]["value"]) for f, c in b["ranked"]]
 
 
-NO_AGENTS = {"table": [], "changes": 0, "differed": 0, "unknown": 0, "same": False, "gaps": []}
+NO_AGENTS = {"table": [], "daily": None, "repairs": {"runs": 0, "moved": []}, "gaps": []}
 
 
 def page(b, why="", a=NO_AGENTS, added=pw.cell(3)):
@@ -228,7 +228,7 @@ class BoardTest(unittest.TestCase):
 class NotMovedTest(unittest.TestCase):
     def lines(self, this, last, group="unstarted", extra=()):
         b = board([item("Agents wait in a loop", (20, "Counted by: guard r"), group=group), *extra], guard=refusals("r", 30, *[1] * this, *[8] * last))
-        return rarer.first_lines(b, NO_AGENTS)
+        return rarer.first_lines(b)
 
     def test_a_top_failure_that_is_not_rarer_is_named_first(self):
         self.assertEqual(self.lines(3, 2), ["The most frequent failure has not moved for a week: “Agents wait in a loop” happened 3 times this week and 2 times the week before, and nobody is working on it."])
@@ -244,7 +244,7 @@ class NotMovedTest(unittest.TestCase):
 
     def test_of_two_equally_frequent_ones_the_one_that_stayed_level_is_named(self):
         b = board([item("a fell", (20, "Counted by: guard r")), item("b stayed", (20, "Counted by: guard q"))], guard=refusals("r", 30, 1, 8, 9) + refusals("q", 30, 2, 8))
-        self.assertIn("“b stayed”", rarer.first_lines(b, NO_AGENTS)[0])
+        self.assertIn("“b stayed”", rarer.first_lines(b)[0])
 
     def test_a_repair_that_takes_long_does_not_hide_it(self):
         self.assertTrue(self.lines(3, 2, "started")[0].endswith("2 times the week before, and its repair is not finished."))
@@ -252,7 +252,7 @@ class NotMovedTest(unittest.TestCase):
     def test_one_that_was_only_reopened_has_nobody_working_on_it(self):
         back = item("mine", (60, "Counted by: guard r"), (40, "Given to: a"), (20, "What the owner now has, checked against their words: x"), group="started")
         b = board([back], guard=refusals("r", 70, 1, 2, 8))
-        self.assertTrue(rarer.first_lines(b, NO_AGENTS)[0].endswith("and nobody is working on it."))
+        self.assertTrue(rarer.first_lines(b)[0].endswith("and nobody is working on it."))
 
     def test_a_failure_that_is_new_this_week_is_not_called_unmoved(self):
         self.assertEqual(self.lines(3, 0), [])
@@ -262,7 +262,7 @@ class NotMovedTest(unittest.TestCase):
 
     def test_a_week_that_was_not_measured_is_not_compared(self):
         b = board([item("new rule", (20, "Counted by: guard r"))], guard=refusals("r", 1, 2))
-        self.assertEqual((shown(b), rarer.first_lines(b, NO_AGENTS)), ([("new rule", 2, None)], []))
+        self.assertEqual((shown(b), rarer.first_lines(b)), ([("new rule", 2, None)], []))
 
 
 class CaseCameBackTest(unittest.TestCase):
@@ -273,7 +273,7 @@ class CaseCameBackTest(unittest.TestCase):
     def test_more_often_than_it_was_finished_with_comes_back_to_the_owner_and_to_a_repair(self):
         b = self.finished(1, 1, 2, 2)
         self.assertEqual((b["returned"], [f.title for f, _ in b["back"]], len(b["todo"])), (["It lost a file"], ["It lost a file"], 1))
-        self.assertEqual(rarer.first_lines(b, NO_AGENTS)[-1:], ["Failures that have a case and came back: 1 (“It lost a file”). The owner decides whether this goes on."])
+        self.assertEqual(rarer.first_lines(b)[-1:], ["Failures that have a case and came back: 1 (“It lost a file”). The owner decides whether this goes on."])
         self.assertIn("Failures that have a case and came back: 1 (“It lost a file”). The owner decides whether this goes on.", page(b))
 
     def test_one_that_stays_low_did_not_come_back_and_keeps_its_count_on_the_page(self):
@@ -311,84 +311,43 @@ class AgentsTest(unittest.TestCase):
         self.assertIn("No cases run yet.", page(None, "", agents()))
         text = page(None, "", rarer.agents(read({}, rarer.read_cases), WINS))
         self.assertIn("Not measured: the agents' case log is missing.", text)
-        self.assertIn("Changes to agents with cases since the start: not measured.", text)
+        self.assertIn("Do the tests tell us anything useful? Not measured.", text)
         good = run("lead", "v1", 1, a="right")
-        wrong = [{**good[0], "outcome": "maybe"}, {**good[0], "agent": None}, {**good[0], "key": 5}, '{"workflow": "agent-cases", "act']
+        wrong = [{**good[0], "outcome": "maybe"}, {**good[0], "agent": None}, {**good[0], "version": []}, '{"workflow": "agent-cases", "act']
         self.assertIn("1 of 1; 0 with no answer not run before this week Each figure is of the newest version that was run in that time. Not in these figures: 4 rows of the agents' case log could not be read.",
                       page(None, "", agents(good, raw=wrong)))
         self.assertIn("Not measured: 4 rows", page(None, "", agents(raw=wrong)))
-
-    def test_five_changes_that_made_no_difference_come_back_to_the_owner(self):
-        same = [run("lead" if n % 2 else "scout", "v%d" % n, 40 - n, a="right", b="wrong") for n in range(1, 8)]        # 3 changes to each agent at most: 5 in all
-        a = agents(*same)
-        self.assertEqual((a["changes"], a["differed"], a["same"]), (5, 0, True))
-        self.assertEqual(rarer.first_lines(None, a), ["The newest 5 changes to agents made no difference to any case. The owner decides whether this goes on."])
-        self.assertIn("since the start: 5, each pull request once; in 0 of them a case came out differently. The newest 5 all came out the same. The owner decides", page(None, "", a))
-        self.assertFalse(agents(*same[:-1])["same"])
-        a = agents(*same, run("lead", "v8", 1, a="wrong", b="wrong"))
-        self.assertEqual((a["changes"], a["differed"], a["same"], rarer.first_lines(None, a)), (6, 1, False, []))
-
-    def test_a_case_that_is_right_more_often_made_a_difference(self):
-        def three(version, day, *outcomes):
-            return [r for o in outcomes for r in run("lead", version, day, a=o)]
-        a = agents(three("v1", 9, "wrong", "wrong", "right"), three("v2", 8, "right", "right", "right"))
-        self.assertEqual((a["changes"], a["differed"]), (1, 1))
-        self.assertEqual(agents(three("v1", 9, "wrong", "right"), three("v2", 8, "right", "wrong"))["differed"], 0)
+        self.assertIn("No daily test has run yet.", page(None, "", agents(good, raw=['{"workflow": "another-job", "cut'])), "a broken row of another job blanks nothing")
 
     def test_imported_building_rows_are_skipped_on_the_page(self):
         building = [{**r, "why": "building"} for r in run("building-alone", "v1", 1, a="right") + run("building-alone", "v2", 1, a="wrong")]
         a = agents(run("lead", "v1", 1, a="right"), building)
         self.assertEqual([row[0] for row in a["table"]], ["lead"])
-        self.assertEqual(a["changes"], 0)
 
-    def test_the_drafts_of_one_pull_request_are_one_change(self):
-        def pr(n, *versions):
-            return [{**r, "pr": n, "old": version == "base"} for version, day, b in versions for r in run("lead", version, day, a="right", b=b)]
-        drafts = pr(7, ("base", 30, "wrong"), ("d1", 29, "wrong"), ("d2", 28, "wrong"), ("d3", 27, "wrong"), ("d4", 26, "wrong"), ("d5", 25, "wrong"), ("d6", 24, "wrong"))
-        a = agents(drafts)
-        self.assertEqual((a["changes"], a["differed"], a["same"]), (1, 0, False))
-        a = agents(drafts, pr(8, ("e1", 20, "wrong"), ("e2", 18, "right")), pr(9, ("f1", 19, "wrong")))                # two at the same time: 9 ended first and left it wrong, 8 ended with it right
-        self.assertEqual((a["changes"], a["differed"]), (3, 1))
+    def test_old_answers_cannot_replace_the_new_text(self):
+        old = [{**r, "old": True, "why": "review", "pr": 7} for r in run("lead", "base", 1, a="wrong")]
+        self.assertIn("lead 1 of 1", page(None, "", agents(run("lead", "new", 2, a="right"), old)))
 
-    def test_a_pull_request_that_changes_two_agents_is_one_change(self):
-        def two(n, day, lead):
-            return [{**r, "pr": n} for r in run("lead", "v%d" % n, day, a=lead) + run("scout", "v%d" % n, day, a="right")]
-        a = agents(two(1, 30, "right"), two(2, 29, "right"), two(3, 28, "wrong"))
-        self.assertEqual((a["changes"], a["differed"], a["unknown"]), (2, 1, 0))
-
-    def test_each_model_is_compared_with_itself(self):
-        def both(version, day, times):
-            return [{**r, "model": m, "key": m + version} for m, o, n in (("x", "wrong", times), ("y", "right", 3)) for _ in range(n) for r in run("reviewer", version, day, a=o)]
-        self.assertEqual(agents(both("v1", 9, 3), both("v2", 8, 6))["differed"], 0)
-
-    def test_the_old_text_is_before_even_when_its_answers_come_last(self):
-        first, new = run("lead", "v0", 30, a="wrong"), run("lead", "v2", 20, a="right")
-        old = [{**r, "old": True} for r in run("lead", "v1", 19, a="wrong")]
-        a = agents(first, *[[{**r, "pr": 7} for r in rows] for rows in (new, old)])
-        self.assertEqual((a["changes"], a["differed"]), (1, 1))
-
-    def test_a_last_draft_with_no_answer_does_not_get_the_answer_of_the_draft_before(self):
-        drafts = [{**r, "pr": 7} for r in run("lead", "d1", 9, a="right", b="right") + run("lead", "d2", 8, a="no-answer", b="right")]
-        a = agents(run("lead", "v1", 20, a="wrong", b="right"), drafts)
-        self.assertEqual((a["changes"], a["differed"]), (1, 0))
-
-    def test_rows_that_do_not_name_the_old_text_take_the_first_one_as_before(self):
-        a = agents([{**r, "pr": 7} for r in run("lead", "v1", 9, a="wrong") + run("lead", "v2", 8, a="right")])
-        self.assertEqual((a["changes"], a["differed"]), (1, 1))
-
-    def test_another_model_for_an_agent_is_a_change(self):
-        def on(model, version, day, a):
-            return [{**r, "model": model, "key": model} for r in run("lead", version, day, a=a)]
-        a = agents(on("x", "v1", 9, "wrong"), on("y", "v1b", 8, "right"), on("x", "v1c", 7, "right"))
-        self.assertEqual((a["changes"], a["differed"]), (2, 1))
-
-    def test_what_is_a_change(self):
-        first = run("lead", "v1", 9, a="right")
-        same_key = [{**r, "key": "k-v1"} for r in run("lead", "v2", 8, a="right")]
-        self.assertEqual(agents(first, same_key)["changes"], 0)
-        self.assertEqual(agents(first, run("lead", "v2", 8, a="no-answer"))["changes"], 0)
-        a = agents(first, run("lead", "v2", 8, a="no-answer", b="right"))
-        self.assertEqual((a["changes"], a["differed"], a["unknown"]), (1, 0, 1))
+    def test_daily_totals_movements_and_repairs(self):
+        loss = dict(agent="lead", case="board", model="m", key="k", before=3, now=0)
+        gain = dict(loss, case="quiet", before=1, now=3)
+        def daily(day, **extra):
+            return dict(dict(utc=at(day), workflow="agent-cases", run=str(day), stage="result", why="daily",
+                             agents=["lead"], moved=[loss], chance=1), **extra)
+        # The run of day 5 was stopped: it has answers and no result.
+        rows = [daily(10, moved=[gain]), daily(2), daily(1, moved=[gain], chance=0),
+                daily(3, why="command", repair=True, moved=[gain]), daily(4, why="command"),
+                *[{**r, "run": str(day), "cost_usd": 0.25, "why": "command" if day in (3, 4) else "daily"} for day in (10, 2, 3, 4, 5) for r in run("lead", "v", day, a="wrong", b="right")]]
+        text = page(None, "", agents(rows))
+        self.assertIn("This week: 1 changed agent tested, 2 right, 2 wrong, $1.00 without the grading", text)
+        self.assertIn("Since the start: 1 changed agent tested, 3 right, 3 wrong, $1.50", text)
+        self.assertEqual(text.count("Worse: lead, board (m) 3 → 0"), 2)
+        # Each morning is a comparison of its own, also with the same text as an earlier one.
+        self.assertIn("Better: lead, quiet (m) 1 → 3, lead, quiet (m) 1 → 3.", text)
+        self.assertIn("2 differed by one answer, which can be chance", text)
+        self.assertIn("Repairs tried by hand: 1. Better: lead, quiet (m) 1 → 3", text)
+        self.assertIn("Do the tests tell us anything useful? Not measured", page(None, "", agents(rows, [daily(5, moved=[{}])])))
+        self.assertIn("No daily test has run yet", page(None, "", agents([dict(utc=at(1), workflow="agent-cases", stage="result", why="review", pr=7)])))
 
 
 class FakeGitHub:
@@ -591,6 +550,12 @@ class CommandTest(unittest.TestCase):
         todo, state = self.told()                    # by hand or not: the page says it each time, and the job compares with its last message
         self.assertEqual((state["WORK-2"], "It can be finished" in todo[0]), ("can be finished", True))
         self.assertEqual(self.told(), (todo, state))
+        self.write(pw.CLOCK, [dict(utc=self.ago(day), workflow="agent-cases", run=str(day), stage="result", why="daily",
+                                   agents=["lead"], moved=[], chance=0) for day in range(7)] +
+                   [dict(r, run="1", why="daily", utc=self.ago(1), cost_usd=0.25) for r in run("lead", "v", 1, a="right")])
+        self.assertEqual(self.told(), (todo, state))
+        record = json.loads((self.state / "mistakes-report/runs.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(record["failures"]["daily"]["all"]["cost_usd"], 0.25)
 
     def run_command(self, key="WORK-1"):
         (self.report / "settings.json").write_text(json.dumps({"enabled": True, "board": key}))
@@ -615,15 +580,14 @@ class CommandTest(unittest.TestCase):
         self.gh('case "$1" in pr) echo \'[{"number": 5, "title": "t", "body": "", "deletions": 0}]\';; *) echo \'[[{"filename": "tests/a.py", "status": "added"}]]\';; esac\n')
         text, record = self.run_command()
         self.assertTrue(text.startswith("The most frequent failure has not moved for a week: “Agents <wait> in a loop” happened 2 times this week and once the week before, and nobody is working on it. "
-                                        "The newest 5 changes to agents made no difference to any case. The owner decides whether this goes on. "
                                         "Failures that have a case and came back: 1 (“Fixed & gone”). The owner decides whether this goes on. Every day"), text[:600])
         self.assertLess(text.index("Do failures get rarer?"), text.index("How the process did"))
-        for words in ("Agents <wait> in a loop 2 1 ", "“Fixed & gone” came back: once this week after it was finished on ", "The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week.", "lead 1 of 1; 0 with no answer 1 of 1; 0 with no answer", "the cause of a fault: 1 10 in a row are needed", "since the start: 6, each pull request once; in 0 of them"):
+        for words in ("Agents <wait> in a loop 2 1 ", "“Fixed & gone” came back: once this week after it was finished on ", "The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week.", "lead 1 of 1; 0 with no answer 1 of 1; 0 with no answer", "the cause of a fault: 1 10 in a row are needed", "No daily test has run yet"):
             self.assertIn(words, text)
         self.assertNotIn("secret", text)
         failures = record["failures"]
-        self.assertEqual((failures["board"], failures["open"], failures["came_back"], failures["agent_changes"], failures["added_tests"], failures["todo"], failures["faults"]), ("read", 2, 1, 6, 1, ["The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week."], []))
-        self.assertEqual((len(failures["first_lines"]), failures["agents"][0][0]), (3, "lead"), "the log says what the page said")
+        self.assertEqual((failures["board"], failures["open"], failures["came_back"], failures["daily"], failures["added_tests"], failures["todo"], failures["faults"]), ("read", 2, 1, None, 1, ["The first that nobody has: “Agents <wait> in a loop” (WORK-2), 2 times this week."], []))
+        self.assertEqual((len(failures["first_lines"]), failures["agents"][0][0]), (2, "lead"), "the log says what the page said")
 
     def test_a_board_and_a_github_that_cannot_be_read_do_not_stop_the_page(self):
         self.write("coordinator/actions.jsonl", [{**landing(5, 0), "ts": self.ago(1)}])

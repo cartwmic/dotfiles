@@ -121,6 +121,7 @@ async function waitFor(predicate, message = "condition did not become true") {
 	const deadline = Date.now() + HANG_GUARD_MS;
 	while (!await predicate()) {
 		if (Date.now() > deadline) assert.fail(message);
+		// real-clock: poll until the asynchronous handler publishes its result
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
 }
@@ -470,6 +471,7 @@ test("shutdown cancels owned work and returns without waiting for a worker/model
 	const settled = pi.handlers.get("agent_settled")({}, ctx);
 	// pendingRun never settles, so a handler that waits on the worker never returns: this only fails that hang, after a guard that load cannot reach.
 	let guard;
+	// real-clock: fail if this call blocks on the deliberately held worker
 	await Promise.race([settled, new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("settled waited on worker")), HANG_GUARD_MS); })]);
 	clearTimeout(guard);
 	await waitFor(() => scheduled.length === 1);

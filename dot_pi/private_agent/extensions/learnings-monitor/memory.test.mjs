@@ -97,7 +97,7 @@ test("related lookup bounds its query/results and labels Hindsight hits as unver
 	assert.equal(result.evidence[1].classification, "possible-analogue");
 });
 
-test("timeout fails open and leaves an already persisted local opportunity unchanged", async (t) => {
+test("timeout fails open and leaves an already persisted local opportunity unchanged", { timeout: 60_000 }, async (t) => {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "learnings-monitor-memory-"));
 	t.after(() => fs.rm(root, { recursive: true, force: true }));
 	const store = createLearningStore({ root });
@@ -105,10 +105,8 @@ test("timeout fails open and leaves an already persisted local opportunity uncha
 	await store.applyChanges("pi-session://local/one", [record]);
 	const before = await store.readRecords("pi-session://local/one");
 
-	const apiUrl = await startServer(t, async ({ response }) => {
-		await new Promise((resolve) => setTimeout(resolve, 150));
-		if (!response.destroyed) sendJson(response, 200, { results: [] });
-	});
+	const apiUrl = await startServer(t, () => {});
+	// real-clock: only the client deadline can end this unanswered HTTP request
 	const adapter = createHindsightMemoryAdapter({ profile: "personal", apiUrl, requestTimeoutMs: 25 });
 	const result = await adapter.related("manual formatter configuration");
 

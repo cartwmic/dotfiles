@@ -75,6 +75,7 @@ if [ "$1" = show ]; then
   echo "plane-item: no item with sequence number" >&2
   exit 3
 fi
+# real-clock: keep the subprocess alive past the caller’s timeout
 [ -z "${FAKE_PLANE_SLEEP-}" ] || sleep "$FAKE_PLANE_SLEEP"
 [ -n "${FAKE_PLANE_EXIT-}" ] && { echo "plane-item: GET answered ${FAKE_PLANE_EXIT_TEXT:-500}" >&2; exit "$FAKE_PLANE_EXIT"; }
 case " $FAKE_PLANE_KEYS " in *" $2 "*) echo "$2 exists"; exit 0 ;; esac

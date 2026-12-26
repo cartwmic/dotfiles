@@ -84,151 +84,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 import gitcopy as _gitcopy  # noqa: E402
 
 
-class Ratchet(unittest.TestCase):
-    """--baseline: a file's count may not rise, and when it falls the entry must be lowered, so freed room cannot be used again."""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        _gitcopy.init_empty(self.root)
-        self.baseline = self.root / "waits.baseline"
-        self.put("tests/a/test_a.py", "import time\n" + (SLEEP + "(1)\n") * 3)
-        self.put("tests/b/test_b.py", SLEEPING)
-
-    def put(self, rel, text):
-        path = self.root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
-
-    def check(self, *args):
-        return run("--root", str(self.root), "--baseline", str(self.baseline), *args)
-
-    def write(self):
-        code, out, _ = self.check("--write-baseline")
-        self.assertEqual(code, 0, out)
-        return out
-
-    def test_write_baseline_lists_each_file_with_its_count_and_the_total(self):
-        out = self.write()
-        self.assertEqual(out, "wrote %s: 4 findings in 2 files\nTIMING-WAITS 4\n" % self.baseline)
-        entries = [line for line in self.baseline.read_text().splitlines() if not line.startswith("#")]
-        self.assertEqual(entries, [
-            "3 tests/a/test_a.py fixed-sleep " + SLEEP + "(1)",
-            "1 tests/b/test_b.py fixed-sleep " + SLEEP + "(1)",
-        ])
-
-    def test_write_baseline_alone_writes_the_default_file_under_the_root(self):
-        code, out, _ = run("--root", str(self.root), "--write-baseline")
-        self.assertEqual(code, 0)
-        self.assertTrue((self.root / "scripts/lint-timing-waits.baseline").is_file())
-
-    def test_counts_equal_to_the_baseline_pass_and_print_the_total(self):
-        self.write()
-        code, out, _ = self.check()
-        self.assertEqual((code, out), (0, "TIMING-WAITS 4\n"))
-
-    def test_line_number_shifts_in_a_listed_file_still_pass(self):
-        self.write()
-        self.put("tests/b/test_b.py", "# header\n\n\n" + SLEEPING)
-        self.assertEqual(self.check(), (0, "TIMING-WAITS 4\n", ""))
-
-    def test_a_new_wait_cannot_replace_an_old_wait_in_the_same_file(self):
-        self.write()
-        # Same total count (1) in tests/b/test_b.py, but time.sleep(1) was replaced by time.sleep(9).
-        self.put("tests/b/test_b.py", "import time\n" + SLEEP + "(9)\n")
-        code, out, _ = self.check()
-        self.assertEqual(code, 1)
-        self.assertIn("tests/b/test_b.py:2 fixed-sleep " + SLEEP + "(9)", out.splitlines())
-        self.assertTrue(any("unlisted wait" in ln and SLEEP + "(9)" in ln and "real-clock:" in ln for ln in out.splitlines()), out)
-        self.assertTrue(any("fell" in ln and SLEEP + "(1)" in ln for ln in out.splitlines()), out)
-        wcode, wout, _ = self.check("--write-baseline")
-        self.assertEqual(wcode, 1)
-        self.assertIn("refusing to add 1 unlisted wait(s)", wout)
-        self.assertNotIn(SLEEP + "(9)", self.baseline.read_text())
-
-    def test_a_rise_fails_and_shows_the_findings_of_that_file(self):
-        self.write()
-        self.put("tests/b/test_b.py", SLEEPING + SLEEP + "(2)\n")
-        code, out, _ = self.check()
-        self.assertEqual(code, 1)
-        lines = out.splitlines()
-        self.assertEqual(lines[:2], [
-            "tests/b/test_b.py:2 fixed-sleep " + SLEEP + "(1)",
-            "tests/b/test_b.py:3 fixed-sleep " + SLEEP + "(2)",
-        ])
-        self.assertTrue(lines[2].startswith("RATCHET tests/b/test_b.py: 1 unlisted wait(s) (fixed-sleep " + SLEEP + "(2))"), lines[2])
-        self.assertEqual(lines[-1], "TIMING-WAITS 5")
-
-    def test_a_second_copy_of_an_already_listed_wait_fails_with_rose_by(self):
-        self.write()
-        self.put("tests/b/test_b.py", SLEEPING + SLEEP + "(1)\n")
-        code, out, _ = self.check()
-        self.assertEqual(code, 1)
-        self.assertTrue(any("baseline 1 (rose by 1: fixed-sleep " + SLEEP + "(1))" in ln for ln in out.splitlines()), out)
-        wcode, wout, _ = self.check("--write-baseline")
-        self.assertEqual(wcode, 1)
-        self.assertIn("refusing to raise baseline from 1 to 2", wout)
-
-    def test_edits_past_110_chars_fail_the_baseline(self):
-        sl = "s" "leep"
-        pad = "x" * 120
-        self.put("tests/d/test_long.py", f"import time\ns = '{pad}'; time.{sl}(1)\n")
-        self.write()
-        self.assertEqual(self.check()[0], 0)
-        self.put("tests/d/test_long.py", f"import time\ns = '{pad}'; time.{sl}(99)\n")
-        code, out, _ = self.check()
-        self.assertEqual(code, 1)
-        self.assertTrue(any("unlisted wait" in ln and f"time.{sl}(99)" in ln for ln in out.splitlines()), out)
-
-    def test_a_new_file_with_findings_fails(self):
-        self.write()
-        self.put("tests/c/test_c.py", SLEEPING)
-        code, out, _ = self.check()
-        self.assertEqual(code, 1)
-        self.assertTrue(any(ln.startswith("RATCHET tests/c/test_c.py: 1 unlisted wait(s) (fixed-sleep " + SLEEP + "(1))") for ln in out.splitlines()), out)
-        self.assertIn("tests/c/test_c.py:2 fixed-sleep " + SLEEP + "(1)", out.splitlines())
-
-    def test_a_new_file_without_findings_passes(self):
-        self.write()
-        self.put("tests/c/test_c.py", "x = 1\n")
-        self.assertEqual(self.check()[0], 0)
-
-    def test_a_stale_high_entry_fails_and_says_to_lower_it(self):
-        self.write()
-        self.put("tests/a/test_a.py", "import time\n" + SLEEP + "(1)\n")
-        code, out, _ = self.check()
-        self.assertEqual(code, 1)
-        self.assertEqual(out.splitlines(), [
-            "RATCHET tests/a/test_a.py: 1 findings, baseline 3 (fell: lower the entry to 1, or remove it at 0, with --write-baseline: fixed-sleep " + SLEEP + "(1))", "TIMING-WAITS 2"])
-        self.write()
-        self.assertEqual(self.check()[0], 0)
-
-    def test_an_entry_for_a_file_that_is_clean_or_gone_fails(self):
-        self.write()
-        self.put("tests/b/test_b.py", "x = 1\n")
-        (self.root / "tests/a/test_a.py").unlink()
-        code, out, _ = self.check()
-        self.assertEqual(code, 1)
-        self.assertEqual(sum(1 for line in out.splitlines() if line.startswith("RATCHET") and "fell" in line), 2)
-        self.assertEqual(out.splitlines()[-1], "TIMING-WAITS 0")
-
-    def test_a_bad_or_missing_baseline_exits_2(self):
-        for text in ("three tests/a/test_a.py fixed-sleep x\n", "0 tests/a/test_a.py fixed-sleep x\n",
-                     "1 tests/a/test_a.py\n",
-                     "1 a.py fixed-sleep x\n1 a.py fixed-sleep x\n"):
-            self.baseline.write_text(text)
-            code, out, err = self.check()
-            self.assertEqual((code, out), (2, ""), text)
-            self.assertTrue("want `COUNT PATH KIND TEXT`" in err or "duplicate baseline entry" in err, err)
-        self.baseline.unlink()
-        self.assertEqual(self.check()[0], 2)
-
-    def test_comments_and_blank_lines_in_the_baseline_are_ignored(self):
-        self.baseline.write_text("# why\n\n3 tests/a/test_a.py fixed-sleep " + SLEEP + "(1)\n  \n1 tests/b/test_b.py fixed-sleep " + SLEEP + "(1)\n")
-        self.assertEqual(self.check(), (0, "TIMING-WAITS 4\n", ""))
-
-
 class Repo(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -447,28 +302,22 @@ class Repo(unittest.TestCase):
         self.assertEqual(by_file["tests/a/test_sh.sh"], {(2, "fixed-sleep"), (3, "fixed-sleep"), (5, "fixed-sleep")})
         self.assertEqual(by_file["tests/a/test_browser.test.ts"], {(1, "fixed-sleep"), (2, "fixed-sleep")})
 
-    def test_write_baseline_preserves_comments_and_is_idempotent(self):
-        self.put("tests/a/test_keep.py", SLEEPING)
-        self.put("tests/a/test_gone.py", "x = 1\n")
-        base = self.root / "baseline.txt"
-        base.write_text(
-            "# Timing waits baseline (old header)\n"
-            "# Regenerate with: ...\n"
-            "# keep-reason: deliberate wait that stays\n"
-            "1 tests/a/test_keep.py fixed-sleep " + SLEEP + "(1)\n"
-            "# gone-reason: old wait that was cleared\n"
-            "1 tests/a/test_gone.py fixed-sleep " + SLEEP + "(1)\n"
-        )
-        code, _out, _err = self.lint("--baseline", str(base), "--write-baseline")
-        self.assertEqual(code, 0)
-        first_write = base.read_text()
-        self.assertIn("# keep-reason: deliberate wait that stays\n1 tests/a/test_keep.py fixed-sleep " + SLEEP + "(1)\n", first_write)
-        self.assertNotIn("gone-reason", first_write)
-        self.assertNotIn("test_gone.py", first_write)
-        code2, _out2, _err2 = self.lint("--baseline", str(base), "--write-baseline")
-        self.assertEqual(code2, 0)
-        self.assertEqual(base.read_text(), first_write)
-        self.assertEqual(sum(1 for ln in first_write.splitlines() if ln.startswith("# Regenerate")), 1)
+    def test_pinned_preflight_ignores_even_a_recreated_exception_list(self):
+        script = self.put("scripts/lint-timing-waits", SCRIPT.read_text())
+        self.put("tests/a/test_a.py", SLEEPING)
+        old = "scripts/lint-timing-waits.baseline"
+        self.put(old, "1 tests/a/test_a.py fixed-sleep " + SLEEP + "(1)\n")
+        result = subprocess.run([sys.executable, str(script), "--baseline", old], cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("tests/a/test_a.py:2 fixed-sleep", result.stdout)
+
+    def test_replacing_a_wait_in_the_same_file_still_fails(self):
+        for duration in (1, 2):
+            self.put("tests/a/test_a.py", SLEEP + f"({duration})\n")
+            code, out, err = self.lint()
+            self.assertEqual(code, 1)
+            self.assertIn(SLEEP + f"({duration})", out)
+            self.assertIn("real-clock:", err)
 
     def test_this_test_file_follows_the_rules(self):
         code, out, _ = run(str(Path(__file__)))

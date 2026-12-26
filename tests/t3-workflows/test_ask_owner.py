@@ -570,6 +570,7 @@ const nonceSent = () => /^NONCE: (.*)$/m.exec(fs.readFileSync(bin + '.in', 'utf8
 const pick = (r) => [r.outcome, r.detail, r.nonce, r.relayThreadId, r.route];
 // t3 catches the kill and exits 130; a t3 killed before it is ready just dies.
 for (const [what, trap] of [['exits 130', "trap 'exit 130' TERM"], ['dies', '']]) {
+  // real-clock: test the runner timeout with and without a shell TERM handler
   fs.writeFileSync(bin, `#!/bin/sh\n${trap}\ncat > '${bin}.in'\nwhile :; do sleep 0.1; done\n`, { mode: 0o755 });
   process.env.ASK_OWNER_T3_BIN = bin;
   const before = Date.now();

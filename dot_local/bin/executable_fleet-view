@@ -23,6 +23,7 @@ Gate counts (null when the read behind one failed, never 0):
 Exit 0 printed; 1 nothing usable was printed (with --gate-measures: a read failed); 2 bad arguments, or a name that matches nothing.
 """
 import argparse
+import fcntl
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -876,6 +877,46 @@ def print_lines(lines):
     sys.stdout.flush()
 
 
+def print_check_in(lines, row, now, since):
+    import notice_delivery as notices
+    state = state_dir()
+    queue = state / "waiting-main.json"
+    if not queue.exists() or notices.setting(state / "notice-minutes") != "catch-up":
+        print_lines(lines)
+        return
+    try:
+        if row["thread"].removeprefix("mcp:") != notices.destination("main").removeprefix("mcp:"):
+            print_lines(lines)
+            return
+        pending = json.loads(queue.read_text())
+        covered = {entry["id"] for entry in pending if since and entry.get("shown", float("inf")) <= since.timestamp()}
+        news = [entry for entry in pending if entry["id"] not in covered]
+        if news:
+            lines[-2:-2] = ["", "# Saved news for catch-up", *notices.body(news).splitlines()]
+        print_lines(lines)
+        row["notices"] = len(news)
+        row["notice_ids"] = [entry["id"] for entry in news]
+        row["notice_oldest_seconds"] = round(now.timestamp() - min(entry["at"] for entry in news), 3) if news else None
+        if row["outcome"] != "ok":
+            return
+        shown = set(row["notice_ids"])
+        with (state / "notice.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not queue.exists() or notices.setting(state / "notice-minutes") != "catch-up":
+                return
+            remaining = [entry for entry in json.loads(queue.read_text()) if entry["id"] not in covered]
+            for entry in remaining:
+                if entry["id"] in shown:
+                    entry.setdefault("shown", now.timestamp())
+            if remaining:
+                notices.save(queue, json.dumps(remaining))
+            else:
+                queue.unlink()
+            row["retired_notice_ids"] = sorted(covered)
+    except (OSError, ValueError, KeyError) as error:
+        raise Failure("could not hand over saved news: %s" % error) from error
+
+
 def check_in(now, row, start):
     thread = row["thread"]
     since = fs.parse_time(start)
@@ -925,11 +966,12 @@ def check_in(now, row, start):
         lines += ["", "Could not be read: %s." % ", ".join(title for key, title in UNREAD.items() if key in errors)]
     lines += ["", "End of the material."]
     save_shot({"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs})
-    print_lines(lines)
     row.update(outcome="partial" if errors else "ok", needs=None if count == "not known" else len(needs),
                needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
-               merged=None if "merged" in errors else len(merged), chars=len(markdown(lines)), groups={k: len(v) for k, v in groups.items()},
+               merged=None if "merged" in errors else len(merged), groups={k: len(v) for k, v in groups.items()},
                hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=errors)
+    print_check_in(lines, row, now, since if start else None)
+    row["chars"] = len(markdown(lines))
     return 0
 
 

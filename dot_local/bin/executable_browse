@@ -5,7 +5,7 @@
 # puts on PATH. An agent's `bash -c` has the PATH of whatever started it. On personal Linux that is t3code.service, whose drop-in puts the mise
 # shims on PATH; on a Mac nothing does, so a non-interactive shell there had no `browse` (the work Mac, 2026-11-19), though `~/.local/bin`
 # is on PATH in every zsh (~/.zshenv). This one file reaches them all. Same fix as `qmd` (docs/qmd.md).
-# In a shell where the shims or the install directory come before ~/.local/bin, this wrapper is not used.
+# On personal Linux, `~/.local/share/browse-wrapper/bin/browse` links here ahead of mise's shims so shell calls reach this wrapper too.
 #
 # It runs the mise shim, which picks the pinned version. It is not the self-updating binary that `browse install` writes to this path
 # (do not run that; the README says why). A shim that cannot find browse in the toolset would search PATH and could land here again;
@@ -20,5 +20,181 @@ shim=${MISE_DATA_DIR:-$HOME/.local/share/mise}/shims/browse
 if [ ! -x "$shim" ]; then
     echo "browse: $shim not found (run mise install; see the agent-harness README, \"Agent browser\")" >&2
     exit 127
+fi
+
+unit=${BROWSE_RELAY_UNIT:-browse-relay.service}
+unit_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit"
+log_file="${XDG_STATE_HOME:-$HOME/.local/state}/browse/logs/relay-wrapper.log"
+
+log_relay() {
+    mkdir -p "$(dirname "$log_file")" 2>/dev/null || return 0
+    printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$log_file" 2>/dev/null || :
+}
+
+relay_alive() {
+    port=${OPENCODE_BROWSER_PORT:-19988}
+    url="http://127.0.0.1:$port/version"
+    if command -v curl >/dev/null 2>&1; then
+        curl -sf --max-time 0.2 "$url" >/dev/null 2>&1
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import sys,urllib.request; urllib.request.urlopen(sys.argv[1], timeout=0.2).read()' "$url" >/dev/null 2>&1
+    else
+        return 1
+    fi
+}
+
+ensure_relay() {
+    reason=$1
+    if systemctl --user is-active --quiet "$unit" 2>/dev/null; then
+        return 0
+    fi
+    systemctl --user reset-failed "$unit" >/dev/null 2>&1 || :
+    rc=0
+    err=$(systemctl --user start "$unit" 2>&1) || rc=$?
+    err_line=$(printf '%s' "$err" | tr '\n' ' ')
+    log_relay "action=start reason=$reason unit=$unit rc=$rc detail=${err_line:-ok}"
+    if [ "$rc" -ne 0 ]; then
+        if relay_alive; then
+            log_relay "action=reuse-existing reason=$reason unit=$unit port=${OPENCODE_BROWSER_PORT:-19988}"
+            return 0
+        fi
+        echo "browse: failed to start $unit: ${err_line:-exit $rc}" >&2
+        return "$rc"
+    fi
+    return 0
+}
+
+if { [ -z "${OPENCODE_BROWSER_PORT:-}" ] || [ -n "${BROWSE_RELAY_UNIT:-}" ]; } && [ -f "$unit_file" ] && command -v systemctl >/dev/null 2>&1; then
+    case ${1:-} in
+        ''|serve|status|version|-v|--version|-h|--help|uninstall|update|extension|tools|set) ;;
+        restart)
+            systemctl --user reset-failed "$unit" >/dev/null 2>&1 || :
+            rc=0
+            err=$(systemctl --user restart "$unit" 2>&1) || rc=$?
+            err_line=$(printf '%s' "$err" | tr '\n' ' ')
+            log_relay "action=restart reason=cli unit=$unit rc=$rc detail=${err_line:-ok}"
+            if [ "$rc" -ne 0 ] && relay_alive && command -v python3 >/dev/null 2>&1; then
+                # Hand over a pre-install chat-owned relay holding the port cleanly to browse-relay.service.
+                python3 -c '
+import json, os, signal, time, urllib.request
+port = os.environ.get("OPENCODE_BROWSER_PORT") or "19988"
+d = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/version", timeout=0.5).read())
+pid = d.get("pid")
+if isinstance(pid, int) and pid > 1:
+    with open(f"/proc/{pid}/cmdline", "rb") as fh:
+        cmd = fh.read().decode("utf-8", "ignore")
+    if "browse" in cmd and "serve" in cmd:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(20):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.1)
+' >/dev/null 2>&1 || :
+                systemctl --user reset-failed "$unit" >/dev/null 2>&1 || :
+                rc=0
+                err=$(systemctl --user start "$unit" 2>&1) || rc=$?
+                err_line=$(printf '%s' "$err" | tr '\n' ' ')
+                log_relay "action=restart-handoff reason=cli unit=$unit rc=$rc detail=${err_line:-ok}"
+            fi
+            if [ "$rc" -ne 0 ]; then
+                echo "browse: failed to restart $unit: ${err_line:-exit $rc}" >&2
+                exit "$rc"
+            fi
+            exit 0 ;;
+        mcp)
+            if command -v python3 >/dev/null 2>&1; then
+                exec python3 -c '
+import datetime, json, os, signal, subprocess, sys
+
+shim = sys.argv[1]
+args = sys.argv[2:]
+unit = os.environ.get("BROWSE_RELAY_UNIT") or "browse-relay.service"
+state_dir = os.environ.get("XDG_STATE_HOME") or os.path.join(os.environ.get("HOME", ""), ".local", "state")
+log_path = os.path.join(state_dir, "browse", "logs", "relay-wrapper.log")
+
+def log_line(msg):
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(f"{ts} {msg}\n")
+    except OSError:
+        pass
+
+def ensure_relay(reason):
+    chk = subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if chk.returncode == 0:
+        return True
+    subprocess.run(["systemctl", "--user", "reset-failed", unit],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    r = subprocess.run(["systemctl", "--user", "start", unit], capture_output=True, text=True)
+    detail = " ".join((r.stderr or r.stdout or "").split()) or ("ok" if r.returncode == 0 else f"exit {r.returncode}")
+    log_line(f"action=start reason={reason} unit={unit} rc={r.returncode} detail={detail}")
+    if r.returncode != 0:
+        sys.stderr.write(f"browse: failed to start {unit}: {detail}\n")
+        sys.stderr.flush()
+        return False
+    return True
+
+def needs_relay(raw):
+    try:
+        msg = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return False
+    items = msg if isinstance(msg, list) else [msg]
+    return any(isinstance(item, dict) and item.get("method") == "tools/call" for item in items)
+
+ensure_relay("mcp-start")
+env = dict(os.environ, BROWSE_PATH_WRAPPER="1", OPENCODE_BROWSER_AUTOSTART="0")
+proc = subprocess.Popen([shim, *args], stdin=subprocess.PIPE, env=env)
+
+def forward_sig(signum, _frame):
+    if proc.poll() is None:
+        try:
+            proc.send_signal(signum)
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    sys.exit(128 + signum)
+
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(sig, forward_sig)
+
+try:
+    stdin = sys.stdin.buffer
+    while True:
+        line = stdin.readline()
+        if not line:
+            break
+        if needs_relay(line):
+            ensure_relay("tools/call")
+        try:
+            proc.stdin.write(line)
+            proc.stdin.flush()
+        except BrokenPipeError:
+            break
+finally:
+    try:
+        proc.stdin.close()
+    except OSError:
+        pass
+
+rc = proc.wait()
+sys.exit(128 - rc if rc < 0 else rc)
+' "$shim" "$@"
+            fi
+            ensure_relay "mcp-start" || exit $?
+            OPENCODE_BROWSER_AUTOSTART=0 BROWSE_PATH_WRAPPER=1 exec "$shim" "$@" ;;
+        *)
+            ensure_relay "$1" || exit $?
+            OPENCODE_BROWSER_AUTOSTART=0 BROWSE_PATH_WRAPPER=1 exec "$shim" "$@" ;;
+    esac
 fi
 BROWSE_PATH_WRAPPER=1 exec "$shim" "$@"

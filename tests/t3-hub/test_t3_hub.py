@@ -1695,8 +1695,10 @@ class WorkerInstructionsTest(unittest.TestCase):
                 self.assertIn(heading, body, profile)
             meta = dict(l.split(": ", 1) for l in front.strip().splitlines())
             self.assertEqual(meta["name"], "hindsight-memory")
+            description = json.loads(meta["description"])
             for tool in ("recall", "reflect", "retain", "sync_retain"):
-                self.assertIn(tool, meta["description"])
+                self.assertIn(tool, description)
+            self.assertTrue(description.endswith("#remember and #skip markers, and what never to store."), profile)
 
     def test_the_guide_keeps_what_the_hindsight_contract_needs(self):
         """The always-loaded guide is the whole contract for a seat that cannot load skills (homelab chat), so these terms must stay in it."""

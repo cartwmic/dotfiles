@@ -1,4 +1,5 @@
 #!/bin/sh
 set -eu
-export REPO_FACTS_SKILLS=${0%/*}/libexec
+root=$(python3 -IB -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve().parent)' "$0")
+export REPO_FACTS_SKILLS=$root/libexec
 exec "$REPO_FACTS_SKILLS/repo-facts" "$@"

@@ -1,0 +1,4 @@
+vim.wait(200) -- EXPECT: fixed-sleep
+vim.wait(1000, function() return vim.b.md_render end)
+-- real-clock: check timer delivery in the editor
+vim.wait(50)

@@ -11,11 +11,11 @@ agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH]
                                      # only the agents whose prompts differ between the two commits
 ```
 
-The result comes as one message to the thread that started it: a line for each agent and case, old against new, then the number of runs and the cost. It blocks nothing.
+A manual run sends one message to the thread that started it, with the old and new scores, the number of runs and the cost. A review starts no cases. When repairing a mistake, use the two commits above to check the repair by hand. Nothing blocks a merge.
 
-`change review` starts the same comparison by itself, once for each head, when the pull request changes what an agent with a list is told. The models in `allModels` get the same text, so they run too: a changed reviewer's brief is tried on all three reviewers. On Mondays each of them runs that has no result for today's text and its own model.
+Every morning the job that makes the page of repeated failures starts `agent-cases run --all-models --daily` before it builds the page. It compares main with what main had on the last morning, so three changes in one day give one comparison, and the first morning has nothing to compare with. A repair tried by hand since then that landed is compared and not asked again. An old text or model that comes back is asked again. An unfinished run fills in missing answers the next morning. The page waits for the results, at most an hour; after that the Coordinator is told, and they are on the page of the next day.
 
-On Mondays the job that makes the page of repeated failures runs `agent-cases run --all-models` first: every agent whose instructions or model changed without a run gets its answers. The result comes to the Coordinator.
+The Coordinator hears about a daily run only when a case loses at least two right answers out of three, a run fails or is incomplete, or a case has fewer than three graded answers.
 
 ## Give an agent a list, in one sitting
 
@@ -54,13 +54,15 @@ A `render` script is code of the commit it runs in, also of a pull request that 
 
 - **"2 of 3 right"**: three runs, graded one by one. **"1 of 2 right, 1 no answer"**: one run failed, ran out of time or said nothing. That is not wrong, and it does not make the agent look worse. **"no grade"**: the agent answered, and the check could not run.
 - **Kept results.** A case has a result for each full prompt, model with its effort, `right` and `at`. With three graded runs it is not run again. A run without an answer or a grade is made up for next time.
-- **"before"** without `--base` is the newest other result of the case from a commit that is part of main.
+- **"before"** without `--base` is what main had on the last morning with three graded answers, for the same question and the same place of the list, whatever model filled it. A seat that goes back to an earlier model is compared too. A question with new words has nothing to compare with.
 - **"Warning: ... misses a known fault more often than before"**: a non-control case got worse than before, with both scores named. It blocks nothing; check the change before landing.
 - **"Worse: ... is a control case"**: the agent now does something where nothing was needed. Read this one first.
-- **Failed planning.** If a list cannot be planned, the run ends `incomplete` (or `failed` when no case was tried), never `done`. During a review, planning problems that prevent any start are reported in the review notice.
+- **Failed planning.** If a list cannot be planned, the run ends `incomplete` (or `failed` when no case was tried), never `done`.
 - With three runs, one more or one fewer right answer can be chance. Read the answers.
 
-Every run is a row in `~/.local/state/agent-ops/workflows.jsonl` (`workflow` `agent-cases`, `action` `case`), with the start of its answer. The kept results are these rows. Each use of the command is a row with `action` `command`. How many runs had no answer:
+The `result` row records the agents that were compared, each case and model that moved by at least two right answers with both sets fully graded, the number that moved by one, and in `held` what main has now (the key of each case and model). The next morning compares with `held`. The dollars on the page are those of the answers; the grading has no known price. Manual comparisons carry `repair: true` and appear separately.
+
+Every attempt is a row in `~/.local/state/agent-ops/workflows.jsonl` (`workflow` `agent-cases`, `action` `case`), with the start of its answer. The kept results are these rows. Each use of the command is a row with `action` `command`. How many runs had no answer:
 
 ```sh
 jq -s '[.[] | select(.workflow=="agent-cases" and .action=="case")] | group_by(.outcome) | map({(.[0].outcome): length}) | add' ~/.local/state/agent-ops/workflows.jsonl
@@ -86,6 +88,6 @@ agent-cases compare                                                       # prin
 
 ## The way back
 
-`agent-cases off` stops the whole loop: nothing starts a case, by hand, by a review or on Monday, and no failure is handed out (the page still comes). `agent-cases on` starts it again. The logs, the lists, the results and the tests stay.
+`agent-cases off` stops the whole loop: nothing starts a case, by hand or each morning, and no failure is handed out (the page still comes). `agent-cases on` starts it again. The logs, the lists, the results and the tests stay.
 
-To remove it, revert the commit and apply. Nothing else reads the results. `~/.cache/agent-cases` holds bare clones and can be deleted at any time.
+To remove it, revert the commit and apply. `~/.cache/agent-cases` holds bare clones and can be deleted at any time.

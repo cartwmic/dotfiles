@@ -31,12 +31,16 @@ export interface OwnerCtx {
   threadSource: string;
 }
 
-export function collectNotices(): boolean {
+export function noticeSetting(): string {
   try {
-    return ["10", "20"].includes(fs.readFileSync(path.join(stateDir(), "notice-minutes"), "utf8").trim());
+    return fs.readFileSync(path.join(stateDir(), "notice-minutes"), "utf8").trim();
   } catch {
-    return false;
+    return "";
   }
+}
+
+export function collectNotices(): boolean {
+  return ["10", "20", "catch-up"].includes(noticeSetting());
 }
 
 export function collectUpdate(run: OwnerRunner, chat: string, input: string): Promise<boolean> {

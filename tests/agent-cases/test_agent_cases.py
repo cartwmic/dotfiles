@@ -64,6 +64,26 @@ class Command(unittest.TestCase):
         row = self.log()[-1]
         self.assertEqual((row["outcome"], row["started"], row["runs"]), ("started", "run-1", 6))
 
+    def test_daily_uses_the_coordinator(self):
+        # The result comes three seconds after the start, and the command ends after it.
+        t3, log = self.home / "bin/t3", self.home / "state/agent-ops/workflows.jsonl"
+        log.parent.mkdir(parents=True)
+        row = json.dumps({"workflow": "agent-cases", "run": "run-1", "stage": "result", "action": "stage", "outcome": "done"})
+        with t3.open("a") as script:
+            print(f"(sleep 3; echo '{row}' >> '{log}') >/dev/null 2>&1 &", file=script)  # real-clock: the command is another process, and the result has to come after its start
+        self.run_it("run", "--daily", "--all-models")
+        self.assertEqual([row["action"] for row in map(json.loads, log.read_text().splitlines())], ["stage", "command"])
+        self.assertIs(self.log()[-1]["daily"], True)
+        args = self.started.read_text().splitlines()
+        self.assertRegex(args[4], r"^daily-\d{4}-\d\d-\d\d$")
+        self.assertEqual(json.loads(args[-1]), {"why": "daily", "allModels": True})
+
+    def test_daily_is_only_for_main(self):
+        for args in [("compare",), ("run", "--agent", "lead"), ("run", "--dry-run"),
+                     ("run", "--repo", "o/rules", "--base", "a"*40, "--head", "b"*40)]:
+            self.assertIn("agent-cases run --all-models --daily", self.run_it(*args, "--daily", code=1))
+        self.assertFalse(self.started.exists())
+
     def test_a_dry_run_says_what_would_run_and_what_is_kept_and_starts_nothing(self):
         self.assertIn(f"To run: lead, a, claude-sonnet-5-5 high at {self.new[:9]}: 3 times", self.run_it("run", "--dry-run"))
         # Two answers are there already, one of them wrong, so one is missing.
@@ -187,7 +207,7 @@ class Rules(unittest.TestCase):
     def test_the_rules(self):
         subprocess.run(["node", "-e", r"""
 const assert = require("node:assert/strict");
-const { compareBuilding, gradeOf, keyOf, parseList, readClaude, report, shown, tally } = require(process.argv[1]);
+const { compareBuilding, gradeOf, changes, keyOf, parseList, readClaude, report, shown, tally } = require(process.argv[1]);
 const list = JSON.parse(process.argv[2]);
 const refused = (change, why) => assert.throws(() => parseList(JSON.stringify({ ...list, ...change })), why);
 const [a, b] = list.cases;
@@ -217,6 +237,9 @@ const warnRows = [
   ...Array(3).fill(row("r1", "k3b", "right")),
 ];
 const entry = (extra) => ({ agent: "reviewer", id: "lost-rule", control: false, label: "m medium", old: "k3", oldLabel: "m medium", now: "k1", ...extra });
+const scores = [...warnRows, row("r", "two", "right"), row("r", "two", "right"), row("r", "two", "wrong")];
+assert.deepEqual(changes([entry({}), entry({now:"two"}), entry({agent:"b", now:"missing"}), entry({agent:"c", now:"k3"})], scores),
+  {agents:["reviewer"], moved:[{agent:"reviewer", case:"lost-rule", model:"m medium", key:"k1", before:3, now:1}], chance:1});
 const warned = report([entry({})], warnRows, "r1", []);
 assert(warned.includes("Warning: reviewer, lost-rule, m medium misses a known fault more often than before (3 of 3 right before, 1 of 3 right now)."), warned);
 assert(warned.includes("This blocks nothing."), warned);
