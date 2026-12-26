@@ -38,6 +38,7 @@ def main():
             auth=subprocess.run(['op','read','op://developer/RustDesk/password'],capture_output=True,env=env,timeout=30)
             authenticated=auth.returncode==0
             del auth
+        # real-clock: a hung credentials probe must fall back to the token file
         except subprocess.TimeoutExpired:
             authenticated=False
         if not authenticated and token.is_file():

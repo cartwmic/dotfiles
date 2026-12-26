@@ -142,6 +142,7 @@ class Rpc:
 
     def until(self, pred, timeout=TIMEOUT):
         end = time.monotonic() + timeout
+        # safety-deadline: Fail with Pi stderr if the requested event never arrives.
         while time.monotonic() < end:
             try:
                 rec = self.q.get(timeout=min(1, max(0.01, end - time.monotonic())))
@@ -347,7 +348,7 @@ def js_names(prefix):
 def register_codes(name):
     CODES["discover-" + name] = js_names(name)
     CODES["echo-" + name] = "const r = await tools.mcp__%s__echo({text:'hi'}); text('RESULT:' + r.content[0].text);" % name
-    CODES["slowquiet-" + name] = "const r = await tools.mcp__%s__slow({seconds:%d, noreply:true}); text('RESULT:' + r.content[0].text);" % (name, 3)
+    CODES["slowquiet-" + name] = "const r = await tools.mcp__%s__slow({seconds:0, noreply:true}); text('RESULT:' + r.content[0].text);" % name
     CODES["slow-" + name] = "const r = await tools.mcp__%s__slow({seconds:%d}); text('RESULT:' + r.content[0].text);" % (name, 14)
     CODES["try-echo-" + name] = ("try { const r = await tools.mcp__%s__echo({text:'x'}); text('OK:' + r.content[0].text); }"
                                  " catch (e) { text('ERR:' + String(e && e.message || e)); }") % name
@@ -510,7 +511,7 @@ def lifecycle(root, port, idle):
             out = rpc.prompt("echo-alpha")
             took = time.monotonic() - t0
             require("RESULT:echo:hi" in out, out[:300])
-            time.sleep(0.5)  # let the fork/exec of the server's helper settle before counting processes
+            require(wait_until(lambda: len(f.procs()) == 2, 30), "server and helper did not start")
             now, started = f.procs(), f.starts() - base
             require(started == 1 and len(now) == 2,
                     "expected one session start and server+grandchild; session starts=%d, processes=%d: %r" % (started, len(now), [p[-90:] for p in now]))
@@ -522,7 +523,6 @@ def lifecycle(root, port, idle):
         @check("idle stop: server, wrappers and grandchild gone; memory back within 10%")
         def idle_stop():
             require(wait_until(lambda: f.procs() == [], idle + 30), "server still running: %r" % f.procs())
-            time.sleep(1)
             post = mcp_side_rss_kb(pi_pid)
             pre = holder["rss_pre"]
             # AC-5 is about the whole owned set. The stand-in itself keeps a little (modules loaded on first use) and is reported.
@@ -545,6 +545,7 @@ def lifecycle(root, port, idle):
         def long_call():
             t0 = time.monotonic()
             rpc.start_prompt("slow-alpha")
+            # real-clock: Verify an active call survives beyond the configured idle interval in a real Pi session.
             time.sleep(idle + 4)
             require(len(f.procs()) == 2, "server stopped during the call: %r" % f.procs())
             out = rpc.settle(60)
@@ -560,7 +561,7 @@ def lifecycle(root, port, idle):
             n = f.starts()
             rpc.start_prompt("slowquiet-alpha")
             require(wait_until(lambda: len(f.procs()) == 2 and f.starts() == n + 1, 30), "server did not start for the call")
-            time.sleep(4)  # the server has finished its work and will never reply
+            require(wait_until((f.dir / "slow.noreply").exists, 30), "server never finished the cancelled work")
             require(len(f.procs()) == 2, "stopped under a request still in flight: %r" % f.procs())
             mark = len(rpc.events)
             rpc.command("abort")  # Pi sends notifications/cancelled for the pending request
@@ -780,7 +781,6 @@ def real_calls(root, port):
             up = mcp_side_rss_kb(rpc.p.pid)
             gone = wait_until(lambda: not [n for n in owned_names() if n in tool.MCP_REAL_NAMES], REAL_IDLE + 90)
             require(gone, "real MCP processes remain after the idle period: %r" % owned_names())
-            time.sleep(1)
             after = mcp_side_rss_kb(rpc.p.pid)
             pre = holder["rss_pre"]
             # AC-5 is about the whole owned set (Pi plus everything it started); the stand-ins alone are reported too

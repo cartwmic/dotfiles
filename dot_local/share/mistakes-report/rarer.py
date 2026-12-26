@@ -10,14 +10,12 @@ import subprocess
 import time
 from collections import Counter, namedtuple
 from datetime import timedelta
-from fractions import Fraction
 from html import escape
 
 import process_week as pw
 
 REPO = "cartwmic/dotfiles"
 NEEDED = 10                   # changes in a row that only added tests, before the owner is asked
-SAME = 5                      # changes to agents in a row that made no difference, before the owner is asked
 LISTED = 1000                 # merged PRs that are asked of GitHub, newest first
 CALL_SECONDS = 60             # one call of plane-item or gh
 BOARD_SECONDS = 300           # after this no further item is read: the whole report has 15 minutes
@@ -211,65 +209,88 @@ def board(items, logs, wins, now):
 
 # ---------- the agents (pure) ----------
 
-Run = namedtuple("Run", "t agent case version key outcome")
+Run = namedtuple("Run", "t agent version outcome daily cost")
+Result = namedtuple("Result", "t run repair agents moved chance")
 OUTCOMES = ("right", "wrong", "no-answer", "no-grade")
 
 
 def pick_run(r):
-    if pw.text(r, "workflow") != "agent-cases" or pw.text(r, "action") != "case" or pw.text(r, "why") == "building":
+    if pw.text(r, "workflow") != "agent-cases" or pw.text(r, "why") == "building":
+        return None
+    if r.get("stage") == "result" and (r.get("why") == "daily" or r.get("repair") is True):
+        if not any(k in r for k in ("agents", "moved", "chance")):
+            return None
+        if not (pw.text(r, "run") and isinstance(r["agents"], list) and all(pw.NAME.fullmatch(a) for a in r["agents"])
+                and isinstance(r["moved"], list) and pw.number(r, "chance", (int,)) is not None):
+            raise ValueError("invalid case result")
+        for m in r["moved"]:
+            if not (all(pw.text(m, k) for k in ("agent", "case", "model", "key"))
+                    and all(pw.number(m, k, (int,)) in range(4) for k in ("before", "now")) and abs(m["before"] - m["now"]) >= 2):
+                raise ValueError("invalid case comparison")
+        return Result(pw.when(r.get("utc") or r["ts"]), r["run"], r.get("repair") is True, r["agents"], r["moved"], r["chance"])
+    if pw.text(r, "action") != "case" or r.get("old") is True:
         return None
     version = str(r["version"]) if type(r["version"]) is int else pw.text(r, "version")
-    row = Run(pw.when(r.get("utc") or r["ts"]), pw.text(r, "agent"), pw.text(r, "case"), version, pw.text(r, "key"), pw.one_of(pw.text(r, "outcome"), OUTCOMES))
-    if not (pw.NAME.fullmatch(row.agent) and row.case and row.version and row.key):
+    if not (pw.NAME.fullmatch(pw.text(r, "agent")) and version):
         raise ValueError("a run that does not say what was run")
-    return row
+    return Run(pw.when(r.get("utc") or r["ts"]), r["agent"], version, pw.one_of(pw.text(r, "outcome"), OUTCOMES), r.get("why") == "daily", pw.number(r, "cost_usd"))
 
 
-def by_version(runs):
-    """{version: its runs}, the version that was run first comes first."""
-    out = {}
-    for r in sorted(runs, key=lambda r: r.t):
-        out.setdefault(r.version, []).append(r)
-    return out
+def movements(results):
+    """Of the comparisons by hand: the same one can be asked for again."""
+    return list({(m["agent"], m["case"], m["model"], m["key"]): m for r in results for m in r.moved}.values())
 
 
-def differences(runs):
-    """One agent's changes, oldest first: [(when, whether a case was right more or less often, or None when no case was answered both before and after)].
-    A change is a version with another key for a case than the version before it. A version with no answer is passed over."""
-    out, keys, results = [], {}, {}
-    for mine in by_version(runs).values():
-        new_keys, answers = {r.case: r.key for r in mine}, {}
-        for r in mine:
-            if r.outcome in ("right", "wrong"):
-                answers.setdefault(r.case, []).append(r.outcome == "right")
-        new = {c: Fraction(sum(a), len(a)) for c, a in answers.items()}
-        if not new:
-            continue
-        if any(new_keys[c] != keys[c] for c in new_keys.keys() & keys.keys()):
-            both = new.keys() & results.keys()
-            out.append((mine[0].t, any(new[c] != results[c] for c in both) if both else None))
-            keys, results = {}, {}
-        keys, results = {**keys, **new_keys}, {**results, **new}
-    return out
+def totals(results, answers):
+    """answers: those of the daily runs, also of one that was stopped, because the next run uses them."""
+    n = Counter(r.outcome for r in answers)
+    return dict(agents=len({a for r in results for a in r.agents}), right=n["right"], wrong=n["wrong"],
+                cost_usd=round(sum(r.cost or 0 for r in answers), 6), unpriced=sum(r.cost is None for r in answers),
+                moved=[m for r in results for m in r.moved], chance=sum(r.chance for r in results))
+
+
+def moves_text(moved):
+    parts = []
+    for title, worse in (("Worse", True), ("Better", False)):
+        names = ["{agent}, {case} ({model}) {before} → {now}".format(**m) for m in moved if (m["before"] > m["now"]) == worse]
+        if names:
+            parts.append(title + ": " + ", ".join(names) + ".")
+    return " ".join(parts) or "No change of two or more."
+
+
+def daily_text(d):
+    cost = "$%.2f" % d["cost_usd"]
+    if d["unpriced"]:
+        cost = "at least %s (%d unpriced)" % (cost, d["unpriced"])
+    return "%d changed agent%s tested, %d right, %d wrong, %s without the grading. %s %d differed by one answer, which can be chance." % (
+        d["agents"], "" if d["agents"] == 1 else "s", d["right"], d["wrong"], cost, moves_text(d["moved"]), d["chance"])
 
 
 def agents(log, wins):
     each = {}
-    for r in log.rows:
+    runs = [r for r in log.rows if isinstance(r, Run)]
+    results = [r for r in log.rows if isinstance(r, Result)]
+    for r in sorted(runs, key=lambda r: r.t):
         each.setdefault(r.agent, []).append(r)
     table, start = [], wins["this"][0]
-    for name, runs in sorted(each.items()):
-        order, cells = list(by_version(runs)), []
-        for part, none in (([r for r in runs if r.t >= start], "not run this week"), ([r for r in runs if r.t < start], "not run before this week")):
+    for name, mine in sorted(each.items()):
+        order, cells = list(dict.fromkeys(r.version for r in mine)), []
+        for part, none in (([r for r in mine if r.t >= start], "not run this week"), ([r for r in mine if r.t < start], "not run before this week")):
             newest = max((r.version for r in part), key=order.index, default=None)
             n = Counter(r.outcome for r in part if r.version == newest)
             answered = n["right"] + n["wrong"]
             cells.append(pw.joined("%d of %d" % (n["right"], answered) if answered else "no answered run", "%d with no answer" % n["no-answer"], n["no-grade"] and "%d not graded" % n["no-grade"]) if part else none)
         table.append((name, *cells))
-    changes = [same for _, same in sorted((c for runs in each.values() for c in differences(runs)), key=lambda c: c[0])]
     bad = sum(len(p.bad) for p in log.parts)
     gaps = ["%s %s" % (p.log, p.problem) for p in log.parts if p.problem] + (["%d rows of %s could not be read" % (bad, CASES[1])] if bad else [])
-    return {"table": table, "changes": len(changes), "differed": changes.count(True), "unknown": changes.count(None), "same": len(changes) >= SAME and set(changes[-SAME:]) == {False}, "gaps": gaps}
+    daily = [r for r in results if not r.repair]
+    repairs = [r for r in results if r.repair]
+    figures = None
+    answers = [r for r in runs if r.daily]
+    if (daily or answers) and not gaps:
+        figures = {"week": totals([r for r in daily if r.t >= start], [r for r in answers if r.t >= start]), "all": totals(daily, answers)}
+    return {"table": table, "daily": figures, "gaps": gaps,
+            "repairs": None if gaps else {"runs": len(repairs), "moved": movements(repairs)}}
 
 
 # ---------- changes that only added tests ----------
@@ -324,15 +345,13 @@ def times(n):
     return "once" if n == 1 else "%d times" % n
 
 
-def first_lines(b, a):
+def first_lines(b):
     """What stands first on the page, in plain words. b: board(), or None."""
     out = []
     if b and b["stuck"]:
         f, cells = b["stuck"]
         out.append("The %s has not moved for a week: “%s” happened %s this week and %s the week before, and %s." % (
             "most frequent failure" if b["most"] else "failure at the top of the list", f.title, times(cells["this"]["value"]), times(cells["last"]["value"]), "its repair is not finished" if taken(f) else "nobody is working on it"))
-    if a["same"]:
-        out.append("The newest %d changes to agents made no difference to any case. %s" % (SAME, DECIDES))
     if b and b["returned"]:
         out.append("Failures that have a case and came back: %d (%s). %s" % (len(b["returned"]), named(b["returned"]), DECIDES))
     return out
@@ -375,15 +394,22 @@ def render(b, why, a, added, since):
     if a["table"] and a["gaps"]:
         out.append('<p class="small">Not in these figures: %s.</p>' % h("; ".join(a["gaps"])))
 
+    out.append("<h3>Do the tests tell us anything useful?</h3>")
+    if a["gaps"]:
+        out.append("<p>Not measured.</p>")
+    else:
+        if a["daily"]:
+            for label, key in (("This week", "week"), ("Since the start", "all")):
+                out.append("<p>%s: %s</p>" % (label, h(daily_text(a["daily"][key]))))
+        else:
+            out.append("<p>No daily test has run yet.</p>")
+        repairs = a["repairs"]
+        out.append("<p>Repairs tried by hand: %d. %s</p>" % (repairs["runs"], h(moves_text(repairs["moved"])) if repairs["runs"] else ""))
+
     out.append("<h3>Changes that only added tests</h3><p>One after the other, leaving out all other changes, with none reverted and none named as the cause of a fault: %s</p><p class=\"small\">%d in a row are needed before the owner is asked.%s</p>" % (
         "at least %d" % NEEDED if added["value"] == NEEDED else pw.show(added), NEEDED, " Counted back from the newest merge to the one of %s." % h(since) if since else ""))
 
     out.append("<h3>When it comes back to the owner</h3>")
-    if a["table"]:
-        out.append("<p>Changes to agents with cases since the start: %d; in %d of them a case came out differently.%s%s</p>" % (
-            a["changes"], a["differed"], " In %d no case was answered both before and after." % a["unknown"] if a["unknown"] else "", " The newest %d all came out the same. %s" % (SAME, DECIDES) if a["same"] else ""))
-    else:
-        out.append("<p>Changes to agents with cases since the start: %s.</p>" % ("not measured" if a["gaps"] else "no cases run yet"))
     if b is None:
         out.append("<p>Failures that have a case and came back: %s</p>" % h(why))
     else:
@@ -405,6 +431,6 @@ def section(key, where, logs, wins, now):
             why, faults = "Not measured: the board could not be read.", [str(e)]
     a = agents(read_cases(where, now), wins)
     added, since, fault = added_tests(logs["land"], now)
-    lines = first_lines(b, a)
+    lines = first_lines(b)
     return lines, render(b, why, a, added, since), {"failures": {"board": "read" if b else "not read" if key else "not set up", "open": len(b["ranked"]) if b else None, "came_back": len(b["returned"]) if b else None,
-                                                                 "agent_changes": a["changes"], "added_tests": added["value"], "first_lines": lines, "todo": b["todo"] if b else [], "state": b["state"] if b else None, "fell": b["fell"] if b else {}, "agents": a["table"], "faults": [*faults, *filter(None, [fault])]}}
+                                                                 "daily": a["daily"], "repairs": a["repairs"], "added_tests": added["value"], "first_lines": lines, "todo": b["todo"] if b else [], "state": b["state"] if b else None, "fell": b["fell"] if b else {}, "agents": a["table"], "faults": [*faults, *filter(None, [fault])]}}

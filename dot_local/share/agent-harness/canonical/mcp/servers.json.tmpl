@@ -23,7 +23,7 @@
       "url": "https://hindsight-api.internal.cartwmic.com/mcp/{{ if eq .profile "axon-work-computer" }}work{{ else }}cartwmic{{ end }}/"
     }{{ if and (or (eq .chezmoi.os "darwin") (eq .chezmoi.os "linux")) (not (includeTemplate "container" . | fromJson).enabled) }},
     "browse": {
-      "command": "{{ .chezmoi.homeDir }}/.local/share/mise/shims/browse",
+      "command": "{{ .chezmoi.homeDir }}/{{ if and (eq .profile "personal") (eq .chezmoi.os "linux") }}.local/bin/browse{{ else }}.local/share/mise/shims/browse{{ end }}",
       "args": [
         "mcp"
       ]

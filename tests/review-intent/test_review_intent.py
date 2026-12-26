@@ -72,6 +72,7 @@ FAKE_PBC = """#!/bin/sh
 echo "$@" >> "$FAKE_PBC_DIR/args"
 [ -f "$FAKE_PBC_DIR/out" ] && cat "$FAKE_PBC_DIR/out"
 [ -f "$FAKE_PBC_DIR/err" ] && cat "$FAKE_PBC_DIR/err" >&2
+# real-clock: keep the subprocess alive past the caller’s timeout
 [ -f "$FAKE_PBC_DIR/sleep" ] && exec sleep "$(cat "$FAKE_PBC_DIR/sleep")"
 exit "$(cat "$FAKE_PBC_DIR/code" 2>/dev/null || echo 0)"
 """
@@ -82,6 +83,7 @@ FAKE_MERGE = """#!/bin/sh
 echo "$@" >> "$FAKE_MERGE_DIR/margs"
 [ -f "$FAKE_MERGE_DIR/mout" ] && cat "$FAKE_MERGE_DIR/mout"
 [ -f "$FAKE_MERGE_DIR/merr" ] && cat "$FAKE_MERGE_DIR/merr" >&2
+# real-clock: keep the subprocess alive past the caller’s timeout
 [ -f "$FAKE_MERGE_DIR/msleep" ] && exec sleep "$(cat "$FAKE_MERGE_DIR/msleep")"
 exit "$(cat "$FAKE_MERGE_DIR/mcode" 2>/dev/null || echo 0)"
 """

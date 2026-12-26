@@ -1,0 +1,67 @@
+namespace rfacts
+
+test "a repeated scope extends the list and equals syntax takes one value" {
+    let a = options(["repo","--scope","a","b","--scope=c","--max-commit-files=9","--since-days","0"])?
+    assert a.scope.len() == 3
+    assert a.scope[2] == "c"
+    assert a.limit == 9
+    assert a.days == 0
+}
+
+test "stars respect path segments and literal metacharacters" {
+    let rule = glob("src/**/a[1]?.ts")?
+    assert rule.matches("src/a[1]z.ts")
+    assert rule.matches("src/x/y/a[1]z.ts")
+    assert !rule.matches("src/a1z.ts")
+    assert !glob("src/*.ts")?.matches("src/x/y.ts")
+}
+
+test "line counts distinguish binary, comments and unfinished lines" {
+    let js = measure("a.ts","/* block\n*/ let a = 1\n// note\nlet b = 2")
+    assert js.lines == 3
+    assert js.code == 2
+    assert measure("a.py","# note\n\npass").code == 1
+    assert measure("data","a\n\x00").lines == 0
+    assert measure("a.txt","# note").code == 1
+}
+
+test "ignore lockfiles and the first excluded directory" {
+    let (path,reason) = exclusion("src/vendor/build/main.ts") ?? ("","")
+    assert path == "src/vendor"
+    assert reason == "vendor directory"
+    assert exclusion("a/yarn.lock").is_some()
+    assert exclusion("src/vendor.ts").is_none()
+}
+
+test "cycles use complete sorted members and only count connected files" {
+    let keys: Vec<str> = [pair("b","a"),pair("a","b"),pair("a","c")]
+    let comps = components(keys.view_of())
+    assert comps.len() == 1
+    assert comps[0][0] == "a"
+    assert comps[0][1] == "b"
+    assert cycles(comps,true,Set.new<str>()).is_empty()
+}
+
+test "group examples and order are deterministic" {
+    let keys: Vec<str> = [pair("a/z","b/q"),pair("a/b","b/q"),pair("b/x","a/y"),pair("a/z","a/y")]
+    let rows = groups(keys.view_of(),Map.new<str,str>(),false)
+    assert rows.len() == 2
+    assert rows[0].count == 2
+    assert rows[0].examples[0][0] == "a/b"
+    assert dir_key("a/b/") == "a/b"
+    assert dir_key("a/b/c/d") == "a/b"
+}
+
+test "test names cannot be prefixes of longer file names" {
+    let word = rx("[\\w-]")?
+    assert !mentions("src/app-helper", "src/app",word)
+    assert mentions("src/app2 and src/app.ts", "src/app",word)
+    assert proximity("src/one/tests/test.py","src/one/app.py") == 2
+}
+
+test "header preserves the first comment block and summary cuts at a scalar" {
+    assert header("\n# first\n# second\ncode") == "# first\n# second"
+    assert prefix("abéé",3) == "abé"
+    assert stem(".gitignore") == ".gitignore"
+    assert ext("a/b.c.ts") == ".ts"
+}

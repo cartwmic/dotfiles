@@ -265,6 +265,29 @@ class DesignMatrixPythonParity(unittest.TestCase):
             finally:
                 os.chdir(old_cwd)
 
+    def test_record_identifies_inputs_and_failed_operation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src, missing = root / "matrix.md", root / "missing.md"
+            src.write_text(ORIG_TESTS.build([("FR1", "DP1")], ["DP1"]), encoding="utf-8")
+            for extra, code in (
+                (["--as-found", missing], 1),
+                (["--out", root], 2),
+                ([], 0),
+            ):
+                result = subprocess.run(
+                    [_BINARY, src, *extra], env={**os.environ, "XDG_STATE_HOME": td},
+                    capture_output=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+            log = root / "designing-the-smallest-version/log.jsonl"
+            rows = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(len({row["action_id"] for row in rows}), 3)
+            self.assertEqual([row["inputs"] for row in rows], [[str(src)]] * 3)
+            self.assertEqual([(r["operation"], r.get("path")) for r in rows], [
+                ("read", str(missing)), ("write", td), ("write_stdout", None),
+            ])
+
     def test_failed_stdout_write_exits_non_zero_and_logs_failed(self):
         assert _BINARY is not None
         devfull = Path("/dev/full")
@@ -291,7 +314,7 @@ class DesignMatrixPythonParity(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
 class DesignMatrixProfileIsolation(unittest.TestCase):
-    def test_personal_desktop_uses_blood_while_work_and_container_keep_python(self):
+    def test_work_mac_gets_repo_facts_but_keeps_the_python_design_matrix(self):
         skill_tmpl = (SKILL_DIR / "SKILL.md.tmpl").read_text(encoding="utf-8")
         ref_tmpl = (SKILL_DIR / "references/axiomatic-design.md.tmpl").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory(prefix="dmat-skill-") as tmp:
@@ -299,7 +322,7 @@ class DesignMatrixProfileIsolation(unittest.TestCase):
             cfg.write_text("{}\n", encoding="utf-8")
             for label, override, want_skill, forbid_skill, want_ref in (
                 ("personal-desktop", {"profile": "personal", "chezmoi": {"os": "linux"}}, "Run `design-matrix TABLE.md", "design_matrix.py", "shown by `design-matrix --help`"),
-                ("personal-container", {"profile": "personal", "chezmoi": {"os": "linux"}, "container": {"enabled": True}}, "Run `python3 <skill-dir>/scripts/design_matrix.py TABLE.md", "`design-matrix ", "at the head of `scripts/design_matrix.py`"),
+                ("personal-container", {"profile": "personal", "chezmoi": {"os": "linux"}, "container": {"enabled": True}}, "Run `design-matrix TABLE.md", "design_matrix.py", "shown by `design-matrix --help`"),
                 ("work", {**WORK_DATA, "profile": "axon-work-computer", "chezmoi": {"os": "darwin"}}, "Run `python3 <skill-dir>/scripts/design_matrix.py TABLE.md", "`design-matrix ", "at the head of `scripts/design_matrix.py`"),
             ):
                 for name, tmpl, want, forbid in (
@@ -311,6 +334,8 @@ class DesignMatrixProfileIsolation(unittest.TestCase):
                         input=tmpl, capture_output=True, text=True, check=True, timeout=60,
                     ).stdout
                     self.assertIn(want, out, (label, name))
+                    if name == "SKILL.md":
+                        self.assertIn("`repo-facts REPO --rev REV", out, label)
                     if forbid:
                         self.assertNotIn(forbid, out, (label, name))
 
@@ -318,13 +343,15 @@ class DesignMatrixProfileIsolation(unittest.TestCase):
         shim_rel = ".local/bin/design-matrix"
         for label, profile, data, expect_shim in (
             ("personal-desktop", "personal", {"chezmoi": {"os": "linux"}}, True),
-            ("personal-container", "personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}}, False),
+            ("personal-container", "personal", {"chezmoi": {"os": "linux"}, "container": {"enabled": True}}, True),
             ("work", "axon-work-computer", {**WORK_DATA, "chezmoi": {"os": "darwin"}}, False),
         ):
             cm = source_tree.ScratchChezmoi(profile)
             managed = set(cm.run("managed", "--override-data", json.dumps(data), "--path-style=relative", text=True, check=True).stdout.splitlines())
             # Python copy stays in place on every profile so no machine loses design-matrix if Clang 16+ is missing.
             self.assertIn(py_rel, managed, label)
+            self.assertIn(py_rel.replace("design_matrix.py", "repo_facts.py"), managed, label)
+            self.assertIn(".local/bin/repo-facts", managed, label)
             if expect_shim:
                 self.assertIn(shim_rel, managed, label)
             else:

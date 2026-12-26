@@ -224,14 +224,14 @@ T3 posts `pull_request_respond`, `pull_request_review` and `comment_on_issue` it
 
 **Not covered:** text T3 posts for the owner from its own screens.
 
-Its lines in the log below have the tool in `class`, and `harness` and `duration_s` as well. Two more reasons for an allowed call: `other-tracker` and `switched-off`. One more for a refused call: `no-link`. Here `failed` means that the call was refused because the check broke, and `off` that `T3_TEXT_HEADER_OFF="reason"` in the harness's environment let it through. Turn the rule off, as below, when it refuses one comment to a tracker other than GitHub.
+Its lines in the log below have the tool in `class`, and `harness` and `duration_s` as well. Two more reasons for an allowed call: `other-tracker` and `switched-off`. One more for a refused call: `no-link`. Here `failed` means that the call was refused because the check broke, and `off` that `T3_TEXT_HEADER_OFF="reason"` in the harness's environment let it through. A `no-link` refusal of a comment to a tracker other than GitHub costs one retry with the issue's link. Turn the rule off, as below, only when that retry is refused too.
 
 **Log.** Every covered call is one line in `policy.jsonl` with `rule` `agent-header`: `outcome` (`allowed`, `refused`, or `failed` when the check broke and gh ran), `reason` and `marker`, next to the fields above. Reasons: `header` and `no-marker` for an allowed call; `no-header`, `unreadable-text` and `unreadable-call` for a refused one; the exception's type for a failure. Never the text. The log cannot show that an agent's call was missed, so look into a reported miss and add its marker.
 
 - Refusals of the last seven days, by caller and reason: `jq -r 'select(.rule=="agent-header" and .outcome=="refused" and (.utc|fromdate) > (now-604800)) | "\(.who) \(.class) \(.reason)"' ~/.local/state/gh-wrapper/policy.jsonl | sort | uniq -c`
 - Failures of the check (should be none): `jq -r 'select(.rule=="agent-header" and .outcome=="failed") | "\(.utc) \(.reason)"' ~/.local/state/gh-wrapper/policy.jsonl`
 
-**Turn it off** when it refuses any post by the merge tools, or when three refusals in a week leave an agent with no way to post. `echo off > ~/.config/gh-wrapper/policy` turns it off at once, together with the work rules above.
+**Turn it off** when it refuses any post by the merge tools, or when a refusal leaves an agent with no way to make a legitimate post: both stop real work at once. No count of refusals is a reason on its own. A wrong refusal costs a retry and is fixed in the rule that refused. `echo off > ~/.config/gh-wrapper/policy` turns it off at once, together with the work rules above and the check of later GitHub comments for private details, on every repository, until it is switched on again.
 
 Tests: `python3 tests/leak-guard/test_gh_comment.py` (whole calls) and `python3 tests/leak-guard/test_gh_comment_units.py` (one function at a time).
 

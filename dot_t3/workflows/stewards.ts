@@ -366,7 +366,7 @@ interface StewardSpec {
   deliver?: "coordinator";
   // A run that finds an earlier one of this job still going starts nothing (`skipped-concurrent`): T3 has no such setting.
   oneAtATime?: true;
-  // The lead's model or the `neon` reviewer's, on high: the one with more recent burn-rate headroom from the hourly allowance log (falling back to raw week left per hour), respecting the live 15% five-hour floor (roomiest).
+  // The lead's model or the `neon` reviewer's, on high: the one with more recent burn-rate headroom from the allowance log (falling back to raw week left per hour), respecting the live 15% five-hour floor (roomiest).
   sharesAllowance?: true;
   // Every run has a new thread: a continued one copies its tools and its question from its earlier runs, and reads all of them again each hour.
   newThread?: true;
@@ -620,7 +620,7 @@ function liveState(answer: LimitsAnswer, driver: string, now: number): SeatRoom 
   if (best !== undefined) return { kind: "scored", room: best, text: `${best.toFixed(2)}% of the week left for each hour until the reset` };
   return sawWeekly ? { kind: "blocked", text: "used up or 5h low" } : { kind: "unknown", text: "no fresh reading" };
 }
-// Recent burn-rate headroom from the latest hourly allowance scan (mayUsePerHour - perHour, or cold-start mayUsePerHour).
+// Recent burn-rate headroom from the latest allowance scan (mayUsePerHour - perHour, or cold-start mayUsePerHour).
 // Distinguishes scored, unknown (missing/stale/reset), and blocked (0% weekly or <15% 5h, logged or live).
 function loggedState(
   snapshot: AllowancesSnapshot | undefined,
@@ -769,7 +769,7 @@ const STEWARDS: StewardSpec[] = [
     // One hour of the owner's messages takes minutes. A longer run is not cut off: the next ones are skipped, and the first after it reads on from where it stopped.
     timeout: "120 minutes",
     project: SCRATCH_PROJECT,
-    // standing.py inputs is the model-free check: it prints `wake: false` when the owner wrote nothing, nothing is tracked or due a re-send and nothing sent is unacknowledged. When it wakes it has already written the owner's messages and their answers.
+    // standing.py inputs is the model-free check: it prints `wake: false` when the owner wrote nothing in T3 or on a page, nothing is due a re-send, nothing sent is unacknowledged and the tracked findings were judged today. When it wakes it has already written the owner's messages and their answers.
     precheck: { kind: "skill-script", skill: "auditing-obligations", script: "standing.py", args: ["inputs"], timeoutMs: 600_000 },
     deliver: "coordinator",
     deliverHeader: "steward-obligations: unvouched leads, check live state before acting.",
@@ -829,12 +829,12 @@ interface PrecheckResult {
 }
 
 
-// The cases of every agent whose instructions or model changed without a run (docs/agent-cases.md). It starts them before the page is made, which takes minutes, so most answers are on it.
-// -> a sentence when they could not start; the page is made all the same.
+// The cases of every agent whose instructions or model changed without a run (docs/agent-cases.md). It waits for the answers, at most an hour, so they are on the page that is made next.
+// -> a sentence when they could not start or did not end; the page is made all the same.
 async function startAgentCases(): Promise<string> {
   const bin = process.env.STEWARD_AGENT_CASES_BIN || path.join(os.homedir(), ".local/bin/agent-cases");
-  const r = await runCommandResult(bin, ["run", "--all-models"], { timeout: 5 * 60_000, cwd: path.join(os.homedir(), ".local/share/chezmoi"), env: { ...process.env, PATH: checkPath() } });
-  return r.code === 0 ? "" : `Some agents' cases were not tried: ${lastLineOf(r.stderr) || `agent-cases exited ${r.code}`}`;
+  const r = await runCommandResult(bin, ["run", "--all-models", "--daily"], { timeout: 70 * 60_000, cwd: path.join(os.homedir(), ".local/share/chezmoi"), env: { ...process.env, PATH: checkPath() } });
+  return r.code === 0 ? "" : `Some agents' cases have no result: ${lastLineOf(r.stderr) || `agent-cases exited ${r.code}`}`;
 }
 
 // What the Coordinator was last told of the daily page: the step of every repair, and what was wrong with the page. A row with `tells` counts only once its message was sent.
@@ -878,7 +878,7 @@ async function runPrecheck(spec: StewardSpec, computers: string, readings: Readi
     const bin = process.env.STEWARD_MISTAKES_REPORT_BIN || path.join(os.homedir(), ".local/bin/mistakes-report");
     if (!fs.existsSync(bin)) return fail(`mistakes-report is not installed (${bin})`);
     const off = casesAreOff(); // `agent-cases off`: no case runs and no failure is handed out; the page still comes
-    const untried = off || tryOut || new Date().getDay() !== 1 ? "" : await startAgentCases(); // once a week; a review starts them too
+    const untried = off || tryOut ? "" : await startAgentCases();
     const own = path.join(tryOutDir(), "mistakes-report");
     if (tryOut && fs.existsSync(skillStateDir("mistakes-report"))) fs.cpSync(skillStateDir("mistakes-report"), own, { recursive: true }); // it compares with the saved weeks
     const r = await runCommandResult(bin, ["--computers", computers, "--others", JSON.stringify(readings.map(({ name, notRead, counts }) => ({ name, notRead, counts }))), ...(tryOut ? ["--no-publish", "--state-dir", own] : [])], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });

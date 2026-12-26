@@ -31,6 +31,23 @@ export interface OwnerCtx {
   threadSource: string;
 }
 
+export function noticeSetting(): string {
+  try {
+    return fs.readFileSync(path.join(stateDir(), "notice-minutes"), "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function collectNotices(): boolean {
+  return ["10", "20", "catch-up"].includes(noticeSetting());
+}
+
+export function collectUpdate(run: OwnerRunner, chat: string, input: string): Promise<boolean> {
+  const script = path.join(os.homedir(), ".local/share/agent-harness/workflow_clients/notice_delivery.py");
+  return run("python3", ["-IB", script, chat, "routine"], { input, timeout: 35_000 }).then(result => result.code === 0);
+}
+
 function stateDir(): string {
   return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops");
 }

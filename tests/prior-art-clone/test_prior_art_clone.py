@@ -20,13 +20,19 @@ import time
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from fake_clock import FakeClock, Hold
+
 SCRIPT = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_prior-art-clone"
 
 STUB_DU = """#!/bin/sh
 # Records how it was started, can be slow, then does the real du.
 awk '{print $19}' /proc/self/stat > "$STUB_DIR/du_nice"
 command -v ionice >/dev/null 2>&1 && ionice -p $$ > "$STUB_DIR/du_ionice"
-sleep "${STUB_DU_SLEEP:-0}"
+if [ -n "${STUB_DU_SLEEP:-}" ]; then
+  # real-clock: the shared clock intercepts this simulated read in the backoff tests
+  sleep "$STUB_DU_SLEEP"
+fi
 # STUB_DU_HANG_ON=N: the Nth read never ends.
 n=$(cat "$STUB_DIR/du_calls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STUB_DIR/du_calls"
 if [ "$n" = "${STUB_DU_HANG_ON:-0}" ]; then exec tail -f /dev/null; fi
@@ -68,6 +74,7 @@ state() { awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || echo gone; }
 pid=$(cat "$STUB_DIR/bgpid" 2>/dev/null)
 if [ -n "$pid" ]; then
   end=$(($(date +%s) + ${STUB_DU_WAIT:-30}))
+  # real-clock: observe process exit through the kernel with a guard on the shared test clock
   while sees=$(state); [ "$sees" != gone ] && [ "$sees" != Z ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.05; done
   echo "$sees" >> "$STUB_DIR/du_sees"
 fi
@@ -83,7 +90,8 @@ echo $$ > "$STUB_DIR/pid"
 if [ "$STUB_MODE" = fail ]; then echo "fatal: repository not found" >&2; exit 128; fi
 mkdir -p "$dest"
 dd if=/dev/zero of="$dest/blob" bs=1048576 count="${STUB_MIB:-1}" 2>/dev/null
-if [ "$STUB_MODE" = hang ]; then exec sleep 600; fi
+# real-clock: the clone must stay alive until the size cap kills it
+if [ "$STUB_MODE" = hang ]; then exec /bin/sleep 600; fi
 """
 
 
@@ -127,6 +135,9 @@ class Harness(unittest.TestCase):
         for name in ("PRIOR_ART_CAP_MIB", "STUB_MODE", "STUB_MIB"):
             self.env.pop(name, None)
 
+        self.clock = FakeClock(self.root, self.env, python=True)
+        self.addCleanup(self.clock.close)
+
     def start(self, args, **env):
         return subprocess.Popen([sys.executable, str(self.script), *args], env=dict(self.env, **env), text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -152,31 +163,74 @@ class Harness(unittest.TestCase):
         folder = self.folder_from(first)
         return folder, int(proc.stdout.readline())
 
+    def run_for_virtual_seconds(self, seconds, **env):
+        """Run a held command until the monitor advances the shared clock by the requested duration."""
+        hold = Hold(self.root / "command")
+        self.addCleanup(hold.close)
+        patch = f"""
+import time
+wait_for = mod.wait_for
+advance = time.sleep
+deadline = None
+def wait(proc, interval):
+    global deadline, command
+    if proc.args[0] == os.environ["PRIOR_ART_GIT"]:
+        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+    elif deadline is None:
+        command = proc
+        deadline = time.monotonic() + {seconds}
+        time.sleep = step
+    return wait_for(proc, interval)
+def step(delay):
+    advance(delay)
+    if time.monotonic() >= deadline:
+        time.sleep = advance
+        with open({str(hold.path)!r}, 'w') as gate:
+            print('go', file=gate)
+        os.waitid(os.P_PID, command.pid, os.WEXITED | os.WNOWAIT)
+mod.wait_for = wait
+"""
+        done = self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", hold.cmd], **env)
+        self.assertEqual(done.returncode, 0, done.stderr)
 
     def signal_inside_the_wait(self):
-        """Popen.wait(timeout) takes an internal lock, and a stop signal that raises inside it leaves the lock held, so the later wait for the group hung for
-        good (about 1 run in 100 under load). The patch makes that certain: the lock sleeps while held, and a timer sends SIGTERM into the sleep. Returns the
-        finished process (the run is cut off after 20 seconds if it hangs)."""
-        patch = ("import subprocess, threading, time\n"
-                 "class Lock:\n"
-                 "    def __init__(self): self.inner = threading.Lock()\n"
-                 "    def acquire(self, *a, **k):\n"
-                 "        got = self.inner.acquire(*a, **k)\n"
-                 "        if got: time.sleep(5)  # held; the signal lands here and raises out of acquire, as it can in Popen._wait\n"
-                 "        return got\n"
-                 "    def release(self): self.inner.release()\n"
-                 "    def __enter__(self): self.acquire(); return self\n"
-                 "    def __exit__(self, *exc): self.release()\n"
-                 "real = subprocess.Popen._execute_child\n"
-                 "def start(self, args, *a, **k):\n"
-                 "    real(self, args, *a, **k)\n"
-                 "    if args[0] == 'sh':\n"
-                 "        open(os.environ['STUB_DIR'] + '/cmdpid', 'w').write(str(self.pid))\n"
-                 "        self._waitpid_lock = Lock()\n"
-                 "        threading.Timer(1, os.kill, (os.getpid(), signal.SIGTERM)).start()\n"
-                 "subprocess.Popen._execute_child = start\n"
-                 "# Python 3.15 waits on a pidfd or kqueue and never takes the lock while CMD lives; turn that off so the lock path is the one under test\n"
-                 "subprocess._CAN_USE_PIDFD_OPEN = subprocess._CAN_USE_KQUEUE = False\n")
+        """Signal the first command poll. Exit 99 only on a blocking reacquisition of its leaked lock."""
+        patch = (
+            "import os, signal, subprocess, threading\n"
+            "fired = [False]\n"
+            "cmd_pid = [None]\n"
+            "class Lock:\n"
+            "    def __init__(self): self.inner = threading.Lock()\n"
+            "    def acquire(self, *a, **k):\n"
+            "        if not self.inner.acquire(blocking=False):\n"
+            "            if k.get('blocking', a[0] if a else True): os._exit(99)\n"
+            "            return False\n"
+            "        if not fired[0]:\n"
+            "            fired[0] = True\n"
+            "            os.kill(os.getpid(), signal.SIGTERM)  # raises out of acquire() while lock is held\n"
+            "        return True\n"
+            "    def release(self): self.inner.release()\n"
+            "    def __enter__(self): self.acquire(); return self\n"
+            "    def __exit__(self, *exc): self.release()\n"
+            "real_exec = subprocess.Popen._execute_child\n"
+            "def start(self, args, *a, **k):\n"
+            "    real_exec(self, args, *a, **k)\n"
+            "    if args[0] == 'sh':\n"
+            "        cmd_pid[0] = self.pid\n"
+            "        open(os.environ['STUB_DIR'] + '/cmdpid', 'w').write(str(self.pid))\n"
+            "        self._waitpid_lock = Lock()\n"
+            "subprocess.Popen._execute_child = start\n"
+            "real_waitpid = os.waitpid\n"
+            "def hook_waitpid(pid, opts):\n"
+            "    res = real_waitpid(pid, opts)\n"
+            "    if cmd_pid[0] and pid == cmd_pid[0] and (opts & os.WNOHANG) and not fired[0]:\n"
+            "        fired[0] = True\n"
+            "        os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    return res\n"
+            "os.waitpid = hook_waitpid\n"
+            "# Python 3.15 waits on a pidfd or kqueue and never takes the lock while CMD lives; turn that off so the lock path is the one under test\n"
+            "subprocess._CAN_USE_PIDFD_OPEN = subprocess._CAN_USE_KQUEUE = False\n"
+        )
         try:
             return self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", "exec tail -f /dev/null >/dev/null 2>&1"], timeout=20, STUB_MIB="0")
         finally:
@@ -528,17 +582,15 @@ class PriorArtClone(Harness):
 
     def test_the_wait_between_size_reads_grows_with_how_long_a_read_took(self):
         # CMD runs 2 s and each read takes 0.3 s (a stub du): waits of max(0.05, 4 x 0.3) = 1.2 s, so two reads while it runs and one after.
-        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "2"], PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
-        self.assertEqual(code, 0)
+        self.run_for_virtual_seconds(2, PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
         (rec,) = self.records()
         self.assertLessEqual(rec["walks"], 4)
         self.assertGreaterEqual(rec["walk_seconds"], 0.3 * rec["walks"] * 0.9)
 
     def test_the_log_says_how_many_size_reads_there_were_and_how_long_they_took(self):
-        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "0.5"])
+        self.run_for_virtual_seconds(0.5)
         (rec,) = self.records()
-        self.assertEqual(code, 0)
-        self.assertGreaterEqual(rec["walks"], 2)
+        self.assertGreaterEqual(rec["walks"], 3)
         self.assertGreater(rec["walk_seconds"], 0)
 
     # --- no du, and a command killed by a signal
@@ -618,7 +670,8 @@ class PriorArtClone(Harness):
 
     def test_a_size_read_that_never_returns_cannot_hold_up_the_end(self):
         # Reads happen after the clone and after CMD. The third would hang; the end of the run must not make one.
-        proc = self.start(["file:///x/one", "--", "true"], PRIOR_ART_DU=str(self.du), PRIOR_ART_POLL_SECONDS="60", STUB_DU_HANG_ON="3")
+        with self.clock.real_time(self.env, "The third read must mean cleanup, never a poll during process startup"):
+            proc = self.start(["file:///x/one", "--", "true"], PRIOR_ART_DU=str(self.du), PRIOR_ART_POLL_SECONDS="60", STUB_DU_HANG_ON="3")
         self.addCleanup(proc.kill)
         _out, err = proc.communicate(timeout=30)
         self.assertEqual(proc.returncode, 0, err)
@@ -870,8 +923,7 @@ class RedControls(Harness):
     def test_with_the_wait_that_holds_a_lock_a_signal_inside_it_hangs_the_run(self):
         self.mutant("        done, status = os.waitpid(proc.pid, os.WNOHANG)\n        if done:\n            proc.returncode = os.waitstatus_to_exitcode(status)\n            return proc.returncode\n",
                     "        try:\n            return proc.wait(timeout=seconds)\n        except subprocess.TimeoutExpired:\n            return None\n")
-        with self.assertRaises(subprocess.TimeoutExpired):
-            self.signal_inside_the_wait()
+        self.assertEqual(self.signal_inside_the_wait().returncode, 99)
 
     def test_without_the_closing_flag_a_second_signal_skips_the_delete(self):
         self.mutant("        if not closing:\n            closing.append(True)  # the one signal that raises; a second one, wherever it lands (even as the group is being stopped), does nothing\n            raise Interrupted(128 + signum)",
@@ -895,7 +947,8 @@ class RedControls(Harness):
 
     def test_with_a_read_at_the_cleanup_the_end_of_the_run_makes_a_third_size_read(self):
         self.mutant("record.update(bytes=watch.last_bytes,", "record.update(bytes=watch.bytes(),")
-        self.run_to_end(["file:///x/one", "--", "true"], PRIOR_ART_DU=str(self.du), PRIOR_ART_POLL_SECONDS="60")
+        with self.clock.real_time(self.env, "Count only the two exits and the planted cleanup read"):
+            self.run_to_end(["file:///x/one", "--", "true"], PRIOR_ART_DU=str(self.du), PRIOR_ART_POLL_SECONDS="60")
         self.assertEqual(self.records()[0]["walks"], 3)  # after the clone, after CMD, and the one at the cleanup that could hang
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
@@ -933,9 +986,8 @@ class RedControls(Harness):
 
     def test_without_the_backoff_the_size_is_read_far_more_often(self):
         self.mutant("self.interval = max(self.floor, 4 * took)", "self.interval = self.floor")
-        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "4"], PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
-        self.assertEqual(code, 0)
-        self.assertGreaterEqual(self.records()[0]["walks"], 5)
+        self.run_for_virtual_seconds(4, PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
+        self.assertGreaterEqual(self.records()[0]["walks"], 6)
 
     def test_without_the_signal_mask_a_signal_while_the_folder_is_made_leaks_it(self):
         self.mutant("signal.pthread_sigmask(signal.SIG_BLOCK, held)", "pass")

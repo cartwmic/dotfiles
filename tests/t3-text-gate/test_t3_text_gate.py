@@ -330,6 +330,26 @@ class Gate(unittest.TestCase):
 
 
 class Refusals(Gate):
+    def test_local_chat_delivery_asks_for_purpose_and_passes_an_immediate_send(self):
+        clients = self.hooks.parent / "workflow_clients"
+        clients.mkdir()
+        shutil.copy(ROOT / "dot_local/share/agent-harness/workflow_clients/notice_delivery.py", clients)
+        state = self.home / ".local/state/agent-ops"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "notice-minutes").write_text("20")
+        for harness in self.HARNESSES:
+            args = {"threadId":"coord", "message":"private"}
+            for fields, allowed in [({},True), ({"clientRequestId":"routine-123"},False), ({"clientRequestId":"correction-123"},True), ({"message":"URGENT: help"},True), ({"clientRequestId":"now-123"},True),
+                                    ({"message":"[coordinator-clear:run] Fresh start", "freshContext":True,
+                                      "clientRequestId":"coordinator-clear-run"},True), ({"threadId":"peer"},True)]:
+                for refusal in self.call(harness, "t3_thread_send", {**args, **fields}, AGENT_COORDINATOR_THREAD_ID="coord"):
+                    if allowed:
+                        self.assertIsNone(refusal)
+                    else:
+                        self.assertIn("notice_delivery.py coordinator routine", refusal)
+        self.assertNotIn("private", (state/"workflows.jsonl").read_text())
+
+
     def test_a_key_in_each_text_field_is_refused_in_every_harness_and_named_by_field_and_line_only(self):
         for harness in self.HARNESSES:
             for tool, (args, fields) in TOOL_FIELDS.items():
@@ -375,6 +395,20 @@ class Refusals(Gate):
         for harness in self.HARNESSES:
             self.assertIn("could not be read", self.run_hook(harness, None, None, raw=broken))
             self.assert_text_kept_out(KEY)
+
+
+class Starts(Gate):
+    def test_only_first_line_seats_are_redirected(self):
+        for harness in self.HARNESSES:
+            for tool, args, flag in [
+                ("t3_thread_launch", {"message": "Seat: Lead — model\nBoard item: JOB-3"}, "--start"),
+                ("delegate_task", {"task": "Seat: Fresh player — model\nJOB-3"}, "--player"),
+                ("create_threads", {"threads": [{"prompt": "Seat: Test player\nJOB-3"}]}, "--player"),
+            ]:
+                # The previous installation has no start-capable picker yet.
+                self.assertEqual(set(self.call(harness, tool, args)), {None})
+            for text in ["Seat: Reviewer", "Help me now\nSeat: Lead", "Seat: Leader"]:
+                self.assertEqual(set(self.call(harness, "delegate_task", {"task": text})), {None})
 
 
 class Untouched(Gate):
@@ -545,6 +579,7 @@ class Broken(Gate):
         os.mkfifo(self.home / "alive")
         alive = os.open(self.home / "alive", os.O_RDONLY | os.O_NONBLOCK)
         self.addCleanup(os.close, alive)
+        # real-clock: only killing the live command closes the pipe before the check expires
         (self.home / "bin/gh").write_text('#!/bin/sh\nexec 9>"$HOME/alive"\necho up >&9\nexec sleep 300\n')
         self.assertIn("did not finish", self.call("claude", "pull_request_respond", {"body": CLEAN})[0])
         self.assertEqual(os.read(alive, 100), b"up\n")
@@ -926,6 +961,13 @@ class Functions(unittest.TestCase):
     UNKNOWN = "unknown.invalid/unknown"
     NOT_TEXT, NOT_COMMENTS, NOT_JSON = "a text field does not hold text", "comments is not a list of comments", "the hook payload is not a complete JSON tool call"
 
+    def test_only_automatic_leads_and_explicit_players_use_the_picker(self):
+        start = self.gate.start_reason
+        self.assertIn("lead-next --start JOB-3 BRIEF_FILE", start("t3_thread_launch", {"message":"Seat: Lead\nJOB-3"}))
+        self.assertIsNone(start("delegate_task", {"task":"Seat: Lead\nJOB-3"}))
+        self.assertIn("lead-next --player JOB-3 BRIEF_FILE", start("delegate_task", {"task":"Seat: Fresh Player\nJOB-3"}))
+        self.assertIn("lead-next --player JOB-3 BRIEF_FILE", start("create_threads", {"threads":[{"prompt":"Seat: Test Player\nJOB-3"}]}))
+
     @classmethod
     def setUpClass(cls):
         """Load the files as the hook does: under the names they import each other by. The import path and the loaded modules are put back afterwards."""
@@ -1115,6 +1157,7 @@ class Functions(unittest.TestCase):
         # git is missing, fails, or does not finish (this one takes the 5 s of the time limit). The last two do print an address, which must not count.
         os.environ["PATH"] = str(self.home / "bin")
         (self.home / "bin").mkdir()
+        # real-clock: git must outlast the five-second subprocess timeout yet exit if the timeout is removed
         for git in (None, "exit 1", "exec /bin/sleep 8"):
             with self.subTest(git=git):
                 if git:
@@ -1259,14 +1302,14 @@ class Installers(unittest.TestCase):
             self.assertEqual(timeout, 60)
             self.assertEqual([t for t in TOOL_FIELDS if not re.search(matcher, name % t)], [], harness)
             self.assertEqual([t for t in ("pull_request_merge", "pull_request_read", "t3_create_issue", "create_issues") if re.search(matcher, name % t)], [], harness)
-            self.assertEqual(sorted(re.search(r"\(((?:[a-z_]+\|)+[a-z_]+)\)", matcher).group(1).split("|")), sorted([*TOOL_FIELDS, *(["tool_call"] if harness == "antigravity" else [])]), harness)
+            self.assertEqual(sorted(re.search(r"\(((?:[a-z0-9_]+\|)+[a-z0-9_]+)\)", matcher).group(1).split("|")), sorted([*TOOL_FIELDS, "t3_thread_launch", "create_threads", "delegate_task", "t3_thread_send", *(["tool_call"] if harness == "antigravity" else [])]), harness)
         # Cursor names a deferred call by this one tool, for every server
         self.assertEqual([n for n in ("CallDynamicTool", "CallDynamicTools", "MyCallDynamicTool", "Shell") if re.search(installed("cursor")[0][0], n)], ["CallDynamicTool"])
         # Antigravity names T3's wrapper tool, and one tool for every server from its settings file
         self.assertEqual([n for n in ("mcp_t3-code_tool_call", "mcp_t3-code_tool_search", "call_mcp_tool", "run_command") if re.search(installed("antigravity")[0][0], n)],
                          ["mcp_t3-code_tool_call", "call_mcp_tool"])
         pi = (ROOT / "dot_pi/private_agent/extensions/t3-text-gate/index.ts").read_text()
-        self.assertEqual(sorted(re.search(r"__\(([a-z_|]+)\)\$/", pi).group(1).split("|")), sorted(TOOL_FIELDS))
+        self.assertEqual(sorted(re.search(r"__\(([a-z0-9_|]+)\)\$/", pi).group(1).split("|")), sorted([*TOOL_FIELDS,"t3_thread_launch","create_threads","delegate_task", "t3_thread_send"]))
         gate = (HOOKS / "t3_text_gate.py").read_text()
         self.assertEqual(sorted(re.findall(r'^    "([a-z_]+)": \(', gate, re.M)), sorted(TOOL_FIELDS))
 

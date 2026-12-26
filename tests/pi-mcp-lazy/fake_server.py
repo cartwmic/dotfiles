@@ -50,31 +50,46 @@ if a.ignore_term:
     def _term(signum, frame):  # note it, one character per signal (a test waits for this and counts them), then ignore it
         open(os.path.join(a.dir, "term.seen"), "a").write("1")
     signal.signal(signal.SIGTERM, _term)
+DETACHED = """
+import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+path = sys.argv[2]
+with open(path + ".tmp", "w") as f:
+    f.write(str(os.getpid()))
+os.replace(path + ".tmp", path)
+# real-clock: The detached process must survive TERM but eventually exit if its owner dies.
+time.sleep(300)
+"""
+
+
 if a.escaped_helper:
     import signal
     def _exit_on_term(signum, frame):
         open(os.path.join(a.dir, "term.seen"), "w").write("1")
         os._exit(0)
     signal.signal(signal.SIGTERM, _exit_on_term)
-    h = subprocess.Popen([sys.executable, "-c", "import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(300)", a.marker + "-helper"],
-                         start_new_session=True)
-    open(os.path.join(a.dir, "helper.pid"), "w").write(str(h.pid))
+    subprocess.Popen([sys.executable, "-c", DETACHED, a.marker + "-helper", os.path.join(a.dir, "helper.pid")],
+                     start_new_session=True)
 if a.late_fork:
     code = ("import os,subprocess,sys,time\n"
             "d=sys.argv[1]; m=sys.argv[2]\n"
             "while not os.path.exists(os.path.join(d,'fork.now')): time.sleep(0.02)\n"
-            "g=subprocess.Popen([sys.executable,'-c','import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(300)',m+'-late-grandchild'])\n"
-            "open(os.path.join(d,'late.pid'),'w').write(str(g.pid))\n"
+            "subprocess.Popen([sys.executable,'-c',sys.argv[3],m+'-late-grandchild',os.path.join(d,'late.pid')])\n"
+            # real-clock: Keep the parent alive for the second walk, bounded if cleanup fails.
             "time.sleep(300)\n")
-    h = subprocess.Popen([sys.executable, "-c", code, a.dir, a.marker], start_new_session=True)
+    h = subprocess.Popen([sys.executable, "-c", code, a.dir, a.marker, DETACHED], start_new_session=True)
     open(os.path.join(a.dir, "helper.pid"), "w").write(str(h.pid))
-time.sleep(a.start_delay)
+if a.start_delay:
+    open(os.path.join(a.dir, "starting"), "w").close()
+    # real-clock: Simulate an unresponsive server while the real startup timeout or signal fires.
+    time.sleep(a.start_delay)
 open(os.path.join(a.dir, "server.pid"), "w").write(str(os.getpid()))
 with open(os.path.join(a.dir, "events.log"), "a") as f:
     f.write("start %d\n" % os.getpid())
 if a.grandchild:
     # a SIGTERM-ignoring grandchild notes one character per SIGTERM it gets, in its own file: the server may be gone by then (it ends on a closed stdin)
     code = ("import os,signal,sys,time;signal.signal(signal.SIGTERM,lambda *_: open(os.path.join(sys.argv[2],'gc-term.seen'),'a').write('1'));"
+            # real-clock: The real process tree must survive until signalled, with a finite orphan backstop.
             if a.ignore_term else "import time;") + "time.sleep(300)"
     g = subprocess.Popen([sys.executable, "-c", code, a.marker + "-grandchild", a.dir])
     open(os.path.join(a.dir, "grandchild.pid"), "w").write(str(g.pid))
@@ -82,6 +97,7 @@ if a.grandchild:
 def _chatter():
     n = 0
     while True:
+        # real-clock: Send periodic server traffic during the independent idle clock check.
         time.sleep(a.ping_every)
         n += 1
         send({"jsonrpc": "2.0", "id": "srv-ping-%d" % n, "method": "ping"})
@@ -133,15 +149,16 @@ def handle(msg):
                 while not os.path.exists(args["until"]):
                     time.sleep(0.02)
             else:
+                # real-clock: The live Pi proof keeps an unanswered call active beyond the idle limit.
                 time.sleep(float(args.get("seconds", 1)))
             if args.get("noreply"):
+                open(os.path.join(a.dir, "slow.noreply"), "w").close()
                 return  # does the work, then never answers (a cancelled call on a server such as rea)
             text = "slow-done"
         elif n == "hang":
             # does the work, then never answers (like a server that drops the reply of a cancelled call); <dir>/hang.started and
             # <dir>/hang.done say when it has begun and when its work is over
             open(os.path.join(a.dir, "hang.started"), "w").write("1")
-            time.sleep(float(args.get("seconds", 0.2)))
             open(os.path.join(a.dir, "hang.done"), "w").write("1")
             return
         elif n == "roots":

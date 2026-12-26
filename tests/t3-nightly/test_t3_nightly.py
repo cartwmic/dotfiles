@@ -74,12 +74,13 @@ class Case(unittest.TestCase):
 
 
 class Nights(Case):
-    """`after` says what an update does on a machine: good, never comes back, goes back, or refused."""
+    """`after` says what an update does on a machine: good, never comes back, goes back, refused, or what T3 says when it refuses."""
 
-    def night(self, after=None, versions=None, why=None, programs=None, takes=lambda now: None, begins=0.0):
+    def night(self, after=None, versions=None, why=None, programs=None, takes=lambda now: None, begins=0.0, launchers=None, renewed=True):
         after, clock, self.asked, self.told, self.slept = after or {}, [begins], [], [], []
         self.clock = clock
         self.versions = {**dict.fromkeys(self.names, OLD), **(versions or {})}
+        self.launchers = {name: {"version": version, "since": "0"} for name, version in (launchers or {}).items()}
         records, case = {name: {"id": "earlier", "status": "committed"} for name in self.names}, self
 
         class World(self.job.World):
@@ -105,17 +106,26 @@ class Nights(Case):
                 name, how = row["name"], after.get(row["name"], "good")
                 if what == "programs":
                     return programs or [{"program": "claudeAgent", "result": "done"}]
+                if what == "renew":
+                    case.asked.append((name, "renew"))
+                    if renewed:
+                        case.launchers[name] = {"version": case.versions[name], "since": "1", "until": clock[0] + (9e9 if renewed == "without T3" else 30)}
+                    return None   # the container ended, and the link with it
                 if what == "update":
                     case.asked.append((name, *args))
                     if how == "refused":
                         return {"refused": "no room"}
+                    if how not in ("good", "never comes back", "goes back"):
+                        return {"refused": how}
                     records[name] = {"id": "ours", "status": "pending", "until": clock[0] + 240}
                     return {}
-                record = records[name]
+                record, under = records[name], dict(case.launchers.get(name, {}))
+                if clock[0] < under.pop("until", 0):
+                    return {"answers": None, "launcher": under, **record} if renewed == "without T3" else None
                 if record["status"] == "pending" and clock[0] >= record["until"] and how != "never comes back":
                     record["status"] = "rolled-back" if how == "goes back" else "committed"
                     case.versions[name] = OLD if how == "goes back" else NEW
-                return {"answers": None if record["status"] == "pending" else case.versions[name], **record}
+                return {"answers": None if record["status"] == "pending" else case.versions[name], "launcher": under, **record}
         self.job.main([], World())
         log = self.home / ".local/state/agent-ops/t3-nightly.jsonl"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -169,6 +179,49 @@ class Nights(Case):
                 line, = self.night({"agent-host": how})
                 self.assertIn(why, line["why"])
                 self.assertEqual((line["result"], len(self.told), len(self.asked)), ("failed", 1, 1))
+
+    def test_a_machine_whose_launcher_is_too_old_is_left_out_and_the_others_go_on(self):
+        for says in ("The running t3@%s service launcher cannot update safely. Update manually on the server; nothing was changed." % OLD,   # T3's own words, 0.1.18-nightly.20261224.6746
+                     "Run `systemctl restart t3` on the server, then update again. The service still runs an old launcher; nothing was changed.",
+                     "The installed service launcher speaks protocol 3, but t3@%s requires protocol 4." % NEW):
+            with self.subTest(says):
+                self.setUp()
+                lines = self.night({"homelab-steward": says})
+                self.assertEqual([name for name, _ in self.asked], self.names)
+                self.assertEqual([line["result"] for line in lines], ["done", "left out", "done", "done", "done"])
+                self.assertEqual(self.versions, {**dict.fromkeys(ALL, NEW), "homelab-steward": OLD})
+                self.assertNotIn("programs", lines[1])
+                self.assertEqual(len(self.told), 1)
+                self.assertIn("homelab-steward was left out: T3 refused the update to %s: %s The night went on with the others." % (NEW, says), self.told[0])
+
+    def test_a_launcher_older_than_its_t3_is_renewed_before_the_new_build_is_asked_for(self):
+        lines = self.night(launchers={**dict.fromkeys(ALL, "0.1.18-nightly.20261221.6587"), "omarchy": OLD})   # omarchy's fits
+        self.assertEqual(self.asked, [ask for name in ALL[:4] for ask in ((name, "renew"), (name, NEW))] + [("omarchy", NEW)])
+        self.assertEqual([(line["result"], line.get("launcher"), line.get("launcher_minutes"), line["minutes_away"]) for line in lines], [("done", OLD, 0.5, 4.0)] * 4 + [("done", None, None, 4.0)])
+        self.assertEqual(self.told, [])
+
+    def test_a_night_without_a_new_build_restarts_nothing(self):
+        self.night(versions=dict.fromkeys(ALL, NEW), launchers=dict.fromkeys(ALL, OLD))
+        self.assertEqual(self.asked, [])
+
+    def test_a_launcher_that_does_not_restart_stops_the_night_before_any_update(self):
+        line, = self.night(launchers={"agent-host": "0.1.18-nightly.20261221.6587"}, renewed=False)
+        self.assertEqual((line["result"], self.asked), ("failed", [("agent-host", "renew")]))
+        self.assertIn("the launcher did not restart", self.told[0])
+
+    def test_a_t3_that_stays_away_after_the_renewal_stops_the_night_and_is_told_once(self):
+        line, = self.night(launchers=dict.fromkeys(ALL, "0.1.18-nightly.20261221.6587"), renewed="without T3")
+        self.assertEqual((line["result"], line["after"], self.asked, len(self.told)), ("failed", None, [("agent-host", "renew")], 1))
+        self.assertIn("It stopped at agent-host: T3 does not answer under a new launcher 30 minutes after its restart", self.told[0])
+
+    def test_another_trouble_with_the_launcher_stops_the_night(self):
+        for says in ("Could not ask the service launcher to activate the prepared update.",   # T3's own words too: it does not say that nothing was changed, or does not know the launcher's age
+                     "Could not verify that the running service launcher can update safely. Update manually on the server; nothing was changed."):
+            with self.subTest(says):
+                self.setUp()
+                line, = self.night({"agent-host": says})
+                self.assertEqual((line["result"], [name for name, _ in self.asked]), ("failed", ["agent-host"]))
+                self.assertIn("It stopped at agent-host: T3 refused the update to %s: %s" % (NEW, says), self.told[0])
 
     def test_a_volume_without_a_copy_elsewhere_stops_the_night_at_once_without_a_message(self):
         line, = self.night(why=lambda asked, now: "no whole copy on another machine: chats")
@@ -397,7 +450,23 @@ class Requests(WithT3):
         return json.loads(done.stdout)
 
     def test_the_look(self):
-        self.assertEqual(self.there("look"), {"answers": OLD, "id": "one", "status": "committed"})
+        self.assertEqual(self.there("look"), {"answers": OLD, "launcher": {}, "id": "one", "status": "committed"})
+
+    @unittest.skipUnless(sys.platform == "linux", "a Mac has no /proc")
+    def test_the_launcher_of_this_t3_is_seen_and_ended_and_no_other(self):
+        def start(base):   # its own words: <base>/runtime/versions/<version>/t3 __service-launcher
+            self.put(base / "__service-launcher", "import signal\nprint(flush=True)\nsignal.pause()\n")
+            process = subprocess.Popen([str(base / "runtime/versions" / OLD / "t3"), "__service-launcher"], executable=sys.executable, cwd=base, stdout=subprocess.PIPE)
+            self.addCleanup(process.stdout.close)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
+            process.stdout.readline()
+            return process
+        ours, other = start(self.base), start(self.home / "other")
+        seen = self.there("look")["launcher"]
+        self.assertEqual((seen["pid"], seen["version"]), (ours.pid, OLD))
+        self.there("renew")
+        self.assertEqual((ours.wait(10), other.poll()), (-signal.SIGTERM, None))
         self.t3.shutdown()
         self.t3.server_close()
         self.assertEqual(self.there("look")["answers"], None)
@@ -490,7 +559,8 @@ esac
         with contextlib.closing(sqlite3.connect(self.chats)) as database:
             database.executescript("pragma journal_mode = wal; create table chats (text); insert into chats values ('hello');")
         self.copy = self.home / "t3-copy/statev2.sqlite"
-        self.t3.answer = self.app
+        self.t3.answer, self.state = self.app, {"status": "succeeded", "message": "Provider updated."}
+        self.program("cursor", None, can=False)
         script, room = self.home / "t3_nightly.py", "\nROOM = 5 * 10 ** 9 "
         self.assertEqual(SCRIPT.read_text().count(room), 1)
         self.put(script, SCRIPT.read_text().replace(room, "\nROOM = 0 "))   # the free space of the computer that runs the tests is not what they are about
@@ -503,6 +573,8 @@ esac
             if self.takes.get("update", 0) >= 60 * int(login.split("--ttl ")[1].split("m ")[0]):
                 return None
             return {"_tag": "Success", "value": {"targetVersion": NEW, "method": "desktop-app", "desktopUpdateToken": "prepared-one"}}
+        if tag == "server.updateProvider":
+            return {"_tag": "Success", "value": {"providers": [{"instanceId": path.stem, "version": "1.1", "updateState": self.state} for path in (self.base / "caches").glob("*.json")]}}
         if not self.commit:
             self.t3.version = self.brings
         return self.commit
@@ -546,6 +618,11 @@ esac
         log = self.job.LOGS / "t3-nightly.jsonl"
         return json.loads(log.read_text().splitlines()[-1]) if log.exists() else None
 
+    def program(self, name, command, can=True):
+        """What T3 has saved about a program, and how it would update it."""
+        self.put(self.base / "caches" / (name + ".json"), json.dumps({"instanceId": name, "driver": name, "enabled": True, "installed": True, "version": "1.0",
+                                                                      "versionAdvisory": {"canUpdate": can, "updateCommand": command}}))
+
     def left(self, name):
         path = self.home / name
         return path.read_text() if path.exists() else ""
@@ -564,7 +641,7 @@ esac
         line = self.night()
         self.assertEqual(self.t3.asked, [("server.updateServer", {"targetVersion": NEW}), ("server.commitDesktopUpdate", {"requestId": "prepared-one"})])
         self.assertEqual((line["machine"], line["result"], line["before"], line["after"]), ("work-computer", "done", OLD, NEW))
-        self.assertNotIn("programs", line)
+        self.assertEqual(line["programs"], [{"program": "cursor", "before": "1.0", "result": "left", "why": "T3 does not say that it can update it"}])
         with contextlib.closing(sqlite3.connect(self.copy)) as copy:
             self.assertEqual(copy.execute("select text from chats").fetchall(), [("hello",)])
         self.assertEqual([path.stat().st_mode & 0o777 for path in (self.copy.parent, self.copy)], [0o700, 0o600])
@@ -577,22 +654,96 @@ esac
         self.brings = "0.1.18-nightly.20261225.6733"
         self.assertEqual((self.night()["after"], self.left("told")), (self.brings, ""))
 
+    def test_t3_updates_the_programs_in_the_home_folder_and_no_other(self):
+        """The employer's: linked from outside, by Homebrew, in npm's folder of the system, or not found at all."""
+        outside = Path(tempfile.mkdtemp(prefix="t3-nightly-outside-"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        for place in (outside / "bin/tool", outside / "bin/brew", self.home / "own programs/tool", self.home / "npm/lib/tool", self.home / ".local/share/mise/installs/codex/1.0/codex"):
+            self.put(place, "")
+        for link, target in ((".local/bin/tool", self.home / "own programs/tool"), (".local/bin/theirs", outside / "bin/tool"), (".local/share/mise/installs/codex/latest", Path("1.0")),
+                             (".local/share/mise/installs/theirs/latest", outside / "bin")):
+            (self.home / link).parent.mkdir(parents=True, exist_ok=True)
+            (self.home / link).symlink_to(target)
+        own = {"native": "%s/.local/bin/tool update" % self.home, "quoted": "'%s/own programs/tool' update" % self.home, "npm": "npm install -g --prefix %s/npm @a/tool@latest" % self.home, "mise": "mise upgrade codex", "by-t3-itself": None}
+        theirs = {"linked": "%s/.local/bin/theirs update" % self.home, "brew": "%s/bin/brew upgrade --cask tool" % outside, "npm-theirs": "npm install -g --prefix %s tool@latest" % outside,
+                  "mise-linked": "mise upgrade theirs", "mise-elsewhere": "mise upgrade nowhere", "gone": "%s/gone update" % self.home, "bare": "brew upgrade tool", "bun": "bun i -g tool@latest", "pnpm": "pnpm add -g tool@latest", "yarn": "yarn global add tool@latest", "volta": "volta install tool@latest", "empty": "", "half": "%s/.local/bin/tool %s/bin/tool update" % (self.home, outside)}
+        for name, command in {**own, **theirs}.items():
+            self.program(name, command)
+        self.program("manual", "sudo port upgrade tool", can=False)
+        for asked_first in (2, 0):   # after an update of T3, and on a night when it already was on the newest build
+            self.t3.asked.clear()
+            line = self.night()
+            self.assertEqual({row["program"]: (row["result"], row.get("after") or row["why"]) for row in line["programs"]},
+                             {**dict.fromkeys(own, ("done", "1.1")), **dict.fromkeys(theirs, ("left", "not seen in the home folder, so perhaps the employer's")),
+                              **dict.fromkeys(("manual", "cursor"), ("left", "T3 does not say that it can update it"))})
+            self.assertEqual(self.t3.asked[asked_first:], [("server.updateProvider", {"provider": name, "instanceId": name}) for name in sorted(own)])
+        self.assertEqual((line["result"], self.left("notices"), self.left("told")), ("done", "", ""))
+
+    def test_antigravity_is_updated_only_where_it_lies_in_the_home_folder(self):
+        """`agy update` names no place. T3 offers it for ~/.local/bin/agy alone."""
+        outside, agy = Path(tempfile.mkdtemp(prefix="t3-nightly-outside-")), self.home / ".local/bin/agy"
+        self.addCleanup(shutil.rmtree, outside, True)
+        self.program("antigravity", "agy update")
+        left = ("left", "not seen in the home folder, so perhaps the employer's")
+
+        def row():
+            return next((row["result"], row.get("after") or row["why"]) for row in self.night()["programs"] if row["program"] == "antigravity")
+        self.assertEqual(row(), left)   # not there
+        self.put(outside / "agy", "")
+        agy.parent.mkdir(parents=True, exist_ok=True)
+        agy.symlink_to(outside / "agy")
+        self.assertEqual((row(), "server.updateProvider" in self.asked()), (left, False))
+        agy.unlink()
+        self.put(agy, "")
+        self.assertEqual((row(), self.asked()[-1]), (("done", "1.1"), "server.updateProvider"))
+
+    def own_program(self):
+        self.put(self.home / "tool", "")
+        self.program("codex", "%s/tool update" % self.home)
+
+    def test_a_program_in_use_waits_and_one_that_fails_is_told_and_the_night_is_done(self):
+        self.own_program()
+        for message, result in (("Active turns or a running server are using this provider.", "left"), ("exit 1", "failed")):
+            self.assertEqual(self.left("told"), "")
+            self.state = {"status": "failed", "message": message}
+            line = self.night()
+            self.assertEqual((line["result"], line["programs"][0]["result"], line["programs"][0]["why"]), ("done", result, message))
+        for name in ("notices", "told"):
+            self.assertEqual(self.left(name).count("codex could not be updated on work-computer: exit 1."), 1)
+
+    def test_the_programs_are_updated_when_the_app_is_not_offered_the_build_or_opens_after_five(self):
+        self.own_program()
+        self.takes = {"install": 6 * 3600}
+        self.assertEqual((self.night()["programs"][0]["result"], self.asked()[-1]), ("done", "server.updateProvider"))
+        self.t3.version = OLD
+        app = self.app
+        self.t3.answer = lambda tag: app(tag) if tag == "server.updateProvider" else {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"reason": "The desktop app found no build of %s." % NEW}}]}
+        line = self.night()
+        self.assertEqual((line["result"], line["programs"][0]["result"], self.asked()[-1]), ("skipped", "done", "server.updateProvider"))
+        self.t3.answer, self.takes, before = self.app, {"update": 6 * 3600}, len(self.t3.asked)
+        self.assertNotIn("programs", self.night())   # too late for T3: the whole night is left out
+        self.assertEqual(self.asked()[before:], ["server.updateServer"])
+
     def test_the_mac_is_kept_awake_only_while_the_job_updates(self):
         self.night(9)
         self.assertEqual(self.night()["result"], "done")
-        self.night()   # nothing new
         self.assertEqual(self.left("awake"), "-i -t 7200 -w %d\n" % os.getpid())
+        self.night()   # nothing new, but the programs are updated
+        self.assertEqual(len(self.left("awake").splitlines()), 2)
 
     def test_without_caffeinate_the_night_goes_on(self):
         (self.home / "bin/caffeinate").write_text("no program")
         self.assertEqual(self.night()["result"], "done")
 
     def test_the_end_of_the_job_does_not_wait_for_caffeinate(self):
+        # real-clock: the launcher must exit with its pipes closed while caffeinate remains alive
         self.put(self.home / "bin/caffeinate", "#!/bin/sh\nexec sleep 300\n")
         job = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import t3_nightly; print(t3_nightly.Mac().stay_awake().pid)", str(self.home)],
                              capture_output=True, text=True, timeout=60)   # it also ends only when nobody holds its output any more
-        os.kill(int(job.stdout), signal.SIGKILL)   # it was still there after the job had ended
+        if job.stdout.strip().isdigit() and int(job.stdout) > 1:
+            os.kill(int(job.stdout), signal.SIGKILL)   # it was still there after the job had ended
         self.assertEqual((job.returncode, job.stderr), (0, ""))
+        self.assertGreater(int(job.stdout), 1)
 
     def test_a_slow_download_gets_the_twenty_minutes_t3_allows(self):
         listens = []

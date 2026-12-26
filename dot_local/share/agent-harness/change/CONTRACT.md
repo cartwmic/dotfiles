@@ -70,9 +70,12 @@ added to the card. Each run appends one JSON line (timestamp, caller, item,
 `cost_usd`, `duration_ms`, `seconds`, fixed safe error code; never owner text,
 message IDs, voice sign-ins, or secrets) to `agent-ops/words-check.jsonl`. Known
 limit: the reader catches losses in written plans and requests, not chat
-misreadings, and does not evaluate CSS/JS visibility. Course-change bar: mean
-`cost_usd > $0.25`, median `seconds > 20`, error rate `> 10%` over 20 runs, or
-`> 50%` of refusals sent with `--send-with-missing`; way back is `git revert`.
+misreadings, and does not evaluate CSS/JS visibility. Change course when the reader
+lets a lost owner line through (the owner must repeat it, or it stays lost), or
+when its refusals are sent past with `--send-with-missing` because they were
+wrong; read each error for its cause. Its cost and seconds are logged, and a read
+costs cents and seconds, so no average of them is a reason on its own. Way back
+is `git revert`.
 
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
 rewrites the owner's words. The card shows the exact record, and the
@@ -204,11 +207,6 @@ its request has one, the same holds.
    When the record gets a serious finding of this change from one reviewer while
    another one still reads, the lead's thread hears of it at once, one time in each run. The lead can
    start the repair. Marks wait for the end of the review.
-   When the change alters what an agent with a list of cases is told, the review
-   also starts `agent-cases` (docs/agent-cases.md) once for that head.
-   Its result comes as a message of its own. The review does not wait for it,
-   planning problems that prevent any start are reported in the review notice,
-   and other start failures are only logged (stage `agent-cases`).
 3. The record is a folder, `coordinator/reviews/<owner>-<repo>-<pr>/` in the
    state directory. Each opened round, each answer and each mark is a file of
    its own, `1.json`, `2.json` and so on, and none is ever overwritten. Two
@@ -352,7 +350,7 @@ alone and nothing blocks a review or a merge. The watchdog flags each PR once pe
 episode until a later round logs `progress` (even if a scan was missed). Operators mark
 alerts `right` or `wrong` with `change circles-grade <pr> <round> right|wrong "<reason>"`
 (logged under `action: "circles-grade"`) and inspect per-source counts (`links` vs
-`model`, plus the `> 2` wrong in first 20 course-change check) with `change circles-counts`.
+`model`) and the latest grading reasons with `change circles-counts`. Use those reasons to investigate time wasted on false alerts or repeated reviews. A count alone decides nothing.
 
 The review is complete when the last round is for the PR's head and its
 approved text, every configured reviewer finished it, every finding that is not
@@ -473,13 +471,19 @@ happens in two rare cases:
    In Progress. A merge never moves it to Done (see "Closing out").
    Log what each repair says of its fault as one `caused-by` row, and copy a
    fault with a number into the review log.
-   Send the Coordinator's thread one message that names every finding that was
-   not fixed. Those a reviewer called serious come first, whatever
+   When collection is on, group routine receipts by the review lead. Keep
+   overrides, missing leads, failed deliveries and findings needing attention
+   with the Coordinator. Each message names the findings that were not fixed. Those a reviewer called serious come first, whatever
    was decided about them, and are marked as serious. A declined doubt that its
    reviewer took back or said again later is only
    counted, in one line for each PR. Main gets no such line. Main gets a message
-   only when a serious finding was declined or, after an override, not
-   marked. It names only those, with the reason. Log
+   in timed or direct mode only when a serious finding was declined or, after an override, not
+   marked. It names only those, with the reason. In catch-up mode, Main saves
+   every receipt with those reasons. Only unmarked serious findings from the
+   final review of the landed head count as fresh warnings. The Coordinator
+   and landing lead get those at once and assess urgency for Main. Declined
+   serious findings and follow-ups stay in the Coordinator's regular bundle
+   unless the merge also needs immediate attention. Log
    each declined serious finding as one `serious-declined` row. After an
    override, the first message says there was no review only when the PR has no review record.
    A failure here is logged and never changes the merge result. The messages
@@ -496,7 +500,7 @@ that the PR merged and that the last steps did not all run.
 The answer to a card that `land` or `change settle --owner` opened goes to the
 thread that started it, or to the Coordinator when there is none. If another
 thread runs `land` while the card is open, it finds the same card, whose answer
-still goes to the first thread. The Coordinator is told of every new card.
+still goes to the first thread. Risk and fit questions reach the Coordinator immediately. Ordinary request cards stay in the inbox when collection is on.
 
 To override review, `land --override <card-id>` requires decision key
 `land-override:OWNER/REPO#N@HEAD` (with the full head SHA in the key) and
@@ -585,6 +589,7 @@ also when a run is carried on after a stop. The page "Failures that repeat" coun
 does not read the escape.
 
 Investigate any readback mismatch or missed seeded fault immediately.
-Change course if the receipts average more than two attempts per merge
-over ten PRs. Profile CI if its median exceeds two minutes over ten PRs.
+Change course when a merge waited on retries that a receipt should have
+saved; read the attempts of such a merge for their cause. Profile CI when a
+lead waited on it; no average over a number of PRs says more.
 Roll back the source with `git revert <squash-commit>`.

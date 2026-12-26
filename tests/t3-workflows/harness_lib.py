@@ -152,6 +152,7 @@ function heldCommand(name, after) {
   const released = path.join(tmpRoot, name + '-released');
   execFileSync('mkfifo', [up]);
   return {
+    // real-clock: a separate command waits for the test process to publish the release file
     bin: fakeBin(name, `[ -e '${released}' ] || echo up > '${up}'\nuntil [ -e '${released}' ]; do sleep 0.05; done\n${after}`),
     running: () => fs.promises.readFile(up),
     release: () => fs.writeFileSync(released, 'go\n'),
@@ -1684,6 +1685,8 @@ function seatFile(edit) {
 WATCHDOG_SETUP = r"""
 runScenario(async () => {
 const WD = 'watchdog-hourly';
+standIn('plane-item', "echo '[]'");
+standIn('open-items', "echo '[]'");
 // Every command timer of the watchdog is the test's from here on: a stand-in that starts slowly on a loaded machine cannot be killed by a clock.
 timers.held = true;
 // A stand-in tells the test it is running by calling this server; the test waits on that call, never on the clock.

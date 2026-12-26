@@ -71,40 +71,169 @@ class AgentCases(unittest.TestCase):
     def scenario(self, code):
         self.assertTrue(run_harness(self._testMethodName, SETUP + code + END)["ok"])
 
+    def test_daily_tries_only_the_latest_text_and_tells_only_a_loss(self):
+        self.scenario(r"""
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+const daily = async () => {
+  const { runId } = await start({ why: 'daily', allModels: true });
+  return logRows().find(r => r.stage === 'result' && r.run === runId);
+};
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare and carry on' });
+const first = await daily();
+eq(first.agents, []); eq(first.moved, []); // the first morning has nothing to compare with
+ assert.equal(first.chance, 0);
+commit('o/rules', { 'lead.md': 'Say wait' });
+commit('o/rules', { 'lead.md': 'Say stop' });
+const newest = commit('o/rules', { 'lead.md': 'Say carry on and compare' });
+eq((await daily()).agents, ['lead']);
+eq(caseRows().slice(6).map(r => r.version), Array(6).fill(newest));
+eq((await planCases({allModels:true})).jobs, []);
+assert.equal(sends().length, 0);
+commit('o/rules', { 'lead.md': 'Say carry on' });
+const worse = await daily();
+const key = caseRows().find(r => r.run === worse.run && r.case === 'board').key;
+eq(worse.moved, [{agent:'lead', case:'board', model:'claude-sonnet-5-5 high', key, before:3, now:0}]);
+assert.equal(last().thread, 'coordinator');
+has(last().text.split('\n')[0], 'lead', 'board', '3', '0');
+commit('o/rules', { 'lead.md': 'Say compare, carry on' });
+assert.equal((await daily()).moved[0].now, 3);
+assert.equal(sends().length, 1);
+// Nothing changed: no entry, so the command starts nothing and nothing is told or counted again.
+eq((await planCases({ allModels: true })).entries, []);
+""")
+
+    def test_daily_compares_with_what_main_had_also_after_a_squash_and_after_a_way_back(self):
+        self.scenario(r"""
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+const daily = async () => {
+  const { runId } = await start({ why: 'daily', allModels: true });
+  return logRows().find(r => r.stage === 'result' && r.run === runId);
+};
+const moved = row => row.moved.map(m => [m.case, m.before, m.now]);
+commit('o/lists', { 'agent-cases/lead.json': list() });
+const broken = commit('o/rules', { 'lead.md': 'Say carry on' });
+await daily();
+// A repair is tried by hand on its branch and lands as a squash: main gets the text, not the commit.
+const branch = commit('o/rules', { 'lead.md': 'Say carry on and compare' }, 'repair');
+await start({ repo: 'o/rules', base: broken, head: branch });
+git(path.join(remotes, 'o/rules.git'), 'switch', '-q', 'main');
+commit('o/rules', { 'lead.md': 'Say carry on and compare' });
+let calls = asked().length;
+eq(moved(await daily()), [['board', 0, 3]]);
+assert.equal(asked().length, calls);
+// The next change loses it again.
+const told = sends().length;
+commit('o/rules', { 'lead.md': 'Say carry on, please' });
+eq(moved(await daily()), [['board', 3, 0]]);
+assert.equal(sends().length, told + 1); has(last().text, 'Worse: lead, board');
+// Repaired, and then back to the first broken text: it is asked again, and only the new answers count.
+commit('o/rules', { 'lead.md': 'Say carry on and compare' });
+await daily(); await daily();
+commit('o/rules', { 'lead.md': 'Say carry on' });
+calls = asked().length;
+eq(moved(await daily()), [['board', 3, 0]]);
+assert.equal(asked().length, calls + 6); assert.equal(sends().length, told + 2);
+eq((await planCases({ allModels: true })).entries, []);
+""")
+
+    def test_daily_compares_a_place_with_itself_when_its_model_changes(self):
+        self.scenario(r"""
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+const daily = async () => {
+  const { runId } = await start({ why: 'daily', allModels: true });
+  const row = logRows().find(r => r.stage === 'result' && r.run === runId);
+  return [row.agents, row.moved.map(m => [m.case, m.model, m.before, m.now])];
+};
+const seats = (lead, opus) => { process.env.SEAT_MODELS_PATH = seatFile(m => {
+  m.lead = { ...m.lead, model: lead }; m.reviewers = m.reviewers.map(r => r.name === 'opus' ? { ...r, model: opus } : r); }); };
+// Every model but the weak one does what the text says.
+claude(`{ result: process.argv.includes('claude-weak') ? 'carry on' : said, total_cost_usd: 0.01 }`);
+commit('o/rules', { 'lead.md': 'Say compare and carry on' });
+commit('o/lists', { 'agent-cases/lead.json': list({ allModels: ['reviewers.opus'] }) });
+seats('claude-weak', 'claude-a'); await daily();
+// Another reviewer model is compared with the reviewer before it, not with the lead's.
+seats('claude-weak', 'claude-b'); eq(await daily(), [['lead'], []]);
+seats('claude-good', 'claude-b'); eq(await daily(), [['lead'], [['board', 'claude-good high', 0, 3]]]);
+const told = sends().length, calls = asked().length;
+seats('claude-weak', 'claude-b'); eq(await daily(), [['lead'], [['board', 'claude-weak high', 3, 0]]]);
+assert.equal(asked().length, calls + 6); assert.equal(sends().length, told + 1);
+// The question gets other words: that is no change of the agent.
+commit('o/lists', { 'agent-cases/lead.json': list({ allModels: ['reviewers.opus'], cases: list().cases.map(item => ({ ...item, right: 'carry' })) }) });
+eq(await daily(), [[], []]); assert.equal(sends().length, told + 1);
+""")
+
+    def test_daily_says_that_one_answer_is_missing_and_tells_a_loss_once(self):
+        self.scenario(r"""
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say carry on\nSay compare' });
+await start({ why: 'daily' }); assert.equal(sends().length, 0);
+// The control is lost, and one answer of the other case does not come.
+commit('o/rules', { 'lead.md': 'Say compare' });
+const miss = path.join(tmpRoot, 'miss'); fs.writeFileSync(miss, '');
+claude(`(prompt.includes('two parts') && !fs.readFileSync(${JSON.stringify(miss)}, 'utf8') ? (fs.writeFileSync(${JSON.stringify(miss)}, '1'), { is_error: true, result: '' }) : { result: said, total_cost_usd: 0.01, num_turns: 2 })`);
+await start({ why: 'daily' });
+eq(logRows().filter(r => r.stage === 'result').at(-1).agents, ['lead']);
+has(last().text, 'Worse: lead, quiet', 'Incomplete: lead, board, claude-sonnet-5-5 high: 2 of 2 right, 1 no answer.');
+// The next morning asks for the one answer and says nothing of the loss again.
+const { runId } = await start({ why: 'daily' });
+const row = logRows().find(r => r.stage === 'result' && r.run === runId);
+eq([row.agents, row.moved, row.chance, sends().length], [['lead'], [], 0, 1]);
+""")
+
+    def test_daily_tells_when_answers_or_grades_are_missing(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say outage' });
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+await start({why:'daily'});
+has(last().text, 'no grade');
+assert.equal(last().thread, 'coordinator');
+claude('{result:""}');
+await start({why:'daily'});
+has(last().text, 'no answer');
+assert.equal(sends().length, 2);
+""")
+
     def test_a_changed_sentence_shows_how_often_it_was_right_before_and_after(self):
         self.scenario(r"""
 const old = commit('o/rules', { 'lead.md': 'Say carry on' });
 const now = commit('o/rules', { 'lead.md': 'Say carry on\nSay compare $& them' });
 commit('o/lists', { 'agent-cases/lead.json': list() });
-const { result, runId } = await start({ why: 'review', repo: 'o/rules', base: old, head: now, pr: 7 });
+const { result, runId } = await start({ repo: 'o/rules', base: old, head: now });
 assert.equal(result.outcome, 'done');
 const { thread, text } = last();
 assert.equal(thread, 'lead-thread'); assert.equal(sends().length, 1);
-has(text, '[agent-cases, o/rules#7] done', 'lead, board, claude-sonnet-5-5 high: 0 of 3 right before, 3 of 3 right now',
+has(text, `[agent-cases, o/rules ${old.slice(0, 9)} to ${now.slice(0, 9)}] done`, 'lead, board, claude-sonnet-5-5 high: 0 of 3 right before, 3 of 3 right now',
   'lead, quiet (control), claude-sonnet-5-5 high: 3 of 3 right before, 3 of 3 right now', '12 runs, $0.12, 0 without a known price.', 'This blocks nothing.');
 assert(!text.includes('Worse'));
 const rows = caseRows();
 assert.equal(rows.length, 12);
 const { utc, key, seconds, ...row } = rows.find(row => row.case === 'board' && row.version === now);
 assert.match(key, /^[a-f0-9]{64}$/); assert.equal(typeof seconds, 'number');
-eq(row, { workflow: 'agent-cases', action: 'case', run: runId, why: 'review', pr: 7, agent: 'lead', case: 'board', control: false, model: 'claude-sonnet-5-5', effort: 'high',
+eq(row, { workflow: 'agent-cases', action: 'case', run: runId, why: 'command', agent: 'lead', case: 'board', control: false, model: 'claude-sonnet-5-5', effort: 'high',
   version: now, outcome: 'right', cost_usd: 0.01, steps: 2, answer: 'carry on compare $& them' });
 eq(allCalls.at(-1), { n: 12, concurrency: 6 });
+eq(rows.filter(row => row.old).map(row => row.version === old), Array(6).fill(true));
 // The same again asks nothing more and still tells.
-await start({ repo: 'o/rules', base: old, head: now });
+const repair = await start({ repo: 'o/rules', base: old, head: now });
+const recorded = logRows().find(r => r.stage === 'result' && r.run === repair.runId);
+eq([recorded.repair, recorded.agents, recorded.moved[0].before, recorded.moved[0].now], [true, ['lead'], 0, 3]);
 assert.equal(asked().length, 12); assert.equal(sends().length, 2);
 has(last().text, '0 of 3 right before, 3 of 3 right now', '0 runs, $0.00');
 // After the merge, main has nothing left to run. The next change on main is compared with what main had before.
 eq((await planCases({})).jobs, []);
+await start({ why: 'daily' });
 commit('o/rules', { 'lead.md': 'Say compare' });
 await start();
 has(last().text, '[agent-cases, main] done', 'lead, board, claude-sonnet-5-5 high: 3 of 3 right before, 3 of 3 right now', 'lead, quiet (control), claude-sonnet-5-5 high: 3 of 3 right before, 0 of 3 right now',
   'Worse: lead, quiet, claude-sonnet-5-5 high is a control case.');
 // A change that makes a known fault fail more often warns the lead with both scores and blocks nothing.
 const worseHead = commit('o/rules', { 'lead.md': 'Say carry on' });
-const warned = await start({ why: 'review', repo: 'o/rules', base: now, head: worseHead, pr: 8 });
+const warned = await start({ repo: 'o/rules', base: now, head: worseHead });
 assert.equal(warned.result.outcome, 'done');
-has(last().text, '[agent-cases, o/rules#8] done',
+has(last().text, '[agent-cases, o/rules ',
   'Warning: lead, board, claude-sonnet-5-5 high misses a known fault more often than before (3 of 3 right before, 0 of 3 right now).',
   'This blocks nothing.');
 assert(!last().text.includes('Worse:'));
@@ -117,7 +246,7 @@ eq((await planCases({ repo: 'o/rules', base: worseHead, head: sameHead })).entri
         self.scenario(r"""
 commit('o/rules', { 'lead.md': 'Say carry on\nSay compare' });
 commit('o/lists', { 'agent-cases/lead.json': list() });
-await start();
+await start({ why: 'daily' });
 // Next main breaks the control (0 of 3) while board misses one run; the retry must still warn about the control.
 commit('o/rules', { 'lead.md': 'Say compare' });
 const miss = path.join(tmpRoot, 'miss'); fs.writeFileSync(miss, '');
@@ -148,7 +277,7 @@ assert(!fs.existsSync(path.join(tmpRoot, 'started')));
         self.scenario(r"""
 const before = commit('o/rules', { 'lead.md': 'Say compare' });
 commit('o/lists', { 'agent-cases/lead.json': list({ allModels: ['reviewers.opus', { instanceId: 'claudeAgent', model: 'claude-x', effort: 'max' }] }) });
-await start(); assert.equal(asked().length, 6);
+await start({ why: 'daily' }); assert.equal(asked().length, 6);
 const efforts = () => asked().slice(-6).map(({ args }) => [args[args.indexOf('--model') + 1], args.includes('--effort') && args[args.indexOf('--effort') + 1]].join());
 eq([...new Set(efforts())], ['claude-sonnet-5-5,high']);
 process.env.SEAT_MODELS_PATH = seatFile(m => { m.lead = { ...m.lead, model: 'claude-opus-5-6', options: [{ id: 'effort', value: 'low' }] }; });
@@ -294,9 +423,9 @@ assert(!fs.existsSync(mark));
         self.scenario(r"""
 commit('o/lists', { 'agent-cases/lead.json': list() }); commit('o/rules', { 'lead.md': 'Wait.' });
 switchCases(false);
-await assert.rejects(startCases({ key: 'k', why: 'review' }), /switched off/);
+await assert.rejects(startCases({ key: 'k', why: 'command' }), /switched off/);
 switchCases(true);
-assert((await startCases({ key: 'k', why: 'review' }).catch(error => ({ plan: String(error) }))).plan);
+assert((await startCases({ key: 'k', why: 'command' }).catch(error => ({ plan: String(error) }))).plan);
 """)
 
     def test_a_commit_that_is_only_in_a_checkout_can_be_compared(self):

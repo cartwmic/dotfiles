@@ -11,7 +11,7 @@ Status: `current` means a tracked file outside `docs/` refers to the doc by name
 | [agent-docker.md](./agent-docker.md) | Why agents on a personal Mac get a docker config without the credential helper, and which files deploy it | current |
 | [agent-kit-frozen.md](./agent-kit-frozen.md) | Why the installed agent-kit stays at 0.94.0, what still uses it, and what would let it go | current |
 | [agent-scratch.md](./agent-scratch.md) | Moving agent scratch (work dirs, review checkouts, build targets, dumps) from the internal disk to the Workshop SSD | current |
-| [allowance-warning.md](./allowance-warning.md) | The message in Main and the Coordinator before a weekly or monthly allowance runs out, plus hourly burn headroom (`fleet-view --allowances`) | current |
+| [allowance-warning.md](./allowance-warning.md) | The messages when a weekly or monthly allowance is used too fast or too slowly or runs out, plus burn headroom (`fleet-view --allowances`) | current |
 | [antigravity-live-proof.sh](./antigravity-live-proof.sh) | Hand-run live proof of the Antigravity apply step and hook adapter in a scratch home | script |
 | [container-mode.md](./container-mode.md) | The setting that makes a personal Linux home fit the agent host pod: no desktop, no systemd, no launchd | current |
 | [cursor-builder-brief.md](./cursor-builder-brief.md) | Select the ordinary Cursor provider on a disposable builder table and restore it | orphan |

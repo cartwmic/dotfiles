@@ -69,7 +69,7 @@ for (const name of ['hooks/pr_plane_key.py','hooks/shartifact_vouch_gate.py','ca
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
-for (const name of ['land-evidence.py','land-flag.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
+for (const name of ['land-evidence.py','land-flag.py','notice_delivery.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
 Object.assign(process.env,{PATH:bin+':'+ghDirForLand+':'+process.env.PATH,
   MERGE_GATE_WAIT_MS:'5000',AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1',OPENROUTER_API_KEY:'test-land',AGENT_CHECK_DISABLE_OP:'1'});
 const server = require('node:http').createServer((req,res)=>{
@@ -100,7 +100,8 @@ CREATE VIEW projection_projects AS SELECT 'p' project_id, '${alias}' workspace_r
 CREATE VIEW auth_sessions AS SELECT 'device' session_id, 'mobile' client_device_type, NULL revoked_at
  UNION ALL SELECT 'desktop-device','desktop',NULL;
 CREATE VIEW workflow_runs AS SELECT event->>'$.id' run_id, 'decision' workflow, 'completed' status,
- event->>'$.request' input_json,event->>'$.result' result_json FROM transcript WHERE kind='decision';
+ event->>'$.request' input_json,event->>'$.result' result_json FROM transcript WHERE kind='decision'
+ UNION ALL SELECT event->>'$.id','review','completed',event->>'$.request',NULL FROM transcript WHERE kind='review';
 CREATE VIEW workflow_steps AS SELECT event->>'$.id' run_id,coalesce(event->>'$.name','decision') name,kind,
  '2026-12-19T00:01:00Z' started_at,'completed' status,event->>'$.thread' thread_id,event->>'$.turn' turn_id,event->>'$.answer' result_json
  FROM transcript WHERE kind IN ('agent','decision');
@@ -150,7 +151,8 @@ else decision('card',question(record),'approve','  approve\n');
 const kit=path.join(scratchHome,'.local/share/agent-kit/bin/change');
 copy(path.join(repoRoot,'dot_local/share/agent-kit/bin/executable_change'),kit);
 const cli = (...args)=>command(kit,...args);
-cli('intent'); assert.deepEqual(JSON.parse(fs.readFileSync(file('intent.json'))).lines,['1. ']);
+assert.match(cli('intent'), /who pays for a false alarm and for a miss.*whether each can be undone.*why acting there is worth it.*use none/);
+assert.deepEqual(JSON.parse(fs.readFileSync(file('intent.json'))).lines,['1. ']);
 fs.writeFileSync(file('intent.json'),JSON.stringify(record));
 if (personal) assert(!cli('intent','intent.json').includes('Card:'));
 else assert.match(cli('intent','intent.json','--ask'),/Card: card/);
@@ -480,6 +482,52 @@ assert.equal(result.outcome,'merged',JSON.stringify(result));
 assert(calls().some(args=>args[1]?.endsWith('protection/required_status_checks')));
 assert(!calls().some(args=>args.includes('--admin')));
 """,repo='cartwmic/scratch')
+
+    def test_receipts_follow_the_review_lead_but_serious_findings_stay_immediate(self):
+        self.journey(r"""
+fs.mkdirSync(path.join(tmpState,'agent-ops'),{recursive:true});
+fs.writeFileSync(path.join(tmpState,'agent-ops','notice-minutes'),'20');
+same((await land()).sends.map(s=>s.thread),['coord-thread']);
+event('review',{id:'review-run',request:{notifyThreadId:'my-lead'}});
+same((await land()).sends.map(s=>s.thread),['my-lead']);
+event('review',{id:'second-run',request:{notifyThreadId:'other-lead'}});
+const batch=await land('',[7,8],'',{change:r=>r.pr===7?r:{...r,rounds:r.rounds.map(x=>({...x,run:'second-run'}))}});
+same(batch.sends.map(s=>s.thread).sort(),['my-lead','other-lead']);
+for(const m of batch.sends) assert.equal(m.body.match(/pull\//g).length,1);
+same((await land('',[7],'',{change:withFinding({serious:true,already:true})})).sends.map(s=>s.thread),['coord-thread']);
+""")
+
+    def test_catch_up_holds_receipts_and_warns_both_responsible_threads(self):
+        self.journey(r"""
+const ops=path.join(tmpState,'agent-ops');
+fs.mkdirSync(ops,{recursive:true});
+fs.writeFileSync(path.join(ops,'notice-minutes'),'catch-up');
+event('review',{id:'review-run',request:{notifyThreadId:'my-lead'}});
+const savedNews=()=>JSON.parse(fs.readFileSync(path.join(ops,'waiting-main.json')));
+const routine=await land('',[7],'',{change:marked('declined',{},{serious:true})});
+assert.match(savedNews()[0].text,/It loses a space\. \(It is meant to\.\)/);
+same(routine.sends,[]);
+const coordNews=()=>JSON.parse(fs.readFileSync(path.join(ops,'waiting-coordinator.json')));
+assert.match(coordNews()[0].text,/It loses a space/);
+assert.match(savedNews()[0].text,/Merged Price .*pull\/7/);
+const warning=await land('',[7],'',{notifyThreadId:'lead-thread',change:withFinding({serious:true,already:true})});
+same(warning.sends.map(s=>s.thread).sort(),['coord-thread','lead-thread']);
+for(const sent of warning.sends) assert.match(sent.body,/It loses a space/);
+assert.equal(savedNews().length,2);
+const earlier=r=>{
+ const old=withFinding({serious:true,already:true})({...r,rounds:[{...r.rounds[0],head:base}]});
+ return R.addReview(R.newRound(old,{...r.rounds[0],reviewers:[]}),2,answerOf(first),[]);
+};
+const stale=await land('',[7],'',{change:earlier});
+same(stale.sends,[]);
+assert.match(coordNews().at(-1).text,/Faults from before this change[^]*It loses a space/);
+const small=await land('',[7],'',{change:withFinding({breaks:'Small but unresolved.'})});
+same(small.sends,[]);
+assert.match(coordNews().at(-1).text,/Findings nobody marked:[^]*Small but unresolved/);
+const later=await land('',[7],'',{change:marked('follow-up')});
+same(later.sends,[]);
+assert.match(coordNews().at(-1).text,/Findings for a follow-up:[^]*It loses a space/);
+""")
 
     def test_unprotected_personal(self):
         self.journey(r"""
@@ -1248,6 +1296,9 @@ const only=async()=>{ fs.rmSync(recordDir(7),{recursive:true,force:true}); retur
 data.base=commit('main-marks',base,{'.gitattributes':'record.jsonl linguist-generated\n'}); git('switch','-q','price');
 data[7]=pin(commit('with-record',head,{'record.jsonl':'a long record\n'}));
 const brief=await only();
+assert(brief.includes('who pays for a false alarm and for a miss'));
+assert(brief.includes('Challenge a copied number'));
+assert(brief.includes('If the evidence supports no cutoff'));
 assert(brief.includes(principlesText)); assert(brief.includes('(its text is at the end)'));
 assert(brief.slice(brief.indexOf(start)).includes("price.py")); assert(!brief.includes('a long record')); assert(brief.includes(left));
 // The whole comes near T3's limit for a message: the reviewer reads the diff itself.
@@ -1899,7 +1950,9 @@ assert(cli('circles-grade','7','3','wrong','Distinct path').includes('Model: 1 a
 const gradeRows=log().filter(r=>r.action==='circles-grade');
 assert.deepEqual(gradeRows.map(r=>[r.stage,r.outcome,r.source,r.round]),[['result','right','links',2],['result','wrong','model',3]],'grades log under action circles-grade with explicit source');
 const counts=JSON.parse(cli('circles-counts','--json'));
-assert.deepEqual([counts.total,counts.right,counts.wrong,counts.bySource.links.right,counts.bySource.model.wrong,counts.courseChange],[2,1,1,1,1,false]);
+assert.deepEqual([counts.total,counts.right,counts.wrong,counts.bySource.links.right,counts.bySource.model.wrong,counts.ungraded],[2,1,1,1,1,0]);
+assert.deepEqual(counts.reasons[repo+'#7@3'], {grade:'wrong', reason:'Distinct path'});
+assert(cli('circles-counts').includes('#7@3 wrong: Distinct path'));
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
 cli('settle','7','6-'+first.name+'-1','fixed');
 says=name=>name===first.name?{findings:[note({key:'6-'+first.name+'-1',breaks:'Still unfixed on incomplete round.',serious:true})]}:{fault:'wrong-model'};
@@ -2776,60 +2829,13 @@ data[7].body=data[7].body.replace(record.sha256,wished.sha256);
 assert.match((await review()).agents[0].brief,/Report a sentence this PR should deliver that has no test proving it:\nYou type a price and its spaces stay\./);
 """)
 
-    def test_a_change_to_what_an_agent_is_told_starts_its_cases_once_for_each_head(self):
+    def test_review_does_not_start_cases(self):
         self.journey(r"""
-// A list in another repository, for an agent whose instructions are in this one.
-const lists=path.join(tmpRoot,'lists'), item={from:'then',given:'{{instructions}}',at:null,right:'It waits.'};
-fs.mkdirSync(path.join(lists,'agent-cases'),{recursive:true});
-fs.writeFileSync(path.join(lists,'agent-cases/lead.json'),JSON.stringify({agent:'lead',repo,instructions:['README.md'],model:'lead',tools:'none',cases:[{...item,id:'a',control:true}]}));
-process.env.GIT_CONFIG_GLOBAL=path.join(tmpRoot,'gitconfig');
-fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL,['[user]','name=t','email=t@example.com',`[url "file://${origin}"]`,'insteadOf=https://github.com/'+repo+'.git',`[url "file://${lists}"]`,'insteadOf=https://github.com/o/lists.git'].join('\n'));
-for(const args of [['init','-q','-b','main'],['add','.'],['commit','-qm','lists']]) execFileSync('git',['-C',lists,...args]);
-fs.writeFileSync(path.join(scratchHome,'.config/agent-harness/agent-cases.json'),'{"repos":["o/lists"]}');
-const started=()=>fs.existsSync(file('cases'))?fs.readFileSync(file('cases'),'utf8').trim().split('\n').map(JSON.parse):[];
-const noted=result=>result.trace.filter(r=>r.stage==='agent-cases').map(r=>r.outcome);
-// A change that no agent is told of starts nothing.
-const plainOne=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
-assert.equal(plainOne.outcome,'reviewed'); same(noted(plainOne),['nothing','ok']); same(started(),[]);
-// A reviewer does not finish, so the round is repeated for the same head. Both starts carry one key, and T3 keeps one run for a key.
-const told=commit('told',base,{'README.md':'Wait.\n'}); data[7]=pin(told);
-says=()=>({fault:'wrong-model'});
-assert.equal((await review(7,{T3CODE_THREAD_ID:'lead-thread'})).outcome,'incomplete');
-says=()=>({});
-const again=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
-assert.equal(again.outcome,'reviewed'); same(noted(again),['started','ok']);
-const ask=['agent-cases-'+repo.replace('/','-')+'-7-'+told,{repo,base,head:told,pr:7,why:'review',notifyThreadId:'lead-thread'}];
-assert.equal(started().length,2);
-for(const [key,sent] of started()) { assert.equal(key,ask[0]); assert.deepEqual(sent,{...ask[1],project:'p'}); }
-// There is nothing to review: nothing starts.
-data[8]=pin(told); data.base=told; const nothing=await review(8);
-assert.match(nothing.summary,/Nothing to review/); same(noted(nothing),[]); data.base=base;
-// A start that fails is logged, and the review ends as it would.
-data[7]=pin(commit('told-2',base,{'README.md':'Do not wait.\n'})); fs.writeFileSync(file('no-cases'),'');
-const failed=await review();
-assert.equal(failed.outcome,'reviewed',failed.summary); same(noted(failed),['refused']); assert.equal(started().length,3);
-assert(!failed.summary.includes('agent-cases'));
-// A rendered brief that does not change starts nothing and sends no warning.
-fs.rmSync(file('no-cases'));
-fs.writeFileSync(path.join(lists,'agent-cases/lead.json'),JSON.stringify({agent:'lead',repo,instructions:null,render:'render.cjs',model:'lead',tools:'none',cases:[{...item,id:'a',control:true}]}));
-for(const args of [['add','.'],['commit','-qm','render list']]) execFileSync('git',['-C',lists,...args]);
-const renderBase=commit('render-base',base,{'render.cjs':'console.log("Same prompt")\n'});
-data.base=renderBase;
-data[7]=pin(commit('render-same',renderBase,{'README.md':'Unrelated.\n'}));
-const sameRender=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
-assert.equal(sameRender.outcome,'reviewed',sameRender.summary); same(noted(sameRender),['nothing','ok']); assert.equal(started().length,3);
-assert(!sameRender.sends[0].body.includes('Agent cases were not tried'));
-// When planning problems prevent any start (a broken head render script or malformed config), the review tells the lead and still blocks nothing.
-data[7]=pin(commit('broken-render',renderBase,{'render.cjs':'process.exit(5)\n'}));
-const broken=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
-assert.equal(broken.outcome,'reviewed',broken.summary); same(noted(broken),['refused']);
-assert.match(broken.sends[0].body,/Agent cases were not tried: lead:.*exit 5/);
-fs.writeFileSync(path.join(scratchHome,'.config/agent-harness/agent-cases.json'),'{');
-data[7]=pin(commit('bad-config',renderBase,{'README.md':'Still unrelated.\n'}));
-const badCfg=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
-assert.equal(badCfg.outcome,'reviewed',badCfg.summary); same(noted(badCfg),['refused']);
-assert.match(badCfg.sends[0].body,/Agent cases were not tried:/);
-data.base=base;
+data[7]=pin(commit('told',base,{'README.md':'Wait.'}));
+const result=await review(7);
+assert.equal(result.outcome,'reviewed');
+assert(!result.trace.some(r=>r.stage==='agent-cases'));
+assert(!fs.existsSync(file('cases')));
 """)
 
     def test_a_reviewer_that_skips_a_line_has_not_finished(self):
@@ -3132,7 +3138,7 @@ twoSeat = R.addReview(twoSeat, 3, done(b, {kind: 'fixes'}), [{...risk, key: '1-n
 same(R.circles(twoSeat, [a, b]), {kind: 'churn', source: 'links', reason: 'reviewer linked unfixed 1-nova-1', links: ['1-nova-1']}, 'incomplete round 2 did not reset cycle and linked finding alerts even before reviewer a finishes');
 """)
 
-    def test_summarize_circles_alerts_counts_per_source_and_flags_course_change(self):
+    def test_summarize_circles_alerts_counts_per_source_and_keeps_latest_reasons(self):
         self.check(r"""
 const alert = (pr, round, source) => ({action: 'review', stage: 'circles', outcome: 'churn', source, repo: 'o/r', pr, round});
 const grade = (pr, round, outcome, source) => ({action: 'circles-grade', stage: 'result', outcome, source, repo: 'o/r', pr, round});
@@ -3148,20 +3154,14 @@ same(s1.total, 5);
 same([s1.graded, s1.right, s1.wrong, s1.ungraded], [4, 2, 2, 1]);
 same(s1.bySource.links, {total: 3, right: 1, wrong: 1, ungraded: 1});
 same(s1.bySource.model, {total: 2, right: 1, wrong: 1, ungraded: 0});
-same([s1.first20Wrong, s1.courseChange], [2, false]);
-// Exactly 2 wrong in first 20 + 3rd wrong at position 21 stays within bar; 3rd wrong at position 20 triggers course change.
-const at21 = [];
-for (let i = 1; i <= 21; i++) {
-  at21.push(alert(i, 2, i % 2 ? 'links' : 'model'));
-  at21.push(grade(i, 2, i === 1 || i === 2 || i === 21 ? 'wrong' : 'right', i % 2 ? 'links' : 'model'));
-}
-same([R.summarizeCirclesAlerts(at21).first20Wrong, R.summarizeCirclesAlerts(at21).courseChange], [2, false]);
-const at20 = [];
-for (let i = 1; i <= 20; i++) {
-  at20.push(alert(i, 2, i % 2 ? 'links' : 'model'));
-  at20.push(grade(i, 2, i === 1 || i === 2 || i === 20 ? 'wrong' : 'right', i % 2 ? 'links' : 'model'));
-}
-same([R.summarizeCirclesAlerts(at20).first20Wrong, R.summarizeCirclesAlerts(at20).courseChange], [3, true]);
+rows.push({...grade(5, 3, 'wrong', 'links'), reason:'Different causes'});
+const three = R.summarizeCirclesAlerts(rows);
+same([three.wrong, three.ungraded], [3, 0]);
+same('courseChange' in three, false);
+rows.push({...grade(5, 3, 'right', 'links'), reason:'Same fault on replay'});
+const revised = R.summarizeCirclesAlerts(rows);
+same([revised.wrong, revised.right], [2, 3]);
+same(revised.reasons, {'o/r#5@3':{grade:'right',reason:'Same fault on replay'}});
 """)
 
     def test_a_small_finding_stops_nothing_and_an_unknown_one_is_serious(self):

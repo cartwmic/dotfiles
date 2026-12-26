@@ -19,6 +19,7 @@ PROFILES = ("personal", "axon-work-computer")
 DARWIN = sys.platform == "darwin"
 LINUX = sys.platform.startswith("linux")
 BROWSE = {"command": "/Users/test/.local/share/mise/shims/browse", "args": ["mcp"]}
+BROWSE_PERSONAL_LINUX = {"command": "/Users/test/.local/bin/browse", "args": ["mcp"]}
 BROWSE_FILES = [".config/mise/conf.d/browse.toml", ".local/bin/agent-download", ".local/bin/browse",
                 ".local/share/agent-harness/canonical/skills/using-browse/SKILL.md"]
 BROWSE_IGNORED = [".config/mise/conf.d/browse.toml", ".local/bin/agent-download", ".local/bin/browse",
@@ -66,7 +67,8 @@ class AgentBrowserRenderTest(unittest.TestCase):
         for profile, os_name in (("personal", "linux"), ("personal", "darwin"), ("axon-work-computer", "darwin")):
             with self.subTest(profile=profile, os=os_name):
                 servers = self.servers_as(profile, os_name, home="/Users/test")
-                self.assertEqual(servers["browse"], BROWSE)
+                want = BROWSE_PERSONAL_LINUX if (profile == "personal" and os_name == "linux") else BROWSE
+                self.assertEqual(servers["browse"], want)
                 self.assertNotIn("browser-harness", servers)
 
     def test_files_deploy_on_both_profiles_and_browser_harness_on_neither(self):

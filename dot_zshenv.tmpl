@@ -18,9 +18,14 @@ fi
 if [ -d "$HOME/.local/share/blood/bin" ]; then
   path=("$HOME/.local/share/blood/bin" ${path:#"$HOME/.local/share/blood/bin"})
   path=("$HOME/.local/share/op-shim" ${path:#"$HOME/.local/share/op-shim"})
+  if [ -d "$HOME/.local/share/browse-wrapper/bin" ]; then
+    path=("$HOME/.local/share/browse-wrapper/bin" ${path:#"$HOME/.local/share/browse-wrapper/bin"})
+  fi
   if [ -d "$HOME/.local/share/gh-wrapper/bin" ]; then
     path=("$HOME/.local/share/gh-wrapper/bin" ${path:#"$HOME/.local/share/gh-wrapper/bin"})
   fi
+elif [ -d "$HOME/.local/share/browse-wrapper/bin" ]; then
+  path=("$HOME/.local/share/browse-wrapper/bin" ${path:#"$HOME/.local/share/browse-wrapper/bin"})
 fi
 {{ else -}}
 # The kit's `workflows` and `lean-change` wrappers go ahead of the Rust `lean-change` shim. The directory exists only where the kit's files were applied

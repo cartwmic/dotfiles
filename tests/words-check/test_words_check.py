@@ -291,7 +291,7 @@ class WordsCheckJourneyTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         legacy = self.run_check("--item", "WORK-3", "--caller", "test-legacy", "--text-stdin", stdin_text="Old task.")
         self.assertEqual(legacy.returncode, 2)
-        self.assertIn('plane-item comment WORK-3 --text "Said: t3:<thread_id>/<message_id>"', legacy.stderr)
+        self.assertIn('plane-item add WORK-3 --said t3:<thread_id>/<message_id>', legacy.stderr)
 
     def test_reader_error_or_timeout_opens_cleanly_and_logs(self):
         # Reader error logs outcome=reader-error with fixed code (no stderr leak) and exits 0 with empty missing so the card opens cleanly.

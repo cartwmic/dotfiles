@@ -791,7 +791,7 @@ not have finished (and may be half of a change). Builders and leads call it; not
   A different tree or missing evidence triggers the full suite. Manual runs always run the full suite and can pass only on main.
 
   The `ci-ok` summary shows elapsed time from run creation, including runner queues. The two-minute target is advisory.
-  If the median across ten pull requests exceeds two minutes, use the runner logs to find and rebalance the slowest suites.
+  When a lead waited on CI, use the runner logs to find and rebalance the slowest suites; a median over a number of pull requests says nothing a wait does not.
   To undo the change, run `git revert <merge-sha>` and submit the revert for review.
 
   A whole-suite run of main on demand stays available: `main-batch-run dotfiles [--prs N,N]` starts `ci.yml` on main by hand, waits, and appends a line for every outcome

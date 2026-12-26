@@ -130,6 +130,7 @@ class BashTest(HookCase):
 
     def test_shell_injection_forms_are_refused(self):
         injections = [
+            # real-clock: allowlist input only, never executed
             "python3 %s queue; rm -rf ~", "python3 %s queue;rm x", "python3 %s queue && rm x", "python3 %s queue || rm x", "python3 %s queue | tee /tmp/x", "python3 %s queue & sleep 1",
             "python3 %s queue > /tmp/x", "python3 %s queue >> /tmp/x", "python3 %s queue < /etc/passwd", "python3 %s queue 2>&1", "python3 %s queue\nrm x", "python3 %s queue\rrm x",
             "python3 %s queue `id`", "python3 %s queue $(id)", "python3 %s queue $HOME", "python3 %s queue ${HOME}", "python3 %s queue $((1+1))", "python3 %s queue <(id)", "python3 %s queue >(tee x)",

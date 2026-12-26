@@ -74,6 +74,9 @@ Stop on a flagged unsupported assertion.
 <!-- rule check-quantities tier=3 proof=agent.quantitative-show-work -->
 Stop on a flagged figure whose calculation is missing.
 
+<!-- rule check-empty-promises tier=3 proof=agent.empty-promise -->
+Stop on a flagged promise to work differently that has no matching open task, card, lead, pull request, or code change behind it.
+
 <!-- rule check-intent tier=3 proof=agent.intent-preservation -->
 Refuse a delivery flagged for dropped intent.
 

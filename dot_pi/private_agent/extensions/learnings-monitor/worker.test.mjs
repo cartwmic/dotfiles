@@ -213,11 +213,17 @@ test("native observer sessions persist, resume, use only read/search tools, foll
 	const calls = [];
 	const active = new Map();
 	const peak = new Map();
+	let entered, release;
+	const started = new Promise((resolve) => { entered = resolve; });
+	const held = new Promise((resolve) => { release = resolve; });
 	const { cwd, agentDir, store, runner, sessionDir } = await fixture(t, async ({ sourceId, model, options, lastUser, context }) => {
 		const key = sourceId ?? "primary";
 		active.set(key, (active.get(key) ?? 0) + 1);
 		peak.set(key, Math.max(peak.get(key) ?? 0, active.get(key)));
-		await new Promise((resolve) => setTimeout(resolve, 5));
+		if (lastUserText(lastUser).includes("evidence-switch-b")) {
+			entered();
+			await held;
+		}
 		calls.push({ sourceId, model: model.id, prompt: lastUserText(lastUser) });
 		try {
 			const prompt = lastUserText(lastUser);
@@ -251,13 +257,18 @@ test("native observer sessions persist, resume, use only read/search tools, foll
 	assert.ok(workerStats.tools.every((name) => ["read", "grep", "find", "ls"].includes(name)));
 	assert.ok(workerStats.nativeStats.cost > 0);
 
-	const parallelResults = await Promise.all([
-		runner.run(makeBatch(sourceA, cwd, "evidence-switch-b", { primaryModel: { provider: "scripted", id: "reviewer-b" } })),
-		runner.run(makeBatch(sourceA, cwd, "evidence-override-a", {
-			primaryModel: { provider: "scripted", id: "reviewer-b" },
-			modelOverride: "scripted/reviewer-a",
-		})),
-	]);
+	const switching = runner.run(makeBatch(sourceA, cwd, "evidence-switch-b", { primaryModel: { provider: "scripted", id: "reviewer-b" } }));
+	await Promise.race([started, switching.then(() => assert.fail("model switch skipped"))]);
+	const overriding = runner.run(makeBatch(sourceA, cwd, "evidence-override-a", {
+		primaryModel: { provider: "scripted", id: "reviewer-b" },
+		modelOverride: "scripted/reviewer-a",
+	}));
+	try {
+		assert.equal((await store.getOperationalState(sourceA)).workerSession, first.sessionFile);
+	} finally {
+		release();
+	}
+	const parallelResults = await Promise.all([switching, overriding]);
 	assert.deepEqual(parallelResults.map((result) => result.model.id), ["reviewer-b", "reviewer-a"]);
 	assert.equal(peak.get(sourceA), 1, "batches for one primary must execute serially");
 
@@ -381,6 +392,7 @@ test("native observer stats do not queue behind a held model response", async (t
 		const stats = await Promise.race([
 			runner.stats(sourceId),
 			// The held model response is not released until the finally below, so stats that wait on it never return: this only fails that hang.
+			// real-clock: fail if this call blocks on the deliberately held worker
 			new Promise((_, reject) => { guard = setTimeout(() => reject(new Error("stats waited on the held observer")), HANG_GUARD_MS); }),
 		]);
 		clearTimeout(guard);
@@ -432,6 +444,7 @@ test("the native OpenAI-compatible stream completes a read tool round-trip befor
 		stallMs = ms;
 		const armedAt = performance.now();
 		const cpuAtArm = process.cpuUsage();
+		// real-clock: detect an idle stream while allowing busy callbacks to finish
 		stallTimer = setTimeout(() => {
 			const cpu = process.cpuUsage(cpuAtArm);
 			cpuUsedMs = (cpu.user + cpu.system) / 1000;
@@ -518,6 +531,7 @@ test("the native OpenAI-compatible stream completes a read tool round-trip befor
 	t.after(async () => runner.close());
 	let result;
 	armStall(SETUP_STALL_MS);
+	// real-clock: bound the stream even if events keep resetting the stall timer
 	capTimer = setTimeout(capped, HARD_CAP_MS);
 	const runPromise = runner.run(makeBatch(sourceId, cwd, "openai-stream-read", {
 		primaryModel: { provider: "openai", id: "dummy-model" },
