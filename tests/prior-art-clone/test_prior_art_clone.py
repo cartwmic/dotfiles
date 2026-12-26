@@ -20,6 +20,9 @@ import time
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from fake_clock import FakeClock, Hold  # noqa: E402
+
 SCRIPT = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_prior-art-clone"
 
 STUB_DU = """#!/bin/sh
@@ -83,7 +86,7 @@ echo $$ > "$STUB_DIR/pid"
 if [ "$STUB_MODE" = fail ]; then echo "fatal: repository not found" >&2; exit 128; fi
 mkdir -p "$dest"
 dd if=/dev/zero of="$dest/blob" bs=1048576 count="${STUB_MIB:-1}" 2>/dev/null
-if [ "$STUB_MODE" = hang ]; then exec sleep 600; fi
+if [ "$STUB_MODE" = hang ]; then exec sleep infinity; fi
 """
 
 
@@ -126,6 +129,8 @@ class Harness(unittest.TestCase):
                         STUB_DIR=str(self.stub))
         for name in ("PRIOR_ART_CAP_MIB", "STUB_MODE", "STUB_MIB"):
             self.env.pop(name, None)
+        self.clock = FakeClock(self.root, self.env, start=int(time.time()), python=True)
+        self.addCleanup(self.clock.close)
 
     def start(self, args, **env):
         return subprocess.Popen([sys.executable, str(self.script), *args], env=dict(self.env, **env), text=True,
@@ -153,6 +158,23 @@ class Harness(unittest.TestCase):
         return folder, int(proc.stdout.readline())
 
 
+    def run_for_virtual_seconds(self, seconds, **env):
+        """Run a held CMD until `seconds` of virtual clock time elapse on FakeClock, then release CMD."""
+        hold = Hold(self.root / "cmd.hold")
+        self.addCleanup(hold.close)
+        t0 = self.clock.now_ms()
+        proc = self.start(["file:///x/one", "--", "sh", "-c", hold.cmd], **env)
+        try:
+            end = time.monotonic() + 30
+            while self.clock.now_ms() - t0 < int(seconds * 1000) and proc.poll() is None and time.monotonic() < end:  # safety-deadline: hang guard waiting for virtual clock
+                time.sleep(0.005)
+            if self.clock.now_ms() - t0 < int(seconds * 1000) and proc.poll() is None:
+                raise AssertionError(f"virtual clock did not advance by {seconds}s")
+        finally:
+            hold.release()
+        out, err = proc.communicate(timeout=30)
+        return proc.returncode, out, err
+
     def signal_inside_the_wait(self):
         """Popen.wait(timeout) takes an internal lock, and a stop signal that raises inside it leaves the lock held, so the later wait for the group hung for
         good (about 1 run in 100 under load). The patch makes that certain: the lock sleeps while held, and a timer sends SIGTERM into the sleep. Returns the
@@ -178,7 +200,8 @@ class Harness(unittest.TestCase):
                  "# Python 3.15 waits on a pidfd or kqueue and never takes the lock while CMD lives; turn that off so the lock path is the one under test\n"
                  "subprocess._CAN_USE_PIDFD_OPEN = subprocess._CAN_USE_KQUEUE = False\n")
         try:
-            return self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", "exec tail -f /dev/null >/dev/null 2>&1"], timeout=20, STUB_MIB="0")
+            with self.clock.real_time(self.env, "reproduces SIGTERM landing inside Popen._wait while holding _waitpid_lock"):
+                return self.run_patched(patch, ["file:///x/one", "--", "sh", "-c", "exec tail -f /dev/null >/dev/null 2>&1"], timeout=20, STUB_MIB="0")
         finally:
             cmdpid = self.stub / "cmdpid"
             if cmdpid.exists():
@@ -527,15 +550,15 @@ class PriorArtClone(Harness):
             self.assertIn("idle", (self.stub / "du_ionice").read_text())
 
     def test_the_wait_between_size_reads_grows_with_how_long_a_read_took(self):
-        # CMD runs 2 s and each read takes 0.3 s (a stub du): waits of max(0.05, 4 x 0.3) = 1.2 s, so two reads while it runs and one after.
-        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "2"], PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
+        # CMD runs 2 virtual seconds and each read takes 0.3 s (a stub du): waits of max(0.05, 4 x 0.3) = 1.2 s, so two reads while it runs and one after.
+        code, _out, _err = self.run_for_virtual_seconds(2, PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
         self.assertEqual(code, 0)
         (rec,) = self.records()
         self.assertLessEqual(rec["walks"], 4)
         self.assertGreaterEqual(rec["walk_seconds"], 0.3 * rec["walks"] * 0.9)
 
     def test_the_log_says_how_many_size_reads_there_were_and_how_long_they_took(self):
-        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "0.5"])
+        code, _out, _err = self.run_for_virtual_seconds(0.5)
         (rec,) = self.records()
         self.assertEqual(code, 0)
         self.assertGreaterEqual(rec["walks"], 2)
@@ -933,7 +956,7 @@ class RedControls(Harness):
 
     def test_without_the_backoff_the_size_is_read_far_more_often(self):
         self.mutant("self.interval = max(self.floor, 4 * took)", "self.interval = self.floor")
-        code, _out, _err = self.run_to_end(["file:///x/one", "--", "sleep", "4"], PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
+        code, _out, _err = self.run_for_virtual_seconds(4, PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.3")
         self.assertEqual(code, 0)
         self.assertGreaterEqual(self.records()[0]["walks"], 5)
 

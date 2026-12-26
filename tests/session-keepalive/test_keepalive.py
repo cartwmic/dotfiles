@@ -21,6 +21,7 @@ from unittest import mock
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from old_suite import pruned  # noqa: E402
+from fake_clock import FakeClock, Hold  # noqa: E402
 import inproc  # noqa: E402  (the tick in this process after one real start)
 
 SCRIPT = Path(__file__).resolve().parents[2] / "dot_local/bin/executable_session-keepalive"
@@ -60,21 +61,21 @@ exit "${FAKE_ALERT_CODE:-0}"
 """
 
 FAKE_ORPHAN_SLEEPER = """#!/bin/sh
-sleep 30
+sleep infinity
 """
 
-# R6-B1: a leftover child that ignores SIGTERM (only SIGKILL stops it). It never ends by itself (ten minutes): a tick that returns did not wait for it.
+# R6-B1: a leftover child that ignores SIGTERM (only SIGKILL stops it). It never ends by itself: a tick that returns did not wait for it.
 FAKE_TERM_IGNORER = """#!/bin/sh
 trap '' TERM
-sleep 600
+sleep infinity
 """
 
-# R6-B1: a child that leaves the probe's process group (its own session) and keeps the stdout pipe open. It never ends by itself (ten minutes).
+# R6-B1: a child that leaves the probe's process group (its own session) and keeps the stdout pipe open. It never ends by itself.
 FAKE_SESSION_ESCAPER = """#!/usr/bin/env python3
-import os, sys, time
+import os, signal
 os.setsid()
 open(os.path.join(os.environ["FAKE"], "escaped"), "w").close()   # the test waits for this: from here on the group kill cannot reach it
-time.sleep(600)
+signal.pause()
 """
 
 
@@ -121,6 +122,7 @@ class Env:
         for k in list(self.env):
             if k.startswith("SESSION_KEEPALIVE_") and self.env[k] == "":
                 del self.env[k]
+        self.clock = FakeClock(self.root, self.env, start=int(time.time()), python=True)
 
     def run(self, **env):
         return inproc.run(SCRIPT, timeout=120, env=dict(self.env, **env), isolated=False)
@@ -190,6 +192,7 @@ class Env:
         return int(f.read_text()) if f.exists() else 0
 
     def close(self):
+        self.clock.close()
         self.tmp.cleanup()
 
 
@@ -444,7 +447,7 @@ class RefreshTest(unittest.TestCase):
             env.env["SESSION_KEEPALIVE_CHECKS"] = checks_json(
                 viscosity_check(mode="refresh", alertCommand=str(env.bin / "alert-cmd")))
             env.run(FAKE_CURL_CODE="7")
-            r = env.run(FAKE_CURL_CODE="7", FAKE_ALERT_SLEEP="5")
+            r = env.run(FAKE_CURL_CODE="7", FAKE_ALERT_SLEEP="infinity")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertEqual(env.lines()[-1]["action"], "alert-failed")
             self.assertGreater(env.check_state(CONN)["lastRefresh"], 0)
@@ -661,24 +664,28 @@ class CommandCheckTest(unittest.TestCase):
         # R6-N1: a tick killed mid-refresh (an apply's launchctl bootout, a crash) must not lose the
         # refresh time, or the next tick refreshes again and breaks the 15-minute promise.
         probe = self.env.write_probe("aws", fail_first=99)
-        refresh = self.env.write_refresh("aws", body="sleep 20")
+        hold = Hold(self.env.fake / "refresh.hold")
+        self.addCleanup(hold.close)
+        refresh = self.env.write_refresh("aws", body=hold.cmd)
         self.configure(command_check("aws", probe, mode="refresh", refresh=refresh, refreshTimeoutSeconds=60))
         self.env.run()   # first failure
         p = subprocess.Popen([str(SCRIPT)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              env=self.env.env, start_new_session=True)
         try:
             deadline = time.monotonic() + 15
-            while time.monotonic() < deadline and "refresh aws" not in self.env.joined_calls():
-                time.sleep(0.2)
-            self.assertIn("refresh aws", self.env.joined_calls())
+            while time.monotonic() < deadline and "refresh aws" not in self.env.joined_calls():  # safety-deadline: hang guard for refresh start
+                time.sleep(0.02)
+            if "refresh aws" not in self.env.joined_calls():
+                self.fail("refresh never started before deadline")
         finally:
+            hold.release()
             os.killpg(p.pid, signal.SIGKILL)
             p.wait()
         self.assertGreater(self.env.check_state("aws")["lastRefresh"], 0)
 
     def test_the_refresh_timeout_is_exit_124(self):
         probe = self.env.write_probe("aws", fail_first=99)
-        refresh = self.env.write_refresh("aws", body="sleep 5")
+        refresh = self.env.write_refresh("aws", body="sleep infinity")
         self.configure(command_check("aws", probe, mode="refresh", refresh=refresh,
                                      refreshTimeoutSeconds=1))
         self.env.run()
@@ -719,7 +726,7 @@ class IntervalTest(unittest.TestCase):
 
     def test_a_check_without_an_interval_runs_on_consecutive_ticks(self):
         # R4-B1: no lastRun gate at all, even when an earlier check takes most of the interval.
-        slow = self.env.write_probe("slow", body="sleep 1")
+        slow = self.env.write_probe("slow", body=self.env.clock.advance_cmd(1))
         fast = self.env.write_probe("fast")
         self.configure(command_check("slow", slow), command_check("fast", fast))
         self.env.run()
@@ -864,12 +871,12 @@ class LeakTest(unittest.TestCase):
 
     def test_a_timed_out_probe_leaks_nothing(self):
         # R5-N5: the timeout path must not carry the command (a raw TimeoutExpired would).
-        probe = self.env.write_probe("aws", token="TIMEOUT-TOKEN-5z", body="sleep 5")
+        probe = self.env.write_probe("aws", token="TIMEOUT-TOKEN-5z", body="sleep infinity")
         self.configure(command_check("aws", probe, probeTimeoutSeconds=1))
         r = self.env.run()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.env.lines()[-1]["probe"]["exitCode"], 124)
-        self.assert_leak_free(r, "TIMEOUT-TOKEN-5z", "sleep 5", "probe-aws")
+        self.assert_leak_free(r, "TIMEOUT-TOKEN-5z", "sleep infinity", "probe-aws")
 
     def test_the_unexpected_error_line_carries_no_command(self):
         # R5-N5: the error log line (a crash inside the tick) must not carry the command either.

@@ -20,6 +20,8 @@ from pathlib import Path
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+_sys.path.append(str(_Path(__file__).resolve().parent))
+from _cleanup import cleanup_procs  # noqa: E402
 from fake_clock import FakeClock, Hold  # noqa: E402
 from old_suite import pruned  # noqa: E402
 import procscan  # noqa: E402  (finds and signals processes from /proc, with no pkill or ps to start: tests/support/procscan.py)
@@ -198,35 +200,7 @@ class Env:
         return self.state / "qmd-refresh" / "lock"
 
     def cleanup(self):
-        self.clock.resume()
-        for p in self.procs:
-            if p.poll() is None:
-                p.kill()
-        for pid in procscan.with_environment("FAKE=%s" % self.fake):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        pid = self.fake / "qmd.pid"
-        if pid.exists():
-            try:
-                os.kill(int(pid.read_text()), signal.SIGKILL)
-            except (ProcessLookupError, ValueError):
-                pass
-        procscan.kill_matching(str(self.root))
-        for p in self.procs:
-            for stream in (p.stdout, p.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            try:
-                p.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait(timeout=5)
-        self.clock.close()
+        cleanup_procs(self.clock, self.procs, self.root, self.fake, extra_pid_files=(self.fake / "qmd.pid",))
         self.tmp.cleanup()
 
 

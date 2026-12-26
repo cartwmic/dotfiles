@@ -72,7 +72,6 @@
 2 tests/recap-proof/proof.py
 2 tests/run-and-wake/proof_lost_watcher.sh
 3 tests/run-and-wake/proof_t3_outage.sh
-9 tests/session-keepalive/test_keepalive.py
 2 tests/shx/test_note_image.py
 1 tests/stop-running-jobs/test_stop_running_jobs.py
 1 tests/support/killmatrix.py

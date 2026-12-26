@@ -22,6 +22,9 @@ import source_tree  # noqa: E402  (test_qmd has put tests/support on the path)
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
+_sys.path.append(str(_Path(__file__).resolve().parent))
+from _cleanup import cleanup_procs  # noqa: E402
+from fake_clock import FakeClock  # noqa: E402
 from old_suite import pruned  # noqa: E402
 
 PLIST = REPO / "Library/LaunchAgents/local.qmd-refresh.plist.tmpl"
@@ -364,35 +367,11 @@ class RunnerTest(unittest.TestCase):
         self.env = dict(HOME=str(self.root), PATH=SYS, FAKE=str(self.fake), QMD_REFRESH_BIN=str(self.bin),
                         QMD_REFRESH_LOG_DIR=str(self.logs))
         self.procs = []
-        from fake_clock import FakeClock
         self.clock = FakeClock(self.root, self.env, start=int(time.time()))
         self.addCleanup(self._cleanup_procs)
 
     def _cleanup_procs(self):
-        import procscan
-        self.clock.resume()
-        for p in self.procs:
-            if p.poll() is None:
-                p.kill()
-        for pid in procscan.with_environment("FAKE=%s" % self.fake):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        procscan.kill_matching(str(self.root))
-        for p in self.procs:
-            for stream in (p.stdout, p.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
-            try:
-                p.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait(timeout=5)
-        self.clock.close()
+        cleanup_procs(self.clock, self.procs, self.root, self.fake, extra_pid_files=(self.fake / "leftover.pid",))
 
     def popen(self, *args, **env):
         p = subprocess.Popen(["/bin/sh", str(RUNNER), *args], env=dict(self.env, **env), text=True,

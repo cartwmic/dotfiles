@@ -343,7 +343,13 @@ def run_script(script, *args, input=None, env=None, cwd=None, argv0=None, isolat
     `env` is the whole environment the script sees (default: this process's own). `input` is text. Returns a CompletedProcess with text stdout and stderr.
     A Python program the script starts with subprocess.run is run in this process too (see `_children`).
     """
-    status, out, err = _execute(script, args, (input or "").encode("utf-8"), env, cwd, argv0, isolated=isolated, bytecode=bytecode)
+    clock_dir = (os.environ if env is None else env).get("FAKE_CLOCK_DIR")
+    if clock_dir:
+        import fake_clock
+        with fake_clock.inproc_clock(clock_dir):
+            status, out, err = _execute(script, args, (input or "").encode("utf-8"), env, cwd, argv0, isolated=isolated, bytecode=bytecode)
+    else:
+        status, out, err = _execute(script, args, (input or "").encode("utf-8"), env, cwd, argv0, isolated=isolated, bytecode=bytecode)
     return subprocess.CompletedProcess([sys.executable, *(["-I"] if isolated else []), *([] if bytecode else ["-B"]), str(Path(script).resolve()), *map(str, args)], status,
                                        out.decode("utf-8", "replace"), err.decode("utf-8", "replace"))
 
