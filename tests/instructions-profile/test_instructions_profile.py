@@ -205,7 +205,6 @@ class InstructionProfileTests(unittest.TestCase):
                 self.assertNotIn("[tier:", render(template, profile))
 
     def test_the_blood_default_rule_is_in_every_personal_render_only(self):
-        # Nothing about Blood may reach axon-work-computer or termux without explicit word.
         self.assertEqual(render(GEMINI, "personal").split("\n").count(BLOOD_DEFAULT), 1)
         for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items():
             for profile in ("personal", "axon-work-computer", "termux"):
@@ -216,19 +215,23 @@ class InstructionProfileTests(unittest.TestCase):
                         self.assertNotIn("blood", text.lower())
         principles = (ROOT / "dot_local" / "share" / "agent-harness" / "design-principles.md").read_text(encoding="utf-8")
         self.assertNotIn("blood", principles.lower())
-        # Scan every managed file rendered for axon-work-computer (via chezmoi archive) to prove zero Blood references reach the work computer,
-        # and confirm profile-personal.md is excluded outside personal.
+
+    def test_only_the_work_mac_report_install_and_launchers_reference_blood(self):
         for goos in ("darwin", "linux"):
             cm = source_tree.ScratchChezmoi("axon-work-computer")
             override = json.dumps({"profile": "axon-work-computer", "chezmoi": {"os": goos}, **WORK_DATA})
             res = cm.run("archive", "--format=tar", "--override-data", override, check=True)
             names = set()
+            references = set()
             with tarfile.open(fileobj=io.BytesIO(res.stdout), mode="r:") as tf:
                 for member in tf.getmembers():
                     if member.isfile():
                         names.add(member.name)
                         data = tf.extractfile(member).read()
-                        self.assertNotIn(b"blood", data.lower(), f"{goos}: {member.name}")
+                        if b"blood" in data.lower():
+                            references.add(member.name)
+            expected = {"68_blood.sh", ".local/bin/blood-exec", ".local/bin/repo-facts"} if goos == "darwin" else set()
+            self.assertEqual(references, expected, goos)
             self.assertGreater(len(names), 100)
             self.assertNotIn(".local/share/agent-harness/canonical/instructions/profile-personal.md", names, goos)
 

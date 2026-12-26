@@ -49,6 +49,19 @@ class CiWait(unittest.TestCase):
     def sh(self, body, cwd=None):
         return subprocess.run([SH, "-c", f"set -eu\nstatus=0\n{body}\necho status=$status\n"], capture_output=True, text=True, timeout=60, cwd=cwd)
 
+    def test_pi_terminal_runs_once_after_the_pool_and_its_failure_blocks_the_gate(self):
+        path = "tests/pi-trim/runtime.test.mjs"
+        self.assertEqual(CI_LINUX.count(path), 1)
+        start = CI_LINUX.index("pi_started=")
+        self.assertLess(CI_LINUX.index("python3 scripts/ci-par.py"), start)
+        self.assertLess(CI_LINUX.index("ci_wait node-and-bun-tests"), start)
+        snippet = CI_LINUX[start:CI_LINUX.index("vps_started=", start)]
+        self.assertIn(path, snippet)
+        result = self.sh(f". {CI_WAIT}\nnode_compile_cache=\nnode() {{ return 3; }}\n{snippet}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(fail_line().findall(result.stdout), ["pi-terminal"])
+        self.assertIn("status=1", result.stdout)
+
     def test_a_failed_run_prints_the_line_the_gate_reads_and_sets_the_status(self):
         r = self.sh(f". {CI_WAIT}\nstarted=$(date +%s)\nsh -c 'exit 3' &\npid=$!\nci_wait tests/pi-mcp-lazy \"$pid\" \"$started\"")
         self.assertEqual(r.returncode, 0, r.stderr)

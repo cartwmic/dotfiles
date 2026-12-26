@@ -169,10 +169,286 @@ class LeadNextCli(unittest.TestCase):
         })
         if extra_env:
             env.update(extra_env)
+        if args and args[0] in ("--start", "--player"):
+            output = self.dir / "caller-output"
+            with output.open("w") as stream:
+                result = subprocess.run([str(self._binary), *args], stdout=stream, stderr=subprocess.PIPE, text=True, timeout=30, env=env)
+            result.stdout = output.read_text()
+            return result
         return subprocess.run([str(self._binary), *args], capture_output=True, text=True, timeout=30, env=env)
 
     def _log_rows(self) -> list[dict]:
         return [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_fresh_install_after_report_edit_without_compiler(self):
+        plat = BLOOD_CLI.host_platform()
+        if not plat:
+            self.skipTest("unsupported download platform")
+        fresh = self.dir / "fresh"
+        for name in ("repo-facts", "components", "common", "lead-next"):
+            shutil.copytree(REPO / "blood" / name, fresh / "blood" / name, ignore=shutil.ignore_patterns(".blood"))
+        for name in ("workspace.blood", "package.lock"):
+            shutil.copyfile(REPO / "blood" / name, fresh / "blood" / name)
+        (fresh / "scripts").mkdir()
+        shutil.copy2(REPO / "scripts/ci-install-tool.sh", fresh / "scripts/ci-install-tool.sh")
+        pins = REPO / "scripts/ci-tool-pins.txt"
+        version, repo, filename, digest, _ = BLOOD_CLI.read_pin(pins, "lead-next", plat)
+        data = pins.read_text()
+        archive = self.dir / repo / "releases/download" / version / filename
+        archive.parent.mkdir(parents=True)
+        BLOOD_CLI._write_deterministic_tar_gz(archive, "lead-next", self._binary)
+        local = fresh / "scripts/ci-tool-pins.txt"
+        local.write_text(data.replace(digest, BLOOD_CLI.sha256_file(archive)))
+        with (fresh / "blood/repo-facts/main.blood").open("a") as report:
+            report.write("\n// report-only edit\n")
+        env = dict(HOME=str(fresh), PATH="/usr/bin:/bin", BLOOD_CC="/missing/clang",
+                   CI_TOOL_BASE_URL=self.dir.as_uri(), CI_TOOL_RETRY_DELAY="0")
+        self._binary = fresh / ".local/share/blood/bin/lead-next"
+        self.assertFalse(self._binary.exists())
+        subprocess.run([sys.executable, REPO / "scripts/blood.py", "apply", fresh], env=env, check=True, timeout=60)
+        log = fresh / ".local/state/blood/install.jsonl"
+        self.assertEqual(json.loads(log.read_text().splitlines()[-1])["packages"],
+                         {"repo-facts": "prebuilt-stale", "lead-next": "prebuilt-ok"})
+        self._add_thread("t", "antigravity", "2026-12-25T05:00:00Z")
+        self._write_allowances("2026-12-25T06:58:00Z", [])
+        result = self.run_cli("--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["actionId"])
+
+    def test_rendered_container_redirects_only_to_a_usable_picker(self):
+        import source_tree
+        cm = source_tree.ScratchChezmoi("personal")
+        cm.config.write_text("data:\n  profile: personal\n  container:\n    enabled: true\n")
+        hooks = cm.home / ".local/share/agent-harness/hooks"
+        rendered = cm.run("apply", "--exclude=scripts,externals", text=True)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        picker = cm.home / ".local/share/blood/bin/lead-next"
+        picker.parent.mkdir(parents=True, exist_ok=True)
+        picker.symlink_to(self._binary)
+        history = cm.home / ".local/state/steward-checks/allowances/history.jsonl"
+        history.parent.mkdir(parents=True, exist_ok=True)
+        path = str(cm.home / ".local/bin") + ":/usr/bin:/bin"
+        ready = str(picker.parent) + ":" + path
+        for tool, field, seat in (("t3_thread_launch", "message", "Lead"), ("delegate_task", "task", "Test Player")):
+            payload = dict(tool_name="mcp__t3_code__" + tool, tool_input={field: "Seat: " + seat + "\nJOB-1"})
+
+            def check(search, code):
+                result = subprocess.run([sys.executable, "-I", hooks / "t3_text_gate.py", "--harness", "codex"],
+                                        env=dict(HOME=str(cm.home), PATH=search), input=json.dumps(payload),
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+                if code == 2:
+                    self.assertIn("lead-next", result.stderr)
+
+            history.unlink(missing_ok=True)
+            with self.subTest(seat=seat, case="no local readings"):
+                check(ready, 10)
+            for raw in ("", "invalid", '{"at":"invalid","account":"example"}'):
+                history.write_text(raw + "\n")
+                with self.subTest(seat=seat, reading=raw):
+                    check(ready, 10)
+            history.write_text('{"at":"2026-12-25T06:58:00Z","account":"example"}\n')
+            with self.subTest(seat=seat, case="picker outside PATH"):
+                check(path, 10)
+            check(ready, 2)
+
+    def test_compiled_launch_hook_and_starts(self):
+        import datetime
+        import hashlib
+
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        now -= datetime.timedelta(minutes=20)
+        def at(minutes):
+            return (now + datetime.timedelta(minutes=minutes)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        share = self.dir / ".local/share"
+        (share / "blood/bin").mkdir(parents=True)
+        (share / "blood/bin/lead-next").symlink_to(self._binary)
+        (share / "steward-checks").symlink_to(REPO / "dot_local/share/steward-checks")
+        hooks = share / "agent-harness/hooks"
+        hooks.mkdir(parents=True)
+        for name in ("t3_text_gate.py", "antigravity_payload.py", "executable_vouch_adapter.py"):
+            shutil.copy(REPO / "dot_local/share/agent-harness/hooks" / name, hooks / name.removeprefix("executable_"))
+        import hooks_render
+        shutil.copy(hooks_render.hooks_dir("personal")/"guard_deadline.py", hooks)
+        shutil.copy(REPO / "tests/seat-models/fixtures/seat-models.json", self.seat_models)
+        self.plane_file.write_text(json.dumps([dict(key="JOB-1", title="Work", priority="urgent", labels=[],
+                                                   waits_for_owner=False, created_at=at(-160))]))
+        brief = self.dir / "brief"
+        brief.write_text("Seat: Lead\nBoard item: JOB-1\nDo the work")
+        meters = self.dir / "steward-checks/allowances"
+        meters.mkdir(parents=True)
+        readings, accounts = [], []
+        for driver, used in [("codex", 10), ("claudeAgent", 60), ("antigravity", 10)]:
+            key = hashlib.sha256(f"{driver}\nexample\nweekly\n".encode()).hexdigest()[:16]
+            for offset, value in [(-240, 5), (-120, 10)]:
+                readings.append(dict(at=at(offset), account=key, usedPercent=value, resetsAt=at(48*60)))
+            accounts.append(dict(driver=driver, id="example", limits=dict(checkedAt=at(0), windows=[
+                dict(kind="weekly", label="Weekly", usedPercent=used, resetsAt=at(48*60))])))
+            self._add_thread(driver, driver, at(-240), at(-120))
+        (meters / "history.jsonl").write_text("".join(json.dumps(r)+"\n" for r in sorted(readings, key=lambda r:r["at"])))
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
+        for driver in ("codex", "claudeAgent", "antigravity"):
+            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=driver, provider_instance_id=driver,
+                         requested_at=at(-240), completed_at=at(-120), status="completed", payload_json=json.dumps(dict(startedAt=at(-240))))
+        (self.dir / ".local/bin").mkdir()
+        # A committed launch can still lose its reply. Simulate that in the fixture store.
+        (self.dir / "accept.py").write_text(f"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, {str(REPO / 'tests/support')!r})
+import t3_store
+home = Path.home()
+t3_store.add(home / '.t3', 'orchestration_v2_projection_messages',
+             thread_id='accepted', role='user', payload_json=json.dumps(dict(text=(home / 'received').read_text())))
+""")
+        t3 = _write_fake_bin(self.dir / ".local/bin/t3", """
+case "$1 $2" in
+  "usage limits") cat "$HOME/limits" ;;
+  "thread show") echo '{"thread":{"projectId":"example","providerInstanceId":"claudeAgent","model":"example"}}' ;;
+  "thread start")
+    test "$3" = example && test "$4" = - && test "$6/$8" = "${EXPECTED_MODEL:-codex/gpt-6.3-astra}" || exit 7
+    grep -q "estimated .* weekly points" "$HOME/caller-output" || exit 12
+    tail -1 "$HOME/agent-ops/workflows.jsonl" | grep -q '"outcome":"estimate"' || exit 8
+    cat > "$HOME/received"
+    if test -f "$HOME/accepted"; then python3 "$HOME/accept.py" || exit 13; exit 130; fi
+    if test -f "$HOME/interrupted"; then exit 130; fi
+    if test -f "$HOME/refuse"; then echo "Model example is not advertised by provider sample." >&2; exit 1; fi
+    echo '{"threadId":"new"}' ;;
+  *) exit 11 ;;
+esac""")
+        env = dict(HOME=str(self.dir), XDG_STATE_HOME=str(self.dir), ASK_OWNER_T3_BIN=str(t3),
+                   T3CODE_THREAD_ID="parent", SEAT_MODELS_PATH=str(self.seat_models),
+                   SEATS_POLICY_PATH=str(REPO / "dot_local/share/agent-harness/seats/seats.json"))
+        env["PATH"] = str(share / "blood/bin") + os.pathsep + os.environ["PATH"]
+        for name, field, seat, flag in [("t3_code__t3_thread_launch","message","Lead","--start"),
+                                        ("t3_code_direct__delegate_task","task","Test Player","--player")]:
+            payload = dict(tool_name="mcp__"+name,tool_input={field:"Seat: "+seat+"\nJOB-1"})
+            hook = subprocess.run([sys.executable,"-I",str(hooks/"t3_text_gate.py"),"--harness","codex"],
+                                  env={**os.environ,**env},input=json.dumps(payload),text=True,capture_output=True)
+            self.assertEqual(hook.returncode, 2, hook.stderr)
+            self.assertIn("lead-next "+flag+" JOB-1 BRIEF_FILE",hook.stderr)
+        def start(flag="--start"):
+            return self.run_cli(flag,"JOB-1",str(brief),now=at(0),extra_env=env)
+        normal = self.plane_file.read_text()
+        hard = dict(json.loads(normal)[0], labels=["hard-build"], created_at=at(-200))
+        self.plane_file.write_text(json.dumps([hard, dict(json.loads(normal)[0], key="JOB-2")]))
+        # Both Google and Claude can start the hard build. Google has more room.
+        google = accounts.pop()
+        competing = json.loads(json.dumps(accounts[1]))
+        competing["limits"]["windows"][0]["usedPercent"] = 11
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing])))
+        env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
+        alone = start()
+        self.assertIn("Started new", alone.stdout, alone.stderr)
+        (meters / "dispatch.json").unlink()
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[google, competing])))
+        env["EXPECTED_MODEL"] = "antigravity/gemini-4-neon"
+        neon = start()
+        self.assertIn("Started new", neon.stdout, neon.stderr)
+        self.assertIn("JOB-1 (hard-build)", (self.dir / "received").read_text())
+        del env["EXPECTED_MODEL"]
+        (meters / "dispatch.json").unlink()
+        (self.dir / "received").unlink()
+
+        # A reserved Claude account must not block the first job on Codex.
+        limits = json.dumps(dict(accounts=accounts))
+        available = json.loads(limits)
+        available["accounts"][1]["limits"]["windows"][0]["usedPercent"] = 10
+        (self.dir / "limits").write_text(json.dumps(available))
+        (meters / "dispatch.json").write_text(json.dumps(dict(since=at(-120), starts=[
+            dict(key="claudeAgent", at=at(-1), cost=5, id="earlier", kind="lead", item="JOB-3")
+        ])))
+        blocked = self.run_cli("--start", "JOB-2", str(brief), now=at(0), extra_env=env)
+        self.assertIn("JOB-1", blocked.stdout)
+        self.assertFalse((self.dir / "received").exists())
+        launched = start()
+        self.assertIn("Started new", launched.stdout, launched.stderr)
+        self.assertIn("JOB-1 (hard-build)", (self.dir / "received").read_text())
+        (meters / "dispatch.json").unlink()
+        self.plane_file.write_text(normal)
+        # With the explicit Sonnet-first table, the Claude account still starts Opus.
+        available["accounts"][0]["limits"]["windows"][0]["usedPercent"] = 60
+        (self.dir / "limits").write_text(json.dumps(available))
+        env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
+        claude = start()
+        self.assertIn("Started new", claude.stdout, claude.stderr)
+        (meters / "dispatch.json").unlink()
+        # The lead rule must not change the first configured model for players.
+        env["EXPECTED_MODEL"] = "claudeAgent/claude-sonnet-5-5"
+        player = start("--player")
+        self.assertIn("Started new", player.stdout, player.stderr)
+        self.assertIn("Seat: Test Player — Sonnet", (self.dir / "received").read_text())
+        del env["EXPECTED_MODEL"]
+        (meters / "dispatch.json").unlink()
+        (self.dir / "limits").write_text(limits)
+        interrupted = self.dir / "interrupted"
+        interrupted.touch()
+        self.assertNotEqual(start().returncode, 0)
+        interrupted.unlink()
+        self.assertNotIn("Started new", start().stdout)
+        (meters / "dispatch.json").unlink()
+        (self.dir / "accepted").touch()
+        self.assertIn("Started accepted", start().stdout)
+        (self.dir / "accepted").unlink()
+        self.assertNotIn("Started new", start().stdout)
+        (meters / "dispatch.json").unlink()
+        (self.dir / "refuse").touch()
+        self.assertNotEqual(start().returncode,0)
+        (self.dir / "refuse").unlink()
+        first=start()
+        self.assertEqual(first.returncode,0,first.stderr)
+        self.assertRegex(first.stdout,r"estimated .* weekly points.*\nStarted new")
+        saved = json.loads((meters / "dispatch.json").read_text())["starts"][0]
+        self.assertGreaterEqual(datetime.datetime.fromisoformat(saved["at"].replace("Z", "+00:00")).timestamp(),
+                                (self.dir / "received").stat().st_mtime_ns // 1_000_000 / 1000)
+        self.assertIn("Do the work",(self.dir/"received").read_text())
+        self.assertIn("Wait",start().stdout)
+        # Independently replay the same readings without the new start.
+        (meters/"dispatch.json").unlink()
+        original = brief.read_text()
+        brief.write_text("Seat: Fresh Player — Try the retry button and report the result here.\nBoard item: JOB-1")
+        player=start("--player")
+        brief.write_text(original)
+        self.assertIn("Started new",player.stdout,player.stderr)
+        self.assertTrue((self.dir/"received").read_text().startswith("Seat: Test Player"))
+        self.assertIn("Try the retry button and report the result here.", (self.dir/"received").read_text())
+        (meters/"dispatch.json").unlink()
+        def scan(minutes=0):
+            r=subprocess.run(["node","--experimental-strip-types",str(share/"steward-checks/allowance-check.ts"),"--t3",str(t3)],
+                             input=json.dumps(dict(now=int(now.timestamp()*1000)+minutes*60000,marks={},balance=True)),
+                             env={**os.environ,**env},text=True,capture_output=True,check=True)
+            return json.loads(r.stdout)["balance"]
+        self.assertEqual(scan(), "Recorded job costs")
+        # A settled lead has a paid source turn and a flat destination.
+        state = json.loads((meters / "dispatch.json").read_text())
+        state["starts"] = [dict(key="claudeAgent", kind="lead", at=at(-15*24*60), cost=5, id="claudeAgent", run="early", item="JOB-2")]
+        (meters / "dispatch.json").write_text(json.dumps(state))
+        t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id="claudeAgent",
+                     provider_instance_id="codex", requested_at=at(3), completed_at=at(4),
+                     status="completed", payload_json=json.dumps(dict(startedAt=at(3))))
+        scan(10)
+        reports = lambda: [r for r in map(json.loads, self.workflows_log.read_text().splitlines()) if r.get("startRun") == "early"]
+        self.assertEqual([r["outcome"] for r in reports()], ["awaiting-meter"])
+        # A start consults a temporary reading. Only the scheduled check
+        # persists a reading and therefore owns settlement.
+        accounts[0]["limits"]["checkedAt"] = at(15)
+        accounts[0]["limits"]["windows"][0]["usedPercent"] += 1
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
+        interrupted.touch()
+        start()
+        interrupted.unlink()
+        self.assertEqual([r["outcome"] for r in reports()], ["awaiting-meter"])
+        accounts[0]["limits"]["checkedAt"] = at(20)
+        accounts[0]["limits"]["windows"][0]["usedPercent"] += 1
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
+        scan(20)
+        self.assertEqual([r["outcome"] for r in reports()], ["awaiting-meter", "partial"])
+        costs = {part["key"]: part["points"] for part in reports()[-1]["parts"]}
+        self.assertEqual(costs, {"codex": 2, "claudeAgent": 5})
+        outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
+        self.assertEqual(outcomes.count("started"),8)
+        self.assertEqual(outcomes.count("refused"),1)
 
     def test_end_to_end_ranking_owner_waits_tail_read_and_action_log_privacy(self) -> None:
         self.plane_file.write_text(json.dumps([
@@ -239,10 +515,12 @@ class LeadNextCli(unittest.TestCase):
         self.assertEqual(json.loads(r2.stdout)["pick"]["model"]["name"], "neon")
 
     def test_hard_build_stale_reset_and_unnamed_sonnet_lead_fallback(self) -> None:
-        # Remove lead_rotation so fallback runs: (1) Opus lead keeps its own 'Opus 5.6 low' label ahead of 'Opus 5.6 high' reviewer;
-        # (2) Sonnet lead still covers normal jobs while Opus reviewer covers hard-build.
+        # Without a rotation, prefer the lead over a reviewer on the same account.
         raw = json.loads(self.seat_models.read_text(encoding="utf-8"))
         del raw["lead_rotation"]
+        defaults = self.dir / ".local/share/agent-harness/seats/lead-defaults.json"
+        defaults.parent.mkdir(parents=True, exist_ok=True)
+        defaults.write_text(json.dumps(json.loads((REPO / "tests/seat-models/fixtures/seat-models.json").read_text())["lead_rotation"]))
         raw["reviewers"][0]["label"] = "Opus 5.6 high"
         raw["lead"] = {"label": "Opus 5.6 low", "instanceId": "claudeAgent", "model": "claude-opus-5-6", "options": []}
         self.seat_models.write_text(json.dumps(raw), encoding="utf-8")
@@ -252,15 +530,29 @@ class LeadNextCli(unittest.TestCase):
             {"key": "AGENT-801", "title": "Normal task", "priority": "medium", "target_date": None, "start_date": None, "labels": [], "created_at": "2026-12-24T02:00:00Z"},
         ]), encoding="utf-8")
         self._write_allowances("2026-12-25T06:58:00Z", [
-            {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 40.0, "headroomPerHour": 0.50, "mayUsePerHour": 1.00, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "readingAt": "2026-12-25T06:56:00Z", "ageMinutes": 2},
+            {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 40.0, "headroomPerHour": 0.90, "mayUsePerHour": 1.00, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "readingAt": "2026-12-25T06:56:00Z", "ageMinutes": 2},
             {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "readingAt": "2026-12-25T06:56:00Z", "ageMinutes": 2},
         ])
         r_lead_opus = self.run_cli("--json", now="2026-12-25T07:05:00Z")
         self.assertEqual(r_lead_opus.returncode, 0, r_lead_opus.stderr)
+        self.assertIn("google-opus", [m["name"] for m in json.loads(r_lead_opus.stdout)["models"]])
         p_lo = json.loads(r_lead_opus.stdout)["pick"]
         self.assertEqual((p_lo["item"]["key"], p_lo["model"]["label"]), ("AGENT-800", "Opus 5.6 low"))
 
-        # With Sonnet lead, hard-build still routes to Opus reviewer (never Sonnet).
+        explicit = dict(raw, lead_rotation=json.loads(defaults.read_text()))
+        self.seat_models.write_text(json.dumps(explicit))
+        recommended = self.run_cli("--json", now="2026-12-25T07:05:00Z")
+        self.assertEqual(json.loads(recommended.stdout)["pick"]["model"]["model"], "claude-opus-5-6")
+
+        # A Google Opus lead has no reading here. The other Opus can still take hard builds.
+        raw["lead"] = {"label": "Google Opus", "instanceId": "antigravity", "model": "claude-opus-5-5", "options": []}
+        self.seat_models.write_text(json.dumps(raw), encoding="utf-8")
+        other = self.run_cli("--json", now="2026-12-25T07:05:00Z")
+        self.assertEqual(other.returncode, 0, other.stderr)
+        pick = json.loads(other.stdout)["pick"]
+        self.assertEqual((pick["item"]["key"], pick["model"]["instanceId"]), ("AGENT-800", "claudeAgent"))
+
+        # A legacy Sonnet lead cannot displace Opus on the Claude account.
         raw["lead"] = {"label": "Sonnet 5.5", "instanceId": "claudeAgent", "model": "claude-sonnet-5-5", "options": []}
         self.seat_models.write_text(json.dumps(raw), encoding="utf-8")
         r_opus = self.run_cli("--json", now="2026-12-25T07:05:00Z")
@@ -268,7 +560,7 @@ class LeadNextCli(unittest.TestCase):
         p_opus = json.loads(r_opus.stdout)["pick"]
         self.assertEqual((p_opus["item"]["key"], p_opus["model"]["model"]), ("AGENT-800", "claude-opus-5-6"))
 
-        # Stale Claude (ageMinutes=110 at 06:58Z -> 127m old at 07:15Z) + reset Codex (07:00Z) -> AGENT-801 passes AGENT-800 onto Neon!
+        # Stale Claude (ageMinutes=110 at 06:58Z -> 127m old at 07:15Z) + reset Codex (07:00Z) -> Neon takes the hard job.
         self._write_allowances("2026-12-25T06:58:00Z", [
             {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 40.0, "headroomPerHour": 0.90, "mayUsePerHour": 1.00, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 110},
             {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 5},
@@ -277,11 +569,11 @@ class LeadNextCli(unittest.TestCase):
         r_stale = self.run_cli("--json", now="2026-12-25T07:15:00Z")
         self.assertEqual(r_stale.returncode, 0, r_stale.stderr)
         d_stale = json.loads(r_stale.stdout)
-        self.assertEqual(d_stale["pick"]["item"]["key"], "AGENT-801")
+        self.assertEqual(d_stale["pick"]["item"]["key"], "AGENT-800")
         self.assertEqual(d_stale["pick"]["model"]["name"], "neon")
-        self.assertEqual([s["key"] for s in d_stale["skipped"]], ["AGENT-800"])
+        self.assertEqual([s["key"] for s in d_stale["skipped"]], [])
 
-        # Over-budget Claude skips hard-build and picks normal job on Google; verify JSON contract fields read by watchdog even when 5h-blocked.
+        # Both accounts are blocked. The watchdog still receives their readings.
         self._write_allowances("2026-12-25T07:00:00Z", [
             {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "low", "left": 10.0, "headroomPerHour": -0.50, "mayUsePerHour": 0.84, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 2},
             {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 8.0, "sessionResetsAt": "2026-12-25T07:20:00Z", "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 2},
@@ -290,18 +582,18 @@ class LeadNextCli(unittest.TestCase):
         self.assertEqual(r_5h.returncode, 0, r_5h.stderr)
         d_5h = json.loads(r_5h.stdout)
         self.assertIsNone(d_5h["pick"])
-        by_inst = {m["instanceId"]: m for m in d_5h["models"]}
-        self.assertFalse(by_inst["antigravity"]["eligible"])
-        self.assertAlmostEqual(by_inst["antigravity"]["headroomPerHour"], 0.74)
-        self.assertAlmostEqual(by_inst["claudeAgent"]["headroomPerHour"], -0.50)
+        by_name = {m["name"]: m for m in d_5h["models"]}
+        self.assertFalse(by_name["neon"]["eligible"])
+        self.assertAlmostEqual(by_name["neon"]["headroomPerHour"], 0.74)
+        self.assertAlmostEqual(by_name["opus"]["headroomPerHour"], -0.50)
 
-        # After 5h reset at 07:20Z, Google becomes eligible and picks normal job while skipping hard-build.
+        # After 5h reset at 07:20Z, Google becomes eligible and takes the first job.
         r = self.run_cli("--json", now="2026-12-25T07:25:00Z")
         self.assertEqual(r.returncode, 0, r.stderr)
         data = json.loads(r.stdout)
-        self.assertEqual(data["pick"]["item"]["key"], "AGENT-801")
+        self.assertEqual(data["pick"]["item"]["key"], "AGENT-800")
         self.assertEqual(data["pick"]["model"]["name"], "neon")
-        self.assertEqual([s["key"] for s in data["skipped"]], ["AGENT-800"])
+        self.assertEqual([s["key"] for s in data["skipped"]], [])
 
         # Expired full scan (>2h elapsed) holds every model.
         r_exp = self.run_cli("--json", now="2026-12-25T09:30:00Z")

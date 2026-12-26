@@ -24,11 +24,17 @@ MONTHS = (
     "", "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December",
 )
-DOC_MARKERS = ("shartifacts.internal", ".apk", "-trial.internal", "trial.internal")
+DOC_MARKERS = ("shartifacts.", ".apk", "-trial.internal", "trial.internal")
 QUOTE_RE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s]*?[?&]text=([^&)\s]*)[^)\s]*\)")
-SHART_RE = re.compile(r"https?://shartifacts\.internal\.cartwmic\.com/(?:view|a)/[A-Za-z0-9_-]+")
+SHART_RE = re.compile(r"https?://shartifacts\.[a-z0-9.-]+/(?:view|a)/[A-Za-z0-9_-]+")
 URL_RE = re.compile(r"https?://[^\s)\]>\"']+")
 WORD_RE = re.compile(r"[a-z0-9]{4,}")
+RESULT_SENTENCE_RE = re.compile(
+    r"(?i)\b(?:your report|your question|you asked|as you(?: had)? approved|as agreed|answers your|went to |sent to |was sent)\b"
+)
+BOILERPLATE_SENTENCE_RE = re.compile(
+    r"(?i)^(?:earlier update\b|later corrections take precedence|agent update from\b|from the coordinator|no action needed\b|nothing needed from you\b)"
+)
 NOISE_PREFIXES = (
     "[Main-handle",
     "Delegated task ",
@@ -43,7 +49,7 @@ SCRUB_RULES = (
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"op://[^\s\"']+"), "[REDACTED_OP_REF]"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._-]{16,}"), r"\1[REDACTED_TOKEN]"),
-    (re.compile(r"message:mcp:client%3A[A-Za-z0-9-]+:"), "owner-voice:"),
+    (re.compile(r"message:mcp:client%3A[A-Za-z0-9-]+:"), "mcp-client:"),
 )
 STOP_WORDS = frozenset({
     "that", "this", "with", "from", "have", "your", "what", "when", "where", "which", "about",
@@ -51,7 +57,7 @@ STOP_WORDS = frozenset({
     "just", "more", "some", "also", "only", "than", "then", "does", "done", "still", "like", "make",
     "asked", "main", "coordinator", "card", "item", "items", "message", "messages", "change",
     "changes", "work", "page", "list", "plan", "check", "test", "tests", "review", "reviews", "agent",
-    "agents", "thread", "https", "shartifacts", "internal", "cartwmic", "view", "whether", "waiting",
+    "agents", "thread", "https", "shartifacts", "internal", "view", "whether", "waiting",
 })
 
 USAGE_TEXT = """unread-results: keep unread reports, pages, files and direct-question answers until seen.
@@ -63,7 +69,7 @@ Usage:
   unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]
   unread-results backlog-page [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]
   unread-results apply-ops [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
-  unread-results sync [--thread ID] [--since ISO] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
+  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
 """
 
 SYNC_SYSTEM_PROMPT = """You maintain a persistent unread list of reports, pages, files, task outputs and direct-question answers (including unanswered direct questions) from Main's chat.
@@ -103,9 +109,10 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
 Rules:
 1. One entry per matter, newest state only: if an existing item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD.
 2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Everything else (answers, unanswered questions, finished results without a page/file/trial link) uses kind="answer".
-3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet.".
-4. NEVER auto-clear an item just because time passed or the owner sent another message on a different topic. Emit CLEAR ONLY when an OWNER/OWNER_VOICE message explicitly quotes or plainly answers that very item.
+3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen acknowledgements (e.g. "seen 3", "I've seen A, what could be rewritten in B, and C" — NEVER turn a title inside a seen-list into a new question!), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet.".
+4. NEVER auto-clear an item just because time passed or the owner sent another message on a different topic. Emit CLEAR ONLY when an OWNER/OWNER_VOICE message explicitly says they saw it ("seen ...", "I've seen ...") or explicitly quotes or plainly answers that very item.
 5. Plain English only; assume the reader remembers nothing; no jargon or internal IDs.
+6. Messages labeled COORDINATOR or SAVED_NOTICE carry results sent to Main by agents or the catch-up queue. Check every sentence of each COORDINATOR or SAVED_NOTICE message independently — even if it ends with "No action needed" and even if MAIN's reply omitted or ignored part of it. Capture EVERY finished report, page, file, submitted report/feedback/action the owner approved, or direct answer to an owner question; emit a separate entry for each distinct matter when one message contains multiple results (e.g. if COORDINATOR says "Your report about X went to the makers, as you had approved. Plan Y offers version 1, not 2. No action needed." and MAIN only echoes version 1, emit BOTH the sent report AND the version answer). Skip purely unsolicited internal chores or routine merge receipts that have no owner ask, requested page/file, or direct answer.
 """
 
 
@@ -671,11 +678,40 @@ def extract_keywords(text: str) -> set[str]:
     return {w for w in WORD_RE.findall((text or "").lower()) if w not in STOP_WORDS}
 
 
+def find_omitted_agent_results(ch: list[dict], touched_kw: set[str]) -> list[tuple[str, dict]]:
+    omitted: list[tuple[str, dict]] = []
+    seen_s: set[str] = set()
+    for m in ch:
+        if m["speaker"] not in ("COORDINATOR", "SAVED_NOTICE"):
+            continue
+        cleaned = re.sub(r"(?m)^(?:Earlier update \([^)]*\)\.\s*|Later corrections take precedence\.\s*|Agent update from [^:\n]+:\s*|Saved notice from [^:\n]+:\s*)+", "", m["text"])
+        for part in re.split(r"(?<=[.!?])\s+|\n+", cleaned):
+            sent = flat(part)
+            if len(sent) < 25 or BOILERPLATE_SENTENCE_RE.match(sent):
+                continue
+            if not RESULT_SENTENCE_RE.search(sent):
+                continue
+            skw = extract_keywords(sent)
+            if len(skw) >= 3 and len(skw & touched_kw) < 2 and sent not in seen_s:
+                seen_s.add(sent)
+                omitted.append((sent, m))
+    return omitted
+
+
+def compact_alnum(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+
 def build_bounded_state(items: list[dict], chunk_msgs: list[dict]) -> str:
     subjects = sorted({str(it.get("subject") or "General") for it in items})
     chunk_text = "\n".join(m["text"] for m in chunk_msgs)
+    chunk_compact = compact_alnum(chunk_text)
     chunk_urls = {u.rstrip("/") for u in SHART_RE.findall(chunk_text)}
     chunk_kw = extract_keywords(chunk_text)
+    has_seen_ack = any(
+        m.get("speaker") in ("OWNER", "OWNER_VOICE") and "seen" in (m.get("text") or "").lower()
+        for m in chunk_msgs
+    )
 
     unread = [it for it in items if it.get("status") == "unread"]
     recent = unread[-30:]
@@ -686,11 +722,16 @@ def build_bounded_state(items: list[dict], chunk_msgs: list[dict]) -> str:
         if it["id"] in recent_ids:
             continue
         url_hit = any(l.rstrip("/") in chunk_urls for l in (it.get("links") or []))
-        ov = len(extract_keywords(f"{it.get('subject')} {it.get('title')} {it.get('request')} {it.get('result')}") & chunk_kw)
-        if url_hit or ov >= 2:
-            scored.append((100 if url_hit else ov, it))
-    scored.sort(key=lambda x: -x[0])
-    selected = [it for _, it in scored[:25]] + recent
+        item_text = f"{it.get('subject')} {it.get('title')} {it.get('request')} {it.get('result')}"
+        item_kw = extract_keywords(item_text)
+        ov = len(item_kw & chunk_kw)
+        compact_hit = any(len(w) >= 6 and w in chunk_compact for w in item_kw)
+        score = (100 if url_hit else 0) + (10 if compact_hit else 0) + ov
+        if url_hit or compact_hit or ov >= (1 if has_seen_ack else 2):
+            scored.append((score, 1 if is_doc_item(it) else 0, it))
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    limit = 45 if has_seen_ack else 25
+    selected = [it for _, _, it in scored[:limit]] + recent
     seen = [it for it in items if it.get("status") == "seen"][-10:]
 
     lines = []
@@ -835,10 +876,78 @@ def read_new_messages(db_path: Path, sign_in_path: Path, thread_id: str, since_a
     return kept, id_map
 
 
-def run_sync(store: dict, thread_id: str, since_override: str | None, db_path: Path, sign_in_path: Path) -> dict:
+def read_saved_notices(
+    notices_path: Path | None,
+    store: dict,
+    sign_in_prefix: str | None,
+    extra_terms: list[str],
+) -> tuple[list[dict], set[str]]:
+    if notices_path is None or not notices_path.exists():
+        return [], set()
+    try:
+        raw = json.loads(notices_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Failure(f"cannot read notices file {notices_path}: {exc}", 1) from exc
+    if not isinstance(raw, list):
+        raise Failure(f"notices file {notices_path} must contain a JSON list", 1)
+    cursors = store.get("cursors") or {}
+    active_ids: set[str] = set()
+    kept: list[dict] = []
+    entries = [e for e in raw if isinstance(e, dict) and e.get("id")]
+    entries.sort(key=lambda e: (float(e.get("at") or 0), str(e.get("id") or "")))
+    for entry in entries:
+        nid = str(entry["id"])
+        active_ids.add(nid)
+        key = f"notice:{nid}"
+        if key in cursors:
+            continue
+        at_val = entry.get("at")
+        if isinstance(at_val, (int, float)) and not isinstance(at_val, bool) and at_val > 0:
+            ts = datetime.fromtimestamp(float(at_val), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            ts = now_utc_str()
+        text = str(entry.get("text") or "").strip()
+        if not text:
+            store.setdefault("cursors", {})[key] = {"created_at": ts, "message_id": ""}
+            continue
+        sender = flat(entry.get("sender") or "agent")
+        scrubbed = scrub_text(text, sign_in_prefix, extra_terms)
+        if len(scrubbed) > 2500:
+            extra_urls = list(dict.fromkeys(URL_RE.findall(scrubbed[2500:])))
+            tail = ("\n[Additional links: " + ", ".join(extra_urls) + "]") if extra_urls else ""
+            scrubbed = scrubbed[:2500] + " ...[truncated]" + tail
+        kept.append({
+            "id": key,
+            "raw_id": key,
+            "at": ts,
+            "speaker": "SAVED_NOTICE",
+            "text": f"Saved notice from {sender}:\n{scrubbed}",
+            "notice_id": nid,
+        })
+    return kept, active_ids
+
+
+def run_sync(
+    store: dict,
+    thread_id: str,
+    since_override: str | None,
+    db_path: Path,
+    sign_in_path: Path,
+    notices_path: Path | None = None,
+) -> dict:
     cur = (store.get("cursors") or {}).get(thread_id)
     since_at = since_override or (cur.get("created_at") if isinstance(cur, dict) else None)
-    msgs, id_map = read_new_messages(db_path, sign_in_path, thread_id, since_at)
+    chat_msgs, id_map = read_new_messages(db_path, sign_in_path, thread_id, since_at)
+    prefix = read_sign_in_prefix(sign_in_path)
+    extra_terms = read_scrub_terms()
+    notice_msgs, active_notice_ids = read_saved_notices(notices_path, store, prefix, extra_terms)
+    if notices_path is not None:
+        cursors = store.setdefault("cursors", {})
+        for k in [k for k in list(cursors) if k.startswith("notice:") and k[7:] not in active_notice_ids]:
+            del cursors[k]
+    for nm in notice_msgs:
+        id_map[nm["id"]] = nm["raw_id"]
+    msgs = sorted(chat_msgs + notice_msgs, key=lambda m: (m["at"], 0 if m["speaker"] != "SAVED_NOTICE" else 1, m["id"]))
     if not msgs:
         return {"messages": 0, "added": 0, "updated": 0, "cleared": 0, "cost_usd": 0.0, "model": None}
 
@@ -848,7 +957,7 @@ def run_sync(store: dict, thread_id: str, since_override: str | None, db_path: P
     batch_chars = 0
     for m in msgs:
         sz = len(m["text"]) + 90
-        if batch and batch_chars + sz > 35000:
+        if batch and batch_chars + sz > 18000:
             chunks.append(batch)
             batch, batch_chars = [], 0
         batch.append(m)
@@ -870,29 +979,41 @@ def run_sync(store: dict, thread_id: str, since_override: str | None, db_path: P
         totals["cost_usd"] += cost
 
         norm_ops = normalize_chunk_ops(raw_ops, by_sid, id_map, verified_owners, ch)
+        before_ids = {it["id"] for it in store["items"]}
+        updated_ids = {str(u.get("id") or "") for u in (norm_ops.get("updates") or []) if isinstance(u, dict)}
         c = apply_ops(store, norm_ops, db_path, sign_in_path)
         for k in ("added", "updated", "cleared"):
             totals[k] += c[k]
+        touched_kw: set[str] = set()
+        for it in store["items"]:
+            if it["id"] not in before_ids or it["id"] in updated_ids:
+                touched_kw |= extract_keywords(f"{it.get('subject')} {it.get('title')} {it.get('request')} {it.get('result')}")
 
         by_link = {l.rstrip("/") for it in store["items"] for l in (it.get("links") or []) if l}
         missing = []
         seen_u = set()
         for m in ch:
-            if m["speaker"] not in ("MAIN", "COORDINATOR"):
+            if m["speaker"] not in ("MAIN", "COORDINATOR", "SAVED_NOTICE"):
                 continue
             for u in SHART_RE.findall(m["text"]):
                 nu = u.rstrip("/")
                 if nu not in by_link and nu not in seen_u:
                     seen_u.add(nu)
                     missing.append((u, m))
-        if missing:
-            desc = "\n\n".join(f"URL: {u}\n[{m['at']}] {m['speaker']} id={m['id']}\n{m['text'][:1400]}" for u, m in missing)
+        omitted_results = find_omitted_agent_results(ch, touched_kw)
+        if missing or omitted_results:
+            blocks = []
+            for u, m in missing:
+                blocks.append(f"MISSING LINK URL: {u}\n[{m['at']}] {m['speaker']} id={m['id']}\n{m['text'][:1400]}")
+            for sent, m in omitted_results:
+                blocks.append(f"POSSIBLY OMITTED AGENT RESULT: {sent}\n[{m['at']}] {m['speaker']} id={m['id']}\n{m['text'][:1400]}")
+            desc = "\n\n".join(blocks)
             safety_prompt = (
                 "<state>\n" + build_bounded_state(store["items"], ch) + "\n</state>\n\n"
                 "<messages>\n" + desc + "\n</messages>\n\n"
-                "SAFETY CHECK: These shartifacts URLs appeared in Main/Coordinator messages without being linked on any tracked item. "
-                "For each URL that is a report, review, comparison, audit, list or page the owner asked for (NOT a pure decision-only attachment), "
-                "emit an update or add with the exact link URL."
+                "SAFETY CHECK: Review each flagged item above. "
+                "For each MISSING LINK URL that is a report, review, comparison, audit, list or page the owner asked for (NOT a pure decision-only attachment), emit an update or add with the exact link URL. "
+                "For each POSSIBLY OMITTED AGENT RESULT that reports a finished deliverable, an approved report/feedback sent to makers, or an answer to an owner question not yet covered in <state> (even if MAIN never echoed it), emit an update to the matching item in <state> or a new add."
             )
             s_ops, s_cost = invoke_model(model, effort, safety_prompt)
             totals["cost_usd"] += s_cost
@@ -900,7 +1021,22 @@ def run_sync(store: dict, thread_id: str, since_override: str | None, db_path: P
             for k in ("added", "updated", "cleared"):
                 totals[k] += sc[k]
 
-        store.setdefault("cursors", {})[thread_id] = {"created_at": ch[-1]["at"], "message_id": ch[-1]["raw_id"]}
+        real_chat = [m for m in ch if m["speaker"] != "SAVED_NOTICE"]
+        if real_chat:
+            store.setdefault("cursors", {})[thread_id] = {"created_at": real_chat[-1]["at"], "message_id": real_chat[-1]["raw_id"]}
+        for nm in (m for m in ch if m["speaker"] == "SAVED_NOTICE"):
+            nm_urls = {u.rstrip("/") for u in URL_RE.findall(nm["text"])}
+            matched = sorted({
+                it["id"]
+                for it in store["items"]
+                if it.get("status") == "unread"
+                and (
+                    it.get("source_message_id") == nm["raw_id"]
+                    or it.get("asked_message_id") == nm["raw_id"]
+                    or any(l.rstrip("/") in nm_urls for l in (it.get("links") or []))
+                )
+            })
+            store.setdefault("cursors", {})[nm["raw_id"]] = {"created_at": nm["at"], "message_id": ",".join(matched)}
 
     totals["cost_usd"] = round(totals["cost_usd"], 6)
     return totals
@@ -1099,6 +1235,7 @@ def main(argv: list[str] | None = None) -> int:
             ap = argparse.ArgumentParser(prog="unread-results sync", add_help=False)
             ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or "")
             ap.add_argument("--since")
+            ap.add_argument("--notices-file")
             ap.add_argument("--db", default=os.environ.get("FLEET_VIEW_T3_DB") or str(DEFAULT_DB))
             ap.add_argument("--sign-in", default=os.environ.get("UNREAD_RESULTS_SIGN_IN") or str(DEFAULT_SIGN_IN))
             ap.add_argument("--state")
@@ -1109,7 +1246,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise Failure("sync requires --thread or T3CODE_THREAD_ID", 2)
             sp = resolve_state_path(ns.state)
             store = load_store(sp)
-            totals = run_sync(store, ns.thread, ns.since, Path(ns.db), Path(ns.sign_in))
+            notices_path = Path(ns.notices_file) if ns.notices_file else None
+            totals = run_sync(store, ns.thread, ns.since, Path(ns.db), Path(ns.sign_in), notices_path=notices_path)
             save_store(sp, store)
             sys.stdout.write(json.dumps(totals, sort_keys=True) + "\n")
             return finish(0, "ok", **totals)

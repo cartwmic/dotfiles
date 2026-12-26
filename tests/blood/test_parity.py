@@ -76,6 +76,9 @@ class BloodWrapperEnforcementTests(unittest.TestCase):
             local_bin = home / ".local/bin"
             blood_bin = home / ".local/share/blood/bin/.native"
             local_bin.mkdir(parents=True)
+            skills = home / ".local/share/agent-harness/canonical/skills"
+            skills.parent.mkdir(parents=True)
+            skills.symlink_to(REPO / "dot_local/share/agent-harness/canonical/skills", target_is_directory=True)
             shutil.copy2(BLOOD_EXEC, local_bin / "blood-exec")
             (local_bin / "blood-exec").chmod(0o755)
 
@@ -135,7 +138,7 @@ class BloodPythonParityTests(unittest.TestCase):
         cls._build_dir = tempfile.TemporaryDirectory(prefix="blood-parity-bins-")
         root = Path(cls._build_dir.name)
         cls._bins = {}
-        for name in ("decision-measures",):
+        for name in ("decision-measures", "repo-facts"):
             pkg = REPO / "blood" / name
             if not BLOOD_CLI.fetch_locked_deps(blood_bin, pkg):
                 cls._build_dir.cleanup()
@@ -236,6 +239,13 @@ class BloodPythonParityTests(unittest.TestCase):
                 self.assertTrue(bl_row.get("error"), (name, label, bl_row))
                 self.assertTrue(py_row.get("error"), (name, label, py_row))
         return r_bl, r_py
+
+    def test_repo_facts_matches_python(self) -> None:
+        subprocess.run(
+            [sys.executable, str(REPO / "tests/blood/repo_facts_cases.py")],
+            env={**os.environ, "REPO_FACTS_BIN": str(self._bins["repo-facts"])},
+            check=True, timeout=300,
+        )
 
     def test_decision_measures_matches_python_direct_and_via_wrapper(self) -> None:
         py_script = REPO / "scripts/decision-measures.py"

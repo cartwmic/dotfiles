@@ -1,0 +1,10 @@
+[Unit]
+Description=OpenCode Browse Relay
+
+[Service]
+Type=simple
+Environment=OPENCODE_BROWSER_MANAGED_RELAY=1
+ExecStart=%h/.local/share/mise/shims/browse serve
+ExecStartPost=/usr/bin/python3 %h/.local/share/browse-wrapper/wait-relay.py $MAINPID
+Restart=on-failure
+RestartSec=2

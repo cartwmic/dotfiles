@@ -42,6 +42,53 @@ def tree_hashes(root: Path) -> dict[str, str]:
 
 
 class PinAndChangedTests(unittest.TestCase):
+    def test_reviewed_downloads_are_the_tag_build(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import blood_release as release
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "checkout"
+            root.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
+            def commit():
+                git("add", ".")
+                git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "sample")
+                return git("rev-parse", "HEAD")
+            git("init", "-q")
+            pins = root / "scripts/ci-tool-pins.txt"
+            stamps = root / "dot_local/share/blood/expected.txt"
+            for path in (pins, stamps):
+                path.parent.mkdir(parents=True)
+            pins.write_text("other unchanged\n")
+            stamps.write_text("old demo\n")
+            build = commit()
+            stamp = "a" * 64
+            name = f"demo-{stamp[:12]}-linux-amd64.tar.gz"
+            file = Path(tmp) / name
+            file.write_bytes(b"download")
+            digest = hashlib.sha256(file.read_bytes()).hexdigest()
+            row = f"demo blood-bins-{build[:12]} linux-amd64 cartwmic/dotfiles {name} {digest} demo\n"
+            pins.write_text("other unchanged\n" + row)
+            stamps.write_text(f"{stamp} demo\n{stamp} other\n")
+            head = commit()
+            def verify():
+                return release.verify_downloads(root, build, head, {"demo": stamp, "other": stamp},
+                                                [("demo", "linux-amd64", file), ("other", "linux-amd64", root / "unused")])
+            self.assertEqual(verify(), [("demo", "linux-amd64", file)])
+            file.write_bytes(b"changed")
+            with self.assertRaises(SystemExit):
+                verify()
+            for path, bad in [(pins, "other changed\n" + row), (stamps, "wrong demo\n"),
+                              (root / "program", "another change")]:
+                good = path.read_bytes() if path.exists() else None
+                path.write_text(bad)
+                head = commit()
+                file.write_bytes(b"download")
+                with self.assertRaises(SystemExit):
+                    verify()
+                if good is not None:
+                    path.write_bytes(good)
+
     def test_shipping_download_names_match_the_unmodified_installer(self):
         spec = importlib.util.spec_from_file_location("installer", BLOOD_SCRIPT)
         installer = importlib.util.module_from_spec(spec)
@@ -117,6 +164,9 @@ class PinAndChangedTests(unittest.TestCase):
         )
         for path in (
             "blood/lead-next/main.blood",
+            "dot_local/share/steward-checks/job-dispatch.ts",
+            "dot_local/share/steward-checks/job-records.ts",
+            "dot_local/share/agent-harness/hooks/t3_text_gate.py",
             "tests/blood/smoke/smoke.blood",
             "scripts/blood.py",
             "scripts/blood-changed.py",
@@ -127,10 +177,14 @@ class PinAndChangedTests(unittest.TestCase):
             "dot_local/bin/executable_blood-exec",
             "dot_local/bin/executable_decision-measures",
             "dot_local/bin/executable_design-matrix",
-            "dot_local/share/blood/expected.txt.tmpl",
+            "tests/designing-the-smallest-version/test_rust_edges.py",
+            "dot_local/share/agent-harness/canonical/skills/deriving-readable-docs/scripts/surfaces.py",
+            "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/rust_imports.py",
+            "dot_local/share/agent-harness/canonical/skills/designing-the-smallest-version/scripts/test_repo_facts.py",
+            "dot_local/share/blood/expected.txt",
             ".github/workflows/blood-release.yml",
             "scripts/blood_release.py",
-            "scripts/blood-release/blood/repo-facts/main.blood",
+            "scripts/blood-release/repo-facts",
         ):
             with self.subTest(path=path):
                 self.assertTrue(BLOOD_CHANGED.paths_touch_blood([path]))
@@ -139,6 +193,7 @@ class PinAndChangedTests(unittest.TestCase):
             "+decision-measures blood-bins-abc linux-amd64 cartwmic/dotfiles ...\n",
             "+design-matrix blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
             "+lead-next blood-bins-abc darwin-arm64 cartwmic/dotfiles ...\n",
+            "+repo-facts blood-bins-abc linux-arm64 cartwmic/dotfiles ...\n",
         ):
             self.assertTrue(BLOOD_CHANGED.paths_touch_blood(["scripts/ci-tool-pins.txt"], pin_line), pin_line)
         # Real git repo rename out of tests/blood/smoke must still report true (--no-renames).
@@ -177,7 +232,7 @@ class ProfileGateAndRenderTests(unittest.TestCase):
         cm = source_tree.ScratchChezmoi(profile)
         return cm.run("cat", "--override-data", json.dumps(data), cm.home / target, text=True, check=True).stdout
 
-    def test_only_personal_non_container_manages_blood_files_and_blood_source_is_never_deployed(self):
+    def test_work_mac_only_gets_report_and_blood_source_is_never_deployed(self):
         for os_name in ("linux", "darwin"):
             m = self.managed("personal", {"chezmoi": {"os": os_name}})
             self.assertIn(".config/mise/conf.d/blood-bin.toml", m)
@@ -191,7 +246,13 @@ class ProfileGateAndRenderTests(unittest.TestCase):
             with self.subTest(label=label):
                 m = self.managed(profile, data)
                 self.assertNotIn(".config/mise/conf.d/blood-bin.toml", m)
-                self.assertNotIn("68_blood.sh", m)
+                for name in ("decision-measures", "design-matrix", "lead-next"):
+                    self.assertNotIn(".local/bin/" + name, m)
+                if label == "work":
+                    for target in ("68_blood.sh", ".local/bin/blood-exec", ".local/bin/repo-facts", ".local/share/blood/expected.txt"):
+                        self.assertIn(target, m, target)
+                else:
+                    self.assertNotIn("68_blood.sh", m)
                 self.assertFalse(any(p == "blood" or p.startswith("blood/") for p in m))
 
         # Personal container pods enable 68_blood.sh, blood-exec, expected.txt, and wrappers,
@@ -202,6 +263,35 @@ class ProfileGateAndRenderTests(unittest.TestCase):
         self.assertIn(".local/bin/blood-exec", cm)
         self.assertIn(".local/share/blood/expected.txt", cm)
         self.assertFalse(any(p == "blood" or p.startswith("blood/") for p in cm))
+
+    def test_work_hook_uses_only_the_mac_report_download(self):
+        cm = source_tree.ScratchChezmoi("axon-work-computer")
+        body = cm.run("execute-template", "--override-data", json.dumps({"chezmoi": {"os": "darwin"}}),
+                      stdin=None, input=(ROOT / "run_onchange_after_68_blood.sh.tmpl").read_text(),
+                      text=True, check=True).stdout
+        self.assertEqual(body.count(".tar.gz"), 1)
+        self.assertIn(" darwin-arm64 ", body)
+        self.assertIn(" repo-facts ", body)
+        self.assertNotIn("Clang", body)
+        row = next(line.split() for line in PINS.read_text().splitlines()
+                   if line.startswith("repo-facts ") and " darwin-arm64 " in line)
+        bad = cm.root / row[3] / "releases/download" / row[1] / row[4]
+        bad.parent.mkdir(parents=True)
+        bad.write_bytes(b"corrupt")
+        state = cm.home / "state"
+        env = dict(os.environ, HOME=str(cm.home), XDG_STATE_HOME=str(state), CI_TOOL_BASE_URL=cm.root.as_uri(),
+                   CI_TOOL_PINS="/missing")
+        if sys.platform != "darwin" or os.uname().machine != "arm64":
+            result = subprocess.run(["sh"], input=body, text=True, env=env, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("STOP:", result.stderr)
+            self.assertIn("unsupported platform", result.stderr)
+            return
+        subprocess.run(["sh"], input=body, text=True, env=env, check=True)
+        rows = [json.loads(line) for line in (state / "blood/install.jsonl").read_text().splitlines()]
+        self.assertEqual(rows[-1]["packages"], {"repo-facts": "prebuilt-failed"})
+        self.assertFalse((cm.home / ".local/share/blood/bin/.native/repo-facts").exists())
+        self.assertFalse((cm.home / ".local/bin/blood").exists())
 
     def test_path_ordering_on_personal_and_omission_on_work_termux_and_container(self):
         # Personal shells put blood/bin on PATH and keep op-shim and gh-wrapper ahead of it.
@@ -545,6 +635,36 @@ printf "LN=%s\\n" "$ln_out"
         self.assertFalse(dm_stamp.exists())
         self.assertTrue(ln_bin.is_file())
 
+    def test_only_changed_packages_and_dependents_need_new_binaries(self):
+        spec = importlib.util.spec_from_file_location("blood_cli", BLOOD_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        tree = self.tmp / "workspace"
+        for name in ("common", "components", "sqlite", "decision-measures", "design-matrix", "repo-facts", "lead-next"):
+            shutil.copytree(ROOT / "blood" / name, tree / "blood" / name, ignore=shutil.ignore_patterns(".blood"))
+        for name in ("workspace.blood", "package.lock"):
+            shutil.copyfile(ROOT / "blood" / name, tree / "blood" / name)
+        before = mod.expected_source_hashes(tree)
+        lock = tree / "blood/package.lock"
+        original_lock = lock.read_text()
+        lock.write_text(original_lock.replace("pkg/graph", "pkg/graph-v2"))
+        updated = mod.expected_source_hashes(tree)
+        self.assertEqual({k for k in before if before[k] != updated[k]}, {"repo-facts", "design-matrix"})
+        lock.write_text(original_lock)
+        for path, changed in (
+            ("workspace.blood", set()),
+            ("sqlite/shim.c", {"decision-measures"}),
+            ("common/process.blood", {"decision-measures", "design-matrix", "repo-facts"}),
+            ("lead-next/package.blood", {"lead-next"}),
+        ):
+            with self.subTest(path=path):
+                file = tree / "blood" / path
+                original = file.read_bytes()
+                file.write_bytes(original + b"\n")
+                after = mod.expected_source_hashes(tree)
+                file.write_bytes(original)
+                self.assertEqual({k for k in before if before[k] != after[k]}, changed)
+
     def test_prebuilt_delivery_ok_stale_failed_unsupported_retry_and_rollback(self):
         # End-to-end zero-mock prebuilt delivery via real scripts/ci-install-tool.sh and a local HTTP server.
         import http.server
@@ -655,6 +775,33 @@ printf "LN=%s\\n" "$ln_out"
         self.assertEqual(r_run.returncode, 0, r_run.stderr)
         self.assertEqual(r_run.stdout.strip(), "PREBUILT-DM-RUN")
 
+        picker = self.home / ".local/share/blood/bin/lead-next"
+        original = pins.read_text()
+        source = self.src / "blood/lead-next/main.blood"
+        prior = source.read_bytes()
+        source.write_bytes(prior + b"\n")
+        updated = mod.expected_source_hashes(self.src)["lead-next"]
+        pins.write_text(original.replace(f"lead-next {tag}", "lead-next blood-bins-0123456789ab")
+                        .replace(ln_hash[:12], updated[:12]))
+        pending = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)],
+                                 env=dict(base_env, CI_TOOL_RETRY_DELAY="1"), capture_output=True, text=True, timeout=60)
+        self.assertEqual(pending.returncode, 0, pending.stderr)
+        self.assertIn("lead-next", pending.stderr)
+        self.assertEqual(subprocess.check_output([picker], text=True).strip(), "PREBUILT-LN-RUN")
+        source.write_bytes(prior)
+        pins.write_text(original)
+
+        record = self.tmp / "state/blood/installed.json"
+        record.unlink()
+        record.mkdir()
+        failed = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)],
+                                env=base_env, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("installed.json", failed.stderr)
+        self.assertFalse((self.home / ".local/share/blood/bin/.native/.decision-measures.stamp").exists())
+        record.rmdir()
+        subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)], env=base_env, check=True, timeout=60)
+
         # 2. Failed pin refresh for unchanged sources drops existing wrapped binary so Python runs (3-astra-3),
         # while already-current lead-next is reused without re-downloading (4-opus-2).
         pins.write_text(
@@ -764,14 +911,13 @@ printf "LN=%s\\n" "$ln_out"
         if not plat:
             self.skipTest("unsupported test platform")
 
-        # Build a minimal git-backed chezmoi source tree containing the real 68_blood.sh hook, expected.txt.tmpl,
+        # Build a minimal git-backed chezmoi source tree containing the real 68_blood.sh hook, expected.txt,
         # blood-exec, both wrappers, blood.py, ci-install-tool.sh, an unrelated managed file, and two wrapped Blood packages.
         cm_src = self.tmp / "pod-src"
         (cm_src / "scripts").mkdir(parents=True)
         (cm_src / "dot_local/bin").mkdir(parents=True)
         (cm_src / "dot_local/share/blood").mkdir(parents=True)
         shutil.copy2(ROOT / "run_onchange_after_68_blood.sh.tmpl", cm_src / "run_onchange_after_68_blood.sh.tmpl")
-        shutil.copy2(ROOT / "dot_local/share/blood/expected.txt.tmpl", cm_src / "dot_local/share/blood/expected.txt.tmpl")
         shutil.copy2(ROOT / "scripts/blood.py", cm_src / "scripts/blood.py")
         shutil.copy2(ROOT / "scripts/ci-install-tool.sh", cm_src / "scripts/ci-install-tool.sh")
         for f in ("executable_blood-exec", "executable_decision-measures", "executable_design-matrix"):
@@ -799,6 +945,10 @@ printf "LN=%s\\n" "$ln_out"
             f"decision-measures {tag} {plat} cartwmic/dotfiles {dm_tar} {mod.sha256_file(rel_dir / dm_tar)} decision-measures\n"
             f"design-matrix {tag} {plat} cartwmic/dotfiles {dmat_tar} {mod.sha256_file(rel_dir / dmat_tar)} design-matrix\n",
             encoding="utf-8",
+        )
+
+        (cm_src / "dot_local/share/blood/expected.txt").write_bytes(
+            subprocess.check_output([sys.executable, "-I", cm_src / "scripts/blood.py", "stamps"])
         )
 
         # Initialize git repo + bare origin so dotfiles-apply --kept-commit works end-to-end.
@@ -980,33 +1130,12 @@ printf "LN=%s\\n" "$ln_out"
             self.assertEqual(r_glibc.returncode, 1)
             self.assertIn("GLIBC_2.38", r_glibc.stderr)
 
-    @unittest.skipUnless(shutil.which("chezmoi"), "needs chezmoi")
-    def test_expected_txt_template_matches_blood_py_hashes(self):
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("blood_cli_mod", BLOOD_SCRIPT)
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        want = mod.expected_source_hashes(ROOT)
-        self.assertIn("decision-measures", want)
-        self.assertIn("design-matrix", want)
-
-        rendered = subprocess.run(
-            ["chezmoi", "execute-template", "--source", str(ROOT)],
-            input=(ROOT / "dot_local/share/blood/expected.txt.tmpl").read_text(encoding="utf-8"),
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=30,
-        ).stdout
-        got = {}
-        for line in rendered.splitlines():
-            if not line.strip() or line.lstrip().startswith("#"):
-                continue
-            h, name = line.split(" ", 1)
-            got[name] = h
-        self.assertEqual(got, want)
+    def test_installed_stamps_match_package_inputs(self):
+        # The live audit must be able to compare this file without running source commands.
+        manifest = ROOT / "dot_local/share/blood/expected.txt"
+        expected = subprocess.check_output([sys.executable, "-I", BLOOD_SCRIPT, "stamps"])
+        self.assertEqual(manifest.read_bytes(), expected,
+                         "Regenerate with python3 scripts/blood.py stamps > dot_local/share/blood/expected.txt")
 
     def test_failed_second_package_installs_neither_binary(self):
         # First install `my tool`, then rename it to a broken package: the failed build must keep `my tool` intact.
@@ -1072,7 +1201,7 @@ exit 2
         (src / "blood/demo").mkdir(parents=True)
         (src / "blood/demo/package.blood").write_text('Package { name: "demo", entry: "demo.main" }\n', encoding="utf-8")
         cfg = self.tmp / "cm.yaml"
-        cfg.write_text("{}\n", encoding="utf-8")
+        cfg.write_text("data:\n  profile: personal\n", encoding="utf-8")
         tmpl_text = tmpl_src.read_text(encoding="utf-8")
 
         def render() -> str:

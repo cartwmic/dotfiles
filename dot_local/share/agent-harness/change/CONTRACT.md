@@ -207,11 +207,6 @@ its request has one, the same holds.
    When the record gets a serious finding of this change from one reviewer while
    another one still reads, the lead's thread hears of it at once, one time in each run. The lead can
    start the repair. Marks wait for the end of the review.
-   When the change alters what an agent with a list of cases is told, the review
-   also starts `agent-cases` (docs/agent-cases.md) once for that head.
-   Its result comes as a message of its own. The review does not wait for it,
-   planning problems that prevent any start are reported in the review notice,
-   and other start failures are only logged (stage `agent-cases`).
 3. The record is a folder, `coordinator/reviews/<owner>-<repo>-<pr>/` in the
    state directory. Each opened round, each answer and each mark is a file of
    its own, `1.json`, `2.json` and so on, and none is ever overwritten. Two
@@ -476,14 +471,20 @@ happens in two rare cases:
    In Progress. A merge never moves it to Done (see "Closing out").
    Log what each repair says of its fault as one `caused-by` row, and copy a
    fault with a number into the review log.
-   When collection is on, group routine receipts by the review lead. Keep
-   overrides, missing leads, failed deliveries and findings needing attention
-   with the Coordinator. Each message names the findings that were not fixed. Those a reviewer called serious come first, whatever
+   Route receipts with unmarked findings (serious or small) and, when collection
+   is on, routine receipts straight to the PR's open review lead, never waking a
+   closed chat. Keep overrides, left-out PRs, missing or closed leads, failed
+   deliveries and findings needing attention with the Coordinator. Each message names the findings that were not fixed. Those a reviewer called serious come first, whatever
    was decided about them, and are marked as serious. A declined doubt that its
    reviewer took back or said again later is only
    counted, in one line for each PR. Main gets no such line. Main gets a message
-   only when a serious finding was declined or, after an override, not
-   marked. It names only those, with the reason. Log
+   in timed or direct mode only when a serious finding was declined or, after an override, not
+   marked. It names only those, with the reason. In catch-up mode, Main saves
+   every receipt with those reasons. When no open lead takes a PR with unmarked
+   serious findings from the final review of the landed head, the Coordinator
+   gets that warning at once. Declined
+   serious findings and follow-ups stay in the Coordinator's regular bundle
+   unless the merge also needs immediate attention. Log
    each declined serious finding as one `serious-declined` row. After an
    override, the first message says there was no review only when the PR has no review record.
    A failure here is logged and never changes the merge result. The messages

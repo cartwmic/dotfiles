@@ -91,6 +91,15 @@ class CiInstallToolTests(unittest.TestCase):
         env = dict(os.environ, CI_TOOL_BASE_URL=base_url, CI_TOOL_PINS=str(pins), CI_TOOL_RETRY_DELAY="1", TMPDIR=str(self.tmp))
         return subprocess.run(["sh", str(SCRIPT), tool, str(self.bin)], env=env, capture_output=True, text=True, timeout=120)
 
+    def test_verified_tool_cannot_be_staged(self):
+        server = Server(self.body, failures=0)
+        self.addCleanup(server.close)
+        self.bin.write_text("occupied")
+        result = self.run_script(server.url, self.pins())
+        self.assertEqual(result.returncode, os.EX_NOPERM, result.stderr)
+        self.assertIn(str(self.bin), result.stderr)
+        self.assertEqual(self.bin.read_text(), "occupied")
+
     def test_installs_the_checked_file(self):
         server = Server(self.body, failures=0)
         self.addCleanup(server.close)

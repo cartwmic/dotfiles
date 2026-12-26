@@ -1,4 +1,4 @@
-"""Unpack a Git archive for the standalone report reader."""
+"""Extract the selected revision for either repository report."""
 import os
 from pathlib import Path
 import sys

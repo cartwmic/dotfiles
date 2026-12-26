@@ -127,6 +127,63 @@ await runAsync(WD, {});
 same([sends().filter(s => s.stdin.includes('o/r#7')).length, scans().pop().churnAlerts], [4, 0], 'old progress before latest alert does not clear active stall');
 """ + WATCHDOG_END)
 
+    def test_review_circles_route_to_open_lead_with_rule_and_never_wake_closed_chat(self):
+        run_harness("watchdog-circles-lead", WATCHDOG_SETUP + r"""
+reset();
+setSendMode('ok');
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread';
+const db = path.join(tmpRoot, 't3.sqlite');
+process.env.WATCHDOG_T3_DB = db;
+process.env.ASK_OWNER_T3_DB = db;
+const sql = text => execFileSync('sqlite3', ['-bail', db, text]);
+sql(`
+CREATE TABLE transcript(kind TEXT, event TEXT);
+CREATE VIEW workflow_runs AS SELECT event->>'$.id' run_id, 'review' workflow, event->>'$.request' input_json FROM transcript WHERE kind='review';
+CREATE VIEW orchestration_v2_projection_threads AS SELECT event->>'$.id' thread_id, event->>'$.archivedAt' archived_at, event->>'$.deletedAt' deleted_at, coalesce(event->>'$.payload','{}') payload_json FROM transcript WHERE kind='thread';
+CREATE VIEW orchestration_v2_projection_messages AS SELECT event->>'$.thread' thread_id, event->>'$.role' role, event payload_json FROM transcript WHERE kind='message';
+`);
+const ev = (kind, obj) => sql("INSERT INTO transcript VALUES('" + kind + "','" + JSON.stringify(obj).replaceAll("'", "''") + "')");
+ev('review', {id: 'r-open', request: {notifyThreadId: 'mcp:open-lead'}});
+ev('review', {id: 'r-settled', request: {notifyThreadId: 'mcp:settled-lead'}});
+ev('review', {id: 'r-archived', request: {notifyThreadId: 'mcp:archived-lead'}});
+ev('review', {id: 'r-deleted', request: {notifyThreadId: 'mcp:deleted-lead'}});
+ev('review', {id: 'r-missing', request: {}});
+ev('thread', {id: 'mcp:open-lead'});
+ev('thread', {id: 'mcp:settled-lead', payload: JSON.stringify({settledAt: '2026-12-26T00:00:00Z'})});
+ev('thread', {id: 'mcp:archived-lead', archivedAt: '2026-12-26T00:00:00Z'});
+ev('thread', {id: 'mcp:deleted-lead', deletedAt: '2026-12-26T00:00:00Z'});
+const logFile = path.join(tmpState, 'coordinator/actions.jsonl');
+const now = Date.now();
+const row = (over = {}) => ({ts: new Date(now).toISOString(), action:'review', stage:'circles', outcome:'churn', source:'links', repo:'o/r', round:2, reason:'reviewer linked unfixed 1-a-1', ...over});
+writeJsonl(logFile, [
+  row({pr:10, run:'r-open'}),
+  row({pr:11, run:'r-settled'}),
+  row({pr:12, run:'r-archived'}),
+  row({pr:13, run:'r-deleted'}),
+  row({pr:14, run:'r-missing'}),
+]);
+await runAsync(WD, {});
+const allSends = sends();
+const leadSends = allSends.filter(s => s.args[2] === 'mcp:open-lead');
+const coordSends = allSends.filter(s => s.args[2] === 'coord-thread');
+same(leadSends.length, 1, 'open lead gets its own circle alert');
+same(/o\/r#10.*Rule: one last recheck, then cut or stop\./s.test(leadSends[0].stdin), true, 'lead alert includes the stop rule');
+same(allSends.filter(s => ['mcp:settled-lead', 'mcp:archived-lead', 'mcp:deleted-lead'].includes(s.args[2])), [], 'closed chats are never woken');
+same(coordSends.length, 1, 'Coordinator gets one combined message for closed/missing leads only');
+same(coordSends[0].stdin.includes('o/r#10'), false, 'Coordinator does not get the open lead alert');
+for (const pr of ['o/r#11', 'o/r#12', 'o/r#13', 'o/r#14']) same(coordSends[0].stdin.includes(pr), true, 'Coordinator gets ' + pr);
+
+// Outage test: both lead and Coordinator sends fail; warning stays in untold and is delivered on the next scan once T3 recovers.
+setSendMode('fail');
+ev('review', {id: 'r-outage', request: {notifyThreadId: 'mcp:open-lead'}});
+fs.appendFileSync(logFile, JSON.stringify(row({pr:15, run:'r-outage'})) + '\n');
+await runAsync(WD, {});
+setSendMode('ok');
+await runAsync(WD, {});
+const afterRecover = sends().filter(s => s.stdin.includes('o/r#15') && s.args[2] === 'coord-thread');
+same(afterRecover.length >= 1, true, 'warning survives a full delivery outage via untold and delivers on recovery');
+""" + WATCHDOG_END)
+
     def test_workflow_list_queries_only_needed_runs_within_five_seconds_and_keeps_waiting_runs(self):
         run_harness("watchdog-workflow-list-filtered", WATCHDOG_SETUP + r"""
 reset();

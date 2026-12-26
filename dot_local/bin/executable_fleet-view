@@ -23,6 +23,7 @@ Gate counts (null when the read behind one failed, never 0):
 Exit 0 printed; 1 nothing usable was printed (with --gate-measures: a read failed); 2 bad arguments, or a name that matches nothing.
 """
 import argparse
+import fcntl
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -668,18 +669,36 @@ def unread_results_bin():
     return "unread-results"
 
 
-def read_unread_results(thread, since, now):
+def read_saved_news_snapshot(thread):
+    import notice_delivery as notices
+    state = state_dir()
+    queue = state / "waiting-main.json"
+    if not queue.exists() or notices.setting(state / "notice-minutes") != "catch-up":
+        return None, None
+    try:
+        if thread.removeprefix("mcp:") != notices.destination("main").removeprefix("mcp:"):
+            return None, None
+        pending = json.loads(queue.read_text())
+    except (OSError, ValueError, KeyError) as error:
+        raise Failure("could not hand over saved news: %s" % error) from error
+    return queue, pending
+
+
+def read_unread_results(thread, since, now, notices_file=None):
     state_file = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
     explicit = bool(os.environ.get("FLEET_VIEW_UNREAD_RESULTS") or os.environ.get("UNREAD_RESULTS_STATE"))
     if not explicit and not state_file.exists():
-        return [], None
+        return [], None, set(), set()
     cmd = unread_results_bin()
     env = dict(os.environ, UNREAD_RESULTS_STATE=str(state_file), UNREAD_RESULTS_NOW=fs.utc_stamp(now))
     sync_error = None
     if os.environ.get("FLEET_VIEW_UNREAD_SYNC", "1") != "0":
+        sync_argv = [cmd, "sync", "--thread", thread, "--state", str(state_file)]
+        if notices_file is not None:
+            sync_argv += ["--notices-file", str(notices_file)]
         try:
             done = subprocess.run(
-                [cmd, "sync", "--thread", thread, "--state", str(state_file)],
+                sync_argv,
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False, env=env,
             )
             if done.returncode != 0:
@@ -692,10 +711,34 @@ def read_unread_results(thread, since, now):
     try:
         done = subprocess.run(render_argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False, env=env)
     except (OSError, subprocess.TimeoutExpired) as error:
-        return [], "unread-results render: %s" % one_line(error, 180)
+        return [], "unread-results render: %s" % one_line(error, 180), set(), set()
     if done.returncode != 0:
-        return [], "unread-results render exit %s: %s" % (done.returncode, one_line(done.stderr or done.stdout, 180))
-    return [line.rstrip() for line in done.stdout.splitlines()], sync_error
+        return [], "unread-results render exit %s: %s" % (done.returncode, one_line(done.stderr or done.stdout, 180)), set(), set()
+    rendered = [line.rstrip() for line in done.stdout.splitlines()]
+    promoted, unread_urls = set(), set()
+    url_re = re.compile(r"https?://[^\s)\]>\"']+")
+    for line in rendered:
+        for u in url_re.findall(line):
+            unread_urls.add(u.rstrip("/"))
+    if state_file.exists():
+        try:
+            st = json.loads(state_file.read_text(encoding="utf-8"))
+            for key, cur in (st.get("cursors") or {}).items():
+                if isinstance(key, str) and key.startswith("notice:") and isinstance(cur, dict) and cur.get("message_id"):
+                    promoted.add(key[7:])
+            for it in st.get("items") or []:
+                if it.get("status") != "unread":
+                    continue
+                for u in it.get("links") or []:
+                    if u:
+                        unread_urls.add(str(u).rstrip("/"))
+                for field in ("source_message_id", "asked_message_id"):
+                    val = str(it.get(field) or "")
+                    if val.startswith("notice:"):
+                        promoted.add(val[7:])
+        except (OSError, ValueError):
+            pass
+    return rendered, sync_error, promoted, unread_urls
 
 
 def run_open_items(args, stdin_text=None):
@@ -920,6 +963,48 @@ def print_lines(lines):
     sys.stdout.flush()
 
 
+def print_check_in(lines, row, now, pending_queue, pending_news, promoted_notice_ids, unread_urls):
+    import notice_delivery as notices
+    state = state_dir()
+    if pending_queue is None:
+        print_lines(lines)
+        return
+    try:
+        url_re = re.compile(r"https?://[^\s)\]>\"']+")
+        deduped = set()
+        news = []
+        for entry in pending_news:
+            eid = str(entry["id"])
+            entry_urls = {u.rstrip("/") for u in url_re.findall(str(entry.get("text") or ""))}
+            if eid in promoted_notice_ids or (entry_urls and (entry_urls & unread_urls)):
+                deduped.add(eid)
+            else:
+                news.append(entry)
+        if news:
+            lines[-2:-2] = ["", "# Saved news for catch-up", *notices.body(news).splitlines()]
+        print_lines(lines)
+        row["notices"] = len(news)
+        row["notice_ids"] = [entry["id"] for entry in news]
+        row["notice_oldest_seconds"] = round(now.timestamp() - min(entry["at"] for entry in news), 3) if news else None
+        if deduped:
+            row["deduped_notice_ids"] = sorted(deduped)
+        if row["outcome"] != "ok":
+            return
+        delivered = {entry["id"] for entry in pending_news}
+        with (state / "notice.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not pending_queue.exists() or notices.setting(state / "notice-minutes") != "catch-up":
+                return
+            remaining = [entry for entry in json.loads(pending_queue.read_text()) if entry["id"] not in delivered]
+            if remaining:
+                notices.save(pending_queue, json.dumps(remaining))
+            else:
+                pending_queue.unlink()
+            row["retired_notice_ids"] = sorted(delivered)
+    except (OSError, ValueError, KeyError) as error:
+        raise Failure("could not hand over saved news: %s" % error) from error
+
+
 def check_in(now, row, start):
     thread = row["thread"]
     since = fs.parse_time(start)
@@ -947,8 +1032,12 @@ def check_in(now, row, start):
     context = now - timedelta(days=3) if compact else talk["since"] or since or last_day(now)[0]
     since = since or context
     unread_since = prev_shot_utc or (fs.parse_time(start) if start else None)
+    pending_queue, pending_news = read_saved_news_snapshot(thread) if main else (None, None)
     data = gather(now, context)
-    unread_lines, unread_error = read_unread_results(thread, unread_since, now) if main else ([], None)
+    unread_lines, unread_error, promoted_notice_ids, unread_urls = (
+        read_unread_results(thread, unread_since, now, notices_file=pending_queue if (pending_queue is not None and pending_news) else None)
+        if main else ([], None, set(), set())
+    )
     errors = data["errors"]
     if talk_error:
         errors["talk"] = talk_error
@@ -977,11 +1066,12 @@ def check_in(now, row, start):
         lines += ["", "Could not be read: %s." % ", ".join(title for key, title in UNREAD.items() if key in errors)]
     lines += ["", "End of the material."]
     save_shot({"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs})
-    print_lines(lines)
     row.update(outcome="partial" if errors else "ok", needs=None if count == "not known" else len(needs),
                needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
-               merged=None if "merged" in errors else len(merged), chars=len(markdown(lines)), groups={k: len(v) for k, v in groups.items()},
+               merged=None if "merged" in errors else len(merged), groups={k: len(v) for k, v in groups.items()},
                hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=errors)
+    print_check_in(lines, row, now, pending_queue, pending_news, promoted_notice_ids, unread_urls)
+    row["chars"] = len(markdown(lines))
     return 0
 
 

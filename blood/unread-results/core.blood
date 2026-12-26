@@ -1,6 +1,6 @@
 namespace ur
 
-pub const USAGE_TEXT: str = "unread-results: keep unread reports, pages, files and direct-question answers until seen.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all | --subject NAME) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results backlog-page [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results apply-ops [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n"
+pub const USAGE_TEXT: str = "unread-results: keep unread reports, pages, files and direct-question answers until seen.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all | --subject NAME) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results backlog-page [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results apply-ops [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n"
 
 @derive(std.Json)
 pub struct CursorEntry {
@@ -154,7 +154,7 @@ pub fn strip_trailing_slash(s: str) -> str {
 
 pub fn is_doc_url(url: str) -> bool {
     let low = ascii_lower(url)
-    low.contains("shartifacts.internal") || low.contains(".apk") || low.contains("-trial.internal") || low.contains("trial.internal")
+    low.contains("shartifacts.") || low.contains(".apk") || low.contains("-trial.internal") || low.contains("trial.internal")
 }
 
 pub fn is_doc_item(item: Item) -> bool {

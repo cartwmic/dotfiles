@@ -298,17 +298,17 @@ const turns = (from: number, to: number) =>
 	Array.from({ length: to - from + 1 }, (_, i) => `User: q${from + i}\n\nAssistant: a${from + i}`).join("\n\n");
 const item = (r: Req) => (r.body.items as Array<Record<string, unknown>>)[0];
 const ok = (_r: Req, res: http.ServerResponse) => res.end("{}");
-const settle = () => new Promise((r) => setTimeout(r, 50));
-// Waits until the stand-in server has received n requests (a condition, not a clock: a fixed 50 ms settle saw 0 of 1 in a loaded pod). Gives up after 60 s (a guard for a request that never comes, not a measure).
 const received = async (requests: Req[], n: number) => {
+	// real-clock: bound the wait for a request at the local HTTP server
 	for (const end = Date.now() + 60_000; requests.length < n && Date.now() < end; ) await new Promise((r) => setTimeout(r, 5));
+	assert.ok(requests.length >= n, `missing request ${n}`);
 };
 
 test("auto-retain appends each run once, per session, never replacing history", async () => {
 	await withExtension(ok, async ({ requests, emit }) => {
 		for (let n = 1; n <= 10; n++) await emit("agent_end", run(n), "s1");
 		await received(requests, 1);
-		await settle(); // a second, wrong retain would arrive in this time
+		await emit("session_shutdown", {}, "s1");
 		assert.equal(requests.length, 1, "one retain after 10 cycles");
 		assert.equal(item(requests[0]).update_mode, "append");
 		assert.equal(item(requests[0]).content, turns(1, 10));
@@ -328,16 +328,28 @@ test("auto-retain appends each run once, per session, never replacing history", 
 
 test("shutdown waits for an in-flight retain and then ships the rest", async () => {
 	const done: string[] = [];
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => { release = resolve; });
 	await withExtension(
-		(r, res) =>
-			setTimeout(() => {
-				done.push(item(r).content as string);
-				res.end("{}");
-			}, 150),
+		async (r, res) => {
+			await held;
+			done.push(item(r).content as string);
+			res.end("{}");
+		},
 		async ({ requests, emit }) => {
-			for (let n = 1; n <= 10; n++) await emit("agent_end", run(n), "s1"); // cadence send starts
+			for (let n = 1; n <= 10; n++) await emit("agent_end", run(n), "s1");
+			await received(requests, 1);
 			await emit("agent_end", run(11), "s1");
-			await emit("session_shutdown", {}, "s1");
+			let returned = false;
+			const shutdown = emit("session_shutdown", {}, "s1").then(() => { returned = true; });
+			try {
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				assert.equal(returned, false);
+				assert.equal(requests.length, 1);
+			} finally {
+				release();
+			}
+			await shutdown;
 			assert.deepEqual(done, [turns(1, 10), turns(11, 11)], "both acknowledged before shutdown returned");
 			assert.equal(requests.length, 2);
 		},
@@ -357,7 +369,7 @@ test("a lost acknowledgement is retried with the same operation_id", async () =>
 		},
 		async ({ requests, emit }) => {
 			for (let n = 1; n <= 10; n++) await emit("agent_end", run(n), "s1");
-			await settle();
+			await received(requests, 1);
 			await emit("agent_end", run(11), "s1");
 			await emit("session_shutdown", {}, "s1");
 			assert.equal(requests.length, 3, "failed send, retry, then the new batch");
@@ -377,7 +389,7 @@ test("a batch the server keeps rejecting is dropped after 3 attempts", async () 
 		},
 		async ({ requests, emit }) => {
 			for (let n = 1; n <= 10; n++) await emit("agent_end", run(n), "s1");
-			await settle();
+			await received(requests, 1);
 			await emit("session_shutdown", {}, "s1");
 			await emit("agent_end", run(11), "s1");
 			await emit("session_shutdown", {}, "s1");
@@ -397,7 +409,7 @@ test("an outage keeps the batch and delivers it, in order, once the server recov
 		},
 		async ({ requests, emit }) => {
 			for (let n = 1; n <= 10; n++) await emit("agent_end", run(n), "s1");
-			await settle();
+			await received(requests, 1);
 			await emit("session_shutdown", {}, "s1");
 			await emit("session_shutdown", {}, "s1");
 			await emit("agent_end", run(11), "s1");

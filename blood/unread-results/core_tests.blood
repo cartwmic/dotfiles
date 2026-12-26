@@ -2,11 +2,11 @@ namespace ur
 
 test "render splits new, older linked docs, folded answers and backlog line" {
     let store = empty_store()
-    store.backlog = .Some(BacklogMeta { label: "19 December backlog", url: "https://shartifacts.internal.cartwmic.com/view/bk1", cutoff: "2026-12-25T00:00:00Z" })
+    store.backlog = .Some(BacklogMeta { label: "19 December backlog", url: "https://shartifacts.example.invalid/view/bk1", cutoff: "2026-12-25T00:00:00Z" })
     store.items.push(Item {
         id: "m-0001", subject: "Reading reviews", kind: "doc", title: "AlphaSignal review",
         request: "Is AlphaSignal worth it?", result: "Not worth it; 0 of 10 saved posts.",
-        links: ["https://shartifacts.internal.cartwmic.com/view/a1"],
+        links: ["https://shartifacts.example.invalid/view/a1"],
         asked_at: "2026-12-25T08:00:00Z", updated_at: "2026-12-25T08:12:00Z", status: "unread",
     })
     store.items.push(Item {
@@ -22,7 +22,7 @@ test "render splits new, older linked docs, folded answers and backlog line" {
     store.items.push(Item {
         id: "m-0004", subject: "Board & backlog", kind: "doc", title: "Blood script list",
         request: "List scripts for Blood", result: "82 Python copies can go.",
-        links: ["https://shartifacts.internal.cartwmic.com/view/b1"],
+        links: ["https://shartifacts.example.invalid/view/b1"],
         asked_at: "2026-12-24T05:00:00Z", updated_at: "2026-12-24T05:10:00Z", in_backlog: true, status: "unread",
     })
     let out = render_catchup(store, .Some("2026-12-26T06:29:00Z"))
@@ -30,10 +30,10 @@ test "render splits new, older linked docs, folded answers and backlog line" {
     assert text.contains("## New answers and results")
     assert text.contains("1. Codex pace — Will Codex last?")
     assert text.contains("## Older unread reports, pages and files")
-    assert text.contains("2. AlphaSignal review — Not worth it; 0 of 10 saved posts. https://shartifacts.internal.cartwmic.com/view/a1")
+    assert text.contains("2. AlphaSignal review — Not worth it; 0 of 10 saved posts. https://shartifacts.example.invalid/view/a1")
     assert text.contains("## Older unread answers and results")
     assert text.contains("- Homelab, 1 unread, oldest 25 December; say \"show Homelab\"")
-    assert text.contains("- 19 December backlog: 1 unread (1 pages/files/trials, 0 answers & results) — https://shartifacts.internal.cartwmic.com/view/bk1")
+    assert text.contains("- 19 December backlog: 1 unread (1 pages/files/trials, 0 answers & results) — https://shartifacts.example.invalid/view/bk1")
     assert out.shown_ids.len() == 2u64
     assert out.shown_ids[0u64] == "m-0003"
     assert out.shown_ids[1u64] == "m-0001"
@@ -57,12 +57,12 @@ test "apply_ops reopens on correction, keeps multiple links, and rejects unverif
     let store = empty_store()
     store.items.push(Item {
         id: "m-0001", subject: "Homelab", kind: "doc", title: "Homelab plan",
-        request: "Plan", result: "v1", links: ["https://shartifacts.internal.cartwmic.com/view/p1"],
+        request: "Plan", result: "v1", links: ["https://shartifacts.example.invalid/view/p1"],
         asked_at: "2026-12-25T01:00:00Z", updated_at: "2026-12-25T01:10:00Z",
         status: "seen", seen_at: .Some("2026-12-25T02:00:00Z"),
     })
     let ops = OpsInput {
-        updates: [UpdateOp { id: "m-0001", result: "v2 with shopping list", links: ["https://shartifacts.internal.cartwmic.com/view/s1"], updated_at: "2026-12-26T03:40:00Z", source_message_id: "coord-1" }],
+        updates: [UpdateOp { id: "m-0001", result: "v2 with shopping list", links: ["https://shartifacts.example.invalid/view/s1"], updated_at: "2026-12-26T03:40:00Z", source_message_id: "coord-1" }],
         clears: [ClearOp { id: "m-0001", seen_message_id: "fake-agent-msg" }],
     }
     let counts = apply_ops(mut store, ops, Map.new(), "2026-12-26T04:00:00Z")

@@ -489,6 +489,73 @@ class CatchUp(FleetCase):
     def material(self):
         return self.view(HOME=self.home())
 
+    def test_main_catch_up_delivers_ordinary_news_once_keeps_partial_and_dedups_unread(self):
+        workflows = Path(self.home()) / ".t3/workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
+        (self.state / "notice-minutes").write_text("catch-up")
+        queue = self.state / "waiting-main.json"
+        queue.write_text(json.dumps([dict(id="a", at=1, sender="lead", text="Routine merge receipt", routine=True)]))
+        self.assertNotIn("Routine merge receipt", self.view(HOME=self.home(), T3CODE_THREAD_ID="other"))
+        self.assertTrue(queue.exists())
+
+        self.oi["json"] = {"exit": 1, "stderr": "boom"}
+        partial = self.view(HOME=self.home())
+        self.assertIn("Routine merge receipt", partial)
+        self.assertEqual(self.rows()[-1]["outcome"], "partial")
+        self.assertTrue(queue.exists(), "partial check-in must keep pending news")
+
+        self.oi["json"] = {"exit": 0, "stdout": "[]"}
+        first_ok = self.view(HOME=self.home())
+        self.assertIn("Routine merge receipt", first_ok)
+        self.assertEqual(self.rows()[-1]["notice_ids"], ["a"])
+        self.assertEqual(self.rows()[-1]["retired_notice_ids"], ["a"])
+        self.assertFalse(queue.exists(), "completed check-in must retire delivered ordinary news")
+
+        self.assertNotIn("Routine merge receipt", self.view("--since", hours_ago(1), HOME=self.home()))
+        self.assertNotIn("Routine merge receipt", self.view(HOME=self.home()))
+
+        repo_root = Path(__file__).resolve().parents[2]
+        ur_state = self.state / "unread-results.json"
+        ur_state.write_text(json.dumps({
+            "version": 1, "seq": 1, "cursors": {"notice:rep-1": {"created_at": NOW, "message_id": "m-0001"}},
+            "backlog": None, "last_shown": {},
+            "items": [{
+                "id": "m-0001", "subject": "Audits", "kind": "doc", "title": "Garden audit",
+                "request": "Audit the garden", "result": "All clear.",
+                "links": ["https://shartifacts.example.invalid/view/aud1"],
+                "asked_at": NOW, "asked_message_id": "notice:rep-1",
+                "updated_at": NOW, "source_message_id": "notice:rep-1",
+                "in_backlog": False, "status": "unread",
+                "seen_at": None, "seen_message_id": None, "seen_how": None,
+            }],
+        }), encoding="utf-8")
+        queue.write_text(json.dumps([
+            dict(id="rep-1", at=10, sender="lead", text="Garden audit ready: https://shartifacts.example.invalid/view/aud1", routine=True),
+            dict(id="ord-2", at=11, sender="land", text="Background chore merged", routine=True),
+        ]))
+        env = dict(
+            HOME=self.home(),
+            FLEET_VIEW_UNREAD_SYNC="0",
+            BLOOD_EXEC=str(repo_root / "dot_local/bin/executable_blood-exec"),
+            FLEET_VIEW_UNREAD_RESULTS=str(repo_root / "dot_local/bin/executable_unread-results"),
+            UNREAD_RESULTS_PY=str(repo_root / "dot_local/share/agent-harness/workflow_clients/unread_results.py"),
+            UNREAD_RESULTS_STATE=str(ur_state),
+            UNREAD_RESULTS_LOG=str(self.state / "unread-results.jsonl"),
+        )
+        combined = self.view(**env)
+        self.assertIn("Garden audit", combined)
+        self.assertIn("Background chore merged", combined)
+        self.assertEqual(combined.count("https://shartifacts.example.invalid/view/aud1"), 1)
+        self.assertEqual(self.rows()[-1]["notice_ids"], ["ord-2"])
+        self.assertEqual(self.rows()[-1]["deduped_notice_ids"], ["rep-1"])
+        self.assertEqual(self.rows()[-1]["retired_notice_ids"], ["ord-2", "rep-1"])
+        self.assertFalse(queue.exists())
+
+        follow = self.view("--since", hours_ago(1), **env)
+        self.assertIn("Garden audit", follow)
+        self.assertNotIn("Background chore merged", follow)
+
     def test_status_material_includes_work_changes_finishes_and_waits(self):
         self.say("19:59", "so whats currently in flight?", "owner")
         self.add_run("active", "review", "opaque", status="waiting", detail="agent proof", asked={"repo": "someone/garden", "pr": 1})
@@ -626,7 +693,7 @@ class CatchUp(FleetCase):
                 {
                     "id": "m-0001", "subject": "Reading reviews", "kind": "doc", "title": "Garden review",
                     "request": "Review the garden book.", "result": "Worth keeping.",
-                    "links": ["https://shartifacts.internal.cartwmic.com/view/g1"],
+                    "links": ["https://shartifacts.example.invalid/view/g1"],
                     "asked_at": "2026-12-08T08:00:00Z", "asked_message_id": "a1",
                     "updated_at": "2026-12-08T08:05:00Z", "source_message_id": "s1",
                     "in_backlog": False, "status": "unread",

@@ -89,6 +89,7 @@ new (Object.getPrototypeOf(async () => {}).constructor)('ref', code)(ref).then(c
                 text = render(profile, os_name)
                 self.assertTrue(text.startswith("---\nname: using-browse\ndescription: "), text[:80])
                 self.assertEqual(len(re.findall(r"^---$", text, re.M)), 2)
+                self.assertIn("never solve, click through, or attempt it yourself", text)
                 self.assertNotIn("{{", text)
                 self.assertTrue(text.endswith("\n"))
                 self.assertFalse(text.endswith("\n\n"))

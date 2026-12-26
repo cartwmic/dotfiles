@@ -69,7 +69,7 @@ for (const name of ['hooks/pr_plane_key.py','hooks/shartifact_vouch_gate.py','ca
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
-for (const name of ['land-evidence.py','land-flag.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
+for (const name of ['land-evidence.py','land-flag.py','notice_delivery.py']) copy(path.join(harnessDir,'workflow_clients',name),path.join(clients,name));
 Object.assign(process.env,{PATH:bin+':'+ghDirForLand+':'+process.env.PATH,
   MERGE_GATE_WAIT_MS:'5000',AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1',OPENROUTER_API_KEY:'test-land',AGENT_CHECK_DISABLE_OP:'1'});
 const server = require('node:http').createServer((req,res)=>{
@@ -113,8 +113,11 @@ CREATE VIEW orchestration_v2_projection_provider_turns AS SELECT event->>'$.acti
  event->>'$.thread' thread_id,'completed' status,json_object('model',event->>'$.providerModel') payload_json FROM transcript WHERE kind='agent';
 CREATE VIEW orchestration_v2_projection_messages AS SELECT event->>'$.id' message_id,
  event->>'$.thread' thread_id,event->>'$.role' role,event->>'$.time' created_at,event payload_json FROM transcript WHERE kind='message';
+CREATE VIEW orchestration_v2_projection_threads AS SELECT event->>'$.id' thread_id,
+ event->>'$.archivedAt' archived_at,event->>'$.deletedAt' deleted_at,coalesce(event->>'$.payload','{}') payload_json FROM transcript WHERE kind='thread';
 `);
 const event = (kind, obj) => sql("INSERT INTO transcript VALUES('"+kind+"','"+JSON.stringify(obj).replaceAll("'","''")+"')");
+const openThread = (id, extra={}) => event('thread', {id, ...extra});
 const core = name => globals.__loadHarnessFile('change/'+name+'.ts');
 const {hashIntent,question,authorize,verifyIntent}=core('intent');
 const R=core('review');
@@ -488,13 +491,69 @@ assert(!calls().some(args=>args.includes('--admin')));
 fs.mkdirSync(path.join(tmpState,'agent-ops'),{recursive:true});
 fs.writeFileSync(path.join(tmpState,'agent-ops','notice-minutes'),'20');
 same((await land()).sends.map(s=>s.thread),['coord-thread']);
+openThread('my-lead');
 event('review',{id:'review-run',request:{notifyThreadId:'my-lead'}});
 same((await land()).sends.map(s=>s.thread),['my-lead']);
+openThread('other-lead');
 event('review',{id:'second-run',request:{notifyThreadId:'other-lead'}});
 const batch=await land('',[7,8],'',{change:r=>r.pr===7?r:{...r,rounds:r.rounds.map(x=>({...x,run:'second-run'}))}});
 same(batch.sends.map(s=>s.thread).sort(),['my-lead','other-lead']);
 for(const m of batch.sends) assert.equal(m.body.match(/pull\//g).length,1);
-same((await land('',[7],'',{change:withFinding({serious:true,already:true})})).sends.map(s=>s.thread),['coord-thread']);
+same((await land('',[7],'',{change:withFinding({serious:true,already:true})})).sends.map(s=>s.thread),['my-lead']);
+for (const [id, extra] of [
+  ['closed-lead', {payload:JSON.stringify({settledAt:'2026-12-26T00:00:00Z'})}],
+  ['archived-lead', {archivedAt:'2026-12-26T00:00:00Z'}],
+  ['deleted-lead', {deletedAt:'2026-12-26T00:00:00Z'}],
+]) {
+  event('review',{id:id+'-run',request:{notifyThreadId:id}});
+  openThread(id, extra);
+  same((await land('',[7],'',{notifyThreadId:'my-lead',change:r=>withFinding({serious:true,already:true})({...r,rounds:r.rounds.map(x=>({...x,run:id+'-run'}))})})).sends.map(s=>s.thread),['coord-thread']);
+}
+""")
+
+    def test_catch_up_holds_receipts_and_warns_both_responsible_threads(self):
+        self.journey(r"""
+const ops=path.join(tmpState,'agent-ops');
+fs.mkdirSync(ops,{recursive:true});
+fs.writeFileSync(path.join(ops,'notice-minutes'),'catch-up');
+openThread('my-lead');
+openThread('lead-thread');
+event('review',{id:'review-run',request:{notifyThreadId:'my-lead'}});
+const savedNews=()=>JSON.parse(fs.readFileSync(path.join(ops,'waiting-main.json')));
+const routine=await land('',[7],'',{change:marked('declined',{},{serious:true})});
+assert.match(savedNews()[0].text,/It loses a space\. \(It is meant to\.\)/);
+same(routine.sends,[]);
+const coordNews=()=>JSON.parse(fs.readFileSync(path.join(ops,'waiting-coordinator.json')));
+assert.match(coordNews()[0].text,/It loses a space/);
+assert.match(savedNews()[0].text,/Merged Price .*pull\/7/);
+const beforeLead=coordNews().length;
+const warning=await land('',[7],'',{notifyThreadId:'lead-thread',change:withFinding({serious:true,already:true})});
+same(warning.sends.map(s=>s.thread),['my-lead']);
+assert.match(warning.sends[0].body,/It loses a space/);
+same(coordNews().length,beforeLead);
+assert.equal(savedNews().length,2);
+const small=await land('',[7],'',{change:withFinding({breaks:'Small but unresolved.'})});
+same(small.sends.map(s=>s.thread),['my-lead']);
+assert.match(small.sends[0].body,/Findings nobody marked:[^]*Small but unresolved/);
+same(coordNews().length,beforeLead);
+event('review',{id:'closed-review',request:{notifyThreadId:'settled-lead'}});
+openThread('settled-lead',{payload:JSON.stringify({settledAt:'2026-12-26T00:00:00Z'})});
+const closedSerious=await land('',[7],'',{notifyThreadId:'lead-thread',change:r=>withFinding({serious:true,already:true})({...r,rounds:r.rounds.map(x=>({...x,run:'closed-review'}))})});
+same(closedSerious.sends.map(s=>s.thread),['coord-thread']);
+assert.match(closedSerious.sends[0].body,/It loses a space/);
+const earlier=r=>{
+ const old=withFinding({serious:true,already:true})({...r,rounds:[{...r.rounds[0],head:base,run:'closed-review'}]});
+ return R.addReview(R.newRound(old,{...r.rounds[0],run:'closed-review',reviewers:[]}),2,answerOf(first),[]);
+};
+const stale=await land('',[7],'',{change:earlier});
+same(stale.sends,[]);
+assert.match(coordNews().at(-1).text,/Faults from before this change[^]*It loses a space/);
+const closedSmall=await land('',[7],'',{change:r=>withFinding({breaks:'Small for closed lead.'})({...r,rounds:r.rounds.map(x=>({...x,run:'closed-review'}))})});
+same(closedSmall.sends,[]);
+assert.match(coordNews().at(-1).text,/Findings nobody marked:[^]*Small for closed lead/);
+const later=await land('',[7],'',{change:marked('follow-up')});
+same(later.sends,[]);
+assert.match(coordNews().at(-1).text,/Findings for a follow-up:[^]*It loses a space/);
 """)
 
     def test_unprotected_personal(self):
@@ -2797,60 +2856,13 @@ data[7].body=data[7].body.replace(record.sha256,wished.sha256);
 assert.match((await review()).agents[0].brief,/Report a sentence this PR should deliver that has no test proving it:\nYou type a price and its spaces stay\./);
 """)
 
-    def test_a_change_to_what_an_agent_is_told_starts_its_cases_once_for_each_head(self):
+    def test_review_does_not_start_cases(self):
         self.journey(r"""
-// A list in another repository, for an agent whose instructions are in this one.
-const lists=path.join(tmpRoot,'lists'), item={from:'then',given:'{{instructions}}',at:null,right:'It waits.'};
-fs.mkdirSync(path.join(lists,'agent-cases'),{recursive:true});
-fs.writeFileSync(path.join(lists,'agent-cases/lead.json'),JSON.stringify({agent:'lead',repo,instructions:['README.md'],model:'lead',tools:'none',cases:[{...item,id:'a',control:true}]}));
-process.env.GIT_CONFIG_GLOBAL=path.join(tmpRoot,'gitconfig');
-fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL,['[user]','name=t','email=t@example.com',`[url "file://${origin}"]`,'insteadOf=https://github.com/'+repo+'.git',`[url "file://${lists}"]`,'insteadOf=https://github.com/o/lists.git'].join('\n'));
-for(const args of [['init','-q','-b','main'],['add','.'],['commit','-qm','lists']]) execFileSync('git',['-C',lists,...args]);
-fs.writeFileSync(path.join(scratchHome,'.config/agent-harness/agent-cases.json'),'{"repos":["o/lists"]}');
-const started=()=>fs.existsSync(file('cases'))?fs.readFileSync(file('cases'),'utf8').trim().split('\n').map(JSON.parse):[];
-const noted=result=>result.trace.filter(r=>r.stage==='agent-cases').map(r=>r.outcome);
-// A change that no agent is told of starts nothing.
-const plainOne=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
-assert.equal(plainOne.outcome,'reviewed'); same(noted(plainOne),['nothing','ok']); same(started(),[]);
-// A reviewer does not finish, so the round is repeated for the same head. Both starts carry one key, and T3 keeps one run for a key.
-const told=commit('told',base,{'README.md':'Wait.\n'}); data[7]=pin(told);
-says=()=>({fault:'wrong-model'});
-assert.equal((await review(7,{T3CODE_THREAD_ID:'lead-thread'})).outcome,'incomplete');
-says=()=>({});
-const again=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
-assert.equal(again.outcome,'reviewed'); same(noted(again),['started','ok']);
-const ask=['agent-cases-'+repo.replace('/','-')+'-7-'+told,{repo,base,head:told,pr:7,why:'review',notifyThreadId:'lead-thread'}];
-assert.equal(started().length,2);
-for(const [key,sent] of started()) { assert.equal(key,ask[0]); assert.deepEqual(sent,{...ask[1],project:'p'}); }
-// There is nothing to review: nothing starts.
-data[8]=pin(told); data.base=told; const nothing=await review(8);
-assert.match(nothing.summary,/Nothing to review/); same(noted(nothing),[]); data.base=base;
-// A start that fails is logged, and the review ends as it would.
-data[7]=pin(commit('told-2',base,{'README.md':'Do not wait.\n'})); fs.writeFileSync(file('no-cases'),'');
-const failed=await review();
-assert.equal(failed.outcome,'reviewed',failed.summary); same(noted(failed),['refused']); assert.equal(started().length,3);
-assert(!failed.summary.includes('agent-cases'));
-// A rendered brief that does not change starts nothing and sends no warning.
-fs.rmSync(file('no-cases'));
-fs.writeFileSync(path.join(lists,'agent-cases/lead.json'),JSON.stringify({agent:'lead',repo,instructions:null,render:'render.cjs',model:'lead',tools:'none',cases:[{...item,id:'a',control:true}]}));
-for(const args of [['add','.'],['commit','-qm','render list']]) execFileSync('git',['-C',lists,...args]);
-const renderBase=commit('render-base',base,{'render.cjs':'console.log("Same prompt")\n'});
-data.base=renderBase;
-data[7]=pin(commit('render-same',renderBase,{'README.md':'Unrelated.\n'}));
-const sameRender=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
-assert.equal(sameRender.outcome,'reviewed',sameRender.summary); same(noted(sameRender),['nothing','ok']); assert.equal(started().length,3);
-assert(!sameRender.sends[0].body.includes('Agent cases were not tried'));
-// When planning problems prevent any start (a broken head render script or malformed config), the review tells the lead and still blocks nothing.
-data[7]=pin(commit('broken-render',renderBase,{'render.cjs':'process.exit(5)\n'}));
-const broken=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
-assert.equal(broken.outcome,'reviewed',broken.summary); same(noted(broken),['refused']);
-assert.match(broken.sends[0].body,/Agent cases were not tried: lead:.*exit 5/);
-fs.writeFileSync(path.join(scratchHome,'.config/agent-harness/agent-cases.json'),'{');
-data[7]=pin(commit('bad-config',renderBase,{'README.md':'Still unrelated.\n'}));
-const badCfg=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
-assert.equal(badCfg.outcome,'reviewed',badCfg.summary); same(noted(badCfg),['refused']);
-assert.match(badCfg.sends[0].body,/Agent cases were not tried:/);
-data.base=base;
+data[7]=pin(commit('told',base,{'README.md':'Wait.'}));
+const result=await review(7);
+assert.equal(result.outcome,'reviewed');
+assert(!result.trace.some(r=>r.stage==='agent-cases'));
+assert(!fs.existsSync(file('cases')));
 """)
 
     def test_a_reviewer_that_skips_a_line_has_not_finished(self):

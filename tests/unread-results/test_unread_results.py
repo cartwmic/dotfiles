@@ -65,7 +65,7 @@ class PureDomainTests(unittest.TestCase):
     def test_scrub_removes_secrets_private_terms_and_voice_sign_in(self):
         raw = (
             "token ghp_1234567890abcdefghij1234 key sk-abc1234567890abcdef "
-            "ref op://vault/item/pass bearer abcdef12345678901234 "
+            "ref " + "op:" + "//vault/item/pass bearer abcdef12345678901234 "
             "host acme-work-computer employer AcmeCorp "
             "id message:mcp:client%3A11111111-2222-3333-4444-555555555555:msg-1"
         )
@@ -74,7 +74,7 @@ class PureDomainTests(unittest.TestCase):
             "message:mcp:client%3A11111111-2222-3333-4444-555555555555:",
             ["acme-work-computer", "AcmeCorp"],
         )
-        for secret in ("ghp_", "sk-abc", "op://", "abcdef123456", "acme", "AcmeCorp", "11111111-2222"):
+        for secret in ("ghp_", "sk-abc", "op:" + "//", "abcdef123456", "acme", "AcmeCorp", "11111111-2222"):
             self.assertNotIn(secret, cleaned)
         self.assertIn("[REDACTED_PRIVATE]", cleaned)
         self.assertIn("owner-voice:msg-1", cleaned)
@@ -83,14 +83,14 @@ class PureDomainTests(unittest.TestCase):
         store = UR.empty_store()
         store["backlog"] = {
             "label": "19 December backlog",
-            "url": "https://shartifacts.internal.cartwmic.com/view/bk1",
+            "url": "https://shartifacts.example.invalid/view/bk1",
             "cutoff": "2026-12-25T00:00:00Z",
         }
         store["items"] = [
             {
                 "id": "m-0001", "subject": "Reading reviews", "kind": "doc", "title": "AlphaSignal review",
                 "request": "Is AlphaSignal worth it?", "result": "Not worth it; 0 of 10 saved posts.",
-                "links": ["https://shartifacts.internal.cartwmic.com/view/a1"],
+                "links": ["https://shartifacts.example.invalid/view/a1"],
                 "asked_at": "2026-12-25T08:00:00Z", "updated_at": "2026-12-25T08:12:00Z",
                 "in_backlog": False, "status": "unread",
             },
@@ -109,7 +109,7 @@ class PureDomainTests(unittest.TestCase):
             {
                 "id": "m-0004", "subject": "Board & backlog", "kind": "doc", "title": "Blood script list",
                 "request": "List scripts", "result": "82 Python copies can go.",
-                "links": ["https://shartifacts.internal.cartwmic.com/view/b1"],
+                "links": ["https://shartifacts.example.invalid/view/b1"],
                 "asked_at": "2026-12-24T05:00:00Z", "updated_at": "2026-12-24T05:10:00Z",
                 "in_backlog": True, "status": "unread",
             },
@@ -119,10 +119,34 @@ class PureDomainTests(unittest.TestCase):
         self.assertIn("## New answers and results", text)
         self.assertIn("1. Codex pace — Will Codex last?", text)
         self.assertIn("## Older unread reports, pages and files", text)
-        self.assertIn("2. AlphaSignal review — Not worth it; 0 of 10 saved posts. https://shartifacts.internal.cartwmic.com/view/a1", text)
+        self.assertIn("2. AlphaSignal review — Not worth it; 0 of 10 saved posts. https://shartifacts.example.invalid/view/a1", text)
         self.assertIn('- Homelab, 1 unread, oldest 25 December; say "show Homelab"', text)
-        self.assertIn("- 19 December backlog: 1 unread (1 pages/files/trials, 0 answers & results) — https://shartifacts.internal.cartwmic.com/view/bk1", text)
+        self.assertIn("- 19 December backlog: 1 unread (1 pages/files/trials, 0 answers & results) — https://shartifacts.example.invalid/view/bk1", text)
         self.assertEqual(shown, ["m-0003", "m-0001"])
+
+    def test_bounded_state_matches_spaced_seen_acknowledgements_beyond_recent_window(self):
+        items = [
+            {
+                "id": "m-0001", "subject": "Reading reviews", "kind": "doc", "title": "AlphaSignal versus X",
+                "request": "Review AlphaSignal", "result": "Not worth it.", "links": [],
+                "updated_at": "2026-12-20T01:00:00Z", "status": "unread",
+            },
+            {
+                "id": "m-0002", "subject": "Dogfooding", "kind": "doc", "title": "Shorter instructions and FreeHand",
+                "request": "Test FreeHand", "result": "18% pricier.", "links": [],
+                "updated_at": "2026-12-20T02:00:00Z", "status": "unread",
+            },
+        ]
+        for i in range(3, 40):
+            items.append({
+                "id": f"m-{i:04d}", "subject": "General", "kind": "answer", "title": f"Unrelated item {i}",
+                "request": f"Question {i}", "result": f"Answer {i}", "links": [],
+                "updated_at": f"2026-12-25T{i % 24:02d}:00:00Z", "status": "unread",
+            })
+        chunk = [{"speaker": "OWNER", "text": "i've seen shorter instructions in free hand and alpha signal"}]
+        state_text = UR.build_bounded_state(items, chunk)
+        self.assertIn("[m-0001]", state_text)
+        self.assertIn("[m-0002]", state_text)
 
 
 class JourneyAndParityTests(unittest.TestCase):
@@ -189,7 +213,7 @@ class JourneyAndParityTests(unittest.TestCase):
                 {
                     "subject": "Homelab", "kind": "doc", "title": "Homelab plan",
                     "request": "Share the homelab plan", "result": "Two Dell servers, $573.40 list.",
-                    "links": ["https://shartifacts.internal.cartwmic.com/a/plan1"],
+                    "links": ["https://shartifacts.example.invalid/a/plan1"],
                     "asked_at": "2026-12-25T09:00:00Z", "updated_at": "2026-12-25T09:05:00Z",
                     "asked_message_id": "ask-hl", "source_message_id": "ans-hl",
                 },
@@ -259,7 +283,7 @@ class JourneyAndParityTests(unittest.TestCase):
                     "updates": [{
                         "id": "m-0002",
                         "result": "Refreshed list $573.40.",
-                        "links": ["https://shartifacts.internal.cartwmic.com/view/shop1"],
+                        "links": ["https://shartifacts.example.invalid/view/shop1"],
                         "updated_at": "2026-12-26T03:40:00Z",
                         "source_message_id": "coord-2",
                     }]
@@ -276,7 +300,7 @@ class JourneyAndParityTests(unittest.TestCase):
                 self.assertEqual(r_bp.returncode, 0, r_bp.stderr)
                 rec["backlog-page"] = (r_bp.returncode, r_bp.stdout)
 
-                r_bp_set = self.run_cli(runner, ["backlog-page", "--set-url", "https://shartifacts.internal.cartwmic.com/view/bk99"], state=st, log=lg)
+                r_bp_set = self.run_cli(runner, ["backlog-page", "--set-url", "https://shartifacts.example.invalid/view/bk99"], state=st, log=lg)
                 self.assertEqual(r_bp_set.returncode, 0, r_bp_set.stderr)
                 rec["backlog-set"] = (r_bp_set.returncode, r_bp_set.stdout)
 
@@ -298,7 +322,7 @@ class JourneyAndParityTests(unittest.TestCase):
         add_msg(self.con, "m-ask-1", "thread-sync", "user", "2026-12-26T07:00:00Z", "What is on acme-work-computer?", "user")
         add_msg(
             self.con, "m-ans-1", "thread-sync", "assistant", "2026-12-26T07:01:00Z",
-            "Nothing from acme-work-computer changes. Report: https://shartifacts.internal.cartwmic.com/view/rep99",
+            "Nothing from acme-work-computer changes. Report: https://shartifacts.example.invalid/view/rep99",
         )
         self.con.commit()
         scrub_file = self.tmp / "private-scrub-terms"
@@ -313,7 +337,7 @@ p = sys.stdin.read()
 with open({str(prompt_capture)!r}, "a", encoding="utf-8") as f:
     f.write(p + "\\n===END===\\n")
 if "SAFETY CHECK" in p:
-    print(json.dumps({{"adds": [{{"subject": "Work", "kind": "doc", "title": "Work report", "asked_message_id": "m-ask-1", "request": "What changes at work?", "result": "Nothing changes.", "links": ["https://shartifacts.internal.cartwmic.com/view/rep99"], "source_message_id": "m-ans-1"}}], "cost_usd": 0.001}}))
+    print(json.dumps({{"adds": [{{"subject": "Work", "kind": "doc", "title": "Work report", "asked_message_id": "m-ask-1", "request": "What changes at work?", "result": "Nothing changes.", "links": ["https://shartifacts.example.invalid/view/rep99"], "source_message_id": "m-ans-1"}}], "cost_usd": 0.001}}))
 else:
     print(json.dumps({{"adds": [], "updates": [], "clears": [], "cost_usd": 0.002}}))
 """,
@@ -343,7 +367,96 @@ else:
         self.assertIn("[REDACTED_PRIVATE]", captured)
         saved = json.loads(st.read_text(encoding="utf-8"))
         self.assertEqual(len(saved["items"]), 1)
-        self.assertEqual(saved["items"][0]["links"], ["https://shartifacts.internal.cartwmic.com/view/rep99"])
+        self.assertEqual(saved["items"][0]["links"], ["https://shartifacts.example.invalid/view/rep99"])
+
+    def test_sync_captures_omitted_agent_result_and_saved_notices_once(self):
+        add_msg(
+            self.con, "coord-two-results", "thread-sync2", "user", "2026-12-26T12:58:22Z",
+            "Agent update: Your slow-starts report went to the makers on 24 December. Also the plan offers Opus 5.5, not 5.6.",
+            "agent",
+        )
+        add_msg(
+            self.con, "main-only-one", "thread-sync2", "assistant", "2026-12-26T12:58:26Z",
+            "The plan offers Opus 5.5, not 5.6.",
+        )
+        self.con.commit()
+        notices = self.tmp / "waiting-main.json"
+        notices.write_text(json.dumps([
+            {"id": "n-report", "at": 1798289900, "sender": "lead-a", "text": "Requested audit done: https://shartifacts.example.invalid/view/aud1", "routine": True},
+            {"id": "n-chore", "at": 1798289910, "sender": "land", "text": "Merged routine chore PR.", "routine": True},
+        ]), encoding="utf-8")
+
+        fake_runner = self.tmp / "fake-model-2.py"
+        fake_runner.write_text(
+            """#!/usr/bin/env python3
+import json, sys
+p = sys.stdin.read()
+adds = []
+if "SAFETY CHECK" in p:
+    if "POSSIBLY OMITTED AGENT RESULT" in p and "slow-starts report" in p:
+        adds.append({
+            "subject": "T3 reports", "kind": "answer", "title": "Slow starts report",
+            "asked_message_id": "coord-two-results", "request": "Send slow-starts report",
+            "result": "Sent to the makers on 24 December.", "links": [], "source_message_id": "coord-two-results",
+        })
+else:
+    if "Opus 5.5" in p:
+        adds.append({
+            "subject": "Allowances", "kind": "answer", "title": "Plan Claude versions",
+            "asked_message_id": "coord-two-results", "request": "Does the plan offer Opus 5.6?",
+            "result": "Offers Opus 5.5, not 5.6.", "links": [], "source_message_id": "main-only-one",
+        })
+    if "notice:n-report" in p:
+        adds.append({
+            "subject": "Audits", "kind": "doc", "title": "Requested audit",
+            "asked_message_id": "notice:n-report", "request": "Run audit",
+            "result": "Audit finished.", "links": ["https://shartifacts.example.invalid/view/aud1"],
+            "source_message_id": "notice:n-report",
+        })
+print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001}))
+""",
+            encoding="utf-8",
+        )
+        fake_runner.chmod(0o755)
+        st = self.tmp / "sync2-state.json"
+        lg = self.tmp / "sync2-log.jsonl"
+        env = dict(
+            os.environ,
+            UNREAD_RESULTS_RUNNER=f"{sys.executable} {fake_runner}",
+            UNREAD_RESULTS_MODEL="test-small-model",
+            UNREAD_RESULTS_STATE=str(st),
+            UNREAD_RESULTS_LOG=str(lg),
+            FLEET_VIEW_T3_DB=str(self.db),
+            UNREAD_RESULTS_SIGN_IN=str(self.sign_in),
+            UNREAD_RESULTS_PY=str(PY_SCRIPT),
+        )
+        r1 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-sync2", "--notices-file", str(notices)],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        saved = json.loads(st.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved["items"]), 3)
+        self.assertTrue(saved["cursors"]["notice:n-report"]["message_id"])
+        self.assertEqual(saved["cursors"]["notice:n-chore"]["message_id"], "")
+        self.assertEqual(saved["cursors"]["thread-sync2"]["message_id"], "main-only-one")
+
+        r2 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-sync2", "--notices-file", str(notices)],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(json.loads(r2.stdout)["messages"], 0)
+
+        notices.write_text("[]", encoding="utf-8")
+        r3 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-sync2", "--notices-file", str(notices)],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        saved3 = json.loads(st.read_text(encoding="utf-8"))
+        self.assertNotIn("notice:n-report", saved3["cursors"])
+        self.assertNotIn("notice:n-chore", saved3["cursors"])
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import { gateSendsOn, processOpenItems } from "../../.local/share/agent-harness/
 import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, appendWorkflowLog, checkPath, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import type { DecisionRow, MergeFacts, MergeGap } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
-import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, remindLeads, deliverInstallWakes, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval, runText } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, remindLeads, tellCirclesLeads, deliverInstallWakes, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval, runText } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 import { warnAllowances, wakeOnSlotOpen } from "../../.local/share/agent-harness/workflow_clients/allowance-warning.ts";
 
 const { workflow, step, every } = T3;
@@ -167,6 +167,7 @@ workflow(
           mergeGap: Schema.optionalKey(Schema.Struct({ line: Schema.String, lastMerge: Schema.String })),
           // The leads that get a reminder. Optional, so a run journaled before it still replays.
           leadsToRemind: Schema.optionalKey(Schema.Array(Schema.Struct({ threadId: Schema.String, stop: Schema.String, minutes: Schema.Number }))),
+          circlesToTell: Schema.optionalKey(Schema.Array(Schema.Struct({ threadId: Schema.String, line: Schema.String }))),
           // Whether dotfiles-apply has registered install waiters for the watchdog to check/deliver. Optional, so older runs replay.
           hasInstallWaiters: Schema.optionalKey(Schema.Boolean),
           proof: Schema.optionalKey(Schema.Boolean),
@@ -244,6 +245,7 @@ workflow(
           stuck: found.stuck,
           ...(found.mergeGap ? { mergeGap: found.mergeGap } : {}),
           leadsToRemind: found.leadsToRemind,
+          ...(found.circlesToTell.length ? { circlesToTell: found.circlesToTell } : {}),
           ...(found.hasInstallWaiters ? { hasInstallWaiters: true } : {}),
           gates: gatesTracked,
         };
@@ -274,6 +276,17 @@ workflow(
         { returns: Schema.Struct({ sent: Schema.Number }) },
         Effect.gen(function* () {
           return { sent: yield* Effect.promise(() => remindLeads(watchdogNow(), leads)) };
+        }),
+      );
+    }
+
+    const circles = check.circlesToTell ?? [];
+    if (circles.length > 0) {
+      yield* step(
+        "tell-circles-leads",
+        { returns: Schema.Struct({ sent: Schema.Number }) },
+        Effect.gen(function* () {
+          return { sent: yield* Effect.promise(() => tellCirclesLeads(circles)) };
         }),
       );
     }

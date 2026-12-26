@@ -38,6 +38,8 @@ class PromiseJudgePort(Protocol):
 
 
 class TurnEvidencePort(Protocol):
+    can_verify_turn: bool
+
     def read_turn_creations(self, transcript_path: Optional[str]) -> Sequence[TurnCreation]:
         ...
 
@@ -153,6 +155,8 @@ def run_empty_promise_check(
             return CheckOutcome(0, spec.name, spec.playbook_id, "pass-retry", "")
 
         creations_now = list(evidence.read_turn_creations(transcript_path))
+        if not evidence.can_verify_turn:
+            mode = CheckMode.COUNT
         new_creations = diff_new_creations(pending.pre_refusal_keys, creations_now)
         named_refs = extract_named_references(scrubbed_reply)
         lookup = evidence.lookup_open_references(named_refs)
@@ -232,6 +236,8 @@ def run_empty_promise_check(
         return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
 
     creations = list(evidence.read_turn_creations(transcript_path))
+    if not evidence.can_verify_turn:
+        mode = CheckMode.COUNT
     named_refs = extract_named_references(scrubbed_reply)
     lookup = evidence.lookup_open_references(named_refs)
     waiting_cards = list(evidence.list_waiting_cards()) if mentions_card(scrubbed_reply) else []

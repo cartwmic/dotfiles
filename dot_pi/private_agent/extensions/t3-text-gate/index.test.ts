@@ -60,6 +60,7 @@ test("a call the gate passes goes through", async (t) => {
 
 test("when the gate did not run, a call with text is refused and one without text passes", async (t) => {
 	scratchHome(t);
+	// real-clock: the last helper must outlive the gate timeout to check which calls are refused
 	for (const [script, timeoutMs] of [[join(tmpdir(), "no-such-gate.py"), 5_000], [gate("sys.exit(0)"), 5_000], [gate("sys.exit(1)"), 5_000], [gate("sys.exit(2)"), 5_000], [gate("time.sleep(60)"), 300]] as const) {
 		const handler = guard({ script, timeoutMs });
 		for (const input of [{ body: "text" }, { title: "text" }, { comments: [{ body: "text" }] }]) {

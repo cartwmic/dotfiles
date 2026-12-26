@@ -8,7 +8,9 @@ Subcommands:
                           Without Clang 16+: skip downloading blood and install SHA-256-verified
                           prebuilt binaries from scripts/ci-tool-pins.txt after verifying src12
                           and --help, logging prebuilt-ok/stale/failed/unsupported and exiting 0.
+  work-report             Install only the pinned repository report on Apple silicon.
   build [SOURCE_DIR]      Same as apply without installing the blood compiler.
+  stamps                  Print each command’s source hash and name for the launcher.
   check                   Ensure pinned blood (cached), require clang 16+, check/test/build
                           tests/blood/smoke and every blood/*/ package, and run the smoke binary.
   package OUT_DIR TAG     Build all blood/*/ entry packages (with -Wl,-z,nopack-relative-relocs via
@@ -141,8 +143,11 @@ def load_installed(path: Path) -> dict[str, dict]:
 def save_installed(path: Path, data: dict[str, dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _blood_source_files(source_dir: Path) -> list[tuple[str, Path]]:
@@ -161,26 +166,59 @@ def _blood_source_files(source_dir: Path) -> list[tuple[str, Path]]:
     return files
 
 
+def dependency_name(block: str) -> str:
+    match = re.search(r'\bname\s*:\s*"([^"]+)"', block)
+    if not match:
+        raise ValueError("missing dependency name in Blood manifest or lock")
+    return match[1]
+
+
+def package_inputs(pkg: Path) -> tuple[set[str], set[str]]:
+    pending = [pkg]
+    local: set[str] = set()
+    external: set[str] = set()
+    while pending:
+        current = pending.pop()
+        if current.name in local:
+            continue
+        local.add(current.name)
+        manifest = (current / "package.blood").read_text(encoding="utf-8")
+        manifest = STR_OR_COMMENT_RE.sub(lambda m: "" if m[0].startswith("//") else m[0], manifest)
+        for dep_text in re.split(r'\bDep\s*\{', manifest)[1:]:
+            if not re.search(r'\bsource\s*:\s*\.Path\b', dep_text):
+                external.add(dependency_name(dep_text))
+                continue
+            match = re.search(r'\bpath\s*:\s*"([^"]+)"', dep_text)
+            if not match:
+                raise ValueError(f"missing dependency path in {current}/package.blood")
+            path = match[1]
+            dep = (current / path).resolve()
+            if dep.parent != pkg.parent.resolve():
+                raise ValueError(f"expected a sibling Blood package: {path}")
+            pending.append(dep)
+    return local, external
+
+
 def expected_source_hashes(source_dir: Path, pkgs: list[Path] | None = None) -> dict[str, str]:
     pins_path = source_dir / "scripts/ci-tool-pins.txt"
     pins = ""
     if pins_path.is_file():
-        for line in pins_path.read_text(encoding="utf-8").split("\n"):
+        for line in pins_path.read_text(encoding="utf-8").splitlines():
             if line.startswith("blood "):
                 pins += f"pin:{line}\n"
-    all_files = _blood_source_files(source_dir)
-    entry_pkgs = pkgs if pkgs is not None else [p for p in find_packages(source_dir) if has_entry(p)]
-    entry_prefixes = tuple(f"blood/{pkg.name}/" for pkg in entry_pkgs)
-    shared = "".join(
-        f"{rel}:{sha256_file(p)}\n"
-        for rel, p in all_files
-        if not any(rel.startswith(prefix) for prefix in entry_prefixes)
-    )
-    out: dict[str, str] = {}
-    for pkg in entry_pkgs:
-        prefix = f"blood/{pkg.name}/"
-        pkg_lines = "".join(f"{rel}:{sha256_file(p)}\n" for rel, p in all_files if rel.startswith(prefix))
-        out[pkg.name] = hashlib.sha256((pins + shared + pkg_lines).encode("utf-8")).hexdigest()
+    lock = source_dir / "blood/package.lock"
+    locked = {}
+    if lock.is_file():
+        for block in re.findall(r'LockedDep\s*\{[^}]*\}', lock.read_text(encoding="utf-8")):
+            locked[dependency_name(block)] = block
+    files = [(rel, sha256_file(p)) for rel, p in _blood_source_files(source_dir)]
+    entries = pkgs if pkgs is not None else [p for p in find_packages(source_dir) if has_entry(p)]
+    out = {}
+    for pkg in entries:
+        local, external = package_inputs(pkg)
+        inputs = pins + "".join(f"lock:{locked[name]}\n" for name in sorted(external))
+        inputs += "".join(f"{rel}:{sha}\n" for rel, sha in files if rel.split("/")[1] in local)
+        out[pkg.name] = hashlib.sha256(inputs.encode("utf-8")).hexdigest()
     return out
 
 
@@ -201,8 +239,11 @@ def read_pin(pins_path: Path, tool: str, plat: str) -> tuple[str, str, str, str,
 def _write_stamp(dest_dir: Path, name: str, src_hash: str) -> None:
     stamp = dest_dir / f".{name}.stamp"
     tmp = dest_dir / f".{name}.stamp.tmp.{os.getpid()}"
-    tmp.write_text(f"{src_hash}\n", encoding="utf-8")
-    os.replace(tmp, stamp)
+    try:
+        tmp.write_text(f"{src_hash}\n", encoding="utf-8")
+        os.replace(tmp, stamp)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _unlink_stamp(dest_dir: Path, name: str) -> None:
@@ -273,10 +314,14 @@ def _install_binary(
     prev_dir = _target_dir_for(prev_meta, out_bin, out_native) if prev_meta else dest_dir
 
     dest_tmp = dest_dir / f".{name}.tmp.{os.getpid()}"
-    shutil.copy2(staged_path, dest_tmp)
-    dest_tmp.chmod(0o755)
-    os.replace(dest_tmp, dest_dir / name)
-    _write_stamp(dest_dir, name, src_hash)
+    try:
+        shutil.copy2(staged_path, dest_tmp)
+        dest_tmp.chmod(0o755)
+        if is_wrapped:
+            _unlink_stamp(dest_dir, name)
+        os.replace(dest_tmp, dest_dir / name)
+    finally:
+        dest_tmp.unlink(missing_ok=True)
 
     # Remove legacy bin/<name> copy once a wrapped binary moves into bin/.native/<name>.
     if prev_dir != dest_dir:
@@ -293,6 +338,7 @@ def _install_binary(
         **extra_meta,
     }
     save_installed(installed_path, installed)
+    _write_stamp(dest_dir, name, src_hash)
 
 
 def blood_version(blood_bin: str) -> str:
@@ -386,6 +432,8 @@ def _apply_prebuilt(
     installed_path: Path,
     start_ms: int,
     cc_detail: str,
+    *,
+    work_report: bool = False,
 ) -> int:
     apply_id = str(uuid.uuid4())
     if not pkgs:
@@ -395,13 +443,19 @@ def _apply_prebuilt(
         return 0
 
     plat = host_platform()
-    pins_path = Path(os.environ.get("CI_TOOL_PINS") or source_dir / "scripts/ci-tool-pins.txt")
+    pins_path = source_dir / "scripts/ci-tool-pins.txt"
+    if work_report:
+        if plat != "darwin-arm64":
+            plat = None
+    else:
+        pins_path = Path(os.environ.get("CI_TOOL_PINS") or pins_path)
     installer = source_dir / "scripts/ci-install-tool.sh"
     installed = load_installed(installed_path)
     installed_ok: list[str] = []
     skipped: list[str] = []
     pkg_outcomes: dict[str, str] = {}
     dropped_failed: list[str] = []
+    refusal = ""
 
     with tempfile.TemporaryDirectory(prefix="blood-prebuilt-") as scratch:
         scratch_dir = Path(scratch)
@@ -410,8 +464,8 @@ def _apply_prebuilt(
             src_hash = expected[name]
             src12 = src_hash[:12]
             if not plat:
-                msg = f"unsupported platform {platform.system()}/{platform.machine()}"
-                log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-unsupported", start_ms, apply_id=apply_id, package=name, error=msg)
+                refusal = f"unsupported platform {platform.system()}/{platform.machine()}"
+                log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-unsupported", start_ms, apply_id=apply_id, package=name, error=refusal)
                 pkg_outcomes[name] = "prebuilt-unsupported"
                 if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
                     dropped_failed.append(name)
@@ -457,7 +511,9 @@ def _apply_prebuilt(
             )
             if dl.returncode != 0:
                 err_line = (dl.stderr or dl.stdout).strip().splitlines()
-                err_msg = err_line[-1] if err_line else f"ci-install-tool exit {dl.returncode}"
+                err_msg = " ".join(err_line) if err_line else f"ci-install-tool exit {dl.returncode}"
+                if dl.returncode == os.EX_NOPERM:
+                    refusal = err_msg
                 log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-failed", start_ms, apply_id=apply_id, package=name, platform=plat, error=err_msg)
                 pkg_outcomes[name] = "prebuilt-failed"
                 if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
@@ -468,6 +524,7 @@ def _apply_prebuilt(
             staged_bin = stage_dir / name
             ok_help, help_detail = _verify_help(staged_bin)
             if not ok_help:
+                refusal = help_detail
                 log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-unsupported", start_ms, apply_id=apply_id, package=name, platform=plat, error=help_detail)
                 pkg_outcomes[name] = "prebuilt-unsupported"
                 if name in wrapped_names and _drop_wrapped_binary(installed, installed_path, name, out_bin, out_native):
@@ -475,25 +532,38 @@ def _apply_prebuilt(
                 skipped.append(name)
                 continue
 
-            digest = sha256_file(staged_bin)
-            _install_binary(
-                installed,
-                installed_path,
-                name,
-                staged_bin,
-                digest,
-                src_hash,
-                name in wrapped_names,
-                out_bin,
-                out_native,
-                {"pin_version": pin[0], "pin_sha256": pin[3], "source": "prebuilt"},
-            )
+            try:
+                digest = sha256_file(staged_bin)
+                _install_binary(
+                    installed,
+                    installed_path,
+                    name,
+                    staged_bin,
+                    digest,
+                    src_hash,
+                    name in wrapped_names,
+                    out_bin,
+                    out_native,
+                    {"pin_version": pin[0], "pin_sha256": pin[3], "source": "prebuilt"},
+                )
+            except OSError as exc:
+                if not work_report:
+                    raise
+                refusal = str(exc)
+                pkg_outcomes[name] = "prebuilt-failed"
+                skipped.append(name)
+                log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-failed", start_ms,
+                          apply_id=apply_id, package=name, platform=plat, error=refusal)
+                continue
             log_jsonl("install.jsonl", "blood_apply_package", "prebuilt-ok", start_ms, apply_id=apply_id, package=name, platform=plat, pin_version=pin[0], src12=src12)
             pkg_outcomes[name] = "prebuilt-ok"
             installed_ok.append(name)
 
     # Clean up removed packages and any stale wrapped binaries (never standalone tools like lead-next).
-    removed = sorted(set(dropped_failed) | set(reconcile_installed(installed_path, out_bin, out_native, expected, stale_removable=wrapped_names)))
+    removed = dropped_failed
+    if not work_report:
+        stale = reconcile_installed(installed_path, out_bin, out_native, expected, stale_removable=wrapped_names)
+        removed = sorted(set(dropped_failed) | set(stale))
 
     outcomes_set = set(pkg_outcomes.values())
     if not skipped:
@@ -517,6 +587,13 @@ def _apply_prebuilt(
         packages=pkg_outcomes,
     )
 
+    if work_report and skipped:
+        if refusal:
+            print(f"[blood] repo-facts: {refusal}", file=sys.stderr)
+            print("[blood] STOP: Report this failure. Do not bypass protection. Later setup steps did not run.", file=sys.stderr)
+            return 1
+        print(f"[blood] repo-facts download unavailable ({overall}). Using Python. This step retries only when its inputs change.", file=sys.stderr)
+        return 0
     if skipped:
         print(
             f"[blood] WARN: {cc_detail}; skipping Blood builds ({', '.join(skipped)}) — Python fallback commands stay in place for wrapped tools (install with: {clang_hint()})",
@@ -679,19 +756,16 @@ def verify_linux_elf_compat(binary: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _write_deterministic_tar_gz(tar_path: Path, member_name: str, binary: Path) -> None:
-    data = binary.read_bytes()
+def _write_deterministic_tar_gz(tar_path: Path, member_name: str, binary: Path,
+                                extra: dict[str, Path] | None = None) -> None:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
-        info = tarfile.TarInfo(name=member_name)
-        info.size = len(data)
-        info.mode = 0o755
-        info.mtime = 0
-        info.uid = 0
-        info.gid = 0
-        info.uname = ""
-        info.gname = ""
-        tf.addfile(info, io.BytesIO(data))
+        for name, path in {member_name: binary, **(extra or {})}.items():
+            data = path.read_bytes()
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            info.mode = 0o644 if name.endswith(".py") else 0o755
+            tf.addfile(info, io.BytesIO(data))
     with open(tar_path, "wb") as raw:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
             gz.write(buf.getvalue())
@@ -782,9 +856,21 @@ def cmd_package(out_dir: Path, tag: str, source_dir: Path = REPO) -> int:
 
             tar_name = f"{name}-{src12}-{plat}.tar.gz"
             tar_path = out_dir / tar_name
-            _write_deterministic_tar_gz(tar_path, name, out_exe)
+            member = name
+            extra = {}
+            if name == "repo-facts":
+                # Installed commands already have these helpers. A standalone download needs them too.
+                member = "libexec/repo-facts"
+                extra[name] = source_dir / "scripts/blood-release/repo-facts"
+                extra["libexec/designing-the-smallest-version/scripts/repo_facts.py"] = source_dir / "scripts/blood-release/repo_facts.py"
+                skills = source_dir / "dot_local/share/agent-harness/canonical/skills"
+                for script in ("deriving-readable-docs/scripts/surfaces.py",
+                               "designing-the-smallest-version/scripts/rust_imports.py",
+                               "designing-the-smallest-version/scripts/repo_facts_io.py"):
+                    extra[f"libexec/{script}"] = skills / script
+            _write_deterministic_tar_gz(tar_path, member, out_exe, extra)
             digest = sha256_file(tar_path)
-            pin_rows.append(f"{name} {tag} {plat} cartwmic/dotfiles {tar_name} {digest} {name}")
+            pin_rows.append(f"{name} {tag} {plat} cartwmic/dotfiles {tar_name} {digest} {member}")
             print(f"[blood] packaged {tar_name} ({digest[:12]})")
 
     pins_out = out_dir / f"pins-{plat}.txt"
@@ -860,8 +946,19 @@ def cmd_check() -> int:
 
 
 def main(argv: list[str]) -> int:
+    if argv == ["work-report"]:
+        start = int(time.time() * 1000)
+        packages = [REPO / "blood/repo-facts"]
+        out = Path.home() / ".local/share/blood/bin"
+        return _apply_prebuilt(REPO, packages, expected_source_hashes(REPO, packages), {"repo-facts"},
+                               out, out / ".native", state_dir() / "installed.json", start,
+                               "repository report download only", work_report=True)
+    if argv == ["stamps"]:
+        for name, stamp in expected_source_hashes(REPO).items():
+            print(stamp, name)
+        return 0
     if not argv or argv[0] not in ("apply", "build", "check", "package"):
-        print("usage: blood.py apply [SOURCE_DIR] | build [SOURCE_DIR] | check | package OUT_DIR TAG [SOURCE_DIR]", file=sys.stderr)
+        print("usage: blood.py apply [SOURCE_DIR] | build [SOURCE_DIR] | work-report | check | stamps | package OUT_DIR TAG [SOURCE_DIR]", file=sys.stderr)
         return 2
     if argv[0] == "check":
         return cmd_check()
