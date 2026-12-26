@@ -467,7 +467,7 @@ def holds(text, part):
 def in_message(words, whole):
     """Whether these are the owner's exact words. The writer may leave out text between lines, and explain in brackets."""
     whole = plainly(whole)
-    pieces = [plainly(words)] if holds(whole, plainly(words)) else [piece for piece in (plainly(line).strip(" .,;:!?") for line in re.sub(r"\([^()]*\)", "\n", words).splitlines()) if piece]
+    pieces = [plainly(words)] if holds(whole, plainly(words)) else [piece for piece in map(plainly, re.sub(r"\([^()]*\)", "\n", words).splitlines()) if piece]
     return bool(pieces) and all(holds(whole, piece) for piece in pieces)
 
 

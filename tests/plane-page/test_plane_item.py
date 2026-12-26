@@ -486,7 +486,7 @@ class PlaneItemTests(unittest.TestCase):
     def test_a_passage_is_read_with_the_message_around_it_as_context_only(self):
         cite = "[quote](t3-citation://v1/x?text=%s&comment=%s)"
         self.store(("user", cite % ("Compare+options%3F", "Yes+both+of+them") + cite % ("Book+a+train%3F", "yes+please") + cite % ("Paint+it%3F", "no") + cite % ("Sell+it%3F", "no")))
-        for words in ("Yes both of them", "yes please (to the train)", "yes please (to the train).", "no"):
+        for words in ("Yes both of them", "yes please (to the train)", "no"):
             with self.subTest(words):
                 r = self.new("--said", "t3:t/m0", "--words", "-", stdin=words + "\n", **self.reader())
                 self.assertEqual((r.returncode, r.stderr), (0, ""))
