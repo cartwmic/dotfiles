@@ -10,6 +10,21 @@ leaves out the three session-transcript collections (`includeByDefault: false`, 
 `qmd vsearch`. The embed code, the models and the vectors stay on disk, untouched, until Michael decides what to do with them (S4); the sections below that
 describe embedding, hybrid queries and costs still describe how that code works if the switch is turned on.
 
+## Past requests on personal machines
+
+For an old request start with `~/.local/bin/qmd search "distinctive words" -c requests`.
+Read the heading with `qmd get "#docid"` to check who said what. A hit can also match the reply or board state.
+Continue with plain search for notes and documents, then select the session collections for other conversations.
+The search skill guides this order. Plain searches still exclude private transcripts and requests.
+
+The existing refresh exports one file per eligible Main message in the private `requests` directory.
+Like the other personal transcript collections, this may contain sensitive text. It reads direct web and mobile messages and includes the final reply only for a completed run with a single user message.
+Board states come from explicit message references in item descriptions and carry the UTC date of lookup.
+Quote comments count as the author’s words. The quoted text stays out. The same age limit applies by request date.
+A missing or ambiguous reply shows as unavailable.
+If the board cannot be reached, the last dated state remains. The export log warns when the local source is unavailable. Other collections still refresh.
+Check `qmd-refresh status` and run `qmd-refresh` to refresh manually. Work keeps its existing search.
+
 ## What is in the repo
 
 | Step | Source | Lands at |

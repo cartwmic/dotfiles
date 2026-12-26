@@ -272,7 +272,7 @@ function formatCirclesCounts(summary) {
     line("Model", summary.bySource.model),
   ];
   if (summary.bySource.unknown.total) lines.push(line("Unknown", summary.bySource.unknown));
-  lines.push(`First 20 graded wrong: ${summary.first20Wrong} (${summary.courseChange ? "OVER BAR > 2: tell Coordinator" : "within bar <= 2"})`);
+  for (const [alert, { grade, reason }] of Object.entries(summary.reasons)) lines.push(`${alert} ${grade}: ${reason}`);
   return lines.join("\n");
 }
 function circlesCounts() {
@@ -281,7 +281,8 @@ function circlesCounts() {
   if ((arg && !jsonOut) || rest.length) throw Error("Use change circles-counts [--json]");
   const summary = summarizeCirclesAlerts(readActionRows());
   console.log(jsonOut ? JSON.stringify(summary, null, 2) : formatCirclesCounts(summary));
-  return summary;
+  const { reasons, ...counts } = summary;
+  return counts;
 }
 function circlesGrade() {
   const { summarizeCirclesAlerts } = require(root + "/change/review.ts");
@@ -318,7 +319,7 @@ function circlesGrade() {
   appendAction(entry);
   const summary = summarizeCirclesAlerts([...rows, entry]);
   console.log(`Graded ${targetRepo}#${pr} round ${round} (${source}) as ${grade}.\n` + formatCirclesCounts(summary));
-  return { repo: targetRepo, pr, round, source, grade, courseChange: summary.courseChange };
+  return { repo: targetRepo, pr, round, source, grade };
 }
 const USAGE = `change intent [file]                               write a request (intent.json when no file is named) or check it
 change intent <file> --ask [--send-with-missing]   check a request against the board item's messages and open the owner's card
@@ -363,7 +364,7 @@ function main() {
     }
     if (!fs.existsSync(file)) {
       write(file, { repo: "", source: "", lines: ["1. "], exclusions: [], plane: "Plane: ", design: "design: ", exceptions: [], examples: [""], recommendation: "" });
-      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. An empty repo becomes the one of the checkout you run this in. For --ask, put what you advise in recommendation. Run change intent " + file + " (add --ask for shared work).");
+      console.log("Fill " + file + " with the verbatim owner lines, the key of the Plane item and, in examples, a few plain sentences on what the owner will be able to do. Before proposing a cutoff for a check, test or trial, say in the request who pays for a false alarm and for a miss, what each costs and whether each can be undone. Explain what happens at the cutoff and why acting there is worth it. If the evidence supports no cutoff, say why and use none. An empty repo becomes the one of the checkout you run this in. For --ask, put what you advise in recommendation. Run change intent " + file + " (add --ask for shared work).");
       return { template: true };
     }
     const record = JSON.parse(fs.readFileSync(file, "utf8"));

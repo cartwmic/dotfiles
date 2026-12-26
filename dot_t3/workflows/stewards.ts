@@ -366,7 +366,7 @@ interface StewardSpec {
   deliver?: "coordinator";
   // A run that finds an earlier one of this job still going starts nothing (`skipped-concurrent`): T3 has no such setting.
   oneAtATime?: true;
-  // The lead's model or the `neon` reviewer's, on high: the one with more recent burn-rate headroom from the hourly allowance log (falling back to raw week left per hour), respecting the live 15% five-hour floor (roomiest).
+  // The lead's model or the `neon` reviewer's, on high: the one with more recent burn-rate headroom from the allowance log (falling back to raw week left per hour), respecting the live 15% five-hour floor (roomiest).
   sharesAllowance?: true;
   // Every run has a new thread: a continued one copies its tools and its question from its earlier runs, and reads all of them again each hour.
   newThread?: true;
@@ -620,7 +620,7 @@ function liveState(answer: LimitsAnswer, driver: string, now: number): SeatRoom 
   if (best !== undefined) return { kind: "scored", room: best, text: `${best.toFixed(2)}% of the week left for each hour until the reset` };
   return sawWeekly ? { kind: "blocked", text: "used up or 5h low" } : { kind: "unknown", text: "no fresh reading" };
 }
-// Recent burn-rate headroom from the latest hourly allowance scan (mayUsePerHour - perHour, or cold-start mayUsePerHour).
+// Recent burn-rate headroom from the latest allowance scan (mayUsePerHour - perHour, or cold-start mayUsePerHour).
 // Distinguishes scored, unknown (missing/stale/reset), and blocked (0% weekly or <15% 5h, logged or live).
 function loggedState(
   snapshot: AllowancesSnapshot | undefined,
@@ -769,7 +769,7 @@ const STEWARDS: StewardSpec[] = [
     // One hour of the owner's messages takes minutes. A longer run is not cut off: the next ones are skipped, and the first after it reads on from where it stopped.
     timeout: "120 minutes",
     project: SCRATCH_PROJECT,
-    // standing.py inputs is the model-free check: it prints `wake: false` when the owner wrote nothing, nothing is tracked or due a re-send and nothing sent is unacknowledged. When it wakes it has already written the owner's messages and their answers.
+    // standing.py inputs is the model-free check: it prints `wake: false` when the owner wrote nothing in T3 or on a page, nothing is due a re-send, nothing sent is unacknowledged and the tracked findings were judged today. When it wakes it has already written the owner's messages and their answers.
     precheck: { kind: "skill-script", skill: "auditing-obligations", script: "standing.py", args: ["inputs"], timeoutMs: 600_000 },
     deliver: "coordinator",
     deliverHeader: "steward-obligations: unvouched leads, check live state before acting.",

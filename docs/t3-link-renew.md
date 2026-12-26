@@ -44,7 +44,7 @@ Code writes the first line of the report: which computers were read, and which w
 
 `steward-retro-intent-replay` starts no helper: GitHub has the pull requests from every computer. Its report starts with that line, the model is told to start its page with it, and its rows name this computer.
 
-Measure: every row of these three jobs in `workflows.jsonl` has `read` and `not_read`, except when a run ends before it reads anything (switched off, not its day, or a list with a mistake). Two missed or failed runs in a week, or one computer in `not_read` three days in a row, change course. Way back: `look_back_computers: []` reads this computer only; to move the jobs back, revert #2391 first and then #2346.
+Measure: every row of these three jobs in `workflows.jsonl` has `read` and `not_read`, except when a run ends before it reads anything (switched off, not its day, or a list with a mistake). Read every missed or failed run, and every computer in `not_read`, for its reason the same day: a look costs a lead a few minutes, while a computer left unread drops its mistakes from the reports, and the owner sees that only when a known mistake comes back. Change course when a computer stays unread for a reason the repair did not reach; no count of days says more. Way back: `look_back_computers: []` reads this computer only; to move the jobs back, revert #2391 first and then #2346.
 
 ## Renewing links: `t3-link-renew`
 
@@ -87,7 +87,7 @@ All of them run inside the 10-minute scan (`scanCandidates` in `watchdog-scan.ts
 - T3's record: the check of what a thread may use (`caller_limits.py`) cannot read it (`record-read-failed`).
 - Missed wakes: a schedule approved and enabled on this host that shows no sign of life. A daily one is missed 40 minutes after its time when it has no `workflows.jsonl` row and T3 lists no run that
   its schedule started since then (one started by hand counts only through its row), so it is told within the hour. (With T3's list unreadable: 26 h after its last row.) An `every` one is missed 1.5 periods after its last row.
-- The page of repeated failures: on the host of `steward-retro-mistakes-report`, also while its schedule is switched off, no page for more than 2 days (and three hours, for a page that is being made). A day on which the page could not be made is only logged. The message has the date of the last page.
+- The page of repeated failures: on the host of `steward-retro-mistakes-report`, also while its schedule is switched off, no page for more than 2 days (and three hours, for a page that is being made). A false alarm costs one message; a miss hides repeated failures for days. A day on which the page could not be made is only logged. The message has the date of the last page.
   The pages are the published runs in the report's own record (`~/.local/state/mistakes-report/runs.jsonl`), so one made by hand counts and a try-out does not. On a computer that has made none, the two days start when the watchdog first looks. The gap is told once, and again only after a page came in between. The scan row counts it as `mistakesPageStale`.
 
 Measures and where they are logged: `workflows.jsonl` (every steward, link and watchdog row), `plane-sync.jsonl`, `t3-link-renew.jsonl`, and the bridge's `/var/lib/bridge/bridge.jsonl`.

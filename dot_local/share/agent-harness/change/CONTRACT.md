@@ -70,9 +70,12 @@ added to the card. Each run appends one JSON line (timestamp, caller, item,
 `cost_usd`, `duration_ms`, `seconds`, fixed safe error code; never owner text,
 message IDs, voice sign-ins, or secrets) to `agent-ops/words-check.jsonl`. Known
 limit: the reader catches losses in written plans and requests, not chat
-misreadings, and does not evaluate CSS/JS visibility. Course-change bar: mean
-`cost_usd > $0.25`, median `seconds > 20`, error rate `> 10%` over 20 runs, or
-`> 50%` of refusals sent with `--send-with-missing`; way back is `git revert`.
+misreadings, and does not evaluate CSS/JS visibility. Change course when the reader
+lets a lost owner line through (the owner must repeat it, or it stays lost), or
+when its refusals are sent past with `--send-with-missing` because they were
+wrong; read each error for its cause. Its cost and seconds are logged, and a read
+costs cents and seconds, so no average of them is a reason on its own. Way back
+is `git revert`.
 
 The file gains `sha256` and, with `--ask`, `card` (the decision run ID). No vouch round
 rewrites the owner's words. The card shows the exact record, and the
@@ -352,7 +355,7 @@ alone and nothing blocks a review or a merge. The watchdog flags each PR once pe
 episode until a later round logs `progress` (even if a scan was missed). Operators mark
 alerts `right` or `wrong` with `change circles-grade <pr> <round> right|wrong "<reason>"`
 (logged under `action: "circles-grade"`) and inspect per-source counts (`links` vs
-`model`, plus the `> 2` wrong in first 20 course-change check) with `change circles-counts`.
+`model`) and the latest grading reasons with `change circles-counts`. Use those reasons to investigate time wasted on false alerts or repeated reviews. A count alone decides nothing.
 
 The review is complete when the last round is for the PR's head and its
 approved text, every configured reviewer finished it, every finding that is not
@@ -585,6 +588,7 @@ also when a run is carried on after a stop. The page "Failures that repeat" coun
 does not read the escape.
 
 Investigate any readback mismatch or missed seeded fault immediately.
-Change course if the receipts average more than two attempts per merge
-over ten PRs. Profile CI if its median exceeds two minutes over ten PRs.
+Change course when a merge waited on retries that a receipt should have
+saved; read the attempts of such a merge for their cause. Profile CI when a
+lead waited on it; no average over a number of PRs says more.
 Roll back the source with `git revert <squash-commit>`.

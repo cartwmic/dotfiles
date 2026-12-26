@@ -322,6 +322,47 @@ class T(unittest.TestCase):
         self.assertEqual(w.cycle(1, verdicts={"in work": "GATED"})[2], [])
         self.assertEqual([r["reason"] for r in w.cycle(2, chat=False)[2]], ["changed"], "the owner wrote nothing more, and the check looks all the same")
 
+    def test_work_in_progress_starts_one_run_a_day_by_itself_and_is_judged_in_every_run(self):
+        w = self.w
+        w.cycle(0, new=[("in work", None)], verdicts={"in work": "GATED"})
+        for hour in (1, 5):
+            self.assertFalse(w.inputs(hour / 24)["wake"], "the owner is silent and it was judged today")
+        w.msg(iso(N0 + datetime.timedelta(hours=5, minutes=30)))
+        self.assertEqual([r["reason"] for r in w.cycle(6 / 24, chat=False)[2]], ["changed"], "a run for his message judges it too")
+
+    def test_two_silent_days_get_one_look_each_also_when_the_last_run_ended_after_midnight(self):
+        w, late = self.w, -6 / 1440   # 23:54, as on 24 December; it ended at 00:05
+        w.cycle(late, new=[("in work", None)], verdicts={"in work": "GATED"}, now=w.day(late + 15 / 1440))
+        for day in (0, 1):
+            first = late + day + 1 / 24
+            w.cycle(first, verdicts={"in work": "GATED"}, chat=False)
+            for hour in (1, 22):
+                self.assertFalse(w.inputs(first + hour / 24)["wake"], "one look a day")
+
+    def test_a_comment_on_a_page_starts_a_run_like_a_message(self):
+        w = self.w
+        w.cycle(0, new=[("in work", None)], verdicts={"in work": "GATED"})
+        comments, broken = [{"author": "agent", "created_at": "2030-01-03T00:20:00.5Z"}, {"author": "you", "created_at": "2030-01-02T23:59:59.9Z"}], {}
+        pages = support.page_server(self, {"p1": [], "p2": comments, "p3": []}, broken)
+
+        def check(k=1 / 24):
+            return stand("inputs", "--now", w.day(k), "--t3-home", w.t3, env={"SHARTIFACTS_URL": pages})
+        self.assertIn('"wake": false', check().stdout, "an agent's comment, and one from before the window")
+        broken["p3"] = 404
+        self.assertIn('"wake": false', check().stdout, "a page deleted meanwhile")
+        for page, code in ((None, 404), ("p3", 500), ("p3", "cut off")):
+            broken.clear()
+            broken[page] = code
+            r = check()
+            self.assertEqual((r.returncode, f"{page or 'archived'}" in r.stderr, "wake" in r.stdout), (1, True, False), "pages that cannot be read are no quiet hour")
+        comments.append({"author": "you", "created_at": "2030-01-03T00:00:00.123456789Z", "parent": "x"})
+        self.assertIn("comments of the owner on pages: 1", check().stdout, "what was read counts, whatever happened to another page")
+        os.environ["SHARTIFACTS_URL"], nobody = pages, os.environ["SHARTIFACTS_URL"]
+        self.addCleanup(os.environ.update, SHARTIFACTS_URL=nobody)
+        broken.clear()
+        w.cycle(1 / 24, verdicts={"in work": "GATED"}, chat=False)
+        self.assertFalse(w.inputs(2 / 24)["wake"], "read once")
+
     def test_open_to_gated_clears_pending_and_sends_nothing_more(self):
         w = self.w
         w.cycle(0, new=[("x", None)], ack=False)

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """One run a night (t3-nightly.timer): each machine of t3-nightly.json updates T3 to its newest build, then its agent programs, one machine after the other. No model.
 
-For a machine it checks that no backup runs and that every cluster volume has a whole copy elsewhere, sends the request of T3's own Update button once, and waits until T3 answers on the
-new version with its own record at `committed`. T3 makes the copy and goes back by itself. The first failure stops the night and is told to the Coordinator. Guide: docs/t3-nightly.md.
+For a machine it checks that no backup runs and that every cluster volume has a whole copy elsewhere, renews T3's launcher when it is older than T3, sends the request of T3's own Update button once, and waits until T3 answers on the
+new version with its own record at `committed`. T3 makes the copy and goes back by itself. The first failure stops the night and is told to the Coordinator; only a machine whose launcher
+is too old for the new build is left out, and told, and the others go on. Guide: docs/t3-nightly.md.
 
-    python3 -I - there look|copy|update VERSION|install TOKEN|programs     the half that runs on the machine itself; this file is sent to it over standard input
+    python3 -I - there look|renew|copy|update VERSION|install TOKEN|programs     the half that runs on the machine itself; this file is sent to it over standard input
     t3_nightly.py mac                                   the same night on the work computer, for its own T3 and nothing else (local.t3-nightly.plist)
 """
 import base64
@@ -19,6 +20,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -42,6 +44,10 @@ MISE = {"antigravity": "antigravity-cli", "cursor": "cursor-agent"}   # the prog
 
 class Failed(Exception):
     pass
+
+
+class LeftOut(Failed):
+    """T3 refused because of the launcher it runs under there, before it changed anything."""
 
 
 # --- on the machine itself -----------------------------------------------------------------------------------------------
@@ -113,15 +119,33 @@ def ask(tag, payload, right, seconds):
                 raise Failed(re.search(r'"reason": "([^"]*)|$', json.dumps(done))[1] or json.dumps(done)[:300])
 
 
+def launcher():
+    """T3's service launcher that runs here: its process, its version and when it started. The desktop app has none."""
+    for path in Path("/proc").glob("[0-9]*"):
+        try:
+            words = (path / "cmdline").read_bytes().decode().split("\0")
+            if "__service-launcher" in words[1:2] and Path(words[0]).parent.parent == BASE / "runtime/versions":
+                return {"pid": int(path.name), "version": Path(words[0]).parent.name, "since": (path / "stat").read_text().rsplit(")", 1)[1].split()[19]}
+        except (OSError, ValueError):   # it ended meanwhile
+            pass
+    return {}
+
+
+def renew():
+    """T3's own update leaves the launcher that runs. When it ends, systemd or the cluster starts the one of the version T3 has noted, as after every restart."""
+    os.kill(launcher()["pid"], signal.SIGTERM)
+    return {}
+
+
 def look():
-    """The version that answers, and T3's own record of its last update."""
+    """The version that answers, the launcher it runs under, and T3's own record of its last update."""
     try:
         direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # a Mac would ask its proxy for this address too
         with direct.open("http://127.0.0.1:%d/.well-known/t3/environment" % port(), timeout=10) as reply:
             answers = json.load(reply)["serverVersion"]
     except (OSError, ValueError):
         answers = None
-    return {"answers": answers, **(service().get("update") or {})}
+    return {"answers": answers, "launcher": launcher(), **(service().get("update") or {})}
 
 
 def copy():
@@ -374,6 +398,20 @@ class Mac(World):
         return (25 * 60 + 30 - at.tm_hour * 60 - at.tm_min) % (24 * 60) * 60
 
 
+def fresh(world, row, line, old):
+    """The launcher of the T3 that runs, so that no new build finds it too old. Every night the same way, not only when T3 refuses."""
+    began, seen = world.now(), {}
+    world.call(row, "renew")   # on a cluster machine this ends the container, and the link with it
+    for _ in range(LOOKS):
+        world.sleep(15)
+        seen = world.call(row, "look") or {}
+        line["after"] = seen.get("answers")
+        if seen.get("answers") and seen.get("launcher") not in (None, {}, old):
+            line.update(launcher=seen["launcher"]["version"], launcher_minutes=round((world.now() - began) / 60, 1))
+            return seen
+    raise Failed("T3 does not answer under a new launcher %d minutes after its restart. T3 was left alone" % (LOOKS // 4) if not seen.get("answers") else "the launcher did not restart. T3 was left alone")
+
+
 def visit(world, row, newest, line):
     """One machine. Fills its log line."""
     seen, app = world.call(row, "look") or {}, "app" in row   # the desktop app: it keeps no record, and may install a newer build still
@@ -389,6 +427,9 @@ def visit(world, row, newest, line):
             wrong = (world.call(row, "copy", seconds=3600) or {"failed": "no answer"})["failed"]
             if wrong:
                 raise Failed("there is no good copy of the chats (%s), so T3 was not updated" % wrong)
+        old = seen.get("launcher") or {}
+        if old and number(old["version"]) < number(line["before"]):
+            seen = fresh(world, row, line, old)
         away = world.now()
         said = world.call(row, "update", newest, seconds=24 * 60 if app else 700) or {}
         why = world.too_late() if app else None
@@ -403,7 +444,7 @@ def visit(world, row, newest, line):
         if refused and app and re.search("already up to date|found no build of", refused):   # npm has a build before the app is offered it: T3 is as new as it can be, and its programs are next
             line.update(result="skipped", why=refused)
         elif refused:
-            raise Failed("T3 refused the update to %s: %s" % (newest, refused))
+            raise (LeftOut if re.search("service launcher cannot update safely|still runs an old launcher|service launcher speaks protocol", refused) else Failed)("T3 refused the update to %s: %s" % (newest, refused))   # T3's own words
         else:
             earlier, seen, looks = seen.get("id"), {}, 0
             while number(seen.get("answers") or "") < number(newest) if app else (seen.get("answers"), seen.get("status")) != (newest, "committed"):   # "accepted" is no success; from here on the job only looks
@@ -437,12 +478,15 @@ def night(world, machines):
             else:
                 newest = newest or world.newest()
                 visit(world, row, newest, line)
+        except LeftOut as error:
+            line.update(result="left out", why=str(error))
+            told.append("%s was left out: %s The night went on with the others." % (row["name"], line["why"]))
         except Exception as error:
             line.update(result="failed", why=str(error) if isinstance(error, Failed) else "%s: %s" % (type(error).__name__, error))
             told.append("It stopped at %s: %s. Nothing more was updated that night." % (row["name"], line["why"]))
         told += ["%s could not be updated on %s: %s." % (p["program"], row["name"], p["why"]) for p in line.get("programs", []) if p["result"] == "failed"]
         log(line)
-        if line["result"] != "done":
+        if line["result"] not in ("done", "left out"):
             break
     return "\n".join(["The nightly update of %s:" % date, *told, "Log: ~/.local/state/agent-ops/t3-nightly.jsonl"]) if told else None
 
@@ -470,7 +514,7 @@ def log(line):
 
 def main(argv, world=None):
     if argv[:1] == ["there"]:
-        return print(json.dumps({"look": look, "copy": copy, "update": update, "install": install, "programs": programs}[argv[1]](*argv[2:])))
+        return print(json.dumps({"look": look, "renew": renew, "copy": copy, "update": update, "install": install, "programs": programs}[argv[1]](*argv[2:])))
     world, config = world or (Mac() if argv == ["mac"] else World()), HOME / ".config/agent-harness"
     LOGS.mkdir(parents=True, exist_ok=True)
     until = world.now() + world.patience()

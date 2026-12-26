@@ -42,11 +42,13 @@ FAKE_OP = r"""#!/bin/sh
 } >> "$FAKE_OP_LOG"
 if [ -n "${OP_CONNECT_TOKEN-}" ]; then
   case "${FAKE_CONNECT_MODE:-ok}" in
+    # real-clock: FAKE_CONNECT_LINGER keeps the answer in flight so a watcher can look for it on disk during the call.
     ok) printf '%s' "${FAKE_CONNECT_OUT:-from-connect}"; [ -z "${FAKE_CONNECT_LINGER-}" ] || sleep "$FAKE_CONNECT_LINGER"; exit 0 ;;
     fail)
       printf '%s' "${FAKE_CONNECT_PARTIAL-}"
       echo "[ERROR] ${FAKE_CONNECT_ERROR:-connection refused}" >&2
       exit "${FAKE_CONNECT_EXIT:-1}" ;;
+    # real-clock: stands in for a silent Connect host; the shim's own 4 s alarm must end it, and 30 s ends a leak if that alarm fails.
     hang) exec sleep 30 ;;
   esac
 fi

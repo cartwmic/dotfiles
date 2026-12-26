@@ -6,7 +6,7 @@ import { appendWorkflowRow, phoneNoticeBin, readThreadId } from "../../.local/sh
 import { gateSendsOn, processOpenItems } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
 import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, appendWorkflowLog, checkPath, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
-import type { MergeFacts, MergeGap } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import type { DecisionRow, MergeFacts, MergeGap } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, remindLeads, deliverInstallWakes, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval, runText } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 import { warnAllowances, wakeOnSlotOpen } from "../../.local/share/agent-harness/workflow_clients/allowance-warning.ts";
 
@@ -127,8 +127,8 @@ function scanThreadsProof(proof: { t3Db: string; alertedPath: string }, now = wa
   return scanProof(proof, now, watchdogPaths());
 }
 
-function scanCandidates(now: number) {
-  return scanSystem(now, watchdogPaths(), scanMain, scanMergeGap);
+function scanCandidates(now: number, cards?: DecisionRow[]) {
+  return scanSystem(now, watchdogPaths(), scanMain, scanMergeGap, cards);
 }
 
 // Crash-aware watchdog (every 10 minutes). It tells the Coordinator what it finds and never asks. The scan is always logged before anything is sent.
@@ -192,8 +192,8 @@ workflow(
           return { enabled: true, errorsLastHour: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), proof: true };
         }
         // Gate tracking (B1) runs after the proof return above, so a proof run never touches the real open-items.json.
-        const gatesTracked = yield* Effect.promise(() => trackGatesNow());
-        const found = yield* Effect.promise(() => scanCandidates(watchdogNow()));
+        const { gates: gatesTracked, decisions } = yield* Effect.promise(() => trackGatesNow());
+        const found = yield* Effect.promise(() => scanCandidates(watchdogNow(), decisions));
         const candidateCount = candidateCountOf(found);
         const details = [...found.main.map((fault) => fault.split("\n")[0]), ...found.details];
         // Logged here, inside the scan, so a run that later pauses has still left its record.

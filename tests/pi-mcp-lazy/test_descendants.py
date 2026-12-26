@@ -15,11 +15,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from harness import Env, STANDIN, Session, procs, text_of, wait_until, write_copy
+from harness import Env, IdleClock, STANDIN, Session, procs, text_of, wait_until, write_copy
 
-PYTREE = ("import subprocess,sys,time\n"
-          "subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)'])\n"
-          "time.sleep(120)\n")  # a child that has one child of its own
+PYTREE = ("import subprocess,sys,signal\n"
+          "subprocess.Popen([sys.executable,'-c','import signal;signal.pause()'])\n"
+          "signal.pause()\n")  # a child that has one child of its own
 
 
 def load_standin():
@@ -79,12 +79,6 @@ class ProcReaderTests(DescendantsBase):
             self.assertEqual(len(self.mod.descendants([root])), 1)
         self.assertFalse(marker.exists(), "the /proc reader ran ps")
 
-    def test_a_slow_ps_does_not_matter(self):
-        root = self.tree()
-        path = self.stub_ps('sleep 1\nexec "$REAL" "$@"')
-        with mock.patch.dict(os.environ, {"PATH": path}):
-            self.assertEqual(len(self.mod.descendants([root])), 1)
-
     def test_process_name_with_spaces_and_brackets(self):
         weird = self.tmp / "we ) ird (n 1 2"
         shutil.copy(shutil.which("sleep"), weird)
@@ -129,6 +123,7 @@ class PsReaderTests(DescendantsBase):
 
     def test_a_slow_ps_is_waited_for_not_given_up_on(self):
         root = self.tree()
+        # real-clock: The fallback must wait for a real slow process listing rather than abandon the walk.
         path = self.stub_ps('sleep 1\nexec "$REAL" "$@"')
         with mock.patch.dict(os.environ, {"PATH": path}):
             self.assertEqual(len(self.mod.descendants([root])), 1)
@@ -171,17 +166,20 @@ class StopWithSlowPsTests(unittest.TestCase):
         d = self.e.tmp / "bin"
         d.mkdir()
         f = d / "ps"
+        # real-clock: Delay the real process listing during cleanup to expose surviving helpers.
         f.write_text('#!/bin/sh\nsleep 1\nexec %s "$@"\n' % shutil.which("ps"))
         f.chmod(0o755)
         self.path = str(d) + os.pathsep + os.environ["PATH"]
 
     def run_case(self, **extra):
         write_copy(self.e.state, "fake", self.e.key("--grandchild", "--ignore-term"))
-        s = Session(self.e, "fake", 1, "--grandchild", "--ignore-term", extra_env=dict(PATH=self.path, **extra))
+        clock = IdleClock(self.e)
+        s = Session(self.e, "fake", 1, "--grandchild", "--ignore-term", extra_env=dict(PATH=self.path, **clock.env(), **extra))
         self.addCleanup(s.close)
         s.initialize()
         self.assertEqual(text_of(s.call("echo", {"text": "x"})), "echo:x")
         self.assertEqual(len(procs(self.e.marker)), 2)
+        clock.advance(1)
         self.assertTrue(wait_until(lambda: procs(self.e.marker) == [], timeout=30),
                         "a helper survived the idle stop with a slow ps: %r" % procs(self.e.marker))
 

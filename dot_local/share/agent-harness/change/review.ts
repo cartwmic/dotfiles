@@ -389,14 +389,13 @@ export type CirclesCountsSummary = {
   right: number;
   wrong: number;
   ungraded: number;
-  first20Wrong: number;
-  courseChange: boolean;
+  reasons: Record<string, { grade: "right" | "wrong"; reason: string }>;
   bySource: Record<"links" | "model" | "unknown", CirclesSourceCounts>;
 };
 
 export function summarizeCirclesAlerts(rows: Record<string, unknown>[]): CirclesCountsSummary {
-  const alerts = new Map<string, { source: "links" | "model" | "unknown"; grade?: "right" | "wrong"; gradeOrder?: number }>();
-  let order = 0;
+  const alerts = new Map<string, { source: "links" | "model" | "unknown"; grade?: "right" | "wrong"; reason?: string }>();
+  const reasons: CirclesCountsSummary["reasons"] = {};
   const normSource = (v: unknown): "links" | "model" | "unknown" => (v === "links" || v === "model" ? v : "unknown");
   for (const row of rows) {
     const isAlert = row.action === "review" && row.stage === "circles" && row.outcome === "churn";
@@ -407,34 +406,28 @@ export function summarizeCirclesAlerts(rows: Record<string, unknown>[]): Circles
     const round = typeof row.round === "number" ? row.round : Number.NaN;
     if (!repo || !Number.isInteger(pr) || !Number.isInteger(round)) continue;
     const key = `${repo}#${pr}@${round}`;
+    const existing = alerts.get(key);
     if (isAlert) {
-      const existing = alerts.get(key);
-      alerts.set(key, { source: normSource(row.source), grade: existing?.grade, gradeOrder: existing?.gradeOrder });
+      alerts.set(key, { ...existing, source: normSource(row.source) });
     } else {
-      const existing = alerts.get(key);
-      const source = existing ? existing.source : normSource(row.source);
-      const gradeOrder = existing?.gradeOrder ?? ++order;
-      alerts.set(key, { source, grade: row.outcome as "right" | "wrong", gradeOrder });
+      alerts.set(key, { source: existing?.source ?? normSource(row.source), grade: row.outcome as "right" | "wrong",
+        reason: typeof row.reason === "string" ? row.reason : "" });
     }
   }
   const empty = (): CirclesSourceCounts => ({ total: 0, right: 0, wrong: 0, ungraded: 0 });
   const bySource: Record<"links" | "model" | "unknown", CirclesSourceCounts> = { links: empty(), model: empty(), unknown: empty() };
   let total = 0, graded = 0, right = 0, wrong = 0;
-  const gradedList: { order: number; grade: "right" | "wrong" }[] = [];
-  for (const item of alerts.values()) {
+  for (const [key, item] of alerts) {
+    if (item.grade && item.reason) reasons[key] = { grade: item.grade, reason: item.reason };
     total += 1;
     bySource[item.source].total += 1;
     if (item.grade === "right") {
       graded += 1; right += 1; bySource[item.source].right += 1;
-      gradedList.push({ order: item.gradeOrder!, grade: "right" });
     } else if (item.grade === "wrong") {
       graded += 1; wrong += 1; bySource[item.source].wrong += 1;
-      gradedList.push({ order: item.gradeOrder!, grade: "wrong" });
     } else {
       bySource[item.source].ungraded += 1;
     }
   }
-  gradedList.sort((a, b) => a.order - b.order);
-  const first20Wrong = gradedList.slice(0, 20).filter(x => x.grade === "wrong").length;
-  return { total, graded, right, wrong, ungraded: total - graded, first20Wrong, courseChange: first20Wrong > 2, bySource };
+  return { total, graded, right, wrong, ungraded: total - graded, reasons, bySource };
 }
