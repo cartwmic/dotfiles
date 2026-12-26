@@ -76,6 +76,9 @@ class BloodWrapperEnforcementTests(unittest.TestCase):
             local_bin = home / ".local/bin"
             blood_bin = home / ".local/share/blood/bin/.native"
             local_bin.mkdir(parents=True)
+            skills = home / ".local/share/agent-harness/canonical/skills"
+            skills.parent.mkdir(parents=True)
+            skills.symlink_to(REPO / "dot_local/share/agent-harness/canonical/skills", target_is_directory=True)
             shutil.copy2(BLOOD_EXEC, local_bin / "blood-exec")
             (local_bin / "blood-exec").chmod(0o755)
 
