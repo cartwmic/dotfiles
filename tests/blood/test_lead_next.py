@@ -267,6 +267,17 @@ esac""")
             self.assertIn("lead-next "+flag+" JOB-1 BRIEF_FILE",hook.stderr)
         def start(flag="--start"):
             return self.run_cli(flag,"JOB-1",str(brief),now=at(0),extra_env=env)
+        import sqlite3
+        lock = sqlite3.connect(meters / "dispatch.lock")
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+            busy = start()
+            self.assertEqual(busy.returncode, 0, busy.stderr)
+            self.assertIn("Try again", busy.stdout)
+            self.assertFalse((meters / "dispatch.json").exists())
+            self.assertFalse((self.dir / "received").exists())
+        finally:
+            lock.close()
         # Positive hourly pace is insufficient while the last hard-capable
         # account is still paying for a start. Let the ordinary item pass.
         normal = self.plane_file.read_text()

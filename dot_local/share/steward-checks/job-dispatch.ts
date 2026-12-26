@@ -89,7 +89,14 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
   // An OS lock releases on process death, including a watchdog timeout.
   const mutex = new DatabaseSync(lock);
   try {
-    mutex.exec("BEGIN EXCLUSIVE");
+    try {
+      mutex.exec("BEGIN EXCLUSIVE");
+    } catch (error) {
+      // SQLITE_BUSY means another start or scan still owns the reservation.
+      if ((error as { errcode?: number }).errcode !== 5) throw error;
+      if (args.length) log("wait", { item: args[1], reason: "dispatcher busy" });
+      return "Wait. Another start or allowance check is in progress. Try again when it finishes.";
+    }
     const state: State = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { starts: [], since: utc };
     function save() {
       writeFileSync(file + ".tmp", JSON.stringify(state), { mode: 0o600 });
