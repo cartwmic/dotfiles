@@ -48,6 +48,43 @@ def scenario(name, body):
 
 
 class Examples(unittest.TestCase):
+    def test_expiry_and_assignment_are_rechecked_without_a_board_edit(self):
+        scenario("unclaimed-fields", r"""
+const {unclaimedRequests} = globals.__loadHarnessFile('workflow_clients/watchdog-scan.ts');
+const row = (key, handoff = '', request = true) => ({key, handoff, request, created_at: key});
+const board = [row('AGENT-9'), row('AGENT-1', 'Given to: one for group A'), row('AGENT-2', 'Waits for: build, until ' + at(5)),
+  row('AGENT-3', 'Waits for: '), row('AGENT-4', '', false), row('AGENT-5'), row('AGENT-6'), row('AGENT-7', 'Given to: closed')];
+const cards = [{kind: 'card', item: 'AGENT-5', folded_cards: [{item: 'AGENT-6'}]}];
+same(unclaimedRequests(board, [{thread_id:'one', title:'AGENT-90'}], cards, T0), ['AGENT-3','AGENT-7','AGENT-9'], 'only uncovered requests, oldest first');
+same(unclaimedRequests(board, [], [], T0 + 5*MIN), ['AGENT-1','AGENT-2','AGENT-3','AGENT-5','AGENT-6','AGENT-7','AGENT-9'], 'lead, date and cards ended');
+const linked = (from, to) => row(from, 'Waits for: build, until ' + to);
+const chain = [linked('A','B'), linked('B','C'), row('C','Waits for: approval, until ' + at(10))];
+same(unclaimedRequests(chain, [], [], T0), [], 'a dated wait at the end of a chain');
+same(unclaimedRequests(chain.slice(0,2), [], [], T0), ['A','B'], 'finished job releases its dependants');
+same(unclaimedRequests([...chain.slice(0,2),linked('C','A')], [], [], T0), ['A','B','C'], 'circular wait');
+same(unclaimedRequests([linked('A','card open')], [], [{kind:'card',runId:'open'}], T0), [], 'named card');
+same(unclaimedRequests([linked('A','card open')], [], [], T0), ['A'], 'answered card');
+""")
+
+    def test_unclaimed_backlog_returns_after_a_lead_settles(self):
+        scenario("unclaimed-backlog", r"""
+await begin();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+standIn('plane-item', `test "$*" = "list AGENT --handoffs" || exit 1
+echo '[{"key":"AGENT-41","request":true,"handoff":"","created_at":"2026-01-01","updated_at":"${at(0)}"}]'`);
+standIn('open-items', "echo '[]'");
+chats = {'AGENT-41': lead({turns: [[LEAD, 'running']]})};
+const alerts = async m => (await look(m)).filter(([,text]) => text.includes('AGENT-41')).map(([who]) => who);
+same(await alerts(0), [], 'lead running');
+chats = {'AGENT-41': lead({payload: {settledAt: at(1)}})};
+same(await alerts(10), ['coord-thread'], 'backlog with a settled lead');
+same(await alerts(20), [], 'one notice');
+chats = {'AGENT-41': lead({turns: [[LEAD, 'running']]})};
+same(await alerts(30), [], 'taken again');
+chats = {};
+same(await alerts(40), ['coord-thread'], 'lost again');
+""")
+
     def test_a_lead_waiting_for_an_install_is_not_reminded_and_resumes_when_installed(self):
         """Example 1 end to end: real dotfiles-apply registers the wait, watchdog stays quiet while it waits, install wakes the lead so it resumes its next turn, and a later idle stop is reminded."""
         scenario("lead-install-wake", r"""
@@ -337,6 +374,23 @@ console.log(JSON.stringify({ok: true}));
 
 
 class Failures(unittest.TestCase):
+    def test_unclaimed_notice_survives_failed_send_and_board_outage(self):
+        scenario("unclaimed-retry", r"""
+await begin();
+process.env.STEWARD_HOSTNAME = 'omarchy';
+const board = "echo '[{\"key\":\"AGENT-1\",\"request\":true,\"handoff\":\"\",\"created_at\":\"2026-01-01\"}]'";
+standIn('plane-item', board);
+setSendMode('fail');
+same(await who(0), ['coord-thread'], 'attempt');
+setSendMode('ok');
+same(await who(10), ['coord-thread'], 'retry');
+standIn('plane-item', 'exit 1');
+same(await who(20), ['coord-thread'], 'missing evidence');
+same(await who(30), [], 'not repeated');
+standIn('plane-item', board);
+same(await who(40), [], 'no second alert for the same missing lead');
+""")
+
     def test_a_query_that_fails_reminds_nobody_and_is_told_once(self):
         scenario("lead-query", r"""
 await begin();

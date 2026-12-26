@@ -5,6 +5,7 @@ import { execFile } from "node:child_process";
 import { runCommand as runIntentCommand } from "../agent_check/intent-check.ts";
 import type { RelayRead } from "./ask-owner.ts";
 import { appendWorkflowRow, deliverToThread, isRelayTarget, readThreadId, relayReplyProblem, relayReplySql, sqlQuote, sqliteBin, t3DbPath } from "./ask-owner.ts";
+import { planeItemBin } from "./plane-item.ts";
 import { trackGates } from "./stalled-items.ts";
 import { loadK8sStewards, stewardState } from "./k8s-stewards.ts";
 import type { K8sStewardSpec, StewardState } from "./k8s-stewards.ts";
@@ -396,6 +397,8 @@ interface Untold {
 interface Alerted {
   sourceErrors: Record<string, string>;
   // A check of this watchdog that does not work -> its error when it was told. Told once until the check works again.
+  handoffs?: Record<string, Handoff>;
+  requests: Record<string, string>;
   crashes: Record<string, string>;
   main: Record<string, string>;
   plane: Record<string, string>;
@@ -434,7 +437,7 @@ export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number;
 export interface MemoryLimitState { lastHigh: number | null; streak: number }
 
 function readAlerted(file: string): Alerted {
-  const empty: Alerted = { sourceErrors: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, circles: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
+  const empty: Alerted = { sourceErrors: {}, requests: {}, crashes: {}, main: {}, holdAnchor: {}, plane: {}, planeStale: "", mistakesPage: "", mistakesFirst: "", wake: {}, link: {}, seen: {}, approval: {}, runs: {}, rows: {}, agentCheck: "", threads: {}, threadFailStreak: 0, orphans: {}, stewards: {}, failures: {}, circles: {}, leads: {}, untold: { main: [], stuck: [], marker: "" } };
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return empty;
@@ -452,7 +455,7 @@ function readAlerted(file: string): Alerted {
           streak: Number.isInteger(raw.memoryLimit.streak) && raw.memoryLimit.streak >= 0 ? raw.memoryLimit.streak : 0,
         }
       : undefined;
-    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(raw.slotWake ? { slotWake: raw.slotWake } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), circles: map(raw.circles), leads: leadMarks(raw.leads)};
+    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(raw.slotWake ? { slotWake: raw.slotWake } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), handoffs: raw.handoffs, requests: map(raw.requests), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), circles: map(raw.circles), leads: leadMarks(raw.leads)};
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -1132,7 +1135,7 @@ const WILL_WAKE_SQL = (nowIso: string, helperSince: string) => `(json_extract(t.
   OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads p, json_each(p.payload_json,'$.pendingBackgroundTasks') WHERE p.provider_thread_id = json_extract(t.payload_json,'$.activeProviderThreadId')))`;
 
 // Every open chat whose first message makes it a lead (LIKE takes `Seat: lead` too).
-const LEADS_SQL = (nowIso: string, helperSince: string) => `SELECT t.thread_id, substr(t.title,1,80) AS title,
+const LEADS_SQL = (nowIso: string, helperSince: string) => `SELECT t.thread_id, t.title AS title,
   (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS stop,
   (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)) AS ended,
   ${WILL_WAKE_SQL(nowIso, helperSince)} AS excused
@@ -1220,15 +1223,65 @@ async function deliverInstallWakes(): Promise<boolean> {
 }
 
 // Read-only against the database; it changes only `alerted` and `found`, and nothing when the query fails.
-async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>): Promise<void> {
+interface Handoff { key: string; created_at: string; updated_at: string; request: boolean; handoff: string; card?: string }
+interface DecisionRef { item?: string; runId?: string }
+interface DecisionRow extends DecisionRef { kind: string; folded_cards?: DecisionRef[] }
+
+export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title" | "thread_id">[], cards: DecisionRow[], now: number): string[] {
+  const threads = new Set(leads.map(row => row.thread_id));
+  const titles = new Set(leads.flatMap(lead => lead.title.match(/\bAGENT-\d+\b/g) ?? []));
+  const decisions = cards.filter(row => row.kind === "card").flatMap(row => [row, ...(row.folded_cards ?? [])]);
+  const open = new Map(board.map(row => [row.key, row]));
+  const covered = (start: Handoff) => {
+    const seen = new Set<string>();
+    let row: Handoff | undefined = start;
+    while (row && !seen.has(row.key)) {
+      const { key, handoff, card } = row;
+      seen.add(key);
+      if (decisions.some(d => d.item === key || (card && d.runId?.startsWith(card)))) return true;
+      const given = /^Given to: (\S+)/.exec(handoff);
+      if (given) return threads.has(given[1]);
+      const end = /^Waits for: \S.*, until (.+)$/.exec(handoff)?.[1];
+      if (!end) return titles.has(key);
+      if (end.startsWith("card ")) return decisions.some(d => d.runId === end.slice(5));
+      if (/^\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z)?$/.test(end)) return Date.parse(end) > now;
+      row = open.get(end);
+    }
+    return false;
+  };
+  return board.filter(row => row.request && !covered(row)).sort((a, b) => a.created_at.localeCompare(b.created_at)).map(row => row.key);
+}
+
+async function scanRequests(now: number, leads: LeadRow[], alerted: Alerted, found: Candidates) {
+  const bin = path.join(os.homedir(), ".local/bin");
+  if (stewardHostname() !== "omarchy" || watchdogCheckOff("STEWARD_WATCHDOG_REQUESTS")) return;
+  const started = Date.now();
+  const [boardText, cards] = await Promise.all([
+    runText(planeItemBin(process.env.WATCHDOG_PLANE_ITEM_BIN), ["list", "AGENT", "--handoffs"], { input: JSON.stringify(alerted.handoffs ?? {}), timeout: WATCHDOG_PERIOD_MS }),
+    runCommandResult(path.join(bin, "open-items"), ["--json"], { timeout: 60_000 }),
+  ]);
+  if (cards.timedOut || ![0, 2].includes(cards.code)) throw Error("cannot read open decisions");
+  const board: Handoff[] = JSON.parse(boardText);
+  if (!board.every(row => typeof row.request === "boolean" && typeof row.handoff === "string")) throw Error("missing handoffs");
+  const gaps = unclaimedRequests(board, leads, JSON.parse(cards.stdout), now);
+  const changed = board.filter(row => alerted.handoffs?.[row.key]?.updated_at !== row.updated_at).length;
+  alerted.handoffs = Object.fromEntries(board.map(row => [row.key, row]));
+  const fresh = raiseFaults(alerted.requests, new Map(gaps.map(key => [key, key])));
+  if (fresh.length) noteStuck(found, `Check for a lead or a named wait, oldest first: ${fresh.join(", ")}`);
+  appendWorkflowLog("watchdog-hourly", "ok", "", { action: "watchdog-requests", changed, gaps, fresh, duration_ms: Date.now() - started });
+}
+
+async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>): Promise<LeadRow[]> {
   const rows = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString()))) as unknown as LeadRow[];
   const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
-  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.excused || held.has(r.thread_id) || working.has(r.thread_id) || installWaiters.has(r.thread_id) ? 1 : 0 })), alerted.leads, now);
+  const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
+  const due = dueLeads(rows.map((r) => ({ ...r, excused: live(r) || held.has(r.thread_id) ? 1 : 0 })), alerted.leads, now);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
     alerted.leads[stop.threadId].told = true;
     noteStuck(found, leadLine(stop, rows.find((r) => r.thread_id === stop.threadId)?.title));
   }
+  return rows.filter(live);
 }
 
 const LEAD_REMINDER = "Watchdog: you stopped with an open chat, and nothing will wake you: no watched pull request, open card, running helper, timer, install alarm or running job. If you wait for something, look whether it is already done and set an alarm for it if not (`watch_pull_request`, `dotfiles-apply --wake-when-installed`, or a one-off `schedule_task`); if you owe nothing, settle this thread.";
@@ -1559,7 +1612,8 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
   if (installWaiters.size > 0) found.hasInstallWaiters = true;
   if (found.threadCheckStreak === 0) {
     try {
-      await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, holds.threads, installWaiters);
+      const leads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, holds.threads, installWaiters);
+      await scanRequests(now, leads, alerted, found).catch(() => crash("cannot check open requests", "board or decision list unavailable"));
     } catch (err) {
       crash("cannot read which leads have an alarm", err);
     }

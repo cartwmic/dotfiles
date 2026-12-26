@@ -755,6 +755,32 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS).returncode, 0)
         self.assertEqual(len([path for _, path in self.state["requests"] if path.endswith("/states/")]), 1, "the states are read once")
 
+    def test_handoffs_read_only_changed_open_items(self):
+        for n, row in enumerate(self.state["items"]):
+            row.update(updated_at="2026-01-01", description_html="<p>Said: t3:thread/request</p>")
+        self.state["items"][0]["state"] = "s-done"
+        self.state["items"][1]["description_html"] = "<p>Said: off-t3: test failure</p>"
+        self.state["items"][2]["description_html"] = "<p>Said: t3:thread/message:provider:reply</p>"
+        self.state["items"][3]["description_html"] = "<p>Michael, 1 January: &quot;please compare&quot;</p>"
+        self.state["comments"]["item-5"] = [{"id": "1", "created_at": "1", "comment_html": "<p>Given to: first</p>"}]
+
+        def scan(previous):
+            r = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input=json.dumps(previous), env=self.env())
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return {row["key"]: row for row in json.loads(r.stdout)}
+
+        first = scan({})
+        self.assertEqual([r["request"] for r in first.values()], [False, False, True, True])
+        self.assertEqual(first["WORK-5"]["handoff"], "Given to: first")
+        self.state["requests"].clear()
+        self.state["items"][4]["updated_at"] = "2026-01-02"
+        self.state["comments"]["item-5"].append({"id": "2", "created_at": "2", "comment_html": "<p>Waits for: report, until 2026-01-03</p>"})
+        second = scan(first)
+        self.assertEqual(second["WORK-5"]["handoff"], "Waits for: report, until 2026-01-03")
+        self.assertEqual(second["WORK-4"], first["WORK-4"])
+        self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [BASE + PROJECT + "/issues/item-5/comments/"])
+        self.assertNotIn("please compare", self.log.read_text())
+
     def test_list_returns_items_with_labels_dates_priority_state_filter_and_never_logs_titles(self):
         self.state["items"][0].update(priority="urgent", target_date="2026-12-27", labels=["lb-hard"], created_at="2026-12-24T01:00:00Z", updated_at="2026-12-25T02:00:00Z")
         self.state["items"][1].update(state="s-prog", start_date="2026-12-30", labels=["lb-ops"])
