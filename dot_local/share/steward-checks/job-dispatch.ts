@@ -27,14 +27,14 @@ interface State {
 }
 
 // Match build_rotation in lead-next for tables installed before lead_rotation.
-export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = []): LeadRotationEntry[] {
-  if (seats.lead_rotation?.length) return seats.lead_rotation;
+export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = [], kind: "lead" | "player" = "lead"): LeadRotationEntry[] {
+  const allowedModel = (r: LeadRotationEntry) => kind === "player" || r.instanceId !== "claudeAgent" || r.model.startsWith("claude-opus-");
+  if (seats.lead_rotation?.length) return seats.lead_rotation.filter(allowedModel);
   const result: LeadRotationEntry[] = [];
   for (const r of [{ name: "lead", ...seats.lead }, ...seats.reviewers]) {
-    const opus = r.model.includes("opus");
-    const same = result.filter(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model));
-    if (same.length && (!opus || same.some(entry => entry.tags?.includes("hard-build")))) continue;
-    result.push({ ...r, tags: opus ? ["hard-build"] : [] });
+    if (!allowedModel(r)) continue;
+    if (result.some(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model))) continue;
+    result.push(r);
   }
   for (const r of defaults) {
     if (r.instanceId === "antigravity" && !result.some(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model))) result.push(r);
@@ -43,9 +43,8 @@ export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = []):
 }
 
 type Status = Pick<LeadRotationEntry, "name" | "instanceId" | "model"> & { eligible: boolean };
-export function eligibleModels(roster: LeadRotationEntry[], statuses: Status[], hard: boolean) {
+export function eligibleModels(roster: LeadRotationEntry[], statuses: Status[]) {
   return roster.filter(r =>
-    (!hard || r.tags?.includes("hard-build")) &&
     statuses.some(m => m.eligible && m.name === r.name && m.instanceId === r.instanceId && m.model === r.model)
   );
 }
@@ -85,7 +84,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
   const log = jobLog(!!args.length, run, now);
   if (existsSync(join(dir, "manual"))) return "Manual starts enabled";
   const defaults = join(home, ".local/share/agent-harness/seats/lead-defaults.json");
-  const roster = rotation(loadSeatModels(), existsSync(defaults) ? JSON.parse(readFileSync(defaults, "utf8")) : []);
+  const kind = args[0] === "--player" ? "player" : "lead";
+  const roster = rotation(loadSeatModels(), existsSync(defaults) ? JSON.parse(readFileSync(defaults, "utf8")) : [], kind);
   // An OS lock releases on process death, including a watchdog timeout.
   const mutex = new DatabaseSync(lock);
   try {
@@ -179,20 +179,18 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), first, now) });
       const available = availableAccounts(accounts, state.starts);
       if (args.length) {
-        const [flag, item, path] = args as [string, string, string];
-        const kind = flag === "--player" ? "player" : "lead";
+        const [, item, path] = args as [string, string, string];
         const brief = readFileSync(path, "utf8").trim();
         if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item) || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
         // Rank the board with only accounts that can pay for this job.
-        // Otherwise a hard build can hide a runnable ordinary job.
         const ready = available.filter(a => choose([a], kind));
         const allowances = rows.filter(row => ready.some(a => a.key === account(row)));
         const snapshot = join(dir, "dispatch-reading.jsonl");
         writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances }) + "\n", { mode: 0o600 });
         const board = await runCommandResult(picker, ["--json", "--project", item.split("-")[0]!], {
           timeout: 90000,
-          env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot },
+          env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot, LEAD_NEXT_JOB_KIND: kind },
         }).finally(() => unlinkSync(snapshot));
         if (board.code) throw Error("lead-next could not read the board");
         const report = JSON.parse(board.stdout);
@@ -200,7 +198,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           log("wait", { item, kind, reason: "not next on board" });
           return "Wait in Todo. " + report.summary;
         }
-        const allowed = eligibleModels(roster, report.models, kind === "lead" && report.pick?.item.hard);
+        const allowed = eligibleModels(roster, report.models);
         const candidates = ready.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
         const pick = choose(candidates, kind);
         if (!pick) {
