@@ -21,7 +21,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
@@ -104,9 +104,9 @@ def tail(text, lines=15):
     return "\n".join(text.strip().splitlines()[-lines:])
 
 
-def run(command, timeout):
+def run(command, timeout, cwd=None):
     process = subprocess.Popen(
-        command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
+        command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
     )
     try:
         stdout, stderr = process.communicate(timeout=timeout)
@@ -122,9 +122,9 @@ def run(command, timeout):
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
-def together(commands, timeout):
+def together(commands, timeout, runner=run):
     with ThreadPoolExecutor() as pool:
-        return list(pool.map(lambda command: run(command, timeout), commands))
+        return list(pool.map(lambda command: runner(command, timeout), commands))
 
 
 def pull(text, pattern, flag="--score"):
@@ -185,7 +185,7 @@ def counter_regression(card, counts):
     return None
 
 
-def measure(checks, runs, timeout, output=None, patterns=None, counters=None, counts=None):
+def measure(checks, runs, timeout, output=None, patterns=None, counters=None, counts=None, runner=run):
     patterns = patterns or [None]
     if len(patterns) not in (1, len(checks)):
         raise Fail(f"Give one --score for all checks, or one per check: {len(patterns)} for {len(checks)} checks.")
@@ -193,7 +193,7 @@ def measure(checks, runs, timeout, output=None, patterns=None, counters=None, co
     scores, seconds = [], []
     for attempt in range(runs + (runs > 1)):
         start = time.monotonic()
-        results = together(checks, timeout)
+        results = together(checks, timeout, runner)
         seconds.append(time.monotonic() - start)
         if output:
             output.write_text("\n".join(f"$ {command}\n{result.stdout}{result.stderr}" for command, result in zip(checks, results) if result))
@@ -260,9 +260,9 @@ def paired(folder, card, snap, counts):
     return card["best"]["score"] * new / base, [base, new], sum(seconds) / len(seconds)
 
 
-def failing_guards(guards, timeout):
+def failing_guards(guards, timeout, runner=run):
     for command in guards:
-        result = run(command, timeout)
+        result = runner(command, timeout)
         if result is None:
             return command, f"timed out after {timeout}s"
         if result.returncode:
@@ -714,147 +714,158 @@ def cmd_init(args):
 BATCH_LOCK = Lock()
 
 
-def check_batch_inputs(locks):
-    """Only plain tracked inputs and explicitly locked local fixtures can be reproduced."""
-    modules = [Path(row.split("\t", 1)[1]) for row in git("ls-files", "--stage", "-z").split("\0")
-               if row.startswith("160000 ")]
-    for source in map(Path, locks):
-        reason = None
-        if source.is_absolute() or ".." in source.parts:
-            reason = "outside the repository"
-        elif any(part.is_symlink() for part in source.parents) or source.is_symlink():
-            reason = "a link"
-        elif any(source.is_relative_to(m) or m.is_relative_to(source) for m in modules):
-            reason = "a submodule"
-        elif any(p.is_symlink() for p in source.rglob("*")):
-            reason = "a link"
-        elif source.parts[:1] != (".hill-climb",) and git(
-                "--literal-pathspecs", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", source):
-            reason = "an ignored input outside an explicit .hill-climb lock"
-        if reason:
-            raise Fail(f"Locked path {source} uses {reason}, so run one try at a time.")
-
-
 @contextmanager
-def experiment(base, commits, locks=()):
+def experiment(commit):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "repo"
         with BATCH_LOCK:
-            git("worktree", "add", "-q", "--detach", path, base)
+            git("worktree", "add", "-q", "--detach", path, commit)
         try:
-            for source in map(Path, locks):
-                dest = path / source
-                if source.is_dir():
-                    dest.mkdir(parents=True, exist_ok=True)
-                    if source.parts[:1] == (".hill-climb",):
-                        shutil.copytree(source, dest, dirs_exist_ok=True)
-                elif source.parts[:1] == (".hill-climb",):
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, dest)
-            if commits:
-                git("cherry-pick", "--no-commit", *commits, cwd=path)
             yield path
         finally:
             with BATCH_LOCK:
                 git("worktree", "remove", "--force", path)
 
 
-def batch_holdout(folder, card, tree, label, visible):
-    """Measure both sides in fresh copies. Reject edits even if the check staged them."""
-    base = card["best"]["commit"]
-    with experiment(base, (), card["lock"]) as path:
-        git("read-tree", "--reset", "-u", tree, cwd=path)
-        command = f"cd {shlex.quote(str(path))} && sh -c {shlex.quote(card['holdout'])}"
-        value, _, _ = measure([command], card["runs"], card["timeout"])
-        if (head_of(path) != ("", base) or git("diff", "--name-only", tree, cwd=path)
-                or git("write-tree", cwd=path) != tree):
-            raise Fail("changed the scored code")
-        if card["lock"] and fingerprint(card["lock"], path) != card["fingerprint"]:
-            raise Fail("changed a locked input")
-        append(folder, {"kind": "holdout", "score": value, "visible": visible, "why": label})
-        return value
-
-
-def score_arm(card, base, commit, idea, record):
-    record("running", why=idea)
-    with experiment(base, [commit], card["lock"]) as path:
-        folder = path / ".hill-climb" / card["name"]
-        folder.mkdir(parents=True, exist_ok=True)
-        limit = card.get("max_hours") if card.get("hard") else None
-        save(folder, {**card, "branch": "", "max_hours": limit, "holdout": None})
-        run = subprocess.run([sys.executable, str(Path(__file__).resolve()), "try", "--name", card["name"], "--", idea],
-                             cwd=path, capture_output=True, text=True)
-        if run.returncode:
-            return {"idea": idea, "result": "refused", "why": run.stderr.strip()}
-        return rows(folder)[-1]
-
-
 def cmd_batch(args):
     folder = resolve(args.name)
     card = load(folder)
-    started = time.monotonic()
-    batch = time.time_ns()
+    base, best = card["best"]["commit"], card["best"]["score"]
+    if card.get("repos") or card.get("paired"):
+        raise Fail("Use one try at a time for linked repositories or paired measurements.")
+    step = check_step(folder, card, [repo()])
+    if len(args.ideas) < 2 or (args.jobs is not None and args.jobs < 1):
+        raise Fail("Give at least two different commits and a positive --jobs count.")
+    commits = {}
+    for idea in args.ideas:
+        commit = git("rev-parse", "--verify", "--end-of-options", f"{idea}^{{commit}}")
+        if git("show", "-s", "--format=%P", commit) != base or commit in commits.values():
+            raise Fail(f"Give each idea one distinct commit directly on {base}. Check {idea}.")
+        commits[idea] = commit
+    locks = list(map(Path, card["lock"]))
+    local = [p for p in locks if p.parts[:1] == (".hill-climb",)]
 
-    def record(kind, **fields):
-        row = dict(kind=kind, batch=batch, utc=time.strftime("%FT%TZ", time.gmtime()),
-                   elapsed=round(time.monotonic() - started, 3), **fields)
-        with BATCH_LOCK:
-            append(folder, row)
-            print(kind, fields["why"], flush=True)
+    def fixtures(root):
+        for p in locks:
+            if ".." in p.parts or any((root / q).is_symlink() for q in (*p.parents, p)) or any(
+                    q.is_symlink() for q in (root / p).rglob("*")):
+                raise Fail(f"Locked path {p} is outside the tree or uses a link. Run one try at a time.")
+        return fingerprint(local, root)
 
-    try:
-        if card.get("repos"):
-            raise Fail("Batch needs one repository. Use try for linked repositories.")
-        base = card["best"]["commit"]
+    def clean():
         if dirty([repo()]) or head_of(repo()) != (card["branch"], base):
             raise Fail(f"Start from a clean {card['branch']} at {base}. Run climb.py status.")
-        if len(args.ideas) < 2 or (args.jobs is not None and args.jobs < 1):
-            raise Fail("Use batch with at least two different commits and a positive --jobs count.")
-        check_batch_inputs(card["lock"])
-        check_step(folder, card, [repo()])
-        commits = {}
-        for idea in args.ideas:
-            commit = git("rev-parse", "--verify", "--end-of-options", f"{idea}^{{commit}}")
-            if git("show", "-s", "--format=%P", commit) != base or commit in commits.values():
-                raise Fail(f"Give each idea one distinct commit directly on {base}. Check {idea}.")
-            commits[idea] = commit
-        jobs = min(args.jobs or len(commits), len(commits))
-        record("batch", why=f"{jobs} at once: {', '.join(commits)}", base=base, commits=commits, jobs=jobs)
-        wins = set()
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            tasks = {pool.submit(score_arm, card, base, commit, idea, record): idea for idea, commit in commits.items()}
-            for task in as_completed(tasks):
-                idea = tasks[task]
-                try:
-                    step = task.result()
-                except (Fail, OSError) as error:
-                    step = {"idea": idea, "result": "broke", "why": str(error)}
-                if step["result"] == "kept":
-                    wins.add(idea)
-                score = number(step["score"]) if "score" in step else "-"
-                result = "won" if idea in wins else step["result"]
-                record("arm", why=f"{idea} {result} {score} {step.get('why', '')}".rstrip(), outcome=step)
-        if not wins:
-            record("batch", why="No winners to combine.")
-            return
-        winners = [idea for idea in commits if idea in wins]
-        record("combining", why=", ".join(winners))
-        with experiment(base, [commits[idea] for idea in winners]) as path:
-            tree = git("write-tree", cwd=path)
-        if dirty([repo()]) or head_of(repo()) != (card["branch"], base):
-            raise Fail("Checkout changed during batch. Set aside edits and rerun batch.")
-        args.idea = "Combined " + ", ".join(winners)
-        args.fix = False
-        cmd_try(args, tree)
-        step = next(row for row in reversed(rows(folder)) if row["kind"] == "step")
-        score = number(step["score"]) if "score" in step else "-"
-        record("batch", why=f"{args.idea}: {step['result']} {score} in {time.monotonic() - started:.2f}s", outcome=step)
-    except Fail as error:
-        record("batch", why=str(error), result="failed")
-        raise
+
+    clean()
+    expected = fixtures(repo())
+    if re.search(r"^160000 ", git("ls-files", "--stage"), re.M):
+        raise Fail("For submodules run one try at a time.")
+    directories = [q for p in locks if p not in local for q in (p, *p.rglob("*"))
+                   if q.is_dir() and (q == p or not any(q.iterdir()))]
+    started = time.monotonic()
+
+    def record(kind, why, **fields):
+        with BATCH_LOCK:
+            append(folder, dict(kind=kind, why=why, elapsed=round(time.monotonic() - started, 3), **fields))
+            print(kind, why, flush=True)
+
+    def runner(commit):
+        def fresh(command, timeout):
+            if card.get("hard") and card.get("max_hours") and hours(card) >= card["max_hours"]:
+                raise Fail("Budget used. " + MORE)
+            with experiment(commit) as path:
+                for p in directories:
+                    (path / p).mkdir(parents=True, exist_ok=True)
+                for p in local:
+                    (path / p).parent.mkdir(parents=True, exist_ok=True)
+                    if p.is_dir():
+                        shutil.copytree(p, path / p, dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(p, path / p)
+                if fixtures(path) != expected:
+                    raise Fail("Locked fixture changed")
+                result = run(command, timeout, cwd=path)
+                if (head_of(path) != ("", commit) or git("diff", "--name-only", commit, cwd=path)
+                        or git("diff", "--cached", "--name-only", commit, cwd=path) or fixtures(path) != expected):
+                    raise Fail("changed the scored code")
+                return result
+        return fresh
+
+    def hidden(commit, label):
+        try:
+            n, _, _ = measure([card["holdout"]], card["runs"], card["timeout"], runner=runner(commit))
+        except Fail as exc:
+            raise Fail(f"guard failed: holdout: {exc}") from exc
+        append(folder, dict(kind="holdout", score=n, why=label))
+        return n
+
+    def evaluate(idea, commit, combined=False):
+        record("running", idea)
+        row = dict(idea=idea, result="refused")
+        try:
+            if git("--literal-pathspecs", "diff", "--name-only", base, commit, "--", ".hill-climb", *locks):
+                raise Fail("Locked files changed")
+            for entry in git("diff", "--raw", "--no-renames", "--no-abbrev", base, commit).splitlines():
+                _, mode, _, blob, *_ = entry.split()
+                if mode in ("120000", "160000") or mode != "000000" and int(git("cat-file", "-s", blob)) > COMMIT_LIMIT:
+                    raise Fail("Use ordinary files within the commit size limit")
+            counts, fresh = {}, runner(commit)
+            output = folder / "last.txt" if combined else None
+            value, _, seconds = measure(card["check"], card["runs"], card["timeout"], output, card["score"],
+                                        counter_patterns(card), counts, fresh)
+            row.update(score=value, seconds=seconds, result="undone", counts=counts)
+            failed = counter_regression(card, counts) or failing_guards(card["guards"], card["timeout"], fresh)
+            if failed:
+                raise Fail(f"guard failed: {failed}")
+            if commit == base:
+                return row
+            if not all(better(card, value, old) for old in (baseline, best)):
+                raise Fail("no gain")
+            if combined and card["holdout"]:
+                old, new = hidden(base, "current best"), hidden(commit, "combined")
+                if not better(card, new, old):
+                    raise Fail(f"guard failed: holdout did not improve enough ({number(old)} -> {number(new)})")
+            row.update(result="kept", gain=True)
+        except (Fail, OSError) as exc:
+            row["why"] = str(exc)
+        if combined or commit == base:
+            return row
+        result = "won" if row["result"] == "kept" else row["result"]
+        value = number(row["score"]) if "score" in row else "-"
+        record("arm", f"{idea} {result} {value} {row.get('why', '')}", outcome=row)
+        return row
+
+    reference = evaluate("current best", base)
+    if "why" in reference:
+        raise Fail("Fresh baseline failed: " + reference["why"])
+    baseline = reference["score"]
+    jobs = min(args.jobs or len(commits), len(commits))
+    record("batch", f"{jobs} at once: {', '.join(commits)}", base=base, commits=commits, baseline=baseline)
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        results = list(pool.map(lambda pair: evaluate(*pair), commits.items()))
+    winners = [r["idea"] for r in results if r["result"] == "kept"]
+    if not winners:
+        return record("batch", "No winners to combine.")
+    idea = "Combined " + ", ".join(winners)
+    with experiment(base) as path:
+        git("cherry-pick", "--no-commit", *(commits[i] for i in winners), cwd=path)
+        candidate = git("commit-tree", git("write-tree", cwd=path), "-p", base, "-m", idea)
+    row = evaluate(idea, candidate, True)
+    if row["result"] == "kept":
+        clean()
+        if card["lock"] and fingerprint(card["lock"]) != card["fingerprint"]:
+            raise Fail("Locked inputs changed during batch")
+        git("merge", "--ff-only", "--no-overwrite-ignore", candidate)
+        card["best"] = dict(score=row["score"], commit=candidate, step=step)
+        card["counts"] = row["counts"]
+        keep_output(folder)
+        save(folder, card)
+    append(folder, dict(row, kind="step", step=step))
+    value = number(row["score"]) if "score" in row else "-"
+    record("batch", f"{idea}: {row['result']} {value} in {time.monotonic() - started:.2f}s {row.get('why', '')}")
 
 
-def check_step(folder, card, roots, continuing=False):
+def check_step(folder, card, roots):
     for path, branch in zip(roots, [card["branch"], *(extra["branch"] for extra in card.get("repos", []))]):
         if git("branch", "--show-current", cwd=path) != branch:
             raise Fail(f"Switch {path} to {branch} first.")
@@ -864,10 +875,10 @@ def check_step(folder, card, roots, continuing=False):
         over.append(f"{len(steps)} of {card['max_steps']} steps")
     if card.get("max_hours") and hours(card) >= card["max_hours"]:
         over.append(f"{hours(card):.1f} of {number(card['max_hours'])} hours")
-    if over and (card.get("hard") or (not continuing and not gaining(steps))):
+    if over and (card.get("hard") or not gaining(steps)):
         why = "" if card.get("hard") else f" and no gain in the last hour or {PLATEAU} steps"
         raise Fail(f"Budget used: {' and '.join(over)}{why}. {MORE}")
-    if over and not continuing:
+    if over:
         print(f"Past the limit ({' and '.join(over)}), but still gaining, so the climb goes on.")
     if (folder / "pending-tree").exists():
         raise Fail(interrupted(folder))
@@ -879,13 +890,11 @@ def check_step(folder, card, roots, continuing=False):
     return len(steps) + 1
 
 
-def cmd_try(args, candidate=None):
+def cmd_try(args):
     folder = resolve(args.name)
     card = load(folder)
     roots = checkouts(card)
-    step = check_step(folder, card, roots, continuing=candidate is not None)
-    if candidate is not None:
-        git("read-tree", "-m", "-u", card["best"]["commit"], candidate)
+    step = check_step(folder, card, roots)
     if not dirty(roots):
         raise Fail("No change to try. Edit the code first.")
     best = card["best"]["score"]
@@ -934,15 +943,6 @@ def scored_step(folder, card, args, roots, trees, step, best, row):
         return
     regression = counter_regression(card, counts)
     failed = (regression, "") if regression else failing_guards(card["guards"], card["timeout"])
-    holdout = None
-    if not failed and args.command == "batch" and card["holdout"]:
-        try:
-            baseline = batch_holdout(folder, card, git("rev-parse", "HEAD^{tree}"), "current best", best)
-            holdout = batch_holdout(folder, card, trees[str(repo())][0], "combined", score)
-            if not better(card, holdout, baseline):
-                failed = (f"holdout did not improve enough ({number(baseline)} -> {number(holdout)})", "")
-        except (Fail, OSError) as error:
-            failed = ("holdout: " + str(error).splitlines()[0], str(error))
     if put_back(pins):
         failed = ("a guard moved HEAD", "")
     if failed:
@@ -974,8 +974,7 @@ def scored_step(folder, card, args, roots, trees, step, best, row):
     if made:
         print(f"Not committed, written by the check or a guard: {listed(made)}")
     if reached(card, score):
-        if args.command != "batch":
-            holdout = run_holdout(folder, card, "bar reached")
+        holdout = run_holdout(folder, card, "bar reached")
         print(f"BAR REACHED: {number(score)} meets {number(card['target'])}. The card says: {card['after']}.")
         if holdout is not None:
             print(f"Holdout now {number(holdout)}. Compare it with the holdout baseline before you claim a win.")

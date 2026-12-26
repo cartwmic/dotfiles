@@ -333,7 +333,7 @@ at once only when asked. The work computer gets this option with its normal
 update. Keep every check in place. If there is a holdout, the script runs it
 on the current best and the combination before keeping a batch. Use ordinary
 tracked inputs or explicitly locked files and directories under `.hill-climb/`.
-For locked links, submodules or other ignored inputs, use one `try` at a time.
+Generated caches stay behind. Use `try` for linked inputs, submodules or paired timing.
 
 [Try a batch](references/helpers.md#several-ideas-at-once) when reaching a
 target soon matters and several independent ideas could reach it. If you
@@ -341,8 +341,8 @@ will try every idea anyway, prefer single steps. In one game comparison,
 five copies reached the target sooner, but trying all ten ideas used more
 computing time. The machines and edits differed, so the timing is only a hint.
 
-Start each from the same best commit. Leave the climb checkout free for the
-combined check. Keep the wins on the climb branch for one pull request.
+Start each from the same best commit. Leave the climb checkout clean until
+the winners have been checked together. Keep the wins on the climb branch for one pull request.
 
 Each step is one idea, one change, one `try`:
 
