@@ -418,8 +418,8 @@ def _latest_run_status(con, thread_id):
     return str(row[0]) if row and row[0] else "completed"
 
 
-def _omit_interruption(con, child, result, at=None):
-    """Report a shared stop once, on the lead. Check the child run current at interruption."""
+def _omit_interruption(con, child, result, at=None, task=None):
+    """Report a shared stop once, on the lead. Match the task before considering run order."""
     text = str(result or "").strip()
     if not text or text.startswith(("Stopped with its parent.", "Stopped with its parent:")):
         return True
@@ -427,12 +427,13 @@ def _omit_interruption(con, child, result, at=None):
         return False
     return con.execute("""
         SELECT 1 FROM orchestration_v2_projection_turn_items
-        WHERE thread_id = ? AND type = 'run_interrupt_request' AND status = 'completed'
+        WHERE thread_id = :child AND type = 'run_interrupt_request' AND status = 'completed'
           AND run_id = (SELECT run_id FROM orchestration_v2_projection_runs
-                        WHERE thread_id = ? AND (? IS NULL OR requested_at <= ?)
-                        ORDER BY ordinal DESC LIMIT 1)
+                        WHERE thread_id = :child AND (:at IS NULL OR requested_at <= :at)
+                          AND (:task IS NULL OR COALESCE(json_extract(payload_json, '$.delegatedTaskId'), :task) = :task)
+                        ORDER BY json_extract(payload_json, '$.delegatedTaskId') = :task DESC, ordinal DESC LIMIT 1)
         LIMIT 1
-    """, (child, child, at, at)).fetchone() is not None
+    """, {"child": child, "at": at, "task": task}).fetchone() is not None
 
 
 def _environment_id(db_path):
@@ -537,7 +538,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             if parent in parents:
                 recorded.add(child)
                 helper = json_object(raw)
-                if status == "interrupted" and _omit_interruption(con, child, helper.get("result"), updated):
+                if status == "interrupted" and _omit_interruption(con, child, helper.get("result"), updated, helper.get("id")):
                     continue
                 title = helper.get("title") or "helper"
                 failures.append("%s / %s: %s at %s" % (parents[parent], title, status, updated))

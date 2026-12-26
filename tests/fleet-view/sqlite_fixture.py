@@ -38,6 +38,7 @@ def _empty_db():
             SELECT data->>'$.run_id' run_id,
                    data->>'$.thread_id' thread_id,
                    data->>'$.requested_at' requested_at,
+                   data->>'$.payload_json' payload_json,
                    CAST(data->>'$.ordinal' AS INTEGER) ordinal,
                    data->>'$.status' status
             FROM fixture_rows WHERE kind = 'run';

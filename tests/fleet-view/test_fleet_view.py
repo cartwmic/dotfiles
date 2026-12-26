@@ -691,6 +691,21 @@ class CatchUp(FleetCase):
         for title in ("Extra reader", "Paused reader", "Child only", "User stop"):
             self.assertNotIn(title, text)
 
+    def test_queued_followup_does_not_take_the_previous_tasks_stop(self):
+        self.add_thread("lead", "Garden", "Planting.")
+        for ordinal, task in ((6, "first"), (7, "next")):
+            self.con.execute("INSERT INTO fixture_rows VALUES ('run', ?)", (json.dumps({
+                "thread_id": "child", "run_id": task, "ordinal": ordinal, "requested_at": hours_ago(9-ordinal),
+                "payload_json": json.dumps({"delegatedTaskId": task})}),))
+            self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+                "thread_id": "lead", "child_thread_id": "child", "status": "interrupted", "updated_at": hours_ago(1),
+                "payload_json": json.dumps({"id": task, "title": task, "result": "Reading."})}),))
+        self.con.execute("INSERT INTO fixture_rows VALUES ('turn_item', ?)", (json.dumps({
+            "thread_id": "child", "run_id": "first", "type": "run_interrupt_request", "status": "completed"}),))
+        text = self.material()
+        self.assertNotIn("first: interrupted", text)
+        self.assertIn("next: interrupted", text)
+
     def test_remote_helper_stopped_with_its_parent_has_no_separate_line(self):
         self.add_thread("lead", "Garden", "Paused.")
         self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
