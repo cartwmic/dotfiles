@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+
+real_bin="${OMARCHY_REAL_NOTIFY:-/usr/bin/omarchy-notification-send}"
+state_dir="${OMARCHY_CRASH_ID_DIR:-${XDG_RUNTIME_DIR:-/tmp}/omarchy-crash-watch-ids}"
+
+program=""
+state=0
+for arg in "$@"; do
+  case $state in
+    0) [ "$arg" = "--exec" ] && state=1 ;;
+    1) [ "$arg" = "omarchy-agent-crash" ] && state=2 || state=0 ;;
+    2) state=3 ;;
+    3) program=$arg; break ;;
+  esac
+done
+
+if [ -z "$program" ]; then
+  exec "$real_bin" "$@"
+fi
+
+key=$(printf '%s' "$program" | tr -c 'A-Za-z0-9._-' '_')
+case $key in
+  ''|.|..|*[!/]*/*) key="unknown" ;;
+esac
+case $key in
+  .*|'') key="_$key" ;;
+esac
+
+mkdir -p "$state_dir"
+chmod 700 "$state_dir" 2>/dev/null || :
+id_file="$state_dir/$key"
+
+prev_id=""
+if [ -f "$id_file" ]; then
+  IFS= read -r prev_id <"$id_file" || :
+fi
+case $prev_id in
+  ''|*[!0-9]*|0) prev_id="" ;;
+esac
+
+if [ -n "$prev_id" ]; then
+  new_id=$("$real_bin" -p --app-name omarchy-crash -r "$prev_id" "$@")
+else
+  new_id=$("$real_bin" -p --app-name omarchy-crash "$@")
+fi
+
+case $new_id in
+  ''|*[!0-9]*|0) ;;
+  *) printf '%s\n' "$new_id" >"$id_file" ;;
+esac

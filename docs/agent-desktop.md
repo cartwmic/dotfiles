@@ -39,7 +39,7 @@ A coordinate is a whole number; anything else exits 2. On Omarchy and Windows, c
 |---|---|---|---|
 | `windows` columns | class, title, at, size, workspace, xwayland | app, title, at, size, pid | app, title, at, size, focused, minimized |
 | `focus NAME` matches | the window class | the app name, which is the first column of `windows` | the app name (with or without `.exe`, any case), else the exact title, else a title that contains NAME. No match exits 1. If Windows refuses to bring the window forward after trying each way it has (share input with the window in front, hold Alt, the shell's switch call, minimise and restore), exit 1; the log line `worker focus detail` says what was in front and which way worked |
-| An unknown key or modifier name | exit 1 (`wtype` refuses it) | exit 2, before anything is sent | exit 2, before anything is sent |
+| An unknown key or modifier name | exit 2, before anything is sent (`super`/`logo`/`win`/`meta` are also refused: compositor shortcuts bypass binds and arrive as plain letters) | exit 2, before anything is sent | exit 2, before anything is sent |
 | `ui` with no arguments | not offered | passed to Vercel's program as is | exit 2 |
 | `agent-desktop save` and `agent-desktop restore` | Linux only (below) | not offered | not offered |
 | Coordinates | pixels | points | pixels |
@@ -66,6 +66,8 @@ Vercel's agent-desktop is the only third-party program. It is pinned at v1.3.1 a
 The Omarchy script is `dot_local/bin/executable_agent-desktop`. The eight actions are unchanged, and it has two more verbs, `save` and `restore` (below). Dotfiles installs it at `~/.local/bin/agent-desktop` byte for byte, on the personal profile only (the work profile has no Linux desktop). A check (`tests/agent-desktop/check_omarchy_unchanged.py SHA256`) renders it the way chezmoi would on personal Linux and compares its hash with the SHA256 you give it; it is not a comparison with the base script, which differs from this one by `save` and `restore`.
 
 It drives Hyprland 0.56.2, which uses a Lua config. The old `hyprctl dispatch movecursor 737 277` and `focuswindow class:X` fail with a Lua syntax error, so the script uses `hyprctl dispatch 'hl.dsp.cursor.move({x=737,y=277})'` and `hyprctl dispatch 'hl.dsp.focus({window="class:X"})'`. Hyprland has no click dispatcher, so a click is a move followed by `wlrctl pointer click left`. `wlrctl` is an AUR package (`yay -S --needed wlrctl`); a missing tool exits 69 and names its package.
+
+`focus CLASS` records the resulting active window per caller (`raised-window[.KEY]`, cleared by `restore`). `type` and `key` refuse (exit 1) unless the caller raised a window with `focus` and that window is still the active window, so an agent never types into another window. `key` validates the key name and modifiers (`ctrl`, `shift`, `alt`; `super`/`logo`/`win`/`meta` are refused with exit 2 because compositor shortcuts cannot be triggered from a window key event and arrive as plain letters) and dispatches `hl.dsp.send_key_state` (down, 50 ms pause, up) directly to the verified raised window address.
 
 What it cannot do: the bar on Omarchy is the eight actions plus screenshots the agent reads, which is about 9 of the 14 checks (J0 to J8). It cannot list buttons by name; N1 to N4 are recorded as not offered, because Omarchy's apps do not show their buttons by name, and there is no `ui` action. Reading labels there is out of scope.
 

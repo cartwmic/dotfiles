@@ -26,8 +26,8 @@ SESSION_LIB = REPO / "dot_local/share/agent-desktop/session.sh"
 ZSH = shutil.which("zsh")
 LINUX = Path("/proc").is_dir()   # session.sh decides liveness from /proc/<pid>
 TOOLS = ("hyprctl", "wlrctl", "wtype", "grim")
-# Real tools the script and the fakes run. python3 is needed by `windows`, `save` and `restore`; tr by the record name.
-REAL = ("cat", "date", "mkdir", "python3", "rm", "tr")
+# Real tools the script and the fakes run. python3 is needed by `windows`, `focus`, `type`, `key`, `save` and `restore`; tr by the record name; sleep by `key`.
+REAL = ("cat", "date", "mkdir", "python3", "rm", "sleep", "tr")
 
 FAKE = """#!/bin/sh
 name=${0##*/}
@@ -44,6 +44,7 @@ case $name in
       dispatch)
         if [ -n "${FAKE_DISPATCH_EXIT:-}" ]; then echo "error: lua syntax" >&2; exit "$FAKE_DISPATCH_EXIT"; fi
         case $2 in *hl.dsp.focus*) if [ -n "${FAKE_FOCUS_OUT:-}" ]; then printf '%s\\n' "$FAKE_FOCUS_OUT"; exit 0; fi ;; esac
+        case $2 in *send_key_state*up*) if [ -n "${FAKE_KEY_UP_OUT:-}" ]; then printf '%s\\n' "$FAKE_KEY_UP_OUT"; exit 0; fi ;; esac
         # Like Hyprland: a focus by address makes that window active; FAKE_MOVE_FOCUS is a window follow_mouse hands focus to
         case $2 in *hl.dsp.focus*address:*) a=${2#*address:}; a=${a%%\\"*}; printf '{"address": "%s", "class": "x"}' "$a" > "$FAKE_FIXTURES/activewindow.json" ;; esac
         case $2 in *hl.dsp.cursor.move*) if [ -n "${FAKE_MOVE_FOCUS:-}" ]; then printf '{"address": "%s", "class": "x"}' "$FAKE_MOVE_FOCUS" > "$FAKE_FIXTURES/activewindow.json"; fi ;; esac
@@ -206,7 +207,8 @@ class DesktopTest(unittest.TestCase):
         r = self.run_script("focus", "com.onepassword.OnePassword")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls(), [
-            'hyprctl [dispatch] [hl.dsp.focus({window="class:com.onepassword.OnePassword"})]'])
+            'hyprctl [dispatch] [hl.dsp.focus({window="class:com.onepassword.OnePassword"})]',
+            "hyprctl [activewindow] [-j]"])
 
     def test_focus_refuses_a_double_quote_or_backslash(self):
         for cls in ('a"b', "a\\b", ""):
@@ -274,43 +276,129 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("wlrctl pointer click left failed", r.stderr)
 
+    def raise_window(self, addr=WIN_CHROME, cls="chromium", **extra):
+        self.set_active(addr)
+        r = self.run_script("focus", cls, **extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.calls_file.unlink(missing_ok=True)
+
     # type and key
     @pruned
     def test_type_passes_the_text_as_one_argument_after_double_dash(self):
+        self.raise_window()
         r = self.run_script("type", "hello world")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.calls(), ["wtype [--] [hello world]"])
+        self.assertEqual(self.calls(), ["hyprctl [activewindow] [-j]", "wtype [--] [hello world]"])
 
     @pruned
     def test_type_text_that_starts_with_a_dash_is_still_text(self):
+        self.raise_window()
         r = self.run_script("type", "-n")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.calls(), ["wtype [--] [-n]"])
+        self.assertEqual(self.calls(), ["hyprctl [activewindow] [-j]", "wtype [--] [-n]"])
 
     @pruned
     def test_type_log_records_the_length_not_the_text(self):
+        self.raise_window()
         r = self.run_script("type", "typed phrase")
         self.assertEqual(r.returncode, 0, r.stderr)
         log = "\n".join(self.log_lines())
-        self.assertIn("type length=12", log)
+        self.assertIn(f"type length=12 window={WIN_CHROME}", log)
         self.assertNotIn("typed phrase", log)
 
+    def test_type_and_key_refuse_when_no_window_was_raised(self):
+        for args in (("type", "hello"), ("key", "Return"), ("key", "d", "ctrl")):
+            with self.subTest(args=args):
+                self.calls_file.unlink(missing_ok=True)
+                r = self.run_script(*args)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("no window raised by focus", r.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_type_and_key_refuse_when_raised_window_is_not_in_front(self):
+        self.raise_window(WIN_CHROME)
+        self.set_active(WIN_A)
+        for args in (("type", "hello"), ("key", "Return"), ("key", "d", "ctrl")):
+            with self.subTest(args=args):
+                self.calls_file.unlink(missing_ok=True)
+                r = self.run_script(*args)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("not in front", r.stderr)
+                self.assertEqual(self.calls(), ["hyprctl [activewindow] [-j]"])
+
+    def test_type_and_key_refuse_after_restore_clears_raised_window(self):
+        self.assertEqual(self.run_script("save").returncode, 0)
+        self.raise_window(WIN_CHROME)
+        self.assertEqual(self.run_script("restore").returncode, 0)
+        self.calls_file.unlink(missing_ok=True)
+        for args in (("type", "x"), ("key", "a", "ctrl")):
+            with self.subTest(args=args):
+                r = self.run_script(*args)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("no window raised by focus", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_two_callers_cannot_type_into_each_others_raised_window(self):
+        self.raise_window(WIN_CHROME, T3CODE_THREAD_ID="thread-one")
+        r = self.as_caller("thread-two", "type", "nope")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("no window raised by focus", r.stderr)
+        self.assertEqual(self.calls(), [])
+
     def test_key_with_one_modifier(self):
+        self.raise_window(WIN_CHROME)
         r = self.run_script("key", "comma", "ctrl")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.calls(), ["wtype [-M] [ctrl] [-k] [comma] [-m] [ctrl]"])
+        self.assertEqual(self.calls(), [
+            "hyprctl [activewindow] [-j]",
+            f'hyprctl [dispatch] [hl.dsp.send_key_state({{mods="CTRL",key="comma",state="down",window="address:{WIN_CHROME}"}})]',
+            f'hyprctl [dispatch] [hl.dsp.send_key_state({{mods="CTRL",key="comma",state="up",window="address:{WIN_CHROME}"}})]',
+        ])
 
     def test_key_with_two_modifiers_presses_then_releases_both(self):
+        self.raise_window(WIN_CHROME)
         r = self.run_script("key", "a", "ctrl", "shift")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls(), [
-            "wtype [-M] [ctrl] [-M] [shift] [-k] [a] [-m] [ctrl] [-m] [shift]"])
+            "hyprctl [activewindow] [-j]",
+            f'hyprctl [dispatch] [hl.dsp.send_key_state({{mods="CTRL SHIFT",key="a",state="down",window="address:{WIN_CHROME}"}})]',
+            f'hyprctl [dispatch] [hl.dsp.send_key_state({{mods="CTRL SHIFT",key="a",state="up",window="address:{WIN_CHROME}"}})]',
+        ])
 
     @pruned
     def test_key_without_modifiers(self):
+        self.raise_window(WIN_CHROME)
         r = self.run_script("key", "Return")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.calls(), ["wtype [-k] [Return]"])
+        self.assertEqual(self.calls(), [
+            "hyprctl [activewindow] [-j]",
+            f'hyprctl [dispatch] [hl.dsp.send_key_state({{mods="",key="Return",state="down",window="address:{WIN_CHROME}"}})]',
+            f'hyprctl [dispatch] [hl.dsp.send_key_state({{mods="",key="Return",state="up",window="address:{WIN_CHROME}"}})]',
+        ])
+
+    def test_key_refuses_compositor_and_unknown_modifiers(self):
+        self.raise_window(WIN_CHROME)
+        for args in (("B", "logo", "shift"), ("B", "super", "shift"), ("B", "SUPER", "SHIFT"), ("a", "win"), ("a", "meta"), ("a", "bogus")):
+            with self.subTest(args=args):
+                r = self.run_script("key", *args)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("key:", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_key_succeeds_and_clears_raised_window_when_key_closes_it(self):
+        self.raise_window(WIN_CHROME)
+        r = self.run_script("key", "d", "ctrl", FAKE_KEY_UP_OUT="warning: =[C]:-1: send_key_state: window not found")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r2 = self.run_script("type", "after-close")
+        self.assertEqual(r2.returncode, 1, r2.stderr)
+        self.assertIn("no window raised by focus", r2.stderr)
+
+    def test_key_refuses_unknown_key_name(self):
+        self.raise_window(WIN_CHROME)
+        r = self.run_script("key", "NotARealKeyName", "ctrl")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("unknown key", r.stderr)
+        self.assertEqual(self.calls(), [])
 
     def test_key_refuses_names_that_are_not_plain_words(self):
         for args in (("comma;rm",), ("a", "ctrl+shift"), ("",)):
@@ -342,11 +430,15 @@ class DesktopTest(unittest.TestCase):
             (["windows"], "hyprctl", "Arch package hyprland"),
             (["windows"], "python3", "Arch package python"),
             (["focus", "Steam"], "hyprctl", "Arch package hyprland"),
+            (["focus", "Steam"], "python3", "Arch package python"),
             (["move", "1", "2"], "hyprctl", "Arch package hyprland"),
             (["click", "1", "2"], "hyprctl", "Arch package hyprland"),
             (["click", "1", "2"], "wlrctl", "AUR: yay -S --needed wlrctl"),
+            (["type", "x"], "hyprctl", "Arch package hyprland"),
+            (["type", "x"], "python3", "Arch package python"),
             (["type", "x"], "wtype", "Arch package wtype"),
-            (["key", "a"], "wtype", "Arch package wtype"),
+            (["key", "a"], "hyprctl", "Arch package hyprland"),
+            (["key", "a"], "python3", "Arch package python"),
             (["cursor"], "hyprctl", "Arch package hyprland"),
             (["save"], "hyprctl", "Arch package hyprland"),
             (["save"], "python3", "Arch package python"),
@@ -842,7 +934,6 @@ class DesktopTest(unittest.TestCase):
                 r = self.run_script(*args)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertFalse(self.saved_file().exists())
-        self.assertNotIn("hyprctl [activewindow] [-j]", self.calls(), "focus asked for the active window with no record")
 
 
 @unittest.skipUnless(ZSH and LINUX, "needs zsh and /proc")
