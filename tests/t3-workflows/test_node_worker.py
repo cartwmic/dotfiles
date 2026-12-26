@@ -125,8 +125,9 @@ runScenario(async () => {
             self.assertEqual(node_worker.run_node("console.log('fine')", [], 30).stdout, "fine\n")
 
     def test_a_scenario_past_its_timeout_raises_and_the_worker_serves_the_next(self):
-        src = "globalThis.__scenarioDone = new Promise((resolve) => setTimeout(resolve, 20000));"
+        src = "globalThis.__scenarioDone = new Promise(() => {});"
         with mock.patch.dict(os.environ, {"T3_WF_NODE_ISOLATED": "0"}):
+            # real-clock: verify that a hung Node worker times out and the next request succeeds
             with self.assertRaises(subprocess.TimeoutExpired):
                 node_worker.run_node(src, [], 0.5)
             self.assertEqual(node_worker.run_node("console.log('again')", [], 30).stdout, "again\n")

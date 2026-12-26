@@ -111,6 +111,7 @@ def run_suite(tmp, script_text, helper_edit=None, limit=SUITE_LIMIT):
         try:
             proc.communicate(timeout=limit)
             return proc.returncode != 0
+        # real-clock: a nonterminating mutant must be killed at the real suite timeout
         except subprocess.TimeoutExpired:
             return True
         finally:

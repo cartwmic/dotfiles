@@ -45,9 +45,8 @@ export default function(pi) {
     const last=texts.at(-1)||'';
     log({type:'request',last,toolNames:p.tools?.map(t=>t.name),thinking:p.thinking});
     if(last.includes('SLOW-PROBE')) {
-      await new Promise((resolve,reject)=>{
-        const timer=setTimeout(resolve,60000);
-        const abort=()=>{clearTimeout(timer);reject(new DOMException('Aborted','AbortError'));};
+      await new Promise((_,reject)=>{
+        const abort=()=>reject(new DOMException('Aborted','AbortError'));
         if(init.signal?.aborted)abort();else init.signal?.addEventListener('abort',abort,{once:true});
       });
     }

@@ -503,14 +503,12 @@ class DotfilesUpdate(unittest.TestCase):
         (remote / "f").write_text("f\n")
         subprocess.run(["git", "-C", str(remote), "add", "-A"], check=True)
         subprocess.run(["git", "-C", str(remote), *GIT[1:], "commit", "-qm", "i"], check=True, capture_output=True)
-        self.write(".chezmoiexternal.toml", '[".ext"]\n  type = "git-repo"\n  url = "%s"\n  refreshPeriod = "1s"\n' % remote)
+        self.write(".chezmoiexternal.toml", '[".ext"]\n  type = "git-repo"\n  url = "%s"\n  refreshPeriod = "1ns"\n' % remote)
         self.commit("external")
         self.assertEqual(self.chezmoi("apply").returncode, 0)  # clones it
         (remote / "g").write_text("g\n")
         subprocess.run(["git", "-C", str(remote), "add", "-A"], check=True)
         subprocess.run(["git", "-C", str(remote), *GIT[1:], "commit", "-qm", "g"], check=True, capture_output=True)
-        import time
-        time.sleep(2)
         self.assertNotIn(".ext", self.chezmoi("status").stdout)  # the review's red: nothing pending as far as status knows
         r = self.update()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

@@ -16,6 +16,7 @@ import mutate
 HERE = Path(__file__).resolve().parent
 LOOPS_FOREVER = "while :; do :; done\n"
 # Starts a background copy of itself and answers nothing: the suite fails fast and the copy outlives it (30 s, then it ends alone).
+# real-clock: the background mutant must outlive its parent unless group cleanup works
 LEAVES_A_PROCESS = 'case $1 in --child) sleep 30 ;; *) sh "$0" --child </dev/null >/dev/null 2>&1 & ;; esac\n'
 
 
@@ -27,6 +28,7 @@ def leftovers(folder, wait=5):
         found = [line for line in out.splitlines() if str(folder) in line]
         if not found or time.monotonic() > deadline:
             return found
+        # real-clock: return the surviving processes for the caller to report after cleanup
         time.sleep(0.05)
 
 
@@ -66,8 +68,10 @@ class NothingLeftRunning(unittest.TestCase):
         child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(child.kill)
         deadline = time.monotonic() + 30
+        # safety-deadline: interrupt only after the mutant starts running
         while not leftovers(Path(self.tmp.name) / "bin" / "mutant", wait=0):    # the child's own command line names the folder too
-            self.assertLess(time.monotonic(), deadline, "the mutant never started")
+            if time.monotonic() >= deadline:
+                self.fail("the mutant never started")
             self.assertIsNone(child.poll(), "the child ended before the mutant started")
             time.sleep(0.05)
         child.send_signal(signal.SIGINT)

@@ -1,16 +1,15 @@
 """agent-download: the real script against a scratch download folder and a scratch HOME (its marks and log go under the scratch XDG_STATE_HOME).
-A background thread plays Chrome: it writes `.crdownload` files and renames them, the way a download lands."""
+The test changes the download while the script polls it."""
 import os
 import subprocess
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.append(str(_Path(__file__).resolve().parents[1] / "support"))
-from old_suite import pruned  # noqa: E402
+from fake_clock import FakeClock  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_agent-download"
@@ -24,8 +23,10 @@ class DownloadTest(unittest.TestCase):
         self.dl.mkdir()
         self.state = self.root / "state"
         self.env = {"PATH": os.environ["PATH"], "HOME": str(self.root), "XDG_STATE_HOME": str(self.state), "AGENT_DOWNLOAD_DIR": str(self.dl)}
+        self.clock = FakeClock(self.root, self.env, start=int(time.time()))
 
     def tearDown(self):
+        self.clock.close()
         self.tmp.cleanup()
 
     def run_cli(self, *args, timeout=30, env=None):
@@ -64,39 +65,55 @@ class DownloadTest(unittest.TestCase):
         r = self.run_cli("wait", "--mark", mark, "--timeout", "10")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, str(self.dl / "a.zip")), r.stderr)
 
+    def finish_during_wait(self, mark, path, changes):
+        self.clock.pause()
+        with subprocess.Popen(["sh", str(SCRIPT), "wait", "--mark", mark, "--timeout", "15"],
+                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                deadline = time.monotonic() + 30
+                while not self.clock.sleep_count():  # safety-deadline: the downloader must start polling
+                    self.assertIsNone(proc.poll(), "returned without checking the file")
+                    if time.monotonic() >= deadline:
+                        self.fail("no file check")
+                    time.sleep(0.005)
+                # Keep writes on their own schedule even when the downloader polls faster.
+                elapsed_ms = 0
+                while changes:
+                    delay_ms = round(float(self.clock.sleeps()[-1]) * 1000)
+                    self.assertGreater(delay_ms, 0)
+                    elapsed_ms += delay_ms
+                    while changes and changes[0][0] <= elapsed_ms:
+                        _, change = changes.pop(0)
+                        change()
+                    self.clock.step(done=lambda: proc.poll() is not None)
+                    if changes:
+                        self.assertIsNone(proc.poll(), "returned before the download settled")
+                self.clock.resume()
+                out, err = proc.communicate(timeout=30)
+                self.assertEqual((proc.returncode, out.strip()), (0, str(path)), err)
+            finally:
+                self.clock.resume()
+                if proc.poll() is None:
+                    proc.kill()
+
     def test_a_crdownload_is_not_returned_until_it_is_renamed(self):
         mark = self.mark()
-        (self.dl / "x.zip.crdownload").write_bytes(b"part")
-        (self.dl / "x.zip").write_bytes(b"half")   # Chrome has a sibling .crdownload while it still writes
-
-        def finish():
-            time.sleep(1.5)
-            (self.dl / "x.zip.crdownload").unlink()
-        threading.Thread(target=finish).start()
-        start = time.time()
-        r = self.run_cli("wait", "--mark", mark, "--timeout", "15")
-        self.assertEqual((r.returncode, r.stdout.strip()), (0, str(self.dl / "x.zip")), r.stderr)
-        self.assertGreaterEqual(time.time() - start, 1.4, "returned before the .crdownload was gone")
+        path = self.dl / "x.zip"
+        partial = self.dl / "x.zip.crdownload"
+        partial.write_bytes(b"part")
+        path.write_bytes(b"half")
+        self.finish_during_wait(mark, path, [(1500, partial.unlink)])
 
     def test_a_file_still_growing_is_not_returned_until_its_size_settles(self):
         mark = self.mark()
         path = self.dl / "big.zip"
         path.write_bytes(b"a")
-        grown = []
 
         def grow():
-            for _ in range(6):
-                time.sleep(0.3)
-                with open(path, "ab") as f:
-                    f.write(b"b")
-                grown.append(1)
-        t = threading.Thread(target=grow)
-        t.start()
-        r = self.run_cli("wait", "--mark", mark, "--timeout", "15")
-        done = len(grown)   # before join: how far the download had got when wait answered
-        t.join()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(done, 6, "returned while the file was still growing")
+            with path.open("ab") as file:
+                file.write(b"b")
+
+        self.finish_during_wait(mark, path, [(300 * i, grow) for i in range(1, 7)])
 
     def test_hidden_and_part_files_are_not_returned(self):
         mark = self.mark()
