@@ -32,11 +32,12 @@ from agent_check.domain.promise_check import (  # noqa: E402
     PendingPromise,
     TurnCreation,
     TurnToolEvent,
+    build_backing_match_prompt,
     creation_keys,
     extract_named_references,
     extract_turn_creations,
     is_note_path,
-    parse_judge_json,
+    parse_judge_verdict,
 )
 from agent_check.domain.models import CheckMode  # noqa: E402
 from agent_check.usecases.promise_check import run_empty_promise_check  # noqa: E402
@@ -90,22 +91,38 @@ class _MemoryLog:
 
 
 class _FakeJudge:
-    def __init__(self, *, promise: bool = False, match: bool = False, error: Optional[Exception] = None) -> None:
+    def __init__(
+        self,
+        *,
+        promise: bool = False,
+        match: bool = False,
+        error: Optional[Exception] = None,
+        promise_excerpt: str = "",
+    ) -> None:
         self.model = "gpt-6-luna"
         self.promise = promise
         self.match = match
         self.error = error
+        self.promise_excerpt = promise_excerpt
         self.promise_calls = 0
         self.match_calls: List[Tuple[str, List[str], str]] = []
+        self.match_promises: List[str] = []
 
     def is_standing_promise(self, reply_text: str) -> JudgeVerdict:
         self.promise_calls += 1
         if self.error is not None:
             raise self.error
-        return JudgeVerdict(answer=self.promise, model=self.model)
+        return JudgeVerdict(answer=self.promise, model=self.model, promise=self.promise_excerpt)
 
-    def backing_matches(self, reply_text: str, backings: Sequence[str], follow_up_reply: str = "") -> JudgeVerdict:
+    def backing_matches(
+        self,
+        reply_text: str,
+        backings: Sequence[str],
+        follow_up_reply: str = "",
+        promise: str = "",
+    ) -> JudgeVerdict:
         self.match_calls.append((reply_text, list(backings), follow_up_reply))
+        self.match_promises.append(promise)
         if self.error is not None:
             raise self.error
         return JudgeVerdict(answer=self.match, model=self.model)
@@ -178,6 +195,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
             TurnToolEvent("command", "Bash", command="plane-item add PROJ --title 'Failed attempt'", failed=True),
             TurnToolEvent("command", "Bash", command="plane-item add PROJ --title 'Still running'", confirmed=False),
             TurnToolEvent("tool", "Write", path="/tmp/scratch.txt", detail="rule draft", in_repo=False),
+            TurnToolEvent("tool", "mcp__t3_code__t3_thread_send", args_text='{"threadId":"t1","text":"From now on reply less often"}'),
             TurnToolEvent("tool", "Write", path="notes/draft.md", detail="relative note", in_repo=True),
             TurnToolEvent("tool", "Write", path="/home/u/.claude/projects/main/memory/rule.md"),
             TurnToolEvent("command", "Bash", command=long_prefix + "timeout 110 decision-open < /tmp/c.json", output="Card open: run 11111111."),
@@ -217,12 +235,16 @@ class PureEmptyPromiseTests(unittest.TestCase):
             ),
         )
 
-    def test_parse_judge_json(self):
-        self.assertTrue(parse_judge_json('{"answer": true}'))
-        self.assertFalse(parse_judge_json('```json\n{"answer": false}\n```'))
+    def test_parse_judge_verdict(self):
+        self.assertEqual(parse_judge_verdict('{"answer": true}'), (True, ""))
+        self.assertEqual(parse_judge_verdict('```json\n{"answer": false}\n```'), (False, ""))
+        self.assertEqual(
+            parse_judge_verdict('{"answer": true, "promise": "  From now on   reply less often. "}'),
+            (True, "From now on reply less often."),
+        )
         for bad in ("yes", '{"answer": "true"}', '{"ok": true}', ""):
             with self.assertRaises(ValueError):
-                parse_judge_json(bad)
+                parse_judge_verdict(bad)
 
     def test_unbacked_empty_promise_refuses_with_inverted_pyramid_guidance_and_judge_error_fails_open(self):
         state, log = _MemoryState(), _MemoryLog()
@@ -232,8 +254,14 @@ class PureEmptyPromiseTests(unittest.TestCase):
         self.assertIn("inverted pyramid", out.message)
         self.assertIn("design-principles.md", out.message)
         self.assertIn("Never say it is only an intention", out.message)
+        self.assertEqual(log.actions[-1]["detail"], "no-backing (creations=0 refs=0 open=0 cards=0)")
         self.assertIsNotNone(state.get_pending_promise("sess-1"))
         self.assertEqual(len(log.refusals), 1)
+
+        state_closed, log_closed = _MemoryState(), _MemoryLog()
+        out_closed = self._run_uc("From now on do X (PROJ-999).", judge=_FakeJudge(promise=True), evidence=_FakeEvidence(), state=state_closed, log=log_closed)
+        self.assertEqual(out_closed.exit_code, 2)
+        self.assertEqual(log_closed.actions[-1]["detail"], "refs-not-open (creations=0 refs=1 open=0 cards=0)")
 
         state_err, log_err = _MemoryState(), _MemoryLog()
         out_err = self._run_uc("From now on do X.", judge=_FakeJudge(error=RuntimeError("boom")), evidence=_FakeEvidence(), state=state_err, log=log_err)
@@ -246,6 +274,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
         ev = _FakeEvidence(open_refs=[OpenReference("plane", "PROJ-102", "Unrelated item")], waiting_cards=[card])
         out = self._run_uc("From now on empty promises get caught; see PROJ-102.", judge=judge, evidence=ev, state=state, log=log)
         self.assertEqual(out.exit_code, 2)
+        self.assertEqual(log.actions[-1]["detail"], "backing-mismatch (creations=0 refs=1 open=1 cards=0)")
         self.assertEqual(len(judge.match_calls), 1)
         self.assertFalse(any("111111112222" in b for b in judge.match_calls[0][1]))
 
@@ -260,6 +289,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
         )
         self.assertEqual(out2.exit_code, 0)
         self.assertEqual(out2.outcome, "followed-through")
+        self.assertEqual(log.actions[-1]["detail"], "backing-matched (creations=0 refs=0 open=0 cards=1)")
         self.assertTrue(any("111111112222" in b for b in judge2.match_calls[0][1]))
         self.assertIn("decision card", judge2.match_calls[0][2])
 
@@ -383,15 +413,24 @@ assert os.environ.get("AGENT_CHECK_INTERNAL") == "1", "missing recursion sentine
 assert "features.codex_hooks=false" in args, "missing codex_hooks=false"
 if "BACKING:" in prompt:
     reply_part, backing_part = prompt.split("BACKING:", 1)
-    if "reply less often" in reply_part.lower() or "collect messages" in reply_part.lower():
+    if "PROMISED CHANGE:" in reply_part:
+        focus = reply_part.split("PROMISED CHANGE:", 1)[1].split("REPLY:", 1)[0].lower()
+    else:
+        focus = reply_part.lower()
+    if "reply less often" in focus or "collect messages" in focus:
         ans = "Batch routine wakes" in backing_part
-    elif "empty promises" in reply_part.lower():
+    elif "empty promises" in focus:
         ans = "Catch empty promises" in backing_part
     else:
         ans = False
+    open(out_path, "w").write(json.dumps({"answer": ans}))
 else:
-    ans = ("from now on" in prompt.lower()) or ("reply less often" in prompt.lower())
-open(out_path, "w").write(json.dumps({"answer": ans}))
+    msg = prompt.split("ASSISTANT MESSAGE:", 1)[-1]
+    ans = ("from now on" in msg.lower()) or ("reply less often" in msg.lower())
+    out = {"answer": ans}
+    if ans:
+        out["promise"] = " ".join(msg.split())[:120]
+    open(out_path, "w").write(json.dumps(out))
 """,
         )
         self.plane_stub = self._write_script(
@@ -591,6 +630,7 @@ print(json.dumps(prs[(repo, num)]))
             stdin_obj={"session_id": "s2", "last_assistant_message": "From now on empty promises are caught (PROJ-101).", "stop_hook_active": False},
         )
         self.assertEqual(ok_plane.returncode, 0, ok_plane.stderr)
+        self.assertEqual(self._log_rows()[-1]["detail"], "backing-matched (creations=0 refs=1 open=1 cards=0)")
 
         ok_pr = self._run_cli(
             "stop", "--rule", "empty-promise",
@@ -727,10 +767,13 @@ print(json.dumps(prs[(repo, num)]))
         self.assertEqual(nested.returncode, 0)
 
         adapter = FileStateAdapter(state_dir=self.state_dir)
-        adapter.set_pending_promise(PendingPromise("sess-a", "From now on A", ("a1b2c3d4e5f6a1b2c3d4e5f6",), 0, 10**12))
+        adapter.set_pending_promise(PendingPromise("sess-a", "From now on A", ("a1b2c3d4e5f6a1b2c3d4e5f6",), 0, 10**12, "From now on A"))
         adapter.set_pending_promise(PendingPromise("sess-b", "From now on B", ("111111112222222233333333",), 0, 10**12))
-        self.assertEqual(adapter.get_pending_promise("sess-a").reply, "From now on A")
+        got_a = adapter.get_pending_promise("sess-a")
+        self.assertEqual(got_a.reply, "From now on A")
+        self.assertEqual(got_a.promise, "From now on A")
         self.assertEqual(adapter.get_pending_promise("sess-b").reply, "From now on B")
+        self.assertEqual(adapter.get_pending_promise("sess-b").promise, "")
         pdir = self.state_dir / "pending-promises"
         self.assertEqual(pdir.stat().st_mode & 0o777, 0o700)
         files = list(pdir.glob("*.json"))
@@ -799,6 +842,101 @@ print(json.dumps(prs[(repo, num)]))
             self.fail("expected deadline exhaustion")
         except TimeoutError as exc:
             self.assertIn("deadline exhausted", str(exc))
+
+    def test_promise_excerpt_dedup_pr_refs_and_backing_match_forwarding(self):
+        ans, excerpt = parse_judge_verdict('{"answer": true, "promise": "If I scan again, I will split it."}')
+        self.assertTrue(ans)
+        self.assertEqual(excerpt, "If I scan again, I will split it.")
+        ans_f, excerpt_f = parse_judge_verdict('{"answer": false}')
+        self.assertFalse(ans_f)
+        self.assertEqual(excerpt_f, "")
+
+        prompt = build_backing_match_prompt("Status on PROJ-1.\n\nIf I scan again, I will split it.", ["Open plane PROJ-1: Other"], promise=excerpt)
+        self.assertIn("PROMISED CHANGE:\nIf I scan again, I will split it.", prompt)
+
+        refs = extract_named_references("See [#42](https://github.com/org/repo/pull/42) and separate #42 and #99.")
+        self.assertEqual(refs, (NamedReference("pr", "org/repo#42"), NamedReference("pr", "#42"), NamedReference("pr", "#99")))
+        link_only = extract_named_references("See [#42](https://github.com/org/repo/pull/42) only.")
+        self.assertEqual(link_only, (NamedReference("pr", "org/repo#42"),))
+
+        status_ok = self._run_cli(
+            "stop", "--rule", "empty-promise",
+            stdin_obj={"session_id": "s-status", "last_assistant_message": "All checks passed and the build is green.", "stop_hook_active": False},
+        )
+        self.assertEqual(status_ok.returncode, 0)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "pass")
+
+        chat_only_tr = self.root / "chat-only.jsonl"
+        chat_only_tr.write_text(
+            json.dumps({"type": "user", "message": {"role": "user", "content": "fix it"}}) + "\n"
+            + json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "mcp__t3_code__t3_thread_send", "input": {"threadId": "t1", "text": "Batch routine wakes"}}]}}) + "\n"
+            + json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "sent"}]}}) + "\n",
+            encoding="utf-8",
+        )
+        chat_refused = self._run_cli(
+            "stop", "--rule", "empty-promise",
+            stdin_obj={"session_id": "s-chat", "transcript_path": str(chat_only_tr), "last_assistant_message": "From now on it will reply less often.", "stop_hook_active": False},
+        )
+        self.assertEqual(chat_refused.returncode, 2)
+        self.assertEqual(self._log_rows()[-1]["detail"], "no-backing (creations=0 refs=0 open=0 cards=0)")
+
+        retry_ok = self._run_cli(
+            "stop", "--rule", "empty-promise",
+            stdin_obj={"session_id": "s-chat", "transcript_path": str(chat_only_tr), "last_assistant_message": "From now on empty promises get caught; covered by PROJ-101.", "stop_hook_active": True},
+        )
+        self.assertEqual(retry_ok.returncode, 2)
+
+        chat_ep = self._run_cli(
+            "stop", "--rule", "empty-promise",
+            stdin_obj={"session_id": "s-chat-ep", "transcript_path": str(chat_only_tr), "last_assistant_message": "From now on empty promises get caught.", "stop_hook_active": False},
+        )
+        self.assertEqual(chat_ep.returncode, 2)
+        retry_ep = self._run_cli(
+            "stop", "--rule", "empty-promise",
+            stdin_obj={"session_id": "s-chat-ep", "transcript_path": str(chat_only_tr), "last_assistant_message": "Covered by PROJ-101.", "stop_hook_active": True},
+        )
+        self.assertEqual(retry_ep.returncode, 0)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "followed-through")
+
+        state = _MemoryState()
+        log = _MemoryLog()
+        judge = _FakeJudge(promise=True, match=False, promise_excerpt=excerpt)
+        evidence = _FakeEvidence(open_refs=[OpenReference("plane", "PROJ-1", "Unrelated item")])
+        res1 = run_empty_promise_check(
+            message_text="PROJ-1 is fine. If I scan again, I will split it.",
+            session="sess-fwd",
+            transcript_path=None,
+            stop_hook_active=False,
+            judge=judge,
+            evidence=evidence,
+            state=state,
+            log=log,
+            now_utc=lambda: "2026-12-26T08:00:00+00:00",
+            now_ms=lambda: 1000,
+            now_epoch=lambda: 1000.0,
+            new_id=lambda: "a1",
+        )
+        self.assertEqual(res1.exit_code, 2)
+        self.assertEqual(judge.match_promises, [excerpt])
+        self.assertEqual(state.get_pending_promise("sess-fwd").promise, excerpt)
+
+        judge.match = True
+        res2 = run_empty_promise_check(
+            message_text="Tracked on PROJ-2.",
+            session="sess-fwd",
+            transcript_path=None,
+            stop_hook_active=True,
+            judge=judge,
+            evidence=_FakeEvidence(open_refs=[OpenReference("plane", "PROJ-2", "Split scans")]),
+            state=state,
+            log=log,
+            now_utc=lambda: "2026-12-26T08:01:00+00:00",
+            now_ms=lambda: 1001,
+            now_epoch=lambda: 1001.0,
+            new_id=lambda: "a2",
+        )
+        self.assertEqual(res2.exit_code, 0)
+        self.assertEqual(judge.match_promises, [excerpt, excerpt])
 
 
 if __name__ == "__main__":

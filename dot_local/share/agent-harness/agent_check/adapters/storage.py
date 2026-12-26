@@ -240,12 +240,14 @@ class FileStateAdapter:
             return None
         raw_keys = raw.get("pre_refusal_keys")
         keys = tuple(str(k) for k in raw_keys if isinstance(k, str)) if isinstance(raw_keys, list) else ()
+        raw_promise = raw.get("promise")
         return PendingPromise(
             session=session,
             reply=raw["reply"],
             pre_refusal_keys=keys,
             retries=int(raw.get("retries") or 0),
             created_epoch=created,
+            promise=raw_promise if isinstance(raw_promise, str) else "",
         )
 
     def set_pending_promise(self, pending: PendingPromise) -> None:
@@ -263,6 +265,7 @@ class FileStateAdapter:
                 "pre_refusal_keys": list(pending.pre_refusal_keys),
                 "retries": pending.retries,
                 "created_epoch": pending.created_epoch or time.time(),
+                "promise": pending.promise,
             },
             mode=0o600,
         )
@@ -319,6 +322,7 @@ class JsonlLogAdapter:
         retries: Optional[int] = None,
         invocation_id: Optional[str] = None,
         attempts: Optional[int] = None,
+        detail: Optional[str] = None,
     ) -> None:
         row = {
             "action_id": action_id,
@@ -346,6 +350,7 @@ class JsonlLogAdapter:
             ("retries", retries),
             ("invocation_id", invocation_id),
             ("attempts", attempts),
+            ("detail", detail),
         ):
             if val is not None:
                 row[key] = val
