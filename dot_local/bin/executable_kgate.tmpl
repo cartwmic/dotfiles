@@ -1916,11 +1916,11 @@ def pod_main(jobfile):
 {{- if eq .profile "personal" }}
             if install_env is not env:
                 extra.pop("CARGO_HOME", None)
-                if env.get("CARGO_HOME"):
-                    bins = extra.get("PATH", env["PATH"]).split(os.pathsep)
-                    compiler = install_env["CARGO_HOME"] + "/bin"
-                    bins.insert(bins.index(compiler) + 1 if compiler in bins else len(bins), env["CARGO_HOME"] + "/bin")
-                    extra["PATH"] = os.pathsep.join(bins)
+                cargo_home = env.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
+                bins = extra.get("PATH", env["PATH"]).split(os.pathsep)
+                compiler = install_env["CARGO_HOME"] + "/bin"
+                bins.insert(bins.index(compiler) + 1 if compiler in bins else len(bins), cargo_home + "/bin")
+                extra["PATH"] = os.pathsep.join(bins)
             if space:
                 space.sample()
                 if space.full:

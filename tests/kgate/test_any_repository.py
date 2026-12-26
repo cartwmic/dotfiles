@@ -401,6 +401,9 @@ class Any(T.Black):
         check = 'test -f "$RUSTUP_HOME/fetched" && test "$CARGO_HOME/bin/installed-tool" = "$(command -v installed-tool)" && installed-tool'
         done, _ = self.run_job("--with", "rust", "--", "sh", "-ec", check, env={"CARGO_HOME": str(cargo)})
         self.assertEqual(done.returncode, 0, done.stdout)
+        cargo.rename(self.home / ".cargo")
+        done, _ = self.run_job("--with", "rust", "--", "installed-tool", env={"CARGO_HOME": ""})
+        self.assertEqual(done.returncode, 0, done.stdout)
         outside = self.tmp / "outside.toml"
         outside.write_text('files_on_disk = "large build"\n')
         self.with_mise('echo "{}"', install='test "$MISE_DATA_DIR" = /original || exit 1')
