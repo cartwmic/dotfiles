@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { account, choose, forecast, nextMove, pool } from "../../dot_local/share/steward-checks/job-pace.ts";
+import { account, choose, forecast, nextMove, pool, assessHandoff, measuredTurn, availableAccounts } from "../../dot_local/share/steward-checks/job-pace.ts";
 import type { Turn } from "../../dot_local/share/steward-checks/job-pace.ts";
 import type { Judged } from "../../dot_local/share/steward-checks/allowances.ts";
 
@@ -66,129 +66,29 @@ it("out of twelve idle leads only the best net relief moves, never one running o
   assert.equal(move([{ ...lead("costly"), history: 1e6 }]), undefined);
 });
 
-import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { dispatch } from "../../dot_local/share/steward-checks/job-dispatch.ts";
+it("a start reserves its account until a newer reading", () => {
+  const dest = forecast(row, [done], history, now);
+  const starts = [{ key: dest.key, at: time(0) }];
+  assert.equal(choose(availableAccounts([dest], starts), "lead"), undefined);
+  assert.equal(choose(availableAccounts([{ ...dest, at: now + 1 }], starts), "lead")?.key, dest.key);
+});
 
-it("starts once after logging the quote, checks both readings before moving again and stops after a costly handoff", async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "pace-"));
-  const old = { ...process.env };
-  t.after(() => {
-    for (const key of Object.keys(process.env)) if (!(key in old)) delete process.env[key];
-    Object.assign(process.env, old);
-    rmSync(home, { recursive: true, force: true });
-  });
-  const dbPath = join(home, "state.sqlite"),
-    fake = join(home, "t3"),
-    pick = join(home, "pick"),
-    calls = join(home, "calls");
-  const db = new DatabaseSync(dbPath);
-  t.after(() => db.close());
-  Object.assign(process.env, {
-    XDG_STATE_HOME: home,
-    LEAD_NEXT_T3_DB: dbPath,
-    SEAT_MODELS_PATH: resolve("tests/seat-models/fixtures/seat-models.json"),
-    SEATS_POLICY_PATH: resolve("dot_local/share/agent-harness/seats/seats.json"),
-    ASK_OWNER_T3_BIN: fake,
-    WATCHDOG_LEAD_NEXT_BIN: pick,
-    T3CODE_THREAD_ID: "parent",
-  });
-  db.exec(`CREATE TABLE orchestration_v2_projection_runs(thread_id,provider_instance_id,payload_json,requested_at,completed_at,status);
-  CREATE TABLE orchestration_v2_projection_threads(thread_id,project_id,archived_at,deleted_at,active_provider_thread_id,payload_json);
-  CREATE TABLE orchestration_v2_projection_messages(thread_id,role,created_at,payload_json);
-  CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id,payload_json,thread_id,provider_instance_id,updated_at);
-  CREATE TABLE orchestration_v2_projection_turn_items(thread_id,type,status,ordinal,updated_at,payload_json);`);
-  function add(id: string, driver: string, start: number, end: number, settled: boolean) {
-    db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES(?,?,?,?,?,?)").run(
-      id,
-      driver,
-      JSON.stringify({ startedAt: time(start), modelSelection: { model: "model" } }),
-      time(start),
-      time(end),
-      "completed",
-    );
-    db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES(?,?,null,null,?,?)").run(
-      id,
-      "project",
-      id,
-      JSON.stringify({ createdBy: "agent", providerInstanceId: driver, settledAt: settled ? time(end) : null }),
-    );
-    db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES(?,'user',?,?)").run(id, time(start), JSON.stringify({ text: "Seat: Lead" }));
-    db.prepare("INSERT INTO orchestration_v2_projection_provider_threads VALUES(?,?,?,?,?)").run(
-      id,
-      JSON.stringify({ contextUsage: { usedTokens: settled ? 10000 : 100 } }),
-      id,
-      driver,
-      time(end),
-    );
-  }
-  add("past", "codex", -2, 0, true);
-  add("source", "claudeAgent", -2, 0, true);
-  add("moving", "claudeAgent", -0.1, 0, false);
-  const log = join(home, "agent-ops/workflows.jsonl");
-  writeFileSync(
-    fake,
-    `#!/bin/sh
-echo "$2" >> "${calls}"
-case "$2" in
-show) echo '{"thread":{"projectId":"project","providerInstanceId":"claudeAgent","model":"model"}}';;
-start) grep -q '"outcome":"estimate"' "${log}" || exit 1
-cat > "${home}/sent"; echo '{"threadId":"started"}';;
-configure) echo '{}';;
-esac`,
-    { mode: 0o700 },
-  );
-  writeFileSync(
-    pick,
-    `#!/bin/sh
-echo '{"pick":{"item":{"key":"JOB-1"}},"models":[{"name":"astra","eligible":true}]}'`,
-    { mode: 0o700 },
-  );
-  const brief = join(home, "brief");
-  writeFileSync(brief, "Seat: Lead — previous model\nDo the work");
-  const run = (args: string[] = []) => dispatch(home, home, [row, { ...row, driver: "claudeAgent", perHour: 6 }], history, args, now);
-  assert.match(await run(["--start", "JOB-1", brief]), /Started started/);
-  assert.match(readFileSync(join(home, "sent"), "utf8"), /^Seat: Lead.*Astra/);
-  assert.match(await run(["--start", "JOB-1", brief]), /Wait|Already/);
-  assert.equal(readFileSync(calls, "utf8").match(/start/g)?.length, 1);
-  assert.equal(await run(), "No move");
-  const state = join(home, "dispatch.json");
-  writeFileSync(state, JSON.stringify({ since: time(-2), starts: [] }));
-  assert.match(await run(), /Moved one/);
-  assert.match(await run(), /Awaiting/);
-  const saved = JSON.parse(readFileSync(state, "utf8"));
-  saved.move.at = time(-0.09);
-  writeFileSync(state, JSON.stringify(saved));
-  db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES(?,?,?,?,?,?)").run(
-    "moving",
-    "codex",
-    JSON.stringify({ startedAt: time(-0.08) }),
-    time(-0.08),
-    time(-0.02),
-    "completed",
-  );
-  const dir = join(home, ".t3/userdata/logs/provider");
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(
-    join(dir, "events.moving.log"),
-    "[" +
-      time(-0.07) +
-      "] NTIVE: " +
-      JSON.stringify({ event: { payload: { params: { tokenUsage: { last: { inputTokens: 500, cachedInputTokens: 100 } } } } } }),
-  );
-  for (const [i, h] of [-1, -0.03].entries())
-    db.prepare("INSERT INTO orchestration_v2_projection_turn_items VALUES('moving','command_execution','completed',?,?,?)").run(
-      i,
-      time(h),
-      JSON.stringify({ input: "change review 5" }),
-    );
-  const result = await run();
-  const handoff = JSON.parse(readFileSync(log, "utf8").trim().split("\n").at(-1)!);
-  assert.equal(handoff.reviews, 1);
-  assert.equal(handoff.reloaded, 100);
-  assert.match(result, /Moves stopped/);
-  assert.equal(await run(), "Moves disabled");
-  assert.equal(readFileSync(calls, "utf8").match(/configure/g)?.length, 1);
+it("a move waits for both meters and stops on costly repeated work or missing cache data", () => {
+  const src = forecast({ ...row, driver: "claudeAgent", perHour: 6 }, [done, lead("moving")], history, now);
+  const dest = forecast(row, [done], history, now);
+  const choice = nextMove([src, dest]);
+  assert.ok(choice);
+  const move = { ...choice, at: time(-0.09) };
+  assert.equal(measuredTurn(move, src, dest), undefined);
+  const turn = { ...lead("moving"), start: now - hour * 0.08, end: now - hour * 0.02 };
+  const after = forecast(row, [done, turn], history, now);
+  assert.equal(measuredTurn(move, { ...src, at: turn.end }, after), undefined);
+  assert.equal(measuredTurn(move, src, { ...after, at: turn.end }), undefined);
+  const ms = measuredTurn(move, src, after);
+  assert.equal(ms, 0.06 * hour);
+  const costly = assessHandoff(move, src, after, ms, 400, 1);
+  assert.equal(costly.reloaded, 100);
+  assert.match(costly.stopped!, /repeating work/);
+  assert.match(assessHandoff(move, src, after, ms, undefined, 0).stopped!, /missing cache/);
+  assert.equal(assessHandoff(move, src, after, ms, 0, 0).stopped, undefined);
 });

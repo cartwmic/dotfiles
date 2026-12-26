@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { loadSeatModels } from "../agent-harness/seats/load-seat-models.ts";
 import { appendWorkflowRow, setThreadModel, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
 import { runCommandResult } from "../agent-harness/workflow_clients/scheduled-runtime.ts";
-import { account, choose, forecast, nextMove, pool } from "./job-pace.ts";
+import { account, choose, forecast, nextMove, pool, assessHandoff, measuredTurn, availableAccounts } from "./job-pace.ts";
 import { firstInput, recentTurns, repeats } from "./job-records.ts";
 import type { Judged } from "./allowances.ts";
 import type { HistoryLine } from "./burn-rate.ts";
@@ -22,7 +22,7 @@ interface State {
 export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number) {
   const roster = loadSeatModels().lead_rotation;
   if (!roster) throw Error("Set lead_rotation in seat-models.json before dispatch");
-  const dbFile = process.env.LEAD_NEXT_T3_DB || join(home, ".t3/userdata/statev2.sqlite");
+  const dbFile = join(home, ".t3/userdata/statev2.sqlite");
   const lock = join(dir, "dispatch.lock");
   const file = join(dir, "dispatch.json");
   const utc = new Date(now).toISOString();
@@ -66,9 +66,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         };
       });
       log("measured", { accounts: summary });
-      const available = accounts.filter(
-        (a) => !state.starts.some((s) => s.key === a.key && Date.parse(s.at) >= a.at) && !(state.move?.to === a.key && Date.parse(state.move.at) >= a.at),
-      );
+      const available = availableAccounts(accounts, state.starts, state.move);
       const t3 = async (argv: string[], input?: string) => {
         const res = await runCommandResult(t3Bin(), ["thread", ...argv, "--json"], { timeout: 30000, input });
         if (res.code) throw Error("T3 thread " + argv[0] + " failed, check the thread before retrying");
@@ -149,18 +147,13 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           log("unused-move", { from: move.from, to: move.to });
           return "Lead finished without another turn";
         }
-        if (!src || !dest || !turn?.end || turn.start < Date.parse(move.at) || Math.min(src.at, dest.at) <= turn.end)
-          return "Awaiting a completed turn and new readings on both accounts";
+        const ms = src && dest && measuredTurn(move, src, dest);
+        if (!src || !dest || !ms) return "Awaiting a completed turn and new readings on both accounts";
         const input = await firstInput(home, db, move.id, Date.parse(move.at));
         const repeated = repeats(db, move.id, move.at);
-        const ms = turn.end - turn.start;
-        const saved = Math.min(move.saved, ms * src.price);
-        const spent = ms * dest.price;
-        const reloaded = input ? Math.min(input.uncached, move.history) : null;
-        const loss = reloaded === null ? null : Math.min(spent, (move.reload * reloaded) / move.history + repeated.fraction * spent);
-        log("handoff", { from: move.from, to: move.to, history: move.history, reloaded, ...input, ...repeated, saved, spent, loss });
-        if (loss === null || !Number.isFinite(loss) || !spent || !saved) state.stopped = "Moves stopped: no cache reading for the last handoff";
-        else if (loss * src.rate >= saved * dest.rate) state.stopped = "Moves stopped: reloading history and repeating work cost at least the estimated relief";
+        const result = assessHandoff(move, src, dest, ms, input?.uncached, repeated.fraction);
+        log("handoff", { from: move.from, to: move.to, history: move.history, ...input, ...repeated, ...result });
+        if (result.stopped) state.stopped = result.stopped;
         delete state.move;
         save();
         return state.stopped ?? "Move measured";

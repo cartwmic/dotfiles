@@ -163,3 +163,26 @@ export function nextMove(accounts: Forecast[]) {
     })
     .sort((a, b) => b.gain - a.gain)[0];
 }
+
+type Move = NonNullable<ReturnType<typeof nextMove>> & { at: string };
+
+export function availableAccounts(accounts: Forecast[], starts: { key: string; at: string }[], move?: Move) {
+  return accounts.filter((a) => !starts.some((s) => s.key === a.key && Date.parse(s.at) >= a.at) && !(move?.to === a.key && Date.parse(move.at) >= a.at));
+}
+
+export function measuredTurn(move: Move, src: Forecast, dest: Forecast) {
+  const turn = dest.jobs.get(move.id)?.turn;
+  if (!turn?.end || turn.start < Date.parse(move.at) || Math.min(src.at, dest.at) <= turn.end) return;
+  return turn.end - turn.start;
+}
+
+export function assessHandoff(move: Move, src: Forecast, dest: Forecast, ms: number, uncached: number | undefined, repeated: number) {
+  const saved = Math.min(move.saved, ms * src.price);
+  const spent = ms * dest.price;
+  const reloaded = uncached == null ? null : Math.min(uncached, move.history);
+  const loss = reloaded === null ? null : Math.min(spent, (move.reload * reloaded) / move.history + repeated * spent);
+  let stopped: string | undefined;
+  if (loss === null || !Number.isFinite(loss) || !spent || !saved) stopped = "Moves stopped: missing cache or usage reading for the last handoff";
+  else if (loss * src.rate >= saved * dest.rate) stopped = "Moves stopped: reloading history and repeating work cost at least the estimated relief";
+  return { saved, spent, reloaded, loss, stopped };
+}
