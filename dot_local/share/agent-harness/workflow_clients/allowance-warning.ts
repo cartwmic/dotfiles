@@ -1,5 +1,5 @@
-// The watchdog's warning before an allowance runs out (docs/allowance-warning.md) and its ten-minute slot-open wake.
-// Once an hour, on the owner's computer only, warnAllowances runs steward-checks/allowance-check.ts, sends warnings to Main and the Coordinator, and logs one row with every reading.
+// The watchdog's warning when an allowance is used too fast or too slowly, or runs out (docs/allowance-warning.md) and its ten-minute slot-open wake.
+// On every ten-minute scan, on the owner's computer only, warnAllowances runs steward-checks/allowance-check.ts, sends its messages to the threads they name (Main and the Coordinator when they name none), and logs one row with every reading.
 // On every ten-minute scan, wakeOnSlotOpen checks whether a lead thread (`Seat: Lead%`) just settled or a model's weekly headroom flipped from non-positive to positive; if so, and `lead-next` is installed, it sends one deduplicated Coordinator wake.
 // Off switches: STEWARD_WATCHDOG_ALLOWANCES=0 and STEWARD_WATCHDOG_SLOT_WAKE=0 in watchdog.env, read at every scan.
 import * as crypto from "node:crypto";
@@ -15,7 +15,7 @@ const HOUR_MS = 3_600_000;
 const CHECK_TIMEOUT_MS = 120_000;
 const SLOT_WAKE_LOOKBACK_MS = 12 * 60_000;
 
-// `test` sends one message marked as a test, whatever the hour and the numbers. It remembers nothing, so it hides no real warning.
+// `test` sends one message marked as a test, whatever the numbers. It remembers nothing, so it hides no real warning.
 async function warnAllowances(now: number, test = false): Promise<string> {
   const script = stewardCheckPath("allowance-check.ts");
   if (stewardHostname() !== "omarchy" || !fs.existsSync(script)) return "not here";
@@ -25,7 +25,6 @@ async function warnAllowances(now: number, test = false): Promise<string> {
   };
   try {
     const state = readAllowanceState();
-    if (!test && now - state.checkedAt < HOUR_MS) return "not due";
     if (!test) saveAllowanceState({ ...state, checkedAt: now });
     if (isEnvSwitchOff("STEWARD_WATCHDOG_ALLOWANCES")) return row("off", "STEWARD_WATCHDOG_ALLOWANCES=0");
     const run = await runStewardCheck(script, ["--t3", watchdogPaths("").t3Bin], { timeout: CHECK_TIMEOUT_MS, input: JSON.stringify({ now, marks: state.marks, test }) });
@@ -44,7 +43,7 @@ async function warnAllowances(now: number, test = false): Promise<string> {
         const dest = resolveRole(role);
         const sent = await deliverNotice("allowance", dest, notice.text, {
           items: [notice.name],
-          // Save progress as each role receives the notice; any missed role stays in `mark.pending` for the next hour.
+          // Save progress as each role receives the notice; any missed role stays in `mark.pending` for the next scan.
           told: (saved) => {
             if (test || !saved.allowances) return;
             remaining.delete(role);
@@ -74,7 +73,7 @@ WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_js
   AND (SELECT json_extract(m.payload_json, '$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%'
 ORDER BY julianday(json_extract(t.payload_json, '$.settledAt')) DESC LIMIT 1;`;
 
-// Ten-minute slot-open wake (AGENT-647): detects a settled lead thread (`Seat: Lead%`) or a model's weekly headroom flipping non-positive -> positive on a fresh hourly scan (using `lead-next --json`'s own `models` list; zero room math here).
+// Ten-minute slot-open wake (AGENT-647): detects a settled lead thread (`Seat: Lead%`) or a model's weekly headroom flipping non-positive -> positive on an hourly look (using `lead-next --json`'s own `models` list; zero room math here).
 async function wakeOnSlotOpen(now: number): Promise<string> {
   const bin = process.env.WATCHDOG_LEAD_NEXT_BIN || path.join(os.homedir(), ".local/share/blood/bin/lead-next");
   if (stewardHostname() !== "omarchy" || !fs.existsSync(bin)) return "not here";
@@ -98,9 +97,10 @@ async function wakeOnSlotOpen(now: number): Promise<string> {
     }
     const settledTrigger = newestSettled !== "" && Date.parse(newestSettled) > Date.parse(state.lastSettledAt || new Date(now - SLOT_WAKE_LOOKBACK_MS).toISOString());
     const allowanceAt = readAllowanceState().checkedAt;
-    const scanTrigger = allowanceAt > (state.lastAllowanceAt || now - SLOT_WAKE_LOOKBACK_MS);
+    // The headroom is looked at once an hour, though it is read every ten minutes: near zero it can change sign with every reading.
+    const scanTrigger = state.lastAllowanceAt ? allowanceAt - state.lastAllowanceAt >= HOUR_MS : allowanceAt > now - SLOT_WAKE_LOOKBACK_MS;
     const nextSettled = newestSettled || state.lastSettledAt;
-    const nextAllowanceAt = Math.max(allowanceAt, state.lastAllowanceAt);
+    const nextAllowanceAt = scanTrigger ? allowanceAt : state.lastAllowanceAt;
     if (!settledTrigger && !scanTrigger && !state.pendingTrigger) {
       if (nextSettled !== state.lastSettledAt || nextAllowanceAt !== state.lastAllowanceAt) saveSlotWakeState({ ...state, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt });
       return settleQueryErr ? row("unavailable", `settled-lead query failed: ${settleQueryErr}`) : "quiet";
