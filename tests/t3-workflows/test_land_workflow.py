@@ -505,7 +505,10 @@ fs.writeFileSync(path.join(ops,'notice-minutes'),'catch-up');
 event('review',{id:'review-run',request:{notifyThreadId:'my-lead'}});
 const savedNews=()=>JSON.parse(fs.readFileSync(path.join(ops,'waiting-main.json')));
 const routine=await land('',[7],'',{change:marked('declined',{},{serious:true})});
-same(routine.sends.map(s=>s.thread),['my-lead']);
+assert.match(savedNews()[0].text,/It loses a space\. \(It is meant to\.\)/);
+same(routine.sends,[]);
+const coordNews=()=>JSON.parse(fs.readFileSync(path.join(ops,'waiting-coordinator.json')));
+assert.match(coordNews()[0].text,/It loses a space/);
 assert.match(savedNews()[0].text,/Merged Price .*pull\/7/);
 const warning=await land('',[7],'',{notifyThreadId:'lead-thread',change:withFinding({serious:true,already:true})});
 same(warning.sends.map(s=>s.thread).sort(),['coord-thread','lead-thread']);
@@ -518,6 +521,9 @@ const earlier=r=>{
 const stale=await land('',[7],'',{change:earlier});
 same(stale.sends.map(s=>s.thread),['my-lead']);
 assert(!stale.sends[0].body.includes('It loses a space'));
+const later=await land('',[7],'',{change:marked('follow-up')});
+same(later.sends,[]);
+assert.match(coordNews().at(-1).text,/Findings for a follow-up:[^]*It loses a space/);
 """)
 
     def test_unprotected_personal(self):

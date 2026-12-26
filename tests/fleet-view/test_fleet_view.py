@@ -497,6 +497,8 @@ class CatchUp(FleetCase):
         queue = self.state / "waiting-main.json"
         queue.write_text(json.dumps([dict(id="a", at=1, sender="lead", text="Saved result", routine=True)]))
         self.assertNotIn("Saved result", self.view(HOME=self.home(), T3CODE_THREAD_ID="other"))
+        self.assertIn("Saved result", self.view(HOME=self.home()))
+        self.assertEqual(self.rows()[-1]["notice_ids"], ["a"])
         for _ in range(2):
             self.assertIn("Saved result", self.view("--since", hours_ago(1), HOME=self.home()))
         self.assertNotIn("Saved result", self.view("--since", NOW, HOME=self.home()))

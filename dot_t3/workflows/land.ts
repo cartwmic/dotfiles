@@ -437,7 +437,7 @@ workflow("land", {
       const records = pins.flatMap(item => readRecord(p.repo, item.pr, run.id) ?? []);
       const catchUp = noticeSetting() === "catch-up";
       if (toOwner && !catchUp && !leftOpen(records, true).length) return;
-      const usual = await thread();
+      const usual = catchUp && toOwner ? "main" : await thread();
       const main = catchUp && !toOwner ? await io.evidence("main") : "";
       const warningLeads = new Set<string>();
       const groups = new Map<string, ReturnType<typeof noteOf>[]>();
@@ -445,17 +445,17 @@ workflow("land", {
         if (!groups.has(target)) groups.set(target, []);
         groups.get(target)!.push(item);
       };
-      const current = records.map(record => {
+      const current = !catchUp ? records : records.map(record => {
         const round = record.rounds.at(-1);
         const head = pins.find(item => item.pr === record.pr)?.head;
         return { ...record, findings: record.findings.filter(f =>
-          round?.head === head && f.round === record.rounds.length && f.serious && !record.marks[f.id]) };
+          record.marks[f.id] || (round?.head === head && f.round === record.rounds.length && f.serious)) };
       });
       const routeReceipts = !toOwner && !override && !left.length && collectNotices();
       for (const item of pins) {
-        const record = records.find(r => r.pr === item.pr);
+        const record = current.find(r => r.pr === item.pr);
         const review = record?.rounds.at(-1)?.run;
-        if (catchUp && !toOwner && current.some(r => r.pr === item.pr && r.findings.length)) {
+        if (catchUp && !toOwner && record && withMark(record).length) {
           add(usual, item);
           const starter = readThreadId(p.notifyThreadId);
           const lead = starter.source === "payload" && starter.threadId !== usual && starter.threadId !== main ? starter.threadId :
@@ -466,25 +466,28 @@ workflow("land", {
           }
           continue;
         }
-        const routine = routeReceipts && record && review && (catchUp || (!withMark(record).length &&
-          !withMark(record, "follow-up").length && !withMark(record, "declined").some(f => f.serious)));
+        const routine = routeReceipts && record && review && !withMark(record).length &&
+          !withMark(record, "follow-up").length && !withMark(record, "declined").some(f => f.serious);
         const lead = routine ? await io.evidence("review-lead", review).catch(() => "") : "";
         add(lead && lead !== main ? lead : usual, item);
       }
       const failures: string[] = [];
       for (const [target, items] of groups) {
+        const included = current.filter(r => items.some(item => item.pr === r.pr));
         const message = [
           "Merged " + items.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
           ...(left.length && !toOwner ? [said(left)] : []),
-          ...leftOpen((catchUp ? current : records).filter(r => items.some(item => item.pr === r.pr)), toOwner),
+          ...leftOpen(included, toOwner),
         ].join("\n");
-        if (catchUp && toOwner) {
-          if (!await collectUpdate(ownerRun, "main", message)) failures.push("Could not save the merge for catch-up");
+        const routineCoordinator = target === usual && !override && !left.length && !included.some(r => withMark(r).length);
+        if (catchUp && (toOwner || routineCoordinator)) {
+          const chat = toOwner ? "main" : "coordinator";
+          if (!await collectUpdate(ownerRun, chat, message)) failures.push("Could not save the merge for " + chat);
           continue;
         }
         let sent = await sendToThread(ownerRun, target, message);
         if (target !== usual) {
-          safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : "fallback", thread_id: target, prs: items.map(item => item.pr) });
+          safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : warningLeads.has(target) ? "failed" : "fallback", thread_id: target, prs: items.map(item => item.pr) });
           if (!sent.ok && !warningLeads.has(target)) sent = await sendToThread(ownerRun, usual, message);
         }
         if (!sent.ok) failures.push(sent.detail);

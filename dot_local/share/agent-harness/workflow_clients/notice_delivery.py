@@ -135,7 +135,9 @@ def deliver(args):
             text = revised.rstrip() + '\n' + quote
         entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text, sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent')
         if purpose != 'routine':
-            return send(command, purpose, [entry])
+            sent = send(command, purpose, [entry])
+            if not sent or command != 'main' or purpose != 'correction' or setting() != 'catch-up':
+                return sent
     elif args not in (['10'], ['20'], ['catch-up'], ['direct'], ['flush'], ['tick']):
         raise ValueError('Use main|coordinator routine|correction|now with text on stdin, or catch-up|20|10|direct|flush|tick')
     with (STATE/'notice.lock').open('a') as lock:
@@ -145,6 +147,8 @@ def deliver(args):
             log('notice-setting', command)
             return True
         minutes = interval()
+        if command in CHATS and purpose == 'correction' and setting() != 'catch-up':
+            return True
         if command in CHATS and not minutes:
             return send(command, purpose, [entry])
         if command == 'tick' and minutes:
@@ -161,6 +165,8 @@ def deliver(args):
             queue = STATE/('waiting-'+chat+'.json')
             pending = json.loads(queue.read_text()) if queue.exists() else []
             if command in CHATS:
+                if purpose == 'correction' and not pending:
+                    return True
                 entry['routine'] = True
                 pending.append(entry)
                 save(queue, json.dumps(pending))

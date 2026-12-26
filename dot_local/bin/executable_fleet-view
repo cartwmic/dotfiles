@@ -895,9 +895,11 @@ def print_check_in(lines, row, now, since):
             lines[-2:-2] = ["", "# Saved news for catch-up", *notices.body(news).splitlines()]
         print_lines(lines)
         row["notices"] = len(news)
+        row["notice_ids"] = [entry["id"] for entry in news]
+        row["notice_oldest_seconds"] = round(now.timestamp() - min(entry["at"] for entry in news), 3) if news else None
         if row["outcome"] != "ok":
             return
-        shown = {entry["id"] for entry in news}
+        shown = set(row["notice_ids"])
         with (state / "notice.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not queue.exists() or notices.setting(state / "notice-minutes") != "catch-up":
@@ -910,6 +912,7 @@ def print_check_in(lines, row, now, since):
                 notices.save(queue, json.dumps(remaining))
             else:
                 queue.unlink()
+            row["retired_notice_ids"] = sorted(covered)
     except (OSError, ValueError, KeyError) as error:
         raise Failure("could not hand over saved news: %s" % error) from error
 
