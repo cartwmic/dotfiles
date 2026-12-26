@@ -1,10 +1,8 @@
-"""Personal launcher adapter. Share archive handling with Blood without changing the work script."""
+"""Extract the selected revision for either repository report."""
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tarfile
-import tempfile
 
 
 def unpack(archive, tree):
@@ -40,49 +38,8 @@ def unpack(archive, tree):
             os.link(target, alias)
 
 
-def fallback():
-    sys.path.insert(0, str(Path(__file__).parent))
-    import repo_facts as report
-
-    def extract(repo, sha, tmp):
-        archive = Path(tmp) / "archive.tar"
-        tree = Path(tmp) / "tree"
-        try:
-            subprocess.run(["git", "-C", repo, "archive", "--format=tar", "--output=" + str(archive), sha],
-                           check=True)
-            unpack(archive, tree)
-        except (ValueError, OSError, tarfile.TarError, subprocess.CalledProcessError) as error:
-            raise RuntimeError(str(error)) from error
-        return str(tree)
-
-    write = report.publish
-
-    def publish(out, text, force):
-        if force:
-            return write(out, text, True)
-        try:
-            with tempfile.TemporaryDirectory(dir=Path(out).absolute().parent) as directory:
-                saved = Path(directory) / "facts"
-                result = write(saved, text, False)
-                if isinstance(result, report.Written):
-                    os.link(saved, out)
-                return result
-        except FileExistsError:
-            return report.Refused(report.already_exists(out))
-        except OSError as exc:
-            return report.Failed(f"cannot write --out: {exc.strerror or exc}")
-
-    report.extract = extract
-    report.publish = publish
-    sys.argv[0] = report.__file__
-    return report.main()
-
-
 if __name__ == "__main__":
     try:
-        if sys.argv[1:2] == ["--fallback"]:
-            del sys.argv[1]
-            sys.exit(fallback())
         unpack(Path(sys.argv[1]), Path(sys.argv[2]))
-    except (ValueError, OSError, tarfile.TarError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, tarfile.TarError) as error:
         sys.exit(f"repo_facts: {error}")

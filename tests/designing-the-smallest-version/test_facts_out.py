@@ -46,6 +46,13 @@ class OutNeverLosesABlock(unittest.TestCase):
     def out(self, name):
         return self.tmp / name
 
+    def test_a_dangling_link_is_an_existing_output(self):
+        link = self.out("dangling")
+        link.symlink_to("missing")
+        result = run(self.repo, "--out", "dangling", cwd=self.tmp)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(os.readlink(link), "missing")
+
     def test_an_existing_file_is_refused_and_survives_whatever_the_options(self):
         f = self.out("a.json")
         self.assertEqual(run(self.repo, "--parts", str(self.parts), "--out", str(f)).returncode, 0)

@@ -1,4 +1,14 @@
 #!/bin/sh
+{{- if eq .profile "axon-work-computer" }}
+# {{ include "scripts/blood.py" | sha256sum }} {{ include "scripts/ci-install-tool.sh" | sha256sum }}
+{{- range (include "scripts/ci-tool-pins.txt" | splitList "\n") }}
+{{- if regexMatch "^repo-facts [^ ]+ darwin-arm64 " . }}
+# {{ . }}
+{{- end }}
+{{- end }}
+set -eu
+exec python3 -IB {{ joinPath .chezmoi.sourceDir "scripts/blood.py" | quote }} work-report
+{{- else }}
 # Chezmoi run_onchange script: build blood/* locally when Clang 16+ is present, else install SHA-256-verified prebuilt binaries into ~/.local/share/blood/bin.
 {{- $pkgNames := list "blood" }}
 {{- range $pkgFile := (glob (joinPath .chezmoi.sourceDir "blood/*/package.blood") | sortAlpha) }}
@@ -20,3 +30,4 @@
 set -eu
 
 exec python3 {{ joinPath .chezmoi.sourceDir "scripts/blood.py" | quote }} apply {{ .chezmoi.sourceDir | quote }}
+{{- end }}
