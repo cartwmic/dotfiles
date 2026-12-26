@@ -1,4 +1,4 @@
-{{- $blood := and (eq .profile "personal") (not (includeTemplate "container" . | fromJson).enabled) -}}
+{{- $blood := eq .profile "personal" -}}
 # Axiomatic Design step (Step 4b)
 
 What an agent needs to run the design-matrix step. Quotes are cited by source id (list at the end) with a section or theorem where one is known. No URLs were verified: find a source by its title.

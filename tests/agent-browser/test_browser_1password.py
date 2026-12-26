@@ -53,7 +53,7 @@ class Browser1Password(unittest.TestCase):
         self.assertEqual(self.policy.read_bytes(), SOURCE.read_bytes())
         self.assertEqual(self.allowed.read_text(), "chromium\n")
         self.assertEqual([oct(path.stat().st_mode & 0o777) for path in (self.policy, self.allowed)], ["0o644", "0o644"])
-        self.assertIn("on (", self.run_it("status"))
+        self.assertIn("set up (", self.run_it("status"))
         self.sudo_log.unlink()
         self.run_it("on")
         self.assertFalse(self.sudo_log.exists())
@@ -95,7 +95,12 @@ class Browser1Password(unittest.TestCase):
         self.allowed.unlink()
         self.assertIn("partly", self.run_it("status", code=2))
         self.run_it("apply")
-        self.assertIn("on (", self.run_it("status"))
+        self.assertIn("set up (", self.run_it("status"))
+
+    def test_status_says_that_it_does_not_know_whether_the_extension_is_connected(self):
+        self.assertNotIn("Not checked here", self.run_it("status", code=1))
+        self.run_it("on")
+        self.assertIn("Not checked here: whether the extension is connected to an account", self.run_it("status"))
 
     def test_a_wrong_call_changes_nothing(self):
         for args in ((), ("remove",), ("on", "now")):

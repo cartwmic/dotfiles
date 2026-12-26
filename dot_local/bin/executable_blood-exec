@@ -1,9 +1,12 @@
 #!/bin/sh
 # Shared dispatcher for Blood rewrites with a Python fallback.
 # Usage: blood-exec <name> <fallback-cmd> [fallback-arg ...] -- [user-arg ...]
-# Runs ${BLOOD_INSTALL_BIN:-$HOME/.local/share/blood/bin}/<name> whenever it exists and is executable,
-# regardless of PATH order (bash -c, bash -lc, Claude Code, Codex, Antigravity, Cursor, Pi, zsh).
-# Falls back to <fallback-cmd> [fallback-arg ...] [user-arg ...] only when the Blood binary is absent.
+# Runs ${BLOOD_INSTALL_NATIVE:-${BLOOD_INSTALL_BIN:-$HOME/.local/share/blood/bin}/.native}/<name>
+# only when it exists, is executable, and its built source stamp (.<name>.stamp) matches the
+# installed source stamp in ${BLOOD_EXPECTED_STAMPS:-$HOME/.local/share/blood/expected.txt}.
+# Wrapped binaries live under bin/.native (off PATH, removed by rm -rf ~/.local/share/blood/bin)
+# so every shell enters via ~/.local/bin/<name> -> blood-exec and falls back to Python when
+# the Blood binary is absent or stale.
 set -eu
 
 refuse() {
@@ -28,10 +31,27 @@ for arg in "$@"; do
 done
 [ "$found" -eq 1 ] && [ "$fb_n" -ge 1 ] || refuse usage "missing fallback command or -- separator"
 
-dir=${BLOOD_INSTALL_BIN:-${HOME:+${HOME}/.local/share/blood/bin}}
-if [ -n "$dir" ] && [ -f "$dir/$name" ] && [ -x "$dir/$name" ]; then
+bin_root=${BLOOD_INSTALL_BIN:-${HOME:+${HOME}/.local/share/blood/bin}}
+dir=${BLOOD_INSTALL_NATIVE:-${bin_root:+${bin_root}/.native}}
+stamps=${BLOOD_EXPECTED_STAMPS:-${HOME:+${HOME}/.local/share/blood/expected.txt}}
+expected=
+if [ -n "$stamps" ] && [ -r "$stamps" ]; then
+  while IFS=' ' read -r s_hash s_name; do
+    case "$s_hash" in ""|\#*) continue ;; esac
+    if [ "$s_name" = "$name" ]; then
+      expected=$s_hash
+      break
+    fi
+  done < "$stamps"
+fi
+actual=
+if [ -n "$expected" ] && [ -n "$dir" ] && [ -r "$dir/.$name.stamp" ]; then
+  IFS= read -r actual < "$dir/.$name.stamp" || :
+fi
+
+if [ "${BLOOD_EXEC_SEEN:-}" != "$name" ] && [ -n "$expected" ] && [ "$actual" = "$expected" ] && [ -n "$dir" ] && [ -f "$dir/$name" ] && [ -x "$dir/$name" ]; then
   shift $((fb_n + 1))
-  exec "$dir/$name" "$@"
+  BLOOD_EXEC_SEEN=$name exec "$dir/$name" "$@"
 fi
 
 total=$#

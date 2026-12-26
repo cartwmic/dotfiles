@@ -1,14 +1,46 @@
 # allowance-warning
 
-Warnings in Main and the Coordinator before a weekly or monthly allowance that T3 shows (Claude, Codex, Antigravity, Cursor) runs out. The watchdog on omarchy reads the numbers once an hour. No model runs.
+Messages when a weekly or monthly allowance that T3 shows (Claude, Codex, Antigravity, Cursor) is used too fast or too slowly, or runs out. The watchdog on omarchy reads the numbers with every run, every ten minutes. No model runs.
 
-You get a message when an allowance
+The Coordinator gets a message when the pace of an allowance
 
-- would run out before its reset at its recent pace (newest same-reset reading at least 1.5 hours old within the last 6 hours, falling back to oldest at least 1 hour old right after a reset), naming both the current hourly burn rate and the allowed hourly rate (`uses X points an hour, may use Y`), or
-- has less than 10% left with more than a day to go, or
-- is used up.
+- is too fast: it would run out before its reset,
+- is too slow: at least 10% would be left over at the reset, or
+- is back in its range.
 
-There is at most one pace warning, one below-10% warning, and one used-up warning per allowance until its reset, so an early busy spell cannot hide a later below-10% shortage. Five-hour allowances give none. It only warns: it stops no work and uses no free reset.
+It says the pace, the allowed pace (what is left, spread evenly until the reset) and how many points an hour to shift. There is one message for each change, not one every ten minutes. When the reset comes while an allowance is outside its range, the Coordinator hears that it is over. Main hears nothing about the pace; the Coordinator passes on what shifting could not solve.
+
+Main and the Coordinator both get one message until the reset when an allowance has less than 10% left with more than a day to go, and one when it is used up. Five-hour allowances give none. It only warns: it stops no work and uses no free reset.
+
+## A reset that comes earlier than the account shows
+
+Write it, and the percent to keep until then, into `expected.json`; the key is `codex`, `claudeAgent` or `antigravity`. The messages about the pace of that week then count to this time. The numbers that `lead-next` and the stewards pick work by, and the message for less than 10% left, keep the account's own reset. Once the time has passed, or when it is later than the account's own reset, the entry does nothing. A file that cannot be read is said on the log row (`expectedResets`).
+
+```sh
+echo '{"codex":{"resetsAt":"2026-12-27T00:00:00Z","keep":10}}' > ~/.local/state/steward-checks/allowances/expected.json
+```
+
+## The range and the window
+
+Claude and Codex give whole points, so a change of 5 points can be anything from 4 to 6. A pace is outside only when that whole span is outside the range. It is measured over the time that the allowed pace takes for some points:
+
+| Look | Window | At 3.4 points an hour allowed | At 0.6 | Outside |
+|---|---|---|---|---|
+| "too fast" | 4 points, 45 minutes to 12 hours | a little over an hour | about 7 hours | above 1.4 times the allowed pace |
+| "too slow" | 12 points, at most 24 hours | about 3.5 hours | about 20 hours | below 0.8 times |
+
+A jump counts at once, whatever the windows say: 5 points or more within about half an hour, when that is above 1.4 times the allowed pace even with one point less for rounding. A week starts at nothing used seven days before its reset, so its first hours are judged too: on 26 December Claude went from 4% to 10% in the first 50 minutes of its week, and these rules tell it at the reading of minute 39. At the start of a week "too slow" needs at least the short window. It is not judged over the short window later on: there a normal pause looks slow. The pace is back only when the pace over the short window reaches the allowed pace itself; at the edge of the range whole points would send it to and fro. A return can therefore take some hours, and a shift that ends just below the allowed pace, with about 5% left over, may get none before the reset. A steep rise from a slow pace can pass through "back" before it is "too fast". Played through for a whole week, every steady pace from 0.3 to 1 point an hour on Claude gives one message at most.
+
+What that means for Claude (played through with whole points): 3 points an hour after an even start is told after about an hour, 1 point an hour after 6, and 0.4 an hour, which leaves a third of the week, after about 7 hours at the start of a week and 15 after an even start. A pace only a little too high (0.7 an hour, empty a day early) is told days before the reset, not at once: as the allowance empties, less is allowed, and the miss grows into the edge of the range. T3's token cost would be finer, but it is per day and only for this computer.
+
+These numbers come from a replay of the kept readings of 23 to 26 December 2026 for Claude, Codex and Antigravity. The readings were hourly; for "every 10 min" the steps between them were filled in evenly, so that row is an estimate.
+
+| Rule | Readings | Messages | To Main | Gone within an hour |
+|---|---|---|---|---|
+| as above (chosen) | hourly | 21 | 0 | 0 |
+| as above (chosen) | every 10 min | 29 | 0 | 3 |
+| 2 points, 0.75 to 1.25 | every 10 min | 48 | 13 | 4 |
+| always the last hour, 0.75 to 1.25 | every 10 min | 49 | 24 | 2 |
 
 ## Switches
 
@@ -34,15 +66,15 @@ t3 workflow start watchdog-hourly --key allowance-test-1 --input '{"allowanceTes
 jq -c 'select(.action=="allowances") | .utc as $utc | .allowances[]? | select((.name|startswith("Claude")) and .perDay!=null) | {$utc,name,left,perDay,runsOutAt,resetsAt}' ~/.local/state/agent-ops/workflows.jsonl | tail -n 1
 ```
 
-Switch the old checks off only after both show something. A pace needs at least 1 hour of readings since the last reset (targeting ~1.5–2 hours once two hourly scans exist), so until then only the "less than 10%" and "used up" messages can come. To inspect the latest hourly burn rates and headroom on demand (`% left / hours to reset - pts/h used`), run `fleet-view --allowances`.
+The pace for the range needs half an hour of readings since the last reset, the one for picking work an hour. To see the latest pace and headroom, run `fleet-view --allowances`.
 
 ## How it works
 
-- `workflow_clients/allowance-warning.ts` is the part in the watchdog: once an hour, only on omarchy, it runs the check, sends to Main and the Coordinator, and remembers what was sent (`allowances` in `watchdog-alerted.json`; a partial failure retries only the missed thread an hour later). Every ten minutes it also runs `wakeOnSlotOpen`: when a lead thread (`Seat: Lead%`) settles or a provider's weekly headroom flips from non-positive to positive on an hourly scan, it calls `~/.local/share/blood/bin/lead-next --json` (built from `blood/lead-next` by `scripts/blood.py`) and sends one deduplicated wake to the Coordinator (`STEWARD_WATCHDOG_SLOT_WAKE=0` turns only the wake off; `lead-next.jsonl` logs every picker run, and `action: "slot-open"` rows in `workflows.jsonl` log every wake, hourly check, and error, while quiet no-edge scans stay silent). A failure is a log row and never a fault of the watchdog.
-- `steward-checks/allowance-check.ts` reads `t3 usage limits` and keeps the readings in `~/.local/state/steward-checks/allowances/history.jsonl` (14 days, no account names). `allowances.ts` holds the rules; the pace is the one of the old check (`burn-rate.ts`) over the newest same-reset reading at least 1.5 hours old (capped at 6 hours, falling back to oldest >= 1 hour old after a reset, tolerating sub-1-point reading dips). Each run logs `driver`, hashed `key`, `perHour`, `mayUsePerHour`, `headroomPerHour`, `basisHours`, and the 5-hour `sessionLeft`/`sessionResetsAt` into `workflows.jsonl`, and `fleet-view --allowances` prints the last reading.
+- `workflow_clients/allowance-warning.ts` is the part in the watchdog: with every run, only on omarchy, it runs the check, sends each message to the threads it is for, and remembers what was sent (`allowances` in `watchdog-alerted.json`; a partial failure retries only the missed thread ten minutes later). It also runs `wakeOnSlotOpen`: when a lead thread (`Seat: Lead%`) settles or a provider's weekly headroom flips from non-positive to positive on an hourly look, it calls `~/.local/share/blood/bin/lead-next --json` (built from `blood/lead-next` by `scripts/blood.py`) and sends one deduplicated wake to the Coordinator (`STEWARD_WATCHDOG_SLOT_WAKE=0` turns only the wake off; `lead-next.jsonl` logs every picker run, and `action: "slot-open"` rows in `workflows.jsonl` log every wake, hourly look, and error, while quiet no-edge scans stay silent). A failure is a log row and never a fault of the watchdog.
+- `steward-checks/allowance-check.ts` reads `t3 usage limits` and keeps the readings in `~/.local/state/steward-checks/allowances/history.jsonl` (14 days, no account names). `allowances.ts` holds the rules (`rangeOf` the range). `perHour`, which `lead-next` and the stewards use to pick a model, is the shorter pace over the newest same-reset reading at least 1.5 hours old (capped at 6 hours, falling back to oldest >= 1 hour old after a reset, tolerating sub-1-point reading dips). Each run logs `range` (side, pace and window), `driver`, hashed `key`, `perHour`, `mayUsePerHour`, `headroomPerHour`, `basisHours`, and the 5-hour `sessionLeft`/`sessionResetsAt` into `workflows.jsonl`, and `fleet-view --allowances` prints the last reading.
 - T3 refreshes its numbers only while somebody has it open. For Claude and Codex, a T3 copy older than 10 minutes asks our own account hub first, falling back to T3 (up to two hours old) if the hub does not answer. A repeated `checkedAt` under two hours stays visible with its age and is never stored again or counted as a new point for the pace; a reading older than two hours, from before its reset, or older than a reading already recorded is `not known`.
 - A reset can come early, when a free one is used. The used share falls, and that starts a new period: no pace across the fall, and the next warning comes again.
-- Each message ends with the mark every watchdog message has. A message that could not be sent is tried again an hour later.
+- Each message ends with the mark every watchdog message has. A message that could not be sent is tried again ten minutes later, with the numbers of then.
 
 ## What gets worse
 
@@ -50,6 +82,13 @@ While omarchy is off, or T3 there is stopped, there is no warning at all.
 
 ## What to watch
 
-`~/.local/state/agent-ops/workflows.jsonl`, rows with the action `allowances`: one an hour with every reading, its age and source, the pace, and the text of each warning. Outcomes: `ok`, `warned`, `not-sent`, `unavailable`, `off`. The sends are the rows with the action `watchdog-delivery` and the kind `allowance`.
+`~/.local/state/agent-ops/workflows.jsonl`, rows with the action `allowances`: one every ten minutes with every reading, its age and source, the pace, and the text of each message. Outcomes: `ok`, `warned`, `not-sent`, `unavailable`, `off`. The sends are the rows with the action `watchdog-delivery` and the kind `allowance`.
 
-Change course when a warning is wrong more than once in two weeks, or when an allowance runs out without one.
+```sh
+# every change: from and to which side, and the minutes from the start of the window that shows it to the message, so at most that long it was outside unheard (for "in": how long it was outside; under 60 counts as a false message, unless `reset` is true). `retry` is a message sent again, with the minutes since the first try
+jq -c 'select(.action=="allowances") | .utc as $utc | .paceChanges[]? | {$utc} + .' ~/.local/state/agent-ops/workflows.jsonl
+# what was left at each reset
+jq -c 'select(.action=="allowances") | .ended[]?' ~/.local/state/agent-ops/workflows.jsonl
+```
+
+Change course when more than one message in ten is false over a week, when a jump to twice the allowed pace takes more than one short window to be told, or when a weekly allowance runs out, or ends with more than 15% left, without a message before it.
