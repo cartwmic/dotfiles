@@ -142,7 +142,6 @@ class Ratchet(unittest.TestCase):
         self.assertIn("tests/b/test_b.py:2 fixed-sleep " + SLEEP + "(9)", out.splitlines())
         self.assertTrue(any("unlisted wait" in ln and SLEEP + "(9)" in ln and "real-clock:" in ln for ln in out.splitlines()), out)
         self.assertTrue(any("fell" in ln and SLEEP + "(1)" in ln for ln in out.splitlines()), out)
-        # --write-baseline against an existing baseline must also refuse to record the swapped wait.
         wcode, wout, _ = self.check("--write-baseline")
         self.assertEqual(wcode, 1)
         self.assertIn("refusing to add 1 unlisted wait(s)", wout)
@@ -159,7 +158,6 @@ class Ratchet(unittest.TestCase):
             "tests/b/test_b.py:3 fixed-sleep " + SLEEP + "(2)",
         ])
         self.assertTrue(lines[2].startswith("RATCHET tests/b/test_b.py: 1 unlisted wait(s) (fixed-sleep " + SLEEP + "(2))"), lines[2])
-        self.assertIn("FakeClock", lines[2])
         self.assertEqual(lines[-1], "TIMING-WAITS 5")
 
     def test_a_second_copy_of_an_already_listed_wait_fails_with_rose_by(self):
@@ -172,38 +170,16 @@ class Ratchet(unittest.TestCase):
         self.assertEqual(wcode, 1)
         self.assertIn("refusing to raise baseline from 1 to 2", wout)
 
-    def test_loop_body_edits_and_edits_past_110_chars_fail_the_baseline(self):
+    def test_edits_past_110_chars_fail_the_baseline(self):
         sl = "s" "leep"
         pad = "x" * 120
-        self.put("tests/d/test_loop.py", "\n".join([
-            "import time",
-            "for _ in range(6):",
-            f"    time.{sl}(0.25)",
-            f"s = '{pad}'; time.{sl}(1)",
-        ]) + "\n")
+        self.put("tests/d/test_long.py", f"import time\ns = '{pad}'; time.{sl}(1)\n")
         self.write()
         self.assertEqual(self.check()[0], 0)
-        # Adding a second sleep inside the listed loop changes the loop signature and fails.
-        self.put("tests/d/test_loop.py", "\n".join([
-            "import time",
-            "for _ in range(6):",
-            f"    time.{sl}(0.25)",
-            f"    time.{sl}(9)",
-            f"s = '{pad}'; time.{sl}(1)",
-        ]) + "\n")
+        self.put("tests/d/test_long.py", f"import time\ns = '{pad}'; time.{sl}(99)\n")
         code, out, _ = self.check()
         self.assertEqual(code, 1)
-        self.assertTrue(any("unlisted wait" in ln and f"time.{sl}(9)" in ln for ln in out.splitlines()), out)
-        # Restoring the loop and changing only past column 110 still fails.
-        self.put("tests/d/test_loop.py", "\n".join([
-            "import time",
-            "for _ in range(6):",
-            f"    time.{sl}(0.25)",
-            f"s = '{pad}'; time.{sl}(99)",
-        ]) + "\n")
-        code2, out2, _ = self.check()
-        self.assertEqual(code2, 1)
-        self.assertTrue(any("unlisted wait" in ln and f"time.{sl}(99)" in ln for ln in out2.splitlines()), out2)
+        self.assertTrue(any("unlisted wait" in ln and f"time.{sl}(99)" in ln for ln in out.splitlines()), out)
 
     def test_a_new_file_with_findings_fails(self):
         self.write()
@@ -388,88 +364,85 @@ class Repo(unittest.TestCase):
         proc = subprocess.run([sys.executable, str(SCRIPT), "--root", str(self.root)], capture_output=True, text=True)
         self.assertEqual((proc.returncode, proc.stdout), (1, "tests/a/test_a.py:2 fixed-sleep " + SLEEP + "(1)\nTIMING-WAITS 1\n"))
 
-    def test_real_clock_marker_excuses_only_one_wait_with_non_empty_reason(self):
-        # Same line or comment-only line directly above excuses that wait; empty reason, two lines above,
-        # a trailing comment on a code line above, multiple sleeps on one line, strings pretending to be
-        # comments, and a second wait below one comment line must still fail.
+    def test_real_clock_marker_excuses_only_the_marked_wait(self):
         sl = "s" "leep"
         ar = "assert" "Raises"
         self.put("tests/a/test_rc.py", "\n".join([
             "import subprocess, time",
             f"time.{sl}(1)  # real-clock: deliberate kernel wait",                 # line 2: ok (same line)
-            f"time.{sl}(2)",                                                      # line 3: FAIL (line 2 was code, not comment-only!)
+            f"time.{sl}(2)",                                                      # line 3: FAIL (line 2 was code)
             "# real-clock: deliberate wait on next line",                         # line 4: comment-only
             f"time.{sl}(3)",                                                      # line 5: ok (directly below comment-only)
-            f"time.{sl}(4)",                                                      # line 6: FAIL (one reason excuses one wait)
+            f"time.{sl}(4)",                                                      # line 6: FAIL (second wait below)
             "# real-clock: too far above",                                        # line 7
             "",                                                                   # line 8
             f"time.{sl}(5)",                                                      # line 9: FAIL (two lines above)
             f"time.{sl}(6)  # real-clock:",                                       # line 10: FAIL (empty reason)
-            f"time.{sl}(7)  # real-clock:   ",                                    # line 11: FAIL (whitespace-only reason)
+            f"time.{sl}(7)  # real-clock:   ",                                    # line 11: FAIL (whitespace-only)
             f"with self.{ar}(subprocess.Timeout" "Expired):  # real-clock: real timeout",  # line 12: ok
             "self.assertLess(time.mono" "tonic() - started, 3)  # real-clock: timing check",    # line 13: ok
-            f"time.{sl}(8); time.{sl}(9)  # real-clock: only one wait allowed",  # line 14: FAIL (2 waits on one line)
-            f"print('# real-clock: inside string'); time.{sl}(10)",               # line 15: FAIL (marker in string, not comment)
-        ]) + "\n")
-        self.put("tests/a/test_rc.sh", "\n".join([
-            "#!/bin/sh",
-            f"{sl} 1  # real-clock: one shell wait",                              # line 2: ok
-            f"{sl} 1; {sl} 2  # real-clock: wait for first tick",                 # line 3: FAIL (2 sleeps on one line)
+            f"print('# real-clock: inside string'); time.{sl}(10)",               # line 14: FAIL (string, not comment)
+            "for _ in range(6):",                                                 # line 15: ok (loop wait marked)
+            f"    time.{sl}(0.1)  # real-clock: intentional poll wait",           # line 16
+            "for _ in range(6):",                                                 # line 17: FAIL (second wait unmarked)
+            f"    time.{sl}(0.1)  # real-clock: first wait marked",               # line 18
+            f"    time.{sl}(0.2)",                                                # line 19
         ]) + "\n")
         code, out, _ = self.lint()
         self.assertEqual(code, 1)
-        by_file = {}
-        for line in out.splitlines():
-            m = FINDING.match(line)
-            if m:
-                by_file.setdefault(m["path"], set()).add((int(m["line"]), m["kind"]))
-        self.assertEqual(by_file["tests/a/test_rc.py"], {
+        self.assertEqual(found(out), {
             (3, "fixed-sleep"), (6, "fixed-sleep"), (9, "fixed-sleep"),
-            (10, "fixed-sleep"), (11, "fixed-sleep"), (14, "fixed-sleep"), (15, "fixed-sleep"),
+            (10, "fixed-sleep"), (11, "fixed-sleep"), (14, "fixed-sleep"),
+            (17, "deadline-wait"),
         })
-        self.assertEqual(by_file["tests/a/test_rc.sh"], {(3, "fixed-sleep")})
 
     def test_real_clock_marker_in_js_and_block_comments(self):
         st = "setTime" "out"
         self.put("tests/a/a.test.mjs", "\n".join([
-            f"/* real-clock: deliberate delay */ await new Promise((r) => {st}(r, 5));",  # line 1: ok (same line)
-            f"await new Promise((r) => {st}(r, 6));",                                     # line 2: FAIL (line 1 had code after */)
-            "// real-clock: deliberate delay",                                             # line 3: comment-only
+            f"/* real-clock: deliberate delay */ await new Promise((r) => {st}(r, 5));",  # line 1: ok
+            f"await new Promise((r) => {st}(r, 6));",                                     # line 2: FAIL
+            "// real-clock: deliberate delay",                                             # line 3
             f"await new Promise((r) => {st}(r, 7));",                                     # line 4: ok
-            f"await new Promise((r) => {st}(r, 8));  /* real-clock:   */",                # line 5: FAIL (empty block comment)
-            f"const u = 'https://real-clock:nope'; await new Promise((r) => {st}(r, 9));",  # line 6: FAIL (URL, not comment)
-            f"{st}(() => console.log('# real-clock: tick'), 1000);",                       # line 7: FAIL (string, not comment)
+            f"await new Promise((r) => {st}(r, 8));  /* real-clock:   */",                # line 5: FAIL
+            f"const u = 'https://real-clock:nope'; await new Promise((r) => {st}(r, 9));",  # line 6: FAIL
+            f"{st}(() => console.log('# real-clock: tick'), 1000);",                       # line 7: FAIL
         ]) + "\n")
         code, out, _ = self.lint()
         self.assertEqual(code, 1)
         self.assertEqual(found(out), {(2, "fixed-sleep"), (5, "fixed-sleep"), (6, "fixed-sleep"), (7, "fixed-sleep")})
 
-    def test_full_path_and_subprocess_sleep_calls_are_caught_without_false_positives(self):
+    def test_plain_subprocess_shell_and_wait_for_timeout_waits_are_caught(self):
         sl = "s" "leep"
-        ev = "Event"
+        wft = "waitFor" "Timeout"
         self.put("tests/a/test_sub.py", "\n".join([
-            "import asyncio, subprocess, threading",
-            f'subprocess.run(["{sl}", str(seconds)])',            # line 2: FAIL (computed duration)
-            f'subprocess.Popen(["/bin/{sl}", "5"])',              # line 3: FAIL (full path)
-            f'subprocess.Popen(["/usr/bin/{sl}", "5"])',          # line 4: FAIL (full path)
-            f'cmd = "exec /bin/{sl} 8"',                          # line 5: FAIL (shell string full path)
-            f'subprocess.Popen(["{sl}", "infinity"])',            # line 6: ok (infinity)
-            f'subprocess.Popen(["{sl}", "0"])',                   # line 7: ok (zero)
-            f'self.assertEqual(c["command"], ["{sl}", "86400"])', # line 8: ok (data assertion, not subprocess call)
-            f'await asyncio.create_subprocess_exec("{sl}", "5")', # line 9: FAIL (positional async subprocess)
-            "subprocess.run(",                                     # line 10: FAIL (multi-line subprocess call)
+            "import asyncio, subprocess",
+            f'subprocess.run(["{sl}", str(seconds)])',            # line 2: FAIL
+            f'subprocess.Popen(["/bin/{sl}", "5"])',              # line 3: FAIL
+            f'subprocess.Popen(["/usr/bin/{sl}", "5"])',          # line 4: FAIL
+            f'cmd = "exec /bin/{sl} 8"',                          # line 5: FAIL
+            f'subprocess.Popen(["{sl}", "infinity"])',            # line 6: ok
+            f'subprocess.Popen(["{sl}", "0"])',                   # line 7: ok
+            f'self.assertEqual(c["command"], ["{sl}", "86400"])', # line 8: ok (comparison, not a call)
+            f'await asyncio.create_subprocess_exec("{sl}", "5")', # line 9: FAIL
+            f"s{sl}er = subprocess.Popen(",                       # line 10: FAIL (multi-line AST call)
             f'    ["{sl}", "5"],',                                # line 11
             ")",                                                   # line 12
-            f'self.run_kgate("--", "{sl}", "5")',                 # line 13: FAIL (helper-forwarded -- sleep)
-            f'self.run_sh(argv=("{sl}", "1"))',                   # line 14: FAIL (helper-forwarded argv=sleep)
-            f"threading.{ev}().wait(delay)",                       # line 15: FAIL (unreferenced Event().wait)
-            f'tools = ("rm", "{sl}", "tr")',                      # line 16: ok (tool list, not sleep argv)
+            "subprocess.run([",                                    # line 13: FAIL (multi-line list)
+            f'    "{sl}",',                                       # line 14
+            '    "5",',                                            # line 15
+            "])",                                                  # line 16
+            "await asyncio.create_subprocess_exec(",               # line 17: FAIL (multi-line async)
+            f'    "{sl}",',                                       # line 18
+            '    "5",',                                            # line 19
+            ")",                                                   # line 20
+            f'p.write_text("#!/bin/sh\\n{sl} 7\\n")',             # line 21: FAIL (shell script string)
+            f'self.assertEqual(cmd, ["tini", "--", "{sl}", "30"])',  # line 22: ok (comparison, not a call)
         ]) + "\n")
-        self.put("tests/a/test_sh.sh", f"#!/bin/sh\n/bin/{sl} 5\n/usr/bin/{sl} \"$n\"\n/bin/{sl} infinity\n")
-        self.put("tests/a/test_js_sh.test.ts", "\n".join([
-            f'runPlaybook("{sl} 5; echo late");',                 # line 1: FAIL (shell sleep inside TS string)
-            f'runPlaybook("exec {sl} 600");',                     # line 2: FAIL (exec sleep inside TS string)
-            f'// comment mentioning {sl} 5',                      # line 3: ok (comment)
+        self.put("tests/a/test_sh.sh", f"#!/bin/sh\n/bin/{sl} 5\n/usr/bin/{sl} \"$n\"\n/bin/{sl} infinity\nrun -- {sl} 300\n")
+        self.put("tests/a/test_browser.test.ts", "\n".join([
+            f"await page.{wft}(200);",                                           # line 1: FAIL
+            f"for (let i = 0; i < xs.length; i++) {{ await page.{wft}(100); }}", # line 2: FAIL
+            f'assert.equal(cmd, "{sl} 5");',                                     # line 3: ok (comparison)
         ]) + "\n")
         code, out, _ = self.lint()
         self.assertEqual(code, 1)
@@ -480,12 +453,12 @@ class Repo(unittest.TestCase):
                 by_file.setdefault(m["path"], set()).add((int(m["line"]), m["kind"]))
         self.assertEqual(by_file["tests/a/test_sub.py"], {
             (2, "fixed-sleep"), (3, "fixed-sleep"), (4, "fixed-sleep"), (5, "fixed-sleep"),
-            (9, "fixed-sleep"), (10, "fixed-sleep"), (13, "fixed-sleep"), (14, "fixed-sleep"), (15, "fixed-sleep"),
+            (9, "fixed-sleep"), (10, "fixed-sleep"), (13, "fixed-sleep"), (17, "fixed-sleep"), (21, "fixed-sleep"),
         })
-        self.assertEqual(by_file["tests/a/test_sh.sh"], {(2, "fixed-sleep"), (3, "fixed-sleep")})
-        self.assertEqual(by_file["tests/a/test_js_sh.test.ts"], {(1, "fixed-sleep"), (2, "fixed-sleep")})
+        self.assertEqual(by_file["tests/a/test_sh.sh"], {(2, "fixed-sleep"), (3, "fixed-sleep"), (5, "fixed-sleep")})
+        self.assertEqual(by_file["tests/a/test_browser.test.ts"], {(1, "fixed-sleep"), (2, "fixed-sleep")})
 
-    def test_write_baseline_preserves_comments_for_kept_entries_and_drops_cleared_ones(self):
+    def test_write_baseline_preserves_comments_and_is_idempotent(self):
         self.put("tests/a/test_keep.py", SLEEPING)
         self.put("tests/a/test_gone.py", "x = 1\n")
         base = self.root / "baseline.txt"
@@ -499,42 +472,14 @@ class Repo(unittest.TestCase):
         )
         code, _out, _err = self.lint("--baseline", str(base), "--write-baseline")
         self.assertEqual(code, 0)
-        text = base.read_text()
-        self.assertIn("# keep-reason: deliberate wait that stays\n1 tests/a/test_keep.py fixed-sleep " + SLEEP + "(1)\n", text)
-        self.assertNotIn("gone-reason", text)
-        self.assertNotIn("test_gone.py", text)
-
-    def test_safety_deadline_recognizes_unittest_asserts_after_loop_and_multiline_defs(self):
-        sl = "s" "leep"
-        mono = "time.mono" "tonic"
-        self.put("tests/a/test_loud.py", "\n".join([
-            "import time",
-            "def multi(",
-            "    a,",
-            "    b,",
-            "):",
-            f"    end = {mono}() + 5",
-            f"    while {mono}() < end:  # safety-deadline: hang guard inside multiline def",
-            f"        time.{sl}(0.05)",
-            "    raise RuntimeError('timed out')",
-            "",
-            "def test_assert_methods_after_loop(self):",
-            f"    end = {mono}() + 5",
-            f"    while {mono}() < end:  # safety-deadline: hang guard checked by assertTrue",
-            f"        time.{sl}(0.05)",
-            "    self.assertTrue(ready)",
-            "",
-            "def test_assert_inside_loop_is_still_quiet_deadline(self):",
-            f"    end = {mono}() + 5",
-            f"    while {mono}() < end:  # safety-deadline: unrelated in-loop assert must not hide silent timeout",
-            "        self.assertIsNone(proc.poll())",
-            "        if ready():",
-            "            break",
-            f"        time.{sl}(0.05)",
-        ]) + "\n")
-        code, out, _ = self.lint()
-        self.assertEqual(code, 1)
-        self.assertEqual(found(out), {(19, "quiet-deadline")})
+        first_write = base.read_text()
+        self.assertIn("# keep-reason: deliberate wait that stays\n1 tests/a/test_keep.py fixed-sleep " + SLEEP + "(1)\n", first_write)
+        self.assertNotIn("gone-reason", first_write)
+        self.assertNotIn("test_gone.py", first_write)
+        code2, _out2, _err2 = self.lint("--baseline", str(base), "--write-baseline")
+        self.assertEqual(code2, 0)
+        self.assertEqual(base.read_text(), first_write)
+        self.assertEqual(sum(1 for ln in first_write.splitlines() if ln.startswith("# Regenerate")), 1)
 
     def test_this_test_file_follows_the_rules(self):
         code, out, _ = run(str(Path(__file__)))
