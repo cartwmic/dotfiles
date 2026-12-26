@@ -8,6 +8,7 @@ Run directly: python3 tests/plane-page/test_plane_item.py
 """
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -127,6 +128,16 @@ class FakePlane(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self.handle_any("DELETE")
+
+
+class WaitTests(unittest.TestCase):
+    def test_dated_wait_declares_what_takes_time(self):
+        script = runpy.run_path(str(SCRIPT))
+        classify = script["wait_kind"]
+        self.assertIsNone(classify("Waits for: our next try, until 2027-01-02"))
+        self.assertIsNone(classify("Waits for: count: , until 2027-01-02"))
+        self.assertEqual(classify("Waits for: count: errors over a week, until 2027-01-02"), "count")
+        self.assertEqual(script["last_handoff"](["Given to: first", "A later update"]), "Given to: first")
 
 
 class PlaneItemTests(unittest.TestCase):
@@ -293,6 +304,35 @@ class PlaneItemTests(unittest.TestCase):
                 r = self.run_script(*args, **env)
                 self.assertEqual(r.returncode, code, r.stdout + r.stderr)
                 self.assertEqual(r.stdout.strip(), "", "nothing on stdout when it did not read")
+
+    def test_missed_result_needs_a_started_try_or_a_real_wait(self):
+        self.state["items"][1]["state"] = "s-prog"
+        miss = "Missed: evidence in only two of five cases."
+        for text in (miss, "Waits for: the next try after the visible-source test missed, until 2027-01-02",
+                     "Waits for: 2027-01-02", "Waits for: next try, until WORK-1",
+                     "Waits for: next try, until WORK-3", "Waits for: count: failures, until 2027-02-31"):
+            with self.subTest(text=text):
+                result = self.run_script("comment", "WORK-1", "--text", text)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("Given to:", result.stderr)
+        self.assertFalse(self.state["comments"])
+        self.assertTrue(self.rows()[0]["missed"])
+        self.assertNotIn("visible-source", self.log.read_text())
+        for handoff in ("Given to: active-lead", "Waits for: replay, until WORK-2",
+                        "Waits for: answer, until card " + "a" * 32,
+                        "Waits for: count: two weeks of alerts, until 2027-01-09",
+                        "Waits for: delivery: backup drive, until 2027-01-01T12:00Z",
+                        "Waits for: renewal: model allowance, until 2027-01-01T12:00:00Z"):
+            result = self.run_script("comment", "WORK-1", "--text", miss + "\n" + handoff)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.state["comments"]["item-1"]), 6)
+        self.assertEqual(self.rows()[-1]["handoff"], "renewal")
+
+    def test_add_cannot_start_with_an_empty_wait(self):
+        result = self.new("--said", "off-t3: meeting", "--words", "Compare both",
+                          finish="Both compared.\nWaits for: next try, until 2027-01-02")
+        self.assertIn("Given to:", result.stderr)
+        self.assertEqual(len(self.state["items"]), 5)
 
     def test_comment_posts_escaped_html_paragraphs_with_links_from_stdin_a_file_and_an_argument(self):
         text = "Run a & b <done>\nsecond line https://shartifacts.example/view/abc.\n\nnext paragraph"
