@@ -252,7 +252,9 @@ ci_linux_prepare_fallback() {
   USER=$(id -un)
   if [ "${CI_PAR_JOBS:-4}" -gt 2 ]; then CI_PAR_JOBS=2; fi
   export USER CI_PAR_JOBS
-  if command -v sshd >/dev/null && command -v bwrap >/dev/null; then return; fi
+}
+
+ci_linux_fallback_tools() {
   fallback_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-tools.XXXXXX")
   (
     cd "$fallback_dir"
@@ -261,14 +263,25 @@ ci_linux_prepare_fallback() {
     set -- -o Dir::Etc::sourcelist="$PWD/sources.list" -o Dir::Etc::sourceparts=- \
       -o Dir::State::lists="$PWD/lists" -o Dir::Cache="$PWD" -o Acquire::Languages=none -o Acquire::Retries=1
     apt-get "$@" update --error-on=any
-    apt-get "$@" download openssh-server bubblewrap libwrap0
+    apt-get "$@" download openssh-server bubblewrap libwrap0 php8.2-cli libsodium23
+    curl -fsSL --retry 2 https://ppa.launchpadcontent.net/git-core/ppa/ubuntu/pool/main/g/git/git_2.56.1-0ppa1~ubuntu22.04.1_amd64.deb -o git.deb
+    echo 'f34de4e2aab40d5bebbee82653fa49d95e460142c08cdeb873cc1fa4290340af  git.deb' | sha256sum -c -
+    curl -fsSL --retry 2 https://github.com/cli/cli/releases/download/v2.103.3/gh_2.103.3_linux_amd64.deb -o gh.deb
+    echo 'e3bafef96328d1a67de3a968bdfe1cc2ffd58cf6aba8b5e201356897ed06bb3d  gh.deb' | sha256sum -c -
     for package in *.deb; do dpkg-deb -x "$package" tools; done
+    ln -s php8.2 tools/usr/bin/php
+    mv tools/usr/bin/git tools/usr/bin/git.real
+    printf '%s\n' '#!/bin/sh' 'bin=${0%/*}' 'exec "$bin/git.real" --exec-path="$bin/../lib/git-core" "$@"' >tools/usr/bin/git
+    chmod +x tools/usr/bin/git
   )
   PATH="$fallback_dir/tools/usr/sbin:$fallback_dir/tools/usr/bin:$PATH"
   LD_LIBRARY_PATH="$fallback_dir/tools/usr/lib/x86_64-linux-gnu:$fallback_dir/tools/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   export PATH LD_LIBRARY_PATH
   sshd -V
   bwrap --version
+  php --version
+  git --version
+  gh --version
 }
 
 # --- ci-linux main ---
@@ -301,7 +314,7 @@ case "$ci_pool_shard" in
     tools="chezmoi node python3 zsh lsof rsync"
     if [ -n "${KGATE_CPUS:-}" ]; then
       ci_linux_prepare_fallback
-      export CI_HOME_FALLBACK=1
+      ci_linux_fallback_tools
       tools="$tools sshd bwrap"
     fi ;;
   7/*) tools="chezmoi node python3 zsh lsof rsync sshd bwrap" ;;
@@ -539,6 +552,7 @@ status=0
 # wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every second test id to each, the
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
 if [ -n "${ci_pool_shard:-}" ]; then export CI_POOL_SHARD="$ci_pool_shard"; fi
+if [ -n "$fallback_dir" ]; then export CI_HOME_FALLBACK="$logs/session-tests"; fi
 python3 scripts/ci-par.py \
   --split 2 tests/pi-mcp-lazy \
   --shards 2 tests/kgate --hold-file "$kgate_timing" \
@@ -726,4 +740,8 @@ vps_started=$(date +%s)
 sh scripts/check-vouch-pass-string.sh &
 ci_wait vouch-pass-string $! "$vps_started"
 cat "$logs/kgate.log"
+if [ "$status" = 0 ] && [ -f "$logs/session-tests" ]; then
+  echo "[ci-linux] only the local session tests remain"
+  exit 3
+fi
 exit "$status"

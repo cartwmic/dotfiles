@@ -186,6 +186,59 @@ class CiParTest(unittest.TestCase):
         passed = fallback()
         self.assertEqual(passed.returncode, 0, passed.stdout)
 
+    def test_fallback_compares_skip_names_even_when_the_counts_match(self):
+        suite = self.root / "tool-tests"
+        suite.mkdir()
+        (suite / "test_tool.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    @unittest.skip('missing tool')\n    def test_new(self): pass\n")
+        baseline = self.root / "scripts/ci-linux-skips.txt"
+        baseline.parent.mkdir()
+        for args in (["tool-tests"], ["--split", "2", "tool-tests", "good"]):
+            for allowed, success in (("test_old", False), ("test_new", True)):
+                with self.subTest(args=args, allowed=allowed):
+                    baseline.write_text(f"tool-tests test_tool.T.{allowed}\n")
+                    run = subprocess.run([sys.executable, str(RUNNER), *args], cwd=self.root,
+                                         env=dict(os.environ, CI_HOME_FALLBACK="1"),
+                                         capture_output=True, text=True, timeout=30)
+                    self.assertIn("skipped tool-tests test_tool.T.test_new", run.stdout)
+                    self.assertEqual(run.returncode == 0, success, run.stdout)
+                    if not success:
+                        self.assertIn("not complete", run.stdout)
+
+    def test_home_check_requires_the_same_tree_and_two_real_local_passes(self):
+        fake = self.root / "kgate"
+        fake.write_text("""#!/bin/sh
+echo "$3" >>"$CALLS"
+echo "Ran 1 test in 0.1s"
+echo "ran here, exit 0, $SKIPS skipped"
+""")
+        fake.chmod(0o755)
+        for args in (["init", "-q"], ["add", "."], ["-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                                       "commit", "-qm", "fixture"]):
+            subprocess.run(["git", *args], cwd=self.root, check=True)
+        tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=self.root, text=True).strip()
+        state = self.root / ".git/state"
+        (state / "kgate").mkdir(parents=True)
+        (state / "kgate/out").write_text("[ci-linux] only the local session tests remain\n")
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.root, text=True).strip()
+        calls = self.root / ".git/calls"
+        for rc, sent, skips, success in [(3, tree, 0, True), (3, tree, 1, False), (3, "wrong", 0, False),
+                                         (143, tree, 0, False), (1, tree, 0, False)]:
+            calls.unlink(missing_ok=True)
+            (state / "kgate/log.jsonl").write_text(json.dumps(dict(id="job", head=head, tree=sent, ran=True,
+                                                                  cmd="scripts/ci-linux.sh", exit=rc, output="out")))
+            env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", XDG_STATE_HOME=str(state),
+                       SKIPS=str(skips), CALLS=str(calls))
+            run = subprocess.run([sys.executable, str(RUNNER), "--finish-home", "job"], env=env,
+                                 cwd=self.root, capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode == 0, success, run.stdout + run.stderr)
+            if success:
+                self.assertEqual(calls.read_text().splitlines(),
+                                 sorted(tid.split(".", 1)[1] for tid in load_runner().SESSION_TESTS))
+            if sent != tree or rc != 3:
+                self.assertFalse(calls.exists())
+
     def test_counts_use_the_last_summary_not_an_echoed_child_run(self):
         mod = load_runner()
         echoed = "Ran 19 tests in 1s\nOK (skipped=3)\n.\n----\nRan 2 tests in 0.1s\n\nOK (skipped=1)\n"
