@@ -851,6 +851,17 @@ for (const v of [undefined, 'on', 'OFF', 1]) {
 }
 """)
 
+    def test_only_ordinary_cards_stay_in_the_inbox(self):
+        scenario("decision-quiet", r"""
+fs.mkdirSync(path.join(tmpState, 'agent-ops'), {recursive:true});
+fs.writeFileSync(path.join(tmpState, 'agent-ops', 'notice-minutes'), '20');
+for (const [over, count] of [[{},0],[{urgent:true},1],[{correction:true},1]]) {
+  fresh();
+  await sim.start('k1', base(over));
+  same([sim.questions('decision').length, calls().length], [1,count], 'only ordinary cards are quiet');
+}
+""")
+
     def test_a_new_card_is_posted_in_the_coordinators_thread_and_in_main_only_when_that_fails(self):
         scenario("decision-new-card", r"""
 fresh();

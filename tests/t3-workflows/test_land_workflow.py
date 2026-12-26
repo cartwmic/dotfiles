@@ -100,7 +100,8 @@ CREATE VIEW projection_projects AS SELECT 'p' project_id, '${alias}' workspace_r
 CREATE VIEW auth_sessions AS SELECT 'device' session_id, 'mobile' client_device_type, NULL revoked_at
  UNION ALL SELECT 'desktop-device','desktop',NULL;
 CREATE VIEW workflow_runs AS SELECT event->>'$.id' run_id, 'decision' workflow, 'completed' status,
- event->>'$.request' input_json,event->>'$.result' result_json FROM transcript WHERE kind='decision';
+ event->>'$.request' input_json,event->>'$.result' result_json FROM transcript WHERE kind='decision'
+ UNION ALL SELECT event->>'$.id','review','completed',event->>'$.request',NULL FROM transcript WHERE kind='review';
 CREATE VIEW workflow_steps AS SELECT event->>'$.id' run_id,coalesce(event->>'$.name','decision') name,kind,
  '2026-12-19T00:01:00Z' started_at,'completed' status,event->>'$.thread' thread_id,event->>'$.turn' turn_id,event->>'$.answer' result_json
  FROM transcript WHERE kind IN ('agent','decision');
@@ -481,6 +482,16 @@ assert.equal(result.outcome,'merged',JSON.stringify(result));
 assert(calls().some(args=>args[1]?.endsWith('protection/required_status_checks')));
 assert(!calls().some(args=>args.includes('--admin')));
 """,repo='cartwmic/scratch')
+
+    def test_receipts_follow_the_review_lead_but_serious_findings_stay_immediate(self):
+        self.journey(r"""
+fs.mkdirSync(path.join(tmpState,'agent-ops'),{recursive:true});
+fs.writeFileSync(path.join(tmpState,'agent-ops','notice-minutes'),'20');
+same((await land()).sends.map(s=>s.thread),['coord-thread']);
+event('review',{id:'review-run',request:{notifyThreadId:'my-lead'}});
+same((await land()).sends.map(s=>s.thread),['my-lead']);
+same((await land('',[7],'',{change:withFinding({serious:true,already:true})})).sends.map(s=>s.thread),['coord-thread']);
+""")
 
     def test_unprotected_personal(self):
         self.journey(r"""

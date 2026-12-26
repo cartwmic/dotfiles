@@ -89,7 +89,7 @@ test("the log can be named, and one that cannot be written changes no answer", a
 
 test("other tools never start the gate", async () => {
 	const handler = guard({ run: async () => assert.fail("the gate was started") });
-	for (const toolName of ["bash", "mcp__t3-code__t3_thread_send", "mcp__t3-code__pull_request_merge", "mcp__github__create_issue"]) assert.equal(await handler(respond({ body: "text" }, toolName), ctx), undefined);
+	for (const toolName of ["bash", "mcp__t3-code__t3_thread_read", "mcp__t3-code__pull_request_merge", "mcp__github__create_issue"]) assert.equal(await handler(respond({ body: "text" }, toolName), ctx), undefined);
 });
 
 test("the handler the extension registers refuses every tool, in both spellings, when the gate is missing and when it refuses", async (t) => {

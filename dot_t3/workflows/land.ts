@@ -6,7 +6,7 @@ import { appendAction } from "../../.local/share/agent-harness/change/actionlog.
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
 import { leftOpen, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { collectNotices, endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { actionLines, causedBy, field, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Pin } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import { about, landReady } from "../../.local/share/agent-harness/workflow_clients/land-ready.ts";
@@ -437,11 +437,22 @@ workflow("land", {
       const records = pins.flatMap(item => readRecord(p.repo, item.pr, run.id) ?? []);
       const open = leftOpen(records, toOwner);
       if (toOwner && !open.length) return;
-      const sent = await sendToThread(ownerRun, await thread(), [
+      const usual = await thread();
+      const routine = !toOwner && !left.length && records.length === pins.length && records.every(record =>
+        !withMark(record).length && !withMark(record, "follow-up").length && !withMark(record, "declined").some(f => f.serious));
+      const leads = routine && collectNotices() ? await Promise.all(records.map(record =>
+        io.evidence("review-lead", record.rounds.at(-1)?.run || "").catch(() => ""))) : [];
+      const lead = leads[0] && leads.every(id => id === leads[0]) ? leads[0] : "";
+      const message = [
         "Merged " + pins.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
         ...(left.length && !toOwner ? [said(left)] : []),
         ...open,
-      ].join("\n"));
+      ].join("\n");
+      let sent = await sendToThread(ownerRun, lead || usual, message);
+      if (lead && lead !== usual) {
+        safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : "fallback", thread_id: lead });
+        if (!sent.ok) sent = await sendToThread(ownerRun, usual, message);
+      }
       if (!sent.ok) throw Error("The message was not sent: " + sent.detail);
     });
     // Without the payload's thread: that can be the lead's own.

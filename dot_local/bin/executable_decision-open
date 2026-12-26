@@ -416,7 +416,7 @@ Notes:
   - A choice is a string or {"value":"<short-id>","description":"...","requireReason":true}. Values are short ids (letters, digits, hyphens).
   - "recommendation" is required: the one thing you advise. The first sentence of "decision" is at most 120 characters. The owner's check-in
     shows these two, so without them no card opens.
-  - The card posts the decision and the recommendation in the Coordinator's thread as you write them, and Main reads them out on a phone: one or two plain sentences each.
+  - Use one or two plain sentences each for the decision and recommendation. Set "correction":true for a correction or "urgent":true for an urgent or uncertain notice so the Coordinator hears immediately.
   - Links need a non-blank label and an http or https url.
   - When "item" names a Plane board item (`PROJ-N`, `Plane: PROJ-N`, suffixed `PROJ-N-slug`, or board URL) and "links" includes one or more shartifacts pages, a fresh reader compares the linked page(s) together against the board item's T3 owner messages. What is missing is reported to the author first; pass --send-with-missing on a re-run if something stays out and should show as one short Missing line on the card. If the reader fails or takes over 60 seconds, the card opens and the log records it.
   - For a paused run/gate from a watchdog notice, copy its Item: line into "item".

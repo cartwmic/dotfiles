@@ -1,0 +1,164 @@
+"""Local chat delivery for the T3 gate and scheduled check."""
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+STATE = Path(os.environ.get('XDG_STATE_HOME') or Path.home()/'.local/state')/'agent-ops'
+INTERVAL = STATE/'notice-minutes'
+CHATS = ('main', 'coordinator')
+
+
+def destination(chat):
+    if chat == 'coordinator':
+        return (os.environ.get('AGENT_COORDINATOR_THREAD_ID') or (STATE/'coordinator-thread-id').read_text()).strip()
+    source = (Path.home()/'.t3/workflows/decision.ts').read_text()
+    thread, = re.findall(r'^const MAIN_THREAD_ID\s*=\s*"([a-zA-Z0-9._:-]+)"', source, re.MULTILINE)
+    return thread
+
+
+def interval():
+    try:
+        value = INTERVAL.read_text().strip()
+        return int(value) if value in ('10', '20') else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def route(args):
+    if not interval():
+        return None
+    for chat in CHATS:
+        try:
+            target = destination(chat)
+        except (OSError, ValueError):
+            continue
+        if args["threadId"] != target:
+            continue
+        immediate = str(args.get("clientRequestId", "")).startswith("now-") or str(args["message"]).startswith("URGENT:")
+        log("notice-route", "immediate" if immediate else "choose", chat=chat)
+        if immediate:
+            return None
+        return (f"Pipe the message to python3 -IB ~/.local/share/agent-harness/workflow_clients/notice_delivery.py {chat} now "
+                "for owner words, anything urgent or uncertain, answers, blocked leads, review requests, warnings or serious findings. "
+                "Use correction to include pending originals, routine only for catch-up needing no action. "
+                "For immediate native delivery set clientRequestId to now- followed by a unique value.")
+    return None
+
+
+def log(action, outcome, **fields):
+    with (STATE/'workflows.jsonl').open('a') as stream:
+        print(json.dumps(dict(utc=datetime.now(timezone.utc).isoformat(), workflow='chat-notices',
+                              action=action, outcome=outcome, **fields), separators=(',', ':')), file=stream)
+
+
+def send(chat, purpose, entries):
+    started = time.time()
+    text = '\n\n'.join('Agent update from '+entry['sender']+':\n'+entry['text'] for entry in entries)
+    try:
+        result = subprocess.run(['t3','thread','send',destination(chat),'-'], input=text+'\n',
+                                text=True, capture_output=True, timeout=15)
+        ok = result.returncode == 0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        ok = False
+    log('notice', 'sent' if ok else 'retry', chat=chat, purpose=purpose, count=len(entries),
+        ids=[entry['id'] for entry in entries], oldest_seconds=round(started-entries[0]['at'], 3),
+        duration_ms=round(1000*(time.time()-started)))
+    return ok
+
+
+def save(path, text):
+    draft = path.with_suffix('.tmp')
+    draft.write_text(text)
+    draft.replace(path)
+
+
+def due(queued, now, minutes):
+    return queued // (60 * minutes) < now // (60 * minutes)
+
+
+def deliver(args):
+    command = args[0]
+    if command in CHATS:
+        purpose, = args[1:]
+        text = sys.stdin.read().strip()
+        if not text:
+            raise ValueError('Empty message')
+        entry = dict(id=uuid.uuid4().hex, at=time.time(), text=text, sender=os.environ.get('T3CODE_THREAD_ID') or 'local agent')
+        if purpose not in ('routine', 'correction'):
+            return send(command, purpose, [entry])
+    elif args not in (['10'], ['20'], ['direct'], ['flush'], ['tick']):
+        raise ValueError('Use main|coordinator routine|correction|now with text on stdin, or 20|10|direct|flush|tick')
+    with (STATE/'notice.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if command in ('10','20','direct'):
+            save(INTERVAL, '0' if command == 'direct' else command)
+            log('notice-setting', command)
+            if command != 'direct':
+                return True
+        minutes = interval()
+        if command in CHATS and not minutes:
+            return send(command, purpose, [entry])
+        ok = True
+        for chat in ([command] if command in CHATS else CHATS):
+            queue = STATE/('waiting-'+chat+'.json')
+            pending = json.loads(queue.read_text()) if queue.exists() else []
+            if command in CHATS:
+                pending.append(entry)
+                save(queue, json.dumps(pending))
+                log('notice', 'queued', chat=chat, purpose=purpose, ids=[entry['id']])
+                if purpose == 'routine':
+                    continue
+            if not pending:
+                continue
+            if command == 'tick' and minutes and not due(pending[0]['at'], time.time(), minutes):
+                continue
+            if send(chat, 'correction' if command in CHATS else 'bundle', pending):
+                queue.unlink()
+            else:
+                ok = False
+        return ok
+
+
+def measure():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from notice_usage import usage
+    end = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    marker = STATE/'notice-hour'
+    start = datetime.fromisoformat(marker.read_text()) if marker.exists() else end-timedelta(hours=1)
+    if start >= end:
+        return
+    with sqlite3.connect((Path.home()/'.t3/userdata/statev2.sqlite').as_uri()+'?mode=ro', uri=True) as db:
+        for chat in CHATS:
+            records = {row['hour']: row for row in usage(db, destination(chat), start.isoformat()[:13], end.isoformat()[:13])}
+            cursor = start
+            while cursor < end:
+                hour = cursor.isoformat()[:13]
+                row = records.get(hour, dict(hour=hour, turns=0, estimated_usd=0))
+                log('notice-hour', 'measured', chat=chat, **row)
+                cursor += timedelta(hours=1)
+    save(marker, end.isoformat())
+
+
+def main(args):
+    os.umask(0o077)
+    STATE.mkdir(parents=True, exist_ok=True)
+    if args == ['tick'] and not INTERVAL.exists():
+        return 0
+    ok = deliver(args)
+    if args == ['tick'] and INTERVAL.exists():
+        measure()
+    if not ok:
+        print('Delivery failed. Queued notices remain for the next check. Retry direct messages now.', file=sys.stderr)
+    return 0 if ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

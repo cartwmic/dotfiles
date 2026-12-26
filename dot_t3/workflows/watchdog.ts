@@ -192,6 +192,11 @@ workflow(
           return { enabled: true, errorsLastHour: 0, candidateCount: proofCount, details: proofFound.details.join("\n"), proof: true };
         }
         // Gate tracking (B1) runs after the proof return above, so a proof run never touches the real open-items.json.
+        const notices = path.join(os.homedir(), ".local/share/agent-harness/workflow_clients/notice_delivery.py");
+        if (fs.existsSync(notices)) {
+          const result = yield* Effect.promise(() => runCommandResult("python3", ["-IB", notices, "tick"], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } }));
+          if (result.code !== 0) appendWorkflowLog("watchdog-hourly", "notice-retry", "Check chat delivery and hourly usage", { action: "notice-check" });
+        }
         const { gates: gatesTracked, decisions } = yield* Effect.promise(() => trackGatesNow());
         const found = yield* Effect.promise(() => scanCandidates(watchdogNow(), decisions));
         const candidateCount = candidateCountOf(found);

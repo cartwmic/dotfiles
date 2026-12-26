@@ -31,6 +31,14 @@ export interface OwnerCtx {
   threadSource: string;
 }
 
+export function collectNotices(): boolean {
+  try {
+    return ["10", "20"].includes(fs.readFileSync(path.join(stateDir(), "notice-minutes"), "utf8").trim());
+  } catch {
+    return false;
+  }
+}
+
 function stateDir(): string {
   return path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state"), "agent-ops");
 }

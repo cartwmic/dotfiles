@@ -7,7 +7,6 @@
 // The card title is `<decision> Recommendation: <recommendation>`; `request.data` carries key, decision, recommendation, replyThreadId, urgent, choices and optional intent, so Main can list the card from `t3 workflow questions --kind decision --json`.
 // Two doors answer one card: T3's Workflows page, and Main's chat turn (`t3 workflow signal --run <id> --wait decision --id <id> '{"choice":...,"reason":...}'`).
 //
-// The Coordinator hears about every new card: the `log-opened` step also posts one short message in its thread (`newCardText`). It pings Main right away only for urgent cards or material corrections to choices already shown in chat; other non-urgent cards wait in the inbox for catch-up.
 // When T3 does not confirm that message, or no Coordinator is known, the message goes to Main instead. The card stays the record, and the answer goes through it.
 // That post lives INSIDE `log-opened`, not in a step of its own, on purpose: T3 replays a waiting run on the current code, so a new step before the ask would run when an already waiting card is answered.
 // For the same reason the choice ids below must not change for a payload that is already on a card. Fix the input in decision-open instead.
@@ -29,7 +28,7 @@
 // Every side effect is inside a journaled step, so a replay (a signal resumes the run) never sends a second message or writes a second row.
 import { URL } from "node:url";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, bareId, deliverToThread, makeAskOwner, messageRecord, stageRows } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, bareId, collectNotices, deliverToThread, makeAskOwner, messageRecord, stageRows } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 
 const { workflow, step } = T3;
@@ -259,6 +258,7 @@ workflow(
       links: Schema.optionalKey(Schema.Array(Schema.Struct({ label: Schema.String, url: Schema.String }))),
       replyThreadId: Schema.optionalKey(Schema.String),
       urgent: Schema.optionalKey(Schema.Boolean),
+      correction: Schema.optionalKey(Schema.Boolean),
       mainThreadId: Schema.optionalKey(Schema.String),
       notifyThreadId: Schema.optionalKey(Schema.String),
       timeout: Schema.optionalKey(Schema.String),
@@ -277,6 +277,7 @@ workflow(
       links?: Array<{ label: string; url: string }>;
       replyThreadId?: string;
       urgent?: boolean;
+      correction?: boolean;
       mainThreadId?: string;
       notifyThreadId?: string;
       timeout?: string;
@@ -340,7 +341,10 @@ workflow(
       "log-opened",
       { returns: Schema.Struct({ startedAtMs: Schema.Number }) },
       Effect.gen(function* () {
-        // The message first, then the card: a failed post never stops the card.
+        if (collectNotices() && !urgent && !payload.correction && !missing && !payload.notifyThreadId) {
+          row({ outcome: "opened", urgent, postedIn: "inbox", ...(itemKey !== "" ? { item: itemKey } : {}) });
+          return { startedAtMs: Date.now() };
+        }
         // A restart runs this step again, so each thread is searched for its own message before it is sent there. When the record cannot be read it is sent: a card shown twice is better than one not shown.
         const about = { key, runId, decision: payload.decision, recommendation: payload.recommendation, ...(missing !== "" ? { missing } : {}), links, choices: normChoices };
         const toCoordinator = thread.threadId === "" ? { state: "absent", detail: "no Coordinator thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, thread.threadId, newCardText(about)));
