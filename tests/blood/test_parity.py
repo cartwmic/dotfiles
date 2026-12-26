@@ -151,7 +151,7 @@ class BloodPythonParityTests(unittest.TestCase):
         cls._build_dir = tempfile.TemporaryDirectory(prefix="blood-parity-bins-")
         root = Path(cls._build_dir.name)
         cls._bins = {}
-        for name in ("decision-measures", "repo-facts"):
+        for name in ("decision-measures", "repo-facts", "shx-waiting"):
             pkg = REPO / "blood" / name
             if not BLOOD_CLI.fetch_locked_deps(blood_bin, pkg):
                 cls._build_dir.cleanup()
@@ -176,6 +176,18 @@ class BloodPythonParityTests(unittest.TestCase):
         if cls._build_dir is not None:
             cls._build_dir.cleanup()
             cls._build_dir = None
+
+    def test_compiled_waiting_selector(self):
+        native = self._bins["shx-waiting"].parent
+        stamp = BLOOD_CLI.expected_source_hashes(REPO)["shx-waiting"]
+        (native / ".shx-waiting.stamp").write_text(stamp + "\n")
+        subprocess.run(
+            [sys.executable, "-IB", REPO / "tests/shx/test_waiting.py"],
+            env=dict(os.environ, BLOOD_INSTALL_NATIVE=str(native), BLOOD_EXEC=str(BLOOD_EXEC),
+                     BLOOD_EXPECTED_STAMPS=str(REPO / "dot_local/share/blood/expected.txt"),
+                     SHX_EXPECT_NATIVE="1"),
+            check=True, timeout=180,
+        )
 
     def _run_pair(
         self,

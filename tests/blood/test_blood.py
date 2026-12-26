@@ -89,17 +89,6 @@ class PinAndChangedTests(unittest.TestCase):
                 if good is not None:
                     path.write_bytes(good)
 
-    def test_series_request_keeps_both_profiles_and_refuses_signed_edits(self):
-        sys.path.insert(0, str(ROOT / "scripts"))
-        import blood_release
-        draft = {"lines": ["Keep the original if results differ."]}
-        request = blood_release.prepare_rewrites("shx-waiting", draft)
-        self.assertIn("at home and at work", request["lines"][0])
-        self.assertIn("exactly the machines", request["lines"][1])
-        self.assertEqual(request["lines"][2], "3. Keep the original if results differ.")
-        with self.assertRaises(ValueError):
-            blood_release.prepare_rewrites("other", dict(request, card="approved"))
-
     def test_shipping_download_names_match_the_unmodified_installer(self):
         spec = importlib.util.spec_from_file_location("installer", BLOOD_SCRIPT)
         installer = importlib.util.module_from_spec(spec)
@@ -1073,6 +1062,23 @@ printf "LN=%s\\n" "$ln_out"
         self.assertEqual(len(sh_rows), 1)
         self.assertEqual(sh_rows[0]["outcome"], "prebuilt-failed")
         check_wrappers(sh_home, sh_env, expect_blood=False)
+
+        (cm_src / "dot_hello").write_text("v2\n")
+        for args in (["commit", "-am", "update hello"], ["push", "origin", "main"]):
+            subprocess.run(["git", "-C", cm_src, *args], env=git_env, check=True, capture_output=True)
+        commit_sha = subprocess.check_output(["git", "-C", cm_src, "rev-parse", "HEAD"], text=True).strip()
+        gate = self.tmp / "steward-tools/ci-main-status"
+        gate.write_text(f"#!/bin/sh\necho 'GREEN fixture passed on main, which contains HEAD; commit {commit_sha}'\n")
+        gate.chmod(0o755)
+        hello = sh_home / ".hello"
+        self.assertEqual(hello.read_text(), "v1\n")
+        before = state_online["hits"]
+        named = subprocess.run(["dotfiles-apply", "--contains", commit_sha, ".hello"], env=sh_env,
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(named.returncode, 0, named.stdout + named.stderr)
+        self.assertEqual(hello.read_text(), "v2\n")
+        self.assertEqual(state_online["hits"], before)
+        self.assertTrue((sh_state / "blood/retry").exists())
 
         # Online apply on a fresh pod home downloads each package once, leaves status empty, and repeat apply is a no-op.
         state_online["online"] = True

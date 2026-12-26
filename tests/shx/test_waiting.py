@@ -109,6 +109,31 @@ class WaitingTest(unittest.TestCase):
         self.addCleanup(server.server_close)
         return server
 
+    def test_previous_dispatcher_uses_original_selector(self):
+        server = self.serve({A: ("Example", [his("c1", "2026-11-20T10:00:00Z")])})
+        with tempfile.TemporaryDirectory() as tmp:
+            old = _Path(tmp) / "blood-exec"
+            old.write_text('#!/bin/sh\n[ "$#" -ge 3 ] || { echo usage >&2; exit 2; }\nshift\nexec "$@"\n')
+            old.chmod(0o755)
+            r, records = run(server, env={"BLOOD_EXEC": str(old)})
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("thread c1 ", r.stdout)
+            self.assertEqual(r.stderr, "")
+            self.assertEqual(records[0]["native_pages"], 0)
+
+    def test_selector_crash_names_page_and_status_without_a_partial_answer(self):
+        server = self.serve({A: ("Example", [his("c1", "2026-11-20T10:00:00Z")])})
+        with tempfile.TemporaryDirectory() as tmp:
+            dispatcher = _Path(tmp) / "blood-exec"
+            dispatcher.write_text(f"#!/bin/sh\necho {shutil.which('false')}\n")
+            dispatcher.chmod(0o755)
+            r, records = run(server, env={"BLOOD_EXEC": str(dispatcher)})
+            self.assertEqual(r.returncode, 3)
+            self.assertEqual(r.stdout, "")
+            for message in (r.stderr, records[0]["error"]["message"]):
+                self.assertIn(A, message)
+                self.assertIn("exit 1", message)
+
     def test_failed_selector_lookup_stops_and_records_the_refusal(self):
         server = self.serve({})
         with tempfile.TemporaryDirectory() as tmp:

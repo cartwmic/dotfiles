@@ -15,17 +15,6 @@ sys.path.insert(0, str(REPO / "scripts"))
 from blood import expected_source_hashes, sha256_file
 
 
-def prepare_rewrites(first: str, draft: dict) -> dict:
-    if not re.fullmatch(r"[a-z][a-z0-9-]*", first) or "card" in draft or "sha256" in draft:
-        raise ValueError("Use a command name and an unsigned request draft")
-    lines = [
-        "May we move your small programs to Blood one by one, at home and at work, without asking for each?",
-        f"Start with {first}. Each program stays on exactly the machines that have it today, does the same job and arrives through the normal update.",
-        *draft["lines"],
-    ]
-    return {**draft, "lines": [f"{i}. {line}" for i, line in enumerate(lines, 1)]}
-
-
 def check_release_text(archives: list[Path]) -> None:
     """Run only on the publishing computer. Never send private terms to a build worker."""
     name = subprocess.check_output(["git", "config", "--global", "user.name"], text=True).split()
@@ -164,9 +153,6 @@ def publish_release(root: Path, run: str, pr: str) -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "prepare":
-        print(json.dumps(prepare_rewrites(sys.argv[2], json.load(sys.stdin)), indent=2))
-        sys.exit(0)
     if len(sys.argv) == 4 and sys.argv[1] == "publish":
         sys.exit(publish_release(REPO, sys.argv[2], sys.argv[3]))
-    sys.exit("usage: blood_release.py prepare COMMAND < draft.json | publish RUN PR")
+    sys.exit("usage: blood_release.py publish RUN PR")

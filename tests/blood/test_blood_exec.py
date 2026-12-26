@@ -81,7 +81,7 @@ class BloodExecDispatchTests(unittest.TestCase):
 
     def test_resolve_only_reports_a_current_native_program(self):
         def resolve():
-            result = self._run_bash("blood-exec --resolve shx-waiting", [str(self.local_bin)])
+            result = self._run_bash("blood-exec --resolve true -- shx-waiting", [str(self.local_bin)])
             self.assertEqual(result.returncode, 0, result.stderr)
             return result.stdout.strip()
         self.assertEqual(resolve(), "")

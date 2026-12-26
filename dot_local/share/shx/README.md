@@ -44,7 +44,10 @@ image with no label: `anchor_text` is empty, and nothing can tell it from its ne
 ## shx-waiting
 
 The launcher uses the installed Blood selector when its source fingerprint matches.
-Node still reads pages, formats output and writes the local log. The selector reads
+Node uses the existing shared HTTP and file adapters so both comment commands
+keep the same request, error handling and log formats. The launcher calls
+`blood-exec --resolve true -- shx-waiting`. A previous dispatcher treats
+`true` as the fallback and returns no path, keeping JavaScript selection. The selector reads
 one JSON array of comment IDs, parent IDs, owner and resolution flags and normalized
 time keys on standard input. It returns root and message indices. Comment bodies,
 page URLs and credentials stay out of that exchange. The log counts pages handled

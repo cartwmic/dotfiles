@@ -16,9 +16,9 @@ refuse() {
 }
 
 resolve=false
-if [ "$#" -eq 2 ] && [ "$1" = --resolve ]; then
+if [ "$#" -eq 4 ] && [ "$1" = --resolve ] && [ "$2" = true ] && [ "$3" = -- ]; then
   resolve=true
-  set -- "$2" true --
+  set -- "$4" true --
 fi
 [ "$#" -ge 3 ] || refuse usage "usage: blood-exec <name> <fallback...> -- [args...]"
 name=$1

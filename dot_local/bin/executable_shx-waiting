@@ -13,7 +13,7 @@ fi
 dispatcher=${BLOOD_EXEC:-$HERE/blood-exec}
 SHX_THREADS=
 if [ -x "$dispatcher" ]; then
-	SHX_THREADS=$("$dispatcher" --resolve shx-waiting) ||
+	SHX_THREADS=$("$dispatcher" --resolve true -- shx-waiting) ||
 		PATH="$HERE:$PATH" exec "${AGENT_REFUSE:-agent-refuse}" shx-waiting selector-lookup 3 "could not locate the thread selector"
 fi
 export SHX_THREADS

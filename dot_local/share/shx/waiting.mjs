@@ -7,6 +7,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createFsStore } from './adapters/fs_store.mjs';
 import { api } from './adapters/shartifacts_http.mjs';
+import { ShxError } from './core/domain.mjs';
 import { runWaiting } from './core/waiting.mjs';
 
 const env = process.env;
@@ -15,7 +16,10 @@ const DEFAULT_BASE = 'https://shartifacts.internal.cartwmic.com';
 const store = createFsStore(join(env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'shx'), 'waiting.log');
 function selectThreads(metadata) {
   const result = spawnSync(env.SHX_THREADS, [], { input: JSON.stringify(metadata), encoding: 'utf8', maxBuffer: Infinity });
-  if (result.error || result.status !== 0) throw new Error('thread selection failed');
+  if (result.error || result.status !== 0) {
+    const cause = result.error?.code ?? result.signal ?? `exit ${result.status}`;
+    throw new ShxError('render_failed', `thread selection failed (${cause}). Report this failure before retrying.`);
+  }
   return JSON.parse(result.stdout);
 }
 
