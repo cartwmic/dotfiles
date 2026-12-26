@@ -338,7 +338,7 @@ def do_open(call, separate=False, send_with_missing=False):
         return usage(call, "stdin must be one JSON object with a non-empty string key (use a quoted heredoc)")
     call.rec.update(action="open", key=key)
     if "planRecord" in payload:
-        return usage(call, "planRecord is retired: attach T3 message pointers to the board item (plane-item add/comment Said: t3:<thread>/<msg>) and pass item + shartifacts link")
+        return usage(call, "planRecord is retired: attach T3 message pointers to the board item (plane-item add PROJECT-SEQ --said t3:<thread>/<msg>) and pass item + shartifacts link")
     problem = fix_choices(payload)
     reply = payload.get("replyThreadId")
     if problem is None and reply not in (None, "") and not (isinstance(reply, str) and THREAD_ID_SHAPE.fullmatch(reply.strip())):

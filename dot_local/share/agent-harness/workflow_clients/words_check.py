@@ -44,6 +44,10 @@ SHARTIFACT_PATH = re.compile(r"^/(?:view|a)/([A-Za-z0-9_-]{1,64})/?$")
 SIGN_IN_MASK = re.compile(r"(message:mcp:client%3A)[^:/\s]+")
 MSG_SQL = "select thread_id, role, created_at, payload_json from orchestration_v2_projection_messages where message_id = ?"
 PREV_SQL = "select message_id, role, created_at, payload_json from orchestration_v2_projection_messages where thread_id = ? and created_at < ? order by created_at desc limit 1"
+REPLIES_SQL = (
+    "select json_extract(payload_json, '$.text') from orchestration_v2_projection_messages where thread_id = ? and role = 'assistant' "
+    "and created_at > (select created_at from orchestration_v2_projection_messages where message_id = ?) order by created_at"
+)
 
 SYSTEM_PROMPT = (
     "You compare what an owner said with a text an agent wrote from it. "
@@ -276,6 +280,19 @@ def read_t3_messages(pointers, home=None, limit=READ_SECONDS, sign_in=None):
     return found, round(time.monotonic() - started, 3)
 
 
+def replies_after(pointers, home=None):
+    """What agents wrote to the owner in each named message's thread after that message."""
+    path = os.path.join(authors.t3_home(home), *authors.STORE)
+    try:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+        try:
+            return [text for tid, mid in pointers for (text,) in db.execute(REPLIES_SQL, (tid, mid)) if text]
+        finally:
+            db.close()
+    except sqlite3.Error as exc:
+        raise CheckError("T3 store could not be read: %s" % exc, code="t3-read-failed")
+
+
 def log_path():
     if os.environ.get("WORDS_CHECK_LOG"):
         return Path(os.environ["WORDS_CHECK_LOG"])
@@ -449,7 +466,7 @@ def run_check(item_key, caller, text=None, shartifact_urls=None, send_with_missi
             if item.get("off_t3") is True:
                 return finish(0, "off_t3", {"status": "off_t3", "missing": ""}, loss=False)
             raise CheckError(
-                '%s has no T3 pointers in Said:. Attach first: plane-item comment %s --text "Said: t3:<thread_id>/<message_id>"'
+                '%s has no T3 pointers in Said:. Attach first: plane-item add %s --said t3:<thread_id>/<message_id>'
                 % (item_key, item_key),
                 code="missing-pointers",
             )

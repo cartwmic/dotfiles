@@ -8,6 +8,7 @@ Run directly: python3 tests/plane-page/test_plane_item.py
 """
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -328,103 +329,127 @@ class PlaneItemTests(unittest.TestCase):
         r = self.run_script("transition", "WORK-1", "--state", "Nowhere")
         self.assertEqual(r.returncode, 1, "without --group an unknown name still fails")
 
-    def comparison(self, result, *extra, stdin=None, status=0, shipped=False):
+    def reader(self, *missing, raw=None):
+        """The environment of a run whose reader names these parts; `self.asked()` is what it was given."""
         home = Path(self.tmp.name)
-        seat = home / "seat"
-        seat.write_text('import json\nprint(json.dumps({"instanceId":"claudeAgent","model":"test-opus"}))')
-        if shipped:
-            seat.write_text('import json,sys\nprint(json.dumps({"instanceId":"claudeAgent","model":"test-opus" if sys.argv[2]=="reviewers.opus" else "test-sonnet"}))')
-        runner = home / "reader"
-        runner.write_text("import sys,json,pathlib\npathlib.Path(sys.argv[1]).write_text(sys.stdin.read())\nprint(" +
-                          repr(json.dumps({"result": result, "total_cost_usd": 0.02})) + ")")
-        prompt = home / "input"
-        prompt.unlink(missing_ok=True)
-        r = inproc.run(SCRIPT, "add", "WORK", "--title", "Compare", "--finished-when", "Options compared", "--who", "lead", *extra,
-                       input=stdin, env=self.env(SEAT_MODELS_BIN=str(seat), WORDS_CHECK_RUNNER=f"{sys.executable} {runner} {prompt}"))
-        self.assertEqual(r.returncode, status, r.stderr)
-        return r, prompt
+        (home / "seat").write_text('import json,sys\nprint(json.dumps({"instanceId":"claudeAgent","model":"test-opus" if sys.argv[2]=="reviewers.opus" else "test-sonnet"}))')
+        result = json.dumps({"missing": missing}) if raw is None else raw
+        (home / "reader").write_text("import sys,pathlib\npathlib.Path(sys.argv[1]).write_text(sys.stdin.read())\nprint(" + repr(json.dumps({"result": result, "total_cost_usd": 0.02})) + ")")
+        (home / "input").unlink(missing_ok=True)
+        return {"SEAT_MODELS_BIN": str(home / "seat"), "WORDS_CHECK_RUNNER": f"{sys.executable} {home / 'reader'} {home / 'input'}"}
 
-    def test_comparison_uses_opus_even_when_the_lead_is_not_opus(self):
-        _, prompt = self.comparison('{"untaken":[]}', "--said", "off-t3: meeting", "--words", "Compare", shipped=True)
-        self.assertTrue(prompt.exists())
+    def asked(self):
+        file = Path(self.tmp.name) / "input"
+        return json.loads(file.read_text()) if file.exists() else None
 
-    def test_rejected_add_has_no_unlogged_comparison(self):
+    def new(self, *more, finish="Options compared", stdin=None, **env):
+        return inproc.run(SCRIPT, "add", "WORK", "--title", "Compare", "--finished-when", finish, "--who", "lead", *more, input=stdin, env=self.env(**env))
+
+    def store(self, *rows):
+        """A made-up chat `t`: (author, text) in order, m0, m1, ... An agent's turn is a reply."""
+        t3_store.make(Path(self.tmp.name) / ".t3", [("t", "2026-12-25T01:%02d:00.000Z" % n, by, text) for n, (by, text) in enumerate(rows)])
+        db = sqlite3.connect(Path(self.tmp.name) / ".t3/userdata/statev2.sqlite")
+        for n, (by, _) in enumerate(rows):
+            if by == "agent":
+                db.execute("update orchestration_v2_projection_messages set role='assistant' where message_id=?", ("m%d" % n,))
+        db.commit()
+        db.close()
+
+    def test_a_part_without_a_place_keeps_the_task_from_being_saved_and_goes_to_the_writer_only(self):
+        r = self.new("--said", "off-t3: meeting", "--words", "Compare both and explain the risks", **self.reader("explain the risks"))
+        self.assertEqual((r.returncode, r.stdout, len(self.state["items"])), (1, "", 5))
+        self.assertIn("explain the risks", r.stderr)
+        self.assertIn("--elsewhere", r.stderr)
+        row = self.rows()[-1]
+        self.assertEqual((row["outcome"], row["comparison"], row["missing_count"], row["cost_usd"], row["model"]), ("failed", "missing", 1, 0.02, "test-opus"))
+        self.assertNotIn("risks", self.log.read_text())
+        self.assertEqual((self.asked()["owner_words"], self.asked()["finish_line"]), ("Compare both and explain the risks", "Finished when: Options compared"))
+
+    def test_a_part_that_stands_elsewhere_is_checked_and_stays_readable_in_the_task(self):
+        self.store(("user", "Why do tests sleep? Ban it. Also paint the shed and book a train."), ("agent", "They sleep because 246 old waits were **allowed** to stay."))
+        told = ("--elsewhere", "why they sleep => answered: 246 old waits were allowed to stay", "--elsewhere", "the shed => WORK-2", "--elsewhere", "the train => left out: he took it back")
+        r = self.new("--said", "t3:t/m0", *told, **self.reader())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("the shed => WORK-2", self.asked()["places"])
+        saved = self.state["items"][-1]["description_html"]
+        for line in ("Elsewhere: why they sleep =&gt; answered: 246 old waits were allowed to stay", "Elsewhere: the shed =&gt; WORK-2", "Elsewhere: the train =&gt; left out: he took it back"):
+            self.assertIn(line, saved)
+        self.assertEqual(self.rows()[-1]["elsewhere"], 3)
+
+    def test_a_place_that_is_not_there_is_refused_before_the_reader_is_asked(self):
+        self.store(("agent", "This was said before he asked it"), ("user", "Why do tests sleep?"), ("agent", "I will look into it."))
+        for place, code in (("answered: because of the old waits", 2), ("answered: This was said before he asked", 2), ("answered: look into it", 2), ("WORK-99", 1), ("later", 2), ("left out:", 2)):
+            with self.subTest(place):
+                r = self.new("--said", "t3:t/m1", "--elsewhere", "why => " + place, **self.reader())
+                self.assertEqual((r.returncode, len(self.state["items"]), self.asked()), (code, 5, None), r.stderr)
+
+    def test_later_words_go_into_the_item_with_the_wider_finish_line(self):
+        self.state["items"][0]["description_html"] = "<p>start my car by voice</p><p>Finished when: he starts it from his phone</p>"
+        words = ("add", "WORK-1", "--said", "off-t3: meeting", "--words", "my wife should be able to use it too")
+        r = self.run_script(*words, **self.reader("his wife can start it"))
+        self.assertEqual((r.returncode, self.state["patches"]), (1, []))
+        self.assertIn("his wife can start it", r.stderr)
+        self.assertEqual(self.asked()["finish_line"], "Finished when: he starts it from his phone", "without the words above it")
+        r = self.run_script(*words, "--finished-when", "his wife starts it from hers", **self.reader())
+        self.assertEqual((r.returncode, r.stdout), (0, "WORK-1 added\n"), r.stderr)
+        self.assertEqual(self.asked()["finish_line"], "Finished when: he starts it from his phone\nFinished when, also: his wife starts it from hers")
+        self.assertEqual(self.state["items"][0]["description_html"], "<p>start my car by voice</p><p>Finished when: he starts it from his phone</p><p>my wife should be able to use it too</p>"
+                         "<p>Said: off-t3: meeting</p><p>Finished when, also: his wife starts it from hers</p>")
+        self.assertEqual((len(self.state["items"]), self.state["comments"]), (5, {}))
+        self.assertEqual(self.run_script(*words, "--title", "x").returncode, 2, "an item that exists keeps its title")
+
+    def test_a_comment_cannot_hold_the_owners_words_while_the_finish_line_lacks_them(self):
+        self.state["items"][0]["description_html"] = "<p>Finished when: he starts it from his phone</p>"
+        r = self.run_script("comment", "WORK-1", "--text", "Said: t3:t/m0", **self.reader())
+        self.assertEqual((r.returncode, self.asked(), self.state["comments"]), (2, None, {}))
+        self.assertIn("plane-item add WORK-1", r.stderr)
+        note = "Michael, 25 December: \u201cmy wife should be able to use it too\u201d. The app has no command for it."
+        r = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
+        self.assertEqual((r.returncode, self.state["comments"]), (1, {}))
+        self.assertIn("his wife can start it", r.stderr)
+        self.assertEqual((self.rows()[-1]["comparison"], self.rows()[-1]["outcome"]), ("missing", "failed"))
+        self.assertEqual(self.run_script("comment", "WORK-1", "--text", note, **self.reader()).returncode, 0)
+        self.assertEqual(self.rows()[-1]["comparison"], "covered")
+        self.assertEqual(self.run_script("comment", "WORK-1", "--text", 'Merged. The log says "no space left".', **self.reader("x")).returncode, 0)
+        self.assertIsNone(self.asked(), "a note that does not quote the owner costs nothing")
+
+    def test_a_bare_reply_is_read_with_what_it_answers(self):
+        question = "1. Compare options? 2. Book a train?"
+        self.store(("agent", question), ("user", "Yes to both"))
+        self.assertEqual(self.new("--said", "t3:t/m1", **self.reader()).returncode, 0)
+        self.assertEqual((self.asked()["owner_words"], self.asked()["was_answering"]), ("Yes to both", question))
+        self.assertNotIn(question, self.state["items"][-1]["description_html"] + self.log.read_text())
+
+    def test_an_excerpt_is_read_with_the_passage_it_answers_and_without_the_rest(self):
+        cite = "[quote](t3-citation://v1/x?text=%s&comment=%s)"
+        self.store(("user", cite % ("Compare+options%3F", "Yes+both+of+them") + cite % ("Book+a+train%3F", "yes+please") + cite % ("Paint+it%3F", "no") + cite % ("Sell+it%3F", "no")))
+        for words, answering in (("Yes both of them", "Compare options?"), ("yes please (to the train)", "Book a train?"), ("no", "")):
+            with self.subTest(words):
+                r = self.new("--said", "t3:t/m0", "--words", "-", stdin=words + "\n", **self.reader())
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual((self.asked()["owner_words"], self.asked()["was_answering"]), (words, answering))
+        r = self.new("--said", "t3:t/m0", "--words", "Yes, compare everything", **self.reader())
+        self.assertIn("differs from the source", r.stderr)
+        self.assertIn("Book a train?", self.asked()["owner_words"])
+
+    def test_a_refused_add_asks_no_reader_and_a_refusal_by_plane_logs_the_cost(self):
         args = ("--said", "off-t3: meeting", "--words", "Compare")
-        _, prompt = self.comparison('{"untaken":[]}', *args, "--state", "Done", status=2)
-        self.assertFalse(prompt.exists())
+        self.assertEqual(self.new(*args, "--state", "Done", **self.reader()).returncode, 2)
+        self.assertIsNone(self.asked())
         self.state["reject_add"] = True
-        self.comparison('{"untaken":[]}', *args, status=1)
+        self.assertEqual(self.new(*args, **self.reader()).returncode, 1)
         self.assertEqual(self.rows()[-1]["cost_usd"], 0.02)
 
-    def test_piped_passage_omits_the_rest_of_the_message(self):
-        t3_store.make(Path(self.tmp.name) / ".t3", [("t", "2026-12-25T01:00:00.000Z", "user", "Compare both. Book a train.")])
-        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m0", "--words", "-", stdin="Compare both.\n")
-        self.assertEqual(json.loads(prompt.read_text())["original"], "Compare both.")
-
-    def test_comparison_is_private_and_never_changes_the_promise(self):
-        r, prompt = self.comparison('{"untaken":["explain the risks"]}', "--said", "off-t3: meeting", "--words", "Compare both and explain risks")
-        self.assertEqual(r.stdout, "WORK-6 added\n")
-        self.assertIn("explain the risks", r.stderr)
-        self.assertNotIn("explain the risks", self.state["items"][-1]["description_html"])
-        self.assertNotIn("risks", self.log.read_text())
-        self.assertEqual(self.rows()[-1]["comparison"], "missing")
-        self.assertIn("Options compared", json.loads(prompt.read_text())["accepted_or_answered"])
-
-    def test_reply_uses_the_question_privately_and_only_for_the_whole_reply(self):
-        question = "1. Compare options? 2. Book a train?"
-        t3_store.make(Path(self.tmp.name) / ".t3", [
-            ("t", "2026-12-25T01:00:00.000Z", "agent", question),
-            ("t", "2026-12-25T01:01:00.000Z", "user", "Yes"),
-            ("t", "2026-12-25T01:02:00.000Z", "agent", question),
-            ("t", "2026-12-25T01:03:00.000Z", "user", "Yes to 1, not 2"),
-            ("t", "2026-12-25T01:04:00.000Z", "agent", question),
-            ("t", "2026-12-25T01:05:00.000Z", "user", "Yes to both"),
-        ])
-        for mid, reply, verdict in (("m1", "Yes", '{"untaken":["Book a train"]}'),
-                                    ("m5", "Yes to both", '{"untaken":["Book a train"]}'),
-                                    ("m3", "Yes to 1, not 2", '{"untaken":[]}')):
-            r, prompt = self.comparison(verdict, "--said", "t3:t/" + mid)
-            original = json.loads(prompt.read_text())["original"]
-            self.assertIn(question, original)
-            self.assertTrue(original.endswith(reply))
-            self.assertEqual("Book a train" in r.stderr, mid != "m3")
-            saved = self.state["items"][-1]["description_html"]
-            self.assertIn(reply, saved)
-            self.assertNotIn(question, saved)
-            self.assertNotIn(question, self.log.read_text())
-        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m1", "--said", "t3:t/m3", "--words", "Yes to 1")
-        self.assertEqual(json.loads(prompt.read_text())["original"], "Yes to 1")
-
-    def test_whole_message_or_only_the_exact_passage(self):
-        original = "Compare both and explain risks. Also book a train."
-        quote = "[quote](t3-citation://v1/x?text=Options&comment=Compare+both)"
-        t3_store.make(Path(self.tmp.name) / ".t3", [("t", "2026-12-25T01:00:00.000Z", "user", original),
-                                                      ("t", "2026-12-25T01:01:00.000Z", "user", quote + " Book a train.")])
-        for words in (None, "Compare both and explain risks."):
-            r, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m0", *(["--words", words] if words else []))
-            self.assertEqual(r.stderr, "")
-            self.assertEqual(json.loads(prompt.read_text())["original"], words or original)
-            self.assertTrue(self.state["items"][-1]["description_html"].startswith("<p>" + (words or original) + "</p>"))
-
-        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m1", "--words", "Compare both")
-        self.assertEqual(json.loads(prompt.read_text())["original"], "Compare both")
-
-        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m1", "--words", quote)
-        self.assertNotIn("Book a train", prompt.read_text())
-        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m0", "--said", "t3:t/m1", "--words", "Compare both and explain risks.")
-        self.assertEqual(json.loads(prompt.read_text())["original"], "Compare both and explain risks.")
-
     def test_unavailable_reader_and_switch_keep_the_task(self):
-        r, prompt = self.comparison("bad", "--said", "off-t3: meeting", "--words", "Compare both")
+        args = ("--said", "off-t3: meeting", "--words", "Compare both")
+        r = self.new(*args, **self.reader(raw="bad"))
         self.assertIn("not checked", r.stderr)
-        self.assertEqual(self.state["items"][-1]["name"], "Compare")
-        prompt.unlink()
+        self.assertEqual((r.returncode, self.state["items"][-1]["name"], self.rows()[-1]["comparison"]), (0, "Compare", "unavailable"))
         switch = Path(self.tmp.name) / ".config/agent-harness/plane-compare.off"
         switch.parent.mkdir(parents=True)
         switch.touch()
-        r, prompt = self.comparison("bad", "--said", "off-t3: meeting", "--words", "Compare both")
-        self.assertEqual(r.stderr, "")
-        self.assertFalse(prompt.exists())
+        r = self.new(*args, **self.reader("a part"))
+        self.assertEqual((r.returncode, r.stderr, self.asked(), self.rows()[-1]["comparison"]), (0, "", None, "off"))
 
     def add(self, *more, project="WORK"):
         return self.run_script("add", project, "--title", "Refunds by text", "--words", "let me text <you> for a refund", "--said", "t3:thread-1/msg-1",
@@ -439,10 +464,10 @@ class PlaneItemTests(unittest.TestCase):
                                                   "<p>Finished when: a text gets the money back</p><p>Who does it: the refund lead</p>")
         self.assertEqual((self.rows()[-1]["item"], self.rows()[-1]["outcome"]), ("WORK-6", "added"))
         self.assertNotIn("refund", self.log.read_text(), "the log never holds an item's text")
-        self.assertEqual(self.run_script("comment", "WORK-6", "--text", "Said: t3:thread-1/msg-2, t3:thread-1/msg-1").returncode, 0)
+        self.assertEqual(self.run_script("add", "WORK-6", "--words", "today", "--said", "t3:thread-1/msg-2, t3:thread-1/msg-1").returncode, 0)
         child = json.loads(self.run_script("show", "WORK-6").stdout)
         self.assertEqual((child["title"], child["text"]), ("Refunds by text", "let me text <you> for a refund\nSaid: t3:thread-1/msg-1\n"
-                                                           "Finished when: a text gets the money back\nWho does it: the refund lead"), "a reader sees what the item covers")
+                                                           "Finished when: a text gets the money back\nWho does it: the refund lead\ntoday\nSaid: t3:thread-1/msg-2, t3:thread-1/msg-1"), "a reader sees what the item covers")
         self.assertEqual(child["parent"], {"key": "WORK-2", "title": "secret item title 2", "state": "Todo", "group": "unstarted"})
         self.assertEqual(child["messages"], [{"thread_id": "thread-1", "message_id": "msg-1"}, {"thread_id": "thread-1", "message_id": "msg-2"}])
         self.assertFalse(child["off_t3"])
@@ -488,7 +513,7 @@ class PlaneItemTests(unittest.TestCase):
     def test_add_without_options_sends_only_the_title_and_the_text_and_a_bad_request_writes_nothing(self):
         self.assertEqual(self.add().returncode, 0)
         self.assertEqual({"parent", "priority"} & set(self.state["items"][-1]), set())
-        self.assertEqual(self.add(project="WORK-1").returncode, 2)
+        self.assertEqual(self.add(project="WORK 1").returncode, 2)
         self.assertEqual(self.add("--parent", "OTH-1").returncode, 2, "a goal in another project")
         self.assertEqual(self.add("--parent", "WORK-99").returncode, 1)
         self.assertEqual(self.add("--words", " ").returncode, 2, "no words of the owner")
