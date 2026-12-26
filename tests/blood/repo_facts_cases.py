@@ -7,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SKILLS = ROOT / "dot_local/share/agent-harness/canonical/skills"
@@ -67,20 +66,24 @@ class Parity(unittest.TestCase):
             with self.subTest("rejected archive"):
                 self.compare(repo)
 
-    def test_release_help_before_install(self):
+    def test_help_before_and_after_install(self):
         with tempfile.TemporaryDirectory() as tmp:
-            env = dict(os.environ, HOME=tmp, COLUMNS="80")
-            env.pop("REPO_FACTS_SKILLS", None)
-            result = subprocess.run([env["REPO_FACTS_BIN"], "--help"], env=env,
-                                    capture_output=True, text=True, cwd=tmp)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            with patch.dict(os.environ, COLUMNS="80"):
-                self.assertEqual(result.stdout, python_cli("--help").stdout)
-
-    def test_terminal_width(self):
-        for cols in ("52", "120"):
-            with self.subTest(cols=cols), patch.dict(os.environ, COLUMNS=cols):
-                self.compare("--help")
+            for width in ("80", "52", "120"):
+                with self.subTest(width=width):
+                    env = dict(os.environ, HOME=tmp, COLUMNS=width)
+                    if width == "80":
+                        # Release verification runs without any installed skills.
+                        env.pop("REPO_FACTS_SKILLS", None)
+                    else:
+                        env["REPO_FACTS_SKILLS"] = str(SKILLS)
+                    outputs = []
+                    for cmd in ([sys.executable, "-IB", SCRIPTS / "repo_facts.py"],
+                                [env["REPO_FACTS_BIN"]]):
+                        result = subprocess.run([*cmd, "--help"], env=env, cwd=tmp,
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        outputs.append(result.stdout)
+                    self.assertEqual(*outputs)
 
     def test_wrapper_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
