@@ -432,6 +432,10 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(other.returncode, 2, "the message is not of that chat")
         own = self.run_script("add", "WORK-2", "--said", "off-t3: meeting", "--words", "her phone too", "--elsewhere", "her phone => work-2", **self.reader())
         self.assertEqual((own.returncode, self.state["patches"]), (2, []), "an item is not its own other place")
+        self.state["items"][2]["state"] = "s-gone"
+        gone = self.new("--said", "off-t3: meeting", "--words", "her phone too", "--elsewhere", "her phone => WORK-3", **self.reader())
+        self.assertEqual((gone.returncode, len(self.state["items"]), self.asked()), (2, 5, None), "nobody delivers a part on a cancelled item")
+        self.assertIn("WORK-3 is cancelled", gone.stderr)
         self.assertEqual(self.new("--said", "t3:t/m1", "--elsewhere", "why => answered: Legacy test debt.", **self.reader()).returncode, 0, "a short answer out of a longer reply")
 
     def test_later_words_go_into_the_item_with_the_wider_finish_line(self):
@@ -448,6 +452,12 @@ class PlaneItemTests(unittest.TestCase):
                          "<p>Said: off-t3: meeting</p><p>Finished when, also: his wife starts it from hers</p>")
         self.assertEqual((len(self.state["items"]), self.state["comments"]), (5, {}))
         self.assertEqual(self.run_script(*words, "--title", "x").returncode, 2, "an item that exists keeps its title")
+        for state in ("s-done", "s-gone"):
+            self.state["items"][0]["state"] = state
+            before = len(self.state["patches"])
+            closed = self.run_script(*words, "--finished-when", "his wife starts it from hers", **self.reader())
+            self.assertEqual((closed.returncode, len(self.state["patches"]), self.asked()), (2, before, None), "nobody works on a closed item")
+            self.assertIn("open it again first", closed.stderr)
 
     def test_a_comment_cannot_hold_the_owners_words_while_the_finish_line_lacks_them(self):
         self.state["items"][0]["description_html"] = "<p>Finished when: he starts it from his phone</p>"
@@ -524,6 +534,8 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((r.returncode, r.stderr, self.asked(), self.rows()[-1]["comparison"]), (0, "", None, "off"))
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Said: t3:t/m0", **self.reader("a part")).returncode, 0, "off means that nothing new is refused")
         self.assertEqual(self.new(*args, "--elsewhere", "x => later", **self.reader("a part")).returncode, 0)
+        self.state["items"][0]["state"] = "s-done"
+        self.assertEqual(self.run_script("add", "WORK-1", *args, **self.reader("a part")).returncode, 0)
 
     def add(self, *more, project="WORK"):
         return self.run_script("add", project, "--title", "Refunds by text", "--words", "let me text <you> for a refund", "--said", "t3:thread-1/msg-1",
