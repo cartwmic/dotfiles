@@ -1,26 +1,6 @@
 /// CLI entry point and SQLite/log adapters for decision-measures.
 namespace dm
 
-extern service SqlShim {
-    fn query(
-        path: std.ffi.CStr,
-        sql: std.ffi.CStr,
-        p1: std.ffi.CStr,
-        p2: std.ffi.CStr,
-        nparams: i32,
-        ncols: i32,
-        mut handle_out: u64,
-        mut out_len: std.ffi.CSize,
-        mut err: [u8],
-    ) -> i32 = "dm_sqlite_query"
-    fn take_buf(handle: u64, mut dst: [u8]) = "dm_buf_take"
-}
-
-priv struct DbErr {
-    pub op: str,
-    pub detail: str,
-}
-
 @derive(std.Json)
 priv struct LogRow {
     pub action: str,
@@ -45,12 +25,6 @@ priv struct LogRow {
     pub path: Option<str>,
     pub since: Option<str>,
     pub utc: str,
-}
-
-priv fn c_err_str(buf: [u8]) -> str {
-    let end = 0u64
-    while end < buf.len() && buf[end] != 0u8 { end = end + 1u64 }
-    try { std.text.from_utf8_slice(buf[0u64..end])? } catch { _ => "sqlite error" }
 }
 
 priv fn log_run(row: LogRow) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -88,85 +62,7 @@ priv fn log_failed(
     })
 }
 
-priv fn read_u32_le(b: [u8], pos: u64) -> u64 {
-    b[pos].to_u64()
-        + (b[pos + 1u64].to_u64() << 8u64)
-        + (b[pos + 2u64].to_u64() << 16u64)
-        + (b[pos + 3u64].to_u64() << 24u64)
-}
-
-priv fn alloc_zero_vec(n: u64) -> std.Vec<u8> {
-    let cap = std.num.max(n, 1u64)
-    let v = std.Vec.with_capacity<u8>(cap)
-    for _ in 0u64..cap { v.push(0u8) }
-    v
-}
-
-priv fn run_query(db_path: str, sql: str, p1: str, p2: str, nparams: i32, ncols: i32) -> Vec<str> needs { SqlShim, std.sys.Stdio } fails { DbErr } {
-    let fields: Vec<str> = []
-    provide { std.mem.Arena } {
-        let err = alloc_zero_vec(512u64)
-        let handle = 0u64
-        let out_len = std.ffi.CSize.from_u64(0u64)
-        let c_db = try { std.ffi.CStr.from_str(db_path)? } catch {
-            _ => {
-                let msg = "cannot open ${db_path}: invalid path"
-                std.sys.Stdio.eprintln(msg)
-                fail DbErr { op: "open_db", detail: msg }
-            }
-        }
-        let c_sql = try { std.ffi.CStr.from_str(sql)? } catch {
-            _ => fail DbErr { op: "query_db", detail: "invalid sql" }
-        }
-        let c_p1 = try { std.ffi.CStr.from_str(p1)? } catch {
-            _ => fail DbErr { op: "query_db", detail: "invalid query parameter" }
-        }
-        let c_p2 = try { std.ffi.CStr.from_str(p2)? } catch {
-            _ => fail DbErr { op: "query_db", detail: "invalid query parameter" }
-        }
-        let rc = SqlShim.query(
-            c_db,
-            c_sql,
-            c_p1,
-            c_p2,
-            nparams,
-            ncols,
-            mut handle,
-            mut out_len,
-            mut err.slice_mut(0u64, err.len()),
-        )
-        if rc == -1 {
-            let msg = "cannot open ${db_path}: ${c_err_str(err.view_of())}"
-            std.sys.Stdio.eprintln(msg)
-            fail DbErr { op: "open_db", detail: msg }
-        }
-        if rc != 0 {
-            let msg = "schema changed: ${c_err_str(err.view_of())}"
-            std.sys.Stdio.eprintln(msg)
-            fail DbErr { op: "query_db", detail: msg }
-        }
-        let n = out_len.to_u64()
-        if n > 0u64 && handle != 0u64 {
-            let out = alloc_zero_vec(n)
-            SqlShim.take_buf(handle, mut out.slice_mut(0u64, out.len()))
-            let bv = out.view_of()
-            let pos = 0u64
-            while pos + 4u64 <= n {
-                let flen = read_u32_le(bv, pos)
-                pos = pos + 4u64
-                if pos + flen > n { break }
-                fields.push(try { std.text.from_utf8_slice(bv[pos..(pos + flen)])? } catch { _ => "" })
-                pos = pos + flen
-            }
-        } else if handle != 0u64 {
-            let empty = alloc_zero_vec(1u64)
-            SqlShim.take_buf(handle, mut empty.slice_mut(0u64, 0u64))
-        }
-    }
-    fields
-}
-
-priv fn query_answers(db_path: str, rows: [Row]) -> Map<u64, bool> needs { SqlShim, std.sys.Stdio } fails { DbErr } {
+priv fn query_answers(db_path: str, rows: [Row]) -> Map<u64, bool> needs { sqlite.SqlShim } fails { sqlite.DbErr } {
     let found = Map.new<u64, bool>()
     let cache_exists = Map.new<str, bool>()
     let cache_texts = Map.new<str, Vec<str>>()
@@ -176,7 +72,7 @@ priv fn query_answers(db_path: str, rows: [Row]) -> Map<u64, bool> needs { SqlSh
         let bare = try { std.text.strip_prefix(r.thread, "mcp:")? } catch { _ => r.thread.clone() }
         if cache_exists.lookup(bare).is_none() {
             let mcp = "mcp:${bare}"
-            let ex = run_query(
+            let ex = sqlite.query(
                 db_path,
                 "select exists (select 1 from orchestration_v2_projection_messages where thread_id in (?1, ?2))",
                 bare,
@@ -187,7 +83,7 @@ priv fn query_answers(db_path: str, rows: [Row]) -> Map<u64, bool> needs { SqlSh
             let has_thread = !ex.is_empty() && ex[0u64] != "0"
             cache_exists.insert(bare.clone(), has_thread)
             let texts = if has_thread {
-                run_query(
+                sqlite.query(
                     db_path,
                     "select coalesce(json_extract(payload_json, '$.text'), '') from orchestration_v2_projection_messages where role = 'user' and thread_id in (?1, ?2)",
                     bare,
@@ -209,8 +105,8 @@ priv fn query_answers(db_path: str, rows: [Row]) -> Map<u64, bool> needs { SqlSh
     found
 }
 
-priv fn query_day_counts(db_path: str, thread: str) -> Vec<DayCount> needs { SqlShim, std.sys.Stdio } fails { DbErr } {
-    let raw = run_query(
+priv fn query_day_counts(db_path: str, thread: str) -> Vec<DayCount> needs { sqlite.SqlShim } fails { sqlite.DbErr } {
+    let raw = sqlite.query(
         db_path,
         "select coalesce(created_at, ''), coalesce(json_extract(payload_json, '$.text'), '') from orchestration_v2_projection_messages where thread_id = ? and role = 'user'",
         thread,
@@ -312,11 +208,14 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     }
     let rows = parse_decision_rows(log_text, since_str)
     let has_db = common.is_regular_file(db_path)
+    // Python checks the literal path, then opens it as a SQLite URI.
+    let db_uri = "file:${db_path}?mode=ro"
 
-    provide { dm.SqlShim } {
+    provide { sqlite.SqlShim } {
         let found = if has_db {
-            try { query_answers(db_path, rows.view_of())? } catch {
-                DbErr { op, detail } => {
+            try { query_answers(db_uri, rows.view_of())? } catch {
+                sqlite.DbErr { op, detail } => {
+                    std.sys.Stdio.eprintln(detail)
                     log_failed(timer, action_id, utc_z, "failed", since_opt, .Some(first), op, .Some(db_path), detail)
                     return 1
                 }
@@ -326,8 +225,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
 
         let days: Option<Vec<DayCount>> = if has_db {
-            let d = try { query_day_counts(db_path, main_thread)? } catch {
-                DbErr { op, detail } => {
+            let d = try { query_day_counts(db_uri, main_thread)? } catch {
+                sqlite.DbErr { op, detail } => {
+                    std.sys.Stdio.eprintln(detail)
                     log_failed(timer, action_id, utc_z, "failed", since_opt, .Some(first), op, .Some(db_path), detail)
                     return 1
                 }

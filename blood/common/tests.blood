@@ -26,7 +26,7 @@ test "format_duration_s_3 matches Python round(dt, 3) formatting" {
 test "push_json_str escapes non-ASCII and surrogate pairs" {
     let uni = std.bytes.Bytes.new()
     push_json_str(mut uni, "a—b→😀")
-    assert try { uni.to_str()? } catch { _ => "" } == "\"a\\u2014b\\u2192\\ud83d\\ude00\""
+    assert (uni.to_str() ?? "") == "\"a\\u2014b\\u2192\\ud83d\\ude00\""
 }
 
 test "encode_pretty_ascii formats indented JSON matching Python ensure_ascii" {
