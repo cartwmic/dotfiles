@@ -4,7 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { account, choose, forecast, pool, availableAccounts, fillEstimates, nextSlot, comparison } from "../../dot_local/share/steward-checks/job-pace.ts";
+import {
+  nextMove,
+  measuredTurn,
+  assessHandoff,
+  account,
+  choose,
+  forecast,
+  pool,
+  availableAccounts,
+  fillEstimates,
+  nextSlot,
+  comparison,
+} from "../../dot_local/share/steward-checks/job-pace.ts";
 import type { Turn } from "../../dot_local/share/steward-checks/job-pace.ts";
 import type { Judged } from "../../dot_local/share/steward-checks/allowances.ts";
 
@@ -33,8 +45,8 @@ const history = [-2, -1, 0].map((n) => ({
   sessionLeft: 30 - 5 * n,
   sessionResetsAt: time(4),
 }));
-const done: Turn = { id: "done", start: now - 2 * hour, end: now, kind: "lead", finished: true };
-const lead = (id: string): Turn => ({ ...done, id, start: now - hour / 8, end: now, finished: false });
+const done: Turn = { id: "done", start: now - 2 * hour, end: now, kind: "lead", movable: false, finished: true, history: 10000 };
+const lead = (id: string): Turn => ({ ...done, id, start: now - hour / 8, end: now, history: 100, finished: false, movable: true });
 it("shows a completed job estimate and distinguishes players from leads", () => {
   const a = forecast(row, [done], history, now);
   assert.deepEqual(choose([a], "lead")?.quote, { ms: 2 * hour, cost: 2, count: 1 });
@@ -248,4 +260,43 @@ it("an early renewal charges the new week's first reading, even with the old dea
   );
   assert.equal(a.jobs.get("done")!.points, 1);
   assert.equal(availableAccounts([a], [{ key: a.key, at: time(-0.25), cost: 2, resetsAt: time(24) }]).length, 0);
+});
+
+it("out of twelve idle leads only the best net relief moves, never one running or almost done", () => {
+  const group = Array.from({ length: 12 }, (_, i) => ({ ...lead(String(i)), history: 500 - i }));
+  const target = forecast(row, [done], history, now);
+  function move(turns: Turn[]) {
+    return nextMove([forecast({ ...row, driver: "claudeAgent", perHour: 5 }, [done, ...turns], history, now), target]);
+  }
+  assert.equal(move(group)?.id, "11");
+  assert.equal(
+    move([
+      { ...lead("running"), end: null },
+      { ...lead("finishing"), start: now - 1.9 * hour },
+    ]),
+    undefined,
+  );
+  assert.equal(move([{ ...lead("moved"), priorMs: hour * 1.85 }]), undefined);
+  assert.equal(move([{ ...lead("costly"), history: 1e6 }]), undefined);
+});
+
+it("a move waits for both meters and stops on costly repeated work or missing cache data", () => {
+  const src = forecast({ ...row, driver: "claudeAgent", perHour: 6 }, [done, lead("moving")], history, now);
+  const dest = forecast(row, [done], history, now);
+  const choice = nextMove([src, dest]);
+  assert.ok(choice);
+  const move = { ...choice, at: time(-0.09) };
+  assert.equal(measuredTurn(move, src, dest), undefined);
+  const turn = { ...lead("moving"), start: now - hour * 0.08, end: now - hour * 0.02 };
+  const after = forecast(row, [done, turn], history, now);
+  assert.equal(measuredTurn(move, { ...src, at: turn.end }, after), undefined);
+  assert.equal(measuredTurn(move, src, { ...after, at: turn.end }), undefined);
+  const ms = measuredTurn(move, src, after);
+  assert.equal(ms, 0.06 * hour);
+  const finished = forecast(row, [done, { ...turn, finished: true }], history, now);
+  const costly = assessHandoff(move, src, finished, ms, 400, 1)!;
+  assert.equal(costly.reloaded, 100);
+  assert.match(costly.stopped!, /repeating work/);
+  assert.match(assessHandoff(move, src, after, ms, undefined, 0)!.stopped!, /missing cache/);
+  assert.equal(assessHandoff(move, src, after, ms, 0, 0), undefined);
 });

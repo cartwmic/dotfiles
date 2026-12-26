@@ -13,6 +13,8 @@ export interface Turn {
   end: number | null;
   finished: boolean;
   priorMs?: number;
+  history?: number | null;
+  movable?: boolean;
   created?: number;
   previousPool?: string;
 }
@@ -251,4 +253,57 @@ export function comparison(accounts: Pick<Forecast, "key" | "turns">[], since: n
     else if (previous !== key) period.moves++;
   }
   return result;
+}
+
+// Compare hours of allowance, since a point on one plan is not a point on another.
+export function nextMove(accounts: Forecast[], destinations = accounts) {
+  return accounts
+    .flatMap((source) => {
+      const typical = source.estimates.lead;
+      if (!typical || !(source.recent > source.rate && source.rate > 0)) return [];
+      return [...source.jobs.values()].flatMap(({ turn, ms }) => {
+        if (!turn.movable || turn.kind !== "lead" || turn.finished || !turn.end || !turn.history) return [];
+        const fraction = 1 - (ms + (turn.priorMs ?? 0)) / typical.ms;
+        // Do not move a lead with less than one normal turn of work left.
+        if (fraction * typical.ms <= turn.end - turn.start) return [];
+        const saved = fraction * typical.cost;
+        return destinations.flatMap((dest) => {
+          const quote = dest.estimates.lead;
+          if (dest === source || !quote || dest.rate <= 0) return [];
+          const histories = [...dest.jobs.values()].filter((j) => j.turn.kind === "lead" && j.turn.finished && j.turn.history);
+          const tokens = histories.reduce((n, j) => n + j.turn.history!, 0);
+          if (!tokens) return [];
+          // Equivalent cost of reloading one context, scaled by the observed
+          // history size and points per turn on the receiving account.
+          const reload = (turn.history * histories.reduce((n, j) => n + j.points / dest.turns.filter((t) => t.id === j.turn.id).length, 0)) / tokens;
+          const cost = fraction * quote.cost + reload;
+          const gain = saved / source.rate - reload / dest.rate;
+          if (!(gain > 0 && dest.room(cost) >= 0)) return [];
+          return [{ id: turn.id, from: source.key, to: dest.key, history: turn.history, saved, reload, cost, gain }];
+        });
+      });
+    })
+    .sort((a, b) => b.gain - a.gain)[0];
+}
+
+export type Move = NonNullable<ReturnType<typeof nextMove>> & { at: string };
+
+export function measuredTurn(move: Move, src: Forecast, dest: Forecast) {
+  const turns = dest.turns.filter((t) => t.id === move.id && t.start >= Date.parse(move.at));
+  if (!turns.length || turns.some((t) => !t.end || Math.min(src.at, dest.at) <= t.end!)) return;
+  return turns.reduce((n, t) => n + t.end! - t.start, 0);
+}
+
+export function assessHandoff(move: Move, src: Forecast, dest: Forecast, ms: number, uncached: number | undefined, repeated: number) {
+  // A completed turn releases the next move. Only settlement gives us the whole cost.
+  const finished = dest.jobs.get(move.id)?.turn.finished;
+  if (!finished && uncached != null) return;
+  const saved = ms * src.price;
+  const spent = ms * dest.price;
+  const reloaded = uncached == null ? null : Math.min(uncached, move.history);
+  const loss = reloaded === null ? null : (move.reload * reloaded) / move.history + repeated * spent;
+  let stopped: string | undefined;
+  if (loss === null || !Number.isFinite(loss) || !spent || !saved) stopped = "Moves stopped: missing cache or usage reading for the last handoff";
+  else if (loss * src.rate >= saved * dest.rate) stopped = "Moves stopped: reloading history and repeating work cost at least the estimated relief";
+  return { saved, spent, reloaded, loss, stopped };
 }
