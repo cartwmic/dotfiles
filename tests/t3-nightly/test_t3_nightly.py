@@ -449,7 +449,7 @@ class Requests(WithT3):
 
     def test_the_launcher_of_this_t3_is_seen_and_ended_and_no_other(self):
         def start(base):   # its own words: <base>/runtime/versions/<version>/t3 __service-launcher
-            self.put(base / "__service-launcher", "import time\nprint(flush=True)\ntime.sleep(60)\n")
+            self.put(base / "__service-launcher", "import signal\nprint(flush=True)\nsignal.pause()\n")
             process = subprocess.Popen([str(base / "runtime/versions" / OLD / "t3"), "__service-launcher"], executable=sys.executable, cwd=base, stdout=subprocess.PIPE)
             self.addCleanup(process.stdout.close)
             self.addCleanup(process.wait)
