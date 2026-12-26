@@ -47,7 +47,7 @@ def git(*args, check=True, cwd=None, index=None):
     env = {**os.environ, "GIT_INDEX_FILE": index} if index else None
     result = subprocess.run(["git", *args], capture_output=True, text=True, cwd=cwd, env=env)
     if check and result.returncode:
-        raise Fail(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+        raise Fail(f"git {' '.join(map(str, args))} failed: {result.stderr.strip()}")
     return result.stdout.strip()
 
 

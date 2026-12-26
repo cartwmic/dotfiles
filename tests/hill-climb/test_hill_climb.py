@@ -154,6 +154,10 @@ class ClimbTest(unittest.TestCase):
         self.assertNotIn("secret", out + Path(".hill-climb/speed/log.jsonl").read_text())
         self.assertEqual(self.card()["best"]["score"], 3)
 
+    def test_batch_copy_failure_reports_the_git_error(self):
+        with self.assertRaisesRegex(climb.Fail, "git clone"):
+            climb.copy_climb(self.repo)
+
     def test_batch_refuses_paths_outside_before_copy(self):
         code, out = self.batch("--guard", "test -d /tmp")
         self.assertNotEqual(code, 0)
