@@ -10,7 +10,8 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
     json_extract(t.payload_json,'$.lineage.parentThreadId') AS parent,
     json_extract(t.payload_json,'$.providerInstanceId') AS driver,
     json_extract(t.payload_json,'$.modelSelection.model') AS model,
-    json_array_length(t.payload_json,'$.pullRequests') AS prs,
+    EXISTS (SELECT 1 FROM json_each(t.payload_json,'$.pullRequests') pr
+      WHERE coalesce(json_extract(pr.value,'$.snapshot.state'),'open') NOT IN ('closed','merged')) AS prs,
     json_extract(p.payload_json,'$.contextUsage.usedTokens') AS tokens,
     (SELECT substr(json_extract(m.payload_json,'$.text'),1,256) FROM orchestration_v2_projection_messages m
      WHERE m.thread_id=t.thread_id AND m.role='user' ORDER BY m.created_at LIMIT 1) AS brief
@@ -116,8 +117,8 @@ export function repeatShare(rows: Iterable<{ cmd?: unknown; updated_at?: unknown
 
 // The first request after a switch is the one that pays for reloading history.
 // Never treat a missing provider sample as a free handoff.
-export async function firstInput(home: string, db: DatabaseSync, id: string, since: number) {
-  const { createReadStream, existsSync } = await import("node:fs");
+export async function firstInput(home: string, db: DatabaseSync, id: string, since: number, through?: number) {
+  const { createReadStream, existsSync, statSync } = await import("node:fs");
   const { createInterface } = await import("node:readline");
   const root = home + "/.t3/userdata/";
   const ref = db
@@ -128,18 +129,34 @@ export async function firstInput(home: string, db: DatabaseSync, id: string, sin
     .get(id);
   if (ref?.driver === "antigravity" && ref.native) {
     const file = root + "usage-antigravity-cache-v1.json";
-    if (!existsSync(file)) return;
-    let tail = "";
-    // Read just the matching conversation's first usage tuple, in bounded chunks.
+    // Limits and the usage cache are refreshed independently.
+    if (!existsSync(file) || (through && statSync(file).mtimeMs < through)) return "pending" as const;
+    const marker = "/" + ref.native + '.db":';
+    let tail = "", found = false, earliest = Infinity;
+    let sample: { uncached: number; cached: number } | undefined;
+    // A model change can keep the same conversation. Its usage tuples
+    // are not necessarily in time order. Never cross into another entry.
     for await (const chunk of createReadStream(file, { encoding: "utf8" })) {
-      const text = tail + chunk;
-      const pos = text.indexOf("/" + ref.native + '.db":');
-      if (pos >= 0) {
-        const row = text.slice(pos).split("]}", 1)[0]!.match(/"c":\[\[(\d+),\d+,\d+,(\d+),(\d+),/);
-        if (row && Number(row[1]) >= since) return { uncached: Number(row[2]), cached: Number(row[3]) };
-        if (row || text.indexOf("]}", pos) >= 0) return;
+      let text = tail + chunk;
+      if (!found) {
+        const pos = text.indexOf(marker);
+        if (pos < 0) {
+          tail = text.slice(-marker.length);
+          continue;
+        }
+        found = true;
+        text = text.slice(pos + marker.length);
       }
-      tail = text.slice(-4096);
+      const end = text.indexOf("]}");
+      if (end >= 0) text = text.slice(0, end);
+      for (const row of text.matchAll(/\[(\d+),\d+,\d+,(\d+),(\d+),/g)) {
+        const at = Number(row[1]);
+        if (at < since || at >= earliest || (through && at > through)) continue;
+        earliest = at;
+        sample = { uncached: Number(row[2]), cached: Number(row[3]) };
+      }
+      if (end >= 0) return sample;
+      tail = text.slice(-256);
     }
     return;
   }

@@ -23,7 +23,7 @@ type Start = Commitment & {
 };
 type Handoff = Move & Commitment & {
   ready?: boolean;
-  input?: Awaited<ReturnType<typeof firstInput>>;
+  input?: { uncached: number; cached: number };
 };
 interface State {
   stopped?: string;
@@ -77,7 +77,7 @@ export function announce(start: Start, label: string, samples: number, log: Retu
 // can follow an accepted request, even when the CLI reports an error.
 export function refused({ code, timedOut, stderr }: { code: number; timedOut: boolean; stderr: string }) {
   if (timedOut || code <= 0 || code >= 128) return false;
-  return /^(?:The server refused the (?:arguments|request):|Model .+ (?:on provider .+ rejected options:|is not advertised by provider |needs provider )|Provider instance .+ is disabled for project |No running T3 Code server uses |Thread .+ (?:was not found|is no longer available)\b|Invalid arguments\b|Unknown option\b)/i.test(
+  return /^(?:The current session is still running background agents or commands|The server refused the (?:arguments|request):|Model .+ (?:on provider .+ rejected options:|is not advertised by provider |needs provider )|Provider instance .+ is disabled for project |No running T3 Code server uses |Thread .+ (?:was not found|is no longer available)\b|Invalid arguments\b|Unknown option\b)/i.test(
     stderr.trim(),
   );
 }
@@ -344,12 +344,30 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           log("unused-move", { id: move.id });
           return "Lead finished without another turn";
         }
+        // A parked lead may never run again. Keep its reservation and
+        // measure it if it wakes, but release the gate after both readings.
+        if (!received && Math.min(src.at, dest.at) > since) {
+          if (!move.ready) {
+            move.ready = true;
+            save();
+            log("idle-after-move", { id: move.id });
+          }
+          continue;
+        }
         const ms = measuredTurn(move, src, dest);
         if (!ms) {
           if (!move.ready || dest.jobs.get(move.id)?.turn.finished) waiting = true;
           continue;
         }
-        move.input ??= await firstInput(home, db, move.id, since);
+        if (!move.input) {
+          const firstEnd = Math.min(...dest.turns.filter(t => t.id === move.id && t.start >= since).map(t => t.end!));
+          const input = await firstInput(home, db, move.id, since, firstEnd);
+          if (input === "pending") {
+            waiting = true;
+            continue;
+          }
+          move.input = input;
+        }
         const repeated = repeats(db, move.id, move.at);
         const result = assessHandoff(move, src, dest, ms, move.input?.uncached, repeated.fraction, repeated.reviews);
         if (!result) {
@@ -372,7 +390,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         save();
         measuredNow = true;
       }
-      if (waiting) return "Awaiting a completed turn and new readings on both accounts";
+      if (waiting) return "Awaiting fresh readings or receiving usage";
       if (measuredNow) return "Receiving turn measured";
       for (const move of handoffs) for (const a of accounts) {
         const job = a.jobs.get(move.id);
@@ -382,7 +400,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       while (move) {
         const thread = await show(move.id);
         if (thread && !thread.activeRunId && !thread.pendingRequestCount && !thread.parentThreadId &&
-            !thread.settled && !thread.archived && !thread.deleted && !thread.snoozed && !thread.linkedPullRequest &&
+            !thread.settled && !thread.archived && !thread.deleted && !thread.snoozed &&
+            !(thread.openPullRequestCount ?? thread.linkedPullRequest) &&
+            !(thread.pendingBackgroundTasks?.length ?? thread.pendingBackgroundTasks) &&
             pool(thread.providerInstanceId, thread.model) === move.from) break;
         for (const a of accounts) {
           const job = a.jobs.get(move.id);

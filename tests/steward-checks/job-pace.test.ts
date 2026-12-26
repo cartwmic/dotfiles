@@ -1,5 +1,6 @@
-import { repeatShare } from "../../dot_local/share/steward-checks/job-records.ts";
+import { firstInput, repeatShare } from "../../dot_local/share/steward-checks/job-records.ts";
 import { announce, jobLog, rotation, eligibleModels, refused } from "../../dot_local/share/steward-checks/job-dispatch.ts";
+import { mkdirSync, writeFileSync, utimesSync } from "node:fs";
 import { readFileSync, mkdtempSync, rmSync, openSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -436,4 +437,26 @@ it("a tiny final check does not hide earlier work, and either depleted window wa
   for (const source of [{...busy, left: 0}, {...busy, sessionLeft: 1, sessionResetsAt: time(4)}]) {
     assert.ok(nextMove([forecast(source, [done, lead("eligible")], history, now), dest]));
   }
+});
+
+it("uses the earliest receiving request in the same Google conversation after the usage scan catches up", async () => {
+  const home = mkdtempSync(join(tmpdir(), "usage-"));
+  const db = { prepare: () => ({ get: () => ({ driver: "antigravity", native: "same" }) }) } as unknown as Parameters<typeof firstInput>[1];
+  try {
+    const dir = join(home, ".t3/userdata");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "usage-antigravity-cache-v1.json");
+    const rows = [[now-1,0,0,8,9,0], [now+4,0,0,1,2,0], [now+1,0,0,3,4,0]];
+    writeFileSync(file, JSON.stringify({ "/same.db": {c:rows}, "/other.db": {c:[[now,0,0,7,8,0]]} }));
+    assert.deepEqual(await firstInput(home, db, "lead", now), {uncached:3, cached:4});
+    assert.equal(await firstInput(home, db, "lead", now+5), undefined);
+    utimesSync(file, new Date(now-10), new Date(now-10));
+    assert.equal(await firstInput(home, db, "lead", now, now+6), "pending");
+  } finally {
+    rmSync(home, {recursive:true, force:true});
+  }
+});
+
+it("recognizes a definite background job refusal", () => {
+  assert.ok(refused({code:1, timedOut:false, stderr:"The current session is still running background agents or commands."}));
 });

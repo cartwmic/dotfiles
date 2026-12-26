@@ -284,7 +284,9 @@ export function nextMove(accounts: Forecast[], destinations = accounts) {
         // Do not move a lead with less than one normal turn of work left.
         const count = source.turns.filter(t => t.id === turn.id).length;
         if (fraction * typical.ms <= Math.max(ms / count, turn.end - turn.start)) return [];
-        const saved = fraction * typical.cost;
+        // Discount parked work by the observed share of time active.
+        const idle = Math.max(0, source.now - turn.end);
+        const saved = fraction * typical.cost * (ms / (ms + idle));
         return destinations.flatMap((dest) => {
           const quote = dest.estimates.lead;
           if (dest === source || !quote || dest.rate <= 0) return [];

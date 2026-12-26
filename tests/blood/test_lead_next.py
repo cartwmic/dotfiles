@@ -110,13 +110,14 @@ class LeadNextCli(unittest.TestCase):
         self.plane_bin = _write_fake_bin(self.dir / "fake-plane-item", f'cat "{self.plane_file}"')
         self.open_items_bin = _write_fake_bin(self.dir / "fake-open-items", f'cat "{self.open_items_file}"')
 
-    def _add_thread(self, tid: str, driver: str, created_at: str, settled_at: str | None = None, seat: str = "Lead") -> None:
+    def _add_thread(self, tid: str, driver: str, created_at: str, settled_at: str | None = None, seat: str = "Lead", merged=False) -> None:
         payload = {
             "createdBy": "agent",
             "providerInstanceId": driver,
             "modelSelection": {"instanceId": driver},
             "lineage": {"parentThreadId": None},
             "settledAt": settled_at,
+            "pullRequests": [{"snapshot":{"state":"merged"}}] if merged else [],
         }
         t3_store.add(
             self.t3_home,
@@ -291,7 +292,7 @@ class LeadNextCli(unittest.TestCase):
         def snapshot(settled=None):
             for driver in ("codex", "claudeAgent"):
                 self._add_thread(driver, driver, at(-240), at(-120))
-            self._add_thread("moving", "claudeAgent", at(-6), settled)
+            self._add_thread("moving", "claudeAgent", at(-6), settled, merged=True)
             for tid, driver, start, end in [("codex","codex",-240,-120), ("claudeAgent","claudeAgent",-240,-120),
                                             ("moving","claudeAgent",-6,-1)]:
                 t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=tid, provider_instance_id=driver,
@@ -315,6 +316,8 @@ t3_store.add(home / '.t3', 'orchestration_v2_projection_messages',
 case "$1 $2" in
   "usage limits") cat "$HOME/limits" ;;
   "thread show")
+    if test "$3" = background; then echo '{"thread":{"pendingBackgroundTasks":[{}],"providerInstanceId":"claudeAgent"}}'; exit 0; fi
+    if test "$3" = moving; then echo '{"thread":{"openPullRequestCount":0,"linkedPullRequest":{},"providerInstanceId":"claudeAgent"}}'; exit 0; fi
     if test "$3" = snoozed; then echo '{"thread":{"snoozed":true,"providerInstanceId":"claudeAgent"}}'; exit 0; fi
     echo '{"thread":{"projectId":"example","providerInstanceId":"claudeAgent","model":"example"}}' ;;
   "thread configure")
@@ -440,6 +443,22 @@ esac""")
         self.assertIn("Moved one",scan())
         self.assertIn("Awaiting",scan())
         self.assertEqual((self.dir/"moves").read_text().splitlines(),["moving"])
+        # An idle lead with no further turns releases the gate only
+        # after fresh readings on both accounts. Retain it for later costing.
+        parked = (meters / "dispatch.json").read_bytes()
+        old_readings = history_file.read_bytes()
+        old_limits = (self.dir / "limits").read_bytes()
+        fresh = json.loads(old_limits)
+        fresh["accounts"][0]["limits"]["checkedAt"] = at(25)
+        (self.dir / "limits").write_text(json.dumps(fresh))
+        self.assertIn("Awaiting", scan(25))
+        fresh["accounts"][1]["limits"]["checkedAt"] = at(25)
+        (self.dir / "limits").write_text(json.dumps(fresh))
+        self.assertEqual(scan(25), "Recorded job costs")
+        self.assertTrue(json.loads((meters / "dispatch.json").read_text())["handoffs"][0]["ready"])
+        (meters / "dispatch.json").write_bytes(parked)
+        history_file.write_bytes(old_readings)
+        (self.dir / "limits").write_bytes(old_limits)
         def receiving_turn():
             t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id="moving",
                          provider_instance_id="codex", requested_at=at(21), completed_at=at(22),
@@ -469,7 +488,7 @@ esac""")
         checkpoint = (meters / "dispatch.json").read_bytes()
         readings_before = history_file.read_bytes()
         limits_before = (self.dir / "limits").read_bytes()
-        for tid, tokens in [("snoozed", 1), ("second", 500)]:
+        for tid, tokens in [("snoozed", 1), ("background", 2), ("second", 500)]:
             self._add_thread(tid, "claudeAgent", at(297))
             t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=tid,
                          provider_instance_id="claudeAgent", requested_at=at(297), completed_at=at(299),
