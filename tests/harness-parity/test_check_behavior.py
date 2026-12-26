@@ -4,7 +4,7 @@ Drives Claude Code, Codex, Antigravity, Cursor (chezmoi-rendered hook commands v
 extensions via `node --experimental-strip-types`) with inputs that must trigger each check, inside and outside T3.
 No network calls, no real sleeps, no mocks: uses a local loopback stub OpenRouter server and tiny stub CLIs on PATH/env.
 
-    python3 -m unittest discover -s tests/harness-parity -p test_check_behavior.py -v
+    python3 tests/harness-parity/test_check_behavior.py -v
 """
 from __future__ import annotations
 
