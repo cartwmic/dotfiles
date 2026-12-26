@@ -877,9 +877,11 @@ def check_hooks(source, home, profile, variants, execute, *, item_states=None):
     for path in sorted((source / PI_EXTENSIONS).iterdir()):
         if path.is_dir() and path.name not in {*GUARDS, *NOT_GUARDS}:
             yield failure("guard", profile, "pi", path.name, "a new extension: name it in GUARDS or NOT_GUARDS")
-        elif path.is_file() and path.suffix in (".ts", ".js", ".mjs") and ".test." not in path.name and ".spec." not in path.name:
-            if path.stem not in {*GUARDS, *NOT_GUARDS} and path.name not in {*GUARDS, *NOT_GUARDS}:
-                yield failure("guard", profile, "pi", path.name, "a new top-level extension file: name it in GUARDS or NOT_GUARDS")
+        elif path.is_file():
+            dest_name = path.name.removesuffix(".tmpl")
+            if Path(dest_name).suffix in (".ts", ".js", ".mjs") and ".test." not in dest_name and ".spec." not in dest_name:
+                if Path(dest_name).stem not in {*GUARDS, *NOT_GUARDS} and dest_name not in {*GUARDS, *NOT_GUARDS}:
+                    yield failure("guard", profile, "pi", dest_name, "a new top-level extension file: name it in GUARDS or NOT_GUARDS")
     for harness, src in modifiers.items():
         table[harness] = set()
         yield from check_wiring(home, profile, harness, rendered[src], scripts, table[harness], declared)

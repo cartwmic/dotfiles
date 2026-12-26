@@ -146,7 +146,8 @@ class Core(unittest.TestCase):
             self.assertEqual(set(lacks) - sees(harness, *hp.GUARDS), set(), harness)   # a reason for a check or tool that is gone, or misspelled
 
     def test_parity_table_is_the_single_source_of_truth(self):
-        import ast
+        import importlib.util
+        import hooks_render
         from agent_check.domain import models as ac_models
 
         self.assertIs(hp.GUARDS, pt.GUARDS)
@@ -160,13 +161,34 @@ class Core(unittest.TestCase):
             if isinstance(val, ac_models.RuleSpec) and val.name not in non_stop
         }
         self.assertEqual(set(pt.STOP_RULES), discovered_stop)
-        tree = ast.parse((REPO / "dot_local/share/agent-harness/hooks/t3_text_gate.py").read_text(encoding="utf-8"))
-        checks_node = next(
-            node.value for node in tree.body
-            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "CHECKS" for t in node.targets)
+        # Load the rendered t3_text_gate module so runtime CHECKS mutations (not only the literal) are seen.
+        rendered_hooks = hooks_render.hooks_dir("personal")
+        with tempfile.TemporaryDirectory() as hooks_tmp:
+            for src in rendered_hooks.iterdir():
+                if src.is_file():
+                    shutil.copy(src, Path(hooks_tmp) / src.name.removeprefix("executable_"))
+            spec = importlib.util.spec_from_file_location("_parity_t3_text_gate", Path(hooks_tmp) / "t3_text_gate.py")
+            mod = importlib.util.module_from_spec(spec)
+            prev_path = list(sys.path)
+            sys.path.insert(0, hooks_tmp)
+            try:
+                spec.loader.exec_module(mod)
+            finally:
+                sys.path[:] = prev_path
+        self.assertEqual(set(pt.T3_TEXT_CHECKS), set(mod.CHECKS))
+        # Every Python script in hooks/ must be registered in GUARDS, T3_TEXT_CHECKS, NOT_GUARDS or HOOK_SUPPORT_FILES.
+        known_scripts = (
+            {Path(s).name for _, scripts, _ in pt.GUARDS.values() for s in scripts}
+            | {f"t3_text_{name}.py" for name in pt.T3_TEXT_CHECKS}
+            | {name for name in pt.NOT_GUARDS if name.endswith(".py")}
+            | set(pt.HOOK_SUPPORT_FILES)
         )
-        t3_text_checks = {ast.literal_eval(k) for k in checks_node.keys}
-        self.assertEqual(set(pt.T3_TEXT_CHECKS), t3_text_checks)
+        hook_py_files = {
+            p.name.removeprefix("executable_").removesuffix(".tmpl")
+            for p in (REPO / "dot_local/share/agent-harness/hooks").iterdir()
+            if p.is_file() and p.name.removesuffix(".tmpl").endswith(".py")
+        }
+        self.assertEqual(hook_py_files - known_scripts, set(), "unregistered hook script(s) in dot_local/share/agent-harness/hooks/")
         covered_guards = {check.split("/", 1)[0] for check in pt.BEHAVIORAL_CHECKS}
         self.assertEqual(covered_guards, set(pt.GUARDS))
         for key in pt.STOP_RULES:
@@ -1545,6 +1567,9 @@ class Installation(unittest.TestCase):
                          sorted((root, "unreadable", SKILL) for root in home.spec["skill_roots"]))
 
     def test_live_checks_board_items_end_to_end(self):
+        items = sorted(pt.board_items())
+        self.assertTrue(items)
+        target = items[0]
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "parity.jsonl"
             for profile_key in (("personal", "all"), (POD, "all")):
@@ -1558,7 +1583,7 @@ class Installation(unittest.TestCase):
                     stub = write_program(Path(tmp) / f"plane-{mode}", f"""#!/usr/bin/env python3
 import json, sys
 key = sys.argv[2]
-if key == "AGENT-724":
+if key == {target!r}:
     if {mode!r} == "closed":
         print(json.dumps({{"group": "completed"}}))
         sys.exit(0)
@@ -1573,20 +1598,23 @@ print(json.dumps({{"group": "started"}}))
                         row = json.loads(result.stdout)
                         self.assertEqual(result.returncode, expected_rc, row["failures"])
                         if expected_kind is None:
-                            self.assertEqual(row["board_items"]["AGENT-724"], "open")
+                            self.assertEqual(row["board_items"][target], "open")
                             self.assertEqual(row["failures"], [])
                         else:
                             self.assertIn(expected_kind, [f["kind"] for f in row["failures"]])
                             if mode == "error":
-                                self.assertEqual(row["board_items"]["AGENT-724"], "not known")
+                                self.assertEqual(row["board_items"][target], "not known")
 
     def test_live_reports_top_level_unlisted_pi_extension_file(self):
         home = self.homes["personal", "all"]
-        extra = home.source / hp.PI_EXTENSIONS / "unlisted-check.ts"
-        extra.write_text("export default function() {}\n")
-        self.addCleanup(extra.unlink, missing_ok=True)
-        row = self.check_live(home, 1)
-        self.assertIn(("guard", "pi", "unlisted-check.ts"), [(f["kind"], f["harness"], f["item"]) for f in row["failures"]])
+        for filename, expected_item in (("unlisted-check.ts", "unlisted-check.ts"), ("unlisted-tmpl.ts.tmpl", "unlisted-tmpl.ts")):
+            with self.subTest(filename=filename):
+                extra = home.source / hp.PI_EXTENSIONS / filename
+                extra.write_text("export default function() {}\n")
+                self.addCleanup(extra.unlink, missing_ok=True)
+                row = self.check_live(home, 1)
+                self.assertIn(("guard", "pi", expected_item), [(f["kind"], f["harness"], f["item"]) for f in row["failures"]])
+                extra.unlink()
 
 
 if __name__ == "__main__":

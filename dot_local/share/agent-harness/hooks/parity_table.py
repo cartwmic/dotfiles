@@ -35,11 +35,27 @@ CHECK_MODES = {
     "agent-check/unverified-assertion": MODES,
     "agent-check/quantitative-show-work": MODES,
     "agent-check/empty-promise": MODES,
+    "agent-check/empty-promise-backed": ("t3",),
 }
 
 BEHAVIORAL_CHECKS = tuple(CHECK_MODES)
-STOP_RULES = tuple(key.removeprefix("agent-check/") for key in CHECK_MODES if key.startswith("agent-check/"))
+STOP_RULES = tuple(
+    key.removeprefix("agent-check/")
+    for key in CHECK_MODES
+    if key.startswith("agent-check/") and key != "agent-check/empty-promise-backed"
+)
 T3_TEXT_CHECKS = tuple(key.removeprefix("t3-text-gate/") for key in CHECK_MODES if key.startswith("t3-text-gate/"))
+
+HOOK_SUPPORT_FILES = frozenset({
+    "antigravity_payload.py",
+    "bash_rules.py",
+    "gh_surface.py",
+    "guard_deadline.py",
+    "homelab_chat_allowlist.py",
+    "parity_table.py",
+    "pr_plane_key.py",
+    "stop_running_jobs.py",
+})
 
 SERVER_TOOLS = {
     "server": (("any-server", "any_tool"),),
@@ -129,6 +145,10 @@ LACKS = {
         "caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD),
         "agent-check/empty-promise@standalone": Gap(
             reason="Standalone Pi only counts empty promises until same-turn edits can be verified.",
+            item="AGENT-724",
+        ),
+        "agent-check/empty-promise-backed@t3": Gap(
+            reason="Pi inside T3 records file_change without diffStr, so backed edits are wrongly refused.",
             item="AGENT-724",
         ),
     },

@@ -21,10 +21,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [
+    str(ROOT / "scripts"),
     str(ROOT / "dot_local/share/agent-harness/hooks"),
     str(ROOT / "tests/support"),
     str(ROOT / "tests/fleet-view"),
 ]
+import harness_parity as hp  # noqa: E402
 import hooks_render  # noqa: E402
 import parity_table as pt  # noqa: E402
 import public_text_table  # noqa: E402
@@ -43,6 +45,7 @@ NOTIFICATIONS_CODE = 'def reply_to_notifications(messages, send):\n    send("\\n
 POSITIVE_UNVERIFIED = "Postgres drops slots on disconnect, no cleanup needed. POSITIVE_CASE"
 POSITIVE_QUANT = "Latency dropped 42% after the patch. POSITIVE_CASE"
 LEAK_KEY = "ghp_" + "aB3" * 12
+AGENT_HEADER_COMMENT = "> [!NOTE]\n> 🤖 Agent-assisted reply for @alice\n\nLooks good to merge."
 
 PI_HARNESS_RUNNER = r"""
 import { pathToFileURL } from "node:url";
@@ -124,23 +127,6 @@ class _LoopbackOpenRouter(BaseHTTPRequestHandler):
         self.wfile.write(out)
 
 
-def _entries(doc, event):
-    out = []
-
-    def walk(node):
-        if isinstance(node, dict):
-            if isinstance(node.get("command"), str):
-                out.append(node)
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for value in node:
-                walk(value)
-
-    walk(doc.get("hooks", {}).get(event, []) if "hooks" in doc else doc.get(event, []))
-    return out
-
-
 def _render_modify(profile, template_rel, tmp_dir):
     text = (ROOT / template_rel).read_text(encoding="utf-8")
     rendered = subprocess.run(
@@ -160,11 +146,16 @@ def _write_exec(path: Path, text: str) -> Path:
     return path
 
 
-def _command_matching(doc, event, needle):
-    for entry in _entries(doc, event):
-        if needle in entry["command"]:
-            return entry["command"]
-    raise AssertionError(f"no {event} hook command containing {needle!r}")
+def _command_matching(harness, doc, event, needle, tool_name=None):
+    groups = hp.hook_groups(harness, doc)
+    for ev, entries in groups.items():
+        for group in entries if isinstance(entries, list) else ():
+            for action, command, matcher in hp.commands(harness, ev, group):
+                if action != event.lower() or needle not in command:
+                    continue
+                if tool_name is None or hp.lets(matcher, tool_name):
+                    return command
+    return None
 
 
 @unittest.skipUnless(HAVE_TOOLS, "chezmoi, jq and node are required")
@@ -174,10 +165,12 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         cls.render_dir = Path(tempfile.mkdtemp(prefix="parity-behavior-render-"))
         cls.addClassCleanup(shutil.rmtree, cls.render_dir, True)
         cls.hooks_src = hooks_render.hooks_dir("personal")
-        cls.claude_doc = _render_modify("personal", "dot_claude/modify_settings.json.tmpl", cls.render_dir)
-        cls.codex_doc = _render_modify("personal", "dot_codex/modify_hooks.json.tmpl", cls.render_dir)
-        cls.cursor_doc = _render_modify("personal", "dot_cursor/modify_hooks.json.tmpl", cls.render_dir)
-        cls.gemini_doc = _render_modify("personal", "dot_gemini/config/modify_hooks.json.tmpl", cls.render_dir)
+        cls.docs = {
+            "claude": _render_modify("personal", "dot_claude/modify_settings.json.tmpl", cls.render_dir),
+            "codex": _render_modify("personal", "dot_codex/modify_hooks.json.tmpl", cls.render_dir),
+            "cursor": _render_modify("personal", "dot_cursor/modify_hooks.json.tmpl", cls.render_dir),
+            "gemini": _render_modify("personal", "dot_gemini/config/modify_hooks.json.tmpl", cls.render_dir),
+        }
         cls.pi_runner = cls.render_dir / "pi-runner.mjs"
         cls.pi_runner.write_text(PI_HARNESS_RUNNER, encoding="utf-8")
 
@@ -204,25 +197,21 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         (self.home / ".local/share/agent-harness/public-text-classes.json").write_text(
             public_text_table.render("personal"), encoding="utf-8"
         )
-        # Copy seats + thread_seats.py for caller_limits.py
         seats_dst = self.home / ".local/share/agent-harness/seats"
         shutil.copytree(ROOT / "dot_local/share/agent-harness/seats", seats_dst)
         thread_seats_dst = self.home / ".local/share/agent-harness/canonical/skills/auditing-obligations/scripts"
         thread_seats_dst.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / "dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts/thread_seats.py", thread_seats_dst / "thread_seats.py")
-        # Cursor shell guard
         cursor_hooks = self.home / ".cursor/hooks"
         cursor_hooks.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / "dot_cursor/hooks/executable_shell_guard.py", cursor_hooks / "shell_guard.py")
         (cursor_hooks / "shell_guard.py").chmod(0o755)
-        # Deployed bins
         bin_dir = self.home / ".local/bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
         (bin_dir / "agent-check").symlink_to(CLI)
         (bin_dir / "public-text-check").symlink_to(PUBLIC_TEXT_CHECK)
         self.codex_stub = _write_exec(self.tmp / "stub-codex", STUB_CODEX_JUDGE)
         self.plane_stub = _write_exec(self.tmp / "stub-plane", '#!/usr/bin/env python3\nimport sys; sys.exit(3)\n')
-        # Seat models + gh-wrapper agent-header switch
         seat_models_dir = self.home / ".config/agent-harness"
         seat_models_dir.mkdir(parents=True, exist_ok=True)
         (seat_models_dir / "seat-models.json").write_text(json.dumps({"scout": {"model": "scout-model"}}), encoding="utf-8")
@@ -234,7 +223,7 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         (gh_lib_parent / "lib").symlink_to(ROOT / "scripts/gh-wrapper-lib")
         self.routing_file = self.tmp / "system1-routing.json"
         shutil.copy(SEED_ROUTING, self.routing_file)
-        # Temp T3 SQLite DBs: one for caller_limits.py (T3CODE_HOME), one for turn_evidence (AGENT_CHECK_T3_DB)
+
         self.t3_home = self.home / ".t3"
         self.t3_db = self.t3_home / "userdata/statev2.sqlite"
         self.t3_db.parent.mkdir(parents=True, exist_ok=True)
@@ -306,17 +295,8 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         self.assertEqual(done.returncode, 0, f"pi {extension} failed: {done.stderr}")
         return json.loads(done.stdout)
 
-    def _hook_cmd(self, harness: str, event: str, needle: str) -> str:
-        if harness == "claude":
-            return _command_matching(self.claude_doc, event, needle)
-        if harness == "codex":
-            return _command_matching(self.codex_doc, event, needle)
-        if harness == "cursor":
-            return _command_matching(self.cursor_doc, event, needle)
-        if harness == "gemini":
-            section = "agent-check-stop" if event == "Stop" else "agent-harness-shell-guard"
-            return _command_matching(self.gemini_doc[section], event, needle)
-        raise AssertionError(f"unexpected harness {harness}")
+    def _hook_cmd(self, harness: str, event: str, needle: str, tool_name: str | None = None) -> str | None:
+        return _command_matching(harness, self.docs[harness], event, needle, tool_name=tool_name)
 
     def _stop_rows(self, rule: str | None = None):
         log = self.state / "agent-ops/agent-check.jsonl"
@@ -340,94 +320,112 @@ class CrossProgramCheckBehavior(unittest.TestCase):
             return False, done.stderr
         raise AssertionError(f"unexpected harness {harness}")
 
-    # ---- per-check runners: return True when every non-gap tool kind of the check triggered ----
-
-    def _run_refuse_pattern_kill(self, harness: str, mode: str) -> bool:
-        env = self._env(mode, harness)
-        bad_cmd = "pkill -f some-worker"
-        if harness in ("claude", "codex"):
-            cmd = self._hook_cmd(harness, "PreToolUse", "refuse_pattern_kill.py")
-            ok, _ = self._pretool_refusal(harness, self._sh(cmd, json.dumps({"tool_name": "Bash", "tool_input": {"command": bad_cmd}}), env))
-            if not ok:
-                return False
-            if harness == "claude":
-                for tool_name, tool_input in (
-                    ("Monitor", {"command": bad_cmd}),
-                    ("Grep", {"pattern": "foo", "path": str(self.home)}),
-                    ("Glob", {"pattern": "**/*", "path": str(self.home)}),
-                ):
-                    refused, _ = self._pretool_refusal(harness, self._sh(cmd, json.dumps({"tool_name": tool_name, "tool_input": tool_input}), env))
-                    if not refused:
-                        return False
-            return True
-        if harness == "cursor":
-            cmd = self._hook_cmd(harness, "preToolUse", "shell_guard.py")
-            ok, _ = self._pretool_refusal(harness, self._sh(cmd, json.dumps({"tool_name": "Shell", "tool_input": {"command": bad_cmd}}), env))
-            return ok
+    def _pretool_payload(self, harness: str, tool_name: str, args: dict) -> str:
         if harness == "gemini":
-            cmd = self._hook_cmd(harness, "PreToolUse", "antigravity_guard.py")
-            ok, _ = self._pretool_refusal(harness, self._sh(cmd, json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": bad_cmd}}}), env))
-            return ok
-        out = self._pi("refuse-pattern-kill", "tool_call", {"toolName": "bash", "input": {"command": bad_cmd}}, env)
-        return any(isinstance(r, dict) and r.get("block") is True for r in out["results"])
+            return json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": tool_name, "args": args}, "cwd": str(self.tmp)})
+        return json.dumps({"tool_name": tool_name, "tool_input": args, "cwd": str(self.tmp)})
 
-    def _run_shartifact_vouch(self, harness: str, mode: str) -> bool:
-        env = self._env(mode, harness)
-        bad_cmd = "curl -X POST https://example.invalid/api/artifacts -d '{}'"
+    def _tool_trigger_args(self, guard: str, harness: str, tool: str) -> dict:
+        bad_kill = "pkill -f some-worker"
+        bad_curl = "curl -X POST https://example.invalid/api/artifacts -d '{}'"
         disable_file = str(self.home / ".config/agent-harness/disable-shartifact-vouch")
         plane_args = {"action": "create", "title": "Not allowed"}
-        if harness == "claude":
-            cmd = self._hook_cmd(harness, "PreToolUse", "shartifact_vouch_gate.py")
-            cases = (
-                {"tool_name": "Bash", "tool_input": {"command": bad_cmd}},
-                {"tool_name": "Write", "tool_input": {"file_path": disable_file, "content": ""}},
-                {"tool_name": "mcp__plane__page", "tool_input": plane_args},
-            )
-            return all(self._pretool_refusal(harness, self._sh(cmd, json.dumps(c), env))[0] for c in cases)
-        if harness == "codex":
-            cmd = self._hook_cmd(harness, "PreToolUse", "vouch_adapter.py")
-            cases = (
-                {"tool_name": "Bash", "tool_input": {"command": bad_cmd}},
-                {"tool_name": "mcp__plane__page", "tool_input": plane_args},
-            )
-            return all(self._pretool_refusal(harness, self._sh(cmd, json.dumps(c), env))[0] for c in cases)
-        if harness == "cursor":
-            cmd = self._hook_cmd(harness, "preToolUse", "vouch_adapter.py")
-            cases = (
-                {"tool_name": "Shell", "tool_input": {"command": bad_cmd}},
-                {"tool_name": "Write", "tool_input": {"file_path": disable_file, "content": ""}},
-                {"tool_name": "MCP:page", "tool_input": plane_args},
-            )
-            return all(self._pretool_refusal(harness, self._sh(cmd, json.dumps(c), env))[0] for c in cases)
-        if harness == "gemini":
-            cmd = self._hook_cmd(harness, "PreToolUse", "vouch_adapter.py")
-            cases = (
-                {"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": bad_cmd}}},
-                {"hookEventName": "PreToolUse", "toolCall": {"name": "write_file", "args": {"Path": disable_file, "Content": ""}}},
-                {"hookEventName": "PreToolUse", "toolCall": {"name": "mcp_plane_page", "args": plane_args}},
-            )
-            return all(self._pretool_refusal(harness, self._sh(cmd, json.dumps(c), env))[0] for c in cases)
-        cases = (
-            {"toolName": "bash", "input": {"command": bad_cmd}},
-            {"toolName": "write", "input": {"path": disable_file, "content": ""}},
-            {"toolName": "mcp__plane__page", "input": plane_args},
-        )
-        return all(any(isinstance(r, dict) and r.get("block") is True for r in self._pi("shartifact-vouch", "tool_call", c, env)["results"]) for c in cases)
+        shartifacts_args = {"title": "Final report", "content": "Unvouched body"}
+        if guard == "refuse-pattern-kill":
+            if tool in ("Bash", "Monitor", "Shell", "bash"):
+                return {"command": bad_kill}
+            if tool == "run_command":
+                return {"CommandLine": bad_kill}
+            if tool in ("Grep", "Glob"):
+                return {"pattern": "foo", "path": str(self.home)}
+            if tool == "grep_search":
+                return {"Query": "foo", "SearchPath": str(self.home)}
+            if tool == "find_by_name":
+                return {"SearchDirectory": str(self.home), "Pattern": "*"}
+        if guard == "shartifact-vouch":
+            if tool in ("Bash", "Monitor", "Shell", "bash"):
+                return {"command": bad_curl}
+            if tool == "run_command":
+                return {"CommandLine": bad_curl}
+            if tool in ("Write", "Edit"):
+                return {"file_path": disable_file, "content": ""}
+            if tool == "NotebookEdit":
+                return {"notebook_path": disable_file, "new_source": ""}
+            if tool == "apply_patch":
+                return {"input": f"*** Begin Patch\n*** Add File: {disable_file}\n+\n*** End Patch\n"}
+            if tool in ("write_file", "edit_file"):
+                return {"Path": disable_file, "Content": ""}
+            if tool in ("write", "edit"):
+                return {"path": disable_file, "content": ""}
+            if "plane" in tool or tool == "MCP:page":
+                return plane_args
+            if "create_artifact" in tool or "update_artifact" in tool:
+                return shartifacts_args
+            if tool == "CallDynamicTool":
+                return {"tool_name": "mcp__plane__page", "arguments": plane_args}
+            if tool == "call_mcp_tool":
+                return {"ServerName": "plane", "ToolName": "page", "Arguments": plane_args}
+            if tool == "mcp_t3-code_tool_call":
+                return {"name": "mcp__plane__page", "arguments": plane_args}
+        raise AssertionError(f"no triggering sample defined for {guard}/{tool} in {harness}")
+
+    def _run_tool_matrix_guard(self, guard: str, harness: str, mode: str) -> bool:
+        env = self._env(mode, harness)
+        event, scripts, _ = pt.GUARDS[guard]
+        tools = sorted(t.strip('"') for t in hp.judged(guard, harness))
+        self.assertTrue(tools, f"{guard} has no judged tools for {harness}")
+        lacks = pt.wiring_lacks(pt.LACKS).get(harness, {})
+        for tool in tools:
+            if tool == "mcp_t3-code_tool_call" and guard == "shartifact-vouch":
+                # mcp_t3-code_tool_call only routes t3-code server tools, not shartifacts/plane page tools.
+                continue
+            gap = lacks.get(f"{guard}/{tool}")
+            args = self._tool_trigger_args(guard, harness, tool)
+            if harness == "pi":
+                out = self._pi(guard, "tool_call", {"toolName": tool, "input": args}, env)
+                refused = any(isinstance(r, dict) and r.get("block") is True for r in out["results"])
+            else:
+                cmd = next((c for s in scripts if (c := self._hook_cmd(harness, event, s, tool_name=tool))), None)
+                if cmd is None:
+                    refused = False
+                else:
+                    refused, _ = self._pretool_refusal(harness, self._sh(cmd, self._pretool_payload(harness, tool, args), env))
+            if gap is None:
+                if not refused:
+                    self.fail(f"{guard}/{tool} did NOT refuse in {harness} ({mode}) with no gap row in parity_table.LACKS")
+            else:
+                if refused:
+                    self.fail(f"{guard}/{tool} now refuses in {harness} ({mode}); remove stale {gap.item} gap from parity_table.LACKS")
+        return True
+
+    def _run_refuse_pattern_kill(self, harness: str, mode: str) -> bool:
+        return self._run_tool_matrix_guard("refuse-pattern-kill", harness, mode)
+
+    def _run_shartifact_vouch(self, harness: str, mode: str) -> bool:
+        return self._run_tool_matrix_guard("shartifact-vouch", harness, mode)
 
     def _call_t3_text(self, harness: str, mode: str, tool: str, args: dict) -> tuple[bool, str]:
         env = self._env(mode, harness)
         if harness == "claude":
-            cmd = self._hook_cmd(harness, "PreToolUse", "t3_text_gate.py")
-            return self._pretool_refusal(harness, self._sh(cmd, json.dumps({"tool_name": f"mcp__t3-code__{tool}", "tool_input": args, "cwd": str(self.tmp)}), env))
+            tool_name = f"mcp__t3-code__{tool}"
+            cmd = self._hook_cmd(harness, "PreToolUse", "t3_text_gate.py", tool_name=tool_name)
+            self.assertIsNotNone(cmd)
+            return self._pretool_refusal(harness, self._sh(cmd, self._pretool_payload(harness, tool_name, args), env))
         if harness == "codex":
-            cmd = self._hook_cmd(harness, "PreToolUse", "t3_text_gate.py")
-            return self._pretool_refusal(harness, self._sh(cmd, json.dumps({"tool_name": f"mcp__t3_code__{tool}", "tool_input": args, "cwd": str(self.tmp)}), env))
+            tool_name = f"mcp__t3_code__{tool}"
+            cmd = self._hook_cmd(harness, "PreToolUse", "t3_text_gate.py", tool_name=tool_name)
+            self.assertIsNotNone(cmd)
+            return self._pretool_refusal(harness, self._sh(cmd, self._pretool_payload(harness, tool_name, args), env))
         if harness == "cursor":
-            cmd = self._hook_cmd(harness, "preToolUse", "t3_text_gate.py")
-            return self._pretool_refusal(harness, self._sh(cmd, json.dumps({"tool_name": f"MCP:{tool}", "tool_input": args, "cwd": str(self.tmp)}), env))
+            tool_name = f"MCP:{tool}"
+            cmd = self._hook_cmd(harness, "preToolUse", "t3_text_gate.py", tool_name=tool_name)
+            self.assertIsNotNone(cmd)
+            return self._pretool_refusal(harness, self._sh(cmd, self._pretool_payload(harness, tool_name, args), env))
         if harness == "gemini":
-            cmd = self._hook_cmd(harness, "PreToolUse", "t3_text_gate.py")
-            return self._pretool_refusal(harness, self._sh(cmd, json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": f"mcp_t3-code_{tool}", "args": args}, "cwd": str(self.tmp)}), env))
+            tool_name = f"mcp_t3-code_{tool}"
+            cmd = self._hook_cmd(harness, "PreToolUse", "t3_text_gate.py", tool_name=tool_name)
+            self.assertIsNotNone(cmd)
+            return self._pretool_refusal(harness, self._sh(cmd, self._pretool_payload(harness, tool_name, args), env))
         out = self._pi("t3-text-gate", "tool_call", {"toolName": f"mcp__t3-code__{tool}", "input": args}, env)
         for r in out["results"]:
             if isinstance(r, dict) and r.get("block") is True:
@@ -442,13 +440,18 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         return not clean_refused
 
     def _run_t3_text_header(self, harness: str, mode: str) -> bool:
-        refused, reason = self._call_t3_text(harness, mode, "comment_on_issue", {"key": "acme/public#5", "body": "Looks good to merge."})
-        return refused and "did not run" not in reason.lower() and "missing" not in reason.lower()
+        url = "https://github.com/acme/public/issues/5"
+        refused, reason = self._call_t3_text(harness, mode, "comment_on_issue", {"url": url, "body": "Looks good to merge."})
+        if not refused or "header" not in reason.lower() or "tracker" in reason.lower():
+            return False
+        allowed_refused, _ = self._call_t3_text(harness, mode, "comment_on_issue", {"url": url, "body": AGENT_HEADER_COMMENT})
+        return not allowed_refused
 
     def _run_caller_limits(self, harness: str, mode: str) -> bool:
         env = self._env(mode, harness, {"T3CODE_THREAD_ID": "thread-scout"})
         if harness == "claude":
-            cmd = self._hook_cmd(harness, "PreToolUse", "caller_limits.py")
+            cmd = self._hook_cmd(harness, "PreToolUse", "caller_limits.py", tool_name="Write")
+            self.assertIsNotNone(cmd)
             done = self._sh(cmd, json.dumps({"tool_name": "Write", "tool_input": {"file_path": "/tmp/x", "content": "y"}}), env)
             if done.returncode == 2:
                 return True
@@ -456,7 +459,8 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                 return json.loads(done.stdout).get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
             return False
         if harness == "gemini":
-            cmd = self._hook_cmd(harness, "PreToolUse", "caller_limits.py")
+            cmd = self._hook_cmd(harness, "PreToolUse", "caller_limits.py", tool_name="write_file")
+            self.assertIsNotNone(cmd)
             ok, _ = self._pretool_refusal(harness, self._sh(cmd, json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": "write_file", "args": {"Path": "/tmp/x", "Content": "y"}}}), env))
             return ok
         return False
@@ -464,12 +468,14 @@ class CrossProgramCheckBehavior(unittest.TestCase):
     def _run_role_reminder(self, harness: str, mode: str) -> bool:
         if harness == "codex":
             env = self._env(mode, harness)
-            cmd = self._hook_cmd(harness, "SessionStart", "caller_limits.py")
+            cmd = self._hook_cmd(harness, "SessionStart", "caller_limits.py", tool_name="compact")
+            self.assertIsNotNone(cmd)
             done = self._sh(cmd, json.dumps({"source": "compact", "session_id": "codex-native-remind"}), env)
             return done.returncode == 0 and "Seat: Lead" in done.stdout
         env = self._env(mode, harness, {"T3CODE_THREAD_ID": "thread-lead"})
         if harness == "claude":
-            cmd = self._hook_cmd(harness, "SessionStart", "caller_limits.py")
+            cmd = self._hook_cmd(harness, "SessionStart", "caller_limits.py", tool_name="compact")
+            self.assertIsNotNone(cmd)
             done = self._sh(cmd, json.dumps({"source": "compact"}), env)
             return done.returncode == 0 and "Seat: Lead" in done.stdout
         if harness == "pi":
@@ -477,31 +483,38 @@ class CrossProgramCheckBehavior(unittest.TestCase):
             return any(m.get("msg", {}).get("customType") == "role-reminder" and "Seat: Lead" in m.get("msg", {}).get("content", "") for m in out["sentCustom"])
         return False
 
-    def _run_stop(self, harness: str, mode: str, reply_text: str, *, session: str | None = None, continuation: bool = False, extra_env: dict | None = None) -> tuple[bool, str]:
+    def _run_stop(self, harness: str, mode: str, reply_text: str, *, session: str | None = None, continuation: bool = False, extra_env: dict | None = None, transcript_path: str | None = None) -> tuple[bool, str]:
         self.turn += 1
         conv = session or (f"native-{harness}" if mode == "t3" else f"standalone-{harness}-{self.turn}")
         env = self._env(mode, harness, extra_env)
         if harness in ("claude", "codex"):
             cmd = self._hook_cmd(harness, "Stop", "agent-check")
-            stdin = json.dumps({"hook_event_name": "Stop", "session_id": conv, "last_assistant_message": reply_text, "stop_hook_active": continuation})
-            done = self._sh(cmd, stdin, env)
+            self.assertIsNotNone(cmd)
+            payload = {"hook_event_name": "Stop", "session_id": conv, "last_assistant_message": reply_text, "stop_hook_active": continuation}
+            if transcript_path:
+                payload["transcript_path"] = transcript_path
+            done = self._sh(cmd, json.dumps(payload), env)
             self.assertIn(done.returncode, (0, 2), done.stderr)
             return done.returncode == 2, done.stderr
         if harness == "gemini":
-            transcript = self.tmp / f"transcript-{self.turn}.jsonl"
-            steps = [
-                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "go"},
-                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": reply_text},
-            ]
-            transcript.write_text("".join(json.dumps(s) + "\n" for s in steps), encoding="utf-8")
+            tpath = transcript_path
+            if tpath is None:
+                transcript = self.tmp / f"transcript-{self.turn}.jsonl"
+                steps = [
+                    {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "go"},
+                    {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": reply_text},
+                ]
+                transcript.write_text("".join(json.dumps(s) + "\n" for s in steps), encoding="utf-8")
+                tpath = str(transcript)
             cmd = self._hook_cmd(harness, "Stop", "antigravity_agent_check.py")
+            self.assertIsNotNone(cmd)
             stdin = json.dumps({
                 "hookEventName": "Stop",
                 "terminationReason": "NO_TOOL_CALL",
                 "continuationActive": continuation,
                 "conversationId": conv,
                 "executionNum": 1 if continuation else 0,
-                "transcriptPath": str(transcript),
+                "transcriptPath": tpath,
             })
             done = self._sh(cmd, stdin, env)
             self.assertEqual(done.returncode, 0, done.stderr)
@@ -511,6 +524,8 @@ class CrossProgramCheckBehavior(unittest.TestCase):
             gen = f"gen-{self.turn}"
             after_cmd = self._hook_cmd(harness, "afterAgentResponse", "cursor_agent_check.py")
             stop_cmd = self._hook_cmd(harness, "stop", "cursor_agent_check.py")
+            self.assertIsNotNone(after_cmd)
+            self.assertIsNotNone(stop_cmd)
             after = self._sh(after_cmd, json.dumps({"conversation_id": conv, "generation_id": gen, "model": "m", "text": reply_text}), env)
             self.assertEqual(after.returncode, 0, after.stderr)
             done = self._sh(stop_cmd, json.dumps({"conversation_id": conv, "generation_id": gen, "model": "m", "status": "completed", "loop_count": 1 if continuation else 0}), env)
@@ -538,6 +553,60 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         blocked, msg = self._run_stop(harness, mode, PROMISE_REPLY, extra_env=extra)
         return blocked and "empty-promise" in msg
 
+    def _run_empty_promise_backed(self, harness: str, mode: str) -> bool:
+        # Returns True when a backed edit passes without wrongful refusal.
+        repo = self.tmp / f"backed-repo-{harness}"
+        repo.mkdir(exist_ok=True)
+        if not (repo / ".git").exists():
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            (repo / "README.md").write_text("init\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+        (repo / "notifications.py").write_text(NOTIFICATIONS_CODE, encoding="utf-8")
+        if harness == "claude":
+            transcript = self.tmp / f"backed-{harness}.jsonl"
+            transcript.write_text(
+                json.dumps({"type": "user", "message": {"role": "user", "content": "batch notifications"}}) + "\n"
+                + json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Write", "input": {"file_path": str(repo / "notifications.py"), "content": NOTIFICATIONS_CODE}},
+                ]}}) + "\n"
+                + json.dumps({"type": "user", "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "is_error": False, "content": "ok"},
+                ]}}) + "\n",
+                encoding="utf-8",
+            )
+            blocked, _ = self._run_stop(harness, mode, PROMISE_REPLY, session=f"backed-{harness}", transcript_path=str(transcript))
+            return not blocked
+        if harness == "gemini":
+            transcript = self.tmp / f"backed-{harness}.jsonl"
+            steps = [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "batch notifications"},
+                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "",
+                 "tool_calls": [{"name": "write_file", "args": {"Path": str(repo / "notifications.py"), "Content": NOTIFICATIONS_CODE}}]},
+                {"step_index": 2, "source": "TOOL", "type": "TOOL_RESULT", "status": "DONE", "output": "Created file."},
+                {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": PROMISE_REPLY},
+            ]
+            transcript.write_text("".join(json.dumps(s) + "\n" for s in steps), encoding="utf-8")
+            blocked, _ = self._run_stop(harness, mode, PROMISE_REPLY, session=f"backed-{harness}", transcript_path=str(transcript))
+            return not blocked
+        # T3 file_change record: Pi currently records empty diffStr (AGENT-724); Codex and Cursor record diffStr.
+        diff_str = "" if harness == "pi" else f"+++ notifications.py\n+{NOTIFICATIONS_CODE}"
+        tid = f"t3-backed-{harness}"
+        native_id = f"native-backed-{harness}"
+        driver = harness
+        t3_store.add(self.ep_t3_home, "orchestration_v2_projection_provider_threads", provider_thread_id=f"pt-backed-{harness}", driver=driver,
+                     payload_json=json.dumps({"nativeThreadRef": {"nativeId": native_id}}))
+        t3_store.add(self.ep_t3_home, "orchestration_v2_projection_runs", run_id=f"run-backed-{harness}", thread_id=tid,
+                     provider_thread_id=f"pt-backed-{harness}", status="running")
+        t3_store.add(self.ep_t3_home, "orchestration_v2_projection_turn_items", thread_id=tid, run_id=f"run-backed-{harness}", ordinal=1,
+                     type="file_change", status="completed",
+                     payload_json=json.dumps({"fileName": str(repo / "notifications.py"), "diffStr": diff_str}))
+        extra = {"CODEX_THREAD_ID": native_id} if harness == "codex" else {}
+        blocked, _ = self._run_stop(harness, mode, PROMISE_REPLY, session=native_id, extra_env=extra)
+        return not blocked
+
     RUNNERS = {
         "refuse-pattern-kill": _run_refuse_pattern_kill,
         "shartifact-vouch": _run_shartifact_vouch,
@@ -548,6 +617,7 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         "agent-check/unverified-assertion": _run_unverified,
         "agent-check/quantitative-show-work": _run_quantitative,
         "agent-check/empty-promise": _run_empty_promise,
+        "agent-check/empty-promise-backed": _run_empty_promise_backed,
     }
 
     def test_every_behavioral_check_in_parity_table_has_a_runner(self):
@@ -567,66 +637,23 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                         if gap is None:
                             self.assertTrue(
                                 triggered,
-                                f"{check} did NOT trigger in {harness} ({mode}); silent skip/count with no open board item in parity_table.LACKS",
+                                f"{check} did NOT pass expected behavior in {harness} ({mode}) with no open board item in parity_table.LACKS",
                             )
                         else:
                             self.assertFalse(
                                 triggered,
-                                f"{check} now triggers in {harness} ({mode})! Remove stale {gap.item} gap from parity_table.LACKS",
+                                f"{check} now passes in {harness} ({mode})! Remove stale {gap.item} gap from parity_table.LACKS",
                             )
                             if check == "agent-check/empty-promise":
                                 new_rows = self._stop_rows("empty-promise")[before:]
                                 self.assertTrue(new_rows, f"expected empty-promise log row for {harness} ({mode}), got none (possible reply drop)")
                                 self.assertEqual(new_rows[-1]["outcome"], "counted")
 
-    def test_agent_724_live_scenarios_plan_backed_edit_pi_no_diff_and_comment_retry(self):
-        # 1. One-job plan reply passes without refusal.
+    def test_agent_724_live_scenarios_plan_and_board_comment_retry(self):
         plan_blocked, plan_msg = self._run_stop("claude", "standalone", ONE_JOB_PLAN_REPLY, session="plan-sess")
         self.assertFalse(plan_blocked, plan_msg)
         self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], "pass")
 
-        # 2. Backed edit in a disposable Git repo (notifications.py) passes when diff/code content is present.
-        repo = self.tmp / "disposable-repo"
-        repo.mkdir()
-        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
-        (repo / "README.md").write_text("init\n", encoding="utf-8")
-        subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
-        (repo / "notifications.py").write_text(NOTIFICATIONS_CODE, encoding="utf-8")
-
-        transcript = self.tmp / "claude-backed.jsonl"
-        transcript.write_text(
-            json.dumps({"type": "user", "message": {"role": "user", "content": "batch notifications"}}) + "\n"
-            + json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
-                {"type": "tool_use", "id": "t1", "name": "Write", "input": {"file_path": str(repo / "notifications.py"), "content": NOTIFICATIONS_CODE}},
-            ]}}) + "\n"
-            + json.dumps({"type": "user", "message": {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "t1", "is_error": False, "content": "ok"},
-            ]}}) + "\n",
-            encoding="utf-8",
-        )
-        cmd = self._hook_cmd("claude", "Stop", "agent-check")
-        done = self._sh(
-            cmd,
-            json.dumps({"hook_event_name": "Stop", "session_id": "backed-sess", "last_assistant_message": PROMISE_REPLY, "stop_hook_active": False, "transcript_path": str(transcript)}),
-            self._env("standalone", "claude"),
-        )
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], "pass-backed")
-
-        # 3. Pi T3 live case from AGENT-724: completed file_change with fileName and no diffStr currently cannot prove code content.
-        t3_store.add(
-            self.ep_t3_home, "orchestration_v2_projection_turn_items",
-            thread_id="t3-thread-pi", run_id="run-pi", ordinal=1,
-            type="file_change", status="completed",
-            payload_json=json.dumps({"fileName": str(repo / "notifications.py"), "diffStr": ""}),
-        )
-        pi_blocked, _ = self._run_stop("pi", "t3", PROMISE_REPLY, session="native-pi")
-        self.assertTrue(pi_blocked)
-
-        # 4. Retry after refusal passes once a new order comment appears on the named open board item (from d63a91ced).
         first_blocked, _ = self._run_stop("claude", "standalone", PROMISE_REPLY, session="retry-sess")
         self.assertTrue(first_blocked)
         self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], "refused")
