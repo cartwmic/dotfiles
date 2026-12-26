@@ -14,7 +14,6 @@ import sys
 import tempfile
 import threading
 import unittest
-import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(support.SCRIPTS))
@@ -359,10 +358,13 @@ class T(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        with unittest.mock.patch.dict(os.environ, SHARTIFACTS_URL=f"http://127.0.0.1:{server.server_port}"):
-            self.assertFalse(w.inputs(1 / 24)["wake"], "an agent's comment, and one from before the window")
-            comments.append({"author": "you", "created_at": "2030-01-03T00:00:00.123456789Z", "parent": "x"})
-            info = w.inputs(1 / 24)
+        nobody = os.environ["SHARTIFACTS_URL"]
+        self.addCleanup(os.environ.update, SHARTIFACTS_URL=nobody)
+        os.environ["SHARTIFACTS_URL"] = f"http://127.0.0.1:{server.server_port}"
+        self.assertFalse(w.inputs(1 / 24)["wake"], "an agent's comment, and one from before the window")
+        comments.append({"author": "you", "created_at": "2030-01-03T00:00:00.123456789Z", "parent": "x"})
+        info = w.inputs(1 / 24)
+        os.environ["SHARTIFACTS_URL"] = nobody
         self.assertTrue(info["wake"])
         self.assertIn("comments of the owner on pages: 1", info["text"])
         silent = w.inputs(1 / 24)
