@@ -74,18 +74,17 @@ export function agentCheckBin(env: NodeJS.ProcessEnv): string {
  * `stop_hook_active`). The CLI owns everything else: the rules, the modes and the kill switch (`agent-check mode all off` makes it exit 0 at once), the refuse-once memory,
  * its own log and its fail-open. Exit 0 lets the reply stand, exit 2 refuses it (the reason is on stderr), and anything else, or no answer, is a check that could not run.
  */
-export async function checkStop(options: { env: NodeJS.ProcessEnv; text: string; sessionId: string | undefined; transcriptPath?: string; continued: boolean; run?: Run }): Promise<StopResult> {
-	const payload: Record<string, unknown> = {
+export async function checkStop(options: { env: NodeJS.ProcessEnv; text: string; sessionId: string | undefined; continued: boolean; run?: Run }): Promise<StopResult> {
+	const input = JSON.stringify({
 		hook_event_name: "Stop",
 		session_id: options.sessionId ?? "",
 		last_assistant_message: options.text,
 		stop_hook_active: options.continued,
-	};
-	if (options.transcriptPath) payload.transcript_path = options.transcriptPath;
-	const input = JSON.stringify(payload);
+	});
+	const env = { ...options.env, AGENT_CHECK_HARNESS: "pi" };
 	let done: { status: number | null; stderr: string };
 	try {
-		done = await (options.run ?? run)(agentCheckBin(options.env), ["stop"], input, options.env, STOP_TIMEOUT_MS);
+		done = await (options.run ?? run)(agentCheckBin(env), ["stop"], input, env, STOP_TIMEOUT_MS);
 	} catch (err) {
 		return { kind: "failed", reason: String((err as Error)?.message ?? err).slice(0, 200) };
 	}
@@ -111,19 +110,15 @@ export function logLine(env: NodeJS.ProcessEnv, session: string | undefined, cau
 
 interface Ctx {
 	hasUI?: boolean;
-	sessionManager?: { getSessionId?: () => string; getSessionFile?: () => string | undefined };
+	sessionManager?: { getSessionId?: () => string };
 	ui?: { notify?: (message: string, level?: "info" | "warning" | "error") => void };
 }
 
 export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps: { env: NodeJS.ProcessEnv; run?: Run }): void {
 	let refusedText: string | undefined;
-	let refusals = 0;
 	let asking = false;
 	pi.on("input", async (event: { source?: string; text?: string }) => {
-		if (event.source !== "extension" && event.text !== refusedText) {
-			refusedText = undefined;
-			refusals = 0;
-		}
+		if (event.source !== "extension" && event.text !== refusedText) refusedText = undefined;
 		return { action: "continue" as const };
 	});
 	pi.on("agent_end", async (event: { messages?: unknown }, ctx: Ctx) => {
@@ -134,20 +129,17 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps:
 		try {
 			const startedAt = Date.now();
 			const session = ctx?.sessionManager?.getSessionId?.();
-			const transcriptPath = ctx?.sessionManager?.getSessionFile?.();
-			const result = await checkStop({ env: deps.env, text, sessionId: session, transcriptPath, continued: refusals > 0, run: deps.run });
+			const result = await checkStop({ env: deps.env, text, sessionId: session, continued: refusedText !== undefined, run: deps.run });
 			if (result.kind === "pass") return;
 			if (result.kind === "failed") {
 				logLine(deps.env, session, "check-failed", result.reason, startedAt);
 				if (ctx?.hasUI) ctx.ui?.notify?.(`agent-check could not run (${result.reason}); the reply stands.`, "warning");
 				return;
 			}
-			const maxRefusals = result.message.includes("agent-check [empty-promise /") ? 2 : 1;
-			if (refusals >= maxRefusals) {
+			if (refusedText !== undefined) {
 				logLine(deps.env, session, "after-refusal", "agent-check refused an end that already followed a refusal", startedAt);
 				return;
 			}
-			refusals += 1;
 			refusedText = result.message;
 			pi.sendUserMessage(result.message, { deliverAs: "followUp" });
 		} finally {

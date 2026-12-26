@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "dot_local/share/mistakes-report"))
 
 from agent_check.adapters.codex_judge import CodexPromiseJudgeAdapter  # noqa: E402
 from agent_check.adapters.storage import FileStateAdapter  # noqa: E402
-from agent_check.adapters.turn_evidence import LiveTurnEvidenceAdapter  # noqa: E402
+from agent_check.adapters.turn_evidence import LiveTurnEvidenceAdapter, _path_in_git_repo  # noqa: E402
 from agent_check.domain.empty_promise import (  # noqa: E402
     EMPTY_PROMISE_RULE,
     JudgeVerdict,
@@ -35,6 +35,7 @@ from agent_check.domain.empty_promise import (  # noqa: E402
     creation_keys,
     extract_named_references,
     extract_turn_creations,
+    is_note_path,
     parse_judge_json,
 )
 from agent_check.domain.models import CheckMode  # noqa: E402
@@ -165,15 +166,17 @@ class PureEmptyPromiseTests(unittest.TestCase):
             invocation_id="inv-1",
         )
 
-    def test_extract_turn_creations_filters_notes_failures_unconfirmed_scratch_and_keeps_preceding_json(self):
+    def test_extract_turn_creations_filters_notes_searches_failures_unconfirmed_scratch_and_keeps_preceding_json(self):
         long_prefix = 'cat > /tmp/c.json <<\'EOF\'\n{"decision":"Quiet routine wakes every 10 minutes"}\nEOF\n' + ("# " + "x" * 120 + "\n")
         events = [
             TurnToolEvent("command", "Bash", command="cat >> ~/.claude/projects/main/memory/MEMORY.md <<'E'\n- rule\nE"),
-            TurnToolEvent("command", "Bash", command="python3 -c \"open('STATE.md','w').write('x')\""),
+            TurnToolEvent("command", "Bash", command="rg 'pr-open|decision-open' dot_local/"),
+            TurnToolEvent("command", "Bash", command="grep -n 'plane-item add' README.md"),
             TurnToolEvent("command", "Bash", command="decision-answer send --run abc123 --wait decision"),
             TurnToolEvent("command", "Bash", command="plane-item add PROJ --title 'Failed attempt'", failed=True),
             TurnToolEvent("command", "Bash", command="plane-item add PROJ --title 'Still running'", confirmed=False),
             TurnToolEvent("tool", "Write", path="/tmp/scratch.txt", detail="rule draft", in_repo=False),
+            TurnToolEvent("tool", "Write", path="notes/draft.md", detail="relative note", in_repo=True),
             TurnToolEvent("tool", "Write", path="/home/u/.claude/projects/main/memory/rule.md"),
             TurnToolEvent("command", "Bash", command=long_prefix + "decision-open < /tmp/c.json", output="Card open: run 11111111."),
             TurnToolEvent("tool", "mcp__t3-code__t3_thread_launch", args_text='{"title":"Lead for batching"}'),
@@ -184,15 +187,16 @@ class PureEmptyPromiseTests(unittest.TestCase):
         self.assertIn("Quiet routine wakes every 10 minutes", found[0].description)
         self.assertIn("Card open: run 11111111", found[0].description)
         self.assertIn("enforce empty promise check", found[2].description)
+        self.assertTrue(is_note_path("notes/draft.md"))
         fps = creation_keys(found)
         for fp in fps:
             self.assertEqual(len(fp), 24)
             self.assertNotIn("Quiet routine wakes", fp)
 
-    def test_extract_named_references_handles_repo_short_qualified_urls_and_excludes_non_board(self):
+    def test_extract_named_references_handles_repo_short_qualified_urls_pr_bare_and_ignores_stray_hashes(self):
         text = (
-            "Uses UTF-8 and SHA-256 over TLS-1. Tracked on PROJ-101, owner/repo#2878, "
-            "dotfiles#1334, https://github.com/owner/repo/pull/2365, #2802, "
+            "Uses UTF-8, SHA-256, and item #42. Tracked on PROJ-101, owner/repo#2878, "
+            "dotfiles#1334, https://github.com/owner/repo/pull/2365, PR #2802, "
             "and card 11111111222222223333333344444444."
         )
         refs = extract_named_references(text)
@@ -214,6 +218,21 @@ class PureEmptyPromiseTests(unittest.TestCase):
         for bad in ("yes", '{"answer": "true"}', '{"ok": true}', ""):
             with self.assertRaises(ValueError):
                 parse_judge_json(bad)
+
+    def test_unbacked_empty_promise_refuses_with_inverted_pyramid_guidance_and_judge_error_fails_open(self):
+        state, log = _MemoryState(), _MemoryLog()
+        out = self._run_uc("It will now collect messages.", judge=_FakeJudge(promise=True), evidence=_FakeEvidence(), state=state, log=log)
+        self.assertEqual(out.exit_code, 2)
+        self.assertEqual(out.outcome, "refused")
+        self.assertIn("inverted pyramid", out.message)
+        self.assertIn("design-principles.md", out.message)
+        self.assertIn("Never say it is only an intention", out.message)
+        self.assertIsNotNone(state.get_pending_promise("sess-1"))
+        self.assertEqual(len(log.refusals), 1)
+
+        state_err, log_err = _MemoryState(), _MemoryLog()
+        out_err = self._run_uc("From now on do X.", judge=_FakeJudge(error=RuntimeError("boom")), evidence=_FakeEvidence(), state=state_err, log=log_err)
+        self.assertEqual((out_err.exit_code, out_err.outcome), (0, "error-let-through"))
 
     def test_uncited_waiting_card_is_not_sent_while_cited_card_and_retry_reply_are(self):
         card = OpenReference("card", "111111112222", "Turn on the empty-promise check")
@@ -246,21 +265,6 @@ class PureEmptyPromiseTests(unittest.TestCase):
         self.assertEqual(out.exit_code, 0)
         self.assertEqual(out.outcome, "error-let-through")
         self.assertIsNone(state.get_pending_promise("sess-1"))
-
-    def test_unbacked_empty_promise_refuses_with_inverted_pyramid_guidance_and_judge_error_fails_open(self):
-        state, log = _MemoryState(), _MemoryLog()
-        out = self._run_uc("It will now collect messages.", judge=_FakeJudge(promise=True), evidence=_FakeEvidence(), state=state, log=log)
-        self.assertEqual(out.exit_code, 2)
-        self.assertEqual(out.outcome, "refused")
-        self.assertIn("inverted pyramid", out.message)
-        self.assertIn("design-principles.md", out.message)
-        self.assertIn("Never say it is only an intention", out.message)
-        self.assertIsNotNone(state.get_pending_promise("sess-1"))
-        self.assertEqual(len(log.refusals), 1)
-
-        state_err, log_err = _MemoryState(), _MemoryLog()
-        out_err = self._run_uc("From now on do X.", judge=_FakeJudge(error=RuntimeError("boom")), evidence=_FakeEvidence(), state=state_err, log=log_err)
-        self.assertEqual((out_err.exit_code, out_err.outcome), (0, "error-let-through"))
 
     def test_open_refs_and_latest_creations_precede_old_edits_and_lookup_error_fails_open(self):
         state, log = _MemoryState(), _MemoryLog()
@@ -337,6 +341,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
             ("dodged-retry", "refused"),
             ("dodged-retry-exhausted", "passed"),
             ("counted", "flagged"),
+            ("skipped-unsupported-harness", "skipped"),
             ("error-let-through", ""),
         ]:
             row = process_week.pick_check(
@@ -405,7 +410,7 @@ print(json.dumps(items[key]))
         self.gh_stub = self._write_script(
             "gh-stub",
             """#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 args = sys.argv[1:]
 if args[:2] == ["api", "user"]:
     print("owner")
@@ -413,6 +418,12 @@ if args[:2] == ["api", "user"]:
 num = args[2] if len(args) > 2 else ""
 repo = args[args.index("-R") + 1] if "-R" in args else ""
 if not repo:
+    if os.environ.get("GH_STUB_IN_REPO") == "1":
+        if num == "2879":
+            print(json.dumps({"state": "MERGED", "title": "Merged PR"}))
+            sys.exit(0)
+        sys.stderr.write("Could not resolve to a PullRequest\\n")
+        sys.exit(1)
     sys.stderr.write("not a git repository (or any of the parent directories): .git\\n")
     sys.exit(1)
 prs = {
@@ -446,8 +457,8 @@ print(json.dumps(prs[(repo, num)]))
             "AGENT_CHECK_GH_BIN": str(self.gh_stub),
             "AGENT_CHECK_T3_DB": str(self.t3_db),
         }
-        self.env.pop("AGENT_CHECK_INTERNAL", None)
-        self.env.pop("AGENT_CHECK_GH_OWNER", None)
+        for key in ("AGENT_CHECK_INTERNAL", "AGENT_CHECK_GH_OWNER", "AGENT_CHECK_HARNESS", "CODEX_THREAD_ID"):
+            self.env.pop(key, None)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -500,7 +511,7 @@ print(json.dumps(prs[(repo, num)]))
         transcript = self.root / "transcript.jsonl"
         unrelated = self.fake_repo / "unrelated.py"
         transcript.write_text(
-            json.dumps({"type": "user", "message": {"role": "user", "content": "why so noisy?"}}) + "\n"
+            json.dumps({"type": "user", "cwd": str(self.fake_repo), "message": {"role": "user", "content": "why so noisy?"}}) + "\n"
             + json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
                 {"type": "tool_use", "id": "t0", "name": "Edit", "input": {"file_path": str(unrelated), "new_string": "typo fix"}},
                 {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cat >> ~/.claude/projects/m/memory/MEMORY.md <<'E'\n- quiet\nE"}},
@@ -565,7 +576,7 @@ print(json.dumps(prs[(repo, num)]))
         outcomes = [r["outcome"] for r in self._log_rows() if r["rule"] == "empty-promise"]
         self.assertEqual(outcomes, ["refused", "dodged-retry", "followed-through"])
 
-    def test_live_open_item_prs_short_bare_cards_closed_wrong_and_lookup_outage(self):
+    def test_live_open_item_prs_short_bare_closed_cards_wrong_and_lookup_outage(self):
         ok_plane = self._run_cli(
             "stop", "--rule", "empty-promise",
             stdin_obj={"session_id": "s2", "last_assistant_message": "From now on empty promises are caught (PROJ-101).", "stop_hook_active": False},
@@ -586,10 +597,24 @@ print(json.dumps(prs[(repo, num)]))
 
         bare_outside_repo = self._run_cli(
             "stop", "--rule", "empty-promise",
-            stdin_obj={"session_id": "s-pr-bare", "last_assistant_message": "From now on empty promises are caught in #2878.", "stop_hook_active": False},
+            stdin_obj={"session_id": "s-pr-bare", "last_assistant_message": "From now on empty promises are caught in PR #2878.", "stop_hook_active": False},
         )
         self.assertEqual(bare_outside_repo.returncode, 0, bare_outside_repo.stderr)
         self.assertEqual(self._log_rows()[-1]["outcome"], "error-let-through")
+
+        bare_merged_in_repo = self._run_cli(
+            "stop", "--rule", "empty-promise",
+            stdin_obj={"session_id": "s-pr-bare-merged", "last_assistant_message": "Merged PR #2879. From now on I will batch these messages.", "stop_hook_active": False},
+            env_extra={"GH_STUB_IN_REPO": "1"},
+        )
+        self.assertEqual(bare_merged_in_repo.returncode, 2, bare_merged_in_repo.stderr)
+
+        stray_hash = self._run_cli(
+            "stop", "--rule", "empty-promise",
+            stdin_obj={"session_id": "s-stray-hash", "last_assistant_message": "Item #42 failed. From now on I will batch these messages.", "stop_hook_active": False},
+            env_extra={"GH_STUB_IN_REPO": "1"},
+        )
+        self.assertEqual(stray_hash.returncode, 2, stray_hash.stderr)
 
         closed_pr = self._run_cli(
             "stop", "--rule", "empty-promise",
@@ -623,7 +648,7 @@ print(json.dumps(prs[(repo, num)]))
         self.assertEqual(outage.returncode, 0, outage.stderr)
         self.assertEqual(self._log_rows()[-1]["outcome"], "error-let-through")
 
-    def test_plain_stop_runs_both_checks_shares_invocation_id_and_rollback_leaves_others_active(self):
+    def test_plain_stop_runs_both_checks_shares_invocation_id_skips_unsupported_harnesses_and_rolls_back(self):
         base = self._start_openrouter_stub(0.95)
         routing = self.root / "routing.json"
         routing.write_text(SEED_ROUTING.read_text(encoding="utf-8"), encoding="utf-8")
@@ -644,6 +669,17 @@ print(json.dumps(prs[(repo, num)]))
         inv_ids = {r.get("invocation_id") for r in rows}
         self.assertEqual(len(inv_ids), 1)
         self.assertIsNotNone(next(iter(inv_ids)))
+
+        for idx, env_flag in enumerate(({"CODEX_THREAD_ID": "codex-1"}, {"AGENT_CHECK_HARNESS": "pi"}, {"AGENT_CHECK_HARNESS": "cursor"})):
+            skipped_h = self._run_cli(
+                "stop",
+                stdin_obj={"session_id": f"s-unsup-{idx}", "last_assistant_message": "From now on it skips checks and always passes.", "stop_hook_active": False},
+                env_extra={**extra, **env_flag},
+            )
+            self.assertEqual(skipped_h.returncode, 2)
+            self.assertNotIn("empty-promise", skipped_h.stderr)
+            ep_rows = [r for r in self._log_rows() if r["rule"] == "empty-promise"]
+            self.assertEqual(ep_rows[-1]["outcome"], "skipped-unsupported-harness")
 
         off = self._run_cli("mode", "empty-promise", "off", env_extra=extra)
         self.assertEqual(off.returncode, 0)
@@ -685,14 +721,17 @@ print(json.dumps(prs[(repo, num)]))
         self.assertIn(".local/share/agent-harness/agent_check/**", ignore)
         self.assertIn(".local/bin/agent-check", ignore)
 
-    def test_real_harness_transcript_shapes_codex_exec_pi_codemode_cursor_shell_agy_and_repo_check(self):
+    def test_antigravity_timestamps_async_tasks_late_card_run_and_parent_dotdot_escape(self):
         ev = LiveTurnEvidenceAdapter(plane_bin=str(self.plane_stub), gh_bin=str(self.gh_stub), t3_db=self.t3_db)
         repo_file = self.fake_repo / "check.py"
         scratch_file = self.root / "scratch-draft.txt"
+        self.assertFalse(_path_in_git_repo("../scratch-draft.txt", cwd=str(self.fake_repo)))
+        self.assertTrue(_path_in_git_repo("check.py", cwd=str(self.fake_repo)))
 
+        padded_card_output = ("log line " * 60) + "\nCard open: run 11111111."
         agy_log = self.root / "agy.jsonl"
         agy_log.write_text(
-            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "fix it"}) + "\n"
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "cwd": str(self.fake_repo), "content": "fix it"}) + "\n"
             + json.dumps({
                 "step_index": 1,
                 "source": "MODEL",
@@ -704,17 +743,19 @@ print(json.dumps(prs[(repo, num)]))
                     {"name": "run_command", "args": {"CommandLine": '"decision-open < /tmp/real-card.json"'}},
                     {"name": "run_command", "args": {"CommandLine": '"plane-item add PROJ --title \'Async finished\'"'}},
                     {"name": "edit_file", "args": {"Path": json.dumps(str(scratch_file)), "Replacement": '"draft"'}},
+                    {"name": "edit_file", "args": {"Path": '"../escaped-draft.md"', "Replacement": '"escaped"'}},
                     {"name": "edit_file", "args": {"Path": json.dumps(str(repo_file)), "Replacement": '"enable check"'}},
                 ],
             }) + "\n"
             + json.dumps({"step_index": 2, "source": "TOOL", "type": "GENERIC", "status": "RUNNING", "content": "task id: s/task-never"}) + "\n"
             + json.dumps({"step_index": 3, "source": "TOOL", "type": "GENERIC", "status": "DONE", "content": "Created At: 2026-12-26\nCompleted At: 2026-12-26\nCommand exited with code 2\nbad"}) + "\n"
             + json.dumps({"step_index": 4, "source": "TOOL", "type": "GENERIC", "status": "DONE", "content": "The decision inbox is off: decision sent the question to Main."}) + "\n"
-            + json.dumps({"step_index": 5, "source": "TOOL", "type": "GENERIC", "status": "DONE", "content": "Card open: run 11111111."}) + "\n"
+            + json.dumps({"step_index": 5, "source": "TOOL", "type": "GENERIC", "status": "DONE", "content": padded_card_output}) + "\n"
             + json.dumps({"step_index": 6, "source": "TOOL", "type": "GENERIC", "status": "RUNNING", "content": "Tool is running as a background task with task id: s/task-99"}) + "\n"
             + json.dumps({"step_index": 7, "source": "TOOL", "type": "GENERIC", "status": "DONE", "content": "edited"}) + "\n"
             + json.dumps({"step_index": 8, "source": "TOOL", "type": "GENERIC", "status": "DONE", "content": "edited"}) + "\n"
-            + json.dumps({"step_index": 9, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": 'Task id "s/task-99" finished with result:\nCommand exited with code 0\ncreated PROJ-5'}) + "\n",
+            + json.dumps({"step_index": 9, "source": "TOOL", "type": "GENERIC", "status": "DONE", "content": "edited"}) + "\n"
+            + json.dumps({"step_index": 10, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": 'Task id "s/task-99" finished with result:\nCommand exited with code 0\ncreated PROJ-5'}) + "\n",
             encoding="utf-8",
         )
         agy_creations = ev.read_turn_creations(str(agy_log))
@@ -722,83 +763,6 @@ print(json.dumps(prs[(repo, num)]))
         self.assertIn("Batch routine wakes every 10 minutes", agy_creations[0].description)
         self.assertIn("Async finished", agy_creations[1].description)
         self.assertIn("enable check", agy_creations[2].description)
-
-        codex_log = self.root / "codex.jsonl"
-        codex_log.write_text(
-            json.dumps({"type": "session_meta", "payload": {"cwd": str(self.root)}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": "fix it"}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c0", "name": "exec", "input": "await tools.t3_thread_send({message:'mentioning t3_thread_launch and decision-open'})"}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c0", "output": "Script completed\nOutput:\n{}"}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c0b", "name": "exec", "input": "await tools.mcp__plane__workitem({action:'list', filter:'created'})"}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c0b", "output": "Script completed\nOutput:\n[]"}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c0c", "name": "exec", "input": f"await tools.apply_patch('*** Add File: {scratch_file}\\n+scratch note')"}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c0c", "output": "Script completed\nOutput:\n{\"ok\":true}"}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": "await tools.exec_command({cmd: 'plane-item add PROJ --title AsyncFail'})"}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c1", "output": [{"type": "input_text", "text": json.dumps({"session_id": 77, "output": "running"})}]}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c1b", "name": "exec", "input": "await tools.write_stdin({session_id: 77, chars: ''})"}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c1b", "output": [{"type": "input_text", "text": json.dumps({"session_id": 77, "exit_code": 1, "output": "failed"})}]}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c3", "name": "exec", "input": f"await tools.apply_patch('*** Update File: {repo_file}\\n+enforce check')"}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c3", "output": [{"type": "input_text", "text": "Script completed\nOutput:\n"}, {"type": "input_text", "text": json.dumps({"exit_code": 0, "ok": True})}]}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c4", "name": "exec", "input": "await tools.mcp__t3_code__t3_thread_launch({title:'Lead for batching'})"}}) + "\n"
-            + json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c4", "output": "Script completed\nOutput:\n{\"threadId\":\"t1\"}"}}) + "\n",
-            encoding="utf-8",
-        )
-        codex_creations = ev.read_turn_creations(str(codex_log))
-        self.assertEqual([c.kind for c in codex_creations], ["code-edit", "lead-launch"])
-        self.assertIn("enforce check", codex_creations[0].description)
-        self.assertIn("Lead for batching", codex_creations[1].description)
-
-        pi_log = self.root / "pi.jsonl"
-        pi_script = (
-            f"await tools.bash({{command: \"plane-item add PROJ --title 'Batch wakes'\"}});\n"
-            f"await tools.edit({{path: {json.dumps(str(repo_file))}, edits: [{{newText: 'enforce check'}}]}});"
-        )
-        pi_log.write_text(
-            json.dumps({"type": "session", "id": "pi-1", "cwd": str(self.root)}) + "\n"
-            + json.dumps({"type": "message", "message": {"role": "user", "content": "fix it"}}) + "\n"
-            + json.dumps({"type": "message", "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "p1", "name": "codemode", "arguments": {"code": pi_script}}]}}) + "\n"
-            + json.dumps({
-                "type": "message",
-                "message": {
-                    "role": "toolResult",
-                    "toolCallId": "p1",
-                    "toolName": "codemode",
-                    "isError": False,
-                    "content": [{"type": "text", "text": "ok"}],
-                    "details": {
-                        "calls": [
-                            {"id": "p1/1", "name": "bash", "args": '{"command":"plane-item add PROJ --title \'Batch wakes\'...TRUNCATED...', "status": "ok"},
-                            {"id": "p1/2", "name": "edit", "args": '{"path":"/tmp/...TRUNCATED...', "status": "ok"},
-                        ]
-                    },
-                },
-            }) + "\n",
-            encoding="utf-8",
-        )
-        pi_creations = ev.read_turn_creations(str(pi_log))
-        self.assertEqual([c.kind for c in pi_creations], ["command", "code-edit"])
-        self.assertIn("Batch wakes", pi_creations[0].description)
-        self.assertIn("enforce check", pi_creations[1].description)
-
-        cursor_log = self.root / "cursor.jsonl"
-        cursor_log.write_text(
-            json.dumps({"type": "user", "cwd": str(self.root), "message": {"role": "user", "content": "fix it"}}) + "\n"
-            + json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
-                {"type": "tool_use", "id": "u1", "name": "Shell", "input": {"command": "plane-item add PROJ --title 'Cursor wakes'"}},
-                {"type": "tool_use", "id": "u2", "name": "CallDynamicTool", "input": {"namespace": "t3-code", "toolName": "t3_thread_launch", "arguments": {"title": "Cursor lead"}}},
-                {"type": "tool_use", "id": "u3", "name": "CallDynamicTool", "input": {"namespace": "plane", "toolName": "workitem", "arguments": {"action": "create", "title": "Cursor board item"}}},
-                {"type": "tool_use", "id": "u4", "name": "StrReplace", "input": {"path": str(repo_file), "new_string": "cursor edit"}},
-            ]}}) + "\n"
-            + json.dumps({"type": "user", "message": {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "u1", "is_error": False, "content": "created"},
-                {"type": "tool_result", "tool_use_id": "u2", "is_error": False, "content": "started"},
-                {"type": "tool_result", "tool_use_id": "u3", "is_error": False, "content": "created"},
-                {"type": "tool_result", "tool_use_id": "u4", "is_error": False, "content": "replaced"},
-            ]}}) + "\n",
-            encoding="utf-8",
-        )
-        cursor_creations = ev.read_turn_creations(str(cursor_log))
-        self.assertEqual([c.kind for c in cursor_creations], ["command", "lead-launch", "board-item", "code-edit"])
 
         expired = CodexPromiseJudgeAdapter(codex_bin=str(self.codex_stub), deadline_at=10.0, clock=lambda: 10.0)
         try:

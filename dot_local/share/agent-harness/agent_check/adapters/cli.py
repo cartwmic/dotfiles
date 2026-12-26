@@ -80,6 +80,19 @@ def _resolve_timeout(arg_timeout: Optional[float], default_ms: int) -> float:
     return float(val)
 
 
+def _is_unsupported_ep_harness(transcript_path: Optional[str]) -> bool:
+    harness = (os.environ.get("AGENT_CHECK_HARNESS") or "").strip().lower()
+    if harness in ("codex", "pi", "cursor"):
+        return True
+    if os.environ.get("CODEX_THREAD_ID"):
+        return True
+    if transcript_path:
+        low = transcript_path.lower()
+        if "/.codex/" in low or "/rollout-" in low or "/.pi/" in low or "/.cursor/" in low:
+            return True
+    return False
+
+
 def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool, Optional[str]]:
     if sys.stdin.isatty():
         return "", "", None, False, None
@@ -393,6 +406,9 @@ def main(
                 transcript_path = args.transcript_path or stdin_transcript
 
             requested_rules = list(args.rule) if args.rule else None
+            deadline_at = started + float(args.deadline)
+            invocation_id = _new_id()
+
             if requested_rules:
                 for name in requested_rules:
                     if name not in STOP_RULES and name != EMPTY_PROMISE_RULE.name:
@@ -402,10 +418,26 @@ def main(
             else:
                 system1_rules = list(STOP_RULES.keys())
                 loopback_only = os.environ.get("AGENT_CHECK_ALLOW_TEST_LOOPBACK") == "1" and not os.environ.get("AGENT_CHECK_CODEX_BIN")
-                run_ep = not loopback_only
-
-            deadline_at = started + float(args.deadline)
-            invocation_id = _new_id()
+                if loopback_only:
+                    run_ep = False
+                elif _is_unsupported_ep_harness(transcript_path):
+                    log.record_action(
+                        action_id=_new_id(),
+                        utc=_utc_now(),
+                        action="stop",
+                        rule=EMPTY_PROMISE_RULE.name,
+                        playbook_id=EMPTY_PROMISE_RULE.playbook_id,
+                        model="",
+                        mode=state.get_mode(EMPTY_PROMISE_RULE.name, EMPTY_PROMISE_RULE.default_mode).value,
+                        outcome="skipped-unsupported-harness",
+                        confidence=None,
+                        duration_ms=0,
+                        session=session,
+                        invocation_id=invocation_id,
+                    )
+                    run_ep = False
+                else:
+                    run_ep = True
 
             if stop_hook_active:
                 if system1_rules:

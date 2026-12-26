@@ -41,9 +41,6 @@ if mode == "refuse":
 if mode == "refuse-quantitative":
     sys.stderr.write("agent-check [quantitative-show-work / playbook:8c62d5fa]: The figure lacks a source. Show the arithmetic.\\n")
     sys.exit(2)
-if mode == "refuse-empty-promise":
-    sys.stderr.write("agent-check [empty-promise / playbook:9a4c2e17]: Follow through now in this same turn.\\n")
-    sys.exit(2)
 if mode == "usage":  # an old binary that rejects --deadline: argparse usage, exit 2, no rule line
     sys.stderr.write("usage: agent-check stop [-h]\\nagent-check stop: error: unrecognized arguments: --deadline 20\\n")
     sys.exit(2)
@@ -139,50 +136,6 @@ class RelayTests(unittest.TestCase):
         self.assertIn("agent-check [quantitative-show-work / playbook:8c62d5fa]", out["followup_message"])
         self.assertEqual(self.adapter_rows(), [])
 
-    def test_an_empty_promise_refusal_is_relayed_as_a_followup_message_including_on_retry(self):
-        self.after()
-        out, _ = self.relay("stop", {**self.stop_payload(), "transcript_path": "/tmp/cursor-t.jsonl"}, STUB_MODE="refuse-empty-promise")
-        self.assertEqual(list(out), ["followup_message"])
-        self.assertIn("agent-check [empty-promise / playbook:9a4c2e17]", out["followup_message"])
-        self.assertEqual(self.calls()[-1]["stdin"]["transcript_path"], "/tmp/cursor-t.jsonl")
-        self.after(text="That is only an intention.")
-        retry, _ = self.relay("stop", self.stop_payload(loop_count=1), STUB_MODE="refuse-empty-promise", CURSOR_AGENT_CHECK_WAIT_S="5")
-        self.assertEqual(list(retry), ["followup_message"])
-        self.assertEqual(self.calls()[-1]["stdin"]["last_assistant_message"], "That is only an intention.")
-        self.assertTrue(self.calls()[-1]["stdin"]["stop_hook_active"])
-        self.assertEqual(self.adapter_rows(), [])
-
-    def test_pending_empty_promise_retry_waits_for_async_reply_and_fails_open_if_missing(self):
-        sys.path.insert(0, str(STORAGE_PKG))
-        try:
-            from agent_check.adapters.storage import FileStateAdapter
-            from agent_check.domain.empty_promise import PendingPromise
-        finally:
-            sys.path.pop(0)
-        FileStateAdapter(state_dir=self.state).set_pending_promise(PendingPromise("conv-1", "From now on do X.", (), 0, time.time()))
-        relay = load_relay()
-        started = threading.Event()
-        real_sleep = relay.time.sleep
-
-        def deliver_on_first_poll(sec):
-            if not started.is_set():
-                started.set()
-                relay.after_response({"conversation_id": "conv-1", "generation_id": "gen-1", "text": "Tracked on PROJ-101."})
-            return real_sleep(0)
-
-        with mock.patch.dict(os.environ, self.env), mock.patch.object(relay.time, "sleep", side_effect=deliver_on_first_poll):
-            out = relay.stop(self.stop_payload(loop_count=1))
-        self.assertEqual(out, {})
-        self.assertTrue(started.is_set())
-        self.assertEqual(self.calls()[-1]["stdin"]["last_assistant_message"], "Tracked on PROJ-101.")
-        self.assertTrue(self.calls()[-1]["stdin"]["stop_hook_active"])
-
-        before_calls = len(self.calls())
-        out_miss, _ = self.relay("stop", self.stop_payload(loop_count=1), CURSOR_AGENT_CHECK_WAIT_S="0.2")
-        self.assertEqual(out_miss, {})
-        self.assertEqual(len(self.calls()), before_calls)
-        self.assertEqual(self.adapter_rows()[-1]["reason"], "no-reply-file")
-
     def test_a_pass_is_an_empty_answer(self):
         self.after()
         out, _ = self.relay("stop", self.stop_payload())
@@ -196,13 +149,12 @@ class RelayTests(unittest.TestCase):
         self.assertLess(took, 4.0)
         (call,) = self.calls()
         self.assertTrue(call["stdin"]["stop_hook_active"])
-        self.assertEqual(call["stdin"]["last_assistant_message"], REPLY)
+        self.assertEqual(call["stdin"]["last_assistant_message"], "")
         self.assertEqual(list((self.state / "cursor-reply").glob("*.txt")), [], "a stale reply file is removed")
         # No reply file at all: still no wait and no miss.
         out, took = self.relay("stop", self.stop_payload(conv="c2", loop_count=2), CURSOR_AGENT_CHECK_WAIT_S="5")
         self.assertEqual(out, {})
         self.assertLess(took, 4.0)
-        self.assertEqual(self.calls()[-1]["stdin"]["last_assistant_message"], "")
         self.assertEqual(self.adapter_rows(), [])
 
     def test_an_aborted_or_errored_turn_is_not_checked_does_not_wait_and_is_logged_as_not_completed(self):

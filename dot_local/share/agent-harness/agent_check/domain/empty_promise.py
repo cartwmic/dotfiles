@@ -13,7 +13,7 @@ from agent_check.domain.models import EMPTY_PROMISE_RULE
 DEFAULT_CODEX_MODEL = "gpt-6-luna"
 MAX_NAMED_REFS = 15
 MAX_PROMPT_REPLY_CHARS = 16_000
-MAX_PROMPT_BACKING_CHARS = 16_000
+MAX_PROMPT_BACKING_CHARS = 64_000
 
 
 @dataclass(frozen=True)
@@ -74,12 +74,13 @@ class JudgeVerdict:
 
 _NOTE_PATH_RE = re.compile(
     r"(?:^|/)(?:MEMORY\.md|STATE\.md|NEXT\.md|OPEN-PRS\.md|MORNING-MESSAGE\.md"
-    r"|FACTS-FOR-MAIN[^/]*|morning-list\.md|QUESTION-[^/\s]+\.md)$|/(?:memory|scratch|notes)/",
+    r"|FACTS-FOR-MAIN[^/]*|morning-list\.md|QUESTION-[^/\s]+\.md)$|(?:^|/)(?:memory|scratch|notes)/",
     re.IGNORECASE,
 )
 
-_CREATION_CMD_RE = re.compile(
-    r"\b(decision-open|plane-item\s+add|pr-open|gh\s+pr\s+create|git\s+commit|change\s+intent\b[^\n]*--ask)\b",
+_CREATION_HEAD_RE = re.compile(
+    r"^\s*(?:[A-Za-z_]\w*=\S+\s+)*(?:env\s+(?:-[A-Za-z]+\s+\S+\s+)*)?"
+    r"(decision-open|plane-item\s+add|pr-open|gh\s+pr\s+create|git\s+commit|change\s+intent\b[^\n]*--ask)\b",
     re.IGNORECASE,
 )
 
@@ -90,7 +91,7 @@ _NON_BOARD_PREFIXES = frozenset(
 _PR_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9]\d*)\b")
 _PR_QUALIFIED_RE = re.compile(r"(?<![/\w])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9]\d*)\b")
 _PR_REPO_SHORT_RE = re.compile(r"(?<![/\w.-])([A-Za-z][A-Za-z0-9_.-]{1,63})#([1-9]\d*)\b")
-_PR_HASH_RE = re.compile(r"(?<!\w)#([1-9]\d{1,5})\b")
+_PR_BARE_RE = re.compile(r"\b(?:PR|pull\s+request)\s*#([1-9]\d{1,5})\b", re.IGNORECASE)
 _CARD_ID_RE = re.compile(r"(?:\bcard\s+(?:run\s+)?|\brun\s+)([0-9a-f]{8,32})\b", re.IGNORECASE)
 _CARD_MENTION_RE = re.compile(
     r"\b(card|decision|approval|waiting on you|question card|your yes|sign-?off)\b",
@@ -106,16 +107,52 @@ def mentions_card(text: str) -> bool:
     return bool(text and _CARD_MENTION_RE.search(text))
 
 
-def _command_excerpt(command: str, match: re.Match) -> str:
+def _find_creation_command(command: str) -> Tuple[str, int, int] | None:
+    quote = ""
+    escaped = False
+    seg_start = 0
+    n = len(command)
+    i = 0
+
+    def check_seg(start: int, end: int) -> Tuple[str, int, int] | None:
+        m = _CREATION_HEAD_RE.match(command[start:end])
+        if m:
+            return m.group(1), start + m.start(1), start + m.end(1)
+        return None
+
+    while i < n:
+        ch = command[i]
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = ""
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch in (";", "|", "&", "\n"):
+                hit = check_seg(seg_start, i)
+                if hit is not None:
+                    return hit
+                if ch in ("|", "&") and i + 1 < n and command[i + 1] == ch:
+                    i += 1
+                seg_start = i + 1
+        i += 1
+    return check_seg(seg_start, n)
+
+
+def _command_excerpt(command: str, start_pos: int, end_pos: int) -> str:
     if len(command) <= 2400:
         return command
-    start = max(0, match.start() - 1200)
-    end = min(len(command), match.end() + 1200)
+    start = max(0, start_pos - 1200)
+    end = min(len(command), end_pos + 1200)
     return command[start:end]
 
 
 def _with_output(desc: str, output: str) -> str:
-    cleaned = " ".join(output.split())[:400]
+    cleaned = " ".join(output.split())[:600]
     return f"{desc} | Output: {cleaned}" if cleaned else desc
 
 
@@ -130,22 +167,20 @@ def extract_turn_creations(events: Sequence[TurnToolEvent]) -> Tuple[TurnCreatio
                 out.append(TurnCreation("lead-launch", _with_output(f"Launched lead thread: {ev.args_text[:1500]}", ev.output)))
             elif norm_name in ("mcp__plane__workitem", "plane__workitem") and re.search(r'''["']?action["']?\s*:\s*["']create["']''', ev.args_text):
                 out.append(TurnCreation("board-item", _with_output(f"Created board item: {ev.args_text[:1500]}", ev.output)))
-            elif ev.name in (
-                "Write", "Edit", "NotebookEdit", "write_file", "edit_file", "apply_patch", "write", "edit",
-                "StrReplace", "MultiStrReplace", "ApplyPatch", "EditNotebook",
-            ):
+            elif ev.name in ("Write", "Edit", "NotebookEdit", "write_file", "edit_file"):
                 if not ev.in_repo:
                     continue
                 if ev.path and not is_note_path(ev.path):
-                    snippet = f" ({ev.detail[:1200]})" if ev.detail else ""
+                    snippet = f" ({ev.detail[:2400]})" if ev.detail else ""
                     out.append(TurnCreation("code-edit", f"Edited file: {ev.path[:240]}{snippet}"))
         elif ev.kind == "command":
-            match = _CREATION_CMD_RE.search(ev.command)
-            if match:
-                out.append(TurnCreation("command", _with_output(f"Ran {match.group(1)}: {_command_excerpt(ev.command, match)}", ev.output)))
+            hit = _find_creation_command(ev.command)
+            if hit is not None:
+                cmd_name, start_pos, end_pos = hit
+                out.append(TurnCreation("command", _with_output(f"Ran {cmd_name}: {_command_excerpt(ev.command, start_pos, end_pos)}", ev.output)))
         elif ev.kind == "file_change":
             if ev.in_repo and ev.path and not is_note_path(ev.path):
-                snippet = f" ({ev.detail[:1200]})" if ev.detail else ""
+                snippet = f" ({ev.detail[:2400]})" if ev.detail else ""
                 out.append(TurnCreation("code-edit", f"Changed file: {ev.path[:240]}{snippet}"))
     return tuple(out)
 
@@ -198,7 +233,7 @@ def extract_named_references(text: str) -> Tuple[NamedReference, ...]:
         prefix = m.group(1).split("-", 1)[0]
         if prefix not in _NON_BOARD_PREFIXES:
             add("plane", m.group(1))
-    for m in _PR_HASH_RE.finditer(text):
+    for m in _PR_BARE_RE.finditer(text):
         add("pr", f"#{m.group(1)}")
     return tuple(refs)
 

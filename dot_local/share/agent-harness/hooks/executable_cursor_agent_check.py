@@ -14,10 +14,10 @@ entry takes `timeout` in seconds; several `stop` hooks are merged. `stop` carrie
 
 `stop` checks the cheap cases first and polls only when it must:
   status is not "completed"   remove any reply file, miss `not-completed`, print {}.            (no wait)
-  loop_count > 0              read any reply file immediately without waiting, remove it, and run agent-check with stop_hook_active true (System One rules log pass-retry; empty-promise verifies follow-through once).   (no wait)
+  loop_count > 0              remove any reply file, run agent-check with stop_hook_active true (it logs pass-retry and exits 0), print {}.   (no wait)
   otherwise                   poll up to 3 s (CURSOR_AGENT_CHECK_WAIT_S) for this turn's file; missing: miss `no-reply-file`, or `generation-mismatch` when the
                               conversation has a reply file under another generation id (so a key mismatch is not mistaken for a missing reply); print {}.
-Refusal: agent-check exit 2 AND stderr has a line starting `agent-check [<rule> / playbook:` for one of the known rules. Any other exit 2 (usage text of an old
+Refusal: agent-check exit 2 AND stderr has a line starting `agent-check [<rule> / playbook:` for one of the four rules. Any other exit 2 (usage text of an old
 binary that rejects --deadline) or any other non-zero exit is a miss `bad-exit`, never a followup: a failed check must not become a prompt.
 The deadline is CURSOR_AGENT_CHECK_DEADLINE_S (default 20); the subprocess is killed 3 s after it. 3 s wait + 20 s + 3 s = 26 s, inside the `stop` entry's timeout of 30.
 
@@ -26,7 +26,6 @@ Always prints exactly one JSON object and exits 0 (fails open). Every miss is on
 (AGENT_OPS_STATE_DIR, else XDG_STATE_HOME/agent-ops, else ~/.local/state/agent-ops); this file runs as `python3 -I` and cannot import it, so tests/cursor pins the two together.
 Kill switches and modes live in agent-check (agent_check/CONTRACT.md); this file knows none of them. `AGENT_CHECK_BIN` overrides the binary (tests).
 """
-import hashlib
 import json
 import os
 import re
@@ -37,7 +36,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-RULES = ("unverified-assertion", "quantitative-show-work", "intent-preservation", "empty-promise")
+RULES = ("unverified-assertion", "quantitative-show-work", "intent-preservation")
 REFUSAL_RE = re.compile(r"^agent-check \[(?:%s) / playbook:" % "|".join(re.escape(r) for r in RULES), re.MULTILINE)
 DEFAULT_DEADLINE_S = 20.0
 KILL_SLACK_S = 3.0
@@ -89,11 +88,6 @@ def miss(event, conversation, reason, **extra):
 
 def reply_dir():
     return state_dir() / "cursor-reply"
-
-
-def pending_promise_path(conversation):
-    digest = hashlib.sha256(str(conversation).encode("utf-8")).hexdigest()[:24]
-    return state_dir() / "pending-promises" / f"{digest}.json"
 
 
 def reply_path(conversation, generation):
@@ -153,17 +147,16 @@ def wait_for(path, seconds):
         time.sleep(POLL_S)
 
 
-def run_check(conversation, generation, text, active, transcript_path=None):
+def run_check(conversation, generation, text, active):
     """Run `agent-check stop` and return the hook answer. Anything but a recognised refusal is {} (and a miss when it was an error)."""
     deadline = env_float("CURSOR_AGENT_CHECK_DEADLINE_S", DEFAULT_DEADLINE_S)
     payload = {"hook_event_name": "Stop", "session_id": str(conversation), "turn_id": str(generation),
                "last_assistant_message": text, "stop_hook_active": active}
-    if isinstance(transcript_path, str) and transcript_path.strip():
-        payload["transcript_path"] = transcript_path
     stdin = json.dumps(payload)
+    env = {**os.environ, "AGENT_CHECK_HARNESS": "cursor"}
     try:
         done = subprocess.run([agent_check_bin(), "stop", "--deadline", f"{deadline:g}"], input=stdin, capture_output=True, text=True,
-                              timeout=deadline + KILL_SLACK_S)
+                              timeout=deadline + KILL_SLACK_S, env=env)
     except subprocess.TimeoutExpired:
         miss("stop", conversation, "subprocess-timeout", deadline_s=deadline)
         return {}
@@ -189,29 +182,9 @@ def stop(data):
         miss("stop", conversation, "not-completed", status=str(data.get("status"))[:20])
         return {}
     loop = data.get("loop_count")
-    transcript_path = data.get("transcript_path")
     if isinstance(loop, int) and not isinstance(loop, bool) and loop > 0:
-        if pending_promise_path(conversation).is_file():
-            if not wait_for(path, env_float("CURSOR_AGENT_CHECK_WAIT_S", DEFAULT_WAIT_S)):
-                others = [p for p in reply_dir().glob(f"{safe(conversation)}--*.txt")] if reply_dir().is_dir() else []
-                if others:
-                    miss("stop", conversation, "generation-mismatch", other_files=len(others))
-                else:
-                    miss("stop", conversation, "no-reply-file")
-                return {}
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            finally:
-                remove(path)
-            return run_check(conversation, generation, text, True, transcript_path)
-        text = ""
-        if path.is_file():
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                text = ""
         remove(path)
-        return run_check(conversation, generation, text, True, transcript_path)
+        return run_check(conversation, generation, "", True)
     if not wait_for(path, env_float("CURSOR_AGENT_CHECK_WAIT_S", DEFAULT_WAIT_S)):
         others = [p for p in reply_dir().glob(f"{safe(conversation)}--*.txt")] if reply_dir().is_dir() else []
         if others:
@@ -223,7 +196,7 @@ def stop(data):
         text = path.read_text(encoding="utf-8", errors="replace")
     finally:
         remove(path)
-    return run_check(conversation, generation, text, False, transcript_path)
+    return run_check(conversation, generation, text, False)
 
 
 def main(argv):
