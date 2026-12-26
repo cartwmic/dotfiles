@@ -77,7 +77,7 @@ set -o pipefail; op read --no-newline "op://developer/ITEM_ID/password" | jq -Rs
 5. Take no screenshot and do not press "show password" until the page has moved on, and never ask the page for the value. Submit with Browse, then `snapshot` to confirm you are signed in. If the browser offers to save the password, decline.
 If the site wants a code by email or text, read it from Gmail or Beeper; do not ask Michael first.
 
-**Passkeys.** You may use one. While 1Password is open it offers the site's passkey by itself, in a small window on the page: accept it with `agent-desktop click X Y`. If it offers none, or asks for his password, close the prompt with Escape and look for another method on the page. If there is only a passkey you cannot use or a backup code, stop and tell your lead which site it is. Never use a backup code without his yes.
+**Passkeys.** You may use one. While 1Password is open it offers the site's passkey by itself, in a small window on the page: accept it with `agent-desktop click X Y`. If it offers none, or asks for his password, raise Chromium (`agent-desktop focus chromium`) and close the prompt with `agent-desktop key Escape`, then look for another method on the page. If there is only a passkey you cannot use or a backup code, stop and tell your lead which site it is. Never use a backup code without his yes.
 
 ## 1Password rules
 - Use a login only on the site your task needs, and no work login unless Michael asked for exactly that. Never open or list vaults. Never copy a password, code or token into a chat, a file or a log.

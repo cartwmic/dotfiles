@@ -65,6 +65,9 @@ if command -v mise &> /dev/null; then
     if [ -d "$HOME/.local/share/agy-shim/bin" ]; then
       path=("$HOME/.local/share/agy-shim/bin" ${path:#"$HOME/.local/share/agy-shim/bin"})
     fi
+    if [ -d "$HOME/.local/share/browse-wrapper/bin" ]; then
+      path=("$HOME/.local/share/browse-wrapper/bin" ${path:#"$HOME/.local/share/browse-wrapper/bin"})
+    fi
   else
     eval "$(mise activate zsh)"
   fi

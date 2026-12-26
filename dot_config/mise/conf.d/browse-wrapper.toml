@@ -1,0 +1,4 @@
+# Personal Linux desktop only (docs/profiles.md).
+# Keeps the browse wrapper ahead of mise's browse binary in shells where mise is active.
+[env]
+_.path = ["{{ env.HOME }}/.local/share/browse-wrapper/bin"]
