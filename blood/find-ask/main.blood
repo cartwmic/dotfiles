@@ -1,0 +1,114 @@
+namespace ask
+fn flat(s: str) -> str { std.text.join(std.text.split_whitespace(s)," ") }
+fn words(s: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) {
+        bytes.push_byte(if c >= 128 || std.text.is_ascii_alnum(c) { std.text.ascii_lower(c) } else { 32 })
+    }
+    try { " ${flat(bytes.to_str()?)} " } catch { _ => "" }
+}
+fn omit(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s)
+    for marker in ["@","beeper","work phone","work device","work pc","company laptop","oauth","signin","sign-in","api token","passcode","auth code","basic auth","refresh_token","personal access","aws_access","sessionid","session_id","akia","private-key","-----begin","keychain","password manager","work computer","work laptop","work machine","work mac","at work","my work ","employer","customer","client project","corp.","office laptop","slack","password","passwd","passphrase","credential","secret","token","private key","api key","api_key","api-key","bearer","authorization","cookie","op://","ssh-","ghp_","github_pat_","xox","one-time","otp ","pin code","recovery code","login code","access key","\x1b"] {
+        if low.contains(marker) { return true }
+    }
+    for part in std.text.split_whitespace(s) {
+        if std.text.ascii_lower_str(part).starts_with("sk-") { return true }
+        let digits: u64 = 0
+        let letters = false
+        let mixed = false
+        for c in std.bytes.of_str(part) {
+            if c >= 48 && c <= 57 { digits += 1 }
+            else if std.text.is_ascii_alnum(c) { letters = true }
+            else if c == 61 || c == 95 || c == 43 || c == 47 { mixed = true }
+        }
+        if digits >= 6 || (part.len() >= 16 && letters && (digits > 0 || mixed)) { return true }
+    }
+    false
+}
+fn authored(raw: str) -> str {
+    let s = raw.split("<assistant_citations>")[0].clone()
+    while s.contains("](t3-citation:") {
+        let pos = try { s.find("](t3-citation:")? } catch { _ => return "" }
+        let end = try { s.find_from(")",pos)? } catch { _ => return "" }
+        let start = pos
+        while start > 0 && s.byte(start) != 91 { start -= 1 }
+        s = "${s[0..start]} ${s[(end+1)..s.len()]}"
+    }
+    let low = std.text.ascii_lower_str(s)
+    for marker in ["beeper","work computer","work laptop","work machine","work mac","work device","work phone","work pc","employer","customer","password","passphrase","credential","secret","token","private key","api key","api_key","api-key","bearer","authorization","op://","-----begin"] {
+        if low.contains(marker) { return "" }
+    }
+    let safe = ""
+    for line in s.lines() {
+        if omit(line) { continue }
+        safe.push(" $line")
+    }
+    flat(safe)
+}
+fn save(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path,384)?
+    try { f.write_all(std.bytes.of_str(data))? } catch {
+        e => { std.sys.AtomicFile.abort(move f); fail e }
+    }
+    std.sys.AtomicFile.commit(move f)?
+}
+fn index(src: Source, dir: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.Nonzero, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let path = "$dir/words"
+    let data = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+    let lines = data.lines()
+    let last = if lines.len() > 0 { lines[lines.len()-1].split("\t") } else { [] }
+    let cursor = if last.len()>0 { last[0].clone() } else { "" }
+    let previous = if last.len()>1 { last[1].clone() } else { "" }
+    let size = data.len()
+    let sql = r#"SELECT json_array(created_at,message_id,coalesce(json_extract(payload_json,'$.text'),'')) FROM orchestration_v2_projection_messages
+WHERE thread_id=? AND (created_at,message_id)>(?,?) AND role='user' AND streaming=0 AND json_extract(payload_json,'$.createdBy')='user'
+AND json_type(payload_json,'$.notification') IS NULL AND json_type(payload_json,'$.delegatedCompletion') IS NULL AND json_extract(payload_json,'$.creationSource') IN ('web','mobile') ORDER BY created_at,message_id LIMIT 64"#
+    while true {
+        let rows = read_rows(src,sql,[src.thread.clone(),cursor.clone(),previous.clone()])?
+        for i in 0..(rows.len()/3) {
+            cursor = rows[i*3].clone()
+            previous = rows[i*3+1].clone()
+            let s = authored(rows[i*3+2])
+            if s.is_empty() || omit(s) { data.push("$cursor\t$previous\n"); continue }
+            data.push("$cursor\t${rows[i*3+1]}\t${words(s)}\n")
+        }
+        if rows.len() < 192 { break }
+    }
+    if data.len() != size { save(path,data)? }
+    data
+}
+struct Hit { id: str, score: u64, missing: str }
+fn hits(data: str, query: str) -> Vec<Hit> {
+    let keys: Vec<str> = []
+    for k in std.text.split_whitespace(words(query)) {
+        if !keys.contains(k) { keys.push(k.clone()) }
+    }
+    let found: Vec<Hit> = []
+    if keys.is_empty() { return found }
+    let lines = data.lines()
+    let weights: Vec<u64> = []
+    for k in keys {
+        let count: u64 = 1
+        let term = " $k "
+        for line in lines { if line.contains(term) { count += 1 } }
+        weights.push(10000/count)
+    }
+    for i in 0..lines.len() {
+        let row = lines[lines.len()-i-1].split("\t")
+        if row.len()!=3 { continue }
+        let score: u64 = 0
+        let missing: Vec<str> = []
+        for j in 0..keys.len() {
+            if row[2].contains(" ${keys[j]} ") { score += 10000 + weights[j] }
+            else { missing.push(keys[j].clone()) }
+        }
+        if score == 0 || missing.len() > 1 { continue }
+        let hit = Hit { id: row[1].clone(), score, missing: std.text.join(missing,", ") }
+        found.insert_top_k(move hit,3,|a,b| a.score > b.score)
+    }
+    found
+}
+fn emit(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))?
+}

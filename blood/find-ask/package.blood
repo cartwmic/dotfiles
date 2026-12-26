@@ -1,0 +1,7 @@
+Package {
+    name: "find-ask"
+    src: "."
+    version: "0.1.0"
+    entry: "ask.main"
+    deps: [Dep { name: "common", caps: [.Env, .Fs] }]
+}

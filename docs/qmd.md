@@ -6,9 +6,26 @@ for notes, repo docs, Pi session recaps and Pi sessions (ask #159 = C, 2026-10-2
 
 **Keyword-only is the default now (ask #1452, QMD Slim part A, AGENT-141).** The first choice, hybrid (semantic) search as the default query path
 (ask #160), is superseded. The scheduled refresh no longer embeds or cleans up ([Embedding switch](#embedding-switch)), a plain `qmd search`
-leaves out the three session-transcript collections (`includeByDefault: false`, [Default scope](#default-scope)), and the skill says to run `~/.local/bin/qmd search` only, never `qmd query` or
+leaves out the session-transcript collections (`includeByDefault: false`, [Default scope](#default-scope)), and the keyword reader uses `~/.local/bin/qmd search`, never `qmd query` or
 `qmd vsearch`. The embed code, the models and the vectors stay on disk, untouched, until Michael decides what to do with them (S4); the sections below that
 describe embedding, hybrid queries and costs still describe how that code works if the switch is turned on.
+
+## Personal search
+
+Run `~/.local/share/blood/bin/find-ask "nightly update"`. The personal Blood installer builds it.
+It reads completed user messages in Main through read-only sqlite3 and looks up replies from the same run.
+It searches notes, docs and conversations through QMD if no full match survives. Use `--docs` or
+`--chats` to go straight to either scope. Work keeps its existing QMD command and skill.
+
+The first hit requests a board snapshot through the local board client. Use `--refresh` to update it.
+Links from citations or matching text are suggestions. Verify the item before reporting its state.
+The local state directory (`$XDG_STATE_HOME`, normally `~/.local/state`) holds private files under
+`find-ask/` with normalized words, message references and dated board links. Excerpts are filtered
+but can still be personal. Keep queries free of sensitive details. The existing QMD wrapper logs searches.
+The reader records status and elapsed nanoseconds in `agent-ops/find-ask.jsonl`. If a wider search changes
+the order of QMD hits, fall back to `~/.local/bin/qmd search "nightly update"` and report it.
+To rebuild after deleting or editing messages, move the cache aside with
+`mv "${XDG_STATE_HOME:-$HOME/.local/state}/find-ask" "$(mktemp -d)/"` only on a private filesystem.
 
 ## What is in the repo
 
@@ -514,7 +531,7 @@ sessions and recaps; nothing is copied between machines).
   T3's state db (`~/.t3/userdata/statev2.sqlite`; `QMD_EXPORT_T3_DB` overrides it, for tests) is opened read-only, once per run, and
   never written or copied. (A read-only open of a WAL db can create its `-wal` and `-shm` side files if they are absent; the db file itself is not written.) A missing db, an unreadable one or one from another T3 version adds nothing and says nothing, so the output
   is what it is without T3. The change is inert on every profile where there is no T3 db.
-  **Only what Michael typed:** `qmd search "ownerturn <words>" -c claude-sessions -c codex-sessions -c cursor-sessions -c antigravity-sessions` narrows topic searches in those T3-backed collections to sessions with an owner turn (the work profile keeps its existing `SKILL.md` unchanged). `ownerturn` is not ordinary text, so the search itself filters out automated agent threads. `qmd get --no-line-numbers "#docid" | awk '/^## /{p = /^## ownerturn /} p'` prints only those turns.
+  A heading identifies one turn. Matching a heading and keywords in the same file cannot prove who used the words. On personal desktops start with the reader above.
 - **Codex** (`codex-sessions`): user and assistant `response_item` messages and `compacted` summaries. Developer messages,
   reasoning, tool calls and output and the duplicate `event_msg` copies stay out. The id, cwd and day come from the first
   line (`session_meta`). When personal collections are enabled in `index.yml` and a Codex session belongs to a T3 thread,

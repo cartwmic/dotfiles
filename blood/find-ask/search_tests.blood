@@ -1,0 +1,21 @@
+namespace ask
+
+test "metadata does not suppress ordinary excerpts or expose private lines" {
+    assert passage_text("@@ -1,4 @@\n## ownerturn 2025-02-03\nuse a compass") == "use a compass"
+    assert passage_text("@@ -2 @@\npassword example") == "Excerpt withheld."
+    assert authored("keep this\n<assistant_citations>discard") == "keep this"
+    assert authored("secret phrase").is_empty()
+}
+
+test "exact matches outrank recent partial matches" {
+    let found = hits("a\told\t blue moon \nb\tnew\t blue sky \n","Blue moon")
+    assert found.len() == 2
+    assert found[0].id == "old"
+    assert found[1].missing == "moon"
+}
+
+test "board matches whole references and reports the snapshot date" {
+    let snapshot = "2025-01-01T10:00:00Z\nTASK-12\tOpen Blue moon\t msg12 \n"
+    assert status(snapshot,"msg1","", "moon") == "No confirmed board link"
+    assert status(snapshot,"msg12","", "moon").contains("2025-01-01T10:00Z")
+}

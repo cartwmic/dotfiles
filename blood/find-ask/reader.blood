@@ -1,0 +1,32 @@
+namespace ask
+struct Source { db: str, thread: str, environment: str }
+
+fn source(home: str) -> Option<Source> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let db = "$home/.t3/userdata/statev2.sqlite"
+    let config = "$home/.t3/workflows/decision.ts"
+    let env = "$home/.t3/userdata/environment-id"
+    if !std.sys.Fs.exists(db)? || !std.sys.Fs.exists(config)? || !std.sys.Fs.exists(env)? { return .None }
+    for line in std.sys.Fs.read_text(config)?.lines() {
+        if !line.starts_with("const MAIN_THREAD_ID = ") { continue }
+        let pieces = line.split("\"")
+        if pieces.len() != 3 || pieces[1].is_empty() { return .None }
+        return .Some(Source { db:db.clone(), thread:pieces[1].clone(), environment:std.sys.Fs.read_text(env)?.trim() })
+    }
+    .None
+}
+fn read_rows(src: Source, sql: str, values: Vec<str>) -> Vec<str>
+    needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    // Split the fixed SQL first. Values are quoted once, never interpreted as placeholders.
+    let parts = sql.split("?")
+    let statement = parts[0].clone()
+    for i in 0..values.len() {
+        statement.push("'${values[i].replace("'","''")}'${parts[i+1]}")
+    }
+    let cmd = std.sys.command("sqlite3")
+    cmd.args = ["-init","/dev/null","-batch","-readonly",src.db.clone(),statement.clone()]
+    let rows: Vec<str> = []
+    for line in std.sys.Process.run(cmd)?.stdout.lines() {
+        for field in std.json.decode<Vec<str>>(line)? { rows.push(field.clone()) }
+    }
+    rows
+}

@@ -1,0 +1,67 @@
+namespace ask;
+fn clip(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    let end = s.floor_char_boundary(limit)
+    "${s[0..end]}…"
+}
+fn link(src: Source, id: str, raw: str, question: str) -> str {
+    let prefix = "t3-citation://v1/${src.environment}/${src.thread}/$id"
+    let sample = question.clone()
+    while !raw.contains(sample) {
+        let cut = try { std.text.rsplit_once(sample," ")? } catch { _ => return "" }
+        sample = cut.before.clone()
+    }
+    sample = sample[0..sample.floor_char_boundary(std.num.min(64,sample.len()))].clone()
+    let pos = try { raw.find(sample)? } catch { _ => return "" }
+    let len = utf16(sample)
+    let start = utf16(raw[0..pos])
+    let url = "$prefix?text="
+    std.enc.push_percent(mut url,sample,std.enc.PercentSet.Component)
+    "$url&start=$start&end=${start+len}&prefix=&suffix="
+}
+fn utf16(s: str) -> u64 {
+    let units: u64 = 0
+    for c in s.chars() { units += if c > 65535 { 2 } else { 1 } }
+    units
+}
+fn snippet(text: str) -> str {
+    if text.is_empty() { return "No direct reply found." }
+    let s = text.replace("**","")
+    while s.contains("](") {
+        let i = try { s.find("](")? } catch { _ => break }
+        let j = try { s.find_from(")",i)? } catch { _ => return "Reply omitted." }
+        s = "${s[0..i]} ${s[(j+1)..s.len()]}"
+    }
+    let line = clip(flat(s.replace("[","")),210)
+    if omit(line) { return "Reply omitted for privacy." }
+    line
+}
+fn excerpt(q: str,query: str) -> str {
+    if q.len()<=240 { return q.clone() }
+    let low = std.text.ascii_lower_str(q)
+    let keys = std.text.split_whitespace(words(query))
+    let pos: u64 = 0
+    for key in keys {
+        let i = try { low.find(key)? } catch { _ => continue }
+        if i > pos { pos = i }
+    }
+    if pos<200 { return clip(q,240) }
+    let offset = q.floor_char_boundary(pos-110)
+    "…${clip(q[offset..q.len()].clone(),235)}"
+}
+fn result(src: Source, id: str, snapshot: str, query: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    let sql = r#"SELECT json_array(substr(m.created_at,1,10),json_extract(m.payload_json,'$.text'),
+coalesce((SELECT json_extract(a.payload_json,'$.text') FROM orchestration_v2_projection_messages a INDEXED BY orchestration_v2_projection_messages_run_idx
+WHERE a.run_id=m.run_id AND a.thread_id=m.thread_id AND a.role='assistant' AND a.streaming=0 AND a.created_at>=m.created_at
+ORDER BY a.created_at DESC,a.message_id DESC LIMIT 1),''),
+CAST(EXISTS (SELECT 1 FROM orchestration_v2_projection_messages b INDEXED BY orchestration_v2_projection_messages_run_idx WHERE b.run_id=m.run_id AND b.thread_id=m.thread_id AND b.role='user' AND json_extract(b.payload_json,'$.createdBy')='user' AND b.created_at>m.created_at) AS TEXT))
+FROM orchestration_v2_projection_messages m WHERE m.thread_id=? AND m.message_id=? AND m.role='user' AND json_extract(m.payload_json,'$.createdBy')='user'"#
+    let row = read_rows(src,sql,[src.thread.clone(),id.clone()])?
+    if row.len()!=4 { return "" }
+    let q = authored(row[1])
+    if q.is_empty() || omit(q) { return "" }
+    let reply = snippet(row[2])
+    let state = status(snapshot,id,reply,query)
+    let label = if row[3]=="1" { "Reply to several messages" } else { "Main said" }
+    "[${row[0]} UTC](${link(src,id,row[1],q)}) · “${excerpt(q,query)}”\n$label “$reply”\n$state\n"
+}

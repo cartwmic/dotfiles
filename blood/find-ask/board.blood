@@ -1,0 +1,71 @@
+namespace ask;
+fn board(dir: str, data: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    let cmd = std.sys.command("python3")
+    cmd.args = ["-I","-c",r#"import json,runpy,os
+m=runpy.run_path(os.path.expanduser('~/.local/bin/plane-item'))
+p=m['Plane'](m['DEFAULT_BASE'],'personal',m['api_key']())
+project=p.project('AGENT')
+states={s['id']:s['name'] for s in p.states(project)}
+for i in p.pages(project,'issues',per_page=1000,fields='sequence_id,state,description_html,name'):
+ print(json.dumps(['AGENT-'+str(i['sequence_id']),states.get(i['state'],'Unknown'),m['plain_text'](i.get('description_html') or ''),i['name']],ensure_ascii=False))"#]
+    let result = std.sys.Process.run(cmd)?
+    let out = "${std.time.format_rfc3339(std.sys.Clock.wall())}\n"
+    let rows: Vec<Vec<str>> = []
+    for line in data.lines() {
+        let row = line.split("\t")
+        if row.len()==3 { rows.push(move row) }
+    }
+    let count: u64 = 0
+    let linked: u64 = 0
+    for line in result.stdout.lines() {
+        let item = std.json.decode<Vec<str>>(line)?
+        let body = words(item[2])
+        let quotes: Vec<str> = []
+        for sentence in item[2].split("?") {
+            let fragments = sentence.split("\"")
+            if fragments.len() > 1 {
+                let quote = words(fragments[fragments.len()-1])
+                if quote.len() >= 35 { quotes.push(move quote) }
+            }
+        }
+        let title = if omit(item[3]) { "" } else { flat(item[3]) }
+        out.push("${item[0]}\t${item[1]} $title\t")
+        for row in rows {
+            let cited = false
+            for quote in quotes { if row[2].contains(quote) { cited = true; break } }
+            if cited || item[2].contains(row[1]) || (row[2].len() >= 38 && body.contains(row[2])) {
+                out.push(" ${row[1]} ")
+                linked += 1
+            }
+        }
+        out.push("\n")
+        count += 1
+    }
+    if count > 0 { save("$dir/board",out)? }
+    emit("$count board items, $linked links to questions")?
+}
+fn status(snapshot: str,id: str,answer: str,query: str) -> str {
+    if snapshot.len() < 16 { return "Board unavailable" }
+    let found = ""
+    let best: u64 = 0
+    let keys = std.text.split_whitespace(words(query))
+    let lines = snapshot.lines()
+    let body = words(answer)
+    for line in lines {
+        let item = line.split("\t")
+        if item.len() != 3 { continue }
+        if item[2].contains(" $id ") || body.contains(words(item[0])) {
+            let title = words(item[1])
+            let score: u64 = 0
+            for k in keys {
+                if k.len()>=3 && (title.contains(" $k ") || title.contains(" ${k}s ")) { score += 1 }
+            }
+            if score == 0 || score < best { continue }
+            if score > best { found = ""; best = score }
+            if !found.is_empty() { found.push(", ") }
+            found.push("${item[0]} · ${clip(item[1],65)}")
+        }
+    }
+    if found.is_empty() { return "No confirmed board link" }
+    "$found · as of ${lines[0][0..16]}Z"
+}

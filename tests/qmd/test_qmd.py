@@ -307,6 +307,7 @@ class SkillTest(unittest.TestCase):
         self.assertNotIn("cursor-sessions", w)
         self.assertNotIn("antigravity-sessions", w)
         self.assertNotIn("Main", w)
+        self.assertNotIn("find-ask", w)
         self.assertIn("Find his: `~/.local/bin/qmd search ownerturn -c claude-sessions -c codex-sessions`.", w)
 
     def test_the_description_says_keyword_only_and_not_semantic(self):

@@ -1354,9 +1354,10 @@ class EndToEndSearchJourneyTest(unittest.TestCase):
         self.assertIsNotNone(m, skill_md)
         skill_c_flags = m.group(1).split()
         self.assertEqual(skill_c_flags, ["-c", "sessions", "-c", "claude-sessions", "-c", "codex-sessions", "-c", "cursor-sessions", "-c", "antigravity-sessions"])
-        om = re.search(r'"ownerturn <words>" ((?:-c [a-z-]+\s*)+)`', skill_md)
-        self.assertIsNotNone(om, skill_md)
-        owner_c_flags = om.group(1).split()
+        self.assertIn('~/.local/share/blood/bin/find-ask "', skill_md)
+        self.assertNotIn('ownerturn <words>', skill_md)
+        # Keep exercising the raw export markers independently of the personal reader.
+        owner_c_flags = skill_c_flags[2:]
         self.assertEqual(owner_c_flags, ["-c", "claude-sessions", "-c", "codex-sessions", "-c", "cursor-sessions", "-c", "antigravity-sessions"])
 
         # Busy multi-day Main thread: Dec 7 has early-December decisions alongside 8 noisy turns (>30 KB without chunking),
