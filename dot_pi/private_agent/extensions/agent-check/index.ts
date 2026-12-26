@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { AUTO_COMPACT_WILL_RESUME_EVENT } from "../auto-compact/events.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 /** Runs a command with `input` on stdin and gives its exit status and stderr; never rejects (a spawn error or a timeout is a null status). */
@@ -117,7 +118,7 @@ interface Ctx {
 	ui?: { notify?: (message: string, level?: "info" | "warning" | "error") => void };
 }
 
-export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps: { env: NodeJS.ProcessEnv; run?: Run }): void {
+export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage" | "events">, deps: { env: NodeJS.ProcessEnv; run?: Run }): void {
 	let completed: CompletedTool[] = [];
 	pi.on("tool_result", (event) => {
 		if (event.isError !== false) return;
@@ -131,8 +132,12 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps:
 	let refusedText: string | undefined;
 	let sentDodge = false;
 	let asking = false;
-	pi.on("input", async (event: { source?: string; text?: string }) => {
-		completed = [];
+	let resuming = false;
+	pi.events.on(AUTO_COMPACT_WILL_RESUME_EVENT, () => { resuming = true; });
+	pi.on("input", async (event) => {
+		if (event.streamingBehavior) return { action: "continue" as const };
+		if (!resuming || event.source !== "extension") completed = [];
+		resuming = false;
 		if (event.source !== "extension" && event.text !== refusedText) {
 			refusedText = undefined;
 			sentDodge = false;
@@ -141,8 +146,7 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage">, deps:
 	});
 	pi.on("agent_end", async (event: { messages?: unknown }, ctx: Ctx) => {
 		const reason = lastStopReason(event.messages);
-		// Pi may start another run after a transient error or compaction within this turn.
-		if (reason === "aborted") completed = [];
+		if (reason === "aborted" && !resuming) completed = [];
 		if (reason !== "stop" || asking) return;
 		const completedTools = completed;
 		completed = [];
