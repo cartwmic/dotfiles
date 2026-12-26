@@ -1,6 +1,6 @@
 // Reads ~/.config/agent-harness/seat-models.json, the one file that says which model each agent seat runs.
 // The T3 workflows in ~/.t3/workflows take their models from it. Change a seat with `seat-models set <seat> ...`, or by hand; never here.
-// The seed creates a missing file. Setup 67 adds a missing lead rotation once. There is no fallback: a missing or invalid file fails closed.
+// chezmoi creates that file once, when it is missing, and never overwrites it. There is no fallback: a missing or invalid file fails closed.
 // Personal profile only, like the workflows that import it. SEAT_MODELS_PATH points the reader at another file (tests do).
 // `seat-models check` applies the same rules and prints the reason.
 import * as fs from "node:fs";

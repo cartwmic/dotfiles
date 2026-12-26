@@ -390,6 +390,9 @@ esac""")
         # (2) Sonnet lead still covers normal jobs while Opus reviewer covers hard-build.
         raw = json.loads(self.seat_models.read_text(encoding="utf-8"))
         del raw["lead_rotation"]
+        defaults = self.dir / ".local/share/agent-harness/seats/lead-defaults.json"
+        defaults.parent.mkdir(parents=True, exist_ok=True)
+        defaults.write_text(json.dumps(json.loads((REPO / "tests/seat-models/fixtures/seat-models.json").read_text())["lead_rotation"]))
         raw["reviewers"][0]["label"] = "Opus 5.6 high"
         raw["lead"] = {"label": "Opus 5.6 low", "instanceId": "claudeAgent", "model": "claude-opus-5-6", "options": []}
         self.seat_models.write_text(json.dumps(raw), encoding="utf-8")
@@ -404,6 +407,7 @@ esac""")
         ])
         r_lead_opus = self.run_cli("--json", now="2026-12-25T07:05:00Z")
         self.assertEqual(r_lead_opus.returncode, 0, r_lead_opus.stderr)
+        self.assertIn("google-opus", [m["name"] for m in json.loads(r_lead_opus.stdout)["models"]])
         p_lo = json.loads(r_lead_opus.stdout)["pick"]
         self.assertEqual((p_lo["item"]["key"], p_lo["model"]["label"]), ("AGENT-800", "Opus 5.6 low"))
 
@@ -437,10 +441,10 @@ esac""")
         self.assertEqual(r_5h.returncode, 0, r_5h.stderr)
         d_5h = json.loads(r_5h.stdout)
         self.assertIsNone(d_5h["pick"])
-        by_inst = {m["instanceId"]: m for m in d_5h["models"]}
-        self.assertFalse(by_inst["antigravity"]["eligible"])
-        self.assertAlmostEqual(by_inst["antigravity"]["headroomPerHour"], 0.74)
-        self.assertAlmostEqual(by_inst["claudeAgent"]["headroomPerHour"], -0.50)
+        by_name = {m["name"]: m for m in d_5h["models"]}
+        self.assertFalse(by_name["neon"]["eligible"])
+        self.assertAlmostEqual(by_name["neon"]["headroomPerHour"], 0.74)
+        self.assertAlmostEqual(by_name["opus"]["headroomPerHour"], -0.50)
 
         # After 5h reset at 07:20Z, Google becomes eligible and picks normal job while skipping hard-build.
         r = self.run_cli("--json", now="2026-12-25T07:25:00Z")

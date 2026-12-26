@@ -190,7 +190,7 @@ priv fn append_log(path: str, row: LogRow) needs { std.sys.Fs } {
     } catch { NotFound { .. } => false, std.sys.IoError { .. } => false }
 }
 
-priv fn build_rotation(seats: SeatModelsFile) -> Vec<RotationEntry> {
+priv fn build_rotation(seats: SeatModelsFile, defaults: Vec<RotationEntry>) -> Vec<RotationEntry> {
     if seats.lead_rotation is .Some(rot) && !rot.is_empty() { return rot.clone() }
     // Fallback before `lead_rotation` is populated: keep the owner's `lead` setting first, and add an Opus reviewer only if `lead` is not Opus.
     let fb: Vec<RotationEntry> = []
@@ -216,6 +216,15 @@ priv fn build_rotation(seats: SeatModelsFile) -> Vec<RotationEntry> {
         }
         for r in revs { if !seen.contains(r.instance_id) { let _ = seen.insert(r.instance_id.clone()); fb.push(r.clone()) } }
     }
+    // The Google plans share a provider but have separate allowances.
+    for r in defaults {
+        if r.instance_id != "antigravity" { continue }
+        let present = false
+        for entry in fb {
+            if entry.instance_id == r.instance_id && allowance_scope(entry.instance_id, entry.model) == allowance_scope(r.instance_id, r.model) { present = true }
+        }
+        if !present { fb.push(r.clone()) }
+    }
     fb
 }
 
@@ -228,7 +237,9 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
         std.Malformed { .. } => fail RunError { detail: "invalid UTF-8 in $seat_path" },
     }
     let seats = try { std.json.decode<SeatModelsFile>(seat_text)? } catch { e => fail RunError { detail: "seat-models JSON: ${e.format()}" } }
-    let rotation = build_rotation(seats)
+    let defaults_text = read_opt(std.path.join(home, ".local/share/agent-harness/seats/lead-defaults.json")) ?? "[]"
+    let defaults = try { std.json.decode<Vec<RotationEntry>>(defaults_text)? } catch { e => fail RunError { detail: "lead defaults: ${e.format()}" } }
+    let rotation = build_rotation(seats, defaults)
     if rotation.is_empty() { fail RunError { detail: "no lead_rotation or lead entries in $seat_path" } }
 
     let plane_json = run_cmd(env_or("LEAD_NEXT_PLANE_BIN", std.path.join(home, ".local/bin/plane-item")), ["list", cli.project.clone(), "--state", cli.state.clone(), "--json"], false)?

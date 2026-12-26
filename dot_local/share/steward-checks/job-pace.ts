@@ -101,8 +101,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   }
   const price = runtime ? points / runtime : 0;
   const entries = [...jobs.values()];
-  function estimate(kind: Kind) {
-    const done = entries.filter(
+  const completed = (kind: Kind) => entries.filter(
       (j) =>
         j.turn.kind === kind &&
         j.turn.finished &&
@@ -113,6 +112,9 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
         !j.turn.priorMs &&
         (j.turn.created ?? j.first) >= Date.parse(samples[0]!.at),
     );
+  const peers = { lead: completed("lead"), player: completed("player") };
+  function estimate(kind: Kind) {
+    const done = peers[kind];
     if (!done.length || !price) return null;
     const ms = done.reduce((sum, j) => sum + j.ms, 0) / done.length;
     const cost = done.reduce((sum, j) => sum + j.points, 0) / done.length || ms * price;
@@ -131,9 +133,22 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
         pending = Infinity;
         break;
       }
-      // An overlong turn is still spending. Carry its observed cost per
-      // active hour until the next reading instead of assuming it is done.
-      pending += estimate.cost * Math.max(0, 1 - (ms + (turn.priorMs ?? 0)) / estimate.ms);
+      const elapsed = ms + (turn.priorMs ?? 0);
+      if (turn.end == null) {
+        // An active turn beyond the mean already contributes to recentRate.
+        pending += estimate.cost * Math.max(0, 1 - elapsed / estimate.ms);
+        continue;
+      }
+      // A paused job has survived this long. Average only peers that did too.
+      const longer = peers[turn.kind].filter(j => j.ms > elapsed);
+      if (longer.length) {
+        pending += longer.reduce((sum, j) => sum + (j.points || price * j.ms) * (1 - elapsed / j.ms), 0) / longer.length;
+      } else {
+        // Beyond the sample, allow for one more observed turn.
+        const ended = turns.filter(t => t.kind === turn.kind && t.end != null);
+        const next = ended.reduce((sum, t) => sum + t.end! - t.start, 0) / ended.length;
+        pending += estimate.cost * Math.max(next, estimate.ms - elapsed) / estimate.ms;
+      }
     }
     return pending;
   }

@@ -27,7 +27,7 @@ interface State {
 }
 
 // Match build_rotation in lead-next for tables installed before lead_rotation.
-export function rotation(seats: SeatModels): LeadRotationEntry[] {
+export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = []): LeadRotationEntry[] {
   if (seats.lead_rotation?.length) return seats.lead_rotation;
   const lead = { name: "lead", ...seats.lead };
   const result: LeadRotationEntry[] = [lead];
@@ -36,6 +36,9 @@ export function rotation(seats: SeatModels): LeadRotationEntry[] {
     if (opus) result.push(opus);
   }
   for (const r of seats.reviewers) if (!result.some((entry) => entry.instanceId === r.instanceId)) result.push(r);
+  for (const r of defaults) {
+    if (r.instanceId === "antigravity" && !result.some(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model))) result.push(r);
+  }
   return result.map((r) => (r.model.includes("opus") ? { ...r, tags: ["hard-build"] } : r));
 }
 
@@ -73,7 +76,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
   const run = randomUUID();
   const log = jobLog(!!args.length, run, now);
   if (existsSync(join(dir, "manual"))) return "Manual starts enabled";
-  const roster = rotation(loadSeatModels());
+  const defaults = join(home, ".local/share/agent-harness/seats/lead-defaults.json");
+  const roster = rotation(loadSeatModels(), existsSync(defaults) ? JSON.parse(readFileSync(defaults, "utf8")) : []);
   // An OS lock releases on process death, including a watchdog timeout.
   const mutex = new DatabaseSync(lock);
   try {

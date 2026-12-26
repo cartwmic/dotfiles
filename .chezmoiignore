@@ -258,7 +258,6 @@ bin/**
 .config/agent-harness/schedule-approvals.yaml
 # The seat model file (agent-harness README, "Seat models"): `seat-models` reads and changes it, and the loader in seats/ reads it. Its seed is created once by
 # dot_config/private_agent-harness/create_seat-models.json (create_: written only when missing, never overwritten). Personal only: the work profile's seats are Pi/GLM and Gemini.
-67_lead_rotation.sh
 .config/agent-harness/seat-models.json
 .local/bin/seat-models
 {{- end }}

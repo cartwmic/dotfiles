@@ -107,8 +107,10 @@ it("a first player uses player time from another plan at the receiving plan's pr
 
 it("uses the original seat table without an installed rotation", () => {
   const seats = JSON.parse(readFileSync("tests/seat-models/fixtures/seat-models.json", "utf8"));
+  const defaults = seats.lead_rotation;
   delete seats.lead_rotation;
-  const fallback = rotation(seats);
+  const fallback = rotation(seats, defaults);
+  assert.ok(fallback.some(r => r.name === "google-opus"));
   assert.equal(fallback[0]!.model, seats.lead.model);
   assert.ok(fallback.some((r) => r.tags?.includes("hard-build")));
   assert.ok(fallback.some((r) => r.instanceId === "codex"));
@@ -277,4 +279,19 @@ it("an unfinished lead still needs room between turns until it settles", () => {
   assert.ok(a.pending > 0);
   assert.equal(choose([a], "lead"), undefined);
   assert.equal(forecast(tight, [done, { ...waiting, finished: true }], history, now).pending, 0);
+});
+
+it("a paused lead beyond the mean still reserves the remaining work of longer peers", () => {
+  const samples = [-5, -4, -3, -2, -1, 0].map(n => ({ ...history[0]!, at: time(n), usedPercent: 40+n }));
+  const jobs = [
+    { ...done, id: "short", start: now - 5 * hour, end: now - 4 * hour },
+    { ...done, id: "long", start: now - 4 * hour, end: now },
+    { ...lead("waiting"), start: now - 4 * hour, end: now - hour },
+  ];
+  const a = forecast(row, jobs, samples, now);
+  assert.equal(a.estimates.lead!.ms, 2.5 * hour);
+  assert.equal(a.pending, 0.625);
+  const oldest = { ...jobs[2]!, start: now - 6 * hour };
+  assert.ok(forecast(row, [...jobs.slice(0, 2), oldest], samples, now).pending > 0);
+  assert.equal(forecast(row, [...jobs.slice(0, 2), { ...jobs[2]!, movedAway: true }], samples, now).pending, 0);
 });

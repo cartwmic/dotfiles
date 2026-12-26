@@ -211,28 +211,6 @@ class CommandTest(ScratchFile):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["name"], "neon")
 
-    @unittest.skipUnless(HAS_NODE, "node required for the installed seat loader")
-    def test_upgrade_preserves_seats_and_adds_both_google_accounts_once(self):
-        table = load_fixture()
-        del table["lead_rotation"]
-        table["lead"] = next(r for r in table["reviewers"] if r["name"] == "opus").copy()
-        del table["lead"]["name"]
-        target = self.dir / ".config/agent-harness/seat-models.json"
-        target.parent.mkdir(parents=True)
-        target.write_text(json.dumps(table))
-        script = (REPO / "run_once_after_67_lead_rotation.sh.tmpl").read_text()
-        for _ in range(2):
-            subprocess.run(["sh"], cwd=REPO, text=True, check=True,
-                           input=script.replace("{{ .chezmoi.sourceDir | quote }}", "."),
-                           env={**os.environ, "HOME": str(self.dir), "SEATS_POLICY_PATH": str(REPO_POLICY)})
-        upgraded = json.loads(target.read_text())
-        entries = upgraded.pop("lead_rotation")
-        self.assertEqual(upgraded, table)
-        self.assertEqual(json.loads(target.with_suffix(".json.before-rotation").read_text()), table)
-        self.assertEqual(entries[0]["model"], table["lead"]["model"])
-        self.assertIn("hard-build", entries[0]["tags"])
-        self.assertCountEqual([r["name"] for r in entries], ["lead", "astra", "neon", "google-opus"])
-
     def test_lead_rotation_shows_gets_and_sets_in_place(self):
         self.edited(lambda o: o.update(lead_rotation=[
             {**o["reviewers"][0], "tags": ["hard-build"]},
