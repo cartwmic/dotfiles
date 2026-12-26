@@ -328,7 +328,10 @@ start if a guard already fails, and saves the check as a kit for next time.
 
 ## 4. Climb
 
-Run independent experiments in parallel, each in its own worktree. Do not wait for one experiment to merge before starting another.
+Use `try` by default. Only when asked, [try ideas together](references/helpers.md#several-ideas-at-once).
+Each idea runs the same `try` in its own copy. Then the winners go through
+one more `try` together. Keep the gains on one branch for one pull request.
+The option reaches the work computer with the normal update.
 
 Each step is one idea, one change, one `try`:
 
@@ -447,6 +450,10 @@ Use the layout in [references/templates.md](references/templates.md): a headline
 status, a table (holdout, steps, safety, time, branch), then short "What worked",
 "Tried and undone" and "Your move" bullets.
 
+For a batch, use `status --last N` to show each idea and the combination.
+Report scores, holdouts, elapsed time, how many ran together and what
+limited them. A worse holdout means you cannot claim a verified win.
+
 The headline status is one of: bar reached, budget spent, stuck, holdout
 disagrees, needs you. Put the biggest wins first, with what each one gained.
 Keep each section to 3 bullets. Skip a section with nothing in it.
@@ -494,6 +501,7 @@ mid-climb, the next one starts at step 0.
 | Command | Does |
 | --- | --- |
 | `init <name> --goal --check --direction min\|max` | Card, baseline, branch, kit. Options: `--check` (repeat, runs at once, scores add), `--score '<regex>'`, `--perf` with `--errors '<regex>'` and `--work '<regex>'` (speed climbs: undo a step that raises errors or lowers work), `--repo <path>` (repeat), `--guard` (repeat), `--target` (number or `2x`), `--after stop\|raise`, `--runs`, `--paired` (old and new code in turns), `--min-gain`, `--timeout`, `--holdout`, `--lock` (repeat), `--max-hours` and `--max-steps` (only when I set a limit, soft unless `--hard`), `--here` (no new branch) |
+| `batch <commit> <commit> ... [--jobs N] [--name NAME]` | Try independent commits in full copies, then try the winners together |
 | `try "<idea>" [--fix]` | Score the edit, keep or undo it. `--fix` keeps a repair that holds the score |
 | `status [name]` | Score, trail, last steps, PLATEAU or STUCK |
 | `holdout --why "..."` | Run the holdout now |

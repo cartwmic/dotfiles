@@ -35,3 +35,27 @@ Good moments for helpers:
 - **Before the report:** reviewer helpers review the whole branch diff, for
   example one for correctness and one for what the change could break (see
   "Keep everything working").
+
+## Several ideas at once
+
+Start each idea in its own worktree at the clean climb tip. Give each
+helper a separate edit and ask for one commit. A delegated task with
+worktree isolation already has its own copy. For example, after helpers
+commit to branches named `parser`, `cache` and `queue`, run these in the
+original checkout.
+
+```sh
+python3 "$CLIMB" batch parser cache queue --jobs 3
+python3 "$CLIMB" status --last 12
+```
+
+Each ordinary try gets private Git state and all working files, including
+ignored inputs. Size `--jobs` for disk space as well as CPUs. Without a
+limit all ideas run together. On a remote runner, prepare any ignored
+inputs there first. Use one repository with relative, self-contained
+checks. Keep external links, absolute paths and shared outputs on single steps.
+
+A conflict stops the combination. Only its ordinary try can advance the
+climb. As with a single step, reaching the target reports the holdout
+after the visible gain is kept. Compare it with the baseline before
+claiming a win. Remove the helpers' worktrees when finished.

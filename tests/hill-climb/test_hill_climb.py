@@ -111,6 +111,59 @@ class ClimbTest(unittest.TestCase):
     def card(self):
         return json.loads(Path(".hill-climb/speed/card.json").read_text())
 
+    def batch(self, *options, check=None):
+        Path("tests/data").mkdir(parents=True)
+        Path("tests/data/private").touch()
+        Path(".gitignore").write_text("tests/data/\n")
+        git("add", ".gitignore")
+        git("commit", "-qm", "private cases")
+        Path("check.sh").write_text(check or "echo $((3 + $(test -e left && echo 1 || echo 0) + $(test -e right && echo 1 || echo 0)))")
+        self.start("--lock", "tests", "--target", "5", *options)
+        for name in ("left", "right", "flat"):
+            git("switch", "-qc", name)
+            Path(name).touch()
+            git("add", name)
+            git("commit", "-qm", name)
+            git("switch", "-q", "climb/speed")
+        return self.run_climb("batch", "left", "right", "flat", "--jobs", "3")
+
+    def test_batch_reports_the_real_hidden_regression_and_discards_reports(self):
+        code, out = self.batch("--guard", "echo $PWD; touch report", "--paired", "--holdout",
+                               "if test ! -e tests/data/private; then echo 2; elif test -e left && test -e right; then echo 0; else echo 1; fi")
+        self.assertEqual(code, 0, out)
+        status = self.run_climb("status", "--last", "20")[1]
+        for line in ("3 at once", "left: kept 4", "right: kept 4", "flat: undone 3",
+                     "Combined left, right: kept 5", "1 (baseline), 0 (bar reached)"):
+            self.assertIn(line, status)
+        self.assertFalse(Path("report").exists())
+        self.assertEqual(climb.git("diff", "--name-only", "HEAD^", "HEAD"), "left\nright")
+
+    def test_batch_ignored_new_case_is_not_a_win(self):
+        code, out = self.batch(check="if test -e left; then touch tests/data/duplicate; fi; ls tests/data | wc -l")
+        self.assertIn("left: broke", out)
+        self.assertEqual(self.card()["best"]["score"], 1)
+
+    def test_batch_guard_sees_private_cases(self):
+        _, out = self.batch("--guard", "test ! -e tests/data/private || test ! -e left || test ! -e right")
+        self.assertIn("Combined left, right: undone", out)
+        self.assertEqual(self.card()["best"]["score"], 3)
+
+    def test_batch_private_failure_stays_out_of_log(self):
+        code, out = self.batch("--holdout", "if test -e left && test -e right; then echo secret >&2; exit 1; fi; echo 1")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("secret", out + Path(".hill-climb/speed/log.jsonl").read_text())
+        self.assertEqual(self.card()["best"]["score"], 3)
+
+    def test_batch_refuses_paths_outside_before_copy(self):
+        code, out = self.batch("--guard", "test -d /tmp")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("at once", out)
+        Path("tests/data/out").symlink_to("../../../outside")
+        card = self.card()
+        card["guards"] = []
+        Path(".hill-climb/speed/card.json").write_text(json.dumps(card))
+        self.assertIn("leaves the copy", self.run_climb("batch", "left", "right")[1])
+
     def test_keeps_gains_and_undoes_losses(self):
         output = self.start()
         self.assertIn("Baseline 3", output)

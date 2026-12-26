@@ -19,8 +19,9 @@ import statistics
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.dont_write_bytecode = not sys.pycache_prefix
@@ -708,6 +709,120 @@ def cmd_init(args):
         print("Warning: the baseline already meets the bar. Pick a harder bar.")
 
 
+def copy_climb(path):
+    """Copy all working files, but never reuse a linked worktree's index or refs."""
+    git("clone", "-q", "--local", "--no-hardlinks", "--no-checkout", ".", path)
+    git("read-tree", "HEAD", cwd=path)
+    for key in ("user.name", "user.email"):
+        value = git("config", "--get", key, check=False)
+        if value:
+            git("config", key, value, cwd=path)
+    exclude = path / ".git/info/exclude"
+    exclude.parent.mkdir(exist_ok=True)
+    shutil.copy2(git("rev-parse", "--git-path", "info/exclude"), exclude)
+    flags = ["--reflink=auto"] if sys.platform.startswith("linux") else []
+    subprocess.run(["cp", "-a", *flags, "--", *(p for p in Path(".").iterdir() if p.name != ".git"), path], check=True)
+
+
+def cmd_batch(args):
+    folder = resolve(args.name)
+    card = load(folder)
+    base, root = card["best"]["commit"], repo()
+    if len(args.ideas) < 2 or args.jobs < 1:
+        raise Fail("Give at least two independent commits and a positive --jobs count.")
+    commands = [*card["check"], *card["guards"], card.get("holdout") or ""]
+    if (card.get("repos") or Path(tempfile.gettempdir()).resolve().is_relative_to(root)
+            or any(".." in Path(p).parts or Path(p).is_absolute() for p in card["lock"])
+            or any(re.search(r"""(?:^|[\s='"<>:])(?:/|~|\.\./|\$HOME)""", c) for c in commands)):
+        raise Fail("Batch needs one checkout with relative paths, so use one try at a time.")
+    if re.search(r"^160000 ", git("ls-files", "--stage"), re.M):
+        raise Fail("Submodules share Git state, so use one try at a time.")
+    for path in root.rglob("*"):
+        if path.is_symlink() and (path.readlink().is_absolute() or not path.resolve().is_relative_to(root)):
+            raise Fail(f"Link {path.relative_to(root)} leaves the copy, so use one try at a time.")
+    ideas = {}
+    for name in args.ideas:
+        commit = git("rev-parse", "--verify", "--end-of-options", f"{name}^{{commit}}")
+        if git("show", "-s", "--format=%P", commit) != base or commit in ideas.values():
+            raise Fail(f"Give each idea one distinct commit directly on {base}.")
+        if (git("diff", "--name-only", base, commit, "--", ".hill-climb")
+                or re.search(r"^:[0-7]+ (120000|160000) ", git("diff", "--raw", "--no-renames", base, commit), re.M)):
+            raise Fail("Batch needs ordinary edits outside climb state, so use one try at a time.")
+        ideas[name] = commit
+
+    def clean():
+        if head_of(root) != (card["branch"], base) or dirty([root]):
+            raise Fail("Start from a clean climb branch at the saved best.")
+
+    clean()
+    started = time.monotonic()
+    jobs = min(args.jobs, len(ideas))
+    history = (folder / "log.jsonl").read_bytes()
+
+    def report(message):
+        append(folder, dict(kind="batch", why=message, elapsed=round(time.monotonic() - started, 3)))
+        print(message, flush=True)
+
+    def attempt(name, commits, publish=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "copy"
+            copy_climb(path)
+            state = path / folder.relative_to(root)
+            (state / "log.jsonl").write_bytes(history)
+            git("cherry-pick", "--no-commit", *commits, cwd=path)
+            command = [sys.executable, str(Path(__file__).resolve()), "try", "--name", card["name"], "--", name]
+            result = subprocess.run(command, cwd=path, capture_output=True, text=True)
+            if result.returncode:
+                raise Fail(f"{name}: try failed, run separately for details.")
+            added = rows(state)[len(history.splitlines()):]
+            step = next((row for row in added if row["kind"] == "step"), None)
+            if not step:
+                raise Fail("The ordinary try did not record a step.")
+            kept = step["result"] == "kept"
+            if publish:
+                clean()
+                if card["lock"] and fingerprint(card["lock"]) != card["fingerprint"]:
+                    raise Fail("Locked inputs changed during the batch.")
+                if kept:
+                    git("fetch", "-q", "--no-write-fetch-head", path, "HEAD")
+                    updated = load(state)
+                    git("merge", "--ff-only", "--no-overwrite-ignore", updated["best"]["commit"])
+                    save(folder, updated)
+                for file in ("last.txt", "best.txt"):
+                    if (state / file).exists():
+                        shutil.copy2(state / file, folder / file)
+                for row in added:
+                    append(folder, row)
+            value = number(step["score"]) if "score" in step else "-"
+            extra = "".join(f" holdout {number(r['score'])}" for r in added if r["kind"] == "holdout")
+            return kept, f"{name}: {step['result']} {value}{extra} {step.get('why', '')}".rstrip()
+
+    report(f"{jobs} at once: {', '.join(ideas)}")
+    wins, failed = set(), []
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        tasks = {pool.submit(attempt, name, [commit]): name for name, commit in ideas.items()}
+        for task in as_completed(tasks):
+            try:
+                kept, message = task.result()
+                if kept:
+                    wins.add(tasks[task])
+                report(message)
+            except (Fail, OSError, subprocess.CalledProcessError):
+                failed.append(tasks[task])
+                report(f"{tasks[task]}: failed")
+    if len(failed) == len(ideas):
+        raise Fail("Every copy failed. Run one try to see the error.")
+    winners = [name for name in ideas if name in wins]
+    if not winners:
+        return report("No winners to combine.")
+    try:
+        _, message = attempt("Combined " + ", ".join(winners), [ideas[i] for i in winners], True)
+        report(f"{message} in {time.monotonic() - started:.2f}s")
+    except (Fail, OSError, subprocess.CalledProcessError) as error:
+        report("Combination failed. Check for conflicting edits or a failed check.")
+        raise Fail(str(error)) from error
+
+
 def cmd_try(args):
     folder = resolve(args.name)
     card = load(folder)
@@ -1073,6 +1188,11 @@ def parse(argv):
                       help="score each step against the best commit in alternating runs, for checks the machine's load moves")
     init.add_argument("--here", action="store_true", help="climb on the current branch")
 
+    batch = sub.add_parser("batch", help="run ordinary tries on independent commits and retry their winners together")
+    batch.add_argument("ideas", nargs="+")
+    batch.add_argument("--jobs", type=int, default=sys.maxsize)
+    batch.add_argument("--name")
+
     attempt = sub.add_parser("try", help="score the current edit, keep it or undo it")
     attempt.add_argument("idea")
     attempt.add_argument("--fix", action="store_true", help="keep a fix that holds the score, for a break the guards missed")
@@ -1135,7 +1255,7 @@ def main(argv=None):
         print(error, file=sys.stderr)
         return 1
     handlers = {
-        "init": cmd_init, "try": cmd_try, "status": cmd_status, "holdout": cmd_holdout,
+        "init": cmd_init, "try": cmd_try, "batch": cmd_batch, "status": cmd_status, "holdout": cmd_holdout,
         "raise": cmd_raise, "relock": cmd_relock, "review": cmd_review, "budget": cmd_budget, "drop": cmd_drop, "list": cmd_list,
         "save": cmd_save, "kits": cmd_kits, "reuse": cmd_reuse,
     }
