@@ -32,7 +32,7 @@ Cancelled gives something up, so it needs where that goes on (`--goes-on PROJECT
 `t3:<thread_id>/<message_id>` of their message, which is looked up). It becomes a comment. Whether the message means this item, nobody checks.
 
 With `list PROJECT --handoffs`, pass the previous open rows keyed by item on stdin as JSON ({} at first). The list reads only the number, state and timestamps on each page. It fetches the description and comments for new or changed open items.
-Every open item counts. For an unrelated item, `comment WORK-12 --text "Request: none"` puts that exact line at the end of its description instead of posting a comment. Adding a request clears it in the same save. A new comment also clears it, since a comment can record a decision.
+Every open item counts. For an unrelated item, `comment WORK-12 --text "Request: none"` puts that exact line at the end of its description instead of posting a comment. Adding a request clears it in the same save. A board-page Now or Later choice, a Said line or a recognized owner quote in a comment counts even on a marked item. The hourly check of owner messages covers requests left in plain comments without those signals.
 Use `Given to: <thread>` or `Waits for: <reason>, until <end>`. An end can be a UTC date or timestamp, a work item key, or `card <run id>`. A date expires at midnight UTC at the start of that date.
 The ten-minute watchdog checks live leads and open decisions again even when no items changed. Set STEWARD_WATCHDOG_REQUESTS=0 in watchdog.env to turn off this check.
 
@@ -300,8 +300,7 @@ class Plane:
                 if request:
                     before, _, after = description.rpartition(comment_to_html(NO_REQUEST))
                     description = before + after
-            if text or description != now.get("description_html"):
-                self.change(project_id, now["id"], {"description_html": description + (comment_to_html(text) if text else "")})
+            self.change(project_id, now["id"], {"description_html": description + comment_to_html(text)})
 
     def change(self, project_id, item_id, fields):
         self.call("PATCH", "/api/v1/workspaces/%s/projects/%s/issues/%s/" % (quote(self.workspace), quote(project_id), quote(item_id)), fields)
@@ -699,8 +698,16 @@ def show(plane, item_ref, with_comments=True):
             "messages": messages, "off_t3": off_t3, "comments": comments}
 
 
+def quotes_owner(text):
+    return SIGNED in text or bool(OWNER.search(text) and QUOTE_MARK.search(text))
+
+
 def handoff_fields(texts):
-    request = texts[0].splitlines()[-1:] != [NO_REQUEST]
+    # The phone page and direct comments bypass this command. Read their evidence
+    # here, without writing back or treating routine notes as new requests.
+    choices = re.compile(r"^(?:Now|Later): (?:owner|Michael)['’]s choice, .*on the (?:board|backlog) page\.", re.M)
+    decisions = sum(1 for note in texts[1:] if choices.search(note) or SAID_LINE.search(note) or quotes_owner(note))
+    request = texts[0].splitlines()[-1:] != [NO_REQUEST] or decisions > 0
     handoff = ""
     card = ""
     for text in texts:
@@ -710,8 +717,8 @@ def handoff_fields(texts):
                 card = ref[1] if ref else ""
             if line.startswith(("Given to:", "Waits for:")):
                 handoff = line.strip()
-    # Remember what was reported without copying private text into the watchdog state.
-    words = hashlib.sha256(json.dumps(texts).encode()).hexdigest()
+    # Each add appends a Said line, even when the source is the same meeting.
+    words = str(len(SAID_LINE.findall(texts[0])) + decisions)
     return {"request": request, "handoff": handoff, "card": card, "words": words}
 
 
@@ -773,7 +780,7 @@ def list_items(plane, project, state_name=None, prior=None):
 
 def check_quote(plane, item_ref, item, text, extra, finishing=False):
     """Refuses a comment that quotes the owner while the item leaves out a part of what they say in it. When an honest try did not clear the hold, the open parts go into the item, except from a comment that finishes it."""
-    if SIGNED not in text and not (OWNER.search(text) and QUOTE_MARK.search(text)):
+    if not quotes_owner(text):
         return
     line = finish_line(item)
     missing, record = unplaced("Only what the owner himself is quoted as saying in this note counts%s: %s" % (", with everything after \"%s\", and his word that this task may be closed is carried out by this note" % SIGNED if finishing else "", text), "", line, [part + " (named on the item as open)" for part in line.splitlines() if part.startswith(OPEN_PART)])
@@ -794,8 +801,6 @@ def comment(plane, item_ref, text, extra):
         raise Usage("the owner's words go into the item, not into a comment: plane-item add %s --said REF [--words WORDS] [--finished-when WHAT THE ITEM NOW ALSO DELIVERS]" % item_ref)
     project_id, item = plane.lookup(item_ref)
     check_quote(plane, item_ref, item, text, extra)
-    if plain_text(item.get("description_html")).splitlines()[-1:] == [NO_REQUEST]:
-        plane.append_text(item_ref, "", request=True)
     plane.add_comment(project_id, item["id"], comment_to_html(text))
     return "commented"
 
