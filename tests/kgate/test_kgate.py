@@ -1096,7 +1096,7 @@ def commit_once(repo):
     if key not in _COMMITTED:
         git(repo, "init", "-q")
         git(repo, "add", "-A")
-        git(repo, "-c", "maintenance.auto=false", "commit", "-q", "-m", "init")
+        git(repo, "commit", "-q", "-m", "init")
         _COMMITTED[key] = tempfile.mkdtemp(prefix="kt-git-")
         shutil.copytree(repo / ".git", _COMMITTED[key] + "/.git", symlinks=True)
     else:
@@ -2647,6 +2647,39 @@ class Black(unittest.TestCase):
         self.assertIn("still running as pid %d" % stubborn.pid, done.stdout)
         self.assertIn("kill -9 %d" % stubborn.pid, done.stdout)
         self.assertIsNone(stubborn.poll())
+
+    def test_retry_ended_legacy_job_without_namespace(self):
+        for via in ("cancel", "startup"):
+            with self.subTest(via=via):
+                name = "kgate-1700000001-11" + str(int(via == "cancel"))
+                self.dead_entry(name, None, pidns=False)
+                with (self.state / "kgate" / "log.jsonl").open("a") as log:
+                    log.write(json.dumps({"id": name, "exit": 143, "cleanup": False}) + "\n")
+                done = self.kgate("cancel", name) if via == "cancel" else self.kgate("--", "true")
+                self.assertEqual(done.returncode, 0, done.stdout)
+                self.assertIn("pod/" + name, [x for d in self.deletes() for x in d])
+                self.assertFalse((self.active() / (name + ".json")).exists())
+                self.assertEqual(len(self.reaped(name)), 1)
+
+    def test_cancel_preserves_clients_outside_its_view(self):
+        for locked in (False, True):
+            with self.subTest(locked=locked):
+                name = "kgate-1700000001-11" + str(int(locked))
+                self.dead_entry(name, None, pidns=True if locked else "foreign")
+                entry = self.active() / (name + ".json")
+                with (self.state / "kgate" / (name + ".log")).open("w") as log:
+                    if locked:
+                        fcntl.flock(log, fcntl.LOCK_EX)
+                        entry.write_text(json.dumps({**json.loads(entry.read_text()), "locked": True}))
+                    listing = self.kgate("cancel", "--list")
+                    result = self.kgate("cancel", name)
+                    self.assertEqual(listing.returncode, 0, listing.stdout)
+                    self.assertIn(name, listing.stdout)
+                    self.assertNotIn("client gone", listing.stdout)
+                    self.assertEqual(result.returncode, 69, result.stdout)
+                    self.assertIn("cannot verify", result.stdout)
+                    self.assertTrue(entry.exists())
+                    self.assertFalse(self.deletes())
 
     def test_list_shows_the_running_jobs_and_changes_nothing(self):
         a = self.fake_client("kgate-1700000001-111", "20261107T000000Z-aaaaaa")
@@ -5222,7 +5255,7 @@ class KubectlBlack(unittest.TestCase):
         start, command = K.proc_identity(corpse.pid)
         (self.state / "kgate" / "active").mkdir(parents=True)
         (self.state / "kgate" / "active" / (job_id + ".json")).write_text(json.dumps({
-            "id": job_id, "job": "rw-1", "pid": corpse.pid, "start": start, "proc_cmd": command, "cwd": str(self.repo),
+            "id": job_id, "job": "rw-1", "pid": corpse.pid, "pidns": K.pid_namespace(), "start": start, "proc_cmd": command, "cwd": str(self.repo),
             "argv": ["kgate", "--", "x"], "cmd": "x", "node": None, "cluster": "example"}))
         corpse.kill()
         corpse.wait()
@@ -5844,7 +5877,7 @@ class KubectlBlack(unittest.TestCase):
         start, command = K.proc_identity(corpse.pid)
         active = self.state / "kgate" / "active"
         active.mkdir(parents=True, exist_ok=True)
-        (active / (job_id + ".json")).write_text(json.dumps({"id": job_id, "job": None, "pid": corpse.pid, "start": start, "proc_cmd": command, "cwd": str(self.repo),
+        (active / (job_id + ".json")).write_text(json.dumps({"id": job_id, "job": None, "pid": corpse.pid, "pidns": K.pid_namespace(), "start": start, "proc_cmd": command, "cwd": str(self.repo),
                                                               "argv": ["kgate", "--", "sleep"], "cmd": "sleep infinity", "node": "n", "cluster": "example", "pod": job_id + "-r2"}))
         corpse.kill()
         corpse.wait()
@@ -7151,7 +7184,7 @@ class InterruptDeletesThePod:
         corpse = subprocess.Popen(["sleep", "300"])
         start, command = K.proc_identity(corpse.pid)
         job_id = "kgate-1700000003-333"
-        entry = {"id": job_id, "job": None, "pid": corpse.pid, "start": start, "proc_cmd": command, "cwd": str(self.repo), "argv": ["kgate", "--", "sleep"],
+        entry = {"id": job_id, "job": None, "pid": corpse.pid, "pidns": K.pid_namespace(), "start": start, "proc_cmd": command, "cwd": str(self.repo), "argv": ["kgate", "--", "sleep"],
                  "cmd": "sleep infinity", "node": "n", "cluster": self.cluster_name}
         (stale / (job_id + ".json")).write_text(json.dumps(entry))
         corpse.kill()
@@ -7228,6 +7261,30 @@ class SshMux:
         folder = Path(next(iter(paths))).parent
         self.assertFalse(folder.exists(), "no socket or folder is left: %s" % folder)
         return working, closing
+
+    def test_nodes_termination_closes_pending_probe(self):
+        # The probe interrupts its own client once the control socket exists.
+        probe = 'log({"probe": host})'
+        (self.bin / "ssh").write_text(FAKE_SSH.replace(probe, probe + '; os.kill(os.getppid(), signal.SIGTERM); signal.pause()'))
+        proc = self.kgate_popen("nodes", host="u@one,u@two")
+        self.addCleanup(lambda: (proc.poll() is None and os.killpg(proc.pid, 9), proc.wait(), proc.stdout.close()))
+        proc.communicate(timeout=20)
+        self.assertTrue(self.calls())
+        folder = Path(next(iter(self.control_paths(self.ssh_calls())))).parent
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        self.assertFalse(folder.exists())
+        self.assertEqual(proc.returncode, 143)
+
+    def test_failed_nodes_lookup_also_closes_connections(self):
+        done = self.job("nodes", host="u@one-down,u@two", env={"FAKE_NODES_FAIL": "1"})
+        self.assertEqual(done.returncode, 69, done.stdout)
+        self.assert_one_master_closed_last()
+
+    def test_nodes_uses_fallback_and_closes_connections(self):
+        done = self.job("nodes", host="u@one-down,u@two", env={"FAKE_NODES": "worker", "FAKE_LABELS": "worker=yes"})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertEqual([c["probe"] for c in self.calls() if "probe" in c], ["u@one-down", "u@two"])
+        self.assert_one_master_closed_last()
 
     def test_a_job_that_passes_shares_one_connection_and_closes_it(self):
         done = self.job("--", "true")

@@ -101,7 +101,7 @@
       "triggers": [
         {
           "trigger": "workflow:steward-obligations",
-          "schedule": "every 8 hours (daily 04:00, 12:00, 20:00 America/Los_Angeles)",
+          "schedule": "every 60 minutes",
           "approval_row": "steward-obligations"
         }
       ]
@@ -282,11 +282,6 @@
       "kind": "approval-row",
       "id": "main-audit",
       "reason": "Systemd user timer; daily live-hash drift check; the row says no model call."
-    },
-    {
-      "kind": "approval-row",
-      "id": "check-files",
-      "reason": "Systemd user timer; looks every ten minutes whether the files of the safety checks are still what chezmoi wrote; the row says no model call."
     },
     {
       "kind": "approval-row",

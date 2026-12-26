@@ -342,6 +342,8 @@ class OpenRouterDecisionAdapter:
         timeout_s: float = DEFAULT_TIMEOUT_S,
         allow_loopback: Optional[bool] = None,
         model_limits: Optional[Dict[str, ModelLimits]] = None,
+        transport: Optional[Callable[[urllib.request.Request, float], bytes]] = None,
+        key_lookup: Optional[Callable[[bool], str]] = None,
     ) -> None:
         raw_base = api_base if api_base is not None else (os.environ.get("OPENROUTER_API_BASE") or DEFAULT_API_BASE)
         self.api_base = raw_base.rstrip("/")
@@ -349,11 +351,12 @@ class OpenRouterDecisionAdapter:
         self.timeout_s = timeout_s
         self.last_attempts = 0
         self._opener: Optional[urllib.request.OpenerDirector] = None
+        self._transport = transport
         self._model_limits = dict(model_limits) if model_limits is not None else dict(MODEL_LIMITS)
         if api_key is None:
             validated = validate_api_base(self.api_base, allow_loopback=self._allow_loopback)
             loopback = _is_loopback_url(validated)
-            resolved = _resolve_api_key(is_loopback=loopback)
+            resolved = key_lookup(loopback) if key_lookup is not None else _resolve_api_key(is_loopback=loopback)
             if loopback and resolved and not is_test_api_key(resolved):
                 raise ValueError("loopback endpoint requires a test API key")
             self.api_key = resolved
@@ -419,13 +422,17 @@ class OpenRouterDecisionAdapter:
             },
             method="POST",
         )
-        if self._opener is None:
-            # One per adapter: build_opener loads the CA certificates (about 60 ms of CPU), and `bench` sends one request per gold row.
-            self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        effective_timeout = self.timeout_s if timeout_s is None else timeout_s
         self.last_attempts = 1
         try:
-            with self._opener.open(req, timeout=self.timeout_s if timeout_s is None else timeout_s) as resp:
-                raw = resp.read().decode("utf-8")
+            if self._transport is not None:
+                raw = self._transport(req, effective_timeout).decode("utf-8")
+            else:
+                if self._opener is None:
+                    # One per adapter: build_opener loads the CA certificates (about 60 ms of CPU), and `bench` sends one request per gold row.
+                    self._opener = urllib.request.build_opener(_NoRedirectHandler())
+                with self._opener.open(req, timeout=effective_timeout) as resp:
+                    raw = resp.read().decode("utf-8")
         except ResponseValidationError:
             raise
         except Exception as exc:

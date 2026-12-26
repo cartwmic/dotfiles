@@ -54,6 +54,41 @@ describe('burnRate: one account', () => {
     close(r.accounts[0]!.rate, 12 / (5 + 29 / 60), 9);
   });
 
+  it('with recentTargetHours: picks the newest usable reading at least recentTargetHours old, falling back to oldest >= leastHistoryHours', () => {
+    const history = [
+      seen('C', '2026-11-23T14:29:00.000Z', 10, NOV25_0200), // 5h back (old burst)
+      seen('C', '2026-11-23T17:29:00.000Z', 30, NOV25_0200), // 2h back (>= 1.5h)
+      seen('C', '2026-11-23T18:29:00.000Z', 32, NOV25_0200), // 1h back (< 1.5h)
+    ];
+    const recent = run({ now: at('19:29'), readings: [used('C', 33, NOV25_0200)], history, lookBackHours: 6, recentTargetHours: 1.5, leastHistoryHours: 1 });
+    assert.equal(recent.accounts[0]!.basis!.fromAt, '2026-11-23T17:29:00.000Z');
+    close(recent.accounts[0]!.rate, 1.5, 9);
+
+    // Only a 1.15h reading exists: falls back to oldest >= leastHistoryHours.
+    const fallback = run({
+      now: at('19:29'),
+      readings: [used('C', 33, NOV25_0200)],
+      history: [seen('C', '2026-11-23T18:20:00.000Z', 27, NOV25_0200)],
+      lookBackHours: 6,
+      recentTargetHours: 1.5,
+      leastHistoryHours: 1,
+    });
+    assert.equal(fallback.accounts[0]!.basis!.fromAt, '2026-11-23T18:20:00.000Z');
+    close(fallback.accounts[0]!.rate, 6 / 1.15, 9);
+
+    // Respects a reset boundary inside the window: readings before the fall are never picked.
+    const postReset = run({
+      now: at('19:29'),
+      readings: [used('C', 6, NOV25_0200)],
+      history: [seen('C', '2026-11-23T16:29:00.000Z', 90, NOV25_0200), seen('C', '2026-11-23T18:20:00.000Z', 3, NOV25_0200)],
+      lookBackHours: 6,
+      recentTargetHours: 1.5,
+      leastHistoryHours: 1,
+    });
+    assert.equal(postReset.accounts[0]!.basis!.fromAt, '2026-11-23T18:20:00.000Z');
+    close(postReset.accounts[0]!.rate, 3 / 1.15, 9);
+  });
+
   it('a reset inside the window: readings from before the reset are ignored (resetsAt moved)', () => {
     const r = run({
       now: at('19:29'),

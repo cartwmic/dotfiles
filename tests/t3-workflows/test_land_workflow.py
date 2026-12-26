@@ -31,11 +31,41 @@ const member = commit('additional',base,{'third':'third\n'});
 const bin = path.join(scratchHome, '.local/bin');
 const installed = path.join(scratchHome, '.local/share/agent-harness');
 const ghDirForLand = path.join(tmpRoot, 'github-cli');
-copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(ghDirForLand,'gh'));
-for (const name of ['t3','plane-item']) copy(path.join(repoRoot,'tests/t3-workflows/land_backend.py'),path.join(bin,name));
+const backendScript = path.join(repoRoot,'tests/t3-workflows/land_backend.py');
+const backendDir = path.join(tmpRoot, 'land-backend-srv');
+fs.mkdirSync(backendDir, {recursive:true});
+const backendProc = require('node:child_process').spawn('python3', ['-IS', backendScript, '--serve', backendDir], {stdio:['ignore','pipe','ignore']});
+await new Promise((resolve, reject) => {
+  let buf = '';
+  const done = err => { backendProc.stdout.removeAllListeners(); backendProc.removeAllListeners('exit'); backendProc.removeAllListeners('error'); err ? reject(err) : resolve(); };
+  backendProc.stdout.on('data', chunk => { buf += chunk; if (buf.includes('READY\n')) done(); });
+  backendProc.once('exit', code => done(Error('land_backend server exited early: ' + code)));
+  backendProc.once('error', done);
+});
+const backendClient = `#!/bin/sh
+d=${JSON.stringify(backendDir)}
+id=$$
+q="$d/q.$id"
+r="$d/r.$id"
+mkfifo "$r" || exit 1
+{
+  printf '%s\\n%s\\n%s\\n%s\\n' "\${0##*/}" "$PWD" "$PPID" "$#"
+  for a in "$@"; do printf '%s\\0' "$a"; done
+  if [ "\${0##*/}" = plane-item ] && [ "\${1:-}" = comment ]; then cat; fi
+} > "$q"
+printf '%s\\n' "$id" > "$d/req"
+IFS= read -r rc < "$r"
+[ -s "$d/o.$id" ] && cat "$d/o.$id"
+[ -s "$d/e.$id" ] && cat "$d/e.$id" >&2
+rm -f "$q" "$r" "$d/o.$id" "$d/e.$id"
+exit "\${rc:-1}"
+`;
+const writeClient = to => { fs.mkdirSync(path.dirname(to), {recursive:true}); fs.writeFileSync(to, backendClient); fs.chmodSync(to, 0o755); };
+writeClient(path.join(ghDirForLand,'gh'));
+for (const name of ['t3','plane-item']) writeClient(path.join(bin,name));
 for (const name of ['comment-sync','change','land','public-text-check','agent-refuse']) copy(path.join(repoRoot,'dot_local/bin/executable_'+name),path.join(bin,name));
 for (const name of ['change','agent_check','design-principles.md']) fs.cpSync(path.join(harnessDir,name),path.join(installed,name),{recursive:true});
-for (const name of ['hooks/pr_plane_key.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts']) copy(path.join(harnessDir,name),path.join(installed,name));
+for (const name of ['hooks/pr_plane_key.py','hooks/shartifact_vouch_gate.py','canonical/skills/auditing-obligations/scripts/authors.py','seats/load-bars.ts','seats/load-seat-models.ts','workflow_clients/land-io.ts','workflow_clients/land-ready.ts','workflow_clients/words_check.py']) copy(path.join(harnessDir,name),path.join(installed,name));
 // the personal render of the table: every class, so only the template marks go
 fs.writeFileSync(path.join(installed,'public-text-classes.json'),fs.readFileSync(path.join(harnessDir,'public-text-classes.json.tmpl'),'utf8').replace(/\{\{.*?\}\}/g,''));
 copy(path.join(wfDir,'decision.ts'),path.join(scratchHome,'.t3/workflows/decision.ts'));
@@ -255,7 +285,7 @@ const reject=async(fault,match,prs,override,extra)=>{
 """
 END = r"""
 console.log(JSON.stringify({ok:true}));
-} finally { await endStanding(); server.close(); }
+} finally { await endStanding(); server.close(); backendProc.kill(); }
 });
 """
 
@@ -427,7 +457,7 @@ fs.writeFileSync(path.join(dir,'intents',reserved.sha256+'.json'),JSON.stringify
 data[7].body=data[7].body.replace(record.sha256,reserved.sha256);
 await reject('',/Await owner decision/);
 const ask=JSON.parse(fs.readFileSync(file('decision')));
-assert.match(ask.decision,/spend/); assert(ask.decision.includes(head));
+assert.match(ask.decision,/spend/); assert(ask.key.includes(head)); assert(ask.decision.includes(head.slice(0,8)));
 decision('reserved',ask,'approve','approve');
 const approved=await land();
 assert.equal(approved.outcome,'merged',JSON.stringify(approved));
@@ -653,7 +683,10 @@ await reject('',/owner's comments.*#7 .*Resolve any thread/);
         self.journey(r"""
 await reject('red',/^Main is red: /,[7,8]);
 await reject('race',/Fix-forward/);
-assert.match(JSON.parse(fs.readFileSync(file('decision'))).key,/^land-fix-/);
+const fixCard=JSON.parse(fs.readFileSync(file('decision')));
+const snap7=JSON.parse(fs.readFileSync(file('snapshot')))[7];
+assert.equal(fixCard.key,'land-fix-'+snap7.merge_commit_sha);
+assert.equal(fixCard.decision,'Fix forward '+repo+'? The merged commit did not match what was tested.');
 const failed=await reject('race',/Fix forward/,[7,8]);
 const tested=failed.trace.find(r=>r.outcome==='tested');
 assert.equal(tested.pr,9);
@@ -730,8 +763,7 @@ assert.equal(plain().at(-1),'Nothing is ready to merge.'); assert.equal(started(
 for(const args of [['--batch','7','8'],['7','8'],['--look','7'],['--override'],['x'],['']]) assert.throws(()=>plain(...args),/Use land to merge every change that is ready/);
 """)
 
-    def test_a_change_that_breaks_a_batch_comes_out_and_the_rest_merge(self):
-        self.journey(self.PLAIN + r"""
+    BATCH_MERGE = r"""
 const f=pr=>'file-'+pr;
 let all=[7,8,10];
 delete data[8]; add(8); add(10);
@@ -747,18 +779,54 @@ const merges=async(prs,out,why)=>{
  assert.equal(git('ls-remote','origin','refs/heads/land/*'),''); assert(!fs.existsSync(file('decision')));
 };
 const red='The tests fail when it is added to the others. Require successful GitHub Actions ci-ok';
-// Three are ready and only the second breaks the tests. GitHub cancelling another job hides no real failure.
+"""
+
+    def test_a_change_that_breaks_a_batch_comes_out_and_the_rest_merge(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
+// Three are ready and only the second breaks the tests.
 data.breaks=[f(8)]; await merges([7,10],[8],red);
-data.jobs={linux:'failure',mac:'cancelled'}; await merges([7,10],[8],red); delete data.jobs;
+""")
+
+    def test_a_cancelled_job_does_not_hide_a_real_batch_failure(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
+// GitHub cancelling another job hides no real failure.
+data.breaks=[f(8)]; data.jobs={linux:'failure',mac:'cancelled'}; await merges([7,10],[8],red);
+""")
+
+    def test_a_third_change_breaking_a_four_pr_batch_comes_out_alone(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
 all=[7,8,10,11]; add(11);
 data.breaks=[f(10)]; await merges([7,8,11],[10],red);
+""")
+
+    def test_two_changes_breaking_a_four_pr_batch_both_come_out(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
+all=[7,8,10,11]; add(11);
 data.breaks=[f(8),f(11)]; await merges([7,10],[8,11],red);
-delete data.breaks; await merges(all,[],'');
+""")
+
+    def test_a_clean_four_pr_batch_merges_together(self):
+        self.journey(self.PLAIN + self.BATCH_MERGE + r"""
+all=[7,8,10,11]; add(11);
+await merges(all,[],'');
+""")
+
+    def test_cancelled_only_batch_failure_blames_nobody(self):
+        self.journey(self.PLAIN + r"""
+const f=pr=>'file-'+pr;
+const all=[7,8,10,11];
+delete data[8]; add(8); add(10); add(11);
 // GitHub only cancelled a job, and nothing failed. That blames nobody.
 Object.assign(data,{breaks:[f(8)],jobs:{linux:'success',mac:'cancelled'}}); for(const pr of all) reviewed(pr);
 plain(); const cancelled=await run(); assert.equal(cancelled.outcome,'refused'); assert.match(cancelled.summary,/^Require successful/);
 assert(!cancelled.trace.some(r=>r.step==='left-out')); same(cancelled.trace.at(-2).prs??all,all);
-delete data.breaks; delete data.jobs;
+""")
+
+    def test_late_changes_after_look_leave_out_affected_prs_and_race_refuses(self):
+        self.journey(self.PLAIN + r"""
+const f=pr=>'file-'+pr;
+const all=[7,8,10,11];
+delete data[8]; add(8); add(10); add(11);
 // After the look: the owner writes on one PR, another gets a new commit, a third is closed.
 const late=async change=>{ for(const pr of all) reviewed(pr); plain(); const {prs,heads,ready}=started(); const before={...data}; change(); const got=await land('',prs,'',{change:null,heads,ready}); data=before; return got; };
 const three=await late(()=>{ Object.assign(data,{commentsOn:8,comments:[{id:4,body:'please wait',user:{login:'cartwmic'}}]}); data[10]={...data[10],state:'closed'}; data[11]=pin(commit('newer',data[11].head.sha,{'newer':'x\n'})); });
@@ -1777,75 +1845,171 @@ const change=(text,main)=>{
  git('switch','-q','price'); if(main) git('merge','-q','--no-edit',main);
  fs.writeFileSync(file('price.py'),text); git('commit','-qam','again'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD'));
 };
-// The real agent-check runs. Only its model is a stand-in, and it says yes to the questions in `yes`.
 copy(path.join(repoRoot,'dot_local/bin/executable_agent-check'),path.join(bin,'agent-check'));
-let asked='', yes=[];
+let asked=[], score=0.95, status=200;
 server.removeAllListeners('request');
 server.on('request',(req,res)=>{ let body=''; req.on('data',c=>body+=c); req.on('end',()=>{
- if(body.includes('CURRENT ROUND')) asked=body;
- const {model}=JSON.parse(body), ids=body.includes('CURRENT ROUND')?['repeat','oscillate']:['q1'];
- res.end(JSON.stringify({model,answers:Object.fromEntries(ids.map(id=>[id,{noul:yes.includes(id)?0.99:0.01}]))}));
+ const parsed=JSON.parse(body);
+ if(parsed.questions?.repeat) asked.push(parsed);
+ res.statusCode=status;
+ const ids=Object.keys(parsed.questions||{q1:true});
+ res.end(JSON.stringify({model:parsed.model,answers:Object.fromEntries(ids.map(id=>[id,{type:'noul',noul:score}])),usage:{input_tokens:300,output_tokens:0,cost:0.00012}}));
 }); });
-says=()=>({findings:[note()]});
+says=()=>({findings:[note({serious:true})]});
 const one=await review();
 assert.deepEqual(circles(one),[],'a first review has nothing to compare');
 const main=commit('main-moved',base,{unrelated:'from main\n'});
 data.base=main; change("print('a b c')\n",main);
 cli('settle','7','1-'+first.name+'-1','fixed');
-says=()=>({findings:[note({breaks:'It adds a space.'})]});
-yes=['oscillate'];
+says=()=>({findings:[note({key:'1-'+first.name+'-1',breaks:'It still loses a space.',serious:true})]});
 const two=await review();
-assert.deepEqual(circles(two).map(r=>[r.outcome,r.round,r.pr]),[['churn',2,7]],JSON.stringify(two.trace));
+assert.deepEqual(circles(two).map(r=>[r.outcome,r.source,r.round,r.pr]),[['churn','links',2,7]],JSON.stringify(two.trace));
+assert.equal(asked.length,0,'links hit makes zero model calls');
 assert.equal(two.outcome,'reviewed');
-assert.match(two.sends[0].body,/going in circles: this round undoes a change from an earlier round\./);
-for(const text of ['It loses a space.','It adds a space.','a b c']) assert(asked.includes(text),text);
-assert(!asked.includes('from main'),'a merge of main is not part of the round');
+assert.match(two.sends[0].body,/going in circles: reviewer linked unfixed 1-/);
 change("print('a  b')\n"); cli('settle','7','2-'+first.name+'-1','fixed');
+says=()=>({findings:[note({breaks:'It still drops the space on another path.',serious:true})]});
 const three=await review();
-assert.deepEqual(circles(three).map(r=>r.outcome),['churn'],'the same finding as last round needs no model');
-says=()=>({findings:[]});
+assert.deepEqual(circles(three).map(r=>[r.outcome,r.source,r.round]),[['churn','model',3]],JSON.stringify(three.trace));
+assert.equal(asked.length,1,'unlinked round falls back to model');
+assert(asked[0].state.text.includes('WORKED EXAMPLES FROM REAL REVIEWS:'));
+assert(asked[0].state.text.includes('It still drops the space on another path.'));
+assert.deepEqual(Object.keys(asked[0].questions),['repeat']);
+assert.match(three.sends[0].body,/going in circles: a mistake from an earlier round survived repair/);
+says=()=>({findings:[note({breaks:'Small nit.',serious:false})]});
 change("print('a b')\n"); cli('settle','7','3-'+first.name+'-1','fixed');
 const four=await review();
-assert.deepEqual(circles(four).map(r=>r.outcome),['progress']); assert(!four.sends[0].body.includes('circles'));
-says=()=>({findings:[note({breaks:'Another.'})]});
-// A check that cannot run changes nothing.
+assert.deepEqual(circles(four).map(r=>[r.outcome,r.source]),[['progress','none']]);
+assert.equal(asked.length,1,'clean round resets without calling model');
+assert(!four.sends[0].body.includes('circles'));
+says=()=>({findings:[note({breaks:'New bug after clean round.',serious:true})]});
 change("print('ab')\n");
-fs.writeFileSync(path.join(bin,'agent-check'),'#!/bin/sh\nexit 2\n',{mode:0o755});
 const five=await review();
-assert.equal(five.outcome,'reviewed'); assert.deepEqual(circles(five).map(r=>r.outcome),['refused']);
+assert.deepEqual(circles(five).map(r=>[r.outcome,r.source]),[['progress','none']]);
+assert.equal(asked.length,1,'first failing round after clean round does not call model');
+cli('settle','7','5-'+first.name+'-1','fixed');
+says=()=>({findings:[note({breaks:'Unlinked follow-up bug.',serious:true})]});
+status=402;
+change("print('abc')\n");
+const six=await review();
+assert.equal(six.outcome,'reviewed','empty OpenRouter credit never blocks review');
+assert.deepEqual(circles(six).map(r=>[r.outcome,r.source]),[['uncertain','model']]);
+assert(cli('circles-grade','7','2','right','Confirmed repeat via link').includes('Links: 1 alerts (1 right, 0 wrong, 0 ungraded)'));
+assert(cli('circles-grade','7','3','wrong','Distinct path').includes('Model: 1 alerts (0 right, 1 wrong, 0 ungraded)'));
+const gradeRows=log().filter(r=>r.action==='circles-grade');
+assert.deepEqual(gradeRows.map(r=>[r.stage,r.outcome,r.source,r.round]),[['result','right','links',2],['result','wrong','model',3]],'grades log under action circles-grade with explicit source');
+const counts=JSON.parse(cli('circles-counts','--json'));
+assert.deepEqual([counts.total,counts.right,counts.wrong,counts.bySource.links.right,counts.bySource.model.wrong,counts.courseChange],[2,1,1,1,1,false]);
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+cli('settle','7','6-'+first.name+'-1','fixed');
+says=name=>name===first.name?{findings:[note({key:'6-'+first.name+'-1',breaks:'Still unfixed on incomplete round.',serious:true})]}:{fault:'wrong-model'};
+change("print('abcd')\n");
+const partial=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(partial.outcome,'incomplete',JSON.stringify(partial));
+assert.deepEqual(circles(partial).map(r=>[r.outcome,r.source]),[['churn','links']],JSON.stringify(partial.trace));
+assert.match(partial.sends[0].body,/found 1 serious so far.*going in circles: reviewer linked unfixed 6-/);
+assert.match(partial.sends[1].body,/going in circles: reviewer linked unfixed 6-/);
+// 3 reviewers: first reports an unrelated serious fault (using tellFirst), second links a fixed finding while third still reads; lead gets immediate circles alert and source=links log.
+const third={...second,name:'third'};
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second,third]);
+const baseCalls=asked.length;
+const prevReply=script.reply; script.together=true;
+const waitSend=pred=>new Promise(done=>{ let w; const look=()=>{ if(threadSends().some(pred)) { w?.close(); done(); } }; w=fs.watch(path.dirname(t3SendLog),look); look(); });
+let sawEarlyLog=false;
+script.reply=(name,opts)=>{
+ if(name==='review-'+first.name) return prevReply(name,opts);
+ if(name==='review-'+second.name) return waitSend(s=>/found 1 serious so far/.test(s.body)&&!s.body.includes('circles')).then(()=>prevReply(name,opts));
+ return waitSend(s=>/says a repair failed: reviewer linked unfixed 6-/.test(s.body)).then(()=>{
+  sawEarlyLog=log().some(r=>r.stage==='circles'&&r.outcome==='churn'&&r.source==='links'&&r.round===8);
+  return prevReply(name,opts);
+ });
+};
+says=name=>name===first.name?{findings:[note({breaks:'Unrelated serious bug.',serious:true})]}:name===second.name?{findings:[note({key:'6-'+first.name+'-1',breaks:'Second reviewer links failed fix.',serious:true})]}:{fault:'wrong-model'};
+change("print('abcde')\n");
+const threeWay=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+script.reply=prevReply; script.together=false;
+assert.equal(threeWay.outcome,'incomplete',JSON.stringify(threeWay));
+assert.equal(sawEarlyLog,true,'source=links row was already written before the third reviewer ended');
+assert.equal(asked.length,baseCalls,'links hit never calls the model');
+assert.deepEqual(circles(threeWay).map(r=>[r.outcome,r.source,r.round]),[['churn','links',8]],JSON.stringify(threeWay.trace));
+assert.equal(threeWay.sends.length,3,JSON.stringify(threeWay.sends));
+assert.match(threeWay.sends[0].body,/found 1 serious so far/);
+assert(!threeWay.sends[0].body.includes('circles'));
+assert.match(threeWay.sends[1].body,/says a repair failed: reviewer linked unfixed 6-.*going in circles: reviewer linked unfixed 6-/);
+assert.match(threeWay.sends[2].body,/going in circles: reviewer linked unfixed 6-/);
+// Empty round where every reviewer fails before saving any answer does not re-judge the previous round or call the model.
+says=()=>({fault:'wrong-model'});
+change("print('abcdef')\n");
+const emptyRound=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(emptyRound.outcome,'incomplete');
+assert.deepEqual(circles(emptyRound),[],'empty round emits no circles alert or model call');
+assert.equal(asked.length,baseCalls,'empty round makes zero model calls');
 """)
 
-    def test_a_changed_request_starts_the_comparison_over_and_a_lost_version_does_not_stop_it(self):
+    def test_personal_non_serious_linked_fit_doubt_alerts_early_and_logs_source_links(self):
         self.journey(r"""
-const circles=run=>run.trace.filter(r=>r.stage==='circles'&&r.outcome!=='ok').map(r=>r.outcome);
+const circles=id=>log().filter(r=>r.change_id===id&&r.stage==='circles'&&r.outcome!=='ok');
+const change=text=>{ git('switch','-q','price'); fs.writeFileSync(file('price.py'),text); git('commit','-qam','again'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD')); };
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+says=name=>name===first.name?{findings:[note({serious:true})]}:{findings:[]};
+flush();
+const r1=await going('review',{project:'p',projectPath,repo,pr:7,change_id:'p1',notifyThreadId:'lead-thread'},'p1');
+assert.equal(r1.result.outcome,'reviewed',JSON.stringify(r1.result));
+saveRecord(R.addMark(readRecord(repo,7),'1-'+first.name+'-1',mark('fixed')));
+says=name=>name===first.name?{findings:[],fits:false,fitsReason:'1-'+first.name+'-1: still does not fit'}:{fault:'wrong-model'};
+change("print('ab')\n");
+flush(); fs.rmSync(t3SendLog,{force:true});
+const r2=await going('review',{project:'p',projectPath,repo,pr:7,change_id:'p2',notifyThreadId:'lead-thread'},'p2');
+const sent=threadSends();
+assert.equal(r2.result.outcome,'incomplete',JSON.stringify(r2.result));
+assert.deepEqual(circles('p2').map(r=>[r.outcome,r.source]),[['churn','links']],JSON.stringify(circles('p2')));
+assert.equal(sent.length,2,JSON.stringify(sent));
+assert.match(sent[0].body,/says a repair failed: reviewer linked unfixed 1-.*going in circles: reviewer linked unfixed 1-/);
+assert.match(sent[1].body,/going in circles: reviewer linked unfixed 1-/);
+""",repo='cartwmic/scratch')
+
+    def test_a_changed_request_does_not_reset_the_comparison_and_a_lost_version_does_not_stop_it(self):
+        self.journey(r"""
+const circles=run=>run.trace.filter(r=>r.stage==='circles'&&r.outcome!=='ok').map(r=>[r.outcome,r.source]);
 const change=text=>{ git('switch','-q','price'); fs.writeFileSync(file('price.py'),text); git('commit','-qam','again'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD')); };
 copy(path.join(repoRoot,'dot_local/bin/executable_agent-check'),path.join(bin,'agent-check'));
-says=()=>({findings:[note()]});
+server.removeAllListeners('request');
+server.on('request',(req,res)=>{ let body=''; req.on('data',c=>body+=c); req.on('end',()=>{
+ const parsed=JSON.parse(body), ids=Object.keys(parsed.questions||{q1:true});
+ res.end(JSON.stringify({model:parsed.model,answers:Object.fromEntries(ids.map(id=>[id,{type:'noul',noul:0.95}])),usage:{input_tokens:200,output_tokens:0,cost:0.0001}}));
+}); });
+says=()=>({findings:[note({serious:true})]});
 await review();
 const records=recordDir(7);
 const edit=fn=>{ for(const name of fs.readdirSync(records,{recursive:true}).filter(n=>n.endsWith('.json'))) { const at=path.join(records,name), entry=JSON.parse(fs.readFileSync(at,'utf8')); if(entry.type==='round') { fn(entry); fs.writeFileSync(at,JSON.stringify(entry)); } } };
 edit(entry=>{ entry.head='0'.repeat(40); });
 change("print('a b c')\n");
-assert.deepEqual(circles(await review()),['churn'],'the same finding, and the version before is gone');
+assert.deepEqual(circles(await review()),[['churn','model']],'works without old git objects');
 edit(entry=>{ entry.intent='0'.repeat(64); });
 change("print('a b')\n");
-const fresh=await review();
-assert.equal(fresh.outcome,'reviewed'); assert.deepEqual(circles(fresh),[],'the first review of a changed request');
+const afterRewrite=await review();
+assert.equal(afterRewrite.outcome,'reviewed');
+assert.deepEqual(circles(afterRewrite),[['churn','model']],'rewriting the request does not reset the episode');
 """)
 
     def test_a_clean_merge_of_main_does_not_count_as_a_round_without_findings(self):
         self.journey(r"""
-const circles=run=>run.trace.filter(r=>r.stage==='circles'&&r.outcome!=='ok').map(r=>r.outcome);
+const circles=run=>run.trace.filter(r=>r.stage==='circles'&&r.outcome!=='ok').map(r=>[r.outcome,r.source]);
 const push=()=>{ git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD')); };
 copy(path.join(repoRoot,'dot_local/bin/executable_agent-check'),path.join(bin,'agent-check'));
-says=()=>({findings:[note(),note({breaks:'Another.'})]});
+server.removeAllListeners('request');
+server.on('request',(req,res)=>{ let body=''; req.on('data',c=>body+=c); req.on('end',()=>{
+ const parsed=JSON.parse(body), ids=Object.keys(parsed.questions||{q1:true});
+ res.end(JSON.stringify({model:parsed.model,answers:Object.fromEntries(ids.map(id=>[id,{type:'noul',noul:0.1}])),usage:{input_tokens:200,output_tokens:0,cost:0.0001}}));
+}); });
+says=()=>({findings:[note({serious:true}),note({breaks:'Another.',serious:true})]});
 await review();
 data.base=commit('main-moved',base,{unrelated:'from main\n'});
 git('switch','-q','price'); git('merge','-q','--no-edit',data.base); push();
 assert.deepEqual(circles(await review()),[],'nobody read the merge');
 fs.writeFileSync(file('price.py'),"print('a b c')\n"); git('commit','-qam','again'); push();
-says=()=>({findings:[note({breaks:'It adds a space.'})]});
-assert.deepEqual(circles(await review()),['progress']);
+says=()=>({findings:[note({breaks:'It adds a space.',serious:true})]});
+assert.deepEqual(circles(await review()),[['progress','model']]);
 """)
 
     def test_a_clean_merge_of_main_asks_nobody_and_a_conflict_does(self):
@@ -2612,6 +2776,62 @@ data[7].body=data[7].body.replace(record.sha256,wished.sha256);
 assert.match((await review()).agents[0].brief,/Report a sentence this PR should deliver that has no test proving it:\nYou type a price and its spaces stay\./);
 """)
 
+    def test_a_change_to_what_an_agent_is_told_starts_its_cases_once_for_each_head(self):
+        self.journey(r"""
+// A list in another repository, for an agent whose instructions are in this one.
+const lists=path.join(tmpRoot,'lists'), item={from:'then',given:'{{instructions}}',at:null,right:'It waits.'};
+fs.mkdirSync(path.join(lists,'agent-cases'),{recursive:true});
+fs.writeFileSync(path.join(lists,'agent-cases/lead.json'),JSON.stringify({agent:'lead',repo,instructions:['README.md'],model:'lead',tools:'none',cases:[{...item,id:'a',control:true}]}));
+process.env.GIT_CONFIG_GLOBAL=path.join(tmpRoot,'gitconfig');
+fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL,['[user]','name=t','email=t@example.com',`[url "file://${origin}"]`,'insteadOf=https://github.com/'+repo+'.git',`[url "file://${lists}"]`,'insteadOf=https://github.com/o/lists.git'].join('\n'));
+for(const args of [['init','-q','-b','main'],['add','.'],['commit','-qm','lists']]) execFileSync('git',['-C',lists,...args]);
+fs.writeFileSync(path.join(scratchHome,'.config/agent-harness/agent-cases.json'),'{"repos":["o/lists"]}');
+const started=()=>fs.existsSync(file('cases'))?fs.readFileSync(file('cases'),'utf8').trim().split('\n').map(JSON.parse):[];
+const noted=result=>result.trace.filter(r=>r.stage==='agent-cases').map(r=>r.outcome);
+// A change that no agent is told of starts nothing.
+const plainOne=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(plainOne.outcome,'reviewed'); same(noted(plainOne),['nothing','ok']); same(started(),[]);
+// A reviewer does not finish, so the round is repeated for the same head. Both starts carry one key, and T3 keeps one run for a key.
+const told=commit('told',base,{'README.md':'Wait.\n'}); data[7]=pin(told);
+says=()=>({fault:'wrong-model'});
+assert.equal((await review(7,{T3CODE_THREAD_ID:'lead-thread'})).outcome,'incomplete');
+says=()=>({});
+const again=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(again.outcome,'reviewed'); same(noted(again),['started','ok']);
+const ask=['agent-cases-'+repo.replace('/','-')+'-7-'+told,{repo,base,head:told,pr:7,why:'review',notifyThreadId:'lead-thread'}];
+assert.equal(started().length,2);
+for(const [key,sent] of started()) { assert.equal(key,ask[0]); assert.deepEqual(sent,{...ask[1],project:'p'}); }
+// There is nothing to review: nothing starts.
+data[8]=pin(told); data.base=told; const nothing=await review(8);
+assert.match(nothing.summary,/Nothing to review/); same(noted(nothing),[]); data.base=base;
+// A start that fails is logged, and the review ends as it would.
+data[7]=pin(commit('told-2',base,{'README.md':'Do not wait.\n'})); fs.writeFileSync(file('no-cases'),'');
+const failed=await review();
+assert.equal(failed.outcome,'reviewed',failed.summary); same(noted(failed),['refused']); assert.equal(started().length,3);
+assert(!failed.summary.includes('agent-cases'));
+// A rendered brief that does not change starts nothing and sends no warning.
+fs.rmSync(file('no-cases'));
+fs.writeFileSync(path.join(lists,'agent-cases/lead.json'),JSON.stringify({agent:'lead',repo,instructions:null,render:'render.cjs',model:'lead',tools:'none',cases:[{...item,id:'a',control:true}]}));
+for(const args of [['add','.'],['commit','-qm','render list']]) execFileSync('git',['-C',lists,...args]);
+const renderBase=commit('render-base',base,{'render.cjs':'console.log("Same prompt")\n'});
+data.base=renderBase;
+data[7]=pin(commit('render-same',renderBase,{'README.md':'Unrelated.\n'}));
+const sameRender=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(sameRender.outcome,'reviewed',sameRender.summary); same(noted(sameRender),['nothing','ok']); assert.equal(started().length,3);
+assert(!sameRender.sends[0].body.includes('Agent cases were not tried'));
+// When planning problems prevent any start (a broken head render script or malformed config), the review tells the lead and still blocks nothing.
+data[7]=pin(commit('broken-render',renderBase,{'render.cjs':'process.exit(5)\n'}));
+const broken=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(broken.outcome,'reviewed',broken.summary); same(noted(broken),['refused']);
+assert.match(broken.sends[0].body,/Agent cases were not tried: lead:.*exit 5/);
+fs.writeFileSync(path.join(scratchHome,'.config/agent-harness/agent-cases.json'),'{');
+data[7]=pin(commit('bad-config',renderBase,{'README.md':'Still unrelated.\n'}));
+const badCfg=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
+assert.equal(badCfg.outcome,'reviewed',badCfg.summary); same(noted(badCfg),['refused']);
+assert.match(badCfg.sends[0].body,/Agent cases were not tried:/);
+data.base=base;
+""")
+
     def test_a_reviewer_that_skips_a_line_has_not_finished(self):
         self.journey(r"""
 const without=(...skip)=>({rows:R.lineKeys(record,principlesText).filter(key=>!skip.includes(key)).map(key=>({key,checked:'read it'}))});
@@ -2797,6 +3017,151 @@ record.marks['1-astra-1'].reason=' ';
 same(open(record),['1-astra-1 is declined without a reason']);
 for(const [id,bad] of [['9-astra-1',mark('declined')],['1-astra-1',mark('ignored')],['1-astra-1',mark('declined',' ')],['1-astra-1',mark('follow-up','')]])
  assert.throws(()=>R.addMark(record,id,bad));
+""")
+
+    def test_circles_checks_links_first_resets_on_clean_round_and_hands_unlinked_episodes_to_model(self):
+        self.check(r"""
+const mk = (rounds) => {
+  let rec = empty;
+  rounds.forEach((items, i) => {
+    const h = String.fromCharCode(97 + (i % 26));
+    rec = R.newRound(rec, at(h, items.intent ?? 'text'));
+    if (items.unchanged) {
+      rec = R.addReview(rec, i + 1, done(a, {kind: 'unchanged'}), []);
+    } else {
+      rec = R.addReview(rec, i + 1, done(a, {kind: i === 0 ? 'full' : 'fixes', fits: items.fits ?? true, fitsReason: items.fitsReason ?? (items.fits === false ? 'mismatch' : 'yes')}), items.findings ?? []);
+    }
+    for (const [id, m] of Object.entries(items.marks ?? {})) {
+      rec = R.addMark(rec, id, mark(m));
+    }
+  });
+  return rec;
+};
+same(R.circles(mk([{findings: [risk]}])), null);
+same(R.circles(mk([{findings: [risk]}, {findings: [{...found, breaks: 'Small nit.'}, {...risk, already: true}]}])), {kind: 'progress', reason: 'no stopping findings'});
+same(R.circles(mk([{findings: [risk]}, {findings: []}, {findings: [risk]}])), {kind: 'progress', reason: 'first failing round after a clean round'});
+const linked = R.circles(mk([
+  {findings: [risk], marks: {'1-astra-1': 'fixed'}},
+  {findings: [{...risk, key: '1-astra-1', breaks: 'Still broken.'}]},
+]));
+same(linked, {kind: 'churn', source: 'links', reason: 'reviewer linked unfixed 1-astra-1', links: ['1-astra-1']});
+const declinedNotLinked = R.circles(mk([
+  {findings: [risk], marks: {'1-astra-1': 'declined'}},
+  {findings: [{...risk, key: '1-astra-1', breaks: 'Still broken.'}]},
+]));
+same(declinedNotLinked?.kind, 'check-model');
+const unlinkedAcrossRewrite = R.circles(mk([
+  {findings: [risk], intent: 'v1'},
+  {unchanged: true, intent: 'v1'},
+  {findings: [{...risk, breaks: 'Different wording.'}], intent: 'v2'},
+]));
+same(unlinkedAcrossRewrite, {
+  kind: 'check-model',
+  rounds: [
+    [{where: 'price.py:1', breaks: 'It loses a space.'}],
+    [{where: 'price.py:1', breaks: 'Different wording.'}],
+  ],
+});
+// Fit-doubt reference ("1-astra-1: ...") and personal non-serious fit doubt both trigger links without calling model.
+const fitLink = R.circles(mk([
+  {findings: [risk], marks: {'1-astra-1': 'fixed'}},
+  {findings: [], fits: false, fitsReason: '1-astra-1: still does not fit'},
+]));
+same(fitLink, {kind: 'churn', source: 'links', reason: 'reviewer linked unfixed 1-astra-1', links: ['1-astra-1']});
+const personalFitLink = R.circles(mk([
+  {findings: [risk], marks: {'1-astra-1': 'fixed'}},
+  {findings: [{key: 'fits', where: '', breaks: 'It does not fit: 1-astra-1: still broken', serious: false}]},
+]));
+same(personalFitLink, {kind: 'churn', source: 'links', reason: 'reviewer linked unfixed 1-astra-1', links: ['1-astra-1']});
+// Finding from before a clean round reset does not trigger a link alert in the new episode.
+const preReset = R.circles(mk([
+  {findings: [risk]},
+  {findings: []},
+  {findings: [{...risk, breaks: 'Fresh bug.'}], marks: {'1-astra-1': 'fixed'}},
+  {findings: [{...risk, key: '1-astra-1', breaks: 'Old ref.'}]},
+]));
+same(preReset?.kind, 'check-model');
+// Small (non-serious) and pre-existing parents marked fixed in the current episode still trigger links (both direct key and fit-reason ref).
+const smallParentDirect = R.circles(mk([
+  {findings: [risk, found], marks: {'1-astra-2': 'fixed'}},
+  {findings: [{...risk, key: '1-astra-2', breaks: 'Small finding still broken.'}]},
+]));
+same(smallParentDirect, {kind: 'churn', source: 'links', reason: 'reviewer linked unfixed 1-astra-2', links: ['1-astra-2']});
+const smallParentFit = R.circles(mk([
+  {findings: [risk, {...risk, already: true}], marks: {'1-astra-2': 'fixed'}},
+  {findings: [], fits: false, fitsReason: '1-astra-2: still broken'},
+]));
+same(smallParentFit, {kind: 'churn', source: 'links', reason: 'reviewer linked unfixed 1-astra-2', links: ['1-astra-2']});
+// Empty latest round (no reviewer saved an answer) returns null instead of re-judging the previous round.
+let withEmptyLatest = mk([{findings: [risk]}, {findings: [{...risk, breaks: 'Still broken.'}]}]);
+withEmptyLatest = R.newRound(withEmptyLatest, at('c'));
+same(R.circles(withEmptyLatest, [a]), null, 'empty latest round must not re-judge round 2');
+// Changing a reviewer or model after a complete clean round does not undo that clean round (both with required seats recorded and on legacy records).
+const b2 = {name: 'nova', model: 'm2'};
+const c = {name: 'echo', model: 'm3'};
+let changedSeats = R.newRound(empty, {...at('a'), required: [a, b]});
+changedSeats = R.addReview(changedSeats, 1, done(a), [risk]);
+changedSeats = R.addReview(changedSeats, 1, done(b), []);
+changedSeats = R.newRound(changedSeats, {...at('b'), required: [a, b]});
+changedSeats = R.addReview(changedSeats, 2, done(a, {kind: 'fixes'}), []);
+changedSeats = R.addReview(changedSeats, 2, done(b, {kind: 'fixes'}), []);
+changedSeats = R.newRound(changedSeats, {...at('c'), required: [a, c]});
+changedSeats = R.addReview(changedSeats, 3, done(a, {kind: 'fixes'}), []);
+changedSeats = R.addReview(changedSeats, 3, done(c, {kind: 'full'}), [risk]);
+same(R.circles(changedSeats, [a, c]), {kind: 'progress', reason: 'first failing round after a clean round'}, 'replacing reviewer does not undo clean round 2');
+let upgradedModel = R.newRound(empty, at('a'));
+upgradedModel = R.addReview(upgradedModel, 1, done(a), [risk]);
+upgradedModel = R.addReview(upgradedModel, 1, done(b), []);
+upgradedModel = R.newRound(upgradedModel, at('b'));
+upgradedModel = R.addReview(upgradedModel, 2, done(a, {kind: 'fixes'}), []);
+upgradedModel = R.addReview(upgradedModel, 2, done(b, {kind: 'fixes'}), []);
+upgradedModel = R.newRound(upgradedModel, at('c'));
+upgradedModel = R.addReview(upgradedModel, 3, done(a, {kind: 'fixes'}), []);
+upgradedModel = R.addReview(upgradedModel, 3, done(b2, {kind: 'full'}), [risk]);
+same(R.circles(upgradedModel, [a, b2]), {kind: 'progress', reason: 'first failing round after a clean round'}, 'upgrading reviewer model on legacy record does not undo clean round 2');
+// Incomplete round (reviewer b never finished) does not reset the cycle, and a link from reviewer a alerts even while b is missing.
+let twoSeat = R.newRound(empty, {...at('a'), required: [a, b]});
+twoSeat = R.addReview(twoSeat, 1, done(a), []);
+twoSeat = R.addReview(twoSeat, 1, done(b), [risk]);
+twoSeat = R.addMark(twoSeat, '1-nova-1', mark('fixed'));
+twoSeat = R.newRound(twoSeat, {...at('b'), required: [a, b]});
+twoSeat = R.addReview(twoSeat, 2, done(a, {kind: 'fixes'}), []);
+same(R.circles(twoSeat, [a, b]), null, 'incomplete round with no link returns null instead of resetting');
+twoSeat = R.newRound(twoSeat, {...at('c'), required: [a, b]});
+twoSeat = R.addReview(twoSeat, 3, done(b, {kind: 'fixes'}), [{...risk, key: '1-nova-1', breaks: 'Still broken.'}]);
+same(R.circles(twoSeat, [a, b]), {kind: 'churn', source: 'links', reason: 'reviewer linked unfixed 1-nova-1', links: ['1-nova-1']}, 'incomplete round 2 did not reset cycle and linked finding alerts even before reviewer a finishes');
+""")
+
+    def test_summarize_circles_alerts_counts_per_source_and_flags_course_change(self):
+        self.check(r"""
+const alert = (pr, round, source) => ({action: 'review', stage: 'circles', outcome: 'churn', source, repo: 'o/r', pr, round});
+const grade = (pr, round, outcome, source) => ({action: 'circles-grade', stage: 'result', outcome, source, repo: 'o/r', pr, round});
+const rows = [
+  alert(1, 2, 'links'), grade(1, 2, 'right', 'links'),
+  alert(2, 2, 'links'), grade(2, 2, 'wrong', 'links'),
+  alert(3, 2, 'model'), grade(3, 2, 'right', 'model'),
+  alert(4, 2, 'model'), grade(4, 2, 'wrong', 'model'),
+  alert(5, 3, 'links'),
+];
+const s1 = R.summarizeCirclesAlerts(rows);
+same(s1.total, 5);
+same([s1.graded, s1.right, s1.wrong, s1.ungraded], [4, 2, 2, 1]);
+same(s1.bySource.links, {total: 3, right: 1, wrong: 1, ungraded: 1});
+same(s1.bySource.model, {total: 2, right: 1, wrong: 1, ungraded: 0});
+same([s1.first20Wrong, s1.courseChange], [2, false]);
+// Exactly 2 wrong in first 20 + 3rd wrong at position 21 stays within bar; 3rd wrong at position 20 triggers course change.
+const at21 = [];
+for (let i = 1; i <= 21; i++) {
+  at21.push(alert(i, 2, i % 2 ? 'links' : 'model'));
+  at21.push(grade(i, 2, i === 1 || i === 2 || i === 21 ? 'wrong' : 'right', i % 2 ? 'links' : 'model'));
+}
+same([R.summarizeCirclesAlerts(at21).first20Wrong, R.summarizeCirclesAlerts(at21).courseChange], [2, false]);
+const at20 = [];
+for (let i = 1; i <= 20; i++) {
+  at20.push(alert(i, 2, i % 2 ? 'links' : 'model'));
+  at20.push(grade(i, 2, i === 1 || i === 2 || i === 20 ? 'wrong' : 'right', i % 2 ? 'links' : 'model'));
+}
+same([R.summarizeCirclesAlerts(at20).first20Wrong, R.summarizeCirclesAlerts(at20).courseChange], [3, true]);
 """)
 
     def test_a_small_finding_stops_nothing_and_an_unknown_one_is_serious(self):

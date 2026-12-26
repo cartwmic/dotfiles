@@ -1,0 +1,141 @@
+/// Unit, property-based (random input), and exhaustive graph tests for design-matrix.
+namespace dmat
+
+priv fn shuffle_u64(mut arr: Vec<u64>, mut random: std.Tape) {
+    let n = arr.len()
+    if n <= 1u64 { return }
+    for i in 0u64..(n - 1u64) {
+        let j = i + random.pick(n - i)
+        let tmp = arr[i]
+        arr[i] = arr[j]
+        arr[j] = tmp
+    }
+}
+
+test "natural_cmp orders numeric runs numerically" {
+    assert natural_cmp("DP2", "DP10") == std.Ordering.Less
+    assert natural_cmp("DP9", "DP10") == std.Ordering.Less
+    assert natural_cmp("DP10", "DP10") == std.Ordering.Equal
+    assert natural_cmp("FR10", "FR2") == std.Ordering.Greater
+}
+
+test "property: shuffling FR, DP, and X input order never changes class, order, blocks, or markdown" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(7u64) + 2u64
+    let frs_a: Vec<FrItem> = []
+    let dps_a: Vec<DpItem> = []
+    for i in 1u64..(n + 1u64) {
+        frs_a.push(FrItem { id: "FR${i}", text: "need FR${i}", dp: "DP${i}" })
+        dps_a.push(DpItem { id: "DP${i}", text: "part DP${i}", parts: ["src/dp${i}.py"] })
+    }
+    let xs_a: Vec<XItem> = []
+    for i in 1u64..(n + 1u64) {
+        for j in 1u64..(n + 1u64) {
+            if i != j && random.pick(4u64) == 0u64 {
+                xs_a.push(XItem { fr: "FR${i}", dp: "DP${j}", reason: "DP${j} moves FR${i}", evidence: ["src/dp${j}.py:${i}"] })
+            }
+        }
+    }
+
+    // Build a randomly shuffled copy of FRs, DPs, and X rows
+    let fi: Vec<u64> = []
+    let di: Vec<u64> = []
+    let xi: Vec<u64> = []
+    for k in 0u64..frs_a.len() { fi.push(k) }
+    for k in 0u64..dps_a.len() { di.push(k) }
+    for k in 0u64..xs_a.len() { xi.push(k) }
+    shuffle_u64(mut fi, mut random)
+    shuffle_u64(mut di, mut random)
+    shuffle_u64(mut xi, mut random)
+
+    let frs_b: Vec<FrItem> = []
+    let dps_b: Vec<DpItem> = []
+    let xs_b: Vec<XItem> = []
+    for k in fi.view_of() { frs_b.push(FrItem { id: frs_a[k].id.clone(), text: frs_a[k].text.clone(), dp: frs_a[k].dp.clone() }) }
+    for k in di.view_of() { dps_b.push(DpItem { id: dps_a[k].id.clone(), text: dps_a[k].text.clone(), parts: dps_a[k].parts.clone() }) }
+    for k in xi.view_of() { xs_b.push(XItem { fr: xs_a[k].fr.clone(), dp: xs_a[k].dp.clone(), reason: xs_a[k].reason.clone(), evidence: xs_a[k].evidence.clone() }) }
+
+    let ra = analyse(Model { frs: move frs_a, dps: move dps_a, xs: move xs_a, shared: [] })
+    let rb = analyse(Model { frs: move frs_b, dps: move dps_b, xs: move xs_b, shared: [] })
+
+    assert ra.cls == rb.cls
+    assert ra.order.len() == rb.order.len()
+    for k in 0u64..ra.order.len() { assert ra.order[k] == rb.order[k] }
+    assert ra.blocks.len() == rb.blocks.len()
+    let ma = render_markdown(ra, "Design matrix", .None)
+    let mb = render_markdown(rb, "Design matrix", .None)
+    assert ma == mb
+}
+
+test "property: every decoupled matrix renders strictly lower-triangular (no X above diagonal)" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(7u64) + 2u64
+    let frs: Vec<FrItem> = []
+    let dps: Vec<DpItem> = []
+    for i in 1u64..(n + 1u64) {
+        frs.push(FrItem { id: "FR${i}", text: "need FR${i}", dp: "DP${i}" })
+        dps.push(DpItem { id: "DP${i}", text: "part DP${i}", parts: [] })
+    }
+    let xs: Vec<XItem> = []
+    for i in 1u64..(n + 1u64) {
+        for j in 1u64..(n + 1u64) {
+            if i != j && random.pick(3u64) == 0u64 {
+                xs.push(XItem { fr: "FR${i}", dp: "DP${j}", reason: "r", evidence: ["F-1"] })
+            }
+        }
+    }
+    let res = analyse(Model { frs: move frs, dps: move dps, xs: move xs, shared: [] })
+    if res.cls == "decoupled" || res.cls == "uncoupled" {
+        let pos = Map.new<str, u64>()
+        for i in 0u64..res.order.len() { pos.insert(res.order[i].clone(), i) }
+        let fr_to_dp = Map.new<str, str>()
+        for f in res.frs.view_of() { fr_to_dp.insert(f.id.clone(), f.dp.clone()) }
+        for x in res.xs.view_of() {
+            let row_dp = fr_to_dp.lookup(x.fr) ?? ""
+            let col_p = pos.lookup(x.dp) ?? 0u64
+            let row_p = pos.lookup(row_dp) ?? 0u64
+            assert col_p < row_p
+        }
+    }
+}
+
+test "exhaustive check: all 64 directed graphs on 3 DPs classify accurately into uncoupled, decoupled, or coupled" {
+    // 6 possible off-diagonal directed edges among {DP1, DP2, DP3}:
+    // (1,2), (1,3), (2,1), (2,3), (3,1), (3,2) -> 2^6 = 64 graphs.
+    let e_fr: [str; 6] = ["FR2", "FR3", "FR1", "FR3", "FR1", "FR2"]
+    let e_dp: [str; 6] = ["DP1", "DP1", "DP2", "DP2", "DP3", "DP3"]
+    for mask in 0u64..64u64 {
+        let frs: Vec<FrItem> = [
+            FrItem { id: "FR1", text: "a", dp: "DP1" },
+            FrItem { id: "FR2", text: "b", dp: "DP2" },
+            FrItem { id: "FR3", text: "c", dp: "DP3" },
+        ]
+        let dps: Vec<DpItem> = [
+            DpItem { id: "DP1", text: "a", parts: [] },
+            DpItem { id: "DP2", text: "b", parts: [] },
+            DpItem { id: "DP3", text: "c", parts: [] },
+        ]
+        let xs: Vec<XItem> = []
+        for bit in 0u64..6u64 {
+            if ((mask >> bit) & 1u64) == 1u64 {
+                xs.push(XItem { fr: e_fr[bit].clone(), dp: e_dp[bit].clone(), reason: "r", evidence: ["F-1"] })
+            }
+        }
+        // Independent cycle check on 3 vertices:
+        let e12 = ((mask >> 0u64) & 1u64) == 1u64
+        let e13 = ((mask >> 1u64) & 1u64) == 1u64
+        let e21 = ((mask >> 2u64) & 1u64) == 1u64
+        let e23 = ((mask >> 3u64) & 1u64) == 1u64
+        let e31 = ((mask >> 4u64) & 1u64) == 1u64
+        let e32 = ((mask >> 5u64) & 1u64) == 1u64
+        let has_cycle = (e12 && e21) || (e13 && e31) || (e23 && e32) || (e12 && e23 && e31) || (e13 && e32 && e21)
+        let res = analyse(Model { frs: move frs, dps: move dps, xs: move xs, shared: [] })
+        if mask == 0u64 {
+            assert res.cls == "uncoupled"
+        } else if has_cycle {
+            assert res.cls == "coupled"
+            assert !res.blocks.is_empty()
+        } else {
+            assert res.cls == "decoupled"
+            assert res.blocks.is_empty()
+        }
+    }
+}

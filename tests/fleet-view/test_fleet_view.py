@@ -203,11 +203,11 @@ class Text(unittest.TestCase):
                 self.assertEqual([key for key, value in found.items() if value], [place])
 
     def test_work_that_stopped_over_a_day_ago_stays_stuck_and_is_counted(self):
-        cases = {(5,): ["One piece of work stopped 5 hours ago and did not say why."], (24,): ["One piece of work stopped 24 hours ago and did not say why."],
-                 (300,): ["One piece of work stopped 12 days ago and did not say why."],
-                 (5, 9): ["2 pieces of work stopped and did not say why, the first 9 hours ago."],
-                 (50, 300): ["2 pieces of work stopped and did not say why, all over a day ago."],
-                 (5, 300, 9, 50): ["4 pieces of work stopped and did not say why, 2 of them over a day ago."]}
+        cases = {(5,): ["One task stopped 5 hours ago and did not say why."], (24,): ["One task stopped 24 hours ago and did not say why."],
+                 (300,): ["One task stopped 12 days ago and did not say why."],
+                 (5, 9): ["2 tasks stopped and did not say why, the first 9 hours ago."],
+                 (50, 300): ["2 tasks stopped and did not say why, all over a day ago."],
+                 (5, 300, 9, 50): ["4 tasks stopped and did not say why, 2 of them over a day ago."]}
         for hours, lines in cases.items():
             with self.subTest(hours=hours):
                 view = view_of(db={"threads": [lead("t%d" % h, hours=h) for h in hours]})
@@ -275,6 +275,29 @@ class Text(unittest.TestCase):
         self.assertEqual(shown(gate_entry("r", "watchdog-alert", "Watchdog [warn]: main is red."))[:2], ("question", "Watchdog [warn]: main is red."))
         folded = gate_entry("r", "plan", "approve-plan-r3 `x`", folded=[{"runId": "r-c", "question": "k: Build the shed?"}])
         self.assertEqual(shown(folded)[1], "Build the shed?")
+        structured_intent = {
+            **card_entry("r-si", "1. Water the beds at seven.\nRepository: example/repo (Plane: AGENT-1). Recommendation: Yes: simple.", recommendation="Yes: simple."),
+            "card_key": "land-intent-" + SHA_C,
+            "intent": {"repo": "example/repo", "lines": ["1. Water the beds at seven. Every day."], "exclusions": ["No sprinklers."], "examples": [], "exceptions": []},
+        }
+        self.assertEqual(shown(structured_intent), ("request", "Water the beds at seven.", "Yes: simple.", True))
+        colon_card = {
+            **card_entry("r-col", "Urgent: replace the battery? Recommendation: Yes: it is low.", recommendation="Yes: it is low."),
+            "card_key": "battery-20261225-1",
+        }
+        self.assertEqual(shown(colon_card)[:3], ("question", "Urgent: replace the battery?", "Yes: it is low."))
+        folded_colon = gate_entry("r-fc", "plan", "approve-plan-r4 `x`", folded=[{"runId": "r-c2", "question": "Payroll: approve rollback?"}])
+        self.assertEqual(fleet_view.need_of(folded_colon)["text"], "Payroll: approve rollback?")
+        folded_plain = gate_entry("r-fp", "plan", "approve-plan-r5 `x`", folded=[{"runId": "r-c3", "question": "Catch me up on a phone: approve rollback?"}])
+        self.assertEqual(fleet_view.need_of(folded_plain)["text"], "Catch me up on a phone: approve rollback?")
+        folded_lower = gate_entry("r-fl", "plan", "approve-plan-r6 `x`", folded=[{"runId": "r-c4", "card_key": "rollback-20261225-1", "question": "dotfiles: roll back now? Recommendation: Yes: broken."}], recommendation="")
+        need_lower = fleet_view.need_of(folded_lower)
+        self.assertEqual(need_lower["text"], "dotfiles: roll back now?")
+        self.assertEqual(need_lower["question"], "approve-plan-r6 `x`\ndotfiles: roll back now?")
+        folded_both = gate_entry("r-fb", "plan", "Approve plan?", folded=[{"runId": "r-c5", "card_key": "rollback-20261225-2", "question": "dotfiles: roll back now? Recommendation: Yes."}], recommendation="Yes.")
+        need_both = fleet_view.need_of(folded_both)
+        self.assertEqual(need_both["text"], "Approve plan?")
+        self.assertEqual(need_both["question"], "Approve plan?\ndotfiles: roll back now?")
 
     def test_a_request_that_does_not_read_is_still_counted(self):
         for question in ("land-intent-%s: Approve this intent? {bad" % SHA_C, "land-intent-%s: Approve this intent? {}" % SHA_C,
@@ -498,7 +521,7 @@ class CheckIn(FleetCase):
 - 3 finished changes do not say plainly what is new for you.
 
 **Stuck: 3**
-- One piece of work stopped 6 hours ago and did not say why.
+- One task stopped 6 hours ago and did not say why.
 - One agent has not answered for 10 hours.
 - “Clean the pond filter” is ready but has not moved for 2 days.
 
@@ -735,7 +758,7 @@ class CatchUp(FleetCase):
         self.say("13:00", "The shed key is only with you:\n\n## Steps\n1. Bring it.")
         self.say("19:59", "catch me up", "owner")
         text = self.material()
-        self.assertIn("last message before this question: 8 December 09:00, 11 hours ago.", text)
+        self.assertIn("Chat material from: 8 December 09:00, 11 hours ago.", text)
         said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
         self.assertEqual(said, """
 The owner, 8 December 09:00:
@@ -809,6 +832,91 @@ The owner, 8 December 19:59:
         self.say("19:59", "catch me up", "owner")
         self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.material())
 
+    def test_consecutive_owner_messages_within_fifteen_minutes_stay_together_in_since(self):
+        add_message(self.con, "thread-main", "m-0740", "user", "2026-12-25T07:35:43.000Z", "Earlier unrelated note", "user")
+        add_message(self.con, "thread-main", "m-0750", "user", "2026-12-25T07:50:44.409Z", "Exactly fifteen minutes earlier", "user")
+        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z",
+                    "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=10.+TextFold%2C+which+folds+long+texts.&start=0&end=39&prefix=a&suffix=b) what it's this?", "user")
+        add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
+        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z",
+                    "TextFold is a free tool from your reading list. Advice: skip it.", "agent")
+        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
+        self.con.commit()
+        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T07:50:44.409Z"))
+        text = self.view("--catch-up", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
+        said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
+        self.assertIn("Exactly fifteen minutes earlier", said)
+        self.assertIn("what it's this?", said)
+        self.assertIn("going to bed", said)
+        self.assertIn("TextFold is a free tool from your reading list.", said)
+        self.assertNotIn("Earlier unrelated note", said)
+
+    def test_quick_followup_burst_stays_together_before_reply_and_within_fifteen_minutes(self):
+        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
+        add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
+        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
+        self.con.commit()
+        no_reply = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        self.assertEqual(no_reply["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
+        self.assertIn("what is TextFold?", [m["text"] for m in no_reply["said"]])
+
+        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
+        add_message(self.con, "thread-main", "m-081500", "user", "2026-12-25T08:15:00.000Z", "catch me up", "user")
+        self.con.commit()
+        soon = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T08:15:10Z"))
+        self.assertEqual(soon["since"], fs.parse_time("2026-12-25T02:15:10Z"))
+        self.assertIn("what is TextFold?", [m["text"] for m in soon["said"]])
+
+    def test_short_assistant_progress_line_does_not_split_fifteen_minute_burst(self):
+        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
+        add_message(self.con, "thread-main", "m-080546", "assistant", "2026-12-25T08:05:46.000Z", "Checking what TextFold is.", "agent")
+        add_message(self.con, "thread-main", "m-080549", "user", "2026-12-25T08:05:49.843Z", "going to bed", "user")
+        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
+        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
+        self.con.commit()
+        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T08:05:44.409Z"))
+        texts = [m["text"] for m in talk["said"]]
+        self.assertIn("what is TextFold?", texts)
+        self.assertIn("Checking what TextFold is.", texts)
+        self.assertIn("TextFold folds papers.", texts)
+
+    def test_note_just_before_catch_up_keeps_previous_catch_up_or_six_hours(self):
+        add_message(self.con, "thread-main", "m-072650", "user", "2026-12-25T07:26:50.000Z", "catch me up", "user")
+        add_message(self.con, "thread-main", "m-072710", "assistant", "2026-12-25T07:27:10.000Z", "Morning catch-up.", "agent")
+        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
+        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
+        add_message(self.con, "thread-main", "m-164000", "user", "2026-12-25T16:40:00.000Z", "good morning", "user")
+        add_message(self.con, "thread-main", "m-164100", "assistant", "2026-12-25T16:41:00.000Z", "Good morning!", "agent")
+        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
+        self.con.commit()
+        overnight = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        self.assertEqual(overnight["since"], fs.parse_time("2026-12-25T07:26:50.000Z"))
+        self.assertIn("TextFold folds papers.", [m["text"] for m in overnight["said"]])
+
+        add_message(self.con, "thread-main", "m-164600", "assistant", "2026-12-25T16:46:00.000Z", "Afternoon catch-up.", "agent")
+        add_message(self.con, "thread-main", "m-194810", "user", "2026-12-25T19:48:10.000Z", "checking in", "user")
+        add_message(self.con, "thread-main", "m-194900", "assistant", "2026-12-25T19:49:00.000Z", "Noted.", "agent")
+        add_message(self.con, "thread-main", "m-195000", "user", "2026-12-25T19:50:00.000Z", "catch me up", "user")
+        self.con.commit()
+        six_hour = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T19:50:10Z"))
+        self.assertEqual(six_hour["since"], fs.parse_time("2026-12-25T13:50:10Z"))
+        self.assertIn("Afternoon catch-up.", [m["text"] for m in six_hour["said"]])
+
+    def test_quoted_assistant_catch_me_up_does_not_count_as_previous_catch_up(self):
+        add_message(self.con, "thread-main", "m-072650", "user", "2026-12-25T07:26:50.000Z", "catch me up", "user")
+        add_message(self.con, "thread-main", "m-080544", "user", "2026-12-25T08:05:44.409Z", "what is TextFold?", "user")
+        add_message(self.con, "thread-main", "m-080808", "assistant", "2026-12-25T08:08:08.212Z", "TextFold folds papers.", "agent")
+        add_message(self.con, "thread-main", "m-090000", "user", "2026-12-25T09:00:00.000Z",
+                    "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=I+will+add+it+to+your+next+catch+me+up.&start=0&end=39&prefix=a&suffix=b) sounds good", "user")
+        add_message(self.con, "thread-main", "m-090100", "assistant", "2026-12-25T09:01:00.000Z", "Noted.", "agent")
+        add_message(self.con, "thread-main", "m-164452", "user", "2026-12-25T16:44:52.637Z", "catch me up", "user")
+        self.con.commit()
+        talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"))
+        self.assertEqual(talk["since"], fs.parse_time("2026-12-25T07:26:50.000Z"))
+        self.assertIn("TextFold folds papers.", [m["text"] for m in talk["said"]])
+
     def test_every_open_question_is_there_in_full_and_its_number_can_be_answered(self):
         lines = ["1. The beds are watered at seven.", "2. The pump stops by itself."]
         self.oi["json"]["stdout"] = json.dumps(
@@ -848,7 +956,7 @@ The owner, 8 December 19:59:
         self.oi["json"]["stdout"] = json.dumps([card_entry("r-key", "key: Bring the shed key? It is with you.")])
         self.say("19:59", "catch me up", "owner")
         text = self.material()
-        self.assertIn("last message before this question: none found.", text)
+        self.assertIn("Chat material from: none found.", text)
         self.assertIn("Bring the shed key?", text)
 
     def test_a_source_that_fails_is_said_and_the_others_still_show(self):
@@ -931,25 +1039,31 @@ class GateMeasures(FleetCase):
             self.assertIsNone(row[field], field)
         self.assertEqual(row["gate_measures_error"], "open-items --measures exit 1: nope; open-items --json exit 1: boom")
 
-    def test_open_cards_sharing_an_item_count_the_extra_cards_and_blank_or_missing_items_never_count(self):
-        # two cards on "plan:x" (one spelled with spaces) give 1 extra card; the two cards with no item and the blank one give nothing
-        self.oi["json"]["stdout"] = json.dumps([card_entry("r-1", "Same", "plan:x"), card_entry("r-2", "Same again", " plan:x "),
-                                                 card_entry("r-3", "No item", None), card_entry("r-4", "No item too", None),
-                                                 card_entry("r-5", "Blank", "   ")])
+    def test_two_open_cards_sharing_an_item_are_not_counted_as_duplicates(self):
+        # pure duplicate_counts: two cards sharing a board item count 0; an unfolded card colliding with an open gate key still counts 2
+        self.assertEqual(fleet_view.duplicate_counts([
+            {"kind": "card", "runId": "c1", "item": "plan:x", "section": "needs"},
+            {"kind": "card", "runId": "c2", "item": " plan:x ", "section": "needs"},
+        ]), (0, 0))
+        self.assertEqual(fleet_view.duplicate_counts([
+            {"kind": "gate", "runId": "r-g", "name": "ask", "item": "r-g:ask", "section": "needs", "folds": []},
+            {"kind": "card", "runId": "r-c", "item": "r-g:ask", "section": "needs"},
+        ]), (0, 2))
+        # two different open cards on the same board item are normal and never count as duplicates
+        self.oi["json"]["stdout"] = json.dumps([card_entry("r-1", "First question", "plan:x"), card_entry("r-2", "Second question", " plan:x "),
+                                                 card_entry("r-3", "No item", None), card_entry("r-4", "Blank", "   ")])
         done = self.run_view("--gate-measures")
-        self.assertIn("Open cards sharing an item (extra cards): 1", done.stdout, done.stderr)
-        self.assertEqual(self.rows()[0]["card_item_duplicates"], 1)
-        # the two cards on "plan:x" are two Needs-you lines that share an item: 2 lines; the no-item and blank cards share nothing
-        self.assertEqual(self.rows()[0]["needs_you_dupes"], 2)
+        self.assertNotIn("Open cards sharing an item", done.stdout, done.stderr)
+        self.assertNotIn("card_item_duplicates", self.rows()[0])
+        self.assertEqual(self.rows()[0]["needs_you_dupes"], 0)
         self.oi["json"] = {"exit": 1, "stdout": "", "stderr": "boom"}
         failed = self.run_view("--gate-measures")
-        self.assertIn("Open cards sharing an item (extra cards): unknown", failed.stdout)
-        self.assertIsNone(self.rows()[-1]["card_item_duplicates"])
+        self.assertNotIn("Open cards sharing an item", failed.stdout)
         self.assertIsNone(self.rows()[-1]["needs_you_dupes"])
 
     def test_gate_measures_counts_the_b2_and_b5_outcomes_of_the_last_24_hours_from_workflows_jsonl(self):
         rows = [{"utc": "2026-12-08T19:00:00.000000Z", "outcome": "dup-refused"},
-                {"utc": "2026-12-08T19:30:00Z", "outcome": "card-superseded"},
+                {"utc": "2026-12-08T19:30:00Z", "outcome": "card-closed"},
                 {"utc": "2026-12-08T19:31:00Z", "outcome": "gate-park-refused"},
                 {"utc": "bad", "outcome": "dup-refused"},
                 {"utc": "2026-12-06T19:00:00Z", "outcome": "dup-refused"},
@@ -959,9 +1073,11 @@ class GateMeasures(FleetCase):
         done = self.run_view("--gate-measures")
         self.assertEqual(done.returncode, 0, done.stderr)
         counts = self.rows()[0]["workflow_rows_24h"]
-        self.assertEqual((counts["dup-refused"], counts["card-superseded"], counts["gate-park-refused"], counts["card-closed"]), (1, 1, 1, 0))
+        self.assertEqual((counts["dup-refused"], counts["card-closed"], counts["gate-park-refused"]), (1, 1, 1))
+        self.assertNotIn("card-superseded", counts)
+        self.assertNotIn("supersede-error", counts)
         self.assertNotIn("watchdog-something-failed", counts)
-        self.assertIn("last 24 h: gate-park-refused 1, dup-refused 1, card-superseded 1", done.stdout)
+        self.assertIn("last 24 h: gate-park-refused 1, dup-refused 1, card-closed 1", done.stdout)
 
     def test_gate_measures_counts_gates_cleared_from_open_items_in_24_hours_with_the_median_age(self):
         rows = [{"utc": "2026-12-08T19:00:00Z", "outcome": "open-cleared", "kind": "gate", "ageMs": 3600000},
@@ -1003,6 +1119,121 @@ class GateMeasures(FleetCase):
                 self.assertEqual(self.rows()[-1]["outcome"], "partial")
                 self.assertIn("workflows.jsonl", self.rows()[-1]["errors"]["workflows"])
                 self.assertIn("last 24 h: unknown", bad.stdout)
+
+
+class MissingLineOnCards(unittest.TestCase):
+    def test_missing_line_renders_on_screen_one_screen_two_and_detail_without_breaking_plain_rec(self):
+        with_missing = {**card_entry("r-1", "k1: Approve the plan? Recommendation: Yes: keeps it small. Missing: Drops the off switch.",
+                                     recommendation="Yes: keeps it small."), "missing": "Drops the off switch."}
+        clean = card_entry("r-2", "k2: Merge the change? Recommendation: Yes: tests pass.", recommendation="Yes: tests pass.")
+        view = view_of(entries=[with_missing, clean])
+        lines, needs, _ = fleet_view.render(view, fleet_view.fit(view))
+        text = "\n".join(lines)
+        self.assertIn("1. Approve the plan?\n→ Yes: keeps it small.\nMissing: Drops the off switch.", text)
+        self.assertIn("2. Merge the change?\n→ Yes: tests pass.", text)
+        self.assertEqual(text.count("Missing:"), 1, "clean card renders nothing extra")
+        detail_missing = "\n".join(fleet_view.need_lines(needs[0], THEN))
+        self.assertIn("Missing: Drops the off switch.", detail_missing)
+        self.assertNotIn("Missing:", "\n".join(fleet_view.need_lines(needs[1], THEN)))
+        shot = {"needs": needs, "shown": 0, "groups": []}
+        s2 = "\n".join(fleet_view.screen_two(shot, THEN))
+        self.assertIn("Missing: Drops the off switch.", s2)
+        self.assertEqual(s2.count("Missing:"), 1)
+
+    def test_missing_line_flows_from_real_open_items_json_including_folded_card_on_gate(self):
+        open_items_script = REAL_OPEN_ITEMS
+        movers = ROOT / "dot_local/share/agent-harness/workflow_clients/gate-movers.json"
+        page = [{"label": "Plan", "url": "https://shartifacts.example.test/view/p-1"}]
+        questions = [
+            {
+                "runId": "run-miss", "name": "decision", "kind": "decision", "askedAt": "2026-12-09T18:00:00.000Z", "thread": None,
+                "request": {
+                    "title": "k1: Approve design? Recommendation: Yes: small. Missing: Drops the off switch.",
+                    "kind": "decision", "choices": ["yes", "no"], "choiceDetails": [{"value": "yes"}, {"value": "no"}],
+                    "data": {"key": "k1", "decision": "Approve design?", "recommendation": "Yes: small.", "missing": "Drops the off switch."},
+                },
+            },
+            {
+                "runId": "run-fold", "name": "decision", "kind": "decision", "askedAt": "2026-12-09T18:05:00.000Z", "thread": None,
+                "request": {
+                    "title": "k2: Approve plan? Recommendation: Yes: ready. Missing: Drops the cost log.",
+                    "kind": "decision", "choices": ["yes", "no"], "choiceDetails": [{"value": "yes"}, {"value": "no"}],
+                    "links": page,
+                    "data": {"key": "k2", "decision": "Approve plan?", "recommendation": "Yes: ready.", "missing": "Drops the cost log."},
+                },
+            },
+            {
+                "runId": "run-gate", "name": "approve-plan", "kind": "ask", "askedAt": "2026-12-09T18:00:00.000Z", "thread": None,
+                "request": {
+                    "title": "Approve plan?",
+                    "choices": ["approve", "revise"], "choiceDetails": [{"value": "approve"}, {"value": "revise"}],
+                    "links": page, "data": {"recommendation": "Yes: ready."},
+                },
+            },
+        ]
+        with tempfile.TemporaryDirectory(prefix="fv-oi-missing-") as tmp:
+            t3 = Path(tmp) / "t3"
+            t3.write_text(
+                "#!/usr/bin/env python3\nimport json, os, sys\n"
+                "if sys.argv[1:3] == ['workflow', 'questions']:\n"
+                "    print(os.environ['Q_JSON'])\n"
+                "elif sys.argv[1:3] == ['workflow', 'list']:\n"
+                "    print('[]')\n"
+                "else:\n    sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            t3.chmod(0o755)
+            env = {**os.environ, "DECISION_T3_BIN": str(t3), "Q_JSON": json.dumps(questions),
+                   "GATE_MOVERS_PATH": str(movers), "XDG_STATE_HOME": str(Path(tmp) / "state")}
+            r = subprocess.run([sys.executable, "-IB", str(open_items_script), "--json"], capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            entries = json.loads(r.stdout)
+        view = view_of(entries=entries)
+        lines, _, _ = fleet_view.render(view, fleet_view.fit(view))
+        text = "\n".join(lines)
+        self.assertIn("Approve design?\n→ Yes: small.\nMissing: Drops the off switch.", text)
+        self.assertIn("Approve plan?\n→ Yes: ready.\nMissing: Drops the cost log.", text)
+
+
+class Allowances(FleetCase):
+    """--allowances prints the latest hourly allowance reading and headroom from workflows.jsonl."""
+
+    def test_prints_latest_non_test_reading_with_lead_providers_first(self):
+        wf = self.state / "workflows.jsonl"
+        wf.write_text("\n".join(json.dumps(r) for r in [
+            {"utc": "2026-12-08T18:00:00Z", "action": "allowances", "outcome": "ok", "allowances": [{"name": "Claude weekly allowance", "state": "ok", "left": 50, "perHour": 1.0, "mayUsePerHour": 2.0, "headroomPerHour": 1.0, "resetsAt": "2026-12-10T02:00:00.000Z"}]},
+            {"utc": "2026-12-08T19:30:00Z", "action": "allowances", "outcome": "warned", "allowances": [
+                {"name": "Cursor monthly allowance", "state": "ok", "left": 85, "perHour": 0.2, "mayUsePerHour": 1.3, "headroomPerHour": 1.1, "resetsAt": "2026-12-27T22:17:00.000Z"},
+                {"name": "Codex weekly allowance", "state": "low", "left": 21, "perHour": 0.84, "mayUsePerHour": 0.50, "headroomPerHour": -0.34, "sessionLeft": 5, "sessionResetsAt": "2026-12-08T19:45:00.000Z", "resetsAt": "2026-12-10T22:21:00.000Z", "ageMinutes": 64},
+                {"name": "Antigravity weekly allowance", "state": "low", "left": 67, "perHour": 8.28, "mayUsePerHour": 1.59, "headroomPerHour": -6.69, "sessionLeft": 7, "sessionResetsAt": "2026-12-08T22:00:00.000Z", "resetsAt": "2026-12-10T22:04:00.000Z", "ageMinutes": 52},
+                {"name": "Claude weekly allowance", "state": "ok", "left": 45, "perHour": 1.10, "mayUsePerHour": 1.50, "headroomPerHour": 0.40, "sessionLeft": 82, "resetsAt": "2026-12-10T02:00:00.000Z", "ageMinutes": 0},
+                {"name": "Antigravity weekly Claude and GPT allowance", "state": "not known", "why": "the reading is 2.5 hours old"},
+            ]},
+            {"utc": "2026-12-08T19:45:00Z", "action": "allowances", "test": True, "outcome": "warned", "allowances": [{"name": "Claude weekly allowance", "state": "low", "left": 1}]},
+        ]) + "\n", encoding="utf-8")
+        done = self.run_view("--allowances")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertIn("2026-12-08 19:30Z, 30m ago", lines[0])
+        self.assertEqual([l.split(":")[0].strip() for l in lines[1:4]], [
+            "Claude weekly allowance", "Antigravity weekly allowance", "Codex weekly allowance",
+        ])
+        self.assertIn("headroom +0.40 pts/h (45% left, uses 1.10/h, may use 1.50/h, resets 2026-12-10 02:00Z)", lines[1])
+        self.assertIn("headroom -6.69 pts/h (67% left, uses 8.28/h, may use 1.59/h, 5h: 7% left, resets 2026-12-10 22:04Z, reading 82m old, low)", lines[2])
+        self.assertIn("headroom -0.34 pts/h (21% left, uses 0.84/h, may use 0.50/h, resets 2026-12-10 22:21Z, reading 94m old, low)", lines[3])
+        self.assertIn("not known (the reading is 2.5 hours old)", done.stdout)
+        (row,) = self.rows()
+        self.assertEqual((row["action"], row["outcome"], row["count"], row["reading_utc"]), ("allowances", "ok", 5, "2026-12-08T19:30:00Z"))
+
+    def test_missing_or_switched_off_allowances(self):
+        missing = self.run_view("--allowances")
+        self.assertEqual((missing.returncode, missing.stdout), (1, ""))
+        self.assertIn("no allowance reading", missing.stderr)
+        self.assertEqual(self.rows()[-1]["outcome"], "failed")
+        (self.state / "workflows.jsonl").write_text(json.dumps({"utc": "2026-12-08T19:50:00Z", "action": "allowances", "outcome": "off", "detail": "STEWARD_WATCHDOG_ALLOWANCES=0"}) + "\n", encoding="utf-8")
+        off = self.run_view("--allowances")
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertIn("switched off", off.stdout)
 
 
 if __name__ == "__main__":

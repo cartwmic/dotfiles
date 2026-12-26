@@ -40,15 +40,10 @@ import argparse
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -64,7 +59,11 @@ EXCERPT = 100
 TIMEOUT_SECONDS = 30
 AGENT_AUTHOR = "agent"  # a shartifacts comment the agent itself wrote
 CALL_TIMEOUT = 120  # seconds one fetch may take
-ACTION_ID = str(uuid.uuid4())  # on the log row of this run
+_rand = bytearray(os.urandom(16))
+_rand[6] = (_rand[6] & 0x0F) | 0x40
+_rand[8] = (_rand[8] & 0x3F) | 0x80
+_hex = _rand.hex()
+ACTION_ID = f"{_hex[:8]}-{_hex[8:12]}-{_hex[12:16]}-{_hex[16:20]}-{_hex[20:]}"  # on the log row of this run
 LOG_EXTRA = {}  # more fields of this run's log row: unread_ids and acked_ids, each (target key, token)
 API_PATH = re.compile(r"repos/[\w.%-]+/[\w.%-]+/(?:issues|pulls)/[0-9]+/comments|graphql review(?:s| threads)", re.ASCII)
 LOGIN = re.compile(r"[A-Za-z0-9_-]{1,39}(?:\[bot\])?")
@@ -295,7 +294,7 @@ def pr_comment(kind, c):
 
 def pr_comments(ref, login=None):
     owner, repo, number = PR_REF.fullmatch(ref).groups()
-    base = "repos/%s/%s" % (urllib.parse.quote(owner, safe=""), urllib.parse.quote(repo, safe=""))
+    base = "repos/%s/%s" % (owner, repo)
     found = []
     # Each endpoint has its own id numbering.
     for kind, comments in (("issue", gh_list("%s/issues/%s/comments" % (base, number))),
@@ -338,6 +337,10 @@ def is_from(comment, login):
 
 
 def shartifact_comments(page_id):
+    import socket
+    import urllib.error
+    import urllib.parse
+    import urllib.request
     base = os.environ.get("COMMENT_SYNC_SHARTIFACTS_URL") or DEFAULT_SHARTIFACTS
     url = Setting("%s/%s/comments" % (base.rstrip("/"), urllib.parse.quote(page_id, safe="")))
     try:

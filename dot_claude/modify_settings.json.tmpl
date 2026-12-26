@@ -50,12 +50,7 @@
 # cannot hit another agent's jobs (the script is dot_local/share/agent-harness/hooks/refuse_pattern_kill.py, agent-harness README,
 # "Pattern-kill guard"). The entry is found by that script's path in its command: each apply drops it and appends the current one.
 # A hook that cannot run (python3 missing) exits non-2, so it never blocks. Michael's own terminal is not an agent session.
-# Browse-only guard (both desktop profiles): a PreToolUse hook on Bash, Monitor, the file-editing tools, Read and every mcp__ tool that refuses
-# every route to a web page except Browse (the browse MCP server and extension, which drive the daily browser): launching a browser from a shell,
-# browser automation tools, a Chrome DevTools debugging port, reading or copying browser cookies and profiles, and browser-driving MCP tools
-# (the script is dot_local/share/agent-harness/hooks/browse_only_hook.py over the pure core browse_only.py, agent-harness README,
-# "Browse-only guard"). The entry is found by that script's path in its command: each apply drops it and appends the current one.
-# A hook that cannot run (python3 missing) exits non-2, so it never blocks; the hook itself fails open on an internal error.
+# Any retired browse-only hook entry (hooks/browse_only_hook.py) is stripped on apply.
 # Hub (personal profile on macOS and Linux, and only while hub.enabled in .chezmoidata.toml is true): points every Claude Code session at the
 # homelab CLIProxyAPI hub. hub.enabled is one switch for Claude, Codex and the T3 codex instance. Sets env.ANTHROPIC_BASE_URL (no /v1)
 # and apiKeyHelper (op_read_cached.sh printing the hub key). Neither ANTHROPIC_AUTH_TOKEN nor ANTHROPIC_API_KEY is set: either would
@@ -129,8 +124,12 @@ VOUCH_WANT=false
 {{- end }}
 # Lock 3 (personal profile only): hooks/shartifact_vouch_gate.py refuses an unvouched sign-off publish on shartifacts, a raw curl write to /api/artifacts, any Plane Pages write and the kill-switch write.
 # The MCP group refuses when the script is missing (the publish gate must not open); the Bash/Write/Edit group passes with a note on stderr (a blanket refusal would also refuse dotfiles-apply, the fix).
-SHARTIFACT_VOUCH_MCP_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; [ -r "$g" ] || { echo "shartifact-vouch gate: $g is missing, so this shartifacts or Plane page write is refused: apply the dotfiles" >&2; exit 2; }; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
-SHARTIFACT_VOUCH_BASH_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; if [ ! -r "$g" ]; then echo "shartifact-vouch gate: $g is missing, so raw shartifacts writes are not checked" >&2; exit 0; fi; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+{{- $py_fast := "/usr/bin/python3 -I -B" }}
+{{- if eq .chezmoi.os "darwin" }}
+{{-   $py_fast = "python3" }}
+{{- end }}
+SHARTIFACT_VOUCH_MCP_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; [ -r "$g" ] || { echo "shartifact-vouch gate: $g is missing, so this shartifacts or Plane page write is refused: apply the dotfiles" >&2; exit 2; }; {{ $py_fast }} "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+SHARTIFACT_VOUCH_BASH_COMMAND='g="$HOME/.local/share/agent-harness/hooks/shartifact_vouch_gate.py"; if [ ! -r "$g" ]; then echo "shartifact-vouch gate: $g is missing, so raw shartifacts writes are not checked" >&2; exit 0; fi; i=$(/bin/cat; printf x); i=${i%x}; case $i in *curl*|*disable-shartifact-vouch*|*\\u*) ;; *"\"tool_name\""*) exit 0;; esac; printf "%s" "$i" | {{ $py_fast }} "$g"; [ $? -eq 2 ] && exit 2; exit 0'
 SHARTIFACT_VOUCH_MARKER='hooks/shartifact_vouch_gate.py'
 {{- if eq .profile "personal" }}
 # Personal profile only: hooks/t3_text_gate.py checks the public text in T3's own pull request and issue tools (.chezmoitemplates/t3_text_tools) before a call is sent.
@@ -142,14 +141,26 @@ T3_TEXT_COMMAND={{ includeTemplate "shquote" (includeTemplate "t3_text_gate_comm
 CALLER_LIMITS={{ eq .profile "personal" }}
 CALLER_COMMAND={{ includeTemplate "shquote" (includeTemplate "caller_limits_command" "claude") }}
 CALLER_MARKER='hooks/caller_limits.py'
-REMIND_COMMAND='g="$HOME/.local/share/agent-harness/hooks/caller_limits.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I "$g" --remind; exit 0'
-# Personal only: tools no Claude session gets. To give one back, remove its line. Pages go on shartifacts, not Artifact; the other four were used once in three weeks.
+REMIND_COMMAND='g="$HOME/.local/share/agent-harness/hooks/caller_limits.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I -B "$g" --remind; exit 0'
+# Personal only: tools no Claude session gets. To give one back, remove its line. Pages go on shartifacts, not Artifact; the four orchestration tools were used once in three weeks; web pages go through Browse, not T3's preview_* tools.
 DENY_TOOLS='
 Artifact
 ListAgents
 ReportFindings
 ScheduleWakeup
 Workflow
+mcp__t3-code__preview_act
+mcp__t3-code__preview_dialog
+mcp__t3-code__preview_evaluate
+mcp__t3-code__preview_navigate
+mcp__t3-code__preview_open
+mcp__t3-code__preview_recording_start
+mcp__t3-code__preview_recording_stop
+mcp__t3-code__preview_resize
+mcp__t3-code__preview_set_appearance
+mcp__t3-code__preview_snapshot
+mcp__t3-code__preview_status
+mcp__t3-code__preview_wait_for
 '
 
 {{- $container := includeTemplate "container" . | fromJson }}
@@ -162,11 +173,8 @@ HUB_WANT=false
 # Only the script's own exit 2 blocks: a missing or unreadable script exits 0 here (python3 would exit 2 on a missing file and block every command).
 # The entries carry `timeout` and `onFailure: "block"`: without them Claude Code waits ten minutes for a check that hangs, then runs the call. Each timeout is
 # longer than the check's own limit (agent-harness README, "When a check runs out of time").
-GUARD_COMMAND='g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py"; [ -r "$g" ] || exit 0; python3 "$g"; [ $? -eq 2 ] && exit 2; exit 0'
+GUARD_COMMAND='g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py"; [ -r "$g" ] || exit 0; {{ $py_fast }} "$g"; [ $? -eq 2 ] && exit 2; exit 0'
 GUARD_MARKER='g="$HOME/.local/share/agent-harness/hooks/refuse_pattern_kill.py";'
-# Single quotes on purpose: $HOME expands when the hook runs, not here. -I isolates python from the caller's environment.
-BROWSE_COMMAND='g="$HOME/.local/share/agent-harness/hooks/browse_only_hook.py"; [ -r "$g" ] || exit 0; /usr/bin/python3 -I -X pycache_prefix=/var/empty "$g" --harness claude; [ $? -eq 2 ] && exit 2; exit 0'
-BROWSE_MARKER='g="$HOME/.local/share/agent-harness/hooks/browse_only_hook.py";'
 
 {{ if $container.enabled -}}
 HUB_URL={{ includeTemplate "shquote" $container.cliproxyUrl }}
@@ -197,7 +205,6 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
   --arg t3repo "$T3_REPO" --arg t3state "$T3_STATE" --arg t3node "$T3_NODE" --arg t3marker "$T3_MARKER" \
   --argjson hubwant "$HUB_WANT" --arg huburl "$HUB_URL" --arg hubhelper "$HUB_HELPER" \
   --arg guardcmd "$GUARD_COMMAND" --arg guardmarker "$GUARD_MARKER" \
-  --arg browsecmd "$BROWSE_COMMAND" --arg browsemarker "$BROWSE_MARKER" \
   --argjson leadwant "$LEAD_STOP_WANT" --arg leadcmd "$LEAD_STOP_COMMAND" --arg leadmarker "$LEAD_STOP_MARKER" \
   --argjson acwant "$AGENT_CHECK_STOP_WANT" --arg accmd "$AGENT_CHECK_STOP_COMMAND" --arg acmarker "$AGENT_CHECK_STOP_MARKER" \
   --argjson svwant "$VOUCH_WANT" --argjson personal {{ eq .profile "personal" }} --argjson limits "$CALLER_LIMITS" --arg denytools "$DENY_TOOLS" \
@@ -274,16 +281,13 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
   # Pattern-kill guard: Bash, Monitor, Glob and Grep.
   def ensure_guard:
     strip("PreToolUse"; (.command? // "") | startswith($guardmarker)) | check("Bash|Monitor|Glob|Grep"; $guardcmd; 30);
-  # Browse-only guard: Bash, Monitor, the file tools, Read and every mcp__ tool.
-  def ensure_browse:
-    strip("PreToolUse"; (.command? // "") | startswith($browsemarker)) | check("Bash|Monitor|Write|Edit|MultiEdit|NotebookEdit|Read|mcp__.*"; $browsecmd; 30);
   def ensure_lead_stop:
     strip("Stop"; holds($leadmarker) or holds($acmarker) or holds("hooks/stop_running_jobs.py"))  # the last one is retired
     | (if $leadwant then on_stop($leadcmd) else . end)
     | (if $acwant then on_stop($accmd) else . end);
   # First in the pipeline: an event that holds only ours must not keep its place while the hook entries below are re-added after it.
   def strip_first:
-    def ours: holds($svmarker) or holds($callermarker){{ if eq .profile "personal" }} or holds("hooks/t3_text_gate.py"){{ end }} or ((.command? // "") | test("hooks/comment_sync_(gate|inject)[.]py"));  # the last two are retired
+    def ours: holds($svmarker) or holds($callermarker){{ if eq .profile "personal" }} or holds("hooks/t3_text_gate.py"){{ end }} or holds("hooks/browse_only_hook.py") or ((.command? // "") | test("hooks/comment_sync_(gate|inject)[.]py"));  # the last two are retired
     strip("PreToolUse"; ours) | strip("UserPromptSubmit"; ours) | strip("SessionStart"; ours);
   def ensure_vouch:
     if $svwant then
@@ -294,11 +298,11 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
     check("^mcp__t3[-_]code__({{ includeTemplate "t3_text_tools" . }})$"; $t3textcmd; 60);
 {{- end }}
   def ensure_caller:
-    ["Artifact", "ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow"] as $tools
+    ($denytools | split("\n") | map(select(. != ""))) as $tools
     | if $limits then
       check("*"; $callercmd; 30)
       | add("SessionStart"; {matcher: "compact", hooks: [{type: "command", command: $remindcmd, timeout: 30}]})
-      | .permissions.deny = ((.permissions.deny // []) - $tools + ($denytools | split("\n") | map(select(. != ""))))
+      | .permissions.deny = ((.permissions.deny // []) - $tools + $tools)
     elif $personal and any(.permissions.deny[]?; IN($tools[])) then
       .permissions.deny -= $tools
       | if .permissions.deny == [] then del(.permissions.deny) else . end
@@ -339,7 +343,6 @@ exec jq -s --argjson session {{ includeTemplate "shquote" (dict "model" $session
   | ensure_hook
   | ensure_t3
   | ensure_guard
-  | ensure_browse
   | ensure_lead_stop
   | ensure_vouch
 {{- if eq .profile "personal" }}

@@ -4,10 +4,10 @@
 //
 // Payload: `key` (the same string as `--key`), `decision` (one sentence), `recommendation`, `choices` (strings or { value, description?, requireReason? }), `links`, `replyThreadId` (where the answer goes,
 // default the Coordinator thread), `urgent`, `mainThreadId` (default Main; gets the new-card message when the Coordinator cannot be told, or the question itself when the switch is off), `notifyThreadId` (the Coordinator thread, which gets the new-card message; when it is empty the thread is looked up), `timeout` (none by default).
-// The card title is `<key>: <decision> Recommendation: <recommendation>`; `request.data` carries key, decision, recommendation, replyThreadId, urgent and the choices, so Main can list the card from `t3 workflow questions --kind decision --json`.
+// The card title is `<decision> Recommendation: <recommendation>`; `request.data` carries key, decision, recommendation, replyThreadId, urgent, choices and optional intent, so Main can list the card from `t3 workflow questions --kind decision --json`.
 // Two doors answer one card: T3's Workflows page, and Main's chat turn (`t3 workflow signal --run <id> --wait decision --id <id> '{"choice":...,"reason":...}'`).
 //
-// The Coordinator hears about every new card: the `log-opened` step also posts one short message in its thread (`newCardText`). It brings the card to Main if the owner must decide, together with others where possible, so Main is not woken for each card.
+// The Coordinator hears about every new card: the `log-opened` step also posts one short message in its thread (`newCardText`). It pings Main right away only for urgent cards or material corrections to choices already shown in chat; other non-urgent cards wait in the inbox for catch-up.
 // When T3 does not confirm that message, or no Coordinator is known, the message goes to Main instead. The card stays the record, and the answer goes through it.
 // That post lives INSIDE `log-opened`, not in a step of its own, on purpose: T3 replays a waiting run on the current code, so a new step before the ask would run when an already waiting card is answered.
 // For the same reason the choice ids below must not change for a payload that is already on a card. Fix the input in decision-open instead.
@@ -208,24 +208,28 @@ function choicesLine(choices: DecisionChoice[]): string {
 }
 
 /** The message about a new card, for the Coordinator, or for Main (`inMain`) when the Coordinator could not be told. In Main the person reads it as it stands, so the decision comes first and the note for the agent comes last. */
-export function newCardText(p: { key: string; runId: string; decision: string; recommendation: string; links: Array<{ label: string; url: string }>; choices: DecisionChoice[] }, inMain = false): string {
+export function newCardText(p: { key: string; runId: string; decision: string; recommendation: string; missing?: string; links: Array<{ label: string; url: string }>; choices: DecisionChoice[] }, inMain = false): string {
   const card = `Card ${p.key}, runId ${p.runId}, name decision.`;
+  const missing = String(p.missing ?? "").replace(/\s+/g, " ").trim();
   return [
     `New decision: ${p.decision}`,
     `Recommendation: ${p.recommendation}`,
+    ...(missing !== "" ? [`Missing: ${missing}`] : []),
     `Choices: ${choicesLine(p.choices)}`,
     ...p.links.map((l) => `Link — ${l.label}: ${l.url}`),
     "",
     inMain
       ? `(For the agent in Main: the Coordinator could not be told about this card. Reply with this decision and its recommendation in one to three plain sentences, then ask which choice. This message is not an answer: never choose, and answer no card until Michael answers in this chat. Then answer the card with the main-inbox skill. If Michael only waves the card away, answer it "dismissed". ${card})`
-      : `(For the Coordinator: bring this card to Main if Michael must decide, together with others where possible. This message is not an answer: never choose for Michael. ${card})`,
+      : `(For the Coordinator: ping Main right away only if this card is urgent or materially corrects a choice or recommendation already shown in chat; leave other non-urgent cards in the inbox for catch-up. This message is not an answer: never choose for Michael. ${card})`,
   ].join("\n");
 }
 
 /** The question as one chat message for Main (the off switch), with the command that forwards Main's answer to the reply thread. */
-export function offNoticeText(p: { key: string; decision: string; recommendation: string; replyThreadId: string; links: Array<{ label: string; url: string }>; choices: DecisionChoice[] }): string {
+export function offNoticeText(p: { key: string; decision: string; recommendation: string; missing?: string; replyThreadId: string; links: Array<{ label: string; url: string }>; choices: DecisionChoice[] }): string {
+  const missing = String(p.missing ?? "").replace(/\s+/g, " ").trim();
   const lines = [
     `Decision needed [${p.key}] (reply thread: ${p.replyThreadId || "none"}): ${p.decision} Recommendation: ${p.recommendation}`,
+    ...(missing !== "" ? [`Missing: ${missing}`] : []),
     ...p.links.map((l) => `Link — ${l.label}: ${l.url}`),
     `Choices: ${choicesLine(p.choices)}`,
   ];
@@ -259,7 +263,8 @@ workflow(
       notifyThreadId: Schema.optionalKey(Schema.String),
       timeout: Schema.optionalKey(Schema.String),
       item: Schema.optionalKey(Schema.String),
-      planRecordHash: Schema.optionalKey(Schema.String),
+      missing: Schema.optionalKey(Schema.String),
+      intent: Schema.optionalKey(Schema.Unknown),
     }),
     returns: Schema.Struct({ outcome: Schema.String, key: Schema.String, choice: Schema.String }),
   },
@@ -276,7 +281,8 @@ workflow(
       notifyThreadId?: string;
       timeout?: string;
       item?: string;
-      planRecordHash?: string;
+      missing?: string;
+      intent?: unknown;
     },
     run?: { id: string },
   ) {
@@ -285,7 +291,7 @@ workflow(
     const urgent = payload.urgent === true;
     // The open item this card is about (S1, stalled-items.ts): the watchdog reads it back from `request.data.item` and then sends nothing more about that item while the card is open.
     const itemKey = String(payload.item ?? "").trim();
-    const planRecordHash = String(payload.planRecordHash ?? "").trim();
+    const missing = String(payload.missing ?? "").replace(/\s+/g, " ").trim();
     const noAnswerOutcome = payload.timeout ? "timeout" : "withdrawn";
     const { links, dropped: droppedLinks } = usableLinks(payload.links);
     const normChoices = normaliseChoices(payload.choices);
@@ -315,7 +321,7 @@ workflow(
         "off-notice",
         { returns: Schema.Struct({ delivered: Schema.Boolean, detail: Schema.String }) },
         Effect.gen(function* () {
-          const text = offNoticeText({ key, decision: payload.decision, recommendation: payload.recommendation, replyThreadId, links, choices: normChoices });
+          const text = offNoticeText({ key, decision: payload.decision, recommendation: payload.recommendation, ...(missing !== "" ? { missing } : {}), replyThreadId, links, choices: normChoices });
           const res = yield* Effect.promise(() => deliverToThread(runCommand, mainThreadId, text));
           const delivered = res.state === "delivered";
           row({ outcome: "off", delivered, detail: res.detail });
@@ -336,7 +342,7 @@ workflow(
       Effect.gen(function* () {
         // The message first, then the card: a failed post never stops the card.
         // A restart runs this step again, so each thread is searched for its own message before it is sent there. When the record cannot be read it is sent: a card shown twice is better than one not shown.
-        const about = { key, runId, decision: payload.decision, recommendation: payload.recommendation, links, choices: normChoices };
+        const about = { key, runId, decision: payload.decision, recommendation: payload.recommendation, ...(missing !== "" ? { missing } : {}), links, choices: normChoices };
         const toCoordinator = thread.threadId === "" ? { state: "absent", detail: "no Coordinator thread id" } : yield* Effect.promise(() => deliverToThread(runCommand, thread.threadId, newCardText(about)));
         let postedIn = "coordinator";
         if (toCoordinator.state !== "delivered") {
@@ -349,7 +355,7 @@ workflow(
     );
 
     const askOpts: { title: string; kind: string; data: unknown; links?: Array<{ label: string; url: string }>; choices: DecisionChoice[]; timeout?: string; notify: boolean } = {
-      title: `${key}: ${payload.decision} Recommendation: ${payload.recommendation}`,
+      title: `${payload.decision} Recommendation: ${payload.recommendation}${missing !== "" ? ` Missing: ${missing}` : ""}`,
       kind: "decision",
       data: {
         key,
@@ -359,7 +365,8 @@ workflow(
         urgent,
         choices: normChoices,
         ...(itemKey !== "" ? { item: itemKey } : {}),
-        ...(planRecordHash !== "" ? { planRecordHash } : {}),
+        ...(missing !== "" ? { missing } : {}),
+        ...(payload.intent !== undefined ? { intent: payload.intent } : {}),
       },
       choices: normChoices,
       notify: false,

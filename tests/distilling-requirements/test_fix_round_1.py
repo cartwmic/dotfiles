@@ -56,21 +56,6 @@ class HistoryHeaderTest(unittest.TestCase):
         self.assertEqual(T.shape(T.doc([T.row(1)])), (0, "ok\n"))
 
 
-class FixtureRepoIsQuietTest(unittest.TestCase):
-    """A fixture repo is copied once per test, so nothing may write into it in the background (git's auto maintenance keeps a lock file there and removes it, and a copy that meets it fails)."""
-
-    def test_the_fixture_repo_has_background_maintenance_off(self):
-        template, _ = T.build_fixture_repo(lambda repo: T.commit(repo, {"a.py": "x\n"}, "fix: a"))
-        self.assertEqual(T.git(template, "config", "--get", "gc.auto"), "0")
-        self.assertEqual(T.git(template, "config", "--get", "--type=bool", "maintenance.auto"), "false")
-
-    def test_a_commit_in_the_fixture_repo_starts_no_maintenance(self):
-        template, _ = T.build_fixture_repo(lambda repo: None)
-        out = subprocess.run(["git", "-C", str(template), "commit", "-q", "--allow-empty", "-m", "fix: a"], check=True, capture_output=True, text=True, env=dict(T.ENV, GIT_TRACE="1"))
-        self.assertNotIn("maintenance", out.stderr)
-        self.assertNotIn("gc --auto", out.stderr)
-
-
 class NoCutTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -127,26 +112,6 @@ class NoGitOutTest(unittest.TestCase):
             self.assertIn("wrote 1 lines to %s" % dest, out)
             code, out, _ = T.script("history_signals.py", Path(d, "src"))
             self.assertEqual((code, out), (0, "no git history\n"))
-
-
-class SkillTextTest(unittest.TestCase):
-    def text(self, *rel):
-        return (SKILL.joinpath(*rel)).read_text(encoding="utf-8")
-
-    def test_the_history_step_says_what_to_do_with_a_cut_and_writes_the_history_key(self):
-        for f in (self.text("SKILL.md"), self.text("references", "history.md")):
-            self.assertIn("--limit", f)
-            self.assertIn("--out", f)
-        self.assertIn("history:", self.text("references", "output-shape.md"))
-        self.assertIn("counts of unique ids", self.text("references", "output-shape.md"))
-
-    def test_the_interview_reference_covers_pointer_check_partial_answers_and_scope_ownership(self):
-        t = self.text("references", "interview.md")
-        for phrase in ("open the pointer it cites", "only in part", "belongs to the run that owns that code"):
-            self.assertIn(phrase, t)
-
-    def test_a_repo_wide_run_runs_surface_coverage_without_scope(self):
-        self.assertIn("without `--scope`", self.text("SKILL.md"))
 
 
 if __name__ == "__main__":

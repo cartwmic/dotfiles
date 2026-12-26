@@ -320,6 +320,14 @@ class RawCurl(Base):
         r = self.gate("Bash", {"command": ["not", "text"]})
         self.assertEqual(r.returncode, 0)
 
+    def test_relative_guard_log_filename_records_refusal(self):
+        env = self.env(AGENT_HARNESS_GUARD_LOG="guard.jsonl")
+        payload = json.dumps({"tool_name": "mcp__plane__page", "tool_input": {"action": "create"}, "cwd": str(self.dir)})
+        r = subprocess.run([sys.executable, "-I", "-B", str(GATE)], input=payload, capture_output=True, text=True,
+                           timeout=30, cwd=str(self.dir), env=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue((self.dir / "guard.jsonl").is_file())
+
 
 class Publisher(Base):
     def run_publish(self, *args, **env):

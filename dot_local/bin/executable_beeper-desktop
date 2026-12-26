@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+opt_dir="${BEEPER_OPT_DIR:-$HOME/.local/opt/beeper}"
+if [ -z "${BEEPER_MANAGED_BY_SYSTEMD:-}" ] && [ "$#" -eq 0 ] && command -v systemctl >/dev/null 2>&1 \
+  && systemctl --user is-enabled --quiet beeper.service 2>/dev/null \
+  && ! systemctl --user is-active --quiet beeper.service 2>/dev/null; then
+  exec systemctl --user start beeper.service
+fi
+export APPDIR="$opt_dir"
+exec "$opt_dir/AppRun" "$@"

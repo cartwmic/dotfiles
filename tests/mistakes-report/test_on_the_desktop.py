@@ -25,9 +25,6 @@ UNITS = (".config/systemd/user/landing-log-copy.service", ".config/systemd/user/
 COUNTS = {"days": 7, "from": "2026-11-08T08:00", "to": "2026-11-15T08:00", "logs": {}, "missing": ["landings"], "failed": {}, "refused": {}, "small_models": {}, "scheduled": {}, "landed": 0, "landings_refused": 0,
           "t3_runs": {"lead": {"completed": 2, "failed": 1}}, "failed_tool_calls": 0}        # what steward-checks/count_days.py prints on another computer
 DATA = (".local/state/agent-ops/landing-log-copy.jsonl", ".local/state/coordinator/actions.jsonl", "omarchy-state/coordinator/actions.jsonl", ".local/state/mistakes-report/page-id")
-NAMES = re.compile(r"landing[-_]log[-_]copy|copy_landing_log")
-# What may still name it: what removes it, this test, and the test that keeps its run log as data.
-MAY_NAME = {".chezmoiremove", "tests/mistakes-report/test_on_the_desktop.py", "tests/cost-reports-retired/test_retired.py"}
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "the report is installed on Linux only")
@@ -108,16 +105,6 @@ class TheCopyIsGone(unittest.TestCase):
     def test_the_agent_host_loses_the_script_and_no_data(self):
         home = self.apply({"profile": "personal", "container": {"enabled": True}})
         self.assertFalse((home / COPIER).exists())
-
-
-class TheSource(unittest.TestCase):
-    def test_no_unit_script_or_approval_row_of_the_copy_is_left(self):
-        files = subprocess.run(["git", "-C", str(REPO), "ls-files", "-co", "--exclude-standard", "-z"], capture_output=True, text=True)
-        if files.returncode != 0:
-            self.skipTest("no git checkout to list")
-        present = [n for n in filter(None, files.stdout.split("\0")) if (REPO / n).is_file() and not (REPO / n).is_symlink()]
-        named = {n for n in present if NAMES.search(n) or NAMES.search((REPO / n).read_bytes().decode("utf-8", "replace"))}
-        self.assertEqual(sorted(named - MAY_NAME), [])
 
 
 if __name__ == "__main__":

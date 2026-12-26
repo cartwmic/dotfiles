@@ -90,14 +90,27 @@ class InprocTest(unittest.TestCase):
         sub.mkdir()
         self.assertEqual(inproc.run_script(self.dir / "where.py", cwd=sub).stdout.strip(), str(sub.resolve()))
         self.assertEqual(os.getcwd(), here)
+        (self.dir / "move.py").write_text("import os; os.chdir(%r); print(os.getcwd())\n" % str(sub))
+        self.assertEqual(inproc.run_script(self.dir / "move.py").stdout.strip(), str(sub.resolve()))
+        self.assertEqual(os.getcwd(), here)
 
     def test_a_timeout_ends_a_call_that_never_ends_in_either_form_and_the_script_cannot_catch_it(self):
-        (self.dir / "forever.py").write_text("while True:\n    try:\n        sum(range(1000))\n    except Exception:\n        pass\n")
+        marker = self.dir / "timeout-atexit.log"
+        (self.dir / "forever.py").write_text(
+            "import atexit, os\n"
+            "atexit.register(lambda: open(os.environ['MARKER'], 'w').write('ran'))\n"
+            "while True:\n"
+            "    try:\n"
+            "        sum(range(1000))\n"
+            "    except Exception:\n"
+            "        pass\n"
+        )
         command = "forever-" + self.id()
         path, cwd, env = list(sys.path), os.getcwd(), dict(os.environ)
         for form in ("real start", "in process"):
             with self.assertRaises(subprocess.TimeoutExpired, msg=form):
-                inproc.run(self.dir / "forever.py", command=command, timeout=0.5)
+                inproc.run(self.dir / "forever.py", command=command, env={**os.environ, "MARKER": str(marker)}, timeout=0.5)
+            self.assertFalse(marker.exists(), form)
         self.assertEqual((sys.path, os.getcwd(), dict(os.environ)), (path, cwd, env))
         for form in ("real start", "in process"):
             self.assertEqual(inproc.run(self.script, "seven", env=self.env, timeout=5).returncode, 7, "a call that ends in time is untouched: " + form)
@@ -134,6 +147,37 @@ class InprocTest(unittest.TestCase):
         before = signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL)
         self.assertEqual(inproc.run_script(self.dir / "alarm.py").stdout, "set\n")
         self.assertEqual((signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL)), before)
+
+    def test_atexit_handlers_run_inside_the_call_environment_and_never_leak_to_this_process(self):
+        """A hook that registers atexit (such as guard_deadline.note_if_slow) runs at the end of its own simulated call with its own
+        scratch environment, honors atexit.unregister, and never fires again when the parent test process exits with the real HOME."""
+        log = self.dir / "atexit.log"
+        script = self.dir / "hooks_exit.py"
+        script.write_text(
+            "import atexit, os\n"
+            "def dropped():\n"
+            "    open(os.environ['LOG'], 'a').write('dropped\\n')\n"
+            "def first():\n"
+            "    open(os.environ['LOG'], 'a').write('first:' + os.environ.get('WHO', '') + '\\n')\n"
+            "    print('atexit-first')\n"
+            "def second():\n"
+            "    open(os.environ['LOG'], 'a').write('second:' + os.environ.get('WHO', '') + '\\n')\n"
+            "atexit.register(first)\n"
+            "atexit.register(dropped)\n"
+            "atexit.register(second)\n"
+            "atexit.unregister(dropped)\n"
+            "print('body')\n"
+        )
+        parent = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, %r); import inproc; "
+             "r = inproc.run_script(%r, env={'LOG': %r, 'WHO': 'scratch'}); "
+             "print(repr(r.stdout))" % (str(Path(__file__).resolve().parent), str(script), str(log))],
+            capture_output=True, text=True, env={**os.environ, "LOG": str(log), "WHO": "real-parent"}, timeout=30,
+        )
+        self.assertEqual(parent.returncode, 0, parent.stderr)
+        self.assertEqual(parent.stdout.strip(), repr("body\natexit-first\n"))
+        self.assertEqual(log.read_text().splitlines(), ["second:scratch", "first:scratch"])
 
     def test_no_bytecode_is_python_dash_b_in_both_forms_and_the_flag_is_put_back(self):
         """`bytecode=False` is `python -B`: a module the script imports leaves no .pyc in either form, and this process's own flag is as it was."""

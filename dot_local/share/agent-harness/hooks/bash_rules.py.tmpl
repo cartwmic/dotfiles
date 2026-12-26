@@ -79,12 +79,13 @@
               over a test folder, whatever program starts it (`python3 tools/x.py --jobs 6 tests/t3-hub`; not `rg`, `grep`, `fd`, `find` or `git`, whose `-j` only reads files): the pod is shared
               by every agent and the coordinator, so these run on the cluster (playbook 83fbe006); the refusal names `run-and-wake -- kgate -- <cmd>`.
               Not refused: anything after `kgate` (it runs on the cluster), `scripts/kgate-journeys.sh`, typecheck, lint (also scripts named `typecheck:test`, `lint:test`),
+              a single plain `--help` or `--version` query (no pipe, redirect, wrapper or variable) on `ci-par.py`, `unittest`, `pytest` or `vitest`,
               other runners (playwright; `make test` without `-j N`), `node script.ts`, git, and one test while editing: `python3 -m unittest pkg.module.Class.test_name` (a dotted name that ends in a
               test method of a class, as many as you like), `pytest path::test_x`, `pytest -k expr`, and one test file run directly (`python3 tests/x/test_y.py`).
               The spelling in the refusal and the guard log is fixed (`python3 -m unittest discover`, `pytest`, `ci-linux.sh`), never the directory, pattern or path typed.
               The pod is known by the `container` file beside this script (chezmoi renders it from container mode, true only there) or
               AGENT_HARNESS_CONTAINER=true. Outside the pod, on a personal Linux machine (the host's platform), the same commands are refused unless they run under
-              `kgate -- ...` (including under `run-and-wake`, even if wrapped in `heavy-gate`); the refusal shows the command rewritten as `run-and-wake -- kgate -- <cmd>`.
+              `kgate -- ...` (including under `run-and-wake`, even if wrapped in `heavy-gate`); the refusal gives the fixed cluster command `kgate test <path or suite>` (or `run-and-wake -- kgate -- <cmd>`).
               On macOS and on the work profile the rule does nothing.
   docker      (personal, Linux only)  `docker run`, `docker build`, `docker compose up` and their spellings (`docker container run`,
               `docker image build`, `docker buildx build`, `docker builder build`, `docker-compose up`, global options before the
@@ -163,13 +164,31 @@ Context; the file reads and the git call are the Context's `read_file` and `orig
 """
 import os
 import re
-import shlex
-import subprocess
 import sys
+import types
 from collections import namedtuple
 
 from refuse_pattern_kill import ASSIGN, HOME_SEARCH, LAND_REVIEW_LOOKUP_S, SHELLS, SKIP, WRAPPERS, Scan, _base, _command_words, home_search_refused, shell_script, unwrap
-import gh_surface as gs
+
+gs = None
+
+
+def _load_gh_surface():
+    """Load gh_surface.py beside this file on first gh command."""
+    global gs
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gh_surface.py")
+    if gs is not None and getattr(gs, "__file__", None) == path:
+        return gs
+    if not os.path.isfile(path):
+        raise ModuleNotFoundError("No module named 'gh_surface'", name="gh_surface")
+    with open(path, "rb") as handle:
+        source = handle.read()
+    module = types.ModuleType("gh_surface")
+    module.__file__ = path
+    sys.modules["gh_surface"] = module
+    exec(compile(source, path, "exec"), module.__dict__)
+    gs = module
+    return gs
 
 HOMELAB = "kubernetes-admin@kubernetes"
 MERGE_PR = "~/git/coordinator/scripts/merge-pr.sh"
@@ -200,7 +219,9 @@ PR_CHECK = "pr-body-check PR "           # prefix of the gated entry for a real 
 BODY_FILE = "pr-body-check --body-file "  # prefix of the gated entry that names a file the body check already read
 BODY_TITLE = "pr-body-check --title "  # prefix of the gated entry that names a title a body check already read
 BODY_PAIR = "pr-body-check --body-file+title "  # prefix of the gated entry for one check that read both a file and a title: BODY_PAIR + F + "\0" + T
+{{- if ne .profile "personal" }}
 PUBLIC_FILE = "public-text-check --file comment="  # prefix of the gated entry for a comment file that public-text-check already read: PUBLIC_FILE + F + "\0" + the lower-case repo it was given
+{{- end }}
 CHECK_COUNTS = "A check counts only when the command it guards runs on the check's success: join it with `&&` and nothing else (not after `!`, not before or after `||`, not with `;`, a pipe or `&`, not inside brackets). "
 {{- if ne .profile "personal" }}
 MERGE_BARE_PINS = "pin bumps use loop_engine_bump.py; "
@@ -314,7 +335,7 @@ HEAVY = (
 
 HEAVY_UNGATED = (
     "`%s` is refused in agent sessions on this machine: heavy jobs (tests, journeys, stress runs) run on the cluster via kgate, not locally or through heavy-gate. "
-    "Run it as `%s`. " + ONE_TEST
+    "Run it on the cluster: `kgate test <path or suite>`, from the repository root (or `run-and-wake -- kgate -- <cmd>`). " + ONE_TEST
 )
 
 
@@ -346,6 +367,7 @@ def origin_of(directory):
     try:
         if not directory or not os.path.isdir(directory):
             return None
+        import subprocess
         run = subprocess.run(["git", "-C", directory, "remote", "get-url", "origin"], capture_output=True, text=True,
                              timeout=2, stdin=subprocess.DEVNULL)
         return run.stdout.strip() if run.returncode == 0 else None
@@ -760,6 +782,7 @@ class Walk:
         if not earlier:
             return found
         name, args = _base(earlier[0]), earlier[1:]
+{{- if ne .profile "personal" }}
         if name == "public-text-check":
             read = normalise([("public-text-check", "")], args)
             if not read.unknown and not read.has("visibility"):  # --visibility reads no text, so it checks nothing
@@ -767,6 +790,7 @@ class Walk:
                     surface, _, path = spec.partition("=")
                     if surface == "comment" and path:
                         found.add(PUBLIC_FILE + path + "\0" + (read.value("repo") or "").lower())
+{{- end }}
         if name == "ci-main-status" and _is_merge_gate(args):
             found.add(CI_GATE)
             gate_pr = normalise([("ci-main-status", "")], args).value("pr")
@@ -839,6 +863,7 @@ class Walk:
         where = None if _sets_cwd(argv) else cwd
         for k, word in enumerate(argv[1:], 1):
             if not texts_only and not word.startswith("-") and _base(word) in HOME_SEARCHERS:
+                import shlex
                 self._sub(" ".join(shlex.quote(w) for w in argv[k:]), where, depth)
                 break
         for word in (raw or argv)[1:]:  # a quoted command line that opens like a redirect (`'2>/dev/null rg foo'`) was taken out of argv as one, so the words as written are read too
@@ -925,7 +950,9 @@ FLAG_ROWS = {
     ("pr", "comment"): "attach=,b:body=,F:body-file=,create-if-none,delete-last,edit-last,e:editor,w:web,yes,h:help,R:repo=",
     ("pr", "review"): "a:approve,b:body=,F:body-file=,c:comment,r:request-changes,h:help,R:repo=",
     ("issue", "comment"): "attach=,b:body=,F:body-file=,create-if-none,delete-last,edit-last,e:editor,w:web,yes,h:help,R:repo=",
+{{- if ne .profile "personal" }}
     ("public-text-check", ""): "repo=,title=,file=,commits=,git-dir=,pr=,caller=,visibility,help",  # a python script: long flags only
+{{- end }}
     ("pr", "merge"): "admin,A:author-email=,auto,b:body=,F:body-file=,d:delete-branch,disable-auto,match-head-commit=,m:merge,r:rebase,s:squash,t:subject=,h:help,R:repo=",
     ("api", ""): "allow-escape-sequences,cache=,F:field=,H:header=,hostname=,i:include,input=,q:jq=,X:method=,paginate,p:preview=,f:raw-field=,silent,slurp,t:template=,verbose,h:help",
     ("pr-body-check", ""): "body-file=,claims-out=,commits-file=,diff-file=,files-file=,head=,pr=,repo=,base=,skip-intent-review,title=,owner-approved=",  # a node script: long flags only (node parseArgs)
@@ -982,6 +1009,7 @@ FLAG_ROWS = {
     ("unittest", ""): "v:verbose,q:quiet,f:failfast,c:catch,b:buffer,k:=,durations=,locals,color",  # `python -m unittest`: every option it has; the rest are test names or `discover`
     ("pytest", ""): "k:=,m:=,p:=,c:=,o:=,W:=,n:=,r:=,deselect=,ignore=,ignore-glob=,maxfail=,rootdir=,confcutdir=,tb=,basetemp=,junitxml=,import-mode=,capture=,durations=",
     ("test-changed", ""): "list,slow,plain,commands,h:help",  # scripts/test-changed in this repo; --plain and --commands only print (see _suite_driver)
+    ("help-version", ""): "help,version",  # plain single-argument --help / --version queries on test tools (see _plain_help_or_version)
     ("jobs", ""): "j:jobs=",  # any command's parallelism flag, read to catch `--jobs 6` over a test folder
     ("sh", ""): "c:=,o:=,O:=",  # sh, bash, zsh: the options before the script that take a value
     ("find", ""): "H:,L:,P:,x:,s:,E:,X:,D:=,O:=",  # find and bfs: the options that may come before the roots (the rest are expression primaries)
@@ -1340,7 +1368,7 @@ def _gh_surface(cmd):
     gh = gh_command(cmd.words[1:])
     if gh is not None:
         gh.operands = _redirects(gh.operands)[0]  # the walker leaves `2>/dev/null` and `> out.json` among the words; they are not endpoints or numbers
-    return gh, gs.surface(gh)
+    return gh, _load_gh_surface().surface(gh)
 
 
 def _refused(found):
@@ -1495,6 +1523,7 @@ def pr_body_rule(walk, ctx):
         if BODY_FILE + body_file not in cmd.gated:
             problems.append(PR_BODY % (verb, PR_OPEN[verb], verb))
         elif title is not None and BODY_PAIR + body_file + "\0" + title not in cmd.gated:
+            import shlex
             problems.append(PR_TITLE % (verb, shlex.quote(title), verb, PR_OPEN[verb]))
             title_unchecked = True
         problems = [p for p in problems if p]
@@ -1560,42 +1589,30 @@ def status_write_rule(walk, ctx):
 
 def _title_refusal(verb, title, message=None):
     """The refusal for a title the body check was not given, with the reason the guard log counts it by (principle 14)."""
-    refusal = Matched(message or PR_TITLE % (verb, shlex.quote(title), verb, PR_OPEN[verb]), "gh pr %s --title" % verb)
+    if message is None:
+        import shlex
+        message = PR_TITLE % (verb, shlex.quote(title), verb, PR_OPEN[verb])
+    refusal = Matched(message, "gh pr %s --title" % verb)
     refusal.log = {"reason": "title not given to the check"}
     return refusal
 
 
+{{ if ne .profile "personal" -}}
 PUBLIC_COMMENT = (
     "`gh %s %s` with text posts it publicly where the repository is public or its visibility cannot be read, and nothing has checked this text for private details (home paths, host and user names, ids, "
     "the owner's name). Write it to a file made by mktemp, check the file, and post from it: `public-text-check --repo %s --file comment=F && gh %s %s ... --body-file F`. "
     + CHECK_COUNTS +
     "The check names the class and the line of each hit and never prints the text; a false hit passes with PUBLIC_TEXT_SKIP=\"reason\" in front of it, and each use is logged and counted.")
 VISIBILITY_LOOKUP_S = 10  # shorter than DEADLINE_S of refuse_pattern_kill.py, so a slow lookup gets this rule's own answer
-COMMENT_VERBS = (("pr", "comment"), ("issue", "comment"), ("pr", "review"))
-{{- if eq .profile "personal" }}
-# --- agent-header: personal only (begin) ---
-# On personal the gh wrapper refuses an agent's comment without the agent-written header (docs/gh-wrapper.md), so the way out named here is one the wrapper lets through.
-PR_COMMENT = (
-    "`gh pr comment` with text posts it publicly, and nothing has checked it for private details. Write it to a file made by mktemp and post it with "
-    "`pr-thread-reply --repo %s --pr N --body-file F`: it runs `public-text-check --repo %s` on the text, adds the agent-written header and posts it. "
-    "The check never prints the text; a false hit passes with PUBLIC_TEXT_SKIP=\"reason\" in front of the command, and each use is logged and counted.")
-AGENT_HEADER = (
-    " F has to start with the agent-written header, or the gh wrapper refuses it: the line `> [!NOTE]`, the line `> \U0001f916 Agent-assisted reply for @LOGIN` "
-    "(`gh api user --jq .login` prints LOGIN), then a blank line.")
-
-
-def _comment_refusal(gh, repo):
-    if (gh.group, gh.verb) == ("pr", "comment") and not gh.argv.has("edit-last"):  # pr-thread-reply posts new text only
-        return PR_COMMENT % (repo, repo)
-    return PUBLIC_COMMENT % (gh.group, gh.verb, repo, gh.group, gh.verb) + AGENT_HEADER
-# --- agent-header: personal only (end) ---
 {{- end }}
+COMMENT_VERBS = (("pr", "comment"), ("issue", "comment"), ("pr", "review"))
 
 
 def _repo_of(url):
     """OWNER/REPO from a git remote URL (https or scp form), else None."""
     found = re.search(r"[:/]([^/:\s]+)/([^/\s]+?)(?:\.git)?/?$", url or "")
     return "%s/%s" % found.groups() if found else None
+{{- if ne .profile "personal" }}
 
 
 def _visibility(ctx, repo):
@@ -1603,6 +1620,7 @@ def _visibility(ctx, repo):
     if ctx.visibility is not None:
         return ctx.visibility(repo)
     try:
+        import subprocess
         run = subprocess.run(["public-text-check", "--repo", repo, "--visibility"], capture_output=True, text=True, timeout=VISIBILITY_LOOKUP_S, stdin=subprocess.DEVNULL)
         return run.stdout.strip() if run.returncode == 0 and run.stdout.strip() in ("private", "public") else "unknown"
     except Exception:
@@ -1630,17 +1648,17 @@ def public_comment_rule(walk, ctx):
             continue
         if body_file not in (None, "-") and inline is None and PUBLIC_FILE + body_file + "\0" + (repo or "").lower() in cmd.gated:
             continue
-{{ if eq .profile "personal" }}        message = Matched(_comment_refusal(gh, repo or "OWNER/REPO"), "gh " + command)
-{{ else }}        message = Matched(PUBLIC_COMMENT % (gh.group, gh.verb, repo or "OWNER/REPO", gh.group, gh.verb), "gh " + command)
-{{ end }}        message.log = {"reason": "the comment check is written before the comment but the comment does not run on its success" if body_file is not None and (PUBLIC_FILE + body_file + "\0" + (repo or "").lower()) in cmd.seen else "the comment check is missing, or is not in its real form", "command": "gh " + command}
+        message = Matched(PUBLIC_COMMENT % (gh.group, gh.verb, repo or "OWNER/REPO", gh.group, gh.verb), "gh " + command)
+        message.log = {"reason": "the comment check is written before the comment but the comment does not run on its success" if body_file is not None and (PUBLIC_FILE + body_file + "\0" + (repo or "").lower()) in cmd.seen else "the comment check is missing, or is not in its real form", "command": "gh " + command}
         return message
     return None
+{{- end }}
 
 
 # --- shartifacts-link: the internal shartifacts host in pull request or issue text (work profile only) ---
 SHARTIFACTS_HOST = re.compile(r"(?<![\w-])shartifacts\.internal\.cartwmic\.com", re.I)
 SHARTIFACTS_API_ENDPOINT = re.compile(
-    r"(?:https://[^/]+/(?:api/v3/)?|/)?repos/[^/]+/[^/]+/(?P<kind>pulls|issues)(?:/\d+)?(?:/(?P<sub>comments(?:/\d+(?:/replies)?)?|reviews(?:/\d+(?:/events)?)?))?/?")
+    r"(?:https://[^/]+/(?:api/v3/)?|/)?(?:repos/[^/]+/[^/]+|repositories/\d+)/(?P<kind>pulls|issues)(?:/\d+)?(?:/(?P<sub>comments(?:/\d+(?:/replies)?)?|reviews(?:/\d+(?:/events)?)?))?/?")
 SHARTIFACTS_TEXT_VERBS = {("pr", "create"), ("pr", "edit"), ("pr", "comment"), ("pr", "review"),
                           ("issue", "create"), ("issue", "edit"), ("issue", "comment")}
 SHARTIFACTS_LINK = (
@@ -1673,7 +1691,7 @@ def _shartifacts_covered(cmd):
             return None
         if gh.group == "api":
             endpoint = gh.operands[0] if gh.operands else None
-            found = SHARTIFACTS_API_ENDPOINT.fullmatch(endpoint) if endpoint else None
+            found = SHARTIFACTS_API_ENDPOINT.fullmatch(endpoint.split("?", 1)[0]) if endpoint else None
             if not found or not _shartifacts_api_write(gh):
                 return None
             return "gh api", gh, found.group("sub") is not None
@@ -1733,8 +1751,10 @@ def shartifacts_link_rule(walk, ctx):
                 if SHARTIFACTS_HOST.search(text):
                     return _shartifacts_refusal(SHARTIFACTS_LINK, name, "the internal shartifacts host in pull request or issue text")
                 continue
+{{- if ne .profile "personal" }}
             if any(entry.startswith(PUBLIC_FILE + path + "\0") for entry in cmd.gated):
                 continue  # public-text-check read this file earlier in the same and-list
+{{- end }}
             if comment:
                 return _shartifacts_refusal(SHARTIFACTS_LINK_UNREADABLE % (SHARTIFACTS_MISSING % path), name, "the text to post cannot be read")
             continue  # a file that does not exist yet on a create or edit (the body rule's mktemp form): the limits say the hook cannot read it
@@ -1890,6 +1910,45 @@ def _heavy_spelling(words):
     return None
 
 
+def _only_help_or_version(args, allowed):
+    """True when `args` is exactly one bare `--help` or `--version` flag (no `=value`, no other flags or arguments)."""
+    if len(args) != 1:
+        return False
+    read = normalise([("help-version", "")], args)
+    return len(read.flags) == 1 and not read.positional and not read.unknown and read.flags[0][0] in allowed and read.flags[0][1] is None
+
+
+def _plain_help_or_version(walk, cmd):
+    """True when the whole command line is one plain command (no pipe, redirect, wrapper, assignment, heredoc or variable) whose only argument is `--help` or `--version`."""
+    if len(walk.scans) != 1 or len(walk.cmds) != 1 or "$" in walk.text or "`" in walk.text:
+        return False
+    scan = walk.scans[0]
+    if len(scan.commands) != 1 or scan.nested or scan.documents or scan.bodies:
+        return False
+    if scan.joins[0].strip() or getattr(scan, "tail", "").strip():
+        return False
+    if cmd.assigns or cmd.under or len(cmd.argv) != len(cmd.words) or cmd.words != scan.commands[0]:
+        return False
+    words = cmd.argv
+    name = _base(words[0])
+    if name in ("ci-par.py", "ci-par"):
+        return _only_help_or_version(words[1:], ("help",))
+    if name in ("pytest", "py.test", "vitest"):
+        return _only_help_or_version(words[1:], ("help", "version"))
+    if name.startswith("python"):
+        if len(words) == 3 and _base(words[1]) in ("ci-par.py", "ci-par"):
+            return _only_help_or_version(words[2:], ("help",))
+        run = _python_command(words)
+        if run and run[0] == "module" and len(words) == 3 + len(run[2]):
+            if run[1] == "unittest":
+                if _only_help_or_version(run[2], ("help",)):
+                    return True
+                return len(run[2]) == 2 and run[2][0] == "discover" and _only_help_or_version(run[2][1:], ("help",))
+            if run[1] == "pytest":
+                return _only_help_or_version(run[2], ("help", "version"))
+    return False
+
+
 class Matched(str):
     """A refusal message that also carries the command name the rule matched (`npx vitest`), for the guard log."""
     def __new__(cls, message, matched):
@@ -1903,6 +1962,8 @@ def heavy_rule(walk, ctx):
     if not in_pod and (ctx.profile != "personal" or not (ctx.platform or sys.platform).startswith("linux")):
         return None
     for cmd in walk.cmds:
+        if _plain_help_or_version(walk, cmd):
+            continue
         spelling = _heavy_spelling(cmd.words)
         if not spelling and not in_pod and "heavy-gate" in cmd.under:
             spelling = "heavy-gate"
@@ -1910,8 +1971,7 @@ def heavy_rule(walk, ctx):
             continue
         if in_pod:
             return Matched(HEAVY % spelling, spelling)
-        gated = " ".join(["run-and-wake -- kgate --"] + list(cmd.assigns) + [shlex.quote(word) for word in cmd.words])
-        return Matched(HEAVY_UNGATED % (spelling, gated), spelling)
+        return Matched(HEAVY_UNGATED % spelling, spelling)
     return None
 
 
@@ -2605,7 +2665,7 @@ def apply_rule(walk, ctx):
     return None
 
 
-RULES = (heredoc_rule, kube_rule, rollout_rule, raw_merge_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, public_comment_rule, docker_rule, heavy_rule, stash_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule{{ if ne .profile "personal" }}, door_rule{{ end }})
+RULES = (heredoc_rule, kube_rule, rollout_rule, raw_merge_rule, merge_rule, pr_body_rule, issue_body_rule, status_write_rule, {{ if ne .profile "personal" }}public_comment_rule, {{ end }}docker_rule, heavy_rule, stash_rule, live_git_rule, shartifacts_link_rule, credential_rule, home_search_rule, {{ if ne .profile "personal" }}bash_engine_rule, {{ else }}shartifact_switch_rule, {{ end }}apply_rule{{ if ne .profile "personal" }}, door_rule{{ end }})
 
 
 def refusal(text, ctx):

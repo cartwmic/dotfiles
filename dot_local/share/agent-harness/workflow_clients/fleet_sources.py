@@ -32,6 +32,8 @@ ROUTINE_OUTCOMES = frozenset({
     "ask-notified", "ask-answered", "ask-timeout", "open-carded", "warned",
     # Over, delivered or saved.
     "cleared", "open-cleared", "sent", "delivered", "run-end-notified", "relay-confirmed", "thread-saved",
+    # Which model a run took and what it cost: for whoever looks it up.
+    "model-chosen", "run-cost",
     # The watchdog wrote these until 24 December 2026, one for nearly every message. They stay here until those rows are older than a check-in looks back.
     "confirmed", "superseded", "judged", "left", "skipped",
     # A lookup failed and the step went on without it: the gate is still tracked.
@@ -557,7 +559,8 @@ def read_threads_db(db_path, now, cutoff=None, *, coordinator_id=None, steward_i
 
 
 CATCH_UP = re.compile(r"\bcatch\s+me\s+up\b", re.I)
-SAME_MOMENT = timedelta(minutes=15)  # what the owner writes this soon after "catch me up" adds to it: it is no sign that they read what came before
+SAME_MOMENT = timedelta(minutes=15)
+CATCH_UP_STRETCH = timedelta(hours=6)
 QUOTE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s]*?[?&]text=([^&)\s]*)[^)\s]*\)")
 
 
@@ -570,17 +573,49 @@ def owner_message_prefix():
     return "message:mcp:client%%3A%s:" % sign_in if sign_in else None
 
 
-def read_talk(db_path, thread_id, now, *, connect=connect_ro):
-    """What was said in a chat since the owner's last message before the one that asks to be caught up.
+def _is_owner(message_id, role, payload, prefix):
+    return role == "user" and (payload.get("createdBy") == "user" or bool(prefix and message_id.startswith(prefix)))
 
-    {since: the time of that message, None when there was none, said: [{at, owner, text}], oldest first}. `said` starts with that message and
+
+def _message_text(payload):
+    return QUOTE.sub(lambda m: "“%s”" % unquote_plus(m.group(1)), str(payload.get("text") or "")).strip()
+
+
+def _is_catch_up(payload):
+    return bool(CATCH_UP.search(QUOTE.sub("", str(payload.get("text") or ""))))
+
+
+def _previous_catch_up(con, thread_id, before_at, prefix):
+    for message_id, created_at, raw in con.execute(
+        """
+        SELECT message_id, created_at, payload_json
+        FROM orchestration_v2_projection_messages
+        WHERE thread_id = ? AND role = 'user' AND lower(payload_json) LIKE '%catch%me%up%'
+        ORDER BY created_at DESC
+        """,
+        (thread_id,),
+    ):
+        at, payload = parse_time(created_at), json_object(raw)
+        if at is None or at >= before_at:
+            continue
+        if _is_owner(message_id, "user", payload, prefix) and _is_catch_up(payload):
+            return at
+    return None
+
+
+def read_talk(db_path, thread_id, now, *, connect=connect_ro):
+    """What was said in a chat since the earlier of six hours ago or the previous catch-up (or the owner's previous burst when there was no earlier catch-up).
+
+    {since: the start time, None when there was no earlier owner message, said: [{at, owner, text}], oldest first}. `said` starts at `since` and
     holds the owner's messages and the answers in the chat; what other agents wrote into it is left out. The rows are read newest first by T3's
     index on thread and time, and only as far back as needed.
     """
     prefix = owner_message_prefix()
+    floor = now - CATCH_UP_STRETCH
     con = connect(db_path)
     try:
         said, owners, answered, moment = [], [], False, 0
+        target, prev_owner, has_prev_cu = None, None, False
         for message_id, role, created_at, raw in con.execute(
             """
             SELECT message_id, role, created_at, payload_json
@@ -593,24 +628,46 @@ def read_talk(db_path, thread_id, now, *, connect=connect_ro):
             at, payload = parse_time(created_at), json_object(raw)
             if at is None or at > now:
                 continue
-            owner = role == "user" and (payload.get("createdBy") == "user" or bool(prefix and message_id.startswith(prefix)))
+            owner = _is_owner(message_id, role, payload, prefix)
             if not owner and role != "assistant":
                 continue
-            text = QUOTE.sub(lambda m: "“%s”" % unquote_plus(m.group(1)), str(payload.get("text") or "")).strip()
-            message = {"at": at, "owner": owner, "text": text}
+            message = {"at": at, "owner": owner, "text": _message_text(payload)}
+            if target is not None:
+                if not has_prev_cu and prev_owner is not None and prev_owner - at <= SAME_MOMENT:
+                    said.append(message)
+                    if owner:
+                        prev_owner = at
+                        target = min(target, at)
+                    continue
+                if at < target:
+                    break
+                said.append(message)
+                continue
             said.append(message)
             if owner:
-                owners.append(message)
-                # Messages with no answer between them are one moment too, however long the answer takes.
-                if answered and owners[0]["at"] - at > SAME_MOMENT:
-                    break
+                owners.append((at, _is_catch_up(payload)))
+                if answered and owners[0][0] - at > SAME_MOMENT:
+                    asking = max((n for n, (_, is_cu) in enumerate(owners[:moment]) if is_cu), default=0)
+                    prev_cu = _previous_catch_up(con, thread_id, owners[asking][0], prefix)
+                    has_prev_cu = prev_cu is not None
+                    prev_owner = at
+                    target = min(floor, prev_cu) if has_prev_cu else min(floor, at)
+                    continue
                 moment = len(owners)
             answered = not owner
+        if target is None:
+            asking = max((n for n, (_, is_cu) in enumerate(owners[:moment]) if is_cu), default=0)
+            if len(owners) > asking + 1:
+                prev = asking + 1
+                while prev + 1 < len(owners) and owners[prev][0] - owners[prev + 1][0] <= SAME_MOMENT:
+                    prev += 1
+                since = min(floor, owners[prev][0])
+            else:
+                since = None
+        else:
+            since = target
     finally:
         con.close()
-    # The first "catch me up" of this moment is the question, also when they wrote it twice.
-    asking = max((n for n, m in enumerate(owners[:moment]) if CATCH_UP.search(m["text"])), default=0)
-    since = owners[asking + 1]["at"] if len(owners) > asking + 1 else None
     return {"since": since, "said": [m for m in reversed(said) if m["text"] and (since is None or m["at"] >= since)]}
 
 

@@ -2,13 +2,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { runCommand as runIntentCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { appendWorkflowRow, readThreadId } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, phoneNoticeBin, readThreadId } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { gateSendsOn, processOpenItems } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
 import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
 import { LOG_PATH, appendWorkflowLog, checkPath, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import type { MergeFacts, MergeGap } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
-import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, remindLeads, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval, runText } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
-import { warnAllowances } from "../../.local/share/agent-harness/workflow_clients/allowance-warning.ts";
+import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, remindLeads, deliverInstallWakes, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval, runText } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
+import { warnAllowances, wakeOnSlotOpen } from "../../.local/share/agent-harness/workflow_clients/allowance-warning.ts";
 
 const { workflow, step, every } = T3;
 const SCAN_DETAIL_MAX = 4000;
@@ -167,6 +167,8 @@ workflow(
           mergeGap: Schema.optionalKey(Schema.Struct({ line: Schema.String, lastMerge: Schema.String })),
           // The leads that get a reminder. Optional, so a run journaled before it still replays.
           leadsToRemind: Schema.optionalKey(Schema.Array(Schema.Struct({ threadId: Schema.String, stop: Schema.String, minutes: Schema.Number }))),
+          // Whether dotfiles-apply has registered install waiters for the watchdog to check/deliver. Optional, so older runs replay.
+          hasInstallWaiters: Schema.optionalKey(Schema.Boolean),
           proof: Schema.optionalKey(Schema.Boolean),
           // Added with gate tracking (B1): optional, so a run journaled before it replays with `gates` undefined, which callers read as { ran: false }.
           gates: Schema.optionalKey(Schema.Struct({ ran: Schema.Boolean, ok: Schema.Boolean, trackedAt: Schema.String, waitingThreads: Schema.Array(Schema.String) })),
@@ -214,6 +216,7 @@ workflow(
           threadCheckStreak: found.threadCheckStreak,
           orphanSubagents: found.orphanSubagents,
           stewardFaults: found.stewardFaults,
+          ...(found.memoryLimitHits !== undefined ? { memoryLimitHits: found.memoryLimitHits, memoryLimitStreak: found.memoryLimitStreak } : {}),
           mainAlerts: found.main.length,
           sourceErrors: found.sourceErrors,
           ongoingSourceErrors: found.ongoingSourceErrors ?? 0,
@@ -226,6 +229,7 @@ workflow(
           candidateCount,
         }, SCAN_DETAIL_MAX);
         yield* Effect.promise(() => warnAllowances(watchdogNow()));
+        yield* Effect.promise(() => wakeOnSlotOpen(watchdogNow()));
         return {
           enabled: true,
           errorsLastHour: found.agentCheckErrors,
@@ -235,6 +239,7 @@ workflow(
           stuck: found.stuck,
           ...(found.mergeGap ? { mergeGap: found.mergeGap } : {}),
           leadsToRemind: found.leadsToRemind,
+          ...(found.hasInstallWaiters ? { hasInstallWaiters: true } : {}),
           gates: gatesTracked,
         };
       }),
@@ -246,6 +251,16 @@ workflow(
 
     // A proof run (see scanThreadsProof) ends here: nothing is told, and the real alerted file does not change.
     if (check.proof) return { outcome: "proof", errorsLastHour: 0, candidateCount: check.candidateCount };
+
+    if (check.hasInstallWaiters) {
+      yield* step(
+        "deliver-install-wakes",
+        { returns: Schema.Struct({ ok: Schema.Boolean }) },
+        Effect.gen(function* () {
+          return { ok: yield* Effect.promise(() => deliverInstallWakes()) };
+        }),
+      );
+    }
 
     const leads = check.leadsToRemind ?? [];
     if (leads.length > 0) {
@@ -284,6 +299,19 @@ workflow(
           );
         }),
       );
+      // Run phone-notice check on each ten-minute scan (no-op when off or unconfigured on this host).
+      if (fs.existsSync(phoneNoticeBin())) {
+        yield* step(
+          "check-phone-notice",
+          { returns: Schema.Struct({ ok: Schema.Boolean }) },
+          Effect.gen(function* () {
+            const res = yield* Effect.promise(() =>
+              runIntentCommand(phoneNoticeBin(), ["check", "--json"], { timeout: 60_000 }),
+            );
+            return { ok: res.code === 0 };
+          }),
+        );
+      }
     }
 
     // Everything found that needs somebody goes to the Coordinator as one message. The gap between merges is one more line in it, and no fault.

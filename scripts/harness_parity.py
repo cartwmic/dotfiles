@@ -20,7 +20,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -427,6 +426,11 @@ def expected_outputs(source, profile, execute, variants):
         return ("# Home agent instructions (Pi global)\n\n" + agents + "\n\n" + pi_policy
                 + "\n\n## Authority\n" + authority)
 
+    def pi_append():
+        # Render the profile-specific wrapper, then append the independent canonical bytes.
+        wrapper = (pi / "APPEND_SYSTEM.md.tmpl").read_text().split("{{ include ", 1)[0]
+        return execute(wrapper) + guide
+
     build = {
         "claude-main": lambda: claude() + common,
         "claude-worker": lambda: claude() + agents + "\n\n" + policy,
@@ -434,7 +438,7 @@ def expected_outputs(source, profile, execute, variants):
         "cursor": cursor,
         "gemini": lambda: common,
         "pi-agents": pi_agents,
-        "pi-append": lambda: (pi / "APPEND_SYSTEM.md.tmpl").read_text().split("{{", 1)[0] + guide,
+        "pi-append": pi_append,
     }
     return {variant: build[variant]() for variant in variants}
 
@@ -575,9 +579,6 @@ HOOK_MODIFIERS = {
 # shown exactly that ("*" is everything). In Pi a check is the extension of that name.
 GUARDS = {
     "refuse-pattern-kill": ("pretooluse", ("refuse_pattern_kill.py", "shell_guard.py", "antigravity_guard.py"), ("shell", "search")),
-    "browse-only": ("pretooluse", ("browse_only_hook.py", "browse_only_guard.py", "browse_only_antigravity.py"), ("shell", "read", "server")),
-    # The same scripts also guard the files of the checks (check_files.py). In Pi it is the browse-only extension.
-    "protected-files": ("pretooluse", ("browse_only_hook.py", "browse_only_guard.py", "browse_only_antigravity.py"), ("shell", "edit", "delete")),
     "shartifact-vouch": ("pretooluse", ("shartifact_vouch_gate.py", "vouch_adapter.py"), ("shell", "edit", "page")),
     "t3-text-gate": ("pretooluse", ("t3_text_gate.py",), ("public-text",)),
     "caller-limits": ("pretooluse", ("caller_limits.py",), "*"),
@@ -598,13 +599,13 @@ def server_tools(form, *others):
 
 
 # The tools each harness has, by the names it gives its hooks. A kind that is not here is a tool the harness does not have: Codex reads and
-# searches with its shell, Pi's own search tools are off, and only Cursor has a tool that deletes. For Pi: what the extension's code must name.
+# searches with its shell, and Pi's own search tools are off. For Pi: what the extension's code must name.
 TOOLS = {
     "claude": {"shell": ("Bash", "Monitor"), "search": ("Glob", "Grep"), "read": ("Read",), "edit": ("Write", "Edit", "NotebookEdit"), **server_tools("mcp__{}__{}")},
     # Codex writes an underscore in the name of T3's server.
     "codex": {"shell": ("Bash",), "edit": ("apply_patch",), **server_tools("mcp__{}__{}"),
               "public-text": tuple("mcp__t3_code__" + tool for _, tool in SERVER_TOOLS["public-text"])},
-    "cursor": {"shell": ("Shell",), "search": ("Grep",), "read": ("Read",), "edit": ("Write",), "delete": ("Delete",), **server_tools("MCP:{1}", "CallDynamicTool")},
+    "cursor": {"shell": ("Shell",), "search": ("Grep",), "read": ("Read",), "edit": ("Write",), **server_tools("MCP:{1}", "CallDynamicTool")},
     "gemini": {"shell": ("run_command",), "search": ("grep_search", "find_by_name"), "read": ("read_file",), "edit": ("write_file", "edit_file"),
                **server_tools("mcp_{}_{}", "call_mcp_tool", "mcp_t3-code_tool_call")},
     "pi": {"shell": ('"bash"',), "read": ('"read"',), "edit": ('"write"', '"edit"'), **server_tools("mcp__{}__{}"), "server": ('"mcp__"',),
@@ -612,7 +613,7 @@ TOOLS = {
 }
 PI_TOOLS = {name for names in TOOLS["pi"].values() for name in names}
 # Names in our matchers for a tool the harness does not have (any more).
-NO_TOOL = {"claude": {"MultiEdit"}, "cursor": {"Edit"}}
+NO_TOOL = {"cursor": {"Edit"}}
 # What a harness lacks today, and why. An entry for something it has fails too, so the list cannot go stale.
 # "Open" is a gap that can be closed. Anything else is a gap we accept. An entry goes when the check is shown the tool AND its script judges it:
 # this file sees only the first.
@@ -623,13 +624,10 @@ LACKS = {
         "shartifact-vouch/Monitor": "Open, small. The Monitor tool also runs commands, and the page check is shown only the Bash tool. Its script skips Monitor too, so both need the change.",
     },
     "codex": {
-        "protected-files/apply_patch": "Open, the first to close. Its edit tool can change the files of our checks; only its shell commands are looked at.",
-        "shartifact-vouch/apply_patch": "Open, close it with the one above. Its edit tool can make the file that switches the page check off.",
-        "browse-only/mcp__any-server__any_tool": "Open. Codex can hook server tools (mcp__...).",
+        "shartifact-vouch/apply_patch": "Open. Its edit tool can make the file that switches the page check off.",
         "caller-limits": NO_JOBS,
     },
     "cursor": {
-        "protected-files/Delete": "Open. Its delete tool can remove the files of our checks; its edits and shell commands are looked at.",
         "refuse-pattern-kill/Grep": SEARCH,
         "caller-limits": NO_JOBS,
         "role-reminder": "Cursor's hook for a shortened history shows the user a message; its text never reaches the agent.",
@@ -654,7 +652,6 @@ NOT_GUARDS = {
     "playbook-context": "the same, in Claude Code",
     "hook.ts": "the coordinator's own hooks, where its checkout is",
     "hindsight": "recalls memory by itself; elsewhere the agent calls the memory tools, as the instructions say",
-    "openrouter-gate": "for a model service that only Pi uses",
     "claude-compat-guard": "for the way Pi reaches Claude models",
     "catalog-overlay-nudge": "for Pi's own model list",
     "auto-compact": "Pi's own way to shorten a history",
@@ -664,7 +661,7 @@ NOT_GUARDS = {
     "web-search": "a tool Pi does not bring along", "winnow-local": "a tool for Pi",
 }
 PI_EXTENSIONS = Path("dot_pi/private_agent/extensions")
-# Spell no installed guard file out from the home folder in this script: the browse-only guard then refuses to let an agent run it.
+WHOLE_FOLDERS = ("refuse-pattern-kill", "shartifact-vouch")   # Pi extensions of which every installed file is compared, not only index.ts
 
 
 def hook_files(source, profile, variants):
@@ -672,13 +669,11 @@ def hook_files(source, profile, variants):
     files = {}
     excluded = set()
     if "gemini" not in variants:
-        excluded.update(("antigravity_guard.py", "browse_only_antigravity.py", "antigravity_agent_check.py"))
+        excluded.update(("antigravity_guard.py", "antigravity_payload.py", "antigravity_agent_check.py"))
     if profile == WORK:
         excluded.update(("caller_limits.py", "homelab_chat_allowlist.py", "pr_plane_key.py", "shartifact_vouch_gate.py", "vouch_adapter.py", "t3_text_gate.py", "t3_text_leak.py", "t3_text_header.py"))
     if profile in (WORK, POD):
         excluded.add("cursor_agent_check.py")
-    if profile == POD or sys.platform != ("darwin" if profile == WORK else "linux"):
-        excluded.add("check_files_watch.py")   # the look runs on the personal desktop only; the work Mac has the script for its message sender
     for name in sorted(bundle_files(source / SOURCE / "hooks")):
         dest = name.removeprefix("executable_").removesuffix(".tmpl")
         if dest not in excluded:
@@ -686,15 +681,13 @@ def hook_files(source, profile, variants):
     if "cursor" in variants:
         for path in sorted((source / "dot_cursor/hooks").glob("executable_*.py")):
             files[path.relative_to(source)] = Path(".cursor/hooks") / path.name.removeprefix("executable_")
-    # A whole folder on the list of the checks' own files: every file chezmoi installs there is compared, not only index.ts.
-    protected = {entry["path"] for entry in tomllib.loads((source / ".chezmoidata.toml").read_text())["checkFiles"]["files"]}
     if profile != WORK:
         files[Path("dot_local/bin/executable_agent-check")] = Path(".local/bin/agent-check")
     for extension in (*GUARDS, "lead-turn-end"):
         if profile == WORK and extension in ("agent-check", "shartifact-vouch", "t3-text-gate", "role-reminder") or not (source / PI_EXTENSIONS / extension).is_dir():
             continue
         names = {"index.ts", "config.json.tmpl"} if extension == "lead-turn-end" else {"index.ts"}
-        if f".pi/agent/extensions/{extension}/" in protected:
+        if extension in WHOLE_FOLDERS:
             names |= {name for name in bundle_files(source / PI_EXTENSIONS / extension) if ".test." not in name}
         for name in sorted(names):
             files[PI_EXTENSIONS / extension / name] = Path(".pi/agent/extensions") / extension / name.removesuffix(".tmpl")
@@ -911,15 +904,14 @@ def check_hooks(source, home, profile, variants, execute):
                           str(dest), "missing, changed or not executable")
         elif PI_EXTENSIONS in src.parents and src.parent.name in GUARDS:
             code = expected.decode()
-            ours = (src.parent.name, *(["protected-files"] if src.parent.name == "browse-only" else []))
-            tools = {name.strip('"') for guard in ours for name in judged(guard, "pi")}
+            guard = src.parent.name
+            tools = {name.strip('"') for name in judged(guard, "pi")}
             named = set(re.findall(r"""["'](mcp__[\w-]*)["']""", code)) | {word for word in re.findall(r"""["'](\w+)["']""", code) if f'"{word}"' in PI_TOOLS}
             for name in sorted(named - tools if tools else ()):
-                yield failure("guard", profile, "pi", src.parent.name, SHOWN.format(name))
-            for guard in ours:
-                table["pi"] |= {guard} if isinstance(GUARDS[guard][2], str) else items(guard, [name for name in judged(guard, "pi") if name in code])
+                yield failure("guard", profile, "pi", guard, SHOWN.format(name))
+            table["pi"] |= {guard} if isinstance(GUARDS[guard][2], str) else items(guard, [name for name in judged(guard, "pi") if name in code])
             if pi_switched_off(home, home / dest):
-                yield failure("guard", profile, "pi", src.parent.name, "switched off by the extensions list in Pi's settings")
+                yield failure("guard", profile, "pi", guard, "switched off by the extensions list in Pi's settings")
         else:
             scripts.add(dest.name)
     for path in sorted((source / PI_EXTENSIONS).iterdir()):

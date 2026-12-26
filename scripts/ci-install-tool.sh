@@ -26,9 +26,32 @@ line=$(awk -v t="$tool" -v p="$platform" '$1 == t && $3 == p { print; exit }' "$
 set -- $line
 version=$2 repo=$4 file=$5 want=$6 member=$7
 
+case $member in
+  +*)
+    program=${member#+}
+    case $file in *.zip) fail "a +PROGRAM pin must be a .tar.gz, not $file" ;; esac
+    short_sha=$(printf '%s' "$want" | cut -c1-12)
+    tag="${version}-${short_sha}"
+    target="$tool.d.$tag/$program"
+    if [ -x "$bin/$target" ] && [ -L "$bin/$tool" ] \
+      && [ "$(readlink "$bin/$tool" 2>/dev/null || true)" = "$target" ] \
+      && [ -f "$bin/$tool.d.$tag/.pin" ] && [ "$(cat "$bin/$tool.d.$tag/.pin" 2>/dev/null || true)" = "$version $want" ]; then
+      echo "ci-install-tool: $tool $version already installed at $bin/$tool.d.$tag (sha256 $want)"
+      exit 0
+    fi
+    ;;
+esac
+
 url=$base/$repo/releases/download/$version/$file
 scratch=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ci-install-tool.XXXXXX")
-trap 'rm -rf "$scratch"' EXIT
+stage=
+link_tmp=
+cleanup() {
+  rm -rf "$scratch"
+  if [ -n "$stage" ]; then rm -rf "$stage"; fi
+  if [ -n "$link_tmp" ]; then rm -f "$link_tmp"; fi
+}
+trap cleanup EXIT
 
 # --retry-all-errors retries a 5xx answer too (plain --retry stops at the first HTTP error status it does not count as transient).
 if ! curl --fail --silent --show-error --location --retry 6 --retry-all-errors --retry-delay "${CI_TOOL_RETRY_DELAY:-5}" --connect-timeout 20 --max-time 180 \
@@ -41,15 +64,32 @@ if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$scratch/$file" |
 
 case $member in
   +*)
-    # A member written +PROGRAM: the tool is a folder (a runtime and its libraries), not one file. Unpack all of it into BIN_DIR/TOOL.d and link BIN_DIR/TOOL to PROGRAM in it.
+    # A member written +PROGRAM: the tool is a folder (a runtime and its libraries), not one file.
+    # Unpack into a versioned folder, atomically swap the symlink via rename, and prune older folders afterwards so $bin/$tool never dangles.
     program=${member#+}
-    case $file in *.zip) fail "a +PROGRAM pin must be a .tar.gz, not $file" ;; esac
-    mkdir -p "$bin/$tool.d"
-    tar -xzf "$scratch/$file" -C "$bin/$tool.d" || fail "cannot unpack $file"
-    [ -f "$bin/$tool.d/$program" ] || fail "cannot find $program in $file"
-    chmod 755 "$bin/$tool.d/$program"
-    ln -sf "$tool.d/$program" "$bin/$tool"
-    echo "ci-install-tool: installed $tool $version to $bin/$tool.d (sha256 $got)"
+    short_sha=$(printf '%s' "$got" | cut -c1-12)
+    tag="${version}-${short_sha}"
+    mkdir -p "$bin"
+    stage=$(mktemp -d "$bin/.$tool.d.stage.XXXXXX")
+    tar -xzf "$scratch/$file" -C "$stage" || fail "cannot unpack $file"
+    [ -f "$stage/$program" ] || fail "cannot find $program in $file"
+    chmod 755 "$stage/$program"
+    printf '%s %s\n' "$version" "$got" > "$stage/.pin"
+    dest="$bin/$tool.d.$tag"
+    rm -rf "$dest"
+    mv "$stage" "$dest" || fail "cannot move staged $tool into $dest"
+    stage=
+    link_tmp="$bin/.$tool.link.$$"
+    ln -s "$tool.d.$tag/$program" "$link_tmp" || fail "cannot stage link for $tool"
+    mv -f "$link_tmp" "$bin/$tool" || fail "cannot flip link for $tool"
+    link_tmp=
+    for prev in "$bin/$tool.d."*; do
+      [ -d "$prev" ] || continue
+      [ "$prev" = "$dest" ] && continue
+      [ -f "$prev/.pin" ] || continue
+      rm -rf "$prev"
+    done
+    echo "ci-install-tool: installed $tool $version to $dest (sha256 $got)"
     exit 0
     ;;
 esac

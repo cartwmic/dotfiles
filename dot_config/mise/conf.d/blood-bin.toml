@@ -1,0 +1,4 @@
+# Personal non-container machines only (docs/profiles.md).
+# Keeps compiled Blood binaries ahead of ~/.local/bin in shells where mise is active.
+[env]
+_.path = ["{{ env.HOME }}/.local/share/blood/bin"]

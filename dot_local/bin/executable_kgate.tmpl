@@ -1467,6 +1467,20 @@ fi
 cg=${KGATE_CGROUP:-/sys/fs/cgroup}
 up0=; { read up0 _ < /proc/uptime; } 2>/dev/null
 say "running $*"
+{{- if eq .profile "personal" }}
+if [ -x "$ROOT/scripts/ci-offline/git-bin/git" ]; then
+  [ -f "$ROOT/scripts/ci-offline/gitconfig" ] && { GIT_CONFIG_SYSTEM="$ROOT/scripts/ci-offline/gitconfig"; export GIT_CONFIG_SYSTEM; }
+  case ":$PATH:" in
+    *":$ROOT/scripts/ci-offline:"*|*":$ROOT/scripts/ci-offline/git-bin:"*) ;;
+    *)
+      ci_offline_git=$(command -v git 2>/dev/null || true)
+      case "${CI_OFFLINE_REAL_GIT:-}:$ci_offline_git" in :""|:*/scripts/ci-offline/git|:*/scripts/ci-offline/git-bin/git) ;; :*) CI_OFFLINE_REAL_GIT=$ci_offline_git ;; esac
+      PATH="$ROOT/scripts/ci-offline/git-bin:$PATH"
+      export PATH CI_OFFLINE_REAL_GIT
+      ;;
+  esac
+fi
+{{- end }}
 ( cd "$CWD" && exec "$@" )
 code=$?
 up1=; { read up1 _ < /proc/uptime; } 2>/dev/null
@@ -1907,6 +1921,17 @@ def pod_main(jobfile):
     if job.get("install"):
         extra, result = install_setup(os.path.dirname(os.path.abspath(jobfile)), job["root"], "%s/u%d/nm/%s" % (os.environ.get("KGATE_CACHE_ROOT") or CACHE_ROOT, job["uid"], job["install"]["repo"]), env.get("PATH", ""))   # KGATE_CACHE_ROOT: the tests only, as in POD_SH
         env.update(extra)
+{{- if eq .profile "personal" }}
+    git_bin = os.path.join(job["root"], "scripts", "ci-offline", "git-bin")
+    if os.path.isfile(os.path.join(git_bin, "git")) and os.access(os.path.join(git_bin, "git"), os.X_OK):
+        gitconfig = os.path.join(job["root"], "scripts", "ci-offline", "gitconfig")
+        if os.path.isfile(gitconfig):
+            env["GIT_CONFIG_SYSTEM"] = gitconfig
+        parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+        if not any(p.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin")) for p in parts):
+            env.setdefault("CI_OFFLINE_REAL_GIT", shutil.which("git", path=env.get("PATH", "")) or "")
+            env["PATH"] = git_bin + (os.pathsep + env["PATH"] if env.get("PATH") else "")
+{{- end }}
     meter = PeakMeter()
     meter.start()
     t0 = time.monotonic()
@@ -2410,12 +2435,6 @@ class KubectlCluster(Cluster):
 
     def argv(self, kargs):
         return ["kubectl", "--kubeconfig", self.cfg["kubeconfig"], "--context", self.cfg["context"], "-n", self.cfg["namespace"], *kargs]
-
-    def run(self, kargs, stdin=b"", timeout=None):
-        return subprocess.run(self.argv(kargs), input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-
-    def popen(self, kargs, stdin, stdout):
-        return subprocess.Popen(self.argv(kargs), stdin=stdin, stdout=stdout, stderr=subprocess.STDOUT)
 
     def configured(self):
         return os.path.exists(self.cfg["kubeconfig"])
@@ -4094,7 +4113,18 @@ def run_child(cmd, over, show):
     """Run cmd at low priority until it ends or over() is true, give its output to show(), and leave no process of it behind. Its exit code, or None when it was stopped."""
     adopt_orphans(True)
     before = processes_below_me()
-    child = subprocess.Popen(["nice", "-n", "19", *cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    env = dict(os.environ)
+    root = nearest(os.getcwd(), "/", ".git") or os.getcwd()
+    git_bin = os.path.join(root, "scripts", "ci-offline", "git-bin")
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    if os.path.isfile(os.path.join(git_bin, "git")) and os.access(os.path.join(git_bin, "git"), os.X_OK):
+        gitconfig = os.path.join(root, "scripts", "ci-offline", "gitconfig")
+        if os.path.isfile(gitconfig):
+            env["GIT_CONFIG_SYSTEM"] = gitconfig
+        if not any(p.rstrip("/").endswith(("scripts/ci-offline", "scripts/ci-offline/git-bin")) for p in parts):
+            env.setdefault("CI_OFFLINE_REAL_GIT", shutil.which("git", path=env.get("PATH", "")) or "")
+            env["PATH"] = git_bin + (os.pathsep + env["PATH"] if env.get("PATH") else "")
+    child = subprocess.Popen(["nice", "-n", "19", *cmd], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     try:
         pipes = [child.stdout.fileno()]
         while not over():
@@ -4386,12 +4416,23 @@ def age(entry):
     return "%dh%02dm" % (secs // 3600, secs % 3600 // 60) if secs >= 3600 else "%dm%02ds" % (secs // 60, secs % 60)
 
 
+def needs_exit_record(entry):
+    # Pre-namespace entries have no reliable process identity. Only a recorded exit proves they ended.
+    return "pidns" not in entry and not entry.get("locked")
+
+
+def active_client_gone(state, entry):
+    if needs_exit_record(entry):
+        return end_line(state, entry["id"])[0] is not None
+    return client_gone(state, entry)
+
+
 def list_active(state):
     entries = active_entries(state)
     if not entries:
         print("no kgate jobs running")
     for e in entries:
-        gone = "" if proc_identity(e["pid"]) == (e.get("start"), e.get("proc_cmd")) else " (client gone)"
+        gone = " (client gone)" if active_client_gone(state, e) else ""
         print("%s job=%s pid=%d%s node=%s age=%s cwd=%s cmd=%s" % (e["id"], e.get("job") or "-", e["pid"], gone, e.get("node") or "-", age(e),
                                                                   e.get("cwd"), e.get("cmd")))
     return 0
@@ -4476,7 +4517,7 @@ def reap_gone(state, cluster, me, note):
     for e in active_entries(state):
         if e["id"] == me or (e.get("cluster") or "homelab") != cluster.name:
             continue
-        if not client_gone(state, e):
+        if not active_client_gone(state, e):
             continue
         entry = os.path.join(state, "active", e["id"] + ".json")
         try:
@@ -4530,7 +4571,12 @@ def cancel_live(state, e, wait):
             return report_end(rec)
         if proc_identity(e["pid"]) != ident:  # the client is gone; its end line is written before it exits
             rec, offset = end_line(state, e["id"], offset)
-            return report_end(rec) if rec else cancel_orphan(state, e)
+            if rec:
+                return report_end(rec)
+            if client_gone(state, e):
+                return cancel_orphan(state, e)
+            print("kgate cancel: client identity changed but the job is still held", file=sys.stderr)
+            return UNAVAILABLE
         if time.time() >= resend:   # the client may have lost the first one (see main(): Python drops an interrupt raised inside a __del__); once it has the stop it ignores this
             resend += CANCEL_RESEND_S
             try:
@@ -4575,9 +4621,16 @@ def cancel_main(argv):
     if rec and rec.get("cleanup") is not False:  # it ended; only its registry entry was left behind
         forget(os.path.join(state, "active", e["id"] + ".json"), os.path.join(state, "active", e["id"] + ".cancel"))
         return report_end(rec)
-    if proc_identity(e["pid"]) == (e.get("start"), e.get("proc_cmd")):
+    if client_gone(state, e) or (rec and needs_exit_record(e)):
+        return cancel_orphan(state, e, rec)
+    if ("pidns" in e and e["pidns"] == pid_namespace()
+            and proc_identity(e["pid"]) == (e.get("start"), e.get("proc_cmd"))):
         return cancel_live(state, e, o.wait)
-    return cancel_orphan(state, e, rec)
+    if "pidns" not in e:
+        print("kgate cancel: cannot verify this older client without a namespace or end record; nothing changed", file=sys.stderr)
+    else:
+        print("kgate cancel: cannot verify the live client here; cancel from its original environment", file=sys.stderr)
+    return UNAVAILABLE
 
 
 # kgate report: a read-only summary of the job log, per repo and command (docs/kgate.md, "Report"). The report_* functions
@@ -5142,7 +5195,18 @@ def nodes_main(argv):
         print("usage: kgate nodes [--all]      (prints the machines that take ordinary jobs, one per line; --all: every machine, its label, and why it takes none)", file=sys.stderr)
         return USAGE
     try:
-        nodes = read_nodes(Cluster(HOSTS, KEY))
+        cluster = Cluster(HOSTS, KEY)
+        # A timeout sends SIGTERM. Unwind through close even during the first host probe.
+        previous = signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
+        try:
+            cluster.pick()
+            nodes = read_nodes(cluster)
+        finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            try:
+                cluster.close()
+            finally:
+                signal.signal(signal.SIGTERM, previous)
     except Unavailable as e:
         print("kgate nodes: %s" % e, file=sys.stderr)
         return UNAVAILABLE

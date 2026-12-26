@@ -10,7 +10,7 @@ description: "Use for any task in a web page, as Michael: open or read a site, s
 
 Browse (`browse` MCP server) drives Michael's daily browser, one browser only: Chromium on personal Linux (`chromium-omarchy`), Chrome on the Mac. It
 does this through the Browse extension in that browser; there is no separate agent browser and no debug port. Use it by default. Do not
-start another browser or tool. {{ if $work }}Work Mac. Never use personal accounts, personal 1Password, Beeper or Gmail. If a site needs a sign-in, a code or an approval you do not have, stop and ask your lead.{{ else }}No work site and no work login unless Michael asked for exactly that; never the work Mac.{{ end }}
+start another browser or browser tool, including T3's `preview_*` tools. {{ if $work }}Work Mac. Never use personal accounts, personal 1Password, Beeper or Gmail. If a site needs a sign-in, a code or an approval you do not have, stop and ask your lead.{{ else }}No work site and no work login unless Michael asked for exactly that; never the work Mac.{{ end }}
 
 ## Start
 1. Call the `status` tool. It lists connected browsers, pairing, tabs, and `nextStep` if something is missing. The relay starts on the first Browse call, and the extension reconnects about 1-2 seconds later. So if `status` says the browser is not connected or `paired-offline` right after that first call, wait about 5 seconds and call `status` again, up to 3 times.
@@ -28,7 +28,7 @@ Wait a few seconds, then retry that call once. The extension reconnects by itsel
 ## Read and act
 - `snapshot()` returns a compact outline with refs (`e12`). Act on a ref: `await ref("e12").click()`, `.fill("text")`. Prefer snapshot plus ref to guessing selectors; take a new snapshot after the page changes (`snapshot({ diff: true })`).
 - `return await page.screenshot()` to look at the page when text is not enough.
-- Browse does not clear cookies or storage and refuses other extensions' pages and `file:` URLs. A bot check or captcha is reported to you: do not retry-loop it.
+- Browse does not clear cookies or storage and refuses other extensions' pages and `file:` URLs. For trusted, self-contained local HTML drafts, render screenshots with `python3 ~/.local/share/agent-harness/canonical/skills/running-a-design-trial/scripts/shoot.py PAGE.html --out DIR` (it uses a hidden browser with a throwaway profile and executes page JavaScript, so use it only on trusted local drafts). A bot check or captcha is reported to you: do not retry-loop it.
 - Menu popups (a right-click or dropdown menu) are missing from `snapshot()`. A Playwright text selector still finds them: `browse click --tab 12 --selector 'text=Rename'` (the same `--selector` works in `execute` and the other tools).
 - `handoff()` and `demonstrate()` ask Michael to act. {{ if $work }}Ask him when a page needs it.{{ else if $linux }}Do not use them until you have tried the sign-in steps below and his Beeper and Gmail for login codes. For a passkey prompt see Sign in.{{ else }}Do not use them until you have tried the 1Password extension, his Beeper and Gmail for login codes, and screen control (below).{{ end }}
 

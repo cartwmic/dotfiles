@@ -11,10 +11,12 @@
 .local/bin/gate-recommend
 .local/bin/obl
 .local/bin/owner-answers
+.local/bin/plan-record
 .local/share/agent-harness/agent_check/adapters/vouch.py
 .local/share/agent-harness/agent_check/gold/unlinked-report.jsonl
 .local/share/agent-harness/agent_check/gold/unvouched-artifact.jsonl
 .local/share/agent-harness/agent_check/gold/intent-preservation-plan.jsonl
+.local/share/agent-harness/agent_check/gold/intent-preservation.jsonl
 .local/share/agent-harness/obligation_kernel
 .local/share/agent-harness/seats/seat_bind.py
 .local/share/agent-harness/workflow_clients/github-checks-cli.ts
@@ -472,5 +474,21 @@ bin/herdr-jump
 .local/share/agent-harness/t3-nightly/t3_far.mjs
 {{ end -}}
 
+# Retired 2026-12-24: the lock on the files of the safety checks, on every computer that had it, the work computer too. The check-files units are not listed: script 85 stops the timer and
+# then removes them and its saved state. The logs (browse-only.log, workflows.jsonl) stay. Prune once every machine has applied.
+.local/share/agent-harness/hooks/check_files.py
+.local/share/agent-harness/hooks/check_files.json
+.local/share/agent-harness/hooks/check_files_watch.py
+
 # Retired 2026-12-24: twelve examples for reviewers, which live reviews no longer read. Prune once every machine has applied.
 .local/share/agent-harness/reviewer-examples.md
+
+# Retired 2026-12-25: the browse-only check across all harnesses on both personal and work profiles (AGENT-672). Historical browse-only.log stays. Prune once every machine has applied.
+.local/share/agent-harness/hooks/browse_only.py
+.local/share/agent-harness/hooks/browse_only_hook.py
+.cursor/hooks/browse_only_guard.py
+.pi/agent/extensions/browse-only/index.ts
+.pi/agent/extensions/browse-only
+{{ if eq .profile "personal" -}}
+.local/share/agent-harness/hooks/browse_only_antigravity.py
+{{ end -}}

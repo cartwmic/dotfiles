@@ -3,7 +3,7 @@
 # `hosts:` pins an entry to the machines it may run on (hostname, or STEWARD_HOSTNAME), so two personal hosts never run one steward twice.
 # The link renewal and most stewards run on the agent-host pod ([agent-host]; the pod sets STEWARD_HOSTNAME=agent-host). Four stewards run on omarchy, because what they read is written there:
 # steward-obligations and, since 2026-12-23, the three look-back jobs (steward-retro, steward-retro-mistakes-report, steward-retro-intent-replay). watchdog-hourly runs on both machines, because the plane-sync log and each
-# machine's own T3 links are read where they are written. The user timers (qmd-refresh, plane-sync, mac-backup, mac-backup-restore-check, agent-events, main-audit, check-files, t3-nightly) need systemd, which the pod has not, so they stay on omarchy.
+# machine's own T3 links are read where they are written. The user timers (qmd-refresh, plane-sync, mac-backup, mac-backup-restore-check, agent-events, main-audit, t3-nightly) need systemd, which the pod has not, so they stay on omarchy.
 # Michael approved the stewards on 2026-12-02 (token-efficiency on 2026-12-03); each runs on its own durable T3 thread. The alert steward folded into homelab-steward; the budget and homelab stewards run as their own pods (the budget steward's two scheduled tasks are the rows budget-steward-daily-pass and budget-steward-weekly-report; decision page: shartifacts 131bfdb42214f76340a3cc3e).
 # The rows with approved_at 2026-12-04 and "Phase 4 Intent" are the sub-schedules of the legacy token-efficiency, retro and board leads, ported to the pod under the Phase 4 Intent
 # (shartifacts ca78dc4c37b773e42e416476) Michael approved, with link-renew-daily, which replaces the coordinator's lead-renew.
@@ -58,9 +58,9 @@ schedules:
     schedule: "daily 07:30"
     enabled: true
     hosts: [omarchy]
-    approved_by: "michael (Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476)"
-    approved_at: "2026-12-04"
-    notes: "Monday weekly mistakes report (logs the page URL; the only model is a read-only helper on each computer of look_back_computers, which counts what happened there); other days log a skip. On omarchy since 2026-12-23 (before that on agent-host): the logs it counts are there."
+    approved_by: "michael (25 December 2026, 00:50Z: \"I'd like this Monday page to be made daily\" and \"but otherwise yes\"; the job itself: Phase 4 Intent, shartifacts ca78dc4c37b773e42e416476, 2026-12-04)"
+    approved_at: "2026-12-25"
+    notes: "Brings the page of repeated failures up to date every day and logs its URL. The Coordinator is told only of a change since the day before, Michael never. The only model is a read-only helper on each computer of look_back_computers, which counts what happened there, and the classifier of new findings. On omarchy since 2026-12-23 (before that on agent-host): the logs it counts are there."
   steward-retro-intent-replay:
     kind: t3-workflow
     schedule: "daily 08:00"
@@ -79,12 +79,12 @@ schedules:
     notes: "Review-gaps disposition every third day (skipped within 3 days of a completed run), read-only."
   steward-obligations:
     kind: t3-workflow
-    schedule: "every 8 hours (daily 04:00, 12:00, 20:00 America/Los_Angeles)"
+    schedule: "every 60 minutes"
     enabled: true
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-24"
-    notes: "Audit of dropped asks, asked for every 8 hours and with no cost limit on 2026-12-24 (once a day from 2026-12-08): reads the owner's messages in any thread, the answers to them and his shartifacts comments; PRs, Plane and the machines are read only to check whether a thing was done. A few Haiku helpers, lead-seat judge, unvouched findings to the Coordinator. Model-free skip when the owner wrote nothing and nothing is due."
+    notes: "Audit of dropped asks, asked for hourly on 2026-12-24 (his message in Main), with no cost limit (each run logs what it cost): reads the owner's messages in any thread, the answers to them and his shartifacts comments; PRs, Plane and the machines are read only to check whether a thing was done. A few Haiku helpers, lead-seat judge, unvouched findings to the Coordinator. Model-free skip when the owner wrote nothing and nothing is due, and when an earlier run is still going."
   link-renew-daily:
     kind: t3-workflow
     schedule: "daily 05:15"
@@ -124,7 +124,7 @@ schedules:
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-06"
-    notes: "Hourly tick of the NAS backup (mac-backup.timer; `mac_backup.py run` backs up only when today's 03:00 run has not succeeded; no model call; docs/mac-backup.md). Michael approved on 2026-12-06 (ask 11, answer a)."
+    notes: "Hourly tick of the NAS backup (mac-backup.timer; `mac_backup.py run` backs up only when today's 03:00 run has not succeeded; no model call; cartwmic-homelab-v2 docs/mac-backup.md). Michael approved on 2026-12-06 (ask 11, answer a)."
   mac-backup-restore-check:
     kind: systemd-user-timer
     schedule: "monthly, 1st at 06:30"
@@ -149,14 +149,6 @@ schedules:
     approved_by: michael
     approved_at: "2026-12-16"
     notes: "Daily live-hash drift check (main-audit.timer; scripts/main-audit.py live-hash; no model call). Approved 2026-12-16 (#6252)."
-  check-files:
-    kind: systemd-user-timer
-    schedule: "every 10 minutes"
-    enabled: true
-    hosts: [omarchy]
-    approved_by: michael
-    approved_at: "2026-12-22"
-    notes: "Ten-minute look at the files of the safety checks (check-files.timer; hooks/check_files_watch.py; no model call). `enabled: false` stops the timer at the next apply."
   t3-nightly:
     kind: systemd-user-timer
     schedule: "daily 03:05 (America/Los_Angeles)"

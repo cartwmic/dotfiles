@@ -46,7 +46,7 @@ class Case(unittest.TestCase):
         spec.loader.exec_module(self.job)
         self.job.HOME, self.job.BASE, self.job.LOGS = self.home, self.home / ".t3", self.home / ".local/state/agent-ops"
         self.job.PORT = 1   # no mistake in a test reaches a real T3
-        for script in ("plane-sync/plane_sync_gate.py", "agent-harness/hooks/check_files_watch.py"):   # the two it borrows from
+        for script in ("plane-sync/plane_sync_gate.py", "agent-harness/tell_coordinator.py"):   # the two it borrows from
             copy = self.home / ".local/share" / script
             copy.parent.mkdir(parents=True)
             shutil.copy(ROOT / "dot_local/share" / script, copy)
@@ -266,8 +266,7 @@ class Checks(Case):
             self.assertEqual(self.job.reason(jobs, volumes, [replica()], "here", backup), "a backup runs")
 
     def test_a_running_backup_of_this_computer_is_seen(self):
-        """The real question to systemd, for the real unit. A oneshot unit is "activating" while it runs, and `is-active` calls that no."""
-        self.assertIn("Type=oneshot", (ROOT / "dot_config/systemd/user/mac-backup.service").read_text())
+        """The real question to systemd, for the real unit (installed from the homelab repo as Type=oneshot). A oneshot unit is "activating" while it runs, and `is-active` calls that no."""
         world, tool = self.job.World(), self.home / "bin/systemctl"
         world.at_its_hour = True
         volumes = {"items": [{"metadata": {"name": "v1"}, "status": {}}]}
@@ -788,7 +787,7 @@ class WorkComputerFiles(Case):
     def test_only_the_work_mac_gets_the_launch_agent_and_it_starts_the_job_at_three(self):
         agent = {"Library/LaunchAgents/local.t3-nightly.plist", "98_t3_nightly_launchd.sh"}
         timer = {".config/systemd/user/t3-nightly.timer", ".config/agent-harness/t3-nightly.json", "98_t3_nightly_systemd.sh"}
-        scripts = {".local/share/agent-harness/t3-nightly/t3_nightly.py", ".local/share/agent-harness/hooks/check_files_watch.py"}
+        scripts = {".local/share/agent-harness/t3-nightly/t3_nightly.py", ".local/share/agent-harness/tell_coordinator.py"}
         for profile, system, wanted in (("axon-work-computer", "darwin", agent | scripts), ("axon-work-computer", "linux", set()), ("personal", "darwin", set()), ("personal", "linux", timer | scripts), ("termux", "linux", set())):
             with self.subTest(profile=profile, system=system):
                 self.assertEqual(set(self.chezmoi("managed", profile=profile, system=system).split()) & (agent | timer | scripts), wanted)

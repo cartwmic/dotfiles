@@ -1,0 +1,79 @@
+/// Shared utilities for dotfiles Blood CLIs: UTC time formatting, ASCII-safe JSON encoding, and JSONL run logs.
+namespace common
+
+/// Format an epoch second (UTC) as YYYY-MM-DDTHH:MM:SS via std.time.format_rfc3339.
+pub fn format_utc_secs(epoch_secs: i64) -> str {
+    let s = std.time.format_rfc3339(std.time.Timestamp { ns: epoch_secs * 1_000_000_000 })
+    try { std.text.strip_suffix(s, "Z")? } catch { _ => s }
+}
+
+/// Format milliseconds as decimal seconds rounded to 3 decimal places, matching Python's `round(dt, 3)`.
+pub fn format_duration_s_3(elapsed_ms: u64) -> str {
+    let whole = elapsed_ms / 1000u64
+    let frac = elapsed_ms % 1000u64
+    if frac == 0u64 { return "${whole}.0" }
+    let f = if frac < 10u64 { "00${frac}" } else if frac < 100u64 { "0${frac}" } else { "${frac}" }
+    let trim = if f.ends_with("00") { f[0u64..1u64].clone() } else if f.ends_with("0") { f[0u64..2u64].clone() } else { f }
+    "${whole}.${trim}"
+}
+
+/// Resolve XDG_STATE_HOME (default $HOME/.local/state).
+pub fn state_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(v) && !v.is_empty() { return v }
+    "${std.sys.Env.var("HOME") ?? ""}/.local/state"
+}
+
+/// Append one line (must end with '\n') to a state log file under XDG_STATE_HOME/<subdir>/<filename>.
+/// Never raises on write failure (logging is a record, not a dependency of the run).
+pub fn append_state_jsonl(subdir: str, filename: str, line: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = "${state_dir()}/${subdir}"
+    let path = "${dir}/${filename}"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        let wrote = try {
+            std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
+            true
+        } catch { _ => false }
+        let closed = try {
+            std.sys.Fs.close(move fd)?
+            true
+        } catch { _ => false }
+        wrote && closed
+    } catch { _ => false }
+}
+
+/// Push a JSON-encoded string matching Python's `json.dumps(..., ensure_ascii=True)`.
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: true })
+}
+
+/// Encode any `std.Json` value with 2-space indent and `\uXXXX` ASCII escaping (matching Python `json.dumps(..., indent=2)`).
+pub fn encode_pretty_ascii<T: std.Json>(val: T) -> str {
+    std.json.encode_pretty_with(val, std.json.PrettyOptions { indent: 2, max_output: 0, escape_non_ascii: true })
+}
+
+/// Encode a flat JSON object on one line with `": "` / `", "` spacing and `\uXXXX` ASCII escaping (matching Python `json.dumps`).
+pub fn encode_jsonl_ascii<T: std.Json>(val: T) -> str {
+    let raw = std.json.encode(val)
+    let bv = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bv.view_of())
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 32u64)
+    try {
+        out.push_byte(123u8)
+        let first = true
+        while true {
+            let .Some(f) = cur.next_field()? else { break }
+            if !first { out.push_str(", ") }
+            first = false
+            push_json_str(mut out, f.key_str()?)
+            out.push_str(": ")
+            match f.value.kind()? {
+                .Str => push_json_str(mut out, f.value.as_str()?)
+                _ => out.push_bytes(f.value.raw()?)
+            }
+        }
+        out.push_byte(125u8)
+        out.to_str()?
+    } catch { _ => raw }
+}

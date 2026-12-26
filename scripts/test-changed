@@ -63,7 +63,7 @@ def changed_files(base, cwd=ROOT):
 
 
 def ci_commands(runner_text):
-    """(suites, apart) read from every test command of ci-linux.sh. suites: {folder: ci-par argument} for what the ci-par pool runs (the per-test and split folders
+    """(suites, apart) read from every test command of ci-linux.sh. suites: {folder: all ci-par arguments} for what the ci-par pool runs (the per-test and split folders
     carry their flags). apart: {folder: how} for what only ci-linux.sh runs: the sharded kgate call and the node and bun test files."""
     suites, apart, ci_par_seen = {}, {}, False
     for line in runner_text.replace("\\\n", " ").splitlines():
@@ -96,7 +96,9 @@ def ci_commands(runner_text):
                     apart[a.split(":", 1)[0]] = "a ci-par run of its own"
                     per_test, split = False, None
                 else:
-                    suites[a.split(":", 1)[0]] = ("--per-test " if per_test else "--split %s " % split if split else "") + a
+                    folder = a.split(":", 1)[0]
+                    entry = ("--per-test " if per_test else "--split %s " % split if split else "") + a
+                    suites[folder] = (suites.get(folder, "") + " " + entry).strip()
                     per_test, split = False, None
                 i += 1
         elif "unittest" in tokens and "discover" in tokens and "-s" in tokens:
@@ -236,10 +238,14 @@ def main(argv):
         return 0
     env = dict(os.environ)
     env.setdefault("PYTHONPYCACHEPREFIX", "%s/ci-pycache" % os.environ.get("TMPDIR", "/tmp"))
+    env.setdefault("GIT_CONFIG_SYSTEM", str(ROOT / "scripts/ci-offline/gitconfig"))
     offline = str(ROOT / "scripts/ci-offline")
     if offline not in env["PATH"].split(":"):
         real = subprocess.run(["sh", "-c", "command -v chezmoi"], capture_output=True, text=True, env=env).stdout.strip()
+        real_git = subprocess.run(["sh", "-c", "command -v git"], capture_output=True, text=True, env=env).stdout.strip()
         env["CI_OFFLINE_REAL_CHEZMOI"] = env.get("CI_OFFLINE_REAL_CHEZMOI", real)
+        if not env.get("CI_OFFLINE_REAL_GIT") and not real_git.endswith(("scripts/ci-offline/git", "scripts/ci-offline/git-bin/git")):
+            env["CI_OFFLINE_REAL_GIT"] = real_git
         env["PATH"] = offline + ":" + env["PATH"]
     args = [part for folder in run for part in suites[folder].split()]
     sys.stdout.flush()

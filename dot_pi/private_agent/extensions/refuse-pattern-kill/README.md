@@ -6,7 +6,7 @@ backtick, kubectl/helm on another cluster's context, a bare `gh pr merge`, a loc
 (the same script Claude Code's hook runs); see the agent-harness README, "Pattern-kill guard", for the design, what it covers and what it does not.
 
 - **Door rule:** it adds `session_id` (Pi's session id) and `adapter: "pi"` to what it sends the classifier, so a playbook rule that names a shell command in its `At:` line is told once per Pi session (agent-harness README, "Door delivery"). The refusal text starts with "refused in agent sessions", which is what this extension blocks on.
-- **Refuses when the script hangs:** no answer in 25 s blocks the command and writes one line to the guard log (`timed-out.ts`, which the `browse-only` and `shartifact-vouch` extensions use too; agent-harness README, "When a check runs out of time").
+- **Refuses when the script hangs:** no answer in 25 s blocks the command and writes one line to the guard log (`timed-out.ts`, which the `shartifact-vouch` extension uses too; agent-harness README, "When a check runs out of time").
 - **Otherwise fails open:** a missing script, a missing `python3` or any other exit code allows the command.
 - **Does not touch** the `!` / `!!` commands you type yourself (a different event, `user_bash`).
 - **Does not cover** foreground `pi-subagents` children: they are launched with extension discovery off.

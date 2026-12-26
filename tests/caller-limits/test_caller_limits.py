@@ -17,10 +17,13 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "tests/guard-deadline"), str(ROOT / "tests/fleet-view"), str(ROOT / "tests/t3-workflows")]
+sys.path[:0] = [str(ROOT / "tests/support"), str(ROOT / "tests/guard-deadline"), str(ROOT / "tests/fleet-view"), str(ROOT / "tests/t3-workflows")]
 import apps  # noqa: E402  (the rendered hook files)
+import inproc  # noqa: E402  (runs unmodified caller_limits.py in-process after first real sh -c check per harness)
 import test_watchdog_lost_notices as watchdog  # noqa: E402  (a scan of the real watchdog)
 from sqlite_fixture import add_provider_thread, add_thread, make_db  # noqa: E402
+
+_REAL_VERIFIED = set()  # harnesses whose rendered sh -c command has already been proven in this process
 
 HARNESS = ".local/share/agent-harness"
 SOURCE = ROOT / "dot_local/share/agent-harness"
@@ -29,8 +32,7 @@ CHECK = HARNESS + "/hooks/caller_limits.py"
 HOMELAB_FILE = "/etc/agent-harness/homelab-chat.json"
 SCOUT_MODEL = "scout-model"
 FILES = {"hooks/caller_limits.py": "hooks/caller_limits.py", "hooks/guard_deadline.py": "hooks/guard_deadline.py", "hooks/homelab_chat_allowlist.py": "hooks/homelab_chat_allowlist.py",
-         "hooks/executable_browse_only_antigravity.py": "hooks/browse_only_antigravity.py", "hooks/browse_only_hook.py": "hooks/browse_only_hook.py", "hooks/browse_only.py": "hooks/browse_only.py",
-         "hooks/check_files.py": "hooks/check_files.py",
+         "hooks/antigravity_payload.py": "hooks/antigravity_payload.py",
          "seats/seats.json": "seats/seats.json",
          "workflow_clients/land-evidence.py": "workflow_clients/land-evidence.py",
          "canonical/skills/auditing-obligations/scripts/thread_seats.py": "canonical/skills/auditing-obligations/scripts/thread_seats.py"}
@@ -46,7 +48,7 @@ PR_OPEN = "pr-open --title 'A fix' --body-file body.md"
 OPENS_A_PULL_REQUEST = [("Bash", {"command": PR_OPEN}, "run_command", {"CommandLine": PR_OPEN}),
                         ("mcp__t3-code__pull_request_create", {}, "call_mcp_tool", {"ServerName": "t3-code", "ToolName": "tool_call", "Arguments": json.dumps({"name": "pull_request_create", "arguments": {}})})]
 
-PASSES = {"claude": {""}, "antigravity": {"", "allow"}}  # Antigravity's browse-only check, in the same command, answers a shell command that passes with an allow
+PASSES = {"claude": {""}, "antigravity": {"", "allow"}}  # Antigravity answers a shell command that passes with an allow, and other tools with {}
 
 
 def command(app, event="PreToolUse"):
@@ -64,6 +66,7 @@ class Home(unittest.TestCase):
             shutil.copy((RENDERED if source.startswith("hooks/") else SOURCE) / source, path)
         self.homelab = self.home / "homelab-chat.json"
         (self.home / CHECK).write_text(self.in_scratch((self.home / CHECK).read_text()))
+        self._base_files = {target: (self.home / HARNESS / target).read_text() for target in FILES.values()}
         self.models(builder="builder-model")
         self.db = self.home / ".t3/userdata/statev2.sqlite"
         self.db.parent.mkdir(parents=True)
@@ -95,18 +98,39 @@ class Home(unittest.TestCase):
                 db.execute("INSERT INTO fixture_rows VALUES ('message', ?)", (json.dumps(message),))
         return thread_id
 
-    def provider_thread(self, thread_id, native_id, driver="codex", instance_id="codex", updated_at="1"):
+    def provider_thread(self, thread_id, native_id, driver="codex", instance_id="codex", updated_at="1", status="idle"):
         with contextlib.closing(sqlite3.connect(self.db)) as db, db:
-            add_provider_thread(db, thread_id, native_id, driver=driver, instance_id=instance_id, updated_at=updated_at)
+            add_provider_thread(db, thread_id, native_id, driver=driver, instance_id=instance_id, updated_at=updated_at, status=status)
 
     def run_command(self, text, thread_id, stdin="", **env):
         env = {"HOME": str(self.home), "PATH": os.environ["PATH"], **({"T3CODE_THREAD_ID": thread_id} if thread_id else {}), **env}
         return subprocess.run(["sh", "-c", text], input=stdin, capture_output=True, text=True, env=env, timeout=30)
 
+    def _can_run_inproc(self, app):
+        if os.environ.get("CI_OLD_SUITE") or app not in _REAL_VERIFIED:
+            return False
+        if (self.home / ".config/agent-harness/caller-limits.off").exists():
+            return False
+        for target, base_text in self._base_files.items():
+            path = self.home / HARNESS / target
+            if not path.exists() or path.read_text() != base_text:
+                return False
+        return True
+
     def ask(self, thread_id, tool, value, app="claude"):
         """(`allow`, `deny` or `` for no opinion, the reason)."""
         call = {"tool_name": tool, "tool_input": value} if app == "claude" else {"toolCall": {"name": tool, "args": value}, "cwd": "/"}
-        done = self.run_command(self.in_scratch(command(app)), thread_id, json.dumps(call))
+        payload = json.dumps(call)
+        done = None
+        if self._can_run_inproc(app):
+            env = {"HOME": str(self.home), "PATH": os.environ["PATH"], **({"T3CODE_THREAD_ID": thread_id} if thread_id else {})}
+            cand = inproc.run(self.home / CHECK, "--harness", app, input=payload, env=env)
+            if cand.returncode == 0 or (app == "claude" and cand.returncode == 2):
+                done = cand
+        if done is None:
+            done = self.run_command(self.in_scratch(command(app)), thread_id, payload)
+            if done.returncode == 0 or (app == "claude" and done.returncode == 2):
+                _REAL_VERIFIED.add(app)
         if done.returncode == 2 and app == "claude":
             return "deny", done.stderr
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -350,6 +374,15 @@ class NoAnswer(Home):
         self.thread("workflow:1", run=("steward-x", "run-steward"))
         self.assertEqual(self.run_command("/usr/bin/python3 -I $HOME/%s --check-record" % CHECK, "x").returncode, 0)
 
+    def test_check_record_allows_not_loaded_codex_thread_and_fails_on_broken_loaded_row(self):
+        self.thread("workflow:1", run=("steward-x", "run-steward"))
+        self.provider_thread("codex-pending", None, status="not_loaded", updated_at="2")
+        done = self.run_command("/usr/bin/python3 -I $HOME/%s --check-record" % CHECK, "x")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.provider_thread("codex-broken", None, status="idle", updated_at="3")
+        bad = self.run_command("/usr/bin/python3 -I $HOME/%s --check-record" % CHECK, "x")
+        self.assertEqual(bad.returncode, 1, bad.stdout)
+
     def test_the_log_names_the_file_an_older_install_lacks(self):
         self.thread("job", run=("steward-x", "run-steward"))
         self.thread("t")
@@ -379,7 +412,7 @@ class NoAnswer(Home):
                 with self.subTest(check=name, app=app):
                     call = READS[0][:2] if app == "claude" else READS[0][2:]
                     self.assertEqual(self.ask("workflow:1", *call, app=app)[0], "deny")
-                    self.assertEqual(self.ask("mcp:1", *call, app=app)[0], max(PASSES[app]) if passes else "deny")
+                    self.assertEqual(self.ask("mcp:1", *call, app=app)[0], "" if passes else "deny")
 
     def test_a_missing_and_a_broken_check_do_not_look_at_the_saved_answer(self):
         """A job is refused and the rest go on; on the homelab chat's machine every T3 thread is refused every tool. A thread with a saved answer is no exception."""
@@ -394,51 +427,10 @@ class NoAnswer(Home):
                 for app in ("claude", "antigravity"):
                     for thread in ("mcp:new", "mcp:saved", "scout:saved", "workflow:new", "workflow:saved"):
                         with self.subTest(homelab=homelab, text=text, app=app, thread=thread):
-                            self.assertEqual(self.answers(thread, READS + WRITES[:1], app), {"deny"} if homelab or thread.startswith("workflow:") else PASSES[app])
+                            self.assertEqual(self.answers(thread, READS + WRITES[:1], app), {"deny"} if homelab or thread.startswith("workflow:") else {""})
 
 
-class ItsOwnFiles(Home):
-    """An agent may not change this check, its switch or what it saved. The browse-only check holds that rule, here with the list of the personal profile."""
-    OFF = ".config/agent-harness/caller-limits.off"
-
-    def setUp(self):
-        super().setUp()
-        shutil.copy(apps.hooks_render.hooks_dir("personal") / "check_files.json", self.home / HARNESS / "hooks")
-
-    def judged(self, tool, value):
-        done = subprocess.run([sys.executable, "-I", str(self.home / HARNESS / "hooks/browse_only_hook.py"), "--harness", "claude"], input=json.dumps({"tool_name": tool, "tool_input": value}),
-                              capture_output=True, text=True, env={"HOME": str(self.home), "PATH": os.environ["PATH"]}, timeout=30)
-        self.assertIn(done.returncode, (0, 2), done.stderr)
-        return done.returncode == 2, done.stderr
-
-    @unittest.skipUnless(all(map(shutil.which, ("chezmoi", "jq", "node"))), "chezmoi, jq and node needed")
-    def test_no_app_lets_an_agent_switch_it_off(self):
-        """Each app's own hooks get the call as that app sends it."""
-        machine = apps.Machine(self)
-        for app in apps.APPS:
-            calls = [("shell", "touch ~/" + self.OFF, "touch ~/notes.md")]
-            if app in apps.FILE_EDITS:
-                calls.append(("write", str(machine.home / self.OFF), str(machine.home / "notes.md")))
-            for tool, switch, other in calls:
-                with self.subTest(app=app, tool=tool):
-                    text = machine.refused(app, tool, switch)
-                    self.assertIn("a file of the safety checks", text or "it ran")
-                    self.assertNotIn("caller-limits", text)   # the refusal does not teach the switch
-                    self.assertIsNone(machine.refused(app, tool, other))
-
-    def test_an_agent_may_not_change_it_or_what_it_reads(self):
-        for change in ("echo > ~/" + self.OFF, "rm ~/" + CHECK, "rm ~/.local/state/agent-ops/coordinator-relay-thread-id", "rm -r ~/.local/state/agent-harness/callers",
-                       "echo '{}' > ~/.local/state/agent-harness/callers/x.json", "cp /tmp/x ~/%s/hooks/homelab_chat_allowlist.py" % HARNESS,
-                       "cp /tmp/x ~/%s/canonical/skills/auditing-obligations/scripts/thread_seats.py" % HARNESS):
-            self.assertTrue(self.judged("Bash", {"command": change})[0], change)
-        self.assertTrue(self.judged("Write", {"file_path": str(self.home / self.OFF), "content": ""})[0])
-
-    def test_a_document_that_names_the_files_may_be_edited_and_a_lost_check_put_back(self):
-        note = "The switch is ~/%s and the check is ~/%s." % (self.OFF, CHECK)
-        self.assertFalse(self.judged("Edit", {"file_path": str(self.home / "notes.md"), "old_string": "x", "new_string": note})[0])
-        for command in ("echo '%s' >> ~/notes.md" % note, "ls ~/" + self.OFF, "chezmoi apply --force --parent-dirs ~/" + CHECK):
-            self.assertFalse(self.judged("Bash", {"command": command})[0], command)
-
+class SavedAnswers(Home):
     def test_the_check_itself_still_saves_the_answer_of_a_first_call(self):
         self.thread("scout", "Seat: Scout")
         self.assertEqual(self.ask("scout", "Write", {})[0], "deny")
@@ -447,57 +439,25 @@ class ItsOwnFiles(Home):
         self.assertEqual(self.ask("scout", "Write", {})[0], "deny")
 
 
-class BrowseOnlyInAntigravity(Home):
-    """One command answers for the caller check and the browse-only check there. Whatever happens to the first, the second still judges the call."""
-    BROWSER = ("open_browser_url", {"Url": "https://example.com"})
+class AntigravityCallerLimits(Home):
+    """In Antigravity, caller_limits translates tool calls with antigravity_payload.py and answers allowed calls cleanly."""
 
     def hook(self, name, text):
         (self.home / HARNESS / "hooks" / name).write_text(text)
 
-    def judged(self, thread_id):
-        """The browse-only check refuses its call, and a shell command gets its answer."""
-        said, why = self.ask(thread_id, *self.BROWSER, app="antigravity")
-        self.assertEqual((said, "Browse" in why), ("deny", True), why)
-        self.assertEqual(self.ask(thread_id, *READS[0][2:], app="antigravity")[0], "allow")
-
-    def test_it_judges_beside_the_caller_check(self):
-        self.judged(self.thread("t"))
-
-    def test_it_judges_with_the_caller_check_taken_out(self):
-        self.write(".config/agent-harness/caller-limits.off", "")
-        self.judged(self.thread("workflow:1", run=("steward-x", "run-steward")))
-
-    def test_it_judges_when_the_caller_check_is_missing(self):
-        (self.home / CHECK).unlink()
-        self.judged("t")
-
-    def test_it_judges_when_the_caller_check_crashes(self):
-        """At its start, and while it looks up the thread: it has not read the call by then, so the browse-only check still gets it."""
-        source = (self.home / CHECK).read_text()
-        lookup = "def caller(thread_id):\n"
-        self.assertEqual(source.count(lookup), 1)
-        for text in ("raise ValueError", source.replace(lookup, lookup + "    raise ValueError\n")):
-            with self.subTest(text[:20]):
-                self.hook("caller_limits.py", text)
-                self.judged("t")
-
-    def test_neither_loses_the_refusal_of_the_other(self):
-        """The first is what the browse-only check does today when it fails: a crash lets the call run and leaves one line, and running out of time refuses."""
-        self.thread("s", "Seat: Scout")
+    def test_allowed_calls_pass_and_blocked_calls_are_denied(self):
         self.thread("t")
-        hangs = "import signal; signal.pause()"
-        for name, file, text, passes in (("missing", "browse_only_hook.py", None, True), ("crashed", "browse_only_hook.py", "raise ValueError", True),
-                                         ("out of time", "browse_only_hook.py", hangs, False), ("adapter missing", "browse_only_antigravity.py", None, None)):
-            if name == "out of time":  # only here: on a busy computer the other cases can take more than a second to start
-                adapter = (self.home / HARNESS / "hooks/browse_only_antigravity.py").read_text()
-                self.hook("browse_only_antigravity.py", re.sub(r"(?m)^GUARD_LIMIT_S = \d+", "GUARD_LIMIT_S = 1", adapter))
-            (self.home / HARNESS / "hooks" / file).unlink() if text is None else self.hook(file, text)
-            with self.subTest(name):
-                self.assertEqual(self.ask("s", *WRITES[0][2:], app="antigravity")[0], "deny")
-                if passes is not None:
-                    before = len(self.lines("agent-harness/guard.jsonl"))
-                    self.assertEqual([self.ask(thread, *READS[0][2:], app="antigravity")[0] for thread in ("s", "t")], ["allow" if passes else "deny"] * 2)
-                    self.assertEqual([line["rule"] for line in self.lines("agent-harness/guard.jsonl")[before:]], ["browse-only-adapter" if passes else "timed-out"] * 2)
+        self.thread("s", "Seat: Scout")
+        self.assertEqual(self.ask("t", *READS[0][2:], app="antigravity")[0], "allow")
+        self.assertEqual(self.ask("t", *WRITES[0][2:], app="antigravity")[0], "")
+        self.assertEqual(self.ask("s", *WRITES[0][2:], app="antigravity")[0], "deny")
+
+    def test_when_off_or_missing_or_crashed_a_normal_thread_passes_with_empty_json(self):
+        self.write(".config/agent-harness/caller-limits.off", "")
+        self.assertEqual(self.ask(self.thread("workflow:1", run=("steward-x", "run-steward")), *READS[0][2:], app="antigravity"), ("", ""))
+        (self.home / ".config/agent-harness/caller-limits.off").unlink()
+        (self.home / CHECK).unlink()
+        self.assertEqual(self.ask("t", *READS[0][2:], app="antigravity"), ("", ""))
 
     def test_the_caller_check_out_of_time_is_a_refusal(self):
         source = (self.home / CHECK).read_text().replace("DEADLINE_S = 15", "DEADLINE_S = 1").replace("def caller(thread_id):\n", "def caller(thread_id):\n    signal.pause()\n")
@@ -505,31 +465,10 @@ class BrowseOnlyInAntigravity(Home):
         self.assertEqual(self.ask("t", *READS[0][2:], app="antigravity")[0], "deny")
         self.assertEqual([line["check"] for line in self.lines("agent-harness/guard.jsonl")], ["caller check"])
 
-    def test_it_does_not_run_for_a_call_the_caller_may_not_make(self):
-        self.hook("browse_only_hook.py", "import os; open(os.path.expanduser('~/ran'), 'w')")
-        self.assertEqual(self.ask(self.thread("s", "Seat: Scout"), *WRITES[0][2:], app="antigravity")[0], "deny")
-        self.assertFalse((self.home / "ran").exists())
-        self.ask(self.thread("t"), *WRITES[0][2:], app="antigravity")
-        self.assertTrue((self.home / "ran").exists())
-
-    def test_a_normal_call_gets_the_answer_of_the_browse_only_check_alone(self):
-        self.thread("t")
-        for tool, value in [call[2:] for call in READS + WRITES] + [self.BROWSER]:
-            with self.subTest(tool):
-                call = json.dumps({"toolCall": {"name": tool, "args": value}, "cwd": "/"})
-                alone = self.run_command('/usr/bin/python3 -I "$HOME/%s/hooks/browse_only_antigravity.py"' % HARNESS, "t", call)
-                self.assertEqual(self.run_command(self.in_scratch(command("antigravity")), "t", call).stdout, alone.stdout)
-
-    def test_the_homelab_chat_gets_its_allow_only_when_both_pass(self):
+    def test_the_homelab_chat_gets_its_allow_on_allowed_calls(self):
         self.write(self.homelab, {"projectIds": ["chat"]})
         call = ("run_command", {"CommandLine": BOT["command"]}, "antigravity")
         self.assertEqual(self.ask(self.thread("c", project="chat"), *call)[0], "allow")
-        self.hook("browse_only_hook.py", "import sys; sys.stderr.write('no page'); sys.exit(2)")
-        self.assertEqual(self.ask("c", *call), ("deny", "no page"))
-
-    def test_the_time_limit_of_the_caller_check_is_off_before_the_browse_only_check_starts(self):
-        self.hook("browse_only_antigravity.py", "import signal\ndef decide(raw): return {'decision': 'deny', 'reason': '%g s left' % signal.getitimer(signal.ITIMER_REAL)[0]}")
-        self.assertEqual(self.ask(self.thread("t"), *READS[0][2:], app="antigravity"), ("deny", "0 s left"))
 
 
 class Reminder(Home):
@@ -560,6 +499,7 @@ class Reminder(Home):
 
     def test_it_says_nothing_without_a_role(self):
         self.assertEqual(self.remind("Hello."), "")
+        self.assertEqual(self.remind("Please review this.\nLine two.\nLine three.\nSeat: Builder · a model\nDo this."), "")
 
     def test_main_whose_first_message_names_no_role_is_sent_to_its_role_file(self):
         """An ordinary chat of the owner, with the same first message, gets nothing."""
@@ -598,44 +538,30 @@ class Reminder(Home):
         claude_text = self.run_command(command("claude", "SessionStart"), "pi-builder", "{}").stdout.strip()
         driver = """
 import { pathToFileURL } from "node:url";
-const [extPath, persistStr] = process.argv.slice(1);
-const persist = persistStr === "true";
+const [extPath] = process.argv.slice(1);
 const mod = await import(pathToFileURL(extPath).href);
 const sent = [];
-const history = [{ role: "compactionSummary", summary: "s" }];
 const handlers = {};
 const pi = {
   on(event, fn) { (handlers[event] ||= []).push(fn); },
-  sendMessage(msg, opts) {
-    sent.push({ msg, opts });
-    if (persist) history.push({ role: "custom", ...msg, timestamp: 1 });
-  },
+  sendMessage(msg, opts) { sent.push({ msg, opts }); },
 };
 mod.default(pi);
-for (const fn of handlers.session_compact || []) await fn({ type: "session_compact", reason: "manual", willRetry: false }, { isIdle: () => false });
-let ctxOut = null;
-for (const fn of handlers.context || []) {
-  const res = await fn({ type: "context", messages: history });
-  if (res) ctxOut = res;
-}
-console.log(JSON.stringify({ sent, ctxOut }));
+for (const fn of handlers.session_compact || []) await fn({ type: "session_compact", reason: "manual", willRetry: false });
+console.log(JSON.stringify({ sent, contextHandlers: (handlers.context || []).length }));
 """
-        for tid, persist, want in (("pi-builder", "true", claude_text), ("pi-builder", "false", claude_text), ("pi-plain", "true", ""), ("", "true", "")):
-            with self.subTest(tid=tid, persist=persist):
-                done = self.run_command("node --input-type=module -e %s %s %s" % tuple(map(shlex.quote, (driver, str(ext), persist))), tid)
+        for tid, want in (("pi-builder", claude_text), ("pi-plain", ""), ("", "")):
+            with self.subTest(tid=tid):
+                done = self.run_command("node --input-type=module -e %s %s" % tuple(map(shlex.quote, (driver, str(ext)))), tid)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 out = json.loads(done.stdout)
+                self.assertEqual(out["contextHandlers"], 0)
                 if not want:
                     self.assertEqual(out["sent"], [])
-                    self.assertIsNone(out["ctxOut"])
-                elif persist == "true":
+                else:
                     self.assertEqual(len(out["sent"]), 1)
                     self.assertEqual(out["sent"][0]["msg"]["content"], want)
                     self.assertEqual(out["sent"][0]["opts"], {"triggerTurn": False})
-                    self.assertIsNone(out["ctxOut"])
-                else:
-                    self.assertIsNotNone(out["ctxOut"])
-                    self.assertEqual(out["ctxOut"]["messages"][-1]["content"], want)
 
 
 class EndOfTurn(Home):
@@ -667,10 +593,16 @@ class Wiring(unittest.TestCase):
         self.assertIn("caller_limits.py", codex["hooks"]["SessionStart"][0]["hooks"][0]["command"])
         trust = apps.access.chezmoi("personal", "execute-template", stdin=(ROOT / "run_after_90_codex_hook_trust.sh.tmpl").read_text())
         self.assertIn('--event sessionStart --label "role reminder"', trust)
-        self.assertEqual(settings["permissions"]["deny"], ["Artifact", "ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow"])
+        self.assertEqual(settings["permissions"]["deny"], [
+            "Artifact", "ListAgents", "ReportFindings", "ScheduleWakeup", "Workflow",
+            "mcp__t3-code__preview_act", "mcp__t3-code__preview_dialog", "mcp__t3-code__preview_evaluate",
+            "mcp__t3-code__preview_navigate", "mcp__t3-code__preview_open", "mcp__t3-code__preview_recording_start",
+            "mcp__t3-code__preview_recording_stop", "mcp__t3-code__preview_resize", "mcp__t3-code__preview_set_appearance",
+            "mcp__t3-code__preview_snapshot", "mcp__t3-code__preview_status", "mcp__t3-code__preview_wait_for",
+        ])
         self.assertEqual(settings["env"]["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"], "1")
         every = next(g for g in apps.rendered("antigravity")["agent-harness-shell-guard"]["PreToolUse"] if g["matcher"] == "*")
-        self.assertEqual(["caller_limits.py" in h["command"] for h in every["hooks"] if "browse_only_antigravity.py" in h["command"]], [True])  # one entry for both
+        self.assertEqual(["caller_limits.py" in h["command"] for h in every["hooks"] if "caller_limits.py" in h["command"]], [True])
 
     def test_the_switch_takes_out_all_four_and_nothing_else(self):
         """The way out before a revert: the script of before knows none of these entries and would leave them. Switched off, it leaves what a computer that never had them gets."""

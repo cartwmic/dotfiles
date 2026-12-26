@@ -1,7 +1,7 @@
 {{- /*
   Installs the gh wrapper on every desktop profile (personal and axon-work-computer; Termux is out of scope, docs/profiles.md) and in container mode (docs/container-mode.md). docs/gh-wrapper.md.
   Writes ~/.local/share/gh-wrapper/bin/gh (scripts/gh-wrapper), ~/.local/share/gh-wrapper/lib/*.py (scripts/gh-wrapper-lib), ~/.config/gh-wrapper/budget
-  (`on` or `off`), ~/.config/gh-wrapper/policy (`on` on personal, `off` elsewhere: the work rules of lib/gh_policy.py) and ~/.config/mise/conf.d/gh-wrapper.toml
+  (`on` or `off`), ~/.config/gh-wrapper/policy (`on` on personal, `off` elsewhere: the work rules of lib/gh_policy.py), ~/.config/gh-wrapper/shartifacts-link (`on` on axon-work-computer, `off` elsewhere: work-profile internal-link refusal in agent sessions) and ~/.config/mise/conf.d/gh-wrapper.toml
   (in container mode also the symlink ~/.local/bin/gh -> the wrapper: the pod's image puts ~/.local/bin first on the PATH of every process, T3 and its daemon included), and removes the leak-guard install this replaces when it carries the old mark.
   Local chezmoi data, both optional:
     ghBudget:
@@ -44,8 +44,8 @@ names=""
 {{-   $text := include (printf "scripts/gh-wrapper-lib/%s" (base $f)) }}
 {{- /* On personal an issue needs no form (docs/gh-wrapper.md). The work computer, where these rules are off, keeps the file as it is. */}}
 {{-   if and (eq $.profile "personal") (eq (base $f) "gh_policy.py") }}{{ $text = $text | replace `"issue create": "issue-form", "issue new": "issue-form", ` "" | replace "`issue-open` (Problem, Wanted, Done when, one kind label)" "`issue-open`" }}{{ end }}
-{{- /* The word check of closing notes is personal only: the work computer keeps the file as it is without that part. */}}
-{{-   if and (ne $.profile "personal") (eq (base $f) "gh_comment_check.py") }}{{ $text = regexReplaceAllLiteral `(?s)# --- private-words: personal only \(begin\) ---\n.*?# --- private-words: personal only \(end\) ---\n` $text "" }}{{ end }}
+{{- /* The private-words check (and its snapshot cleanup) is personal only: the work computer keeps both files without that part. */}}
+{{-   if and (ne $.profile "personal") (or (eq (base $f) "gh_comment_check.py") (eq (base $f) "gh_comment.py")) }}{{ $text = regexReplaceAllLiteral `(?s)# --- private-words: personal only \(begin\) ---\n.*?# --- private-words: personal only \(end\) ---\n` $text "" }}{{ end }}
 printf '%s' {{ $text | b64enc | quote }} | base64 -d > "$lib/{{ base $f }}.tmp"
 chmod 644 "$lib/{{ base $f }}.tmp"
 mv "$lib/{{ base $f }}.tmp" "$lib/{{ base $f }}"
@@ -59,6 +59,8 @@ printf '%s\n' {{ if $on }}on{{ else }}off{{ end }} > "$HOME/.config/gh-wrapper/b
 mv "$HOME/.config/gh-wrapper/budget.tmp" "$HOME/.config/gh-wrapper/budget"
 printf '%s\n' {{ if eq .profile "personal" }}on{{ else }}off{{ end }} > "$HOME/.config/gh-wrapper/policy.tmp"
 mv "$HOME/.config/gh-wrapper/policy.tmp" "$HOME/.config/gh-wrapper/policy"
+printf '%s\n' {{ if eq .profile "axon-work-computer" }}on{{ else }}off{{ end }} > "$HOME/.config/gh-wrapper/shartifacts-link.tmp"
+mv "$HOME/.config/gh-wrapper/shartifacts-link.tmp" "$HOME/.config/gh-wrapper/shartifacts-link"
 installed=1
 if [ -e "$dir/gh" ] && ! grep -qF "$MARK" "$dir/gh"; then
   installed=0

@@ -65,9 +65,14 @@ class SeatRules(unittest.TestCase):
         # In the playbook, not in the main-inbox skill: Main asks questions in chats that never load the skill.
         self.need("main", ("Every question you ask Michael needs a card", "ask the Coordinator for a card in the same turn"))
 
-    def test_main_names_no_cause_or_saving_as_a_fact_before_it_is_compared(self):
-        # Word for word: this exact text was tried on Main with and without the rule.
-        self.need("main", ('- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Not compared: say "not tested" in the same sentence, name what else could explain the numbers, and order only the test. Once it is compared, say the result plainly.\n',))
+    def test_nobody_names_a_cause_or_a_saving_as_a_fact_before_it_is_compared(self):
+        # Word for word: this exact text was tried on each of them with and without the rule.
+        for seat in ("main", "lead", "coordinator"):
+            self.need(seat, ('- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Not compared: say "not tested" in the same sentence, name what else could explain the numbers, and order only the test. Once it is compared, say the result plainly.\n',))
+
+    def test_a_lead_compares_its_brief_with_the_board(self):
+        # Word for word: this exact text was tried with and without the rule.
+        self.need("lead", ("- Compare your brief first with what the owner agreed on the board item and in its comments. Their newest word counts; an agent's note or plan is no agreement. When the brief leaves out or forbids an agreed part, name the difference to the Coordinator and wait for the answer before you design or build. When it does not, start.\n",))
 
     def test_main_answers_a_card_with_a_yes_from_before_it_opened(self):
         text = (SEATS.parent / "canonical/skills/main-inbox/SKILL.md").read_text(encoding="utf-8")
@@ -133,9 +138,9 @@ class SeatRules(unittest.TestCase):
             self.assertIn(path, block + "\n", f"{path.strip()} must be in the personal-only ignore block")
 
     def test_the_coordinator_points_to_decision_clis_and_avoids_duplicating_lead_rules(self):
-        self.need("coordinator", ("decision-open", "decision-answer", "gate-park --recommend", "--help", "`URGENT:`", "on exit 1, stop and tell Main", "Any plan he must approve needs `planRecord`", '"urgent": true', "Follow `lead.md` for", "which decision answers count"))
-        for gone in ("coordinator ask open", "t3 workflow store list", "DECISION_INPUT_END", "DECISION_NOTE_END", "<short-name>-<yyyymmdd>-<n>"):
-            self.assertNotIn(gone, rules("coordinator"), "CLI heredoc manuals belong in --help, not duplicated in coordinator.md")
+        self.need("coordinator", ("decision-open", "decision-answer", "gate-park --recommend", "--help", "`URGENT:`", "on exit 1, stop and tell Main", '"urgent": true', "Follow `lead.md` for", "which decision answers count"))
+        for gone in ("coordinator ask open", "t3 workflow store list", "DECISION_INPUT_END", "DECISION_NOTE_END", "<short-name>-<yyyymmdd>-<n>", "planRecord", "plan-record"):
+            self.assertNotIn(gone, rules("coordinator"), "CLI heredoc manuals and retired plan-record belong out of coordinator.md")
         for seat in ("lead", "reviewer", "computer"):
             self.assertNotIn("Always open cards via `decision-open`", rules(seat))
 
@@ -152,7 +157,7 @@ class SeatRules(unittest.TestCase):
 
     def test_one_lead_owns_each_job_large_or_small_and_builders_are_only_for_parallel_parts(self):
         self.need("coordinator", ("Give each job, large or small, to one lead, who owns it from start to finish", "Start one new lead for each job, as a top-level thread in `personal hq`",
-                                  "two or three small items when they belong together", "then the board item, the owner's exact words with the message they stand in"))
+                                  "two or three small items when they belong together", "then the board item (whose `Said:` message pointers carry the owner's own words"))
         self.need("lead", ("Own one job, large or small, from the owner's request to the closeout", "build it yourself", "Use a builder only for a part that can run beside other work; the job stays yours",
                            "send the landing thread named in your brief one message"))
         for seat in ("coordinator", "lead"):
@@ -207,7 +212,7 @@ class SeatRules(unittest.TestCase):
 
     def test_decision_open_explains_what_the_coordinator_brief_leaves_to_it(self):
         help_text = subprocess.run([sys.executable, "-B", str(REPO / "dot_local/bin/executable_decision-open"), "--help"], capture_output=True, text=True, check=True, timeout=30).stdout
-        for words in ('copy its Item: line into "item"', '"urgent":false', "fail closed; stop and tell Main", '"planRecord"', "inbox off"):  # it misses a plan the card never calls one, so the brief keeps that rule too
+        for words in ('copy its Item: line into "item"', '"urgent":false', "fail closed; stop and tell Main", "--send-with-missing", "inbox off"):
             self.assertIn(words, help_text)
 
 

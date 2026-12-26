@@ -848,6 +848,7 @@ class IssueBody(unittest.TestCase):
         self.assertIn(self.HOW_TO, api[1])
 
 
+@unittest.skipIf(PERSONAL_RENDER, "the rule is on the work computer only; on personal the gh wrapper checks comments at posting time")
 class PublicComment(unittest.TestCase):
     """A comment or review that carries text goes through `public-text-check` first, unless its repository is known to be private."""
     ORIGINS = {"/work": "https://github.com/cartwmic/dotfiles.git"}
@@ -1632,7 +1633,8 @@ class HeavyOutsideThePod(unittest.TestCase):
                 self.assertEqual(self.outside(text)[0], "heavy")
         rule, message, matched = self.outside("heavy-gate --wait 7200 -- /tmp/p5-all.sh")
         self.assertEqual((rule, matched), ("heavy", "heavy-gate"))
-        self.assertIn("run-and-wake -- kgate -- /tmp/p5-all.sh", message)
+        self.assertIn("Run it on the cluster: `kgate test <path or suite>`, from the repository root", message)
+        self.assertIn("run-and-wake -- kgate -- <cmd>", message)
         self.assertIsNone(self.outside("heavy-gate priorities"))
         self.assertIsNone(self.outside("kgate -- heavy-gate --wait 7200 -- /tmp/p5-all.sh"))
         for text in Heavy.ALLOWED:
@@ -1647,6 +1649,64 @@ class HeavyOutsideThePod(unittest.TestCase):
                     self.assertIsNone(self.outside("heavy-gate -- sh -c %s" % shlex.quote(text), platform="darwin", profile=profile))
                 for profile in ("axon-work-computer", None):
                     self.assertIsNone(self.outside(text, platform="linux", profile=profile))
+
+    def test_plain_help_and_version_pass_while_real_tests_stay_refused_with_fixed_hint(self):
+        # Single plain commands whose only argument is --help or --version pass (no pipe, redirect, wrapper, assignment or variable).
+        allowed = (
+            "python3 scripts/ci-par.py --help",
+            "scripts/ci-par.py --help",
+            "python3 -m unittest --help",
+            "python3 -m unittest discover --help",
+            "python3 -m pytest --help",
+            "python3 -m pytest --version",
+            "pytest --help",
+            "pytest --version",
+            "vitest --help",
+            "vitest --version",
+        )
+        for text in allowed:
+            with self.subTest(allowed=text):
+                self.assertIsNone(self.outside(text))
+                self.assertIsNone(check(text, container=True))
+
+        # Everything refused before stays refused: real tests, redirected/piped/wrapped/variable forms, bash -n, shell suite scripts, and --help=false.
+        still_refused = (
+            ("python3 -m unittest discover -s tests/profiles 2>&1", "python3 -m unittest discover"),
+            ("python3 -m unittest discover -s tests/profiles > --help", "python3 -m unittest discover"),
+            ("python3 -m unittest test_ci_suite.TestCiSuiteRun.test_missing_chezmoi_refuses 2>&1", "python3 -m unittest"),
+            ("python3 tests/test-ledger/test_runner.py", "test_runner.py"),
+            ("scripts/ci-linux.sh --help", "ci-linux.sh"),
+            ("scripts/ci-suite --help", "ci-suite"),
+            ("bash -n scripts/ci-linux.sh", "ci-linux.sh"),
+            ("sh -n scripts/ci-linux.sh", "ci-linux.sh"),
+            ("vitest run -v", "vitest"),
+            ("npx vitest --help", "npx vitest"),
+            ("npx vitest --version", "npx vitest"),
+            ("bunx vitest --help", "bunx vitest"),
+            ("pnpx vitest --help", "pnpx vitest"),
+            ("npx vitest run -v", "npx vitest"),
+            ("npx vitest --help=false", "npx vitest"),
+            ("npx vitest --version=false", "npx vitest"),
+            ("npx vitest run --help", "npx vitest"),
+            ("python3 scripts/ci-par.py --help 2>&1", "ci-par.py"),
+            ("python3 scripts/ci-par.py --help | head", "ci-par.py"),
+            ("env python3 scripts/ci-par.py --help", "ci-par.py"),
+            ("FOO=1 python3 scripts/ci-par.py --help", "ci-par.py"),
+            ("python3 scripts/ci-par.py --split 2 tests/x --help", "ci-par.py"),
+            ("python3 -m unittest --help; python3 -m unittest discover -s tests/profiles", "python3 -m unittest"),
+            ("python3 -B -m unittest --help", "python3 -m unittest"),
+            ('python3 scripts/ci-par.py --help && echo "$HOME"', "ci-par.py"),
+        )
+        fixed = "Run it on the cluster: `kgate test <path or suite>`, from the repository root"
+        for text, spelling in still_refused:
+            with self.subTest(refused=text):
+                rule, message, matched = self.outside(text)
+                self.assertEqual((rule, matched), ("heavy", spelling))
+                self.assertIn(fixed, message)
+                self.assertNotIn("'2>&1'", message)
+                self.assertNotIn("'>'", message)
+                pod = bash_rules.refusal(text, ctx(container=True))
+                self.assertEqual((pod[0], pod[2]), ("heavy", spelling))
 
 
 @on_work
@@ -2680,16 +2740,10 @@ class CheckMustGuard(unittest.TestCase):
     def test_the_refusal_says_what_makes_a_check_count(self):
         sentence = "A check counts only when the command it guards runs on the check's success"
         self.assertIn(sentence, self.merge("! %s && %s" % (self.BODY, self.MERGE)))
-        if not PERSONAL_RENDER:      # the personal text is below
+        if not PERSONAL_RENDER:      # public_comment_rule is on work only
             self.assertIn(sentence, self.comment("! %s && %s" % (self.CHECK, self.POST)))
 
-    @unittest.skipUnless(PERSONAL_RENDER, "the personal render's own text; test_personal_render.py runs this file on it")
-    def test_the_personal_refusal_names_the_reply_tool_which_runs_the_check_itself(self):
-        said = self.comment("! %s && %s" % (self.CHECK, self.POST))
-        self.assertIn("`pr-thread-reply --repo cartwmic/dotfiles --pr N --body-file F`", said)
-        self.assertNotIn("A check counts only when", said)      # there is no check to place
-        self.assertIn("A check counts only when", self.comment("! %s && gh issue comment 5 --body-file %s" % (self.CHECK, self.F)))
-
+    @unittest.skipIf(PERSONAL_RENDER, "public_comment_rule is on the work computer only")
     def test_a_comment_after_a_check_that_does_not_guard_it_is_refused(self):
         for text in self.shapes(self.CHECK, "true", self.POST):
             with self.subTest(text=text):
@@ -2706,8 +2760,9 @@ class CheckMustGuard(unittest.TestCase):
                      "%s && %s && sh -c '%s'" % (self.GATE, self.BODY, self.MERGE)]:
             with self.subTest(text=text):
                 self.assertIsNone(self.merge(text))
-        self.assertIsNone(self.comment("%s && %s" % (self.CHECK, self.POST)))
-        self.assertIsNone(self.comment("echo a || echo b && %s && %s" % (self.CHECK, self.POST)))
+        if not PERSONAL_RENDER:      # public_comment_rule is on work only
+            self.assertIsNone(self.comment("%s && %s" % (self.CHECK, self.POST)))
+            self.assertIsNone(self.comment("echo a || echo b && %s && %s" % (self.CHECK, self.POST)))
 
     def test_a_merge_at_the_end_of_a_pipeline_after_the_checks_is_guarded(self):
         self.assertIsNone(self.merge("%s && %s && echo x | %s" % (self.GATE, self.BODY, self.MERGE)))
@@ -2736,10 +2791,11 @@ class CheckMustGuard(unittest.TestCase):
                          {"reason": "homelab merge goes through its merge script", "command": "gh pr merge"})
         self.assertEqual(log("%s && %s && gh pr merge 5 -R cartwmic/coordinator" % (self.GATE, self.BODY)),
                          {"reason": "coordinator merge goes through its merge script", "command": "gh pr merge"})
-        kw = dict(origins=self.ORIGINS, visibility=lambda repo: "public")
-        self.assertEqual(log(self.POST, **kw)["reason"], "the comment check is missing, or is not in its real form")
-        self.assertEqual(log("! %s && %s" % (self.CHECK, self.POST), **kw)["reason"], "the comment check is written before the comment but the comment does not run on its success")
-        self.assertEqual(log("%s || true && %s" % (self.CHECK, self.POST), **kw)["reason"], "the comment check is written before the comment but the comment does not run on its success")
+        if not PERSONAL_RENDER:      # public_comment_rule is on work only
+            kw = dict(origins=self.ORIGINS, visibility=lambda repo: "public")
+            self.assertEqual(log(self.POST, **kw)["reason"], "the comment check is missing, or is not in its real form")
+            self.assertEqual(log("! %s && %s" % (self.CHECK, self.POST), **kw)["reason"], "the comment check is written before the comment but the comment does not run on its success")
+            self.assertEqual(log("%s || true && %s" % (self.CHECK, self.POST), **kw)["reason"], "the comment check is written before the comment but the comment does not run on its success")
 
     def test_the_check_that_is_negated_in_one_place_still_fails_the_chain_in_a_nested_shell(self):
         self.assertIsNotNone(self.merge("%s && sh -c '! %s && %s'" % (self.GATE, self.BODY, self.MERGE)))
@@ -2780,6 +2836,9 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
             ("gh issue comment 5 --body-file - <<EOF\nsee %s\nEOF" % self.LINK, self.PRIVATE),  # a heredoc is in the command text
             ("gh pr review 5 --comment --body 'see %s'" % self.LINK, self.PRIVATE),
             ("gh api repos/acme/app/issues/5/comments -f body='see %s'" % self.LINK, {}),
+            ("gh api 'repos/acme/app/issues/5/comments?per_page=1' -f body='see %s'" % self.LINK, {}),
+            ("gh api 'repos/acme/app/pulls/5/comments?x=1' -F body=@%s" % body, {}),
+            ("gh api repositories/12345/issues/5/comments -f body='see %s'" % self.LINK, {}),
             ("gh api repos/acme/app/issues/5/comments -f body='@alice see %s'" % self.LINK, {}),  # the host in the literal -f text
             ("gh api -X POST repos/acme/app/pulls/5/reviews -f body='see %s'" % self.LINK, {}),
             ("gh api repos/acme/app/pulls/5/comments/9/replies -F body=@%s" % body, {}),
@@ -2822,6 +2881,8 @@ class ShartifactsLinkRuleTest(unittest.TestCase):
             ("gh api repos/acme/app/issues/5/comments -f body='the hindsight-api.internal.cartwmic.com endpoint answered'", {}),  # another internal host
             ("gh issue comment 5 --body-file %s" % body, self.PRIVATE),
             ("gh api repos/acme/app/issues/5/comments -f body=hi", {}),
+            ("gh api 'repos/acme/app/issues/5/comments?per_page=1' -f body=hi", {}),
+            ("gh api repositories/12345/issues/5/comments -f body=hi", {}),
             ("gh api repos/acme/app/pulls/5/comments -f body=hi", {}),
             ("gh api repos/acme/app/issues/5/comments -f body='@alice thanks'", {}),  # -f posts the literal text; @alice is a mention, not a file
             ("gh api repos/acme/app/issues/5/comments --raw-field body=@alice", {}),  # -f/--raw-field never reads a file

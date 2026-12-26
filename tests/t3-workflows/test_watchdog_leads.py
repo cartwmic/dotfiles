@@ -48,6 +48,78 @@ def scenario(name, body):
 
 
 class Examples(unittest.TestCase):
+    def test_a_lead_waiting_for_an_install_is_not_reminded_and_resumes_when_installed(self):
+        """Example 1 end to end: real dotfiles-apply registers the wait, watchdog stays quiet while it waits, install wakes the lead so it resumes its next turn, and a later idle stop is reminded."""
+        scenario("lead-install-wake", r"""
+await begin();
+chats = {one: lead()};
+const repoRoot = process.cwd();
+const applyBin = path.join(repoRoot, 'dot_local/bin/executable_dotfiles-apply');
+const work = fs.mkdtempSync(path.join(scratchHome, 'install-journey-'));
+const bare = path.join(work, 'remote.git'), author = path.join(work, 'author'), src = path.join(work, 'src'), home = path.join(work, 'home'), bin = path.join(work, 'bin');
+fs.mkdirSync(home); fs.mkdirSync(bin);
+const gitEnv = {...process.env, GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@localhost', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@localhost'};
+execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare], {env: gitEnv});
+execFileSync('git', ['clone', '-q', bare, author], {env: gitEnv});
+fs.writeFileSync(path.join(author, 'dot_a'), 'one\n');
+execFileSync('git', ['-C', author, 'add', '-A'], {env: gitEnv});
+execFileSync('git', ['-C', author, 'commit', '-qm', 'init'], {env: gitEnv});
+execFileSync('git', ['-C', author, 'push', '-q', 'origin', 'HEAD:main'], {env: gitEnv});
+execFileSync('git', ['clone', '-q', bare, src], {env: gitEnv});
+fs.writeFileSync(path.join(author, 'dot_a'), 'two\n');
+execFileSync('git', ['-C', author, 'add', '-A'], {env: gitEnv});
+execFileSync('git', ['-C', author, 'commit', '-qm', 'change'], {env: gitEnv});
+execFileSync('git', ['-C', author, 'push', '-q', 'origin', 'HEAD:main'], {env: gitEnv});
+const change = execFileSync('git', ['-C', author, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim();
+const cfg = path.join(work, 'chezmoi.yaml');
+fs.writeFileSync(cfg, `sourceDir: ${src}\ndata:\n  profile: personal\n`);
+fs.writeFileSync(path.join(bin, 'ci-main-status'), `#!/bin/sh\necho "dotfiles: GREEN  run 1 passed on ${change.slice(0, 7)}, which contains ${change.slice(0, 7)}; commit ${change}"\n`, {mode: 0o755});
+const wakeFile = path.join(work, 'wakes.jsonl');
+fs.writeFileSync(path.join(bin, 't3'), `#!/usr/bin/env python3\nimport json, sys\nopen(${JSON.stringify(wakeFile)}, 'a').write(json.dumps({'thread': sys.argv[3], 'text': sys.stdin.read()}) + '\\n')\n`, {mode: 0o755});
+const stateHome = path.resolve(opsDir, '..');
+const applyEnv = {...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, XDG_STATE_HOME: stateHome, DOTFILES_APPLY_CHEZMOI_ARGS: `--config ${cfg} --config-format yaml --source ${src} --destination ${home}`};
+execFileSync('chezmoi', ['--no-tty', '--config', cfg, '--config-format', 'yaml', '--source', src, '--destination', home, 'apply'], {env: applyEnv});
+// Lead `one` registers its install alarm and stops. Point the watchdog's retry binary at the same scratch env.
+const retryWrap = path.join(work, 'retry-apply');
+fs.writeFileSync(retryWrap, `#!/bin/sh\nHOME=${JSON.stringify(home)} PATH=${JSON.stringify(applyEnv.PATH)} DOTFILES_APPLY_CHEZMOI_ARGS=${JSON.stringify(applyEnv.DOTFILES_APPLY_CHEZMOI_ARGS)} exec python3 ${JSON.stringify(applyBin)} "$@"\n`, {mode: 0o755});
+process.env.WATCHDOG_DOTFILES_APPLY_BIN = retryWrap;
+execFileSync('python3', [applyBin, '--wake-when-installed', change], {env: {...applyEnv, T3CODE_THREAD_ID: 'one'}});
+// Watchdog stays silent at 30 min and 300 min while the install alarm is open (and nothing wakes early).
+same(await who(30), [], '30 minutes later, waiting for install');
+same(fs.existsSync(wakeFile), false, 'not woken before install');
+same(await who(300), [], '5 hours later, still waiting for install');
+// The change is installed -> dotfiles-apply wakes `one` directly and clears the waiter.
+execFileSync('python3', [applyBin, '--contains', change, '.a'], {env: applyEnv});
+const woken = fs.readFileSync(wakeFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+same([woken.length, woken[0].thread, woken[0].text.includes(`${change.slice(0, 12)}`) && woken[0].text.includes('are installed here')], [1, 'one', true], 'install woke lead one');
+// The wake starts `one`'s next turn (running -> completed) and `one` goes on by itself.
+chats.one.turns.push([woken[0].text, 'running']);
+same(await who(305), [], 'running its resumed turn');
+chats.one.turns[chats.one.turns.length - 1] = [woken[0].text, 'completed'];
+// If `one` later stops without setting a new alarm, watchdog reminds it once 45 minutes have passed.
+same(await who(310), ['one'], 'no longer waiting once installed and stopped again');
+""")
+
+    def test_watchdog_retries_open_install_waiter_and_skips_when_empty(self):
+        scenario("lead-install-retry", r"""
+await begin();
+chats = {one: lead()};
+const stateHome = path.resolve(opsDir, '..');
+const waitersDir = path.join(stateHome, 'dotfiles-apply', 'waiters');
+fs.mkdirSync(waitersDir, {recursive: true});
+const waiterFile = path.join(waitersDir, 'w1.json');
+const callsFile = path.join(scratchHome, 'deliver-calls.log');
+const stub = path.join(scratchHome, 'fake-dotfiles-apply');
+fs.writeFileSync(stub, `#!/bin/sh\necho "$*|$XDG_STATE_HOME" >> ${JSON.stringify(callsFile)}\nrm -f ${JSON.stringify(waiterFile)}\n`, {mode: 0o755});
+process.env.WATCHDOG_DOTFILES_APPLY_BIN = stub;
+fs.writeFileSync(waiterFile, JSON.stringify({thread: 'one', asked: '#12', commit: 'a'.repeat(40), created_at: '2026-12-25T00:00:00Z'}));
+same(await who(300), [], 'lead with open waiter is not reminded while delivery checks');
+const deliverCalls = fs.readFileSync(callsFile, 'utf8').trim().split('\n');
+same(deliverCalls, [`--deliver-wakes|${stateHome}`], 'watchdog called --deliver-wakes once');
+same(await who(310), ['one'], 'waiter cleared and lead reminded if still idle without new alarm');
+same(fs.readFileSync(callsFile, 'utf8').trim().split('\n').length, 1, 'no second --deliver-wakes call');
+""")
+
     def test_a_lead_with_a_job_that_will_wake_it_is_left_alone_until_the_job_ends(self):
         scenario("lead-job", r"""
 await begin();
@@ -57,6 +129,12 @@ fs.mkdirSync(path.dirname(jobs), {recursive: true});
 const start = {job: 'j1', event: 'start', thread: 'one', pid: process.pid};
 writeJsonl(jobs, [start]);
 same(await who(300), [], 'the job runs');
+if (process.platform === 'linux') {
+  const stat = fs.readFileSync('/proc/self/stat', 'utf8');
+  const pid_start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+  writeJsonl(jobs, [{...start, pid_start, boot: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()}]);
+  same(await who(305), [], 'the recorded process still runs');
+}
 writeJsonl(jobs, [{...start, thread: 'another'}]);
 same(await who(310), ['one'], 'a job of another thread');
 chats = {two: lead()};
@@ -65,6 +143,18 @@ same(await who(320), ['two'], 'the job has ended');
 chats = {three: lead()};
 writeJsonl(jobs, [{...start, thread: 'three', pid: 2 ** 22 + 1}]);
 same(await who(330), ['three'], 'its process is gone, and no end was written');
+""")
+
+    def test_invalid_and_reused_job_pids_do_not_silence_the_reminder(self):
+        scenario("lead-job-identity", r"""
+await begin();
+const jobs = path.join(opsDir, '../run-and-wake/log.jsonl');
+fs.mkdirSync(path.dirname(jobs), {recursive: true});
+const cases = [{pid: 0}, {pid: null}, {}, {pid: -1}, {pid: process.pid, pid_start: 'old'}];
+if (process.platform === 'linux') cases.push({pid: process.pid, boot: 'earlier-boot'});
+chats = Object.fromEntries(cases.map((_, i) => ['lead' + i, lead()]));
+writeJsonl(jobs, cases.map((fields, i) => ({job: 'job' + i, event: 'start', thread: 'lead' + i, ...fields})));
+same((await who(300)).sort(), Object.keys(chats), 'invalid or reused process ids');
 """)
 
     def test_a_lead_with_a_timer_for_its_report_is_not_reminded(self):
@@ -105,6 +195,37 @@ same(leadRows().slice(2), [['told-coordinator', 'one', true], ['told-coordinator
 for (const m of [105, 200, 2000]) same(await who(m), [], `silence at ${m}`);
 chats.one.turns.push('Go on.');
 same(await who(2010), ['one'], 'a new message starts afresh');
+""")
+
+    def test_idle_compaction_does_not_delay_or_restart_lead_reminder(self):
+        scenario("lead-idle-compaction", r"""
+await begin();
+const makeCompactDb = (compactAt, extraTurns = []) => {
+  const rows = {threads: [{id: 'one', title: 'Title one'}], runs: [{id: 'r0', thread: 'one', ordinal: 1, status: 'completed', done: true}], messages: []};
+  rows.messages.push({id: 'm0', thread: 'one', role: 'user', at: T0 - 5 * MIN, text: LEAD});
+  extraTurns.forEach(([text, m], i) => {
+    rows.messages.push({id: `mx${i}`, thread: 'one', role: 'user', at: T0 + m * MIN, text});
+  });
+  if (compactAt !== null) {
+    rows.messages.push({id: 'mc', thread: 'one', role: 'user', at: T0 + compactAt * MIN, text: '/compact', extra: {idleCompaction: 'beforeCacheExpires'}});
+  }
+  makeT3Db(t3DbFile, rows);
+};
+const scanAt = async (m) => {
+  process.env.WATCHDOG_NOW = String(T0 + m * MIN);
+  const before = sends().length;
+  await runAsync(WD, {});
+  return sends().slice(before).map((s) => [s.args[2], s.stdin]);
+};
+makeCompactDb(40);
+same((await scanAt(43)).map(([t]) => t), [], '44 min after real end');
+const rem = await scanAt(45);
+same(rem.map(([t]) => t), ['one'], 'compaction at 40 min did not delay reminder at 45 min');
+makeCompactDb(null, [[rem[0][1], 45]]);
+const escalated = await scanAt(95);
+same(escalated.map(([t]) => t), ['coord-thread'], 'coordinator told once');
+makeCompactDb(150, [[rem[0][1], 45]]);
+for (const m of [200, 300, 500]) same((await scanAt(m)).map(([t]) => t), [], `no restart after compaction at ${m}`);
 """)
 
     def test_the_row_that_the_coordinator_was_told_is_written_only_when_the_line_arrived(self):

@@ -21,6 +21,9 @@ export interface SeatModel {
 export interface Reviewer extends SeatModel {
   name: string;
 }
+export interface LeadRotationEntry extends Reviewer {
+  tags?: string[];
+}
 export interface SeatModels {
   version: number;
   main: SeatModel;
@@ -30,6 +33,7 @@ export interface SeatModels {
   scout: SeatModel;
   computer: SeatModel;
   reviewers: Reviewer[];
+  lead_rotation?: LeadRotationEntry[];
 }
 
 const SEATS = [
@@ -83,17 +87,29 @@ export function loadSeatModels(): SeatModels {
       checkEffort(policy, seat, raw[seat]);
       checkModel(policy, seat, raw[seat]);
     }
-    if (!Array.isArray(raw.reviewers) || raw.reviewers.length === 0) throw new Error("reviewers must list at least one reviewer");
-    const seen = new Set<string>();
-    raw.reviewers.forEach((r: any, i: number) => {
-      checkSeat(`reviewers[${i}]`, r);
-      checkInstance(`reviewers[${i}]`, r.instanceId, null);
-      checkEffort(policy, `reviewers[${i}]`, r);
-      checkModel(policy, `reviewers[${i}]`, r);
-      if (!text(r.name) || !/^[a-z0-9-]+$/.test(r.name)) throw new Error(`reviewers[${i}].name must be lowercase letters, digits or dashes`);
-      if (seen.has(r.name)) throw new Error(`reviewers[${i}].name ${r.name} is used twice`);
-      seen.add(r.name);
-    });
+    const checkNamedList = (key: string, entries: any, emptyMsg: string, allowTags: boolean): void => {
+      if (!Array.isArray(entries) || entries.length === 0) throw new Error(emptyMsg);
+      const seen = new Set<string>();
+      entries.forEach((r: any, i: number) => {
+        checkSeat(`${key}[${i}]`, r);
+        checkInstance(`${key}[${i}]`, r.instanceId, null);
+        checkEffort(policy, `${key}[${i}]`, r);
+        checkModel(policy, `${key}[${i}]`, r);
+        if (!text(r.name) || !/^[a-z0-9-]+$/.test(r.name)) throw new Error(`${key}[${i}].name must be lowercase letters, digits or dashes`);
+        if (seen.has(r.name)) throw new Error(`${key}[${i}].name ${r.name} is used twice`);
+        seen.add(r.name);
+        if (allowTags && r.tags !== undefined) {
+          if (!Array.isArray(r.tags)) throw new Error(`${key}[${i}].tags must be an array of tags`);
+          for (const tag of r.tags) {
+            if (!text(tag) || !/^[a-z0-9-]+$/.test(tag)) throw new Error(`${key}[${i}].tags entry must be lowercase letters, digits or dashes`);
+          }
+        }
+      });
+    };
+    checkNamedList("reviewers", raw.reviewers, "reviewers must list at least one reviewer", false);
+    if (raw.lead_rotation !== undefined) {
+      checkNamedList("lead_rotation", raw.lead_rotation, "lead_rotation must list at least one entry", true);
+    }
   } catch (err) {
     throw fail(String((err as Error).message));
   }

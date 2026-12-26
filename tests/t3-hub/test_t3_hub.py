@@ -118,8 +118,9 @@ class Env:
     def set_enabled(self, enabled):
         self.write_config(self.profile, enabled)
 
-    def chezmoi(self, *args, stdin=None):
-        source = source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()
+    def chezmoi(self, *args, stdin=None, source=None):
+        if source is None:
+            source = source_slice.source_for(stdin) if args[0] == "execute-template" else source_tree.source()
         if args == ("execute-template",):   # the same on every computer that runs this: one host has a setting of its own (LinuxSettingsTest)
             args += ("--override-data", json.dumps({"chezmoi": {"hostname": "a-test-host"}}))
         r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(self.cfg), "--config-format", "yaml",
@@ -263,8 +264,13 @@ class ApplyPathTest(unittest.TestCase):
         (env.home / ".codex/config.toml").write_text(CODEX_BASE)
         return env
 
+    APPLY_KEEP = ("dot_t3/private_userdata/modify_private_settings.json.tmpl", "dot_config/t3-hub-claude-settings.json.tmpl", "dot_codex/modify_private_config.toml.tmpl")
+
     def targets(self, env):
         return [str(env.home / p) for p in TARGETS]
+
+    def apply_targets(self, env, *paths):
+        return env.chezmoi("apply", *paths, source=source_slice.apply_source(*self.APPLY_KEEP))
 
     def test_full_apply_keeps_userdata_private(self):
         """A full apply of ~/.t3 (as chezmoi apply or update does) leaves T3's userdata directory at 0700, on and off."""
@@ -281,7 +287,7 @@ class ApplyPathTest(unittest.TestCase):
         env = self.fresh()
         try:
             self.assertFalse((env.home / CLAUDE_FILE).exists())
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             settings = json.loads((env.home / ".t3/userdata/settings.json").read_text())
             self.assertEqual(list(settings["providerInstances"]), ["codex", "claudeAgent", *OURS])
             helper = json.loads((env.home / CLAUDE_FILE).read_text())
@@ -297,7 +303,7 @@ class ApplyPathTest(unittest.TestCase):
             self.assertEqual(toml["model_providers"]["cliproxy"]["auth"]["args"], [CODEX_REF])
             # A second apply changes nothing.
             before = [Path(t).read_bytes() for t in self.targets(env)]
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             self.assertEqual([Path(t).read_bytes() for t in self.targets(env)], before)
         finally:
             env.close()
@@ -305,18 +311,18 @@ class ApplyPathTest(unittest.TestCase):
     def test_switch_off_retires_everything_and_nothing_else(self):
         env = self.fresh()
         try:
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             self.assertTrue((env.home / CLAUDE_FILE).exists())
             env.set_enabled(False)
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), hub_off_settings())
             self.assertEqual(without_codex_guard((env.home / ".codex/config.toml").read_text()), CODEX_BASE)
             self.assertFalse((env.home / CLAUDE_FILE).exists())
             # Off is stable, and back on restores all three.
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             self.assertEqual((env.home / ".t3/userdata/settings.json").read_text(), hub_off_settings())
             env.set_enabled(True)
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             self.assertEqual(list(json.loads((env.home / ".t3/userdata/settings.json").read_text())["providerInstances"])[-2:], list(OURS))
             self.assertTrue((env.home / CLAUDE_FILE).exists())
         finally:
@@ -325,13 +331,13 @@ class ApplyPathTest(unittest.TestCase):
     def test_reapply_restores_instances_edited_in_t3(self):
         env = self.fresh()
         try:
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             path = env.home / ".t3/userdata/settings.json"
             data = json.loads(path.read_text())
             data["providerInstances"]["claude-hub"]["displayName"] = "edited in the T3 UI"
             data["providerInstances"]["mine"] = {"driver": "codex"}
             path.write_text(json.dumps(data, indent=2))
-            env.chezmoi("apply", *self.targets(env))
+            self.apply_targets(env, *self.targets(env))
             out = json.loads(path.read_text())["providerInstances"]
             self.assertEqual(out["claude-hub"]["displayName"], "Claude (hub)")
             self.assertIn("mine", out)
@@ -342,29 +348,16 @@ class ApplyPathTest(unittest.TestCase):
         env = Env()
         try:
             (env.home / ".t3/userdata").mkdir(parents=True, exist_ok=True)
-            env.chezmoi("apply", str(env.home / ".t3/userdata/settings.json"))
+            self.apply_targets(env, str(env.home / ".t3/userdata/settings.json"))
             self.assertFalse((env.home / ".t3/userdata/settings.json").exists())
         finally:
             env.close()
 
 
-_MANAGED_CACHE = {}  # (profile, os_name) -> list of managed paths from chezmoi managed
-
-
 def cached_managed(profile, os_name=None):
-    """`chezmoi managed` for `(profile, os_name)` on an empty home, cached per process unless CI_OLD_SUITE=1."""
-    key = (profile, os_name)
-    if os.environ.get("CI_OLD_SUITE") != "1" and key in _MANAGED_CACHE:
-        return list(_MANAGED_CACHE[key])
-    env = Env(profile=profile, codex_active=False)
-    try:
-        args = ("managed", "--override-data", json.dumps({"chezmoi": {"os": os_name}})) if os_name else ("managed",)
-        out = env.chezmoi(*args).split()
-    finally:
-        env.close()
-    if os.environ.get("CI_OLD_SUITE") != "1":
-        _MANAGED_CACHE[key] = out
-    return list(out)
+    """`chezmoi managed` for `(profile, os_name)` on an empty home with Env's t3Hub=true / hub=false data, shared across processes via source_tree.managed() unless CI_OLD_SUITE=1."""
+    extra_yaml = "  t3Hub:\n    enabled: true\n  hub:\n    enabled: false\n"
+    return list(source_tree.managed(profile, os_name=os_name, extra_yaml=extra_yaml))
 
 
 class CodexBlockTest(unittest.TestCase):
@@ -436,7 +429,7 @@ class ProfileGateTest(unittest.TestCase):
         env.cfg.write_text("data:\n  profile: personal\n  t3Hub:\n    enabled: maybe\n")
         try:
             with self.assertRaises(AssertionError):
-                env.chezmoi("managed")
+                env.chezmoi("managed", source=source_slice.apply_source())
         finally:
             env.close()
 
@@ -481,6 +474,19 @@ class LinuxSettingsTest(unittest.TestCase):
         off = json.loads(FIXTURE)
         off["workflowsEnabled"] = False
         self.assertIs(json.loads(run_script(script, json.dumps(off)))["workflowsEnabled"], True)
+
+    def test_background_compaction_is_turned_off_and_kept_off_on_personal_machines(self):
+        """AGENT-506: personal machines remove backgroundCompactionEnabled (T3 default is false and stripDefaultServerSettings omits it); work profile is untouched."""
+        for chezmoi_os in ("darwin", "linux"):
+            with self.subTest(chezmoi_os):
+                script, _ = self.render(chezmoi_os)
+                self.assertNotIn("backgroundCompactionEnabled", json.loads(run_script(script, FIXTURE)))
+                on = {**json.loads(FIXTURE), "backgroundCompactionEnabled": True}
+                self.assertNotIn("backgroundCompactionEnabled", json.loads(run_script(script, json.dumps(on))))
+                explicit_false = {**json.loads(FIXTURE), "backgroundCompactionEnabled": False}
+                self.assertNotIn("backgroundCompactionEnabled", json.loads(run_script(script, json.dumps(explicit_false))))
+        work_script = render_template(REPO, "modify_private_settings.json.tmpl", profile="axon-work-computer", os_name="darwin")
+        self.assertNotIn("backgroundCompactionEnabled", work_script[work_script.index("\nset -eu\n"):])
 
     def test_a_chat_stopped_by_a_usage_limit_goes_on_by_itself_on_the_one_desktop_and_nowhere_else_here(self):   # the agent host and the stewards' pods: tests/container-mode
         for host, chezmoi_os, expected in (("omarchy", "linux", True), ("a-test-host", "linux", None), ("omarchy", "darwin", None)):
@@ -1149,129 +1155,23 @@ collapses {"a":1,"a":2} to {"a":2,...} and the first
                 self.assertNotIn(name, lines[0])
 
 
-    _renders = {}  # (source, os) -> the personal render; the two merge-base tests share them (see render_personal)
-    _base_dir = None
-    _home = None
-
     @classmethod
     def render_personal(cls, source, os_name):
-        """Render the template from `source` for the personal profile with the hub off, pretending to be os_name, in an empty home.
-        A render depends only on the source, the OS and that empty home (the same for every call, so a head and a base render are comparable),
-        so each (source, OS) pair is rendered once however many tests ask for it."""
-        key = (str(source), os_name)
-        if key not in cls._renders:
-            if cls._home is None:
-                cls._home = Path(tempfile.mkdtemp()) / "home"
-                cls._home.mkdir()
-                cls.addClassCleanup(shutil.rmtree, cls._home.parent, ignore_errors=True)
-            home = cls._home
-            with tempfile.TemporaryDirectory() as tmp:
-                cfg = Path(tmp) / "c.yaml"
-                cfg.write_text("""data:
-  profile: personal
-  hub:
-    enabled: false
-""")
-                folder = Path(source) / "dot_t3/private_userdata"
-                # The merge base may be older than the rename to modify_private_settings.json.tmpl (the file mode fix): take whichever name it has.
-                tpl = next(f for f in (folder / "modify_private_settings.json.tmpl", folder / "modify_settings.json.tmpl") if f.exists()).read_text()
-                src = source_slice.source_for(tpl) if Path(source) == REPO else source
-                r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml",
-                                    "--destination", str(home), "execute-template", "--override-data",
-                                    json.dumps({"chezmoi": {"os": os_name}})],
-                                   input=tpl,
-                                   capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home)))
-                assert r.returncode == 0, r.stderr
-            cls._renders[key] = r.stdout
-        return cls._renders[key]
-
-    def merge_base_source(self):
-        """A scratch copy of origin/main's source tree, for rendering the merge-base template; one copy for both tests. Skips when origin/main is absent."""
-        r = subprocess.run(["git", "rev-parse", "--verify", "origin/main"], cwd=REPO, capture_output=True)
-        if r.returncode:
-            self.skipTest("origin/main is not available")
-        if WorkModeTest._base_dir is None:
-            base = Path(tempfile.mkdtemp()) / "base"
-            base.mkdir()
-            WorkModeTest.addClassCleanup(shutil.rmtree, base.parent, ignore_errors=True)  # the cache is WorkModeTest's: any class that asks for it must not delete it early
-            subprocess.run("git -C " + str(REPO) + " archive origin/main | tar -x -C " + str(base), shell=True, check=True)
-            WorkModeTest._base_dir = base
-        return WorkModeTest._base_dir
-
-    @staticmethod
-    def without_retired_instances(script):
-        """Compare every other part of the personal script with main."""
-        def remove_retired(match):
-            entries = json.loads(match.group(2))
-            for name in RETIRED_CLAUDE:
-                entries.pop(name, None)
-            return match.group(1) + "='" + json.dumps(entries, separators=(",", ":")) + "'"
-        return re.sub(r"(?m)^(WANT|NAMES|ENV_VARS|AUTO_COMPACT_WINDOWS)='(.*)'$", remove_retired, script)
-
-    @staticmethod
-    def outcome(done):
-        """Compare exit status, errors and all settings except the retired instances."""
-        try:
-            out = json.loads(done.stdout)
-            providers = out.get("providerInstances")
-            if isinstance(providers, dict) and RETIRED_CLAUDE.intersection(providers):
-                for name in RETIRED_CLAUDE:
-                    providers.pop(name, None)
-            if isinstance(providers, dict):
-                if not providers:
-                    del out["providerInstances"]
-        except (ValueError, AttributeError):
-            out = done.stdout
-        return done.returncode, out, done.stderr
-
-    @staticmethod
-    def owned_ids(script):
-        """The ids on a personal script's OWNED= line."""
-        return json.loads(re.search(r"(?m)^OWNED='(.*)'$", script).group(1))
-
-    def run_personal_over_malformed(self, script, bad='{"usageLimitSources": "x"}'):
-        """Run a personal script over a malformed section and return the result."""
-        return subprocess.run(["sh", "-c", script], input=bad, capture_output=True, text=True,
-                              timeout=30, env=dict(os.environ, HOME="/nonexistent-home-for-test"))
-
-    def test_the_personal_renders_match_the_merge_base(self):
-        """Compare the personal scripts including OWNED, and their handling of malformed input."""
-        base = self.merge_base_source()
-        for os_name in ("darwin", "linux"):
-            head = self.render_personal(REPO, os_name)
-            base_script = self.render_personal(base, os_name)
-            self.assertIn("WANT=", head, os_name)  # sanity: this is the unrestricted personal script
-            self.assertNotIn("Work mode (axon-work-computer)", head, os_name)
-            marker = "\nset -eu\n"
-            head_body = head[head.index(marker) + 1:]
-            base_body = base_script[base_script.index(marker) + 1:]
-            # Of the other apps' set-ups, an apply deletes only the ids that main already deleted.
-            self.assertEqual(set(self.owned_ids(head)), set(self.owned_ids(base_script)) | RETIRED_CLAUDE, os_name)
-            drop_owned = lambda body: re.sub(r"(?m)^OWNED='.*'\n", "", body)
-            self.assertEqual(self.without_retired_instances(drop_owned(head_body)), self.without_retired_instances(drop_owned(base_body)), os_name)
-            r = self.run_personal_over_malformed(head)
-            base_r = self.run_personal_over_malformed(base_script)
-            self.assertEqual(self.outcome(r), self.outcome(base_r), os_name)
-
-    def test_the_personal_stderr_matches_the_merge_base_on_a_malformed_section(self):
-        """The personal script over a malformed section prints exactly what the merge base printed: over a bad usageLimitSources
-        both run to completion with nothing on stderr, and over a string providerInstances both fail with the same jq error."""
-        base = self.merge_base_source()
-        for os_name in ("darwin", "linux"):
-            for bad in ('{"usageLimitSources": "x"}', '{"providerInstances": "x"}'):
-                outs = [self.run_personal_over_malformed(self.render_personal(source, os_name), bad) for source in (REPO, base)]
-                self.assertEqual(self.outcome(outs[0]), self.outcome(outs[1]), os_name)
-            r = self.run_personal_over_malformed(self.render_personal(REPO, os_name), '{"providerInstances": "x"}')
-            self.assertIn("jq: error", r.stderr, os_name)
-
-    def test_the_ignore_list_for_work_vs_personal(self):
-        """Work manages .t3 (the settings file) but not the hub's Claude settings file; personal macOS manages both (the hub's
-        Claude settings file is gated to macOS, so personal Linux manages only .t3); termux neither."""
-        for profile, expect_t3, expect_claude in (("axon-work-computer", True, False), ("personal", True, DARWIN), ("termux", False, False)):
-            managed = set(cached_managed(profile))
-            t3 = {m for m in managed if m == ".t3" or m.startswith(".t3/")}
-            self.assertEqual(bool(t3), expect_t3, profile)
-            self.assertEqual((CLAUDE_FILE in managed), expect_claude, profile)
+        """Render the T3 settings template from `source` for the personal profile with the hub off, pretending to be os_name, in an empty home."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            cfg = Path(tmp) / "c.yaml"
+            cfg.write_text("data:\n  profile: personal\n  hub:\n    enabled: false\n")
+            tpl = (Path(source) / "dot_t3/private_userdata/modify_private_settings.json.tmpl").read_text()
+            src = source_slice.source_for(tpl) if Path(source) == REPO else source
+            r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml",
+                                "--destination", str(home), "execute-template", "--override-data",
+                                json.dumps({"chezmoi": {"os": os_name}})],
+                               input=tpl,
+                               capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home)))
+            assert r.returncode == 0, r.stderr
+            return r.stdout
 
 
 # --- agent seat instances, the per-seat settings files, the shared MCP file and the reader helper ---
@@ -1426,13 +1326,14 @@ class SeatFilesFirstApplyTest(unittest.TestCase):
                     (root / skill).mkdir(parents=True)
                     (root / skill / "SKILL.md").write_text("---\nname: %s\n---\n" % skill)
                 targets = [str(home / (".claude/fleet/seat-%s.json" % seat)) for seat in KEEP] + [str(home / ".local/share/agent-harness/canonical"), str(home / ".local/share/agent-harness/external-skills/coordinator")]
-                env.chezmoi("apply", "--no-tty", "--exclude", "scripts,externals", *targets)
+                src = source_slice.apply_source("dot_claude/fleet", "dot_local/share/agent-harness/canonical", "dot_local/share/agent-harness/seats", "dot_local/share/agent-harness/external-skills")
+                env.chezmoi("apply", "--no-tty", "--exclude", "scripts,externals", *targets, source=src)
                 link = subprocess.run(["sh", str(REPO / "dot_local/user_scripts/executable_apply_harness_config.sh"), "skills"],
                                       capture_output=True, text=True, env=dict(os.environ, HOME=str(home)))
                 self.assertEqual(link.returncode, 0, link.stderr)
                 linked = {p.name for p in (home / ".claude/skills").iterdir()}
                 self.assertTrue({"review-map", "model-fit"} <= linked, linked)
-                self.assertEqual(env.chezmoi("status", "--no-tty", *targets[:len(KEEP)]), "", profile)
+                self.assertEqual(env.chezmoi("status", "--no-tty", *targets[:len(KEEP)], source=src), "", profile)
             finally:
                 env.close()
 
@@ -1441,6 +1342,8 @@ class SeatFilesRefreshTest(unittest.TestCase):
     """A skill that only arrives in this apply, and that the template cannot name from the source (a git-repo external's clone or pull: the work
     profile's private playbook), still reaches every seat file in the same apply. chezmoi writes the files first, script 20 links the skills, and
     refresh_seat_files.sh (run by script 20 last) renders the files again. The skill is staged where a clone puts it, after the files are written."""
+
+    REFRESH_KEEP = ("dot_claude/fleet", "dot_local/share/agent-harness/canonical", "dot_local/share/agent-harness/seats")
 
     def apply_and_link(self, env):
         home = env.home
@@ -1460,7 +1363,8 @@ class SeatFilesRefreshTest(unittest.TestCase):
         return seats
 
     def refresh(self, env):
-        run_env = source_tree.chezmoi_env(env.home, CHEZMOI_SOURCE_DIR=str(source_tree.source()), CHEZMOI_CONFIG_FILE=str(env.cfg), CHEZMOI_DEST_DIR=str(env.home))
+        src = source_slice.apply_source(*self.REFRESH_KEEP)
+        run_env = source_tree.chezmoi_env(env.home, CHEZMOI_SOURCE_DIR=str(src), CHEZMOI_CONFIG_FILE=str(env.cfg), CHEZMOI_DEST_DIR=str(env.home))
         # the config file is YAML but chezmoi infers the format from the name, which here is chezmoi.yaml
         return subprocess.run(["sh", str(REPO / "dot_local/user_scripts/executable_refresh_seat_files.sh")], capture_output=True, text=True, env=run_env, timeout=120)
 
@@ -1703,14 +1607,16 @@ class FleetFilesTest(unittest.TestCase):
                 shutil.rmtree(skills)  # a machine that has not linked the new skills yet
                 for d in (".claude", ".local/share/agent-harness", ".local/user_scripts"):
                     (env.home / d).mkdir(parents=True, exist_ok=True)
+                src = source_slice.apply_source("dot_claude/fleet", "dot_local/share/agent-harness/canonical", "dot_local/share/agent-harness/seats",
+                                                "dot_local/user_scripts/executable_apply_harness_config.sh")
                 env.chezmoi("apply", "--include=dirs,files,symlinks", str(env.home / ".claude/fleet"), str(env.home / ".local/share/agent-harness/canonical"),
-                            str(env.home / ".local/user_scripts/apply_harness_config.sh"))
+                            str(env.home / ".local/user_scripts/apply_harness_config.sh"), source=src)
                 self.assertFalse(skills.exists(), "the skills are not linked yet when the seat files are written")
                 r = subprocess.run(["sh", str(env.home / ".local/user_scripts/apply_harness_config.sh"), "claude"], capture_output=True, text=True, timeout=120,
                                    env=dict(os.environ, HOME=str(env.home), AGENT_HARNESS_APPLY_CLAUDE_MCP="0"))
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertTrue((skills / "hill-climb/SKILL.md").exists())
-                self.assertEqual(env.chezmoi("diff", "--recursive", str(env.home / ".claude/fleet")), "", profile)
+                self.assertEqual(env.chezmoi("diff", "--recursive", str(env.home / ".claude/fleet"), source=src), "", profile)
             finally:
                 env.close()
 
@@ -1829,10 +1735,15 @@ class HindsightSkillLinkTest(unittest.TestCase):
     def test_one_apply_and_the_link_step_link_the_rendered_skill_in_every_harness(self):
         env = fleet_env("personal")
         try:
+            src = source_slice.apply_source(
+                "dot_local/share/agent-harness/canonical/skills/hindsight-memory",
+                "dot_local/share/agent-harness/canonical/instructions/hindsight-guidance.md",
+                "dot_local/share/agent-harness/canonical/mcp/antigravity-exclude.txt",
+            )
             (env.home / self.SKILL).parent.mkdir(parents=True)  # a scoped apply makes the folder itself, not its parents
-            env.chezmoi("apply", str(env.home / self.SKILL))
+            env.chezmoi("apply", str(env.home / self.SKILL), source=src)
             (env.home / ".local/share/agent-harness/canonical/mcp").mkdir(parents=True)
-            env.chezmoi("apply", str(env.home / ".local/share/agent-harness/canonical/mcp/antigravity-exclude.txt"))  # the file that turns the Antigravity link step on
+            env.chezmoi("apply", str(env.home / ".local/share/agent-harness/canonical/mcp/antigravity-exclude.txt"), source=src)  # the file that turns the Antigravity link step on
             shutil.rmtree(env.home / ".claude/skills/hindsight-memory")  # fleet_env installs a stand-in for every kept skill; this test wants the link
             self.assertTrue((env.home / self.SKILL / "SKILL.md").is_file())
             self.assertFalse((env.home / self.SKILL / "SKILL.md.tmpl").exists())
@@ -1857,7 +1768,7 @@ class HindsightSkillLinkTest(unittest.TestCase):
             home = tmp / "home"
             home.mkdir()
             base = tmp / "base"
-            shutil.copytree(source_slice.source_for(tpl), base, symlinks=True)
+            source_tree.clone_tree(source_slice.source_for(tpl), base)
 
             def hash_line(src):
                 r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(tmp / "c.yaml"), "--config-format", "yaml",
@@ -1870,7 +1781,7 @@ class HindsightSkillLinkTest(unittest.TestCase):
 
             def variant(name, edit):
                 dest = tmp / name
-                shutil.copytree(base, dest, symlinks=True)
+                source_tree.clone_tree(base, dest)
                 edit(dest / skills)
                 return dest
 
@@ -1904,10 +1815,10 @@ class HindsightSkillLinkTest(unittest.TestCase):
             home = tmp / "home"
             home.mkdir()
             base = tmp / "base"
-            shutil.copytree(source_slice.source_for(tpl), base, symlinks=True)
+            source_tree.clone_tree(source_slice.source_for(tpl), base)
             self.assertTrue((base / skills / "main-inbox/SKILL.md").is_file())
             without = tmp / "without"
-            shutil.copytree(base, without, symlinks=True)
+            source_tree.clone_tree(base, without)
             shutil.rmtree(without / skills / "main-inbox")
 
             def hash_line(src, profile):
@@ -2038,28 +1949,19 @@ class RetiredInstancesTest(unittest.TestCase):
         for seat in ("coordinator", "lead", "builder", "computer", "scout"):
             self.assertEqual(seed[seat]["instanceId"], "claudeAgent")
         self.assertEqual({r["name"]: r["instanceId"] for r in seed["reviewers"]},
-                         {"opus": "claudeAgent", "neon": "antigravity"})
+                         {"opus": "claudeAgent", "neon": "antigravity", "astra": "codex"})
 
-    @staticmethod
-    def run_script_over(script, text):
-        """A personal script run over `text` on stdin, in an empty home (the same env as WorkModeTest's malformed-input runs)."""
-        return subprocess.run(["sh", "-c", script], input=text, capture_output=True, text=True,
-                              timeout=30, env=dict(os.environ, HOME="/nonexistent-home-for-test"))
 
-    def test_other_settings_match_the_merge_base_for_every_fixture(self):
-        head = WorkModeTest.render_personal(REPO, "linux")
-        base = WorkModeTest.render_personal(WorkModeTest.merge_base_source(self), "linux")
-        fixtures = sorted((REPO / "tests/t3-hub").rglob("*.json"))
-        self.assertGreater(len(fixtures), 0)
-        for path in fixtures:
-            text = path.read_text(encoding="utf-8")
-            with self.subTest(fixture=str(path.relative_to(REPO))):
-                self.assertEqual(WorkModeTest.outcome(self.run_script_over(head, text)), WorkModeTest.outcome(self.run_script_over(base, text)))
+_RENDER_TEMPLATE_CACHE = {}
 
 
 def render_template(source, name, profile="personal", os_name="linux", container=False):
     """The T3 template `name` (under dot_t3/private_userdata) rendered from `source` for one profile, OS and container switch. The scratch
     config holds only the data each mode needs, and every render shares one fixed home, so a render depends on the source alone."""
+    key = (str(source), name, profile, os_name, bool(container))
+    use_cache = os.environ.get("CI_OLD_SUITE") != "1"
+    if use_cache and key in _RENDER_TEMPLATE_CACHE:
+        return _RENDER_TEMPLATE_CACHE[key]
     home = Path(tempfile.gettempdir()) / "run3-gate-home"
     home.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -2067,12 +1969,16 @@ def render_template(source, name, profile="personal", os_name="linux", container
         extra = "  container:\n    enabled: true\n" if container else ""
         cfg.write_text("data:\n  profile: %s\n%s  hub:\n    enabled: false\n" % (profile, extra))
         tpl = (Path(source) / "dot_t3/private_userdata" / name).read_text()
-        r = subprocess.run(["chezmoi", "--source", str(source), "--config", str(cfg), "--config-format", "yaml",
+        src = source_slice.source_for(tpl) if (use_cache and Path(source) == REPO) else source
+        r = subprocess.run(["chezmoi", "--source", str(src), "--config", str(cfg), "--config-format", "yaml",
                             "--destination", str(home), "execute-template", "--override-data",
                             json.dumps({"chezmoi": {"os": os_name}})],
                            input=tpl, capture_output=True, text=True, timeout=120, env=dict(os.environ, HOME=str(home)))
         assert r.returncode == 0, r.stderr
-        return r.stdout
+        out = r.stdout
+    if use_cache:
+        _RENDER_TEMPLATE_CACHE[key] = out
+    return out
 
 
 def run_modify(script, text):

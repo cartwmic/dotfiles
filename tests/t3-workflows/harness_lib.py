@@ -33,6 +33,7 @@ EXPECTED_FILES = (
     "decision.ts",
     "land.ts",
     "review.ts",
+    "agent-cases.ts",
     "coordinator-clear.ts",
 )
 
@@ -52,9 +53,9 @@ LOOKBACK_JOBS = {
     "steward-retro-intent-replay": {"kind": "daily", "t": "08:00"},
 }
 # stewards pinned to omarchy (the T3 database, the session records and the logs are there), not to agent-host: a scenario starts them with runHome or under STEWARD_HOSTNAME=omarchy
-OMARCHY_STEWARDS = {"steward-obligations": [{"kind": "daily", "t": t} for t in ("04:00", "12:00", "20:00")], **LOOKBACK_JOBS}
+OMARCHY_STEWARDS = {"steward-obligations": {"kind": "every", "i": "1 hour"}, **LOOKBACK_JOBS}
 EXPECTED_SCHEDULED = (*EXPECTED_STEWARDS, *OMARCHY_STEWARDS, *LINK_RENEW, "watchdog-hourly", "coordinator-clear")   # coordinator-clear: S5, every 12 hours, omarchy only (ask 1515, 2026-12-09)
-EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "main-audit", "check-files", "t3-nightly")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
+EXPECTED_USER_TIMERS = ("qmd-refresh", "plane-sync", "mac-backup", "mac-backup-restore-check", "agent-events", "main-audit", "t3-nightly")   # approved schedules that are systemd user timers on omarchy (kind systemd-user-timer), not T3 workflows (no model runs)
 EXPECTED_SYSTEM_TIMERS = ("pve-pool01-replicate",)   # approved schedules that are system timers on another host (kind systemd-timer)
 EXPECTED_SYSTEMD_TIMERS = (*EXPECTED_USER_TIMERS, *EXPECTED_SYSTEM_TIMERS)
 EXPECTED_K8S_CRONJOBS = ("seedbox-sweeper", "syncthing-watch", "homelab-steward-renovate")   # approved schedules that are CronJobs in the homelab cluster (cartwmic-homelab-v2 k8s/seedbox-watch; no model runs)
@@ -412,6 +413,8 @@ process.env.STEWARD_SKILLS_DIR = skillsDir;
 const mistakesMode = path.join(tmpRoot, 'mistakes.mode');
 fs.writeFileSync(mistakesMode, 'url');
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('mistakes-report', `m=$(cat '${mistakesMode}')\ncase "$m" in url) echo "building"; echo "https://shartifacts.example/a/mistakes-1";; nourl) echo "done";; fail) echo "report broke" >&2; exit 1;; esac`);
+fs.mkdirSync(path.join(os.homedir(), '.local/share/chezmoi'), { recursive: true }); // where the Monday job starts the cases
+process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases', 'exit 0');
 const setMistakes = (m) => fs.writeFileSync(mistakesMode, m);
 // `t3-link-renew --json` as link-renew-daily runs it: the mode file holds its stdout (or \`exit:N\`: no output, that exit code).
 const linkMode = path.join(tmpRoot, 'link-mode');
@@ -717,8 +720,19 @@ fs.writeFileSync(t3SendMode, 'ok');
 const setSendMode = (mode) => fs.writeFileSync(t3SendMode, mode);
 const t3Dir = path.join(tmpRoot, 't3-bin');
 fs.mkdirSync(t3Dir);
+// What `t3 workflow list` and `t3 usage limits` answer: { list: [...], limits: {...} }, or a missing key to fail.
+const t3Answers = path.join(tmpRoot, 't3-answers.json');
+const setT3Answers = (answers) => fs.writeFileSync(t3Answers, JSON.stringify(answers));
+setT3Answers({ list: [], limits: { accounts: [] } });
 const t3Text = `#!${process.execPath}
 const fs = require('fs');
+const asked = { 'workflow list': 'list', 'usage limits': 'limits' }[process.argv.slice(2, 4).join(' ')];
+if (asked) {
+  const answer = JSON.parse(fs.readFileSync(${JSON.stringify(t3Answers)}, 'utf8'))[asked];
+  if (answer) console.log(JSON.stringify(answer));
+  else console.error('no ' + asked);
+  process.exit(answer ? 0 : 1);
+}
 let inp = '';
 process.stdin.on('data', (d) => { inp += d; }).on('end', () => {
   fs.appendFileSync(${JSON.stringify(t3SendLog)}, JSON.stringify({ args: process.argv.slice(2), stdin: inp }) + '\\n');
@@ -1525,6 +1539,7 @@ loadScenarioTs(path.join(wfDir, 'vouch.ts'));
 loadScenarioTs(path.join(wfDir, 'decision.ts'));
 loadScenarioTs(path.join(wfDir, 'land.ts'));
 loadScenarioTs(path.join(wfDir, 'review.ts'));
+loadScenarioTs(path.join(wfDir, 'agent-cases.ts'));
 // coordinator-clear reads its retry and poll delays when it loads (5 minutes and 5 seconds in the workflow). Zero here, so its loops run at once in the tests.
 process.env.COORDINATOR_CLEAR_RETRY_MS = '0';
 process.env.COORDINATOR_CLEAR_VERIFY_POLL_MS = '0';
@@ -1798,7 +1813,7 @@ for (const [what, bin] of Object.entries({ 'exits non-zero': fakeBin('t3-bad', '
 reset();
 process.env.WATCHDOG_T3_LIST_FILE = '';
 const jsonList = (...runs) => JSON.stringify(runs.map(([status, workflow], n) => ({ runId: `aa11bb22cc3${n}ffffffffffffffffff`, workflow, version: 1, title: 'x', status })));
-process.env.WATCHDOG_T3_BIN = fakeBin('t3-good', `[ "$1" = workflow ] && [ "$2" = list ] && [ "$3" = --json ] || exit 9\necho '${jsonList(['completed', 'change'], ['failed', 'vouch'], ['paused', 'change'], ['waiting', 'watchdog-hourly'])}'`);
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-good', `[ "$1" = workflow ] && [ "$2" = list ] || exit 9\necho '${jsonList(['completed', 'change'], ['failed', 'vouch'], ['paused', 'change'], ['waiting', 'watchdog-hourly'])}'`);
 const viaBin = await runAsync(WD, {});
 neverHealthy('t3 list via binary', viaBin);
 same(scans()[0].crashedRuns, 1, 't3 list via binary: crashedRuns (failed counts; paused and waiting do not)');
@@ -1896,10 +1911,10 @@ for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'ech
   const sig = await standInSignal();
   process.env.WATCHDOG_T3_LIST_FILE = '';
   // Only the tested call hangs. Any other read (a thread show, for one) fails at once instead of waiting out a real 15 s kill.
-  process.env.WATCHDOG_T3_BIN = fakeBin('t3-hang', `case "$#:$1:$2:$3" in "3:workflow:list:--json") ${sig.call}; exec python3 -I -S -c 'import signal, sys; signal.signal(signal.SIGALRM, lambda *_: sys.exit(0)); signal.alarm(30); signal.pause()';; *) echo "t3-hang: only workflow list" >&2; exit 1;; esac`);
+  process.env.WATCHDOG_T3_BIN = fakeBin('t3-hang', `case "$1:$2:$3:$4" in "workflow:list:--limit:"*) ${sig.call}; exec python3 -I -S -c 'import signal, sys; signal.signal(signal.SIGALRM, lambda *_: sys.exit(0)); signal.alarm(30); signal.pause()';; "workflow:list:--status:"*) printf '[]\n'; exit 0;; *) echo "t3-hang: only workflow list" >&2; exit 1;; esac`);
   const pending = runAsync(WD, {});
   await sig.running(pending);
-  same(timers.all.map((t) => t.ms), [5000], 'the watchdog gives `t3 workflow list` 5 s');
+  same(timers.all.every((t) => t.ms === 5000), true, 'the watchdog gives each `t3 workflow list` query 5 s');
   fireTimer(5000);
   const hung = await pending; // settles only when the killed stand-in has gone
   sig.close();
@@ -1919,7 +1934,7 @@ for (const [what, body] of Object.entries({ 'prints text that is not JSON': 'ech
 }
 reset();
 process.env.WATCHDOG_T3_LIST_FILE = '';
-process.env.WATCHDOG_T3_BIN = fakeBin('t3-clean2', `[ "$1" = workflow ] && [ "$2" = list ] && [ "$3" = --json ] || exit 9\necho '${jsonList(['completed', 'vouch'], ['waiting', 'steward-budget'])}'`);
+process.env.WATCHDOG_T3_BIN = fakeBin('t3-clean2', `[ "$1" = workflow ] && [ "$2" = list ] || exit 9\necho '${jsonList(['completed', 'vouch'], ['waiting', 'steward-budget'])}'`);
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a clean t3 list through the binary is healthy');
 
 // 4. Failures the workflows logged themselves, inside the window, are each counted.
@@ -2077,12 +2092,12 @@ same([scans().length, asks.length], [0, 0], 'a disabled watchdog scans and asks 
   reset();
   // The test holds the watchdog's 5 s timer and never fires it here, so how long the stand-in takes to reach the server cannot decide the result.
   process.env.WATCHDOG_T3_LIST_FILE = '';
-  process.env.WATCHDOG_T3_BIN = fakeBin('t3-callback', `[ "$1" = workflow ] && [ "$2" = list ] && [ "$3" = --json ] || exit 9\ncat /dev/null\nexec ${callBack('/mcp')}`);
+  process.env.WATCHDOG_T3_BIN = fakeBin('t3-callback', `[ "$1" = workflow ] && [ "$2" = list ] || exit 9\ncat /dev/null\nexec ${callBack('/mcp')}`);
   const r = await runAsync(WD, {});
-  same(timers.all.map((t) => t.ms), [5000], 'the watchdog gives `t3 workflow list` 5 s');
+  same(timers.all.map((t) => t.ms), [5000, 5000, 5000, 5000], 'the watchdog gives each targeted `t3 workflow list` query 5 s');
   same(timers.all.filter((t) => !t.cleared && !t.fired).length, 0, 'a command that answered leaves no timer armed');
   server.close();
-  same(hits, 1, 'the stand-in t3 reached the server while the watchdog waited on it');
+  same(hits, 4, 'the stand-in t3 reached the server for all four targeted queries while the watchdog waited on them');
   neverHealthy('t3 list that calls back into the event loop', r);
   same(scans()[0].crashedRuns, 1, 'the failed run came back from the HTTP answer, not from a timeout');
   // No clock check: a blocking call would deadlock the stand-in until its timeout killed it, so the failed run above could not come back.
@@ -2297,16 +2312,16 @@ same((await runAsync(WD, {})).result.outcome, 'healthy', 'the pod stewards are n
 reset();
 writeJsonl(wfLog, omarchyRows().map((r) => (r.workflow === 'steward-retro-mistakes-report' ? { ...r, outcome: 'skipped-weekday' } : r)));
 same((await runAsync(WD, {})).result.outcome, 'healthy', 'a weekday skip row is a wake');
-// steward-obligations runs every 8 hours: the pause between two runs is no miss, a run that did not come is told on the same day
+// steward-obligations runs every hour: one run that comes late is no miss, one that did not come is told within two hours
 const obligationsRow = (hours) => ({ utc: iso(hours * HOUR), workflow: 'steward-obligations', action: 'scheduled-run', outcome: 'healthy' });
 reset();
-writeJsonl(wfLog, [...omarchyRows('steward-obligations'), obligationsRow(11)]);
-same((await runAsync(WD, {})).result.outcome, 'healthy', 'steward-obligations silent for 11 hours, a long run after a quiet one');
+writeJsonl(wfLog, [...omarchyRows('steward-obligations'), obligationsRow(1.25)]);
+same((await runAsync(WD, {})).result.outcome, 'healthy', 'steward-obligations silent for 75 minutes');
 reset();
-writeJsonl(wfLog, [...omarchyRows('steward-obligations'), obligationsRow(13)]);
-alertsNow('steward-obligations silent for 13 hours on omarchy', await runAsync(WD, {}));
-told('steward-obligations silent for 13 hours on omarchy', 'missed wake: steward-obligations has not logged');
-told('the 8 hours in the alert', '(expected every 480 minutes)');
+writeJsonl(wfLog, [...omarchyRows('steward-obligations'), obligationsRow(2)]);
+alertsNow('steward-obligations silent for 2 hours on omarchy', await runAsync(WD, {}));
+told('steward-obligations silent for 2 hours on omarchy', 'missed wake: steward-obligations has not logged');
+told('the hour in the alert', '(expected every 60 minutes)');
 // the desktop was off at 08:00 on a Monday: Sunday's skip row is the last one, and the watchdog says so when the desktop is back at noon
 reset();
 writeJsonl(wfLog, [...omarchyRows('steward-retro-intent-replay'), { utc: iso(28 * HOUR), workflow: 'steward-retro-intent-replay', action: 'scheduled-run', outcome: 'skipped-weekday' }]);

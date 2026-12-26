@@ -24,10 +24,10 @@
 .local/share/agent-harness/hooks/__pycache__/**
 .pi/agent/extensions/axon-playbook/*.test.*
 .pi/agent/extensions/agent-check/*.test.*
-.pi/agent/extensions/browse-only/*.test.*
 .pi/agent/extensions/shartifact-vouch/*.test.*
 .pi/agent/extensions/t3-text-gate/*.test.*
 .pi/agent/extensions/role-reminder/*.test.*
+.pi/agent/extensions/inspect-prompt/profile.test.ts
 .local/share/passage-review/__pycache__
 .local/share/passage-review/__pycache__/**
 # Python bytecode caches that tests and the CLIs leave inside the source packages: never deployed, never prompted on at apply.
@@ -63,6 +63,8 @@ windows/
 ./tests/
 # CI scripts (scripts/ci-par.py, scripts/ci-linux.sh) are source-only; they run from the checkout.
 scripts/
+# Blood program sources are built out of the checkout by run_onchange_after_68_blood.sh into ~/.local/share/blood/bin (personal only).
+blood/
 .playwright-mcp/
 .claude/*
 .codex/*
@@ -141,6 +143,8 @@ bin/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
+# board-page: on-demand phone board page across Plane, TickTick, GitHub and Gitea (personal only).
+.local/bin/board-page
 # fleet-view: the one-screen check-in Main posts from the personal T3 coordination stack (open questions, lead threads, runs, agent-ops state). The work profile has none of that stack (WORK-1), so it does not get the command.
 .local/bin/fleet-view
 # homelab-chat-live-check: it runs against the shared Claude set-up of the machine that hosts the homelab chat. A copy installed earlier on the work computer is left as it is.
@@ -199,6 +203,7 @@ bin/**
 
 {{- if ne .profile "personal" }}
 # Minimal T3-native coordination stack (per-seat playbooks, System One agent-check CLI, standalone vouch CLI, native T3 workflows, and schedule approvals): personal only (docs/profiles.md; WORK-1 keeps all new coordination tooling off axon-work-computer).
+.local/share/agent-harness/canonical/instructions/profile-personal.md
 .local/share/agent-harness/seats
 .local/share/agent-harness/seats/**
 .local/share/agent-harness/agents.json
@@ -220,14 +225,20 @@ bin/**
 .local/bin/decision-open
 # open-items: the open decision cards and gates as data, for fleet-view and other commands (personal only). main-inbox: the on-demand skill for Main's check-in and answers (personal only; test_t3_hub.py).
 .local/bin/open-items
+# phone-notice: ntfy phone notice when owner questions wait in Main (personal only; reads open-items).
+.local/bin/phone-notice
 # gate-park: the one command for a recommendation on an open gate (personal only; it reads open-items).
 .local/bin/gate-park
 # cluster-builder: hands a task to a helper in a throwaway container on the cluster (personal only: the work computer has no such cluster; docs/cluster-builder.md).
 .local/bin/cluster-builder
+# agent-cases: tries an agent's instructions on situations it once got wrong (personal only, like the T3 workflows and seat models it uses; docs/agent-cases.md).
+.local/bin/agent-cases
+.local/share/agent-harness/agent_cases
+.local/share/agent-harness/agent_cases/**
+.config/agent-harness/agent-cases.json
 # decision-close: withdraws the open decision cards about one item (gate-mover run B, B5; personal only, like decision-open).
 .local/bin/decision-close
-# plan-record: checks the record that comes with a plan sent for approval (personal only; decision-open runs it).
-.local/bin/plan-record
+.local/share/agent-harness/canonical/instructions/profile-personal.md
 .local/share/agent-harness/canonical/skills/main-inbox
 .local/share/agent-harness/canonical/skills/main-inbox/**
 .pi/agent/extensions/agent-check
@@ -279,7 +290,7 @@ Library/LaunchAgents/local.agent-events.plist
 {{- $mistakes := includeTemplate "mistakes_report_config" . | fromJson }}
 {{- if or (ne .chezmoi.os "linux") (not $mistakes.enabled) }}
 # Repeated-mistakes report (mistakes-report): Linux with chezmoi data mistakesReport.enabled, default true on personal only. Nothing is read on the work Mac.
-# The coordinator's Retro lead keeper runs the command weekly (schedule mistakes-weekly); there is no timer. A bad mistakesReport value fails this render.
+# The T3 workflow steward-retro-mistakes-report runs the command every day; there is no timer. A bad mistakesReport value fails this render.
 .local/bin/mistakes-report
 .local/share/mistakes-report
 .local/share/mistakes-report/**
@@ -376,6 +387,11 @@ Library/LaunchAgents/local.heavy-gate-watchdog.plist
 86_retire_session_cost_timer.sh
 {{- end }}
 
+{{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/check-files.timer"))) }}
+# Retires the check-files timer (2026-12-24): runs only on a Linux host that still has check-files.timer; it removes the timer, so later applies skip it.
+85_retire_check_files_timer.sh
+{{- end }}
+
 {{- if or (ne .chezmoi.os "linux") (not (stat (joinPath (toString .chezmoi.destDir) ".config/systemd/user/schedules-check.timer"))) }}
 # Retires the daily schedules-check timer (2026-12-04): runs only on a Linux host that still has schedules-check.timer; it removes the timer, so later applies skip it.
 91_retire_schedules_check_timer.sh
@@ -454,29 +470,21 @@ Personal Linux is the only place the timer can run, so `true` anywhere else fail
 97_main_audit_systemd.sh
 {{- end }}
 {{- if or (ne .profile "personal") (ne .chezmoi.os "linux") (includeTemplate "container" . | fromJson).enabled }}
-# check-files (the ten-minute look at the files of the safety checks): the script, its timer units and the loader. Personal Linux only, not the pod (no systemd).
-.config/systemd/user/check-files.service
-.config/systemd/user/check-files.timer
-98_check_files_systemd.sh
+.local/bin/beeper-desktop
+.local/bin/beeper-install
+.local/bin/beeper-read
+.config/systemd/user/beeper.service
+92_beeper_linux.sh
 # t3-nightly (the nightly update of T3 and the agent programs, docs/t3-nightly.md): the script, its settings, its timer units and the loader. It runs on the personal desktop and reaches the pods from there.
 .config/agent-harness/t3-nightly.json
 .config/systemd/user/t3-nightly.service
 .config/systemd/user/t3-nightly.timer
 98_t3_nightly_systemd.sh
 {{-   if or (ne .profile "axon-work-computer") (ne .chezmoi.os "darwin") }}
-# Both scripts are on the work Mac too: its T3 updates itself with the first and sends its message with the second.
+# The script is on the work Mac too: its T3 updates itself with it. So is the message sender it shares with agent-host-sync.
 .local/share/agent-harness/t3-nightly
-.local/share/agent-harness/hooks/check_files_watch.py
+.local/share/agent-harness/tell_coordinator.py
 {{-   end }}
-{{- end }}
-
-{{- if ne (includeTemplate "mac_backup_config" .) "true" }}
-# NAS backup (docs/mac-backup.md): the scripts, the config templates, the four systemd user units and the load script. Opt-in: chezmoi data macBackup.enabled, default false, and
-# `true` only works on the personal profile on Linux outside container mode. Disabled (every other profile, container mode, and personal without the key): none of it is managed.
-.local/share/mac-backup
-.local/share/mac-backup/**
-.config/systemd/user/mac-backup*
-95_mac_backup_systemd.sh
 {{- end }}
 
 {{- if or (ne .profile "axon-work-computer") (ne .chezmoi.os "darwin") }}
@@ -549,7 +557,7 @@ Library/**
 .gemini
 .gemini/**
 .local/share/agent-harness/hooks/antigravity_guard.py
-.local/share/agent-harness/hooks/browse_only_antigravity.py
+.local/share/agent-harness/hooks/antigravity_payload.py
 .local/share/agent-harness/hooks/antigravity_agent_check.py
 .local/share/agent-harness/canonical/mcp/antigravity-exclude.txt
 .local/user_scripts/antigravity_bridge.py
@@ -566,6 +574,12 @@ Library/**
 .config/mise/conf.d/agentsview.toml
 .local/share/agentsview
 .local/share/agentsview/**
+# Blood toolchain setup and compiled-binary PATH entry: personal non-container machines only; never installed on the work computer without explicit approval.
+.config/mise/conf.d/blood-bin.toml
+68_blood.sh
+.local/bin/blood-exec
+.local/bin/decision-measures
+.local/bin/design-matrix
 {{- end }}
 
 {{- if or (ne .profile "personal") (ne .chezmoi.os "darwin") (ne .chezmoi.hostname "cartwmic-server") }}
@@ -612,6 +626,26 @@ Library/LaunchAgents/local.session-keepalive.plist
 {{- if eq .profile "personal" }}
 # The Loop Engine importer stays on the work computer only, with the programs it is for (docs/profiles.md). Run script 64 removes a copy an earlier apply left.
 .local/user_scripts/import_release_skills.py
+# Pi terminal extras retired on personal machines (status bars, token counters, stamps, goals, passage review, prompt inspection); the work computer stays unchanged.
+.pi/agent/pi-sub-bar-settings.json
+.pi/agent/pi-stamp.json
+.pi/agent/extensions/goal
+.pi/agent/extensions/goal/**
+.pi/agent/extensions/inspect-prompt
+.pi/agent/extensions/inspect-prompt/**
+.pi/agent/extensions/passage-review
+.pi/agent/extensions/passage-review/**
+# Work keeps these Pi files. Existing personal installs are handled separately with Pi closed.
+.pi/agent/extensions/catalog-overlay-nudge
+.pi/agent/extensions/catalog-overlay-nudge/**
+.pi/agent/extensions/learnings-monitor
+.pi/agent/extensions/learnings-monitor/**
+.pi/agent/extensions/subagent
+.pi/agent/extensions/subagent/**
+.pi/agent/extensions/system-one
+.pi/agent/extensions/system-one/**
+.pi/agent/extensions/winnow-local
+.pi/agent/extensions/winnow-local/**
 {{- end }}
 
 {{- if ne .profile "personal" }}
@@ -624,14 +658,8 @@ Library/LaunchAgents/local.session-keepalive.plist
 .local/bin/dotfiles-apply
 # kgate-split serves a work queue from this host's LAN address to pods on the personal homelab cluster: personal only (docs/profiles.md).
 .local/bin/kgate-split
-.pi/agent/extensions/openrouter-gate
-.pi/agent/extensions/openrouter-gate/**
 .pi/agent/extensions/claude-compat-guard
 .pi/agent/extensions/claude-compat-guard/**
-# Codex Fast is configured only in personal Pi settings.
-.pi/agent/extensions/pi-codex-fast.json
-# Session titles use the personal Codex login; the auto-session-name package is personal only.
-.pi/agent/extensions/auto-session-name.json
 # The kgate binary lands on both desktop profiles. This host file points at the personal homelab Kubernetes cluster, which the work Mac has no business reaching.
 .config/kgate/host
 # /Volumes/Workshop exists only on the personal Mac; the script turns Spotlight off for it.
@@ -842,6 +870,10 @@ Library/Preferences/pnpm/**
 .config/mise/conf.d/linux.toml
 .config/mise/conf.d/qmd.toml
 .config/mise/conf.d/agentsview.toml
+.config/mise/conf.d/blood-bin.toml
+.local/bin/blood-exec
+.local/bin/decision-measures
+.local/bin/design-matrix
 .config/mise/conf.d/browse.toml
 .local/bin/agent-download
 .local/bin/browse

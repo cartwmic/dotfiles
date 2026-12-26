@@ -1,0 +1,16 @@
+/// decision-measures: M1 to M9 of the decision inbox, rewritten in Blood.
+Package {
+    name: "decision_measures"
+    version: "0.1.0"
+    src: "."
+    entry: "dm.main"
+    ffi: Ffi {
+        symbols: ["dm_sqlite_*", "dm_buf_take"]
+        common: Link {
+            c_sources: ["shim.c"]
+        }
+        linux: Link {
+            libs: ["dl"]
+        }
+    }
+}

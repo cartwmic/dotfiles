@@ -111,11 +111,12 @@ function clients(p: Payload) {
       if (commit) {
         if (commit.sha === merged.merge_commit_sha && commit.parents?.[0]?.sha === combined.base && commit.commit?.tree?.sha === combined.tree) return commit.sha;
         const key = "land-fix-" + merged.merge_commit_sha;
-        const decision = "Fix forward " + p.repo + "@" + merged.merge_commit_sha + "? Expected parent " + combined.base +
-          " and tree " + combined.tree + ". Read back " + commit.parents?.[0]?.sha + " and " + commit.commit?.tree?.sha;
-        if (p.ready) throw Error("Merge readback mismatch. " + decision);
+        const detail = p.repo + "@" + merged.merge_commit_sha + " expected parent " + combined.base +
+          " and tree " + combined.tree + ", read back " + commit.parents?.[0]?.sha + " and " + commit.commit?.tree?.sha;
+        if (p.ready) throw Error("Merge readback mismatch. Fix forward " + detail);
+        const decision = "Fix forward " + p.repo + "? The merged commit did not match what was tested.";
         await openCard({ key, decision, recommendation: "Inspect the mismatch and fix forward immediately.", choices: ["fix-forward", "hold"], urgent: true } as Question);
-        throw Error("Merge readback mismatch. Fix-forward card " + key);
+        throw Error("Merge readback mismatch (" + detail + "). Fix-forward card " + key);
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw Error("Pinned merge could not be verified before timeout. It is not known whether it merged");
@@ -410,7 +411,7 @@ workflow("land", {
         }
       }
     });
-    // What each repair says of the fault it repairs. The Monday page counts the rows here, and the words go to the review log.
+    // What each repair says of the fault it repairs. The page "Failures that repeat" counts the rows here, and the words go to the review log.
     yield* once("caused-by", async () => {
       const repairs = pins.flatMap(({ pr, caused }) => caused ? { pr, ...caused } : []);
       for (const { text, ...said } of repairs) {

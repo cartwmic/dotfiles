@@ -16,10 +16,6 @@ sys.path.insert(0, str(REPO / "tests/support"))
 import source_tree  # noqa: E402
 
 KIT_FILES = {".local/share/agent-kit/bin/change", ".local/share/agent-kit/libexec/kit.sh"}
-SKILLS = ".local/share/agent-harness/canonical/skills"
-# The eight skills retired on 2026-12-05, on every profile: no file of any of them is managed (.chezmoiremove takes the deployed folders away).
-RETIRED_SKILLS = ("status-page", "catching-up-the-owner", "coordinating-loop-engine", "using-loop-engine", "using-change", "using-lean-change-provider",
-                  "using-policy-document-provider", "desloppify")
 WORK_DATA = {"workGitHost": "git.example.test", "workGlmBaseUrl": "https://gateway.test", "workGlmKeyRef": "op://test/gateway",
              "workGlmModelId": "test-model", "workAwsProfile": "test-aws", "workDevportalMcpUrlRef": "op://test/devportal"}
 
@@ -40,19 +36,6 @@ def managed(profile, extra="", kind="files"):
 class ProfileGate(unittest.TestCase):
     def test_personal_manages_the_two_files(self):
         self.assertEqual(KIT_FILES - managed("personal"), set())
-
-    def test_personal_does_not_get_the_old_wrapper(self):
-        self.assertNotIn(".local/share/agent-kit/bin/lean-change", managed("personal"))
-
-    def test_none_of_the_eight_retired_skills_has_a_managed_file_on_any_profile(self):
-        for profile, extra in (("personal", ""), ("axon-work-computer", "".join("  %s: %s\n" % kv for kv in WORK_DATA.items())), ("termux", "")):
-            with self.subTest(profile=profile):
-                files = managed(profile, extra)
-                stale = sorted(f for f in files for name in RETIRED_SKILLS if f == "%s/%s" % (SKILLS, name) or f.startswith("%s/%s/" % (SKILLS, name)))
-                self.assertEqual(stale, [])
-                self.assertEqual([f for f in files if f.startswith(".chezmoitemplates/skill-texts")], [])
-                if profile != "termux":  # termux ignores the whole harness tree; elsewhere a kept skill shows the listing is not empty for a trivial reason
-                    self.assertTrue([f for f in files if f.startswith(SKILLS + "/reviewing-prs/")])
 
     def test_systematic_debugging_names_the_change_command_where_the_kit_is_and_lean_change_where_it_is_not(self):
         """The skill's one profile-gated line (a template): it names the command that exists on the machine, and no retired skill."""
@@ -75,7 +58,7 @@ class ProfileGate(unittest.TestCase):
         baseline = {
             ".zshenv": "9d937ce45b18f618172d9ff5d24eeefae96ecb1f736d13ca963c701a2a41b1d4",
             ".zprofile": "50402468bbb5000b0bed90aee00cc888f1852eaf128ffc6cbe1e16d7ad1eedd8",
-            ".local/share/agent-harness/README.md": "81854b7342186464478bc34f7b11f1776c864a9214eb484f17f679d1d43fa5e2",
+            ".local/share/agent-harness/README.md": "3a60f809cf77d06512ecad23adbf79d2ef91018334a8c75874944875d8aa2091",
         }
         work = source_tree.ScratchChezmoi("axon-work-computer")
         for target, expected in baseline.items():

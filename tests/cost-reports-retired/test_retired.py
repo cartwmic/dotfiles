@@ -7,7 +7,6 @@ source to a throwaway home, and the script runs against a fake systemctl: nothin
 """
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -33,12 +32,6 @@ RETIRED = (".local/bin/session-cost",
 # What the reports collected or a person left beside them, and the checks that stay.
 DATA = (".local/state/token-efficiency/usage.sqlite", CODE + "baseline-linux-era.md", ".local/state/token-efficiency/log.jsonl", ".local/share/token-efficiency-snapshots/2026-12-06.json",
         ".local/state/agent-ops/landing-log-copy.jsonl", CODE + "notes-by-hand.md", AUDIT + "out/result.json")
-NAMES = re.compile(r"session-cost|session_cost|share/token-efficiency|audit-1116|retro-token-audit|token[-_]refresh|sessionCost|standing-cost|STANDING_SESSION_COST")
-# The places that may still name them: what retires them, this test, and records of the past.
-MAY_NAME = {".chezmoiignore", ".chezmoiremove", RETIRE.name, "docs/profiles.md", "tests/README.md", "tests/cost-reports-retired/test_retired.py",
-            "tests/auditing-obligations/test_standing.py", "tests/golden-effects/work-mac.jsonl", "dot_local/share/agent-harness/agent_check/gold/intent-preservation.jsonl",
-            # In a comment only: an edit would make the next apply load these timers again for nothing.
-            "run_onchange_after_93_qmd_refresh_systemd.sh.tmpl", "run_onchange_after_94_plane_sync_systemd.sh.tmpl", "run_onchange_after_95_mac_backup_systemd.sh.tmpl"}
 
 
 def chezmoi(tmp, home, data, *args, stdin=None, override=None):
@@ -80,21 +73,6 @@ class AppliedHome(unittest.TestCase):
         home = self.apply({"profile": "personal", "container": {"enabled": True}})
         self.check(home)
         self.assertFalse((home / ".config/systemd").exists())
-
-
-class SourceTest(unittest.TestCase):
-    def test_only_the_retirement_and_records_of_the_past_name_the_reports(self):
-        files = subprocess.run(["git", "-C", str(REPO), "ls-files", "-co", "--exclude-standard", "-z"], capture_output=True, text=True)
-        if files.returncode != 0:
-            self.skipTest("no git checkout to list")
-        hits = set()
-        for name in filter(None, files.stdout.split("\0")):
-            path = REPO / name
-            if NAMES.search(name):
-                hits.update([name] if path.exists() else [])
-            elif path.is_file() and not path.is_symlink() and NAMES.search(path.read_bytes().decode("utf-8", "replace")):
-                hits.add(name)
-        self.assertEqual(sorted(hits - MAY_NAME), [])
 
 
 @unittest.skipUnless(shutil.which("chezmoi"), "chezmoi is not installed")

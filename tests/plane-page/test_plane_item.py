@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "dot_local/bin/executable_plane-item"
 sys.path.insert(0, str(ROOT / "tests/support"))
+import t3_store  # noqa: E402
 import inproc  # noqa: E402  the first run of the script is a real start, later runs in this process (tests/support/inproc.py)
 import sys as _sys
 from pathlib import Path as _Path
@@ -56,10 +57,18 @@ class FakePlane(BaseHTTPRequestHandler):
         state["requests"].append((method, parsed.path))
         if self.headers.get("X-API-Key") != KEY:
             return self.reply(403, {"detail": "Given API token is not valid"})
+        if parsed.path.startswith("/api/v1/workspaces/personal/work-items/WORK-") and not state.get("legacy"):
+            seq = int(parsed.path.rstrip("/").split("-")[-1])
+            for item in state["items"]:
+                if item["sequence_id"] == seq:
+                    return self.reply(200, dict(item, project=PROJECT))
+            return self.reply(403, {})
         if parsed.path == BASE:
             return self.reply(200, {"results": [{"id": PROJECT, "identifier": "WORK", "name": "Work stream"}, {"id": "other", "identifier": "OTH", "name": "Other"}]})
         if parsed.path == BASE + PROJECT + "/states/":
             return self.reply(200, {"results": STATES})
+        if parsed.path == BASE + PROJECT + "/labels/":
+            return self.reply(200, {"results": state.get("labels", [])})
         if parsed.path == BASE + PROJECT + "/issues/" and method == "GET":
             query = urllib.parse.parse_qs(parsed.query)
             everyone, size = state["items"], state["page_size"]
@@ -68,6 +77,8 @@ class FakePlane(BaseHTTPRequestHandler):
             return self.reply(200, {"results": everyone[start:start + size], "next_cursor": str(start + size), "next_page_results": more})
         if parsed.path == BASE + PROJECT + "/issues/" and method == "POST":
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            if state.get("reject_add"):
+                return self.reply(403, {})
             new = len(state["items"]) + 1
             state["items"].append({"id": "item-%d" % new, "sequence_id": new, "state": "s-todo", **body})
             return self.reply(201, state["items"][-1])
@@ -82,13 +93,22 @@ class FakePlane(BaseHTTPRequestHandler):
             start, size = int((query.get("cursor") or ["0"])[0]), state["page_size"]
             newest_first = list(reversed(mine))  # Plane gives no order: the script sorts
             return self.reply(200, {"results": newest_first[start:start + size], "next_cursor": str(start + size), "next_page_results": start + size < len(newest_first)})
+        if method == "DELETE" and "/comments/" in parsed.path:
+            item_id, gone = parsed.path[len(BASE + PROJECT + "/issues/"):].strip("/").split("/comments/")
+            state["comments"][item_id] = [c for c in state["comments"][item_id] if c["id"] != gone]
+            self.send_response(204)
+            return self.end_headers()
         if parsed.path.startswith(BASE + PROJECT + "/issues/") and method == "PATCH":
             item_id = parsed.path[len(BASE + PROJECT + "/issues/"):].strip("/")
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            if state.pop("busy", None):
+                return self.reply(429, {"error": "too many requests"})
             state["patches"].append((item_id, body))
             for item in state["items"]:
                 if item["id"] == item_id:
                     item.update(body)
+                    if state.pop("answer lost", None):
+                        return self.reply(502, {"error": "bad gateway"})
                     return self.reply(200, item)
         return self.reply(404, {"error": "no such route"})
 
@@ -101,11 +121,15 @@ class FakePlane(BaseHTTPRequestHandler):
     def do_POST(self):
         self.handle_any("POST")
 
+    def do_DELETE(self):
+        self.handle_any("DELETE")
+
 
 class PlaneItemTests(unittest.TestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakePlane)
-        self.server.state = {"requests": [], "patches": [], "items": items(5), "page_size": 2, "comments": {}}
+        self.server.state = {"requests": [], "patches": [], "items": items(5), "page_size": 2, "comments": {},
+                             "labels": [{"id": "lb-hard", "name": "hard-build"}, {"id": "lb-ops", "name": "ops"}]}
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(self.server.shutdown)
         self.addCleanup(self.server.server_close)
@@ -116,7 +140,7 @@ class PlaneItemTests(unittest.TestCase):
 
     def env(self, **extra):
         env = {"PATH": os.environ["PATH"], "PLANE_BASE_URL": "http://127.0.0.1:%d" % self.server.server_address[1], "PLANE_API_KEY": KEY,
-               "PLANE_ITEM_LOG": str(self.log), "HOME": self.tmp.name}
+               "PLANE_ITEM_LOG": str(self.log), "HOME": self.tmp.name, "SEAT_MODELS_BIN": "false"}
         env.update(extra)
         return env
 
@@ -125,6 +149,12 @@ class PlaneItemTests(unittest.TestCase):
 
     def rows(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_one_direct_read_and_legacy_fallback(self):
+        self.assertEqual(self.run_script("exists", "work-5").returncode, 0)
+        self.assertEqual(self.state["requests"], [("GET", "/api/v1/workspaces/personal/work-items/WORK-5/")])
+        self.state["legacy"] = True
+        self.assertEqual(self.run_script("exists", "WORK-5").returncode, 0)
 
     def test_transition_moves_the_item_found_on_a_later_page(self):
         r = self.run_script("transition", "WORK-5", "--state", "In Progress")
@@ -298,8 +328,106 @@ class PlaneItemTests(unittest.TestCase):
         r = self.run_script("transition", "WORK-1", "--state", "Nowhere")
         self.assertEqual(r.returncode, 1, "without --group an unknown name still fails")
 
+    def comparison(self, result, *extra, stdin=None, status=0, shipped=False):
+        home = Path(self.tmp.name)
+        seat = home / "seat"
+        seat.write_text('import json\nprint(json.dumps({"instanceId":"claudeAgent","model":"test-opus"}))')
+        if shipped:
+            seat.write_text('import json,sys\nprint(json.dumps({"instanceId":"claudeAgent","model":"test-opus" if sys.argv[2]=="reviewers.opus" else "test-sonnet"}))')
+        runner = home / "reader"
+        runner.write_text("import sys,json,pathlib\npathlib.Path(sys.argv[1]).write_text(sys.stdin.read())\nprint(" +
+                          repr(json.dumps({"result": result, "total_cost_usd": 0.02})) + ")")
+        prompt = home / "input"
+        prompt.unlink(missing_ok=True)
+        r = inproc.run(SCRIPT, "add", "WORK", "--title", "Compare", "--finished-when", "Options compared", "--who", "lead", *extra,
+                       input=stdin, env=self.env(SEAT_MODELS_BIN=str(seat), WORDS_CHECK_RUNNER=f"{sys.executable} {runner} {prompt}"))
+        self.assertEqual(r.returncode, status, r.stderr)
+        return r, prompt
+
+    def test_comparison_uses_opus_even_when_the_lead_is_not_opus(self):
+        _, prompt = self.comparison('{"untaken":[]}', "--said", "off-t3: meeting", "--words", "Compare", shipped=True)
+        self.assertTrue(prompt.exists())
+
+    def test_rejected_add_has_no_unlogged_comparison(self):
+        args = ("--said", "off-t3: meeting", "--words", "Compare")
+        _, prompt = self.comparison('{"untaken":[]}', *args, "--state", "Done", status=2)
+        self.assertFalse(prompt.exists())
+        self.state["reject_add"] = True
+        self.comparison('{"untaken":[]}', *args, status=1)
+        self.assertEqual(self.rows()[-1]["cost_usd"], 0.02)
+
+    def test_piped_passage_omits_the_rest_of_the_message(self):
+        t3_store.make(Path(self.tmp.name) / ".t3", [("t", "2026-12-25T01:00:00.000Z", "user", "Compare both. Book a train.")])
+        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m0", "--words", "-", stdin="Compare both.\n")
+        self.assertEqual(json.loads(prompt.read_text())["original"], "Compare both.")
+
+    def test_comparison_is_private_and_never_changes_the_promise(self):
+        r, prompt = self.comparison('{"untaken":["explain the risks"]}', "--said", "off-t3: meeting", "--words", "Compare both and explain risks")
+        self.assertEqual(r.stdout, "WORK-6 added\n")
+        self.assertIn("explain the risks", r.stderr)
+        self.assertNotIn("explain the risks", self.state["items"][-1]["description_html"])
+        self.assertNotIn("risks", self.log.read_text())
+        self.assertEqual(self.rows()[-1]["comparison"], "missing")
+        self.assertIn("Options compared", json.loads(prompt.read_text())["accepted_or_answered"])
+
+    def test_reply_uses_the_question_privately_and_only_for_the_whole_reply(self):
+        question = "1. Compare options? 2. Book a train?"
+        t3_store.make(Path(self.tmp.name) / ".t3", [
+            ("t", "2026-12-25T01:00:00.000Z", "agent", question),
+            ("t", "2026-12-25T01:01:00.000Z", "user", "Yes"),
+            ("t", "2026-12-25T01:02:00.000Z", "agent", question),
+            ("t", "2026-12-25T01:03:00.000Z", "user", "Yes to 1, not 2"),
+            ("t", "2026-12-25T01:04:00.000Z", "agent", question),
+            ("t", "2026-12-25T01:05:00.000Z", "user", "Yes to both"),
+        ])
+        for mid, reply, verdict in (("m1", "Yes", '{"untaken":["Book a train"]}'),
+                                    ("m5", "Yes to both", '{"untaken":["Book a train"]}'),
+                                    ("m3", "Yes to 1, not 2", '{"untaken":[]}')):
+            r, prompt = self.comparison(verdict, "--said", "t3:t/" + mid)
+            original = json.loads(prompt.read_text())["original"]
+            self.assertIn(question, original)
+            self.assertTrue(original.endswith(reply))
+            self.assertEqual("Book a train" in r.stderr, mid != "m3")
+            saved = self.state["items"][-1]["description_html"]
+            self.assertIn(reply, saved)
+            self.assertNotIn(question, saved)
+            self.assertNotIn(question, self.log.read_text())
+        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m1", "--said", "t3:t/m3", "--words", "Yes to 1")
+        self.assertEqual(json.loads(prompt.read_text())["original"], "Yes to 1")
+
+    def test_whole_message_or_only_the_exact_passage(self):
+        original = "Compare both and explain risks. Also book a train."
+        quote = "[quote](t3-citation://v1/x?text=Options&comment=Compare+both)"
+        t3_store.make(Path(self.tmp.name) / ".t3", [("t", "2026-12-25T01:00:00.000Z", "user", original),
+                                                      ("t", "2026-12-25T01:01:00.000Z", "user", quote + " Book a train.")])
+        for words in (None, "Compare both and explain risks."):
+            r, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m0", *(["--words", words] if words else []))
+            self.assertEqual(r.stderr, "")
+            self.assertEqual(json.loads(prompt.read_text())["original"], words or original)
+            self.assertTrue(self.state["items"][-1]["description_html"].startswith("<p>" + (words or original) + "</p>"))
+
+        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m1", "--words", "Compare both")
+        self.assertEqual(json.loads(prompt.read_text())["original"], "Compare both")
+
+        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m1", "--words", quote)
+        self.assertNotIn("Book a train", prompt.read_text())
+        _, prompt = self.comparison('{"untaken":[]}', "--said", "t3:t/m0", "--said", "t3:t/m1", "--words", "Compare both and explain risks.")
+        self.assertEqual(json.loads(prompt.read_text())["original"], "Compare both and explain risks.")
+
+    def test_unavailable_reader_and_switch_keep_the_task(self):
+        r, prompt = self.comparison("bad", "--said", "off-t3: meeting", "--words", "Compare both")
+        self.assertIn("not checked", r.stderr)
+        self.assertEqual(self.state["items"][-1]["name"], "Compare")
+        prompt.unlink()
+        switch = Path(self.tmp.name) / ".config/agent-harness/plane-compare.off"
+        switch.parent.mkdir(parents=True)
+        switch.touch()
+        r, prompt = self.comparison("bad", "--said", "off-t3: meeting", "--words", "Compare both")
+        self.assertEqual(r.stderr, "")
+        self.assertFalse(prompt.exists())
+
     def add(self, *more, project="WORK"):
-        return self.run_script("add", project, "--title", "Refunds by text", "--words", "let me text <you> for a refund", "--said", "in the chat, 24 December",
+        return self.run_script("add", project, "--title", "Refunds by text", "--words", "let me text <you> for a refund", "--said", "t3:thread-1/msg-1",
                                "--finished-when", "a text gets the money back", "--who", "the refund lead", *more)
 
     def test_add_puts_a_request_on_the_board_that_starts_with_the_owners_words_under_its_goal(self):
@@ -307,14 +435,55 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, "WORK-6 added\n"), r.stdout + r.stderr)
         new = self.state["items"][-1]
         self.assertEqual((new["name"], new["parent"], new["state"], new["priority"]), ("Refunds by text", "item-2", "s-prog", "high"))
-        self.assertEqual(new["description_html"], "<p>let me text &lt;you&gt; for a refund</p><p>Said: in the chat, 24 December</p>"
+        self.assertEqual(new["description_html"], "<p>let me text &lt;you&gt; for a refund</p><p>Said: t3:thread-1/msg-1</p>"
                                                   "<p>Finished when: a text gets the money back</p><p>Who does it: the refund lead</p>")
         self.assertEqual((self.rows()[-1]["item"], self.rows()[-1]["outcome"]), ("WORK-6", "added"))
         self.assertNotIn("refund", self.log.read_text(), "the log never holds an item's text")
+        self.assertEqual(self.run_script("comment", "WORK-6", "--text", "Said: t3:thread-1/msg-2, t3:thread-1/msg-1").returncode, 0)
         child = json.loads(self.run_script("show", "WORK-6").stdout)
+        self.assertEqual((child["title"], child["text"]), ("Refunds by text", "let me text <you> for a refund\nSaid: t3:thread-1/msg-1\n"
+                                                           "Finished when: a text gets the money back\nWho does it: the refund lead"), "a reader sees what the item covers")
         self.assertEqual(child["parent"], {"key": "WORK-2", "title": "secret item title 2", "state": "Todo", "group": "unstarted"})
+        self.assertEqual(child["messages"], [{"thread_id": "thread-1", "message_id": "msg-1"}, {"thread_id": "thread-1", "message_id": "msg-2"}])
+        self.assertFalse(child["off_t3"])
+        self.assertIn("let me text <you> for a refund", child["description"])
         goal = json.loads(self.run_script("show", "WORK-2").stdout)
-        self.assertEqual((goal["parent"], goal["children"]), (None, [{"key": "WORK-6", "title": "Refunds by text", "state": "In Progress", "group": "started"}]))
+        self.assertEqual((goal["parent"], goal["children"], goal["messages"], goal["off_t3"]), (None, [{"key": "WORK-6", "title": "Refunds by text", "state": "In Progress", "group": "started"}], [], False))
+
+    def test_add_said_requires_t3_pointer_or_off_t3_and_supports_repeatable_flags(self):
+        r = self.run_script("add", "WORK", "--title", "Two pointers", "--words", "do both", "--said", "Main: t3:t-1/m-1.", "--said", "t3:t-2/m-2",
+                            "--finished-when", "both work", "--who", "lead")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        shown = json.loads(self.run_script("show", "WORK-6").stdout)
+        self.assertEqual(shown["messages"], [{"thread_id": "t-1", "message_id": "m-1"}, {"thread_id": "t-2", "message_id": "m-2"}])
+        self.assertFalse(shown["off_t3"])
+
+        off = self.run_script("add", "WORK", "--title", "External", "--words", "fix bug", "--said", "off-t3: GitHub issue #12",
+                              "--finished-when", "bug fixed", "--who", "lead")
+        self.assertEqual(off.returncode, 0, off.stderr)
+        shown_off = json.loads(self.run_script("show", "WORK-7").stdout)
+        self.assertEqual((shown_off["messages"], shown_off["off_t3"]), ([], True))
+
+        # A multiline pasted --said value keeps every pointer on the Said: line instead of dropping line 2+.
+        multiline = self.run_script("add", "WORK", "--title", "Multiline", "--words", "do both", "--said", "t3:t-1/m-1\nt3:thread%3Achild/m-2",
+                                    "--finished-when", "both work", "--who", "lead")
+        self.assertEqual(multiline.returncode, 0, multiline.stderr)
+        shown_multi = json.loads(self.run_script("show", "WORK-8").stdout)
+        self.assertEqual(shown_multi["messages"], [{"thread_id": "t-1", "message_id": "m-1"}, {"thread_id": "thread%3Achild", "message_id": "m-2"}])
+
+        # Every repeated --said value must carry a valid t3: pointer; a broken second flag is refused without logging the value.
+        bad_second = self.run_script("add", "WORK", "--title", "Bad second", "--words", "do both", "--said", "t3:t-1/m-1", "--said", "secret-token-99/m-2",
+                                     "--finished-when", "both work", "--who", "lead")
+        self.assertEqual(bad_second.returncode, 2)
+        self.assertIn("#2", bad_second.stderr)
+        self.assertNotIn("secret-token-99", bad_second.stderr)
+        self.assertNotIn("secret-token-99", self.log.read_text())
+
+        bad = self.run_script("add", "WORK", "--title", "Bad said", "--words", "do thing", "--said", "in the chat, 24 December",
+                              "--finished-when", "done", "--who", "lead")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("t3:<thread_id>/<message_id>", bad.stderr)
+        self.assertIn("off-t3:", bad.stderr)
 
     def test_add_without_options_sends_only_the_title_and_the_text_and_a_bad_request_writes_nothing(self):
         self.assertEqual(self.add().returncode, 0)
@@ -351,6 +520,52 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((r.returncode, self.state["patches"]), (0, [("item-1", {"state": "s-done"})]), r.stderr)
         self.assertEqual([c["comment_html"] for c in self.state["comments"]["item-1"]], ["<p>What the owner now has, checked against their words: %s</p>" % HAS[1]])
         self.assertEqual(self.run_script("transition", "WORK-2", "--state", "In Progress", *HAS).returncode, 2, "the text belongs to Done only")
+
+    def test_a_counted_failure_is_done_when_the_newest_monday_page_lets_it_go(self):
+        runs = Path(self.tmp.name) / ".local/state/mistakes-report/runs.jsonl"
+        runs.parent.mkdir(parents=True)
+
+        def done(*rows):
+            runs.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            return self.run_script("transition", "WORK-1", "--state", "Done", *HAS)
+        fell = {"published": True, "at": "2026-12-07T00:00:00Z", "failures": {"fell": {"WORK-1": [9, 2]}}}
+        self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Why.\nCounted by: seen. Harm: high").returncode, 0)
+        for rows in ([], [{"published": True}], [fell, {"published": True, "failures": {"fell": {}}}], [{**fell, "published": False}]):
+            r = done(*rows)
+            self.assertEqual((r.returncode, "does not say that it can be finished" in r.stderr, self.state["patches"]), (1, True, []), rows)
+        self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Given to: b").returncode, 0)
+        for early in ("2026-12-06T10:00:59Z", "2026-12-05T00:00:00Z"):
+            self.assertEqual(done({**fell, "at": early}).returncode, 1, "the page is from before it was given out again")
+        r = done(fell, {"published": False, "failures": {"fell": {}}})
+        self.assertEqual((r.returncode, self.state["patches"]), (0, [("item-1", {"state": "s-done"})]), r.stderr)
+        self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Happened 2 times in the week it was finished.</p>"))
+
+    def test_a_state_that_plane_refused_leaves_no_word_that_it_is_finished(self):
+        runs = Path(self.tmp.name) / ".local/state/mistakes-report/runs.jsonl"
+        runs.parent.mkdir(parents=True)
+        self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Counted by: seen").returncode, 0)
+        runs.write_text(json.dumps({"published": True, "at": "2026-12-06T10:01:00Z", "failures": {"fell": {"WORK-1": [9, 2]}}}) + "\n")
+        self.state["busy"] = True
+        done = lambda: self.run_script("transition", "WORK-1", "--state", "Done", *HAS).returncode  # noqa: E731
+        self.assertNotEqual(done(), 0)
+        self.assertEqual((len(self.state["comments"]["item-1"]), self.state["patches"]), (1, []))
+        self.assertEqual((done(), len(self.state["comments"]["item-1"]), len(self.state["patches"])), (0, 2, 1), "a second try goes through")
+        self.state["comments"]["item-1"][-1]["created_at"] = "2026-12-06T11:00:00Z"
+        self.state["items"][0]["state"] = "s-todo"
+        self.assertEqual((done(), len(self.state["comments"]["item-1"])), (1, 2), "opened again: the page from before measured the earlier repair")
+        self.state["answer lost"] = True
+        r = self.run_script("transition", "WORK-2", "--state", "Done", *HAS)
+        self.assertEqual((r.returncode, len(self.state["comments"]["item-2"]), self.state["items"][1]["state"]), (0, 1, "s-done"), "Plane did it and its answer got lost: the comment stays")
+
+    def test_a_counted_failure_that_was_not_measured_closes_only_by_the_owners_word(self):
+        self.assertEqual(self.run_script("comment", "WORK-1", "--text", "Counted by: seen").returncode, 0)
+        done = lambda *more: self.run_script("transition", "WORK-1", "--state", "Done", *HAS, *more)  # noqa: E731
+        r = done()
+        self.assertEqual((r.returncode, "--signed-off" in r.stderr), (1, True))
+        self.assertEqual((done("--signed-off", " ").returncode, self.run_script("transition", "WORK-1", "--state", "In Progress", "--signed-off", "x").returncode), (2, 2))
+        self.assertEqual(self.state["patches"], [])
+        self.assertEqual(done("--signed-off", "let it be, message 7").returncode, 0)
+        self.assertTrue(self.state["comments"]["item-1"][-1]["comment_html"].endswith("<br>Closed by the owner: let it be, message 7</p>"))
 
     def records(self, closed=(), **requests):
         """What `change intent`, the owner's card, `land` and `change closeout` leave: each request with its item and the answer on its card ("" when it is still open, None without a card), and
@@ -411,6 +626,48 @@ class PlaneItemTests(unittest.TestCase):
         self.state["requests"].clear()
         self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", *HAS).returncode, 0)
         self.assertEqual(len([path for _, path in self.state["requests"] if path.endswith("/states/")]), 1, "the states are read once")
+
+    def test_list_returns_items_with_labels_dates_priority_state_filter_and_never_logs_titles(self):
+        self.state["items"][0].update(priority="urgent", target_date="2026-12-27", labels=["lb-hard"], created_at="2026-12-24T01:00:00Z", updated_at="2026-12-25T02:00:00Z")
+        self.state["items"][1].update(state="s-prog", start_date="2026-12-30", labels=["lb-ops"])
+        self.state["items"][4].update(state="s-todo", priority="medium", created_at="2026-12-23T01:00:00Z", description_html="<p>Waits for Michael: a yes to the public report.</p><p>More text.</p>")
+        all_r = self.run_script("list", "work", "--json")
+        self.assertEqual(all_r.returncode, 0, all_r.stderr)
+        rows = json.loads(all_r.stdout)
+        self.assertEqual([r["key"] for r in rows], ["WORK-1", "WORK-2", "WORK-3", "WORK-4", "WORK-5"])
+        self.assertEqual(rows[0], {
+            "key": "WORK-1", "title": "secret item title 1", "state": "Todo", "group": "unstarted",
+            "priority": "urgent", "target_date": "2026-12-27", "start_date": None, "labels": ["hard-build"],
+            "waits_for_owner": False,
+            "created_at": "2026-12-24T01:00:00Z", "updated_at": "2026-12-25T02:00:00Z",
+        })
+        self.assertIs(rows[4]["waits_for_owner"], True)
+        self.assertEqual((rows[1]["state"], rows[1]["start_date"], rows[1]["labels"]), ("In Progress", "2026-12-30", ["ops"]))
+        # Case-insensitive --state filter returns full item fields across pages and logs result count without titles.
+        todo_r = self.run_script("list", "WORK", "--state", "todo", "--json")
+        self.assertEqual(todo_r.returncode, 0, todo_r.stderr)
+        todo_rows = json.loads(todo_r.stdout)
+        self.assertEqual([r["key"] for r in todo_rows], ["WORK-1", "WORK-3", "WORK-4", "WORK-5"])
+        self.assertEqual(todo_rows[0], rows[0])
+        # Plain text output without --json.
+        plain = self.run_script("list", "WORK", "--state", "In Progress")
+        self.assertEqual((plain.returncode, plain.stdout.strip()), (0, "WORK-2 [In Progress] secret item title 2"))
+        # Unknown state and bad project fail closed.
+        self.assertEqual(self.run_script("list", "WORK", "--state", "Nope", "--json").returncode, 1)
+        self.assertEqual(self.run_script("list", "NOPE", "--json").returncode, 1)
+        self.assertEqual(self.run_script("list", "WORK-1", "--json").returncode, 2)
+        self.assertEqual(self.run_script("list", "WORK", "--state", " ", "--json").returncode, 2)
+        # Log records unique action_id, command, outcome, format (on success and failure), count, and keys without titles.
+        list_rows = [r for r in self.rows() if r["command"] == "list"]
+        listed_rows = [r for r in list_rows if r["outcome"] == "listed"]
+        failed_list = [r for r in list_rows if r["outcome"] == "failed"]
+        self.assertEqual(len(listed_rows), 3)
+        self.assertEqual(len({r["action_id"] for r in list_rows}), len(list_rows))
+        self.assertTrue(all(r["format"] == "json" for r in failed_list))
+        self.assertEqual((listed_rows[1]["item"], listed_rows[1]["state"], listed_rows[1]["format"], listed_rows[1]["count"], listed_rows[1]["keys"]),
+                         ("WORK", "todo", "json", 4, ["WORK-1", "WORK-3", "WORK-4", "WORK-5"]))
+        self.assertEqual((listed_rows[2]["format"], listed_rows[2]["count"], listed_rows[2]["keys"]), ("text", 1, ["WORK-2"]))
+        self.assertNotIn("secret item title", self.log.read_text())
 
     def test_the_record_survives_the_terminal_per_log_probe(self):
         env = {k: v for k, v in self.env().items() if k != "PLANE_ITEM_LOG"}

@@ -20,13 +20,8 @@ The answer is fixed at the thread's first call and saved in ~/.local/state/agent
 than it. When that fails, the saved answer stands, with a line in guard.jsonl.
 With no saved answer and no readable record, a thread a workflow started is read-only and any other is normal (unknown on the homelab chat's machine). Each such call
 leaves a line in guard.jsonl and a failure row in workflows.jsonl. The watchdog tells the Coordinator, once for as long as it lasts.
-In Antigravity one program answers for this check and the browse-only one, because a second program for every call took too long there: a call the caller may make goes on to
-browse_only_antigravity.py. The call is read only after the caller is known, so that the browse-only check still gets it when this one crashes before that.
 A check that hangs is refused (guard_deadline.py). When this file is missing or crashes, the command that runs it decides (.chezmoitemplates/caller_limits_command).
 """
-import datetime
-import hashlib
-import json
 import os
 import re
 import signal
@@ -43,7 +38,7 @@ RELAY_FILE = os.path.join(STATE, "agent-ops/coordinator-relay-thread-id")  # the
 DEADLINE_S = 15
 HOMELAB, READ_ONLY, NORMAL, UNKNOWN = "homelab-chat", "read-only", "normal", "unknown"
 READ_ONLY_TOOLS = frozenset("Agent Bash Glob Grep Monitor Read Skill Task ToolSearch WebFetch WebSearch mcp__t3-code__t3_submit_output".split())
-# Antigravity's names for the same tools, where browse_only_antigravity.py has no mapping. T3's tool_search only finds a tool's name; a job there needs it to hand in its result.
+# Antigravity's names for the same tools, where antigravity_payload.py has no mapping. T3's tool_search only finds a tool's name; a job there needs it to hand in its result.
 ANTIGRAVITY_TOOLS = {"view_file": "Read", "list_dir": "Glob", "find_by_name": "Glob", "file_search": "Grep", "grep_search": "Grep", "search_web": "WebSearch",
                      "read_url_content": "WebFetch", "manage_task": "Monitor", "invoke_subagent": "Agent", "mcp__t3-code__tool_search": "ToolSearch"}
 SCOUT = re.compile(r"seat\s*:[\s*_`]*scout", re.I)
@@ -53,7 +48,7 @@ FIX = "If this thread has to change things, start a new one whose brief says wha
 
 
 def load(name, folder=HERE):
-    """A module compiled from its file, so that no planted module or cached copy of that name can stand in for it (as in browse_only_hook.py)."""
+    """A module compiled from its file, so that no planted module or cached copy of that name can stand in for it."""
     path = os.path.join(folder, name + ".py")
     module = types.ModuleType(name)
     module.__file__ = path
@@ -63,6 +58,7 @@ def load(name, folder=HERE):
 
 
 def read_json(path):
+    import json
     with open(path, encoding="utf-8") as handle:
         return json.load(handle)
 
@@ -76,6 +72,7 @@ def field(path, key):
 
 
 def append(path, row):
+    import json
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "a", encoding="utf-8") as handle:
@@ -85,6 +82,7 @@ def append(path, row):
 
 
 def log(action, **more):
+    import datetime
     now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
     append(os.environ.get("AGENT_HARNESS_GUARD_LOG") or os.path.join(STATE, "agent-harness/guard.jsonl"), {"ts": now, "action": action, "rule": "caller-limits", **more})
     if action == "record-unreadable":
@@ -115,6 +113,7 @@ def seat_in(brief, seats):
 
 def classify(db, thread_id):
     """The caller T3's record describes. Raises when the record does not hold what this needs: a T3 update may have changed its shape."""
+    import json
     thread = json.loads(db.execute("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?", (thread_id,)).fetchone()[0])
     if os.path.exists(HOMELAB_FILE) and thread["projectId"] in field(HOMELAB_FILE, "projectIds"):
         return HOMELAB
@@ -143,6 +142,7 @@ def classify(db, thread_id):
 
 
 def answer_file(thread_id):
+    import hashlib
     return os.path.join(STATE, "agent-harness/callers", hashlib.sha256(thread_id.encode()).hexdigest())
 
 
@@ -211,7 +211,7 @@ def claude_call(harness, data):
     if harness != "antigravity":
         return data
     call = data["toolCall"]
-    mapped = load("browse_only_antigravity").core_payload(call["name"], call.get("args"), data.get("cwd")) or {"tool_name": call["name"], "tool_input": call.get("args")}
+    mapped = load("antigravity_payload").core_payload(call["name"], call.get("args"), data.get("cwd")) or {"tool_name": call["name"], "tool_input": call.get("args")}
     return dict(mapped, tool_name=ANTIGRAVITY_TOOLS.get(mapped["tool_name"], mapped["tool_name"]))
 
 
@@ -232,6 +232,7 @@ def refusal(kind, call):
 
 
 def judge(kind, harness, raw):
+    import json
     try:
         call = claude_call(harness, json.loads(raw))
         tool, why = call["tool_name"], refusal(kind, call)
@@ -248,15 +249,21 @@ def answer(harness, kind, why, raw):
     """What to print, in the harness's own form. Only the homelab chat gets an explicit allow; for the rest a pass leaves the harness's own rules in charge."""
     allow = kind == HOMELAB and not why
     if harness == "antigravity":
-        said = {"decision": "deny", "reason": why} if why else load("browse_only_antigravity").decide(raw)
-        return json.dumps({"decision": "allow"} if allow and said.get("decision") != "deny" else said)
+        import json
+        if why:
+            return json.dumps({"decision": "deny", "reason": why})
+        if allow:
+            return json.dumps({"decision": "allow"})
+        return json.dumps(load("antigravity_payload").pass_answer(raw))
     if not why and not allow:
         return ""
+    import json
     return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny" if why else "allow", "permissionDecisionReason": why or "on the homelab chat's list"}})
 
 
 def codex_thread_id(raw):
     """Resolve a Codex hook's stdin `session_id` to its T3 thread id (Codex runs a shared app-server so hooks inherit no T3CODE_THREAD_ID)."""
+    import json
     try:
         session_id = json.loads(raw).get("session_id") if raw.strip() else ""
     except (ValueError, AttributeError):
@@ -291,7 +298,7 @@ def remind(thread_id):
         brief = seats.Seats(db).thread(thread_id).brief
     finally:
         db.close()
-    name = next(filter(None, map(seats.named_seat, brief[:BRIEF_TOP].splitlines())), "")
+    name = seats.named_seat(brief)
     if not name:
         if thread_id != load("land-evidence", os.path.join(HARNESS, "workflow_clients")).main_thread_id():
             return ""
@@ -304,6 +311,7 @@ def remind(thread_id):
 
 def check_record():
     """Raises when the newest threads of each kind cannot be told apart any more."""
+    import json
     db = open_record()
     try:
         newest = ("SELECT thread_id FROM orchestration_v2_projection_threads AS t WHERE thread_id LIKE ? AND EXISTS "
@@ -312,7 +320,10 @@ def check_record():
             for (thread_id,) in db.execute(newest, (like,)).fetchall():
                 classify(db, thread_id)
         for (raw,) in db.execute("SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE driver = 'codex' ORDER BY updated_at DESC LIMIT 5").fetchall():
-            native_id = json.loads(raw)["nativeThreadRef"]["nativeId"]
+            payload = json.loads(raw)
+            if payload.get("status") == "not_loaded" and payload.get("nativeThreadRef") is None:
+                continue
+            native_id = payload["nativeThreadRef"]["nativeId"]
             if not isinstance(native_id, str) or not native_id:
                 raise ValueError("codex provider thread has no nativeThreadRef.nativeId")
     finally:
@@ -346,8 +357,10 @@ def main(argv):
         kind = caller(thread_id)
     raw = sys.stdin.read()
     why = None if kind == NORMAL else judge(kind, harness, raw)
-    signal.setitimer(signal.ITIMER_REAL, 0)  # this check is done, and the browse-only one has a limit of its own
-    print(answer(harness, kind, why, raw))
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    out = answer(harness, kind, why, raw)
+    if out:
+        print(out)
     return 0
 
 

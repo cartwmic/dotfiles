@@ -19,9 +19,14 @@ Chezmoi seeds `~/.config/agent-harness/seat-models.json` once, from
 belong to the owner. The work profile receives no table or command.
 
 Version 1 requires main, coordinator, lead, builder,
-scout, computer and a nonempty reviewers array. Each reviewer has a unique
-lowercase name made of letters, digits and dashes. Extra rows from older
-tables are ignored. The singular reviewer key is invalid.
+scout, computer and a nonempty reviewers array. `lead_rotation` is
+an optional nonempty array of named candidate models for picking the next lead;
+each entry follows the same name, instance, model and effort rules as a reviewer
+and may carry an optional `tags` array of lowercase strings made of letters,
+digits and dashes (for example `["hard-build"]`). Each reviewer and
+lead-rotation entry has a unique lowercase name within its list, made of
+letters, digits and dashes. Extra rows from older tables are ignored. The
+singular reviewer key is invalid.
 
 Each entry has a label, instanceId, model and options. Each option has a
 text id and a text or boolean value. The instance determines the harness
@@ -29,9 +34,11 @@ and its effort option. Claude checks effort against the selected model.
 Codex checks its driver model list and reasoningEffort. Only builder may
 select ordinary Cursor, which takes an empty options array.
 
-- `seat-models show` lists the active seats and configured reviewers.
+- `seat-models show` lists the active seats, configured reviewers and
+  configured lead-rotation models.
 - `seat-models get SEAT [--json]` reads one entry. Use `reviewers.NAME`
-  for a reviewer listed by `show`.
+  for a reviewer or `lead_rotation.NAME` for a lead-rotation entry listed
+  by `show`.
 - `seat-models check` and `loadSeatModels()` in
   `load-seat-models.ts` reject missing or invalid tables. Workflows read
   the table at run time. Both readers use one policy revision per load.
@@ -54,8 +61,10 @@ set-up in T3. Both model readers check model and effort against `seats.json`
 under `harnesses` and refuse a row that names a removed set-up.
 What a session may do depends on the thread that started it:
 `hooks/caller_limits.py` asks T3's record. A scheduled job is read-only unless
-`lead_jobs` in `seats.json` names it. A job named there takes its model from the
-lead row and always starts on high effort, whatever effort the row has.
+`lead_jobs` in `seats.json` names it. A job named there always starts on high
+effort, whatever effort its row has; by default it takes its model from the
+`lead` row, except `steward-obligations`, which chooses between `lead` and
+`reviewers.neon` by recent allowance headroom.
 
 Only the work computer still has a settings file per seat. `fleet_seat`
 renders them from `seats.json`: `deny_tool_classes` names what a seat may not

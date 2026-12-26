@@ -1,13 +1,14 @@
-{{- /* mistakes_report_config: the repeated-mistakes report's settings as JSON {"enabled"}. Local chezmoi data mistakesReport:
+{{- /* mistakes_report_config: the repeated-mistakes report's settings as JSON {"enabled", "board"}. Local chezmoi data mistakesReport:
   enabled   true or false. Default: true on the personal profile, false everywhere else (nothing is read on the work Mac).
-Used by .chezmoiignore. Any other key or value fails the whole render, so a typo applies nothing. */ -}}
+  board     the key of the board item whose children are the failures the page counts, such as WORK-12. Default: empty, and the page says "not set up".
+Used by .chezmoiignore and dot_local/share/mistakes-report/settings.json.tmpl. Any other key or value fails the whole render, so a typo applies nothing. */ -}}
 {{- $raw := dig "mistakesReport" dict . -}}
 {{- if not (kindIs "map" $raw) -}}
-{{-   fail (printf "mistakesReport must be a map with enabled, got %q" (printf "%v" $raw)) -}}
+{{-   fail (printf "mistakesReport must be a map with enabled and board, got %q" (printf "%v" $raw)) -}}
 {{- end -}}
 {{- range $k, $_ := $raw -}}
-{{-   if ne $k "enabled" -}}
-{{-     fail (printf "mistakesReport.%s is not a setting (enabled)" $k) -}}
+{{-   if not (has $k (list "enabled" "board")) -}}
+{{-     fail (printf "mistakesReport.%s is not a setting (enabled, board)" $k) -}}
 {{-   end -}}
 {{- end -}}
 {{- $on := printf "%v" (eq (printf "%v" (dig "profile" "" .)) "personal") -}}
@@ -15,4 +16,8 @@ Used by .chezmoiignore. Any other key or value fails the whole render, so a typo
 {{- if not (has $on (list "true" "false")) -}}
 {{-   fail (printf "mistakesReport.enabled must be true or false, got %q" $on) -}}
 {{- end -}}
-{{- dict "enabled" (eq $on "true") | toJson -}}
+{{- $board := printf "%v" (dig "board" "" $raw) -}}
+{{- if not (regexMatch "^([A-Za-z][A-Za-z0-9]*-[0-9]+)?$" $board) -}}
+{{-   fail (printf "mistakesReport.board must be the key of a board item, such as WORK-12, or empty, got %q" $board) -}}
+{{- end -}}
+{{- dict "enabled" (eq $on "true") "board" $board | toJson -}}
