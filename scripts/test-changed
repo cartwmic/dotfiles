@@ -48,11 +48,12 @@ PREFIX = r"(?:(?:executable|private|readonly|dot)_)"
 
 
 def name_pattern(path):
-    """Match the deployed name as a whole word, or the last two path parts for a generic name."""
+    """Return the literal every match must contain and the complete matching rule."""
     name = re.sub(r"^" + PREFIX + "+", "", Path(path).name).removesuffix(".tmpl").removesuffix(".py")
     if name.split(".")[0] in GENERIC:
-        return re.compile(re.escape("/".join(Path(path).parts[-2:])))
-    return re.compile(r"(?<![A-Za-z0-9_-])" + PREFIX + "*" + re.escape(name) + r"(?![A-Za-z0-9_-])")
+        literal = "/".join(Path(path).parts[-2:])
+        return literal, re.compile(re.escape(literal))
+    return name, re.compile(r"(?<![A-Za-z0-9_-])" + PREFIX + "*" + re.escape(name) + r"(?![A-Za-z0-9_-])")
 
 
 def changed_files(base, cwd=ROOT):
@@ -139,11 +140,11 @@ def select(changed, suites, apart=(), cwd=ROOT, name_pattern=name_pattern):
         inside = [s for s in folders if path.startswith(s + "/")]
         for folder in inside:
             why.setdefault(folder, set()).add(path)
-        pattern = name_pattern(path)
+        literal, pattern = name_pattern(path)
         named = False
         for folder, node in folders.items():
             for name, text in test_files(folder, cwd, node):
-                if name != path and pattern.search(text):
+                if name != path and literal in text and pattern.search(text):
                     why.setdefault(folder, set()).add(path)
                     named = True
         for ancestor in Path(path).parts[:-1]:
