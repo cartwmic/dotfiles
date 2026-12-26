@@ -62,6 +62,26 @@ jobs:
           ls -la "$RUNNER_TEMP/dist"
           cat "$RUNNER_TEMP/dist/pins-${{ matrix.plat }}.txt"
 
+      - name: Run the unpacked report without installed skills
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          export HOME="$scratch"
+          tar xzf "$RUNNER_TEMP"/dist/repo-facts-*.tar.gz -C "$scratch"
+          cd "$scratch"
+          git init -q sample
+          echo 'pub fn run() {}' > sample/lib.rs
+          git -C sample add lib.rs
+          git -C sample -c user.name=test -c user.email=test@example.invalid commit -qm sample
+          ./repo-facts sample --out facts.json
+          python3 -c 'import json; assert json.load(open("facts.json"))["languages"][".rs"] == 1'
+          cp facts.json before
+          status=0
+          ./repo-facts sample --out facts.json || status=$?
+          test "$status" = 2
+          cmp before facts.json
+
       - name: Upload platform artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -69,53 +89,5 @@ jobs:
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
 
-  publish:
-    name: Publish GitHub Release
-    needs: build
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Verify release tag matches commit12
-        shell: bash
-        run: |
-          set -euo pipefail
-          expected="blood-bins-$(git rev-parse --short=12 HEAD)"
-          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
-            echo "ERROR: tag '$GITHUB_REF_NAME' does not match expected '$expected'" >&2
-            exit 1
-          fi
-
-      - name: Download platform artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Create release and print pin rows
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          sort dist/pins-*.txt > dist/pins-all.txt
-          echo "=== scripts/ci-tool-pins.txt rows ==="
-          cat dist/pins-all.txt
-          {
-            echo "## Prebuilt Blood pin rows (\`$GITHUB_REF_NAME\`)"
-            echo '```'
-            cat dist/pins-all.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" dist/*.tar.gz \
-              --title "$GITHUB_REF_NAME" \
-              --notes "Prebuilt Blood binaries for $GITHUB_REF_NAME (-Wl,-z,nopack-relative-relocs, glibc <= 2.34 on Linux)." \
-              --verify-tag
-          fi
+# Publish from the tagged checkout with python3 scripts/blood.py publish RUN.
+# The personal machine checks the text of each archive member before uploading.

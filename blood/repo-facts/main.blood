@@ -118,10 +118,7 @@ pub fn summary(report: Map<str,std.json.Value>) -> str {
 pub struct Counts { pub files: u64 = 0, pub edges: u64 = 0, pub replaced: bool = false }
 
 priv fn occupied(a: Options) -> bool needs { std.sys.Fs } fails { Problem } {
-    let exists = !a.output.is_empty() && (try {
-        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a.output))?
-        true
-    } catch { std.sys.IoError { .. } => false })
+    let exists = !a.output.is_empty() && (std.sys.Fs.exists(a.output) ?? false)
     if exists && !a.force { fail Problem { msg: "${a.output} already exists: give --force to replace it, or write to another --out" } }
     exists
 }
@@ -152,8 +149,20 @@ priv fn run(a: Options, mut counts: Counts) needs { std.sys.Fs,std.sys.Clock,std
         defer { std.r#test.TempDir.close_quiet(move staging) }
         let path = "${staging.path()}/facts"
         try { std.sys.Fs.write_durable(path,std.bytes.of_str(json).view_of(),.Stable)? } catch { _ => fail err.clone() }
-        counts.replaced = occupied(a)?
-        try { std.sys.Fs.rename(path,a.output)? } catch { _ => fail err.clone() }
+        if a.force {
+            counts.replaced = occupied(a)?
+            try { std.sys.Fs.rename(path,a.output)? } catch { _ => fail err.clone() }
+        } else {
+            // Publish the complete file only if the directory entry is still free.
+            try {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(path),std.path.OsPath.from_str(a.output))?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == .Exists { fail Problem { msg: "${a.output} already exists: give --force to replace it" } }
+                    fail err.clone()
+                }
+            }
+        }
     }
     if a.summary || a.output.is_empty() {
         let text = if a.summary { summary(facts) } else { json }

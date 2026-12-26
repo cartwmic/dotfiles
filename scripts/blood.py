@@ -9,6 +9,7 @@ Subcommands:
                           prebuilt binaries from scripts/ci-tool-pins.txt after verifying src12
                           and --help, logging prebuilt-ok/stale/failed/unsupported and exiting 0.
   build [SOURCE_DIR]      Same as apply without installing the blood compiler.
+  publish RUN             Check the three platform builds locally and publish the verified archives.
   stamps                  Print each command’s source hash and name for the launcher.
   check                   Ensure pinned blood (cached), require clang 16+, check/test/build
                           tests/blood/smoke and every blood/*/ package, and run the smoke binary.
@@ -713,19 +714,16 @@ def verify_linux_elf_compat(binary: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _write_deterministic_tar_gz(tar_path: Path, member_name: str, binary: Path) -> None:
-    data = binary.read_bytes()
+def _write_deterministic_tar_gz(tar_path: Path, member_name: str, binary: Path,
+                                extra: dict[str, Path] | None = None) -> None:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
-        info = tarfile.TarInfo(name=member_name)
-        info.size = len(data)
-        info.mode = 0o755
-        info.mtime = 0
-        info.uid = 0
-        info.gid = 0
-        info.uname = ""
-        info.gname = ""
-        tf.addfile(info, io.BytesIO(data))
+        for name, path in {member_name: binary, **(extra or {})}.items():
+            data = path.read_bytes()
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            info.mode = 0o644 if name.endswith(".py") else 0o755
+            tf.addfile(info, io.BytesIO(data))
     with open(tar_path, "wb") as raw:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
             gz.write(buf.getvalue())
@@ -816,9 +814,19 @@ def cmd_package(out_dir: Path, tag: str, source_dir: Path = REPO) -> int:
 
             tar_name = f"{name}-{src12}-{plat}.tar.gz"
             tar_path = out_dir / tar_name
-            _write_deterministic_tar_gz(tar_path, name, out_exe)
+            member = name
+            extra = {}
+            if name == "repo-facts":
+                # Installed commands already have these helpers. A standalone download needs them too.
+                member = "libexec/repo-facts"
+                extra[name] = source_dir / "dot_local/bin/executable_repo-facts"
+                skills = source_dir / "dot_local/share/agent-harness/canonical/skills"
+                for script in ("deriving-readable-docs/scripts/surfaces.py",
+                               "designing-the-smallest-version/scripts/rust_imports.py"):
+                    extra[f"libexec/{script}"] = skills / script
+            _write_deterministic_tar_gz(tar_path, member, out_exe, extra)
             digest = sha256_file(tar_path)
-            pin_rows.append(f"{name} {tag} {plat} cartwmic/dotfiles {tar_name} {digest} {name}")
+            pin_rows.append(f"{name} {tag} {plat} cartwmic/dotfiles {tar_name} {digest} {member}")
             print(f"[blood] packaged {tar_name} ({digest[:12]})")
 
     pins_out = out_dir / f"pins-{plat}.txt"
@@ -893,13 +901,72 @@ def cmd_check() -> int:
     return 0
 
 
+def check_release_text(archives: list[Path]) -> None:
+    """Run only on the publishing computer. Never send private terms to a build worker."""
+    name = subprocess.check_output(["git", "config", "--global", "user.name"], text=True).split()
+    if len(name) < 2:
+        raise SystemExit("Cannot check the publisher's first and last name")
+    terms = Path.home() / ".config/public-text-check/terms"
+    with tempfile.TemporaryDirectory(prefix="blood-public-") as tmp:
+        local = Path(tmp) / "terms"
+        local.write_text(terms.read_text() + "\n" + "\n".join((name[0], name[-1])) + "\n")
+        env = dict(os.environ, PUBLIC_TEXT_TERMS_FILE=str(local), PUBLIC_TEXT_SKIP="")
+        for archive in archives:
+            with tarfile.open(archive) as bundle:
+                if not bundle.getmembers():
+                    raise SystemExit(f"Empty release archive: {archive.name}")
+                for member in bundle:
+                    if not member.isfile() or not member.size:
+                        raise SystemExit(f"Unexpected archive entry in {archive.name}")
+                    # Keep strings separated at binary data without relying on platform strings(1).
+                    text = bundle.extractfile(member).read().decode("utf-8", errors="replace")
+                    source = Path(tmp) / "program"
+                    source.write_text(re.sub(r"[\x00-\x08\x0b-\x1f\ufffd]+", "\n", text))
+                    print(f"Checking {archive.name} / {member.name}", flush=True)
+                    result = subprocess.run(["public-text-check", "--repo", "cartwmic/dotfiles",
+                                             "--file", f"body={source}"], env=env, check=True,
+                                            stdout=subprocess.PIPE, text=True)
+                    if not result.stdout.startswith("public-text-check: OK "):
+                        raise SystemExit(f"Text check skipped for {archive.name}")
+
+
+def publish_release(run: str) -> int:
+    """Publish only the checked files from the tag build of this checkout."""
+    if not run.isdecimal():
+        raise SystemExit("Expected the Blood Release workflow run number")
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
+    tag = "blood-bins-" + head[:12]
+    gh = ["gh", "--repo", "cartwmic/dotfiles"]
+    info = json.loads(subprocess.check_output(gh + ["run", "view", run, "--json",
+                      "headSha,headBranch,conclusion,workflowName,event"]))
+    if info != dict(headSha=head, headBranch=tag, conclusion="success", workflowName="Blood Release", event="push"):
+        raise SystemExit("Expected a successful Blood Release tag build for HEAD")
+    with tempfile.TemporaryDirectory(prefix="blood-publish-") as tmp:
+        subprocess.run(gh + ["run", "download", run, "--dir", tmp], check=True)
+        archives = []
+        for plat in ("linux-amd64", "linux-arm64", "darwin-arm64"):
+            folder = Path(tmp) / f"blood-bins-{plat}"
+            for name, stamp in expected_source_hashes(REPO).items():
+                file = folder / f"{name}-{stamp[:12]}-{plat}.tar.gz"
+                if not file.is_file() or file.is_symlink():
+                    raise SystemExit(f"Missing release archive: {file.name}")
+                archives.append(file)
+        check_release_text(archives)
+        subprocess.run(gh + ["release", "create", tag, "--verify-tag", "--title", tag,
+                        "--notes", "Prebuilt commands for Linux and macOS. Extract the full archive before running. The repository report needs Git and Python 3.",
+                        *archives], check=True)
+    return 0
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) == 2 and argv[0] == "publish":
+        return publish_release(argv[1])
     if argv == ["stamps"]:
         for name, stamp in expected_source_hashes(REPO).items():
             print(stamp, name)
         return 0
     if not argv or argv[0] not in ("apply", "build", "check", "package"):
-        print("usage: blood.py apply [SOURCE_DIR] | build [SOURCE_DIR] | check | stamps | package OUT_DIR TAG [SOURCE_DIR]", file=sys.stderr)
+        print("usage: blood.py apply [SOURCE_DIR] | build [SOURCE_DIR] | check | stamps | publish RUN | package OUT_DIR TAG [SOURCE_DIR]", file=sys.stderr)
         return 2
     if argv[0] == "check":
         return cmd_check()

@@ -67,7 +67,7 @@ pub fn load_tree(repo: str,sha: str,tmp: str) -> Tree needs { std.sys.Fs,std.sys
     let archive = "$tmp/archive.tar"
     let _ = git(repo,["archive","--format=tar","--output=$archive",sha.clone()])?
     // An empty archive may have no member that creates the root directory.
-    let extract = "import os,sys,tarfile\nos.mkdir(sys.argv[2])\nwith tarfile.open(sys.argv[1]) as f: f.extractall(sys.argv[2],filter='data')"
+    let extract = "import os,sys,tarfile\nos.mkdir(sys.argv[2])\nwith tarfile.open(sys.argv[1]) as f: f.extractall(sys.argv[2],**({'filter':'data'} if hasattr(tarfile,'data_filter') else {}))"
     let _ = try {
         invoke("python3",["-I","-c",extract,archive.clone(),"$tmp/tree"])?
     } catch { Problem { msg, .. } => fail Problem { msg, code: 1 } }

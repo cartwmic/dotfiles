@@ -17,7 +17,7 @@ M8  lost answers: a failed reply (`reply-undelivered`, `reply-unconfirmed`) or a
     m8_check: a failure nobody can judge from here: under an hour old, or somebody was told and there is no thread to look in, the thread is on another machine, or there is no T3 database. Look at each one; they do not change course.
 M9  cards whose message T3 did not confirm in the Coordinator's thread: `opened` rows with postedIn `main` (it went there instead) or `nowhere`.
 M4  Coordinator messages in Main per day: text starts `Coordinator:` or `Coordinator,` (exact case) and not `Coordinator: URGENT:`.
-M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; Michael's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
+M5  urgent messages per day: text starts `URGENT:` or `Coordinator: URGENT:` (exact case; the owner's own lowercase chat is not counted). Above 3 a day: tighten the urgent rule. M4 and M5 never count a message twice.
 M4 and M5 come from T3's own database (the CLI has no timestamps). If T3 changes that table, this prints "schema changed" and exits 1.
 A restart in the middle of a step writes that step's row again, so `opened`, `answered`, `withdrawn` and `timeout` count once per run, and a failure once per run and thread (its last row).
 Every run appends one JSON line to $XDG_STATE_HOME/decision-measures/log.jsonl (default ~/.local/state): the UTC time, `action_id`, `first` (answer window), `outcome` (ok, change-course, failed, or usage-error), since, counts on success (answered, M7, M8), `operation`, `path` (when a file failed), and `error` on failure, and duration_ms.
@@ -36,7 +36,18 @@ from pathlib import Path
 
 FORWARD_FAILED = "card-answer-forward-failed"
 ANSWER_FAILED = ("reply-undelivered", "reply-unconfirmed", FORWARD_FAILED)
-MAIN_THREAD = "a6ef7baf-c273-4a3e-91f8-535cef4d7aaf"
+
+
+def configured_thread():
+    root = Path(os.environ.get("CHEZMOI_SOURCE_DIR", Path(__file__).resolve().parents[1]))
+    for path in (root / "dot_t3/workflows/decision.ts", Path.home() / ".t3/workflows/decision.ts"):
+        try:
+            for line in path.read_text().splitlines():
+                if line.startswith("const MAIN_THREAD_ID = ") and line.count('"') >= 2:
+                    return line.split('"')[1]
+        except (OSError, UnicodeError):
+            continue
+    return ""
 
 
 class _RunError(RuntimeError):
@@ -219,6 +230,8 @@ def measure(args: argparse.Namespace, now: datetime.datetime) -> dict:
     found = look_for_answers(args.db, rows) if has_db else {}
     hour_ago = (now - datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
     out = {**answer_measures(rows, args.first), **change_course(rows, found, hour_ago)}
+    if has_db and not args.main_thread:
+        raise _RunError("read_workflow", "supply --main-thread when the decision workflow is unavailable")
     out["m4_m5_per_day"] = day_counts(args.db, args.main_thread) if has_db else "no T3 database at " + str(args.db)
     return out
 
@@ -237,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = _Parser(**parser_kw)
     ap.add_argument("--log", type=Path, default=default_log())
     ap.add_argument("--db", type=Path, default=default_db())
-    ap.add_argument("--main-thread", default=MAIN_THREAD)
+    ap.add_argument("--main-thread", default=configured_thread())
     ap.add_argument("--first", type=int, default=20)
     ap.add_argument(
         "--since",
