@@ -39,6 +39,14 @@ Read `job-pace` rows in `~/.local/state/agent-ops/workflows.jsonl`. Compare star
 
 The log includes measured accounts even outside the rotation. With no saved rotation, both pickers use the current lead and reviewers and fill in missing Google plans from the installed seat defaults. This also works after undoing a seat change. Neither picker edits the table or its backup. An explicit rotation takes precedence.
 
+## Moving an idle lead
+
+The ten-minute scan can change the model on one existing lead between turns. It skips hard builds, linked pull requests, helpers, players and jobs without a history size. It ranks the remaining work by estimated hours freed on the busy account after paying for the reload on the receiving one. A new lead starts with its board title and number. If the receipt includes a group action, the caller runs it to put the lead beside its peers.
+
+In the same log, look for `move-estimate` and `moved`. After an uncertain reply, check the thread before clearing a pending handoff. The next switch waits for a receiving turn and later readings from both accounts. At settlement, `handoff` estimates relief from all receiving turns. It charges for uncached input up to the old history size and for repeated commands and reviews above that lead’s prior repeat rate. These are estimates. Identical commands may be necessary and differently worded repeats go unseen.
+
+Missing cache data or a cost at least as high as the relief stops moves. The coordinator gets the reason. Once checked, run `touch ~/.local/state/steward-checks/allowances/resume-moves`. The manual switch above disables both automatic starts and moves.
+
 ## The range and the window
 
 Claude and Codex give whole points, so a change of 5 points can be anything from 4 to 6. A pace is outside only when that whole span is outside the range. It is measured over the time that the allowed pace takes for some points:

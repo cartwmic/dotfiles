@@ -52,6 +52,26 @@ def run(name, body):
 
 
 class AllowanceWarning(unittest.TestCase):
+    def test_move_stop_retries_until_the_coordinator_receives_it(self):
+        run("move-stop", r"""
+const dir = path.join(process.env.XDG_STATE_HOME, 'steward-checks', 'allowances');
+fs.mkdirSync(dir, { recursive: true });
+process.env.STEWARD_CHECKS_DIR = dir;
+const stop = 'Moves stopped: missing cache or usage reading for the last handoff';
+const reading = { balance: stop, allowances: [], notices: [], marks: {} };
+fs.writeFileSync(path.join(dir, 'allowance-check.ts'), 'console.log(' + JSON.stringify(JSON.stringify(reading)) + ')');
+setSendMode('not coord-thread');
+await scan();
+const receipt = path.join(dir, 'stop-delivered');
+same(fs.existsSync(receipt), false, 'failed delivery retries');
+hour = 1 / 6;
+setSendMode('ok');
+const retried = await scan();
+same(retried.coord, [stop], 'coordinator received stop');
+same(retried.texts, [], 'no personal message');
+same(fs.existsSync(receipt), true, 'receipt saved');
+""")
+
     def test_the_coordinator_hears_a_pace_outside_its_range_and_its_return_and_main_does_not(self):
         run("pace", r"""
 const heard = [];

@@ -1,3 +1,4 @@
+import { repeatShare } from "../../dot_local/share/steward-checks/job-records.ts";
 import { announce, jobLog, rotation, eligibleModels, refused } from "../../dot_local/share/steward-checks/job-dispatch.ts";
 import { readFileSync, mkdtempSync, rmSync, openSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -381,4 +382,27 @@ it("both Opus accounts can take hard builds without an explicit rotation", () =>
   const entries = rotation(seats, defaults);
   const statuses = entries.map(r => ({ ...r, eligible: r.instanceId === "claudeAgent" }));
   assert.deepEqual(eligibleModels(entries, statuses, true).map(r => r.name), ["opus"]);
+});
+
+it("measures all receiving turns and discounts the lead's ordinary repetition", () => {
+  const src = forecast({ ...row, driver: "claudeAgent", perHour: 6 }, [done, lead("moving")], history, now);
+  const dest = forecast(row, [done], history, now);
+  const choice = nextMove([src, dest])!;
+  const turn = { ...lead("moving"), start: now - hour * 0.08, end: now - hour * 0.02 };
+  const after = forecast(row, [done, turn, { ...turn, start: now - hour * 0.02, end: now - 1 }], history, now);
+  assert.equal(measuredTurn({ ...choice, at: time(-0.09) }, src, after), hour * 0.08 - 1);
+  const rows = ["status", "status", "status", "new"].map((cmd, i) => ({ cmd, updated_at: time(i - 2) }));
+  assert.equal(repeatShare(rows, time(0)).fraction, 0);
+});
+
+it("a short turn cannot cap a costly reload on a cheaper destination", () => {
+  const src = forecast({ ...row, driver: "claudeAgent", perHour: 6 }, [done, lead("moving")], history, now);
+  const dest = forecast(row, [done], history, now);
+  const move = { ...nextMove([src, dest])!, at: time(-0.1) };
+  const unfinished = forecast(row, [done, lead("moving")], history, now);
+  assert.equal(assessHandoff(move, src, unfinished, 1000, move.history, 0), undefined);
+  const finished = forecast(row, [done, { ...lead("moving"), finished: true }], history, now);
+  const result = assessHandoff(move, src, { ...finished, rate: dest.rate * 2 }, 1000, move.history, 1)!;
+  assert.ok(result.loss! > result.spent);
+  assert.ok(result.stopped);
 });

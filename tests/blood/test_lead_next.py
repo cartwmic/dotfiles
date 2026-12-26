@@ -122,6 +122,7 @@ class LeadNextCli(unittest.TestCase):
             self.t3_home,
             "orchestration_v2_projection_threads",
             thread_id=tid,
+            active_provider_thread_id=tid,
             deleted_at=None,
             archived_at=None,
             created_at=created_at,
@@ -288,9 +289,14 @@ class LeadNextCli(unittest.TestCase):
             self._add_thread(driver, driver, at(-240), at(-120))
         (meters / "history.jsonl").write_text("".join(json.dumps(r)+"\n" for r in sorted(readings, key=lambda r:r["at"])))
         (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
-        for driver in ("codex", "claudeAgent"):
-            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=driver, provider_instance_id=driver,
-                         requested_at=at(-240), completed_at=at(-120), status="completed", payload_json=json.dumps(dict(startedAt=at(-240))))
+        self._add_thread("moving", "claudeAgent", at(-6))
+        for tid, driver, start, end in [("codex","codex",-240,-120), ("claudeAgent","claudeAgent",-240,-120),
+                                        ("moving","claudeAgent",-6,-1)]:
+            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=tid, provider_instance_id=driver,
+                         requested_at=at(start), completed_at=at(end), status="completed", payload_json=json.dumps(dict(startedAt=at(start))))
+            t3_store.add(self.t3_home, "orchestration_v2_projection_provider_threads", provider_thread_id=tid,
+                         thread_id=tid, provider_instance_id=driver, updated_at=at(end),
+                         payload_json=json.dumps(dict(contextUsage=dict(usedTokens=5000 if tid=="moving" else 10000))))
         (self.dir / ".local/bin").mkdir()
         # A committed launch can still lose its reply. Simulate that in the fixture store.
         (self.dir / "accept.py").write_text(f"""
@@ -306,6 +312,11 @@ t3_store.add(home / '.t3', 'orchestration_v2_projection_messages',
 case "$1 $2" in
   "usage limits") cat "$HOME/limits" ;;
   "thread show") echo '{"thread":{"projectId":"example","group":{"id":"team","name":"Coordinator"},"providerInstanceId":"claudeAgent","model":"example"}}' ;;
+  "thread configure")
+    test "$3" = moving && test "$5" = codex || exit 10
+    if test -f "$HOME/refuse"; then echo "Invalid arguments" >&2; exit 1; fi
+    echo "$3" >> "$HOME/moves"
+    if test -f "$HOME/interrupted"; then exit 130; fi ;;
   "thread start")
     test "$3" = example && test "$4" = - && test "$6" = codex || exit 7
     grep -q "estimated .* weekly points" "$HOME/caller-output" || exit 12
@@ -416,7 +427,59 @@ esac""")
                              input=json.dumps(dict(now=int(now.timestamp()*1000)+minutes*60000,marks={},balance=True)),
                              env={**os.environ,**env},text=True,capture_output=True,check=True)
             return json.loads(r.stdout)["balance"]
-        self.assertEqual(scan(), "Recorded job costs")
+        previous_history = history_file.read_bytes()
+        (self.dir / "refuse").touch()
+        self.assertIn("refused", scan())
+        (self.dir / "refuse").unlink()
+        interrupted.touch()
+        self.assertIn("unconfirmed", scan())
+        interrupted.unlink()
+        self.assertIn("Awaiting", scan())
+        self.assertEqual((self.dir / "moves").read_text().splitlines(), ["moving"])
+        (self.dir / "moves").unlink()
+        (meters / "dispatch.json").unlink()
+        self.assertIn("Moved one",scan())
+        self.assertIn("Awaiting",scan())
+        self.assertEqual((self.dir/"moves").read_text().splitlines(),["moving"])
+        # A receiving turn with no cache sample must stop further moves.
+        t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id="moving",
+                     provider_instance_id="codex", requested_at=at(21), completed_at=at(22),
+                     status="completed", payload_json=json.dumps(dict(startedAt=at(21))))
+        for ordinal, minute in enumerate([-3, 22]):
+            t3_store.add(self.t3_home, "orchestration_v2_projection_turn_items", thread_id="moving",
+                         ordinal=ordinal, type="command_execution", status="completed",
+                         updated_at=at(minute), payload_json=json.dumps(dict(input="status")))
+        self.assertIn("Awaiting", scan())
+        for entry in accounts:
+            entry["limits"]["checkedAt"] = at(25)
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
+        # Replay with a measured cache miss before testing a missing sample.
+        before = (meters / "dispatch.json").read_bytes()
+        event = self.t3_home / "userdata/logs/provider/events.moving.log"
+        event.parent.mkdir(parents=True)
+        usage = dict(inputTokens=5050, cachedInputTokens=50)
+        event.write_text("[" + at(22) + "] " + json.dumps(dict(event=dict(payload=dict(params=dict(tokenUsage=dict(last=usage)))))))
+        self.assertEqual(scan(25), "Receiving turn measured")
+        with sqlite3.connect(self.t3_home / "userdata/statev2.sqlite") as db:
+            db.execute("UPDATE orchestration_v2_projection_threads SET archived_at=? WHERE thread_id='moving'", (at(23),))
+        self.assertIn("Moves stopped: reloading", scan(25))
+        rows = [json.loads(line) for line in self.workflows_log.read_text().splitlines()]
+        measured = next(r for r in rows if r["outcome"] == "handoff")
+        self.assertEqual((measured["reloaded"], measured["cached"], measured["work"]), (5000, 50, 1))
+        self.assertGreater(measured["loss"], measured["spent"])
+        event.unlink()
+        (meters / "dispatch.json").write_bytes(before)
+        self.assertIn("Moves stopped: missing cache", scan(25))
+        self.assertIn("Moves stopped:", scan(25))
+        (meters / "stop-delivered").touch()
+        self.assertEqual(scan(25), "Moves disabled")
+        (meters / "resume-moves").touch()
+        self.assertEqual(scan(25), "Moves resumed")
+        self.assertFalse((meters / "stop-delivered").exists())
+        history_file.write_bytes(previous_history)
+        for entry in accounts:
+            entry["limits"]["checkedAt"] = at(0)
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
         # A settled lead has a paid source turn and a flat destination.
         state = json.loads((meters / "dispatch.json").read_text())
         state["starts"] = [dict(key="claudeAgent", kind="lead", at=at(-15*24*60), cost=5, id="claudeAgent", run="early", item="JOB-2")]

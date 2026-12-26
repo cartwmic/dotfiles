@@ -34,6 +34,16 @@ async function warnAllowances(now: number, test = false): Promise<string> {
     const coord = readThreadId().threadId;
     const resolveRole = (role: string): string => (role === "main" ? MAIN_THREAD_ID : role === "coordinator" ? coord : role);
     const allRoles = test ? ["main"] : coord === MAIN_THREAD_ID ? ["main"] : ["main", "coordinator"];
+    if (!test && reading.balance?.startsWith("Moves stopped:")) {
+      const sent = await deliverNotice("allowance", coord, reading.balance, {
+        items: ["allowance-moves"], told: () => {},
+      });
+      if (!sent.ok) row("not-sent", "move report", reading);
+      else {
+        const state = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local/state");
+        fs.writeFileSync(path.join(state, "steward-checks/allowances/stop-delivered"), reading.balance);
+      }
+    }
     let unsent = 0;
     for (const notice of notices) {
       const roles: string[] = test ? ["main"] : (Array.isArray(notice.targets) && notice.targets.length ? [...new Set(notice.targets)] : allRoles);

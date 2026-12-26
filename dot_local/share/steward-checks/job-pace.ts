@@ -278,7 +278,7 @@ export function nextMove(accounts: Forecast[], destinations = accounts) {
       const typical = source.estimates.lead;
       if (!typical || !(source.recent > source.rate && source.rate > 0)) return [];
       return [...source.jobs.values()].flatMap(({ turn, ms }) => {
-        if (!turn.movable || turn.kind !== "lead" || turn.finished || !turn.end || !turn.history) return [];
+        if (!turn.movable || turn.movedAway || turn.kind !== "lead" || turn.finished || !turn.end || !turn.history) return [];
         const fraction = 1 - (ms + (turn.priorMs ?? 0)) / typical.ms;
         // Do not move a lead with less than one normal turn of work left.
         if (fraction * typical.ms <= turn.end - turn.start) return [];

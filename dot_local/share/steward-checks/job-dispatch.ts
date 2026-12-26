@@ -5,10 +5,10 @@ import { existsSync, writeSync, unlinkSync, readFileSync, writeFileSync, renameS
 import { join } from "node:path";
 import type { SeatModels, LeadRotationEntry } from "../agent-harness/seats/load-seat-models.ts";
 import { loadSeatModels } from "../agent-harness/seats/load-seat-models.ts";
-import { appendWorkflowRow, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, setThreadModel, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
 import { runCommandResult } from "../agent-harness/workflow_clients/scheduled-runtime.ts";
-import { type Commitment, account, choose, forecast, pool, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
-import { recentTurns } from "./job-records.ts";
+import { type Commitment, type Move, nextMove, measuredTurn, assessHandoff, account, choose, forecast, pool, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
+import { firstInput, repeats, recentTurns } from "./job-records.ts";
 import type { Judged } from "./allowances.ts";
 import type { HistoryLine } from "./burn-rate.ts";
 
@@ -21,7 +21,14 @@ type Start = Commitment & {
   item: string;
   id: string;
 };
+type Handoff = Move & Commitment & {
+  confirmed?: boolean;
+  ready?: boolean;
+  input?: Awaited<ReturnType<typeof firstInput>>;
+};
 interface State {
+  stopped?: string;
+  handoffs?: Handoff[];
   starts: Start[];
   since: string;
 }
@@ -184,7 +191,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         };
       });
       log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), first, now) });
-      const available = availableAccounts(accounts, state.starts);
+      const available = availableAccounts(accounts, [...state.starts, ...(state.handoffs ?? [])]);
       if (args.length) {
         const [flag, item, path] = args as [string, string, string];
         const kind = flag === "--player" ? "player" : "lead";
@@ -297,7 +304,119 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           : "";
         return "Started " + start.id + groupStep;
       }
-      return "Recorded job costs";
+      const receipt = join(dir, "stop-delivered");
+      const resume = join(dir, "resume-moves");
+      if (state.stopped) {
+        if (!existsSync(resume)) return existsSync(receipt) ? "Moves disabled" : state.stopped;
+        unlinkSync(resume);
+        if (existsSync(receipt)) unlinkSync(receipt);
+        delete state.stopped;
+        save();
+        log("resumed", {});
+        return "Moves resumed";
+      }
+      const handoffs = (state.handoffs ??= []);
+      function stop(reason: string) {
+        for (const path of [receipt, resume]) if (existsSync(path)) unlinkSync(path);
+        state.stopped = reason;
+        save();
+        return reason;
+      }
+      async function show(id: string) {
+        const result = await runCommandResult(t3Bin(), ["thread", "show", id, "--messages", "0", "--json"], { timeout: 30000 });
+        return result.code ? undefined : JSON.parse(result.stdout).thread;
+      }
+      // Keep watching each lead through settlement. A later pending switch
+      // must not hide an earlier loss, even if its first turn hasn't begun.
+      let waiting = false;
+      let measuredNow = false;
+      for (const move of [...handoffs]) {
+        const src = measured.find(a => a.key === move.from);
+        const dest = measured.find(a => a.key === move.to);
+        const since = Date.parse(move.at);
+        const forget = () => handoffs.splice(handoffs.indexOf(move), 1);
+        if (since < first) {
+          forget();
+          return stop("Moves stopped: the handoff outlasted the available readings");
+        }
+        if (!src || !dest) {
+          waiting = true;
+          continue;
+        }
+        const received = dest.turns.some(t => t.id === move.id && t.start >= since);
+        if (!received && src.jobs.get(move.id)?.turn.finished && Math.min(src.at, dest.at) > since) {
+          forget();
+          save();
+          log("unused-move", { id: move.id });
+          return "Lead finished without another turn";
+        }
+        if (!received && !move.confirmed) {
+          const current = await show(move.id);
+          if (current && pool(current.providerInstanceId, current.model) === move.to) {
+            move.confirmed = true;
+            save();
+          }
+        }
+        const ms = measuredTurn(move, src, dest);
+        if (!ms) {
+          waiting = true;
+          continue;
+        }
+        move.input ??= await firstInput(home, db, move.id, since);
+        const repeated = repeats(db, move.id, move.at);
+        const result = assessHandoff(move, src, dest, ms, move.input?.uncached, repeated.fraction);
+        if (!result) {
+          if (!move.ready) {
+            move.ready = true;
+            measuredNow = true;
+            save();
+            log("receiving-turn", { id: move.id, from: move.from, to: move.to, ...move.input });
+          }
+          continue;
+        }
+        log("handoff", { id: move.id, from: move.from, to: move.to, history: move.history, ms, ...move.input, ...repeated, ...result });
+        forget();
+        if (result.stopped) return stop(result.stopped);
+        save();
+        measuredNow = true;
+      }
+      if (waiting) return "Awaiting a completed turn and new readings on both accounts";
+      if (measuredNow) return "Receiving turn measured";
+      for (const move of handoffs) for (const a of accounts) {
+        const job = a.jobs.get(move.id);
+        if (job) job.turn.movable = false;
+      }
+      const move = nextMove(accounts, available);
+      if (!move) return "Recorded job costs";
+      const target = roster.find(r => pool(r.instanceId, r.model) === move.to)!;
+      const thread = await show(move.id);
+      if (!thread || thread.activeRunId || thread.pendingRequestCount || thread.parentThreadId ||
+          thread.settled || thread.archived || thread.deleted || thread.snoozed || thread.linkedPullRequest ||
+          pool(thread.providerInstanceId, thread.model) !== move.from ||
+          accounts.some(a => (a.key === move.from || a.key === move.to) && Date.now() >= a.expires))
+        return "Lead no longer available";
+      const at = new Date().toISOString();
+      const transfer: Handoff = { ...move, at, key: move.to, resetsAt: available.find(a => a.key === move.to)?.resetsAt };
+      log("move-estimate", { id: move.id, from: move.from, to: move.to, points: move.cost, reload: move.reload });
+      handoffs.push(transfer);
+      save();
+      let rejected = false;
+      const changed = await setThreadModel(async (bin, args, opts) => {
+        const result = await runCommandResult(bin, args, opts);
+        rejected = refused(result);
+        return result;
+      }, move.id, target);
+      if (!changed.ok) {
+        if (!rejected) return "Move unconfirmed. Check the thread before another move.";
+        handoffs.pop();
+        save();
+        log("move-refused", { id: move.id });
+        return "Move refused";
+      }
+      transfer.confirmed = true;
+      save();
+      log("moved", { id: move.id, from: move.from, to: move.to, saved: move.saved, reload: move.reload });
+      return "Moved one lead from " + move.from + " to " + move.to;
     } finally {
       db.close();
     }
