@@ -171,22 +171,27 @@ class PureEmptyPromiseTests(unittest.TestCase):
         events = [
             TurnToolEvent("command", "Bash", command="cat >> ~/.claude/projects/main/memory/MEMORY.md <<'E'\n- rule\nE"),
             TurnToolEvent("command", "Bash", command="rg 'pr-open|decision-open' dot_local/"),
+            TurnToolEvent("command", "Bash", command="rg pr-open\\|decision-open docs"),
             TurnToolEvent("command", "Bash", command="grep -n 'plane-item add' README.md"),
+            TurnToolEvent("command", "Bash", command="cat > /tmp/s.sh <<'EOF'\npr-open --title draft\nEOF\ngh pr list"),
             TurnToolEvent("command", "Bash", command="decision-answer send --run abc123 --wait decision"),
             TurnToolEvent("command", "Bash", command="plane-item add PROJ --title 'Failed attempt'", failed=True),
             TurnToolEvent("command", "Bash", command="plane-item add PROJ --title 'Still running'", confirmed=False),
             TurnToolEvent("tool", "Write", path="/tmp/scratch.txt", detail="rule draft", in_repo=False),
             TurnToolEvent("tool", "Write", path="notes/draft.md", detail="relative note", in_repo=True),
             TurnToolEvent("tool", "Write", path="/home/u/.claude/projects/main/memory/rule.md"),
-            TurnToolEvent("command", "Bash", command=long_prefix + "decision-open < /tmp/c.json", output="Card open: run 11111111."),
+            TurnToolEvent("command", "Bash", command=long_prefix + "timeout 110 decision-open < /tmp/c.json", output="Card open: run 11111111."),
+            TurnToolEvent("command", "Bash", command="env KNOWN_LIMITS_TRACKER_CMD=\"plane-item exists\" pr-open --title 'Wrapped PR'"),
+            TurnToolEvent("command", "Bash", command="git -C /tmp/wt commit -m 'enforce rule'"),
+            TurnToolEvent("command", "Bash", command="cat > /tmp/pr.md <<'EOF'\nT3's body\nEOF\nU=$(pr-open --body-file /tmp/pr.md)"),
             TurnToolEvent("tool", "mcp__t3-code__t3_thread_launch", args_text='{"title":"Lead for batching"}'),
             TurnToolEvent("tool", "Edit", path="/tmp/wt-fix/agent_check/adapters/cli.py", detail="enforce empty promise check", in_repo=True),
         ]
         found = extract_turn_creations(events)
-        self.assertEqual([c.kind for c in found], ["command", "lead-launch", "code-edit"])
+        self.assertEqual([c.kind for c in found], ["command", "command", "command", "command", "lead-launch", "code-edit"])
         self.assertIn("Quiet routine wakes every 10 minutes", found[0].description)
         self.assertIn("Card open: run 11111111", found[0].description)
-        self.assertIn("enforce empty promise check", found[2].description)
+        self.assertIn("enforce empty promise check", found[5].description)
         self.assertTrue(is_note_path("notes/draft.md"))
         fps = creation_keys(found)
         for fp in fps:
@@ -195,8 +200,8 @@ class PureEmptyPromiseTests(unittest.TestCase):
 
     def test_extract_named_references_handles_repo_short_qualified_urls_pr_bare_and_ignores_stray_hashes(self):
         text = (
-            "Uses UTF-8, SHA-256, and item #42. Tracked on PROJ-101, owner/repo#2878, "
-            "dotfiles#1334, https://github.com/owner/repo/pull/2365, PR #2802, "
+            "Uses UTF-8 and SHA-256. Tracked on PROJ-101, owner/repo#2878, "
+            "dotfiles#1334, https://github.com/owner/repo/pull/2365, #2802, "
             "and card 11111111222222223333333344444444."
         )
         refs = extract_named_references(text)
@@ -444,6 +449,10 @@ print(json.dumps(prs[(repo, num)]))
             "INSERT INTO workflow_runs VALUES (?, 'decision', 'waiting', ?)",
             ("11111111222222223333333344444444", json.dumps({"decision": "Batch routine wakes every 10 minutes"})),
         )
+        conn.execute(
+            "INSERT INTO workflow_runs VALUES (?, 'decision', 'waiting', ?)",
+            ("22222222333333334444444455555555", json.dumps({"decision": "Second card decision text"})),
+        )
         conn.commit()
         conn.close()
         self.env = {
@@ -597,10 +606,26 @@ print(json.dumps(prs[(repo, num)]))
 
         bare_outside_repo = self._run_cli(
             "stop", "--rule", "empty-promise",
-            stdin_obj={"session_id": "s-pr-bare", "last_assistant_message": "From now on empty promises are caught in PR #2878.", "stop_hook_active": False},
+            stdin_obj={"session_id": "s-pr-bare", "last_assistant_message": "Merged #2872. From now on I will batch these messages.", "stop_hook_active": False},
         )
-        self.assertEqual(bare_outside_repo.returncode, 0, bare_outside_repo.stderr)
-        self.assertEqual(self._log_rows()[-1]["outcome"], "error-let-through")
+        self.assertEqual(bare_outside_repo.returncode, 2, bare_outside_repo.stderr)
+
+        turn_repo_log = self.root / "turn-repo.jsonl"
+        turn_repo_log.write_text(
+            json.dumps({"type": "user", "message": {"role": "user", "content": "check pr"}}) + "\n"
+            + json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "r1", "name": "Bash", "input": {"command": "gh pr view 2878 -R owner/repo"}}
+            ]}}) + "\n"
+            + json.dumps({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "r1", "is_error": False, "content": "open"}
+            ]}}) + "\n",
+            encoding="utf-8",
+        )
+        bare_inferred_repo = self._run_cli(
+            "stop", "--rule", "empty-promise",
+            stdin_obj={"session_id": "s-pr-bare-inferred", "last_assistant_message": "From now on empty promises are caught; that is #2878.", "stop_hook_active": False, "transcript_path": str(turn_repo_log)},
+        )
+        self.assertEqual(bare_inferred_repo.returncode, 0, bare_inferred_repo.stderr)
 
         bare_merged_in_repo = self._run_cli(
             "stop", "--rule", "empty-promise",
@@ -728,7 +753,7 @@ print(json.dumps(prs[(repo, num)]))
         self.assertFalse(_path_in_git_repo("../scratch-draft.txt", cwd=str(self.fake_repo)))
         self.assertTrue(_path_in_git_repo("check.py", cwd=str(self.fake_repo)))
 
-        padded_card_output = ("log line " * 60) + "\nCard open: run 11111111."
+        padded_card_output = ("log line " * 60) + "\nCard open: run 11111111.\nCard open: run 22222222."
         agy_log = self.root / "agy.jsonl"
         agy_log.write_text(
             json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "cwd": str(self.fake_repo), "content": "fix it"}) + "\n"
@@ -761,6 +786,7 @@ print(json.dumps(prs[(repo, num)]))
         agy_creations = ev.read_turn_creations(str(agy_log))
         self.assertEqual([c.kind for c in agy_creations], ["command", "command", "code-edit"])
         self.assertIn("Batch routine wakes every 10 minutes", agy_creations[0].description)
+        self.assertIn("Second card decision text", agy_creations[0].description)
         self.assertIn("Async finished", agy_creations[1].description)
         self.assertIn("enable check", agy_creations[2].description)
 

@@ -78,11 +78,21 @@ _NOTE_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
+_WRAPPER_PREFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:[A-Za-z_]\w*=(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)\s+)+"
+    r"|env(?:\s+(?:-[A-Za-z]+(?:\s+\S+)?|[A-Za-z_]\w*=(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)))*\s+"
+    r"|timeout(?:\s+(?:-[A-Za-z]+(?:\s+\S+)?|--[a-z-]+(?:=\S+)?))*\s+\d+(?:\.\d+)?[smhd]?\s+"
+    r"|command\s+"
+    r")*"
+)
 _CREATION_HEAD_RE = re.compile(
-    r"^\s*(?:[A-Za-z_]\w*=\S+\s+)*(?:env\s+(?:-[A-Za-z]+\s+\S+\s+)*)?"
-    r"(decision-open|plane-item\s+add|pr-open|gh\s+pr\s+create|git\s+commit|change\s+intent\b[^\n]*--ask)\b",
+    r"(?:(?:[~/.\w-]+/)?"
+    r"(decision-open|plane-item\s+add|pr-open|gh\s+pr\s+create|change\s+intent\b[^\n]*--ask)"
+    r"|(?:[~/.\w-]+/)?(git(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+))*\s+commit))\b",
     re.IGNORECASE,
 )
+_HEREDOC_START_RE = re.compile(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_-]*))")
 
 _PLANE_KEY_RE = re.compile(r"(?<!\w)([A-Z][A-Z0-9]{1,12}-[1-9]\d*)\b")
 _NON_BOARD_PREFIXES = frozenset(
@@ -91,7 +101,7 @@ _NON_BOARD_PREFIXES = frozenset(
 _PR_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9]\d*)\b")
 _PR_QUALIFIED_RE = re.compile(r"(?<![/\w])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9]\d*)\b")
 _PR_REPO_SHORT_RE = re.compile(r"(?<![/\w.-])([A-Za-z][A-Za-z0-9_.-]{1,63})#([1-9]\d*)\b")
-_PR_BARE_RE = re.compile(r"\b(?:PR|pull\s+request)\s*#([1-9]\d{1,5})\b", re.IGNORECASE)
+_PR_BARE_RE = re.compile(r"(?<!\w)#([1-9]\d{1,5})\b")
 _CARD_ID_RE = re.compile(r"(?:\bcard\s+(?:run\s+)?|\brun\s+)([0-9a-f]{8,32})\b", re.IGNORECASE)
 _CARD_MENTION_RE = re.compile(
     r"\b(card|decision|approval|waiting on you|question card|your yes|sign-?off)\b",
@@ -107,21 +117,58 @@ def mentions_card(text: str) -> bool:
     return bool(text and _CARD_MENTION_RE.search(text))
 
 
+def _strip_heredoc_bodies(command: str) -> str:
+    lines = command.splitlines(keepends=True)
+    out = []
+    pending_delims = []
+    for line in lines:
+        if pending_delims:
+            if line.strip() == pending_delims[0]:
+                pending_delims.pop(0)
+            out.append((" " * (len(line) - 1) + "\n") if line.endswith("\n") else (" " * len(line)))
+            continue
+        out.append(line)
+        for m in _HEREDOC_START_RE.finditer(line):
+            delim = m.group(1) or m.group(2) or m.group(3)
+            if delim:
+                pending_delims.append(delim)
+    return "".join(out)
+
+
+def _match_creation_segment(seg: str, seg_offset: int) -> Tuple[str, int, int] | None:
+    wm = _WRAPPER_PREFIX_RE.match(seg)
+    rest_off = wm.end() if wm else 0
+    rest = seg[rest_off:]
+    cm = _CREATION_HEAD_RE.match(rest)
+    if cm:
+        name = cm.group(1) or cm.group(2)
+        return name, seg_offset + rest_off + cm.start(), seg_offset + rest_off + cm.end()
+    return None
+
+
 def _find_creation_command(command: str) -> Tuple[str, int, int] | None:
+    cleaned = _strip_heredoc_bodies(command)
     quote = ""
     escaped = False
     seg_start = 0
-    n = len(command)
+    n = len(cleaned)
     i = 0
 
-    def check_seg(start: int, end: int) -> Tuple[str, int, int] | None:
-        m = _CREATION_HEAD_RE.match(command[start:end])
-        if m:
-            return m.group(1), start + m.start(1), start + m.end(1)
+    def check_range(start: int, end: int) -> Tuple[str, int, int] | None:
+        seg = cleaned[start:end]
+        hit = _match_creation_segment(seg, start)
+        if hit is not None:
+            return hit
+        sub_idx = seg.find("$(")
+        while sub_idx != -1:
+            sub_hit = _match_creation_segment(seg[sub_idx + 2 :], start + sub_idx + 2)
+            if sub_hit is not None:
+                return sub_hit
+            sub_idx = seg.find("$(", sub_idx + 2)
         return None
 
     while i < n:
-        ch = command[i]
+        ch = cleaned[i]
         if quote:
             if escaped:
                 escaped = False
@@ -130,17 +177,21 @@ def _find_creation_command(command: str) -> Tuple[str, int, int] | None:
             elif ch == quote:
                 quote = ""
         else:
-            if ch in ("'", '"'):
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch in ("'", '"'):
                 quote = ch
             elif ch in (";", "|", "&", "\n"):
-                hit = check_seg(seg_start, i)
+                hit = check_range(seg_start, i)
                 if hit is not None:
                     return hit
-                if ch in ("|", "&") and i + 1 < n and command[i + 1] == ch:
+                if ch in ("|", "&") and i + 1 < n and cleaned[i + 1] == ch:
                     i += 1
                 seg_start = i + 1
         i += 1
-    return check_seg(seg_start, n)
+    return check_range(seg_start, n)
 
 
 def _command_excerpt(command: str, start_pos: int, end_pos: int) -> str:

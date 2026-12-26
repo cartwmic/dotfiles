@@ -30,6 +30,7 @@ _AGY_TASK_DONE_RE = re.compile(r'Task id\s+"([^"]+)"\s+finished with result:(.*)
 _HEX_RE = re.compile(r"^[0-9a-f]{8,32}$")
 _CARD_OPEN_RUN_RE = re.compile(r"Card open:\s*run\s+([0-9a-f]{8,32})\b", re.IGNORECASE)
 _DECISION_NOT_CARD_RE = re.compile(r"The decision inbox is off|Not opened:", re.IGNORECASE)
+_REPO_HINT_RE = re.compile(r"(?:github\.com/|-R\s+|--repo(?:=|\s+))([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
 
 
 def _read_tail_lines(path: Path) -> List[str]:
@@ -94,10 +95,12 @@ def _result_text(content: object) -> str:
 
 def _compact_output(full_text: str) -> str:
     head = full_text[:400]
-    m = _CARD_OPEN_RUN_RE.search(full_text)
-    if m and m.group(0) not in head:
-        return f"{head} {m.group(0)}"
-    return head
+    extras = []
+    for m in _CARD_OPEN_RUN_RE.finditer(full_text):
+        marker = m.group(0)
+        if marker not in head and marker not in extras:
+            extras.append(marker)
+    return f"{head} {' '.join(extras)}" if extras else head
 
 
 def _unquote_arg(val: object) -> str:
@@ -114,11 +117,19 @@ def _unquote_arg(val: object) -> str:
     return val
 
 
+def _fold_excerpt(raw: str, limit: int = 2400) -> str:
+    folded = " ".join(raw.split())
+    if len(folded) <= limit:
+        return folded
+    half = limit // 2
+    return f"{folded[:half]} ... {folded[-half:]}"
+
+
 def _edit_detail(inp: dict) -> str:
     for key in ("new_string", "Replacement", "content", "Content", "new_source", "newText", "contents"):
         val = inp.get(key)
         if isinstance(val, str) and val.strip():
-            return " ".join(_unquote_arg(val).split())[:2400]
+            return _fold_excerpt(_unquote_arg(val), 2400)
     for list_key in ("Edits", "edits"):
         edits = inp.get(list_key)
         if isinstance(edits, str) and edits.lstrip().startswith("["):
@@ -358,6 +369,7 @@ class LiveTurnEvidenceAdapter:
         self._cached_gh_owner: Optional[str] = os.environ.get("AGENT_CHECK_GH_OWNER") or None
         self._owner_checked = self._cached_gh_owner is not None
         self._session_cwd: Optional[str] = None
+        self._turn_repos: List[str] = []
 
     def _lookup_timeout(self) -> Optional[float]:
         if self.deadline_at is None:
@@ -385,13 +397,20 @@ class LiveTurnEvidenceAdapter:
     def _enrich_opened_cards(self, creations: Sequence[TurnCreation]) -> Tuple[TurnCreation, ...]:
         out: List[TurnCreation] = []
         for c in creations:
-            m = _CARD_OPEN_RUN_RE.search(c.description)
-            if m:
-                card, _ = self._lookup_card(m.group(1).lower())
-                if card is not None and card.title not in c.description:
-                    out.append(TurnCreation(c.kind, f"{c.description} | Card decision: {card.title}"))
+            seen_ids = set()
+            notes = []
+            for m in _CARD_OPEN_RUN_RE.finditer(c.description):
+                rid = m.group(1).lower()
+                if rid in seen_ids:
                     continue
-            out.append(c)
+                seen_ids.add(rid)
+                card, _ = self._lookup_card(rid)
+                if card is not None and card.title not in c.description:
+                    notes.append(f"Card decision ({card.ref}): {card.title}")
+            if notes:
+                out.append(TurnCreation(c.kind, f"{c.description} | {' ; '.join(notes)}"))
+            else:
+                out.append(c)
         return tuple(out)
 
     def read_turn_creations(self, transcript_path: Optional[str]) -> Sequence[TurnCreation]:
@@ -421,6 +440,14 @@ class LiveTurnEvidenceAdapter:
             events, cwd = _events_from_claude_rows(rows)
         if cwd:
             self._session_cwd = cwd
+        repos: List[str] = []
+        for ev in events:
+            for src in (ev.command, ev.args_text, ev.output):
+                for m in _REPO_HINT_RE.finditer(src):
+                    r = m.group(1).rstrip(".")
+                    if r not in repos:
+                        repos.append(r)
+        self._turn_repos = repos
         return self._enrich_opened_cards(extract_turn_creations(events))
 
     def _lookup_plane(self, key: str, timeout: float) -> Tuple[Optional[OpenReference], Optional[str]]:
@@ -456,21 +483,12 @@ class LiveTurnEvidenceAdapter:
         summary = f"{title} — {body}" if body else title
         return OpenReference("plane", key, summary), None
 
-    def _lookup_pr(self, ref: str, timeout: float) -> Tuple[Optional[OpenReference], Optional[str]]:
-        is_bare = ref.startswith("#")
-        cmd = [self.gh_bin, "pr", "view"]
-        if not is_bare and "#" in ref:
-            repo_part, num = ref.split("#", 1)
-            if "/" not in repo_part:
-                owner = self._github_owner(timeout)
-                if not owner:
-                    return None, f"pr repo owner unresolved for {ref}"
-                repo_part = f"{owner}/{repo_part}"
-            cmd.extend([num, "-R", repo_part])
-        else:
-            cmd.append(ref.lstrip("#"))
+    def _run_gh_pr(self, num: str, repo_part: Optional[str], ref: str, timeout: float, is_bare: bool) -> Tuple[Optional[OpenReference], Optional[str]]:
+        cmd = [self.gh_bin, "pr", "view", num]
+        if repo_part:
+            cmd.extend(["-R", repo_part])
         cmd.extend(["--json", "state,title"])
-        run_cwd = self._session_cwd if (is_bare and self._session_cwd and Path(self._session_cwd).is_dir()) else None
+        run_cwd = self._session_cwd if (not repo_part and self._session_cwd and Path(self._session_cwd).is_dir()) else None
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=run_cwd)
         except subprocess.TimeoutExpired:
@@ -479,9 +497,7 @@ class LiveTurnEvidenceAdapter:
             return None, f"pr lookup unavailable: {type(exc).__name__}"
         if proc.returncode != 0:
             err = (proc.stderr or "").lower()
-            if is_bare and "not a git repository" in err:
-                return None, f"bare pr lookup outside git repository for {ref}"
-            if "could not resolve to a pullrequest" in err or "no pull requests found" in err or "404" in err:
+            if "not a git repository" in err or "could not resolve to a pullrequest" in err or "no pull requests found" in err or "404" in err:
                 return None, None
             return None, f"pr lookup failed ({proc.returncode}) for {ref}"
         try:
@@ -492,6 +508,23 @@ class LiveTurnEvidenceAdapter:
             return None, None
         title = str(data.get("title") or "").strip()
         return (OpenReference("pr", ref, title), None) if title else (None, None)
+
+    def _lookup_pr(self, ref: str, timeout: float, candidate_repos: Sequence[str] = ()) -> Tuple[Optional[OpenReference], Optional[str]]:
+        is_bare = ref.startswith("#")
+        if not is_bare and "#" in ref:
+            repo_part, num = ref.split("#", 1)
+            if "/" not in repo_part:
+                owner = self._github_owner(timeout)
+                if not owner:
+                    return None, f"pr repo owner unresolved for {ref}"
+                repo_part = f"{owner}/{repo_part}"
+            return self._run_gh_pr(num, repo_part, ref, timeout, False)
+        num = ref.lstrip("#")
+        for repo in candidate_repos:
+            found, err = self._run_gh_pr(num, repo, ref, timeout, True)
+            if found is not None or err is not None:
+                return found, err
+        return self._run_gh_pr(num, None, ref, timeout, True)
 
     def _lookup_card(self, prefix: str) -> Tuple[Optional[OpenReference], Optional[str]]:
         if not _HEX_RE.fullmatch(prefix) or not self.t3_db.is_file():
@@ -533,6 +566,12 @@ class LiveTurnEvidenceAdapter:
     def lookup_open_references(self, refs: Sequence[NamedReference]) -> LookupResult:
         out: List[OpenReference] = []
         errors: List[str] = []
+        candidate_repos = list(self._turn_repos)
+        for r in refs:
+            if r.kind == "pr" and "/" in r.ref and "#" in r.ref:
+                repo = r.ref.split("#", 1)[0]
+                if repo not in candidate_repos:
+                    candidate_repos.append(repo)
         for ref in refs:
             timeout = self._lookup_timeout()
             if timeout is None:
@@ -543,7 +582,7 @@ class LiveTurnEvidenceAdapter:
             if ref.kind == "plane":
                 found, err = self._lookup_plane(ref.ref, timeout)
             elif ref.kind == "pr":
-                found, err = self._lookup_pr(ref.ref, timeout)
+                found, err = self._lookup_pr(ref.ref, timeout, candidate_repos)
             elif ref.kind == "card":
                 found, err = self._lookup_card(ref.ref)
             if found is not None:
