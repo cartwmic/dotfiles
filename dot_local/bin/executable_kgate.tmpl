@@ -1901,8 +1901,24 @@ def pod_main(jobfile):
     if job.get("mise"):
         t0 = time.monotonic()
         try:
+{{- if eq .profile "personal" }}
+            if space:
+                tools = tempfile.mkdtemp(dir=TMP_PATH)
+                if "user" in as_user:
+                    os.chown(tools, as_user["user"], as_user["group"])
+                env.update(MISE_DATA_DIR=tools + "/data", MISE_CACHE_DIR=tools + "/cache")
+                if any(name.startswith("rust@") for name in job["languages"]):
+                    env.update(RUSTUP_HOME=tools + "/rustup", CARGO_HOME=tools + "/cargo")
+{{- end }}
             extra, names = fetch_languages(job["languages"], job["node"], job["mise"], os.path.dirname(os.path.abspath(jobfile)), env, as_user, out)
         except (OSError, ValueError, subprocess.SubprocessError) as e:
+{{- if eq .profile "personal" }}
+            if space:
+                space.stop()
+                if "No space left on device" in str(e):
+                    space.full = True
+                files_line(space)
+{{- end }}
             out("kgate: languages FAILED %s\n" % json.dumps(str(e)[-600:]))
             return 73
         env.update(extra)
@@ -3672,6 +3688,10 @@ class Job:
         own_files = self.files_reason()   # also when Docker's space is the reason: the record has both
         trouble = docker_full or own_files
         if trouble and "running" not in seen:
+{{- if eq .profile "personal" }}
+            if self.rec["files_full"] and seen.get("languages", "").startswith("FAILED"):
+                trouble = "The requested language did not fit in memory. " + trouble
+{{- end }}
             raise Unavailable(trouble + " (CMD not run)")
         if "hash" in seen and seen["hash"].startswith("MISMATCH"):
             raise Unavailable("tree hash differs: " + seen["hash"].replace("MISMATCH", "").strip() + " (CMD not run)")
