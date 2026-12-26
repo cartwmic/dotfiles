@@ -689,6 +689,22 @@ class CatchUp(FleetCase):
         for title in ("Extra reader", "Paused reader", "Child only"):
             self.assertNotIn(title, text)
 
+    def test_remote_helper_stopped_with_its_parent_has_no_separate_line(self):
+        self.add_thread("lead", "Garden", "Paused.")
+        self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
+            "thread_id": "lead", "status": "interrupted", "updated_at": hours_ago(2),
+            "payload_json": json.dumps({"title": "Remote reader", "result": "Stopped with its parent."})}),))
+        text = self.material()
+        self.assertIn("Paused.", text)
+        self.assertNotIn("Remote reader", text)
+
+    def test_crashed_parent_stays_visible_when_the_helper_stopped_with_it(self):
+        self.add_thread("lead", "Garden", "Connection lost.", run_status="failed")
+        self.add_thread("child", "Remote reader", "Stopped with its parent: connection lost.", parent="lead", run_status="interrupted")
+        text = self.material()
+        self.assertIn("failed Connection lost.", text)
+        self.assertNotIn("Remote reader", text)
+
     def test_silent_interruptions_are_omitted_but_failures_remain(self):
         self.add_thread("lead", "Garden", "Planting.")
         self.add_thread("quiet", "Silent child", parent="lead", run_status="interrupted")

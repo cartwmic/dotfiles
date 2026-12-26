@@ -418,8 +418,11 @@ def _latest_run_status(con, thread_id):
     return str(row[0]) if row and row[0] else "completed"
 
 
-def _stopped_by_agent(con, child, at=None):
-    """Check the run current at interruption, even if the helper was later resumed."""
+def _omit_interruption(con, child, result, at=None):
+    """Report a shared stop once, on the lead. Check the child run current at interruption."""
+    text = str(result or "").strip()
+    if not text or text.startswith(("Stopped with its parent.", "Stopped with its parent:")):
+        return True
     if not child:
         return False
     return con.execute("""
@@ -535,14 +538,14 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             if parent in parents:
                 recorded.add(child)
                 helper = json_object(raw)
-                if status == "interrupted" and (not str(helper.get("result") or "").strip() or _stopped_by_agent(con, child, updated)):
+                if status == "interrupted" and _omit_interruption(con, child, helper.get("result"), updated):
                     continue
                 title = helper.get("title") or "helper"
                 failures.append("%s / %s: %s at %s" % (parents[parent], title, status, updated))
         for parent, tid, title in helpers:
             if tid not in recorded and parent in parents and (status := _latest_run_status(con, tid)) in ("failed", "interrupted"):
                 message = _last_message_text(con, tid)
-                if status == "interrupted" and (not message.strip() or _stopped_by_agent(con, tid)):
+                if status == "interrupted" and _omit_interruption(con, tid, message):
                     continue
                 failures.append("%s / %s: %s %s" % (parents[parent], title or tid, status, message))
         active_runs, failed_runs, later = [], [], set()
