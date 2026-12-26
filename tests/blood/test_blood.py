@@ -42,6 +42,53 @@ def tree_hashes(root: Path) -> dict[str, str]:
 
 
 class PinAndChangedTests(unittest.TestCase):
+    def test_reviewed_downloads_are_the_tag_build(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import blood_release as release
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "checkout"
+            root.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
+            def commit():
+                git("add", ".")
+                git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "sample")
+                return git("rev-parse", "HEAD")
+            git("init", "-q")
+            pins = root / "scripts/ci-tool-pins.txt"
+            stamps = root / "dot_local/share/blood/expected.txt"
+            for path in (pins, stamps):
+                path.parent.mkdir(parents=True)
+            pins.write_text("other unchanged\n")
+            stamps.write_text("old demo\n")
+            build = commit()
+            stamp = "a" * 64
+            name = f"demo-{stamp[:12]}-linux-amd64.tar.gz"
+            file = Path(tmp) / name
+            file.write_bytes(b"download")
+            digest = hashlib.sha256(file.read_bytes()).hexdigest()
+            row = f"demo blood-bins-{build[:12]} linux-amd64 cartwmic/dotfiles {name} {digest} demo\n"
+            pins.write_text("other unchanged\n" + row)
+            stamps.write_text(f"{stamp} demo\n{stamp} other\n")
+            head = commit()
+            def verify():
+                return release.verify_downloads(root, build, head, {"demo": stamp, "other": stamp},
+                                                [("demo", "linux-amd64", file), ("other", "linux-amd64", root / "unused")])
+            self.assertEqual(verify(), [("demo", "linux-amd64", file)])
+            file.write_bytes(b"changed")
+            with self.assertRaises(SystemExit):
+                verify()
+            for path, bad in [(pins, "other changed\n" + row), (stamps, "wrong demo\n"),
+                              (root / "program", "another change")]:
+                good = path.read_bytes() if path.exists() else None
+                path.write_text(bad)
+                head = commit()
+                file.write_bytes(b"download")
+                with self.assertRaises(SystemExit):
+                    verify()
+                if good is not None:
+                    path.write_bytes(good)
+
     def test_shipping_download_names_match_the_unmodified_installer(self):
         spec = importlib.util.spec_from_file_location("installer", BLOOD_SCRIPT)
         installer = importlib.util.module_from_spec(spec)
@@ -727,6 +774,22 @@ printf "LN=%s\\n" "$ln_out"
         r_run = subprocess.run(["/bin/bash", "-c", "decision-measures"], env=run_env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r_run.returncode, 0, r_run.stderr)
         self.assertEqual(r_run.stdout.strip(), "PREBUILT-DM-RUN")
+
+        picker = self.home / ".local/share/blood/bin/lead-next"
+        original = pins.read_text()
+        source = self.src / "blood/lead-next/main.blood"
+        prior = source.read_bytes()
+        source.write_bytes(prior + b"\n")
+        updated = mod.expected_source_hashes(self.src)["lead-next"]
+        pins.write_text(original.replace(f"lead-next {tag}", "lead-next blood-bins-0123456789ab")
+                        .replace(ln_hash[:12], updated[:12]))
+        pending = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)],
+                                 env=dict(base_env, CI_TOOL_RETRY_DELAY="1"), capture_output=True, text=True, timeout=60)
+        self.assertEqual(pending.returncode, 0, pending.stderr)
+        self.assertIn("lead-next", pending.stderr)
+        self.assertEqual(subprocess.check_output([picker], text=True).strip(), "PREBUILT-LN-RUN")
+        source.write_bytes(prior)
+        pins.write_text(original)
 
         record = self.tmp / "state/blood/installed.json"
         record.unlink()
