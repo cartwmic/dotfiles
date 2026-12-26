@@ -342,9 +342,10 @@ class JsSuites(unittest.TestCase):
         (self.tree / "scripts").mkdir()
         shutil.copy(ROOT / "scripts/ci-linux.sh", self.tree / "scripts/ci-linux.sh")
 
-    def test_the_real_ci_linux_names_38_js_test_files_in_three_commands(self):
+    def test_the_real_ci_linux_names_38_js_test_files_with_pi_on_its_own(self):
         runs = runner._runlist().js_runs((ROOT / "scripts/ci-linux.sh").read_text(encoding="utf-8"))
-        self.assertEqual([(name, len(files)) for name, files in runs], [("node", 9), ("node", 27), ("bun", 2)])
+        self.assertEqual([(name, len(files)) for name, files in runs], [("node", 8), ("node", 27), ("node", 1), ("bun", 2)])
+        self.assertEqual(runs[2][1], ["tests/pi-trim/runtime.test.mjs"])
         self.assertEqual(len({f for _name, files in runs for f in files}), 38)
 
     def test_js_list_for_gives_each_folders_files_with_their_runner(self):
