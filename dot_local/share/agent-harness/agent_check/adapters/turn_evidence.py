@@ -6,6 +6,7 @@ import re
 import shlex
 import sqlite3
 import subprocess
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -153,6 +154,16 @@ def _edit_detail(inp: dict) -> str:
 
 def _decision_open_failed_output(command: str, output: str) -> bool:
     return bool(command and "decision-open" in command and _DECISION_NOT_CARD_RE.search(output))
+
+
+def _add_command(events: List[TurnToolEvent], args: str, output: str) -> None:
+    try:
+        parts = shlex.split(args)
+    except ValueError:
+        return
+    command = parts[2] if len(parts) == 3 and parts[1] in ("-lc", "-c") else args
+    if not _decision_open_failed_output(command, output):
+        events.append(TurnToolEvent("command", "", command=command, output=_compact_output(output)))
 
 
 def _events_from_claude_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEvent], Optional[str]]:
@@ -356,6 +367,7 @@ class LiveTurnEvidenceAdapter:
         *,
         session: Optional[str] = None,
         completed_tools: Optional[list] = None,
+        turn_id: Optional[str] = None,
         plane_bin: Optional[str] = None,
         gh_bin: Optional[str] = None,
         t3_db: Optional[Path] = None,
@@ -364,6 +376,7 @@ class LiveTurnEvidenceAdapter:
     ) -> None:
         self.session = session
         self.completed_tools = completed_tools
+        self.turn_id = turn_id
         self.harness = os.environ.get("AGENT_CHECK_HARNESS") or ("codex" if os.environ.get("CODEX_THREAD_ID") else "")
         self.can_verify_turn = False
         self._turn_start: Optional[str] = None
@@ -434,6 +447,55 @@ class LiveTurnEvidenceAdapter:
                 events.append(TurnToolEvent("tool", name, args_text=json.dumps(args), output=_compact_output(output)))
         return events
 
+    def _codex_events(self) -> List[TurnToolEvent]:
+        """Ask Codex for structured results only when T3 cannot supply them."""
+        timeout = self._lookup_timeout()
+        if not self.session or not self.turn_id or not timeout:
+            return []
+        try:
+            with subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True) as server:
+                timer = threading.Timer(timeout, server.kill)
+                timer.start()
+                try:
+                    def request(number, method, params):
+                        print(json.dumps(dict(id=number, method=method, params=params)), file=server.stdin, flush=True)
+                        for line in server.stdout:
+                            response = json.loads(line)
+                            if response.get("id") == number:
+                                return response.get("result")
+                        return None
+
+                    if not request(1, "initialize", {"clientInfo": {"name": "agent_check", "version": "1"}, "capabilities": {}}):
+                        return []
+                    print('{"method":"initialized"}', file=server.stdin)
+                    response = request(2, "thread/turns/list", {"threadId": self.session, "itemsView": "full", "limit": 1})
+                finally:
+                    timer.cancel()
+                    server.kill()
+            turn = response["data"][0]
+            if turn["id"] != self.turn_id or turn["itemsView"] != "full":
+                return []
+            events = []
+            for item in turn["items"]:
+                if item.get("status") != "completed":
+                    continue
+                if item["type"] == "fileChange":
+                    for change in item["changes"]:
+                        if _path_in_git_repo(change["path"]):
+                            events.append(TurnToolEvent("file_change", "", path=change["path"], detail=change["diff"]))
+                elif item["type"] == "commandExecution" and item.get("exitCode") == 0:
+                    _add_command(events, item["command"], item.get("aggregatedOutput") or "")
+                elif item["type"] == "mcpToolCall" and item.get("result") and not item.get("error"):
+                    result = item["result"]
+                    if not result.get("isError"):
+                        events.append(TurnToolEvent("tool", f'{item["server"]}__{item["tool"]}',
+                                                    args_text=json.dumps(item["arguments"]), output=_compact_output(json.dumps(result))))
+            self.can_verify_turn = True
+            return events
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+            return []
+
     def _running_turn(self, conn):
         return conn.execute("""
             SELECT r.run_id, p.driver, json_extract(r.payload_json, '$.startedAt'), r.thread_id FROM orchestration_v2_projection_runs r
@@ -502,13 +564,7 @@ class LiveTurnEvidenceAdapter:
                         continue
                     result = str(item.get("output") or "")
                     if kind == "command_execution" and item.get("exitCode") == 0:
-                        try:
-                            parts = shlex.split(args)
-                        except ValueError:
-                            continue
-                        command = parts[2] if len(parts) == 3 and parts[1] in ("-lc", "-c") else args
-                        if not _decision_open_failed_output(command, result):
-                            events.append(TurnToolEvent("command", "", command=command, output=_compact_output(result)))
+                        _add_command(events, args, result)
                 self.can_verify_turn = run[1] in ("codex", "pi", "cursor")
         except (sqlite3.Error, ValueError):
             return []
@@ -524,9 +580,11 @@ class LiveTurnEvidenceAdapter:
         if self.harness == "pi" and isinstance(self.completed_tools, list):
             self.can_verify_turn = os.environ.get("AGENT_CHECK_PI_INTERRUPTED") != "1"
             events.extend(self._pi_events())
+        if self.harness == "codex" and not self.can_verify_turn:
+            events.extend(self._codex_events())
         if self.harness not in ("codex", "pi", "cursor"):
             self.can_verify_turn = True
-        events.extend(self._transcript_events(transcript_path))
+            events.extend(self._transcript_events(transcript_path))
         repos: List[str] = []
         for ev in events:
             for src in (ev.command, ev.args_text, ev.output):

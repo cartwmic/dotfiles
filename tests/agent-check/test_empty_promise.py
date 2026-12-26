@@ -630,6 +630,43 @@ print(json.dumps(prs[(repo, num)]))
         outcomes = [r["outcome"] for r in self._log_rows() if r["rule"] == "empty-promise"]
         self.assertEqual(outcomes, ["refused", "dodged-retry", "followed-through"])
 
+    def test_standalone_codex_uses_only_the_matching_full_turn(self):
+        self._write_script("codex", """#!/usr/bin/env python3
+import json, os, sys
+assert sys.argv[1:] == ["app-server"]
+for line in sys.stdin:
+    request = json.loads(line)
+    if request["method"] == "initialized":
+        continue
+    result = {"userAgent": "test"}
+    if request["method"] == "thread/turns/list":
+        assert request["params"] == {"threadId": "native", "itemsView": "full", "limit": 1}
+        result["data"] = [json.loads(os.environ["TURN"])]
+    print(json.dumps({"id": request["id"], "result": result}), flush=True)
+""")
+        payload = {"session_id": "native", "turn_id": "turn", "transcript_path": "/tmp/.codex/session",
+                   "last_assistant_message": "From now on we reply less often."}
+        turn = {"id": "turn", "itemsView": "full", "items": [
+            {"type": "commandExecution", "status": "failed", "exitCode": 1, "command": "git commit -m 'Batch routine wakes'"},
+            {"type": "fileChange", "status": "failed", "changes": [
+                {"path": str(self.fake_repo / "notify.py"), "diff": "Batch routine wakes"}]},
+        ]}
+
+        def check(expected):
+            env = {"PATH": f"{self.root}:{os.environ['PATH']}", "TURN": json.dumps(turn)}
+            self._run_cli("stop", "--rule", "empty-promise", env_extra=env, stdin_obj=payload)
+            self.assertEqual(self._log_rows()[-1]["outcome"], expected)
+
+        check("refused")
+        turn["items"][1]["status"] = "completed"
+        payload["stop_hook_active"] = True
+        check("followed-through")
+        payload["stop_hook_active"] = False
+        turn["id"] = "past"
+        check("counted")
+        turn.update(id="turn", itemsView="summary")
+        check("counted")
+
     def test_active_turn_verifies_new_launches(self):
         home = self.root / "t3"
         t3_store.add(home, "orchestration_v2_projection_provider_threads", provider_thread_id="p", driver="codex",
