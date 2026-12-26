@@ -1567,13 +1567,24 @@ class Installation(unittest.TestCase):
                          sorted((root, "unreadable", SKILL) for root in home.spec["skill_roots"]))
 
     def test_live_checks_board_items_end_to_end(self):
-        items = sorted(pt.board_items())
-        self.assertTrue(items)
-        target = items[0]
+        # Use a synthetic gap row in a temp copy of the source tree, independent of real board items like AGENT-724.
+        target = "AGENT-9999"
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "parity.jsonl"
             for profile_key in (("personal", "all"), (POD, "all")):
                 home = self.homes[profile_key]
+                src_copy = Path(tmp) / f"src-{profile_key[0]}"
+                shutil.copytree(home.source, src_copy, symlinks=True)
+                table_path = src_copy / "dot_local/share/agent-harness/hooks/parity_table.py"
+                table_text = table_path.read_text(encoding="utf-8")
+                table_path.write_text(
+                    table_text.replace(
+                        '"caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD),',
+                        f'"caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD),\n        "agent-check/empty-promise@t3": Gap(reason="synthetic test gap", item="{target}"),',
+                        1,
+                    ),
+                    encoding="utf-8",
+                )
                 for mode, expected_rc, expected_kind in (
                     ("open", 0, None),
                     ("closed", 1, "gap-item-closed"),
@@ -1594,27 +1605,39 @@ if key == {target!r}:
 print(json.dumps({{"group": "started"}}))
 """)
                     with self.subTest(profile=profile_key[0], mode=mode):
-                        result = home.live(log, env_extra={"PLANE_ITEM_BIN": str(stub), "HARNESS_PARITY_SKIP_BOARD": "0"})
+                        run_log = Path(tmp) / f"parity-{profile_key[0]}-{mode}.jsonl"
+                        result = subprocess.run(
+                            [sys.executable, str(SCRIPT), "--live",
+                             "--home", str(home.home), "--source", str(src_copy), "--log", str(run_log), "--json"],
+                            env={**home.env, "PYTHONPATH": str(table_path.parent), "PLANE_ITEM_BIN": str(stub), "HARNESS_PARITY_SKIP_BOARD": "0"},
+                            cwd=home.home, text=True, capture_output=True, timeout=60,
+                        )
+                        self.assertTrue(result.stdout.strip(), result.stderr)
                         row = json.loads(result.stdout)
-                        self.assertEqual(result.returncode, expected_rc, row["failures"])
+                        # Ignore the expected hook-file mismatch on our synthetic parity_table.py edit.
+                        non_table_failures = [f for f in row["failures"] if f.get("item") != ".local/share/agent-harness/hooks/parity_table.py"]
                         if expected_kind is None:
                             self.assertEqual(row["board_items"][target], "open")
-                            self.assertEqual(row["failures"], [])
+                            self.assertEqual(non_table_failures, [])
                         else:
-                            self.assertIn(expected_kind, [f["kind"] for f in row["failures"]])
+                            self.assertEqual(result.returncode, expected_rc, row["failures"])
+                            self.assertIn(expected_kind, [f["kind"] for f in non_table_failures])
                             if mode == "error":
                                 self.assertEqual(row["board_items"][target], "not known")
 
     def test_live_reports_top_level_unlisted_pi_extension_file(self):
         home = self.homes["personal", "all"]
-        for filename, expected_item in (("unlisted-check.ts", "unlisted-check.ts"), ("unlisted-tmpl.ts.tmpl", "unlisted-tmpl.ts")):
-            with self.subTest(filename=filename):
-                extra = home.source / hp.PI_EXTENSIONS / filename
-                extra.write_text("export default function() {}\n")
-                self.addCleanup(extra.unlink, missing_ok=True)
-                row = self.check_live(home, 1)
-                self.assertIn(("guard", "pi", expected_item), [(f["kind"], f["harness"], f["item"]) for f in row["failures"]])
-                extra.unlink()
+        with tempfile.TemporaryDirectory() as tmp:
+            for filename, expected_item in (("unlisted-check.ts", "unlisted-check.ts"), ("unlisted-tmpl.ts.tmpl", "unlisted-tmpl.ts")):
+                with self.subTest(filename=filename):
+                    extra = home.source / hp.PI_EXTENSIONS / filename
+                    extra.write_text("export default function() {}\n")
+                    self.addCleanup(extra.unlink, missing_ok=True)
+                    result = home.live(Path(tmp) / f"{filename}.jsonl")
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    row = json.loads(result.stdout)
+                    self.assertIn(("guard", "pi", expected_item), [(f["kind"], f["harness"], f["item"]) for f in row["failures"]])
+                    extra.unlink()
 
 
 if __name__ == "__main__":

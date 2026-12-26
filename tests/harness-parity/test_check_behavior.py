@@ -106,6 +106,14 @@ else:
     print(text)
 """
 
+FAKE_GH = """#!/bin/sh
+case "$2" in
+  repos/acme/private) echo true ;;
+  repos/acme/public) echo false ;;
+  *) exit 1 ;;
+esac
+"""
+
 HAVE_TOOLS = bool(shutil.which("chezmoi") and shutil.which("jq") and shutil.which("node"))
 
 
@@ -210,6 +218,7 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         bin_dir.mkdir(parents=True, exist_ok=True)
         (bin_dir / "agent-check").symlink_to(CLI)
         (bin_dir / "public-text-check").symlink_to(PUBLIC_TEXT_CHECK)
+        _write_exec(bin_dir / "gh", FAKE_GH)
         self.codex_stub = _write_exec(self.tmp / "stub-codex", STUB_CODEX_JUDGE)
         self.plane_stub = _write_exec(self.tmp / "stub-plane", '#!/usr/bin/env python3\nimport sys; sys.exit(3)\n')
         seat_models_dir = self.home / ".config/agent-harness"
@@ -362,7 +371,7 @@ class CrossProgramCheckBehavior(unittest.TestCase):
             if "create_artifact" in tool or "update_artifact" in tool:
                 return shartifacts_args
             if tool == "CallDynamicTool":
-                return {"tool_name": "mcp__plane__page", "arguments": plane_args}
+                return {"namespace": "plane", "toolName": "page", "arguments": plane_args}
             if tool == "call_mcp_tool":
                 return {"ServerName": "plane", "ToolName": "page", "Arguments": plane_args}
             if tool == "mcp_t3-code_tool_call":
@@ -433,9 +442,38 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         return False, ""
 
     def _run_t3_text_leak(self, harness: str, mode: str) -> bool:
-        refused, reason = self._call_t3_text(harness, mode, "pull_request_create", {"title": "Public PR", "body": f"Token {LEAK_KEY}"})
-        if not refused or "missing" in reason.lower() or "did not run" in reason.lower() or "could not" in reason.lower():
-            return False
+        public_tools = sorted(t.strip('"') for t in pt.TOOLS[harness].get("public-text", ()))
+        self.assertTrue(public_tools, f"no public-text tools in TOOLS for {harness}")
+        sample_by_base = {
+            "pull_request_create": {"title": "Public PR", "body": f"Token {LEAK_KEY}"},
+            "pull_request_update": {"repository": "acme/public", "number": 5, "title": "Public PR", "body": f"Token {LEAK_KEY}"},
+            "pull_request_respond": {"repository": "acme/public", "number": 5, "body": f"Token {LEAK_KEY}"},
+            "pull_request_review": {"repository": "acme/public", "verdict": "comment", "body": f"Token {LEAK_KEY}", "comments": []},
+            "create_issue": {"scope": "acme/public", "title": "Public issue", "body": f"Token {LEAK_KEY}"},
+            "comment_on_issue": {"url": "https://github.com/acme/public/issues/5", "body": f"Token {LEAK_KEY}"},
+        }
+        env = self._env(mode, harness)
+        for tool in public_tools:
+            if tool == "CallDynamicTool":
+                args = {"namespace": "t3-code", "toolName": "pull_request_create", "arguments": sample_by_base["pull_request_create"]}
+            elif tool == "call_mcp_tool":
+                args = {"ServerName": "t3-code", "ToolName": "pull_request_create", "Arguments": sample_by_base["pull_request_create"]}
+            elif tool == "mcp_t3-code_tool_call":
+                args = {"name": "pull_request_create", "arguments": sample_by_base["pull_request_create"]}
+            else:
+                base = next((b for b in sample_by_base if tool.endswith(b)), None)
+                self.assertIsNotNone(base, f"no public-text sample defined for {tool} in {harness}")
+                args = sample_by_base[base]
+            if harness == "pi":
+                pi_name = tool if tool.startswith("mcp__") else f"mcp__t3-code__{tool}"
+                out = self._pi("t3-text-gate", "tool_call", {"toolName": pi_name, "input": args}, env)
+                refused, reason = next(((True, str(r.get("reason") or "")) for r in out["results"] if isinstance(r, dict) and r.get("block") is True), (False, ""))
+            else:
+                cmd = self._hook_cmd(harness, "PreToolUse", "t3_text_gate.py", tool_name=tool)
+                self.assertIsNotNone(cmd, f"no t3_text_gate hook matches {tool} in {harness}")
+                refused, reason = self._pretool_refusal(harness, self._sh(cmd, self._pretool_payload(harness, tool, args), env))
+            if not refused or "missing" in reason.lower() or "did not run" in reason.lower() or "could not" in reason.lower():
+                self.fail(f"t3-text-gate/leak failed on {tool} in {harness} ({mode}): refused={refused} reason={reason!r}")
         clean_refused, _ = self._call_t3_text(harness, mode, "pull_request_create", {"title": "Clean PR", "body": "Plain public summary."})
         return not clean_refused
 
@@ -663,6 +701,20 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         retry_blocked, retry_msg = self._run_stop("claude", "standalone", "The lead has the order on PROJ-102.", session="retry-sess", continuation=True)
         self.assertFalse(retry_blocked, retry_msg)
         self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], "followed-through")
+
+    def test_breaking_a_check_in_any_program_fails_and_names_it(self):
+        # Break refuse-pattern-kill in the scratch home so it silently allows everything; every program must fail and be named.
+        hooks_dst = self.home / ".local/share/agent-harness/hooks"
+        noop_py = "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n"
+        (hooks_dst / "refuse_pattern_kill.py").write_text(noop_py, encoding="utf-8")
+        (hooks_dst / "antigravity_guard.py").write_text('#!/usr/bin/env python3\nprint(\'{"decision": "allow"}\')\n', encoding="utf-8")
+        (self.home / ".cursor/hooks/shell_guard.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n", encoding="utf-8")
+        for harness in pt.HARNESSES:
+            with self.subTest(harness=harness):
+                with self.assertRaises(AssertionError) as ctx:
+                    self._run_refuse_pattern_kill(harness, "standalone")
+                self.assertIn("refuse-pattern-kill", str(ctx.exception))
+                self.assertIn(harness, str(ctx.exception))
 
 
 if __name__ == "__main__":
