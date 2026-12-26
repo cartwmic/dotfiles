@@ -445,17 +445,14 @@ workflow("land", {
         if (!groups.has(target)) groups.set(target, []);
         groups.get(target)!.push(item);
       };
-      const current = !catchUp ? records : records.map(record => {
-        const round = record.rounds.at(-1);
-        const head = pins.find(item => item.pr === record.pr)?.head;
-        return { ...record, findings: record.findings.filter(f =>
-          record.marks[f.id] || (round?.head === head && f.round === record.rounds.length && f.serious)) };
-      });
+      const warnings = new Set<number>();
       const routeReceipts = !toOwner && !override && !left.length && collectNotices();
       for (const item of pins) {
-        const record = current.find(r => r.pr === item.pr);
+        const record = records.find(r => r.pr === item.pr);
         const review = record?.rounds.at(-1)?.run;
-        if (catchUp && !toOwner && record && withMark(record).length) {
+        if (catchUp && !toOwner && record && record.rounds.at(-1)?.head === item.head &&
+            withMark(record).some(f => f.serious && f.round === record.rounds.length)) {
+          warnings.add(item.pr);
           add(usual, item);
           const starter = readThreadId(p.notifyThreadId);
           const lead = starter.source === "payload" && starter.threadId !== usual && starter.threadId !== main ? starter.threadId :
@@ -473,13 +470,13 @@ workflow("land", {
       }
       const failures: string[] = [];
       for (const [target, items] of groups) {
-        const included = current.filter(r => items.some(item => item.pr === r.pr));
+        const included = records.filter(r => items.some(item => item.pr === r.pr));
         const message = [
           "Merged " + items.map(item => item.title + " " + link(item)).join(", ") + (override ? (records.some(record => record.rounds.length) ? "" : " without a review") + ", by the owner's override." : "."),
           ...(left.length && !toOwner ? [said(left)] : []),
           ...leftOpen(included, toOwner),
         ].join("\n");
-        const routineCoordinator = target === usual && !override && !left.length && !included.some(r => withMark(r).length);
+        const routineCoordinator = target === usual && !override && !left.length && !items.some(item => warnings.has(item.pr));
         if (catchUp && (toOwner || routineCoordinator)) {
           const chat = toOwner ? "main" : "coordinator";
           if (!await collectUpdate(ownerRun, chat, message)) failures.push("Could not save the merge for " + chat);

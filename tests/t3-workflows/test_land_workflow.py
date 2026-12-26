@@ -519,8 +519,11 @@ const earlier=r=>{
  return R.addReview(R.newRound(old,{...r.rounds[0],reviewers:[]}),2,answerOf(first),[]);
 };
 const stale=await land('',[7],'',{change:earlier});
-same(stale.sends.map(s=>s.thread),['my-lead']);
-assert(!stale.sends[0].body.includes('It loses a space'));
+same(stale.sends,[]);
+assert.match(coordNews().at(-1).text,/Faults from before this change[^]*It loses a space/);
+const small=await land('',[7],'',{change:withFinding({breaks:'Small but unresolved.'})});
+same(small.sends,[]);
+assert.match(coordNews().at(-1).text,/Findings nobody marked:[^]*Small but unresolved/);
 const later=await land('',[7],'',{change:marked('follow-up')});
 same(later.sends,[]);
 assert.match(coordNews().at(-1).text,/Findings for a follow-up:[^]*It loses a space/);
