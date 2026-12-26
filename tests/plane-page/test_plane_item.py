@@ -388,6 +388,15 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "her phone too", "--finished-when", "both phones", **env).returncode, 0)
         self.assertTrue(self.state["items"][0]["description_html"].startswith("<p>added meanwhile</p><p>her phone too</p>"))
 
+    def test_two_agents_that_add_words_at_once_both_keep_them(self):
+        env = self.env(**self.reader())
+        runs = [subprocess.Popen([sys.executable, str(SCRIPT), "add", "WORK-1", "--said", "off-t3: meeting", "--words", "ask number %d" % n, "--finished-when", "it works"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for n in range(4)]
+        for run in runs:
+            run.communicate(timeout=30)
+            self.assertEqual(run.returncode, 0)
+        text = self.state["items"][0]["description_html"]
+        self.assertEqual([n for n in range(4) if "ask number %d" % n not in text], [])
+
     def test_a_task_with_an_open_part_can_be_commented(self):
         self.state["items"][-1]["description_html"] = "<p>Finished when: x</p><p>No place yet: explain the risks</p>"
         self.run_script("comment", "WORK-5", "--text", 'Michael said "explain the risks" again', **self.reader())
@@ -406,17 +415,18 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.rows()[-1]["elsewhere"], 3)
 
     def test_a_place_that_is_not_there_is_refused_before_the_reader_is_asked(self):
-        self.store(("agent", "This was said before he asked it"), ("user", "Why do tests sleep?"), ("agent", "I will look into it. That is unsafe to use here."), ("agent", "Legacy test debt."))
-        for place, code in (("answered: safe to use here", 2), ("answered: because of the old waits", 2), ("answered: This was said before he asked", 2), ("answered: look into it", 2), ("WORK-99", 1), ("later", 2), ("left out:", 2)):
+        self.store(("agent", "This was said before he asked it"), ("user", "Why do tests sleep?"), ("agent", "I will look into it. That is unsafe to use here."), ("agent", "Legacy test debt. Waits > 5 seconds go."))
+        for place, code in (("answered: safe to use here", 2), ("answered: Waits < 5 seconds go", 2), ("answered: because of the old waits", 2), ("answered: This was said before he asked", 2), ("WORK-99", 1), ("later", 2), ("left out:", 2)):
             with self.subTest(place):
                 r = self.new("--said", "t3:t/m1", "--elsewhere", "why => " + place, **self.reader())
                 self.assertEqual((r.returncode, len(self.state["items"]), self.asked()), (code, 5, None), r.stderr)
                 self.assertNotIn("old waits", self.log.read_text(), "a private answer is never logged")
-        other = self.new("--said", "t3:u/m1", "--words", "Why do tests sleep?", "--elsewhere", "why => answered: I will look into it", **self.reader())
+        t3_store.add(Path(self.tmp.name) / ".t3", "orchestration_v2_projection_messages", message_id="other", thread_id="u", role="assistant", created_at="2026-12-25T02:00:00.000Z", payload_json=json.dumps({"text": "Said in another chat"}))
+        other = self.new("--said", "t3:u/m1", "--words", "Why do tests sleep?", "--elsewhere", "why => answered: Said in another chat", **self.reader())
         self.assertEqual(other.returncode, 2, "the message is not of that chat")
         own = self.run_script("add", "WORK-2", "--said", "off-t3: meeting", "--words", "her phone too", "--elsewhere", "her phone => work-2", **self.reader())
         self.assertEqual((own.returncode, self.state["patches"]), (2, []), "an item is not its own other place")
-        self.assertEqual(self.new("--said", "t3:t/m1", "--elsewhere", "why => answered: Legacy test debt.", **self.reader()).returncode, 0, "a whole short reply")
+        self.assertEqual(self.new("--said", "t3:t/m1", "--elsewhere", "why => answered: Legacy test debt.", **self.reader()).returncode, 0, "a short answer out of a longer reply")
 
     def test_later_words_go_into_the_item_with_the_wider_finish_line(self):
         self.state["items"][0]["description_html"] = "<p>start my car by voice, finished when I am home</p><p>Finished when: he starts it from his phone</p>"
@@ -439,7 +449,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual((r.returncode, self.asked(), self.state["comments"]), (2, None, {}))
         self.assertIn("plane-item add WORK-1", r.stderr)
         for quote in ('Owner asked: "Can my wife use it too?"', 'Michael, today:\n"my wife should use it too"', "Michael, about 23:50Z: 'my wife's phone too, please'", "Michael asked:\n> my wife should use it too",
-                      '"my wife should use it too" \u2014 Michael', "The owner said: \u2018my wife should use it too\u2019"):
+                      '"my wife should use it too" \u2014 Michael', "The owner said: \u2018my wife should use it too\u2019", "Michael said: \u2018I\u2019d like my wife to use it\u2019", "> my wife should use it too\n\u2014 Michael"):
             self.assertEqual(self.run_script("comment", "WORK-1", "--text", quote, **self.reader("his wife can start it")).returncode, 1, quote)
         note = "Michael, 25 December: \u201cmy wife should be able to use it too\u201d. The app has no command for it."
         r = self.run_script("comment", "WORK-1", "--text", note, **self.reader("his wife can start it"))
@@ -447,7 +457,9 @@ class PlaneItemTests(unittest.TestCase):
         self.assertIn("his wife can start it", r.stderr)
         self.assertEqual((self.rows()[-1]["comparison"], self.rows()[-1]["outcome"]), ("missing", "failed"))
         r = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", "He starts it. " + note, **self.reader("his wife can start it"))
-        self.assertEqual((r.returncode, self.state["comments"], self.state["patches"]), (1, {}, []), "nor can the closing comment")
+        self.assertEqual((r.returncode, self.state["comments"].get("item-1", []), self.state["patches"]), (1, [], []), "nor can the closing comment")
+        r = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", "He starts it.", "--signed-off", 'Michael said "close it and add her phone too"', **self.reader("her phone"))
+        self.assertEqual((r.returncode, self.state["comments"].get("item-1", []), self.state["patches"]), (1, [], []), "nor can the sign-off")
         self.assertEqual(self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "my wife should be able to use it too", "--finished-when", "his wife starts it from hers", **self.reader()).returncode, 0)
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", note, **self.reader()).returncode, 0)
         self.assertIn("his wife starts it from hers", self.asked()["finish_line"])
@@ -457,7 +469,7 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", second, **self.reader("a part")).returncode, 1)
         self.state["items"][0]["description_html"] += "<p>Finished when, also: both phones</p>"
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", second, **self.reader("a part")).returncode, 0, "the item was changed: the note is not stuck")
-        self.assertIn("<p>No place yet: a part</p>", self.state["comments"]["item-1"][-1]["comment_html"])
+        self.assertTrue(self.state["items"][0]["description_html"].endswith("<p>No place yet: a part</p>"), "the open part stands in the item")
         self.assertEqual(self.run_script("comment", "WORK-1", "--text", 'Merged. The log says "no space left".', **self.reader("x")).returncode, 0)
         self.assertIsNone(self.asked(), "a note that does not quote the owner costs nothing")
 
@@ -470,6 +482,12 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(self.new("--said", "t3:t/m1", "--words", "to both", **self.reader()).returncode, 0)
         self.assertEqual(self.asked()["was_answering"], question, "a passage of a plain message too")
 
+    def test_plain_text_beside_a_quoted_line_still_comes_with_the_question_before_it(self):
+        self.store(("agent", "1. Compare options? 2. Paint it?"), ("user", "Yes to both [quote](t3-citation://v1/x?text=Book+a+train%3F&comment=no)"))
+        for words, answering in (("Yes to both", "1. Compare options? 2. Paint it?"), ("no", "Book a train?")):
+            self.assertEqual(self.new("--said", "t3:t/m1", "--words", words, **self.reader()).returncode, 0)
+            self.assertEqual(self.asked()["was_answering"], answering)
+
     def test_an_excerpt_is_read_with_the_passage_it_answers_and_without_the_rest(self):
         cite = "[quote](t3-citation://v1/x?text=%s&comment=%s)"
         self.store(("user", cite % ("Compare+options%3F", "Yes+both+of+them") + cite % ("Book+a+train%3F", "yes+please") + cite % ("Paint+it%3F", "no") + cite % ("Sell+it%3F", "no")))
@@ -479,7 +497,7 @@ class PlaneItemTests(unittest.TestCase):
                 self.assertEqual((r.returncode, r.stderr), (0, ""))
                 self.assertEqual((self.asked()["owner_words"], self.asked()["was_answering"]), (words, answering))
         saved = len(self.state["items"])
-        for words in ("Yes, compare everything", "es both of them"):
+        for words in ("Yes, compare everything", "es both of them", "yes please < 5"):
             r = self.new("--said", "t3:t/m0", "--words", words, **self.reader())
             self.assertEqual((r.returncode, len(self.state["items"])), (2, saved), "only the owner's exact words go on the board")
 
