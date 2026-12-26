@@ -212,7 +212,7 @@ class QueueTest(unittest.TestCase):
     def test_a_capped_pod_gets_nothing_after_its_cap_but_the_leftover_pod_does(self):
         q = self.queue(cap=0.05)
         self.assertEqual(q.claim(1)["item"], "a")
-        q.first[1] -= q.cap + 1
+        q.first[1] -= q.cap * 2   # 0.1 s past a 0.05 s cap: a cap rounded up to a whole second would still claim
         self.assertIsNone(q.claim(1)["item"])
         self.assertEqual(q.claim(3)["item"], "b")   # pod 3 is the leftover pod of a 2-pod run: no cap
 
@@ -504,13 +504,15 @@ until [ "$(ls "{barrier}" | wc -l)" -eq 4 ]; do sleep 0.01; done
 
 class Durations(Base):
     def test_it_refits_the_file_from_green_runs_with_the_median_per_id(self):
-        repo = write_repo(self.tmp, {"slow.sh": "exit 0\n", "fast.sh": "exit 0\n"}, 'durations = "d.json"\n')
+        # real-clock: the worker times each job with its own clock; only a job that takes time shows it records the time.
+        repo = write_repo(self.tmp, {"slow.sh": "sleep 0.6\n", "fast.sh": "exit 0\n"}, 'durations = "d.json"\n')
         for slow in (2, 6):
             previous = set((self.state / "kgate").glob("split-*-*"))
             self.assertEqual(self.run_split(repo, "run").returncode, 0)
             run, = set((self.state / "kgate").glob("split-*-*")) - previous
             path = run / "pods" / "1" / "results.jsonl"
             rows = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertGreater(next(r["seconds"] for r in rows if r["id"] == "slow.sh"), 0.5, rows)
             for row in rows:
                 row["seconds"] = slow if row["id"] == "slow.sh" else 1
             path.write_text("".join(json.dumps(row) + "\n" for row in rows))

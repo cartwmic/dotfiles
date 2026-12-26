@@ -1128,6 +1128,8 @@ def run_sample(v, root, store, backend, node_dir, settle, out_file, tag="fresh",
                 f.write(json.dumps(row) + "\n")
         if not record.get("aborted"):
             return record
+        if record["aborted"] == "pressure":
+            time.sleep(60)  # real-clock: the host's memory needs time to recover before the next launch; the gate's one reading is not enough.
     raise Fatal(f"sample {v['name']} discarded three times; last reason: {record.get('aborted')}")
 
 

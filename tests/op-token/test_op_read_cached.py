@@ -375,6 +375,7 @@ class OpReadCached(unittest.TestCase):
 
     def test_with_nothing_cached_the_watchdog_allows_twenty_seconds(self):
         os.mkfifo(str(self.calls) + ".bound")
+        # real-clock: the stand-in hands the watchdog's bound to op through the pipe, then runs the watchdog's own timer, which op outlives only by finishing first.
         (self.bin / "sleep").write_text('#!/bin/sh\necho "$1" > "$FAKE_CALLS.bound"\nexec /bin/sleep "$1"\n')
         (self.bin / "sleep").chmod(0o755)
         (self.bin / "op").write_text('#!/bin/sh\nread -r bound < "$FAKE_CALLS.bound"\n[ "$bound" = 20 ] || exit 1\nprintf slow-value\n')

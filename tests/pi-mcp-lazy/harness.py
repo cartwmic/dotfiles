@@ -62,6 +62,8 @@ def wait_until(fn, timeout=15, step=0.1):
         if fn():
             return True
         time.sleep(step)
+    if fn():  # one last look: an event during the final step still counts
+        return True
     return False
 
 

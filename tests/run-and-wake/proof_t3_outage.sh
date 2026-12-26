@@ -22,6 +22,7 @@ chmod +x "$dir/bin/t3"
 # real-clock: The scratch service must stay up until systemd stops it during the outage.
 up() { systemd-run --user --quiet --unit="$unit" sleep 3600; }
 env_run() { env -u HERDR_PANE_ID -u PI_SESSION_FILE XDG_STATE_HOME="$dir/state" T3CODE_THREAD_ID=proof-thread T3CODE_CLI_PATH="$dir/bin/t3" RUN_AND_WAKE_T3_RETRY=1:60 "$@"; }
+failed=0
 up
 mkfifo "$dir/go"
 out=$(env_run python3 "$script" -- sh -c "read -r _ < $dir/go; echo done")
@@ -31,11 +32,13 @@ systemctl --user stop "$unit.service"                       # T3 goes away (a re
 echo "T3 stopped; job scope still: $(systemctl --user is-active "run-and-wake-$job.scope")"
 timeout 30 sh -c 'echo go > "$1"' sh "$dir/go"
 # safety-deadline: Observe a failed delivery while the service is down.
-timeout 30 sh -c 'until [ -e "$1" ]; do sleep 0.02; done' sh "$dir/attempted" || exit 1
+timeout 30 sh -c 'until [ -e "$1" ]; do sleep 0.02; done' sh "$dir/attempted" || { echo "no delivery attempt within 30 s"; failed=1; }
 echo "while T3 is down, delivered: $(cat "$dir/delivered" 2>/dev/null | grep -c . || true) message(s)"
 up                                                          # T3 is back
 # safety-deadline: Observe the retry after the service restarts.
-timeout 60 sh -c 'until [ -s "$1" ]; do sleep 0.02; done' sh "$dir/delivered" || exit 1
+timeout 60 sh -c 'until [ -s "$1" ]; do sleep 0.02; done' sh "$dir/delivered" || { echo "no wake delivered within 60 s"; failed=1; }
+# safety-deadline: Let run-and-wake log the wake it has just sent before the report reads the log.
+timeout 10 sh -c 'until grep -q "\"event\": \"wake\"" "$1" 2>/dev/null; do sleep 0.02; done' sh "$dir/state/run-and-wake/log.jsonl" || { echo "no wake record logged within 10 s"; failed=1; }
 echo "after T3 is back, delivered: $(cat "$dir/delivered" 2>/dev/null | grep -c . || true) message(s)"
 python3 - "$dir/state/run-and-wake/log.jsonl" "$job" <<'PY'
 import json, sys
@@ -44,3 +47,4 @@ for line in open(sys.argv[1]):
     if r["job"] == sys.argv[2] and r["event"] in ("end", "wake"):
         print("  log:", {k: r[k] for k in ("event", "exit", "signal", "result", "attempts", "error") if k in r})
 PY
+exit "$failed"
