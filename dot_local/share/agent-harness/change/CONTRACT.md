@@ -471,17 +471,18 @@ happens in two rare cases:
    In Progress. A merge never moves it to Done (see "Closing out").
    Log what each repair says of its fault as one `caused-by` row, and copy a
    fault with a number into the review log.
-   When collection is on, group routine receipts by the review lead. Keep
-   overrides, missing leads, failed deliveries and findings needing attention
-   with the Coordinator. Each message names the findings that were not fixed. Those a reviewer called serious come first, whatever
+   Route receipts with unmarked findings (serious or small) and, when collection
+   is on, routine receipts straight to the PR's open review lead, never waking a
+   closed chat. Keep overrides, left-out PRs, missing or closed leads, failed
+   deliveries and findings needing attention with the Coordinator. Each message names the findings that were not fixed. Those a reviewer called serious come first, whatever
    was decided about them, and are marked as serious. A declined doubt that its
    reviewer took back or said again later is only
    counted, in one line for each PR. Main gets no such line. Main gets a message
    in timed or direct mode only when a serious finding was declined or, after an override, not
    marked. It names only those, with the reason. In catch-up mode, Main saves
-   every receipt with those reasons. Only unmarked serious findings from the
-   final review of the landed head count as fresh warnings. The Coordinator
-   and landing lead get those at once and assess urgency for Main. Declined
+   every receipt with those reasons. When no open lead takes a PR with unmarked
+   serious findings from the final review of the landed head, the Coordinator
+   gets that warning at once. Declined
    serious findings and follow-ups stay in the Coordinator's regular bundle
    unless the merge also needs immediate attention. Log
    each declined serious finding as one `serious-declined` row. After an

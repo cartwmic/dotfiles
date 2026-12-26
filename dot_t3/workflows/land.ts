@@ -6,7 +6,7 @@ import { appendAction } from "../../.local/share/agent-harness/change/actionlog.
 import { overrideTarget, receipt } from "../../.local/share/agent-harness/change/override.ts";
 import { leftOpen, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import { runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
-import { collectNotices, collectUpdate, noticeSetting, endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
+import { bareId, collectNotices, collectUpdate, noticeSetting, endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { actionLines, causedBy, field, logEscape, logged, readRecord, sha, steps } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import type { Pin } from "../../.local/share/agent-harness/workflow_clients/land-io.ts";
 import { about, landReady } from "../../.local/share/agent-harness/workflow_clients/land-ready.ts";
@@ -438,8 +438,7 @@ workflow("land", {
       const catchUp = noticeSetting() === "catch-up";
       if (toOwner && !catchUp && !leftOpen(records, true).length) return;
       const usual = catchUp && toOwner ? "main" : await thread();
-      const main = catchUp && !toOwner ? await io.evidence("main") : "";
-      const warningLeads = new Set<string>();
+      const main = !toOwner ? await io.evidence("main").catch(() => "") : "";
       const groups = new Map<string, ReturnType<typeof noteOf>[]>();
       const add = (target: string, item: ReturnType<typeof noteOf>) => {
         if (!groups.has(target)) groups.set(target, []);
@@ -447,26 +446,30 @@ workflow("land", {
       };
       const warnings = new Set<number>();
       const routeReceipts = !toOwner && !override && !left.length && collectNotices();
+      const isOther = (id: string) => {
+        const bare = bareId(id);
+        return !!bare && bare !== bareId(usual) && bare !== bareId(main);
+      };
+      const openLead = async (review?: string) => {
+        const fromReview = review ? await io.evidence("review-lead", review).catch(() => "") : "";
+        return isOther(fromReview) ? fromReview : "";
+      };
       for (const item of pins) {
         const record = records.find(r => r.pr === item.pr);
         const review = record?.rounds.at(-1)?.run;
+        const unmarked = !toOwner && !override && !left.length && !!record && withMark(record).length > 0;
+        const routine = routeReceipts && record && review && !withMark(record).length &&
+          !withMark(record, "follow-up").length && !withMark(record, "declined").some(f => f.serious);
+        const lead = unmarked || routine ? await openLead(review) : "";
+        if (lead) {
+          add(lead, item);
+          continue;
+        }
         if (catchUp && !toOwner && record && record.rounds.at(-1)?.head === item.head &&
             withMark(record).some(f => f.serious && f.round === record.rounds.length)) {
           warnings.add(item.pr);
-          add(usual, item);
-          const starter = readThreadId(p.notifyThreadId);
-          const lead = starter.source === "payload" && starter.threadId !== usual && starter.threadId !== main ? starter.threadId :
-            review && await io.evidence("review-lead", review).catch(() => "");
-          if (lead && lead !== usual && lead !== main) {
-            warningLeads.add(lead);
-            add(lead, item);
-          }
-          continue;
         }
-        const routine = routeReceipts && record && review && !withMark(record).length &&
-          !withMark(record, "follow-up").length && !withMark(record, "declined").some(f => f.serious);
-        const lead = routine ? await io.evidence("review-lead", review).catch(() => "") : "";
-        add(lead && lead !== main ? lead : usual, item);
+        add(usual, item);
       }
       const failures: string[] = [];
       for (const [target, items] of groups) {
@@ -482,10 +485,12 @@ workflow("land", {
           if (!await collectUpdate(ownerRun, chat, message)) failures.push("Could not save the merge for " + chat);
           continue;
         }
-        let sent = await sendToThread(ownerRun, target, message);
+        let sent = target !== usual && !(await io.evidence("open-thread", target).catch(() => ""))
+          ? { ok: false, detail: "lead chat closed before send" }
+          : await sendToThread(ownerRun, target, message);
         if (target !== usual) {
-          safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : warningLeads.has(target) ? "failed" : "fallback", thread_id: target, prs: items.map(item => item.pr) });
-          if (!sent.ok && !warningLeads.has(target)) sent = await sendToThread(ownerRun, usual, message);
+          safeWorkflowRow({ workflow: "land", run: run.id, action: "merge-receipt", outcome: sent.ok ? "lead" : "fallback", thread_id: target, prs: items.map(item => item.pr) });
+          if (!sent.ok) sent = await sendToThread(ownerRun, usual, message);
         }
         if (!sent.ok) failures.push(sent.detail);
       }
