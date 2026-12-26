@@ -38,8 +38,8 @@ Good moments for helpers:
 
 ## Several ideas at once
 
-Use one repository with relative checks. If a locked path includes ignored
-files, including a local holdout, use single steps with `try`. Each check
+Use one repository with relative checks. Use single steps with `try` for a
+holdout or a locked path with no tracked files or any ignored files. Each check
 must work in a fresh checkout and have its own outputs. Use `try` for linked
 repositories, shared mutable resources, or edits to the same lines.
 
@@ -64,8 +64,6 @@ A refused idea stays out of the combination while the others finish.
 The script combines winning changes in argument order in a temporary copy.
 A conflict stops the batch. Separate the edits and retry. The combination
 counts as one step. A soft limit applies when starting the batch. A strict
-time limit also stops queued checks and the combined check. At the target,
-the script measures the current best and the combination in fresh copies.
-The hidden score must beat the current best by more than `--min-gain`.
+time limit also stops queued checks and the combined check.
 Review the combined diff and remove the helpers' worktrees
 when finished. No experiment needs its own pull request.
