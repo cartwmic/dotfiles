@@ -74,7 +74,6 @@ The same file runs in the pod as `kgate.py --pod JOB.json`: it verifies the tree
 runs CMD and reports peak memory. Needs python3 3.11+ in the image.
 """
 import argparse
-import ast
 import base64
 import datetime
 import fcntl
@@ -520,57 +519,27 @@ RECEIPT_EVENTS = ("push", "workflow_dispatch")
 
 
 def suite_matches(table, cmd):
-    matches = {s: cmd.count(s) for s in table["suites"] if s in cmd}
-    if not matches:
-        return False
+    """Match whole command words, opening one shell but never interpreting Python source."""
     try:
-        args = shlex.split(cmd)
-        if len(args) == 3 and os.path.basename(args[0]) in ("sh", "bash") and args[1] == "-c":
-            args = shlex.split(args[2])
-        if (len(args) < 3 or os.path.basename(args[0]) not in ("python", "python3") or args[-2] != "-c"
-                or any(not re.fullmatch("-[BIuEsS]+", flag) for flag in args[1:-2])):
-            return True
-        tree = ast.parse(args[-1])
-    except (ValueError, SyntaxError, RecursionError):
-        return True
-
-    # Only discount a read when its result is inspected. A read feeding a
-    # command (including via a variable) must still count as a suite run.
-    parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-
-    def inspected(node, variable=True):
-        use = parent.get(node)
-        if isinstance(use, ast.BinOp) and isinstance(use.op, ast.Div) and use.right is node:
-            use = parent.get(use)
-        if isinstance(use, ast.Call):
-            fn = use.func
-            if (isinstance(fn, ast.Name) and fn.id in ("Path", "open")
-                    or isinstance(fn, ast.Attribute) and fn.attr == "Path" and isinstance(fn.value, ast.Name) and fn.value.id == "pathlib"):
-                use = parent.get(use)
-        if isinstance(use, ast.Assign) and variable and len(use.targets) == 1 and isinstance(use.targets[0], ast.Name):
-            name = use.targets[0].id
-            refs = [n for n in parent if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)]
-            return refs and all(inspected(ref, False) for ref in refs)
-        if not isinstance(use, ast.Attribute) or use.attr not in ("read_text", "read"):
-            return False
-        read = parent.get(use)
-        if not isinstance(read, ast.Call) or read.func is not use:
-            return False
-        consumer = parent.get(read)
-        if isinstance(consumer, ast.Expr):
-            return True
-        if not isinstance(consumer, ast.Call) or read not in consumer.args or consumer.keywords:
-            return False  # print(..., file=process.stdin) can also feed a shell
-        fn = consumer.func
-        return (isinstance(fn, ast.Name) and fn.id in ("print", "len", "ci_commands")
-                or isinstance(fn, ast.Attribute) and fn.attr == "ci_commands")
-
-    for node in parent:
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            suite = node.value.removeprefix("./")
-            if suite in matches and suite in ast.get_source_segment(args[-1], node) and inspected(node):
-                matches[suite] -= 1
-    return any(matches.values())
+        words = shlex.split(cmd)
+        for i, word in enumerate(words[:-2]):
+            if os.path.basename(word) in ("sh", "bash") and re.fullmatch("-[a-zA-Z]*c", words[i + 1]):
+                shell = shlex.shlex(words[i + 2], posix=True, punctuation_chars=True)
+                shell.whitespace_split = True
+                shell.commenters = ""
+                words[i + 2:i + 3] = list(shell)
+                break
+    except ValueError:
+        return any(s in cmd for s in table["suites"])
+    words = [word.removeprefix("./") for word in words]
+    for suite in table["suites"]:
+        if not suite.strip():
+            continue
+        *prefix, path = suite.split()
+        for i, word in enumerate(words):
+            if (word == path or word.startswith(path + "/")) and words[max(0, i - len(prefix)):i] == prefix:
+                return True
+    return False
 
 
 def ci_receipt(clean, cmd, table, runs, head):

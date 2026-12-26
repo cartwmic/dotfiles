@@ -69,43 +69,29 @@ class Decision(unittest.TestCase):
             with self.subTest(why):
                 self.assertIsNone(K.ci_receipt(*args))
 
-    def test_reading_the_suite_for_a_benchmark_is_not_running_it(self):
-        source = "su,ap=tc.ci_commands((R/'scripts/ci-linux.sh').read_text())"
-        cmd = K.shlex.join(["python3", "-c", source])
-        self.assertIsNone(K.ci_receipt(True, cmd, TABLE, [GREEN], SHA))
-        for run_suite in ("subprocess.run(['scripts/ci-linux.sh'])", "os.system('bash scripts/ci-linux.sh')"):
-            mixed = K.shlex.join(["python3", "-c", source + "; " + run_suite])
-            self.assertEqual(K.ci_receipt(True, mixed, TABLE, [GREEN], SHA), GREEN)
-
-    def test_reading_a_relative_path_or_qualified_path_for_the_list(self):
-        for path in ("Path('scripts/ci-linux.sh')", "Path('./scripts/ci-linux.sh')",
-                     "pathlib.Path('scripts/ci-linux.sh')", "R / './scripts/ci-linux.sh'"):
-            for source in (f"({path}).read_text()", f"tc.ci_commands(({path}).read_text())"):
-                with self.subTest(source=source):
-                    cmd = K.shlex.join(["python3", "-c", source])
-                    self.assertIsNone(K.ci_receipt(True, cmd, TABLE, [GREEN], SHA))
-
-    def test_python_read_variants(self):
-        for source in ("print(len(open('scripts/ci-linux.sh').read()))",
-                       "p = R/'scripts/ci-linux.sh'; p.read_text()",
-                       "p = 'scripts/ci-linux.sh'; tc.ci_commands(open(p).read())",
-                       "p = Path('scripts/ci-linux.sh'); print(len(p.read_text()))"):
-            cmd = K.shlex.join(["python3", "-I", "-u", "-c", source])
-            for invocation in (cmd, K.shlex.join(["sh", "-c", cmd])):
-                with self.subTest(invocation=invocation):
-                    self.assertIsNone(K.ci_receipt(True, invocation, TABLE, [GREEN], SHA))
-
-    def test_reading_the_script_for_execution_still_counts_as_a_run(self):
-        read = "Path('scripts/ci-linux.sh').read_text()"
-        for source in (f"subprocess.run(['sh'], cwd='scripts', input={read}, text=True)",
-                       f"print({read}, file=proc.stdin)",
-                       f"script={read}; subprocess.run(['sh', '-c', script])",
-                       "p=Path('scripts/ci-linux.sh'); p.read_text(); subprocess.run(['sh', p])",
-                       "subprocess.run(['sh'],stdin=open('scripts/ci-linux.sh'))",
-                       f"os.system({read})", f"subprocess.run(['sh', '-c', {read}])"):
-            with self.subTest(source=source):
-                cmd = K.shlex.join(["python3", "-c", source])
+    def test_suite_paths_are_words_even_after_opening_one_shell(self):
+        for cmd in ("scripts/ci-linux.sh", "bash ./scripts/ci-linux.sh", "env CI_PAR_JOBS=4 scripts/ci-linux.sh",
+                    "sh -c 'true && scripts/ci-linux.sh; echo done'", "bash -ec 'sh scripts/ci-linux.sh'",
+                    "env CI_PAR_JOBS=4 sh -c 'scripts/ci-linux.sh || exit 1'",
+                    "python3 tests/heavy-gate/test_case.py", "wc -l scripts/ci-linux.sh"):
+            with self.subTest(cmd=cmd):
                 self.assertEqual(K.ci_receipt(True, cmd, TABLE, [GREEN], SHA), GREEN)
+
+    def test_embedded_text_and_similar_names_do_not_count(self):
+        for source in ("tc.ci_commands((R/'scripts/ci-linux.sh').read_text())",
+                       "print(open('./scripts/ci-linux.sh').read())",
+                       "subprocess.run(['sh', 'scripts/ci-linux.sh'])"):
+            cmd = K.shlex.join(["python3", "-c", source])
+            for invocation in (cmd, K.shlex.join(["sh", "-c", cmd])):
+                self.assertIsNone(K.ci_receipt(True, invocation, TABLE, [GREEN], SHA))
+            self.assertTrue(K.suite_matches(TABLE, K.shlex.join(["sh", "-c", cmd + " && scripts/ci-linux.sh"])))
+        for cmd in ("cat scripts/ci-linux.sh.bak", "python3 tests/heavy-gate-extra/test.py"):
+            self.assertFalse(K.suite_matches(TABLE, cmd))
+
+    def test_configured_discovery_command_matches_whole_words(self):
+        table = {"suites": ["discover -s tests/heavy-gate"]}
+        self.assertTrue(K.suite_matches(table, SUITE_CMD))
+        self.assertFalse(K.suite_matches(table, "python3 -c 'print(\"discover -s tests/heavy-gate\")'"))
 
     def test_suite_is_matched_in_the_joined_command(self):
         cmd = K.shlex.join(["sh", "-c", "bash scripts/ci-linux.sh"])

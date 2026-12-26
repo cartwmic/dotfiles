@@ -577,7 +577,7 @@ npm = true                                       # `npm ci` in the job is served
 
 If a profile lists a workflow and suites under `[github_ci]`, kgate checks whether GitHub already ran the requested suite. It stops before contacting the cluster with exit 69 when the command names a suite, the worktree is clean and a push or manual run passed on the exact commit. Untracked files count unless ignored. Pull request runs test the merge commit and do not count. If `gh run list` fails, takes over 15 seconds or is unavailable, kgate prints a note and runs the job. Without the table it skips the check. A malformed table is a profile error.
 
-A Python timing command can inspect the script with `Path("scripts/ci-linux.sh").read_text()` or `open("scripts/ci-linux.sh").read()` and pass the text to `ci_commands`, `print` or `len`. Passing that text to a shell still counts as running the suite. If refused, stop and tell your lead. For a separate benchmark, the lead can supply a small script named `bench.py` and request `run-and-wake -- kgate -- python3 bench.py` (playbook 83fbe006).
+The check matches whole command words, including paths inside a listed folder. It opens one `sh -c` or `bash -c` command. A filename inside Python source does not count, even when that Python code runs the suite. A separate filename does count, even in `wc -l scripts/ci-linux.sh`. If refused, stop and tell your lead. For a separate benchmark, the lead can supply a small script named `bench.py` and request `run-and-wake -- kgate -- python3 bench.py` (playbook 83fbe006).
 
 ## Pod environment
 
