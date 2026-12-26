@@ -271,12 +271,13 @@ ci_linux_fallback_tools() {
     for package in *.deb; do dpkg-deb -x "$package" tools; done
     ln -s php8.2 tools/usr/bin/php
     mv tools/usr/bin/git tools/usr/bin/git.real
-    printf '%s\n' '#!/bin/sh' 'bin=${0%/*}' 'exec "$bin/git.real" --exec-path="$bin/../lib/git-core" "$@"' >tools/usr/bin/git
+    printf '%s\n' '#!/bin/sh' 'bin=${0%/*}' 'exec "$bin/git.real" --exec-path="${GIT_EXEC_PATH:-$bin/../lib/git-core}" "$@"' >tools/usr/bin/git
     chmod +x tools/usr/bin/git
   )
   PATH="$fallback_dir/tools/usr/sbin:$fallback_dir/tools/usr/bin:$PATH"
   LD_LIBRARY_PATH="$fallback_dir/tools/usr/lib/x86_64-linux-gnu:$fallback_dir/tools/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  export PATH LD_LIBRARY_PATH
+  CI_OFFLINE_REAL_GIT="$fallback_dir/tools/usr/bin/git"
+  export PATH LD_LIBRARY_PATH CI_OFFLINE_REAL_GIT
   sshd -V
   bwrap --version
   php --version
@@ -552,7 +553,7 @@ status=0
 # wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every second test id to each, the
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
 if [ -n "${ci_pool_shard:-}" ]; then export CI_POOL_SHARD="$ci_pool_shard"; fi
-if [ -n "$fallback_dir" ]; then export CI_HOME_FALLBACK="$logs/session-tests"; fi
+if [ -n "${fallback_dir:-}" ]; then export CI_HOME_FALLBACK="$logs/session-tests"; fi
 python3 scripts/ci-par.py \
   --split 2 tests/pi-mcp-lazy \
   --shards 2 tests/kgate --hold-file "$kgate_timing" \
