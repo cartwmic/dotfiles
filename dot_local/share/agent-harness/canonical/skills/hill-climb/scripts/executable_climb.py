@@ -759,64 +759,79 @@ def cmd_batch(args):
     jobs = min(args.jobs, len(ideas))
     log = folder / "log.jsonl"
     history = log.read_bytes()
-    used = sum(row["kind"] == "step" for row in rows(folder))
-    if card.get("hard") and card.get("max_steps") and used + len(ideas) + 1 > card["max_steps"]:
-        raise Fail(f"Batch needs {len(ideas) + 1} steps including the combination. {MORE}")
+    steps = [r for r in rows(folder) if r["kind"] == "step"]
+    used, needed = len(steps), len(ideas) + 2
 
     def report(message):
         append(folder, dict(kind="batch", why=message, elapsed=round(time.monotonic() - started, 3)))
         print(message, flush=True)
 
-    def attempt(name, commits, publish=False):
+    def reserve(name):
+        nonlocal used
+        used += 1
+        append(folder, dict(kind="step", step=used, idea=name, result="copy", why="batch attempt"))
+
+    limit = card.get("max_steps")
+    over = (limit and used >= limit) or (card.get("max_hours") and hours(card) >= card["max_hours"])
+    if (card.get("hard") and limit and used + needed > limit) or (over and (card.get("hard") or not gaining(steps))):
+        why = f"Budget used or insufficient. Batch needs {needed} steps including combination and replay."
+        report(why)
+        raise Fail(why)
+
+    def attempt(name, commits, replay=None):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "copy"
             copy_climb(path)
             state = path / folder.relative_to(root)
             (state / "log.jsonl").write_bytes(history)
-            git("cherry-pick", "--no-commit", *commits, cwd=path)
-            # Present the same working changes as an ordinary, unstaged edit.
-            git("reset", "--mixed", "-q", "HEAD", cwd=path)
+            for commit in commits:
+                patch = subprocess.check_output(["git", "diff", "--binary", "--no-ext-diff", "--no-textconv", base, commit])
+                subprocess.run(["git", "apply", "--whitespace=nowarn", "--intent-to-add"], input=patch, cwd=path, check=True)
             command = [sys.executable, str(Path(__file__).resolve()), "try", "--name", card["name"], "--", name]
             result = subprocess.run(command, cwd=path, capture_output=True, text=True)
             if result.returncode:
                 raise Fail(f"{name}: try failed, run separately for details.")
             added = rows(state)[len(history.splitlines()):]
-            step = next((row for row in added if row["kind"] == "step"), None)
-            if not step:
-                raise Fail("The ordinary try did not record a step.")
+            step = next(r for r in added if r["kind"] == "step")
             kept = step["result"] == "kept"
-            if publish:
+            if kept:
+                git("fetch", "-q", "--no-auto-maintenance", "--no-write-fetch-head", path, "HEAD")
+                kept = load(state)["best"]["commit"]
+            value = number(step["score"]) if "score" in step else "-"
+            extra = "".join(f" holdout {number(r['score'])}" for r in added if r["kind"] == "holdout")
+            message = f"{name}: {step['result']} {value}{extra} {step.get('why', '')}".rstrip()
+            if replay is not None:
+                if not kept or step["score"] != replay or git("diff", "--name-only", commits[0], kept):
+                    raise Fail(f"Replay scored {value}. Score or files did not match a win. Combination discarded.")
                 clean()
                 if card["lock"] and fingerprint(card["lock"]) != card["fingerprint"]:
                     raise Fail("Locked inputs changed during the batch.")
-                if kept:
-                    git("fetch", "-q", "--no-write-fetch-head", path, "HEAD")
-                    updated = load(state)
-                    git("merge", "--ff-only", "--no-overwrite-ignore", updated["best"]["commit"])
-                    save(folder, updated)
+                git("merge", "--ff-only", "--no-overwrite-ignore", kept)
+                updated = load(state)
+                updated["best"]["step"] = step["step"] = used
+                save(folder, updated)
                 for file in ("last.txt", "best.txt"):
                     if (state / file).exists():
                         shutil.copy2(state / file, folder / file)
-                for row in added:
-                    append(folder, row)
-            value = number(step["score"]) if "score" in step else "-"
-            extra = "".join(f" holdout {number(r['score'])}" for r in added if r["kind"] == "holdout")
-            return kept, f"{name}: {step['result']} {value}{extra} {step.get('why', '')}".rstrip()
+                pending = log.with_suffix(".pending")
+                pending.write_bytes(prefix + b"".join((json.dumps(r) + "\n").encode() for r in added))
+                pending.replace(log)
+            return kept, step.get("score"), message
 
     report(f"{jobs} at once: {', '.join(ideas)}")
-    # Reserve before starting workers so interruption cannot refund paid tries.
-    for index, name in enumerate(ideas, used + 1):
-        append(folder, dict(kind="step", step=index, idea=name, result="copy", why="batch attempt"))
-    wins, failed = set(), []
+    for name in ideas:
+        reserve(name)
+    wins, failed = {}, []
+    errors = (Fail, OSError, subprocess.CalledProcessError)
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         tasks = {pool.submit(attempt, name, [commit]): name for name, commit in ideas.items()}
         for task in as_completed(tasks):
             try:
-                kept, message = task.result()
-                if kept:
-                    wins.add(tasks[task])
+                commit, _, message = task.result()
+                if commit:
+                    wins[tasks[task]] = commit
                 report(message)
-            except (Fail, OSError, subprocess.CalledProcessError):
+            except errors:
                 failed.append(tasks[task])
                 report(f"{tasks[task]}: failed")
     if len(failed) == len(ideas):
@@ -824,14 +839,17 @@ def cmd_batch(args):
     winners = [name for name in ideas if name in wins]
     if not winners:
         return report("No winners to combine.")
-    history = log.read_bytes()
     combined = "Combined " + ", ".join(winners)
     try:
-        _, message = attempt(combined, [ideas[i] for i in winners], True)
+        reserve(combined)
+        commit, score, message = attempt(combined, [wins[i] for i in winners])
+        if commit:
+            prefix = log.read_bytes()
+            reserve("Replay " + combined)
+            _, _, message = attempt(combined, [commit], score)
         report(f"{message} in {time.monotonic() - started:.2f}s")
-    except (Fail, OSError, subprocess.CalledProcessError) as error:
-        append(folder, dict(kind="step", step=used + len(ideas) + 1, idea=combined, result="broke",
-                            why="Combination failed. Check for conflicting edits or a failed check."))
+    except errors as error:
+        report(f"Combination failed: {error}")
         raise Fail(str(error)) from error
 
 

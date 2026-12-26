@@ -138,22 +138,56 @@ class ClimbTest(unittest.TestCase):
         self.assertIn("bad: undone 5 guard failed", out)
         self.assertEqual(self.card()["best"]["score"], 3)
 
+    def test_batch_keeps_force_added_input_and_checks_new_files(self):
+        Path(".gitignore").write_text("table\n")
+        git("add", ".gitignore")
+        git("commit", "-qm", "ignore table")
+        Path("check.sh").write_text("if test -f table; then cat table; else cat value.txt; fi")
+        self.start("--guard", "git diff HEAD --check")
+        for name, value in (("clean", "7"), ("spaces", "8 ")):
+            git("switch", "-qc", name)
+            Path("value.txt").write_text("4\n")
+            Path("table").write_text(value + "\n")
+            git("add", "-f", "table")
+            git("commit", "-qam", name)
+            git("switch", "-q", "climb/speed")
+        code, out = self.run_climb("batch", "clean", "spaces")
+        self.assertEqual(code, 0, out)
+        self.assertIn("spaces: undone 8 guard failed", out)
+        self.assertEqual(climb.git("show", "HEAD:table"), "7")
+        self.assertEqual(self.card()["best"]["score"], 7)
+        self.assertEqual(subprocess.check_output(["sh", "check.sh"]).strip(), b"7")
+
+    def test_batch_reserves_combination_and_replay_before_scoring(self):
+        log = self.repo / ".hill-climb/speed/log.jsonl"
+        counts = self.repo.parent / "counts"
+        code, out = self.batch("--hard", "--max-steps", "5", check=f"""
+if test -e left && test -e right; then
+    grep -c '"step".*"step"' '{log}' >> '{counts}'
+    if test "$(wc -l < '{counts}')" -eq 1; then echo 5; else echo 4; fi
+elif test -e left || test -e right; then echo 4; else echo 3; fi""")
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("Replay scored 4", out)
+        self.assertEqual(counts.read_text().splitlines(), ["4", "5"])
+        self.assertEqual(self.card()["best"]["score"], 3)
+        self.assertFalse(Path("left").exists())
+
     def test_batch_reserves_steps_and_counts_losers(self):
         code, out = self.batch("--hard", "--max-steps", "1", check="echo 3")
         self.assertNotEqual(code, 0)
-        self.assertIn("needs 4 steps", out)
+        self.assertIn("needs 5 steps", out)
         self.assertNotIn("at once", out)
-        self.assertEqual(self.run_climb("budget", "--steps", "4")[0], 0)
+        self.assertEqual(self.run_climb("budget", "--steps", "5")[0], 0)
         self.assertIn("No winners", self.run_climb("batch", "left", "right", "flat")[1])
-        self.assertIn("Steps 3 of 4", self.run_climb("status")[1])
+        self.assertIn("Steps 3 of 5", self.run_climb("status")[1])
         self.assertNotEqual(self.run_climb("batch", "left", "right")[0], 0)
 
     def test_batch_reports_the_real_hidden_regression_and_discards_reports(self):
-        code, out = self.batch("--guard", "echo $PWD; touch report", "--paired", "--holdout",
+        code, out = self.batch("--max-steps", "3", "--guard", "echo $PWD; touch report", "--paired", "--holdout",
                                "if test ! -e tests/data/private; then echo 2; elif test -e left && test -e right; then echo 0; else echo 1; fi")
         self.assertEqual(code, 0, out)
         status = self.run_climb("status", "--last", "20")[1]
-        for line in ("Steps 4, kept 1", "3 at once", "left: kept 4", "right: kept 4", "flat: undone 3",
+        for line in ("Steps 5 of 3, kept 1", "3 at once", "left: kept 4", "right: kept 4", "flat: undone 3",
                      "Combined left, right: kept 5", "1 (baseline), 0 (bar reached)"):
             self.assertIn(line, status)
         self.assertFalse(Path("report").exists())

@@ -330,7 +330,7 @@ start if a guard already fails, and saves the check as a kit for next time.
 
 Use `try` by default. Only when asked, [try ideas together](references/helpers.md#several-ideas-at-once).
 Each idea runs the same `try` in its own copy. Then the winners go through
-one more `try` together. Keep the gains on one branch for one pull request.
+a combined `try` and a fresh replay. Keep the gains on one branch for one pull request.
 The option reaches the work computer with the normal update.
 
 Each step is one idea, one change, one `try`:
@@ -450,7 +450,8 @@ Use the layout in [references/templates.md](references/templates.md): a headline
 status, a table (holdout, steps, safety, time, branch), then short "What worked",
 "Tried and undone" and "Your move" bullets.
 
-For a batch, use `status --last N` to show each idea and the combination.
+For a batch, use `status --last N` to show each idea and the final replay.
+Only the replay can supply a new best score.
 Report scores, holdouts, elapsed time, how many ran together and what
 limited them. A worse holdout means you cannot claim a verified win.
 
