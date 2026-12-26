@@ -769,13 +769,6 @@ def main():
             args.split = [(str(HOSTED_PARTS[spec]), spec) for spec in args.suites if spec in HOSTED_PARTS]
             args.suites = [spec for spec in args.suites if spec not in HOSTED_PARTS]
         print(f"Linux shard {pool_shard}: {args.suites}, split {args.split}", flush=True)
-    # Only split focused runs. When the pool is already full, the extra
-    # discovery and setup cost more than the split saves. Import fixtures
-    # in each worker, or the requirements tests inherit the same log.
-    if len(args.suites) < SUITE_PROCESSES:
-        for suite in ("tests/git-credential", "tests/distilling-requirements", "tests/words-check", "tests/pr-open"):
-            if suite in args.suites:
-                args.pooled_parts[suite] = (2, (1, 2))
     wf_exc = None
     try:
         pool_rc = _run_pool(args, change)
@@ -792,7 +785,11 @@ def main():
     return pool_rc
 
 
+FOCUSED_SUITES = ("tests/git-credential", "tests/distilling-requirements", "tests/words-check", "tests/pr-open")
+
+
 def _run_pool(args, change):
+    start = time.monotonic()
     n_suites = len(args.suites)   # the suites named on the command line: a measured suite counts once, however many files it runs
     change_expect, change_idfiles, change_idir, change_spec_ids = {}, {}, None, {}
     if change:
@@ -820,6 +817,28 @@ def _run_pool(args, change):
         full_idfiles[job_name] = path
         change_spec_ids[job_name] = job_ids
 
+    def split_suite(spec, n, wanted_parts):
+        if spec in split_groups:
+            failures.append((spec, 0.0, "named more than once"))
+            return
+        try:
+            ids = list_tests(spec)
+            parts = [ids[k::n] for k in range(n)]
+            check_parts(ids, parts, n)
+        except RuntimeError as e:
+            failures.append((spec, 0.0, str(e)))
+        else:
+            job_names = []
+            for k, part in enumerate(parts):
+                if k + 1 not in wanted_parts:
+                    continue
+                if part:
+                    job_name = f"{spec}:part-{k + 1}-of-{n}"
+                    write_full_idfile(job_name, part)
+                    job_names.append(job_name)
+            split_groups[spec] = job_names
+            split_front.extend(job_names)
+
     for spec in args.suites:
         if spec in MEASURED_SECONDS:
             if change:
@@ -839,35 +858,23 @@ def _run_pool(args, change):
                             write_full_idfile(name, job_ids)
             expanded += measured[spec]
         elif not change and spec in args.pooled_parts:
-            if spec in split_groups:
-                failures.append((spec, 0.0, "named more than once"))
-                continue
-            n, wanted_parts = args.pooled_parts[spec]
-            try:
-                ids = list_tests(spec)
-                parts = [ids[k::n] for k in range(n)]
-                check_parts(ids, parts, n)
-            except RuntimeError as e:
-                failures.append((spec, 0.0, str(e)))
-            else:
-                job_names = []
-                for k, part in enumerate(parts):
-                    if k + 1 not in wanted_parts:
-                        continue
-                    if part:
-                        job_name = f"{spec}:part-{k + 1}-of-{n}"
-                        write_full_idfile(job_name, part)
-                        job_names.append(job_name)
-                split_groups[spec] = job_names
-                split_front += job_names
+            split_suite(spec, *args.pooled_parts[spec])
         else:
             expanded.append(spec)
+
+    # Count jobs after file and shard expansion. Explicit parallel jobs run in separate pools.
+    if not (args.per_test or args.split or args.shards):
+        for spec in FOCUSED_SUITES:
+            if len(expanded) + len(split_front) >= SUITE_PROCESSES:
+                break
+            if expanded.count(spec) == 1:
+                expanded.remove(spec)
+                split_suite(spec, 2, (1, 2))
     args.suites = split_front + expanded
     group_of = {m: d for d, specs in (*measured.items(), *split_groups.items()) for m in specs}   # each expanded job's spec -> its suite directory
     expect = {}   # a measured suite's directory -> {FILE: tests its listing finds}
     spans = {}   # a measured suite's directory -> (first file's start, last file's end), time.monotonic()
     test_count = 0
-    start = time.monotonic()
     expected_parts = {}
     results = []   # (name, rc, output, secs)
     planned = dict(change_spec_ids)   # a result's name -> the ids its process was given or found

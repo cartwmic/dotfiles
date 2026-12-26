@@ -60,10 +60,13 @@ class NoBytecodeInDeployedSkills(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "PYTHONPATH")}
         with ThreadPoolExecutor(max_workers=2) as workers:
             runs = [workers.submit(self.check_scripts, importers[i::2], env) for i in range(2)]
-            for run in runs:
-                for script, stray in run.result():
-                    with self.subTest(script=str(script.relative_to(SKILLS))):
-                        self.assertEqual(stray, [], "running %s left bytecode behind" % script.name)
+            results = [result for run in runs for result in run.result()]
+        self.assertCountEqual([script for script, _, _ in results], importers)
+        for script, stray, error in results:
+            with self.subTest(script=str(script.relative_to(SKILLS))):
+                if error:
+                    raise error
+                self.assertEqual(stray, [], "running %s left bytecode behind" % script.name)
 
     @staticmethod
     def check_scripts(batch, env):
@@ -79,13 +82,17 @@ class NoBytecodeInDeployedSkills(unittest.TestCase):
                     work.mkdir()
                     run_env = dict(env, HOME=str(home), XDG_STATE_HOME=str(home / "state"))
                     # Plain python3: no -I, no -B. The sibling is imported before the script reads its arguments, so a bare run is enough.
-                    subprocess.run([sys.executable, str(skills / script.relative_to(SKILLS)), "--help"], cwd=work, env=run_env,
-                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+                    error = None
+                    try:
+                        subprocess.run([sys.executable, str(skills / script.relative_to(SKILLS)), "--help"], cwd=work, env=run_env,
+                                       stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        error = exc
                     folders = [*Path(shared).rglob("__pycache__"), *Path(tmp).rglob("__pycache__")]
                     stray = [str(p.relative_to(Path(p).anchor)) for p in folders]
                     for folder in folders:
                         shutil.rmtree(folder, ignore_errors=True)   # so the next script's check sees only its own
-                    results.append((script, stray))
+                    results.append((script, stray, error))
         return results
 
 
