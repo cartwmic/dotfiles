@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
+from agent_check.adapters.codex_judge import CodexPromiseJudgeAdapter, INTERNAL_ENV_KEY
 from agent_check.adapters.openrouter import (
     DEFAULT_DEADLINE_S,
     DEFAULT_TIMEOUT_S,
@@ -27,8 +28,10 @@ from agent_check.adapters.storage import (
     prepare_serial_rollback,
     utility_evidence,
 )
+from agent_check.adapters.turn_evidence import LiveTurnEvidenceAdapter
 from agent_check.domain.models import (
     APPROVED_MODELS,
+    EMPTY_PROMISE_RULE,
     STOP_RULES,
     BENCH_KINDS,
     CheckMode,
@@ -37,6 +40,7 @@ from agent_check.domain.models import (
     validate_model,
 )
 from agent_check.domain.routing import role_for_rule
+from agent_check.usecases.promise_check import run_empty_promise_check
 from agent_check.usecases.engine import (
     run_bench,
     run_intent_check,
@@ -76,13 +80,25 @@ def _resolve_timeout(arg_timeout: Optional[float], default_ms: int) -> float:
     return float(val)
 
 
-def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool]:
-    """Read Claude Code Stop hook JSON payload or plain text from stdin."""
+def _is_unsupported_ep_harness(transcript_path: Optional[str]) -> bool:
+    harness = (os.environ.get("AGENT_CHECK_HARNESS") or "").strip().lower()
+    if harness in ("codex", "pi", "cursor"):
+        return True
+    if os.environ.get("CODEX_THREAD_ID"):
+        return True
+    if transcript_path:
+        low = transcript_path.lower()
+        if "/.codex/" in low or "/rollout-" in low or "/.pi/" in low or "/.cursor/" in low:
+            return True
+    return False
+
+
+def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool, Optional[str]]:
     if sys.stdin.isatty():
-        return "", "", None, False
+        return "", "", None, False, None
     raw = sys.stdin.read().strip()
     if not raw:
-        return "", "", None, False
+        return "", "", None, False, None
     try:
         obj = json.loads(raw)
         if isinstance(obj, dict):
@@ -92,10 +108,12 @@ def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool]:
             turn_key = str(obj.get("turn_id") or "")
             if not turn_key and text:
                 turn_key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
-            return text, turn_key, stdin_session, active
+            tpath = obj.get("transcript_path") or obj.get("transcriptPath")
+            transcript_path = str(tpath) if isinstance(tpath, str) and tpath.strip() else None
+            return text, turn_key, stdin_session, active, transcript_path
     except json.JSONDecodeError:
         pass
-    return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12], None, False
+    return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12], None, False, None
 
 
 def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
@@ -131,8 +149,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="New mode, or 'default' to drop the saved mode so the rule's built-in default applies again.",
     )
 
-    p_stop = sub.add_parser("stop", help="Run Stop-hook System One checks on an assistant reply.")
+    p_stop = sub.add_parser("stop", help="Run Stop-hook checks on an assistant reply.")
     p_stop.add_argument("--message-file", type=Path, help="File holding the assistant reply text.")
+    p_stop.add_argument("--transcript-path", default=None, help="Optional session transcript path for turn-evidence inspection.")
     p_stop.add_argument("--rule", action="append", help="Specific stop rule(s) to run.")
     p_stop.add_argument("--model", default=None, help=f"Approved model (default from routing; {', '.join(APPROVED_MODELS)}).")
     p_stop.add_argument("--turn-key", default="", help="Idempotency key for refuse-once scoping.")
@@ -290,8 +309,13 @@ def main(
             print(str(rollback_path))
             return 0
 
+        if args.cmd == "stop" and os.environ.get(INTERNAL_ENV_KEY) == "1":
+            return 0
+
+        ep_only_stop = args.cmd == "stop" and bool(args.rule) and all(r == EMPTY_PROMISE_RULE.name for r in args.rule)
         adapter_limits_kw: dict = {}
-        if args.cmd != "pragmatism":
+        route = None
+        if args.cmd != "pragmatism" and not ep_only_stop:
             role = role_for_rule(args.rule) if args.cmd == "bench" else args.cmd
             if args.cmd == "utility-sample":
                 role = "stop"
@@ -373,42 +397,125 @@ def main(
                 text = args.message_file.read_text(encoding="utf-8")
                 turn_key = args.turn_key or hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
                 stop_hook_active = False
+                transcript_path = args.transcript_path
             else:
-                text, inferred_key, stdin_session, stop_hook_active = _read_text_from_stop_stdin()
+                text, inferred_key, stdin_session, stop_hook_active, stdin_transcript = _read_text_from_stop_stdin()
                 if stdin_session and not session:
                     session = stdin_session
                 turn_key = args.turn_key or inferred_key or "empty"
+                transcript_path = args.transcript_path or stdin_transcript
+
+            requested_rules = list(args.rule) if args.rule else None
+            deadline_at = started + float(args.deadline)
+            invocation_id = _new_id()
+
+            if requested_rules:
+                for name in requested_rules:
+                    if name not in STOP_RULES and name != EMPTY_PROMISE_RULE.name:
+                        raise ValueError(f"unknown stop rule: {name!r}")
+                system1_rules = [r for r in requested_rules if r in STOP_RULES]
+                run_ep = EMPTY_PROMISE_RULE.name in requested_rules
+            else:
+                system1_rules = list(STOP_RULES.keys())
+                loopback_only = os.environ.get("AGENT_CHECK_ALLOW_TEST_LOOPBACK") == "1" and not os.environ.get("AGENT_CHECK_CODEX_BIN")
+                if loopback_only:
+                    run_ep = False
+                elif _is_unsupported_ep_harness(transcript_path):
+                    log.record_action(
+                        action_id=_new_id(),
+                        utc=_utc_now(),
+                        action="stop",
+                        rule=EMPTY_PROMISE_RULE.name,
+                        playbook_id=EMPTY_PROMISE_RULE.playbook_id,
+                        model="",
+                        mode=state.get_mode(EMPTY_PROMISE_RULE.name, EMPTY_PROMISE_RULE.default_mode).value,
+                        outcome="skipped-unsupported-harness",
+                        confidence=None,
+                        duration_ms=0,
+                        session=session,
+                        invocation_id=invocation_id,
+                    )
+                    run_ep = False
+                else:
+                    run_ep = True
+
             if stop_hook_active:
-                log.record_action(
-                    action_id=_new_id(),
-                    utc=_utc_now(),
-                    action="stop",
-                    rule="all",
-                    playbook_id="",
-                    model=args.model,
-                    mode="",
-                    outcome="pass-retry",
-                    confidence=None,
-                    duration_ms=0,
-                    session=session,
-                )
+                if system1_rules:
+                    log.record_action(
+                        action_id=_new_id(),
+                        utc=_utc_now(),
+                        action="stop",
+                        rule="all",
+                        playbook_id="",
+                        model=args.model or "",
+                        mode="",
+                        outcome="pass-retry",
+                        confidence=None,
+                        duration_ms=0,
+                        session=session,
+                        invocation_id=invocation_id,
+                    )
+                if run_ep and (state.get_pending_promise(session or "default") is not None or ep_only_stop):
+                    ep_outcome = run_empty_promise_check(
+                        message_text=text,
+                        session=session,
+                        transcript_path=transcript_path,
+                        stop_hook_active=True,
+                        judge=CodexPromiseJudgeAdapter(deadline_at=deadline_at, clock=clock),
+                        evidence=LiveTurnEvidenceAdapter(deadline_at=deadline_at, clock=clock),
+                        state=state,
+                        log=log,
+                        now_utc=_utc_now,
+                        now_ms=_ms_now,
+                        now_epoch=time.time,
+                        new_id=_new_id,
+                        invocation_id=invocation_id,
+                    )
+                    if ep_outcome.exit_code != 0:
+                        print(ep_outcome.message, file=sys.stderr)
+                        return ep_outcome.exit_code
                 return 0
+
             if not text.strip():
                 return 0
-            outcomes = run_stop_check(
-                message_text=text,
-                model=args.model,
-                rules=args.rule,
-                session=session,
-                turn_key=turn_key,
-                classifier=retrying_classifier(),
-                state=state,
-                log=log,
-                now_utc=_utc_now,
-                now_ms=_ms_now,
-                new_id=_new_id,
-                route=route,
-            )
+
+            outcomes = []
+            if system1_rules:
+                outcomes.extend(
+                    run_stop_check(
+                        message_text=text,
+                        model=args.model,
+                        rules=system1_rules,
+                        session=session,
+                        turn_key=turn_key,
+                        classifier=retrying_classifier(),
+                        state=state,
+                        log=log,
+                        now_utc=_utc_now,
+                        now_ms=_ms_now,
+                        new_id=_new_id,
+                        route=route,
+                        invocation_id=invocation_id,
+                    )
+                )
+            if run_ep:
+                outcomes.append(
+                    run_empty_promise_check(
+                        message_text=text,
+                        session=session,
+                        transcript_path=transcript_path,
+                        stop_hook_active=False,
+                        judge=CodexPromiseJudgeAdapter(deadline_at=deadline_at, clock=clock),
+                        evidence=LiveTurnEvidenceAdapter(deadline_at=deadline_at, clock=clock),
+                        state=state,
+                        log=log,
+                        now_utc=_utc_now,
+                        now_ms=_ms_now,
+                        now_epoch=time.time,
+                        new_id=_new_id,
+                        invocation_id=invocation_id,
+                    )
+                )
             refused = [o for o in outcomes if o.exit_code != 0]
             for o in refused:
                 print(o.message, file=sys.stderr)

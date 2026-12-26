@@ -72,6 +72,25 @@ const changes = logRows().filter((r) => r.action === 'allowances').flatMap((r) =
 same(changes.map((c) => c.to), ['too fast', 'in', 'too slow', 'in'], 'every change is on the log with its minutes');
 """)
 
+    def test_watchdog_collects_recovery_only_and_reports_a_failed_tick(self):
+        run("collect-recovery", r"""
+const sender = path.join(clients,'notice_delivery.py');
+fs.copyFileSync(path.join(repoRoot,'dot_local/share/agent-harness/workflow_clients/notice_delivery.py'), sender);
+fs.copyFileSync(path.join(repoRoot,'dot_local/share/agent-harness/workflow_clients/notice_usage.py'),path.join(clients,'notice_usage.py'));
+const state = path.join(tmpState,'agent-ops');
+fs.mkdirSync(state,{recursive:true});
+fs.writeFileSync(path.join(state,'notice-minutes'),'20');
+const heard=[];
+for (hour of [0,1,2,3,4,5,6,7,8]) {
+  show({driver:'codex', used:10+3*Math.min(hour,2)+8*Math.max(0,Math.min(hour,4)-2)+2.5*Math.max(0,hour-4),reset:30});
+  heard.push(...(await scan()).coord);
+}
+if (!logRows().some(r=>r.outcome==='notice-retry')) fail('the usage source is missing but the tick did not report it');
+same(heard.map(t=>t.includes('too fast')),[true],'only the warning goes at once');
+const queued=JSON.parse(fs.readFileSync(path.join(state,'waiting-coordinator.json')));
+same(queued.map(n=>n.text.includes('back in its range')),[true],'the recovery waits');
+""")
+
     def test_an_expected_reset_and_the_part_to_keep_change_the_allowed_pace(self):
         run("expected", r"""
 const file = path.join(process.env.XDG_STATE_HOME, 'steward-checks', 'allowances', 'expected.json');

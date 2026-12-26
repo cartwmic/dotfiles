@@ -179,7 +179,7 @@ class FleetSourcesPure(unittest.TestCase):
         # Somebody has to look, or an answer was given.
         "flagged", "unmatched",
         # A notice or a card did not reach anybody, or nobody can tell.
-        "notify-failed", "notify-skipped", "not-sent", "notice-unsent", "delivery-error",
+        "notify-failed", "notify-skipped", "not-sent", "notice-unsent", "notice-retry", "delivery-error",
         # A check or a steward could not do its job, or a gate is not watched as it should be.
         "unavailable", "precheck-failed", "precheck-unavailable", "config-failed", "turn-failed", "thread-reuse-failed", "thread-model-not-set",
         "incomplete", "report-failed", "deliver-failed", "ack-failed", "threads-file-corrupt", "gate-movers-missing", "gates-untracked",

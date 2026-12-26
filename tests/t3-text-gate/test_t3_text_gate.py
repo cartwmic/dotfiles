@@ -330,6 +330,26 @@ class Gate(unittest.TestCase):
 
 
 class Refusals(Gate):
+    def test_local_chat_delivery_asks_for_purpose_and_passes_an_immediate_send(self):
+        clients = self.hooks.parent / "workflow_clients"
+        clients.mkdir()
+        shutil.copy(ROOT / "dot_local/share/agent-harness/workflow_clients/notice_delivery.py", clients)
+        state = self.home / ".local/state/agent-ops"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "notice-minutes").write_text("20")
+        for harness in self.HARNESSES:
+            args = {"threadId":"coord", "message":"private"}
+            for fields, allowed in [({},True), ({"clientRequestId":"routine-123"},False), ({"clientRequestId":"correction-123"},True), ({"message":"URGENT: help"},True), ({"clientRequestId":"now-123"},True),
+                                    ({"message":"[coordinator-clear:run] Fresh start", "freshContext":True,
+                                      "clientRequestId":"coordinator-clear-run"},True), ({"threadId":"peer"},True)]:
+                for refusal in self.call(harness, "t3_thread_send", {**args, **fields}, AGENT_COORDINATOR_THREAD_ID="coord"):
+                    if allowed:
+                        self.assertIsNone(refusal)
+                    else:
+                        self.assertIn("notice_delivery.py coordinator routine", refusal)
+        self.assertNotIn("private", (state/"workflows.jsonl").read_text())
+
+
     def test_a_key_in_each_text_field_is_refused_in_every_harness_and_named_by_field_and_line_only(self):
         for harness in self.HARNESSES:
             for tool, (args, fields) in TOOL_FIELDS.items():
@@ -1259,14 +1279,14 @@ class Installers(unittest.TestCase):
             self.assertEqual(timeout, 60)
             self.assertEqual([t for t in TOOL_FIELDS if not re.search(matcher, name % t)], [], harness)
             self.assertEqual([t for t in ("pull_request_merge", "pull_request_read", "t3_create_issue", "create_issues") if re.search(matcher, name % t)], [], harness)
-            self.assertEqual(sorted(re.search(r"\(((?:[a-z_]+\|)+[a-z_]+)\)", matcher).group(1).split("|")), sorted([*TOOL_FIELDS, *(["tool_call"] if harness == "antigravity" else [])]), harness)
+            self.assertEqual(sorted(re.search(r"\(((?:[a-z0-9_]+\|)+[a-z0-9_]+)\)", matcher).group(1).split("|")), sorted([*TOOL_FIELDS, "t3_thread_send", *(["tool_call"] if harness == "antigravity" else [])]), harness)
         # Cursor names a deferred call by this one tool, for every server
         self.assertEqual([n for n in ("CallDynamicTool", "CallDynamicTools", "MyCallDynamicTool", "Shell") if re.search(installed("cursor")[0][0], n)], ["CallDynamicTool"])
         # Antigravity names T3's wrapper tool, and one tool for every server from its settings file
         self.assertEqual([n for n in ("mcp_t3-code_tool_call", "mcp_t3-code_tool_search", "call_mcp_tool", "run_command") if re.search(installed("antigravity")[0][0], n)],
                          ["mcp_t3-code_tool_call", "call_mcp_tool"])
         pi = (ROOT / "dot_pi/private_agent/extensions/t3-text-gate/index.ts").read_text()
-        self.assertEqual(sorted(re.search(r"__\(([a-z_|]+)\)\$/", pi).group(1).split("|")), sorted(TOOL_FIELDS))
+        self.assertEqual(sorted(re.search(r"__\(([a-z0-9_|]+)\)\$/", pi).group(1).split("|")), sorted([*TOOL_FIELDS, "t3_thread_send"]))
         gate = (HOOKS / "t3_text_gate.py").read_text()
         self.assertEqual(sorted(re.findall(r'^    "([a-z_]+)": \(', gate, re.M)), sorted(TOOL_FIELDS))
 

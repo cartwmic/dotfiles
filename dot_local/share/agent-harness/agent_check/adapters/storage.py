@@ -1,16 +1,19 @@
 """Filesystem state, routing loader, and append-only JSONL log adapters for agent-check."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
 import tempfile
+import time
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from agent_check.usecases.utility_sample import recent_refusals, retries, Refusal, Retry
+from agent_check.domain.promise_check import PendingPromise
 from agent_check.domain.models import ALL_RULES, LEGACY_CHURN_OSCILLATE_QUESTION, LEGACY_MODE_KEYS, CheckMode
 from agent_check.domain.routing import (
     RETIRED_ROLES,
@@ -131,6 +134,7 @@ class FileStateAdapter:
         self.state_dir = state_dir or _default_state_dir()
         self.modes_path = self.state_dir / "modes.json"
         self.seen_path = self.state_dir / "seen-refusals.json"
+        self.pending_promises_dir = self.state_dir / "pending-promises"
 
     def _read_json(self, path: Path) -> Dict:
         if not path.exists() and not path.is_symlink():
@@ -141,7 +145,7 @@ class FileStateAdapter:
         except Exception:
             return {}
 
-    def _write_json(self, path: Path, data: Dict) -> None:
+    def _write_json(self, path: Path, data: Dict, *, mode: int = 0o644) -> None:
         """Write atomically: a unique temp file in the same directory, then os.replace. A reader (every harness hook reads modes.json) sees the
         old file or the new one, never half of one, and a failed write leaves the old file and no temp file behind."""
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -149,7 +153,7 @@ class FileStateAdapter:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
-            os.chmod(tmp_name, 0o644)
+            os.chmod(tmp_name, mode)
             os.replace(tmp_name, path)
         except BaseException:
             try:
@@ -205,6 +209,70 @@ class FileStateAdapter:
         data = self._read_json(self.seen_path)
         data[key] = True
         self._write_json(self.seen_path, data)
+
+    def _pending_path(self, session: str) -> Path:
+        digest = hashlib.sha256(session.encode("utf-8")).hexdigest()[:24]
+        return self.pending_promises_dir / f"{digest}.json"
+
+    def _prune_pending_dir(self) -> None:
+        if not self.pending_promises_dir.is_dir():
+            return
+        cutoff = time.time() - 86400.0
+        for item in self.pending_promises_dir.glob("*.json"):
+            try:
+                if item.stat().st_mtime < cutoff:
+                    item.unlink()
+            except OSError:
+                pass
+
+    def get_pending_promise(self, session: str) -> Optional[PendingPromise]:
+        self._prune_pending_dir()
+        path = self._pending_path(session)
+        raw = self._read_json(path)
+        if not isinstance(raw.get("reply"), str):
+            return None
+        created = float(raw.get("created_epoch") or 0.0)
+        if created < time.time() - 86400.0:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            return None
+        raw_keys = raw.get("pre_refusal_keys")
+        keys = tuple(str(k) for k in raw_keys if isinstance(k, str)) if isinstance(raw_keys, list) else ()
+        return PendingPromise(
+            session=session,
+            reply=raw["reply"],
+            pre_refusal_keys=keys,
+            retries=int(raw.get("retries") or 0),
+            created_epoch=created,
+        )
+
+    def set_pending_promise(self, pending: PendingPromise) -> None:
+        self._prune_pending_dir()
+        self.pending_promises_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(self.pending_promises_dir, 0o700)
+        except OSError:
+            pass
+        self._write_json(
+            self._pending_path(pending.session),
+            {
+                "session": pending.session,
+                "reply": pending.reply,
+                "pre_refusal_keys": list(pending.pre_refusal_keys),
+                "retries": pending.retries,
+                "created_epoch": pending.created_epoch or time.time(),
+            },
+            mode=0o600,
+        )
+
+    def clear_pending_promise(self, session: str) -> None:
+        self._prune_pending_dir()
+        try:
+            self._pending_path(session).unlink()
+        except OSError:
+            pass
 
 
 class JsonlLogAdapter:

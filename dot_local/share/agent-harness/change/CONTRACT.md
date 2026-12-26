@@ -476,8 +476,9 @@ happens in two rare cases:
    In Progress. A merge never moves it to Done (see "Closing out").
    Log what each repair says of its fault as one `caused-by` row, and copy a
    fault with a number into the review log.
-   Send the Coordinator's thread one message that names every finding that was
-   not fixed. Those a reviewer called serious come first, whatever
+   When collection is on, group routine receipts by the review lead. Keep
+   overrides, missing leads, failed deliveries and findings needing attention
+   with the Coordinator. Each message names the findings that were not fixed. Those a reviewer called serious come first, whatever
    was decided about them, and are marked as serious. A declined doubt that its
    reviewer took back or said again later is only
    counted, in one line for each PR. Main gets no such line. Main gets a message
@@ -499,7 +500,7 @@ that the PR merged and that the last steps did not all run.
 The answer to a card that `land` or `change settle --owner` opened goes to the
 thread that started it, or to the Coordinator when there is none. If another
 thread runs `land` while the card is open, it finds the same card, whose answer
-still goes to the first thread. The Coordinator is told of every new card.
+still goes to the first thread. Risk and fit questions reach the Coordinator immediately. Ordinary request cards stay in the inbox when collection is on.
 
 To override review, `land --override <card-id>` requires decision key
 `land-override:OWNER/REPO#N@HEAD` (with the full head SHA in the key) and
