@@ -224,7 +224,7 @@ T3 posts `pull_request_respond`, `pull_request_review` and `comment_on_issue` it
 
 **Not covered:** text T3 posts for the owner from its own screens.
 
-Its lines in the log below have the tool in `class`, and `harness` and `duration_s` as well. Two more reasons for an allowed call: `other-tracker` and `switched-off`. One more for a refused call: `no-link`. Here `failed` means that the call was refused because the check broke, and `off` that `T3_TEXT_HEADER_OFF="reason"` in the harness's environment let it through. Turn the rule off, as below, when it refuses one comment to a tracker other than GitHub.
+Its lines in the log below have the tool in `class`, and `harness` and `duration_s` as well. Two more reasons for an allowed call: `other-tracker` and `switched-off`. One more for a refused call: `no-link`. Here `failed` means that the call was refused because the check broke, and `off` that `T3_TEXT_HEADER_OFF="reason"` in the harness's environment let it through. A `no-link` refusal of a comment to a tracker other than GitHub costs one retry with the issue's link. Turn the rule off, as below, only when that retry is refused too.
 
 **Log.** Every covered call is one line in `policy.jsonl` with `rule` `agent-header`: `outcome` (`allowed`, `refused`, or `failed` when the check broke and gh ran), `reason` and `marker`, next to the fields above. Reasons: `header` and `no-marker` for an allowed call; `no-header`, `unreadable-text` and `unreadable-call` for a refused one; the exception's type for a failure. Never the text. The log cannot show that an agent's call was missed, so look into a reported miss and add its marker.
 
