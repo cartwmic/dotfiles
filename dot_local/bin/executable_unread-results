@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+exec "${BLOOD_EXEC:-$HOME/.local/bin/blood-exec}" unread-results python3 -I "${UNREAD_RESULTS_PY:-$HOME/.local/share/agent-harness/workflow_clients/unread_results.py}" -- "$@"

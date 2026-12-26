@@ -615,6 +615,48 @@ class CatchUp(FleetCase):
         self.assertIn("Earlier chat.", text)
         self.assertNotIn("Two leaks.", text)
 
+    def test_unread_results_appear_after_decisions(self):
+        self.oi["json"]["stdout"] = json.dumps([
+            card_entry("r-pump", "pump: Start the pump tonight?", recommendation="Yes: tank is full.", asked="2026-12-08T09:00:00Z")
+        ])
+        ur_state = self.state / "unread-results.json"
+        ur_state.write_text(json.dumps({
+            "version": 1, "seq": 2, "cursors": {}, "backlog": None, "last_shown": {},
+            "items": [
+                {
+                    "id": "m-0001", "subject": "Reading reviews", "kind": "doc", "title": "Garden review",
+                    "request": "Review the garden book.", "result": "Worth keeping.",
+                    "links": ["https://shartifacts.internal.cartwmic.com/view/g1"],
+                    "asked_at": "2026-12-08T08:00:00Z", "asked_message_id": "a1",
+                    "updated_at": "2026-12-08T08:05:00Z", "source_message_id": "s1",
+                    "in_backlog": False, "status": "unread",
+                    "seen_at": None, "seen_message_id": None, "seen_how": None,
+                },
+                {
+                    "id": "m-0002", "subject": "Homelab", "kind": "answer", "title": "Pump speed",
+                    "request": "How fast is the pump?", "result": "Four gallons a minute.",
+                    "links": [], "asked_at": "2026-12-07T08:00:00Z", "asked_message_id": "a2",
+                    "updated_at": "2026-12-07T08:05:00Z", "source_message_id": "s2",
+                    "in_backlog": False, "status": "unread",
+                    "seen_at": None, "seen_message_id": None, "seen_how": None,
+                },
+            ],
+        }), encoding="utf-8")
+        repo_root = Path(__file__).resolve().parents[2]
+        text = self.view(
+            FLEET_VIEW_UNREAD_SYNC="0",
+            BLOOD_EXEC=str(repo_root / "dot_local/bin/executable_blood-exec"),
+            FLEET_VIEW_UNREAD_RESULTS=str(repo_root / "dot_local/bin/executable_unread-results"),
+            UNREAD_RESULTS_PY=str(repo_root / "dot_local/share/agent-harness/workflow_clients/unread_results.py"),
+            UNREAD_RESULTS_STATE=str(ur_state),
+            UNREAD_RESULTS_LOG=str(self.state / "unread-results.jsonl"),
+        )
+        self.assertIn("# Waits for the owner: 1", text)
+        self.assertIn("# Unread results and answers", text)
+        self.assertLess(text.index("# Waits for the owner: 1"), text.index("# Unread results and answers"))
+        self.assertIn("Garden review", text)
+        self.assertIn("Pump speed", text)
+
     def test_a_focused_catch_up_does_not_reset_overnight_results(self):
         self.say("03:44", "catch me up", "owner")
         self.say("03:45", "Finished the fence.")

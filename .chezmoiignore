@@ -147,6 +147,8 @@ bin/**
 .local/bin/board-page
 # fleet-view: the one-screen check-in Main posts from the personal T3 coordination stack (open questions, lead threads, runs, agent-ops state). The work profile has none of that stack (WORK-1), so it does not get the command.
 .local/bin/fleet-view
+# unread-results: persistent unread reports, pages, files and direct-question answers for Main's catch-up (personal only).
+.local/bin/unread-results
 # homelab-chat-live-check: it runs against the shared Claude set-up of the machine that hosts the homelab chat. A copy installed earlier on the work computer is left as it is.
 .local/bin/homelab-chat-live-check
 # homelab_chat_allowlist.py: what the homelab chat may do. Only personal hosts run the chat. The copy installed earlier on the work computer is left as it is.

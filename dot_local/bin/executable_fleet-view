@@ -57,6 +57,7 @@ UNREAD = {
     "some_threads": "some threads", "standing": "which threads are the standing agents'",
     "actions": "refused merges", "workflows": "alerts", "notes": "notes from the Coordinator",
     "paused_since": "how long jobs were paused", "talk": "what was said in this chat",
+    "unread_results": "unread reports and answers",
 }
 
 
@@ -491,13 +492,15 @@ def merged_lines(merged, since, now, compact=False):
     return out
 
 
-def check_in_lines(needs, needs_count, talk, merged, now):
+def check_in_lines(needs, needs_count, talk, merged, now, unread_lines=None):
     since = talk["since"]
     out = ["# Material for one check-in. Write from it, do not post it.", "",
            "Chat material from: %s. Judge from the chat what the owner has read or reacted to." % ("%s, %s ago" % (clock(since), ago(now - since)) if since else "none found")]
     out += ["", "# Waits for the owner: %s" % needs_count]
     for need in needs:
         out += [""] + need_lines(need, now)
+    if unread_lines:
+        out += ["", "# Unread results and answers"] + unread_lines
     out += ["", "# Said in this chat since then"]
     for message in talk["said"]:
         out += ["", "%s, %s:" % ("The owner" if message["owner"] else "You", clock(message["at"]))] + [("> " + line).rstrip() for line in message["text"].splitlines()]
@@ -652,6 +655,47 @@ def open_items_bin():
         if (here / name).is_file():
             return str(here / name)
     return "open-items"
+
+
+def unread_results_bin():
+    given = os.environ.get("FLEET_VIEW_UNREAD_RESULTS")
+    if given:
+        return given
+    here = Path(__file__).resolve().parent
+    for name in ("unread-results", "executable_unread-results"):
+        if (here / name).is_file():
+            return str(here / name)
+    return "unread-results"
+
+
+def read_unread_results(thread, since, now):
+    state_file = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
+    explicit = bool(os.environ.get("FLEET_VIEW_UNREAD_RESULTS") or os.environ.get("UNREAD_RESULTS_STATE"))
+    if not explicit and not state_file.exists():
+        return [], None
+    cmd = unread_results_bin()
+    env = dict(os.environ, UNREAD_RESULTS_STATE=str(state_file), UNREAD_RESULTS_NOW=fs.utc_stamp(now))
+    sync_error = None
+    if os.environ.get("FLEET_VIEW_UNREAD_SYNC", "1") != "0":
+        try:
+            done = subprocess.run(
+                [cmd, "sync", "--thread", thread, "--state", str(state_file)],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False, env=env,
+            )
+            if done.returncode != 0:
+                sync_error = "unread-results sync exit %s: %s" % (done.returncode, one_line(done.stderr or done.stdout, 180))
+        except (OSError, subprocess.TimeoutExpired) as error:
+            sync_error = "unread-results sync: %s" % one_line(error, 180)
+    render_argv = [cmd, "render", "--thread", thread, "--save-shown", "--state", str(state_file)]
+    if since is not None:
+        render_argv += ["--since", fs.utc_stamp(since)]
+    try:
+        done = subprocess.run(render_argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False, env=env)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return [], "unread-results render: %s" % one_line(error, 180)
+    if done.returncode != 0:
+        return [], "unread-results render exit %s: %s" % (done.returncode, one_line(done.stderr or done.stdout, 180))
+    return [line.rstrip() for line in done.stdout.splitlines()], sync_error
 
 
 def run_open_items(args, stdin_text=None):
@@ -883,9 +927,13 @@ def check_in(now, row, start):
         raise Failure("--since needs a past ISO date or timestamp")
     talk, talk_error = {"since": None, "said": []}, None
     main = thread not in ("cli", fs.coordinator_thread_id(state_dir())[0])
-    if main and since is None:
+    prev_shot_utc = None
+    if main:
         try:
-            since = fs.parse_time(load_shot().get("since"))
+            prev_shot = load_shot()
+            prev_shot_utc = fs.parse_time(prev_shot.get("utc"))
+            if since is None:
+                since = fs.parse_time(prev_shot.get("since"))
         except Failure:
             pass
     compact = main and since is None
@@ -898,15 +946,19 @@ def check_in(now, row, start):
     # Keep the wider context for unresolved failures and the merges that clear them.
     context = now - timedelta(days=3) if compact else talk["since"] or since or last_day(now)[0]
     since = since or context
+    unread_since = prev_shot_utc or (fs.parse_time(start) if start else None)
     data = gather(now, context)
+    unread_lines, unread_error = read_unread_results(thread, unread_since, now) if main else ([], None)
     errors = data["errors"]
     if talk_error:
         errors["talk"] = talk_error
+    if unread_error:
+        errors["unread_results"] = unread_error
     view = gather_view(data, now, compact, since)
     needs, groups = view["needs"], view["groups"]
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
     merged = merged_lines(data["merged"], since, now, compact)
-    lines = check_in_lines(needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now)
+    lines = check_in_lines(needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now, unread_lines=unread_lines)
     lines.insert(1, "Finished work from %s." % fs.utc_stamp(since))
     if start is None:
         lines.insert(1, "No start time supplied. If the last full update was earlier, rerun with --since.")
