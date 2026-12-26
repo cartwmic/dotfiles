@@ -1,0 +1,288 @@
+/// SCC via pkg/graph (DiGraph.tarjan_scc), deterministic natural-id topological sort, and Axiomatic Design classification.
+namespace dmat
+
+@derive(std.Json)
+pub struct CellPair {
+    pub dp: str,
+    pub fr: str,
+}
+
+pub struct DpPair {
+    pub dp1: str,
+    pub dp2: str,
+}
+
+pub struct Analysis {
+    pub frs: Vec<FrItem>,
+    pub dps: Vec<DpItem>,
+    pub xs: Vec<XItem>,
+    pub unmet_frs: Vec<str>,
+    pub removal_candidates: Vec<str>,
+    pub dps_serving_several_frs: Map<str, Vec<str>>,
+    pub dps_serving_several_order: Vec<str>,
+    pub parts_in_several_dps: Map<str, Vec<str>>,
+    pub shared_parts_unexplained: Map<str, Vec<DpPair>>,
+    pub shared_reasons: Vec<SharedItem>,
+    pub x_cochange_only: Vec<CellPair>,
+    pub warnings: Vec<str>,
+    pub pair: Map<str, str>,
+    pub order: Vec<str>,
+    pub blocks: Vec<Vec<str>>,
+    pub paired_class: Option<str>,
+    pub x_outside_matrix: Vec<CellPair>,
+    pub cls: str,
+    pub theorem: Option<str>,
+    pub fix_owed: Vec<str>,
+}
+
+pub fn map_push_str(mut m: Map<str, Vec<str>>, key: str, val: str) {
+    let v: Vec<str> = match m.get_view(key) {
+        .Some(existing) => existing.to_owned()
+        .None => []
+    }
+    v.push(val.clone())
+    m.insert(key.clone(), move v)
+}
+
+pub struct TopoResult {
+    pub order: Vec<Vec<str>>,
+    pub coupled: Vec<Vec<str>>,
+}
+
+/// Condense SCCs and topologically order blocks, sources first, ties broken by natural id of each block's first member.
+pub fn topo_blocks(nodes: [str], edges: [components.Edge]) -> TopoResult {
+    let coupled: Vec<Vec<str>> = []
+    for c in components.scc_components(nodes, edges).view_of() {
+        let sc = c.clone()
+        sort_strs_natural(mut sc)
+        coupled.push(move sc)
+    }
+    let block_of = Map.new<str, u64>()
+    let block_names: Vec<Vec<str>> = []
+    for c in coupled.view_of() {
+        let bid = block_names.len()
+        for m in c.view_of() { block_of.insert(m.clone(), bid) }
+        block_names.push(c.clone())
+    }
+    for n in nodes {
+        if block_of.lookup(n).is_none() {
+            block_of.insert(n.clone(), block_names.len())
+            block_names.push([n.clone()])
+        }
+    }
+    let nb = block_names.len()
+    let succ: Vec<Vec<u64>> = []
+    let indeg: Vec<u64> = []
+    let done: Vec<bool> = []
+    for _ in 0u64..nb {
+        succ.push([])
+        indeg.push(0u64)
+        done.push(false)
+    }
+    let seen_edges = Set.new<str>()
+    for e in edges {
+        let .Some(ia) = block_of.lookup(e.from) else { continue }
+        let .Some(ib) = block_of.lookup(e.to) else { continue }
+        if ia != ib && seen_edges.insert("${ia}:${ib}") {
+            succ[ia].push(ib)
+            indeg[ib] = indeg[ib] + 1u64
+        }
+    }
+    let order: Vec<Vec<str>> = []
+    for _ in 0u64..nb {
+        let best = nb
+        for i in 0u64..nb {
+            if !done[i] && indeg[i] == 0u64 {
+                if best == nb || natural_cmp(block_names[i][0u64], block_names[best][0u64]) == std.Ordering.Less {
+                    best = i
+                }
+            }
+        }
+        if best == nb { break }
+        done[best] = true
+        order.push(block_names[best].clone())
+        for j in succ[best].view_of() { indeg[j] = indeg[j] - 1u64 }
+    }
+    TopoResult { order: move order, coupled: move coupled }
+}
+
+pub fn analyse(model: Model) -> Analysis {
+    let frs = model.frs.clone()
+    frs.sort_by() { a, b => natural_cmp(a.id, b.id) }
+    let dps = model.dps.clone()
+    dps.sort_by() { a, b => natural_cmp(a.id, b.id) }
+    let xs = model.xs.clone()
+    xs.sort_by() { a, b =>
+        let c1 = natural_cmp(a.fr, b.fr)
+        if c1 != std.Ordering.Equal { c1 } else { natural_cmp(a.dp, b.dp) }
+    }
+
+    let delivers = Map.new<str, Vec<str>>()
+    let own_frs = Map.new<str, Vec<str>>()
+    let unmet: Vec<str> = []
+    for f in frs.view_of() {
+        map_push_str(mut own_frs, f.dp, f.id)
+        if !f.dp.is_empty() { map_push_str(mut delivers, f.dp, f.id) } else { unmet.push(f.id.clone()) }
+    }
+
+    let removal: Vec<str> = []
+    for d in dps.view_of() { if delivers.get_view(d.id).is_none() { removal.push(d.id.clone()) } }
+
+    let dps_several = Map.new<str, Vec<str>>()
+    let dps_several_order: Vec<str> = []
+    for f in frs.view_of() {
+        if f.dp.is_empty() || dps_several.get_view(f.dp).is_some() { continue }
+        let .Some(v) = delivers.get_view(f.dp) else { continue }
+        if v.len() > 1u64 {
+            let sv = v.to_owned()
+            sort_strs_natural(mut sv)
+            dps_several_order.push(f.dp.clone())
+            dps_several.insert(f.dp.clone(), move sv)
+        }
+    }
+
+    let part_use = Map.new<str, Vec<str>>()
+    for d in dps.view_of() {
+        for p in d.parts.view_of() { map_push_str(mut part_use, p, d.id) }
+    }
+    let part_keys: Vec<str> = []
+    for pk in part_use.keys_view() { part_keys.push(pk.clone()) }
+    part_keys.sort()
+    let parts_shared = Map.new<str, Vec<str>>()
+    for pk in part_keys.view_of() {
+        let .Some(v) = part_use.get_view(pk) else { continue }
+        if v.len() > 1u64 { parts_shared.insert(pk.clone(), v.to_owned()) }
+    }
+
+    let xset = Set.new<str>()
+    for c in xs.view_of() { let _ = xset.insert("${c.fr}\t${c.dp}") }
+    let reason_set = Set.new<str>()
+    for s in model.shared.view_of() { let _ = reason_set.insert("${s.dp1}\t${s.dp2}") }
+
+    let unexplained = Map.new<str, Vec<DpPair>>()
+    for pk in part_keys.view_of() {
+        let .Some(raw_ids) = parts_shared.get_view(pk) else { continue }
+        let ids = raw_ids.to_owned()
+        sort_strs_natural(mut ids)
+        let pairs: Vec<DpPair> = []
+        for i in 0u64..ids.len() {
+            let a = ids[i]
+            for j in (i + 1u64)..ids.len() {
+                let b = ids[j]
+                let has_x = false
+                if own_frs.get_view(a) is .Some(afrs) {
+                    for fr in afrs.view_of() { if xset.contains("${fr}\t${b}") { has_x = true; break } }
+                }
+                if !has_x {
+                    if own_frs.get_view(b) is .Some(bfrs) {
+                        for fr in bfrs.view_of() { if xset.contains("${fr}\t${a}") { has_x = true; break } }
+                    }
+                }
+                if !has_x && !reason_set.contains("${a}\t${b}") {
+                    pairs.push(DpPair { dp1: a.clone(), dp2: b.clone() })
+                }
+            }
+        }
+        if !pairs.is_empty() { unexplained.insert(pk.clone(), move pairs) }
+    }
+
+    let shared_reasons = model.shared.clone()
+    shared_reasons.sort_by() { a, b =>
+        let c1 = natural_cmp(a.dp1, b.dp1)
+        if c1 != std.Ordering.Equal { c1 } else { natural_cmp(a.dp2, b.dp2) }
+    }
+
+    let cochange_only: Vec<CellPair> = []
+    for c in xs.view_of() {
+        if !c.evidence.is_empty() {
+            let all_cc = true
+            for e in c.evidence.view_of() { if !e.starts_with("cochange:") { all_cc = false; break } }
+            if all_cc { cochange_only.push(CellPair { dp: c.dp.clone(), fr: c.fr.clone() }) }
+        }
+    }
+
+    let warnings: Vec<str> = []
+    if frs.len() > MAX_LEVEL1_FRS {
+        warnings.push("${frs.len()} FRs: a level-1 list should have 5 to 9 (fine for a zigzag sub-matrix)")
+    }
+
+    let pair = Map.new<str, str>()
+    let fr_dp = Map.new<str, str>()
+    let pair_dps: Vec<str> = []
+    for f in frs.view_of() {
+        if !f.dp.is_empty() {
+            let .Some(v) = delivers.get_view(f.dp) else { continue }
+            if v.len() == 1u64 {
+                pair.insert(f.dp.clone(), f.id.clone())
+                fr_dp.insert(f.id.clone(), f.dp.clone())
+                pair_dps.push(f.dp.clone())
+            }
+        }
+    }
+    sort_strs_natural(mut pair_dps)
+    let edges: Vec<components.Edge> = []
+    for c in xs.view_of() {
+        let .Some(target_dp) = fr_dp.lookup(c.fr) else { continue }
+        if pair.lookup(c.dp).is_some() { edges.push(components.Edge { from: c.dp.clone(), to: target_dp.clone() }) }
+    }
+    let topo = topo_blocks(pair_dps.view_of(), edges.view_of())
+    let order: Vec<str> = []
+    for blk in topo.order.view_of() {
+        for dp in blk.view_of() { order.push(dp.clone()) }
+    }
+    for d in dps.view_of() { if pair.lookup(d.id).is_none() { order.push(d.id.clone()) } }
+
+    let paired_class: Option<str> = if pair.len() == 0u64 { .None }
+        else if !topo.coupled.is_empty() { .Some("coupled") }
+        else if !edges.is_empty() { .Some("decoupled") }
+        else { .Some("uncoupled") }
+
+    let x_outside: Vec<CellPair> = []
+    for c in xs.view_of() {
+        if fr_dp.lookup(c.fr).is_none() || pair.lookup(c.dp).is_none() {
+            x_outside.push(CellPair { dp: c.dp.clone(), fr: c.fr.clone() })
+        }
+    }
+
+    let n_fr = frs.len()
+    let n_dp = dps.len()
+    let cls = ""
+    let theorem: Option<str> = .None
+    if n_fr == n_dp && unmet.is_empty() && dps_several.len() == 0u64 {
+        cls = match paired_class { .Some(s) => s.clone(), .None => "uncoupled" }
+    } else {
+        cls = "not classified"
+        if n_dp < n_fr {
+            theorem = .Some("More FRs than DPs (${n_fr} FRs, ${n_dp} DPs). Theorem 1 (Suh 1996, App. 1-A): the design is then coupled, or some FRs cannot be met.")
+        } else if n_dp > n_fr {
+            theorem = .Some("More DPs than FRs (${n_dp} DPs, ${n_fr} FRs). Theorem 3: the design is then redundant (a DP serves no FR) or coupled.")
+        } else {
+            theorem = .Some("${n_dp} DPs for ${n_fr} FRs, but they do not pair one-to-one (an FR with no DP, or one DP delivering several FRs). Theorem 4: an ideal design has as many DPs as FRs, one each.")
+        }
+    }
+
+    let owed: Vec<str> = []
+    for blk in topo.coupled.view_of() { owed.push("coupled block {${std.text.join(blk.clone(), ", ")}}") }
+    for dp_id in dps_several_order.view_of() {
+        let .Some(v) = dps_several.get_view(dp_id) else { continue }
+        owed.push("DP ${dp_id} delivers several FRs (${std.text.join(v.to_owned(), ", ")})")
+    }
+    for fr in unmet.view_of() { owed.push("FR ${fr} has no DP") }
+    for pk in part_keys.view_of() {
+        let .Some(ps) = unexplained.get_view(pk) else { continue }
+        for pr in ps.view_of() {
+            owed.push("part ${pk} is in ${pr.dp1} and ${pr.dp2} with neither an X between them nor a `## Shared` reason")
+        }
+    }
+    if cls == "not classified" { owed.push("the matrix is not square, so it is not classified") }
+
+    Analysis {
+        frs: move frs, dps: move dps, xs: move xs, unmet_frs: move unmet,
+        removal_candidates: move removal, dps_serving_several_frs: move dps_several,
+        dps_serving_several_order: move dps_several_order, parts_in_several_dps: move parts_shared,
+        shared_parts_unexplained: move unexplained, shared_reasons: move shared_reasons,
+        x_cochange_only: move cochange_only, warnings: move warnings, pair: move pair,
+        order: move order, blocks: move topo.coupled, paired_class: move paired_class,
+        x_outside_matrix: move x_outside, cls, theorem: move theorem, fix_owed: move owed,
+    }
+}

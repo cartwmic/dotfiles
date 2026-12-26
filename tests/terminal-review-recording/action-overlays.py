@@ -3,6 +3,7 @@
 import argparse,pathlib,subprocess,os,pty,fcntl,termios,struct,json,time,select,hashlib
 REPO=pathlib.Path(__file__).resolve().parents[2]
 p=argparse.ArgumentParser();p.add_argument('--output',required=True);a=p.parse_args();root=pathlib.Path(a.output);root.mkdir(mode=0o700)
+# real-clock: leave the response visible for the recorded video frames
 fixture=root/'fixture.py';fixture.write_text("import time,json,pathlib,sys\npathlib.Path(sys.argv[1]).write_text(json.dumps({'start':time.monotonic()}))\nprint('RESPONSE STAYS VISIBLE',flush=True)\nvalue=input('PROMPT> ')\nreceipt=pathlib.Path(sys.argv[2]);tmp=receipt.with_suffix('.tmp');tmp.write_text(json.dumps({'received':value}));tmp.replace(receipt)\nprint('ACTUAL INPUT: '+value,flush=True)\ntime.sleep(3)\n")
 clock=root/'clock.json';received=root/'received.json';actions=root/'actions.json';actions.write_text('[]')
 master,slave=pty.openpty();fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',16,60,0,0))
@@ -10,6 +11,7 @@ def controlling():os.setsid();fcntl.ioctl(slave,termios.TIOCSCTTY,0)
 proc=subprocess.Popen([str(REPO/'dot_local/bin/executable_terminal-review-record'),'--output-dir',str(root/'capture'),'--actions',str(actions),'--size','60x16','--','python3',str(fixture),str(clock),str(received)],cwd=root,stdin=slave,stdout=slave,stderr=slave,preexec_fn=controlling);os.close(slave);out=bytearray()
 def wait(pred,label):
  end=time.monotonic()+90
+ # safety-deadline: fail if the terminal never reaches the requested recording event
  while time.monotonic()<end:
   if select.select([master],[],[],.05)[0]:
    try:out.extend(os.read(master,65536))
@@ -26,6 +28,7 @@ try:
  at=time.monotonic()-start
  # Retain exactly the explicit writes, not raw terminal input capture.
  os.write(master,typed.encode());first={'time':at,'kind':'text','value':typed}
+ # real-clock: the recording must show the typed text before the Enter overlay
  time.sleep(.4);at=time.monotonic()-start;os.write(master,b'\r')
  actions.write_text(json.dumps([first,{'time':at,'kind':'key','value':'Enter'}]))
  wait(lambda:received.exists(),'application received actual input')

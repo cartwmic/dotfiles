@@ -253,6 +253,7 @@ class ClaudeTest(unittest.TestCase):
                    OP_READ_CACHE_DIR=str(SCRATCH / "cache"), OP_SERVICE_ACCOUNT_TOKEN="ops_fake-token-for-tests-only")
         for _ in range(2):
             r = subprocess.run(["sh", str(ROOT / "dot_local/user_scripts/executable_op_read_cached.sh"), "op://vault/x/y"],
+                               # real-clock: run both cold and cached reads with a subprocess hang guard on each
                                capture_output=True, text=True, timeout=30, env=env)
             self.assertEqual((r.returncode, r.stdout), (0, "sk-test-key"))
 

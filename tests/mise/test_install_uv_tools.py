@@ -50,6 +50,7 @@ class InstallUvToolsTests(unittest.TestCase):
             results = []
             for _ in range(runs):
                 done = subprocess.run([MISE, "run", "install-uv-tools"], cwd=project, env=env,
+                                      # real-clock: each independent install has a hang guard, including the idempotence run
                                       text=True, capture_output=True, timeout=30)
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 calls = (root / "calls").read_text().splitlines() if (root / "calls").exists() else []

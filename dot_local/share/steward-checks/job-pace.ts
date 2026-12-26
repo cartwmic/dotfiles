@@ -15,6 +15,7 @@ export interface Turn {
   priorMs?: number;
   history?: number | null;
   movable?: boolean;
+  movedAway?: boolean;
   created?: number;
   previousPool?: string;
 }
@@ -62,9 +63,12 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
       const old = Date.parse(prev.resetsAt ?? "");
       const deadline = old >= Date.parse(prev.at) && old <= to ? old : Date.parse(next.resetsAt ?? "") - 168 * HOUR;
       const known = deadline >= Date.parse(prev.at) && deadline <= to;
-      renewedAt = known ? deadline : to;
-      for (const t of turns) if (overlap(t, reflectedAt, renewedAt)) jobs.get(t.id)!.partial = true;
-      reflectedAt = renewedAt;
+      // Without an exact reset time, only starts before the last old
+      // reading are certainly old. Exclude the whole gap from training.
+      renewedAt = known ? deadline : Date.parse(prev.at);
+      const until = known ? deadline : to;
+      for (const t of turns) if (overlap(t, reflectedAt, until)) jobs.get(t.id)!.partial = true;
+      reflectedAt = until;
       if (!known) continue;
       delta = next.usedPercent!;
     }
@@ -120,18 +124,26 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   // Charge unobserved work even if it finished or crossed a reset. The recent
   // rate already includes measured turns, so never charge their full cost twice.
   const unmetered = turns.reduce((sum, t) => sum + overlap(t, reflectedAt, now) * price, 0);
-  function pendingCost() {
+  function pendingCost(horizon = hours) {
     let pending = unmetered;
-    for (const { turn, ms } of entries) {
-      if (turn.finished || turn.kind === "other" || (turn.end != null && turn.end <= at)) continue;
+    for (const { turn, ms, first } of entries) {
+      if (turn.finished || turn.kind === "other" || turn.movedAway) continue;
       const estimate = estimates[turn.kind];
       if (!estimate) {
         pending = Infinity;
         break;
       }
-      // An overlong turn is still spending. Carry its observed cost per
-      // active hour until the next reading instead of assuming it is done.
-      pending += estimate.cost * Math.max(0, 1 - (ms + (turn.priorMs ?? 0)) / estimate.ms);
+      const elapsed = ms + (turn.priorMs ?? 0);
+      if (turn.end == null) {
+        // An active turn beyond the mean already contributes to recentRate.
+        pending += estimate.cost * Math.max(0, 1 - elapsed / estimate.ms);
+        continue;
+      }
+      // A pause can precede many more turns, even beyond the longest
+      // completed job. Project the observed fraction of time active until
+      // this window renews, up to a full job at this account's price.
+      const fraction = ms / Math.max(now - first, ms, 1);
+      pending += price * Math.min(estimate.ms, fraction * Math.max(0, horizon) * HOUR);
     }
     return pending;
   }
@@ -149,12 +161,15 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   // Before the first pair use measured weekly points per session point.
   // Google Claude: Dec 26 meter change. Gemini: sum of the paired changes
   // from the earlier allowance log. Replace each with its own live ratio.
-  const initial = a.driver !== "antigravity" ? 0 : a.scope === "Claude and GPT" ? 47.22 / 94.45 : 18 / 78.32;
+  // Without a measured conversion, budget one five-hour share of a week.
+  const initial = a.driver !== "antigravity" ? 5 / 168 : a.scope === "Claude and GPT" ? 47.22 / 94.45 : 18 / 78.32;
   const shortRoom = short ? a.sessionLeft! * (weekPoints ? weekPoints / sessionPoints : initial) : Infinity;
   function room(cost: number) {
     const recent = recentRate();
     if (!(hours > 0 && sessionHours > 0 && rate > recent && cost > 0)) return -Infinity;
-    return Math.min(remaining - recent * hours, short ? shortRoom - recent * sessionHours : Infinity) - pendingCost() - cost;
+    const weekly = remaining - recent * hours - pendingCost();
+    const session = short ? shortRoom - recent * sessionHours - pendingCost(sessionHours) : Infinity;
+    return Math.min(weekly, session) - cost;
   }
   return {
     key: account(a),
@@ -204,7 +219,7 @@ export function fillEstimates(accounts: Forecast[]) {
 
 export function nextSlot(a: Forecast, cost: number, start: number, resetsAt?: string | null) {
   const boundary = a.resetsAt ? Date.parse(a.resetsAt) - 168 * HOUR : NaN;
-  if (resetsAt && a.resetsAt ? !sameReset(resetsAt, a.resetsAt) && start < boundary : start < a.renewedAt) return a.renewedAt;
+  if (start < a.renewedAt || (resetsAt && a.resetsAt && !sameReset(resetsAt, a.resetsAt) && start < boundary)) return a.renewedAt;
   return a.rate > a.recent ? start + (HOUR * cost) / (a.rate - a.recent) : Infinity;
 }
 
@@ -221,7 +236,7 @@ export function choose(accounts: Forecast[], kind: Kind) {
 
 // Reprice the last commitment at each reading. A new week clears the
 // spacing debt, while the live turn still counts against both balances.
-export type Commitment = { key: string; at: string; cost: number; resetsAt?: string | null };
+export type Commitment = { id?: string; key: string; at: string; cost: number; resetsAt?: string | null };
 export function availableAccounts(accounts: Forecast[], commitments: Commitment[]) {
   const latest = new Map<string, Commitment>();
   for (const c of commitments) if ((latest.get(c.key)?.at ?? "") < c.at) latest.set(c.key, c);
@@ -229,7 +244,8 @@ export function availableAccounts(accounts: Forecast[], commitments: Commitment[
     const c = latest.get(a.key);
     if (!c) return true;
     const at = Date.parse(c.at);
-    return at < a.at && nextSlot(a, c.cost, at, c.resetsAt) <= a.now;
+    const started = (c.id && a.jobs.get(c.id)?.first) || at;
+    return at < a.at && nextSlot(a, c.cost, started, c.resetsAt) <= a.now;
   });
 }
 

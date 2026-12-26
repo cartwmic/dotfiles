@@ -31,6 +31,7 @@ if [ "$mode" = drop-first ] && [ "$n" -eq 0 ]; then exit 0; fi
 IFS= read -r line
 printf '%s\\n' "$line" >> "$dir/received"
 if [ "$mode" = exit-after ]; then exit 0; fi
+# real-clock: outlast the one-second linger after the prompt so the caller has to disconnect
 sleep 5
 """
 
@@ -43,6 +44,7 @@ def free_port():
 
 def wait_for(check, timeout=15):
     deadline = time.monotonic() + timeout
+    # safety-deadline: fail the caller if the unlock service never reaches the requested state
     while time.monotonic() < deadline:
         if check():
             return True
@@ -161,6 +163,7 @@ class RemoteUnlockTests(unittest.TestCase):
         port = free_port()
         done, elapsed = self.start_waiter(port)
         self.assertEqual(done.returncode, 0, done.stderr)
+        # real-clock: the caller must return before the SSH server is available
         self.assertLess(elapsed, 3, "the caller's ssh must return at once")
         self.assertTrue(wait_for(lambda: "waiting for" in self.log_text()))
         pids = self.waiter_pids()
@@ -228,6 +231,7 @@ class RemoteUnlockTests(unittest.TestCase):
         started = time.monotonic()
         self.start_waiter(free_port(), timeout=2)
         self.assertTrue(wait_for(lambda: not self.waiter_pids()))
+        # real-clock: the real network timeout must bound retries against an absent server
         self.assertLess(time.monotonic() - started, 10)
         log = self.log_text()
         self.assertIn("timeout after", log)

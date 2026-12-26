@@ -129,6 +129,7 @@ class Handler(BaseHTTPRequestHandler):
             version = int(parse_qs(url.query).get("version", [self.server.latest])[0])
             html = page(version)
             if self.server.spin and self.server.spin(len([r for r in self.server.requests if r.startswith("/view/")])):   # a try asks for /view once; how often it asks for /preview is open: shx can leave /view before the frame there has asked
+                # real-clock: yield to the browser so it sends the marker before the page hangs
                 html = html.replace("</body>", "<script>if (top === self) window.requestAnimationFrame = () => { fetch('/spinning'); setTimeout(() => { for (;;); }, 0); return 0; };</script></body>")
             return self.send(html, "text/html")
         if parts == ["spinning"]:
@@ -453,6 +454,7 @@ class CheckTest(RenderTestCase):
         server = self.serve()
         server.spin = lambda n: True
         out, waited = self.render_with_renderers_killed(server, kills=2)
+        # real-clock: a second renderer crash must fail before the overall browser deadline
         self.assertLess(waited, 15, out)  # not the 25 s limit the run was given
         self.assertEqual(out["code"], "render_failed")
         self.assertIn("the page crashed", out["message"])

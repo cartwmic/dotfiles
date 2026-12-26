@@ -261,6 +261,12 @@ class Open(Base):
     def open(self, stdin=json.dumps(PAYLOAD), env=None, real=False):
         return self.run_cmd(OPEN, stdin=stdin, env=env, real=real)
 
+    def test_missing_quote_does_not_prevent_opening_a_correction(self):
+        card = dict(PAYLOAD, correction=True)
+        result = self.open(stdin=json.dumps(card), env=self.replies(json.dumps({"id": "run-1", "status": "waiting"})))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.t3_calls()[0]["argv"][7]), card)
+
     def test_the_envelope_and_the_flat_run_both_open_and_the_start_is_the_documented_command(self):
         envelope = json.dumps({"run": {"id": "run-1", "status": "waiting", "endedAt": None}, "steps": []})
         r = self.open(env=self.replies(envelope), real=True)
@@ -683,6 +689,7 @@ class WordsCheckOnTheCard(Base):
     def test_a_checker_that_never_answers_opens_no_card(self):
         with tempfile.TemporaryDirectory() as folder:
             slow = Path(folder) / "slow"
+            # real-clock: the checker must exceed the subprocess timeout and produce no answer
             slow.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
             slow.chmod(0o755)
             code, out, err = decision_open().run_bin([str(slow)], "", 0.2)

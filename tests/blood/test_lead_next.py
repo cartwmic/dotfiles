@@ -60,9 +60,19 @@ class LeadNextCli(unittest.TestCase):
         out = Path(cls._build_dir.name) / "lead-next"
         db = Path(cls._build_dir.name) / "db"
         db.mkdir()
+        # Exercise the same overlay as the release without changing the installed picker.
+        package = PKG_DIR
+        if (REPO / "scripts/blood-release/blood/lead-next").is_dir():
+            sys.path.insert(0, str(REPO / "scripts"))
+            import blood_release
+            root = Path(cls._build_dir.name) / "release"
+            blood_release.stage(root)
+            package = root / "blood/lead-next"
+            subprocess.run([blood_bin, "--db", str(db), "test", "lead-next", "--engine", "vm"],
+                           cwd=package.parent, check=True, timeout=180)
         r = subprocess.run(
             [blood_bin, "--db", str(db), "build", "--release", "-o", str(out)],
-            cwd=PKG_DIR,
+            cwd=package,
             capture_output=True,
             text=True,
             timeout=180,
@@ -185,6 +195,7 @@ class LeadNextCli(unittest.TestCase):
         import hashlib
 
         now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        now -= datetime.timedelta(minutes=20)
         def at(minutes):
             return (now + datetime.timedelta(minutes=minutes)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
@@ -219,6 +230,16 @@ class LeadNextCli(unittest.TestCase):
             t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=driver, provider_instance_id=driver,
                          requested_at=at(-240), completed_at=at(-120), status="completed", payload_json=json.dumps(dict(startedAt=at(-240))))
         (self.dir / ".local/bin").mkdir()
+        # A committed launch can still lose its reply. Simulate that in the fixture store.
+        (self.dir / "accept.py").write_text(f"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, {str(REPO / 'tests/support')!r})
+import t3_store
+home = Path.home()
+t3_store.add(home / '.t3', 'orchestration_v2_projection_messages',
+             thread_id='accepted', role='user', payload_json=json.dumps(dict(text=(home / 'received').read_text())))
+""")
         t3 = _write_fake_bin(self.dir / ".local/bin/t3", """
 case "$1 $2" in
   "usage limits") cat "$HOME/limits" ;;
@@ -228,8 +249,9 @@ case "$1 $2" in
     grep -q "estimated .* weekly points" "$HOME/caller-output" || exit 12
     tail -1 "$HOME/agent-ops/workflows.jsonl" | grep -q '"outcome":"estimate"' || exit 8
     cat > "$HOME/received"
+    if test -f "$HOME/accepted"; then python3 "$HOME/accept.py" || exit 13; exit 130; fi
     if test -f "$HOME/interrupted"; then exit 130; fi
-    if test -f "$HOME/refuse"; then echo "The server refused the arguments: invalid provider" >&2; exit 1; fi
+    if test -f "$HOME/refuse"; then echo "Model example is not advertised by provider sample." >&2; exit 1; fi
     echo '{"threadId":"new"}' ;;
   *) exit 11 ;;
 esac""")
@@ -245,10 +267,35 @@ esac""")
             self.assertIn("lead-next "+flag+" JOB-1 BRIEF_FILE",hook.stderr)
         def start(flag="--start"):
             return self.run_cli(flag,"JOB-1",str(brief),now=at(0),extra_env=env)
+        # Positive hourly pace is insufficient while the last hard-capable
+        # account is still paying for a start. Let the ordinary item pass.
+        normal = self.plane_file.read_text()
+        hard = dict(json.loads(normal)[0], key="JOB-2", labels=["hard-build"], created_at=at(-200))
+        self.plane_file.write_text(json.dumps([hard, *json.loads(normal)]))
+        limits = (self.dir / "limits").read_text()
+        available = json.loads(limits)
+        available["accounts"][1]["limits"]["windows"][0]["usedPercent"] = 10
+        (self.dir / "limits").write_text(json.dumps(available))
+        (meters / "dispatch.json").write_text(json.dumps(dict(since=at(-120), starts=[
+            dict(key="claudeAgent", at=at(-1), cost=5, id="earlier", kind="lead", item="JOB-3")
+        ])))
+        blocked = self.run_cli("--start", "JOB-2", str(brief), now=at(0), extra_env=env)
+        self.assertIn("JOB-1", blocked.stdout)
+        self.assertFalse((self.dir / "received").exists())
+        ordinary = start()
+        self.assertIn("Started new", ordinary.stdout, ordinary.stderr)
+        (meters / "dispatch.json").unlink()
+        self.plane_file.write_text(normal)
+        (self.dir / "limits").write_text(limits)
         interrupted = self.dir / "interrupted"
         interrupted.touch()
         self.assertNotEqual(start().returncode, 0)
         interrupted.unlink()
+        self.assertNotIn("Started new", start().stdout)
+        (meters / "dispatch.json").unlink()
+        (self.dir / "accepted").touch()
+        self.assertIn("Started accepted", start().stdout)
+        (self.dir / "accepted").unlink()
         self.assertNotIn("Started new", start().stdout)
         (meters / "dispatch.json").unlink()
         (self.dir / "refuse").touch()
@@ -257,13 +304,20 @@ esac""")
         first=start()
         self.assertEqual(first.returncode,0,first.stderr)
         self.assertRegex(first.stdout,r"estimated .* weekly points.*\nStarted new")
+        saved = json.loads((meters / "dispatch.json").read_text())["starts"][0]
+        self.assertGreaterEqual(datetime.datetime.fromisoformat(saved["at"].replace("Z", "+00:00")).timestamp(),
+                                (self.dir / "received").stat().st_mtime_ns // 1_000_000 / 1000)
         self.assertIn("Do the work",(self.dir/"received").read_text())
         self.assertIn("Wait",start().stdout)
         # Independently replay the same readings without the new start.
         (meters/"dispatch.json").unlink()
+        original = brief.read_text()
+        brief.write_text("Seat: Fresh Player — Try the retry button and report the result here.\nBoard item: JOB-1")
         player=start("--player")
+        brief.write_text(original)
         self.assertIn("Started new",player.stdout,player.stderr)
         self.assertTrue((self.dir/"received").read_text().startswith("Seat: Test Player"))
+        self.assertIn("Try the retry button and report the result here.", (self.dir/"received").read_text())
         (meters/"dispatch.json").unlink()
         def scan(minutes=0):
             r=subprocess.run(["node","--experimental-strip-types",str(share/"steward-checks/allowance-check.ts"),"--t3",str(t3)],
@@ -281,15 +335,24 @@ esac""")
         scan(10)
         reports = lambda: [r for r in map(json.loads, self.workflows_log.read_text().splitlines()) if r.get("startRun") == "early"]
         self.assertEqual([r["outcome"] for r in reports()], ["awaiting-meter"])
+        # A start consults a temporary reading. Only the scheduled check
+        # persists a reading and therefore owns settlement.
+        accounts[0]["limits"]["checkedAt"] = at(15)
+        accounts[0]["limits"]["windows"][0]["usedPercent"] += 1
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
+        interrupted.touch()
+        start()
+        interrupted.unlink()
+        self.assertEqual([r["outcome"] for r in reports()], ["awaiting-meter"])
         accounts[0]["limits"]["checkedAt"] = at(20)
         accounts[0]["limits"]["windows"][0]["usedPercent"] += 1
         (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
         scan(20)
         self.assertEqual([r["outcome"] for r in reports()], ["awaiting-meter", "partial"])
         costs = {part["key"]: part["points"] for part in reports()[-1]["parts"]}
-        self.assertEqual(costs, {"codex": 1, "claudeAgent": 5})
+        self.assertEqual(costs, {"codex": 2, "claudeAgent": 5})
         outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
-        self.assertEqual(outcomes.count("started"),2)
+        self.assertEqual(outcomes.count("started"),4)
         self.assertEqual(outcomes.count("refused"),1)
 
     def test_end_to_end_ranking_owner_waits_tail_read_and_action_log_privacy(self) -> None:
@@ -361,6 +424,9 @@ esac""")
         # (2) Sonnet lead still covers normal jobs while Opus reviewer covers hard-build.
         raw = json.loads(self.seat_models.read_text(encoding="utf-8"))
         del raw["lead_rotation"]
+        defaults = self.dir / ".local/share/agent-harness/seats/lead-defaults.json"
+        defaults.parent.mkdir(parents=True, exist_ok=True)
+        defaults.write_text(json.dumps(json.loads((REPO / "tests/seat-models/fixtures/seat-models.json").read_text())["lead_rotation"]))
         raw["reviewers"][0]["label"] = "Opus 5.6 high"
         raw["lead"] = {"label": "Opus 5.6 low", "instanceId": "claudeAgent", "model": "claude-opus-5-6", "options": []}
         self.seat_models.write_text(json.dumps(raw), encoding="utf-8")
@@ -375,8 +441,17 @@ esac""")
         ])
         r_lead_opus = self.run_cli("--json", now="2026-12-25T07:05:00Z")
         self.assertEqual(r_lead_opus.returncode, 0, r_lead_opus.stderr)
+        self.assertIn("google-opus", [m["name"] for m in json.loads(r_lead_opus.stdout)["models"]])
         p_lo = json.loads(r_lead_opus.stdout)["pick"]
         self.assertEqual((p_lo["item"]["key"], p_lo["model"]["label"]), ("AGENT-800", "Opus 5.6 low"))
+
+        # A Google Opus lead has no reading here. The other Opus can still take hard builds.
+        raw["lead"] = {"label": "Google Opus", "instanceId": "antigravity", "model": "claude-opus-5-5", "options": []}
+        self.seat_models.write_text(json.dumps(raw), encoding="utf-8")
+        other = self.run_cli("--json", now="2026-12-25T07:05:00Z")
+        self.assertEqual(other.returncode, 0, other.stderr)
+        pick = json.loads(other.stdout)["pick"]
+        self.assertEqual((pick["item"]["key"], pick["model"]["instanceId"]), ("AGENT-800", "claudeAgent"))
 
         # With Sonnet lead, hard-build still routes to Opus reviewer (never Sonnet).
         raw["lead"] = {"label": "Sonnet 5.5", "instanceId": "claudeAgent", "model": "claude-sonnet-5-5", "options": []}
@@ -408,10 +483,10 @@ esac""")
         self.assertEqual(r_5h.returncode, 0, r_5h.stderr)
         d_5h = json.loads(r_5h.stdout)
         self.assertIsNone(d_5h["pick"])
-        by_inst = {m["instanceId"]: m for m in d_5h["models"]}
-        self.assertFalse(by_inst["antigravity"]["eligible"])
-        self.assertAlmostEqual(by_inst["antigravity"]["headroomPerHour"], 0.74)
-        self.assertAlmostEqual(by_inst["claudeAgent"]["headroomPerHour"], -0.50)
+        by_name = {m["name"]: m for m in d_5h["models"]}
+        self.assertFalse(by_name["neon"]["eligible"])
+        self.assertAlmostEqual(by_name["neon"]["headroomPerHour"], 0.74)
+        self.assertAlmostEqual(by_name["opus"]["headroomPerHour"], -0.50)
 
         # After 5h reset at 07:20Z, Google becomes eligible and picks normal job while skipping hard-build.
         r = self.run_cli("--json", now="2026-12-25T07:25:00Z")

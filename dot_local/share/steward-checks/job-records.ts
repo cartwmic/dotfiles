@@ -51,11 +51,18 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
   }
   // A switch changes the account, not the amount of work already done.
   const total = new Map<string, number>();
-  for (const turns of groups.values()) for (const t of turns) total.set(t.id, (total.get(t.id) ?? 0) + ((t.end ?? t.start) - t.start));
+  const latest = new Map<string, number>();
+  for (const turns of groups.values()) for (const t of turns) {
+    total.set(t.id, (total.get(t.id) ?? 0) + ((t.end ?? t.start) - t.start));
+    latest.set(t.id, Math.max(latest.get(t.id) ?? 0, t.start));
+  }
   for (const turns of groups.values()) {
     const here = new Map<string, number>();
     for (const t of turns) here.set(t.id, (here.get(t.id) ?? 0) + ((t.end ?? t.start) - t.start));
-    for (const t of turns) t.priorMs = total.get(t.id)! - here.get(t.id)!;
+    for (const t of turns) {
+      t.priorMs = total.get(t.id)! - here.get(t.id)!;
+      t.movedAway = t.start < latest.get(t.id)!;
+    }
   }
   return groups;
 }

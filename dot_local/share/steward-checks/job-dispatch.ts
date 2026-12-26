@@ -27,16 +27,27 @@ interface State {
 }
 
 // Match build_rotation in lead-next for tables installed before lead_rotation.
-export function rotation(seats: SeatModels): LeadRotationEntry[] {
+export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = []): LeadRotationEntry[] {
   if (seats.lead_rotation?.length) return seats.lead_rotation;
-  const lead = { name: "lead", ...seats.lead };
-  const result: LeadRotationEntry[] = [lead];
-  if (!lead.model.includes("opus")) {
-    const opus = seats.reviewers.find((r) => r.model.includes("opus"));
-    if (opus) result.push(opus);
+  const result: LeadRotationEntry[] = [];
+  for (const r of [{ name: "lead", ...seats.lead }, ...seats.reviewers]) {
+    const opus = r.model.includes("opus");
+    const same = result.filter(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model));
+    if (same.length && (!opus || same.some(entry => entry.tags?.includes("hard-build")))) continue;
+    result.push({ ...r, tags: opus ? ["hard-build"] : [] });
   }
-  for (const r of seats.reviewers) if (!result.some((entry) => entry.instanceId === r.instanceId)) result.push(r);
-  return result.map((r) => (r.model.includes("opus") ? { ...r, tags: ["hard-build"] } : r));
+  for (const r of defaults) {
+    if (r.instanceId === "antigravity" && !result.some(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model))) result.push(r);
+  }
+  return result;
+}
+
+type Status = Pick<LeadRotationEntry, "name" | "instanceId" | "model"> & { eligible: boolean };
+export function eligibleModels(roster: LeadRotationEntry[], statuses: Status[], hard: boolean) {
+  return roster.filter(r =>
+    (!hard || r.tags?.includes("hard-build")) &&
+    statuses.some(m => m.eligible && m.name === r.name && m.instanceId === r.instanceId && m.model === r.model)
+  );
 }
 
 export function jobLog(starting: boolean, run: string, now: number) {
@@ -60,7 +71,7 @@ export function announce(start: Start, label: string, samples: number, log: Retu
 // can follow an accepted request, even when the CLI reports an error.
 export function refused({ code, timedOut, stderr }: { code: number; timedOut: boolean; stderr: string }) {
   if (timedOut || code <= 0 || code >= 128) return false;
-  return /^(?:The server refused the (?:arguments|request):|Model .+ on provider .+ rejected options:|No running T3 Code server uses |Thread .+ (?:was not found|is no longer available)\b|Invalid arguments\b|Unknown option\b)/i.test(
+  return /^(?:The server refused the (?:arguments|request):|Model .+ (?:on provider .+ rejected options:|is not advertised by provider |needs provider )|Provider instance .+ is disabled for project |No running T3 Code server uses |Thread .+ (?:was not found|is no longer available)\b|Invalid arguments\b|Unknown option\b)/i.test(
     stderr.trim(),
   );
 }
@@ -73,7 +84,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
   const run = randomUUID();
   const log = jobLog(!!args.length, run, now);
   if (existsSync(join(dir, "manual"))) return "Manual starts enabled";
-  const roster = rotation(loadSeatModels());
+  const defaults = join(home, ".local/share/agent-harness/seats/lead-defaults.json");
+  const roster = rotation(loadSeatModels(), existsSync(defaults) ? JSON.parse(readFileSync(defaults, "utf8")) : []);
   // An OS lock releases on process death, including a watchdog timeout.
   const mutex = new DatabaseSync(lock);
   try {
@@ -95,7 +107,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       fillEstimates(measured);
       const accounts = measured.filter((a) => roster.some((r) => pool(r.instanceId, r.model) === a.key));
       const activity = [...groups].map(([key, turns]) => ({ key, turns }));
-      for (const s of state.starts) {
+      // A launch sees a temporary reading. Only the scan that keeps that
+      // reading can advance the account totals and settle a job.
+      for (const s of args.length ? [] : state.starts) {
         if (s.reported || !s.id) continue;
         // Save each observed charge once, before its reading ages out.
         const totals = (s.totals ??= {});
@@ -139,8 +153,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         s.pending = true;
         s.reported = final;
       }
-      save();
-      const summary = accounts.map((a) => {
+      if (!args.length) save();
+      // Spending outside the launch rotation still counts against the plan.
+      const summary = measured.map((a) => {
         const started = [...a.jobs.values()].filter((j) => state.starts.some((s) => s.id === j.turn.id));
         const since = Date.parse(state.since);
 
@@ -169,9 +184,12 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const brief = readFileSync(path, "utf8").trim();
         if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item) || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
-        // Give the board picker this scan, even between watchdog writes.
+        // Rank the board with only accounts that can pay for this job.
+        // Otherwise a hard build can hide a runnable ordinary job.
+        const ready = available.filter(a => choose([a], kind));
+        const allowances = rows.filter(row => ready.some(a => a.key === account(row)));
         const snapshot = join(dir, "dispatch-reading.jsonl");
-        writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances: rows }) + "\n", { mode: 0o600 });
+        writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances }) + "\n", { mode: 0o600 });
         const board = await runCommandResult(picker, ["--json", "--project", item.split("-")[0]!], {
           timeout: 90000,
           env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot },
@@ -182,12 +200,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           log("wait", { item, kind, reason: "not next on board" });
           return "Wait in Todo. " + report.summary;
         }
-        const allowed = roster.filter(
-          (r) =>
-            (!report.pick?.item.hard || kind === "player" || r.tags?.includes("hard-build")) &&
-            report.models.some((m: { name: string; eligible: boolean }) => m.name === r.name && m.eligible),
-        );
-        const candidates = available.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
+        const allowed = eligibleModels(roster, report.models, kind === "lead" && report.pick?.item.hard);
+        const candidates = ready.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
         const pick = choose(candidates, kind);
         if (!pick) {
           log("wait", { item, kind });
@@ -206,7 +220,10 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (context.code) throw Error("Cannot read the requesting thread");
         const project = JSON.parse(context.stdout).thread.projectId;
         const chosen = candidates.find((a) => a.key === pick.key)!;
-        if (Date.now() >= chosen.expires) return "Wait for a fresh reading after renewal";
+        if (Date.now() >= chosen.expires) {
+          log("wait", { kind, item, reason: "renewal during lookup" });
+          return "Wait for a fresh reading after renewal";
+        }
         const start = {
           run,
           key: pick.key,
@@ -225,7 +242,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           selected.model,
           ...selected.options.flatMap((o) => ["--option", o.id + "=" + o.value]),
         ];
-        const body = brief.replace(/^Seat: (?:Lead|(?:Test |Fresh )?Player)\b[^\n]*\n?/i, "");
+        const body = brief.replace(/^Seat: (?:Lead|(?:Test |Fresh )?Player)\b/i, "").trimStart();
         const text =
           "Seat: " +
           (kind === "lead" ? "Lead" : "Test Player") +
@@ -237,20 +254,32 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           "\n" +
           body;
         // Save before sending. A lost reply must not cause a duplicate start.
+        const before = db.prepare("SELECT coalesce(max(rowid),0) AS last FROM orchestration_v2_projection_messages").get()!.last;
         state.starts.push(start);
         save();
         const result = await runCommandResult(t3Bin(), ["thread", "start", project, "-", ...modelArgs, "--json"], { timeout: 30000, input: text });
         if (result.code) {
-          if (refused(result)) {
+          // An accepted start can outlive the CLI. Check what T3 recorded
+          // during this request before releasing any reservation.
+          const accepted = db
+            .prepare(
+              `SELECT thread_id FROM orchestration_v2_projection_messages
+            WHERE rowid>? AND role='user' AND json_extract(payload_json,'$.text')=? LIMIT 1`,
+            )
+            .get(before, text);
+          if (accepted) start.id = String(accepted.thread_id);
+          else if (refused(result)) {
             state.starts.pop();
             save();
             log("refused", { item, kind, account: pick.key });
             throw Error("T3 refused the start. The reservation was released.");
-          }
-          throw Error("Start unconfirmed. Check T3 before retrying.");
+          } else throw Error("Start unconfirmed. Check T3 before retrying.");
+        } else {
+          const reply = JSON.parse(result.stdout);
+          start.id = reply.threadId ?? reply.thread?.threadId ?? reply.id ?? "";
         }
-        const reply = JSON.parse(result.stdout);
-        start.id = reply.threadId ?? reply.thread?.threadId ?? reply.id ?? "";
+        // The launch itself can cross renewal. Space jobs from confirmation.
+        start.at = new Date().toISOString();
         save();
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
         log("started", { id: start.id, item, kind, account: pick.key, points: start.cost });

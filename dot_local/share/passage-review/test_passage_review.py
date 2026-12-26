@@ -79,6 +79,7 @@ class PassageReviewCliTests(unittest.TestCase):
         step_index = 0
         search_from = 0
         try:
+            # safety-deadline: fail if the terminal never reaches the next prompt
             while time.monotonic() < deadline:
                 if step_index < len(steps):
                     marker = steps[step_index][0].encode()
@@ -474,8 +475,7 @@ vim.ui.select = function(items, opts, choice)
   end
 end
 vim.cmd("PassageReview")
-vim.wait(1000, function() return #prompts >= 2 end)
-vim.wait(200)
+vim.wait(1000, function() return #prompts >= 3 end)
 -- Nothing pending is left, so the picker comes back with just "new".
 assert(#prompts == 3, "expected the picker again, got " .. #prompts .. " prompts")
 """)
@@ -591,7 +591,7 @@ local M = dofile(vim.env.PASSAGE_REVIEW_LUA)
 M.open(vim.env.PASSAGE_REVIEW_ID)
 require("md-render.preview").toggle()
 vim.api.nvim_exec_autocmds("BufWinEnter", {})
-vim.wait(200)
+vim.wait(1000, function() return vim.b.md_render end)
 local view = vim.api.nvim_get_current_buf()
 assert(vim.b[view].md_render, "expected the md-render view")
 local row = vim.fn.search("second item")

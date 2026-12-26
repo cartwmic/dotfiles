@@ -57,6 +57,7 @@ FAKE_GH_PROCESS = (_FAKE_GH_HEAD + '''if os.environ.get("FAKE_GH_SLEEP"):
     with open(os.path.join(d, "gh.pid"), "w") as f:
         f.write(str(os.getpid()))
     import time
+    # real-clock: the wrapper signal must reach a real child that is still alive
     time.sleep(float(os.environ["FAKE_GH_SLEEP"]))
 if os.environ.get("FAKE_GH_SIGNAL"):
     os.kill(os.getpid(), int(os.environ["FAKE_GH_SIGNAL"]))

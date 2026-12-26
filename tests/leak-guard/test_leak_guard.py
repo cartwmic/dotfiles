@@ -122,7 +122,8 @@ else:
 FAKE_CLAUDE_PROCESS = FAKE_CLAUDE.replace('''elif mode == "hang":
     sys.exit("fake claude: FAKE_CLAUDE=hang needs the process fake: write FAKE_CLAUDE_PROCESS as claude")
 ''', '''elif mode == "hang":
-    time.sleep(30)
+    import signal
+    signal.alarm(30); signal.pause()
 ''')
 
 FAKE_CHECKER = r'''#!/usr/bin/env python3
@@ -1110,6 +1111,7 @@ class PrePush(Base):
         slow = self.tmp / "claude-clean.py"
         slow.write_text(FAKE_CLAUDE)
         slow.chmod(0o755)
+        # real-clock: compare overlapping calls with the sum of their real durations
         (self.bin / "claude").write_text('#!/bin/sh\nsleep 0.5\nexec "%s" "$@"\n' % slow)
         tip = self.big_branch(files=1, lines=50_000)
         done = self.guard("pre-push", "origin", str(self.remote), stdin=self.push_line(tip),

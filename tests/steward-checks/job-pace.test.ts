@@ -1,4 +1,4 @@
-import { announce, jobLog, rotation, refused } from "../../dot_local/share/steward-checks/job-dispatch.ts";
+import { announce, jobLog, rotation, eligibleModels, refused } from "../../dot_local/share/steward-checks/job-dispatch.ts";
 import { readFileSync, mkdtempSync, rmSync, openSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -119,8 +119,10 @@ it("a first player uses player time from another plan at the receiving plan's pr
 
 it("uses the original seat table without an installed rotation", () => {
   const seats = JSON.parse(readFileSync("tests/seat-models/fixtures/seat-models.json", "utf8"));
+  const defaults = seats.lead_rotation;
   delete seats.lead_rotation;
-  const fallback = rotation(seats);
+  const fallback = rotation(seats, defaults);
+  assert.ok(fallback.some(r => r.name === "google-opus"));
   assert.equal(fallback[0]!.model, seats.lead.model);
   assert.ok(fallback.some((r) => r.tags?.includes("hard-build")));
   assert.ok(fallback.some((r) => r.instanceId === "codex"));
@@ -166,6 +168,14 @@ it("a small unread chat does not consume the entire week", () => {
   const a = forecast(idle, [done, { ...lead("chat"), kind: "other", start: now, end: null }], history, now + hour / 20);
   assert.ok(a.pending > 0);
   assert.ok(choose([a], "lead"));
+});
+it("allows a small job in a fresh session before paired readings exist", () => {
+  const first = history.map(({ at, account, usedPercent, resetsAt }) => ({ at, account, usedPercent, resetsAt }));
+  for (const driver of ["codex", "claudeAgent"]) {
+    const fresh = { ...row, driver, perHour: 0, sessionResetsAt: time(5) };
+    assert.ok(choose([forecast({ ...fresh, sessionLeft: 100 }, [done], first, now)], "lead"));
+    assert.equal(choose([forecast({ ...fresh, sessionLeft: 50 }, [done], first, now)], "lead"), undefined);
+  }
 });
 it("uses the observed Google window ratio before the first paired readings", () => {
   const first = history.map(({ at, account, usedPercent, resetsAt }) => ({ at, account, usedPercent, resetsAt }));
@@ -236,6 +246,9 @@ it("releases a refused request but keeps a reservation after a lost reply", () =
     "The server refused the arguments: invalid provider",
     "The server refused the request: invalid project",
     "Model example on provider sample rejected options: invalid",
+    "Model example is not advertised by provider sample.",
+    "Model example needs provider sample at v2 or newer, version unavailable.",
+    'Provider instance "sample" is disabled for project example.',
     "No running T3 Code server uses /example. Start T3 Code, then retry.",
     "Thread example was not found",
     "Thread example is no longer available.",
@@ -299,4 +312,73 @@ it("a move waits for both meters and stops on costly repeated work or missing ca
   assert.match(costly.stopped!, /repeating work/);
   assert.match(assessHandoff(move, src, after, ms, undefined, 0)!.stopped!, /missing cache/);
   assert.equal(assessHandoff(move, src, after, ms, 0, 0), undefined);
+});
+
+it("renewal between the first turn and confirmation clears only the old week's spacing", () => {
+  const start = { id: "done", key: "codex", at: time(-0.49), resetsAt: time(-0.5), cost: 2 };
+  for (const offset of [-0.51, -0.48]) {
+    const a = forecast({ ...row, resetsAt: time(167.5), expected: undefined, perHour: 0 }, [{ ...done, start: now + offset * hour }], history, now);
+    assert.equal(availableAccounts([a], [start]).length, offset < -0.5 ? 1 : 0);
+  }
+});
+
+it("a meter refill with the same deadline clears only starts known to precede it", () => {
+  const samples = [41.93, 0.36, 0.5].map((usedPercent, i) => ({ ...history[i]!, usedPercent }));
+  const a = forecast({ ...row, perHour: 0, mayUsePerHour: 0.5 }, [], samples, now);
+  const start = { key: a.key, cost: 2, resetsAt: row.resetsAt };
+  assert.equal(availableAccounts([a], [{ ...start, at: time(-2.1) }]).length, 1);
+  assert.equal(availableAccounts([a], [{ ...start, at: time(-1.5) }]).length, 0);
+  assert.equal(availableAccounts([a], [{ ...start, at: time(-0.5) }]).length, 0);
+});
+
+it("an unfinished lead still needs room between turns until it settles", () => {
+  const tight = { ...row, expected: undefined, left: 3, perHour: 0 };
+  const waiting = { ...lead("waiting"), end: now - hour / 16 };
+  const a = forecast(tight, [done, waiting], history, now);
+  assert.ok(a.pending > 0);
+  assert.equal(choose([a], "lead"), undefined);
+  assert.equal(forecast(tight, [done, { ...waiting, finished: true }], history, now).pending, 0);
+});
+
+it("a long pause reserves multiple turns only up to each renewal", () => {
+  const samples = [-5, -4, -3, -2, -1, 0].map(n => ({ ...history[0]!, at: time(n), usedPercent: 40+n }));
+  const jobs = [
+    { ...done, id: "short", start: now - 5 * hour, end: now - 4 * hour },
+    { ...done, id: "long", start: now - 4 * hour, end: now },
+    { ...lead("waiting"), start: now - 4 * hour, end: now - hour },
+  ];
+  const a = forecast(row, jobs, samples, now);
+  assert.equal(a.estimates.lead!.ms, 2.5 * hour);
+  assert.equal(a.pending, 2.5 * hour * a.price);
+  const soon = forecast({ ...row, expected: undefined, resetsAt: time(1) }, jobs, samples, now);
+  assert.equal(soon.pending, 0.75 * hour * a.price);
+  const short = forecast({ ...row, driver: "antigravity", perHour: 0, sessionLeft: 8, sessionResetsAt: time(1) }, jobs, samples, now);
+  assert.ok(short.room(1) > 0);
+  assert.ok(short.room(1.5) < 0);
+  const oldest = { ...jobs[2]!, start: now - 6 * hour };
+  const beyond = forecast(row, [...jobs.slice(0, 2), oldest], samples, now);
+  assert.equal(beyond.pending, 2.5 * hour * beyond.price);
+  assert.equal(forecast(row, [...jobs.slice(0, 2), { ...jobs[2]!, movedAway: true }], samples, now).pending, 0);
+});
+
+it("matching reviewer names cannot transfer eligibility across Google plans", () => {
+  const seats = JSON.parse(readFileSync("tests/seat-models/fixtures/seat-models.json", "utf8"));
+  const defaults = seats.lead_rotation;
+  delete seats.lead_rotation;
+  const google = defaults.find((r: { name: string }) => r.name === "google-opus");
+  seats.reviewers = [{ ...google, name: "neon" }];
+  const entries = rotation(seats, defaults);
+  const statuses = entries.map(r => ({ ...r, eligible: r.model.startsWith("gemini-") }));
+  assert.equal(entries.filter(r => r.name === "neon").length, 2);
+  assert.deepEqual(eligibleModels(entries, statuses, false).map(r => r.model), [statuses.find(r => r.eligible)!.model]);
+});
+
+it("both Opus accounts can take hard builds without an explicit rotation", () => {
+  const seats = JSON.parse(readFileSync("tests/seat-models/fixtures/seat-models.json", "utf8"));
+  const defaults = seats.lead_rotation;
+  delete seats.lead_rotation;
+  seats.lead = defaults.find((r: { name: string }) => r.name === "google-opus");
+  const entries = rotation(seats, defaults);
+  const statuses = entries.map(r => ({ ...r, eligible: r.instanceId === "claudeAgent" }));
+  assert.deepEqual(eligibleModels(entries, statuses, true).map(r => r.name), ["opus"]);
 });

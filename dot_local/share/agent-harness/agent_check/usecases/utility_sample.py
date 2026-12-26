@@ -55,7 +55,7 @@ def timestamp(value: object) -> datetime | None:
 def recent_refusals(rows: Iterable[dict], now: datetime) -> Iterator[Refusal]:
     start = now - timedelta(days=WINDOW_DAYS)
     for row in rows:
-        if row.get("action") != "stop" or row.get("outcome") != "refused":
+        if row.get("action") != "stop" or row.get("outcome") != "refused" or row.get("by_hand"):
             continue
         when = timestamp(row.get("utc"))
         if when is None or not start <= when <= now or not isinstance(row.get("action_id"), str):

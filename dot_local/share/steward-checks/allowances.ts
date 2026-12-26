@@ -296,12 +296,13 @@ export interface JudgeInput {
   history: readonly HistoryLine[];
   marks: Marks;
   expected?: Expected;
+  expectedSince?: number;
   /** Make one message marked as a test, whatever the numbers say. */
   test?: boolean;
 }
 export interface JudgeResult { allowances: Judged[]; notices: Notice[]; marks: Marks; keep: HistoryLine[]; paceChanges: PaceChange[]; ended: Ended[] }
 
-export function judge({ now, t3, hub = [], history, marks, expected = {}, test = false }: JudgeInput): JudgeResult {
+export function judge({ now, t3, hub = [], history, marks, expected = {}, expectedSince, test = false }: JudgeInput): JudgeResult {
   const seen = new Set(history.map((h) => `${h.account} ${Date.parse(h.at)}`));
   const latestAt = new Map<string, number>();
   for (const h of history) {
@@ -333,16 +334,21 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, test =
     // If it passes without a renewal, protect the cushion through the old week.
     const promised = plan && Date.parse(plan.resetsAt);
     const inWeek = promised !== undefined && resetMs !== null && promised < resetMs && promised > resetMs - 7 * 24 * HOUR_MS;
-    // A free reset can lower usage without moving the weekly date.
-    let peak = 0;
+    // The last reading before the plan was saved is its baseline.
+    // An earlier refill belongs to the old plan, even on the same deadline.
     let renewed = false;
-    if (inWeek && now >= promised) {
+    if (inWeek) {
+      const since = expectedSince ?? promised;
+      let peak = 0;
       for (const h of history) {
-        if (h.account !== a.key || !sameReset(h.resetsAt, a.resetsAt) || h.usedPercent == null) continue;
-        if (Date.parse(h.at) >= promised && peak > h.usedPercent + RESET_FALL) renewed = true;
-        peak = Math.max(peak, h.usedPercent);
+        if (h.account !== a.key || h.usedPercent == null || Date.parse(h.at) > a.at) continue;
+        if (Date.parse(h.at) < since) peak = h.usedPercent;
+        else {
+          if (peak > h.usedPercent + RESET_FALL) renewed = true;
+          peak = Math.max(peak, h.usedPercent);
+        }
       }
-      renewed ||= peak > a.usedPercent + RESET_FALL && a.at >= promised;
+      renewed ||= a.at >= since && peak > a.usedPercent + RESET_FALL;
     }
     const current = inWeek && !renewed;
     const early = current && promised > now ? plan : undefined;
