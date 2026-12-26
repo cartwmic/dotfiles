@@ -110,3 +110,7 @@ class Delivery(unittest.TestCase):
         rows = (self.state/'workflows.jsonl').read_text()
         self.assertNotIn('original', rows)
         self.assertTrue(any(json.loads(line).get('count') == 2 for line in rows.splitlines()))
+
+
+if __name__ == "__main__":
+    unittest.main()
