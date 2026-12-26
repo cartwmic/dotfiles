@@ -29,6 +29,7 @@ GUARDS = {
 STOP_RULES = (
     "unverified-assertion",
     "quantitative-show-work",
+    "empty-promise",
 )
 
 CHECK_MODES = {
