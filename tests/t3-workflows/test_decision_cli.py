@@ -944,6 +944,20 @@ class Close(SupersedeBase):
         env = {"FAKE_QUESTIONS": json.dumps(self.cards), **(extra or {})}
         return self.run_cmd(CLOSE, args, env=env, real=real)
 
+    def test_withdraw_intent_and_merge_risk_by_exact_run_without_answering(self):
+        self.cards = [listed_card("intent-run"), listed_card("risk-run"), listed_card("other", item="intent-run")]
+        for card, key in zip(self.cards, ("intent", "merge-risk")):
+            card["request"]["data"]["key"] = key
+            proc = self.close(["--run", card["runId"], "--reason", "asked in error"])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.close(["--run", "risk", "--reason", "partial"]).returncode, 4)
+        self.assertEqual(self.withdraws(), [
+            ["workflow", "withdraw", "--run", run, "--wait", "decision", "--reason", "asked in error", "--json"]
+            for run in ("intent-run", "risk-run")
+        ])
+        self.assertEqual(self.subcommands(), [["workflow", "questions"], ["workflow", "withdraw"]] * 2
+                         + [["workflow", "questions"]])
+
     def test_closes_each_open_card_with_the_item_after_trimming_and_writes_a_row_each(self):
         self.cards = [listed_card("a", item="pr-12"), listed_card("b", item=" pr-12 "), listed_card("c", item="pr-13"), listed_card("d")]
         proc = self.close(["pr-12", "--reason", "merged"], real=True)
