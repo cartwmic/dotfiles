@@ -1,0 +1,3 @@
+# macOS only (see .chezmoiignore). mise 2026.11.8's default aube npm backend fails TLS to tuf-repo-cdn.sigstore.dev ("bad protocol version"); standard npm installs pinned packages cleanly.
+[settings.npm]
+package_manager = "npm"
