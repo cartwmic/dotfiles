@@ -1,4 +1,5 @@
 """Tests for browse-relay.service, wait-relay.py readiness ownership check, 94_browse_relay_linux.sh, and shell PATH precedence."""
+import hashlib
 import http.server
 import json
 import os
@@ -56,7 +57,7 @@ def render_template(path, home="/home/test", profile="personal", os_name="linux"
 
 
 class BrowseRelayServiceTest(unittest.TestCase):
-    def test_unit_enables_managed_idle_shutdown_and_uses_wait_relay(self):
+    def test_unit_sets_managed_relay_and_uses_wait_relay(self):
         text = UNIT.read_text()
         self.assertIn("Environment=OPENCODE_BROWSER_MANAGED_RELAY=1", text)
         self.assertIn("ExecStart=%h/.local/share/mise/shims/browse serve", text)
@@ -110,6 +111,8 @@ class BrowseRelayServiceTest(unittest.TestCase):
         rendered = render_template(RELOAD_TMPL)
         self.assertIn("# unit:", rendered)
         self.assertIn("# wait:", rendered)
+        pin_sha = hashlib.sha256((ROOT / "dot_config/mise/conf.d/browse.toml").read_bytes()).hexdigest()
+        self.assertIn(f"# pin:  {pin_sha}", rendered)
         for active, expected in (
             (False, ["--user show-environment", "--user daemon-reload", "--user is-active --quiet browse-relay.service"]),
             (True, ["--user show-environment", "--user daemon-reload", "--user is-active --quiet browse-relay.service", "--user restart browse-relay.service"]),
