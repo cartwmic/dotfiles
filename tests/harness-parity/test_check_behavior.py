@@ -53,13 +53,14 @@ AGENT_HEADER_COMMENT = AGENT_HEADER_PREFIX + "Looks good to merge."
 PI_HARNESS_RUNNER = r"""
 import { pathToFileURL } from "node:url";
 
-const [extPath, eventName, eventJson, ctxJson] = process.argv.slice(2);
+const [extPath, eventName, eventJson, ctxJson, preEventsJson] = process.argv.slice(2);
 const mod = await import(pathToFileURL(extPath).href);
 const register = mod.default;
 const handlers = new Map();
 const sentUser = [];
 const sentCustom = [];
 register({
+  events: { on() {} },
   on(name, fn) {
     if (!handlers.has(name)) handlers.set(name, []);
     handlers.get(name).push(fn);
@@ -75,6 +76,13 @@ const event = JSON.parse(eventJson);
 const ctx = JSON.parse(ctxJson);
 ctx.sessionManager = { getSessionId: () => ctx.sessionId ?? "pi-sess" };
 ctx.ui = { notify() {} };
+if (preEventsJson) {
+  for (const [preName, preEv] of JSON.parse(preEventsJson)) {
+    for (const fn of handlers.get(preName) ?? []) {
+      await fn(preEv, ctx);
+    }
+  }
+}
 const results = [];
 for (const fn of handlers.get(eventName) ?? []) {
   results.push(await fn(event, ctx));
@@ -288,7 +296,8 @@ class CrossProgramCheckBehavior(unittest.TestCase):
             t3_store.add(self.ep_t3_home, "orchestration_v2_projection_provider_threads", provider_thread_id=f"pt-{harness}", driver=driver,
                          payload_json=json.dumps({"nativeThreadRef": {"nativeId": native_id}}))
             t3_store.add(self.ep_t3_home, "orchestration_v2_projection_runs", run_id=f"run-{harness}", thread_id=tid,
-                         provider_thread_id=f"pt-{harness}", status="running")
+                         provider_thread_id=f"pt-{harness}", status="running",
+                         payload_json=json.dumps({"startedAt": "2026-12-26T20:00:00Z"}))
 
         self.state = self.tmp / "state"
         (self.state / "agent-ops").mkdir(parents=True, exist_ok=True)
@@ -332,13 +341,13 @@ class CrossProgramCheckBehavior(unittest.TestCase):
     def _sh(self, command: str, stdin: str, env: dict):
         return subprocess.run(["sh", "-c", command], input=stdin, capture_output=True, text=True, timeout=30, env=env)
 
-    def _pi(self, extension: str, event_name: str, event: dict, env: dict, *, session_id: str = "pi-sess", cwd: str | None = None):
+    def _pi(self, extension: str, event_name: str, event: dict, env: dict, *, session_id: str = "pi-sess", cwd: str | None = None, pre_events: list | None = None):
         ext_path = PI_EXTENSIONS / extension / "index.ts"
         ctx = {"hasUI": False, "sessionId": session_id, "cwd": cwd or str(self.tmp)}
-        done = subprocess.run(
-            ["node", "--experimental-strip-types", "--disable-warning=ExperimentalWarning", str(self.pi_runner), str(ext_path), event_name, json.dumps(event), json.dumps(ctx)],
-            capture_output=True, text=True, timeout=30, env=env,
-        )
+        argv = ["node", "--experimental-strip-types", "--disable-warning=ExperimentalWarning", str(self.pi_runner), str(ext_path), event_name, json.dumps(event), json.dumps(ctx)]
+        if pre_events:
+            argv.append(json.dumps(pre_events))
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=30, env=env)
         self.assertEqual(done.returncode, 0, f"pi {extension} failed: {done.stderr}")
         return json.loads(done.stdout)
 
@@ -611,7 +620,7 @@ class CrossProgramCheckBehavior(unittest.TestCase):
             return any(m.get("msg", {}).get("customType") == "role-reminder" and "Seat: Lead" in m.get("msg", {}).get("content", "") for m in out["sentCustom"])
         return False
 
-    def _run_stop(self, harness: str, mode: str, reply_text: str, *, session: str | None = None, continuation: bool = False, extra_env: dict | None = None, transcript_path: str | None = None, save_cursor_reply: bool = True) -> tuple[bool, str]:
+    def _run_stop(self, harness: str, mode: str, reply_text: str, *, session: str | None = None, continuation: bool = False, extra_env: dict | None = None, transcript_path: str | None = None, save_cursor_reply: bool = True, pi_pre_events: list | None = None) -> tuple[bool, str]:
         self.turn += 1
         conv = session or (f"native-{harness}" if mode == "t3" else f"standalone-{harness}-{self.turn}")
         env = self._env(mode, harness, extra_env)
@@ -662,7 +671,7 @@ class CrossProgramCheckBehavior(unittest.TestCase):
             answer = json.loads(done.stdout)
             return "followup_message" in answer, answer.get("followup_message", "")
         event = {"messages": [{"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": reply_text}]}]}
-        out = self._pi("agent-check", "agent_end", event, env, session_id=conv)
+        out = self._pi("agent-check", "agent_end", event, env, session_id=conv, pre_events=pi_pre_events)
         if out["sentUser"]:
             return True, out["sentUser"][0]["text"]
         return False, ""
@@ -728,15 +737,24 @@ class CrossProgramCheckBehavior(unittest.TestCase):
             ]
             transcript.write_text("".join(json.dumps(s) + "\n" for s in steps), encoding="utf-8")
             blocked, _ = self._run_stop(harness, mode, PROMISE_REPLY, session=f"backed-{harness}", transcript_path=str(transcript))
+        elif harness == "pi":
+            pre_events = [["tool_result", {
+                "toolName": "write",
+                "input": {"path": str(repo / "notifications.py"), "content": NOTIFICATIONS_CODE},
+                "isError": False,
+                "content": [{"type": "text", "text": "ok"}],
+            }]]
+            blocked, _ = self._run_stop(harness, mode, PROMISE_REPLY, session=f"backed-{harness}", pi_pre_events=pre_events)
         else:
-            # T3 file_change record: Pi currently records empty diffStr (AGENT-724); Codex and Cursor record diffStr.
-            diff_str = "" if harness == "pi" else f"+++ notifications.py\n+{NOTIFICATIONS_CODE}"
+            # T3 file_change record with diffStr for Codex and Cursor.
+            diff_str = f"+++ notifications.py\n+{NOTIFICATIONS_CODE}"
             tid = f"t3-backed-{harness}"
             native_id = f"native-backed-{harness}"
             t3_store.add(self.ep_t3_home, "orchestration_v2_projection_provider_threads", provider_thread_id=f"pt-backed-{harness}", driver=harness,
                          payload_json=json.dumps({"nativeThreadRef": {"nativeId": native_id}}))
             t3_store.add(self.ep_t3_home, "orchestration_v2_projection_runs", run_id=f"run-backed-{harness}", thread_id=tid,
-                         provider_thread_id=f"pt-backed-{harness}", status="running")
+                         provider_thread_id=f"pt-backed-{harness}", status="running",
+                         payload_json=json.dumps({"startedAt": "2026-12-26T20:00:00Z"}))
             t3_store.add(self.ep_t3_home, "orchestration_v2_projection_turn_items", thread_id=tid, run_id=f"run-backed-{harness}", ordinal=1,
                          type="file_change", status="completed",
                          payload_json=json.dumps({"fileName": str(repo / "notifications.py"), "diffStr": diff_str}))

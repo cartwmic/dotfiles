@@ -162,14 +162,6 @@ LACKS = {
     },
     "pi": {
         "caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD),
-        "agent-check/empty-promise@standalone": Gap(
-            reason="Standalone Pi only counts empty promises until same-turn edits can be verified.",
-            item="AGENT-724",
-        ),
-        "agent-check/empty-promise-backed@t3": Gap(
-            reason="Pi inside T3 records file_change without diffStr, so backed edits are wrongly refused.",
-            item="AGENT-724",
-        ),
     },
 }
 
