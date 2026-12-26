@@ -5,15 +5,15 @@ import { existsSync, writeSync, unlinkSync, readFileSync, writeFileSync, renameS
 import { join } from "node:path";
 import type { SeatModels, LeadRotationEntry } from "../agent-harness/seats/load-seat-models.ts";
 import { loadSeatModels } from "../agent-harness/seats/load-seat-models.ts";
-import { appendWorkflowRow, setThreadModel, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
+import { appendWorkflowRow, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
 import { runCommandResult } from "../agent-harness/workflow_clients/scheduled-runtime.ts";
-import { type Commitment, account, choose, forecast, nextMove, pool, assessHandoff, measuredTurn, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
-import { firstInput, recentTurns, repeats } from "./job-records.ts";
+import { type Commitment, account, choose, forecast, pool, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
+import { recentTurns } from "./job-records.ts";
 import type { Judged } from "./allowances.ts";
 import type { HistoryLine } from "./burn-rate.ts";
 
-type Move = NonNullable<ReturnType<typeof nextMove>> & { at: string };
 type Start = Commitment & {
+  totals?: Record<string, { through: number; points: number; partial: boolean }>;
   pending?: boolean;
   reported?: boolean;
   run: string;
@@ -22,10 +22,7 @@ type Start = Commitment & {
   id: string;
 };
 interface State {
-  move?: Move;
-  stopped?: string;
   starts: Start[];
-  transfers?: Record<string, Commitment>;
   since: string;
 }
 
@@ -59,6 +56,15 @@ export function announce(start: Start, label: string, samples: number, log: Retu
   writeSync(fd, label + " estimated " + start.cost.toFixed(2) + " weekly points" + (samples ? "" : " using a fallback estimate") + ".\n");
 }
 
+// Only a definite refusal releases the reservation. Timeouts and signals
+// can follow an accepted request, even when the CLI reports an error.
+export function refused({ code, timedOut, stderr }: { code: number; timedOut: boolean; stderr: string }) {
+  if (timedOut || code <= 0 || code >= 128) return false;
+  return /^(?:The server refused the (?:arguments|request):|Model .+ on provider .+ rejected options:|No running T3 Code server uses |Thread .+ (?:was not found|is no longer available)\b|Invalid arguments\b|Unknown option\b)/i.test(
+    stderr.trim(),
+  );
+}
+
 export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number) {
   const dbFile = join(home, ".t3/userdata/statev2.sqlite");
   const lock = join(dir, "dispatch.lock");
@@ -73,15 +79,16 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
   try {
     mutex.exec("BEGIN EXCLUSIVE");
     const state: State = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { starts: [], since: utc };
-    function save(snapshot = JSON.stringify(state)) {
-      writeFileSync(file + ".tmp", snapshot, { mode: 0o600 });
+    function save() {
+      writeFileSync(file + ".tmp", JSON.stringify(state), { mode: 0o600 });
       renameSync(file + ".tmp", file);
     }
     const db = new DatabaseSync(dbFile, { readOnly: true });
     try {
       if (!history.length) return "Wait for measured use";
-      const groups = recentTurns(db, Date.parse(history[0]!.at), new Map(state.starts.map((s) => [s.id, s.kind])));
-      state.starts = state.starts.filter((s) => s.at >= history[0]!.at || [...groups.values()].some((ts) => ts.some((t) => t.id === s.id && !t.finished)));
+      const first = history.reduce((min, h) => Math.min(min, Date.parse(h.at)), Infinity);
+      state.starts = state.starts.filter((s) => !s.reported || Date.parse(s.at) >= first);
+      const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
       const measured = rows
         .filter((a) => a.kind === "weekly" && a.state !== "not known" && a.readingAt && groups.has(account(a)))
         .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
@@ -90,23 +97,38 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const activity = [...groups].map(([key, turns]) => ({ key, turns }));
       for (const s of state.starts) {
         if (s.reported || !s.id) continue;
-        const parts = activity
-          .filter((a) => a.turns.some((t) => t.id === s.id))
-          .map(({ key }) => {
-            const account = measured.find((a) => a.key === key);
-            const job = account?.jobs.get(s.id);
-            return {
-              key,
-              points: job?.points,
-              partial: job?.partial,
-              finished: job?.turn.finished,
-              paid: !!(account && job?.turn.end && account.reflectedAt >= job.turn.end),
-            };
-          });
-        if (!parts.length || parts.some((p) => !p.finished)) continue;
-        const final = parts.every((p) => p.paid);
+        // Save each observed charge once, before its reading ages out.
+        const totals = (s.totals ??= {});
+        const used = activity.filter((a) => a.turns.some((t) => t.id === s.id));
+        let final = true;
+        for (const { key } of used) {
+          const a = measured.find((m) => m.key === key);
+          const job = a?.jobs.get(s.id);
+          if (!a || !job) {
+            final = false;
+            continue;
+          }
+          const total = (totals[key] ??= { through: 0, points: 0, partial: false });
+          for (const charge of job.charges) if (charge.at > total.through) total.points += charge.points;
+          total.through = Math.max(total.through, a.reflectedAt);
+          total.partial ||= job.partial;
+          if (!job.turn.end || a.reflectedAt < job.turn.end) final = false;
+        }
+        if (
+          used.length
+            ? used.some((a) => a.turns.some((t) => t.id === s.id && !t.finished))
+            : !db
+                .prepare(
+                  `SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=? AND
+              (archived_at IS NOT NULL OR deleted_at IS NOT NULL OR json_extract(payload_json,'$.settledAt') IS NOT NULL)`,
+                )
+                .get(s.id)
+        )
+          continue;
+        const parts = Object.entries(totals).map(([key, value]) => ({ key, ...value }));
+        const partial = Date.parse(s.at) < first || !parts.length || parts.some((p) => p.partial);
         if (final || !s.pending)
-          log(final ? (parts.some((p) => p.partial) ? "partial" : "finished") : "awaiting-meter", {
+          log(final ? (partial ? "partial" : "finished") : "awaiting-meter", {
             startRun: s.run,
             id: s.id,
             kind: s.kind,
@@ -117,6 +139,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         s.pending = true;
         s.reported = final;
       }
+      save();
       const summary = accounts.map((a) => {
         const started = [...a.jobs.values()].filter((j) => state.starts.some((s) => s.id === j.turn.id));
         const since = Date.parse(state.since);
@@ -138,31 +161,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           measured: a.measured,
         };
       });
-      log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), Date.parse(history[0]!.at), now) });
-      const available = availableAccounts(accounts, [...state.starts, ...Object.values(state.transfers ?? {})]);
-      // A lost reply is not a refusal. Persist the attempt under the lock
-      // before T3 can accept it, even if this process dies during the call.
-      function reserve(change: () => void) {
-        const before = JSON.stringify(state);
-        change();
-        save();
-        return async (...args: Parameters<typeof runCommandResult>) => {
-          const result = await runCommandResult(...args);
-          if (
-            !result.timedOut &&
-            result.code > 0 &&
-            result.code < 128 &&
-            /^(?:rejected|refused|invalid arguments|unknown option)\b/i.test(result.stderr.trim())
-          )
-            save(before);
-          return result;
-        };
-      }
-      const t3 = async (argv: string[], input?: string, runCommand = runCommandResult) => {
-        const res = await runCommand(t3Bin(), ["thread", ...argv, "--json"], { timeout: 30000, input });
-        if (res.code) throw Error("T3 thread " + argv[0] + " failed, check the thread before retrying");
-        return JSON.parse(res.stdout);
-      };
+      log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), first, now) });
+      const available = availableAccounts(accounts, state.starts);
       if (args.length) {
         const [flag, item, path] = args as [string, string, string];
         const kind = flag === "--player" ? "player" : "lead";
@@ -172,12 +172,12 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         // Give the board picker this scan, even between watchdog writes.
         const snapshot = join(dir, "dispatch-reading.jsonl");
         writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances: rows }) + "\n", { mode: 0o600 });
-        const result = await runCommandResult(picker, ["--json", "--project", item.split("-")[0]!], {
+        const board = await runCommandResult(picker, ["--json", "--project", item.split("-")[0]!], {
           timeout: 90000,
           env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot },
         }).finally(() => unlinkSync(snapshot));
-        if (result.code) throw Error("lead-next could not read the board");
-        const report = JSON.parse(result.stdout);
+        if (board.code) throw Error("lead-next could not read the board");
+        const report = JSON.parse(board.stdout);
         if (kind === "lead" && report.pick?.item.key !== item) {
           log("wait", { item, kind, reason: "not next on board" });
           return "Wait in Todo. " + report.summary;
@@ -202,11 +202,15 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           return prior.id ? "Already started. Check " + prior.id : "Unconfirmed start. Check T3 for " + item + " before clearing its empty-id entry in " + file;
         const caller = process.env.T3CODE_THREAD_ID;
         if (!caller) throw Error("Start from the requesting T3 thread");
-        const project = (await t3(["show", caller, "--messages", "0"])).thread.projectId;
+        const context = await runCommandResult(t3Bin(), ["thread", "show", caller, "--messages", "0", "--json"], { timeout: 30000 });
+        if (context.code) throw Error("Cannot read the requesting thread");
+        const project = JSON.parse(context.stdout).thread.projectId;
+        const chosen = candidates.find((a) => a.key === pick.key)!;
+        if (Date.now() >= chosen.expires) return "Wait for a fresh reading after renewal";
         const start = {
           run,
           key: pick.key,
-          resetsAt: candidates.find((a) => a.key === pick.key)?.resetsAt,
+          resetsAt: chosen.resetsAt,
           kind,
           at: new Date().toISOString(),
           item,
@@ -232,74 +236,27 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           (kind === "lead" && report.pick.item.hard ? " (hard-build)" : "") +
           "\n" +
           body;
-        const reply = await t3(
-          ["start", project, "-", ...modelArgs],
-          text,
-          reserve(() => state.starts.push(start)),
-        );
+        // Save before sending. A lost reply must not cause a duplicate start.
+        state.starts.push(start);
+        save();
+        const result = await runCommandResult(t3Bin(), ["thread", "start", project, "-", ...modelArgs, "--json"], { timeout: 30000, input: text });
+        if (result.code) {
+          if (refused(result)) {
+            state.starts.pop();
+            save();
+            log("refused", { item, kind, account: pick.key });
+            throw Error("T3 refused the start. The reservation was released.");
+          }
+          throw Error("Start unconfirmed. Check T3 before retrying.");
+        }
+        const reply = JSON.parse(result.stdout);
         start.id = reply.threadId ?? reply.thread?.threadId ?? reply.id ?? "";
         save();
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
         log("started", { id: start.id, item, kind, account: pick.key, points: start.cost });
         return "Started " + start.id;
       }
-      save();
-      if (state.stopped) {
-        if (!existsSync(join(dir, "resume-moves"))) return existsSync(join(dir, "stop-delivered")) ? "Moves disabled" : state.stopped;
-        unlinkSync(join(dir, "resume-moves"));
-        delete state.stopped;
-        save();
-        log("resumed", {});
-      }
-      if (state.move) {
-        const move = state.move;
-        const src = accounts.find((a) => a.key === move.from),
-          dest = accounts.find((a) => a.key === move.to);
-        const turn = dest?.turns.find((t) => t.id === move.id && t.start >= Date.parse(move.at));
-        if (!turn && src?.jobs.get(move.id)?.turn.finished && dest && Math.min(src.at, dest.at) > Date.parse(move.at)) {
-          delete state.move;
-          if (state.transfers) delete state.transfers[move.to];
-          save();
-          log("unused-move", { id: move.id, from: move.from, to: move.to });
-          return "Lead finished without another turn";
-        }
-        const ms = src && dest && measuredTurn(move, src, dest);
-        if (!src || !dest || !ms) return "Awaiting a completed turn and new readings on both accounts";
-        const input = await firstInput(home, db, move.id, Date.parse(move.at));
-        const repeated = repeats(db, move.id, move.at);
-        const result = assessHandoff(move, src, dest, ms, input?.uncached, repeated.fraction);
-        log("handoff", { id: move.id, from: move.from, to: move.to, history: move.history, ...input, ...repeated, ...result });
-        if (result.stopped) {
-          state.stopped = result.stopped;
-          for (const name of ["stop-delivered", "resume-moves"]) if (existsSync(join(dir, name))) unlinkSync(join(dir, name));
-        }
-        delete state.move;
-        save();
-        return state.stopped ?? "Move measured";
-      }
-      const move = nextMove(accounts, available);
-      if (!move) return "No move";
-      const target = roster.find((r) => pool(r.instanceId, r.model) === move.to)!;
-      const thread = (await t3(["show", move.id, "--messages", "0"])).thread;
-      if (
-        thread.activeRunId ||
-        thread.pendingRequestCount ||
-        thread.settled ||
-        thread.archived ||
-        thread.linkedPullRequest ||
-        pool(thread.providerInstanceId, thread.model) !== move.from
-      )
-        return "Lead no longer available";
-      const at = new Date().toISOString();
-      log("move-estimate", { id: move.id, from: move.from, to: move.to, points: move.cost, reload: move.reload });
-      const attempt = reserve(() => {
-        state.move = { ...move, at };
-        (state.transfers ??= {})[move.to] = { key: move.to, at, cost: move.cost, resetsAt: available.find((a) => a.key === move.to)?.resetsAt };
-      });
-      const changed = await setThreadModel(attempt, move.id, target);
-      if (!changed.ok) throw Error("Move unconfirmed. Check the thread before another move.");
-      log("moved", { id: move.id, from: move.from, to: move.to, saved: move.saved, reload: move.reload });
-      return "Moved one lead from " + move.from + " to " + move.to;
+      return "Recorded job costs";
     } finally {
       db.close();
     }

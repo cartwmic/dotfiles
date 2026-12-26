@@ -12,8 +12,6 @@ export interface Turn {
   start: number;
   end: number | null;
   finished: boolean;
-  history: number | null;
-  movable: boolean;
   priorMs?: number;
   created?: number;
   previousPool?: string;
@@ -35,12 +33,14 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   const samples = history
     .filter((h) => h.account === a.key && h.usedPercent != null && Date.parse(h.at) <= at)
     .sort((x, y) => Date.parse(x.at) - Date.parse(y.at));
-  const jobs = new Map<string, { turn: Turn; first: number; points: number; ms: number; calls: number; seen: boolean; partial: boolean }>();
+  const jobs = new Map<
+    string,
+    { turn: Turn; first: number; points: number; ms: number; seen: boolean; partial: boolean; charges: { at: number; points: number }[] }
+  >();
   for (const turn of turns) {
-    const job = jobs.get(turn.id) ?? { turn, first: turn.start, points: 0, ms: 0, calls: 0, seen: false, partial: false };
+    const job = jobs.get(turn.id) ?? { turn, first: turn.start, points: 0, ms: 0, seen: false, partial: false, charges: [] };
     if (turn.start >= job.turn.start) job.turn = turn;
     job.ms += overlap(turn, 0, now);
-    job.calls++;
     jobs.set(turn.id, job);
   }
   let reflectedAt = samples.length ? Date.parse(samples[0]!.at) : at,
@@ -57,7 +57,8 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     if (!sameReset(prev.resetsAt, next.resetsAt) || delta < -1) {
       // The old meter has no closing sample. Do not teach the picker
       // a whole-job cost from only one side of that gap.
-      const deadline = Date.parse(prev.resetsAt ?? "");
+      const old = Date.parse(prev.resetsAt ?? "");
+      const deadline = old >= Date.parse(prev.at) && old <= to ? old : Date.parse(next.resetsAt ?? "") - 168 * HOUR;
       const known = deadline >= Date.parse(prev.at) && deadline <= to;
       renewedAt = known ? deadline : to;
       for (const t of turns) if (overlap(t, reflectedAt, renewedAt)) jobs.get(t.id)!.partial = true;
@@ -77,7 +78,9 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     runtime += total;
     for (const t of active) {
       const job = jobs.get(t.id)!;
-      job.points += (delta * overlap(t, from, to)) / total;
+      const charge = (delta * overlap(t, from, to)) / total;
+      job.points += charge;
+      if (t.kind !== "other") job.charges.push({ at: to, points: charge });
       job.seen = true;
     }
     if (
@@ -154,6 +157,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   return {
     key: account(a),
     resetsAt: a.resetsAt,
+    expires: Math.min(reset, short ? Date.parse(a.sessionResetsAt!) : Infinity),
     reflectedAt,
     renewedAt,
     turns,
@@ -197,7 +201,8 @@ export function fillEstimates(accounts: Forecast[]) {
 }
 
 export function nextSlot(a: Forecast, cost: number, start: number, resetsAt?: string | null) {
-  if (resetsAt && a.resetsAt ? !sameReset(resetsAt, a.resetsAt) : start < a.renewedAt) return a.renewedAt;
+  const boundary = a.resetsAt ? Date.parse(a.resetsAt) - 168 * HOUR : NaN;
+  if (resetsAt && a.resetsAt ? !sameReset(resetsAt, a.resetsAt) && start < boundary : start < a.renewedAt) return a.renewedAt;
   return a.rate > a.recent ? start + (HOUR * cost) / (a.rate - a.recent) : Infinity;
 }
 
@@ -212,39 +217,6 @@ export function choose(accounts: Forecast[], kind: Kind) {
     .sort((a, b) => b.spare - a.spare)[0];
 }
 
-// Compare hours of allowance, since a point on one plan is not a point on another.
-export function nextMove(accounts: Forecast[], destinations = accounts) {
-  return accounts
-    .flatMap((source) => {
-      const typical = source.estimates.lead;
-      if (!typical || !(source.recent > source.rate && source.rate > 0)) return [];
-      return [...source.jobs.values()].flatMap(({ turn, ms }) => {
-        if (!turn.movable || turn.kind !== "lead" || turn.finished || !turn.end || !turn.history) return [];
-        const fraction = 1 - (ms + (turn.priorMs ?? 0)) / typical.ms;
-        // Do not move a lead with less than one normal turn of work left.
-        if (fraction * typical.ms <= turn.end - turn.start) return [];
-        const saved = fraction * typical.cost;
-        return destinations.flatMap((dest) => {
-          const quote = dest.estimates.lead;
-          if (dest === source || !quote || dest.rate <= 0) return [];
-          const histories = [...dest.jobs.values()].filter((j) => j.turn.kind === "lead" && j.turn.finished && j.turn.history);
-          const tokens = histories.reduce((n, j) => n + j.turn.history!, 0);
-          if (!tokens) return [];
-          // Equivalent cost of reloading one context, scaled by the observed
-          // history size and points per turn on the receiving account.
-          const reload = (turn.history * histories.reduce((n, j) => n + j.points / j.calls, 0)) / tokens;
-          const cost = fraction * quote.cost + reload;
-          const gain = saved / source.rate - reload / dest.rate;
-          if (!(gain > 0 && dest.room(cost) >= 0)) return [];
-          return [{ id: turn.id, from: source.key, to: dest.key, history: turn.history, saved, reload, cost, gain }];
-        });
-      });
-    })
-    .sort((a, b) => b.gain - a.gain)[0];
-}
-
-type Move = NonNullable<ReturnType<typeof nextMove>> & { at: string };
-
 // Reprice the last commitment at each reading. A new week clears the
 // spacing debt, while the live turn still counts against both balances.
 export type Commitment = { key: string; at: string; cost: number; resetsAt?: string | null };
@@ -257,26 +229,6 @@ export function availableAccounts(accounts: Forecast[], commitments: Commitment[
     const at = Date.parse(c.at);
     return at < a.at && nextSlot(a, c.cost, at, c.resetsAt) <= a.now;
   });
-}
-
-export function measuredTurn(move: Move, src: Forecast, dest: Forecast) {
-  const turns = dest.turns.filter((t) => t.id === move.id && t.start >= Date.parse(move.at));
-  if (!turns.length || turns.some((t) => !t.end || Math.min(src.at, dest.at) <= t.end!)) return;
-  return turns.reduce((n, t) => n + t.end! - t.start, 0);
-}
-
-export function assessHandoff(move: Move, src: Forecast, dest: Forecast, ms: number, uncached: number | undefined, repeated: number) {
-  // A reload happens once. Until the lead finishes, compare it with the
-  // relief quoted for the entire remaining job, not just its first turn.
-  const finished = dest.jobs.get(move.id)?.turn.finished;
-  const saved = finished ? ms * src.price : move.saved;
-  const spent = ms * dest.price;
-  const reloaded = uncached == null ? null : Math.min(uncached, move.history);
-  const loss = reloaded === null ? null : (move.reload * reloaded) / move.history + repeated * spent;
-  let stopped: string | undefined;
-  if (loss === null || !Number.isFinite(loss) || !spent || !saved) stopped = "Moves stopped: missing cache or usage reading for the last handoff";
-  else if (loss * src.rate >= saved * dest.rate) stopped = "Moves stopped: reloading history and repeating work cost at least the estimated relief";
-  return { saved, projected: !finished, spent, reloaded, loss, stopped };
 }
 
 // Assign a start to its first account and a switch to its receiving account.

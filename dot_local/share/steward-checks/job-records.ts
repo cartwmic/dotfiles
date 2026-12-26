@@ -4,38 +4,27 @@ import type { Turn } from "./job-pace.ts";
 import { pool } from "./job-pace.ts";
 
 export function recentTurns(db: DatabaseSync, since: number, starts = new Map<string, string>()) {
-  // Runs are appended in request order. Seek to the first page of interest
-  // rather than walking years of provider payloads on every check.
-  const seek = db.prepare("SELECT rowid,requested_at FROM orchestration_v2_projection_runs WHERE rowid>=? ORDER BY rowid LIMIT 1");
-  let low = 0,
-    high = Number(db.prepare("SELECT max(rowid) AS n FROM orchestration_v2_projection_runs").get()!.n);
-  while (high - low > 1) {
-    const mid = Math.floor((high + low) / 2);
-    const row = seek.get(mid);
-    if (!row || Date.parse(String(row.requested_at)) >= since) high = mid;
-    else low = mid;
-  }
   const meta = db.prepare(`SELECT t.created_at, t.archived_at, t.deleted_at,
     json_extract(t.payload_json,'$.settledAt') AS settled,
     json_extract(t.payload_json,'$.createdBy') AS author,
     json_extract(t.payload_json,'$.lineage.parentThreadId') AS parent,
-    json_extract(t.payload_json,'$.providerInstanceId') AS driver,
-    json_extract(t.payload_json,'$.modelSelection.model') AS model,
-    json_array_length(t.payload_json,'$.pullRequests') AS prs,
-    json_extract(p.payload_json,'$.contextUsage.usedTokens') AS tokens,
     (SELECT substr(json_extract(m.payload_json,'$.text'),1,256) FROM orchestration_v2_projection_messages m
      WHERE m.thread_id=t.thread_id AND m.role='user' ORDER BY m.created_at LIMIT 1) AS brief
-    FROM orchestration_v2_projection_threads t LEFT JOIN orchestration_v2_projection_provider_threads p
-    ON p.provider_thread_id=t.active_provider_thread_id WHERE t.thread_id=?`);
+    FROM orchestration_v2_projection_threads t WHERE t.thread_id=?`);
   const preceding = db.prepare(`SELECT provider_instance_id, json_extract(payload_json,'$.modelSelection.model') AS model
     FROM orchestration_v2_projection_runs WHERE thread_id=? AND requested_at<? AND json_extract(payload_json,'$.startedAt') IS NOT NULL
     ORDER BY requested_at DESC LIMIT 1`);
   const groups = new Map<string, Turn[]>();
   const metadata = new Map<string, ReturnType<typeof meta.get>>();
+  // Match the executed-run index. A turn can begin before the first reading.
   const rows = db.prepare(`SELECT requested_at,thread_id,provider_instance_id,json_extract(payload_json,'$.modelSelection.model') AS model,
-    json_extract(payload_json,'$.startedAt') AS started,completed_at,status FROM orchestration_v2_projection_runs
-    WHERE rowid >= ? ORDER BY rowid`);
-  for (const row of rows.iterate(low)) {
+    json_extract(payload_json,'$.startedAt') AS started,completed_at FROM orchestration_v2_projection_runs
+    WHERE rowid IN (
+      SELECT rowid FROM orchestration_v2_projection_runs
+      WHERE status <> 'queued' AND NOT (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL)
+      AND (completed_at IS NULL OR completed_at >= ?)
+    ) ORDER BY rowid`);
+  for (const row of rows.iterate(new Date(since).toISOString())) {
     if (!row.started || (row.completed_at && Date.parse(String(row.completed_at)) < since)) continue;
     const id = String(row.thread_id);
     const key = pool(String(row.provider_instance_id), String(row.model));
@@ -58,8 +47,6 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
       start: Date.parse(String(row.started)),
       end: row.completed_at ? Date.parse(String(row.completed_at)) : null,
       finished,
-      history: Number(m?.tokens) || null,
-      movable: lead && !finished && !m?.prs && row.status === "completed" && !brief.includes("hard-build") && pool(String(m?.driver), String(m?.model)) === key,
     });
   }
   // A switch changes the account, not the amount of work already done.
@@ -71,89 +58,4 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
     for (const t of turns) t.priorMs = total.get(t.id)! - here.get(t.id)!;
   }
   return groups;
-}
-
-// Only count repeated invocations. Never put commands, prompts or output into the action log.
-export function repeats(db: DatabaseSync, id: string, moved: string) {
-  const rows = db.prepare(`SELECT json_extract(payload_json,'$.input') AS cmd, updated_at FROM orchestration_v2_projection_turn_items
-    WHERE thread_id=? AND type='command_execution' AND status='completed' ORDER BY ordinal`);
-  return repeatShare(rows.iterate(id), moved);
-}
-
-export function repeatShare(rows: Iterable<{ cmd?: unknown; updated_at?: unknown }>, moved: string) {
-  const before = new Set<string>();
-  let work = 0,
-    reviews = 0,
-    commands = 0,
-    previous = 0,
-    duplicates = 0;
-  for (const row of rows) {
-    if (!row.cmd) continue;
-    const cmd = String(row.cmd);
-    if (String(row.updated_at) < moved) {
-      previous++;
-      if (before.has(cmd)) duplicates++;
-      before.add(cmd);
-    } else {
-      commands++;
-      if (!before.has(cmd)) continue;
-      if (/\bchange review\b/.test(cmd)) reviews++;
-      else work++;
-    }
-  }
-  // The same lead's normal repeats before it changed accounts are the control.
-  const baseline = previous ? duplicates / previous : 0;
-  return { work, reviews, baseline, fraction: commands ? Math.max(0, (work + reviews) / commands - baseline) : 0 };
-}
-
-// The first request after a switch is the one that pays for reloading history.
-// Never treat a missing provider sample as a free handoff.
-export async function firstInput(home: string, db: DatabaseSync, id: string, since: number) {
-  const { createReadStream, existsSync } = await import("node:fs");
-  const { createInterface } = await import("node:readline");
-  const root = home + "/.t3/userdata/";
-  const ref = db
-    .prepare(
-      `SELECT provider_instance_id AS driver,json_extract(payload_json,'$.nativeThreadRef.nativeId') AS native
-    FROM orchestration_v2_projection_provider_threads WHERE thread_id=? ORDER BY updated_at DESC LIMIT 1`,
-    )
-    .get(id);
-  if (ref?.driver === "antigravity" && ref.native) {
-    const file = root + "usage-antigravity-cache-v1.json";
-    if (!existsSync(file)) return;
-    let tail = "";
-    // Read just the matching conversation's first usage tuple, in bounded chunks.
-    for await (const chunk of createReadStream(file, { encoding: "utf8" })) {
-      const text = tail + chunk;
-      const pos = text.indexOf("/" + ref.native + '.db":');
-      if (pos >= 0) {
-        const row = text.slice(pos).match(/"c":\[\[(\d+),\d+,\d+,(\d+),(\d+),/);
-        if (row && Number(row[1]) >= since) return { uncached: Number(row[2]), cached: Number(row[3]) };
-        if (text.indexOf("]}", pos) >= 0) return;
-      }
-      tail = text.slice(-4096);
-    }
-    return;
-  }
-  const file = root + "logs/provider/events." + id.replace(/[^a-z0-9._-]/gi, "-") + ".log";
-  if (!existsSync(file)) return;
-  const input = createReadStream(file);
-  try {
-    for await (const line of createInterface({ input })) {
-      if (!(Date.parse(line.slice(1, 25)) >= since) || !line.includes("okens")) continue;
-      let data;
-      try {
-        data = JSON.parse(line.slice(line.indexOf("{"))).event?.payload;
-      } catch {
-        continue;
-      }
-      const last = data?.params?.tokenUsage?.last;
-      if (last?.inputTokens > 0) return { uncached: last.inputTokens - last.cachedInputTokens, cached: last.cachedInputTokens };
-      const usage = data?.message?.usage;
-      if (usage?.input_tokens != null)
-        return { uncached: usage.input_tokens + (usage.cache_creation_input_tokens ?? 0), cached: usage.cache_read_input_tokens ?? 0 };
-    }
-  } finally {
-    input.destroy();
-  }
 }

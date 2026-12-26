@@ -1,23 +1,10 @@
-import { repeatShare } from "../../dot_local/share/steward-checks/job-records.ts";
-import { announce, jobLog, rotation } from "../../dot_local/share/steward-checks/job-dispatch.ts";
+import { announce, jobLog, rotation, refused } from "../../dot_local/share/steward-checks/job-dispatch.ts";
 import { readFileSync, mkdtempSync, rmSync, openSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import {
-  account,
-  choose,
-  forecast,
-  nextMove,
-  pool,
-  assessHandoff,
-  measuredTurn,
-  availableAccounts,
-  fillEstimates,
-  nextSlot,
-  comparison,
-} from "../../dot_local/share/steward-checks/job-pace.ts";
+import { account, choose, forecast, pool, availableAccounts, fillEstimates, nextSlot, comparison } from "../../dot_local/share/steward-checks/job-pace.ts";
 import type { Turn } from "../../dot_local/share/steward-checks/job-pace.ts";
 import type { Judged } from "../../dot_local/share/steward-checks/allowances.ts";
 
@@ -46,8 +33,8 @@ const history = [-2, -1, 0].map((n) => ({
   sessionLeft: 30 - 5 * n,
   sessionResetsAt: time(4),
 }));
-const done: Turn = { id: "done", start: now - 2 * hour, end: now, kind: "lead", movable: false, finished: true, history: 10000 };
-const lead = (id: string): Turn => ({ ...done, id, start: now - hour / 8, end: now, history: 100, finished: false, movable: true });
+const done: Turn = { id: "done", start: now - 2 * hour, end: now, kind: "lead", finished: true };
+const lead = (id: string): Turn => ({ ...done, id, start: now - hour / 8, end: now, finished: false });
 it("shows a completed job estimate and distinguishes players from leads", () => {
   const a = forecast(row, [done], history, now);
   assert.deepEqual(choose([a], "lead")?.quote, { ms: 2 * hour, cost: 2, count: 1 });
@@ -79,51 +66,12 @@ it("Google Claude cannot borrow Gemini's short allowance", () => {
   assert.equal(choose([forecast({ ...a, sessionLeft: 25 }, [done], history, now)], "lead"), undefined);
   assert.ok(choose([forecast({ ...a, sessionLeft: 30 }, [done], history, now)], "lead"));
 });
-it("out of twelve idle leads only the best net relief moves, never one running or almost done", () => {
-  const group = Array.from({ length: 12 }, (_, i) => ({ ...lead(String(i)), history: 500 - i }));
-  const target = forecast(row, [done], history, now);
-  function move(turns: Turn[]) {
-    return nextMove([forecast({ ...row, driver: "claudeAgent", perHour: 5 }, [done, ...turns], history, now), target]);
-  }
-  assert.equal(move(group)?.id, "11");
-  assert.equal(
-    move([
-      { ...lead("running"), end: null },
-      { ...lead("finishing"), start: now - 1.9 * hour },
-    ]),
-    undefined,
-  );
-  assert.equal(move([{ ...lead("moved"), priorMs: hour * 1.85 }]), undefined);
-  assert.equal(move([{ ...lead("costly"), history: 1e6 }]), undefined);
-});
-
 it("a start reserves its account until a newer reading", () => {
   const dest = forecast(row, [done], history, now);
   const starts = [{ key: dest.key, at: time(0), cost: 1 }];
   assert.equal(choose(availableAccounts([dest], starts), "lead"), undefined);
   assert.equal(choose(availableAccounts([{ ...dest, at: now + 1 }], starts), "lead"), undefined);
   assert.equal(choose(availableAccounts([{ ...dest, at: now + 1, reflectedAt: now + 1, now: now + hour }], starts), "lead")?.key, dest.key);
-});
-
-it("a move waits for both meters and stops on costly repeated work or missing cache data", () => {
-  const src = forecast({ ...row, driver: "claudeAgent", perHour: 6 }, [done, lead("moving")], history, now);
-  const dest = forecast(row, [done], history, now);
-  const choice = nextMove([src, dest]);
-  assert.ok(choice);
-  const move = { ...choice, at: time(-0.09) };
-  assert.equal(measuredTurn(move, src, dest), undefined);
-  const turn = { ...lead("moving"), start: now - hour * 0.08, end: now - hour * 0.02 };
-  const after = forecast(row, [done, turn], history, now);
-  assert.equal(measuredTurn(move, { ...src, at: turn.end }, after), undefined);
-  assert.equal(measuredTurn(move, src, { ...after, at: turn.end }), undefined);
-  const ms = measuredTurn(move, src, after);
-  assert.equal(ms, 0.06 * hour);
-  const finished = forecast(row, [done, { ...turn, finished: true }], history, now);
-  const costly = assessHandoff(move, src, finished, ms, 400, 1);
-  assert.equal(costly.reloaded, 100);
-  assert.match(costly.stopped!, /repeating work/);
-  assert.match(assessHandoff(move, src, after, ms, undefined, 0).stopped!, /missing cache/);
-  assert.equal(assessHandoff(move, src, after, ms, 0, 0).stopped, undefined);
 });
 
 it("an idle full week fits a whole lead, then waits until its cost is earned back", () => {
@@ -165,17 +113,6 @@ it("uses the original seat table without an installed rotation", () => {
   assert.ok(fallback.some((r) => r.tags?.includes("hard-build")));
   assert.ok(fallback.some((r) => r.instanceId === "codex"));
 });
-it("measures all receiving turns and discounts the lead's ordinary repetition", () => {
-  const src = forecast({ ...row, driver: "claudeAgent", perHour: 6 }, [done, lead("moving")], history, now);
-  const dest = forecast(row, [done], history, now);
-  const choice = nextMove([src, dest])!;
-  const turn = { ...lead("moving"), start: now - hour * 0.08, end: now - hour * 0.02 };
-  const after = forecast(row, [done, turn, { ...turn, start: now - hour * 0.02, end: now - 1 }], history, now);
-  assert.equal(measuredTurn({ ...choice, at: time(-0.09) }, src, after), hour * 0.08 - 1);
-  const rows = ["status", "status", "status", "new"].map((cmd, i) => ({ cmd, updated_at: time(i - 2) }));
-  assert.equal(repeatShare(rows, time(0)).fraction, 0);
-});
-
 it("the quote reaches the caller and the real workflow log before start, with the same run for later cost", () => {
   const dir = mkdtempSync(join(tmpdir(), "pace-"));
   const old = process.env.XDG_STATE_HOME;
@@ -224,18 +161,6 @@ it("uses the observed Google window ratio before the first paired readings", () 
   assert.ok(choose([forecast({ ...google, sessionLeft: 100 }, [done], first, now)], "lead"));
   assert.equal(choose([forecast({ ...google, sessionLeft: 10 }, [done], first, now)], "lead"), undefined);
 });
-it("a short turn cannot cap a costly reload on a cheaper destination", () => {
-  const src = forecast({ ...row, driver: "claudeAgent", perHour: 6 }, [done, lead("moving")], history, now);
-  const dest = forecast(row, [done], history, now);
-  const move = { ...nextMove([src, dest])!, at: time(-0.1) };
-  const unfinished = forecast(row, [done, lead("moving")], history, now);
-  assert.equal(assessHandoff(move, src, unfinished, 1000, move.history, 0).stopped, undefined);
-  const finished = forecast(row, [done, { ...lead("moving"), finished: true }], history, now);
-  const result = assessHandoff(move, src, { ...finished, rate: dest.rate * 2 }, 1000, move.history, 1);
-  assert.ok(result.loss! > result.spent);
-  assert.ok(result.stopped);
-});
-
 it("a flat meter carries the last minutes into the next increase without locking the account", () => {
   const t = { ...done, id: "late", start: now - hour / 2, end: now - hour / 4 };
   const readings = [...history.slice(0, 2), { ...history[2]!, usedPercent: 39 }];
@@ -292,4 +217,35 @@ it("ordinary work can establish a first price without a retained lead or player"
   fillEstimates([a]);
   assert.ok(choose([a], "lead"));
   assert.ok(choose([a], "player"));
+});
+
+it("releases a refused request but keeps a reservation after a lost reply", () => {
+  for (const stderr of [
+    "The server refused the arguments: invalid provider",
+    "The server refused the request: invalid project",
+    "Model example on provider sample rejected options: invalid",
+    "No running T3 Code server uses /example. Start T3 Code, then retry.",
+    "Thread example was not found",
+    "Thread example is no longer available.",
+  ]) {
+    assert.ok(refused({ code: 1, stderr, timedOut: false }));
+    assert.ok(!refused({ code: 130, stderr, timedOut: false }));
+    assert.ok(!refused({ code: 1, stderr, timedOut: true }));
+  }
+  assert.ok(!refused({ code: 1, stderr: "connection lost", timedOut: false }));
+});
+
+it("an early renewal charges the new week's first reading, even with the old deadline still ahead", () => {
+  const next = time(168 - 0.5);
+  const a = forecast(
+    { ...row, resetsAt: next, expected: undefined, perHour: 0 },
+    [{ ...done, start: now - hour / 4 }],
+    [
+      { ...history[0]!, usedPercent: 95, resetsAt: time(24) },
+      { ...history[2]!, usedPercent: 1, resetsAt: next },
+    ],
+    now,
+  );
+  assert.equal(a.jobs.get("done")!.points, 1);
+  assert.equal(availableAccounts([a], [{ key: a.key, at: time(-0.25), cost: 2, resetsAt: time(24) }]).length, 0);
 });

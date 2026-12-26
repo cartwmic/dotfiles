@@ -122,7 +122,6 @@ class LeadNextCli(unittest.TestCase):
             self.t3_home,
             "orchestration_v2_projection_threads",
             thread_id=tid,
-            active_provider_thread_id=tid,
             deleted_at=None,
             archived_at=None,
             created_at=created_at,
@@ -170,12 +169,18 @@ class LeadNextCli(unittest.TestCase):
         })
         if extra_env:
             env.update(extra_env)
+        if args and args[0] in ("--start", "--player"):
+            output = self.dir / "caller-output"
+            with output.open("w") as stream:
+                result = subprocess.run([str(self._binary), *args], stdout=stream, stderr=subprocess.PIPE, text=True, timeout=30, env=env)
+            result.stdout = output.read_text()
+            return result
         return subprocess.run([str(self._binary), *args], capture_output=True, text=True, timeout=30, env=env)
 
     def _log_rows(self) -> list[dict]:
         return [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-    def test_compiled_launch_hook_start_and_idle_move(self):
+    def test_compiled_launch_hook_and_starts(self):
         import datetime
         import hashlib
 
@@ -210,14 +215,9 @@ class LeadNextCli(unittest.TestCase):
             self._add_thread(driver, driver, at(-240), at(-120))
         (meters / "history.jsonl").write_text("".join(json.dumps(r)+"\n" for r in sorted(readings, key=lambda r:r["at"])))
         (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
-        self._add_thread("moving", "claudeAgent", at(-6))
-        for tid, driver, start, end in [("codex","codex",-240,-120), ("claudeAgent","claudeAgent",-240,-120),
-                                        ("moving","claudeAgent",-6,-1)]:
-            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=tid, provider_instance_id=driver,
-                         requested_at=at(start), completed_at=at(end), status="completed", payload_json=json.dumps(dict(startedAt=at(start))))
-            t3_store.add(self.t3_home, "orchestration_v2_projection_provider_threads", provider_thread_id=tid,
-                         thread_id=tid, provider_instance_id=driver, updated_at=at(end),
-                         payload_json=json.dumps(dict(contextUsage=dict(usedTokens=100 if tid=="moving" else 10000))))
+        for driver in ("codex", "claudeAgent"):
+            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=driver, provider_instance_id=driver,
+                         requested_at=at(-240), completed_at=at(-120), status="completed", payload_json=json.dumps(dict(startedAt=at(-240))))
         (self.dir / ".local/bin").mkdir()
         t3 = _write_fake_bin(self.dir / ".local/bin/t3", """
 case "$1 $2" in
@@ -225,15 +225,12 @@ case "$1 $2" in
   "thread show") echo '{"thread":{"projectId":"example","providerInstanceId":"claudeAgent","model":"example"}}' ;;
   "thread start")
     test "$3" = example && test "$4" = - && test "$6" = codex || exit 7
+    grep -q "estimated .* weekly points" "$HOME/caller-output" || exit 12
     tail -1 "$HOME/agent-ops/workflows.jsonl" | grep -q '"outcome":"estimate"' || exit 8
     cat > "$HOME/received"
     if test -f "$HOME/interrupted"; then exit 130; fi
-    if test -f "$HOME/refuse"; then echo "refused" >&2; exit 9; fi
+    if test -f "$HOME/refuse"; then echo "The server refused the arguments: invalid provider" >&2; exit 1; fi
     echo '{"threadId":"new"}' ;;
-  "thread configure")
-    test "$3" = moving && test "$5" = codex || exit 10
-    echo "$3" >> "$HOME/moves"
-    if test -f "$HOME/interrupted"; then exit 130; fi ;;
   *) exit 11 ;;
 esac""")
         env = dict(HOME=str(self.dir), XDG_STATE_HOME=str(self.dir), ASK_OWNER_T3_BIN=str(t3),
@@ -273,47 +270,10 @@ esac""")
                              input=json.dumps(dict(now=int(now.timestamp()*1000)+minutes*60000,marks={},balance=True)),
                              env={**os.environ,**env},text=True,capture_output=True,check=True)
             return json.loads(r.stdout)["balance"]
-        interrupted.touch()
-        self.assertIn("unconfirmed", scan())
-        interrupted.unlink()
-        self.assertIn("Awaiting", scan())
-        self.assertEqual((self.dir / "moves").read_text().splitlines(), ["moving"])
-        (self.dir / "moves").unlink()
-        (meters / "dispatch.json").unlink()
-        self.assertIn("Moved one",scan())
-        self.assertIn("Awaiting",scan())
-        self.assertEqual((self.dir/"moves").read_text().splitlines(),["moving"])
-        # A receiving turn with no cache sample must stop further moves.
-        t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id="moving",
-                     provider_instance_id="codex", requested_at=at(1), completed_at=at(2),
-                     status="completed", payload_json=json.dumps(dict(startedAt=at(1))))
-        for ordinal, minute in enumerate([-3, 2]):
-            t3_store.add(self.t3_home, "orchestration_v2_projection_turn_items", thread_id="moving",
-                         ordinal=ordinal, type="command_execution", status="completed",
-                         updated_at=at(minute), payload_json=json.dumps(dict(input="status")))
-        for entry in accounts:
-            entry["limits"]["checkedAt"] = at(10)
-        (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
-        # Replay with a measured cache miss before testing a missing sample.
-        before = (meters / "dispatch.json").read_bytes()
-        event = self.t3_home / "userdata/logs/provider/events.moving.log"
-        event.parent.mkdir(parents=True)
-        usage = dict(inputTokens=150, cachedInputTokens=50)
-        event.write_text("[" + at(2) + "] " + json.dumps(dict(event=dict(payload=dict(params=dict(tokenUsage=dict(last=usage)))))))
-        self.assertEqual(scan(10), "Move measured")
-        rows = [json.loads(line) for line in self.workflows_log.read_text().splitlines()]
-        measured = next(r for r in rows if r["outcome"] == "handoff")
-        self.assertEqual((measured["reloaded"], measured["cached"], measured["work"]), (100, 50, 1))
-        self.assertGreater(measured["loss"], measured["spent"])
-        event.unlink()
-        (meters / "dispatch.json").write_bytes(before)
-        self.assertIn("Moves stopped: missing cache", scan(10))
-        self.assertIn("Moves stopped:", scan(10))
-        (meters / "stop-delivered").touch()
-        self.assertEqual(scan(10), "Moves disabled")
+        self.assertEqual(scan(), "Recorded job costs")
         # A settled lead has a paid source turn and a flat destination.
         state = json.loads((meters / "dispatch.json").read_text())
-        state["starts"] = [dict(key="claudeAgent", kind="lead", at=at(-240), cost=5, id="claudeAgent", run="early", item="JOB-2")]
+        state["starts"] = [dict(key="claudeAgent", kind="lead", at=at(-15*24*60), cost=5, id="claudeAgent", run="early", item="JOB-2")]
         (meters / "dispatch.json").write_text(json.dumps(state))
         t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id="claudeAgent",
                      provider_instance_id="codex", requested_at=at(3), completed_at=at(4),
@@ -325,12 +285,12 @@ esac""")
         accounts[0]["limits"]["windows"][0]["usedPercent"] += 1
         (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
         scan(20)
-        self.assertEqual([r["outcome"] for r in reports()], ["awaiting-meter", "finished"])
+        self.assertEqual([r["outcome"] for r in reports()], ["awaiting-meter", "partial"])
         costs = {part["key"]: part["points"] for part in reports()[-1]["parts"]}
-        self.assertEqual(costs, {"codex": 0.5, "claudeAgent": 5})
+        self.assertEqual(costs, {"codex": 1, "claudeAgent": 5})
         outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
         self.assertEqual(outcomes.count("started"),2)
-        self.assertEqual(outcomes.count("moved"),1)
+        self.assertEqual(outcomes.count("refused"),1)
 
     def test_end_to_end_ranking_owner_waits_tail_read_and_action_log_privacy(self) -> None:
         self.plane_file.write_text(json.dumps([
