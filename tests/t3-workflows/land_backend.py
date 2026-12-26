@@ -101,10 +101,7 @@ def dispatch(prog_name, args, cwd, stdin_text, client_pid=None, server_ppid=None
                     (cwd / "launch").write_text(args[args.index("--input") + 1])
                     emit({"runId": "landing"})
                 if args[:3] == ["workflow", "start", "agent-cases"]:
-                    with open(cwd / "cases", "a") as out:
-                        print(json.dumps([args[args.index("--key") + 1], json.loads(args[args.index("--input") + 1])]), file=out)
-                    if (cwd / "no-cases").exists():
-                        raise _Done(1)
+                    (cwd / "cases").touch()
                     emit({"runId": "cases-run"})
                 # A run no test listed in "runs" has ended. None is a run T3 does not know.
                 if args[:2] == ["workflow", "show"]:
