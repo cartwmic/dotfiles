@@ -135,11 +135,11 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage" | "even
 	let resuming = false;
 	let interrupted = false;
 	pi.events.on(AUTO_COMPACT_WILL_RESUME_EVENT, () => { resuming = true; });
+	pi.on("agent_start", () => { resuming = false; });
 	pi.on("input", async (event) => {
 		if (event.streamingBehavior) return { action: "continue" as const };
 		if (!resuming) completed = [];
 		if (event.source !== "extension") interrupted = resuming;
-		resuming = false;
 		if (!interrupted && event.source !== "extension" && event.text !== refusedText) {
 			refusedText = undefined;
 			sentDodge = false;
@@ -150,6 +150,7 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage" | "even
 		const reason = lastStopReason(event.messages);
 		if (reason === "aborted" && !resuming) completed = [];
 		if (reason !== "stop" || asking) return;
+		resuming = false;
 		const env = interrupted ? { ...deps.env, AGENT_CHECK_PI_INTERRUPTED: "1" } : deps.env;
 		interrupted = false;
 		const completedTools = completed;

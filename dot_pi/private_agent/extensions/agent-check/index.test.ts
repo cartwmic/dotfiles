@@ -310,3 +310,26 @@ for (const interruption of ["steer", "followUp", "compact"] as const) {
 		assert.deepEqual(f.calls[0].input.completed_tools, [{ name: "edit", input }]);
 	});
 }
+
+test("notes queued during compaction keep the edit and pending retry through a dropped continuation", async () => {
+	const f = fake([{ status: 2, stderr: "agent-check [empty-promise / test]" }, { status: 0 }, { status: 0 }]);
+	const r = rig({}, f.run);
+	await r.end([reply("From now on we batch messages.")]);
+	await r.input({ source: "extension", text: r.sent[0].text });
+	const input = { path: "notify.py", newText: "batch(messages)" };
+	r.result({ toolName: "edit", input, isError: false });
+	r.events.emit(AUTO_COMPACT_WILL_RESUME_EVENT);
+	await r.end([reply("", "aborted")]);
+	await r.input({ source: "interactive", text: "first note" });
+	await r.input({ source: "interactive", text: "second note" });
+	await r.input({ source: "extension", text: "resume" });
+	await r.end([reply("done")]);
+	assert.deepEqual(f.calls[1].input.completed_tools, [{ name: "edit", input }]);
+	assert.equal(f.calls[1].input.stop_hook_active, true);
+	assert.equal(f.calls[1].env.AGENT_CHECK_PI_INTERRUPTED, "1");
+	await r.input({ source: "interactive", text: "next job" });
+	await r.end([reply("another reply")]);
+	assert.deepEqual(f.calls[2].input.completed_tools, []);
+	assert.equal(f.calls[2].input.stop_hook_active, false);
+	assert.equal(f.calls[2].env.AGENT_CHECK_PI_INTERRUPTED, undefined);
+});
