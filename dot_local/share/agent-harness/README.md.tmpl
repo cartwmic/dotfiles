@@ -250,7 +250,7 @@ In Antigravity `antigravity_payload.py` translates tool calls for this check and
 |---|---|
 | Read-only: a reading helper (`Seat: Scout`), a scheduled job that is not in `lead_jobs` of `seats.json`, or a thread a T3 schedule opened | `READ_ONLY_TOOLS` in the script. A tool or connection added later is refused until it is put on that list. |
 | The homelab chat's T3 project | What `homelab_chat_allowlist.py` allows. The project ids are in `/etc/agent-harness/homelab-chat.json` (`{"projectIds": ["..."]}`), only on the machine that runs the chat. |
-| Every other thread | Everything; the script says nothing. |
+| Every other thread | Everything except Antigravity's own `schedule`. Use `run-and-wake -- sleep SECONDS` and end your turn. |
 
 A helper inside a thread, or a `claude -p` it starts, has the thread's limits. The shell stays open to a read-only thread, so this is a lock on tools and not on everything a shell can write.
 
