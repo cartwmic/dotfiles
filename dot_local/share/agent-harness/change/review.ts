@@ -206,7 +206,9 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
   if (asked && !mark.card && mark.mark !== "fixed") throw Error("The owner was asked about " + id + ". Mark it fixed, or add --owner to ask again");
   // A follow-up leaves a real risk in place. Declined says the risk is not real, and the owner reads that after the merge.
   if (finding.serious && !finding.already && !mark.card && mark.mark === "follow-up") {
-    throw Error("The reviewer called " + id + " serious. Add --owner to leave it for a follow-up, so the owner sees the risk before the merge");
+    throw Error("The reviewer called " + id + " serious. Two choices need no question. " +
+      "Repair it and mark it fixed. If the report is wrong, mark it declined and say what you checked. " +
+      "Add --owner only to open a question card asking the owner to approve leaving a real risk for later.");
   }
   return putMark(record, id, mark);
 }

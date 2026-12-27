@@ -1811,7 +1811,9 @@ assert.match(cli('settle','7'),new RegExp(id+' \\| NOT MARKED \\| serious'));
 assert.throws(()=>cli('settle','7',id,'declined'),/Give a reason/);
 assert.throws(()=>cli('settle','7',id,'fixed','--owner'),/Use change settle/);
 // The lead can say a serious risk is not real. Leaving a real one for later is the owner's call.
-assert.throws(()=>cli('settle','7',id,'follow-up','Fix it next week.'),/serious\. Add --owner to leave it for a follow-up/);
+fs.rmSync(file('decision'),{force:true});
+assert.throws(()=>cli('settle','7',id,'follow-up','Fix it next week.'),/serious\. .*no question.*repair.*fixed.*wrong.*declined.*what you checked.*--owner.*question card.*owner.*approve/i);
+assert(!fs.existsSync(file('decision')));
 await reject('',new RegExp(id+' is not marked'),[7],'',{change:null});
 // A refusal saves nothing.
 const seats=process.env.SEAT_MODELS_PATH;
@@ -1820,6 +1822,7 @@ assert.throws(()=>cli('settle','7',id,'fixed'));
 process.env.SEAT_MODELS_PATH=seats;
 assert.equal(readRecord(repo,7).marks[id],undefined);
 assert.match(cli('settle','7',id,'declined','It is meant to.'),/must name what you checked: a code line, a test or a run\.[^]*is complete/);
+assert(!fs.existsSync(file('decision')));
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 assert.match(cli('settle','7',id,'declined','It is meant to.','--owner'),/Asked the owner: card risk/);
 assert.match(JSON.parse(fs.readFileSync(file('decision'))).decision,/left as it is/);
@@ -3096,7 +3099,7 @@ says=()=>risk(true);
 const whole=await review();
 same(whole.record.findings.map(f=>[f.id,f.serious]),[[ids[0],false],[ids[1],true]]);
 await reject('',new RegExp('#7: '+ids[1]+' is not marked\\. '),[7],'',{change:null});
-assert.throws(()=>cli('settle','7',ids[1],'follow-up','Fix it next week.'),/serious\. Add --owner/);
+assert.throws(()=>cli('settle','7',ids[1],'follow-up','Fix it next week.'),/serious\. .*--owner/);
 // Marked fixed, and the recheck says it is not, without calling it serious again.
 cli('settle','7',ids[1],'fixed');
 assert(!whole.agents[0].brief.includes('the ID of a listed finding'));
