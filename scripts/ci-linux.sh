@@ -16,6 +16,7 @@ set -eu
 # Remove only directories owned by this run; caller caches (PYTHONPYCACHEPREFIX, bun_cache, sdk_cache) are never touched.
 ci_linux_cleanup() {
   for _ci_path in \
+    "${fallback_dir:-}" \
     "${kgate_script_dir:-}" \
     "${bun_dir:-}" \
     "${sdk_dir:-}" \
@@ -158,7 +159,7 @@ ci_linux_ensure_pwsh() {
   fi
   if ! ci_linux_pwsh_version_ok "$_ci_pwsh_have"; then
     pwsh_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-pwsh.XXXXXX")
-    if ! scripts/ci-install-tool.sh pwsh "$pwsh_dir"; then
+    if ! CI_TOOL_CACHE="${release_cache:-}" scripts/ci-install-tool.sh pwsh "$pwsh_dir"; then
       echo "[ci-linux] ERROR: failed to install pwsh" >&2
       exit 1
     fi
@@ -187,7 +188,7 @@ ci_linux_ensure_pwsh() {
 ci_linux_ensure_mise() {
   if ! command -v mise >/dev/null 2>&1; then
     mise_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-mise.XXXXXX")
-    scripts/ci-install-tool.sh mise "$mise_dir" || { echo "[ci-linux] ERROR: failed to install mise" >&2; exit 1; }
+    CI_TOOL_CACHE="${release_cache:-}" scripts/ci-install-tool.sh mise "$mise_dir" || { echo "[ci-linux] ERROR: failed to install mise" >&2; exit 1; }
     PATH="$mise_dir:$PATH"
     export PATH
   fi
@@ -247,6 +248,45 @@ ci_linux_finish_tools() {
   echo "[ci-linux] chromium ready: $_ci_chromium_real (warm ${_ci_warm_total}s, wait ${_ci_warm_waited}s)"
 }
 
+ci_linux_prepare_fallback() {
+  USER=$(id -un)
+  export USER
+}
+
+ci_linux_fallback_tools() {
+  fallback_dir=$(mktemp -d "${TMPDIR:-/tmp}/ci-linux-tools.XXXXXX")
+  (
+    cd "$fallback_dir"
+    mkdir -p lists/partial
+    printf '%s\n' 'deb https://deb.debian.org/debian bookworm main' >sources.list
+    set -- -o Dir::Etc::sourcelist="$PWD/sources.list" -o Dir::Etc::sourceparts=- \
+      -o Dir::State::lists="$PWD/lists" -o Dir::Cache="$PWD" -o Acquire::Languages=none -o Acquire::Retries=1
+    # The PPA deletes superseded builds. Resolve Git through its signed index
+    # with a key scoped to this source and this temporary apt configuration.
+    curl -fsSL --retry 2 'https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF911AB184317630C59970973E363C90F8F1B6217' -o git-core.asc
+    echo 'cb4b9907b85162db8dd87908bfcc79a76c5d5302da6e6d8fbc1c45cf80d961b3  git-core.asc' | sha256sum -c -
+    printf 'deb [signed-by=%s/git-core.asc] https://ppa.launchpadcontent.net/git-core/ppa/ubuntu jammy main\n' "$PWD" >>sources.list
+    apt-get "$@" update --error-on=any
+    apt-get "$@" download openssh-server/bookworm bubblewrap/bookworm libwrap0/bookworm php8.2-cli/bookworm libsodium23/bookworm git/jammy
+    for package in *.deb; do dpkg-deb -x "$package" tools; done
+    ln -s php8.2 tools/usr/bin/php
+    mv tools/usr/bin/git tools/usr/bin/git.real
+    printf '%s\n' '#!/bin/sh' 'bin=${0%/*}' 'exec "$bin/git.real" --exec-path="${GIT_EXEC_PATH:-$bin/../lib/git-core}" "$@"' >tools/usr/bin/git
+    chmod +x tools/usr/bin/git
+  )
+  release_cache="${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles-ci/releases"
+  CI_TOOL_CACHE="${release_cache:-}" scripts/ci-install-tool.sh gh "$fallback_dir/tools/usr/bin"
+  PATH="$fallback_dir/tools/usr/sbin:$fallback_dir/tools/usr/bin:$PATH"
+  LD_LIBRARY_PATH="$fallback_dir/tools/usr/lib/x86_64-linux-gnu:$fallback_dir/tools/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  CI_OFFLINE_REAL_GIT="$fallback_dir/tools/usr/bin/git"
+  export PATH LD_LIBRARY_PATH CI_OFFLINE_REAL_GIT
+  sshd -V
+  bwrap --version
+  php --version
+  git --version
+  gh --version
+}
+
 # --- ci-linux main ---
 # Only ci-par sees the shard. Its subprocesses and nested test runs start unsharded.
 ci_pool_shard=${CI_POOL_SHARD:-}
@@ -264,6 +304,8 @@ sdk_dir=
 pwsh_dir=
 mise_dir=
 kgate_script_dir=
+fallback_dir=
+release_cache=
 stdlib_pycache_dir=
 ci_owned_source_dir=
 warm_pid=
@@ -272,7 +314,13 @@ ci_linux_register_traps
 
 # Leg 7 runs every suite that calls a system package (PACKAGE_LEG in scripts/ci-par.py). A missing one stops it here, so none of those tests skips.
 case "$ci_pool_shard" in
-  "") tools="chezmoi node python3 zsh lsof rsync" ;;
+  "")
+    tools="chezmoi node python3 zsh lsof rsync"
+    if [ -n "${KGATE_CPUS:-}" ]; then
+      ci_linux_prepare_fallback
+      ci_linux_fallback_tools
+      tools="$tools sshd bwrap"
+    fi ;;
   7/*) tools="chezmoi node python3 zsh lsof rsync sshd bwrap" ;;
   *) tools="chezmoi node python3" ;;
 esac
@@ -379,7 +427,7 @@ node_tests() {
     if [ -n "$bun_cache" ] && [ -x "$bun_cache/bun" ]; then
       bun_dir=$bun_cache   # the trap does not remove it: the cache folder is not this run's
     else
-      scripts/ci-install-tool.sh bun "$bun_dir"
+      CI_TOOL_CACHE="${release_cache:-}" scripts/ci-install-tool.sh bun "$bun_dir"
       # Keep it for the next run: copy beside the final name, then rename, so no run sees half a copy and a run that lost the race drops its copy.
       if [ -n "$bun_cache" ] && mkdir -p "$(dirname "$bun_cache")" 2>/dev/null; then
         bun_part=$(mktemp -d "$(dirname "$bun_cache")/.part.XXXXXX") \
@@ -508,6 +556,7 @@ status=0
 # wait on events, not on elapsed time (tests/pi-mcp-lazy/harness.py, IdleClock). kgate's shards are `python3 -m unittest` processes, every second test id to each, the
 # slow ones spread, started from KGATE_SCRIPT, rendered once above; the kgate tests held out of them (tests/kgate/timing-bound.txt) run after the pool, below.
 if [ -n "${ci_pool_shard:-}" ]; then export CI_POOL_SHARD="$ci_pool_shard"; fi
+if [ -n "${fallback_dir:-}" ]; then export CI_HOME_FALLBACK="$logs/session-tests"; fi
 python3 scripts/ci-par.py \
   --split 2 tests/pi-mcp-lazy \
   --shards 2 tests/kgate --hold-file "$kgate_timing" \
@@ -675,7 +724,7 @@ python3 scripts/ci-par.py \
   tests/reading-review \
   tests/reviewing-prs \
   tests/board-page || status=1
-unset CI_POOL_SHARD
+unset CI_POOL_SHARD CI_HOME_FALLBACK
 if [ "${is_secondary_pool:-0}" -eq 1 ]; then exit "$status"; fi
 
 # tests/kgate/timing-bound.txt holds the kgate tests that wait on the clock with a deadline of a few seconds and fail under load. Today each of those is a pruned test,
@@ -696,12 +745,24 @@ rm -f "$node_log"
 # split Python suites exhausted that deadline on a two-core runner.
 pi_started=$(date +%s)
 if [ -d "$node_compile_cache" ]; then NODE_COMPILE_CACHE=$node_compile_cache; export NODE_COMPILE_CACHE; fi
-node --experimental-strip-types --disable-warning=ExperimentalWarning --test tests/pi-trim/runtime.test.mjs &
+(
+  if [ -n "${fallback_dir:-}" ]; then exec >"$logs/pi.tap"; fi
+  node --experimental-strip-types --disable-warning=ExperimentalWarning --test-reporter=tap --test tests/pi-trim/runtime.test.mjs || exit $?
+  if [ -n "${fallback_dir:-}" ]; then
+    grep -Eq '^ok [0-9]+ - rendered personal Pi starts in RPC mode, .*hooks act$' "$logs/pi.tap" &&
+      grep -Eq '^# Terminal displayed typed input in [0-9]+ ms$' "$logs/pi.tap" &&
+      grep -qx '# skipped 0' "$logs/pi.tap" || exit 1
+  fi
+) &
 pi_pid=$!
 ci_wait pi-terminal "$pi_pid" "$pi_started"
+if [ -n "${fallback_dir:-}" ]; then cat "$logs/pi.tap"; fi
 # The pass-text check: no code outside vouch compares the pass text (the sign-off answer is verify --json's sign_off). Under ci_wait, so a failure prints the FAIL line the gate reads.
 vps_started=$(date +%s)
 sh scripts/check-vouch-pass-string.sh &
 ci_wait vouch-pass-string $! "$vps_started"
 cat "$logs/kgate.log"
+if [ "$status" = 0 ] && [ -n "$fallback_dir" ]; then
+  python3 scripts/ci-par.py --finish-home "$logs/session-tests" || status=1
+fi
 exit "$status"

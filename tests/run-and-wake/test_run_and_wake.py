@@ -799,9 +799,11 @@ class RunAndWake(unittest.TestCase):
         holder = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={outer}", "--", "sh", "-c",
                                    'python3 "$0" "$@"; exec cat', str(SCRIPT), "--", *cmd],  # cat reads the open pipe: the scope stays populated until the stop
                                   env=env, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.stderr.close)
         self.addCleanup(holder.stdin.close)
-        self.addCleanup(lambda: subprocess.run(["systemctl", "--user", "stop", f"{outer}.scope"], capture_output=True))
         self.addCleanup(holder.wait)
+        self.addCleanup(lambda: subprocess.run(["systemctl", "--user", "stop", f"{outer}.scope"], capture_output=True))
         until(lambda: self.log.exists() and self.log.read_text(), "the job's start record")
         job = json.loads(self.log.read_text().splitlines()[0])["job"]
         self.addCleanup(lambda: (release(), subprocess.run(["systemctl", "--user", "stop", f"run-and-wake-{job}.scope"], capture_output=True)))

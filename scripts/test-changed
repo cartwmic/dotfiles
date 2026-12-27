@@ -93,7 +93,7 @@ def ci_commands(runner_text):
                     split, i = args[i + 1], i + 1
                 elif a == "--shards":
                     shards, i = True, i + 1
-                elif a == "--hold-file" or a == "--hold":
+                elif a in ("--hold-file", "--hold", "--finish-home"):
                     i += 1
                 elif shards:
                     apart[a] = "tests that ci-linux.sh deals to shards"
@@ -321,7 +321,7 @@ def ci_par_groups(runner_text):
             elif a == "--shards":
                 shards = True
                 i += 1
-            elif a in ("--hold-file", "--hold"):
+            elif a in ("--hold-file", "--hold", "--finish-home"):
                 i += 1
             elif shards:
                 shards, pending = False, []

@@ -36,6 +36,9 @@ def run_child(tid, out_path):
         sys.stderr = os.fdopen(2, "w", closefd=False)
         suite = unittest.TestLoader().loadTestsFromNames(tid.split(","))
         result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2).run(suite)
+        if result.skipped:
+            with open(out_path + ".skips", "w") as f:
+                json.dump([test.id() for test, _ in result.skipped], f)
         rc = 0 if result.wasSuccessful() else 1
     except BaseException as e:   # an id that cannot load is a failure, as `python3 -m unittest ID` makes it
         sys.stderr.write(f"{type(e).__name__}: {e}\n")
@@ -108,6 +111,11 @@ def main():
                 out = f.read()
             os.unlink(os.path.join(outdir, str(i)))
             done[i] = {"name": groups[i][0], "ids": groups[i][1].split(","), "rc": rc if rc >= 0 else 128 - rc, "out": out, "secs": time.monotonic() - started}
+            skips = os.path.join(outdir, str(i) + ".skips")
+            if os.path.exists(skips):
+                with open(skips) as f:
+                    done[i]["skips"] = json.load(f)
+                os.unlink(skips)
     os.rmdir(outdir)
     json.dump({"listed": len(listed), "results": [done[i] for i in range(len(groups))]}, sys.stdout)
     return 0

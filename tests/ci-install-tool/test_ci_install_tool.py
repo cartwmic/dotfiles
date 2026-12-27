@@ -100,6 +100,27 @@ class CiInstallToolTests(unittest.TestCase):
         self.assertIn(str(self.bin), result.stderr)
         self.assertEqual(self.bin.read_text(), "occupied")
 
+    def test_backup_rechecks_cached_archive_without_a_release_server(self):
+        server = Server(self.body, failures=0)
+        cache = self.tmp / "downloads"
+        env = dict(os.environ, CI_TOOL_BASE_URL=server.url, CI_TOOL_PINS=str(self.pins()),
+                   CI_TOOL_CACHE=str(cache), CI_TOOL_RETRY_DELAY="0", TMPDIR=str(self.tmp))
+        def install():
+            return subprocess.run(["sh", str(SCRIPT), "faketool", str(self.bin)], env=env,
+                                  capture_output=True, text=True, timeout=20)
+        try:
+            first = install()
+            self.assertEqual(first.returncode, 0, first.stderr)
+        finally:
+            server.close()
+        (self.bin / "faketool").unlink()
+        env["CI_TOOL_BASE_URL"] = self.tmp.as_uri()
+        again = install()
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(subprocess.check_output([self.bin / "faketool"], text=True), "faketool 1.0\n")
+        (cache / self.sha).write_bytes(b"damaged")
+        self.assertNotEqual(install().returncode, 0)
+
     def test_installs_the_checked_file(self):
         server = Server(self.body, failures=0)
         self.addCleanup(server.close)

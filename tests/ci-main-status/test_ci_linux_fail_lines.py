@@ -62,6 +62,18 @@ class CiWait(unittest.TestCase):
         self.assertEqual(fail_line().findall(result.stdout), ["pi-terminal"])
         self.assertIn("status=1", result.stdout)
 
+    def test_skipped_or_missing_pi_startup_blocks_the_backup(self):
+        start = CI_LINUX.index("pi_started=")
+        snippet = CI_LINUX[start:CI_LINUX.index("vps_started=", start)]
+        with tempfile.TemporaryDirectory() as tmp:
+            test = Path(tmp) / "tests/pi-trim/runtime.test.mjs"
+            test.parent.mkdir(parents=True)
+            for body in ["", "import test from 'node:test'; test.skip('startup', () => {});"]:
+                test.write_text(body)
+                result = self.sh(f". {CI_WAIT}\nnode_compile_cache=\nfallback_dir=enabled\nlogs=.\n{snippet}", tmp)
+                self.assertIn("status=1", result.stdout, result.stderr)
+                self.assertEqual(fail_line().findall(result.stdout), ["pi-terminal"])
+
     def test_a_failed_run_prints_the_line_the_gate_reads_and_sets_the_status(self):
         r = self.sh(f". {CI_WAIT}\nstarted=$(date +%s)\nsh -c 'exit 3' &\npid=$!\nci_wait tests/pi-mcp-lazy \"$pid\" \"$started\"")
         self.assertEqual(r.returncode, 0, r.stderr)

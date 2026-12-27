@@ -131,15 +131,7 @@ def child_argv(spec):
     return [sys.executable + " -m unittest", "discover", "-s", suite, "-v"] + (["-p", pattern] if pattern else [])
 
 
-def run_listed(spec, out_path):
-    """In the child: run the ids in IDFILES[spec] by name, from the suite directory as discover would put it on sys.path. Each id's outcome is
-    written to out_path + EVENTS_SUFFIX as it happens, so a test the child never reached has no event. Returns 0 only when every run id passed."""
-    suite_dir = spec.partition(":")[0]
-    with open(IDFILES[spec], encoding="utf-8") as f:
-        names = [line.strip() for line in f if line.strip()]
-    sys.path.insert(0, os.path.join(START_CWD, suite_dir))
-    events = open(out_path + EVENTS_SUFFIX, "w", encoding="utf-8")
-
+def event_result(events):
     class EventResult(unittest.TextTestResult):
         def _record(self, test, outcome):
             events.write(json.dumps([test.id(), outcome]) + "\n")
@@ -169,7 +161,19 @@ def run_listed(spec, out_path):
             super().addUnexpectedSuccess(test)
             self._record(test, "unexpected-success")
 
-    result = unittest.TextTestRunner(verbosity=2, resultclass=EventResult).run(unittest.TestLoader().loadTestsFromNames(names))
+    return EventResult
+
+
+def run_listed(spec, out_path):
+    """In the child: run the ids in IDFILES[spec] by name, from the suite directory as discover would put it on sys.path. Each id's outcome is
+    written to out_path + EVENTS_SUFFIX as it happens, so a test the child never reached has no event. Returns 0 only when every run id passed."""
+    suite_dir = spec.partition(":")[0]
+    with open(IDFILES[spec], encoding="utf-8") as f:
+        names = [line.strip() for line in f if line.strip()]
+    sys.path.insert(0, os.path.join(START_CWD, suite_dir))
+    events = open(out_path + EVENTS_SUFFIX, "w", encoding="utf-8")
+
+    result = unittest.TextTestRunner(verbosity=2, resultclass=event_result(events)).run(unittest.TestLoader().loadTestsFromNames(names))
     events.close()
     return 0 if result.wasSuccessful() else 1
 
@@ -207,7 +211,16 @@ def run_suite(spec, out_path, resultclass=None):
                     def run(self, test):
                         with open(out_path + IDS_SUFFIX, "w", encoding="utf-8") as f:
                             f.writelines(tid + "\n" for tid in test_ids(test))
-                        return super().run(test)
+                        if spec in ("tests/run-and-wake", "tests/le-verify-clean", "tests/omarchy-remote-unlock") and resultclass is None:
+                            with open(out_path + EVENTS_SUFFIX, "w", encoding="utf-8") as events:
+                                self.resultclass = event_result(events)
+                                return super().run(test)
+                        result = super().run(test)
+                        if result.skipped:
+                            with open(out_path + EVENTS_SUFFIX, "w", encoding="utf-8") as f:
+                                for case, _ in result.skipped:
+                                    f.write(json.dumps([case.id(), "skip"]) + "\n")
+                        return result
 
                 Runner.resultclass = resultclass or Runner.resultclass
                 unittest.main(module=None, argv=sys.argv, testRunner=Runner)  # preserve unittest exit 5 for empty discovery
@@ -299,7 +312,7 @@ def main():
                     with open(out_file(i) + IDS_SUFFIX, encoding="utf-8") as f:
                         done[i]["ids"] = f.read().splitlines()
                     os.unlink(out_file(i) + IDS_SUFFIX)
-                if specs[i] in IDFILES:   # one [id, outcome] line per id the child ran; a missing or partial file is a missing id to the parent
+                if specs[i] in IDFILES or os.path.exists(out_file(i) + EVENTS_SUFFIX):
                     events_path = out_file(i) + EVENTS_SUFFIX
                     events = []
                     if os.path.exists(events_path):

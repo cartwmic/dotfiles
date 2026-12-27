@@ -18,6 +18,7 @@ PAR_FLAGS = {
     "--shards": ("N", "DIR"),
     "--hold": ("ID",),
     "--hold-file": ("FILE",),
+    "--finish-home": ("FILE",),
     "--change-path": ("DIR",),
 }
 

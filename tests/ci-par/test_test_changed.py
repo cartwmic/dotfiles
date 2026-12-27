@@ -432,6 +432,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("could not write the run log", r.stderr)
 
+    def test_finishing_the_home_check_adds_no_test_folders(self):
+        mod = load_module()
+        text = RUNNER + 'python3 scripts/ci-par.py --finish-home "$logs/session-tests" || status=1\n'
+        self.assertEqual(mod.ci_commands(text), mod.ci_commands(RUNNER))
+        self.assertEqual(mod.ci_par_groups(text), mod.ci_par_groups(RUNNER))
+
     def test_all_file_patterns_reach_the_pool(self):
         text = (REPO / "scripts/ci-linux.sh").read_text()
         suites, _ = load_module().ci_commands(text)

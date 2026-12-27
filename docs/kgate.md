@@ -153,6 +153,14 @@ When GitHub's runners fail twice the same infrastructure way, the same check run
 run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/ci-linux.sh
 ```
 
+The unsharded Linux job uses the same checkout for both parts. If the pool skips a required user session or private filesystem test, the job boots a disposable Debian guest from a checksum-verified disk in memory. The guest has no network connection. It runs just those cases, then shuts down. Allow space for the 2 GiB guest and its temporary files. A missing result, another skip in the guest, or a guest failure fails the job. Individual shards alone cannot establish a complete backup result. For the session and filesystem cases use the final combined counts. The earlier pool totals include the cases that the guest takes over.
+
+Hosted Linux jobs also check new skips against `scripts/ci-linux-skips.txt`. Investigate the named test before adding a shared platform skip. Keep hosted-only skips out of this list. The backup requires a named remote unlock success and the Pi terminal startup and typed input checks.
+
+The backup keeps downloaded release archives under the existing CI cache, keyed by checksum. A warm cache works without the release server. A new pin or empty cache needs a successful download first. The Debian, Git and package sources must still be reachable.
+
+To repeat the disk comparison in the same environment, run `bash scripts/ci-linux-guest.sh --compare` instead of the full command. This checks the same nine named passes on both boots. In one comparison the fresh disk took 40 seconds of setup plus 332 seconds to run. A prepared disk took 40 plus 268 to prepare plus 292 to run. The backup discards the disk after one use, so the fresh disk saved 600 − 372 = 228 seconds on that run.
+
 `CI_PAR_JOBS` is the width of `scripts/ci-par.py`'s suite pool. A homelab pod's CPU limit is a cgroup quota, not a CPU count the tool can see, so the pool cannot read its size from it and would use the node's CPU count; kgate sets it to the CPUs the pod may use (its CPU limit; see "Pod environment"). `ci-par` prints `suite counts (ran, skipped)` at the end. Compare it with the same block in the GitHub `tests` log at the same commit: a pass that skips tests GitHub runs is not the same check. There is no systemd exception: kgate runs every test the GitHub `tests` check runs, and nothing is skipped for a user systemd manager. When you merge on kgate's green run, say so in the PR: the two failed GitHub runs, the kgate job id and log path, the head it ran, and the counts comparison; then merge with `--admin`.
 
 ## No fallback; exit codes
