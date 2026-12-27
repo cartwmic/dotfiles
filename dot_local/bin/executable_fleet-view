@@ -445,10 +445,18 @@ def gather_view(data, now, compact=False, results_since=None):
     return {"needs": [dict(need, n=n) for n, need in enumerate(needs, 1)], "groups": groups}
 
 
-def need_lines(need, now):
-    """One numbered item in full."""
+def need_lines(need, now, *, expand_cached=False):
+    """One numbered item in full (or its memoized text verbatim when unchanged)."""
+    if not expand_cached and need.get("cached_text"):
+        tag = need.get("memo_tag") or ""
+        return [
+            "**%d. [CACHED — unchanged, paste verbatim; key=%s]**" % (need["n"], tag),
+            str(need["cached_text"]).strip(),
+            "(Current card #%d; to answer: fleet-view --item %d)" % (need["n"], need["n"]),
+        ]
     asked = fs.parse_time(need["askedAt"])
-    out = ["**%d. %s%s**" % (need["n"], need["kind"].capitalize(), ", %s old" % ago(now - asked) if asked else "")]
+    tag_s = (" [WRITE NEW — save as === %s ===]" % need["memo_tag"]) if (not expand_cached and need.get("memo_tag")) else ""
+    out = ["**%d. %s%s**%s" % (need["n"], need["kind"].capitalize(), ", %s old" % ago(now - asked) if asked else "", tag_s)]
     if need["request"]:
         out += ["%d. %s" % (n, re.sub(r"^\d+\.(?!\d)\s*", "", line)) for n, line in enumerate(need["request"]["lines"], 1)]
         for title, key in (("Not included:", "exclusions"), ("Examples:", "examples")):
@@ -487,38 +495,49 @@ def clock(when):
     return when.astimezone().strftime("%-d %B %H:%M")
 
 
-def merged_lines(merged, since, now, compact=False, ctx_bundle=None):
-    """What each pull request merged since then says is new for the owner, newest first; its title when it says nothing."""
+def merged_lines(merged, since, now, compact=False, ctx_bundle=None, *, seen_keys=None, skip_pr_refs=None, skip_board_keys=None):
+    """What each pull request merged since then says is new for the owner, newest first; skips PRs already covered by an unread report."""
     out = []
     pr_keys = (ctx_bundle or {}).get("pr_keys") or {}
     contexts_for = (ctx_bundle or {}).get("contexts_for")
     plane_err = (ctx_bundle or {}).get("plane_error")
+    skip_prs = skip_pr_refs or set()
+    skip_bks = skip_board_keys or set()
     for pr in sorted(merged, key=lambda p: p.get("closedAt") or "", reverse=True):
         closed, said = fs.parse_time(pr.get("closedAt")), pr_field(pr["body"], "New for you")
         if pr["title"].startswith("Land #") or closed is None or not since <= closed <= now or said.lower().rstrip(".") in ("nothing new", "nothing yet"):
             continue
+        repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
+        pnum = pr.get("number")
+        ks = pr_keys.get((repo, pnum), [])
+        if (repo, pnum) in skip_prs or (ks and any(k in skip_bks for k in ks)):
+            continue
         summary = flat(said) or "Does not say what is new: " + flat(pr["title"])
         out.append("- %s (%s)" % (one_line(summary, 160) if compact else summary, pr_link(pr)))
         if ctx_bundle is not None and ic is not None and contexts_for is not None:
-            repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
-            ks = pr_keys.get((repo, pr.get("number")), [])
-            out.append(ic.format_context_inline(contexts_for(ks), plane_err))
+            out.append(ic.format_context_inline(contexts_for(ks), plane_err, seen_keys=seen_keys))
     return out
 
 
-def check_in_lines(needs, needs_count, talk, merged, now, unread_lines=None):
+def check_in_lines(needs, needs_count, talk, merged, now, unread_lines=None, *, include_chat=False, include_merged=False, freshness_note=""):
     since = talk["since"]
-    out = ["# Material for one check-in. Write from it, do not post it.", "",
+    head = "# Material for one check-in. Write from it, do not post it."
+    if freshness_note:
+        head += " (" + freshness_note + ")"
+    out = [head, "",
            "Chat material from: %s. Judge from the chat what the owner has read or reacted to." % ("%s, %s ago" % (clock(since), ago(now - since)) if since else "none found")]
     out += ["", "# Waits for the owner: %s" % needs_count]
     for need in needs:
         out += [""] + need_lines(need, now)
     if unread_lines:
         out += ["", "# Unread results and answers"] + unread_lines
-    out += ["", "# Said in this chat since then"]
-    for message in talk["said"]:
-        out += ["", "%s, %s:" % ("The owner" if message["owner"] else "You", clock(message["at"]))] + [("> " + line).rstrip() for line in message["text"].splitlines()]
-    return out + ["", "# Merged since the start of finished work (merged does not mean installed)"] + merged
+    if include_chat:
+        out += ["", "# Said in this chat since then"]
+        for message in talk["said"]:
+            out += ["", "%s, %s:" % ("The owner" if message["owner"] else "You", clock(message["at"]))] + [("> " + line).rstrip() for line in message["text"].splitlines()]
+    if include_merged:
+        out += ["", "# Merged since the start of finished work (merged does not mean installed)"] + merged
+    return out
 
 
 # ---- the thin shell: read the sources, save and print, write the log ------------------------------------------------------------
@@ -592,8 +611,8 @@ def read_t3(now, errors, closed_since=None):
     return db
 
 
-def gather(now, merged_since=None):
-    """Read sources together, including merges and closures since the previous update."""
+def gather(now, merged_since=None, *, include_merged=False):
+    """Read sources together; skips GitHub merged-PR fetch unless include_merged is True."""
     errors = {}
     cutoff, until = last_day(now)
     since = (merged_since or cutoff).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -607,7 +626,7 @@ def gather(now, merged_since=None):
 
     with ThreadPoolExecutor(max_workers=5) as pool:
         entries = pool.submit(read_entries)
-        merged = pool.submit(prs, "merged", "--merged", "--merged-at", ">=" + since, "--json", "number,title,repository,body,closedAt")
+        merged = pool.submit(prs, "merged", "--merged", "--merged-at", ">=" + since, "--json", "number,title,repository,body,closedAt") if include_merged else None
         opened = pool.submit(prs, "opened", "--state", "open", "--archived=false", "--json", "number,title,repository,body,isDraft")
         db = pool.submit(read_t3, now, errors, merged_since)
         plane_idx = pool.submit(ic.fetch_plane_index, state_dir() / "plane-context-cache.json") if ic is not None else None
@@ -623,7 +642,7 @@ def gather(now, merged_since=None):
     notes_error = notes["error"] or (None if notes["heading_found"] else "STATE.md has no heading for the notes")
     errors.update({key: error for key, error in (("actions", actions_error), ("workflows", workflows_error), ("notes", notes_error),
                                                  ("paused_since", paused_error)) if error})
-    return {"db": db.result(), "entries": read["entries"], "merged": merged.result(), "opened": opened.result(), "refused": actions["refused"],
+    return {"db": db.result(), "entries": read["entries"], "merged": merged.result() if merged is not None else [], "opened": opened.result(), "refused": actions["refused"],
             "alerts": alerts, "notes": notes["fyis"], "held": notes.get("held"), "paused_since": paused_since,
             "plane_prefetched": plane_idx.result() if plane_idx is not None else None, "errors": errors}
 
@@ -763,9 +782,9 @@ def read_unread_results(thread, since, now, explicit_since=None, notices_file=No
     ingested = set()
     pending_notices = set()
     if os.environ.get("FLEET_VIEW_UNREAD_SYNC", "1") != "0":
-        timeout_s = int(os.environ.get("FLEET_VIEW_UNREAD_SYNC_TIMEOUT") or 180)
+        timeout_s = int(os.environ.get("FLEET_VIEW_UNREAD_SYNC_TIMEOUT") or 45)
         budget_env = os.environ.get("FLEET_VIEW_UNREAD_SYNC_BUDGET", "").strip()
-        budget_s = float(budget_env) if budget_env else float(max(10, timeout_s - 25))
+        budget_s = float(budget_env) if budget_env else float(max(10, timeout_s - 15))
         sync_argv = [cmd, "sync", "--thread", thread, "--state", str(state_file), "--budget-seconds", str(budget_s)]
         if check_in_id:
             sync_argv += ["--check-in-id", str(check_in_id)]
@@ -1118,7 +1137,37 @@ def print_check_in(lines, row, now, pending_queue, pending_news, ingested_notice
         raise Failure("could not hand over saved news: %s" % error) from error
 
 
-def check_in(now, row, start, save_shown=True):
+def _fmt_age_seconds(secs):
+    if secs is None:
+        return "live"
+    s = max(0, int(secs))
+    if s < 90:
+        return "%ds ago" % s
+    if s < 7200:
+        return "%dm ago" % (s // 60)
+    return "%dh ago" % (s // 3600)
+
+
+def _unread_sync_age_seconds(state_file, now):
+    try:
+        doc = json.loads(state_file.read_text(encoding="utf-8"))
+        ts = fs.parse_time(doc.get("last_sync_at"))
+        if ts is not None:
+            return max(0, int((now - ts).total_seconds()))
+        return max(0, int(time.time() - state_file.stat().st_mtime))
+    except (OSError, ValueError):
+        return None
+
+
+DEFAULT_RUNNING_GROUPS = frozenset({
+    "Working", "Active jobs",
+    "Failed or interrupted helpers", "Failed or incomplete jobs",
+    "Questions for agents and paused jobs",
+    "Refused merges", "Notes from the Coordinator",
+})
+
+
+def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sections=False, use_memo=True):
     thread = row["thread"]
     since = fs.parse_time(start)
     if start is not None and (since is None or since > now):
@@ -1149,25 +1198,37 @@ def check_in(now, row, start, save_shown=True):
     explicit_since = fs.parse_time(start) if start is not None else None
     unread_since = explicit_since if explicit_since is not None else (prev_shot_since or prev_shot_utc)
     pending_queue, pending_news = read_saved_news_snapshot(thread) if main else (None, None)
-    data = gather(now, context)
     effective_save_shown = save_shown and os.environ.get("FLEET_VIEW_SAVE_SHOWN", "1") != "0"
+
+    # Save previous check-in's decision numbers (using saved board_keys) BEFORE running unread sync in parallel with gather()
     pre_context_error = None
     if main and ic is not None and prev_shot is not None:
         pre_context_error = ic.save_active_decisions_to_cache(
             state_dir() / "plane-context-cache.json",
             prev_shot,
-            data.get("entries"),
+            None,
         )
-    unread_lines, unread_error, ingested_notice_ids, _, unread_save_ctx = (
-        read_unread_results(
+
+    # Coordinator & CLI still see the full fleet status (idle/failed/waiting/merged); Main gets the concise owner catch-up by default.
+    effective_all = bool(all_sections or not main)
+    # Overlap gather() and unread-results sync+render in parallel!
+    # Always fetch merged PRs so gather_view suppresses failed reviews for already-merged PRs,
+    # even when Main's concise default omits printing the `# Merged since...` section.
+    with ThreadPoolExecutor(max_workers=2) as par:
+        gather_fut = par.submit(gather, now, context, include_merged=True)
+        unread_fut = par.submit(
+            read_unread_results,
             thread, unread_since, now,
             explicit_since=explicit_since,
             notices_file=pending_queue if (pending_queue is not None and pending_news) else None,
             check_in_id=row["id"],
             save_shown=effective_save_shown,
+        ) if main else None
+        data = gather_fut.result()
+        unread_lines, unread_error, ingested_notice_ids, _, unread_save_ctx = (
+            unread_fut.result() if unread_fut is not None else ([], None, set(), set(), None)
         )
-        if main else ([], None, set(), set(), None)
-    )
+
     errors = data["errors"]
     if talk_error:
         errors["talk"] = talk_error
@@ -1176,8 +1237,12 @@ def check_in(now, row, start, save_shown=True):
     view = gather_view(data, now, compact, since)
     needs, groups = view["needs"], view["groups"]
     ctx_bundle = None
+    seen_keys = set()
+    covered_pr_refs = set()
+    covered_board_keys = set()
+    memo_stats = {"hits": 0, "misses": 0}
+    unread_state_path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
     if ic is not None and os.environ.get("FLEET_VIEW_OWNER_CONTEXT", "1") != "0":
-        unread_state_path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
         db_path = Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB)
         ctx_bundle = ic.resolve_all_context(
             data=data,
@@ -1191,22 +1256,56 @@ def check_in(now, row, start, save_shown=True):
         )
         if ctx_bundle.get("plane_error"):
             errors["plane_context"] = ctx_bundle["plane_error"]
-        combined_ctx_err = "; ".join(x for x in (pre_context_error, ctx_bundle.get("context_error")) if x)
+        memo_store, memo_err = ic.load_memo_store(state_dir()) if use_memo else ({"version": 1, "entries": {}}, None)
+        combined_ctx_err = "; ".join(x for x in (pre_context_error, ctx_bundle.get("context_error"), memo_err) if x)
         if combined_ctx_err:
             errors["owner_context"] = combined_ctx_err
         plane_err = ctx_bundle.get("plane_error")
+        memo_entries = memo_store.get("entries") if isinstance(memo_store, dict) else {}
         for need in needs:
             need["board_keys"] = list(ctx_bundle["need_keys"].get(need["n"], []))
-            need["context_lines"] = ic.format_context_block(
-                ctx_bundle["need_contexts"].get(need["n"], []), plane_err
-            )
+            n_ctxs = ctx_bundle["need_contexts"].get(need["n"], [])
+            memo_id, fp_hash = ic.build_need_memo_key_and_hash(need, n_ctxs, plane_error=plane_err)
+            need["memo_tag"] = "%s@%s" % (memo_id, fp_hash)
+            cached = memo_entries.get(memo_id) if (use_memo and isinstance(memo_entries, dict)) else None
+            if isinstance(cached, dict) and str(cached.get("hash") or "") == fp_hash and str(cached.get("text") or "").strip():
+                need["cached_text"] = str(cached["text"]).strip()
+                need["context_lines"] = []
+                memo_stats["hits"] += 1
+                seen_keys.update(need["board_keys"])
+            else:
+                need["context_lines"] = ic.format_context_block(n_ctxs, plane_err, seen_keys=seen_keys)
+                memo_stats["misses"] += 1
         if unread_lines:
-            unread_lines = ic.enrich_unread_lines(unread_lines, ctx_bundle)
+            unread_lines, covered_pr_refs, covered_board_keys, u_stats = ic.consolidate_unread_lines(
+                unread_lines, ctx_bundle, seen_keys=seen_keys, memo_store=memo_store, use_memo=use_memo,
+            )
+            memo_stats["hits"] += u_stats["hits"]
+            memo_stats["misses"] += u_stats["misses"]
     elif pre_context_error:
         errors["owner_context"] = pre_context_error
+
+    # First-line data freshness note (how old pre-read caches are + memo hit count)
+    fresh_bits = []
+    if main:
+        u_age = _unread_sync_age_seconds(unread_state_path, now)
+        fresh_bits.append("unread list synced %s" % _fmt_age_seconds(u_age))
+    if ctx_bundle is not None:
+        fresh_bits.append("Plane cache %s" % _fmt_age_seconds(ctx_bundle.get("cache_age_seconds")))
+    if memo_stats["hits"] + memo_stats["misses"] > 0:
+        fresh_bits.append("memo hits %d/%d" % (memo_stats["hits"], memo_stats["hits"] + memo_stats["misses"]))
+    freshness_note = "Data: " + "; ".join(fresh_bits) if fresh_bits else ""
+
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
-    merged = merged_lines(data["merged"], since, now, compact, ctx_bundle=ctx_bundle)
-    lines = check_in_lines(needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now, unread_lines=unread_lines)
+    merged = merged_lines(
+        data["merged"], since, now, compact, ctx_bundle=ctx_bundle,
+        seen_keys=seen_keys, skip_pr_refs=covered_pr_refs, skip_board_keys=covered_board_keys,
+    ) if effective_all else []
+    show_chat = bool(include_chat or all_sections or not main)
+    lines = check_in_lines(
+        needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now,
+        unread_lines=unread_lines, include_chat=show_chat, include_merged=effective_all, freshness_note=freshness_note,
+    )
     lines.insert(1, "Finished work from %s." % fs.utc_stamp(since))
     if start is None:
         lines.insert(1, "No start time supplied. If the last full update was earlier, rerun with --since.")
@@ -1218,42 +1317,58 @@ def check_in(now, row, start, save_shown=True):
         if ctx_bundle is not None and ic is not None:
             repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
             ks = ctx_bundle["pr_keys"].get((repo, pr.get("number")), [])
-            opened.append(ic.format_context_inline(ctx_bundle["contexts_for"](ks), ctx_bundle.get("plane_error")))
+            opened.append(ic.format_context_inline(ctx_bundle["contexts_for"](ks), ctx_bundle.get("plane_error"), seen_keys=seen_keys))
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
     ALWAYS_CONTEXT_GROUPS = {
         "Working", "Active jobs", "Closed threads", "Waiting on purpose",
         "Idle or interrupted", "Questions for agents and paused jobs",
         "Refused merges", "Notes from the Coordinator",
     }
+    omitted_counts = []
+    if not show_chat and talk["said"]:
+        omitted_counts.append("Said in this chat (%d messages; use --with-chat or --chat-for <ITEM>)" % len(talk["said"]))
+    if not effective_all:
+        omitted_counts.append("Merged PR list (use --all-sections)")
     for title, items in groups.items():
+        if not items:
+            continue
+        if not effective_all and title not in DEFAULT_RUNNING_GROUPS:
+            omitted_counts.append("%s (%d)" % (title, len(items)))
+            continue
         if compact and title in ("Failed or interrupted helpers", "Failed or incomplete jobs"):
             items = [one_line(value, 180) for value in items]
-        if items:
-            sec_lines = ["", "# " + title]
-            if title == "Notes from the Coordinator" and ctx_bundle is not None and ic is not None:
-                for note_txt, n_ctxs in zip(ctx_bundle["note_cleaned"], ctx_bundle["note_contexts"]):
-                    sec_lines.append("- " + note_txt)
-                    sec_lines.append(ic.format_context_inline(n_ctxs, ctx_bundle.get("plane_error")))
-            else:
-                for value in items:
-                    sec_lines.append("- " + value)
-                    if ctx_bundle is not None and ic is not None:
-                        ctxs = ctx_bundle["context_for_text"](value)
-                        if ctxs or title in ALWAYS_CONTEXT_GROUPS:
-                            sec_lines.append(ic.format_context_inline(ctxs, ctx_bundle.get("plane_error")))
-            lines += sec_lines
+        sec_lines = ["", "# " + title]
+        if title == "Notes from the Coordinator" and ctx_bundle is not None and ic is not None:
+            for note_txt, n_ctxs in zip(ctx_bundle["note_cleaned"], ctx_bundle["note_contexts"]):
+                sec_lines.append("- " + note_txt)
+                sec_lines.append(ic.format_context_inline(n_ctxs, ctx_bundle.get("plane_error"), seen_keys=seen_keys))
+        else:
+            for value in items:
+                sec_lines.append("- " + value)
+                if ctx_bundle is not None and ic is not None:
+                    ctxs = ctx_bundle["context_for_text"](value)
+                    if ctxs or title in ALWAYS_CONTEXT_GROUPS:
+                        sec_lines.append(ic.format_context_inline(ctxs, ctx_bundle.get("plane_error"), seen_keys=seen_keys))
+        lines += sec_lines
     if data["held"]:
         lines += ["", "# Held threads", data["held"]]
         if ctx_bundle is not None and ic is not None:
-            lines.append(ic.format_context_inline(ctx_bundle.get("held_contexts") or [], ctx_bundle.get("plane_error")))
+            lines.append(ic.format_context_inline(ctx_bundle.get("held_contexts") or [], ctx_bundle.get("plane_error"), seen_keys=seen_keys))
+    if omitted_counts:
+        lines += ["", "Omitted by default (pass --with-chat, --chat-for <ITEM>, or --all-sections to read): " + "; ".join(omitted_counts) + "."]
     if errors:
         lines += ["", "Could not be read: %s." % ", ".join(title for key, title in UNREAD.items() if key in errors)]
     lines += ["", "End of the material."]
     row.update(outcome="partial" if errors else "ok", needs=None if count == "not known" else len(needs),
                needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
-               merged=None if "merged" in errors else sum(1 for ln in merged if ln.startswith("- ")),
+               merged=None if "merged" in errors else (sum(1 for ln in merged if ln.startswith("- ")) if effective_all else 0),
                groups={k: len(v) for k, v in groups.items()},
-               hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=errors)
+               hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None,
+               db_ms=data["db"]["elapsed_ms"],
+               owner_context_ms=(ctx_bundle or {}).get("elapsed_ms"),
+               memo_hits=memo_stats["hits"],
+               memo_misses=memo_stats["misses"],
+               errors=errors)
     if not effective_save_shown:
         if unread_save_ctx is not None:
             try:
@@ -1303,8 +1418,53 @@ def item(now, row, n):
               else "fleet-view: nothing waited for an answer in the check-in shown in this thread.", file=sys.stderr)
         return 2
     need = shot["needs"][n - 1]
-    print_lines(need_lines(need, now) + answer_lines(need, shot))
+    print_lines(need_lines(need, now, expand_cached=True) + answer_lines(need, shot))
     row.update(outcome="ok", item=need["runId"])
+    return 0
+
+
+def cache_put_cmd(rest, now, row):
+    """Store Main's finished catch-up text for one or many items (`fleet-view cache-put <KEY> <HASH> --text ...` or `--batch`)."""
+    if ic is None:
+        raise Failure("item_context module unavailable")
+    ap = Parser(prog="fleet-view cache-put", description="Save finished catch-up text for unchanged reuse.")
+    ap.add_argument("key", nargs="?")
+    ap.add_argument("fp_hash", nargs="?")
+    ap.add_argument("--text")
+    ap.add_argument("--batch", action="store_true", help="read `=== KEY@HASH ===` blocks or JSON from stdin")
+    ns = ap.parse_args(rest)
+    updates = {}
+    if ns.batch:
+        updates = ic.parse_memo_batch(sys.stdin.read())
+    else:
+        if not ns.key or not ns.fp_hash:
+            raise Failure("cache-put requires `<KEY> <HASH> --text <TEXT>` or `--batch`")
+        txt = ns.text if ns.text is not None else sys.stdin.read()
+        if not str(txt or "").strip():
+            raise Failure("cache-put text cannot be empty")
+        updates[ns.key] = (ns.fp_hash, str(txt).strip())
+    saved, err = ic.save_memo_entries(state_dir(), updates, thread=row.get("thread") or "", now=now)
+    if err:
+        raise Failure(err)
+    print("Saved %d memoized catch-up item%s." % (saved, "" if saved == 1 else "s"))
+    row.update(outcome="ok", saved=saved, keys=sorted(updates.keys()), errors={})
+    return 0
+
+
+def chat_for_cmd(query, now, row):
+    """Print raw Main chat history for one board item or search term on demand."""
+    if ic is None:
+        raise Failure("item_context module unavailable")
+    db_path = Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB)
+    lines = ic.format_chat_for_query(
+        query,
+        db_path=db_path,
+        main_thread_id=row.get("thread") or "",
+        state_dir=state_dir(),
+        now=now,
+    )
+    print_lines(lines)
+    row.update(outcome="ok", query=query, errors={})
     return 0
 
 
@@ -1426,17 +1586,38 @@ def main(argv=None):
         log_row({**row, **fields, "duration_ms": int((time.monotonic() - started) * 1000)})
         return code
 
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "cache-put":
+        row["action"] = "cache-put"
+        try:
+            if fs is None:
+                raise Failure("could not load fleet_sources: %s" % SOURCE_ERROR)
+            row["thread"] = asking_thread()
+            fixed = os.environ.get("FLEET_VIEW_NOW")
+            now = fs.parse_time(fixed) if fixed else datetime.now(timezone.utc)
+            if now is None:
+                raise Failure("invalid FLEET_VIEW_NOW")
+            row["utc"] = fs.utc_stamp(now)
+            return finish(cache_put_cmd(raw_argv[1:], now, row))
+        except Failure as error:
+            print("fleet-view: %s" % error, file=sys.stderr)
+            return finish(1, outcome="failed", error=str(error)[:300])
+
     parser = Parser(prog="fleet-view", description="Live material for one check-in.")
     parser.log_usage = lambda message: finish(
         2, outcome="usage-error", error="unrecognized arguments" if message.startswith("unrecognized arguments") else message[:300])
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--since", metavar="ISO_TIME", help="start of the last check-in that covered finished work, UTC unless an offset is given")
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
+    mode.add_argument("--chat-for", metavar="ITEM", help="raw Main chat history for one board item (e.g. AGENT-725) or search term")
     mode.add_argument("--gate-measures", dest="mode", action="store_const", const="gate-measures", help="the live counts about gates and cards")
     mode.add_argument("--allowances", dest="mode", action="store_const", const="allowances", help="the last allowance reading: headroom, burn rate and reset time")
     parser.add_argument("--no-save-shown", action="store_true", help="do not overwrite the last shown unread-results list (use when reading context without posting)")
-    args = parser.parse_args(argv)
-    row["action"] = "item" if args.item is not None else args.mode or "check-in"
+    parser.add_argument("--with-chat", action="store_true", help="include raw '# Said in this chat since then' history")
+    parser.add_argument("--all-sections", action="store_true", help="include chat history plus merged PRs and historical waiting/idle/failed sections")
+    parser.add_argument("--no-memo", action="store_true", help="ignore saved memoized item text and print full fresh material")
+    args = parser.parse_args(raw_argv)
+    row["action"] = "item" if args.item is not None else ("chat-for" if args.chat_for else (args.mode or "check-in"))
     try:
         if fs is None:
             raise Failure("could not load fleet_sources: %s" % SOURCE_ERROR)
@@ -1448,8 +1629,16 @@ def main(argv=None):
         row["utc"] = fs.utc_stamp(now)
         if args.item is not None:
             return finish(item(now, row, args.item))
+        if args.chat_for:
+            return finish(chat_for_cmd(args.chat_for, now, row))
         if args.mode is None:
-            return finish(check_in(now, row, args.since, save_shown=not args.no_save_shown))
+            return finish(check_in(
+                now, row, args.since,
+                save_shown=not args.no_save_shown,
+                include_chat=args.with_chat,
+                all_sections=args.all_sections,
+                use_memo=not args.no_memo,
+            ))
         return finish((allowances_view if args.mode == "allowances" else gate_measures)(now, row))
     except Failure as error:
         print("fleet-view: %s" % error, file=sys.stderr)

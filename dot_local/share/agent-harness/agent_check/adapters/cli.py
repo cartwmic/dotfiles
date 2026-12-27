@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import subprocess
 import sys
 import time
 import uuid
@@ -63,6 +64,29 @@ def _ms_now() -> int:
 
 def _new_id() -> str:
     return uuid.uuid4().hex[:12]
+
+
+def _maybe_kick_main_turn_sync() -> None:
+    """Start detached background unread-results sync at Main's turn end (personal only; no-op elsewhere)."""
+    if os.environ.get("UNREAD_RESULTS_IN_SYNC") == "1" or os.environ.get("MAIN_TURN_END_SYNC_DISABLE") == "1":
+        return
+    tid = os.environ.get("T3CODE_THREAD_ID", "").strip()
+    if not tid:
+        return
+    hook = Path(__file__).resolve().parents[2] / "hooks/main_turn_end_sync.py"
+    if not hook.is_file():
+        return
+    try:
+        subprocess.Popen(
+            [sys.executable, str(hook), "--trigger", "--thread", tid],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError:
+        pass
 
 
 def _session_id() -> Optional[str]:
@@ -446,9 +470,11 @@ def main(
                     if ep_outcome.exit_code != 0:
                         print(ep_outcome.message, file=sys.stderr)
                         return ep_outcome.exit_code
+                _maybe_kick_main_turn_sync()
                 return 0
 
             if not text.strip():
+                _maybe_kick_main_turn_sync()
                 return 0
 
             outcomes = []
@@ -491,6 +517,8 @@ def main(
             refused = [o for o in outcomes if o.exit_code != 0]
             for o in refused:
                 print(o.message, file=sys.stderr)
+            if not refused:
+                _maybe_kick_main_turn_sync()
             return 2 if refused else 0
 
         if args.cmd == "intent":

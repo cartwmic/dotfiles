@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Tests for hooks/main_turn_end_sync.py — detached Main-only sort-on-arrival helper."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sqlite_fixture as sf
+
+HOOK_SCRIPT = REPO_ROOT / "dot_local/share/agent-harness/hooks/main_turn_end_sync.py"
+
+
+class MainTurnEndSyncTests(unittest.TestCase):
+    def _setup_env(self, root: Path, *, main_tid: str = "main-1", pending_msg: bool = True):
+        home = root / "home"
+        cfg = home / ".config/agent-harness"
+        cfg.mkdir(parents=True)
+        (cfg / "owner-sign-in").write_text("sign-1\n", encoding="utf-8")
+        (cfg / "private-scrub-terms").write_text("SecretCorp\n", encoding="utf-8")
+        state = root / "state"
+        state.mkdir()
+        db_path = root / "statev2.sqlite"
+        con = sf.make_db(db_path)
+        sf.add_thread(con, main_tid, "p-hq", "Main", "prov-1", "2026-12-27T06:00:00Z", created_by="user")
+        sf.add_thread(con, "other-lead", "p-hq", "Lead 736", "prov-1", "2026-12-27T06:00:00Z", created_by="agent")
+        sf.add_message(con, main_tid, "m-1", "user", "2026-12-27T05:50:00Z", "catch me up", "user")
+        if pending_msg:
+            sf.add_message(con, main_tid, "m-2", "assistant", "2026-12-27T05:55:00Z", "Here is the update.", "agent")
+        con.commit()
+        con.close()
+
+        # Pre-seed unread-results.json cursor at m-1 so m-2 is pending (or caught up when pending_msg=False)
+        ur_state = state / "unread-results.json"
+        ur_state.write_text(json.dumps({
+            "version": 1, "seq": 0, "items": [], "backlog": None, "last_shown": {},
+            "cursors": {main_tid: {"created_at": "2026-12-27T05:50:00Z", "message_id": "m-1", "oldest_read_at": "2026-12-20T00:00:00Z"}},
+        }), encoding="utf-8")
+
+        log_file = root / "sync-calls.jsonl"
+        fake_ur = root / "fake-unread-results"
+        fake_ur.write_text(
+            f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+with Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"args": sys.argv[1:], "in_sync": os.environ.get("UNREAD_RESULTS_IN_SYNC")}}) + "\\n")
+print(json.dumps({{"added": 1, "updated": 0}}))
+""",
+            encoding="utf-8",
+        )
+        fake_ur.chmod(0o755)
+        env = dict(
+            os.environ,
+            HOME=str(home),
+            FLEET_VIEW_STATE=str(state),
+            FLEET_VIEW_T3_DB=str(db_path),
+            FLEET_VIEW_UNREAD_RESULTS=str(fake_ur),
+            UNREAD_RESULTS_STATE=str(ur_state),
+            UNREAD_RESULTS_SIGN_IN=str(cfg / "owner-sign-in"),
+            UNREAD_RESULTS_NOW="2026-12-27T06:00:00Z",
+            FLEET_VIEW_PLANE_ENABLED="0",
+            MAIN_TURN_END_SYNC_DELAY_SECONDS="0",
+        )
+        env.pop("UNREAD_RESULTS_IN_SYNC", None)
+        return env, state, db_path, log_file
+
+    def test_non_main_thread_skips_without_calling_unread_results(self):
+        with tempfile.TemporaryDirectory() as td:
+            env, state, db_path, log_file = self._setup_env(Path(td), pending_msg=True)
+            r = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT), "--thread", "other-lead", "--db", str(db_path), "--delay", "0"],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse(log_file.exists())
+
+    def test_in_sync_guard_prevents_recursive_hook_trigger(self):
+        with tempfile.TemporaryDirectory() as td:
+            env, state, db_path, log_file = self._setup_env(Path(td), pending_msg=True)
+            env["UNREAD_RESULTS_IN_SYNC"] = "1"
+            r = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT), "--thread", "main-1", "--db", str(db_path)],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse(log_file.exists())
+
+    def test_zero_pending_messages_skips_model_sync(self):
+        with tempfile.TemporaryDirectory() as td:
+            env, state, db_path, log_file = self._setup_env(Path(td), pending_msg=False)
+            r = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT), "--thread", "main-1", "--db", str(db_path), "--delay", "0"],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse(log_file.exists(), "0 pending messages must skip unread-results sync completely")
+            hist = [json.loads(ln) for ln in (state / "main-turn-sync.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(hist[-1]["outcome"], "skipped-no-new")
+
+    def test_main_thread_with_pending_messages_runs_sync_with_recursion_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            env, state, db_path, log_file = self._setup_env(Path(td), pending_msg=True)
+            r = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT), "--thread", "main-1", "--db", str(db_path), "--delay", "0"],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["args"][0], "sync")
+            self.assertEqual(calls[0]["in_sync"], "1")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1144,6 +1144,70 @@ print(json.dumps({{"adds": [{{"subject": "Change workflow", "kind": "answer", "t
         )
         self.assertEqual(r_bad_cache.returncode, 1)
 
+    def test_check_pending_skips_model_and_preserves_quote_comment_text(self):
+        """Part 2: --check-pending never invokes the runner and reports pending accurately;
+        4-astra-2: citation comment= parameter is preserved beside the quoted passage."""
+        st = self.tmp / "pending-state.json"
+        add_msg(
+            self.t3_home, "m-pend-1", "thread-pend", "user", "2026-12-26T10:00:00Z",
+            "[Assistant quote](t3-citation://v1/env/thread-pend/a0?text=Old+snippet.&comment=Why+did+this+retry%3F) please check",
+            created_by="user",
+        )
+        fail_runner = self.tmp / "must-not-run.py"
+        fail_runner.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(99)\n", encoding="utf-8")
+        fail_runner.chmod(0o755)
+        env = dict(
+            os.environ,
+            UNREAD_RESULTS_RUNNER=f"{sys.executable} {fail_runner}",
+            UNREAD_RESULTS_MODEL="test-small-model",
+            UNREAD_RESULTS_STATE=str(st),
+            UNREAD_RESULTS_LOG=str(self.tmp / "pend-log.jsonl"),
+            UNREAD_RESULTS_SCRUB_TERMS=str(self.scrub_file),
+            FLEET_VIEW_T3_DB=str(self.db),
+            UNREAD_RESULTS_SIGN_IN=str(self.sign_in),
+            UNREAD_RESULTS_NOW=NOW,
+        )
+        # 1. New message exists -> pending_messages=1, runner NOT called
+        r1 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-pend", "--check-pending"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        info1 = json.loads(r1.stdout)
+        self.assertEqual(info1["pending_messages"], 1)
+        self.assertEqual(info1["pending_notices"], 0)
+
+        # 2. Verify 4-astra-2 quote comment preservation via real sync with echo runner
+        prompt_dump = self.tmp / "comment-prompt.txt"
+        ok_runner = self.tmp / "ok-comment.py"
+        ok_runner.write_text(
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+Path({str(prompt_dump)!r}).write_text(sys.stdin.read(), encoding="utf-8")
+print(json.dumps({{"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}}))
+""",
+            encoding="utf-8",
+        )
+        ok_runner.chmod(0o755)
+        env_ok = dict(env, UNREAD_RESULTS_RUNNER=f"{sys.executable} {ok_runner}")
+        r_sync = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-pend"],
+            capture_output=True, text=True, env=env_ok, timeout=20,
+        )
+        self.assertEqual(r_sync.returncode, 0, r_sync.stderr)
+        self.assertIn("Why did this retry?", prompt_dump.read_text(encoding="utf-8"))
+
+        # 3. After sync cursor advanced -> --check-pending returns pending_messages=0 and skips runner!
+        r2 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-pend", "--check-pending"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        info2 = json.loads(r2.stdout)
+        self.assertEqual(info2["pending_messages"], 0)
+        self.assertEqual(info2["pending_notices"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

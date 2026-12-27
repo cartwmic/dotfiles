@@ -571,13 +571,13 @@ class EndToEnd(unittest.TestCase):
     def test_fleet_view_says_a_thread_could_not_be_decoded_and_logs_partial(self):
         for name in self.UNREADABLE_PAYLOADS:
             db = self.unreadable_db(name)
-            for args, code in (([], 0), (["--gate-measures"], 1)):
+            for args, code in ((["--all-sections"], 0), (["--gate-measures"], 1)):
                 with self.subTest(name=name, args=args):
                     view, row = self.view(*args, FLEET_VIEW_T3_DB=db)
                     self.assertEqual(view.returncode, code, view.stderr)
                     self.assertIn("Could not be read: some threads.", view.stdout)
                     self.assertEqual((row["outcome"], row["errors"]), ("partial", {"some_threads": self.UNREADABLE}))
-                    if not args:
+                    if args == ["--all-sections"]:
                         self.assertIn("/good)", view.stdout)
 
     def test_a_missing_default_database_is_said_and_never_shown_as_nothing(self):

@@ -531,11 +531,16 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
         parents = {t["threadId"]: t["title"] for t in threads + closed_leads}
         failures = []
         recorded = set()
-        for parent, child, status, updated, raw in con.execute(
-            """SELECT thread_id, child_thread_id, status, updated_at, payload_json
-               FROM orchestration_v2_projection_subagents WHERE status IN ('failed', 'interrupted')"""
-        ):
-            if parent in parents:
+        parent_ids = list(parents)
+        for i in range(0, len(parent_ids), 200):
+            batch = parent_ids[i : i + 200]
+            ph = ",".join("?" * len(batch))
+            for parent, child, status, updated, raw in con.execute(
+                f"""SELECT thread_id, child_thread_id, status, updated_at, payload_json
+                    FROM orchestration_v2_projection_subagents
+                    WHERE thread_id IN ({ph}) AND status IN ('failed', 'interrupted')""",
+                batch,
+            ):
                 recorded.add(child)
                 helper = json_object(raw)
                 if status == "interrupted" and _omit_interruption(con, child, helper.get("result"), updated, helper.get("id")):
