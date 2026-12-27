@@ -1,0 +1,502 @@
+namespace ur
+
+priv extern service LockShim {
+    fn open(path: std.ffi.CStr) -> i32 = "ur_lock_open"
+    fn close(fd: i32) -> i32 = "ur_lock_close"
+}
+
+@derive(std.Json)
+priv struct LogRow {
+    pub action: str,
+    pub action_id: str,
+    @std.Json(omit_empty: true)
+    pub check_in_id: Option<str>,
+    @std.Json(omit_empty: true)
+    pub cleared: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub count: Option<u64>,
+    pub duration_ms: u64,
+    @std.Json(omit_empty: true)
+    pub error: Option<str>,
+    @std.Json(omit_empty: true)
+    pub item_ids: Option<Vec<str>>,
+    @std.Json(omit_empty: true)
+    pub item_versions: Option<Map<str, str>>,
+    pub outcome: str,
+    @std.Json(omit_empty: true)
+    pub restored: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub selection: Option<str>,
+    @std.Json(omit_empty: true)
+    pub shown: Option<u64>,
+    @std.Json(omit_empty: true)
+    pub thread: Option<str>,
+    pub utc: str,
+}
+
+@derive(std.Json)
+priv struct MsgPayload {
+    pub text: Option<str> = .None,
+    @std.Json(rename: "createdBy")
+    pub created_by: Option<str> = .None,
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !std.text.trim(v).is_empty() => v,
+        _ => fallback,
+    }
+}
+
+priv fn now_utc_str() -> str needs { std.sys.Clock, std.sys.Env } {
+    let fixed = env_or("UNREAD_RESULTS_NOW", "")
+    if !fixed.is_empty() { return fixed }
+    let ts = std.sys.Clock.wall()
+    let secs = ts.ns / 1_000_000_000i64
+    "${common.format_utc_secs(secs)}Z"
+}
+
+priv fn default_ops_dir() -> str needs { std.sys.Env } {
+    env_or("FLEET_VIEW_STATE", std.path.join(common.state_dir(), "agent-ops"))
+}
+
+priv fn resolve_state_path(given: Option<str>) -> str needs { std.sys.Env } {
+    match given {
+        .Some(p) if !p.is_empty() => p.clone(),
+        _ => env_or("UNREAD_RESULTS_STATE", std.path.join(default_ops_dir(), "unread-results.json")),
+    }
+}
+
+priv fn resolve_log_path(given: Option<str>) -> str needs { std.sys.Env } {
+    match given {
+        .Some(p) if !p.is_empty() => p.clone(),
+        _ => env_or("UNREAD_RESULTS_LOG", std.path.join(default_ops_dir(), "unread-results.jsonl")),
+    }
+}
+
+priv fn acquire_lock(state_path: str) -> i32 needs { std.sys.Fs, LockShim } fails { DomainErr } {
+    let dir = try { std.path.parent(state_path)? } catch { _ => "." }
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
+        e => fail DomainErr { detail: "cannot create ${dir}: ${e.kind.message()}", code: 1u8 }
+    }
+    let lock_path = "${state_path}.lock"
+    let fd = provide { std.mem.Arena } {
+        let c_path = try { std.ffi.CStr.from_str(lock_path)? } catch {
+            _ => fail DomainErr { detail: "invalid lock path ${lock_path}", code: 1u8 }
+        }
+        LockShim.open(c_path)
+    }
+    if fd < 0i32 {
+        fail DomainErr { detail: "cannot acquire lock ${lock_path}", code: 1u8 }
+    }
+    fd
+}
+
+priv fn release_lock(fd: i32) needs { LockShim } {
+    if fd >= 0i32 {
+        let _ = LockShim.close(fd)
+    }
+}
+
+priv fn write_log(path: str, row: LogRow) needs { std.sys.Fs } {
+    let line = "${std.json.encode(row)}\n"
+    let _ = try {
+        let dir = try { std.path.parent(path)? } catch { _ => "." }
+        std.sys.Fs.make_dir_all(dir)?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        let _ = try { std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?; true } catch { _ => false }
+        let _ = try { std.sys.Fs.close(move fd)?; true } catch { _ => false }
+        true
+    } catch { _ => false }
+}
+
+priv fn write_private_text(path: str, text: str) needs { std.sys.Fs } fails { DomainErr } {
+    let dir = try { std.path.parent(path)? } catch { _ => "." }
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch {
+        e => fail DomainErr { detail: "cannot create ${dir}: ${e.kind.message()}", code: 1u8 }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("unread-results")
+    let tmp = std.path.join(dir, ".unread-results-${pid}-${nonce}.tmp")
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.CreateNew, 384u32)?
+    } catch {
+        e => fail DomainErr { detail: "cannot create temp ${tmp}: ${e.kind.message()}", code: 1u8 }
+    }
+    let wrote = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+        true
+    } catch { _ => false }
+    let closed = try { std.sys.Fs.close(move fd)?; true } catch { _ => false }
+    if !wrote || !closed {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }
+        fail DomainErr { detail: "cannot write temp ${tmp}", code: 1u8 }
+    }
+    let _ = try { std.sys.Fs.rename(tmp, path)? } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }
+            fail DomainErr { detail: "cannot replace ${path}: ${e.kind.message()}", code: 1u8 }
+        }
+    }
+}
+
+priv fn load_store(path: str) -> Store needs { std.sys.Fs } fails { DomainErr } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { e => fail DomainErr { detail: "cannot stat ${path}: ${e.kind.message()}", code: 1u8 } }
+    if !exists { return empty_store() }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail DomainErr { detail: "cannot read state ${path}: ${kind.message()}", code: 1u8 },
+        std.Malformed { .. } => fail DomainErr { detail: "invalid UTF-8 in ${path}", code: 1u8 },
+    }
+    if std.text.trim(raw).is_empty() { return empty_store() }
+    let store = try { std.json.decode<Store>(raw)? } catch {
+        _ => fail DomainErr { detail: "invalid JSON in ${path}", code: 1u8 }
+    }
+    if store.version != 1u64 {
+        fail DomainErr { detail: "invalid store schema in ${path}", code: 1u8 }
+    }
+    store
+}
+
+priv fn save_store(path: str, store: Store) needs { std.sys.Fs } fails { DomainErr } {
+    write_private_text(path, "${common.encode_pretty_ascii(store)}\n")?
+}
+
+priv fn load_snapshot(path: str) -> ShownShot needs { std.sys.Fs } fails { DomainErr } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail DomainErr { detail: "cannot read snapshot ${path}: ${kind.message()}", code: 1u8 },
+        std.Malformed { .. } => fail DomainErr { detail: "invalid UTF-8 in snapshot ${path}", code: 1u8 },
+    }
+    try { std.json.decode<ShownShot>(raw)? } catch {
+        _ => fail DomainErr { detail: "invalid snapshot JSON in ${path}", code: 2u8 }
+    }
+}
+
+priv fn read_sign_in_prefix(sign_in_path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(sign_in_path)? } catch { _ => return .None }
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() { .None } else { .Some("message:mcp:client%3A${trimmed}:") }
+}
+
+priv fn verify_owner_message(
+    db_path: str,
+    sign_in_path: str,
+    message_id: str,
+    expected_thread: str,
+    fallback_now: str,
+) -> str needs { std.sys.Fs, sqlite.SqlShim } fails { DomainErr } {
+    if std.text.trim(message_id).is_empty() {
+        fail DomainErr { detail: "--owner-message requires a non-empty message id", code: 2u8 }
+    }
+    let safe_id = scrub_sign_in_ids(message_id)
+    let db_ok = try { std.sys.Fs.exists(db_path)? } catch { _ => false }
+    if !db_ok {
+        fail DomainErr { detail: "cannot verify owner message: T3 database missing at ${db_path}", code: 1u8 }
+    }
+    let prefix = read_sign_in_prefix(sign_in_path)
+    let rows = try {
+        sqlite.query(
+            db_path,
+            "SELECT coalesce(thread_id, ''), coalesce(role, ''), coalesce(created_at, ''), coalesce(payload_json, '') FROM orchestration_v2_projection_messages WHERE message_id = ?1 LIMIT 1",
+            message_id,
+            "",
+            1,
+            4,
+        )?
+    } catch {
+        e => fail DomainErr { detail: "cannot read T3 database ${db_path}: ${e.detail}", code: 1u8 }
+    }
+    if rows.len() < 4u64 {
+        fail DomainErr { detail: "owner message ${safe_id} not found in T3 database", code: 2u8 }
+    }
+    let msg_thread = rows[0u64]
+    let role = rows[1u64]
+    let created_at = rows[2u64]
+    let payload_raw = rows[3u64]
+    if !expected_thread.is_empty() && expected_thread != "cli" && !msg_thread.is_empty() && msg_thread != expected_thread {
+        fail DomainErr { detail: "message ${safe_id} belongs to a different thread", code: 2u8 }
+    }
+    if role != "user" {
+        fail DomainErr { detail: "message ${safe_id} has role '${role}', not user", code: 2u8 }
+    }
+    let payload = try { std.json.decode<MsgPayload>(payload_raw)? } catch {
+        _ => fail DomainErr { detail: "message ${safe_id} payload is unreadable", code: 2u8 }
+    }
+    let text = std.text.trim(payload.text ?? "")
+    if text.is_empty() {
+        fail DomainErr { detail: "message ${safe_id} has blank text", code: 2u8 }
+    }
+    let is_typed = match payload.created_by { .Some(cb) if cb == "user" => true, _ => false }
+    let is_voice = match prefix { .Some(p) => message_id.starts_with(p), .None => false }
+    if !is_typed && !is_voice {
+        fail DomainErr { detail: "message ${safe_id} was not sent by the owner or configured voice assistant", code: 2u8 }
+    }
+    if created_at.is_empty() { fallback_now.clone() } else { created_at.clone() }
+}
+
+priv fn run_sync_python(raw_args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let home = env_or("HOME", "")
+    let py_script = env_or("UNREAD_RESULTS_PY", std.path.join(home, ".local/share/agent-harness/workflow_clients/unread_results.py"))
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-I")
+    std.sys.arg(mut cmd, py_script)
+    for a in raw_args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 300_000_000_000u64)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("unread-results: failed to run sync helper: ${e.kind.message()}")
+            return 1u8
+        }
+    }
+    if !out.stdout.is_empty() {
+        let _ = try { std.sys.Stdio.write_out(out.stdout)?; true } catch { _ => false }
+    }
+    if !out.stderr.is_empty() {
+        let _ = try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(out.stderr).view_of())?; true } catch { _ => false }
+    }
+    match out.status {
+        .Code { code } => code,
+        _ => 1u8,
+    }
+}
+
+priv fn next_val(args: [str], mut i: u64, flag: str) -> str fails { DomainErr } {
+    if i + 1u64 >= args.len() {
+        fail DomainErr { detail: "${flag} requires a value", code: 2u8 }
+    }
+    i = i + 1u64
+    args[i].clone()
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { sqlite.SqlShim, LockShim } { run_cli() }
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim, LockShim } {
+    let timer = std.time.Timer.start()
+    let raw_args = std.os.args()
+    if raw_args.is_empty() || raw_args[0u64] == "-h" || raw_args[0u64] == "--help" {
+        return try { std.sys.Stdio.write_out(USAGE_TEXT)?; 0u8 } catch { _ => 1u8 }
+    }
+    let cmd = raw_args[0u64].clone()
+    if cmd == "sync" {
+        return run_sync_python(raw_args.view_of())
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("unread-results")
+    let action_id = "${pid}-${nonce}"
+    let utc = now_utc_str()
+    let home = env_or("HOME", "")
+    let default_db = env_or("FLEET_VIEW_T3_DB", std.path.join(home, ".t3/userdata/statev2.sqlite"))
+    let default_sign_in = env_or("UNREAD_RESULTS_SIGN_IN", std.path.join(home, ".config/agent-harness/owner-sign-in"))
+    let default_thread = env_or("T3CODE_THREAD_ID", "cli")
+
+    let since: Option<str> = .None
+    let before: Option<str> = .None
+    let thread = default_thread
+    let save_shown = false
+    let snapshot_out: Option<str> = .None
+    let snapshot_in: Option<str> = .None
+    let check_in_id: Option<str> = .None
+    let save_draft = false
+    let state_arg: Option<str> = .None
+    let log_arg: Option<str> = .None
+    let subject_arg: Option<str> = .None
+    let owner_msg: Option<str> = .None
+    let db_path = default_db
+    let sign_in_path = default_sign_in
+    let show_all = false
+    let show_seen = false
+    let clear_backlog = false
+    let except_pages = false
+    let except_tokens: Vec<str> = []
+    let id_tokens: Vec<str> = []
+    let match_arg: Option<str> = .None
+    let set_url: Option<str> = .None
+    let label_arg = "19 December backlog"
+    let pos: Vec<str> = []
+
+    let parse_res: Result<bool, DomainErr> = try {
+        let i = 1u64
+        while i < raw_args.len() {
+            let a = raw_args[i]
+            if a == "--since" { since = .Some(next_val(raw_args.view_of(), mut i, a)?) }
+            else if a == "--before" { before = .Some(next_val(raw_args.view_of(), mut i, a)?) }
+            else if a == "--thread" { thread = next_val(raw_args.view_of(), mut i, a)? }
+            else if a == "--save-shown" { save_shown = true }
+            else if a == "--snapshot-out" { snapshot_out = .Some(next_val(raw_args.view_of(), mut i, a)?) }
+            else if a == "--snapshot" { snapshot_in = .Some(next_val(raw_args.view_of(), mut i, a)?) }
+            else if a == "--check-in-id" { check_in_id = .Some(next_val(raw_args.view_of(), mut i, a)?) }
+            else if a == "--save-draft" { save_draft = true }
+            else if a == "--state" { state_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
+            else if a == "--log" { log_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
+            else if a == "--subject" { subject_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
+            else if a == "--owner-message" { owner_msg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
+            else if a == "--db" { db_path = next_val(raw_args.view_of(), mut i, a)? }
+            else if a == "--sign-in" { sign_in_path = next_val(raw_args.view_of(), mut i, a)? }
+            else if a == "--all" { show_all = true }
+            else if a == "--seen" { show_seen = true }
+            else if a == "--backlog" { clear_backlog = true }
+            else if a == "--except-pages" { except_pages = true }
+            else if a == "--except" {
+                let raw_ex = next_val(raw_args.view_of(), mut i, a)?
+                for part in std.text.split(raw_ex, ",") {
+                    let t = std.text.trim(part)
+                    if !t.is_empty() { except_tokens.push(t) }
+                }
+            }
+            else if a == "--id" {
+                let raw_id = next_val(raw_args.view_of(), mut i, a)?
+                for part in std.text.split(raw_id, ",") {
+                    let t = std.text.trim(part)
+                    if !t.is_empty() { id_tokens.push(t) }
+                }
+            }
+            else if a == "--match" { match_arg = .Some(next_val(raw_args.view_of(), mut i, a)?) }
+            else if a == "--set-url" { set_url = .Some(next_val(raw_args.view_of(), mut i, a)?) }
+            else if a == "--label" { label_arg = next_val(raw_args.view_of(), mut i, a)? }
+            else if a.starts_with("-") { fail DomainErr { detail: "unknown option: ${a}", code: 2u8 } }
+            else { pos.push(a.clone()) }
+            i = i + 1u64
+        }
+        .Ok(true)
+    } catch { e => .Err(e) }
+
+    let log_path = resolve_log_path(log_arg)
+    if parse_res is .Err(e) {
+        let safe_err = scrub_sign_in_ids(e.detail)
+        std.sys.Stdio.eprintln("unread-results: ${safe_err}")
+        write_log(log_path, LogRow { action: cmd, action_id, check_in_id, cleared: .None, count: .None, duration_ms: timer.elapsed_ms(), error: .Some(safe_err), item_ids: .None, item_versions: .None, outcome: "usage-error", restored: .None, selection: .None, shown: .None, thread: .Some(thread), utc })
+        return e.code
+    }
+
+    let sp = resolve_state_path(state_arg)
+    let needs_lock = (cmd == "render" && save_shown)
+        || (cmd == "show" && save_shown && !show_seen)
+        || cmd == "save-shown"
+        || cmd == "seen"
+        || cmd == "unseen"
+        || (cmd == "backlog-page" && (set_url.is_some() || save_draft))
+    let lock_fd = -1i32
+    let run_res: Result<u8, DomainErr> = try {
+        if needs_lock {
+            lock_fd = acquire_lock(sp)?
+        }
+        let store = load_store(sp)?
+        if cmd == "render" {
+            let out = render_catchup(store, since)
+            let shot = ShownShot { utc: utc.clone(), ids: out.shown_ids.clone(), versions: out.versions.clone(), check_in_id: check_in_id.clone() }
+            if snapshot_out is .Some(snap_path) {
+                write_private_text(snap_path, "${common.encode_pretty_ascii(shot)}\n")?
+            }
+            if save_shown {
+                store.last_shown.insert(thread.clone(), shot)
+                save_store(sp, store)?
+            }
+            let text = "${std.text.join(out.lines, "\n")}\n"
+            let _ = try { std.sys.Stdio.write_out(text)? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
+            let unread_cnt = 0u64
+            for it in store.items { if it.status == "unread" { unread_cnt = unread_cnt + 1u64 } }
+            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .None, count: .Some(unread_cnt), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.shown_ids.clone()), item_versions: .Some(out.versions.clone()), outcome: "ok", restored: .None, selection: .None, shown: .Some(out.shown_ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
+            .Ok(0u8)
+        } else if cmd == "show" {
+            let sub: Option<str> = if !pos.is_empty() { .Some(pos[0u64].clone()) } else { subject_arg }
+            if sub.is_none() && !show_all && !show_seen {
+                fail DomainErr { detail: "show requires a subject, --all, or --seen", code: 2u8 }
+            }
+            let out = render_show(store, sub, show_all, show_seen)
+            let shot = ShownShot { utc: utc.clone(), ids: out.shown_ids.clone(), versions: out.versions.clone(), check_in_id: check_in_id.clone() }
+            if snapshot_out is .Some(snap_path) && !show_seen {
+                write_private_text(snap_path, "${common.encode_pretty_ascii(shot)}\n")?
+            }
+            if save_shown && !show_seen {
+                store.last_shown.insert(thread.clone(), shot)
+                save_store(sp, store)?
+            }
+            let text = "${std.text.join(out.lines, "\n")}\n"
+            let _ = try { std.sys.Stdio.write_out(text)? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
+            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .None, count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.shown_ids.clone()), item_versions: .Some(out.versions.clone()), outcome: "ok", restored: .None, selection: .None, shown: .Some(out.shown_ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
+            .Ok(0u8)
+        } else if cmd == "save-shown" {
+            let .Some(snap_path) = snapshot_in else {
+                fail DomainErr { detail: "save-shown requires --snapshot PATH", code: 2u8 }
+            }
+            let shot = load_snapshot(snap_path)?
+            if check_in_id.is_some() { shot.check_in_id = check_in_id.clone() }
+            let eff_cid = shot.check_in_id.clone()
+            let ids = shot.ids.clone()
+            let vers = shot.versions.clone()
+            store.last_shown.insert(thread.clone(), shot)
+            save_store(sp, store)?
+            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: eff_cid, cleared: .None, count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(ids.clone()), item_versions: .Some(vers), outcome: "ok", restored: .None, selection: .None, shown: .Some(ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
+            .Ok(0u8)
+        } else if cmd == "seen" {
+            let .Some(mid) = owner_msg else {
+                fail DomainErr { detail: "seen requires --owner-message ID", code: 2u8 }
+            }
+            if !clear_backlog && subject_arg.is_none() && id_tokens.is_empty() && pos.is_empty() {
+                fail DomainErr { detail: "seen requires item numbers, 'all', --id, --subject, or --backlog", code: 2u8 }
+            }
+            let seen_at = verify_owner_message(db_path, sign_in_path, mid, thread, utc)?
+            let sel_base = if clear_backlog { "backlog" } else if !id_tokens.is_empty() { "id:${std.text.join(id_tokens.clone(), ",")}" } else if subject_arg is .Some(s) { "subject:${s}" } else { std.text.join(pos.clone(), ",") }
+            let sel = if except_pages { "${sel_base}!pages" } else if !except_tokens.is_empty() { "${sel_base}!${std.text.join(except_tokens.clone(), ",")}" } else { sel_base }
+            let out = apply_seen(mut store, thread, pos.view_of(), id_tokens.view_of(), subject_arg, clear_backlog, except_tokens.view_of(), except_pages, mid, seen_at)?
+            save_store(sp, store)?
+            let cleared = out.ids.len()
+            let suffix = if cleared == 1u64 { "" } else { "s" }
+            let summary = if out.titles.is_empty() {
+                "Cleared ${cleared} item${suffix}.\n"
+            } else {
+                "Cleared ${cleared} item${suffix}: ${std.text.join(out.titles, ", ")}.\n"
+            }
+            let _ = try { std.sys.Stdio.write_out(summary)? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
+            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .Some(cleared), count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.ids), item_versions: .Some(out.versions), outcome: "ok", restored: .None, selection: .Some(sel), shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
+            .Ok(0u8)
+        } else if cmd == "unseen" {
+            let id_arg: Option<str> = if !pos.is_empty() { .Some(pos[0u64].clone()) } else { .None }
+            if id_arg.is_none() && subject_arg.is_none() && match_arg.is_none() {
+                fail DomainErr { detail: "unseen requires an item id, --subject, or --match", code: 2u8 }
+            }
+            let out = apply_unseen(mut store, id_arg, subject_arg, match_arg, utc)
+            save_store(sp, store)?
+            let restored = out.ids.len()
+            let suffix = if restored == 1u64 { "" } else { "s" }
+            let _ = try { std.sys.Stdio.write_out("Restored ${restored} item${suffix}.\n")? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
+            write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .None, count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.ids), item_versions: .Some(out.versions), outcome: "ok", restored: .Some(restored), selection: .None, shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
+            .Ok(0u8)
+        } else if cmd == "backlog-page" {
+            match set_url {
+                .Some(url) => {
+                    let out = apply_backlog_set_url(mut store, url, label_arg)?
+                    save_store(sp, store)?
+                    let _ = try { std.sys.Stdio.write_out("Recorded backlog page for ${out.ids.len()} unread items.\n")? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
+                    write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .None, count: .Some(out.ids.len()), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.ids), item_versions: .Some(out.versions), outcome: "ok", restored: .None, selection: .None, shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
+                    .Ok(0u8)
+                },
+                .None => {
+                    let out = render_backlog_page(store, before)
+                    if save_draft {
+                        let cut = match before { .Some(b) if !b.is_empty() => b.clone(), _ => utc.clone() }
+                        store.backlog_draft = .Some(BacklogDraft { rendered_at: utc.clone(), before: cut, versions: out.versions.clone() })
+                        save_store(sp, store)?
+                    }
+                    let text = "${std.text.join(out.lines, "\n")}\n"
+                    let _ = try { std.sys.Stdio.write_out(text)? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
+                    write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .None, count: .Some(out.shown_ids.len()), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.shown_ids), item_versions: .Some(out.versions), outcome: "ok", restored: .None, selection: .None, shown: .None, thread: .Some(thread.clone()), utc: utc.clone() })
+                    .Ok(0u8)
+                },
+            }
+        } else {
+            fail DomainErr { detail: "unknown subcommand: ${cmd}", code: 2u8 }
+        }
+    } catch { e => .Err(e) }
+
+    release_lock(lock_fd)
+    match run_res {
+        .Ok(code) => code,
+        .Err(e) => {
+            let safe_err = scrub_sign_in_ids(e.detail)
+            std.sys.Stdio.eprintln("unread-results: ${safe_err}")
+            let outcome = if e.code == 2u8 { "usage-error" } else { "failed" }
+            write_log(log_path, LogRow { action: cmd, action_id, check_in_id, cleared: .None, count: .None, duration_ms: timer.elapsed_ms(), error: .Some(safe_err), item_ids: .None, item_versions: .None, outcome, restored: .None, selection: .None, shown: .None, thread: .Some(thread), utc })
+            e.code
+        },
+    }
+}

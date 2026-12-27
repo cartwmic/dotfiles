@@ -1,0 +1,845 @@
+namespace ur
+
+pub const USAGE_TEXT: str = "unread-results: keep unread reports, pages, files and direct-question answers until seen.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --id ID | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n\nScope (what this tool does not do and why):\n  - Waiting notices (including queued corrections) and flushed update bundles are stored verbatim (one notice = one entry, never rewritten, split, or merged in place by a model) so nothing in an earlier notice can be lost or duplicated.\n  - The owner's English and which list was posted are interpreted by Main (as with decision-answer); `seen` verifies only the owner/voice message id, thread, non-blank text, message time >= last shown list, and version-shown guard. Cleared titles are printed and `unseen` restores in one command.\n  - Default initial lookback for unread Main chats is 7 days (use --since for earlier history).\n"
+
+@derive(std.Json)
+pub struct PartialCursor {
+    pub raw_id: str = "",
+    pub at: str = "",
+    pub parts_done: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct BackfillRange {
+    pub since: str = "",
+    pub end: str = "",
+    pub created_at: str = "",
+    pub message_id: str = "",
+    @std.Json(omit_empty: true)
+    pub partial: Option<PartialCursor> = .None,
+    @std.Json(omit_empty: true)
+    pub done: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct CursorEntry {
+    pub created_at: str = "",
+    pub message_id: str = "",
+    @std.Json(omit_empty: true)
+    pub oldest_read_at: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub partial: Option<PartialCursor> = .None,
+    @std.Json(omit_empty: true)
+    pub backfill_ranges: Vec<BackfillRange> = [],
+    @std.Json(omit_empty: true)
+    pub done: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct BacklogMeta {
+    pub label: str = "19 December backlog",
+    pub url: str = "",
+    pub cutoff: str = "",
+    pub versions: Map<str, str> = Map.new(),
+}
+
+@derive(std.Json)
+pub struct BacklogDraft {
+    pub rendered_at: str = "",
+    pub before: str = "",
+    pub versions: Map<str, str> = Map.new(),
+}
+
+@derive(std.Json)
+pub struct ShownShot {
+    pub utc: str = "",
+    pub ids: Vec<str> = [],
+    pub versions: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub check_in_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Item {
+    pub id: str = "",
+    pub subject: str = "General",
+    pub kind: str = "answer",
+    pub title: str = "",
+    pub request: str = "",
+    pub result: str = "",
+    pub links: Vec<str> = [],
+    pub asked_at: str = "",
+    pub asked_message_id: str = "",
+    pub updated_at: str = "",
+    pub recorded_at: str = "",
+    pub source_message_id: str = "",
+    pub in_backlog: bool = false,
+    pub status: str = "unread",
+    pub seen_at: Option<str> = .None,
+    pub seen_version_at: Option<str> = .None,
+    pub seen_message_id: Option<str> = .None,
+    pub seen_how: Option<str> = .None,
+    pub restored_at: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Store {
+    pub version: u64 = 1,
+    pub seq: u64 = 0,
+    pub cursors: Map<str, CursorEntry> = Map.new(),
+    pub backlog: Option<BacklogMeta> = .None,
+    @std.Json(omit_empty: true)
+    pub backlog_draft: Option<BacklogDraft> = .None,
+    pub last_shown: Map<str, ShownShot> = Map.new(),
+    pub items: Vec<Item> = [],
+}
+
+pub struct RenderOut {
+    pub lines: Vec<str>,
+    pub shown_ids: Vec<str>,
+    pub versions: Map<str, str>,
+}
+
+pub struct IdVersionsOut {
+    pub ids: Vec<str>,
+    pub versions: Map<str, str>,
+    pub titles: Vec<str> = [],
+}
+
+pub struct DomainErr {
+    pub detail: str,
+    pub code: u8,
+}
+
+pub fn empty_store() -> Store {
+    Store {}
+}
+
+pub fn flat(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b = std.bytes.of_str(s)
+    let in_ws = true
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        let ws = ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8
+        if ws {
+            if !in_ws {
+                out.push_byte(32u8)
+                in_ws = true
+            }
+        } else {
+            out.push_byte(ch)
+            in_ws = false
+        }
+    }
+    let raw = try { out.to_str()? } catch { _ => s.clone() }
+    std.text.trim(raw)
+}
+
+pub fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn utf8_char_count(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let count = 0u64
+    for i in 0u64..b.len() {
+        if (b[i] & 192u8) != 128u8 {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+pub fn utf8_truncate_chars(s: str, max_chars: u64) -> str {
+    let b = std.bytes.of_str(s)
+    let count = 0u64
+    let cut = b.len()
+    for i in 0u64..b.len() {
+        if (b[i] & 192u8) != 128u8 {
+            if count == max_chars {
+                cut = i
+                break
+            }
+            count = count + 1u64
+        }
+    }
+    try { std.text.from_utf8_slice(b[0u64..cut])? } catch { _ => s.clone() }
+}
+
+pub fn scrub_sign_in_ids(s: str) -> str {
+    let marker = "message:mcp:client%3A"
+    let cur = s.clone()
+    while true {
+        let b = std.bytes.of_str(cur)
+        let mb = std.bytes.of_str(marker)
+        if b.len() < mb.len() { break }
+        let found: Option<u64> = .None
+        let limit = b.len() - mb.len() + 1u64
+        for i in 0u64..limit {
+            let matched = true
+            for j in 0u64..mb.len() {
+                if b[i + j] != mb[j] { matched = false; break }
+            }
+            if matched { found = .Some(i); break }
+        }
+        let .Some(pos) = found else { break }
+        let end = pos + mb.len()
+        while end < b.len() && b[end] != 58u8 && b[end] != 32u8 && b[end] != 39u8 && b[end] != 34u8 {
+            end = end + 1u64
+        }
+        if end < b.len() && b[end] == 58u8 { end = end + 1u64 }
+        let prefix = try { std.text.from_utf8_slice(b[0u64..pos])? } catch { _ => break }
+        let suffix = try { std.text.from_utf8_slice(b[end..b.len()])? } catch { _ => break }
+        cur = "${prefix}mcp-client:${suffix}"
+    }
+    cur
+}
+
+priv fn url_path_only(url: str) -> str {
+    let low = ascii_lower(url)
+    let b = std.bytes.of_str(low)
+    let cut = b.len()
+    for i in 0u64..b.len() {
+        if b[i] == 63u8 || b[i] == 35u8 {
+            cut = i
+            break
+        }
+    }
+    try { std.text.from_utf8_slice(b[0u64..cut])? } catch { _ => low }
+}
+
+pub fn is_doc_url(url: str) -> bool {
+    let low = ascii_lower(url)
+    if low.contains("shartifacts.") || low.contains(".apk") || low.contains("-trial.internal") || low.contains("trial.internal") {
+        return true
+    }
+    let path = url_path_only(url)
+    path.ends_with(".pdf")
+        || path.ends_with(".html")
+        || path.ends_with(".htm")
+        || path.ends_with(".csv")
+        || path.ends_with(".xlsx")
+        || path.ends_with(".docx")
+        || path.ends_with(".pptx")
+        || path.ends_with(".png")
+        || path.ends_with(".jpg")
+        || path.ends_with(".jpeg")
+        || path.ends_with(".mp4")
+        || path.ends_with(".mov")
+        || path.ends_with(".zip")
+        || path.ends_with(".dmg")
+        || path.ends_with(".md")
+        || path.ends_with(".json")
+        || path.ends_with(".txt")
+}
+
+pub fn is_doc_item(item: Item) -> bool {
+    if item.kind == "doc" { return true }
+    for l in item.links {
+        if is_doc_url(l) { return true }
+    }
+    false
+}
+
+pub fn first_sentence(text: str) -> str {
+    let s = flat(text)
+    if s.is_empty() { return "" }
+    let b = std.bytes.of_str(s)
+    let cut = b.len()
+    let i = 0u64
+    while i + 1u64 < b.len() {
+        let ch = b[i]
+        if (ch == 46u8 || ch == 33u8 || ch == 63u8) && b[i + 1u64] == 32u8 {
+            cut = i + 1u64
+            break
+        }
+        i = i + 1u64
+    }
+    let head = try { std.text.from_utf8_slice(b[0u64..cut])? } catch { _ => s.clone() }
+    if utf8_char_count(head) > 120u64 {
+        let trunc = std.text.trim(utf8_truncate_chars(head, 119u64))
+        return "${trunc}…"
+    }
+    if head.ends_with(".") || head.ends_with("!") || head.ends_with("?") || head.ends_with("…") {
+        head
+    } else {
+        "${head}."
+    }
+}
+
+priv fn month_name(m: u64) -> str {
+    match m {
+        1u64 => "January",
+        2u64 => "February",
+        3u64 => "March",
+        4u64 => "April",
+        5u64 => "May",
+        6u64 => "June",
+        7u64 => "July",
+        8u64 => "August",
+        9u64 => "September",
+        10u64 => "October",
+        11u64 => "November",
+        12u64 => "December",
+        _ => "",
+    }
+}
+
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let b = std.bytes.of_str(s)
+    let acc = 0u64
+    for i in 0u64..b.len() {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 { return .None }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+pub fn format_day_month(iso: str) -> str {
+    let b = std.bytes.of_str(iso)
+    if b.len() >= 10u64 && b[4u64] == 45u8 && b[7u64] == 45u8 {
+        let m_opt = parse_u64_digits(iso[5u64..7u64].clone())
+        let d_opt = parse_u64_digits(iso[8u64..10u64].clone())
+        if m_opt is .Some(m) && d_opt is .Some(d) {
+            if m >= 1u64 && m <= 12u64 && d >= 1u64 && d <= 31u64 {
+                return "${d} ${month_name(m)}"
+            }
+        }
+    }
+    if iso.is_empty() { "unknown date" } else if utf8_char_count(iso) >= 10u64 { utf8_truncate_chars(iso, 10u64) } else { iso.clone() }
+}
+
+pub fn item_time(it: Item) -> str {
+    if !it.updated_at.is_empty() { it.updated_at.clone() } else { it.asked_at.clone() }
+}
+
+priv fn item_asked_time(it: Item) -> str {
+    if !it.asked_at.is_empty() { it.asked_at.clone() } else { it.updated_at.clone() }
+}
+
+priv fn cmp_item_desc(a: Item, b: Item) -> std.Ordering {
+    let c = std.text.cmp(item_time(b), item_time(a))
+    if c is .Equal { std.text.cmp(b.id, a.id) } else { c }
+}
+
+priv fn join_links(links: [str]) -> str {
+    if links.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    for l in links {
+        out.push_str(" ")
+        out.push_str(l)
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+priv struct SubjectBucket {
+    pub name: str,
+    pub items: Vec<Item>,
+    pub max_time: str,
+    pub min_asked: str,
+    pub has_doc: bool,
+}
+
+priv fn group_by_subject(items: [Item]) -> Vec<SubjectBucket> {
+    let map = Map.new<str, u64>()
+    let buckets: Vec<SubjectBucket> = []
+    for it in items {
+        let sub = if it.subject.is_empty() { "General" } else { it.subject.clone() }
+        let t = item_time(it)
+        let a = item_asked_time(it)
+        let doc = is_doc_item(it)
+        match map.lookup(sub) {
+            .Some(idx) => {
+                if std.text.cmp(t, buckets[idx].max_time) is .Greater { buckets[idx].max_time = t.clone() }
+                if std.text.cmp(a, buckets[idx].min_asked) is .Less { buckets[idx].min_asked = a.clone() }
+                if doc { buckets[idx].has_doc = true }
+                buckets[idx].items.push(it.clone())
+            },
+            .None => {
+                let idx = buckets.len()
+                map.insert(sub.clone(), idx)
+                let v: Vec<Item> = []
+                v.push(it.clone())
+                buckets.push(SubjectBucket { name: sub, items: move v, max_time: t, min_asked: a, has_doc: doc })
+            },
+        }
+    }
+    buckets
+}
+
+pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
+    let active: Vec<Item> = []
+    let backlog_unread: Vec<Item> = []
+    for it in store.items {
+        if it.status != "unread" { continue }
+        if it.in_backlog { backlog_unread.push(it.clone()) } else { active.push(it.clone()) }
+    }
+    if active.is_empty() && backlog_unread.is_empty() {
+        return RenderOut { lines: ["Nothing unread."], shown_ids: [], versions: Map.new() }
+    }
+
+    let new_docs: Vec<Item> = []
+    let new_ans: Vec<Item> = []
+    let old_docs: Vec<Item> = []
+    let old_ans: Vec<Item> = []
+    for it in active {
+        let upd = item_time(it)
+        let rec = it.recorded_at
+        let is_new = match since {
+            .Some(s) if !s.is_empty() => (std.text.cmp(upd, s) is .Greater) || (!rec.is_empty() && (std.text.cmp(rec, s) is .Greater)),
+            _ => true,
+        }
+        if is_doc_item(it) {
+            if is_new { new_docs.push(it.clone()) } else { old_docs.push(it.clone()) }
+        } else {
+            if is_new { new_ans.push(it.clone()) } else { old_ans.push(it.clone()) }
+        }
+    }
+    new_docs.sort_by() { a, b => cmp_item_desc(a, b) }
+    new_ans.sort_by() { a, b => cmp_item_desc(a, b) }
+
+    let lines: Vec<str> = []
+    let shown_ids: Vec<str> = []
+    let versions = Map.new<str, str>()
+    let n = 0u64
+
+    if !new_docs.is_empty() {
+        lines.push("## New reports, pages and files")
+        for it in new_docs {
+            n = n + 1u64
+            shown_ids.push(it.id.clone())
+            versions.insert(it.id.clone(), item_time(it))
+            let heading = if !flat(it.title).is_empty() { flat(it.title) } else { flat(it.subject) }
+            lines.push("${n}. [${it.id}] ${heading} — ${flat(it.request)}")
+            lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
+        }
+    }
+    if !new_ans.is_empty() {
+        lines.push("## New answers, results and news")
+        for it in new_ans {
+            n = n + 1u64
+            shown_ids.push(it.id.clone())
+            versions.insert(it.id.clone(), item_time(it))
+            let heading = if !flat(it.title).is_empty() { flat(it.title) } else { flat(it.subject) }
+            lines.push("${n}. [${it.id}] ${heading} — ${flat(it.request)}")
+            lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
+        }
+    }
+    if !old_docs.is_empty() {
+        lines.push("## Older unread reports, pages and files")
+        let buckets = group_by_subject(old_docs.view_of())
+        buckets.sort_by() { a, b =>
+            let c = std.text.cmp(b.max_time, a.max_time)
+            if c is .Equal { std.text.cmp(b.name, a.name) } else { c }
+        }
+        for bk in buckets {
+            lines.push("### ${bk.name} (${bk.items.len()})")
+            let sorted = bk.items.clone()
+            sorted.sort_by() { a, b => cmp_item_desc(a, b) }
+            for it in sorted {
+                n = n + 1u64
+                shown_ids.push(it.id.clone())
+                versions.insert(it.id.clone(), item_time(it))
+                if it.source_message_id.starts_with("notice:") || it.source_message_id.contains("#block:") {
+                    lines.push("${n}. [${it.id}] ${flat(it.result)}")
+                } else {
+                    let lnk = if !it.links.is_empty() { " ${it.links[0u64]}" } else { "" }
+                    lines.push("${n}. [${it.id}] ${flat(it.title)} — ${first_sentence(it.result)}${lnk}")
+                }
+            }
+        }
+    }
+    if !old_ans.is_empty() {
+        lines.push("## Older unread answers, results and news")
+        let buckets = group_by_subject(old_ans.view_of())
+        buckets.sort_by() { a, b =>
+            if a.items.len() > b.items.len() { std.Ordering.Less }
+            else if a.items.len() < b.items.len() { std.Ordering.Greater }
+            else { std.text.cmp(a.name, b.name) }
+        }
+        for bk in buckets {
+            for it in bk.items {
+                versions.insert(it.id.clone(), item_time(it))
+            }
+            lines.push("- ${bk.name}, ${bk.items.len()} unread, oldest ${format_day_month(bk.min_asked)}; say \"show ${bk.name}\"")
+        }
+    }
+    if !backlog_unread.is_empty() {
+        let (label, url) = match store.backlog {
+            .Some(m) => (if flat(m.label).is_empty() { "19 December backlog" } else { flat(m.label) }, flat(m.url)),
+            .None => ("19 December backlog", ""),
+        }
+        let b_docs = 0u64
+        for it in backlog_unread { if is_doc_item(it) { b_docs = b_docs + 1u64 } }
+        let b_other = backlog_unread.len() - b_docs
+        let url_part = if url.is_empty() { "" } else { " — ${url}" }
+        lines.push("- ${label}: ${backlog_unread.len()} unread (${b_docs} pages/files/trials, ${b_other} answers & results)${url_part}; say \"seen <subject>\" or \"seen backlog\"")
+    }
+    lines.push("Clear with \"seen 1\", \"seen all\" (this list only), \"seen <subject>\", \"seen backlog\", \"show <subject>\", or \"bring back ...\".")
+    RenderOut { lines, shown_ids, versions }
+}
+
+pub fn render_show(store: Store, subject: Option<str>, show_all: bool, show_seen: bool) -> RenderOut {
+    if show_seen {
+        let matched: Vec<Item> = []
+        for it in store.items { if it.status == "seen" { matched.push(it.clone()) } }
+        matched.sort_by() { a, b =>
+            let sa = a.seen_at ?? ""
+            let sb = b.seen_at ?? ""
+            let c = std.text.cmp(sb, sa)
+            if c is .Equal { std.text.cmp(b.id, a.id) } else { c }
+        }
+        if matched.is_empty() { return RenderOut { lines: ["No seen items."], shown_ids: [], versions: Map.new() } }
+        let lines: Vec<str> = []
+        lines.push("## Seen items (${matched.len()})")
+        for i in 0u64..matched.len() {
+            let it = matched[i]
+            lines.push("${i + 1u64}. [${it.id}] (${it.subject}) ${flat(it.title)} — ${flat(it.request)}")
+            lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
+        }
+        return RenderOut { lines, shown_ids: [], versions: Map.new() }
+    }
+
+    let matched: Vec<Item> = []
+    let heading = ""
+    if show_all {
+        for it in store.items { if it.status == "unread" { matched.push(it.clone()) } }
+        heading = "## All unread (${matched.len()})"
+    } else {
+        let sub_name = subject ?? ""
+        let want = ascii_lower(std.text.trim(sub_name))
+        for it in store.items {
+            if it.status == "unread" && ascii_lower(std.text.trim(it.subject)) == want {
+                matched.push(it.clone())
+            }
+        }
+        heading = "## ${sub_name} (${matched.len()} unread)"
+    }
+    if matched.is_empty() {
+        let msg = match subject { .Some(s) => "No unread items for ${s}.", .None => "Nothing unread." }
+        return RenderOut { lines: [msg], shown_ids: [], versions: Map.new() }
+    }
+
+    let docs: Vec<Item> = []
+    let others: Vec<Item> = []
+    for it in matched {
+        if is_doc_item(it) { docs.push(it.clone()) } else { others.push(it.clone()) }
+    }
+    docs.sort_by() { a, b => cmp_item_desc(a, b) }
+    others.sort_by() { a, b => cmp_item_desc(a, b) }
+    let lines: Vec<str> = []
+    let shown_ids: Vec<str> = []
+    let versions = Map.new<str, str>()
+    lines.push(heading)
+    let n = 0u64
+    for it in docs {
+        n = n + 1u64
+        shown_ids.push(it.id.clone())
+        versions.insert(it.id.clone(), item_time(it))
+        lines.push("${n}. [${it.id}] ${flat(it.title)} — ${flat(it.request)}")
+        lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
+    }
+    for it in others {
+        n = n + 1u64
+        shown_ids.push(it.id.clone())
+        versions.insert(it.id.clone(), item_time(it))
+        lines.push("${n}. [${it.id}] ${flat(it.title)} — ${flat(it.request)}")
+        lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
+    }
+    lines.push("Clear with \"seen 1\", \"seen all\" (this list only), or \"seen <subject>\".")
+    RenderOut { lines, shown_ids, versions }
+}
+
+pub fn render_backlog_page(store: Store, before: Option<str>) -> RenderOut {
+    let unread: Vec<Item> = []
+    let versions = Map.new<str, str>()
+    let shown_ids: Vec<str> = []
+    for it in store.items {
+        if it.status != "unread" { continue }
+        let eligible = match before {
+            .Some(cut) if !cut.is_empty() => !(std.text.cmp(item_time(it), cut) is .Greater),
+            _ => true,
+        }
+        if eligible {
+            unread.push(it.clone())
+            shown_ids.push(it.id.clone())
+            versions.insert(it.id.clone(), item_time(it))
+        }
+    }
+    let label = match store.backlog {
+        .Some(m) if !flat(m.label).is_empty() => flat(m.label),
+        _ => "19 December backlog",
+    }
+    let n_docs = 0u64
+    for it in unread { if is_doc_item(it) { n_docs = n_docs + 1u64 } }
+    let n_other = unread.len() - n_docs
+    let lines: Vec<str> = []
+    lines.push("# ${label} (${unread.len()} unread: ${n_docs} pages/files/trials, ${n_other} answers & results)")
+    lines.push("")
+    if unread.is_empty() {
+        lines.push("Nothing unread.")
+        return RenderOut { lines, shown_ids, versions }
+    }
+    let buckets = group_by_subject(unread.view_of())
+    buckets.sort_by() { a, b =>
+        if a.has_doc && !b.has_doc { std.Ordering.Less }
+        else if !a.has_doc && b.has_doc { std.Ordering.Greater }
+        else {
+            let c = std.text.cmp(b.max_time, a.max_time)
+            if c is .Equal { std.text.cmp(b.name, a.name) } else { c }
+        }
+    }
+    let idx = 0u64
+    for bk in buckets {
+        let docs: Vec<Item> = []
+        let ans: Vec<Item> = []
+        for it in bk.items {
+            if is_doc_item(it) { docs.push(it.clone()) } else { ans.push(it.clone()) }
+        }
+        docs.sort_by() { a, b => std.text.cmp(item_time(b), item_time(a)) }
+        ans.sort_by() { a, b => std.text.cmp(item_time(b), item_time(a)) }
+        lines.push("## ${bk.name} (${bk.items.len()})")
+        for it in docs {
+            idx = idx + 1u64
+            lines.push("${idx}. **${flat(it.title)}** (${format_day_month(item_time(it))}) — ${first_sentence(it.result)}${join_links(it.links.view_of())}")
+        }
+        for it in ans {
+            idx = idx + 1u64
+            lines.push("${idx}. **${flat(it.title)}** (${format_day_month(item_time(it))}) — ${first_sentence(it.result)}${join_links(it.links.view_of())}")
+        }
+        lines.push("")
+    }
+    RenderOut { lines, shown_ids, versions }
+}
+
+pub fn apply_seen(
+    mut store: Store,
+    thread: str,
+    targets: [str],
+    id_tokens: [str],
+    subject: Option<str>,
+    backlog: bool,
+    except_tokens: [str],
+    except_pages: bool,
+    owner_msg_id: str,
+    seen_at: str,
+) -> IdVersionsOut fails { DomainErr } {
+    let clear_vers = Map.new<str, str>()
+    if backlog {
+        let b_vers = match store.backlog {
+            .Some(m) => m.versions.clone(),
+            .None => Map.new<str, str>(),
+        }
+        let b_cut = match store.backlog {
+            .Some(m) => m.cutoff.clone(),
+            .None => "",
+        }
+        for it in store.items {
+            if it.status != "unread" || !it.in_backlog { continue }
+            let shown_ver = match b_vers.lookup(it.id) {
+                .Some(v) if !v.is_empty() => v.clone(),
+                _ => if !b_vers.is_empty() { continue } else if !b_cut.is_empty() { b_cut.clone() } else { seen_at.clone() },
+            }
+            if !(std.text.cmp(item_time(it), shown_ver) is .Greater) {
+                clear_vers.insert(it.id.clone(), shown_ver)
+            }
+        }
+    } else if !id_tokens.is_empty() {
+        let shot_opt = store.last_shown.lookup(thread)
+        let b_vers = match store.backlog {
+            .Some(m) => m.versions.clone(),
+            .None => Map.new<str, str>(),
+        }
+        let want_ids = Set.new<str>()
+        for tok in id_tokens { let _ = want_ids.insert(tok.clone()) }
+        for it in store.items {
+            if it.status != "unread" || !want_ids.contains(it.id) { continue }
+            let shown_ver = match shot_opt {
+                .Some(shot) => match shot.versions.lookup(it.id) {
+                    .Some(v) if !v.is_empty() => v.clone(),
+                    _ => match b_vers.lookup(it.id) {
+                        .Some(bv) if !bv.is_empty() => bv.clone(),
+                        _ => seen_at.clone(),
+                    },
+                },
+                .None => match b_vers.lookup(it.id) {
+                    .Some(bv) if !bv.is_empty() => bv.clone(),
+                    _ => seen_at.clone(),
+                },
+            }
+            if !(std.text.cmp(item_time(it), shown_ver) is .Greater) && !(std.text.cmp(item_time(it), seen_at) is .Greater) {
+                clear_vers.insert(it.id.clone(), shown_ver)
+            }
+        }
+    } else if subject is .Some(sub) && !std.text.trim(sub).is_empty() {
+        let want = ascii_lower(std.text.trim(sub))
+        let shot_opt = store.last_shown.lookup(thread)
+        let b_vers = match store.backlog {
+            .Some(m) => m.versions.clone(),
+            .None => Map.new<str, str>(),
+        }
+        for it in store.items {
+            if it.status != "unread" || ascii_lower(std.text.trim(it.subject)) != want { continue }
+            let shown_ver = match shot_opt {
+                .Some(shot) => match shot.versions.lookup(it.id) {
+                    .Some(v) if !v.is_empty() => v.clone(),
+                    _ => match b_vers.lookup(it.id) {
+                        .Some(bv) if !bv.is_empty() => bv.clone(),
+                        _ => if !shot.utc.is_empty() { shot.utc.clone() } else { seen_at.clone() },
+                    },
+                },
+                .None => match b_vers.lookup(it.id) {
+                    .Some(bv) if !bv.is_empty() => bv.clone(),
+                    _ => seen_at.clone(),
+                },
+            }
+            if !(std.text.cmp(item_time(it), shown_ver) is .Greater) && !(std.text.cmp(item_time(it), seen_at) is .Greater) {
+                clear_vers.insert(it.id.clone(), shown_ver)
+            }
+        }
+    } else {
+        let .Some(shot) = store.last_shown.lookup(thread) else {
+            fail DomainErr { detail: "nothing was shown in this thread yet: run render or show first", code: 2u8 }
+        }
+        if shot.ids.is_empty() {
+            fail DomainErr { detail: "nothing was shown in this thread yet: run render or show first", code: 2u8 }
+        }
+        if !shot.utc.is_empty() && (std.text.cmp(seen_at, shot.utc) is .Less) {
+            fail DomainErr { detail: "owner message predates the last shown list", code: 2u8 }
+        }
+        let shown_ids = shot.ids.clone()
+        let except_set = Set.new<u64>()
+        for tok in except_tokens {
+            let .Some(num) = parse_u64_digits(tok) else {
+                fail DomainErr { detail: "--except requires item numbers, got '${tok}'", code: 2u8 }
+            }
+            if num < 1u64 || num > shown_ids.len() {
+                fail DomainErr { detail: "excluded item ${num} is out of range (last shown has 1..${shown_ids.len()})", code: 2u8 }
+            }
+            let _ = except_set.insert(num)
+        }
+        let selected_ids: Vec<str> = []
+        if targets.len() == 1u64 && ascii_lower(targets[0u64]) == "all" {
+            for idx in 0u64..shown_ids.len() {
+                let n = idx + 1u64
+                if except_set.contains(n) { continue }
+                let sid = shown_ids[idx].clone()
+                if except_pages {
+                    let is_doc = false
+                    for it in store.items {
+                        if it.id == sid { is_doc = is_doc_item(it); break }
+                    }
+                    if is_doc { continue }
+                }
+                selected_ids.push(sid)
+            }
+        } else {
+            if !except_tokens.is_empty() || except_pages {
+                fail DomainErr { detail: "--except and --except-pages require 'seen all'", code: 2u8 }
+            }
+            for tok in targets {
+                let .Some(num) = parse_u64_digits(tok) else {
+                    fail DomainErr { detail: "expected item number or 'all', got '${tok}'", code: 2u8 }
+                }
+                if num < 1u64 || num > shown_ids.len() {
+                    fail DomainErr { detail: "item ${num} is out of range (last shown has 1..${shown_ids.len()})", code: 2u8 }
+                }
+                selected_ids.push(shown_ids[num - 1u64].clone())
+            }
+        }
+        for id in selected_ids {
+            let shown_ver = match shot.versions.lookup(id) {
+                .Some(v) if !v.is_empty() => v.clone(),
+                _ => if !shot.utc.is_empty() { shot.utc.clone() } else { seen_at.clone() },
+            }
+            clear_vers.insert(id.clone(), shown_ver)
+        }
+    }
+
+    let cleared_ids: Vec<str> = []
+    let cleared_titles: Vec<str> = []
+    let cleared_versions = Map.new<str, str>()
+    for i in 0u64..store.items.len() {
+        if store.items[i].status != "unread" { continue }
+        let .Some(shown_ver) = clear_vers.lookup(store.items[i].id) else { continue }
+        let cur_ver = item_time(store.items[i])
+        if std.text.cmp(cur_ver, shown_ver) is .Greater {
+            continue
+        }
+        store.items[i].status = "seen"
+        store.items[i].seen_at = .Some(seen_at.clone())
+        store.items[i].seen_version_at = .Some(shown_ver.clone())
+        store.items[i].seen_message_id = .Some(owner_msg_id.clone())
+        store.items[i].seen_how = .Some("explicit")
+        cleared_ids.push(store.items[i].id.clone())
+        cleared_titles.push(flat(store.items[i].title))
+        cleared_versions.insert(store.items[i].id.clone(), shown_ver)
+    }
+    IdVersionsOut { ids: cleared_ids, versions: cleared_versions, titles: cleared_titles }
+}
+
+pub fn apply_unseen(
+    mut store: Store,
+    item_id: Option<str>,
+    subject: Option<str>,
+    match_text: Option<str>,
+    now_utc: str,
+) -> IdVersionsOut {
+    let restored_ids: Vec<str> = []
+    let restored_versions = Map.new<str, str>()
+    for i in 0u64..store.items.len() {
+        if store.items[i].status != "seen" { continue }
+        let hit = match item_id {
+            .Some(id) if store.items[i].id == id => true,
+            _ => match subject {
+                .Some(sub) if ascii_lower(std.text.trim(store.items[i].subject)) == ascii_lower(std.text.trim(sub)) => true,
+                _ => match match_text {
+                    .Some(m) => {
+                        let needle = ascii_lower(std.text.trim(m))
+                        let hay = ascii_lower("${store.items[i].id} ${store.items[i].subject} ${store.items[i].title} ${store.items[i].request} ${store.items[i].result}")
+                        !needle.is_empty() && hay.contains(needle)
+                    },
+                    .None => false,
+                },
+            },
+        }
+        if hit {
+            store.items[i].status = "unread"
+            store.items[i].seen_at = .None
+            store.items[i].seen_version_at = .None
+            store.items[i].seen_message_id = .None
+            store.items[i].seen_how = .None
+            store.items[i].restored_at = .Some(now_utc.clone())
+            restored_ids.push(store.items[i].id.clone())
+            restored_versions.insert(store.items[i].id.clone(), item_time(store.items[i]))
+        }
+    }
+    IdVersionsOut { ids: restored_ids, versions: restored_versions }
+}
+
+pub fn apply_backlog_set_url(mut store: Store, url: str, label: str) -> IdVersionsOut fails { DomainErr } {
+    let .Some(draft) = store.backlog_draft else {
+        fail DomainErr { detail: "no saved backlog draft: run 'unread-results backlog-page --save-draft' first", code: 2u8 }
+    }
+    let marked_ids: Vec<str> = []
+    let marked_versions = Map.new<str, str>()
+    for i in 0u64..store.items.len() {
+        if store.items[i].status != "unread" { continue }
+        let .Some(draft_ver) = draft.versions.lookup(store.items[i].id) else { continue }
+        if std.text.cmp(item_time(store.items[i]), draft_ver) is .Greater { continue }
+        store.items[i].in_backlog = true
+        marked_ids.push(store.items[i].id.clone())
+        marked_versions.insert(store.items[i].id.clone(), draft_ver)
+    }
+    store.backlog = .Some(BacklogMeta {
+        label: label.clone(),
+        url: std.text.trim(url),
+        cutoff: draft.before.clone(),
+        versions: marked_versions.clone(),
+    })
+    store.backlog_draft = .None
+    IdVersionsOut { ids: marked_ids, versions: marked_versions }
+}

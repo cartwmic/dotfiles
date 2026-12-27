@@ -64,7 +64,7 @@ class CoverageTest(unittest.TestCase):
             self.assertEqual(installed.intersection(".pi/agent/extensions/" + f for f in files), set())
 
     def test_command_set_tracks_executables_and_links_but_not_data(self):
-        from render_diff import commands
+        from render_diff import check_command_diff, commands
         entries = {".local/bin/report": (0o755, b"first"),
                    ".local/bin/shortcut": ("link", "report"),
                    ".local/bin/data": (0o644, b"text"),
@@ -72,6 +72,25 @@ class CoverageTest(unittest.TestCase):
         self.assertEqual(commands(entries), {".local/bin/report", ".local/bin/shortcut"})
         entries[".local/bin/report"] = (0o644, b"second")
         self.assertEqual(commands(entries), {".local/bin/shortcut"})
+
+        base_personal = {".local/bin/existing"}
+        base_work = {".local/bin/shared"}
+        self.assertEqual(check_command_diff([
+            ("personal/linux/desktop", "personal", base_personal, base_personal | {".local/bin/brand-new"}),
+            ("axon-work-computer/darwin/desktop", "axon-work-computer", base_work, base_work),
+        ]), 0)
+        self.assertEqual(check_command_diff([
+            ("personal/linux/desktop", "personal", base_personal, base_personal),
+            ("axon-work-computer/darwin/desktop", "axon-work-computer", base_work, base_work | {".local/bin/brand-new"}),
+        ]), 1)
+        self.assertEqual(check_command_diff([
+            ("personal/linux/desktop", "personal", base_personal, base_personal),
+            ("axon-work-computer/darwin/desktop", "axon-work-computer", base_work, base_work | {".local/bin/existing"}),
+        ]), 1)
+        self.assertEqual(check_command_diff([
+            ("personal/linux/desktop", "personal", base_personal, set()),
+            ("axon-work-computer/darwin/desktop", "axon-work-computer", base_work, base_work),
+        ]), 1)
 
     def test_table_parses(self):
         self.assertTrue(self.rows, "no rows found in %s" % DOC)

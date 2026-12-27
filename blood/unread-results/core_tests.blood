@@ -1,0 +1,121 @@
+namespace ur
+
+test "render catchup splits new, older linked reports, folded answers, backlog, and multibyte utf8" {
+    let store = empty_store()
+    store.backlog = .Some(BacklogMeta { label: "19 December backlog", url: "https://shartifacts.example.invalid/view/bk1", cutoff: "2026-12-25T00:00:00Z" })
+    store.items.push(Item {
+        id: "m-0001", subject: "Reading reviews", kind: "doc", title: "AlphaSignal review",
+        request: "Is AlphaSignal worth it?",
+        result: "A very long older report summary with an em-dash right near the boundary — café’s smart quotes keep going past one hundred twenty characters without crashing.",
+        links: ["https://shartifacts.example.invalid/view/a1"],
+        asked_at: "2026-12-25T08:00:00Z", updated_at: "2026-12-25T08:12:00Z",
+        in_backlog: false, status: "unread",
+    })
+    store.items.push(Item {
+        id: "m-0002", subject: "Homelab", kind: "answer", title: "Dell test speed",
+        request: "Why is Dell slower?", result: "Dell took 286s vs 126s.",
+        links: [], asked_at: "2026-12-25T07:00:00Z", updated_at: "2026-12-25T07:10:00Z",
+        in_backlog: false, status: "unread",
+    })
+    store.items.push(Item {
+        id: "m-0003", subject: "Allowances", kind: "answer", title: "Codex pace",
+        request: "Will Codex last?", result: "28% left by Saturday 4 pm.",
+        links: [], asked_at: "2026-12-26T07:37:00Z", updated_at: "2026-12-26T07:38:00Z",
+        in_backlog: false, status: "unread",
+    })
+    store.items.push(Item {
+        id: "m-0004", subject: "Board & backlog", kind: "doc", title: "Blood script list",
+        request: "List scripts", result: "82 Python copies can go.",
+        links: ["https://shartifacts.example.invalid/view/b1"],
+        asked_at: "2026-12-24T05:00:00Z", updated_at: "2026-12-24T05:10:00Z",
+        in_backlog: true, status: "unread",
+    })
+
+    store.items.push(Item {
+        id: "m-0005", subject: "Saved news", kind: "doc", title: "Roof audit ready",
+        request: "Saved update from lead",
+        result: "Roof audit ready: https://shartifacts.example.invalid/view/r1. Backup failed.",
+        links: ["https://shartifacts.example.invalid/view/r1"],
+        asked_at: "2026-12-25T07:30:00Z", updated_at: "2026-12-25T07:30:00Z",
+        source_message_id: "notice:mix-1", in_backlog: false, status: "unread",
+    })
+
+    let out = render_catchup(store, .Some("2026-12-26T06:29:00Z"))
+    let text = std.text.join(out.lines, "\n")
+    assert text.contains("## New answers, results and news")
+    assert text.contains("1. [m-0003] Codex pace — Will Codex last?")
+    assert text.contains("## Older unread reports, pages and files")
+    assert text.contains("2. [m-0001] AlphaSignal review —")
+    assert text.contains("… https://shartifacts.example.invalid/view/a1")
+    assert text.contains("3. [m-0005] Roof audit ready: https://shartifacts.example.invalid/view/r1. Backup failed.")
+    assert text.contains("- Homelab, 1 unread, oldest 25 December; say \"show Homelab\"")
+    assert text.contains("- 19 December backlog: 1 unread (1 pages/files/trials, 0 answers & results) — https://shartifacts.example.invalid/view/bk1; say \"seen <subject>\" or \"seen backlog\"")
+    assert out.shown_ids.len() == 3u64
+    assert out.shown_ids[0u64] == "m-0003"
+    assert out.shown_ids[1u64] == "m-0001"
+    assert out.shown_ids[2u64] == "m-0005"
+    assert (out.versions.lookup("m-0002") ?? "") == "2026-12-25T07:10:00Z"
+}
+
+test "seen version-shown guard, strict owner-text check, backlog draft, and pdf links" {
+    assert is_doc_url("https://example.invalid/files/audit.pdf?download=1")
+    assert !is_doc_url("https://github.com/org/repo/pull/1")
+
+    let store = empty_store()
+    store.items.push(Item {
+        id: "m-0001", subject: "Homelab", kind: "answer", title: "Roof audit",
+        request: "Check roof audit", result: "v2 correction", links: [],
+        asked_at: "2026-12-25T08:00:00Z", updated_at: "2026-12-26T10:20:00Z",
+        in_backlog: false, status: "unread",
+    })
+    store.items.push(Item {
+        id: "m-0002", subject: "Old", kind: "doc", title: "Old doc",
+        request: "Old", result: "Done", links: ["https://shartifacts.example.invalid/view/o1"],
+        asked_at: "2026-12-20T08:00:00Z", updated_at: "2026-12-20T09:00:00Z",
+        in_backlog: false, status: "unread",
+    })
+    let vers = Map.new<str, str>()
+    vers.insert("m-0001", "2026-12-26T09:50:00Z")
+    vers.insert("m-0002", "2026-12-20T09:00:00Z")
+    store.last_shown.insert("main", ShownShot { utc: "2026-12-26T10:00:00Z", ids: ["m-0001", "m-0002"], versions: vers })
+
+    let no_ex: Vec<str> = []
+    let no_ids: Vec<str> = []
+    let predate: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["1"], no_ids.view_of(), .None, false, no_ex.view_of(), false, "msg-old", "2026-12-26T09:59:00Z")?) } catch { e => .Err(e) }
+    assert predate is .Err(_)
+
+    let stale = try { apply_seen(mut store, "main", ["1"], no_ids.view_of(), .None, false, no_ex.view_of(), false, "msg-4", "2026-12-26T10:30:00Z")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    assert stale.ids.is_empty()
+    assert store.items[0u64].status == "unread"
+
+    let ex_pages = try { apply_seen(mut store, "main", ["all"], no_ids.view_of(), .None, false, no_ex.view_of(), true, "msg-ep", "2026-12-26T10:30:00Z")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    assert ex_pages.ids.is_empty()
+    assert store.items[1u64].status == "unread"
+
+    let no_draft: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_backlog_set_url(mut store, "https://shartifacts.example.invalid/view/bk1", "19 December backlog")?) } catch { e => .Err(e) }
+    assert no_draft is .Err(_)
+
+    let d_vers = Map.new<str, str>()
+    d_vers.insert("m-0002", "2026-12-20T09:00:00Z")
+    store.backlog_draft = .Some(BacklogDraft { rendered_at: "2026-12-26T10:00:00Z", before: "2026-12-25T00:00:00Z", versions: d_vers })
+    let marked = try { apply_backlog_set_url(mut store, "https://shartifacts.example.invalid/view/bk1", "19 December backlog")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    assert marked.ids.len() == 1u64
+    assert marked.ids[0u64] == "m-0002"
+    assert store.items[1u64].in_backlog
+
+    let bk = try { apply_seen(mut store, "main", [], no_ids.view_of(), .None, true, no_ex.view_of(), false, "msg-bk", "2026-12-26T10:35:00Z")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    assert bk.ids.len() == 1u64
+    assert bk.ids[0u64] == "m-0002"
+    assert store.items[1u64].status == "seen"
+    assert (store.items[1u64].seen_version_at ?? "") == "2026-12-20T09:00:00Z"
+
+    let restored = apply_unseen(mut store, .Some("m-0002"), .None, .None, "2026-12-26T10:40:00Z")
+    assert restored.ids.len() == 1u64
+    assert store.items[1u64].status == "unread"
+    assert store.items[1u64].seen_version_at is .None
+    assert (store.items[1u64].restored_at ?? "") == "2026-12-26T10:40:00Z"
+
+    let scrubbed = scrub_sign_in_ids("message message:mcp:client%3Asecret-uuid-99:v1 rejected")
+    assert !scrubbed.contains("secret-uuid-99")
+    assert scrubbed.contains("mcp-client:v1")
+}

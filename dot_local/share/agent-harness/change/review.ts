@@ -17,8 +17,10 @@ export type Finding = {
 export type Reviewed = {
   name: string; model: string; executedModel: string; kind: "full" | "fixes" | "unchanged";
   covered: string[]; skipped: string[]; fits: boolean; fitsReason: string;
+  thread?: string;
+  answerRun?: string;
 };
-export type Round = { head: string; fork: string; intent: string; run: string; required?: Seat[]; reviewers: Reviewed[] };
+export type Round = { head: string; fork: string; intent: string; run: string; required?: Seat[]; look?: "first"; reviewers: Reviewed[] };
 export type ReviewRecord = {
   repo: string; pr: number; rounds: Round[]; findings: Finding[]; marks: Record<string, Mark>;
   // The T3 run that last took the PR. A mark clears it, so a run that stood still while the lead marked starts again.
@@ -30,7 +32,7 @@ export type Seat = { name: string; model: string };
 type Found = Omit<Finding, "id" | "round" | "reviewer">;
 export type Entry =
   | { type: "lock"; run: string }
-  | { type: "round"; head: string; fork: string; intent: string; run: string; required?: Seat[] }
+  | { type: "round"; head: string; fork: string; intent: string; run: string; required?: Seat[]; look?: "first" }
   | { type: "answer"; round: number; reviewer: Reviewed; findings: Found[] }
   | { type: "mark"; id: string; mark: Omit<Mark, "round"> };
 
@@ -40,7 +42,11 @@ export function replay(repo: string, pr: number, entries: Entry[]): ReviewRecord
   for (const entry of entries) {
     if (entry.type === "lock") record = { ...record, lock: entry.run, runs: [...record.runs, entry.run] };
     else if (entry.type === "round") record = openRound(record, entry);
-    else if (entry.type === "answer") record = addReview(record, entry.round, entry.reviewer, entry.findings);
+    else if (entry.type === "answer") {
+      const reviewer = entry.reviewer.thread ? entry.reviewer :
+        { ...entry.reviewer, answerRun: record.lock ?? record.rounds[entry.round - 1].run };
+      record = addReview(record, entry.round, reviewer, entry.findings);
+    }
     else record = { ...putMark(record, entry.id, entry.mark), lock: undefined };
   }
   return record;
@@ -93,24 +99,61 @@ function fixesBetween(record: ReviewRecord, from: number, to: number): Finding[]
   });
 }
 
-function openRound(record: ReviewRecord, { head, fork, intent, run, required }: Omit<Round, "reviewers">): ReviewRecord {
-  return { ...record, rounds: [...record.rounds, { head, fork, intent, run, ...(required?.length ? { required } : {}), reviewers: [] }] };
+function openRound(record: ReviewRecord, { head, fork, intent, run, required, look }: Omit<Round, "reviewers">): ReviewRecord {
+  return { ...record, rounds: [...record.rounds, { head, fork, intent, run, ...(required?.length ? { required } : {}), ...(look ? { look } : {}), reviewers: [] }] };
 }
 
 // Stay in the last round when it is for this head and intent and no fix is waiting for a recheck.
 export function newRound(record: ReviewRecord, at: Omit<Round, "reviewers">): ReviewRecord {
   const last = record.rounds.at(-1);
-  if (last?.head === at.head && last.intent === at.intent && !fixesBetween(record, record.rounds.length, Infinity).length) return record;
+  if (last?.head === at.head && last.intent === at.intent && last.fork === at.fork && last.look === at.look && !fixesBetween(record, record.rounds.length, Infinity).length) return record;
   return openRound(record, at);
 }
 
-// What one reviewer still has to read in the last round. `since` is the last round it finished under this
-// intent. With none it reads the whole change, so a reviewer that never finished cannot skip to the fixes.
-export function assignment(record: ReviewRecord, seat: Seat): { since?: Round; before?: Reviewed; fixed: Finding[] } {
+function serious(item: Finding): boolean {
+  return item.serious && !item.already;
+}
+
+function raisedBy(record: ReviewRecord, item: Finding): Reviewed | undefined {
+  return record.rounds[item.round - 1].reviewers.find(r => r.name === item.reviewer && r.kind !== "unchanged");
+}
+
+function pendingRepairs(record: ReviewRecord) {
+  const whole = record.rounds.findLastIndex(round => !round.look) + 1;
+  return { whole, pending: fixesBetween(record, whole, Infinity).filter(serious) };
+}
+
+export function firstLook(record: ReviewRecord, at: { head: string; fork: string; intent: string }, reviewers: Seat[]): Seat[] {
+  const { whole, pending } = pendingRepairs(record);
+  if (!pending.length || !whole) return [];
+  if (record.rounds.at(-1)?.head === at.head && firstLookPassed(record, record.rounds.length)) return [];
+  const from = Math.min(whole, ...pending.map(item => item.round));
+  if (record.rounds.slice(from - 1).some(r => r.intent !== at.intent || r.fork !== at.fork)) return [];
+  const raised = new Set(record.findings.filter(item => item.round >= from && serious(item)).map(item => item.reviewer));
+  if (reviewers.every(seat => raised.has(seat.name))) return [];
+  for (const item of pending) {
+    const author = raisedBy(record, item);
+    if (!author || !reviewers.some(s => s.name === author.name && s.model === author.model)) return [];
+  }
+  return reviewers.filter(seat => pending.some(item => item.reviewer === seat.name));
+}
+
+export function firstLookPassed(record: ReviewRecord, number: number): boolean {
+  const round = record.rounds[number - 1];
+  return !!round?.look && !!round.required?.length && round.required.every(seat => finished(round, seat)) &&
+    !fixesBetween(record, number, Infinity).length &&
+    !record.findings.some(item => item.round === number && !record.marks[item.id] && needsAnswer(item));
+}
+
+export function assignment(record: ReviewRecord, seat: Seat): { since?: Round; before?: Reviewed; raiser?: Reviewed; fixed: Finding[] } {
   const count = record.rounds.length;
-  const index = record.rounds.slice(0, -1).findLastIndex(round => round.intent === record.rounds[count - 1].intent && !!finished(round, seat));
-  const since = record.rounds[index];
-  return { since, before: since && finished(since, seat), fixed: fixesBetween(record, index + 1, count) };
+  const intent = record.rounds[count - 1].intent;
+  const index = record.rounds.slice(0, -1).findLastIndex(round => !round.look && round.intent === intent && !!finished(round, seat));
+  const before = record.rounds.filter(round => round.intent === intent).flatMap(round => round.reviewers)
+    .findLast(item => item.name === seat.name && item.model === seat.model);
+  const fixed = fixesBetween(record, index + 1, count);
+  const own = record.rounds[count - 1].look ? pendingRepairs(record).pending.findLast(item => item.reviewer === seat.name) : undefined;
+  return { since: record.rounds[index], before, raiser: own && raisedBy(record, own), fixed };
 }
 
 // A doubt is the finding the tool adds when a reviewer says that shared work does not fit what the owner approved.
@@ -182,6 +225,7 @@ export function openReasons(record: ReviewRecord | null, head: string, intent: s
   const last = record?.rounds.at(-1);
   if (!record || !last) return ["there is no review"];
   const reasons: string[] = [];
+  if (last.look) reasons.push("a first look still needs a whole review. Run change review " + record.pr);
   if (last.head !== head) reasons.push("the last review is for " + last.head.slice(0, 9) + ", not " + head.slice(0, 9));
   if (last.intent !== intent) reasons.push("the last review is for an earlier approved text");
   for (const seat of reviewers) if (!finished(last, seat)) {
@@ -325,6 +369,7 @@ export function circles(record: ReviewRecord, reviewers?: Seat[]): CirclesDecisi
   const latestRaw = record.rounds.at(-1);
   if (!latestRaw || !latestRaw.reviewers.some(({ kind }) => kind !== "unchanged")) return null;
   const isComplete = (round: Round, isLatest: boolean): boolean => {
+    if (round.look) return !!round.required?.length && round.required.every(seat => !!finished(round, seat));
     if (isLatest) {
       return reviewers?.length
         ? reviewers.every(seat => !!finished(round, seat))
@@ -346,8 +391,9 @@ export function circles(record: ReviewRecord, reviewers?: Seat[]): CirclesDecisi
     });
   });
   if (readRounds.length < 2) return null;
-  const lastClean = readRounds.findLastIndex(r => r.complete && r.findings.length === 0);
   const latest = readRounds.at(-1)!;
+  if (latestRaw.look && !latest.findings.length) return null;
+  const lastClean = readRounds.findLastIndex(r => !record.rounds[r.round - 1].look && r.complete && r.findings.length === 0);
   if (lastClean === readRounds.length - 1) return { kind: "progress", reason: "no stopping findings" };
   const episode = lastClean >= 0 ? readRounds.slice(lastClean + 1) : readRounds;
   const episodeStart = episode[0]!.round;

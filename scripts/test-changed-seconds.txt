@@ -102,5 +102,6 @@ tests/t3-workflows 564.6
 tests/test-ledger 35.8
 tests/tmp-on-disk 34.4
 tests/triaging-automated-review 15.6
+tests/unread-results 4.0
 tests/vouch 21.5
 tests/workshop-enabled 12.4

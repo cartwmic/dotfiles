@@ -96,7 +96,7 @@ Guard = namedtuple("Guard", "t name kind model session")                        
 Check = namedtuple("Check", "t name action kind cost off session")                  # kind: a value of OUTCOMES, "sorted", or "mode" (a switch) and "skipped", which are not calls
 Sample = namedtuple("Sample", "t name n rate cost days unmatched errors")
 Public = namedtuple("Public", "t outcome")
-Land = namedtuple("Land", "t kind outcome run repo prs pr begin cost id round positive result cause named")    # result: a final row, for the shared reader; else "". cause, named: what a repair says of its fault
+Land = namedtuple("Land", "t kind outcome run repo prs pr begin cost id round positive result cause named look")    # result: a final row, for the shared reader; else "". cause, named: what a repair says of its fault
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,60}")
 CHANGE = re.compile(r"[\w-]+/[\w.-]+#[0-9]+")          # OWNER/REPO#N
@@ -207,7 +207,7 @@ def pick_land(r):
         result = json.dumps({"ts": t.isoformat(), "action": action, "stage": stage, "outcome": outcome, "run": run, "change_id": text(r, "change_id"), "repo": repo, "prs": prs or [],
                   "merge_sha": text(r, "merge_sha"), "card": text(r, "card"), "reason": "given" if r.get("reason") else "",          # never the text of the reason
                   "failed_stage": failed if failed in STAGES else "other"})
-    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr if stage == "review" or action == "caused-by" else None, t - timedelta(milliseconds=number(r, "duration_ms")), cost or (None if action == "review" else cost), flag, round_, positive, result, cause, named)        # no duration is a TypeError: when it began is unknown. The review command writes 0 for a call with no price
+    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr if stage == "review" or action == "caused-by" else None, t - timedelta(milliseconds=number(r, "duration_ms")), cost or (None if action == "review" else cost), flag, round_, positive, result, cause, named, text(r, "look"))        # no duration is a TypeError: when it began is unknown. The review command writes 0 for a call with no price
 
 
 PICKS = {"land": pick_land, "guard": pick_guard, "models": pick_check, "samples": pick_sample, "public": pick_public}
@@ -428,7 +428,7 @@ def changes(land, review, wins):
             sent.update({(r.repo, p, r.run): r.t for p in r.prs})
         for p in r.prs if r.kind != "owner-override/result" else ():            # an override is neither a review nor a try at landing
             started[r.repo, p] = min(r.begin, started.get((r.repo, p), r.begin))
-        new = r.kind == "review/review" and r.outcome in ("recorded", "incomplete")                    # a round that is run again keeps its number
+        new = r.kind == "review/review" and r.look != "first" and r.outcome in ("recorded", "incomplete")                    # a round that is run again keeps its number
         if new or (r.kind, r.outcome) == ("land/review", "written"):            # a review of a batch that does not name its PR counts for none of them
             out = tries if r.pr is not None or len(r.prs) == 1 else unnamed
             for p in r.prs if r.pr is None else (r.pr,):
@@ -459,7 +459,7 @@ def changes(land, review, wins):
 
     rows = [("PRs merged by land", "land is the command that tests a PR and merges it", merges(False)),
             ("PRs merged by the owner's override", "the owner let them merge past the review", merges(True)),
-            ("Review rounds per merged PR", "median; a round is one round of the review command, or, before that was its own command, one try at landing in which a reviewer wrote a new review. Rounds in the review log count too",
+            ("Review rounds per merged PR", "median whole rounds, excluding first checks of repairs. Includes earlier landing attempts with a new review and rounds in the review log",
              by_week(lambda n, w: median_cell(merged, rounds, w, "{:g}".format, unknown(w), left_out(w)))),
             ("Time to merge", "median; from the start of the first review or the first try at landing, whichever came first, to the merge, by land or by override. How long the PR was open before that is not in these logs",
              by_week(lambda n, w: median_cell(merged, minutes, w, fmt_minutes, unknown(w)))),

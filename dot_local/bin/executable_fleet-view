@@ -31,6 +31,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,7 @@ UNREAD = {
     "some_threads": "some threads", "standing": "which threads are the standing agents'",
     "actions": "refused merges", "workflows": "alerts", "notes": "notes from the Coordinator",
     "paused_since": "how long jobs were paused", "talk": "what was said in this chat",
+    "unread_results": "unread reports and answers",
 }
 
 
@@ -492,13 +494,15 @@ def merged_lines(merged, since, now, compact=False):
     return out
 
 
-def check_in_lines(needs, needs_count, talk, merged, now):
+def check_in_lines(needs, needs_count, talk, merged, now, unread_lines=None):
     since = talk["since"]
     out = ["# Material for one check-in. Write from it, do not post it.", "",
            "Chat material from: %s. Judge from the chat what the owner has read or reacted to." % ("%s, %s ago" % (clock(since), ago(now - since)) if since else "none found")]
     out += ["", "# Waits for the owner: %s" % needs_count]
     for need in needs:
         out += [""] + need_lines(need, now)
+    if unread_lines:
+        out += ["", "# Unread results and answers"] + unread_lines
     out += ["", "# Said in this chat since then"]
     for message in talk["said"]:
         out += ["", "%s, %s:" % ("The owner" if message["owner"] else "You", clock(message["at"]))] + [("> " + line).rstrip() for line in message["text"].splitlines()]
@@ -619,8 +623,8 @@ def shot_path():
     return state_dir() / "check-ins" / (asking_thread() + ".json")
 
 
-def save_shot(shot):
-    """Save what is about to be shown, whole or not at all, readable by the owner only."""
+def stage_shot(shot):
+    """Write the next check-in to a private temp file next to shot_path() without replacing it yet."""
     path = shot_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -628,11 +632,27 @@ def save_shot(shot):
         try:
             with os.fdopen(handle, "w", encoding="utf-8") as file:
                 json.dump(shot, file)
-            os.replace(name, path)
+            return name, path
         except BaseException:
-            os.unlink(name)
+            try:
+                os.unlink(name)
+            except OSError:
+                pass
             raise
     except OSError as error:
+        raise Failure("could not save the check-in, so nothing was printed: %s" % error) from error
+
+
+def save_shot(shot):
+    """Save what is about to be shown, whole or not at all, readable by the owner only."""
+    name, path = stage_shot(shot)
+    try:
+        os.replace(name, path)
+    except OSError as error:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
         raise Failure("could not save the check-in, so nothing was printed: %s" % error) from error
 
 
@@ -653,6 +673,149 @@ def open_items_bin():
         if (here / name).is_file():
             return str(here / name)
     return "open-items"
+
+
+def unread_results_bin():
+    given = os.environ.get("FLEET_VIEW_UNREAD_RESULTS")
+    if given:
+        return given
+    here = Path(__file__).resolve().parent
+    for name in ("unread-results", "executable_unread-results"):
+        if (here / name).is_file():
+            return str(here / name)
+    return "unread-results"
+
+
+def is_main_thread(thread):
+    import notice_delivery as notices
+    if thread in ("cli", fs.coordinator_thread_id(state_dir())[0]):
+        return False
+    try:
+        return thread.removeprefix("mcp:") == notices.destination("main").removeprefix("mcp:")
+    except (OSError, ValueError):
+        return bool(os.environ.get("FLEET_VIEW_UNREAD_RESULTS") or os.environ.get("UNREAD_RESULTS_STATE"))
+
+
+def read_saved_news_snapshot(thread):
+    import notice_delivery as notices
+    state = state_dir()
+    queue = state / "waiting-main.json"
+    if not queue.exists():
+        return None, None
+    try:
+        if thread.removeprefix("mcp:") != notices.destination("main").removeprefix("mcp:"):
+            return None, None
+        pending = json.loads(queue.read_text())
+    except (OSError, ValueError, KeyError) as error:
+        raise Failure("could not hand over saved news: %s" % error) from error
+    return queue, pending
+
+
+def _run_unread_with_pgkill(argv, env, timeout_s):
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired as error:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.communicate()
+        raise error
+    return proc.returncode, stdout, stderr
+
+
+def read_unread_results(thread, since, now, explicit_since=None, notices_file=None, check_in_id=None, save_shown=True):
+    if not is_main_thread(thread):
+        return [], None, set(), set(), None
+    state_file = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
+    cmd = unread_results_bin()
+    here = Path(__file__).resolve().parent
+    env = dict(os.environ, UNREAD_RESULTS_STATE=str(state_file), UNREAD_RESULTS_NOW=fs.utc_stamp(now))
+    if not env.get("BLOOD_EXEC") and (here / "executable_blood-exec").is_file():
+        env["BLOOD_EXEC"] = str(here / "executable_blood-exec")
+    fallback_py = here.parent / "share/agent-harness/workflow_clients/unread_results.py"
+    if not env.get("UNREAD_RESULTS_PY") and fallback_py.is_file():
+        env["UNREAD_RESULTS_PY"] = str(fallback_py)
+    sync_error = None
+    ingested = set()
+    pending_notices = set()
+    if os.environ.get("FLEET_VIEW_UNREAD_SYNC", "1") != "0":
+        timeout_s = int(os.environ.get("FLEET_VIEW_UNREAD_SYNC_TIMEOUT") or 180)
+        budget_env = os.environ.get("FLEET_VIEW_UNREAD_SYNC_BUDGET", "").strip()
+        budget_s = float(budget_env) if budget_env else float(max(10, timeout_s - 25))
+        sync_argv = [cmd, "sync", "--thread", thread, "--state", str(state_file), "--budget-seconds", str(budget_s)]
+        if check_in_id:
+            sync_argv += ["--check-in-id", str(check_in_id)]
+        if explicit_since is not None:
+            sync_argv += ["--since", fs.utc_stamp(explicit_since)]
+        if notices_file is not None:
+            sync_argv += ["--notices-file", str(notices_file)]
+        try:
+            rc, out, err = _run_unread_with_pgkill(sync_argv, env, timeout_s)
+            if rc != 0:
+                sync_error = "unread-results sync exit %s: %s" % (rc, one_line(err or out, 180))
+            else:
+                try:
+                    info = json.loads(out)
+                    for nid in info.get("ingested_notice_ids") or []:
+                        ingested.add(str(nid))
+                    for nid in info.get("pending_notice_ids") or []:
+                        pending_notices.add(str(nid))
+                    rem = int(info.get("remaining_chunks") or 0)
+                    if rem > 0:
+                        p_from = info.get("pending_from_utc") or "earlier"
+                        p_to = info.get("pending_to_utc") or "now"
+                        sync_error = (
+                            "unread-results sync incomplete: %d newer batch%s (%s to %s) not read yet; rerun catch-up to finish reading them"
+                            % (rem, "" if rem == 1 else "es", p_from, p_to)
+                        )
+                except (ValueError, TypeError):
+                    sync_error = "unread-results sync returned unreadable output"
+        except (OSError, subprocess.TimeoutExpired) as error:
+            sync_error = "unread-results sync: %s" % one_line(error, 180)
+    render_argv = [cmd, "render", "--thread", thread, "--state", str(state_file)]
+    if check_in_id:
+        render_argv += ["--check-in-id", str(check_in_id)]
+    if since is not None:
+        render_argv += ["--since", fs.utc_stamp(since)]
+    snap_path = None
+    if save_shown:
+        state_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, raw_snap = tempfile.mkstemp(dir=state_file.parent, prefix=".unread-shot-", suffix=".json")
+        os.close(fd)
+        os.chmod(raw_snap, 0o600)
+        snap_path = Path(raw_snap)
+        render_argv += ["--snapshot-out", str(snap_path)]
+    try:
+        rc, out, err = _run_unread_with_pgkill(render_argv, env, 30)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        if snap_path is not None:
+            try:
+                snap_path.unlink()
+            except OSError:
+                pass
+        return [], "unread-results render: %s" % one_line(error, 180), set(), set(), None
+    if rc != 0:
+        if snap_path is not None:
+            try:
+                snap_path.unlink()
+            except OSError:
+                pass
+        return [], "unread-results render exit %s: %s" % (rc, one_line(err or out, 180)), set(), set(), None
+    rendered = [line.rstrip() for line in out.splitlines()]
+    if sync_error:
+        rendered = ["Note: %s." % sync_error] + rendered
+    save_ctx = (cmd, thread, state_file, snap_path, check_in_id, env) if snap_path is not None else None
+    return rendered, sync_error, ingested, pending_notices, save_ctx
 
 
 def run_open_items(args, stdin_text=None):
@@ -877,56 +1040,86 @@ def print_lines(lines):
     sys.stdout.flush()
 
 
-def print_check_in(lines, row, now, since):
+def commit_unread_shown(unread_save_ctx, row):
+    if unread_save_ctx is None:
+        return
+    cmd, thread, state_file, snap_path, check_in_id, env = unread_save_ctx
+    save_argv = [cmd, "save-shown", "--thread", thread, "--state", str(state_file), "--snapshot", str(snap_path)]
+    if check_in_id:
+        save_argv += ["--check-in-id", str(check_in_id)]
+    try:
+        rc, out, err = _run_unread_with_pgkill(save_argv, env, 30)
+        if rc != 0:
+            msg = "unread-results save-shown exit %s: %s" % (rc, one_line(err or out, 180))
+            row.setdefault("errors", {})["unread_save_shown"] = msg
+            print("fleet-view: %s" % msg, file=sys.stderr)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        msg = "unread-results save-shown: %s" % one_line(error, 180)
+        row.setdefault("errors", {})["unread_save_shown"] = msg
+        print("fleet-view: %s" % msg, file=sys.stderr)
+    finally:
+        try:
+            snap_path.unlink()
+        except OSError:
+            pass
+
+
+def print_check_in(lines, row, now, pending_queue, pending_news, ingested_notice_ids):
     import notice_delivery as notices
     state = state_dir()
-    queue = state / "waiting-main.json"
-    if not queue.exists() or notices.setting(state / "notice-minutes") != "catch-up":
+    if pending_queue is None:
         print_lines(lines)
         return
     try:
-        if row["thread"].removeprefix("mcp:") != notices.destination("main").removeprefix("mcp:"):
-            print_lines(lines)
-            return
-        pending = json.loads(queue.read_text())
-        covered = {entry["id"] for entry in pending if since and entry.get("shown", float("inf")) <= since.timestamp()}
-        news = [entry for entry in pending if entry["id"] not in covered]
+        ingested = set()
+        news = []
+        for entry in pending_news:
+            eid = str(entry["id"])
+            if eid in ingested_notice_ids:
+                ingested.add(eid)
+            else:
+                news.append(entry)
         if news:
             lines[-2:-2] = ["", "# Saved news for catch-up", *notices.body(news).splitlines()]
         print_lines(lines)
         row["notices"] = len(news)
         row["notice_ids"] = [entry["id"] for entry in news]
         row["notice_oldest_seconds"] = round(now.timestamp() - min(entry["at"] for entry in news), 3) if news else None
-        if row["outcome"] != "ok":
+        if ingested:
+            row["ingested_notice_ids"] = sorted(ingested)
+        non_unread_errors = set(row.get("errors") or {}) - {"unread_results", "unread_save_shown"}
+        if non_unread_errors or not ingested:
             return
-        shown = set(row["notice_ids"])
         with (state / "notice.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if not queue.exists() or notices.setting(state / "notice-minutes") != "catch-up":
+            if not pending_queue.exists():
                 return
-            remaining = [entry for entry in json.loads(queue.read_text()) if entry["id"] not in covered]
-            for entry in remaining:
-                if entry["id"] in shown:
-                    entry.setdefault("shown", now.timestamp())
+            remaining = [entry for entry in json.loads(pending_queue.read_text()) if str(entry["id"]) not in ingested]
             if remaining:
-                notices.save(queue, json.dumps(remaining))
+                notices.save(pending_queue, json.dumps(remaining))
             else:
-                queue.unlink()
-            row["retired_notice_ids"] = sorted(covered)
+                pending_queue.unlink()
+            row["retired_notice_ids"] = sorted(ingested)
     except (OSError, ValueError, KeyError) as error:
         raise Failure("could not hand over saved news: %s" % error) from error
 
 
-def check_in(now, row, start):
+def check_in(now, row, start, save_shown=True):
     thread = row["thread"]
     since = fs.parse_time(start)
     if start is not None and (since is None or since > now):
         raise Failure("--since needs a past ISO date or timestamp")
     talk, talk_error = {"since": None, "said": []}, None
     main = thread not in ("cli", fs.coordinator_thread_id(state_dir())[0])
-    if main and since is None:
+    prev_shot_utc = None
+    prev_shot_since = None
+    if main:
         try:
-            since = fs.parse_time(load_shot().get("since"))
+            prev_shot = load_shot()
+            prev_shot_utc = fs.parse_time(prev_shot.get("utc"))
+            prev_shot_since = fs.parse_time(prev_shot.get("since"))
+            if since is None:
+                since = prev_shot_since
         except Failure:
             pass
     compact = main and since is None
@@ -936,18 +1129,33 @@ def check_in(now, row, start):
             talk = fs.read_talk(Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB), thread, now, since=since)
         except Exception as error:
             talk_error = "statev2.sqlite: %s" % one_line(error, 200)
-    # Keep the wider context for unresolved failures and the merges that clear them.
     context = now - timedelta(days=3) if compact else talk["since"] or since or last_day(now)[0]
     since = since or context
+    explicit_since = fs.parse_time(start) if start is not None else None
+    unread_since = explicit_since if explicit_since is not None else (prev_shot_since or prev_shot_utc)
+    pending_queue, pending_news = read_saved_news_snapshot(thread) if main else (None, None)
     data = gather(now, context)
+    effective_save_shown = save_shown and os.environ.get("FLEET_VIEW_SAVE_SHOWN", "1") != "0"
+    unread_lines, unread_error, ingested_notice_ids, _, unread_save_ctx = (
+        read_unread_results(
+            thread, unread_since, now,
+            explicit_since=explicit_since,
+            notices_file=pending_queue if (pending_queue is not None and pending_news) else None,
+            check_in_id=row["id"],
+            save_shown=effective_save_shown,
+        )
+        if main else ([], None, set(), set(), None)
+    )
     errors = data["errors"]
     if talk_error:
         errors["talk"] = talk_error
+    if unread_error:
+        errors["unread_results"] = unread_error
     view = gather_view(data, now, compact, since)
     needs, groups = view["needs"], view["groups"]
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
     merged = merged_lines(data["merged"], since, now, compact)
-    lines = check_in_lines(needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now)
+    lines = check_in_lines(needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now, unread_lines=unread_lines)
     lines.insert(1, "Finished work from %s." % fs.utc_stamp(since))
     if start is None:
         lines.insert(1, "No start time supplied. If the last full update was earlier, rerun with --since.")
@@ -965,12 +1173,39 @@ def check_in(now, row, start):
     if errors:
         lines += ["", "Could not be read: %s." % ", ".join(title for key, title in UNREAD.items() if key in errors)]
     lines += ["", "End of the material."]
-    save_shot({"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs})
     row.update(outcome="partial" if errors else "ok", needs=None if count == "not known" else len(needs),
                needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
                merged=None if "merged" in errors else len(merged), groups={k: len(v) for k, v in groups.items()},
                hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=errors)
-    print_check_in(lines, row, now, since if start else None)
+    try:
+        staged_name, staged_path = stage_shot({"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs})
+    except Failure:
+        if unread_save_ctx is not None:
+            try:
+                unread_save_ctx[3].unlink()
+            except OSError:
+                pass
+        raise
+    replaced = False
+    try:
+        commit_unread_shown(unread_save_ctx, row)
+        if "unread_save_shown" in (row.get("errors") or {}):
+            row["outcome"] = "partial"
+            return 1
+        os.replace(staged_name, staged_path)
+        replaced = True
+    except OSError as error:
+        raise Failure("could not save the check-in, so nothing was printed: %s" % error) from error
+    finally:
+        if not replaced:
+            try:
+                os.unlink(staged_name)
+            except OSError:
+                pass
+    print_check_in(
+        lines, row, now, pending_queue, pending_news,
+        ingested_notice_ids,
+    )
     row["chars"] = len(markdown(lines))
     return 0
 
@@ -1115,6 +1350,7 @@ def main(argv=None):
     mode.add_argument("--item", type=int, metavar="N", help="item N of the shown check-in in full, with the command that answers it")
     mode.add_argument("--gate-measures", dest="mode", action="store_const", const="gate-measures", help="the live counts about gates and cards")
     mode.add_argument("--allowances", dest="mode", action="store_const", const="allowances", help="the last allowance reading: headroom, burn rate and reset time")
+    parser.add_argument("--no-save-shown", action="store_true", help="do not overwrite the last shown unread-results list (use when reading context without posting)")
     args = parser.parse_args(argv)
     row["action"] = "item" if args.item is not None else args.mode or "check-in"
     try:
@@ -1129,7 +1365,7 @@ def main(argv=None):
         if args.item is not None:
             return finish(item(now, row, args.item))
         if args.mode is None:
-            return finish(check_in(now, row, args.since))
+            return finish(check_in(now, row, args.since, save_shown=not args.no_save_shown))
         return finish((allowances_view if args.mode == "allowances" else gate_measures)(now, row))
     except Failure as error:
         print("fleet-view: %s" % error, file=sys.stderr)
