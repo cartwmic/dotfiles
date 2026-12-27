@@ -20,6 +20,7 @@ from agent_check.domain.promise_check import (
     TurnCreation,
     TurnToolEvent,
     extract_turn_creations,
+    is_note_path,
 )
 
 
@@ -358,24 +359,27 @@ class LiveTurnEvidenceAdapter:
         except (ValueError, TypeError, OverflowError):
             return
         repos = {Path(ev.path).parent for ev in events if ev.path and ev.confirmed and not ev.failed}
+        repos.update(Path(ev.cwd) for ev in events if ev.cwd and ev.confirmed and not ev.failed)
+        repos.add(Path(self._session_cwd or os.getcwd()))
+        reported = set()
         for ev in events:
             if ev.kind != "command" or ev.failed or not ev.confirmed:
                 continue
             for rid in dict.fromkeys(_CARD_OPEN_RUN_RE.findall(ev.output)):
                 card, _ = self._lookup_card(rid.lower(), since=self._turn_start)
                 if card:
-                    yield TurnCreation("card", f"Card decision ({card.ref}): {card.title}")
+                    yield TurnCreation("card", f"Card decision ({card.ref}): {card.title}", source_id=card.ref)
             for key in re.findall(r"(?m)^([A-Z][A-Z0-9]+-[1-9]\d*) added$", ev.output):
                 if self._board_added(key, since):
                     timeout = self._lookup_timeout()
                     if timeout:
                         item, _ = self._lookup_plane(key, timeout)
                         if item:
-                            yield TurnCreation("board-item", f"{key}: {item.title}")
-            hashes = re.findall(r"(?m)^\[.+? ([a-f0-9]{4,64})\] ", ev.output)
-            if hashes:
-                for repo in repos | {Path(ev.cwd or self._session_cwd or os.getcwd())}:
-                    yield from self._commits(repo, since, hashes)
+                            yield TurnCreation("board-item", f"{key}: {item.title}", source_id=key)
+            reported.update(re.findall(r"(?m)^\[.+? ([a-f0-9]{4,64})\] ", ev.output))
+        if reported:
+            for repo in repos:
+                yield from self._commits(repo, since, reported)
 
     def _board_added(self, key, since):
         state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
@@ -398,7 +402,8 @@ class LiveTurnEvidenceAdapter:
             return
         try:
             result = subprocess.run(
-                ["git", "-C", str(repo), "reflog", "show", "--date=unix", "--format=%H%x00%gd%x00%gs%x00%s", "HEAD"],
+                ["git", "-C", str(repo), "reflog", "show", "--all", f"--since=@{since}",
+                 "--date=unix", "--format=%H%x00%gd%x00%gs%x00%s"],
                 capture_output=True, text=True, errors="replace", timeout=timeout,
             )
         except (OSError, subprocess.TimeoutExpired):
@@ -410,13 +415,25 @@ class LiveTurnEvidenceAdapter:
             if len(fields) != 4:
                 continue
             sha, selector, action, subject = fields
-            stamp = re.fullmatch(r"HEAD@\{(\d+)\}", selector)
-            if not stamp:
+            stamp = re.fullmatch(r"(?:worktrees/[^/]+/)?HEAD@\{(\d+)\}", selector)
+            if not stamp or int(stamp[1]) < since:
                 continue
-            if int(stamp[1]) < since:
-                break
-            if action.startswith(("commit:", "commit (")) and sha.startswith(tuple(hashes)):
-                yield TurnCreation("commit", f"{sha}: {subject}")
+            if not action.startswith(("commit:", "commit (")) or not sha.startswith(tuple(hashes)):
+                continue
+            # A subject alone cannot distinguish a real change from a committed note.
+            timeout = self._lookup_timeout()
+            if not timeout:
+                return
+            try:
+                paths = subprocess.check_output(
+                    ["git", "-C", str(repo), "diff-tree", "--root", "--no-commit-id",
+                     "--name-only", "--no-renames", "-r", "-z", sha],
+                    stderr=subprocess.DEVNULL, timeout=timeout,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if any(path and not is_note_path(os.fsdecode(path)) for path in paths.split(b"\0")):
+                yield TurnCreation("commit", f"{sha}: {subject}", source_id=sha)
 
     def _pi_events(self) -> List[TurnToolEvent]:
         events = []

@@ -31,6 +31,7 @@ class TurnToolEvent:
 class TurnCreation:
     kind: str
     description: str
+    source_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -145,7 +146,7 @@ def extract_turn_creations(events: Sequence[TurnToolEvent]) -> Tuple[TurnCreatio
 
 
 def _creation_fingerprint(creation: TurnCreation) -> str:
-    raw = f"{creation.kind}:{creation.description}".encode("utf-8")
+    raw = f"{creation.kind}:{creation.source_id or creation.description}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:24]
 
 

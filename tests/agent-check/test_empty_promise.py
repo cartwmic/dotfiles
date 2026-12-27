@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -23,6 +24,7 @@ sys.path.insert(0, str(ROOT / "dot_local/share/mistakes-report"))
 sys.path.insert(0, str(ROOT / "tests/support"))
 import t3_store
 
+from agent_check.domain.routing import default_routing_config
 from agent_check.adapters.storage import FileStateAdapter  # noqa: E402
 from agent_check.adapters.turn_evidence import LiveTurnEvidenceAdapter, _path_in_git_repo  # noqa: E402
 from agent_check.domain.promise_check import (  # noqa: E402
@@ -149,7 +151,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
             session="sess-1",
             transcript_path="/fake/transcript.jsonl",
             stop_hook_active=stop_hook_active,
-            classifier=lambda: judge, model="configured",
+            classifier=lambda: judge, model="configured", route=default_routing_config().role("stop"),
             evidence=evidence,
             state=state,
             log=log,
@@ -504,10 +506,13 @@ print(json.dumps(prs[(repo, num)]))
         return [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
 
     def _start_openrouter_stub(self, noul: float):
+        self.sent_texts = []
+        sent = self.sent_texts
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
+                sent.append(body["state"]["text"])
                 assert "hidden edit body" not in str(body)
                 answers = {k: {"type": "noul", "noul": noul} for k in (body.get("questions") or {})}
                 out = json.dumps({"model": body["model"], "answers": answers, "usage": {"input_tokens": 5, "output_tokens": 0}}).encode("utf-8")
@@ -699,6 +704,62 @@ for line in sys.stdin:
             self.assertEqual(result.returncode, expected, result.stderr)
             self.assertEqual(self._log_rows()[-1]["outcome"], "refused" if expected else "counted")
 
+    def test_only_non_note_commits_in_this_or_linked_checkout_count(self):
+        repo = self.root / "main"
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        def commit(folder, name):
+            path = folder / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("batch")
+            subprocess.run(["git", "add", name], cwd=folder, check=True)
+            output = subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=t@example.org",
+                                              "commit", "-m", "Batch notifications"], cwd=folder, text=True)
+            payload = {"session_id": name, "last_assistant_message": "From now on I will batch notifications.",
+                       "completed_tools": []}
+            env = {"AGENT_CHECK_HARNESS": "pi"}
+            def check():
+                return self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra=env)
+            self.assertEqual(check().returncode, 2)
+            payload.update(stop_hook_active=True, last_assistant_message="My commit proves it.")
+            payload["completed_tools"].append(dict(name="bash", input={}, output=output, startedAt="2025-01-01T00:00:00Z"))
+            return check()
+        with contextlib.chdir(repo):
+            for name in ("MEMORY.md", "notes/draft.md"):
+                with self.subTest(name=name):
+                    result = commit(repo, name)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertNotIn("Confirmation command", result.stderr)
+            other = self.root / "linked"
+            subprocess.run(["git", "worktree", "add", "-q", "--detach", other], cwd=repo, check=True)
+            result = commit(other, "notify.py")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self._log_rows()[-1]["outcome"], "followed-through")
+
+    def test_changed_board_comment_is_not_a_second_creation(self):
+        payload = {"session_id": "changed", "last_assistant_message": "From now on I will batch notifications.",
+                   "completed_tools": [dict(name="bash", input={}, output="PROJ-999 added", startedAt="2026-12-26T13:00:00Z")]}
+        def check():
+            return self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra={"AGENT_CHECK_HARNESS": "pi"})
+        first = check()
+        self._confirm(first)
+        board = {"title": "Batch routine wakes", "group": "started", "comments": [{"text": "Cancelled. Do not batch."}]}
+        self._write_script("plane-stub", f"#!/usr/bin/env python3\nprint({json.dumps(board)!r})\n")
+        payload.update(stop_hook_active=True, last_assistant_message="I already created the task.")
+        again = check()
+        self.assertEqual(again.returncode, 2)
+        self.assertIn("Cancelled", again.stderr)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "dodged-retry")
+
+    def test_promise_uses_stop_threshold(self):
+        cfg = json.loads(SEED_ROUTING.read_text())
+        cfg["roles"]["stop"]["t_high"] = 0.98
+        path = self.root / "route.json"
+        path.write_text(json.dumps(cfg))
+        result = self._run_cli("stop", "--rule", "empty-promise", env_extra={"AGENT_CHECK_ROUTING_FILE": str(path)},
+                               stdin_obj={"session_id": "route", "last_assistant_message": "I will always batch messages."})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "pass")
+
     def test_shell_receipts_require_current_git_or_board_records(self):
         repo = self.root / "actual"
         subprocess.run(["git", "init", "-q", repo], check=True)
@@ -809,6 +870,8 @@ for line in sys.stdin:
         })
         self.assertEqual(result.returncode, 2)
         self.assertEqual(self._log_rows()[-1]["outcome"], "refused")
+
+        self.assertIn("From now on we reply less often.", self.sent_texts[-1])
 
     def test_retry_reads_an_order_added_to_an_existing_item_after_refusal(self):
         payload = {"session_id": "new-order", "last_assistant_message": "From now on we will reply less often."}

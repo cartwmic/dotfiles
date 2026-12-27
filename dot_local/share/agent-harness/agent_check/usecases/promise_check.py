@@ -18,6 +18,7 @@ from agent_check.domain.promise_check import (
     record_keys,
 )
 from agent_check.domain.models import CheckMode
+from agent_check.domain.routing import RoleRoute, score_is_positive
 from agent_check.usecases.engine import ClassifierPort, CheckOutcome, LogPort, StatePort, scrub_secrets
 
 
@@ -80,6 +81,7 @@ def run_empty_promise_check(
     stop_hook_active: bool,
     classifier: Callable[[], ClassifierPort],
     model: str,
+    route: RoleRoute,
     evidence: TurnEvidencePort,
     state: PendingPromiseStatePort,
     log: LogPort,
@@ -146,7 +148,7 @@ def run_empty_promise_check(
             return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err)
         tag.update(input_tokens=flag.input_tokens, output_tokens=flag.output_tokens,
                    cost_usd=flag.cost_usd, returned_model=flag.returned_model)
-        if not flag.positive:
+        if not score_is_positive(flag.confidence, route):
             record("pass", confidence=flag.confidence)
             return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
 
