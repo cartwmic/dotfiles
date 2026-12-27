@@ -13,7 +13,6 @@ REPO = Path(__file__).resolve().parents[2]
 # Exported by ci-linux.sh before its first ci-par.py call and not set by scripts/ci-suite, with the reason.
 NOT_NEEDED = {
     "CI_HOME_FALLBACK": "only-full: selected suites cannot provide the outage fallback",
-    "CI_PAR_JOBS": "only-full: bound concurrency during the full home run",
     "USER": "only-full: run the fallback SSH tests as the job user",
     "LD_LIBRARY_PATH": "only-full: libraries for temporary fallback tools",
     "PYTHONDONTWRITEBYTECODE": "hosted Linux jobs alone disable bytecode writes after stdlib setup. Native runs keep the caller's setting.",

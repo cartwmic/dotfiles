@@ -702,6 +702,8 @@ def flagged_suites(args):
     return [*args.per_test, *(spec for _, spec in args.split), *(d for _, d in args.shards)]
 
 
+UNLOCK_DEADLINE = "test_omarchy_remote_unlock.RemoteUnlockTests.test_caller_returns_at_once_then_the_passphrase_is_sent_once_when_the_server_comes_up"
+
 SESSION_TESTS = {
     "test_run_and_wake.RunAndWake.test_dollars_in_the_job_reach_it_as_typed_through_the_real_systemd_run",
     "test_run_and_wake.RunAndWake.test_the_job_finishes_and_wakes_after_the_session_scope_is_stopped",
@@ -743,13 +745,15 @@ def home_check(path):
         print("Home fallback not complete: invalid pending cases.")
         return 1
     if not pending:
+        print(f"Home fallback complete: all {len(records)} session and filesystem cases passed in the pool, zero left skipped.")
         return 0
     guest = subprocess.run(["bash", "scripts/ci-linux-guest.sh", path], stdout=subprocess.PIPE, text=True)
     print(guest.stdout, end="")
     if not guest_passed(pending, guest.returncode, guest.stdout):
         print("Home fallback not complete: guest results differ from the pending cases.")
         return 1
-    print(f"Home fallback complete: pool and {len(pending)} guest cases passed.")
+    print(f"Home fallback complete: {len(records)-len(pending)} pool and {len(pending)} guest passes "
+          f"across {len(records)} session and filesystem cases, zero left skipped.")
     return 0
 
 
@@ -828,7 +832,7 @@ def main():
         print(f"Linux shard {pool_shard}: {args.suites}, split {args.split}", flush=True)
     wf_exc = None
     try:
-        pool_rc = _run_pool(args, change)
+        pool_rc = _run_pool(args, change, hosted=bool(pool_shard))
     finally:
         if wf_exec is not None:
             wf_exec.shutdown(wait=True)
@@ -845,7 +849,7 @@ def main():
 FOCUSED_SUITES = ("tests/git-credential", "tests/distilling-requirements", "tests/words-check", "tests/pr-open")
 
 
-def _run_pool(args, change):
+def _run_pool(args, change, hosted=False):
     start = time.monotonic()
     home_fallback = os.environ.pop("CI_HOME_FALLBACK", "")
     n_suites = len(args.suites)   # the suites named on the command line: a measured suite counts once, however many files it runs
@@ -1078,11 +1082,22 @@ def _run_pool(args, change):
             failures.append((spec, 0.0, f"ran {seen.get(spec, 0)} times, expected once"))
     session_skips = []
     home_seen = []
+    unlock_passes = 0
     baseline = "scripts/ci-linux-skips.txt"
-    allowed = set(read(baseline).splitlines()) if home_fallback and os.path.isfile(baseline) else set()
+    check_skips = hosted or home_fallback
+    allowed = set(read(baseline).splitlines()) if check_skips and os.path.isfile(baseline) else set()
+    if hosted:
+        # The home job can reach the local service and uses the exact CLI release.
+        allowed.update({
+            "tests/shx test_agent_access.AgentAccessTest.test_rendered_entry_reaches_the_live_server",
+            "tests/leak-guard test_gh_flags_script.FlagsScript.test_against_the_installed_gh_the_script_reproduces_the_wrapper_exactly_when_it_is_the_release_the_tables_came_from",
+        })
     for name, rc, output, secs, group in results:
         if not change:
             skipped = [tid for tid, outcome in events_by_spec.get(name, ()) if outcome == "skip"]
+            if home_fallback and group == UNLOCK_SUITE:
+                unlock_passes += sum(tid == UNLOCK_DEADLINE and outcome == "ok"
+                                     for tid, outcome in events_by_spec.get(name, ()))
             if home_fallback and group in ("tests/run-and-wake", "tests/le-verify-clean"):
                 required = SESSION_TESTS if group == "tests/run-and-wake" else VERIFY_TESTS
                 home_seen.extend(tid for tid, outcome in events_by_spec.get(name, ())
@@ -1094,10 +1109,12 @@ def _run_pool(args, change):
                     session_skips.append(tid)
                 elif home_fallback and group == "tests/le-verify-clean" and tid in VERIFY_TESTS:
                     session_skips.append(tid)
+                elif hosted and key not in allowed:
+                    failures.append((name, secs, f"Unexpected Linux skip {key}. Check the cause before updating {baseline}."))
                 elif home_fallback and key not in allowed:
                     failures.append((name, secs, f"Home fallback not complete: unexpected skip {key}. Do not merge on this result."))
-            if home_fallback and len(skipped) != counts(output)[1]:
-                failures.append((name, secs, "Home fallback not complete: cannot account for every skip.\n" + output))
+            if check_skips and len(skipped) != counts(output)[1]:
+                failures.append((name, secs, "Linux check not complete: cannot account for every skip.\n" + output))
         if name in group_of and (group in expect or group in split_groups):
             f = name.split(":", 1)[1]
             ids = change_spec_ids[name] if name in change_spec_ids else expect[group].get(f, [])   # a whole-class or round-robin job has its own ids
@@ -1182,16 +1199,16 @@ def _run_pool(args, change):
         else:
             print(f"Ran {len(want)} tests in {wall:.3f}s")
             print("OK (skipped=0)")
-    if not failed and home_fallback and os.path.isabs(home_fallback):
+    if not failed and home_fallback:
+        if unlock_passes != 1:
+            print(f"Home fallback not complete: expected one pass for {UNLOCK_DEADLINE}.")
+            return 1
         if not home_coverage(home_seen, session_skips):
             print("Home fallback not complete: missing or duplicate verification cases.")
             return 1
         with open(home_fallback, "x") as pending:
             for tid in sorted(home_seen):
                 print("guest" if tid in session_skips else "pass", tid, file=pending)
-    elif not failed and session_skips:
-        print("Home fallback not complete: no guest result destination.")
-        return 1
     sys.stdout.flush()
     return 1 if failed else 0
 

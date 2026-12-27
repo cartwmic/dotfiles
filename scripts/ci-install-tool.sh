@@ -53,14 +53,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# --retry-all-errors retries a 5xx answer too (plain --retry stops at the first HTTP error status it does not count as transient).
-if ! curl --fail --silent --show-error --location --retry 6 --retry-all-errors --retry-delay "${CI_TOOL_RETRY_DELAY:-5}" --connect-timeout 20 --max-time 180 \
-  --output "$scratch/$file" "$url"; then
-  fail "download failed: $file from $url"
+# Keep only checksum-addressed release archives in the backup's existing cache.
+# Always verify the private copy before unpacking, including on cache hits.
+cache=${CI_TOOL_CACHE:-}
+if [ -n "$cache" ] && [ -f "$cache/$want" ]; then
+  cp "$cache/$want" "$scratch/$file" || fail "cannot read cached $file"
+else
+  curl --fail --silent --show-error --location --retry 6 --retry-all-errors --retry-delay "${CI_TOOL_RETRY_DELAY:-5}" --connect-timeout 20 --max-time 180 \
+    --output "$scratch/$file" "$url" || fail "download failed: $file from $url"
 fi
-
 if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$scratch/$file" | cut -d' ' -f1); else got=$(shasum -a 256 "$scratch/$file" | cut -d' ' -f1); fi
 [ "$got" = "$want" ] || fail "checksum mismatch for $file (from $url): pinned $want, got $got"
+if [ -n "$cache" ] && [ ! -f "$cache/$want" ]; then
+  mkdir -p "$cache"
+  stage=$(mktemp "$cache/.archive.XXXXXX")
+  cp "$scratch/$file" "$stage"
+  mv -f "$stage" "$cache/$want"
+  stage=
+fi
 
 case $member in
   +*)

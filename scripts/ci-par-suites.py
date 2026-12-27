@@ -211,7 +211,7 @@ def run_suite(spec, out_path, resultclass=None):
                     def run(self, test):
                         with open(out_path + IDS_SUFFIX, "w", encoding="utf-8") as f:
                             f.writelines(tid + "\n" for tid in test_ids(test))
-                        if spec in ("tests/run-and-wake", "tests/le-verify-clean") and resultclass is None:
+                        if spec in ("tests/run-and-wake", "tests/le-verify-clean", "tests/omarchy-remote-unlock") and resultclass is None:
                             with open(out_path + EVENTS_SUFFIX, "w", encoding="utf-8") as events:
                                 self.resultclass = event_result(events)
                                 return super().run(test)

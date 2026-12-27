@@ -183,64 +183,80 @@ class CiParTest(unittest.TestCase):
         self.assertIn("  good: 1 ran, 0 skipped", out)
 
     def test_home_fallback_refuses_incomplete_verification_and_names_skips(self):
-        suite = self.root / "tests/le-verify-clean"
-        suite.mkdir(parents=True)
-        test = suite / "test_clean.py"
-        test.write_text("import unittest\nclass T(unittest.TestCase):\n"
-                        "    @unittest.skip('unavailable')\n    def test_private_tmp(self): pass\n"
-                        "    def test_other(self): pass\n")
-
-        def fallback():
-            return subprocess.run([sys.executable, str(RUNNER), "tests/le-verify-clean"], cwd=self.root,
-                                  env=dict(os.environ, CI_HOME_FALLBACK="1"), capture_output=True, text=True, timeout=30)
-
-        blocked = fallback()
-        self.assertNotEqual(blocked.returncode, 0, blocked.stdout)
-        self.assertIn("not complete", blocked.stdout)
-        self.assertIn("test_clean.T.test_private_tmp", blocked.stdout)
-        test.write_text(PASS)
-        passed = fallback()
-        self.assertEqual(passed.returncode, 0, passed.stdout)
+        result, _ = self.home_pool(extra="tests/le-verify-clean")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("not complete", result.stdout)
+        self.assertIn("test_tool.T.test_new", result.stdout)
 
     def test_fallback_compares_skip_names_even_when_the_counts_match(self):
-        suite = self.root / "tool-tests"
-        suite.mkdir()
-        (suite / "test_tool.py").write_text(
-            "import unittest\nclass T(unittest.TestCase):\n"
-            "    @unittest.skip('missing tool')\n    def test_new(self): pass\n")
         baseline = self.root / "scripts/ci-linux-skips.txt"
         baseline.parent.mkdir()
         for args in (["tool-tests"], ["--split", "2", "tool-tests", "good"]):
             for allowed, success in (("test_old", False), ("test_new", True)):
                 with self.subTest(args=args, allowed=allowed):
                     baseline.write_text(f"tool-tests test_tool.T.{allowed}\n")
-                    run = subprocess.run([sys.executable, str(RUNNER), *args], cwd=self.root,
-                                         env=dict(os.environ, CI_HOME_FALLBACK="1"),
-                                         capture_output=True, text=True, timeout=30)
+                    run, pending = self.home_pool(extra="tool-tests", args=args)
+                    if success:
+                        pending.unlink()
                     self.assertIn("skipped tool-tests test_tool.T.test_new", run.stdout)
                     self.assertEqual(run.returncode == 0, success, run.stdout)
                     if not success:
                         self.assertIn("not complete", run.stdout)
 
-    def test_one_home_pool_hands_only_the_skipped_names_to_the_guest(self):
+    def home_pool(self, unlock=True, extra=None, args=()):
         runner = load_runner()
         groups = {"run-and-wake": runner.SESSION_TESTS, "le-verify-clean": runner.VERIFY_TESTS}
         pending = self.root / "pending"
         for folder, cases in groups.items():
             d = self.root / "tests" / folder
-            d.mkdir(parents=True)
+            d.mkdir(parents=True, exist_ok=True)
             module, cls, _ = min(cases).split(".")
             body = "pass" if folder == "le-verify-clean" else "self.skipTest('needs guest')"
             (d / (module + ".py")).write_text(
                 f"import unittest\nclass {cls}(unittest.TestCase):\n" +
                 "".join(f"    def {name.split('.')[-1]}(self): {body}\n" for name in sorted(cases)))
-        result = subprocess.run([sys.executable, str(RUNNER), *("tests/" + d for d in groups)],
+        d = self.root / "tests/omarchy-remote-unlock"
+        d.mkdir(parents=True, exist_ok=True)
+        method = "test_caller_returns_at_once_then_the_passphrase_is_sent_once_when_the_server_comes_up" if unlock else "test_other"
+        (d / "test_omarchy_remote_unlock.py").write_text(
+            f"import unittest\nclass RemoteUnlockTests(unittest.TestCase):\n    def {method}(self): pass\n")
+        groups["omarchy-remote-unlock"] = set()
+        if extra:
+            folder = self.root / extra
+            folder.mkdir(exist_ok=True)
+            (folder / "test_tool.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_new(self): self.skipTest('missing tool')\n")
+        result = subprocess.run([sys.executable, str(RUNNER), *args, *("tests/" + d for d in groups)],
                                 env=dict(os.environ, CI_HOME_FALLBACK=str(pending)), cwd=self.root,
                                 text=True, capture_output=True, timeout=30)
+        return result, pending
+
+    def test_missing_unlock_deadline_cannot_pass_as_a_nonempty_suite(self):
+        result, pending = self.home_pool(unlock=False)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(pending.exists())
+
+    def test_one_home_pool_hands_only_the_skipped_names_to_the_guest(self):
+        runner = load_runner()
+        result, pending = self.home_pool()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         expected = ["pass " + t for t in sorted(runner.VERIFY_TESTS)]
         expected.extend("guest " + t for t in sorted(runner.SESSION_TESTS))
         self.assertEqual(pending.read_text().splitlines(), expected)
+
+    def test_guest_start_failure_blocks_the_real_final_step(self):
+        result, pending = self.home_pool()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        (scripts / "ci-par.py").symlink_to(RUNNER)
+        pending.rename(self.root / "session-tests")
+        # The guest launcher is absent. Exercise the actual final command and status propagation.
+        finish = CI_LINUX.read_text().split('cat "$logs/kgate.log"')[-1]
+        failed = subprocess.run([SH, "-ec", "status=0; logs=.; fallback_dir=active\n" + finish],
+                                cwd=self.root, text=True, capture_output=True, timeout=30)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("guest results differ", failed.stdout)
 
     def test_incomplete_pool_record_cannot_pass(self):
         runner = load_runner()
@@ -933,6 +949,18 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                 self.assertIn(f"is named {self.mod.PAGE_LOAD_TEST}", out)
                 self.assertIn("update PAGE_LOAD_TEST", out)
 
+    def test_hosted_leg_rejects_new_skip_before_it_breaks_the_backup(self):
+        self._write_suite("tests/release-skills", "test_drift.py",
+                          "import unittest\nclass Drift(unittest.TestCase):\n"
+                          "    def test_optional(self): self.skipTest('platform')\n")
+        baseline = self.root / "scripts/ci-linux-skips.txt"
+        baseline.parent.mkdir(exist_ok=True)
+        for name, accepted in [("test_old", False), ("test_optional", True)]:
+            baseline.write_text(f"tests/release-skills test_drift.Drift.{name}\n")
+            rc, output = self.leg(4)
+            self.assertIn("skipped tests/release-skills test_drift.Drift.test_optional", output)
+            self.assertEqual(rc == 0, accepted, output)
+
     def test_each_leg_prints_the_ids_it_ran_split_parts_included(self):
         rc, out = self.leg(1)
         self.assertEqual(rc, 0, out)
@@ -1343,9 +1371,9 @@ class CiLinuxSetupAndToolReadinessTest(unittest.TestCase):
                     found.append(os.path.join(cur, f))
         return found
 
-    def test_home_fallback_uses_the_job_user_and_limits_parallel_suites(self):
+    def test_home_fallback_uses_the_job_user_and_preserves_the_requested_width(self):
         tools = self._restricted_bin()
-        for width, expected in [(4, 2), (1, 1)]:
+        for width, expected in [(4, 4), (1, 1)]:
             with self.subTest(width=width):
                 run = self._run_header_sh(
                     'ci_linux_prepare_fallback\n'
