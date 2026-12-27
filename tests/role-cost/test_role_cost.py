@@ -90,6 +90,17 @@ class RoleCost(unittest.TestCase):
         env = {"PATH": str(self.bin), "HOME": str(self.userdata.parent), "T3CODE_HOME": str(self.userdata.parent)}
         return subprocess.run([sys.executable, str(COMMAND), *(args or ("--since", DAY, "--until", DAY))], env=env, capture_output=True, text=True, timeout=30)
 
+    def test_breakdown_prices_saved_history_once_across_models(self):
+        # Replay the cache-read example using the recorded list price per million.
+        count = 286_649_612
+        self.turn("Seat: Lead\nBoard item: JOB-12", "codex", "codex", usage(0, count, 0, 0, "a", "b"))
+        self.cost(bucket("codex", "a", 0, count * 0.40 / 1_000_000, 0, 0))
+        result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["rows"], [dict(job="JOB-12", role="lead", kind="cacheRead", tokens=count, cents=11466)])
+        self.assertEqual(report["totalCents"], 11466)
+
     def test_breakdown(self):
         self.turn("Seat: Lead\nBoard item: AGENT-12 (private text)", "codex", "codex", usage(3, 1, 0, 0, "a"))
         self.turn("Seat: Lead\nYour job is board item AGENT-13", "codex", "codex", usage(1, 3, 0, 0, "a"))
