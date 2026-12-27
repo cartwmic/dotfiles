@@ -44,13 +44,13 @@ def check_release_text(archives: list[Path]) -> None:
                         raise SystemExit(f"Text check skipped for {archive.name}")
 
 
-def require_reviewed_build(pr: str, head: str) -> None:
+def require_reviewed_build(root: Path, pr: str, head: str) -> None:
     """Use the installed landing rules for this exact build, before any public upload."""
     if not re.fullmatch(r"[1-9][0-9]*", pr):
         raise SystemExit("Expected the reviewed pull request number")
     check = """
 const [root, number, head] = process.argv.slice(1);
-const { readRecord } = require(root + "/workflow_clients/land-io.ts");
+const { readRecord, requiredReviewers } = require(root + "/workflow_clients/land-io.ts");
 const { landReady } = require(root + "/workflow_clients/land-ready.ts");
 const { openReasons } = require(root + "/change/review.ts");
 const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
@@ -59,9 +59,10 @@ async function check() {
   const record = readRecord(repo, pr);
   const round = record?.rounds.at(-1);
   if (!round || round.head !== head) throw Error("No review of this commit");
-  const reasons = openReasons(record, head, round.intent, loadSeatModels().reviewers);
-  if (reasons.length) throw Error("Review is incomplete");
   const gate = landReady({repo, projectPath: process.cwd()});
+  const reviewers = await requiredReviewers(record, loadSeatModels().reviewers, gate.evidence);
+  const reasons = openReasons(record, head, round.intent, reviewers);
+  if (reasons.length) throw Error("Review is incomplete: " + reasons.join("; "));
   const target = {pr, head};
   await gate.ci(target, {names: ["ci-ok"], strict: true}, [target], 0);
   await gate.ci(target, null, [target], 0);
@@ -69,7 +70,7 @@ async function check() {
 check().catch(error => { console.error(error.message); process.exitCode = 1; });
 """
     subprocess.run(["node", "-e", check, Path.home() / ".local/share/agent-harness", pr, head],
-                   cwd=REPO, check=True)
+                   cwd=root, check=True)
 
 
 def verify_downloads(root, build, head, stamps, downloads):
@@ -119,7 +120,7 @@ def publish_release(root: Path, run: str, pr: str) -> int:
     """Publish only the checked files from the tag build verified against this reviewed checkout."""
     if not run.isdecimal():
         raise SystemExit("Expected the Blood Release workflow run number")
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     subprocess.run(["git", "diff", "--exit-code", "--quiet", head], cwd=root, check=True)
     gh = ["gh", "--repo", "cartwmic/dotfiles"]
     info = json.loads(subprocess.check_output(gh + ["run", "view", run, "--json",
@@ -145,7 +146,7 @@ def publish_release(root: Path, run: str, pr: str) -> int:
             downloads = verify_downloads(root, build, head, stamps, downloads)
         archives = [file for _, _, file in downloads]
         check_release_text(archives)
-        require_reviewed_build(pr, head)
+        require_reviewed_build(root, pr, head)
         subprocess.run(gh + ["release", "create", tag, "--verify-tag", "--title", tag,
                         "--notes", "Prebuilt commands for Linux and macOS. Extract the full archive before running. The repository report needs Git and Python 3. Use Python 3.11 or later for Cargo manifests.",
                         *archives], check=True)
