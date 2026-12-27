@@ -135,6 +135,13 @@ class FakePlane(BaseHTTPRequestHandler):
 
 
 class WaitTests(unittest.TestCase):
+    def test_older_fields_before_clarification(self):
+        read = runpy.run_path(str(SCRIPT))["handoff_fields"]
+        before = "<p>Waits for Michael: answer (card 12345678)</p><p>Finished when: checked</p><p>Given to: mcp:active</p>"
+        for finish in ("", "<p>Finished when, also: tested</p>"):
+            row = read(before + "<p>More words</p><p>Said: off-t3: call</p>" + finish, [])
+            self.assertEqual((row["card"], row["lead"]), ("12345678", "mcp:active"))
+
     def test_dated_wait_declares_what_takes_time(self):
         script = runpy.run_path(str(SCRIPT))
         classify = script["wait_kind"]
@@ -322,6 +329,7 @@ class PlaneItemTests(unittest.TestCase):
         text = "Waits for: next try, until 2027-01-02\n  Given to: mcp:active"
         result = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", text)
         self.assertIn("Keep the goal open", result.stderr)
+        self.assertIn("Waits for: count: WHAT, until YYYY-MM-DD", result.stderr)
         self.assertFalse(self.state["patches"])
         self.assertFalse(self.state["comments"])
 
@@ -367,6 +375,25 @@ class PlaneItemTests(unittest.TestCase):
         board = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
         row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-6")
         self.assertEqual(row["handoff"], wait)
+
+    def test_handoff_separate_paragraph_and_pasted_fields(self):
+        for n, words in enumerate(("More words", "Finished when: ready\nWaits for: answer, until WORK-2",
+                                   "Finished when: copied\n\nGiven to: mcp:example\n\nMore"), 6):
+            result = self.new("--said", "off-t3: call", "--words", "Check requests",
+                              finish="Check hourly\n\nGiven to: mcp:active")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            added = self.run_script("add", f"WORK-{n}", "--said", "off-t3: call", "--words", words)
+            self.assertEqual(added.returncode, 0, added.stderr)
+        rows = json.loads(self.run_script("list", "WORK", "--leads", "--json").stdout)
+        self.assertEqual([r["handoff"] for r in rows[-3:]], ["Given to: mcp:active"] * 3)
+
+    def test_quoted_comment_does_not_change_the_wake(self):
+        self.state["comments"]["item-1"] = [
+            {"id":"1", "created_at":"1", "comment_html":"Given to: mcp:active"},
+            {"id":"2", "created_at":"2", "comment_html":"<p>Owner said “Example<br>Waits for: answer, until WORK-2<br>Given to: mcp:example<br>”</p>"},
+            {"id":"3", "created_at":"3", "comment_html":"<blockquote><p>Given to: mcp:quoted</p></blockquote>"}]
+        row = json.loads(self.run_script("list", "WORK", "--leads", "--json").stdout)[0]
+        self.assertEqual((row["handoff"], row["lead"], row["wake_id"]), ("Given to: mcp:active", "mcp:active", "1"))
 
     def test_handoff_date_is_not_a_lead(self):
         for lead in ("2027-01-02", "our next try", "mcp:"):
