@@ -1044,6 +1044,76 @@ print(json.dumps({"adds": [{"subject": "Atomic", "kind": "answer", "title": "Pas
         saved = json.loads(st.read_text(encoding="utf-8"))
         self.assertEqual(saved["items"], [], "pass-2 failure must not leave half-committed pass-1 items on disk")
 
+    def test_sync_passes_scrubbed_board_items_and_records_links_file(self):
+        st = self.tmp / "links-state.json"
+        cache = self.tmp / "plane-context-cache.json"
+        cache.write_text(json.dumps({
+            "version": 1,
+            "active_titles": {
+                "AGENT-725": "Claims check with SecretCorpToken",
+                "AGENT-713": "Allowances last until they renew",
+            },
+            "items": {},
+        }), encoding="utf-8")
+        self.scrub_file.write_text("SecretCorpToken\n", encoding="utf-8")
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, role, created_at, payload_json) VALUES (?, ?, ?, ?, ?)",
+            ("asst-quote-1", "thread-links", "assistant", "2026-12-26T06:55:00Z", json.dumps({"text": "## 9. Stop made-up claims\nSecond reader scored 17 of 29."})),
+        )
+        con.execute(
+            "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, role, created_at, payload_json) VALUES (?, ?, ?, ?, ?)",
+            ("u-links-1", "thread-links", "user", "2026-12-26T07:00:00Z", json.dumps({
+                "createdBy": "user",
+                "text": "[Assistant quote](t3-citation://v1/env/thread-links/asst-quote-1?text=Second+reader+scored+17+of+29.&start=25) is this still being tested?",
+            })),
+        )
+        con.commit()
+        con.close()
+        prompt_dump = self.tmp / "links-prompt.txt"
+        runner = self.tmp / "links-model.py"
+        runner.write_text(
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+p = sys.stdin.read()
+Path({str(prompt_dump)!r}).write_text(p, encoding="utf-8")
+print(json.dumps({{"adds": [{{"subject": "Change workflow", "kind": "answer", "title": "Second reader status", "asked_message_id": "u-links-1", "request": "Asked if second reader is still being tested", "result": "Waiting — no answer yet.", "links": [], "source_message_id": "u-links-1", "board_items": ["AGENT-725"], "open_question": True}}], "updates": [], "clears": [], "cost_usd": 0.001}}))
+""",
+            encoding="utf-8",
+        )
+        runner.chmod(0o755)
+        env = dict(
+            os.environ,
+            UNREAD_RESULTS_RUNNER=f"{sys.executable} {runner}",
+            UNREAD_RESULTS_MODEL="test-small-model",
+            UNREAD_RESULTS_STATE=str(st),
+            UNREAD_RESULTS_LOG=str(self.tmp / "links-log.jsonl"),
+            UNREAD_RESULTS_SCRUB_TERMS=str(self.scrub_file),
+            FLEET_VIEW_T3_DB=str(self.db),
+            UNREAD_RESULTS_SIGN_IN=str(self.sign_in),
+            UNREAD_RESULTS_NOW=NOW,
+        )
+        r = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-links", "--since", "2026-12-26T06:50:00Z"],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt_text = prompt_dump.read_text(encoding="utf-8")
+        self.assertIn("<board_items>", prompt_text)
+        self.assertIn("AGENT-725", prompt_text)
+        self.assertNotIn("SecretCorpToken", prompt_text)
+        self.assertIn("[quoted under: ## 9. Stop made-up claims]", prompt_text)
+        # Main unread-results.json keeps its exact schema (no extra keys); links live in sibling .links.json (mode 0600)
+        saved = json.loads(st.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved["items"]), 1)
+        self.assertNotIn("board_items", saved["items"][0])
+        links_path = st.with_suffix(".links.json")
+        self.assertTrue(links_path.is_file())
+        self.assertEqual(links_path.stat().st_mode & 0o777, 0o600)
+        links = json.loads(links_path.read_text(encoding="utf-8"))
+        self.assertEqual(links["items"]["m-0001"], {"board_items": ["AGENT-725"], "open_question": True})
+
 
 if __name__ == "__main__":
     unittest.main()
