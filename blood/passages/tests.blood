@@ -132,3 +132,45 @@ test "one reply to two choices keeps each target once" {
     r.marks.push(move repeat)
     assert refused(r)
 }
+
+test "one set of tags routes decisions, questions and corrections without acting on them" {
+    let r = example()
+    for k in ["decision", "question", "correction", "seen"] {
+        r.marks.push(Mark { quote:Quote {message_id:"b",words:"No."},kind:k.clone() })
+    }
+    let out = resolve(r)?
+    for i in 0..3 {
+        assert out.tags[i].check_work
+        assert !out.tags[i].check_proof
+        assert !out.tags[i].check_practice
+    }
+    assert !out.tags[3].check_work
+}
+
+test "delegation can need evidence and follow-up without a promise of a new practice" {
+    let r = example()
+    r.messages[0].text = "I asked for a backup. It may pause. The job is scheduled."
+    let q = Quote {message_id:"a",words:"I asked for a backup."}
+    r.marks.push(Mark { quote:q.clone(),kind:"promise",scope:"next",actor:"author" })
+    r.marks.push(Mark { quote:q.clone(),kind:"state" })
+    r.marks.push(Mark { quote:Quote {message_id:"a",words:"It may pause."},kind:"possibility" })
+    r.marks.push(Mark { quote:Quote {message_id:"a",words:"The job is scheduled."},kind:"schedule" })
+    let out = resolve(r)?
+    assert out.tags[0].actor == "author"
+    assert out.tags[0].check_work
+    assert !out.tags[0].check_practice
+    assert !out.tags[0].check_proof
+    assert out.tags[1].check_proof
+    assert !out.tags[2].check_proof
+    assert !out.tags[3].check_work
+}
+
+test "capability and attribution need proof even without a number" {
+    let r = example()
+    for k in ["capability", "attribution"] {
+        r.marks.push(Mark { quote:Quote {message_id:"a",words:"Done.",start_byte:.Some(4)},kind:k.clone() })
+    }
+    let out = resolve(r)?
+    assert out.tags[0].check_proof
+    assert out.tags[1].check_proof
+}

@@ -20,6 +20,7 @@ pub struct Quote {
 pub struct Mark {
     pub quote: Quote
     pub kind: str
+    pub actor: str = ""
     pub scope: str = ""
     pub condition: str = ""
     pub uncertain: bool = false
@@ -51,9 +52,12 @@ pub struct Span {
 pub struct Tag {
     pub tag_id: str
     pub kind: str
+    pub actor: str
     pub scope: str
     pub condition: str
     pub check_practice: bool
+    pub check_work: bool
+    pub check_proof: bool
     pub uncertain: bool
     pub passage: Span
     pub target: Option<Span>
@@ -105,11 +109,27 @@ priv fn key(thread: str, p: Span, kind: str) -> str {
     std.enc.hex_32(std.hash.blake3(std.bytes.of_str(std.json.encode(parts)).view_of()))
 }
 
+priv fn assertion(kind: str) -> bool {
+    match kind {
+        "state" | "number" | "cause" | "capability" | "attribution" => true
+        _ => false
+    }
+}
+
+priv fn follow_up(role: str, kind: str) -> bool {
+    if role == "assistant" { return kind == "promise" }
+    match kind {
+        "ask" | "decision" | "question" | "correction" | "rule" | "idea" => true
+        _ => false
+    }
+}
+
 priv fn allowed(role: str, kind: str) -> bool {
+    if assertion(kind) { return role == "assistant" }
     match kind {
         "answer" | "question" | "correction" | "chatter" => true
         "ask" | "decision" | "rule" | "idea" | "seen" | "immaterial" | "dismissal" => role == "user"
-        "promise" | "state" | "number" | "cause" | "advice" | "doc" => role == "assistant"
+        "promise" | "advice" | "doc" | "possibility" | "schedule" => role == "assistant"
         _ => false
     }
 }
@@ -169,6 +189,7 @@ pub fn resolve(r: Reading) -> Record fails { Invalid } {
         if !seen.insert(id.clone()) { fail Invalid { detail: "duplicate tag" } }
         result.tags.push(Tag {
             tag_id:id,kind:m.kind.clone(),scope:m.scope.clone(),condition:m.condition.clone(),
+            actor:m.actor.clone(),check_work:follow_up(p.role,m.kind),check_proof:assertion(m.kind),
             check_practice:m.kind == "promise" && m.scope == "standing" && !m.uncertain,
             uncertain:m.uncertain,passage:p,target,subject:m.subject.clone(),
             board_items:m.board_items.clone(),links:m.links.clone()
