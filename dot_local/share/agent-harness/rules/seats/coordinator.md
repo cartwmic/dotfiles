@@ -52,4 +52,4 @@ Give each job, large or small, to one lead, who owns it from start to finish. Se
 <!-- rule coordinator-numbers tier=4 -->
 - When you give the owner a number you worked out, say in a few words where it came from.
 <!-- rule coordinator-tested-causes tier=4 -->
-- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Not compared: say "not tested" in the same sentence, name what else could explain the numbers, and order only the test. Once it is compared, say the result plainly.
+- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Until then, tell other agents "not tested", name other explanations and order only the test. Report only checked results to the owner.
