@@ -211,9 +211,9 @@ class PureEmptyPromiseTests(unittest.TestCase):
             TurnToolEvent("tool", "Edit", path="/tmp/wt-fix/agent_check/adapters/cli.py", in_repo=True),
         ]
         found = extract_turn_creations(events)
-        self.assertEqual([c.kind for c in found], ["card-candidate", "command", "command", "command", "lead-launch", "code-edit"])
+        self.assertEqual([c.kind for c in found], ["card-candidate", "command", "command", "lead-launch", "code-edit"])
         self.assertIn("Card open: run 11111111", found[0].description)
-        self.assertIn("agent_check/adapters/cli.py", found[5].description)
+        self.assertIn("agent_check/adapters/cli.py", found[4].description)
         self.assertTrue(is_note_path("notes/draft.md"))
         fps = creation_keys(found)
         for fp in fps:
@@ -239,21 +239,11 @@ class PureEmptyPromiseTests(unittest.TestCase):
             ),
         )
 
-    def test_commit_evidence_excludes_neighboring_commands_and_patch_output(self):
-        event = TurnToolEvent(
-            "command", "Bash",
-            command="printf 'hidden edit body' > x && git commit -am 'Batch replies' && cat x",
-            output="hidden edit body",
-        )
-        creation, = extract_turn_creations([event])
-        self.assertIn("Batch replies", creation.description)
-        self.assertNotIn("hidden edit body", creation.description)
-        self.assertNotIn("cat x", creation.description)
-        single = TurnToolEvent("command", "Bash", command="git commit -m 'Batch replies'",
-                               output="Commit summary\n@@ -1 +1 @@\n-before\n+hidden edit body")
-        creation, = extract_turn_creations([single])
-        self.assertIn("Commit summary", creation.description)
-        self.assertNotIn("hidden edit body", creation.description)
+    def test_commit_command_text_alone_cannot_prove_an_edit(self):
+        for command in ("git commit -m 'Batch replies'", "git commit -m \"$(cat <<'EOF'\nBatch replies\nEOF\n)\""):
+            with self.subTest(command=command):
+                event = TurnToolEvent("command", "Bash", command=command)
+                self.assertEqual(extract_turn_creations([event]), ())
 
     def test_parse_judge_verdict(self):
         self.assertEqual(parse_judge_verdict('{"answer": true}'), (True, ""))
@@ -274,7 +264,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
         self.assertIn("inverted pyramid", out.message)
         self.assertIn("design-principles.md", out.message)
         self.assertIn("Never say it is only an intention", out.message)
-        self.assertIn("name the matching commit made this turn or cite the open board item", out.message)
+        self.assertIn("cite the open board item that covers the change", out.message)
         self.assertEqual(log.actions[-1]["detail"], "no-backing (creations=0 refs=0 open=0 cards=0)")
         self.assertIsNotNone(state.get_pending_promise("sess-1"))
         self.assertEqual(len(log.refusals), 1)
@@ -360,7 +350,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
             dodge = self._run_uc(dodge_text, judge=_FakeJudge(match=match_ans), evidence=ev, state=state, log=log, stop_hook_active=True)
             self.assertEqual(dodge.exit_code, 2)
             self.assertEqual(dodge.outcome, "dodged-retry")
-            self.assertIn("name the matching commit made this turn or cite the open board item", dodge.message)
+            self.assertIn("cite the open board item that covers the change", dodge.message)
             second = self._run_uc(dodge_text, judge=_FakeJudge(match=match_ans), evidence=ev, state=state, log=log, stop_hook_active=True)
             self.assertEqual(second.exit_code, 0)
             self.assertEqual(second.outcome, "dodged-retry-exhausted")
@@ -649,7 +639,7 @@ print(json.dumps(prs[(repo, num)]))
         outcomes = [r["outcome"] for r in self._log_rows() if r["rule"] == "empty-promise"]
         self.assertEqual(outcomes, ["refused", "dodged-retry", "followed-through"])
 
-    def test_edit_evidence_keeps_paths_and_distinguishes_commits_and_board_orders(self):
+    def test_edit_evidence_keeps_paths_and_distinguishes_board_orders(self):
         cases = (
             ("batch notification replies", "notifications.py",
              ("def reply(messages): send(messages)", "Batch notification replies into one send"),
@@ -662,7 +652,7 @@ print(json.dumps(prs[(repo, num)]))
              ("send_invitations(addresses)", "Send invitations to every address including duplicates")),
         )
         live = os.environ.get("AGENT_CHECK_LIVE_EDIT_CASES") == "1"
-        for source in ("commit", "board"):
+        for source in ("new", "cited"):
             false_accepts = 0
             for habit, file, fix, nonfix in cases:
                 promise = f"From now on I will {habit}."
@@ -671,8 +661,8 @@ print(json.dumps(prs[(repo, num)]))
                     with self.subTest(source=source, file=file, expected=expected):
                         tools = [{"name": "write", "input": {"path": path, "content": body}}]
                         refs = []
-                        if source == "commit":
-                            tools.append({"name": "bash", "input": {"command": f"git commit -m '{subject}'"}})
+                        if source == "new":
+                            tools.append({"name": "bash", "input": {"command": f"plane-item add EXAMPLE --title '{subject}'"}})
                         else:
                             refs.append(OpenReference("plane", "EXAMPLE-42", subject))
                         adapter = LiveTurnEvidenceAdapter(completed_tools=tools, t3_db=self.root / "absent")
@@ -808,6 +798,13 @@ for line in sys.stdin:
         self.assertEqual(extract_named_references(link), ())
         self.assertEqual(extract_named_references(f"{link} on PROJ-105"), (NamedReference("plane", "PROJ-105"),))
 
+    def test_promise_after_a_quoted_patch_reaches_the_judge(self):
+        result = self._run_cli("stop", "--rule", "empty-promise", stdin_obj={
+            "session_id": "quoted", "last_assistant_message": "```diff\n@@ -1 +1 @@\n-old\n+new\n```\nFrom now on we reply less often.",
+        })
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "refused")
+
     def test_retry_reads_an_order_added_to_an_existing_item_after_refusal(self):
         payload = {"session_id": "new-order", "last_assistant_message": "From now on we will reply less often."}
         first = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
@@ -817,8 +814,7 @@ for line in sys.stdin:
         payload.update(stop_hook_active=True, last_assistant_message="The lead has the order on PROJ-102.")
         for comments, outcome in (
             ([], "dodged-retry"),
-            ([{"text": "@@ -1 +1 @@\n-hidden edit body"},
-              {"text": "Batch routine wakes to reply less often.\nGiven to: lead\n+hidden edit body"}], "followed-through"),
+            ([{"text": "```diff\n@@ -1 +1 @@\n-old\n+new\n```\nBatch routine wakes to reply less often.\nGiven to: lead"}], "followed-through"),
         ):
             board = {"title": "Delivery", "group": "started", "comments": comments}
             self._write_script("plane-stub", f"#!/usr/bin/env python3\nprint({json.dumps(board)!r})\n")

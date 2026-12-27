@@ -7,7 +7,6 @@ import time
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
-from agent_check.domain.models import omit_changed_text
 from agent_check.domain.promise_check import (
     DEFAULT_CODEX_MODEL,
     JudgeVerdict,
@@ -94,7 +93,7 @@ class CodexPromiseJudgeAdapter:
                 pass
 
     def is_standing_promise(self, reply_text: str) -> JudgeVerdict:
-        return self._ask(build_promise_prompt(omit_changed_text(reply_text)))
+        return self._ask(build_promise_prompt(reply_text))
 
     def backing_matches(
         self,
@@ -103,7 +102,4 @@ class CodexPromiseJudgeAdapter:
         follow_up_reply: str = "",
         promise: str = "",
     ) -> JudgeVerdict:
-        return self._ask(build_backing_match_prompt(
-            omit_changed_text(reply_text), [omit_changed_text(b) for b in backings],
-            omit_changed_text(follow_up_reply), omit_changed_text(promise),
-        ))
+        return self._ask(build_backing_match_prompt(reply_text, backings, follow_up_reply, promise))

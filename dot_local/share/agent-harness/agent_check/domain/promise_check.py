@@ -7,7 +7,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Sequence, Tuple
 
-from agent_check.domain.models import EMPTY_PROMISE_RULE, omit_changed_text
+from agent_check.domain.models import EMPTY_PROMISE_RULE
 
 
 DEFAULT_CODEX_MODEL = "gpt-6-luna"
@@ -87,9 +87,7 @@ _WRAPPER_PREFIX_RE = re.compile(
     r")*"
 )
 _CREATION_HEAD_RE = re.compile(
-    r"(?:(?:[~/.\w-]+/)?"
-    r"(decision-open|plane-item\s+add|pr-open|gh\s+pr\s+create|change\s+intent\b[^\n]*--ask)"
-    r"|(?:[~/.\w-]+/)?(git(?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+))*\s+commit))\b",
+    r"(?:[~/.\w-]+/)?(decision-open|plane-item\s+add|pr-open|gh\s+pr\s+create|change\s+intent\b[^\n]*--ask)\b",
     re.IGNORECASE,
 )
 _HEREDOC_START_RE = re.compile(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_-]*))")
@@ -144,8 +142,7 @@ def _match_creation_segment(seg: str) -> Tuple[str, str] | None:
     rest = seg[rest_off:]
     cm = _CREATION_HEAD_RE.match(rest)
     if cm:
-        name = cm.group(1) or cm.group(2)
-        return name, rest.strip()
+        return cm.group(1), rest.strip()
     return None
 
 
@@ -198,7 +195,7 @@ def _find_creation_command(command: str) -> Tuple[str, str] | None:
 
 
 def _with_output(desc: str, output: str) -> str:
-    cleaned = " ".join(omit_changed_text(output).split())[:600]
+    cleaned = " ".join(output.split())[:600]
     return f"{desc} | Output: {cleaned}" if cleaned else desc
 
 
@@ -364,7 +361,7 @@ def parse_judge_verdict(raw: str) -> Tuple[bool, str]:
 
 
 def empty_promise_refusal(kind: str = "initial") -> str:
-    edit_hint = " If you edited a file, name the matching commit made this turn or cite the open board item that covers the change. A file path alone may be unclear."
+    edit_hint = " If you edited a file, cite the open board item that covers the change. A file path alone may be unclear."
     if kind == "dodged-retry":
         return (
             "Your follow-up did not start matching work or cite a matching open task, card, or pull request. "

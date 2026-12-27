@@ -12,7 +12,6 @@ from contextlib import closing
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from agent_check.domain.models import omit_changed_text
 from agent_check.domain.promise_check import (
     LookupResult,
     NamedReference,
@@ -619,9 +618,9 @@ class LiveTurnEvidenceAdapter:
         if not title:
             return None, None
         body = data.get("text") or data.get("description") or ""
-        comments = [f"Comment {c.get('created_at', '')}:\n{omit_changed_text(str(c['text']))}"
+        comments = [f"Comment {c.get('created_at', '')}:\n{c['text']}"
                     for c in data.get("comments") or [] if isinstance(c, dict) and c.get("text")]
-        return OpenReference("plane", key, "\n".join([title, omit_changed_text(str(body)), *comments])), None
+        return OpenReference("plane", key, "\n".join([title, str(body), *comments])), None
 
     def _run_gh_pr(self, num: str, repo_part: Optional[str], ref: str, timeout: float, is_bare: bool) -> Tuple[Optional[OpenReference], Optional[str]]:
         cmd = [self.gh_bin, "pr", "view", num]

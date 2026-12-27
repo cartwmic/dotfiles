@@ -257,7 +257,7 @@ test("a retryable model error keeps the completed edits until the reply or a new
 	assert.deepEqual(f.calls[1].input.completed_tools, []);
 });
 
-test("standalone Pi relays the real promise refusal and accepts a committed write without sending its contents", async (t) => {
+test("standalone Pi relays the real promise refusal and accepts a write backed by a board item without sending file contents", async (t) => {
 	const dir = scratch(t);
 	const env = cliEnv(dir, await stubModel(t, 0));
 	delete env.T3CODE_THREAD_ID;
@@ -280,7 +280,7 @@ with open(sys.argv[sys.argv.index("-o") + 1], "w") as f:
 	assert.match(r.sent[0].text, /same turn at the highest layer/);
 	await r.input({ source: "extension", text: r.sent[0].text });
 	r.result({ toolName: "write", isError: false, input: { path: join(dir, "notify.py"), content: "batch(messages)" } });
-	r.result({ toolName: "bash", isError: false, input: { command: "git commit -m 'Batch messages before sending'" }, content: [] });
+	r.result({ toolName: "bash", isError: false, input: { command: "plane-item add EXAMPLE --title 'Batch messages before sending'" }, content: [] });
 	await r.end([reply("From now on we batch messages.")]);
 	assert.equal(r.sent.length, 1);
 	await r.input({ source: "interactive", text: "next request" });

@@ -851,7 +851,7 @@ def run_intent_check(
             kind="plan",
         )
     if kind == "spotter":
-        spotter_text = spotter_state_text(owner_messages, asks_text, "[change omitted]")
+        spotter_text = spotter_state_text(owner_messages, asks_text, diff_stat)
         return _evaluate_rule(
             spec=INTENT_RULE,
             text=spotter_text,
