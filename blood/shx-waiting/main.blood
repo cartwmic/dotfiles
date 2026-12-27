@@ -1,0 +1,15 @@
+namespace waiting
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    if std.os.args().contains("--help") {
+        try { std.sys.Stdio.write_out("shx-waiting: read comment metadata as JSON from stdin and write unanswered thread indices\n")? } catch { _ => return 3 }
+        return 0
+    }
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0 {}
+        let rows = std.json.decode<Vec<Comment>>(buf.to_str()?)?
+        std.sys.Stdio.write_out(std.json.encode(unanswered(rows)))?
+    } catch { _ => return 5 }
+    0
+}

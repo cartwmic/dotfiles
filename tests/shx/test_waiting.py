@@ -109,6 +109,45 @@ class WaitingTest(unittest.TestCase):
         self.addCleanup(server.server_close)
         return server
 
+    def test_previous_dispatcher_uses_original_selector(self):
+        server = self.serve({A: ("Example", [his("c1", "2026-11-20T10:00:00Z")])})
+        with tempfile.TemporaryDirectory() as tmp:
+            old = _Path(tmp) / "blood-exec"
+            old.write_text('#!/bin/sh\n[ "$#" -ge 3 ] || { echo usage >&2; exit 2; }\nshift\nexec "$@"\n')
+            old.chmod(0o755)
+            r, records = run(server, env={"BLOOD_EXEC": str(old)})
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("thread c1 ", r.stdout)
+            self.assertEqual(r.stderr, "")
+            self.assertEqual(records[0]["native_pages"], 0)
+
+    def test_selector_crash_names_page_and_status_without_a_partial_answer(self):
+        server = self.serve({A: ("Example", [his("c1", "2026-11-20T10:00:00Z")])})
+        with tempfile.TemporaryDirectory() as tmp:
+            dispatcher = _Path(tmp) / "blood-exec"
+            dispatcher.write_text(f"#!/bin/sh\necho {shutil.which('false')}\n")
+            dispatcher.chmod(0o755)
+            r, records = run(server, env={"BLOOD_EXEC": str(dispatcher)})
+            self.assertEqual(r.returncode, 3)
+            self.assertEqual(r.stdout, "")
+            for message in (r.stderr, records[0]["error"]["message"]):
+                self.assertIn(A, message)
+                self.assertIn("exit 1", message)
+
+    def test_failed_selector_lookup_stops_and_records_the_refusal(self):
+        server = self.serve({})
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = _Path(tmp) / "guard.jsonl"
+            r, _ = run(server, env={"BLOOD_EXEC": shutil.which("false"),
+                                    "AGENT_REFUSE": os.path.join(ROOT, "dot_local/bin/executable_agent-refuse"),
+                                    "AGENT_HARNESS_GUARD_LOG": str(guard)})
+            self.assertEqual(r.returncode, 3, r.stderr)
+            self.assertEqual(server.requests, [])
+            self.assertTrue(guard.exists(), r.stderr)
+            record = json.loads(guard.read_text())
+            self.assertEqual((record["tool"], record["rule"], record["exit"]),
+                             ("shx-waiting", "selector-lookup", 3))
+
     def test_only_his_comment_is_waiting(self):
         s = self.serve({A: ("Plan page", [his("c1", "2026-11-20T10:00:00.5Z", "is this still needed?", quote="The other is the workflow",
                                               anchor="p", element="<p>")])})
@@ -174,6 +213,8 @@ class WaitingTest(unittest.TestCase):
         self.assertTrue(r.stdout.rstrip().endswith("3 threads waiting on 2 pages (4 pages read, archived pages included)"), r.stdout)
         self.assertEqual([m for m, _ in s.requests if m != "GET"], [])  # it changes nothing on the server
         self.assertEqual(len(records), 1)
+        if os.getenv("SHX_EXPECT_NATIVE"):
+            self.assertGreater(records[0]["native_pages"], 0)
         self.assertEqual({k: records[0][k] for k in ("command", "scope", "pages", "waiting", "error")},
                          {"command": "waiting", "scope": "all", "pages": 4, "waiting": 3, "error": None})
 
@@ -260,6 +301,12 @@ class WaitingTest(unittest.TestCase):
                 r, _ = run(self.serve({A: ("P", bad)}))
                 self.assertEqual(r.returncode, 5, r.stderr)
                 self.assertEqual(r.stdout, "")
+
+    def test_orphan_and_cycle_with_unusable_dates_are_ignored(self):
+        s = self.serve({A: ("Page", [his("c1", "bad", parent="missing"), his("c2", "bad", parent="c2")])})
+        r, _ = run(s)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("none waiting", r.stdout)
 
     def test_bad_usage(self):
         s = self.serve({A: ("P", [])})

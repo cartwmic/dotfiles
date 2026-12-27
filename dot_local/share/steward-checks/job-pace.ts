@@ -155,7 +155,11 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     return Math.max(activeRate, a.perHour ?? a.range?.perHour ?? 0);
   }
   const short = a.sessionLeft != null;
-  const sessionHours = short ? (Date.parse(a.sessionResetsAt!) - now) / HOUR : Infinity;
+  // An unused Google window has no deadline until the first charge.
+  // Reserve all five hours, including the projected cost of running work.
+  const fresh = a.driver === "antigravity" && a.sessionLeft === 100 && a.sessionResetsAt == null;
+  const sessionEnd = fresh ? now + 5 * HOUR : short ? Date.parse(a.sessionResetsAt!) : Infinity;
+  const sessionHours = (sessionEnd - now) / HOUR;
   // Before the first pair use measured weekly points per session point.
   // Google Claude: Dec 26 meter change. Gemini: sum of the paired changes
   // from the earlier allowance log. Replace each with its own live ratio.
@@ -172,7 +176,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   return {
     key: account(a),
     resetsAt: a.resetsAt,
-    expires: Math.min(reset, short ? Date.parse(a.sessionResetsAt!) : Infinity),
+    expires: Math.min(reset, sessionEnd),
     reflectedAt,
     renewedAt,
     turns,
@@ -234,7 +238,15 @@ export function choose(accounts: Forecast[], kind: Kind) {
 
 // Reprice the last commitment at each reading. A new week clears the
 // spacing debt, while the live turn still counts against both balances.
-export type Commitment = { id?: string; key: string; at: string; cost: number; resetsAt?: string | null };
+export type Commitment = {
+  id?: string;
+  key: string;
+  at: string;
+  cost: number;
+  resetsAt?: string | null;
+  reported?: boolean;
+  totals?: Record<string, { through: number; points: number; partial: boolean }>;
+};
 export function availableAccounts(accounts: Forecast[], commitments: Commitment[]) {
   const latest = new Map<string, Commitment>();
   for (const c of commitments) if ((latest.get(c.key)?.at ?? "") < c.at) latest.set(c.key, c);
@@ -243,7 +255,9 @@ export function availableAccounts(accounts: Forecast[], commitments: Commitment[
     if (!c) return true;
     const at = Date.parse(c.at);
     const started = (c.id && a.jobs.get(c.id)?.first) || at;
-    return at < a.at && nextSlot(a, c.cost, started, c.resetsAt) <= a.now;
+    const paid = c.totals?.[a.key];
+    const cost = c.reported && paid && !paid.partial && paid.points > 0 ? paid.points : c.cost;
+    return at < a.at && nextSlot(a, cost, started, c.resetsAt) <= a.now;
   });
 }
 

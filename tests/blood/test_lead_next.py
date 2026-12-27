@@ -330,6 +330,17 @@ esac""")
             self.assertIn("lead-next "+flag+" JOB-1 BRIEF_FILE",hook.stderr)
         def start(flag="--start"):
             return self.run_cli(flag,"JOB-1",str(brief),now=at(0),extra_env=env)
+        # A pace hold must not turn into a missing reading in the board picker.
+        env["XDG_CONFIG_HOME"] = str(self.dir / ".config")
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[1]])))
+        for flag in ("--start", "--player"):
+            held = start(flag)
+            self.assertIn("opus: current use", held.stdout, held.stderr)
+            self.assertIn("points/hour, budget", held.stdout)
+            self.assertIn("neon: weekly reading failed", held.stdout)
+        (self.dir / "limits").write_text("invalid")
+        self.assertIn("weekly allowance reading failed", start().stdout)
+        self.assertFalse((self.dir / "received").exists())
         normal = self.plane_file.read_text()
         hard = dict(json.loads(normal)[0], labels=["hard-build"], created_at=at(-200))
         self.plane_file.write_text(json.dumps([hard, dict(json.loads(normal)[0], key="JOB-2")]))
@@ -403,7 +414,7 @@ esac""")
         self.assertGreaterEqual(datetime.datetime.fromisoformat(saved["at"].replace("Z", "+00:00")).timestamp(),
                                 (self.dir / "received").stat().st_mtime_ns // 1_000_000 / 1000)
         self.assertIn("Do the work",(self.dir/"received").read_text())
-        self.assertIn("Wait",start().stdout)
+        self.assertIn("waiting for the previous start", start().stdout)
         # Independently replay the same readings without the new start.
         (meters/"dispatch.json").unlink()
         original = brief.read_text()

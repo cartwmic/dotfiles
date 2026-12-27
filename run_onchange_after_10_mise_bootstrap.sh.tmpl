@@ -18,6 +18,9 @@
 {{- if and (eq .chezmoi.os "linux") (ne .profile "termux") }}
 # Hash (Linux-only mise settings): {{ include "dot_config/mise/conf.d/linux.toml" | sha256sum }}
 {{- end }}
+{{- if eq .chezmoi.os "darwin" }}
+# Hash (macOS-only mise settings): {{ include "dot_config/mise/conf.d/macos.toml" | sha256sum }}
+{{- end }}
 
 set -eu
 

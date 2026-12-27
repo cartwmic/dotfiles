@@ -218,6 +218,7 @@ bin/**
 .local/share/agent-harness/agent_check/**
 .local/share/agent-harness/hooks/caller_limits.py
 .local/share/agent-harness/hooks/cursor_agent_check.py
+.local/share/agent-harness/hooks/parity_table.py
 .local/share/agent-harness/workflow_clients
 .local/share/agent-harness/workflow_clients/**
 .local/share/agent-harness/change
@@ -534,6 +535,11 @@ Library/LaunchAgents/local.t3-nightly.plist
 {{- if ne .chezmoi.os "linux" }}
 # Linux-only mise settings (Omarchy's system pi must not shadow the managed install).
 .config/mise/conf.d/linux.toml
+{{- end }}
+
+{{- if ne .chezmoi.os "darwin" }}
+# macOS-only mise settings (use npm instead of mise's aube backend, which fails TLS to sigstore on macOS).
+.config/mise/conf.d/macos.toml
 {{- end }}
 
 {{- if ne .chezmoi.os "darwin" }}
@@ -889,6 +895,7 @@ Library/Preferences/pnpm/**
 .config/qmd/**
 .config/mise/config.toml
 .config/mise/conf.d/linux.toml
+.config/mise/conf.d/macos.toml
 .config/mise/conf.d/qmd.toml
 .config/mise/conf.d/agentsview.toml
 .config/mise/conf.d/blood-bin.toml

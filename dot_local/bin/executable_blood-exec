@@ -15,6 +15,11 @@ refuse() {
   PATH="${0%/*}:$PATH" exec "${AGENT_REFUSE:-agent-refuse}" blood-exec "$rule" 2 "$*"
 }
 
+resolve=false
+if [ "$#" -eq 4 ] && [ "$1" = --resolve ] && [ "$2" = true ] && [ "$3" = -- ]; then
+  resolve=true
+  set -- "$4" true --
+fi
 [ "$#" -ge 3 ] || refuse usage "usage: blood-exec <name> <fallback...> -- [args...]"
 name=$1
 case "$name" in ""|*/*|.|..) refuse invalid-name "invalid program name: $name" ;; esac
@@ -50,9 +55,15 @@ if [ -n "$expected" ] && [ -n "$dir" ] && [ -r "$dir/.$name.stamp" ]; then
 fi
 
 if [ "${BLOOD_EXEC_SEEN:-}" != "$name" ] && [ -n "$expected" ] && [ "$actual" = "$expected" ] && [ -n "$dir" ] && [ -f "$dir/$name" ] && [ -x "$dir/$name" ]; then
+  if "$resolve"; then
+    printf '%s\n' "$dir/$name"
+    exit 0
+  fi
   shift $((fb_n + 1))
   BLOOD_EXEC_SEEN=$name exec "$dir/$name" "$@"
 fi
+
+if "$resolve"; then exit 0; fi
 
 total=$#
 i=0

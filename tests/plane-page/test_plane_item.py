@@ -8,6 +8,7 @@ Run directly: python3 tests/plane-page/test_plane_item.py
 """
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -127,6 +128,16 @@ class FakePlane(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self.handle_any("DELETE")
+
+
+class WaitTests(unittest.TestCase):
+    def test_dated_wait_declares_what_takes_time(self):
+        script = runpy.run_path(str(SCRIPT))
+        classify = script["wait_kind"]
+        self.assertIsNone(classify("Waits for: our next try, until 2027-01-02"))
+        self.assertIsNone(classify("Waits for: count: , until 2027-01-02"))
+        self.assertEqual(classify("Waits for: count: errors over a week, until 2027-01-02"), "count")
+        self.assertEqual(script["last_handoff"](["Given to: first", "A later update"]), "Given to: first")
 
 
 class PlaneItemTests(unittest.TestCase):
@@ -293,6 +304,77 @@ class PlaneItemTests(unittest.TestCase):
                 r = self.run_script(*args, **env)
                 self.assertEqual(r.returncode, code, r.stdout + r.stderr)
                 self.assertEqual(r.stdout.strip(), "", "nothing on stdout when it did not read")
+
+    def test_handoff_cannot_finish_an_unmet_goal(self):
+        for report in ("Missed: two of five", "Search results.\nMissed: two of five",
+                       "Waits for: our next try, until 2027-01-02"):
+            with self.subTest(report=report):
+                r = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", report)
+                self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertFalse(self.state["patches"])
+        self.assertFalse(self.state["comments"])
+
+    def test_handoff_date_is_not_a_lead(self):
+        for lead in ("2027-01-02", "our next try", "mcp:"):
+            with self.subTest(lead=lead):
+                r = self.run_script("comment", "WORK-1", "--text", "Missed: two of five\nGiven to: " + lead)
+                self.assertEqual(r.returncode, 1, r.stdout)
+
+    def test_handoff_example_in_owner_words_is_preserved(self):
+        words = "Fix this example\nWaits for: our next try, until 2027-01-02"
+        result = self.new("--said", "off-t3: meeting", "--words", words)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(words, json.loads(self.run_script("show", "WORK-6").stdout)["text"])
+        board = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+        row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-6")
+        self.assertEqual(row["handoff"], "")
+
+    def test_handoff_example_in_a_routed_part_is_not_a_wait(self):
+        example = "Waits for: our next try, until 2027-01-02"
+        result = self.new("--said", "off-t3: meeting", "--words", "Fix this example\n" + example,
+                          "--elsewhere", example + " => WORK-2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_handoff_indentation_is_ignored_when_writing_and_reading(self):
+        text = "Search failed.\n  Waits for: our next try, until 2027-01-02"
+        self.assertEqual(self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", text).returncode, 1)
+        self.assertEqual(self.run_script("comment", "WORK-2", "--text", text).returncode, 1)
+        lead = "Given to: mcp:launch:active-lead"
+        self.assertEqual(self.run_script("comment", "WORK-2", "--text", "Missed: two of five\n  " + lead).returncode, 0)
+        board = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+        row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-2")
+        self.assertEqual(row["handoff"], lead)
+
+    def test_missed_result_needs_a_started_try_or_a_real_wait(self):
+        self.state["items"][1]["state"] = "s-prog"
+        miss = "Missed: evidence in only two of five cases."
+        for text in (miss, "Waits for: the next try after the visible-source test missed, until 2027-01-02",
+                     "Waits for: 2027-01-02", "Waits for: next try, until WORK-1",
+                     "Waits for: next try, until WORK-3", "Waits for: count: failures, until 2027-02-31"):
+            with self.subTest(text=text):
+                result = self.run_script("comment", "WORK-1", "--text", text)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("Given to:", result.stderr)
+        self.assertNotEqual(self.run_script("comment", "WORK-02", "--text", "Waits for: replay, until WORK-2").returncode, 0)
+        self.assertFalse(self.state["comments"])
+        self.assertTrue(self.rows()[0]["missed"])
+        self.assertNotIn("visible-source", self.log.read_text())
+        for handoff in ("Given to: " + PROJECT, "Given to: mcp:launch:active-lead", "Given to: thread:delegated-task:command%3Amcp%3Aexample",
+                        "Waits for: replay, until WORK-2",
+                        "Waits for: answer, until card " + "a" * 32,
+                        "Waits for: count: two weeks of alerts, until 2027-01-09",
+                        "Waits for: delivery: backup drive, until 2027-01-01T12:00Z",
+                        "Waits for: renewal: model allowance, until 2027-01-01T12:00:00Z"):
+            result = self.run_script("comment", "WORK-1", "--text", miss + "\n" + handoff)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.state["comments"]["item-1"]), 8)
+        self.assertEqual(self.rows()[-1]["handoff"], "renewal")
+
+    def test_add_cannot_start_with_an_empty_wait(self):
+        result = self.new("--said", "off-t3: meeting", "--words", "Compare both",
+                          finish="Both compared.\nWaits for: next try, until 2027-01-02")
+        self.assertIn("Given to:", result.stderr)
+        self.assertEqual(len(self.state["items"]), 5)
 
     def test_comment_posts_escaped_html_paragraphs_with_links_from_stdin_a_file_and_an_argument(self):
         text = "Run a & b <done>\nsecond line https://shartifacts.example/view/abc.\n\nnext paragraph"

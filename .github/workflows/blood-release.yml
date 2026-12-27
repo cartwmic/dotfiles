@@ -98,6 +98,19 @@ jobs:
           tar xzf "$RUNNER_TEMP"/dist/repo-facts-*.tar.gz -C "$scratch"
           REPO_FACTS_BIN="$scratch/repo-facts" python3 -B tests/blood/repo_facts_cases.py -v
 
+      - name: Check unanswered comments with the packaged selector
+        shell: bash
+        run: |
+          set -euo pipefail
+          export BLOOD_INSTALL_NATIVE="$(mktemp -d)"
+          export BLOOD_EXPECTED_STAMPS="$RUNNER_TEMP/expected.txt"
+          export BLOOD_EXEC="$PWD/dot_local/bin/executable_blood-exec"
+          tar xzf "$RUNNER_TEMP"/dist/shx-waiting-*.tar.gz -C "$BLOOD_INSTALL_NATIVE"
+          python3 -IB scripts/blood.py stamps > "$BLOOD_EXPECTED_STAMPS"
+          awk '$2 == "shx-waiting" {print $1}' "$BLOOD_EXPECTED_STAMPS" > "$BLOOD_INSTALL_NATIVE/.shx-waiting.stamp"
+          node --version
+          SHX_EXPECT_NATIVE=1 python3 -IB tests/shx/test_waiting.py -v
+
       - name: Upload platform artifacts
         uses: actions/upload-artifact@v4
         with:

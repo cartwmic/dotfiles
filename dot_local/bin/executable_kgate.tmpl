@@ -519,7 +519,30 @@ RECEIPT_EVENTS = ("push", "workflow_dispatch")
 
 
 def suite_matches(table, cmd):
-    return any(s in cmd for s in table["suites"])
+    """Match whole command words, opening one shell but never interpreting Python source."""
+    try:
+        words = shlex.split(cmd)
+        for i, flag in enumerate(words[:-1]):
+            if re.fullmatch("-[a-zA-Z]*c[a-zA-Z]*", flag) and any(os.path.basename(w) in ("sh", "bash") for w in words[:i]):
+                # A here-document supplies data. Keep the command line and any
+                # commands after the closing delimiter for the word check.
+                body = re.sub(r"""(?ms)(<<-?[ \t]*(['"]?)(\w+)\2[^\n]*\n).*?^\t*\3$""", r"\1", words[i + 1])
+                shell = shlex.shlex(body, posix=True, punctuation_chars=True)
+                shell.whitespace_split = True
+                words[i + 1:i + 2] = list(shell)
+                break
+    except ValueError:
+        return False
+    words = [word.removeprefix("./") for word in words]
+    for suite in table["suites"]:
+        if not suite.strip():
+            continue
+        *prefix, path = suite.split()
+        path = path.removeprefix("./")
+        for i, word in enumerate(words):
+            if (word == path or word.startswith(path + "/")) and words[max(0, i - len(prefix)):i] == prefix:
+                return True
+    return False
 
 
 def ci_receipt(clean, cmd, table, runs, head):
@@ -3040,7 +3063,7 @@ class Job:
         found = ci_receipt(clean, self.rec["cmd"], table, runs, head)
         if found:
             self.receipt_refused = True
-            raise Unavailable("GitHub CI already ran this suite green on %s (%s): GitHub's run is the receipt (playbook 83fbe006)" % (head[:12], found.get("url")))
+            raise Unavailable("GitHub CI already ran this suite green on %s (%s): GitHub's run is the receipt (playbook 83fbe006). Stop and tell your lead, who can put a separate small benchmark in bench.py and request it with run-and-wake -- kgate -- python3 bench.py" % (head[:12], found.get("url")))
 
     def use_kubectl(self, image, prof, cpu):
         """The profile names a kubectl cluster: refuse what it cannot take."""

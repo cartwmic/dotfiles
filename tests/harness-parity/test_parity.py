@@ -15,8 +15,9 @@ from pathlib import Path
 REPO = Path(os.environ.get("DOTFILES_ROOT", Path(__file__).resolve().parents[2]))
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/harness_parity.py"
 sys.dont_write_bytecode = True
-sys.path[:0] = [str(SCRIPT.parent), str(REPO / "tests/support")]
+sys.path[:0] = [str(SCRIPT.parent), str(REPO / "tests/support"), str(REPO / "dot_local/share/agent-harness/hooks"), str(REPO / "dot_local/share/agent-harness")]
 import harness_parity as hp
+import parity_table as pt
 import source_tree
 from work_data import WORK_DATA
 
@@ -123,7 +124,8 @@ class Core(unittest.TestCase):
 
     def everything(self):
         """What each harness has when it lacks only what its list says."""
-        return {name: sees(name, *hp.GUARDS) - set(hp.LACKS.get(name, {})) for name in hp.TOOLS}
+        wiring = hp.wiring_lacks(hp.LACKS)
+        return {name: sees(name, *hp.GUARDS) - set(wiring.get(name, {})) for name in hp.TOOLS}
 
     def test_only_guards_wired_somewhere_are_required_everywhere(self):
         self.assertEqual(list(hp.guard_failures(WORK, {"claude": set(), "pi": set()})), [])
@@ -132,15 +134,102 @@ class Core(unittest.TestCase):
 
     def test_a_missing_check_needs_a_reason_and_a_reason_needs_a_missing_check(self):
         table = self.everything()
+        wiring = hp.wiring_lacks(hp.LACKS)
         self.assertEqual(list(hp.guard_failures("personal", table)), [])
         for harness in table:
             with self.subTest(harness=harness):
-                lost, stale = sorted(table[harness])[0], sorted(hp.LACKS.get(harness, {}))[:1]
+                lost, stale = sorted(table[harness])[0], sorted(wiring.get(harness, {}))[:1]
                 found = hp.guard_failures("personal", {**table, harness: table[harness] - {lost} | set(stale)})
                 self.assertEqual([(f["harness"], f["item"]) for f in found], [(harness, item) for item in (lost, *stale)])
-        self.assertTrue(all(reason.strip() for lacks in hp.LACKS.values() for reason in lacks.values()))
-        for harness, lacks in hp.LACKS.items():
+        self.assertEqual(pt.validate_gaps(hp.LACKS), [])
+        for harness, lacks in wiring.items():
             self.assertEqual(set(lacks) - sees(harness, *hp.GUARDS), set(), harness)   # a reason for a check or tool that is gone, or misspelled
+
+    def test_parity_table_is_the_single_source_of_truth(self):
+        import importlib.util
+        import hooks_render
+        from agent_check.domain import models as ac_models
+
+        self.assertIs(hp.GUARDS, pt.GUARDS)
+        self.assertIs(hp.LACKS, pt.LACKS)
+        self.assertIs(hp.TOOLS, pt.TOOLS)
+        self.assertIs(hp.NOT_GUARDS, pt.NOT_GUARDS)
+        self.assertEqual(pt.HARNESSES, tuple(pt.TOOLS))
+        non_stop = {ac_models.INTENT_RULE.name, ac_models.CLAIM_CHECK_RULE.name}
+        discovered_stop = set(ac_models.STOP_RULES) | {
+            val.name for val in ac_models.__dict__.values()
+            if isinstance(val, ac_models.RuleSpec) and val.name not in non_stop
+        }
+        self.assertEqual(set(pt.STOP_RULES), discovered_stop)
+        # Load the rendered t3_text_gate module so runtime CHECKS mutations (not only the literal) are seen.
+        rendered_hooks = hooks_render.hooks_dir("personal")
+        with tempfile.TemporaryDirectory() as hooks_tmp:
+            for src in rendered_hooks.iterdir():
+                if src.is_file():
+                    shutil.copy(src, Path(hooks_tmp) / src.name.removeprefix("executable_"))
+            spec = importlib.util.spec_from_file_location("_parity_t3_text_gate", Path(hooks_tmp) / "t3_text_gate.py")
+            mod = importlib.util.module_from_spec(spec)
+            prev_path = list(sys.path)
+            sys.path.insert(0, hooks_tmp)
+            try:
+                spec.loader.exec_module(mod)
+            finally:
+                sys.path[:] = prev_path
+        self.assertEqual(set(pt.T3_TEXT_CHECKS), set(mod.CHECKS))
+        # Every Python script in hooks/ must be registered in GUARDS, T3_TEXT_CHECKS, NOT_GUARDS or HOOK_SUPPORT_FILES.
+        known_scripts = (
+            {Path(s).name for _, scripts, _ in pt.GUARDS.values() for s in scripts}
+            | {f"t3_text_{name}.py" for name in pt.T3_TEXT_CHECKS}
+            | {name for name in pt.NOT_GUARDS if name.endswith(".py")}
+            | set(pt.HOOK_SUPPORT_FILES)
+        )
+        hook_py_files = {
+            p.name.removeprefix("executable_").removesuffix(".tmpl")
+            for p in (REPO / "dot_local/share/agent-harness/hooks").iterdir()
+            if p.is_file() and p.name.removesuffix(".tmpl").endswith(".py")
+        }
+        self.assertEqual(hook_py_files - known_scripts, set(), "unregistered hook script(s) in dot_local/share/agent-harness/hooks/")
+        covered_guards = {check.split("/", 1)[0] for check in pt.BEHAVIORAL_CHECKS}
+        self.assertEqual(covered_guards, set(pt.GUARDS))
+        for key in pt.STOP_RULES:
+            self.assertIn(f"agent-check/{key}", pt.BEHAVIORAL_CHECKS)
+        for key in pt.T3_TEXT_CHECKS:
+            self.assertIn(f"t3-text-gate/{key}", pt.BEHAVIORAL_CHECKS)
+
+    def test_gap_policy_requires_open_board_item_except_the_five_accepted_gaps(self):
+        self.assertEqual(len(pt.ACCEPTED_GAPS), 5)
+        bad_no_item = {"codex": {"agent-check/empty-promise@standalone": pt.Gap(reason="missing item")}}
+        self.assertEqual([p["kind"] for p in pt.validate_gaps(bad_no_item)], ["gap-policy"])
+        bad_card = {"codex": {"agent-check/empty-promise@standalone": pt.Gap(reason="wrong card", card=pt.ACCEPTED_CARD)}}
+        self.assertEqual([p["kind"] for p in pt.validate_gaps(bad_card)], ["gap-policy"])
+        bad_behavior_key = {"codex": {"nonexistent-check@standalone": pt.Gap(reason="typo", item="AGENT-724")}}
+        self.assertEqual([p["kind"] for p in pt.validate_gaps(bad_behavior_key)], ["gap-policy"])
+        bad_mode_key = {"codex": {"caller-limits@standalone": pt.Gap(reason="wrong mode", item="AGENT-724")}}
+        self.assertEqual([p["kind"] for p in pt.validate_gaps(bad_mode_key)], ["gap-policy"])
+        valid_gap = {"codex": {"agent-check/empty-promise@standalone": pt.Gap(reason="open", item="AGENT-724")}}
+        self.assertEqual(pt.validate_gaps(valid_gap, item_states={"AGENT-724": "open"}), [])
+        self.assertEqual([p["kind"] for p in pt.validate_gaps(valid_gap, item_states={"AGENT-724": "closed"})], ["gap-item-closed"])
+        self.assertEqual([p["kind"] for p in pt.validate_gaps(valid_gap, item_states={"AGENT-724": "missing"})], ["gap-item-missing"])
+        self.assertEqual([p["kind"] for p in pt.validate_gaps(valid_gap, item_states={"AGENT-724": "not known"})], ["gap-item-unknown"])
+
+    def test_check_board_items_distinguishes_open_closed_missing_and_not_known(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = write_program(Path(tmp) / "plane-item", """#!/usr/bin/env python3
+import json, sys
+key = sys.argv[2]
+if key == "AGENT-1":
+    print(json.dumps({"group": "started"}))
+elif key == "AGENT-2":
+    print(json.dumps({"group": "completed"}))
+elif key == "AGENT-3":
+    sys.exit(3)
+else:
+    sys.exit(1)
+""")
+            states = hp.check_board_items({"AGENT-1", "AGENT-2", "AGENT-3", "AGENT-4"}, plane_bin=str(stub))
+            self.assertEqual(states, {"AGENT-1": "open", "AGENT-2": "closed", "AGENT-3": "missing", "AGENT-4": "not known"})
+            missing_bin = hp.check_board_items({"AGENT-1"}, plane_bin=str(Path(tmp) / "no-such-bin"))
+            self.assertEqual(missing_bin, {"AGENT-1": "not known"})
 
     def test_a_hook_that_no_list_names_is_reported(self):
         def names(harness, event, matcher, command):
@@ -511,9 +600,13 @@ class Home:
         path.with_name("config.toml").write_text("".join(
             f'[hooks.state."{hook["key"]}"]\ntrusted_hash = "{hook["currentHash"]}"\n' for hook in listed))
 
-    def live(self, log, *flags, as_json=True):
+    def live(self, log, *flags, as_json=True, env_extra=None):
+        env = {**self.env, "HARNESS_PARITY_SKIP_BOARD": "1"}
+        if env_extra:
+            env.update(env_extra)
         return subprocess.run([sys.executable, SCRIPT, "--live", "--home", self.home, "--source", self.source,
-                               "--log", log, *(["--json"] if as_json else []), *flags], env=self.env, cwd=self.home, text=True,
+                               "--log", log, *(["--json"] if as_json else []), *flags],
+                              env=env, cwd=self.home, text=True,
                               capture_output=True, timeout=60)
 
 
@@ -1472,6 +1565,79 @@ class Installation(unittest.TestCase):
         row = self.check_live(home, 1)
         self.assertEqual(sorted((f["harness"], f["kind"], f["item"]) for f in row["failures"]),
                          sorted((root, "unreadable", SKILL) for root in home.spec["skill_roots"]))
+
+    def test_live_checks_board_items_end_to_end(self):
+        # Use a synthetic gap row in a temp copy of the source tree, independent of real board items like AGENT-724.
+        target = "AGENT-9999"
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "parity.jsonl"
+            for profile_key in (("personal", "all"), (POD, "all")):
+                home = self.homes[profile_key]
+                src_copy = Path(tmp) / f"src-{profile_key[0]}"
+                shutil.copytree(home.source, src_copy, symlinks=True)
+                table_path = src_copy / "dot_local/share/agent-harness/hooks/parity_table.py"
+                table_text = table_path.read_text(encoding="utf-8")
+                table_path.write_text(
+                    table_text.replace(
+                        '"caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD),',
+                        f'"caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD),\n        "agent-check/empty-promise@t3": Gap(reason="synthetic test gap", item="{target}"),',
+                        1,
+                    ),
+                    encoding="utf-8",
+                )
+                for mode, expected_rc, expected_kind in (
+                    ("open", 0, None),
+                    ("closed", 1, "gap-item-closed"),
+                    ("missing", 1, "gap-item-missing"),
+                    ("error", 1, "gap-item-unknown"),
+                ):
+                    stub = write_program(Path(tmp) / f"plane-{mode}", f"""#!/usr/bin/env python3
+import json, sys
+key = sys.argv[2]
+if key == {target!r}:
+    if {mode!r} == "closed":
+        print(json.dumps({{"group": "completed"}}))
+        sys.exit(0)
+    if {mode!r} == "missing":
+        sys.exit(3)
+    if {mode!r} == "error":
+        sys.exit(1)
+print(json.dumps({{"group": "started"}}))
+""")
+                    with self.subTest(profile=profile_key[0], mode=mode):
+                        run_log = Path(tmp) / f"parity-{profile_key[0]}-{mode}.jsonl"
+                        result = subprocess.run(
+                            [sys.executable, str(SCRIPT), "--live",
+                             "--home", str(home.home), "--source", str(src_copy), "--log", str(run_log), "--json"],
+                            env={**home.env, "PYTHONPATH": str(table_path.parent), "PLANE_ITEM_BIN": str(stub), "HARNESS_PARITY_SKIP_BOARD": "0"},
+                            cwd=home.home, text=True, capture_output=True, timeout=60,
+                        )
+                        self.assertTrue(result.stdout.strip(), result.stderr)
+                        row = json.loads(result.stdout)
+                        # Ignore the expected hook-file mismatch on our synthetic parity_table.py edit.
+                        non_table_failures = [f for f in row["failures"] if f.get("item") != ".local/share/agent-harness/hooks/parity_table.py"]
+                        if expected_kind is None:
+                            self.assertEqual(row["board_items"][target], "open")
+                            self.assertEqual(non_table_failures, [])
+                        else:
+                            self.assertEqual(result.returncode, expected_rc, row["failures"])
+                            self.assertIn(expected_kind, [f["kind"] for f in non_table_failures])
+                            if mode == "error":
+                                self.assertEqual(row["board_items"][target], "not known")
+
+    def test_live_reports_top_level_unlisted_pi_extension_file(self):
+        home = self.homes["personal", "all"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for filename, expected_item in (("unlisted-check.ts", "unlisted-check.ts"), ("unlisted-tmpl.ts.tmpl", "unlisted-tmpl.ts")):
+                with self.subTest(filename=filename):
+                    extra = home.source / hp.PI_EXTENSIONS / filename
+                    extra.write_text("export default function() {}\n")
+                    self.addCleanup(extra.unlink, missing_ok=True)
+                    result = home.live(Path(tmp) / f"{filename}.jsonl")
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    row = json.loads(result.stdout)
+                    self.assertIn(("guard", "pi", expected_item), [(f["kind"], f["harness"], f["item"]) for f in row["failures"]])
+                    extra.unlink()
 
 
 if __name__ == "__main__":
