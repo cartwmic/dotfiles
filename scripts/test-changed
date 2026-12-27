@@ -13,6 +13,8 @@ This command never runs fewer suites without saying so. It REFUSES (exit 2, nami
 (tests/support, the CI scripts and workflows, the chezmoi source settings, this script) or when no suite holds, names or is named for a changed file, whatever
 its type. Slow suites it skips (over 45 s alone, scripts/test-changed-seconds.txt; --slow runs them) and suites only ci-linux.sh runs (tests/kgate, the node and bun tests) are printed by name in a banner before the run and again as its last lines.
 --list prints the selection and runs nothing. Exit 0 when every selected suite passes (or none is selected), 1 when one fails, 2 when it refuses or is misused.
+The checkout supplies the suite list and filename rules. A verified Blood selector reads the tests and returns the matches.
+A missing, damaged or outdated download uses the original matcher and retries next time. A blocked selector stops the run.
 Every call appends one JSON line, a misused one too (time, base, head, changed files, outcome, suites, seconds, exit code) to $XDG_STATE_HOME/test-changed/runs.jsonl (default
 ~/.local/state/test-changed/runs.jsonl), so "this passed here and failed the merge check" can be counted.
 """
@@ -21,9 +23,9 @@ import os
 import re
 import runpy
 import shlex
-import tempfile
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -162,18 +164,19 @@ def select(changed, suites, apart=(), cwd=ROOT, record=None):
                    suites=[dict(folder=f, files=test_files(f, cwd, node)) for f, node in folders.items()])
     if not changed:
         return [], {}, []
-    try:
-        with tempfile.TemporaryDirectory() as scratch:
+    with tempfile.TemporaryDirectory() as scratch:
+        try:
             binary = runpy.run_path(str(ROOT / "scripts/blood.py"))["checkout_selector"](Path(scratch))
+        except (OSError, ValueError) as error:
+            if record is not None:
+                record.update(selector="python", selector_error=str(error))
+            why = original_selection(request, cwd)
+        else:
+            if record is not None:
+                record["selector"] = "blood"
             result = subprocess.run([binary], input=json.dumps(request), text=True,
                                     capture_output=True, cwd=cwd, check=True)
             why = json.loads(result.stdout)
-        if record is not None:
-            record["selector"] = "blood"
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        if record is not None:
-            record.update(selector="python", selector_error=str(error))
-        why = original_selection(request, cwd)
     placed = {path for paths in why.values() for path in paths}
     return sorted(why), why, [path for path in changed if path not in placed]
 
@@ -229,7 +232,11 @@ def main(argv):
         log_run(record)
         return 2
     suites, apart = ci_commands((ROOT / "scripts/ci-linux.sh").read_text())
-    folders, why, unplaced = select(changed, suites, apart, record=record)
+    try:
+        folders, why, unplaced = select(changed, suites, apart, record=record)
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        record.update(changed=changed, selector_error=str(error))
+        return plain_refuse(record, started, "selector", [], f"{error}. Report this failure. Run {FULL}.")
     shared, unmapped = refusals(changed, unplaced)
     seconds = suite_seconds((ROOT / "scripts/test-changed-seconds.txt").read_text())
     record.update(changed=changed)
@@ -347,7 +354,11 @@ def plain_run(base, slow):
         return plain_refuse(record, started, "error", [], "cannot read the change or scripts/ci-linux.sh against %s: %s" % (base, e))
     record["changed"] = changed
     suites, apart = ci_commands(runner_text)
-    folders, why, unplaced = select(changed, suites, apart, record=record)
+    try:
+        folders, why, unplaced = select(changed, suites, apart, record=record)
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        record.update(changed=changed, selector_error=str(error))
+        return plain_refuse(record, started, "selector", [], f"{error}. Report this failure. Run {FULL}.")
     shared, unmapped = refusals(changed, unplaced)
     if shared:
         return plain_refuse(record, started, "shared", shared)

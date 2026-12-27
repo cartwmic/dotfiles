@@ -159,6 +159,27 @@ class TestChanged(unittest.TestCase):
         self.run_it("--list", "main")
         self.assertEqual(self.log()[-1]["selector"], "blood")
 
+    def test_blocked_execution_stops_instead_of_selecting_with_python(self):
+        binary = self.state / "blocked"
+        binary.write_text("#!/bin/sh\nexit 77\n")
+        binary.chmod(0o755)
+        import runpy
+        fixture = runpy.run_path(str(Path(__file__).with_name("selector_fixture.py")))
+        if (self.root / "blood/test-changed").exists():
+            shutil.rmtree(self.root / "blood/test-changed")
+            (self.root / "scripts/ci-tool-pins.txt").unlink()
+        self.download = self.state / "release"
+        fixture["seed"](self.root, binary, self.state / "cache")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-qm", "blocked selector")
+        self.edit("dot_local/bin/executable_alpha-tool")
+        for flag in ("--list", "--plain"):
+            r = self.run_it(flag, "main")
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("77", r.stderr)
+            self.assertEqual(self.log()[-1]["outcome"], "refused")
+
     def test_checkout_rules_and_stale_binary(self):
         self.edit("dot_local/bin/executable_alpha-tool")
         self.edit("tests/beta/test_boundary.py", "# alpha-tool")
