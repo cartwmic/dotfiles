@@ -207,6 +207,16 @@ its request has one, the same holds.
    When the record gets a serious finding of this change from one reviewer while
    another one still reads, the lead's thread hears of it at once, one time in each run. The lead can
    start the repair. Marks wait for the end of the review.
+   After serious findings are marked fixed, the run first takes a first look
+   when one or two reviewers raised them: only those read the repair, each
+   going on in its own chat, which still knows the finding. If one is not
+   satisfied, the run ends there and the others are not woken. If all are,
+   the same run then opens a whole round in which every reviewer reads the
+   head, as before. A first look is a round with `look: "first"` and only the
+   raisers in `required`; `land` never takes it, and counts of rounds leave it
+   out. A whole round comes at once when all reviewers raised a serious
+   finding, or when the approved request or the merge base changed since the
+   last whole round.
 3. The record is a folder, `coordinator/reviews/<owner>-<repo>-<pr>/` in the
    state directory. Each opened round, each answer and each mark is a file of
    its own, `1.json`, `2.json` and so on, and none is ever overwritten. Two

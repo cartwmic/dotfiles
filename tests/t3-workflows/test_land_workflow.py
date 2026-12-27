@@ -202,9 +202,10 @@ const openDoubt=(id,why)=>'one reviewer says #7 does not fit ('+why+'). Fix it, 
 // What a reviewer says: by default a row for every key it was asked for and no finding.
 let says=()=>({});
 script.reply=(name,opts)=>{
- const again=!!opts.thread;
+ // A first look goes on in the reviewer's own chat too, so only the name says whether it is asked again.
+ const again=name.endsWith('-again');
  const thread=opts.thread?.threadId||'thr-'+(threadSeq+1);
- const seat=reviewers().find(item=>name==='review-'+item.name+(again?'-again':''));
+ const seat=reviewers().find(item=>name.replace(/-again$/,'').replace(/-full$/,'')==='review-'+item.name);
  const {fault='',...said}=says(seat.name,opts.brief,again); // fault steers the T3 stand-in and is no part of the answer
  event('agent',{id:curRunId,name,thread,turn:curRunId+name,
   ...JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),seat.model,fault))});
@@ -1310,7 +1311,8 @@ assert.equal(await early(()=>({fits:false,fitsReason:'It misses line 2.'})),1);
 cli('settle','7',doubt(first),'declined','Line 2 is in price.py:1.');
 assert.equal(await early(()=>({findings:[note({serious:true})]})),1);
 cli('settle','7','2-'+first.name+'-1','fixed','Repaired.');
-assert.equal(await early(()=>({findings:[note({key:'2-'+first.name+'-1',breaks:'It is still so.',serious:false})]})),1);
+// Only the one who raised it reads the repair, so nobody else reads on: the end notice tells it.
+assert.equal(await early(()=>({findings:[note({key:'2-'+first.name+'-1',breaks:'It is still so.',serious:false})]})),0);
 fs.rmSync(recordDir(7),{recursive:true});
 assert.equal(await early(again=>again?{findings:[note({serious:true})]}:{rows:[]}),1);
 """)
@@ -1373,7 +1375,8 @@ cli('settle','7',id,'declined','price.py:1 keeps the space.'); cli('settle','7',
 data[7]=pin(commit('price-again',head,{'price.py':"print('a  b')\n"}));
 says=()=>({});
 const two=await review();
-assert.equal(two.agents.length,one.agents.length);
+// The one who raised the fixed fault looks first, then all read again.
+assert.equal(two.agents.filter(({name})=>name.endsWith('-full')).length,one.agents.length);
 for(const {brief} of two.agents){
  const part=brief.slice(brief.indexOf(told),brief.indexOf('This change was reviewed before.'));
  assert(part.includes(id+': price.py:1 It loses a space. Answer: declined, price.py:1 keeps the space.'),brief);
@@ -1825,6 +1828,45 @@ await refused('5-'+first.name+'-1 is '+id+' again');
 forget(); decision('risk',asked,'approve','yes'); assert.equal((await tried()).outcome,'merged');
 """)
 
+    def test_after_a_fix_only_its_raiser_looks_first_in_its_own_chat(self):
+        self.journey(r"""
+const third={...second,name:'third'};
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second,third]);
+const fix=(name,text)=>{ data[7]=pin(commit(name,data[7].head.sha,{'price.py':text})); };
+let bad=true;
+says=name=>name===first.name&&bad?{findings:[note({serious:true})]}:{};
+const one=await review();
+same(one.agents.length,3);
+const chat=one.record.rounds[0].reviewers.find(r=>r.name===first.name).thread; assert(chat);
+cli('settle','7','1-'+first.name+'-1','fixed'); fix('try-1',"print('a  b')\n");
+// The repair is not done: only the reviewer who raised it reads it, in its own chat, and the others are not woken.
+const two=await review();
+same(two.agents.map(c=>c.name),['review-'+first.name]); same(two.agents[0].thread?.threadId,chat);
+same(two.record.rounds[1].look,'first'); same(two.record.rounds[1].required.map(r=>r.name),[first.name]);
+assert.match(two.sends.at(-1).body,/First look: only .* not done yet\. The other reviewers were not woken\./);
+await reject('',/has not finished/,[7],'',{change:null});
+// It is done: the raiser says so, then all three read the final commit as before, and it can land.
+cli('settle','7','2-'+first.name+'-1','fixed'); fix('try-2',"print('a   b')\n"); bad=false;
+const three=await review();
+same(three.agents.map(c=>c.name),['review-'+first.name,...[first,second,third].map(s=>'review-'+s.name+'-full')]);
+same(three.record.rounds.map(r=>r.look||'whole'),['whole','first','first','whole']);
+assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: .* found the repair done/);
+same((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
+    def test_when_all_three_raised_a_fault_all_three_read_the_repair(self):
+        self.journey(r"""
+const third={...second,name:'third'};
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second,third]);
+let bad=true;
+says=()=>bad?{findings:[note({serious:true})]}:{};
+await review();
+for(const s of [first,second,third]) cli('settle','7','1-'+s.name+'-1','fixed');
+data[7]=pin(commit('try-1',data[7].head.sha,{'price.py':"print('a  b')\n"})); bad=false;
+const two=await review();
+same(two.agents.length,3); same(two.record.rounds.map(r=>r.look||'whole'),['whole','whole']);
+""")
+
     def test_only_the_claude_reviewer_leaves_plan_mode(self):
         self.journey(r"""
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
@@ -1983,7 +2025,8 @@ assert(cli('circles-counts').includes('#7@3 wrong: Distinct path'));
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
 cli('settle','7','6-'+first.name+'-1','fixed');
 says=name=>name===first.name?{findings:[note({key:'6-'+first.name+'-1',breaks:'Still unfixed on incomplete round.',serious:true})]}:{fault:'wrong-model'};
-change("print('abcd')\n");
+// Main moved, so all read again instead of only the one who raised it.
+const moved=commit('main-moved-again',data.base,{unrelated:'from main\nagain\n'}); data.base=moved; change("print('abcd')\n",moved);
 const partial=await review(7,{T3CODE_THREAD_ID:'lead-thread'});
 assert.equal(partial.outcome,'incomplete',JSON.stringify(partial));
 assert.deepEqual(circles(partial).map(r=>[r.outcome,r.source]),[['churn','links']],JSON.stringify(partial.trace));
@@ -2031,11 +2074,12 @@ assert.equal(asked.length,baseCalls,'empty round makes zero model calls');
 const circles=id=>log().filter(r=>r.change_id===id&&r.stage==='circles'&&r.outcome!=='ok');
 const change=text=>{ git('switch','-q','price'); fs.writeFileSync(file('price.py'),text); git('commit','-qam','again'); git('push','-q','origin','price'); data[7]=pin(git('rev-parse','HEAD')); };
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
-says=name=>name===first.name?{findings:[note({serious:true})]}:{findings:[]};
+// Both raised one, so both read the repair.
+says=()=>({findings:[note({serious:true})]});
 flush();
 const r1=await going('review',{project:'p',projectPath,repo,pr:7,change_id:'p1',notifyThreadId:'lead-thread'},'p1');
 assert.equal(r1.result.outcome,'reviewed',JSON.stringify(r1.result));
-saveRecord(R.addMark(readRecord(repo,7),'1-'+first.name+'-1',mark('fixed')));
+saveRecord(R.addMark(R.addMark(readRecord(repo,7),'1-'+first.name+'-1',mark('fixed')),'1-'+second.name+'-1',mark('fixed')));
 says=name=>name===first.name?{findings:[],fits:false,fitsReason:'1-'+first.name+'-1: still does not fit'}:{fault:'wrong-model'};
 change("print('ab')\n");
 flush(); fs.rmSync(t3SendLog,{force:true});

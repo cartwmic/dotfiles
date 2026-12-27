@@ -17,8 +17,12 @@ export type Finding = {
 export type Reviewed = {
   name: string; model: string; executedModel: string; kind: "full" | "fixes" | "unchanged";
   covered: string[]; skipped: string[]; fits: boolean; fitsReason: string;
+  // The reviewer's chat, so a first look can go on in it. Answers from before this field have none.
+  thread?: string;
 };
-export type Round = { head: string; fork: string; intent: string; run: string; required?: Seat[]; reviewers: Reviewed[] };
+// A round with `look` "first" is a first look: only its `required` reviewers read the repair. It is not a whole round,
+// so counts of rounds leave it out, but what it cost counts. `land` never takes one, because the others have not finished it.
+export type Round = { head: string; fork: string; intent: string; run: string; required?: Seat[]; look?: "first"; reviewers: Reviewed[] };
 export type ReviewRecord = {
   repo: string; pr: number; rounds: Round[]; findings: Finding[]; marks: Record<string, Mark>;
   // The T3 run that last took the PR. A mark clears it, so a run that stood still while the lead marked starts again.
@@ -30,7 +34,7 @@ export type Seat = { name: string; model: string };
 type Found = Omit<Finding, "id" | "round" | "reviewer">;
 export type Entry =
   | { type: "lock"; run: string }
-  | { type: "round"; head: string; fork: string; intent: string; run: string; required?: Seat[] }
+  | { type: "round"; head: string; fork: string; intent: string; run: string; required?: Seat[]; look?: "first" }
   | { type: "answer"; round: number; reviewer: Reviewed; findings: Found[] }
   | { type: "mark"; id: string; mark: Omit<Mark, "round"> };
 
@@ -93,22 +97,46 @@ function fixesBetween(record: ReviewRecord, from: number, to: number): Finding[]
   });
 }
 
-function openRound(record: ReviewRecord, { head, fork, intent, run, required }: Omit<Round, "reviewers">): ReviewRecord {
-  return { ...record, rounds: [...record.rounds, { head, fork, intent, run, ...(required?.length ? { required } : {}), reviewers: [] }] };
+function openRound(record: ReviewRecord, { head, fork, intent, run, required, look }: Omit<Round, "reviewers">): ReviewRecord {
+  return { ...record, rounds: [...record.rounds, { head, fork, intent, run, ...(required?.length ? { required } : {}), ...(look ? { look } : {}), reviewers: [] }] };
 }
 
 // Stay in the last round when it is for this head and intent and no fix is waiting for a recheck.
 export function newRound(record: ReviewRecord, at: Omit<Round, "reviewers">): ReviewRecord {
   const last = record.rounds.at(-1);
-  if (last?.head === at.head && last.intent === at.intent && !fixesBetween(record, record.rounds.length, Infinity).length) return record;
+  if (last?.head === at.head && last.intent === at.intent && last.look === at.look && !fixesBetween(record, record.rounds.length, Infinity).length) return record;
   return openRound(record, at);
+}
+
+// Who takes the first look at the repairs: the one or two reviewers who raised the serious findings marked fixed since the
+// last whole round. None, and so a whole round as before, when all raised one, when the request or the base changed since,
+// or when the last first look at this head found the repairs done.
+export function firstLook(record: ReviewRecord, at: { head: string; fork: string; intent: string }, reviewers: Seat[]): Seat[] {
+  const index = record.rounds.findLastIndex(round => !round.look), whole = record.rounds[index];
+  if (!whole || whole.intent !== at.intent || whole.fork !== at.fork) return [];
+  if (record.rounds.at(-1)!.look && record.rounds.at(-1)!.head === at.head && firstLookPassed(record, record.rounds.length)) return [];
+  const names = new Set(fixesBetween(record, index + 1, Infinity).filter(item => item.serious && !item.already && item.key !== "fits").map(item => item.reviewer));
+  const seats = reviewers.filter(seat => names.has(seat.name));
+  return seats.length === names.size && seats.length < reviewers.length ? seats : [];
+}
+
+// A first look found the repairs done: each of its reviewers finished, says the work fits and raised nothing that needs an answer.
+export function firstLookPassed(record: ReviewRecord, number: number): boolean {
+  const round = record.rounds[number - 1];
+  return !!round?.look && !!round.required?.length && round.required.every(seat => finished(round, seat)?.fits) &&
+    !record.findings.some(item => item.round === number && needsAnswer(item));
+}
+
+// The newest chat of this reviewer on this change.
+export function lastThread(record: ReviewRecord, seat: Seat): string | undefined {
+  return record.rounds.flatMap(round => round.reviewers).findLast(item => item.name === seat.name && item.model === seat.model && item.thread)?.thread;
 }
 
 // What one reviewer still has to read in the last round. `since` is the last round it finished under this
 // intent. With none it reads the whole change, so a reviewer that never finished cannot skip to the fixes.
 export function assignment(record: ReviewRecord, seat: Seat): { since?: Round; before?: Reviewed; fixed: Finding[] } {
   const count = record.rounds.length;
-  const index = record.rounds.slice(0, -1).findLastIndex(round => round.intent === record.rounds[count - 1].intent && !!finished(round, seat));
+  const index = record.rounds.slice(0, -1).findLastIndex(round => !round.look && round.intent === record.rounds[count - 1].intent && !!finished(round, seat));
   const since = record.rounds[index];
   return { since, before: since && finished(since, seat), fixed: fixesBetween(record, index + 1, count) };
 }
