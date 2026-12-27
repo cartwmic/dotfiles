@@ -646,8 +646,8 @@ class TestLiveTrees(Case):
     def test_a_pinned_line_deleted(self):
         k8s, leads = self.trees()
         f = k8s / "homelab-steward" / "configmap.yaml"
-        f.write_text("\n".join(l for l in f.read_text().splitlines() if "STATE_DIR" not in l) + "\n")
-        self.fails('pin "k8s/homelab-steward/configmap.yaml STATE_DIR": needle not found', k8s=k8s, leads=leads)
+        f.write_text("\n".join(l for l in f.read_text().splitlines() if "T3_PROJECT_DIR" not in l) + "\n")
+        self.fails('pin "k8s/homelab-steward/configmap.yaml T3_PROJECT_DIR": needle not found', k8s=k8s, leads=leads)
 
     def test_a_related_pin_deleted(self):
         k8s, leads = self.trees()

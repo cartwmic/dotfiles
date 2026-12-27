@@ -155,16 +155,14 @@
       },
       "triggers": [
         {
-          "trigger": "shim:homelab-steward",
+          "trigger": "t3-thread:homelab-steward",
           "schedule": "event: Alertmanager alerts",
           "approval_row": "none",
-          "note": "event-driven, no schedule."
+          "note": "direct Alertmanager -> T3 webhook task in its own pod; no trigger shim."
         }
       ],
       "replaces": [
-        "k8s/homelab-steward/configmap.yaml STATE_DIR",
         "k8s/homelab-steward/configmap.yaml T3_PROJECT_DIR",
-        "k8s/homelab-steward/configmap.yaml THREAD_TITLE",
         "k8s/homelab-steward/pod.patch.yaml mkdir",
         "k8s/homelab-steward/brief.md createdBy",
         "k8s/homelab-steward/brief.md message-tag",

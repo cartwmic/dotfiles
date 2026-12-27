@@ -62,25 +62,11 @@
   },
   "alert_steward_pins": [
     {
-      "label": "k8s/homelab-steward/configmap.yaml STATE_DIR",
-      "role": "replaces",
-      "repo": "homelab",
-      "file": "k8s/homelab-steward/configmap.yaml",
-      "needle": "STATE_DIR: \"/home/agent/.local/share/alert-steward\""
-    },
-    {
       "label": "k8s/homelab-steward/configmap.yaml T3_PROJECT_DIR",
       "role": "replaces",
       "repo": "homelab",
       "file": "k8s/homelab-steward/configmap.yaml",
       "needle": "T3_PROJECT_DIR: \"/home/agent/alert-steward\""
-    },
-    {
-      "label": "k8s/homelab-steward/configmap.yaml THREAD_TITLE",
-      "role": "replaces",
-      "repo": "homelab",
-      "file": "k8s/homelab-steward/configmap.yaml",
-      "needle": "THREAD_TITLE: \"Alert steward\""
     },
     {
       "label": "k8s/homelab-steward/pod.patch.yaml mkdir",
