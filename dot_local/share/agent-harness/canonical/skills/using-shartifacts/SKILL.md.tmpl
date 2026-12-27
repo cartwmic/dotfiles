@@ -85,13 +85,14 @@ unvouched sign-off publish through the MCP tool. `GET /api/artifacts/<id>`, comm
 `base_version` with `get_artifact`); a sign-off page needs the full vouched content again.
 
 Where `shartifact-publish` is not installed (the work profile, which has no vouch gate), send the
-page over HTTP. It needs no sign-in.
+page over HTTP. It needs no sign-in. Run the command in the writing conversation.
 
 ```sh
 U=https://shartifacts.internal.cartwmic.com
 jq -n --rawfile c page.html '{title:"My page",kind:"html",content:$c}' |
   curl --fail-with-body --silent --show-error -H 'Content-Type: application/json' \
-    --data-binary @- --url "$U/api/artifacts" | jq -r .id
+    -H 'X-Origin: work' -H "X-Thread: ${T3CODE_THREAD_ID:?Run in the writing conversation}" \
+    --data-binary @- --url "$U/api/artifacts" | jq -er '.id // error(.error)'
 ```
 
 It returns `201` and the response holds the whole page, so pipe it to `jq` as above and print

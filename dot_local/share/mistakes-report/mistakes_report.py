@@ -457,6 +457,8 @@ def http(base, method, path, body=None):
         if writer:
             req.add_header("X-Origin", "personal")
             req.add_header("X-Thread", writer)
+        else:
+            req.add_header("X-Writer-Status", "none")
     with urllib.request.urlopen(req, timeout=60) as resp:
         return json.loads(resp.read())
 
