@@ -542,6 +542,22 @@ cat "{self.plane_file}"
         self.assertIsNone(r["pick"])
         self.assertEqual(r["wake"], "JOB-11")
         self.assertEqual(r["wake_id"], "second")
+        for end in ("2026-12-25", "2026-12-25T07:05Z", "2026-12-25T07:05:00Z",
+                    "2026-12-25T07:04:59.999Z", "JOB-1", "card " + "a"*32):
+            with self.subTest(end=end):
+                queue[1].update(group="unstarted", lead="", handoff="Waits for: check, until "+end)
+                self.assertEqual(read()["pick"]["item"]["key"], "JOB-11")
+                queue[1]["group"] = "started"
+                returned = read()
+                self.assertEqual(returned["wake"], "JOB-11")
+                self.assertEqual(returned["replacement"]["key"], "JOB-11")
+                queue[1]["lead"] = "new"
+                returned = read()
+                self.assertEqual(returned["wake"], "JOB-11")
+                self.assertIsNone(returned["replacement"])
+                self.assertNotIn("JOB-11", returned["running"])
+        queue[1].update(handoff="Waits for: count: use, until 2026-12-25T07:05:00.001Z")
+        self.assertNotIn("JOB-11", read()["paused"])
 
     def test_end_to_end_ranking_owner_waits_tail_read_and_action_log_privacy(self) -> None:
         self.plane_file.write_text(json.dumps([

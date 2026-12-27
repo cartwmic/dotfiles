@@ -213,7 +213,6 @@ pub fn rank_waiting(items: Vec<QueueItem>, owner_waits: Set<str>, today_date: st
     let held: Vec<str> = []
     for item in items {
         if item.group == "started" || item.group == "completed" || item.group == "cancelled" { continue }
-        if item.handoff.starts_with("Waits for:") && !room_wait(item.handoff) { continue }
         let by_card = owner_waits.contains(std.text.ascii_upper_str(item.key))
         if item.waits_for_owner || by_card {
             let tag = if by_card && item.waits_for_owner { "card+description" } else if by_card { "card" } else { "description" }
@@ -372,22 +371,21 @@ pub fn current_waits(items: Vec<QueueItem>, cards: Set<str>, today: str, now_ns:
     for item in items { if item.group == "completed" { let _ = done.insert(item.key.clone()) } }
     let out: Vec<QueueItem> = []
     for item in items {
-        let row = item.clone()
-        if row.handoff.starts_with("Waits for:") && !room_wait(row.handoff) {
-            let parts = row.handoff.split(", until ")
-            if parts.len() > 1 {
-                let end = parts[parts.len() - 1].trim()
-                let words = end.split(" ")
-                let answered = words.len() == 2 && words[0] == "card" && !cards.contains(words[1])
-                let past = if end.len() == 10 {
-                    try { let _ = std.time.parse_date(end)?; std.text.cmp(end, today) != .Greater } catch { std.Malformed { .. } => false }
-                } else {
-                    try { std.time.parse_rfc3339(end)?.ns <= now_ns } catch { std.Malformed { .. } => false }
-                }
-                if done.contains(end) || answered || past { row.handoff = "" }
+        if item.handoff.starts_with("Waits for:") && !room_wait(item.handoff) {
+            let parts = item.handoff.split(", until ")
+            if parts.len() < 2 { continue }
+            let end = parts[parts.len() - 1].trim()
+            let words = end.split(" ")
+            let answered = words.len() == 2 && words[0] == "card" && !cards.contains(words[1])
+            let past = if end.len() == 10 {
+                try { let _ = std.time.parse_date(end)?; std.text.cmp(end, today) != .Greater } catch { std.Malformed { .. } => false }
+            } else {
+                let time = if end.len() == 17 && end.ends_with("Z") { "${end[0u64..16u64]}:00Z" } else { end.clone() }
+                try { std.time.parse_rfc3339(time)?.ns <= now_ns } catch { std.Malformed { .. } => false }
             }
+            if !done.contains(end) && !answered && !past { continue }
         }
-        out.push(row)
+        out.push(item.clone())
     }
     out
 }
@@ -432,10 +430,8 @@ pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, accounts: Map<st
         if job.key == first { new_first = report.paused.is_empty(); continue }
         let h = job.handoff
         if h.starts_with("Waits for:") {
-            if room_wait(h) {
-                if resting.is_none() { resting = .Some(job.clone()) }
-                report.paused.push(job.key.clone())
-            }
+            if resting.is_none() { resting = .Some(job.clone()) }
+            report.paused.push(job.key.clone())
             continue
         }
         let given = h.split(" ")
