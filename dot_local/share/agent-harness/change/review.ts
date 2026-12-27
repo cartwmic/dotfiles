@@ -17,6 +17,7 @@ export type Finding = {
 export type Reviewed = {
   name: string; model: string; executedModel: string; kind: "full" | "fixes" | "unchanged";
   covered: string[]; skipped: string[]; fits: boolean; fitsReason: string;
+  checks?: { key: string; checked: string }[];
   thread?: string;
   answerRun?: string;
 };
@@ -176,7 +177,9 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
   const round = record.rounds[number - 1];
   const before = round.reviewers.find(item => item.name === result.name);
   const unfit = [before, result].filter(item => item && !item.fits).map(item => item!.fitsReason);
-  const entry = { ...(finished(round, result) ?? result), ...(unfit.length ? { fits: false, fitsReason: [...new Set(unfit)].join(" ") } : {}) };
+  const checks = [...(before?.checks ?? []), ...(result.checks ?? [])];
+  const entry = { ...(finished(round, result) ?? result), ...(checks.length ? { checks } : {}),
+    ...(unfit.length ? { fits: false, fitsReason: [...new Set(unfit)].join(" ") } : {}) };
   const mine = record.findings.filter(item => item.round === number && item.reviewer === result.name && !isDoubt(item));
   const same = (old: Found, item: Found) => old.key === item.key && old.where === item.where && old.breaks === item.breaks;
   const copy = (old: Found, item: Found) => same(old, item) || record.findings.some(named => named.id === item.key && same(old, named));
@@ -218,6 +221,26 @@ function putMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): R
 // that does not fit the request: on personal work review.ts calls that not serious, but no reviewer said so.
 export function needsAnswer({ serious, key, already }: Finding, mark?: Mark): boolean {
   return (serious && !already) || key === "fits" || !!mark?.card;
+}
+
+export function repairList(record: ReviewRecord) {
+  const byId = new Map(record.findings.map(item => [item.id, item]));
+  const ordered = new Set<Finding>();
+  for (const current of record.findings) {
+    if (record.marks[current.id] || !needsAnswer(current)) continue;
+    let item: Finding | undefined = current;
+    while (item && !ordered.has(item)) {
+      ordered.add(item);
+      const earlier = byId.get(item.key);
+      item = earlier && earlier.round < item.round ? earlier : undefined;
+    }
+  }
+  const active = ordered.size;
+  for (const item of record.findings) ordered.add(item);
+  return [...ordered].map((item, index) => ({
+    item, active: index < active,
+    checks: [...new Set(raisedBy(record, item)?.checks?.filter(row => row.key === item.key).map(row => row.checked))],
+  }));
 }
 
 // Every reason the review is not complete for this head. What the reviewers thought of the work is not one.

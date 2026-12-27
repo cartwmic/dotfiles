@@ -1364,6 +1364,38 @@ const said=cli('settle','7','1-'+first.name+'-1','follow-up','The report owner t
 assert(!said.includes('--owner'),said);
 """)
 
+    def test_the_lead_and_reviewers_can_follow_the_same_failure(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+assert.match(cli('brief'),/line-1: 1\. Keep spaces exactly\./);
+const id='1-'+first.name+'-2', next='2-'+first.name+'-1';
+const observed='Saving two spaces failed. Reopening with one and two now preserves both.';
+const rows=R.lineKeys(record,principlesText).map(key=>({key,checked:key==='line-1'?'Traced the save button.':'Unrelated check.'}));
+says=name=>name===first.name?{rows,findings:[note({key:'none',breaks:'An older suggestion.'}),note({serious:true})]}:{};
+await review();
+const before=cli('settle','7');
+assert(before.indexOf(id+' | NOT MARKED')<before.indexOf('An older suggestion.'),before);
+assert.match(before,/Traced the save button\./);
+assert(!before.includes('Unrelated check.'));
+cli('settle','7',id,'fixed',observed);
+data[7]=pin(commit('save',head,{'price.py':"print('a  b')\n"}));
+says=()=>({rows:[{key:id,checked:'Traced autosave too.'}],findings:[note({key:id,breaks:'Autosave loses spaces.',serious:true})]});
+const failed=await review();
+assert.equal(failed.agents.length,1);
+assert(failed.agents[0].brief.includes(observed));
+const list=cli('settle','7');
+assert(list.includes(next+' | NOT MARKED') && list.includes('Traced autosave too.'),list);
+assert(list.indexOf(next+' |')<list.indexOf(id+' | fixed') && list.indexOf(observed)<list.indexOf('An older suggestion.'),list);
+const proof='Autosave and the button kept both spaces.';
+cli('settle','7',next,'fixed',proof);
+data[7]=pin(commit('autosave',data[7].head.sha,{'price.py':"print('a  b  c')\n"}));
+says=()=>({});
+const last=await review();
+assert.equal(last.agents.length,3);
+for(const {brief} of last.agents) assert(brief.includes(proof),brief);
+assert.match(cli('settle','7'),/is complete/);
+""")
+
     def test_what_was_answered_is_told_to_every_reviewer_of_the_next_round(self):
         self.journey(r"""
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
@@ -3207,6 +3239,21 @@ for(const [id,bad] of [['9-astra-1',mark('declined')],['1-astra-1',mark('ignored
  assert.throws(()=>R.addMark(record,id,bad));
 """)
 
+    def test_a_failed_repair_brings_back_the_checks_of_the_earlier_reports(self):
+        self.check(r"""
+const earlier=R.addReview(R.newRound(empty,at('a')),1,done(a),[found,risk]);
+const waiting=R.addReview(earlier,1,done(b,{skipped:['line-2'],checks:[{key:'line-1',checked:'Read the caller.'}]}),[risk]);
+const first=R.addReview(waiting,1,done(b,{checks:[{key:'line-2',checked:'Read another caller.'}]}),[]);
+const fixed=R.addMark(first,'1-nova-1',mark('fixed'));
+const second=R.addReview(R.newRound(fixed,at('b')),2,done(a),[{...risk,key:'1-nova-1'}]);
+const third=R.addReview(R.newRound(R.addMark(second,'2-astra-1',mark('fixed')),at('c')),3,done(b),
+ [{...risk,key:'2-astra-1'}, {...risk,key:'1-nova-1',breaks:'Also on exit.'}]);
+same(R.repairList(third).map(({item,active,checks})=>[item.id,active,checks]),[
+ ['1-astra-2',true,[]],['3-nova-1',true,[]],['2-astra-1',true,[]],
+ ['1-nova-1',true,['Read the caller.']],['3-nova-2',true,[]],['1-astra-1',false,[]]]);
+same(R.repairList(earlier).map(row=>row.checks),[[],[]]);
+""")
+
     def test_the_mark_dates_the_fix_and_the_finding_identifies_its_reviewer(self):
         self.check(r"""
 const original=R.addReview(R.newRound(empty,at('a')),1,done(a,{thread:'origin'}),[risk]);
@@ -3709,6 +3756,14 @@ for(const kind of ['full','fixes']){
  lacks(sent({kind,answered:[]}),'Already answered');
 }
 const fixes=sent({kind:'fixes',fixed},[hint]);
+const proof='Checked saving.\nThe other path still works.';
+for(const kind of ['full','fixes']){
+ const explained=sent({kind,fixed:[{...fixed[0],reason:proof}]});
+ has(explained,'verify independently',JSON.stringify(proof),'It loses a space.');
+ const large=sent({kind,fixed:[{...fixed[0],reason:'x'.repeat(120000)}]});
+ has(large,'change settle 7','Verify independently');
+ assert(large.length<110000);
+}
 has(fixes,again+' '+only+' and the findings below, which the author marked fixed.','\n1-astra-1: price.py:1 It loses a space. (serious)\n1-astra-2: other:2 It is slow.\n',
  'the ID of a listed finding','one for each finding the author marked fixed, with its ID as the key','say in breaks what the repair has to cover, not one more example');
 lacks(fixes,'Hints',hint,'one for every key above',whole);
