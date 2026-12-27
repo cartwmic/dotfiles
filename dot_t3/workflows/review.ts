@@ -207,7 +207,7 @@ workflow("review", {
     const jobs: Job[] = [];
     const current = record.rounds[round - 1], first = !!current.look;
     for (const seat of reviewers.filter(seat => (!first || current.required!.some(({ name }) => name === seat.name)) && !finished(current, seat))) {
-      const { since, before, fixed } = assignment(record, seat);
+      const { since, before, raiser, fixed } = assignment(record, seat);
       const { from, conflict, same } = await io.diffSince(item, since?.head);
       if (!since && same) throw Error("Nothing to review");
       if (since && same && !fixed.length) {
@@ -215,8 +215,8 @@ workflow("review", {
         await saveAnswer(io, p, run.id, at, round, { ...previous, kind: "unchanged" }, []);
         log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, covers, fits: previous.fits, reason: "nothing changed since this reviewer last finished" });
       } else {
-        const source = before?.answerRun ?? since?.run;
-        const thread = first ? before?.thread || (source && await io.evidence("review-thread", source, "review-" + seat.name, seat.model)) : undefined;
+        const source = raiser?.answerRun;
+        const thread = first ? raiser?.thread || (source && await io.evidence("review-thread", source, "review-" + seat.name, seat.model)) : undefined;
         jobs.push({ seat, kind: since ? "fixes" : "full", from, conflict, fixed, before, settled: settled(seat), answered: answered(seat, before), refused, thread });
       }
     }

@@ -43,7 +43,8 @@ export function replay(repo: string, pr: number, entries: Entry[]): ReviewRecord
     if (entry.type === "lock") record = { ...record, lock: entry.run, runs: [...record.runs, entry.run] };
     else if (entry.type === "round") record = openRound(record, entry);
     else if (entry.type === "answer") {
-      const reviewer = !entry.reviewer.thread && record.lock ? { ...entry.reviewer, answerRun: record.lock } : entry.reviewer;
+      const reviewer = entry.reviewer.thread ? entry.reviewer :
+        { ...entry.reviewer, answerRun: record.lock ?? record.rounds[entry.round - 1].run };
       record = addReview(record, entry.round, reviewer, entry.findings);
     }
     else record = { ...putMark(record, entry.id, entry.mark), lock: undefined };
@@ -109,18 +110,32 @@ export function newRound(record: ReviewRecord, at: Omit<Round, "reviewers">): Re
   return openRound(record, at);
 }
 
+function serious(item: Finding): boolean {
+  return item.serious && !item.already;
+}
+
+function raisedBy(record: ReviewRecord, item: Finding): Reviewed | undefined {
+  return record.rounds[item.round - 1].reviewers.find(r => r.name === item.reviewer && r.kind !== "unchanged");
+}
+
+function pendingRepairs(record: ReviewRecord) {
+  const whole = record.rounds.findLastIndex(round => !round.look) + 1;
+  return { whole, pending: fixesBetween(record, whole, Infinity).filter(serious) };
+}
+
 export function firstLook(record: ReviewRecord, at: { head: string; fork: string; intent: string }, reviewers: Seat[]): Seat[] {
-  const index = record.rounds.findLastIndex(round => !round.look);
-  const whole = record.rounds[index];
-  if (!whole || whole.intent !== at.intent || whole.fork !== at.fork) return [];
+  const { whole, pending } = pendingRepairs(record);
+  if (!pending.length || !whole) return [];
   if (record.rounds.at(-1)?.head === at.head && firstLookPassed(record, record.rounds.length)) return [];
-  const serious = (item: Finding) => item.serious && !item.already;
-  const raised = new Set(record.findings.filter(item => item.round > index && serious(item)).map(item => item.reviewer));
+  const from = Math.min(whole, ...pending.map(item => item.round));
+  if (record.rounds.slice(from - 1).some(r => r.intent !== at.intent || r.fork !== at.fork)) return [];
+  const raised = new Set(record.findings.filter(item => item.round >= from && serious(item)).map(item => item.reviewer));
   if (reviewers.every(seat => raised.has(seat.name))) return [];
-  const names = new Set(fixesBetween(record, index + 1, Infinity).filter(serious).map(item => item.reviewer));
-  const seats = reviewers.filter(seat => names.has(seat.name));
-  return seats.length === names.size && seats.length < reviewers.length &&
-    seats.every(seat => whole.reviewers.some(r => r.name === seat.name && r.model === seat.model && r.kind !== "unchanged")) ? seats : [];
+  for (const item of pending) {
+    const author = raisedBy(record, item);
+    if (!author || !reviewers.some(s => s.name === author.name && s.model === author.model)) return [];
+  }
+  return reviewers.filter(seat => pending.some(item => item.reviewer === seat.name));
 }
 
 export function firstLookPassed(record: ReviewRecord, number: number): boolean {
@@ -130,13 +145,15 @@ export function firstLookPassed(record: ReviewRecord, number: number): boolean {
     !record.findings.some(item => item.round === number && !record.marks[item.id] && needsAnswer(item));
 }
 
-export function assignment(record: ReviewRecord, seat: Seat): { since?: Round; before?: Reviewed; fixed: Finding[] } {
+export function assignment(record: ReviewRecord, seat: Seat): { since?: Round; before?: Reviewed; raiser?: Reviewed; fixed: Finding[] } {
   const count = record.rounds.length;
   const intent = record.rounds[count - 1].intent;
   const index = record.rounds.slice(0, -1).findLastIndex(round => !round.look && round.intent === intent && !!finished(round, seat));
   const before = record.rounds.filter(round => round.intent === intent).flatMap(round => round.reviewers)
     .findLast(item => item.name === seat.name && item.model === seat.model);
-  return { since: record.rounds[index], before, fixed: fixesBetween(record, index + 1, count) };
+  const fixed = fixesBetween(record, index + 1, count);
+  const own = record.rounds[count - 1].look ? pendingRepairs(record).pending.findLast(item => item.reviewer === seat.name) : undefined;
+  return { since: record.rounds[index], before, raiser: own && raisedBy(record, own), fixed };
 }
 
 // A doubt is the finding the tool adds when a reviewer says that shared work does not fit what the owner approved.

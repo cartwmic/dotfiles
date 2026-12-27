@@ -219,8 +219,10 @@ its request has one, the same holds.
    An unfinished first look resumes with the missing answers. A new serious
    finding or doubt goes back to the lead. The others wait. Once the
    reviewers finish without open objections the same run starts a whole
-   review. An interrupted whole review resumes there even if no answer
-   reached the record. Reviewers see the diff since their last whole
+   review. An interrupted whole review resumes there unless the lead
+   has since marked a fix. The mark determines when a fix needs checking.
+   The original finding identifies the reviewer and chat, even if an
+   intervening review got no answers. Reviewers see the diff since their last whole
    review and the response to their most recent objection, including
    one from the first check. After a decline or follow-up, run `change review 42` again on
    the same commit to continue. A fix needs another check. All existing

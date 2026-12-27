@@ -1889,6 +1889,24 @@ same(resumed.record.rounds.map(r=>r.look||'whole'),['whole','first','whole']);
 same((await land('',[7],'',{change:null})).outcome,'merged');
 """)
 
+    def test_fixes_marked_after_an_empty_round_go_to_the_original_reviewers(self):
+        self.journey(r"""
+const third={...second,name:'third'};
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second,third]);
+says=name=>name===third.name?{}:{fits:false,fitsReason:'Missing line 1.'};
+const original=await review();
+data[7]=pin(commit('fix',data[7].head.sha,{'price.py':"print('a  b')\n"}));
+says=()=>({fault:'wrong-model'});
+same((await review()).record.rounds[1].reviewers,[]);
+for(const seat of [first,second]) cli('settle','7',doubt(seat),'fixed');
+says=name=>name===first.name?{fits:false,fitsReason:'Still missing.'}:{};
+const retry=await review();
+same(retry.agents.map(c=>c.name),[first,second].map(s=>'review-'+s.name));
+same(retry.agents.map(c=>c.thread?.threadId),[first,second].map(s=>original.record.rounds[0].reviewers.find(r=>r.name===s.name).thread));
+same(retry.record.rounds.map(r=>r.look||'whole'),['whole','whole','first']);
+await reject('',/has not finished/,[7],'',{change:null});
+""")
+
     def test_two_raisers_finish_before_the_whole_round_even_after_a_decline(self):
         self.journey(r"""
 const third={...second,name:'third'};
@@ -3187,6 +3205,24 @@ record.marks['1-astra-1'].reason=' ';
 same(open(record),['1-astra-1 is declined without a reason']);
 for(const [id,bad] of [['9-astra-1',mark('declined')],['1-astra-1',mark('ignored')],['1-astra-1',mark('declined',' ')],['1-astra-1',mark('follow-up','')]])
  assert.throws(()=>R.addMark(record,id,bad));
+""")
+
+    def test_the_mark_dates_the_fix_and_the_finding_identifies_its_reviewer(self):
+        self.check(r"""
+const original=R.addReview(R.newRound(empty,at('a')),1,done(a,{thread:'origin'}),[risk]);
+const late=(record,target=at('b'))=>R.firstLook(R.addMark(record,'1-astra-1',mark('fixed')),target,[a,b]);
+const interrupted=R.newRound(original,at('b'));
+same(late(interrupted),[a]);
+same(late(R.addReview(interrupted,2,done(b),[]),at('c')),[a]);
+same(late(R.addReview(interrupted,2,done(b),[risk])),[]);
+const intervening=R.addReview(interrupted,2,done(a,{thread:'later'}),[]);
+const next=R.newRound(R.addMark(intervening,'1-astra-1',mark('fixed')),{...at('c'),look:'first',required:[a]});
+const job=R.assignment(next,a);
+same([job.raiser?.thread,job.before.thread,job.since.head],['origin','later',at('b').head]);
+const merged={...at('b'),fork:'new'};
+same(late(R.newRound(original,merged),merged),[]);
+same(late(R.newRound(original,at('b','new')),at('b','new')),[]);
+same(R.firstLook(R.newRound(R.addMark(original,'1-astra-1',mark('fixed')),at('b')),at('b'),[a,b]),[]);
 """)
 
     def test_first_look_rechecks_serious_fit_and_respects_answers(self):
