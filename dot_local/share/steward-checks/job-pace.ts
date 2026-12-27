@@ -127,27 +127,6 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   // Charge unobserved work even if it finished or crossed a reset. The recent
   // rate already includes measured turns, so never charge their full cost twice.
   const unmetered = turns.reduce((sum, t) => sum + overlap(t, reflectedAt, now) * price, 0);
-  function pendingCost(horizon = hours, reserved = false) {
-    let pending = unmetered;
-    for (const { turn, ms, first } of entries) {
-      if (turn.finished || turn.kind === "other" || turn.movedAway ||
-          (turn.paused && turn.end != null) || (reserved && turn.standing)) continue;
-      const estimate = estimates[turn.kind];
-      if (!estimate) {
-        pending = Infinity;
-        break;
-      }
-      if (!reserved && turn.end == null) {
-        // The launch forecast also counts long active turns in recentRate.
-        const elapsed = ms + (turn.priorMs ?? 0);
-        pending += estimate.cost * Math.max(0, 1 - elapsed / estimate.ms);
-        continue;
-      }
-      const fraction = ms ? ms / Math.max(now - first, ms) : 1;
-      pending += price * Math.min(estimate.ms, fraction * Math.max(0, horizon) * HOUR);
-    }
-    return pending;
-  }
   // Measure from the beginning of the preceding meter value. One flat
   // reading alone cannot tell us that the account has stopped spending.
   let current = a.perHour ?? a.range?.perHour ?? 0;
@@ -180,15 +159,6 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     }
     if (total) current *= (total - stopped) / total;
   }
-  function recentRate() {
-    const activeRate = entries.reduce((sum, { turn, ms }) => {
-      if (turn.end || turn.finished || turn.movedAway) return sum;
-      if (turn.kind === "other") return sum + (a.perHour == null ? price * HOUR : 0);
-      const q = estimates[turn.kind];
-      return q && ms + (turn.priorMs ?? 0) >= q.ms ? sum + (HOUR * q.cost) / q.ms : sum;
-    }, 0);
-    return Math.max(activeRate, current);
-  }
   const short = a.sessionLeft != null;
   // An unused Google window has no deadline until the first charge.
   // Reserve all five hours, including the projected cost of running work.
@@ -203,19 +173,44 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   const shortRoom = short ? a.sessionLeft! * (weekPoints ? weekPoints / sessionPoints : initial) : Infinity;
   const observed = (at - Date.parse(samples[0]?.at ?? "")) / HOUR;
   const standing = observed > 0 ? entries.reduce((n, j) => n + (j.turn.standing ? j.points : 0), 0) / observed : 0;
+  const helpers = a.perHour == null ? entries.filter(({ turn }) =>
+    turn.kind === "other" && !turn.standing && !turn.end && !turn.finished && !turn.movedAway).length * price * HOUR : 0;
+  function load(horizon: number) {
+    let active = 0, pending = unmetered;
+    for (const { turn, ms, first } of entries) {
+      if (turn.finished || turn.standing || turn.kind === "other" || turn.movedAway ||
+          (turn.paused && turn.end != null)) continue;
+      const estimate = estimates[turn.kind];
+      if (!estimate) {
+        pending = Infinity;
+        break;
+      }
+      const fraction = ms ? ms / Math.max(now - first, ms) : 1;
+      const cost = price * Math.min(estimate.ms, fraction * Math.max(0, horizon) * HOUR);
+      if (turn.end == null) active += cost;
+      else pending += cost;
+    }
+    // The meter already includes running work. Only reserve the part it misses.
+    const recent = Math.max(current, standing + helpers + (horizon > 0 ? active / horizon : 0));
+    return { recent, pending, total: pending + active };
+  }
+  function recentRate() {
+    return load(hours).recent;
+  }
   let reviewHold = 0;
   function reviewBudget(cost: number, planned = 0) {
-    const weekly = remaining - pendingCost(hours, true) - reviewHold - planned;
-    const session = short ? shortRoom - pendingCost(sessionHours, true) - reviewHold - planned : Infinity;
+    const weekly = remaining - load(hours).total - reviewHold - planned;
+    const session = short ? shortRoom - load(sessionHours).total - reviewHold - planned : Infinity;
     const margin = Math.min(weekly / hours, short ? session / sessionHours : Infinity) - standing;
     const spare = Math.min(weekly - standing * hours, short ? session - standing * sessionHours : Infinity) - cost;
     return { standing, margin, spare };
   }
   function room(cost: number) {
-    const recent = recentRate();
-    if (!(hours > 0 && sessionHours > 0 && rate > recent && cost > 0)) return -Infinity;
-    const weekly = remaining - recent * hours - pendingCost();
-    const session = short ? shortRoom - recent * sessionHours - pendingCost(sessionHours) : Infinity;
+    const week = load(hours);
+    if (!(hours > 0 && sessionHours > 0 && rate > week.recent && cost > 0)) return -Infinity;
+    const weekly = remaining - week.recent * hours - week.pending;
+    const window = short ? load(sessionHours) : null;
+    const session = window ? shortRoom - window.recent * sessionHours - window.pending : Infinity;
     return Math.min(weekly, session) - cost - reviewHold;
   }
   return {
@@ -255,7 +250,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     },
     price,
     get pending() {
-      return pendingCost();
+      return load(hours).total;
     },
     now,
     jobs,

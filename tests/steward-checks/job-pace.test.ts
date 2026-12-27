@@ -542,3 +542,42 @@ it("uses the fallback rate's own window to remove stopped work after renewal", (
   assert.equal(forecast(meter, [{ ...burst, finished: false, paused: true }], history, now).recent, 0);
   assert.equal(forecast(meter, [{ ...burst, finished: false }], history, now).recent, 3.99);
 });
+
+it("bounds a long lead in both launch spacing and room until renewal", () => {
+  const weekly = { ...row, left: 89, mayUsePerHour: 0.55, perHour: 0.11, expected: undefined };
+  const active = { ...lead("long"), start: now - 3 * hour, end: null };
+  const meter = forecast(weekly, [done, active], history, now);
+  const quote = meter.estimates.lead!;
+  assert.ok(nextSlot(meter, quote.cost, active.start) <= now);
+  assert.ok(meter.room(quote.cost) >= 0);
+  assert.equal(meter.pending, quote.ms * meter.price);
+  const flat = forecast({ ...weekly, perHour: 0 }, [done, active], history, now);
+  assert.equal(flat.room(1), weekly.left - flat.pending - 1);
+  assert.equal(nextSlot(flat, 1, now), now + hour / (flat.rate - flat.pending / flat.hours));
+  const short = forecast({ ...weekly, sessionLeft: 20, sessionResetsAt: time(0.5) }, [done, active], history, now);
+  assert.ok(Math.abs(short.room(1) - (4 - short.price * hour / 2 - 1)) < 1e-8);
+  short.setReviewHold(3);
+  assert.ok(short.room(1) < 0);
+  const tight = forecast({ ...weekly, expected: { resetsAt: time(1), keep: 88 } }, [done, active], history, now);
+  assert.ok(tight.room(quote.cost) < 0);
+});
+
+it("counts standing conversations once through the flat Claude reading", () => {
+  const last = Date.parse("2026-12-27T19:18:01.128Z");
+  const first = Date.parse("2026-12-27T17:47:49.209Z");
+  const reset = new Date(last + 126 * hour).toISOString();
+  // Real flat readings preceded by four points of synthetic standing use.
+  const flat = ["17:57:50.348", "18:07:52.342", "18:17:53.369", "18:27:54.477",
+    "18:37:55.534", "18:47:56.825", "18:57:58.163", "19:07:59.568"];
+  const samples = [last - 10 * hour, first, ...flat.map(t => Date.parse("2026-12-27T" + t + "Z")), last].map((t, i) => ({
+    account: "k", at: new Date(t).toISOString(), usedPercent: i ? 45 : 41, resetsAt: reset,
+  }));
+  const weekly = { ...row, driver: "claudeAgent", left: 55, mayUsePerHour: 0.43, perHour: 0,
+    readingAt: samples.at(-1)!.at, resetsAt: reset, expected: undefined, basisHours: 1.5 };
+  const regular = { ...done, kind: "other" as const, standing: true, finished: false,
+    start: last - 10 * hour, end: first };
+  const meter = forecast(weekly, [regular], samples, last);
+  assert.equal(meter.recent, 0.4);
+  assert.ok(meter.room(4.7) < 0);
+  assert.equal(forecast({ ...weekly, perHour: 0.41 }, [regular], samples, last).recent, 0.41);
+});
