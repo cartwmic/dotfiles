@@ -31,6 +31,15 @@ test "render catchup splits new, older linked reports, folded answers, backlog, 
         in_backlog: true, status: "unread",
     })
 
+    store.items.push(Item {
+        id: "m-0005", subject: "Saved news", kind: "doc", title: "Roof audit ready",
+        request: "Saved update from lead",
+        result: "Roof audit ready: https://shartifacts.example.invalid/view/r1. Backup failed.",
+        links: ["https://shartifacts.example.invalid/view/r1"],
+        asked_at: "2026-12-25T07:30:00Z", updated_at: "2026-12-25T07:30:00Z",
+        source_message_id: "notice:mix-1", in_backlog: false, status: "unread",
+    })
+
     let out = render_catchup(store, .Some("2026-12-26T06:29:00Z"))
     let text = std.text.join(out.lines, "\n")
     assert text.contains("## New answers, results and news")
@@ -38,11 +47,13 @@ test "render catchup splits new, older linked reports, folded answers, backlog, 
     assert text.contains("## Older unread reports, pages and files")
     assert text.contains("2. [m-0001] AlphaSignal review —")
     assert text.contains("… https://shartifacts.example.invalid/view/a1")
+    assert text.contains("3. [m-0005] Roof audit ready: https://shartifacts.example.invalid/view/r1. Backup failed.")
     assert text.contains("- Homelab, 1 unread, oldest 25 December; say \"show Homelab\"")
     assert text.contains("- 19 December backlog: 1 unread (1 pages/files/trials, 0 answers & results) — https://shartifacts.example.invalid/view/bk1; say \"seen <subject>\" or \"seen backlog\"")
-    assert out.shown_ids.len() == 2u64
+    assert out.shown_ids.len() == 3u64
     assert out.shown_ids[0u64] == "m-0003"
     assert out.shown_ids[1u64] == "m-0001"
+    assert out.shown_ids[2u64] == "m-0005"
     assert (out.versions.lookup("m-0002") ?? "") == "2026-12-25T07:10:00Z"
 }
 

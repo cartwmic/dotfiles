@@ -537,7 +537,7 @@ class CatchUp(FleetCase):
 
         follow = self.view("--since", NOW, **env)
         self.assertIn("Garden audit ready", follow)
-        self.assertIn("Roof audit ready", follow)
+        self.assertIn("Roof audit ready: https://shartifacts.example.invalid/view/roof1. Backup failed.", follow, "older linked verbatim notice must keep its full text including trailing alerts")
         self.assertIn('Saved news, 1 unread', follow, "unacknowledged older ordinary saved news must fold by subject and stay until seen")
 
     def test_existing_unread_answer_survives_compaction_and_new_main_chat_until_seen_and_no_save_shown(self):
@@ -741,6 +741,29 @@ sys.exit(0)
         self.assertEqual(failed.returncode, 1)
         self.assertEqual(failed.stdout, "")
         self.assertIn("Approve old plan?", self.view("--item", "1", HOME=self.home()), "failed save-shown must not overwrite previous decision numbers")
+
+        store_path = self.state / "unread-results.json"
+        store_path.write_text(json.dumps({
+            "version": 1, "seq": 1, "cursors": {}, "backlog": None,
+            "last_shown": {"thread-main": {"utc": "2026-12-08T19:00:00Z", "ids": ["m-0001"], "versions": {"m-0001": "2026-12-08T18:00:00Z"}}},
+            "items": [{
+                "id": "m-0001", "subject": "General", "kind": "answer", "title": "Old item",
+                "request": "Old?", "result": "Old.", "links": [], "asked_at": "2026-12-08T18:00:00Z",
+                "asked_message_id": "", "updated_at": "2026-12-08T18:00:00Z", "recorded_at": "2026-12-08T18:00:00Z",
+                "source_message_id": "", "in_backlog": False, "status": "unread",
+                "seen_at": None, "seen_version_at": None, "seen_message_id": None, "seen_how": None, "restored_at": None,
+            }],
+        }))
+        check_ins_dir = self.state / "check-ins"
+        check_ins_dir.chmod(0o500)
+        try:
+            failed_shot = self.run_view(HOME=self.home(), FLEET_VIEW_UNREAD_SYNC="0")
+        finally:
+            check_ins_dir.chmod(0o700)
+        self.assertEqual(failed_shot.returncode, 1)
+        self.assertEqual(failed_shot.stdout, "")
+        after = json.loads(store_path.read_text())
+        self.assertEqual(after["last_shown"]["thread-main"]["utc"], "2026-12-08T19:00:00Z", "failed decision shot staging must not overwrite unread last_shown")
 
     def test_status_material_includes_work_changes_finishes_and_waits(self):
         self.say("19:59", "so whats currently in flight?", "owner")

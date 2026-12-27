@@ -249,12 +249,40 @@ class PureDomainTests(unittest.TestCase):
             "speaker": "COORDINATOR",
             "id": "c-1",
             "at": "2026-12-26T07:07:00Z",
-            "text": "Agent update: Roof audit ready: https://shartifacts.example.invalid/view/roof1. Backup failed. No action needed.",
+            "text": "Agent update: Backup audit ready: https://shartifacts.example.invalid/view/aud1. Backup failed. No action needed.",
         }]
-        touched_tokens = UR.sentence_tokens("Audits Roof audit ready")
-        touched_urls = {"https://shartifacts.example.invalid/view/roof1"}
-        omitted = UR.find_omitted_agent_results(ch, touched_tokens, touched_urls)
-        self.assertEqual([s for s, _ in omitted], ["Backup failed."])
+        touched_item_tokens = [
+            UR.sentence_tokens("Audits Backup audit ready"),
+            UR.sentence_tokens("Deploy failed"),
+        ]
+        touched_urls = {"https://shartifacts.example.invalid/view/aud1"}
+        omitted = UR.find_omitted_agent_results(ch, touched_item_tokens, touched_urls)
+        self.assertEqual([s for s, _ in omitted], ["Backup failed."], "short alert sharing a word with a report and another word with a different item must still be flagged")
+
+        store = UR.empty_store()
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "x.sqlite"
+            si = Path(td) / "si"
+            UR._append_verbatim_notice_item(
+                store, "notice:n1", "2026-12-26T07:00:00Z", "lead",
+                "Roof audit ready: https://shartifacts.example.invalid/view/r1. Backup failed.",
+                "2026-12-26T07:00:00Z",
+            )
+            UR.apply_ops(store, {
+                "adds": [],
+                "updates": [{
+                    "id": "m-0001",
+                    "result": "The roof audit is ready.",
+                    "source_message_id": "main-reply-1",
+                    "updated_at": "2026-12-26T07:10:00Z",
+                }],
+            }, db, si)
+            self.assertEqual(
+                store["items"][0]["result"],
+                "Roof audit ready: https://shartifacts.example.invalid/view/r1. Backup failed.",
+                "model updates must never overwrite verbatim saved notices",
+            )
+            self.assertEqual(store["items"][0]["source_message_id"], "notice:n1")
 
 
 class JourneyAndParityTests(unittest.TestCase):
@@ -750,7 +778,10 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
             + shared_prefix + "certificate expires on Friday."
         )
         self.assertGreater(len(long_bundle), 10000)
-        add_msg(self.t3_home, "flush-1", "thread-flush", "user", "2026-12-26T07:10:00Z", long_bundle, "agent")
+        add_msg(
+            self.t3_home, "message:mcp:client%3At3-cli-client-88:flush-1", "thread-flush", "user",
+            "2026-12-26T07:10:00Z", long_bundle, "agent",
+        )
         notices_file = self.tmp / "waiting-flush.json"
         notices_file.write_text(json.dumps([
             {
@@ -765,7 +796,21 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
                 "id": "n-only",
                 "at": 1798268880,
                 "sender": "mcp:launch:lead-4",
-                "text": "Roof audit ready: https://shartifacts.example.invalid/view/r1. Backup failed.",
+                "text": "Roof audit ready on AcmeCorp: https://shartifacts.example.invalid/view/r1. Backup failed.",
+                "routine": True,
+            },
+            {
+                "id": "n-same-a",
+                "at": 1798268900,
+                "sender": "mcp:launch:job-a",
+                "text": "Backup failed.",
+                "routine": True,
+            },
+            {
+                "id": "n-same-b",
+                "at": 1798268960,
+                "sender": "mcp:launch:job-b",
+                "text": "Backup failed.",
                 "routine": True,
             },
         ]), encoding="utf-8")
@@ -792,13 +837,17 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         info = json.loads(r.stdout)
         self.assertEqual(info["cost_usd"], 0.0)
         self.assertEqual(info["chunks"], 0)
-        self.assertEqual(sorted(info["ingested_notice_ids"]), ["n-dup", "n-only"])
-        saved = json.loads(st.read_text(encoding="utf-8"))
-        self.assertEqual(len(saved["items"]), 4, "3 flushed blocks + 1 non-duplicate waiting notice must produce exactly 4 verbatim entries")
+        self.assertEqual(sorted(info["ingested_notice_ids"]), ["n-dup", "n-only", "n-same-a", "n-same-b"])
+        raw_store_text = st.read_text(encoding="utf-8")
+        self.assertNotIn("t3-cli-client-88", raw_store_text, "sign-in client ID must be scrubbed from flushed bundles")
+        self.assertNotIn("AcmeCorp", raw_store_text, "private terms must be scrubbed before storing saved notices")
+        self.assertIn("[REDACTED_PRIVATE]", raw_store_text)
+        saved = json.loads(raw_store_text)
+        self.assertEqual(len(saved["items"]), 6, "3 flushed blocks + 3 non-duplicate waiting notices (including identical alerts from different senders) must produce 6 verbatim entries")
         joined = "\n".join(it["result"] for it in saved["items"])
         self.assertIn("backup failed on volume A.", joined)
         self.assertIn("certificate expires on Friday.", joined)
-        self.assertIn("Roof audit ready: https://shartifacts.example.invalid/view/r1. Backup failed.", joined)
+        self.assertIn("Roof audit ready on [REDACTED_PRIVATE]: https://shartifacts.example.invalid/view/r1. Backup failed.", joined)
 
         st_rev = self.tmp / "flush-state-rev.json"
         env_rev = dict(env, UNREAD_RESULTS_STATE=str(st_rev))
@@ -812,8 +861,8 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
             capture_output=True, text=True, env=env_rev, timeout=30,
         )
         self.assertEqual(r_rev2.returncode, 0, r_rev2.stderr)
-        self.assertEqual(sorted(json.loads(r_rev2.stdout)["ingested_notice_ids"]), ["n-dup", "n-only"])
-        self.assertEqual(len(json.loads(st_rev.read_text(encoding="utf-8"))["items"]), 4, "flush-first then waiting-main.json must also produce exactly 4 entries")
+        self.assertEqual(sorted(json.loads(r_rev2.stdout)["ingested_notice_ids"]), ["n-dup", "n-only", "n-same-a", "n-same-b"])
+        self.assertEqual(len(json.loads(st_rev.read_text(encoding="utf-8"))["items"]), 6, "flush-first then waiting-main.json must also produce 6 entries")
 
     def test_sync_discovers_unvisited_main_chat_persists_backfill_and_widens_ranges(self):
         add_thread(self.t3_home, "thread-brand-new-main", "proj-main", "Main", "2026-12-26T08:00:00Z")

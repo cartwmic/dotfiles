@@ -443,8 +443,12 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
                 n = n + 1u64
                 shown_ids.push(it.id.clone())
                 versions.insert(it.id.clone(), item_time(it))
-                let lnk = if !it.links.is_empty() { " ${it.links[0u64]}" } else { "" }
-                lines.push("${n}. [${it.id}] ${flat(it.title)} — ${first_sentence(it.result)}${lnk}")
+                if it.source_message_id.starts_with("notice:") || it.source_message_id.contains("#block:") {
+                    lines.push("${n}. [${it.id}] ${flat(it.result)}")
+                } else {
+                    let lnk = if !it.links.is_empty() { " ${it.links[0u64]}" } else { "" }
+                    lines.push("${n}. [${it.id}] ${flat(it.title)} — ${first_sentence(it.result)}${lnk}")
+                }
             }
         }
     }

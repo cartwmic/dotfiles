@@ -623,8 +623,8 @@ def shot_path():
     return state_dir() / "check-ins" / (asking_thread() + ".json")
 
 
-def save_shot(shot):
-    """Save what is about to be shown, whole or not at all, readable by the owner only."""
+def stage_shot(shot):
+    """Write the next check-in to a private temp file next to shot_path() without replacing it yet."""
     path = shot_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -632,11 +632,27 @@ def save_shot(shot):
         try:
             with os.fdopen(handle, "w", encoding="utf-8") as file:
                 json.dump(shot, file)
-            os.replace(name, path)
+            return name, path
         except BaseException:
-            os.unlink(name)
+            try:
+                os.unlink(name)
+            except OSError:
+                pass
             raise
     except OSError as error:
+        raise Failure("could not save the check-in, so nothing was printed: %s" % error) from error
+
+
+def save_shot(shot):
+    """Save what is about to be shown, whole or not at all, readable by the owner only."""
+    name, path = stage_shot(shot)
+    try:
+        os.replace(name, path)
+    except OSError as error:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
         raise Failure("could not save the check-in, so nothing was printed: %s" % error) from error
 
 
@@ -1161,11 +1177,31 @@ def check_in(now, row, start, save_shown=True):
                needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
                merged=None if "merged" in errors else len(merged), groups={k: len(v) for k, v in groups.items()},
                hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=errors)
-    commit_unread_shown(unread_save_ctx, row)
-    if "unread_save_shown" in (row.get("errors") or {}):
-        row["outcome"] = "partial"
-        return 1
-    save_shot({"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs})
+    try:
+        staged_name, staged_path = stage_shot({"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs})
+    except Failure:
+        if unread_save_ctx is not None:
+            try:
+                unread_save_ctx[3].unlink()
+            except OSError:
+                pass
+        raise
+    replaced = False
+    try:
+        commit_unread_shown(unread_save_ctx, row)
+        if "unread_save_shown" in (row.get("errors") or {}):
+            row["outcome"] = "partial"
+            return 1
+        os.replace(staged_name, staged_path)
+        replaced = True
+    except OSError as error:
+        raise Failure("could not save the check-in, so nothing was printed: %s" % error) from error
+    finally:
+        if not replaced:
+            try:
+                os.unlink(staged_name)
+            except OSError:
+                pass
     print_check_in(
         lines, row, now, pending_queue, pending_news,
         ingested_notice_ids,
