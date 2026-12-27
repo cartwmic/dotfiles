@@ -1104,12 +1104,17 @@ printf "LN=%s\\n" "$ln_out"
         self.assertFalse((report_state / "blood/retry").exists())
         check_wrappers(report_home, report_env, expect_blood=True)
 
+        # The offline CI proxy also refuses urllib requests to the loopback server.
+        # Read the fixture directly so the retry exercises checksum verification.
+        report_env["CI_TOOL_BASE_URL"] = web_root.as_uri()
         saved = selector.read_bytes()
         selector.write_bytes(b"corrupt")
         marker = report_state / "blood/retry-selector"
         marker.touch()
         (report_state / "blood/retry").write_text("offline")
-        self.assertIn("fallback: test-changed", update())
+        rejected = update()
+        self.assertIn("fallback: test-changed", rejected)
+        self.assertIn("selector checksum mismatch", rejected)
         self.assertTrue(marker.exists())
         selector.write_bytes(saved)
         self.assertNotIn("fallback:", update())
