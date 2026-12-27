@@ -180,6 +180,14 @@ class TestChanged(unittest.TestCase):
             self.assertIn("77", r.stderr)
             self.assertEqual(self.log()[-1]["outcome"], "refused")
 
+    def test_a_non_utf8_test_can_still_name_a_file(self):
+        (self.root / "tests/beta/test_boundary.py").write_bytes(b"# \xff alpha-tool\n")
+        git(self.root, "commit", "-qm", "encoded test", "tests/beta/test_boundary.py")
+        self.edit("dot_local/bin/executable_alpha-tool")
+        r = self.run_it("--list", "main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("tests/beta", r.stdout)
+
     def test_checkout_rules_and_stale_binary(self):
         self.edit("dot_local/bin/executable_alpha-tool")
         self.edit("tests/beta/test_boundary.py", "# alpha-tool")

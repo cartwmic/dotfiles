@@ -55,7 +55,7 @@ pub fn mentions(text: str, change: Change, prefixes: Vec<str>) -> bool {
     false
 }
 
-pub fn select(input: Request) -> Map<str,Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+pub fn select(input: Request) -> Map<str,Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError } {
     let result = Map.new<str,Vec<str>>()
     for suite in input.suites {
         let hits: Vec<str> = []
@@ -68,7 +68,7 @@ pub fn select(input: Request) -> Map<str,Vec<str>> needs { std.sys.Fs } fails { 
         }
         for file in suite.files {
             if remaining.is_empty() { break }
-            let text = std.sys.Fs.read_text(file)?
+            let text = std.sys.decode_utf8_lossy(std.sys.Fs.read(file)?)
             let next: Vec<u64> = []
             for i in remaining {
                 let change = input.changes[i]

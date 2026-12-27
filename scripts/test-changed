@@ -236,7 +236,7 @@ def main(argv):
         folders, why, unplaced = select(changed, suites, apart, record=record)
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
         record.update(changed=changed, selector_error=str(error))
-        return plain_refuse(record, started, "selector", [], f"{error}. Report this failure. Run {FULL}.")
+        return plain_refuse(record, started, "selector", [], f"{error} Report this failure. Run {FULL}.")
     shared, unmapped = refusals(changed, unplaced)
     seconds = suite_seconds((ROOT / "scripts/test-changed-seconds.txt").read_text())
     record.update(changed=changed)
@@ -358,7 +358,7 @@ def plain_run(base, slow):
         folders, why, unplaced = select(changed, suites, apart, record=record)
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
         record.update(changed=changed, selector_error=str(error))
-        return plain_refuse(record, started, "selector", [], f"{error}. Report this failure. Run {FULL}.")
+        return plain_refuse(record, started, "selector", [], f"{error} Report this failure. Run {FULL}.")
     shared, unmapped = refusals(changed, unplaced)
     if shared:
         return plain_refuse(record, started, "shared", shared)
