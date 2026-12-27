@@ -122,6 +122,25 @@ def evidence(db, kind, args):
                     executed = models[0][0]
             if isinstance(executed, str) and executed.strip():
                 return dict(model=requested, executedModel=executed)
+    if kind == "withdrawal":
+        card, prefix = args
+        rows = db.execute("""
+          SELECT w.run_id, w.status, json_extract(w.input_json, '$.key'), w.result_json, s.status, s.result_json
+          FROM workflow_runs w LEFT JOIN workflow_steps s ON s.run_id=w.run_id AND s.name='decision'
+          WHERE w.workflow='decision' AND instr(json_extract(w.input_json, '$.key'), ?)=1""", (prefix,))
+        withdrawal = None
+        for run, status, key, result, step, reply in rows:
+            if status != 'completed' or step != 'completed' or not result or not reply:
+                return None
+            outcome, answer = json.loads(result), json.loads(reply)
+            if outcome != dict(key=key, outcome="withdrawn", choice="") or set(answer) != {"withdrawn"}:
+                return None
+            reason = answer["withdrawn"].get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                return None
+            if run == card:
+                withdrawal = dict(card=card, reason=reason)
+        return withdrawal
     if kind == "answer":
         # The newest answer to any card whose key starts so, or null. One without a time comes first: it may be the newest.
         prefix, = args

@@ -364,9 +364,15 @@ run. No code checks that.
 
 Also add `--owner` to any declined or follow-up finding that changes
 something the owner approved. It opens an owner card, and `land` waits for
-its approval. From then on that finding is not small, and
-declining it or leaving it for a follow-up always needs `--owner`.
+its approval. An open question or an answer keeps that finding serious.
+Declining it or leaving it for a follow-up then needs `--owner`.
 Marking it `fixed` does not, because a fix is rechecked.
+
+When every question about the finding was withdrawn unanswered, the
+ordinary rules apply again. The next mark without `--owner` records the
+withdrawn card and its reason and clears the active card. The review
+history keeps the original question. Withdrawing a later question
+cannot cancel an earlier answer.
 
 The owner's no is about the fault, not about the ID. When a later round gives a
 fault he refused a new ID, `land` refuses the change until the new finding is fixed

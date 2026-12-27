@@ -1840,6 +1840,45 @@ decision('risk',ask,'approve','yes');
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 """)
 
+    def test_a_withdrawn_question_allows_a_new_mark_but_never_cancels_an_answer(self):
+        self.journey(r"""
+const id='1-'+first.name+'-1';
+const start=()=>reviewed(7,marked('follow-up',{card:'risk'},{serious:true}));
+start();
+const request=R.markQuestion(readRecord(repo,7),id,mark('follow-up'));
+const withdrawn={card:'risk',reason:'Sent by mistake.'};
+const decline=()=>cli('settle','7',id,'declined','The test for two spaces passes.');
+const close=(key=request.key)=>event('decision',{id:'risk',request,result:{key,outcome:'withdrawn',choice:''},
+ answer:{withdrawn:{by:'cli',reason:withdrawn.reason}}});
+const clear=()=>sql("DELETE FROM transcript WHERE event->>'$.id'='risk'");
+assert.throws(decline,/The owner was asked/);
+event('decision',{id:'risk',request});
+assert.throws(decline,/The owner was asked/);
+clear();
+close(request.key+'-other');
+assert.throws(decline,/The owner was asked/);
+clear();
+close();
+event('decision',{id:'pending',request:{...request,key:request.key+'-pending'}});
+assert.throws(decline,/The owner was asked/);
+sql("DELETE FROM transcript WHERE event->>'$.id'='pending'");
+assert.throws(()=>cli('settle','7',id,'follow-up','Later.'),/question card/);
+fs.rmSync(file('decision'),{force:true});
+decline();
+assert(!fs.existsSync(file('decision')));
+const current=()=>readRecord(repo,7).marks[id];
+same([current().mark,current().card,current().withdrawn],['declined','',withdrawn]);
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+start();
+cli('settle','7',id,'fixed');
+same([current().card,current().withdrawn],['',withdrawn]);
+await reject('',/fixed but not rechecked/,[7],'',{change:null});
+start();
+decision('old',{...request,key:R.markKey(readRecord(repo,7),id)+'earlier'},'reject','no');
+assert.throws(decline,/The owner was asked/);
+await reject('',/Await owner decision/,[7],'',{change:null});
+""")
+
     def test_the_owners_no_holds_when_a_later_round_gives_the_fault_a_new_number(self):
         self.journey(r"""
 const id='1-'+first.name+'-1', later='2-'+first.name+'-1', last='3-'+first.name+'-1', why='It charges twice.';
@@ -3804,6 +3843,16 @@ same([held.repo,held.pr,held.rounds,held.findings,held.marks,held.runs],[intent.
 const marked=R.replay(intent.repo,7,[...entries,{type:'mark',id:'1-astra-1',mark:mark('declined')}]);
 assert.equal(marked.lock,undefined,'a mark ends the hold');
 same([marked.rounds,marked.findings,marked.marks,marked.runs],[[round],[finding],{'1-astra-1':{...mark('declined'),round:1}},['one','two']]);
+const id=finding.id, ask={type:'mark',id,mark:mark('declined','because','one')};
+const withdrawn={card:'one',reason:'Sent by mistake.'};
+const correction={type:'mark',id,mark:{...mark('declined'),withdrawn}};
+const read=(...more)=>R.replay(intent.repo,7,[...entries,ask,...more]);
+same(read(correction).marks[id],{...correction.mark,round:1});
+same(R.addMark(read(),id,correction.mark).marks,read(correction).marks);
+const again={type:'mark',id,mark:mark('declined','another reason','two')};
+assert.throws(()=>R.addMark(read(again),id,correction.mark),/The owner was asked/);
+assert.equal(read(again,correction).marks[id].card,'two');
+assert.equal(read(correction,again).marks[id].card,'two');
 """)
 
     def test_only_the_run_that_has_the_pr_may_go_on(self):

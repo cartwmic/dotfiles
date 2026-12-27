@@ -4,8 +4,7 @@ import type { Intent } from "./intent.ts";
 
 export type Marking = "fixed" | "declined" | "follow-up";
 // `round` is the number of rounds there were when the lead marked it. A fix needs a later round.
-// `card` is the last owner card for the finding. A fix keeps it but does not wait for its answer.
-export type Mark = { mark: Marking; reason: string; at: string; round: number; card: string };
+export type Mark = { mark: Marking; reason: string; at: string; round: number; card: string; withdrawn?: { card: string; reason: string } };
 export type Finding = {
   id: string; round: number; reviewer: string; key: string; where: string; breaks: string; serious: boolean;
   // What somebody does in normal use so that it occurs. Findings from before this field, and those the tool adds, have none.
@@ -202,20 +201,22 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
   if (!finding) throw Error("No finding " + id);
   if (!["fixed", "declined", "follow-up"].includes(mark.mark)) throw Error("Mark " + id + " fixed, declined or follow-up");
   if (mark.mark !== "fixed" && !mark.reason.trim()) throw Error("Give a reason to mark " + id + " " + mark.mark);
-  const asked = record.marks[id]?.card;
-  if (asked && !mark.card && mark.mark !== "fixed") throw Error("The owner was asked about " + id + ". Mark it fixed, or add --owner to ask again");
+  const next = putMark(record, id, mark);
+  if (next.marks[id].card && !mark.card && mark.mark !== "fixed") throw Error("The owner was asked about " + id + ". Mark it fixed, or add --owner to ask again");
   // A follow-up leaves a real risk in place. Declined says the risk is not real, and the owner reads that after the merge.
   if (finding.serious && !finding.already && !mark.card && mark.mark === "follow-up") {
     throw Error("The reviewer called " + id + " serious. Two choices need no question. " +
       "Repair it and mark it fixed. If the report is wrong, mark it declined and say what you checked. " +
       "Add --owner only to open a question card asking the owner to approve leaving a real risk for later.");
   }
-  return putMark(record, id, mark);
+  return next;
 }
 
 // The mark belongs to the last round there is when it is stored, so a review that was already open never counts as its recheck.
 function putMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): ReviewRecord {
-  return { ...record, marks: { ...record.marks, [id]: { ...mark, card: mark.card || record.marks[id]?.card || "", round: record.rounds.length } } };
+  const previous = record.marks[id]?.card;
+  const card = mark.card || (previous && previous !== mark.withdrawn?.card ? previous : "");
+  return { ...record, marks: { ...record.marks, [id]: { ...mark, card, round: record.rounds.length } } };
 }
 
 // A small finding stops nothing, nor does a fault that was already there. One the owner was asked about does, and so does work

@@ -213,30 +213,35 @@ function review() {
 async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
-  const { addMark, markQuestion, needsAnswer, noted, openReasons, refusedBefore, repairList } = require(root + "/change/review.ts");
+  const { addMark, markKey, markQuestion, needsAnswer, noted, openReasons, refusedBefore, repairList } = require(root + "/change/review.ts");
   const { landIo, readRecord, requiredReviewers } = require(root + "/workflow_clients/land-io.ts");
   // Load before anything is saved, so a refusal in the log always means nothing changed.
   const { reviewers } = loadSeatModels();
   let record = readRecord(repo, Number(arg));
   if (!record?.rounds.length) throw Error("There is no review of #" + arg + ". Run change review " + arg);
-  const required = await requiredReviewers(record, reviewers, landIo({ repo, projectPath: process.cwd() }).evidence);
+  const io = landIo({ repo, projectPath: process.cwd() });
+  const required = await requiredReviewers(record, reviewers, io.evidence);
   const owner = rest.includes("--owner");
   const [id, mark, reason = "", ...extra] = rest.filter(word => word !== "--owner");
   if (id) {
     if (extra.length || (owner && mark === "fixed")) throw Error('Use change settle <pr> <finding-id> fixed|declined|follow-up ["reason"] [--owner]');
     const given = { mark, reason, at: new Date().toISOString(), card: owner ? "asking" : "" };
-    const checked = current => { addMark(current, id, given); return { type: "mark", id, mark: given }; };
-    const { addUnlessHeld, evidence } = landIo({ repo, projectPath: process.cwd() });
-    // Check the mark, and that no run has the PR, before a card opens for it.
-    await addUnlessHeld(record.pr, current => checked(current) && null);
+    const checked = current => {
+      const previous = current.marks[id]?.card;
+      const withdrawn = previous && !owner && evidence("withdrawal", previous, markKey(current, id));
+      const entry = withdrawn ? { ...given, withdrawn } : given;
+      addMark(current, id, entry);
+      return { type: "mark", id, mark: entry };
+    };
     if (owner) {
-      const again = (await refusedBefore(record, key => evidence("answer", key))).find(item => item.id === id);
+      await io.addUnlessHeld(record.pr, current => checked(current) && null);
+      const again = (await refusedBefore(record, key => io.evidence("answer", key))).find(item => item.id === id);
       if (again) throw Error(id + " is " + again.before + " again, and the owner said no to this fault. Fix it");
       const ask = markQuestion(record, id, given);
       given.card = askCard(ask);
       console.log("Asked the owner: card " + given.card);
     }
-    record = await addUnlessHeld(record.pr, checked);
+    record = await io.addUnlessHeld(record.pr, checked);
     const { serious, already } = record.findings.find(item => item.id === id);
     if (!owner && mark !== "fixed" && serious && !already) {
       console.log("The reviewer called " + id + " serious. The reason must name what you checked: a code line, a test or a run. " +
