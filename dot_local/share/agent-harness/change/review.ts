@@ -268,7 +268,8 @@ export function openReasons(record: ReviewRecord | null, head: string, intent: s
   if (last.look) reasons.push("a first look still needs a whole review. Run change review " + record.pr);
   if (last.head !== head) reasons.push("the last review is for " + last.head.slice(0, 9) + ", not " + head.slice(0, 9));
   if (last.intent !== intent) reasons.push("the last review is for an earlier approved text");
-  for (const seat of reviewers) if (!finished(last, seat)) {
+  const required = new Map([...reviewers, ...(last.required ?? [])].map(s => [JSON.stringify([s.name, s.model]), s]));
+  for (const seat of required.values()) if (!finished(last, seat)) {
     const skipped = last.reviewers.find(item => item.name === seat.name)?.skipped ?? [];
     reasons.push(seat.name + " has not finished" + (skipped.length ? " and skipped " + skipped.join(", ") : ""));
   }
@@ -409,14 +410,12 @@ export function circles(record: ReviewRecord, reviewers?: Seat[]): CirclesDecisi
   const latestRaw = record.rounds.at(-1);
   if (!latestRaw || !latestRaw.reviewers.some(({ kind }) => kind !== "unchanged")) return null;
   const isComplete = (round: Round, isLatest: boolean): boolean => {
-    if (round.look) return !!round.required?.length && round.required.every(seat => !!finished(round, seat));
+    if (round.required?.length) return round.required.every(seat => !!finished(round, seat));
+    if (round.look) return false;
     if (isLatest) {
       return reviewers?.length
         ? reviewers.every(seat => !!finished(round, seat))
         : round.reviewers.length > 0 && round.reviewers.every(r => !r.skipped.length);
-    }
-    if (round.required?.length) {
-      return round.required.every(seat => !!finished(round, seat)) || (!!reviewers?.length && reviewers.every(seat => !!finished(round, seat)));
     }
     return round.reviewers.length > 0 && round.reviewers.every(r => !r.skipped.length) && (!reviewers?.length || round.reviewers.length >= reviewers.length);
   };

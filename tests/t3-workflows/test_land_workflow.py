@@ -1891,6 +1891,34 @@ assert.throws(()=>cli('settle','7','1-'+first.name+'-1','fixed'),/distinct confi
 same(readRecord(repo,7).marks,{});
 """)
 
+    def test_removing_an_unfinished_reviewer_needs_a_new_selection(self):
+        self.journey(r"""
+const all=seatModels.reviewers, pair=all.filter(r=>r.instanceId!=='claudeAgent');
+setReviewRule('any-two');
+const select=async seats=>{
+ process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=seats);
+ const result=await review();
+ const {run:id,head}=result.record.rounds.at(-1);
+ event('review',{id,request:{repo,pr:7}});
+ const accounts=seats.map(r=>r.instanceId);
+ event('step',{id,name:'review-panel',answer:JSON.stringify(JSON.stringify({value:{head,accounts}}))});
+ return result;
+};
+const missing=all.find(r=>!pair.includes(r));
+says=name=>name===missing.name?{fault:'wrong-model'}:{};
+const partial=await select(all);
+same(partial.outcome,'incomplete');
+same(partial.record.rounds.at(-1).reviewers.length,2);
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=pair);
+const status=cli('settle','7');
+await reject('',/has not finished/,[7],'',{change:null});
+assert(status.includes(missing.name+' has not finished'),status);
+const next=await select(pair);
+same(next.record.rounds.length,2);
+assert.match(cli('settle','7'),/is complete/);
+same((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
     def test_only_the_workflow_can_choose_a_pair(self):
         self.journey(r"""
 const three=seatModels.reviewers;
@@ -3578,6 +3606,7 @@ twoSeat = R.addReview(twoSeat, 1, done(b), [risk]);
 twoSeat = R.addMark(twoSeat, '1-nova-1', mark('fixed'));
 twoSeat = R.newRound(twoSeat, {...at('b'), required: [a, b]});
 twoSeat = R.addReview(twoSeat, 2, done(a, {kind: 'fixes'}), []);
+same(R.circles(twoSeat, [a]), null, 'removing the missing reviewer cannot complete a round');
 same(R.circles(twoSeat, [a, b]), null, 'incomplete round with no link returns null instead of resetting');
 twoSeat = R.newRound(twoSeat, {...at('c'), required: [a, b]});
 twoSeat = R.addReview(twoSeat, 3, done(b, {kind: 'fixes'}), [{...risk, key: '1-nova-1', breaks: 'Still broken.'}]);
