@@ -138,26 +138,30 @@ async function wakeOnSlotOpen(now: number): Promise<string> {
     gained.sort();
     const roomTrigger = gained.length > 0;
     const freshTrigger = [settledTrigger ? "lead-settled" : "", roomTrigger ? `room-returned:${gained.join(",")}` : ""].filter(Boolean).join("+");
-    const trigger = freshTrigger || state.pendingTrigger;
+    const resume = typeof parsed.wake === "string" ? parsed.wake : "";
+    const trigger = freshTrigger || state.pendingTrigger || (resume ? "resume-ready" : "");
     if (!trigger) {
-      saveSlotWakeState({ ...state, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom });
+      const lastPickKey = state.lastPickKey.startsWith("resume|") ? "" : state.lastPickKey;
+      saveSlotWakeState({ ...state, lastPickKey, lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom });
       return row("quiet", "scan checked, no model gained weekly room", { lead_next_ms: leadNextMs, lead_next_action_id: actionId });
     }
-    const pick = parsed.pick ?? null;
+    const pick = resume ? { item: { key: resume }, model: { name: parsed.wake_model || "resume" } } : parsed.pick;
     if (!pick?.item?.key || !pick?.model?.name) {
       const waitingCount = Array.isArray(parsed.waiting) ? parsed.waiting.length : 0;
-      const keepPending = waitingCount > 0 ? trigger : "";
+      const keepPending = waitingCount > 0 || parsed.paused?.length ? trigger : "";
       saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: "", pendingTrigger: keepPending });
       return row("quiet", keepPending ? "edge fired, no ready pick (kept pending)" : "edge fired, no waiting items", { trigger, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
     }
     const wakeCause = settledTrigger ? `settled:${nextSettled}` : roomTrigger ? `room:${nextAllowanceAt}:${gained.join(",")}` : `pending:${nextAllowanceAt}:${state.pendingTrigger}`;
-    const pickKey = `${pick.item.key}|${pick.model.name}|${wakeCause}`;
+    const pickKey = resume ? `resume|${resume}|${pick.model.name}` : `${pick.item.key}|${pick.model.name}|${wakeCause}`;
     if (state.lastPickKey === pickKey) {
       saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" });
       return row("quiet", "already woke for this pick", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
     }
     const coord = readThreadId().threadId;
-    const message = `Slot open (${trigger}): next ready item is ${pick.item.key} (${pick.item.title}) on ${pick.model.label} (${pick.model.name}). Run \`lead-next\` to review and launch.`;
+    const message = resume
+      ? `Resume ${resume} before starting new work.${parsed.wake_model ? " Room on " + parsed.wake_model + "." : ""} Check the latest allowance before resuming.`
+      : `Slot open (${trigger}): next ready item is ${pick.item.key} (${pick.item.title}) on ${pick.model.label} (${pick.model.name}). Run \`lead-next\` to review and launch.`;
     const sent = await deliverNotice("slot-open", coord, message, {
       items: [pick.item.key, `lead-next:${actionId}`],
       told: (saved) => { saved.slotWake = { lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" }; },

@@ -22,9 +22,9 @@ echo '{"codex":{"resetsAt":"2026-12-27T00:00:00Z","keep":10}}' > ~/.local/state/
 
 ## Starting leads and test players
 
-Jobs due today or overdue come first by earliest deadline, then board order decides. The picker suggests the lowest running job to pause when spending is too fast and the highest paused job to bring back when there is room. The coordinator decides whether to move it. The picker changes no running chat.
+Jobs due today or overdue come first by earliest deadline, then board order decides. The picker suggests pausing the lowest-ranked running job on an account that is spending too fast and the highest paused job to bring back when there is room. The coordinator decides whether to move it. The picker changes no running chat.
 
-Measured spending by leads, helpers and test players determines how much can run until renewal. When room opens, a paused job ahead of the first new job gets it first. Mark pauses with `Waits for: renewal:` or `Waits for: room on ` and the account. Outside waits for a decision, delivery, observation date or dependency stay out of the queue. The picker shows how many board items are running, paused and finished.
+Measured spending by leads, helpers and test players determines how much can run until renewal. When room opens, a paused job ahead of the first new job gets it first. Record an allowance pause with the account and its actual renewal time, for example `Waits for: renewal: model allowance, until 2027-01-01T12:00:00Z`. For a place behind another job, use `Waits for: a place, until WORK-2` with the key of the running job. Outside waits for a decision, delivery, observation date or dependency stay out of the queue. The picker shows how many board items are running, paused and finished.
 
 The release build uses `blood/lead-next`. Install the checked picker with the matching download pins for all three platforms. After installation, verify that `lead-next --help` lists both `--start` and `--player` before using these commands.
 

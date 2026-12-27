@@ -116,7 +116,7 @@ pub struct PickReport {
     pub owner_waits: Vec<str> = []
     pub waiting: Vec<PickedItem>
     pub skipped: Vec<SkippedItem>
-    pub held: bool = false
+    pub wake_model: Option<str> = .None
     pub running: Vec<str> = []
     pub paused: Vec<str> = []
     pub finished: u64 = 0
@@ -164,7 +164,6 @@ priv fn cmp_items(a: QueueItem, b: QueueItem, today: str) -> Ordering {
         let y = b.sort_order ?? 1e30
         if x != y { return if x < y { .Less } else { .Greater } }
     }
-    // Equal board positions use the original queue tie breakers.
     if a.target_date.is_some() != b.target_date.is_some() { return if a.target_date.is_some() { .Less } else { .Greater } }
     if a.target_date is .Some(ta) && b.target_date is .Some(tb) {
         let c = std.text.cmp(ta, tb)
@@ -209,7 +208,8 @@ pub fn rank_waiting(items: Vec<QueueItem>, owner_waits: Set<str>, today_date: st
     let out: Vec<QueueItem> = []
     let held: Vec<str> = []
     for item in items {
-        if item.group == "started" || item.group == "completed" { continue }
+        if item.group == "started" || item.group == "completed" || item.group == "cancelled" { continue }
+        if item.handoff.starts_with("Waits for:") { continue }
         let by_card = owner_waits.contains(std.text.ascii_upper_str(item.key))
         if item.waits_for_owner || by_card {
             let tag = if by_card && item.waits_for_owner { "card+description" } else if by_card { "card" } else { "description" }
@@ -358,7 +358,16 @@ pub fn pick_next(
     PickReport { pick: picked, reading_utc: reading_utc.clone(), owner_wait_count, owner_waits: held_owner_waits, waiting, skipped, models, summary }
 }
 
-pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, leads: Set<str>, assigned: Set<str>, owners: Set<str>, today: str) {
+priv fn room_wait(handoff: str) -> bool {
+    let h = std.text.ascii_lower_str(handoff)
+    h.starts_with("waits for: renewal:") || h.starts_with("waits for: room on ") || h.starts_with("waits for: a place") || h.starts_with("waits for: a free place")
+}
+
+priv fn model_pool(m: ModelStatus) -> str {
+    budget_id(m.instance_id, allowance_scope(m.instance_id, m.model))
+}
+
+pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, accounts: Map<str, str>, owners: Set<str>, today: str) {
     let work: Vec<QueueItem> = []
     let first = if report.waiting.is_empty() { "" } else { report.waiting[0].key.clone() }
     for item in items {
@@ -367,34 +376,38 @@ pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, leads: Set<str>,
         if item.group == "started" || item.key == first { work.push(item.clone()) }
     }
     work.sort_by { a, b => cmp_items(a, b, today) }
+    let over: Set<str> = Set.new()
+    let ready: Map<str, str> = Map.new()
+    let best: Option<ModelStatus> = .None
+    for m in report.models {
+        if m.over_pace { let _ = over.insert(model_pool(m)) }
+        if m.eligible {
+            ready.insert(model_pool(m), m.name.clone())
+            if best is .None || (best is .Some(prev) && (m.headroom_per_hour ?? 0.0) > (prev.headroom_per_hour ?? 0.0)) { best = .Some(m.clone()) }
+        }
+    }
     let new_first = false
     for job in work {
         if job.key == first { new_first = report.paused.is_empty(); continue }
         let h = job.handoff
         if h.starts_with("Waits for:") {
-            if !h.starts_with("Waits for: renewal:") && !h.starts_with("Waits for: room on ") && !h.starts_with("Waits for: a place among ") { continue }
-            report.paused.push(job.key.clone())
-        } else {
-            let given = h.split(" ")
-            let matched = h.starts_with("Given to: ") && given.len() >= 3 && leads.contains(given[2])
-            if !matched && !assigned.contains(job.key) { continue }
-            report.running.push(job.key.clone())
+            if room_wait(h) { report.paused.push(job.key.clone()) }
+            continue
         }
+        let given = h.split(" ")
+        let key = if h.starts_with("Given to: ") && given.len() >= 3 { given[2].clone() } else { job.key.clone() }
+        let .Some(pool) = accounts.lookup(key) else { continue }
+        report.running.push(job.key.clone())
+        if over.contains(pool) { report.pause = .Some(job.key.clone()) }
     }
-    let over = false
-    let room = false
-    for m in report.models {
-        if m.eligible { room = true }
-        if m.over_pace { over = true }
-    }
-    let n = report.running.len()
-    if over && n > 0 { report.pause = .Some(report.running[n - 1].clone()) }
-    if room && !new_first && !report.paused.is_empty() {
+    if best is .Some(dest) && !new_first && !report.paused.is_empty() {
         let key = report.paused[0].clone()
         report.wake = .Some(key.clone())
-        if over { report.move_first = report.wake.clone() }
-        report.held = true
+        let current = accounts.lookup(key) ?? ""
+        let model = ready.lookup(current) ?? dest.name.clone()
+        report.wake_model = .Some(model.clone())
+        if !current.is_empty() && ready.lookup(current).is_none() { report.move_first = report.wake.clone() }
         report.pick = .None
-        report.summary = "Resume $key before starting new work."
+        report.summary = "Resume $key on $model before starting new work."
     }
 }

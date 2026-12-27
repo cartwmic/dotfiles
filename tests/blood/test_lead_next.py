@@ -350,21 +350,39 @@ esac""")
         competing["limits"]["windows"][0]["usedPercent"] = 11
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
-        self._add_thread("active", "codex", at(-200))
+        for n in range(3, 9):
+            self._add_thread(f"active-{n}", "codex", at(-200))
         queue = self.plane_file.read_text()
-        jobs = [dict(key=f"JOB-{n}", group="started", handoff="Given to: active", sort_order=n)
+        jobs = [dict(key=f"JOB-{n}", group="started", handoff=f"Given to: active-{n}", sort_order=n)
                 for n in range(3, 9)]
         jobs.append(dict(key="JOB-9", group="started", sort_order=1, handoff="Waits for: renewal: room, until tomorrow"))
         jobs.append(dict(key="JOB-10", group="started", sort_order=0, handoff="Waits for: delivery: laptop, until tomorrow"))
         waiting = json.loads(queue)
         waiting[0]["sort_order"] = 2
         self.plane_file.write_text(json.dumps(waiting + jobs))
+        self._write_allowances(at(-1), [dict(driver="claudeAgent", key="kc", kind="weekly", scope="", state="ok",
+            left=80, headroomPerHour=0.5, sessionLeft=80, resetsAt=at(60), jobReady=True)])
+        self.plane_bin.write_text(f'''#!/bin/sh
+case "$LEAD_NEXT_JOB_KIND" in
+player) ;;
+*) test "$6" = "--leads" || exit 4 ;;
+esac
+cat "{self.plane_file}"
+''')
+        report = json.loads(self.run_cli("--json", now=at(0), extra_env=env).stdout)
+        self.assertEqual(len(report["running"]), 6)
+        self.assertEqual(report["paused"], ["JOB-9"])
+        self.assertEqual(report["wake"], "JOB-9")
+        self.assertEqual(self._log_rows()[-1]["running_count"], 6)
         held = start()
         self.assertIn("Resume JOB-9", held.stdout, held.stderr)
         self.assertNotIn("JOB-10", held.stdout)
         self.assertFalse((self.dir / "received").exists())
         env["EXPECTED_MODEL"] = "claudeAgent/claude-sonnet-5-5"
         self.assertIn("Started new", start("--player").stdout)
+        report = json.loads(self.run_cli("--json", now=at(0), extra_env=env).stdout)
+        self.assertIsNone(report["wake"])
+        self.assertIn("Wait", start().stdout)
         (meters / "dispatch.json").unlink()
         (self.dir / "received").unlink()
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
@@ -418,12 +436,12 @@ esac""")
         interrupted.touch()
         self.assertNotEqual(start().returncode, 0)
         interrupted.unlink()
-        self.assertNotIn("Started new", start().stdout)
+        self.assertIn("Wait", start().stdout)
         (meters / "dispatch.json").unlink()
         (self.dir / "accepted").touch()
         self.assertIn("Started accepted", start().stdout)
         (self.dir / "accepted").unlink()
-        self.assertNotIn("Started new", start().stdout)
+        self.assertIn("Wait", start().stdout)
         (meters / "dispatch.json").unlink()
         (self.dir / "refuse").touch()
         self.assertNotEqual(start().returncode,0)

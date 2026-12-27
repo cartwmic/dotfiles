@@ -926,12 +926,16 @@ class PlaneItemTests(unittest.TestCase):
         self.state["items"][1].update(state="s-todo", sort_order=1)
         self.state["items"][2].update(state="s-done")
         self.state["comments"]["item-1"] = [{"id": "1", "created_at": "1", "comment_html": "<p>Given to: lead</p>"}]
+        self.state["comments"]["item-2"] = [{"id": "2", "created_at": "2", "comment_html": "<p>Waits for: delivery: drive, until Monday</p>"}]
         result = self.run_script("list", "WORK", "--state", "Todo", "--json", "--leads")
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = json.loads(result.stdout)
         self.assertEqual(rows[0]["handoff"], "Given to: lead")
         self.assertEqual([r["sort_order"] for r in rows[:2]], [2.5, 1])
-        self.assertEqual(rows[2], {"key": "WORK-3", "group": "completed"})
+        self.assertEqual(rows[1]["handoff"], "Waits for: delivery: drive, until Monday")
+        self.assertEqual(rows[2]["group"], "completed")
+        text = self.run_script("list", "WORK", "--state", "Todo", "--leads")
+        self.assertIn("WORK-3", text.stdout, text.stderr)
 
     def test_handoffs_read_only_changed_open_items(self):
         self.state["states"] = [*STATES, {"id": "s-back", "name": "Backlog", "group": "backlog"}]

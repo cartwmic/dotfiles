@@ -15,6 +15,10 @@ priv struct FoldedCardRow { pub item: Option<str> }
 @derive(std.Json)
 priv struct OpenItemRow { pub kind: str = "", pub item: Option<str>, pub folded_cards: Vec<FoldedCardRow> = [] }
 @derive(std.Json)
+priv struct Launch { pub key: str, pub at: str, pub item: str = "", pub id: str = "", pub kind: str = "" }
+@derive(std.Json)
+priv struct Dispatch { pub starts: Vec<Launch> = [] }
+@derive(std.Json)
 priv struct WorkflowsRow { pub action: str = "", @std.Json(rename: "test") pub is_test: Option<bool>, pub utc: Option<str>, @std.Json(rename: "checkedAt") pub checked_at: Option<str>, pub allowances: Option<Vec<AllowanceRow>> }
 @derive(std.Json)
 pub struct SqlThreadRow { pub title: Option<str>, pub model: Option<str>, pub thread_id: str = "", pub driver: Option<str>, pub created_at: Option<str>, pub settled_at: Option<str> }
@@ -28,6 +32,13 @@ pub struct LogRow {
     pub pick_item: Option<str>
     pub pick_model: Option<str>
     pub reading_utc: Option<str>
+    pub running_count: u64 = 0
+    pub paused_count: u64 = 0
+    pub finished_count: u64 = 0
+    pub pause: Option<str> = .None
+    pub wake: Option<str> = .None
+    pub move_first: Option<str> = .None
+    pub wake_model: Option<str> = .None
     pub waiting_count: u64 = 0
     pub owner_wait_count: u64 = 0
     @std.Json(omit_empty: true)
@@ -262,8 +273,7 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
     let (reading_utc, allowances) = latest_allowances(read_tail(env_or("LEAD_NEXT_WORKFLOWS_LOG", std.path.join(ops, "workflows.jsonl")), WORKFLOWS_TAIL_BYTES) ?? "")
     let net_new: Map<str, i64> = Map.new()
     let t3_db = env_or("LEAD_NEXT_T3_DB", std.path.join(home, ".t3/userdata/statev2.sqlite"))
-    let leads: Set<str> = Set.new()
-    let assigned: Set<str> = Set.new()
+    let accounts: Map<str, str> = Map.new()
     let threads: Vec<SqlThreadRow> = []
     let db_ok = try { std.sys.Fs.exists(t3_db)? } catch { std.sys.IoError { .. } => false }
     if db_ok {
@@ -271,8 +281,10 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
         threads = thread_rows(sql_json)?
         for t in threads {
             if t.settled_at.is_some() { continue }
-            let _ = leads.insert(t.thread_id.clone())
-            if extract_plane_key(t.title ?? "") is .Some(key) { let _ = assigned.insert(key) }
+            let driver = t.driver ?? ""
+            let pool = budget_id(driver, allowance_scope(driver, t.model ?? ""))
+            accounts.insert(t.thread_id.clone(), pool.clone())
+            if extract_plane_key(t.title ?? "") is .Some(key) { accounts.insert(key, pool.clone()) }
         }
     }
     if reading_utc is .Some(ru) {
@@ -288,12 +300,23 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
             } catch { std.json.Bad { .. } => false }
             let since_map = reading_since_by_driver(allowances, scan_ns)
             net_new = net_new_from_rows(threads, since_map, scan_ns, coord_id, steward_ids)
+            let root = env_or("XDG_STATE_HOME", std.path.join(home, ".local/state"))
+            if read_opt(std.path.join(root, "steward-checks/allowances/dispatch.json")) is .Some(raw) {
+                let dispatch = try { std.json.decode<Dispatch>(raw)? } catch { e => fail RunError { detail: "dispatch JSON: ${e.format()}" } }
+                for launch in dispatch.starts {
+                    if launch.kind == "lead" && accounts.lookup(launch.id) is .Some(pool) {
+                        accounts.insert(launch.item.clone(), pool.clone())
+                    }
+                    let at = try { std.time.parse_rfc3339(launch.at)?.ns } catch { std.Malformed { .. } => continue }
+                    if at >= (since_map.lookup(launch.key) ?? scan_ns) { net_new.insert(launch.key.clone(), 1) }
+                }
+            }
         }
     }
     let local_dt = try { std.time.local(now_ts)? } catch { std.sys.IoError { .. } => std.time.utc(now_ts) }
     let today = std.time.format_date(local_dt.date)
     let report = pick_next(items, rotation, allowances, owner_waits, net_new, today, now_ts.ns, reading_utc)
-    if !player { plan_jobs(mut report, items, leads, assigned, owner_waits, today) }
+    if !player { plan_jobs(mut report, items, accounts, owner_waits, today) }
     report
 }
 
@@ -344,15 +367,15 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
                 .Some(p) => (.Some(p.item.key.clone()), .Some(p.model.name.clone())),
                 .None => (.None, .None),
             }
-            let outcome = if rep.held { "wait" } else if rep.pick.is_some() { "picked" } else if rep.waiting.is_empty() { "empty" } else { "wait" }
+            let outcome = if rep.wake.is_some() { "wait" } else if rep.pick.is_some() { "picked" } else if rep.waiting.is_empty() { "empty" } else { "wait" }
             let reasons: Option<Vec<str>> = if outcome == "wait" {
                 let rs: Vec<str> = []
-                if rep.held { rs.push(rep.summary.clone()) }
+                if rep.wake.is_some() { rs.push(rep.summary.clone()) }
                 for m in rep.models { rs.push("${m.name}: ${m.reason}") }
                 .Some(rs)
             } else { .None }
             let logged_waits: Option<Vec<str>> = if rep.owner_waits.is_empty() { .None } else { .Some(rep.owner_waits.clone()) }
-            append_log(log_path, LogRow { utc, action_id, format: fmt, outcome, pick_item: item_key, pick_model: model_name, reading_utc: rep.reading_utc.clone(), waiting_count: rep.waiting.len(), owner_wait_count: rep.owner_wait_count, owner_waits: logged_waits, duration_ms: timer.elapsed_ms(), wait_reasons: reasons, error: .None })
+            append_log(log_path, LogRow { utc, action_id, format: fmt, outcome, pick_item: item_key, pick_model: model_name, reading_utc: rep.reading_utc.clone(), running_count: rep.running.len(), paused_count: rep.paused.len(), finished_count: rep.finished, pause: rep.pause.clone(), wake: rep.wake.clone(), move_first: rep.move_first.clone(), wake_model: rep.wake_model.clone(), waiting_count: rep.waiting.len(), owner_wait_count: rep.owner_wait_count, owner_waits: logged_waits, duration_ms: timer.elapsed_ms(), wait_reasons: reasons, error: .None })
             let text = if cli.as_json { "${std.json.encode(rep)}\n" } else { format_table(rep) }
             try { std.sys.Stdio.write_out(text)?; 0 } catch { std.sys.IoError { .. } => 1 }
         },

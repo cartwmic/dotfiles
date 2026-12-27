@@ -148,26 +148,45 @@ test "one board order for starting, pausing and returning" {
     let b = qi("JOB-2", "urgent", .Some("2026-12-28"), .None, [], "")
     a.sort_order = .Some(1.0)
     b.sort_order = .Some(2.0)
-    let (first, _) = rank_waiting([b.clone(),a.clone()], Set.new(), "2026-12-27")
+    let outside = qi("JOB-3", "urgent", .Some("2026-12-01"), .None, [], "")
+    outside.handoff = "Waits for: delivery: drive, until Monday"
+    let (first, _) = rank_waiting([outside,b.clone(),a.clone()], Set.new(), "2026-12-27")
     assert first[0].key == "JOB-1"
     let (due, _) = rank_waiting([a.clone(),b.clone()], Set.new(), "2026-12-28")
     assert due[0].key == "JOB-2"
-    let rep = pick_next([], rot(), [al("codex", "c", 50.0, .Some(0.4), .None, .None, .None, .None, .None)], Set.new(), Map.new(), "2026-12-27", 0, .None)
-    let ids: Set<str> = Set.new()
-    let _ = ids.insert("lead")
+    let rows: Vec<AllowanceRow> = [
+        al("codex", "c", 50.0, .Some(-0.4), .None, .None, .None, .None, .None),
+        al("claudeAgent", "o", 50.0, .Some(0.4), .None, .None, .None, .None, .None),
+    ]
+    let base = pick_next([], rot(), rows, Set.new(), Map.new(), "2026-12-27", 0, .None)
+    let ids: Map<str, str> = Map.new()
+    ids.insert("lead", "codex")
+    ids.insert("other", "claudeAgent")
+    ids.insert("JOB-1", "codex")
+    ids.insert("JOB-2", "claudeAgent")
     a.group = "started"
     b.group = "started"
     a.handoff = "Given to: lead"
+    b.handoff = "Given to: other"
+    let rep = base.clone()
+    plan_jobs(mut rep, [b.clone(),a.clone()], ids, Set.new(), "2026-12-27")
+    assert rep.pause is .Some(k) && k == "JOB-1"
     b.handoff = "Given to: lead"
-    rep.models[0].over_pace = true
-    plan_jobs(mut rep, [b.clone(),a.clone()], ids, Set.new(), Set.new(), "2026-12-27")
-    assert rep.pause is .Some(k) && k == "JOB-2"
-    a.handoff = "Waits for: renewal: allowance, until tomorrow"
-    b.handoff = "Waits for: a place among active jobs, until JOB-1"
-    let next = pick_next([], rot(), [al("codex", "c", 50.0, .Some(0.4), .None, .None, .None, .None, .None)], Set.new(), Map.new(), "2026-12-27", 0, .None)
+    let both = base.clone()
+    plan_jobs(mut both, [b.clone(),a.clone()], ids, Set.new(), "2026-12-27")
+    assert both.pause is .Some(k) && k == "JOB-2"
     b.sort_order = .Some(0.5)
-    next.models[0].over_pace = true
-    plan_jobs(mut next, [a,b], ids, Set.new(), Set.new(), "2026-12-27")
-    assert next.move_first is .Some(k) && k == "JOB-2"
-    assert next.wake is .Some(k) && k == "JOB-2"
+    let swapped = base.clone()
+    plan_jobs(mut swapped, [b.clone(),a.clone()], ids, Set.new(), "2026-12-27")
+    assert swapped.pause is .Some(k) && k == "JOB-1"
+    a.handoff = "Waits for: a place in his order, until JOB-4"
+    b.handoff = "Waits for: a place, until JOB-4"
+    let next = base.clone()
+    plan_jobs(mut next, [a.clone(),b.clone()], ids, Set.new(), "2026-12-27")
+    assert next.wake is .Some(k) && k == "JOB-2" && next.move_first.is_none()
+    b.sort_order = .Some(2.0)
+    let moved = base.clone()
+    plan_jobs(mut moved, [a,b], ids, Set.new(), "2026-12-27")
+    assert moved.move_first is .Some(k) && k == "JOB-1"
+    assert moved.wake_model is .Some(m) && m == "opus"
 }
