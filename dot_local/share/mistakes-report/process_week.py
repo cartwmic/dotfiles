@@ -85,7 +85,7 @@ REPAIR = "caused-by/after-merge"                                    # what a mer
 LANDED = {"land/load": (*STEP, "started"), "land/flag": (*STEP, "checked", "abstain"), "land/review": (*STEP, "written", "cache-miss", "reused"), "land/adjudication": STEP,
           "land/compose": (*STEP, "tested"), "land/merge": (*STEP, "sending"), "land/cleanup": (*STEP, "deleted", "failed"), "land/land": STEP, "land/after-merge": STEP,
           "land/result": ("merged", "refused"), "owner-override/result": ("approved",), "flag-ruling/review": ("confirmed-new", "duplicate", "dismissed"),
-          "review/load": STEP, "review/hint": (*STEP, "checked", "abstain"), "review/review": (*STEP, "recorded", "incomplete", "unchanged"), "review/finish": STEP, "review/agent-cases": (*STEP, "started", "nothing"), "review/notice": STEP, "review/circles": (*STEP, "progress", "churn", "uncertain"),
+          "review/load": STEP, "review/selection": (*STEP, "reading"), "review/hint": (*STEP, "checked", "abstain"), "review/review": (*STEP, "recorded", "incomplete", "unchanged"), "review/finish": STEP, "review/agent-cases": (*STEP, "started", "nothing"), "review/notice": STEP, "review/circles": (*STEP, "progress", "churn", "uncertain"),
           "review/result": ("reviewed", "incomplete", "refused", "failed", "cancelled"), REPAIR: ("fault", "not-recent", "missing")}
 HINTS = (("land/flag", "checked"), ("review/hint", "checked"))       # the rows in which the flagger answered
 
@@ -96,7 +96,7 @@ Guard = namedtuple("Guard", "t name kind model session")                        
 Check = namedtuple("Check", "t name action kind cost off session")                  # kind: a value of OUTCOMES, "sorted", or "mode" (a switch) and "skipped", which are not calls
 Sample = namedtuple("Sample", "t name n rate cost days unmatched errors")
 Public = namedtuple("Public", "t outcome")
-Land = namedtuple("Land", "t kind outcome run repo prs pr begin cost id round positive result cause named look")    # result: a final row, for the shared reader; else "". cause, named: what a repair says of its fault
+Land = namedtuple("Land", "t kind outcome run repo prs pr begin cost id round positive result cause named look serious reading")    # result: a final row, for the shared reader; else "". cause, named: what a repair says of its fault
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,60}")
 CHANGE = re.compile(r"[\w-]+/[\w.-]+#[0-9]+")          # OWNER/REPO#N
@@ -207,7 +207,10 @@ def pick_land(r):
         result = json.dumps({"ts": t.isoformat(), "action": action, "stage": stage, "outcome": outcome, "run": run, "change_id": text(r, "change_id"), "repo": repo, "prs": prs or [],
                   "merge_sha": text(r, "merge_sha"), "card": text(r, "card"), "reason": "given" if r.get("reason") else "",          # never the text of the reason
                   "failed_stage": failed if failed in STAGES else "other"})
-    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr if stage == "review" or action == "caused-by" else None, t - timedelta(milliseconds=number(r, "duration_ms")), cost or (None if action == "review" else cost), flag, round_, positive, result, cause, named, text(r, "look"))        # no duration is a TypeError: when it began is unknown. The review command writes 0 for a call with no price
+    reading = None
+    if kind == "review/selection" and outcome == "reading" and r.get("claude_at") and r.get("claude_reset") and number(r, "claude_left") is not None:
+        reading = (when(r["claude_at"]), when(r["claude_reset"]), r["claude_left"])
+    return Land(t, kind, outcome, run, repo, tuple(prs or ()), pr if stage == "review" or action == "caused-by" else None, t - timedelta(milliseconds=number(r, "duration_ms")), cost or (None if action == "review" else cost), flag, round_, positive, result, cause, named, text(r, "look"), r.get("serious") if type(r.get("serious")) is bool else None, reading)        # no duration is a TypeError: when it began is unknown. The review command writes 0 for a call with no price
 
 
 PICKS = {"land": pick_land, "guard": pick_guard, "models": pick_check, "samples": pick_sample, "public": pick_public}
@@ -457,8 +460,18 @@ def changes(land, review, wins):
         return joined("%d %s with a review that does not say which PR of its batch it was for, not counted" % (lost, "try" if lost == 1 else "tries") if lost else "",
                       *(p.gap(w) or joined(*p.doubts(w)) for p in review.parts))
 
+    def claude_rate(_, w):
+        readings = sorted({r.reading for r in land.rows if r.reading and inside(r.reading[0], w)})
+        hours = points = 0
+        for (start, reset, left), (end, renewal, remaining) in zip(readings, readings[1:]):
+            if end > start and end < reset and abs((reset - renewal).total_seconds()) <= 300 and remaining <= left:
+                hours += (end - start).total_seconds() / 3600
+                points += left - remaining
+        return cell("%.2f" % (points / hours), note="%.1f hours measured" % hours) if hours else cell(gap="no paired readings")
+
     rows = [("PRs merged by land", "land is the command that tests a PR and merges it", merges(False)),
             ("PRs merged by the owner's override", "the owner let them merge past the review", merges(True)),
+            ("Claude allowance points per hour", "all account use between review selections within the same renewal period", by_week(claude_rate)),
             ("Review rounds per merged PR", "median whole rounds, excluding first checks of repairs. Includes earlier landing attempts with a new review and rounds in the review log",
              by_week(lambda n, w: median_cell(merged, rounds, w, "{:g}".format, unknown(w), left_out(w)))),
             ("Time to merge", "median; from the start of the first review or the first try at landing, whichever came first, to the merge, by land or by override. How long the PR was open before that is not in these logs",
@@ -481,12 +494,13 @@ def repairs(land, wins):
     def number(outcome):
         return by_week(lambda rows: cell(sum(r.outcome == outcome for r in rows)))
 
-    def seen(rows):
-        said = [r.named for r in rows if r.outcome == "fault"]
+    def seen(rows, field="named"):
+        said = [getattr(r, field) for r in rows if r.outcome == "fault"]
         yes, unknown = said.count(True), said.count(None)
         return cell(gap="not known for %d of %d" % (unknown, len(said))) if unknown and not yes else cell(yes, note="not known for %d of them" % unknown if unknown else "")
 
     return [("Faults that got past review", "merged repairs that name the change that brought the fault in", number("fault")),
+            ("Serious faults found after merge", "as classified by the merged repair", by_week(lambda rows: seen(rows, "serious"))),
             ("— a reviewer had named it", "as the repair says", by_week(seen)),
             ("Repairs that do not say which change caused the fault", "merged fixes with no “Caused by” line in the description, or with one that cannot be read", number("missing"))]
 

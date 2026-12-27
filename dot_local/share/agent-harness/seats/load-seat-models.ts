@@ -236,3 +236,21 @@ export function withEffort(seat: SeatModel, value: string): SeatModel {
     : [...seat.options, { id: option, value }];
   return { ...seat, options };
 }
+
+export function reviewRule(): "any-two" | "three" {
+  const rule = readPolicy()?.review_rule;
+  if (rule == null) return "any-two";
+  if (rule === "any-two" || rule === "three") return rule;
+  throw Error("Unknown review rule");
+}
+
+export function selectedReviewers(all: Reviewer[], accounts: string[]): Reviewer[] {
+  const selected = all.filter(r => accounts.includes(r.instanceId));
+  const families = new Set(selected.map(r => r.model.split("-")[0]));
+  if (selected.length !== accounts.length || families.size !== selected.length || families.size < (reviewRule() === "three" ? 3 : 2) ||
+      !selected.every(r => (r.instanceId === "claudeAgent" && r.model.startsWith("claude-")) ||
+        (r.instanceId === "codex" && r.model.startsWith("gpt-")) ||
+        (r.instanceId === "antigravity" && r.model.startsWith("gemini-"))))
+    throw Error("The review needs distinct configured families for the current review rule");
+  return selected;
+}

@@ -1,5 +1,6 @@
 {
   "version": 2,
+  "review_rule": "any-two",
   "lead_jobs": ["steward-retro-intent-replay", "steward-obligations"],
   "harnesses": {
     "claude": {
