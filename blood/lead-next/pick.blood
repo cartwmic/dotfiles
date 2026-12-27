@@ -296,6 +296,7 @@ priv fn eval_model(
         if row.over_pace || (room ?? 0.0) < 0.0 { over = true }
         if (row.left ?? 0.0) <= 0.0 {
             if seen_score is .None { seen_score = .Some((0.0, false)) }
+            blocked_capacity = row.capacity.clone()
             reason = "weekly allowance used up"
             continue
         }

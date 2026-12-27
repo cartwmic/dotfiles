@@ -785,11 +785,20 @@ cat "{self.plane_file}"
         self._write_allowances("2026-12-25T06:58:00Z", [
             {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 40.0, "headroomPerHour": 0.90, "mayUsePerHour": 1.00, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "readingAt": "2026-12-25T06:56:00Z", "ageMinutes": 2},
             {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "readingAt": "2026-12-25T06:56:00Z", "ageMinutes": 2},
+            {"driver": "antigravity", "key": "ko", "kind": "weekly", "scope": "Claude and GPT",
+             "state": "low", "left": 0.0, "capacity": "0.00 usable points, 0 more leads",
+             "resetsAt": "2026-12-25T07:10:00Z", "ageMinutes": 2},
         ])
         r_lead_opus = self.run_cli("--json", now="2026-12-25T07:05:00Z")
         self.assertEqual(r_lead_opus.returncode, 0, r_lead_opus.stderr)
         models = json.loads(r_lead_opus.stdout)["models"]
-        self.assertIn("google-opus", [m["name"] for m in models])
+        exhausted = next(m for m in models if m["name"] == "google-opus")
+        self.assertFalse(exhausted["eligible"])
+        self.assertEqual(exhausted["capacity"], "0.00 usable points, 0 more leads")
+        after = self.run_cli("--json", now="2026-12-25T07:11:00Z")
+        reset = next(m for m in json.loads(after.stdout)["models"] if m["name"] == "google-opus")
+        self.assertEqual(reset["capacity"], "")
+        self.assertIn("awaiting fresh scan", reset["reason"])
         self.assertIn("high", next(m["label"] for m in models if m["name"] == "neon"))
         p_lo = json.loads(r_lead_opus.stdout)["pick"]
         self.assertEqual((p_lo["item"]["key"], p_lo["model"]["label"]), ("AGENT-800", "Opus 5.6 low"))
