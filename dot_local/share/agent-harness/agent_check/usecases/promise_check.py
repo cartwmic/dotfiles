@@ -4,7 +4,6 @@ from typing import Callable, List, Optional, Protocol, Sequence
 
 from agent_check.domain.promise_check import (
     EMPTY_PROMISE_RULE,
-    JudgeVerdict,
     LookupResult,
     MAX_PROMPT_REPLY_CHARS,
     NamedReference,
@@ -16,25 +15,10 @@ from agent_check.domain.promise_check import (
     empty_promise_refusal,
     extract_named_references,
     mentions_card,
+    record_keys,
 )
 from agent_check.domain.models import CheckMode
-from agent_check.usecases.engine import CheckOutcome, LogPort, StatePort, scrub_secrets
-
-
-class PromiseJudgePort(Protocol):
-    model: str
-
-    def is_standing_promise(self, reply_text: str) -> JudgeVerdict:
-        ...
-
-    def backing_matches(
-        self,
-        reply_text: str,
-        backings: Sequence[str],
-        follow_up_reply: str = "",
-        promise: str = "",
-    ) -> JudgeVerdict:
-        ...
+from agent_check.usecases.engine import ClassifierPort, CheckOutcome, LogPort, StatePort, scrub_secrets
 
 
 class TurnEvidencePort(Protocol):
@@ -94,7 +78,8 @@ def run_empty_promise_check(
     session: Optional[str],
     transcript_path: Optional[str],
     stop_hook_active: bool,
-    judge: PromiseJudgePort,
+    classifier: Callable[[], ClassifierPort],
+    model: str,
     evidence: TurnEvidencePort,
     state: PendingPromiseStatePort,
     log: LogPort,
@@ -117,7 +102,6 @@ def run_empty_promise_check(
         *,
         confidence: Optional[float] = None,
         error: Optional[str] = None,
-        model: Optional[str] = None,
         detail: Optional[str] = None,
     ) -> None:
         extra = dict(tag)
@@ -129,7 +113,7 @@ def run_empty_promise_check(
             action="stop",
             rule=spec.name,
             playbook_id=spec.playbook_id,
-            model=model or judge.model,
+            model=model,
             mode=mode.value,
             outcome=outcome,
             confidence=confidence,
@@ -148,146 +132,67 @@ def run_empty_promise_check(
 
     scrubbed_reply = scrub_secrets(message_text)
 
-    if stop_hook_active:
-        pending = state.get_pending_promise(session_key)
-        if pending is None:
-            record("pass-retry")
-            return CheckOutcome(0, spec.name, spec.playbook_id, "pass-retry", "")
-
-        creations_now = list(evidence.read_turn_creations(transcript_path))
-        if not evidence.can_verify_turn:
-            mode = CheckMode.COUNT
-        new_creations = diff_new_creations(pending.pre_refusal_keys, creations_now)
-        named_refs = extract_named_references(scrubbed_reply)
-        lookup = evidence.lookup_open_references(named_refs)
-        waiting_cards = list(evidence.list_waiting_cards()) if mentions_card(scrubbed_reply) else []
-        backings = _format_backings(new_creations, lookup.open_refs, waiting_cards)
-
-        if not scrubbed_reply.strip() and not backings:
-            state.clear_pending_promise(session_key)
-            record("error-let-through", error="empty retry reply")
-            return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", "empty retry reply")
-
-        fail_reason = "no-backing" if not named_refs else "refs-not-open"
-        if backings:
-            try:
-                match_verdict = judge.backing_matches(pending.reply, backings, scrubbed_reply, promise=pending.promise)
-            except Exception as exc:
-                err = scrub_secrets(str(exc))[:240]
-                state.clear_pending_promise(session_key)
-                record("error-let-through", error=err)
-                return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err)
-            if match_verdict.answer:
-                state.clear_pending_promise(session_key)
-                record(
-                    "followed-through",
-                    confidence=0.0,
-                    model=match_verdict.model,
-                    detail=backing_detail("backing-matched", len(new_creations), len(named_refs), len(lookup.open_refs), len(waiting_cards)),
-                )
-                return CheckOutcome(0, spec.name, spec.playbook_id, "followed-through", "")
-            fail_reason = "backing-mismatch"
-
-        if lookup.had_error:
-            err = scrub_secrets(lookup.error_detail or "open reference lookup failed")[:240]
-            state.clear_pending_promise(session_key)
-            record("error-let-through", error=err)
-            return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err)
-
-        detail_str = backing_detail(fail_reason, len(new_creations), len(named_refs), len(lookup.open_refs), len(waiting_cards))
-        if pending.retries == 0 and mode in (CheckMode.ONCE, CheckMode.ALWAYS):
-            state.set_pending_promise(
-                PendingPromise(
-                    session=session_key,
-                    reply=pending.reply,
-                    pre_refusal_keys=creation_keys(creations_now),
-                    retries=1,
-                    created_epoch=now_epoch(),
-                    promise=pending.promise,
-                )
-            )
-            msg = _refusal_message("dodged-retry", judge.model)
-            record("dodged-retry", confidence=1.0, detail=detail_str)
-            log.record_refusal(
-                utc=utc,
-                rule=f"{spec.name}:{spec.playbook_id}",
-                reason=msg,
-                exit_code=2,
-                session=session,
-            )
-            return CheckOutcome(2, spec.name, spec.playbook_id, "dodged-retry", msg)
-
+    pending = state.get_pending_promise(session_key) if stop_hook_active else None
+    if stop_hook_active and not pending:
+        record("pass-retry")
+        return CheckOutcome(0, spec.name, spec.playbook_id, "pass-retry", "")
+    if not pending:
         state.clear_pending_promise(session_key)
-        outcome_name = "counted" if mode == CheckMode.COUNT else "dodged-retry-exhausted"
-        record(outcome_name, confidence=1.0, detail=detail_str)
-        return CheckOutcome(0, spec.name, spec.playbook_id, outcome_name, "")
-
-    state.clear_pending_promise(session_key)
-
-    try:
-        promise_verdict = judge.is_standing_promise(scrubbed_reply)
-    except Exception as exc:
-        err = scrub_secrets(str(exc))[:240]
-        record("error-let-through", error=err)
-        return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err)
-
-    if not promise_verdict.answer:
-        record("pass", confidence=0.0, model=promise_verdict.model)
-        return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
-
-    creations = list(evidence.read_turn_creations(transcript_path))
-    if not evidence.can_verify_turn:
-        mode = CheckMode.COUNT
-    named_refs = extract_named_references(scrubbed_reply)
-    lookup = evidence.lookup_open_references(named_refs)
-    waiting_cards = list(evidence.list_waiting_cards()) if mentions_card(scrubbed_reply) else []
-    backings = _format_backings(creations, lookup.open_refs, waiting_cards)
-
-    fail_reason = "no-backing" if not named_refs else "refs-not-open"
-    if backings:
         try:
-            match_verdict = judge.backing_matches(scrubbed_reply, backings, promise=promise_verdict.promise)
+            flag = classifier().classify(model, spec.question, scrubbed_reply)
         except Exception as exc:
             err = scrub_secrets(str(exc))[:240]
             record("error-let-through", error=err)
             return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err)
-        if match_verdict.answer:
-            record(
-                "pass-backed",
-                confidence=0.0,
-                model=match_verdict.model,
-                detail=backing_detail("backing-matched", len(creations), len(named_refs), len(lookup.open_refs), len(waiting_cards)),
-            )
-            return CheckOutcome(0, spec.name, spec.playbook_id, "pass-backed", "")
-        fail_reason = "backing-mismatch"
+        tag.update(input_tokens=flag.input_tokens, output_tokens=flag.output_tokens,
+                   cost_usd=flag.cost_usd, returned_model=flag.returned_model)
+        if not flag.positive:
+            record("pass", confidence=flag.confidence)
+            return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
 
+    creations = list(evidence.read_turn_creations(transcript_path))
+    if not evidence.can_verify_turn:
+        mode = CheckMode.COUNT
+    context = scrubbed_reply + ("\n" + pending.reply if pending else "")
+    named = extract_named_references(context)
+    lookup = evidence.lookup_open_references(named)
+    cards = list(evidence.list_waiting_cards()) if mentions_card(context) else []
+    records = _format_backings(creations, lookup.open_refs, cards)
+    sizes = (len(creations), len(named), len(lookup.open_refs), len(cards))
+    if pending:
+        fresh = diff_new_creations(pending.pre_refusal_keys, creations)
+        if scrubbed_reply.strip() and (fresh or pending.selected in record_keys(records)):
+            state.clear_pending_promise(session_key)
+            record("followed-through", detail=backing_detail("new-work" if fresh else "writer-confirmed", *sizes))
+            return CheckOutcome(0, spec.name, spec.playbook_id, "followed-through", "")
+        if not scrubbed_reply.strip():
+            state.clear_pending_promise(session_key)
+            record("error-let-through", error="empty retry reply")
+            return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", "empty retry reply")
+
+    reason = "writer-review" if records else "refs-not-open" if named else "no-backing"
+    detail = backing_detail(reason, *sizes)
+    if mode == CheckMode.COUNT or (pending and pending.retries):
+        state.clear_pending_promise(session_key)
+        outcome = "counted" if mode == CheckMode.COUNT else "dodged-retry-exhausted"
+        record(outcome, detail=detail, confidence=None if pending else flag.confidence)
+        return CheckOutcome(0, spec.name, spec.playbook_id, outcome, "")
+
+    state.set_pending_promise(PendingPromise(
+        session=session_key, reply=context[:MAX_PROMPT_REPLY_CHARS],
+        pre_refusal_keys=creation_keys(creations), request_id=action_id, choices=record_keys(records),
+        retries=int(bool(pending)), created_epoch=now_epoch(),
+    ))
+    outcome = "dodged-retry" if pending else "refused"
+    message = _refusal_message(outcome, model)
+    record(outcome, confidence=None if pending else flag.confidence, detail=detail,
+           error=scrub_secrets(lookup.error_detail) if lookup.had_error else None)
+    log.record_refusal(utc=utc, rule=f"{spec.name}:{spec.playbook_id}", reason=message,
+                       exit_code=2, session=session)
     if lookup.had_error:
-        err = scrub_secrets(lookup.error_detail or "open reference lookup failed")[:240]
-        record("error-let-through", error=err, model=promise_verdict.model)
-        return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", err)
-
-    detail_str = backing_detail(fail_reason, len(creations), len(named_refs), len(lookup.open_refs), len(waiting_cards))
-    if mode == CheckMode.COUNT:
-        record("counted", confidence=1.0, model=promise_verdict.model, detail=detail_str)
-        return CheckOutcome(0, spec.name, spec.playbook_id, "counted", "")
-
-    state.set_pending_promise(
-        PendingPromise(
-            session=session_key,
-            reply=scrubbed_reply[:MAX_PROMPT_REPLY_CHARS],
-            pre_refusal_keys=creation_keys(creations),
-            retries=0,
-            created_epoch=now_epoch(),
-            promise=promise_verdict.promise,
-        )
-    )
-    msg = _refusal_message("initial", promise_verdict.model)
-    record("refused", confidence=1.0, model=promise_verdict.model, detail=detail_str)
-    log.record_refusal(
-        utc=utc,
-        rule=f"{spec.name}:{spec.playbook_id}",
-        reason=msg,
-        exit_code=2,
-        session=session,
-    )
-    return CheckOutcome(2, spec.name, spec.playbook_id, "refused", msg)
+        message += "\nLookup not confirmed. Check the source before relying on it."
+    if not records:
+        message += "\nNo work confirmed."
+    for number, record in enumerate(records, 1):
+        message += f"\n{record}\nConfirmation command: agent-check confirm {action_id} {number}"
+    return CheckOutcome(2, spec.name, spec.playbook_id, outcome, message)

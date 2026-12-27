@@ -213,14 +213,14 @@ class UtilityCLI(unittest.TestCase):
             (state / "modes.json").write_text(json.dumps({"unlinked-report": "once", "unvouched-artifact": "obsolete"}))
             self.assertNotIn("unlinked-report", cli("mode", "status").stdout)
             relay = "The reviewer says the build is green. It ran 45 tests and all passed."
-            self.assertEqual(cli("stop", text=relay).returncode, 0)
+            self.assertEqual(cli("stop", "--rule", ASSERTION, "--rule", MATH, text=relay).returncode, 0)
             self.assertEqual(cli("stop", "--rule", MATH, text="See foo.py:42 in 2963d6ff for PR #2051 (AGENT-467).").returncode, 0)
             skipped = [json.loads(line) for line in (state / "agent-check.jsonl").read_text().splitlines()]
             self.assertEqual([r["outcome"] for r in skipped], ["skipped-relay", "skipped-relay", "skipped-no-numbers"])
             self.assertTrue(all(r["attempts"] == r["input_tokens"] == r["output_tokens"] == 0 for r in skipped))
             self.assertEqual(_StubHandler.requests_seen, [])
             mixed = "The reviewer reports 6 passes, so I deployed 3 services."
-            self.assertEqual(cli("stop", text=mixed).returncode, 0)
+            self.assertEqual(cli("stop", "--rule", ASSERTION, "--rule", MATH, text=mixed).returncode, 0)
             self.assertEqual(_StubHandler.requests_seen[-1]["state"]["text"], mixed)
             self.assertEqual(set(_StubHandler.requests_seen[-1]["questions"]), set(STOP_RULES))
             original = "T3 Code doesn't have workflows. SCORE=0.91"

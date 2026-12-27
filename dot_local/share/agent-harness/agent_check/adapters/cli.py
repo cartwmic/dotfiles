@@ -13,7 +13,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from agent_check.adapters.codex_judge import CodexPromiseJudgeAdapter, INTERNAL_ENV_KEY
 from agent_check.adapters.openrouter import (
     DEFAULT_DEADLINE_S,
     DEFAULT_TIMEOUT_S,
@@ -136,6 +135,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="New mode, or 'default' to drop the saved mode so the rule's built-in default applies again.",
     )
 
+    confirm = sub.add_parser("confirm", help="Confirm a matching record from the latest stop feedback.")
+    confirm.add_argument("request")
+    confirm.add_argument("number", type=int)
+
     p_stop = sub.add_parser("stop", help="Run Stop-hook checks on an assistant reply.")
     p_stop.add_argument("--message-file", type=Path, help="File holding the assistant reply text.")
     p_stop.add_argument("--transcript-path", default=None, help="Optional session transcript path for turn-evidence inspection.")
@@ -229,6 +232,15 @@ def main(
     session = _session_id()
 
     try:
+        if args.cmd == "confirm":
+            session = state.confirm_record(args.request, args.number)
+            log.record_action(action_id=_new_id(), utc=_utc_now(), action="confirm", rule=EMPTY_PROMISE_RULE.name,
+                              playbook_id=EMPTY_PROMISE_RULE.playbook_id, model="", mode="", outcome="selected",
+                              confidence=None, duration_ms=int((clock() - started) * 1000), session=session,
+                              invocation_id=args.request, detail=f"record={args.number}")
+            print("Record selected. Finish your reply.")
+            return 0
+
         if args.cmd == "mode":
             if args.target == "status":
                 for name, m in state.all_modes().items():
@@ -297,7 +309,7 @@ def main(
             print(str(rollback_path))
             return 0
 
-        if args.cmd == "stop" and os.environ.get(INTERNAL_ENV_KEY) == "1":
+        if args.cmd == "stop" and os.environ.get("AGENT_CHECK_INTERNAL") == "1":
             return 0
 
         ep_only_stop = args.cmd == "stop" and bool(args.rule) and all(r == EMPTY_PROMISE_RULE.name for r in args.rule)
@@ -305,7 +317,7 @@ def main(
                       or getattr(args, "model", None) is not None or bool(getattr(args, "message_file", None)))
         adapter_options: dict = {"experiment": experiment}
         route = None
-        if args.cmd != "pragmatism" and not ep_only_stop:
+        if args.cmd != "pragmatism":
             role = role_for_rule(args.rule) if args.cmd == "bench" else args.cmd
             if args.cmd == "utility-sample":
                 role = "stop"
@@ -408,8 +420,7 @@ def main(
                 run_ep = EMPTY_PROMISE_RULE.name in requested_rules
             else:
                 system1_rules = list(STOP_RULES.keys())
-                loopback_only = os.environ.get("AGENT_CHECK_ALLOW_TEST_LOOPBACK") == "1" and not os.environ.get("AGENT_CHECK_CODEX_BIN")
-                run_ep = not loopback_only
+                run_ep = True
 
             if stop_hook_active:
                 if system1_rules:
@@ -433,7 +444,7 @@ def main(
                         session=session,
                         transcript_path=transcript_path,
                         stop_hook_active=True,
-                        judge=CodexPromiseJudgeAdapter(deadline_at=deadline_at, clock=clock),
+                        classifier=retrying_classifier, model=args.model,
                         evidence=LiveTurnEvidenceAdapter(session=session, turn_id=turn_key, completed_tools=completed_tools, deadline_at=deadline_at, clock=clock),
                         state=state,
                         log=log,
@@ -477,7 +488,7 @@ def main(
                         session=session,
                         transcript_path=transcript_path,
                         stop_hook_active=False,
-                        judge=CodexPromiseJudgeAdapter(deadline_at=deadline_at, clock=clock),
+                        classifier=retrying_classifier, model=args.model,
                         evidence=LiveTurnEvidenceAdapter(session=session, turn_id=turn_key, completed_tools=completed_tools, deadline_at=deadline_at, clock=clock),
                         state=state,
                         log=log,

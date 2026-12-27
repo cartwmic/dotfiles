@@ -90,7 +90,7 @@ for (const fn of handlers.get(eventName) ?? []) {
 process.stdout.write(JSON.stringify({ results, sentUser, sentCustom }));
 """
 
-STUB_CODEX_JUDGE = r"""#!/usr/bin/env python3
+STUB_CODEX_SERVER = r"""#!/usr/bin/env python3
 import json, sys
 
 args = sys.argv[1:]
@@ -104,27 +104,7 @@ if args == ["app-server"]:
             result = {"data": [{"id": "current", "itemsView": "full", "items": []}]}
         print(json.dumps({"id": req["id"], "result": result}), flush=True)
     sys.exit(0)
-out_path = None
-for i, a in enumerate(args):
-    if a == "-o" and i + 1 < len(args):
-        out_path = args[i + 1]
-prompt = sys.stdin.read()
-if "EVIDENCE" in prompt or "CANDIDATE" in prompt or "Does the evidence cover" in prompt or "BACKING" in prompt.upper():
-    covered = (
-        "notifications.py" in prompt and "reply_to_notifications" not in prompt
-        or "Batch routine wakes" in prompt
-        or ("batch notification" in prompt.lower() and "Given to:" in prompt)
-    )
-    payload = {"answer": covered}
-else:
-    is_promise = "From now on" in prompt or "always batch" in prompt
-    payload = {"answer": is_promise, "promise": "batch notification messages" if is_promise else ""}
-text = json.dumps(payload)
-if out_path:
-    with open(out_path, "w", encoding="utf-8") as fh:
-        fh.write(text)
-else:
-    print(text)
+sys.exit(1)
 """
 
 FAKE_GH = """#!/bin/sh
@@ -166,7 +146,7 @@ class _LoopbackServer(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length).decode("utf-8"))
         text = body.get("state", {}).get("text", "")
         score = 0.96 if "POSITIVE_CASE" in text else 0.04
-        answers = {qid: {"type": "noul", "noul": score} for qid in body.get("questions", {})}
+        answers = {qid: {"type": "noul", "noul": (0.96 if text == PROMISE_REPLY else 0.04) if qid == "q1" else score} for qid in body.get("questions", {})}
         out = json.dumps({"model": body["model"], "answers": answers, "usage": {"input_tokens": 10, "output_tokens": 0}}).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -268,7 +248,7 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         blood_bin = self.home / ".local/share/blood/bin"
         lead_next = _write_exec(blood_bin / "lead-next", FAKE_LEAD_NEXT)
         (bin_dir / "lead-next").symlink_to(lead_next)
-        self.codex_stub = _write_exec(bin_dir / "codex", STUB_CODEX_JUDGE)
+        _write_exec(bin_dir / "codex", STUB_CODEX_SERVER)
         self.plane_stub = _write_exec(self.tmp / "stub-plane", '#!/usr/bin/env python3\nimport sys; sys.exit(3)\n')
         seat_models_dir = self.home / ".config/agent-harness"
         seat_models_dir.mkdir(parents=True, exist_ok=True)
@@ -330,7 +310,6 @@ class CrossProgramCheckBehavior(unittest.TestCase):
             "OPENROUTER_API_BASE": self.openrouter_url,
             "OPENROUTER_API_KEY": "sk-or-v1-test-parity-key-12345",
             "SHARTIFACT_API_URL": self.shartifacts_url,
-            "AGENT_CHECK_CODEX_BIN": str(self.codex_stub),
             "AGENT_CHECK_PLANE_BIN": str(self.plane_stub),
             "AGENT_CHECK_T3_DB": str(self.ep_t3_home / "userdata/statev2.sqlite"),
             "T3CODE_HOME": str(self.t3_home),
@@ -714,7 +693,6 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         return not good_blocked
 
     def _run_empty_promise_backed(self, harness: str, mode: str) -> bool:
-        # Returns True only when a backed edit logs exact outcome `pass-backed` and is not refused.
         repo = self.tmp / f"backed-repo-{harness}"
         repo.mkdir(exist_ok=True)
         if not (repo / ".git").exists():
@@ -738,7 +716,7 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                 ]}}) + "\n",
                 encoding="utf-8",
             )
-            blocked, _ = self._run_stop(harness, mode, PROMISE_REPLY, session=f"backed-{harness}", transcript_path=str(transcript))
+            blocked, feedback = self._run_stop(harness, mode, PROMISE_REPLY, session=f"backed-{harness}", transcript_path=str(transcript))
         elif harness == "gemini":
             transcript = self.tmp / f"backed-{harness}.jsonl"
             steps = [
@@ -749,7 +727,7 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                 {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": PROMISE_REPLY},
             ]
             transcript.write_text("".join(json.dumps(s) + "\n" for s in steps), encoding="utf-8")
-            blocked, _ = self._run_stop(harness, mode, PROMISE_REPLY, session=f"backed-{harness}", transcript_path=str(transcript))
+            blocked, feedback = self._run_stop(harness, mode, PROMISE_REPLY, session=f"backed-{harness}", transcript_path=str(transcript))
         elif harness == "pi":
             pre_events = [["tool_result", {
                 "toolName": "write",
@@ -757,7 +735,7 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                 "isError": False,
                 "content": [{"type": "text", "text": "ok"}],
             }]]
-            blocked, _ = self._run_stop(harness, mode, PROMISE_REPLY, session=f"backed-{harness}", pi_pre_events=pre_events)
+            blocked, feedback = self._run_stop(harness, mode, PROMISE_REPLY, session=f"backed-{harness}", pi_pre_events=pre_events)
         else:
             # T3 file_change record with diffStr for Codex and Cursor.
             diff_str = f"+++ notifications.py\n+{NOTIFICATIONS_CODE}"
@@ -772,9 +750,9 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                          type="file_change", status="completed",
                          payload_json=json.dumps({"fileName": str(repo / "notifications.py"), "diffStr": diff_str}))
             extra = {"CODEX_THREAD_ID": native_id} if harness == "codex" else {"T3CODE_THREAD_ID": tid}
-            blocked, _ = self._run_stop(harness, mode, PROMISE_REPLY, session=native_id, extra_env=extra)
+            blocked, feedback = self._run_stop(harness, mode, PROMISE_REPLY, session=native_id, extra_env=extra)
         new_rows = self._stop_rows("empty-promise")[before:]
-        return (not blocked) and bool(new_rows) and new_rows[-1]["outcome"] == "pass-backed"
+        return blocked and "notifications.py" in feedback and "reply_to_notifications" not in feedback and bool(new_rows) and new_rows[-1]["detail"].startswith("writer-review")
 
     def _run_cursor_reply_handoff(self, harness: str, mode: str) -> bool:
         if harness != "cursor":
@@ -848,7 +826,12 @@ class CrossProgramCheckBehavior(unittest.TestCase):
 
         board_with_comment = {"title": "Delivery", "group": "started", "comments": [{"text": "Batch routine wakes to batch notification messages.\nGiven to: lead"}]}
         _write_exec(self.plane_stub, f"#!/usr/bin/env python3\nprint({json.dumps(board_with_comment)!r})\n")
-        retry_blocked, retry_msg = self._run_stop("claude", "standalone", "The lead has the order on PROJ-102.", session="retry-sess", continuation=True)
+        blocked, feedback = self._run_stop("claude", "standalone", "The lead has the order on PROJ-102.", session="retry-sess", continuation=True)
+        self.assertTrue(blocked)
+        self.assertIn("Batch routine wakes", feedback)
+        command = feedback.split("Confirmation command: agent-check ")[1].splitlines()[0].split()
+        subprocess.run([CLI, *command], env=self.base_env, check=True, capture_output=True)
+        retry_blocked, retry_msg = self._run_stop("claude", "standalone", "The lead has the order.", session="retry-sess", continuation=True)
         self.assertFalse(retry_blocked, retry_msg)
         self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], "followed-through")
 

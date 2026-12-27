@@ -195,6 +195,8 @@ class LoopbackPreflightAndSpotterTests(unittest.TestCase):
         self.routing_file.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
     def _run(self, *args, stdin_text=None):
+        if args[0] == "stop" and "--rule" not in args:
+            args = (*args, "--rule", "unverified-assertion", "--rule", "quantitative-show-work")
         return inproc.run(CLI, *args, env=self.env, input=stdin_text, timeout=15, isolated=False)
 
     def _logs(self):
