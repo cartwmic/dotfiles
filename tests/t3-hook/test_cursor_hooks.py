@@ -31,6 +31,8 @@ OLDER_SRC = "process.exit(1);\n"
 GUARD = {"command": ('python3 -I' if sys.platform == "darwin" else '/usr/bin/python3 -I -B') + ' "$HOME/.cursor/hooks/shell_guard.py"', "matcher": "Shell"}
 # The personal profile also gets the agent-check relay (afterAgentResponse saves the reply, stop checks it); the work profile gets neither entry.
 RELAY_EDIT = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" after-edit', "timeout": 10}
+RELAY_TOOL = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" post-tool', "matcher": "^(Shell|MCP:(workitem|t3_thread_launch)|CallDynamicTool)$", "timeout": 10}
+RELAY_CHILD = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" child-stop', "timeout": 10}
 RELAY_AFTER = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" after-response', "timeout": 10}
 RELAY_STOP = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" stop', "timeout": 30}
 
@@ -129,7 +131,7 @@ class CursorHooksModifyTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertEqual(
             without_t3_text(json.loads(r.stdout)),
-            {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": "echo user"}], "preToolUse": [GUARD, VOUCH_PRE], "afterFileEdit": [RELAY_EDIT], "afterAgentResponse": [RELAY_AFTER], "stop": [RELAY_STOP]}},
+            {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": "echo user"}], "preToolUse": [GUARD, VOUCH_PRE], "postToolUse": [RELAY_TOOL], "subagentStop": [RELAY_CHILD], "afterFileEdit": [RELAY_EDIT], "afterAgentResponse": [RELAY_AFTER], "stop": [RELAY_STOP]}},
         )
 
     def test_one_shell_guard_entry_beside_the_t3_entries_and_a_foreign_one_on_every_checkout(self):
@@ -164,6 +166,8 @@ class CursorHooksModifyTest(unittest.TestCase):
                 self.assertEqual((r.returncode, r.stderr), (0, ""))
                 hooks = json.loads(r.stdout)["hooks"]
                 self.assertEqual([h for h in hooks["stop"] if "cursor_agent_check" in h["command"]], [RELAY_STOP])
+                self.assertEqual(hooks["postToolUse"], [RELAY_TOOL])
+                self.assertEqual(hooks["subagentStop"], [RELAY_CHILD])
                 self.assertEqual(hooks["afterFileEdit"], [RELAY_EDIT])
                 self.assertEqual(hooks["afterAgentResponse"], [foreign, RELAY_AFTER])
                 self.assertIn(foreign, hooks["stop"])

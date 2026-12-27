@@ -19,6 +19,7 @@ from agent_check.domain.promise_check import (
     TurnCreation,
     TurnToolEvent,
     extract_turn_creations,
+    find_creation_command,
 )
 
 
@@ -150,6 +151,63 @@ def _edit_detail(inp: dict) -> str:
             if parts:
                 return "; ".join(parts)
     return ""
+
+
+def cursor_completed_tool(data: dict) -> Optional[dict]:
+    from agent_check.usecases.engine import scrub_secrets
+
+    if "file_path" in data:
+        path = data["file_path"]
+        if not isinstance(path, str) or not _path_in_git_repo(path):
+            return None
+        changes = []
+        for edit in data.get("edits") or ():
+            old, new = edit.get("old_string"), edit.get("new_string")
+            if new == old or not isinstance(new, str):
+                continue
+            if old and not new.strip():
+                changes.append(f"Removed: {old}")
+            if new:
+                changes.append(f"Added: {new}")
+        if not changes:
+            return None
+        detail = _fold_excerpt(scrub_secrets(" ".join(changes)))
+        return {"name": "edit", "input": {"path": path, "new_string": detail}}
+
+    name, args, result = data.get("tool_name"), data.get("tool_input"), data.get("tool_output")
+    if isinstance(result, str):
+        result = json.loads(result)
+    if not isinstance(args, dict) or not isinstance(result, dict) or not result:
+        return None
+    if any(result.get(k) for k in ("error", "rejected", "permissionDenied", "isError")):
+        return None
+    if name == "Shell":
+        command = args.get("command")
+        if not isinstance(command, str) or not command or result.get("exitCode") != 0:
+            return None
+        cwd = args.get("cwd") or data.get("cwd") or os.getcwd()
+        output = ""
+        if find_creation_command(command):
+            output = _compact_output(scrub_secrets(str(result.get("output") or "")))
+        elif not _path_in_git_repo(cwd):
+            return None
+        return {"name": "bash", "input": {"command": scrub_secrets(command), "cwd": cwd}, "output": output}
+    if name == "CallDynamicTool":
+        namespace = str(args.get("namespace")).replace("-", "_").removeprefix("mcp__")
+        name = f"mcp__{namespace}__{args.get('toolName')}"
+        args = args.get("arguments")
+        if isinstance(args, str):
+            args = json.loads(args)
+    else:
+        name = {"MCP:workitem": "mcp__plane__workitem", "MCP:t3_thread_launch": "mcp__t3_code__t3_thread_launch"}.get(name)
+    if name == "mcp__t3_code_direct__t3_thread_launch":
+        name = "mcp__t3_code__t3_thread_launch"
+    if not isinstance(args, dict) or name not in ("mcp__plane__workitem", "mcp__t3_code__t3_thread_launch"):
+        return None
+    if name == "mcp__plane__workitem" and args.get("action") != "create":
+        return None
+    return {"name": name, "input": json.loads(scrub_secrets(json.dumps(args))),
+            "output": _compact_output(scrub_secrets(json.dumps(result)))}
 
 
 def _decision_open_failed_output(command: str, output: str) -> bool:
@@ -442,7 +500,9 @@ class LiveTurnEvidenceAdapter:
             elif name == "bash":
                 command = args.get("command")
                 if isinstance(command, str) and not _decision_open_failed_output(command, output):
-                    events.append(TurnToolEvent("command", "", command=command, output=_compact_output(output)))
+                    repo_shell = self.harness == "cursor" and _path_in_git_repo(args.get("cwd") or ".")
+                    events.append(TurnToolEvent("command", "repo-shell" if repo_shell else "",
+                                                command=command, output=_compact_output(output)))
             elif isinstance(name, str) and output:
                 events.append(TurnToolEvent("tool", name, args_text=json.dumps(args), output=_compact_output(output)))
         return events

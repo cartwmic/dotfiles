@@ -864,6 +864,45 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], "followed-through")
         self.assertTrue(stop())
 
+    def test_cursor_matches_only_completed_work_in_this_generation(self):
+        env = self._env("standalone", "cursor")
+        repo = self.tmp / "work"
+        (repo / ".git").mkdir(parents=True)
+        path = repo / "batch.py"
+        path.write_text(NOTIFICATIONS_CODE)
+
+        def event(kind, generation=None, **fields):
+            cmd = self._hook_cmd("cursor", kind, "cursor_agent_check.py", fields.get("tool_name"))
+            self.assertIsNotNone(cmd)
+            data = dict(conversation_id="original", generation_id=generation or f"gen-{self.turn + 1}", **fields)
+            done = self._sh(cmd, json.dumps(data), env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+
+        def check(expected):
+            self._run_stop("cursor", "standalone", PROMISE_REPLY, session="resumed")
+            self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], expected)
+
+        deletion = [{"old_string": "reply_to_notifications([message], send)", "new_string": ""}]
+        event("afterFileEdit", file_path=str(path), edits=deletion)
+        check("pass-backed")
+        event("afterFileEdit", "worker", file_path=str(path), edits=deletion)
+        event("subagentStop", subagent_id="worker", status="completed")
+        check("pass-backed")
+        for command in ("plane-item add PROJ --title 'Batch routine wakes'", "git commit -m 'Batch routine wakes'",
+                        "sed -i s/notify/reply_to_notifications/ batch.py"):
+            for code in (1, 0):
+                event("postToolUse", tool_name="Shell", tool_input={"command": command, "cwd": str(repo)},
+                      tool_output=json.dumps({"exitCode": code, "output": ""}))
+                check("refused" if code else "pass-backed")
+        for name, args in (("MCP:workitem", {"action": "create", "title": "Batch routine wakes"}),
+                           ("MCP:t3_thread_launch", {"prompt": "Batch routine wakes"}),
+                           ("CallDynamicTool", {"namespace": "t3_code", "toolName": "t3_thread_launch",
+                                                "arguments": '{"prompt":"Batch routine wakes"}'})):
+            for failed in (True, False):
+                event("postToolUse", tool_name=name, tool_input=args,
+                      tool_output=json.dumps({"isError": failed, "content": [{"text": "ok"}]}))
+                check("refused" if failed else "pass-backed")
+
     def test_agent_724_live_scenarios_plan_and_board_comment_retry(self):
         plan_blocked, plan_msg = self._run_stop("claude", "standalone", ONE_JOB_PLAN_REPLY, session="plan-sess")
         self.assertFalse(plan_blocked, plan_msg)

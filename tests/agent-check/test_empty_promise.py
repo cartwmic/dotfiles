@@ -25,7 +25,7 @@ import t3_store
 
 from agent_check.adapters.codex_judge import CodexPromiseJudgeAdapter  # noqa: E402
 from agent_check.adapters.storage import FileStateAdapter  # noqa: E402
-from agent_check.adapters.turn_evidence import LiveTurnEvidenceAdapter, _path_in_git_repo  # noqa: E402
+from agent_check.adapters.turn_evidence import LiveTurnEvidenceAdapter, _path_in_git_repo, cursor_completed_tool  # noqa: E402
 from agent_check.domain.promise_check import (  # noqa: E402
     EMPTY_PROMISE_RULE,
     JudgeVerdict,
@@ -162,6 +162,16 @@ class _FakeEvidence:
 
 
 class PureEmptyPromiseTests(unittest.TestCase):
+    def test_cursor_requires_completed_actions_and_scrubs_evidence(self):
+        shell = {"tool_name": "Shell", "tool_input": {"command": "git commit -m batch"}}
+        for result in ({"pid": 123}, {"exitCode": 1}, {"exitCode": 0, "error": "failed"}):
+            self.assertIsNone(cursor_completed_tool(dict(shell, tool_output=result)))
+        mcp = {"tool_name": "MCP:workitem", "tool_input": {"action": "create", "title": "Batch routine wakes"}}
+        for failure in ("isError", "error", "permissionDenied", "rejected"):
+            self.assertIsNone(cursor_completed_tool(dict(mcp, tool_output={failure: True})))
+        result = cursor_completed_tool(dict(mcp, tool_output={"content": [{"text": "Bearer example_value"}]}))
+        self.assertNotIn("example_value", result["output"])
+
     def _run_uc(
         self,
         text: str,

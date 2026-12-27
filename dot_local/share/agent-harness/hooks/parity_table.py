@@ -152,6 +152,8 @@ LACKS = {
 NOT_GUARDS = {
     "lead-turn-end": "belongs to a role, on the work computer only",
     "lead_turn_end.py": "the same, in Claude Code",
+    "posttooluse cursor_agent_check.py": "passes completed commands and tool results to the end-of-turn check",
+    "subagentstop cursor_agent_check.py": "joins child edits to the parent turn",
     "afterfileedit cursor_agent_check.py": "passes completed edits to the end-of-turn check",
     "afteragentresponse cursor_agent_check.py": "keeps the reply for the check at the end of the turn, which does not get it in Cursor",
     "coordinator-helper-gate": "the work computer's coordinator only",
