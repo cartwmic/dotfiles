@@ -1,7 +1,7 @@
 // Which allowances need a warning, and the words of it, as a table of cases. Pure: no clock, no files, no T3, no hub.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { fromHub, fromT3, judge, needsHub } from "../../dot_local/share/steward-checks/allowances.ts";
+import { announcedReset, fromHub, fromT3, judge, needsHub } from "../../dot_local/share/steward-checks/allowances.ts";
 import type { JudgeInput, Marks } from "../../dot_local/share/steward-checks/allowances.ts";
 import type { HistoryLine } from "../../dot_local/share/steward-checks/burn-rate.ts";
 
@@ -445,4 +445,35 @@ it("a refill after the promise was recorded cancels it even before the promised 
     const before = run(reading, { expected, expectedSince: NOW, history: [...history, ...earlier(reading, 1, 1, 0, at(167))] });
     assert.deepEqual(before.allowances[0]!.expected, expected.codex);
   }
+});
+
+describe("Public reset dates", () => {
+  const first = { kind: "special_global", scope: "all", eventKind: "scheduled", evidenceClass: "named_public_source", status: "active",
+    announcedAt: "2026-12-25T22:49:48.000Z", targetAt: "2026-12-27T00:00:00.000Z", summaryFull: "Second reset landing tomorrow by 4pm PST." };
+  const last = { ...first, announcedAt: "2026-12-27T01:21:52.000Z", targetAt: "2026-12-28T08:00:00.000Z",
+    summaryFull: "Plus reset got a bit stuck, but done now. Tomorrow there is another one to celebrate the holidays. Lands by 4pm PST." };
+  const read = (...items: unknown[]) => announcedReset({ items }, Date.parse(last.announcedAt));
+  it("keeps Saturday when a newer post hints at daily resets and uses the full post on Sunday", () => {
+    const hint = { ...first, eventKind: "intent", announcedAt: "2026-12-26T06:40:48.758Z", summaryFull: "How about I reset every single day for a few days." };
+    assert.equal(announcedReset({ items: [hint, first] }, Date.parse("2026-12-26T08:22Z"))?.resetsAt, first.targetAt);
+    assert.equal(read(first, last)?.resetsAt, "2026-12-28T00:00:00.000Z");
+    assert.equal(read({ ...last, summaryFull: "Reset tomorrow by EOD." })?.resetsAt, last.targetAt);
+  });
+  it("rejects invalid dates, hints, narrow offers, competing hours and stale posts", () => {
+    for (const change of [{ targetAt: "2026-11-31T23:00:00.000Z" }, { targetAt: null }, { targetAt: "2027-01-06T00:00:00.000Z" },
+      { announcedAt: "2026-12-27T02:00:00.000Z" }, { scope: "model" }, { eventKind: "intent" }, { status: "missed" },
+      { summaryFull: "Reset tomorrow?" }, { summaryFull: "Reset maybe by 4pm PST." }, { summaryFull: "Reset tomorrow by 4pm PST or 5pm PST." }]) {
+      assert.equal(read({ ...last, ...change }), undefined);
+    }
+    assert.equal(read(first), undefined);
+  });
+  it("honors hand entry, protects ten points after a miss and stops on a real refill", () => {
+    const reading = t3(account("codex", [{ used: 30 }]));
+    const announcement = { announcedAt: at(-2), resetsAt: at(20) };
+    const check = (over: Partial<JudgeInput>) => run(reading, { announcement, ...over }).allowances[0]!;
+    assert.equal(check({}).expected?.resetsAt, at(20));
+    assert.equal(check({ expected: { codex: { resetsAt: at(25), keep: 8 } } }).expected?.keep, 8);
+    assert.equal(check({ announcement: { ...announcement, resetsAt: at(-1) } }).heldBack, 10);
+    assert.equal(check({ history: earlier(reading, 1, 90, 0) }).expected, undefined);
+  });
 });

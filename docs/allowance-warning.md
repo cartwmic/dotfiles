@@ -14,7 +14,9 @@ Main and the Coordinator both get one message until the reset when an allowance 
 
 ## A reset that comes earlier than the account shows
 
-Write it, and the percent to keep until then, into `expected.json`; the key is `codex`, `claudeAgent` or `antigravity`. Warnings and starts count to this time after setting the stated share aside. If the date passes without a measured renewal, they return to the provider’s date and keep that share until the account renews. A measured refill after the file was saved cancels the target and reserve, even before the expected time. Rewriting the file sets a new baseline for every entry. A date outside the current week has no effect. The low balance notice keeps the account’s own date. A file that cannot be read is said on the log row (`expectedResets`).
+The ten-minute check reads [Reset Beacon](https://resetbeacon.com/api/history) for an active, scheduled Codex reset for everyone. It reads the Pacific time from the full post, including a deadline in the next sentence. It ignores hints, unclear times and expired posts. It keeps the last valid date in `announced.json` through outages. A post changes the forecast only. Ten percent stays in reserve until the account shows the refill.
+
+A manual entry takes priority. Write it, and the percent to keep until then, into `expected.json`; the key is `codex`, `claudeAgent` or `antigravity`. Warnings and starts count to this time after setting the stated share aside. If the date passes without a measured renewal, they return to the provider’s date and keep that share until the account renews. A measured refill after the file was saved cancels the target and reserve, even before the expected time. Rewriting the file sets a new baseline for every entry. A date outside the current week has no effect. The low balance notice keeps the account’s own date. A file that cannot be read is said on the log row (`expectedResets`).
 
 ```sh
 echo '{"codex":{"resetsAt":"2026-12-27T00:00:00Z","keep":10}}' > ~/.local/state/steward-checks/allowances/expected.json

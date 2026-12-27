@@ -288,7 +288,66 @@ function paceText({ name, range, end, early, left, a }: { name: string; range?: 
   return `${name} is used too slowly: ${rates}. There is room for about ${shift} points an hour more. At this pace ${over}% is left over; ${reset}.`;
 }
 
+// Through the end of tomorrow in Pacific time, including the day clocks go back.
+const TWO_PACIFIC_DAYS = 49 * HOUR_MS;
+export type Announcement = { announcedAt: string; resetsAt: string };
+
+export function validAnnouncement(a: Announcement | undefined, now: number): a is Announcement {
+  const start = timestamp(a?.announcedAt);
+  const end = timestamp(a?.resetsAt);
+  return start <= now && end > start && end <= start + TWO_PACIFIC_DAYS;
+}
+
+function timestamp(value: unknown): number {
+  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)) return NaN;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value ? ms : NaN;
+}
+
+const pacific = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
+
+// Treat the post's calendar day as Pacific even when UTC is already a day ahead.
+function deadline(text: string, posted: number): number {
+  if (!/\breset\b/i.test(text) || /\?|\b(?:maybe|might|could|hope to|not going to|cancelled|canceled|delayed|no reset|next week|day after tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i.test(text)) return NaN;
+  const times = [...text.matchAll(/(?<![\d:])(1[0-2]|[1-9])(?::([0-5]\d))?\s*([ap])m\s+P[DS]?T\b|\b(?:EOD|midnight)\b/gi)];
+  if (times.length !== 1 || !/\b(?:by|before|around|at|landing)\s+(?:\d|EOD|midnight)/i.test(text)) return NaN;
+  const [, hour, minute, half] = times[0]!;
+  const tomorrow = /\btomorrow\b/i.test(text);
+  if (tomorrow && /\btoday\b/i.test(text)) return NaN;
+  const parts = (ms: number) => Object.fromEntries(pacific.formatToParts(ms).map(p => [p.type, Number(p.value)]));
+  const day = parts(posted);
+  const h = hour ? Number(hour) % 12 + (half!.toLowerCase() === "p" ? 12 : 0) : 0;
+  const m = Number(minute ?? 0);
+  const local = Date.UTC(day.year!, day.month! - 1, day.day! + Number(tomorrow) + Number(!hour), h, m);
+  const matches = [7, 8].map(offset => local + offset * HOUR_MS).filter(ms => {
+    const p = parts(ms);
+    return Date.UTC(p.year!, p.month! - 1, p.day!, p.hour!, p.minute!) === local;
+  });
+  return matches.length === 1 ? matches[0]! : NaN;
+}
+
+export function announcedReset(feed: unknown, now: number): Announcement | undefined {
+  const items = (feed as { items?: unknown[] } | null)?.items;
+  if (!Array.isArray(items)) return;
+  let latest: Announcement | undefined;
+  for (const row of items) {
+    if (!row || row.scope !== "all" || row.eventKind !== "scheduled" || row.status !== "active" ||
+        row.kind !== "special_global" || row.evidenceClass !== "named_public_source" || row.supersededBy ||
+        typeof row.summaryFull !== "string") continue;
+    const posted = timestamp(row.announcedAt);
+    const target = timestamp(row.targetAt);
+    if (!(posted <= now && target > posted && target <= posted + TWO_PACIFIC_DAYS)) continue;
+    const end = deadline(row.summaryFull, posted);
+    if (!(end > now) || (latest && row.announcedAt <= latest.announcedAt)) continue;
+    latest = { announcedAt: row.announcedAt, resetsAt: new Date(end).toISOString() };
+  }
+  return latest;
+}
+
 export interface JudgeInput {
+  announcement?: Announcement;
   now: number;
   t3: T3Reading;
   /** The hub's allowances; undefined when it was not asked or could not be read. */
@@ -302,7 +361,7 @@ export interface JudgeInput {
 }
 export interface JudgeResult { allowances: Judged[]; notices: Notice[]; marks: Marks; keep: HistoryLine[]; paceChanges: PaceChange[]; ended: Ended[] }
 
-export function judge({ now, t3, hub = [], history, marks, expected = {}, expectedSince, test = false }: JudgeInput): JudgeResult {
+export function judge({ now, t3, hub = [], history, marks, expected = {}, expectedSince, announcement, test = false }: JudgeInput): JudgeResult {
   const seen = new Set(history.map((h) => `${h.account} ${Date.parse(h.at)}`));
   const latestAt = new Map<string, number>();
   for (const h of history) {
@@ -329,7 +388,11 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
     const rest = Math.max(0, 100 - a.usedPercent);
     const left = rest === 0 ? 0 : Math.max(1, Math.round(rest)); // for the text: 0% only when nothing is left
     const resetMs = a.resetsAt === null ? null : Date.parse(a.resetsAt);
-    const plan = a.kind === "weekly" && a.scope === "" ? expected[a.driver] : undefined;
+    const wholeWeek = a.kind === "weekly" && a.scope === "";
+    const manual = wholeWeek ? expected[a.driver] : undefined;
+    const post = wholeWeek && a.driver === "codex" ? announcement : undefined;
+    const override = manual && resetMs !== null && Date.parse(manual.resetsAt) > resetMs - 7 * 24 * HOUR_MS && Date.parse(manual.resetsAt) < resetMs;
+    const plan = override ? manual : post && { resetsAt: post.resetsAt, keep: 10 };
     // A promise changes the spending horizon, never the identity of a measured week.
     // If it passes without a renewal, protect the cushion through the old week.
     const promised = plan && Date.parse(plan.resetsAt);
@@ -338,7 +401,7 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
     // An earlier refill belongs to the old plan, even on the same deadline.
     let renewed = false;
     if (inWeek) {
-      const since = expectedSince ?? promised;
+      const since = override ? expectedSince ?? promised : Date.parse(post!.announcedAt);
       let peak = 0;
       for (const h of history) {
         if (h.account !== a.key || h.usedPercent == null || Date.parse(h.at) > a.at) continue;
