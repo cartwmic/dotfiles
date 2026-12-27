@@ -226,7 +226,12 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           log("wait", { item, kind, reason: "not next on board" });
           return "Wait in Todo. " + report.summary;
         }
-        const allowed = eligibleModels(roster, report.models);
+        const replacing = kind === "lead" && report.replacement;
+        if (replacing && report.move_first && process.env.LEAD_NEXT_MOVE !== item + ":" + report.wake_model) {
+          log("wait", { item, kind, reason: "move requires a decision", model: report.wake_model });
+          return "Wait. To move this job, repeat with LEAD_NEXT_MOVE=" + item + ":" + report.wake_model;
+        }
+        const allowed = eligibleModels(roster, report.models).filter(r => !replacing || r.name === report.wake_model);
         const candidates = ready.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
         const pick = choose(candidates, kind);
         if (!pick) return wait(report.models);

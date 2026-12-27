@@ -817,10 +817,16 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False):
             cached = {}
         active = [r for r in rows if r["group"] not in ("completed", "cancelled")]
         by_key = {f"{project.upper()}-{e['sequence_id']}": e for e in entries}
+        external = {}
         for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key), strict=True):
             row["handoff"] = info["handoff"]
             row["lead"] = info.get("lead", "")
             row["wake_id"] = info.get("wake_id") or row["updated_at"]
+            dependency = row["handoff"].rpartition(", until ")[2]
+            if wait_kind(row["handoff"]) == "item" and not dependency.startswith(project.upper() + "-"):
+                if dependency not in external:
+                    external[dependency] = plane.group(*plane.lookup(dependency)) == "completed"
+                row["dependency_done"] = external[dependency]
     return rows if prior is None else read_handoffs(plane, project_id, rows, prior)
 
 

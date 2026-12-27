@@ -64,6 +64,10 @@ class FakePlane(BaseHTTPRequestHandler):
                 if item["sequence_id"] == seq:
                     return self.reply(200, dict(item, project=PROJECT))
             return self.reply(403, {})
+        if parsed.path == "/api/v1/workspaces/personal/work-items/OTH-12/":
+            return self.reply(200, dict(id="other-12", project="other", sequence_id=12, state=state["other_state"]))
+        if parsed.path == BASE + "other/states/":
+            return self.reply(200, {"results": STATES})
         if parsed.path == BASE:
             return self.reply(200, {"results": [{"id": PROJECT, "identifier": state.get("identifier", "WORK"), "name": "Work stream"}, {"id": "other", "identifier": "OTH", "name": "Other"}]})
         if parsed.path == BASE + PROJECT + "/states/":
@@ -936,6 +940,14 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual(rows[2]["group"], "completed")
         text = self.run_script("list", "WORK", "--state", "Todo", "--leads")
         self.assertIn("WORK-3", text.stdout, text.stderr)
+
+    def test_lead_dependency_on_another_board(self):
+        self.state["comments"]["item-1"] = [{"id":"1", "created_at":"1", "comment_html":"Waits for: build, until OTH-12"}]
+        for state in ("s-prog","s-done"):
+            self.state["other_state"] = state
+            r = self.run_script("list", "WORK", "--state", "Todo", "--json", "--leads")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout)[0].get("dependency_done", False), state == "s-done")
 
     def test_handoffs_read_only_changed_open_items(self):
         self.state["states"] = [*STATES, {"id": "s-back", "name": "Backlog", "group": "backlog"}]

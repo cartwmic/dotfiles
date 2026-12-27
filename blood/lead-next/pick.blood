@@ -11,6 +11,7 @@ pub struct QueueItem {
     pub title: str = ""
     pub group: str = ""
     pub handoff: str = ""
+    pub dependency_done: bool = false
     pub lead: str = ""
     pub wake_id: str = ""
     pub sort_order: Option<f64> = .None
@@ -186,6 +187,12 @@ priv fn is_ascii_alnum(b: u8) -> bool { is_ascii_upper(b) || is_ascii_digit(b) }
 
 /// Extracts a canonical uppercase Plane key (`PROJ-123`) from bare keys, `Plane: PROJ-123`, `PROJ-123-slug`, or board URLs.
 pub fn extract_plane_key(raw: str) -> Option<str> {
+    let keys = plane_keys(raw)
+    if keys.is_empty() { .None } else { .Some(keys[0].clone()) }
+}
+
+pub fn plane_keys(raw: str) -> Vec<str> {
+    let keys: Vec<str> = []
     let up = std.text.ascii_upper_str(raw.trim())
     let bs = std.bytes.of_str(up)
     let n = bs.len()
@@ -195,17 +202,23 @@ pub fn extract_plane_key(raw: str) -> Option<str> {
             let j = i + 1u64
             while j < n && is_ascii_alnum(bs[j]) { j += 1u64 }
             if j >= i + 2u64 && j < n && bs[j] == 45u8 {
-                let d = j + 1u64
-                while d < n && is_ascii_digit(bs[d]) { d += 1u64 }
-                if d > j + 1u64 && (d == n || !is_ascii_alnum(bs[d])) {
-                    let out: Option<str> = try { .Some(std.text.from_utf8_slice(bs[i..d])?) } catch { std.Malformed { .. } => .None }
-                    if out is .Some(k) { return .Some(k) }
+                let prefix = up[i..j].clone()
+                let start = j + 1u64
+                while start < n && is_ascii_digit(bs[start]) {
+                    let d = start + 1u64
+                    while d < n && is_ascii_digit(bs[d]) { d += 1u64 }
+                    if d < n && is_ascii_alnum(bs[d]) { break }
+                    keys.push("$prefix-${up[start..d]}")
+                    i = d
+                    if d == n || bs[d] != 44u8 { break }
+                    start = d + 1u64
+                    while start < n && (bs[start] == 32u8 || bs[start] == 9u8) { start += 1u64 }
                 }
             }
         }
         i += 1u64
     }
-    .None
+    keys
 }
 
 pub fn rank_waiting(items: Vec<QueueItem>, owner_waits: Set<str>, today_date: str) -> (Vec<QueueItem>, Vec<str>) {
@@ -383,7 +396,7 @@ pub fn current_waits(items: Vec<QueueItem>, cards: Set<str>, today: str, now_ns:
                 let time = if end.len() == 17 && end.ends_with("Z") { "${end[0u64..16u64]}:00Z" } else { end.clone() }
                 try { std.time.parse_rfc3339(time)?.ns <= now_ns } catch { std.Malformed { .. } => false }
             }
-            if !done.contains(end) && !answered && !past { continue }
+            if !item.dependency_done && !done.contains(end) && !answered && !past { continue }
         }
         out.push(item.clone())
     }
@@ -398,7 +411,7 @@ priv fn prior_pool(job: QueueItem, accounts: Map<str, str>) -> str {
     }
     if note.contains("codex") { return "codex" }
     if note.contains("claude") { return "claudeAgent" }
-    accounts.lookup("last:${job.lead}") ?? accounts.lookup("last:${job.key}") ?? ""
+    accounts.lookup("last:${job.key}") ?? accounts.lookup("last:${job.lead}") ?? ""
 }
 
 priv fn model_pool(m: ModelStatus) -> str {

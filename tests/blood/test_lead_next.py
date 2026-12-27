@@ -390,11 +390,23 @@ cat "{self.plane_file}"
         (meters / "dispatch.json").write_text(json.dumps(dict(since=at(-240), starts=[
             dict(key="claudeAgent", at=at(-220), cost=0.01, id="retired", kind="lead", item="JOB-9")
         ])))
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[google, competing])))
         replacement = self.run_cli("--start", "JOB-9", str(brief), now=at(0), extra_env=env)
         self.assertIn("Started new", replacement.stdout, replacement.stderr)
         self.assertIn("Board item: JOB-9", (self.dir / "received").read_text())
         (meters / "dispatch.json").unlink()
         (self.dir / "received").unlink()
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[google])))
+        env["EXPECTED_MODEL"] = "antigravity/gemini-4-neon"
+        move = self.run_cli("--start", "JOB-9", str(brief), now=at(0), extra_env=env)
+        self.assertFalse((self.dir / "received").exists())
+        self.assertIn("LEAD_NEXT_MOVE=JOB-9:neon", move.stdout)
+        moved = self.run_cli("--start", "JOB-9", str(brief), now=at(0), extra_env=dict(env, LEAD_NEXT_MOVE="JOB-9:neon"))
+        self.assertIn("Started new", moved.stdout, moved.stderr)
+        (meters / "dispatch.json").unlink()
+        (self.dir / "received").unlink()
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing])))
+        env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
         jobs[-2]["sort_order"] = 12
         self.plane_file.write_text(json.dumps(waiting + jobs))
         alone = start()
@@ -506,8 +518,30 @@ cat "{self.plane_file}"
         costs = {part["key"]: part["points"] for part in reports()[-1]["parts"]}
         self.assertEqual(costs, {"codex": 2, "claudeAgent": 5})
         outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
-        self.assertEqual(outcomes.count("started"),10)
+        self.assertEqual(outcomes.count("started"),11)
         self.assertEqual(outcomes.count("refused"),1)
+
+    def test_shared_titles_previous_lead_and_utc(self):
+        self._add_thread("first", "claudeAgent", "2026-12-22T01:00:00Z", "2026-12-23T01:00:00Z", title="JOB-3")
+        self._add_thread("second", "codex", "2026-12-23T02:00:00Z", "2026-12-24T02:00:00Z", title="JOB-3")
+        self._add_thread("active", "codex", "2026-12-24T03:00:00Z", title="Lead JOB-4, 5 and JOB-6")
+        self._write_allowances("2026-12-25T06:58:00Z", [
+            dict(driver="claudeAgent", key="kc", kind="weekly", state="ok", left=80, headroomPerHour=0.5),
+            dict(driver="codex", key="kx", kind="weekly", state="ok", left=50, headroomPerHour=-0.5)])
+        self.plane_file.write_text(json.dumps([
+            dict(key="JOB-3", group="started", sort_order=1, lead="first", handoff="Waits for: a place, until JOB-4"),
+            dict(key="JOB-5", group="started", handoff="Given to: retired"),
+            dict(key="JOB-6", group="started", handoff="Given to: retired"),
+            dict(key="JOB-7", handoff="Waits for: delivery: drive, until 2026-12-25"),
+            dict(key="JOB-8", handoff="Waits for: build, until OTH-12", dependency_done=True),
+        ]))
+        r = json.loads(self.run_cli("--json", extra_env={"TZ":"America/Los_Angeles"}).stdout)
+        with self.subTest("titles"):
+            self.assertEqual(r["running"], ["JOB-5","JOB-6"])
+        with self.subTest("previous"):
+            self.assertEqual(r["move_first"], "JOB-3")
+        with self.subTest("expiry"):
+            self.assertEqual([w["key"] for w in r["waiting"]], ["JOB-7","JOB-8"])
 
     def test_wait_end_and_lead_replacement(self):
         self._add_thread("old", "codex", "2026-12-23T02:00:00Z", "2026-12-24T02:00:00Z", title="JOB-3")

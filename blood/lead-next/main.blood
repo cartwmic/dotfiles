@@ -285,13 +285,9 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
         for t in threads {
             let driver = t.driver ?? ""
             let pool = budget_id(driver, allowance_scope(driver, t.model ?? ""))
-            if t.settled_at.is_some() {
-                accounts.insert("last:${t.thread_id}", pool.clone())
-                if extract_plane_key(t.title ?? "") is .Some(key) { accounts.insert("last:$key", pool.clone()) }
-                continue
-            }
-            accounts.insert(t.thread_id.clone(), pool.clone())
-            if extract_plane_key(t.title ?? "") is .Some(key) { accounts.insert(key, pool.clone()) }
+            let prefix = if t.settled_at.is_some() { "last:" } else { "" }
+            accounts.insert("${prefix}${t.thread_id}", pool.clone())
+            for key in plane_keys(t.title ?? "") { accounts.insert("${prefix}$key", pool.clone()) }
         }
     }
     if reading_utc is .Some(ru) {
@@ -322,7 +318,7 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
     }
     let local_dt = try { std.time.local(now_ts)? } catch { std.sys.IoError { .. } => std.time.utc(now_ts) }
     let today = std.time.format_date(local_dt.date)
-    let queue = current_waits(items, cards, today, now_ts.ns)
+    let queue = current_waits(items, cards, std.time.format_date(std.time.utc(now_ts).date), now_ts.ns)
     let report = pick_next(queue, rotation, allowances, owner_waits, net_new, today, now_ts.ns, reading_utc)
     if !player { plan_jobs(mut report, queue, accounts, owner_waits, today) }
     report
