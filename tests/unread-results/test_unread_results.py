@@ -1144,6 +1144,230 @@ print(json.dumps({{"adds": [{{"subject": "Change workflow", "kind": "answer", "t
         )
         self.assertEqual(r_bad_cache.returncode, 1)
 
+    def test_check_pending_skips_model_and_preserves_quote_comment_text(self):
+        """Part 2: --check-pending never invokes the runner and reports pending accurately;
+        4-astra-2: citation comment= parameter is preserved beside the quoted passage."""
+        st = self.tmp / "pending-state.json"
+        add_msg(
+            self.t3_home, "m-pend-1", "thread-pend", "user", "2026-12-26T10:00:00Z",
+            "[Assistant quote](t3-citation://v1/env/thread-pend/a0?text=Old+snippet.&comment=Why+did+this+retry%3F) please check",
+            created_by="user",
+        )
+        fail_runner = self.tmp / "must-not-run.py"
+        fail_runner.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(99)\n", encoding="utf-8")
+        fail_runner.chmod(0o755)
+        env = dict(
+            os.environ,
+            UNREAD_RESULTS_RUNNER=f"{sys.executable} {fail_runner}",
+            UNREAD_RESULTS_MODEL="test-small-model",
+            UNREAD_RESULTS_STATE=str(st),
+            UNREAD_RESULTS_LOG=str(self.tmp / "pend-log.jsonl"),
+            UNREAD_RESULTS_SCRUB_TERMS=str(self.scrub_file),
+            FLEET_VIEW_T3_DB=str(self.db),
+            UNREAD_RESULTS_SIGN_IN=str(self.sign_in),
+            UNREAD_RESULTS_NOW=NOW,
+        )
+        # 1. New message exists -> pending_messages=1, runner NOT called
+        r1 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-pend", "--check-pending"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        info1 = json.loads(r1.stdout)
+        self.assertEqual(info1["pending_messages"], 1)
+        self.assertEqual(info1["pending_notices"], 0)
+
+        # 2. Verify 4-astra-2 quote comment preservation via real sync with echo runner
+        prompt_dump = self.tmp / "comment-prompt.txt"
+        ok_runner = self.tmp / "ok-comment.py"
+        ok_runner.write_text(
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+Path({str(prompt_dump)!r}).write_text(sys.stdin.read(), encoding="utf-8")
+print(json.dumps({{"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}}))
+""",
+            encoding="utf-8",
+        )
+        ok_runner.chmod(0o755)
+        env_ok = dict(env, UNREAD_RESULTS_RUNNER=f"{sys.executable} {ok_runner}")
+        r_sync = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-pend"],
+            capture_output=True, text=True, env=env_ok, timeout=20,
+        )
+        self.assertEqual(r_sync.returncode, 0, r_sync.stderr)
+        self.assertIn("Why did this retry?", prompt_dump.read_text(encoding="utf-8"))
+
+        # 3. After sync cursor advanced -> --check-pending returns pending_messages=0 and skips runner!
+        r2 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-pend", "--check-pending"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        info2 = json.loads(r2.stdout)
+        self.assertEqual(info2["pending_messages"], 0)
+        self.assertEqual(info2["pending_notices"], 0)
+
+    def test_round1_sequential_chunks_bare_checkin_skip_locked_and_ingested_notices(self):
+        """Round 1 fixes:
+        - 1-neon-2 / 1-astra-12: Multi-chunk sync reloads state between chunks so chunk 1 sees items added in chunk 0.
+        - 1-astra-9: Bare 'catch me up' message skips model call cleanly without advancing cursor; --skip-if-locked returns immediately when locked.
+        - 1-neon-5: --check-pending excludes already-ingested waiting-main notices.
+        """
+        st = self.tmp / "r1-state.json"
+        # Create two chunks (>18 KB total): chunk 0 asks a question, chunk 1 answers it!
+        pad = "background detail " * 550  # ~10 KB each
+        add_msg(self.t3_home, "m-c0-q", "thread-r1", "user", "2026-12-26T10:00:00Z", "Did backup succeed? " + pad, created_by="user")
+        add_msg(self.t3_home, "m-c0-a", "thread-r1", "assistant", "2026-12-26T10:01:00Z", "Checking backup now. " + pad, created_by="agent")
+        add_msg(self.t3_home, "m-c1-a", "thread-r1", "assistant", "2026-12-26T10:02:00Z", "Backup succeeded cleanly.", created_by="agent")
+
+        prompts_dir = self.tmp / "chunk-prompts"
+        prompts_dir.mkdir()
+        seq_runner = self.tmp / "seq-runner.py"
+        seq_runner.write_text(
+            f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+pdir = Path({str(prompts_dir)!r})
+idx = len(list(pdir.glob("*.txt")))
+prompt = sys.stdin.read()
+(pdir / f"chunk-{{idx}}.txt").write_text(prompt, encoding="utf-8")
+if idx == 0:
+    print(json.dumps({{
+        "adds": [{{"kind": "answer", "subject": "Backups", "title": "Backup status", "request": "Did backup succeed?", "result": "Waiting — no answer yet.", "asked_message_id": "m-c0-q", "source_message_id": "m-c0-a", "links": []}}],
+        "updates": [], "clears": [], "cost_usd": 0.001,
+    }}))
+else:
+    # Chunk 1 MUST see m-0001 added by chunk 0 in <state>!
+    assert "m-0001" in prompt, "Chunk 1 did not see m-0001 from chunk 0!"
+    print(json.dumps({{
+        "adds": [],
+        "updates": [{{"id": "m-0001", "result": "Backup succeeded cleanly.", "source_message_id": "m-c1-a"}}],
+        "clears": [], "cost_usd": 0.001,
+    }}))
+""",
+            encoding="utf-8",
+        )
+        seq_runner.chmod(0o755)
+        env = dict(
+            os.environ,
+            UNREAD_RESULTS_RUNNER=f"{sys.executable} {seq_runner}",
+            UNREAD_RESULTS_MODEL="test-small-model",
+            UNREAD_RESULTS_STATE=str(st),
+            UNREAD_RESULTS_LOG=str(self.tmp / "r1-log.jsonl"),
+            UNREAD_RESULTS_SCRUB_TERMS=str(self.scrub_file),
+            FLEET_VIEW_T3_DB=str(self.db),
+            UNREAD_RESULTS_SIGN_IN=str(self.sign_in),
+            UNREAD_RESULTS_NOW=NOW,
+        )
+        r = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1"],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        saved = json.loads(st.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved["items"]), 1)
+        self.assertEqual(saved["items"][0]["result"], "Backup succeeded cleanly.")
+
+        # 1-astra-9: Bare 'catch me up' after cursor skips model runner completely without advancing cursor!
+        add_msg(self.t3_home, "m-bare-1", "thread-r1", "user", "2026-12-26T10:10:00Z", "catch me up", created_by="user")
+        fail_runner = self.tmp / "fail-bare.py"
+        fail_runner.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(99)\n", encoding="utf-8")
+        fail_runner.chmod(0o755)
+        env_fail = dict(env, UNREAD_RESULTS_RUNNER=f"{sys.executable} {fail_runner}")
+        r_bare = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1"],
+            capture_output=True, text=True, env=env_fail, timeout=15,
+        )
+        self.assertEqual(r_bare.returncode, 0, r_bare.stderr)
+        bare_info = json.loads(r_bare.stdout)
+        self.assertTrue(bare_info.get("skipped_bare_checkin"))
+        saved_after_bare = json.loads(st.read_text(encoding="utf-8"))
+        self.assertEqual(saved_after_bare["cursors"]["thread-r1"]["message_id"], "m-c1-a")
+
+        # 1-astra-9: --skip-if-locked returns immediately with skipped_locked=True when sync lock is held!
+        import fcntl
+        lock_file = Path(str(st) + ".sync.lock")
+        with lock_file.open("a", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                r_lock = subprocess.run(
+                    [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1", "--skip-if-locked"],
+                    capture_output=True, text=True, env=env_fail, timeout=10,
+                )
+                self.assertEqual(r_lock.returncode, 0, r_lock.stderr)
+                self.assertTrue(json.loads(r_lock.stdout).get("skipped_locked"))
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+        # 1-neon-5: --check-pending excludes already-ingested waiting-main notices (real ingestion -> check-pending)!
+        notices_file = self.tmp / "waiting-main.json"
+        notices_file.write_text(json.dumps([
+            {"id": "n-done-1", "from": "Coordinator", "at": 1766740000, "text": "Already ingested notice."},
+        ]), encoding="utf-8")
+        r_ing = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1", "--notices-file", str(notices_file)],
+            capture_output=True, text=True, env=env_fail, timeout=15,
+        )
+        self.assertEqual(r_ing.returncode, 0, r_ing.stderr)
+        r_chk0 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1", "--check-pending", "--notices-file", str(notices_file)],
+            capture_output=True, text=True, env=env_fail, timeout=15,
+        )
+        self.assertEqual(r_chk0.returncode, 0, r_chk0.stderr)
+        self.assertEqual(json.loads(r_chk0.stdout)["pending_notices"], 0)
+        notices_file.write_text(json.dumps([
+            {"id": "n-done-1", "from": "Coordinator", "at": 1766740000, "text": "Already ingested notice."},
+            {"id": "n-new-2", "from": "Coordinator", "at": 1766740010, "text": "Fresh notice."},
+        ]), encoding="utf-8")
+        r_chk = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1", "--check-pending", "--notices-file", str(notices_file)],
+            capture_output=True, text=True, env=env_fail, timeout=15,
+        )
+        self.assertEqual(r_chk.returncode, 0, r_chk.stderr)
+        chk_info = json.loads(r_chk.stdout)
+        self.assertEqual(chk_info["pending_notices"], 1)
+
+        # 2-astra-4 / 2-astra-6 / 2-astra-7: --notices-only ingests waiting notices with ZERO model calls,
+        # reports pending_messages, AND last_sync_at survives inside .links.json even if unread-results.json drops it!
+        r_no = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1", "--notices-only", "--notices-file", str(notices_file)],
+            capture_output=True, text=True, env=env_fail, timeout=15,
+        )
+        self.assertEqual(r_no.returncode, 0, r_no.stderr)
+        no_info = json.loads(r_no.stdout)
+        self.assertTrue(no_info.get("notices_only"))
+        self.assertEqual(sorted(no_info.get("ingested_notice_ids") or []), ["n-done-1", "n-new-2"])
+        self.assertEqual(no_info.get("pending_messages"), 0)
+
+        # 2-astra-6: deleting last_sync_at from unread-results.json (simulating native Blood save-shown/seen) still preserves it in .links.json!
+        st_doc = json.loads(st.read_text(encoding="utf-8"))
+        st_doc.pop("last_sync_at", None)
+        st.write_text(json.dumps(st_doc), encoding="utf-8")
+        links_doc = json.loads(st.with_suffix(".links.json").read_text(encoding="utf-8"))
+        self.assertTrue(links_doc.get("last_sync_at"))
+        r_cp2 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1", "--check-pending"],
+            capture_output=True, text=True, env=env_fail, timeout=15,
+        )
+        self.assertEqual(r_cp2.returncode, 0, r_cp2.stderr)
+        self.assertEqual(json.loads(r_cp2.stdout).get("last_sync_at"), links_doc["last_sync_at"])
+
+        # 2-astra-7: --skip-if-locked while lock is held still reports already-ingested notice IDs!
+        with lock_file.open("a", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                r_lock2 = subprocess.run(
+                    [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1", "--skip-if-locked", "--notices-file", str(notices_file)],
+                    capture_output=True, text=True, env=env_fail, timeout=10,
+                )
+                self.assertEqual(r_lock2.returncode, 0, r_lock2.stderr)
+                l2 = json.loads(r_lock2.stdout)
+                self.assertTrue(l2.get("skipped_locked"))
+                self.assertEqual(sorted(l2.get("ingested_notice_ids") or []), ["n-done-1", "n-new-2"])
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
 
 if __name__ == "__main__":
     unittest.main()

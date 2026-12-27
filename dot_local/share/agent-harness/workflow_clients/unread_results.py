@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import copy
 from datetime import datetime, timedelta, timezone
@@ -235,6 +236,52 @@ def state_lock(state_path: Path):
 
 def sync_lock(state_path: Path):
     return file_lock(Path(str(state_path) + ".sync.lock"))
+
+
+@contextmanager
+def try_sync_lock(state_path: Path):
+    """Non-blocking variant of `sync_lock` for foreground catch-up: yields True if acquired, False if held."""
+    lock_path = Path(str(state_path) + ".sync.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.chmod(lock_path, 0o600)
+    except OSError:
+        pass
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+BARE_CHECKIN_RE = re.compile(
+    r"^(?:catch me up|status|what'?s open|what'?s moving|what'?s new|anything new|"
+    r"what needs me|what'?s up|what'?s in flight|check in)[\s?!.,]*$",
+    re.I,
+)
+
+
+def _is_only_bare_checkin(msgs: list[dict]) -> bool:
+    """True when every unsynced chat message is a bare owner check-in trigger (nothing new to sort yet)."""
+    if not msgs:
+        return False
+    for m in msgs:
+        if m.get("speaker") not in ("OWNER", "OWNER_VOICE"):
+            return False
+        if not BARE_CHECKIN_RE.match(str(m.get("text") or "").strip()):
+            return False
+    return True
 
 
 def empty_store() -> dict:
@@ -992,13 +1039,13 @@ def links_store_path(state_path: Path) -> Path:
 def load_links_store(state_path: Path) -> dict:
     p = links_store_path(state_path)
     if not p.exists():
-        return {"version": 1, "items": {}, "followups": {}}
+        return {"version": 1, "items": {}}
     try:
         raw = p.read_text(encoding="utf-8")
     except OSError as exc:
         raise Failure(f"cannot read links store {p}: {exc}", 1) from exc
     if not raw.strip():
-        return {"version": 1, "items": {}, "followups": {}}
+        return {"version": 1, "items": {}}
     try:
         doc = json.loads(raw)
     except ValueError as exc:
@@ -1006,12 +1053,21 @@ def load_links_store(state_path: Path) -> dict:
     if not isinstance(doc, dict) or not isinstance(doc.get("items"), dict):
         raise Failure(f"invalid links store schema in {p}", 1)
     doc.setdefault("version", 1)
-    doc.setdefault("followups", {})
     return doc
 
 
 def save_links_store(state_path: Path, doc: dict) -> None:
     write_private_json(links_store_path(state_path), doc)
+
+
+def stamp_last_sync_at(state_path: Path, ts: str) -> None:
+    """Persist `last_sync_at` in `.links.json` (which native Blood save-shown/seen never overwrites, 2-astra-6)."""
+    try:
+        doc = load_links_store(state_path)
+    except Failure:
+        return
+    doc["last_sync_at"] = ts
+    save_links_store(state_path, doc)
 
 
 def merge_board_links(state_path: Path, updates: dict[str, dict]) -> None:
@@ -1069,11 +1125,6 @@ def load_board_items_for_prompt(
                 if k not in seen:
                     seen.add(k)
                     ordered.append((k, str(entry["name"])))
-    elif isinstance(raw_active, dict):
-        for k, v in raw_active.items():
-            if k and v and str(k) not in seen:
-                seen.add(str(k))
-                ordered.append((str(k), str(v)))
     if isinstance(doc.get("items"), dict):
         rest = []
         for k, rec in doc["items"].items():
@@ -1271,8 +1322,11 @@ def build_bounded_state(
 ) -> str:
     terms = extra_terms if extra_terms is not None else read_scrub_terms()
 
-    def sc(val: object) -> str:
-        return scrub_text(str(val or ""), sign_in_prefix, terms)
+    def sc(val: object, max_len: int = 0) -> str:
+        s = scrub_text(str(val or ""), sign_in_prefix, terms)
+        if max_len > 0 and len(s) > max_len:
+            return s[: max_len - 1].rstrip() + "…"
+        return s
 
     subjects = sorted({sc(it.get("subject") or "General") for it in items})
     chunk_text = "\n".join(m["text"] for m in chunk_msgs)
@@ -1322,13 +1376,13 @@ def build_bounded_state(
         for it in updatable:
             s_links = [sc(u) for u in (it.get("links") or [])]
             lnk = f" | links={s_links}" if s_links else ""
-            lines.append(f"- [{it['id']}] ({sc(it['subject'])}, {it['kind']}) {item_time(it)[:16]} | Q: {sc(it['request'])} | A: {sc(it['result'])}{lnk}")
+            lines.append(f"- [{it['id']}] ({sc(it['subject'])}, {it['kind']}) {item_time(it)[:16]} | Q: {sc(it['request'], 140)} | A: {sc(it['result'], 180)}{lnk}")
     if verbatim_unread:
         lines.append("ALREADY STORED VERBATIM UPDATES (read-only; NEVER emit UPDATE for these ids; emit a separate ADD for any correction, newer state, repeat failure, or distinct new question/answer):")
         for it in verbatim_unread:
             s_links = [sc(u) for u in (it.get("links") or [])]
             lnk = f" | links={s_links}" if s_links else ""
-            lines.append(f"- [{it['id']}] ({sc(it['subject'])}, {it['kind']}) READ-ONLY | A: {sc(it['result'])}{lnk}")
+            lines.append(f"- [{it['id']}] ({sc(it['subject'])}, {it['kind']}) READ-ONLY | A: {sc(it['result'], 120)}{lnk}")
     seen_updatable = [it for it in seen if not is_verbatim_notice_item(it)]
     seen_verbatim = [it for it in seen if is_verbatim_notice_item(it)]
     if seen_updatable:
@@ -1336,13 +1390,13 @@ def build_bounded_state(
         for it in seen_updatable:
             s_links = [sc(u) for u in (it.get("links") or [])]
             lnk = f" | links={s_links}" if s_links else ""
-            lines.append(f"- [{it['id']}] ({sc(it['subject'])}) SEEN | Q: {sc(it['request'])} | A: {sc(it['result'])}{lnk}")
+            lines.append(f"- [{it['id']}] ({sc(it['subject'])}) SEEN | Q: {sc(it['request'], 120)} | A: {sc(it['result'], 140)}{lnk}")
     if seen_verbatim:
         lines.append("RECENTLY SEEN VERBATIM UPDATES (read-only; emit a separate ADD if a correction, resolution, or repeat failure arrives):")
         for it in seen_verbatim:
             s_links = [sc(u) for u in (it.get("links") or [])]
             lnk = f" | links={s_links}" if s_links else ""
-            lines.append(f"- [{it['id']}] ({sc(it['subject'])}) SEEN READ-ONLY | A: {sc(it['result'])}{lnk}")
+            lines.append(f"- [{it['id']}] ({sc(it['subject'])}) SEEN READ-ONLY | A: {sc(it['result'], 100)}{lnk}")
     return "\n".join(lines) if lines else "(none yet)"
 
 
@@ -1375,8 +1429,9 @@ def invoke_model(model: str, effort: str, prompt: str, timeout: float = 90.0) ->
         if effort:
             cmd += ["--effort", effort]
     try:
+        child_env = dict(os.environ, UNREAD_RESULTS_IN_SYNC="1")
         with tempfile.TemporaryDirectory(prefix="unread-sync-") as wd:
-            proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=wd)
+            proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=wd, env=child_env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise Failure(f"model runner failed: {exc}", 1) from exc
     if proc.returncode != 0:
@@ -1528,7 +1583,17 @@ def read_messages_range(
             sraw = (qs.get("start") or [None])[0]
             shint = int(sraw) if sraw and str(sraw).isdigit() else None
             raw_citations.append((raw_cid, urllib.parse.unquote(raw_cid), qtxt, shint))
-        raw_text = QUOTE_RE.sub(lambda m: f"“{unquote_plus(m.group(1))}”", orig_text).strip()
+
+        def _expand_quote(cm: re.Match) -> str:
+            qs = urllib.parse.parse_qs(cm.group(3))
+            qtxt = (qs.get("text") or [""])[0]
+            cmt = (qs.get("comment") or [""])[0].strip()
+            if cmt:
+                return f"“{qtxt}” — {cmt}"
+            return f"“{qtxt}”"
+
+        raw_text = _CITATION_URL_RE.sub(_expand_quote, orig_text)
+        raw_text = QUOTE_RE.sub(lambda m: f"“{unquote_plus(m.group(1))}”", raw_text).strip()
         if not raw_text:
             continue
         created_by = payload.get("createdBy")
@@ -1893,6 +1958,98 @@ def _collect_notice_results(store: dict, active_notice_ids: set[str]) -> tuple[l
     return ingested, pending
 
 
+def check_pending_sync(
+    state_path: Path,
+    thread_id: str,
+    db_path: Path,
+    sign_in_path: Path,
+    notices_path: Path | None = None,
+) -> dict:
+    """Fast model-free check: count unsynced Main chat messages and waiting notices."""
+    prefix = read_sign_in_prefix(sign_in_path)
+    extra_terms = read_scrub_terms()
+    default_lookback = default_fresh_since()
+    store = load_store(state_path)
+    cursors = store.get("cursors") or {}
+    t_cur = cursors.get(thread_id) if isinstance(cursors.get(thread_id), dict) else {}
+    t_since = str(t_cur.get("created_at") or t_cur.get("oldest_read_at") or default_lookback)
+    t_msgs, _, t_flushed = read_messages_range(
+        db_path, thread_id, t_since, None, prefix, extra_terms,
+        partial=t_cur.get("partial"), is_backfill=False,
+        inclusive_start=not bool(t_cur.get("created_at")),
+    )
+    pending_notices = 0
+    if notices_path and notices_path.is_file():
+        try:
+            raw_n = json.loads(notices_path.read_text(encoding="utf-8"))
+            if isinstance(raw_n, list):
+                for rec in raw_n:
+                    if not isinstance(rec, dict):
+                        continue
+                    nid = str(rec.get("id") or "").strip()
+                    ncur = cursors.get(f"notice:{nid}") if nid else None
+                    if isinstance(ncur, dict) and ncur.get("done") is True:
+                        continue
+                    pending_notices += 1
+        except (OSError, ValueError):
+            pending_notices = 0
+    eff_msgs = 0 if (not t_flushed and _is_only_bare_checkin(t_msgs)) else (len(t_msgs) + len(t_flushed))
+    sync_at = store.get("last_sync_at")
+    if not sync_at:
+        try:
+            sync_at = load_links_store(state_path).get("last_sync_at")
+        except Failure:
+            sync_at = None
+    return {
+        "pending_messages": eff_msgs,
+        "pending_notices": pending_notices,
+        "last_sync_at": sync_at,
+    }
+
+
+def run_notices_only_sync(
+    state_path: Path,
+    thread_id: str,
+    db_path: Path,
+    sign_in_path: Path,
+    notices_path: Path | None = None,
+) -> dict:
+    """Deterministic foreground catch-up helper (0 model calls, never waits on LLM sync_lock):
+    ingests waiting notices into the unread store and reports how many unsynced chat messages remain."""
+    prefix = read_sign_in_prefix(sign_in_path)
+    extra_terms = read_scrub_terms()
+    with state_lock(state_path):
+        store = load_store(state_path)
+        active_notice_ids, notice_added_ids, notice_dirty = ingest_saved_notices_deterministic(
+            store, notices_path, prefix, extra_terms,
+        )
+        if notice_dirty:
+            save_store(state_path, store)
+        ingested, pending_n = _collect_notice_results(store, active_notice_ids)
+    pending_info = check_pending_sync(state_path, thread_id, db_path, sign_in_path, notices_path=notices_path)
+    return {
+        "messages": 0,
+        "added": len(notice_added_ids),
+        "updated": 0,
+        "cleared": 0,
+        "added_ids": notice_added_ids,
+        "updated_ids": [],
+        "cleared_ids": [],
+        "cleared_versions": {},
+        "cost_usd": 0.0,
+        "model": None,
+        "chunks": 0,
+        "remaining_chunks": 0,
+        "pending_from_utc": None,
+        "pending_to_utc": None,
+        "ingested_notice_ids": ingested,
+        "pending_notice_ids": pending_n,
+        "pending_messages": int(pending_info.get("pending_messages") or 0),
+        "last_sync_at": pending_info.get("last_sync_at"),
+        "notices_only": True,
+    }
+
+
 def run_sync(
     state_path: Path,
     thread_id: str,
@@ -1902,12 +2059,38 @@ def run_sync(
     notices_path: Path | None = None,
     max_chunks: int = 0,
     budget_seconds: float = 0.0,
+    skip_if_locked: bool = False,
 ) -> dict:
     prefix = read_sign_in_prefix(sign_in_path)
     extra_terms = read_scrub_terms()
     t_start = time.monotonic()
 
-    with sync_lock(state_path):
+    lock_cm = try_sync_lock(state_path) if skip_if_locked else sync_lock(state_path)
+    with lock_cm as lock_ok:
+        if skip_if_locked and not lock_ok:
+            ing_busy: list[str] = []
+            pend_busy: list[str] = []
+            if notices_path and notices_path.is_file():
+                try:
+                    raw_nb = json.loads(notices_path.read_text(encoding="utf-8"))
+                    act_ids = {
+                        str(rec.get("id") or "").strip()
+                        for rec in (raw_nb if isinstance(raw_nb, list) else [])
+                        if isinstance(rec, dict) and str(rec.get("id") or "").strip()
+                    }
+                    if act_ids:
+                        with state_lock(state_path):
+                            ing_busy, pend_busy = _collect_notice_results(load_store(state_path), act_ids)
+                except (OSError, ValueError):
+                    pass
+            return {
+                "messages": 0, "added": 0, "updated": 0, "cleared": 0,
+                "added_ids": [], "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
+                "cost_usd": 0.0, "model": None, "chunks": 0, "remaining_chunks": 0,
+                "pending_from_utc": None, "pending_to_utc": None,
+                "ingested_notice_ids": ing_busy, "pending_notice_ids": pend_busy,
+                "skipped_locked": True,
+            }
         default_lookback = default_fresh_since()
         init_oldest = min(default_lookback, since_override) if since_override else default_lookback
         discovered_mains = discover_main_threads(db_path, thread_id, init_oldest)
@@ -2008,9 +2191,15 @@ def run_sync(
 
         det_added_ids = notice_added_ids + flushed_added_ids
         msgs = sorted(chat_msgs, key=lambda m: (m["at"], m["id"], m["part_index"]))
-        if not msgs:
+        bare_only = bool(msgs) and not since_override and not any(m.get("is_backfill") for m in msgs) and _is_only_bare_checkin(msgs)
+        if not msgs or bare_only:
             with state_lock(state_path):
                 latest = load_store(state_path)
+                if not bare_only:
+                    ts_sync = now_utc_str()
+                    latest["last_sync_at"] = ts_sync
+                    save_store(state_path, latest)
+                    stamp_last_sync_at(state_path, ts_sync)
                 ingested, pending = _collect_notice_results(latest, active_notice_ids)
             return {
                 "messages": len(flushed_bundles), "added": len(det_added_ids), "updated": 0, "cleared": 0,
@@ -2019,6 +2208,7 @@ def run_sync(
                 "pending_from_utc": None, "pending_to_utc": None,
                 "ingested_notice_ids": ingested,
                 "pending_notice_ids": pending,
+                "skipped_bare_checkin": bare_only,
             }
 
         model, effort = load_scout_model()
@@ -2031,39 +2221,43 @@ def run_sync(
             "pending_from_utc": None, "pending_to_utc": None,
         }
 
-        processed_chunks = 0
-        for idx, ch in enumerate(chunks):
-            if max_chunks > 0 and processed_chunks >= max_chunks:
-                break
-            if idx > 0 and budget_seconds > 0 and (time.monotonic() - t_start) >= budget_seconds:
-                break
+        board_block = load_board_items_for_prompt(state_path, prefix, extra_terms)
+        board_section = f"<board_items>\n{board_block}\n</board_items>\n\n" if board_block else ""
 
-            by_sid = {m["id"]: m for m in ch}
-            with state_lock(state_path):
-                snap = load_store(state_path)
-                if _chunk_already_consumed(snap, ch):
-                    processed_chunks += 1
-                    continue
-
+        def _invoke_pass1(snap_items: list[dict], ch: list[dict]) -> tuple[dict, float]:
             cite_notes = annotate_chunk_citations(ch, db_path, prefix, extra_terms)
             formatted_parts = []
             for m in ch:
                 extra_note = f"\n{cite_notes[m['id']]}" if m["id"] in cite_notes else ""
                 formatted_parts.append(f"[{m['at']}] {m['speaker']} id={m['id']}\n{m['text']}{extra_note}")
             formatted = "\n\n---\n\n".join(formatted_parts)
-            board_block = load_board_items_for_prompt(state_path, prefix, extra_terms)
-            board_section = f"<board_items>\n{board_block}\n</board_items>\n\n" if board_block else ""
             prompt = (
-                "<state>\n" + build_bounded_state(snap["items"], ch, prefix, extra_terms) + "\n</state>\n\n"
+                "<state>\n" + build_bounded_state(snap_items, ch, prefix, extra_terms) + "\n</state>\n\n"
                 + board_section
                 + "<messages>\n" + formatted + "\n</messages>\n\n"
                 "Return the single JSON object with adds and updates."
             )
-            raw_ops, cost = invoke_model(model, effort, prompt)
+            return invoke_model(model, effort, prompt)
+
+        processed_chunks = 0
+        # Process chunks sequentially so chunk k+1 always sees items added/updated by chunk k (1-neon-2 / 1-astra-12).
+        for idx, ch in enumerate(chunks):
+            if max_chunks > 0 and processed_chunks >= max_chunks:
+                break
+            if idx > 0 and budget_seconds > 0 and (time.monotonic() - t_start) >= budget_seconds:
+                break
+            with state_lock(state_path):
+                cur_snap = load_store(state_path)
+            if _chunk_already_consumed(cur_snap, ch):
+                processed_chunks += 1
+                continue
+
+            by_sid = {m["id"]: m for m in ch}
+            raw_ops, cost = _invoke_pass1(cur_snap["items"], ch)
             totals["cost_usd"] = float(totals["cost_usd"]) + cost
             norm_ops = normalize_chunk_ops(raw_ops, by_sid, id_map, ch)
 
-            sim_store = copy.deepcopy(snap)
+            sim_store = copy.deepcopy(cur_snap)
             apply_ops(sim_store, norm_ops, db_path, sign_in_path)
             by_link = {_norm_url(l) for it in sim_store["items"] for l in (it.get("links") or []) if l}
             missing = []
@@ -2162,7 +2356,10 @@ def run_sync(
                                 }
                     for tid in touched_bf_threads:
                         _settle_completed_backfill_ranges(cursors_map[tid])
+                    ts_sync = now_utc_str()
+                    store["last_sync_at"] = ts_sync
                     save_store(state_path, store)
+                    stamp_last_sync_at(state_path, ts_sync)
             processed_chunks += 1
             totals["messages"] = int(totals["messages"]) + len(ch)
             totals["chunks"] = processed_chunks
@@ -2466,6 +2663,9 @@ def main(argv: list[str] | None = None) -> int:
             ap.add_argument("--notices-file")
             ap.add_argument("--max-chunks", type=int, default=0)
             ap.add_argument("--budget-seconds", type=float, default=0.0)
+            ap.add_argument("--check-pending", action="store_true")
+            ap.add_argument("--notices-only", action="store_true")
+            ap.add_argument("--skip-if-locked", action="store_true")
             ap.add_argument("--check-in-id")
             ap.add_argument("--db", default=os.environ.get("FLEET_VIEW_T3_DB") or str(DEFAULT_DB))
             ap.add_argument("--sign-in", default=os.environ.get("UNREAD_RESULTS_SIGN_IN") or str(DEFAULT_SIGN_IN))
@@ -2479,9 +2679,18 @@ def main(argv: list[str] | None = None) -> int:
                 raise Failure("sync requires --thread or T3CODE_THREAD_ID", 2)
             sp = resolve_state_path(ns.state)
             notices_path = Path(ns.notices_file) if ns.notices_file else None
+            if ns.check_pending:
+                info = check_pending_sync(sp, ns.thread, Path(ns.db), Path(ns.sign_in), notices_path=notices_path)
+                sys.stdout.write(json.dumps(info, sort_keys=True) + "\n")
+                return finish(0, "ok", action="check-pending", **info)
+            if ns.notices_only:
+                info = run_notices_only_sync(sp, ns.thread, Path(ns.db), Path(ns.sign_in), notices_path=notices_path)
+                sys.stdout.write(json.dumps(info, sort_keys=True) + "\n")
+                return finish(0, "ok", action="notices-only", **info)
             totals = run_sync(
                 sp, ns.thread, ns.since, Path(ns.db), Path(ns.sign_in),
-                notices_path=notices_path, max_chunks=ns.max_chunks, budget_seconds=ns.budget_seconds,
+                notices_path=notices_path, max_chunks=ns.max_chunks,
+                budget_seconds=ns.budget_seconds, skip_if_locked=ns.skip_if_locked,
             )
             sys.stdout.write(json.dumps(totals, sort_keys=True) + "\n")
             log_fields = {
