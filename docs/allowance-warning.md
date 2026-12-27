@@ -24,6 +24,10 @@ echo '{"codex":{"resetsAt":"2026-12-27T00:00:00Z","keep":10}}' > ~/.local/state/
 
 ## Starting leads and test players
 
+Jobs due today or overdue come first by earliest deadline, then board order decides. The picker suggests pausing the lowest-ranked running job on an account that is spending too fast and the highest paused job to bring back when there is room. The coordinator decides whether to move it. The picker changes no running chat.
+
+Measured spending by leads, helpers and test players determines how much can run until renewal. When room opens, a paused job ahead of the first new job gets it first. Record an allowance pause with the account and its actual renewal time, for example `Waits for: renewal: model allowance, until 2027-01-01T12:00:00Z`. For a place behind another job, use `Waits for: a place, until WORK-2` with the key of the running job. A job waiting for room in Todo stays in the start queue. A started job waiting for room joins the return queue. Outside waits for a decision, delivery, observation date or dependency stay out of the queue. Once a dependency finishes, the answer arrives or the date passes, the picker checks the job again. If the picker cannot find an open lead, the coordinator checks the assignment and chooses the account manually. The start command only launches new work. The picker shows how many board items are running, paused and finished.
+
 The release build uses `blood/lead-next`. Install the checked picker with the matching download pins for all three platforms. After installation, verify that `lead-next --help` lists both `--start` and `--player` before using these commands.
 
 Use direct starts where the shell cannot find the installed picker or the machine has no local allowance readings. The personal coordinator runs this on its own machine. The work profile has separate accounts and no coordinator. Run `lead-next` for the next ready item. Save its brief in a file. For a player include how to play and where to report the result. The first line can name the seat. The picker adds the selected model and board item.

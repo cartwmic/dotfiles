@@ -110,9 +110,9 @@ class LeadNextCli(unittest.TestCase):
         self.plane_bin = _write_fake_bin(self.dir / "fake-plane-item", f'cat "{self.plane_file}"')
         self.open_items_bin = _write_fake_bin(self.dir / "fake-open-items", f'cat "{self.open_items_file}"')
 
-    def _add_thread(self, tid: str, driver: str, created_at: str, settled_at: str | None = None, seat: str = "Lead") -> None:
+    def _add_thread(self, tid: str, driver: str, created_at: str, settled_at: str | None = None, seat: str = "Lead", title: str = "") -> None:
         payload = {
-            "createdBy": "agent",
+            "createdBy": "agent", "title": title,
             "providerInstanceId": driver,
             "modelSelection": {"instanceId": driver},
             "lineage": {"parentThreadId": None},
@@ -288,9 +288,11 @@ class LeadNextCli(unittest.TestCase):
             self._add_thread(driver, driver, at(-240), at(-120))
         (meters / "history.jsonl").write_text("".join(json.dumps(r)+"\n" for r in sorted(readings, key=lambda r:r["at"])))
         (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
-        for driver in ("codex", "claudeAgent", "antigravity"):
-            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=driver, provider_instance_id=driver,
+        def add_turn(driver):
+            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", run_id=driver, thread_id=driver, provider_instance_id=driver,
                          requested_at=at(-240), completed_at=at(-120), status="completed", payload_json=json.dumps(dict(startedAt=at(-240))))
+        add_turn("codex")
+        add_turn("claudeAgent")
         (self.dir / ".local/bin").mkdir()
         # A committed launch can still lose its reply. Simulate that in the fixture store.
         (self.dir / "accept.py").write_text(f"""
@@ -320,6 +322,12 @@ esac""")
         env = dict(HOME=str(self.dir), XDG_STATE_HOME=str(self.dir), ASK_OWNER_T3_BIN=str(t3),
                    T3CODE_THREAD_ID="parent", SEAT_MODELS_PATH=str(self.seat_models),
                    SEATS_POLICY_PATH=str(REPO / "dot_local/share/agent-harness/seats/seats.json"))
+        t3_store.add(self.t3_home, "workflow_runs", run_id="review", workflow="review",
+                     started_at=at(-1), status="running", input_json=json.dumps({"repo": "test", "pr": 1, "notifyThreadId": "new"}))
+        t3_store.add(self.t3_home, "workflow_steps", run_id="other", kind="agent", name="review-test", thread_id="codex", turn_id="codex")
+        policy = self.dir / "seats.json"
+        policy.write_text(json.dumps(dict(json.loads(Path(env["SEATS_POLICY_PATH"]).read_text()), review_rule=None)))
+        env["SEATS_POLICY_PATH"] = str(policy)
         env["PATH"] = str(share / "blood/bin") + os.pathsep + os.environ["PATH"]
         for name, field, seat, flag in [("t3_code__t3_thread_launch","message","Lead","--start"),
                                         ("t3_code_direct__delegate_task","task","Test Player","--player")]:
@@ -350,7 +358,112 @@ esac""")
         competing["limits"]["windows"][0]["usedPercent"] = 11
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
+        held = start()
+        self.assertIn("two review families cannot fit", held.stdout, held.stderr)
+        self.assertFalse((self.dir / "received").exists())
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, accounts[0]])))
+        env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
+        self.assertIn("Started new", start().stdout)
+        saved = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
+        self.assertEqual(sorted(saved["reviews"]), ["claudeAgent", "codex"])
+        def select(run, *prior):
+            result = subprocess.run(["node","--experimental-strip-types",str(share / "steward-checks/allowance-check.ts"),
+                                     "--review",run,*prior],env={**os.environ,**env},text=True,capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+        import sqlite3
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0],google])))
+        import threading
+        with sqlite3.connect(meters / "dispatch.lock", check_same_thread=False) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            # real-clock: SQLite waits in the Node process, which cannot see a Python fake clock or signal a blocked BEGIN.
+            release = threading.Timer(1, lock.rollback)
+            release.start()
+            try:
+                self.assertEqual(select("review")["accounts"], ["codex","antigravity"])
+            finally:
+                release.join()
+        self.assertEqual(select("review", "codex", "antigravity", "claudeAgent")["accounts"], ["codex","antigravity"])
+        self.assertIn("reading", select("review", *saved["reviews"])["reason"])
+        empty = json.loads(json.dumps(competing))
+        empty["limits"]["windows"][0]["usedPercent"] = 100
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0], google, empty])))
+        self.assertEqual(select("review", *saved["reviews"])["accounts"], ["codex","antigravity"])
+        state = json.loads((meters / "dispatch.json").read_text())
+        self.assertFalse(state["starts"][-1].get("reviews"))
+        self.assertEqual(state["panels"]["review"], ["codex","antigravity"])
+        t3_store.add(self.t3_home, "workflow_runs", run_id="another", workflow="review",
+                     started_at=at(-1), status="running", input_json=json.dumps({"repo":"test","pr":2}))
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0],google,competing])))
+        choice = select("another")
+        self.assertEqual(len(choice["accounts"]), 3)
+        self.assertEqual(len(json.loads((meters / "dispatch.json").read_text())["panels"]), 2)
+        t3_store.finish_workflow(self.t3_home, "review")
+        again = select("another")
+        self.assertAlmostEqual(again["budgets"][0]["spare"]-choice["budgets"][0]["spare"], 0.18, places=3)
+        self.assertEqual(list(json.loads((meters / "dispatch.json").read_text())["panels"]), ["another"])
+        add_turn("antigravity")
+        (meters / "dispatch.json").unlink()
+        (self.dir / "received").unlink()
+        reviewer_only = json.loads(json.dumps(google))
+        reviewer_only["limits"]["windows"][0]["usedPercent"] = 98
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, reviewer_only])))
+        env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
+        for n in range(3, 9):
+            self._add_thread(f"active-{n}", "codex", at(-200))
+        queue = self.plane_file.read_text()
+        jobs = [dict(key=f"JOB-{n}", group="started", handoff=f"Given to: active-{n}", sort_order=n)
+                for n in range(3, 9)]
+        jobs.append(dict(key="JOB-9", group="started", sort_order=1, handoff="Waits for: renewal: room, until tomorrow"))
+        jobs.append(dict(key="JOB-10", group="started", sort_order=0, handoff="Waits for: delivery: laptop, until tomorrow"))
+        waiting = json.loads(queue)
+        waiting[0].update(sort_order=2, group="unstarted", handoff="Waits for: a free place, until JOB-3")
+        self.plane_file.write_text(json.dumps(waiting + jobs))
+        self._write_allowances(at(-1), [dict(driver="claudeAgent", key="kc", kind="weekly", scope="", state="ok",
+            left=80, headroomPerHour=0.5, sessionLeft=80, resetsAt=at(60), jobReady=True)])
+        self.plane_bin.write_text(f'''#!/bin/sh
+case "$LEAD_NEXT_JOB_KIND" in
+player) ;;
+*) test "$6" = "--leads" || exit 4 ;;
+esac
+cat "{self.plane_file}"
+''')
+        report = json.loads(self.run_cli("--json", now=at(0), extra_env=env).stdout)
+        self.assertEqual(len(report["running"]), 6)
+        self.assertEqual(report["paused"], ["JOB-9"])
+        self.assertEqual(report["wake"], "JOB-9")
+        self.assertEqual(self._log_rows()[-1]["running_count"], 6)
+        held = start()
+        self.assertIn("Resume JOB-9", held.stdout, held.stderr)
+        self.assertNotIn("JOB-10", held.stdout)
+        self.assertFalse((self.dir / "received").exists())
+        env["EXPECTED_MODEL"] = "claudeAgent/claude-sonnet-5-5"
+        self.assertIn("Started new", start("--player").stdout)
+        report = json.loads(self.run_cli("--json", now=at(0), extra_env=env).stdout)
+        self.assertIsNone(report["wake"])
+        self.assertIn("Wait", start().stdout)
+        (meters / "dispatch.json").unlink()
+        (self.dir / "received").unlink()
+        env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
+        self._add_thread("retired", "claudeAgent", at(-220), at(-180), title="JOB-9")
+        (meters / "dispatch.json").write_text(json.dumps(dict(since=at(-240), starts=[
+            dict(key="claudeAgent", at=at(-220), cost=0.01, id="retired", kind="lead", item="JOB-9")
+        ])))
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[google, competing])))
+        env["EXPECTED_MODEL"] = "antigravity/gemini-4-neon"
+        jobs[-2]["handoff"] = "Waits for: Google and Cursor gaps, until 2020-01-01"
+        self.plane_file.write_text(json.dumps(waiting + jobs))
+        for options in (env, dict(env, LEAD_NEXT_MOVE="JOB-9:neon")):
+            replacement = self.run_cli("--start", "JOB-9", str(brief), now=at(0), extra_env=options)
+            self.assertFalse((self.dir / "received").exists(), replacement.stdout)
+            self.assertIn("Resume JOB-9", replacement.stdout)
+        (meters / "dispatch.json").unlink()
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, reviewer_only])))
+        env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
+        jobs[-2]["sort_order"] = 12
+        self.plane_file.write_text(json.dumps(waiting + jobs))
         alone = start()
+        self.plane_file.write_text(queue)
         self.assertIn("Started new", alone.stdout, alone.stderr)
         (meters / "dispatch.json").unlink()
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[google, competing])))
@@ -397,12 +510,12 @@ esac""")
         interrupted.touch()
         self.assertNotEqual(start().returncode, 0)
         interrupted.unlink()
-        self.assertNotIn("Started new", start().stdout)
+        self.assertIn("Wait", start().stdout)
         (meters / "dispatch.json").unlink()
         (self.dir / "accepted").touch()
         self.assertIn("Started accepted", start().stdout)
         (self.dir / "accepted").unlink()
-        self.assertNotIn("Started new", start().stdout)
+        self.assertIn("Wait", start().stdout)
         (meters / "dispatch.json").unlink()
         (self.dir / "refuse").touch()
         self.assertNotEqual(start().returncode,0)
@@ -458,8 +571,82 @@ esac""")
         costs = {part["key"]: part["points"] for part in reports()[-1]["parts"]}
         self.assertEqual(costs, {"codex": 2, "claudeAgent": 5})
         outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
-        self.assertEqual(outcomes.count("started"),8)
+        self.assertEqual(outcomes.count("started"),9)
         self.assertEqual(outcomes.count("refused"),1)
+
+    def test_shared_titles_previous_lead_and_utc(self):
+        self._add_thread("first", "claudeAgent", "2026-12-22T01:00:00Z", "2026-12-23T01:00:00Z", title="JOB-3")
+        self._add_thread("second", "codex", "2026-12-23T02:00:00Z", "2026-12-24T02:00:00Z", title="JOB-3")
+        self._add_thread("active", "codex", "2026-12-24T03:00:00Z", title="Lead JOB-4, 5 and JOB-6")
+        self._write_allowances("2026-12-25T06:58:00Z", [
+            dict(driver="claudeAgent", key="kc", kind="weekly", state="ok", left=80, headroomPerHour=0.5),
+            dict(driver="codex", key="kx", kind="weekly", state="ok", left=50, headroomPerHour=-0.5)])
+        self.plane_file.write_text(json.dumps([
+            dict(key="JOB-3", group="started", sort_order=1, lead="first", handoff="Waits for: a place, until JOB-4"),
+            dict(key="JOB-5", group="started", handoff="Given to: retired"),
+            dict(key="JOB-6", group="started", handoff="Given to: retired"),
+            dict(key="JOB-7", handoff="Waits for: delivery: drive, until 2026-12-25"),
+            dict(key="JOB-8", handoff="Waits for: build, until OTH-12", dependency_done=True),
+        ]))
+        r = json.loads(self.run_cli("--json", extra_env={"TZ":"America/Los_Angeles"}).stdout)
+        with self.subTest("titles"):
+            self.assertEqual(r["running"], ["JOB-5","JOB-6"])
+        with self.subTest("previous"):
+            self.assertIsNone(r["wake_model"])
+            self.assertIsNone(r["move_first"])
+        with self.subTest("expiry"):
+            self.assertEqual([w["key"] for w in r["waiting"]], ["JOB-7","JOB-8"])
+
+    def test_wait_end_and_lead_replacement(self):
+        self._add_thread("old", "codex", "2026-12-23T02:00:00Z", "2026-12-24T02:00:00Z", title="JOB-3")
+        self._add_thread("new", "codex", "2026-12-24T01:00:00Z", title="JOB-4")
+        self._write_allowances("2026-12-25T06:58:00Z", [
+            dict(driver="claudeAgent", key="kc", kind="weekly", state="ok", left=80, headroomPerHour=0.5),
+            dict(driver="codex", key="kx", kind="weekly", state="ok", left=50, headroomPerHour=-0.5)])
+        queue = [dict(key="JOB-1", group="completed"),
+                 dict(key="JOB-3", group="started", sort_order=1, handoff="Waits for: a place, until JOB-4"),
+                 dict(key="JOB-4", group="started", handoff="Given to: stale")]
+        waits = ["work, until JOB-1", "count: use, until 2026-12-24", "answer, until card " + "a"*32,
+                 "count: use, until 2026-12-25T07:06:00Z", "work, until JOB-4", "answer, until card " + "b"*32]
+        self.open_items_file.write_text(json.dumps([dict(kind="card", runId="b"*32)]))
+        queue.extend(dict(key=f"JOB-{n}", group="unstarted", sort_order=n, handoff="Waits for: "+note)
+                     for n,note in enumerate(waits,5))
+        def read():
+            self.plane_file.write_text(json.dumps(queue))
+            return json.loads(self.run_cli("--json").stdout)
+        r = read()
+        with self.subTest("stale assignment"):
+            self.assertEqual(r["running"], ["JOB-4"])
+            self.assertEqual(r["pause"], "JOB-4")
+        with self.subTest("ended waits"):
+            self.assertEqual([j["key"] for j in r["waiting"]], ["JOB-5","JOB-6","JOB-7"])
+        with self.subTest("settled account"):
+            self.assertIsNone(r["wake_model"])
+            self.assertIsNone(r["move_first"])
+        queue[1].update(key="JOB-11", handoff="Waits for: room on Codex, until JOB-4")
+        with self.subTest("board account"):
+            self.assertIsNone(read()["wake_model"])
+        queue[1].update(lead="new", wake_id="second")
+        r = read()
+        self.assertIsNone(r["pick"])
+        self.assertEqual(r["wake"], "JOB-11")
+        self.assertEqual(r["wake_id"], "second")
+        for end in ("2026-12-25", "2026-12-25T07:05Z", "2026-12-25T07:05:00Z",
+                    "2026-12-25T07:04:59.999Z", "JOB-1", "card " + "a"*32):
+            with self.subTest(end=end):
+                queue[1].update(group="unstarted", lead="", handoff="Waits for: check, until "+end)
+                self.assertEqual(read()["pick"]["item"]["key"], "JOB-11")
+                queue[1]["group"] = "started"
+                returned = read()
+                self.assertEqual(returned["wake"], "JOB-11")
+                self.assertIsNone(returned["wake_model"])
+                queue[1]["lead"] = "new"
+                returned = read()
+                self.assertEqual(returned["wake"], "JOB-11")
+                self.assertIsNotNone(returned["wake_model"])
+                self.assertNotIn("JOB-11", returned["running"])
+        queue[1].update(handoff="Waits for: count: use, until 2026-12-25T07:05:00.001Z")
+        self.assertNotIn("JOB-11", read()["paused"])
 
     def test_end_to_end_ranking_owner_waits_tail_read_and_action_log_privacy(self) -> None:
         self.plane_file.write_text(json.dumps([

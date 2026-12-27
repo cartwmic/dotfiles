@@ -323,7 +323,7 @@ class CheckIn(FleetCase):
 
     def test_one_report_has_the_decisions_work_waits_and_notes(self):
         self.busy_day()
-        text = self.view()
+        text = self.view("--all-sections")
         for words in ("Waits for the owner: 7", "Garden lead", "Planting.", "Done.", "waits for fish", "Which hose?", "The plumber came.", "Clean the pond filter"):
             self.assertIn(words, text)
         self.assertNotIn("Not shown:", text)
@@ -370,7 +370,7 @@ class CheckIn(FleetCase):
                            ("no list", {"stdout": "{}"}), ("too many to be all of them", {"stdout": json.dumps([merged_pr(1)] * 1000)})):
             with self.subTest(name=name):
                 self.gh = {**good, "merged": spec}
-                text = self.view()
+                text = self.view("--all-sections")
                 self.assertIn("Could not be read: finished changes.", text)
                 self.assertIsNone(self.rows()[-1]["merged"])
         self.gh = {**good, "opened": {"exit": 1, "stderr": "no"}}
@@ -379,7 +379,7 @@ class CheckIn(FleetCase):
         self.assertIn("Could not be read: changes being built.", text)
 
     def test_missing_start_collects_three_days(self):
-        self.view()
+        self.view("--all-sections")
         self.assertEqual(sorted(self.calls("gh")), [
             "search prs --owner @me --limit 1000 --merged --merged-at >=2026-12-05T20:00:00Z --json number,title,repository,body,closedAt",
             "search prs --owner @me --limit 1000 --state open --archived=false --json number,title,repository,body,isDraft"])
@@ -437,7 +437,7 @@ class CheckIn(FleetCase):
         (self.state / "steward-threads.json").write_text(json.dumps({"a": "mcp:steward"}), encoding="utf-8")
         for tid in (COORDINATOR, "mcp:steward", "mcp:lead"):
             self.add_thread(tid, tid, "Words.", project="dot", updated_at="2026-12-08T10:00:00Z")
-        text = self.view()
+        text = self.view("--all-sections")
         self.assertIn("mcp:lead", text)
         self.assertNotIn("mcp:steward", text)
         self.assertNotIn(COORDINATOR, text)
@@ -538,7 +538,8 @@ class CatchUp(FleetCase):
         follow = self.view("--since", NOW, **env)
         self.assertIn("Garden audit ready", follow)
         self.assertIn("Roof audit ready: https://shartifacts.example.invalid/view/roof1. Backup failed.", follow, "older linked verbatim notice must keep its full text including trailing alerts")
-        self.assertIn('Saved news, 1 unread', follow, "unacknowledged older ordinary saved news must fold by subject and stay until seen")
+        self.assertIn("Background chore merged", follow, "unacknowledged older ordinary saved news must stay listed in consolidated unread results until seen")
+        self.assertIn("unread-results seen --id", follow)
 
     def test_existing_unread_answer_survives_compaction_and_new_main_chat_until_seen_and_no_save_shown(self):
         workflows = Path(self.home()) / ".t3/workflows"
@@ -604,7 +605,7 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
         self.assertEqual(saved_before_bg, saved_after_bg, "--no-save-shown must not overwrite last_shown")
 
         rerun = self.view("--since", hours_ago(3), **env)
-        self.assertIn("## New answers, results and news", rerun, "explicit --since rerun must keep new answers in full")
+        self.assertIn("### TextFold — 1 unread", rerun, "explicit --since rerun must keep consolidated unread subject in full")
         self.assertIn("What is TextFold", rerun)
 
         other = self.view(T3CODE_THREAD_ID="thread-unrelated-project", **env)
@@ -777,7 +778,7 @@ sys.exit(0)
         self.state_md.write_text("## Unsent FYIs\n- New hose.\n## Held threads (today)\n- `mcp:shed` until spring\n## Other\nPrivate notes.")
         self.gh["opened"]["stdout"] = json.dumps([dict(open_pr(1), body="New for you: Repair roof"), open_pr(2, "Paint fence", draft=False)])
         self.gh["merged"]["stdout"] = json.dumps([merged_pr(3, "Replace gate")])
-        text = self.material()
+        text = self.view("--all-sections", HOME=self.home())
         for words in ("The pond leaked.", "sprinkler paused no water", "Which hose?", "review someone/garden #1 waiting agent proof",
                       "land someone/garden #2 #3 running tests", "Garden", "Planting next.", "waiting for rain", "Shed", "until spring", "Repair roof", "Paint fence", "Replace gate", "New hose."):
             self.assertIn(words, text)
@@ -790,7 +791,7 @@ sys.exit(0)
         self.say("19:59", "status?", "owner")
         self.add_thread("a", "Roof", "Tiles missing.\nIdle: until morning", run_status="failed")
         self.add_thread("b", "Fence", "One coat finished.\nStill painting.", run_status="interrupted")
-        text = self.view(HOME=self.home())
+        text = self.view("--all-sections", HOME=self.home())
         self.assertIn("failed Tiles missing. Idle: until morning", text)
         self.assertIn("interrupted One coat finished. Still painting.", text)
 
@@ -880,13 +881,13 @@ sys.exit(0)
         self.say("07:00", "Earlier chat.", "owner")
         self.say("19:59", "status?", "owner")
         self.add_thread("survey", "Survey", "Two leaks. " + "Details. " * 100, settled_at=hours_ago(36))
-        text = self.material()
+        text = self.view("--all-sections", HOME=self.home())
         self.assertIn("Two leaks.", text)
         self.assertNotIn("Details. " * 50, text)
         self.assertNotIn("Earlier chat.", text)
-        self.assertIn("Details. " * 50, self.view("--since", hours_ago(40)))
-        self.view("--since", hours_ago(14))
-        text = self.material()
+        self.assertIn("Details. " * 50, self.view("--all-sections", "--since", hours_ago(40)))
+        self.view("--all-sections", "--since", hours_ago(14))
+        text = self.view("--all-sections", HOME=self.home())
         self.assertIn("Earlier chat.", text)
         self.assertNotIn("Two leaks.", text)
 
@@ -942,13 +943,13 @@ sys.exit(0)
         self.add_thread("survey", "Survey", "Two leaks.", settled_at=hours_ago(15))
         self.add_run("broken", "review", "Roof", status="failed", started_at=hours_ago(16), ended_at=hours_ago(15))
         self.gh["merged"]["stdout"] = json.dumps([merged_pr(1, "Paint fence", hours=15), merged_pr(2, "Late work", hours=1)])
-        for args in ((), ("--since", "2026-12-08T03:44:00Z")):
+        for args in (("--all-sections",), ("--all-sections", "--since", "2026-12-08T03:44:00Z")):
             with self.subTest(args=args):
                 text = self.view(*args, HOME=self.home(), FLEET_VIEW_NOW="2026-12-08T16:45:00Z")
                 for words in ("Two leaks.", "review Roof failed", "Paint fence"):
                     self.assertIn(words, text)
                 self.assertNotIn("Late work", text)
-                if args:
+                if len(args) > 1:
                     self.assertIn("The survey arrived.", text)
                 else:
                     self.assertIn("No start time supplied", text)
@@ -956,9 +957,9 @@ sys.exit(0)
     def test_missing_start_never_shortens_the_saved_window(self):
         self.say("19:59", "status?", "owner")
         self.add_thread("survey", "Survey", "Two leaks.", settled_at=hours_ago(90))
-        self.assertIn("Two leaks.", self.view("--since", hours_ago(96)))
-        self.assertIn("Two leaks.", self.material())
-        self.assertNotIn("Two leaks.", self.view("--since", hours_ago(1)))
+        self.assertIn("Two leaks.", self.view("--all-sections", "--since", hours_ago(96)))
+        self.assertIn("Two leaks.", self.view("--all-sections", HOME=self.home()))
+        self.assertNotIn("Two leaks.", self.view("--all-sections", "--since", hours_ago(1)))
         for value in ("wrong", hours_ago(-2)):
             self.assertNotEqual(self.run_view("--since", value).returncode, 0)
 
@@ -970,10 +971,10 @@ sys.exit(0)
         self.add_thread("a", "Old survey", "Old result.", settled_at=hours_ago(3))
         self.add_thread("b", "New survey", "New result.", settled_at=hours_ago(1), run_status="cancelled")
         self.add_run("broken", "review", "Gate", status="failed", ended_at=hours_ago(3), started_at=hours_ago(5))
-        first = self.view("--since", hours_ago(6), HOME=self.home())
+        first = self.view("--all-sections", "--since", hours_ago(6), HOME=self.home())
         for words in ("Paint fence", "Old result."):
             self.assertIn(words, first)
-        for args in (("--since", hours_ago(2)), ()):
+        for args in (("--all-sections", "--since", hours_ago(2)), ("--all-sections",)):
             text = self.view(*args, HOME=self.home())
             for words in ("Is the well safe?", "Fix roof", "review Gate failed"):
                 self.assertIn(words, text)
@@ -1028,14 +1029,14 @@ sys.exit(0)
         self.con.execute("INSERT INTO fixture_rows VALUES ('helper', ?)", (json.dumps({
             "thread_id": "lead", "status": "interrupted", "updated_at": hours_ago(2),
             "payload_json": json.dumps({"title": "Remote reader", "result": "Stopped with its parent."})}),))
-        text = self.material()
+        text = self.view("--all-sections", HOME=self.home())
         self.assertIn("Paused.", text)
         self.assertNotIn("Remote reader", text)
 
     def test_crashed_parent_stays_visible_when_the_helper_stopped_with_it(self):
         self.add_thread("lead", "Garden", "Connection lost.", run_status="failed")
         self.add_thread("child", "Remote reader", "Stopped with its parent: connection lost.", parent="lead", run_status="interrupted")
-        text = self.material()
+        text = self.view("--all-sections", HOME=self.home())
         self.assertIn("failed Connection lost.", text)
         self.assertNotIn("Remote reader", text)
 
@@ -1061,7 +1062,7 @@ sys.exit(0)
         self.say("19:59", "catch me up", "owner")
         self.gh["merged"]["stdout"] = json.dumps([merged_pr(1, "Paint fence", hours=7), merged_pr(2, "Fix roof", hours=1)])
         self.add_thread("a", "Old survey", "Old result.", settled_at=hours_ago(7))
-        text = self.view(HOME=self.home())
+        text = self.view("--all-sections", HOME=self.home())
         self.assertIn("Fix roof", text)
         self.assertIn("The fence is painted.", text)
         self.assertIn("Old result.", text)
@@ -1075,7 +1076,7 @@ sys.exit(0)
         self.say("18:01", "The fence is painted.")
         self.oi["json"]["stdout"] = json.dumps([card_entry("second", "shed: Paint the shed?")])
         self.say("19:59", "catch me up", "owner")
-        text = self.material()
+        text = self.view("--with-chat", HOME=self.home())
         self.assertIn("Is the well safe?", text)
         self.assertIn("The sample is clean.", text)
         self.assertIn("Paint the shed?", text)
@@ -1088,7 +1089,7 @@ sys.exit(0)
         self.say("12:00", "Merged the hose change.", "agent")
         self.say("13:00", "The shed key is only with you:\n\n## Steps\n1. Bring it.")
         self.say("19:59", "catch me up", "owner")
-        text = self.view("--since", hours_ago(11), HOME=self.home())
+        text = self.view("--all-sections", "--since", hours_ago(11), HOME=self.home())
         self.assertIn("Chat material from: 8 December 09:00, 11 hours ago.", text)
         said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
         self.assertEqual(said, """
@@ -1114,7 +1115,7 @@ The owner, 8 December 19:59:
         self.say("10:00", "Buy the filter.", "voice")
         self.say("11:00", "Delete the garden.", "stranger")
         self.say("19:59", "catch me up", "owner")
-        text = self.view("--since", hours_ago(11), HOME=self.home())
+        text = self.view("--with-chat", "--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 10:00", text)
         self.assertIn("Water the beds", text)
         for gone in ("Delete the garden", "sign-in-1"):
@@ -1126,7 +1127,7 @@ The owner, 8 December 19:59:
         self.say("19:50", "Catch me up please", "owner")
         self.say("19:51", "I am collecting it.")
         self.say("19:52", "and keep it short", "owner")
-        text = self.view("--since", hours_ago(11), HOME=self.home())
+        text = self.view("--with-chat", "--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 09:00", text)
         self.assertIn("> The well is dry.", text)
 
@@ -1136,7 +1137,7 @@ The owner, 8 December 19:59:
         self.say("19:50", "catch me up", "owner")
         self.say("19:51", "Here is the list.")
         self.say("19:54", "catch me up should also cover the well", "owner")
-        text = self.view("--since", hours_ago(11), HOME=self.home())
+        text = self.view("--with-chat", "--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 09:00", text)
         self.assertIn("> The well is dry.", text)
 
@@ -1145,7 +1146,7 @@ The owner, 8 December 19:59:
         self.say("10:00", "The well is dry.")
         self.say("19:00", "catch me up", "owner")
         self.say("19:40", "include the corrections too", "owner")
-        text = self.view("--since", hours_ago(11), HOME=self.home())
+        text = self.view("--with-chat", "--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 09:00", text)
         self.assertIn("> The well is dry.", text)
 
@@ -1154,7 +1155,7 @@ The owner, 8 December 19:59:
         self.say("12:00", "catch me up", "owner")
         self.say("12:01", "The well is dry.")
         self.say("19:59", "catch me up", "owner")
-        text = self.view("--since", hours_ago(11), HOME=self.home())
+        text = self.view("--with-chat", "--since", hours_ago(11), HOME=self.home())
         self.assertIn("8 December 12:00", text)
         self.assertIn("> The well is dry.", text)
         self.assertIn("Water the beds", text)
@@ -1162,7 +1163,7 @@ The owner, 8 December 19:59:
     def test_a_quote_is_its_words_and_not_its_address(self):
         self.say("09:00", "[Assistant quote](t3-citation://v1/e/t/m%253A0?text=The+well%27s+dry+%281+%2B+1%29.&start=0&end=9&prefix=a&suffix=b) fix it", "owner")
         self.say("19:59", "catch me up", "owner")
-        self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.view("--since", hours_ago(11), HOME=self.home()))
+        self.assertIn("> “The well's dry (1 + 1).” fix it\n", self.view("--with-chat", "--since", hours_ago(11), HOME=self.home()))
 
     def test_consecutive_owner_messages_within_fifteen_minutes_stay_together_in_since(self):
         add_message(self.con, "thread-main", "m-0740", "user", "2026-12-25T07:35:43.000Z", "Earlier unrelated note", "user")
@@ -1176,7 +1177,7 @@ The owner, 8 December 19:59:
         self.con.commit()
         talk = fs.read_talk(self.db, "thread-main", fs.parse_time("2026-12-25T16:45:00Z"), since=fs.parse_time("2026-12-25T08:05:49.843Z"))
         self.assertEqual(talk["since"], fs.parse_time("2026-12-25T07:50:44.409Z"))
-        text = self.view("--since", "2026-12-25T08:05:49.843Z", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
+        text = self.view("--all-sections", "--since", "2026-12-25T08:05:49.843Z", HOME=self.home(), FLEET_VIEW_NOW="2026-12-25T16:45:00Z")
         said = text.split("# Said in this chat since then\n")[1].split("\n# Merged")[0]
         self.assertIn("Exactly fifteen minutes earlier", said)
         self.assertIn("what it's this?", said)
@@ -1272,7 +1273,7 @@ The owner, 8 December 19:59:
         self.gh["merged"]["stdout"] = json.dumps([
             merged_pr(1, body="New for you: The gate closes by itself.", hours=50), merged_pr(2, body="New for you: nothing new"), merged_pr(3, title="Oil the hinge"),
             merged_pr(4, title="Land #3", hours=1), merged_pr(5, body="New for you: Too old.", hours=80)])
-        text = self.view("--since", hours_ago(59), HOME=self.home())
+        text = self.view("--all-sections", "--since", hours_ago(59), HOME=self.home())
         self.assertIn("--merged-at >=2026-12-06T09:00:00Z", "\n".join(self.calls("gh")))
         self.assertIn("The pond is dry.", text)
         self.assertNotIn("Outside window.", text)
@@ -1298,7 +1299,7 @@ The owner, 8 December 19:59:
         self.assertIn("# Waits for the owner: not known", text)
         self.assertIn("Could not be read: questions and requests.", text)
         self.gh["merged"] = {"exit": 1, "stderr": "boom"}
-        self.assertIn("(merged does not mean installed)\nNot known.\n", self.material())
+        self.assertIn("(merged does not mean installed)\nNot known.\n", self.view("--all-sections", HOME=self.home()))
         self.assertRegex(self.view(FLEET_VIEW_T3_DB=str(self.dir / "none.sqlite")), r"Could not be read: .*what was said in this chat")
 
     def test_outside_a_chat_and_after_a_coordinator_clear_the_same_report_works(self):

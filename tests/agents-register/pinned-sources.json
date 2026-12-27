@@ -62,13 +62,6 @@
   },
   "alert_steward_pins": [
     {
-      "label": "k8s/homelab-steward/configmap.yaml STATE_DIR",
-      "role": "replaces",
-      "repo": "homelab",
-      "file": "k8s/homelab-steward/configmap.yaml",
-      "needle": "STATE_DIR: \"/home/agent/.local/share/alert-steward\""
-    },
-    {
       "label": "k8s/homelab-steward/configmap.yaml T3_PROJECT_DIR",
       "role": "replaces",
       "repo": "homelab",
@@ -76,25 +69,11 @@
       "needle": "T3_PROJECT_DIR: \"/home/agent/alert-steward\""
     },
     {
-      "label": "k8s/homelab-steward/configmap.yaml THREAD_TITLE",
-      "role": "replaces",
-      "repo": "homelab",
-      "file": "k8s/homelab-steward/configmap.yaml",
-      "needle": "THREAD_TITLE: \"Alert steward\""
-    },
-    {
       "label": "k8s/homelab-steward/pod.patch.yaml mkdir",
       "role": "replaces",
       "repo": "homelab",
       "file": "k8s/homelab-steward/pod.patch.yaml",
       "needle": "\"mkdir\", \"-p\", \"/home/agent/alert-steward\""
-    },
-    {
-      "label": "k8s/homelab-steward/brief.md createdBy",
-      "role": "replaces",
-      "repo": "homelab",
-      "file": "k8s/homelab-steward/brief.md",
-      "needle": "\"createdBy\":\"alert-steward\""
     },
     {
       "label": "k8s/homelab-steward/brief.md message-tag",
@@ -129,7 +108,7 @@
       "role": "related",
       "repo": "homelab",
       "file": "k8s/cliproxyapi/make-config.sh",
-      "needle": "steward alert-steward; do"
+      "needle": "steward alert-steward kgate-builder; do"
     },
     {
       "label": "coordinator:leads/alert-steward.json",

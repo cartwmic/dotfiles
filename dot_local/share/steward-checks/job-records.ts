@@ -3,8 +3,12 @@ import { DatabaseSync } from "node:sqlite";
 import type { Turn } from "./job-pace.ts";
 import { pool } from "./job-pace.ts";
 
+export function standingThread(title: string) {
+  return /^(?:Main|Coordinator|Homelab)$/i.test(title) || /^Homelab Lead:/i.test(title);
+}
+
 export function recentTurns(db: DatabaseSync, since: number, starts = new Map<string, string>()) {
-  const meta = db.prepare(`SELECT t.created_at, t.archived_at, t.deleted_at,
+  const meta = db.prepare(`SELECT json_extract(t.payload_json,'$.title') AS title, t.created_at, t.archived_at, t.deleted_at,
     json_extract(t.payload_json,'$.settledAt') AS settled,
     json_extract(t.payload_json,'$.createdBy') AS author,
     json_extract(t.payload_json,'$.lineage.parentThreadId') AS parent,
@@ -17,7 +21,7 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
   const groups = new Map<string, Turn[]>();
   const metadata = new Map<string, ReturnType<typeof meta.get>>();
   // Match the executed-run index. A turn can begin before the first reading.
-  const rows = db.prepare(`SELECT requested_at,thread_id,provider_instance_id,json_extract(payload_json,'$.modelSelection.model') AS model,
+  const rows = db.prepare(`SELECT run_id,requested_at,thread_id,provider_instance_id,json_extract(payload_json,'$.modelSelection.model') AS model,
     json_extract(payload_json,'$.startedAt') AS started,completed_at FROM orchestration_v2_projection_runs
     WHERE rowid IN (
       SELECT rowid FROM orchestration_v2_projection_runs
@@ -41,7 +45,9 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
     const prior = first && created < since && (lead || player) ? preceding.get(id, String(row.requested_at)) : undefined;
     turns.push({
       id,
+      turnId: String(row.run_id),
       kind: lead ? "lead" : player ? "player" : "other",
+      standing: standingThread(String(m?.title)),
       created,
       previousPool: prior ? pool(String(prior.provider_instance_id), String(prior.model)) : undefined,
       start: Date.parse(String(row.started)),

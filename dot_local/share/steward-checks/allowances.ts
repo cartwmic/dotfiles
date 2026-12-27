@@ -430,7 +430,7 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
     const stage: WarningStage | undefined = a.resetsAt === null ? undefined : rest === 0 ? "used up" : belowTen ? "below-10" : undefined;
     const state: Judged["state"] = stage === "used up" ? "used up" : stage !== undefined || range?.side === "too fast" ? "low" : "ok";
     const log: Judged = {
-      name: `${owner} ${thing}`, key: a.key, driver: a.driver, kind: a.kind, scope: a.scope, state, left,
+      name: `${owner} ${thing}`, key: a.key, driver: a.driver, kind: a.kind, scope: a.scope, state, left: rest,
       perDay: burn.rate === null ? null : Number((burn.rate * 24).toFixed(2)),
       perHour: burn.rate === null ? null : Number(burn.rate.toFixed(2)),
       mayUsePerHour: mayUse === null ? null : Number(mayUse.toFixed(2)),

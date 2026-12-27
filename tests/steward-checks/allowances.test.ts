@@ -477,3 +477,9 @@ describe("Public reset dates", () => {
     assert.equal(check({ history: earlier(reading, 1, 90, 0) }).expected, undefined);
   });
 });
+
+it("keeps fractional weekly room for spending decisions while rounding the notice", () => {
+  const r = run(t3(account("antigravity", [{ used: 96.39249 }])));
+  assert.ok(Math.abs(r.allowances[0]!.left! - 3.60751) < 1e-8);
+  assert.match(texts(r).join(" "), /4% left/);
+});

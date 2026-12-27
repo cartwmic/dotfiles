@@ -75,6 +75,18 @@ def evidence(db, kind, args):
     if kind == "project":
         checkout, = args
         return project_id(db, checkout)
+    if kind == "review-panel":
+        run, repo, pr, head = args
+        row = db.execute("""
+          SELECT s.result_json FROM workflow_steps s JOIN workflow_runs r ON r.run_id=s.run_id
+          WHERE s.run_id=? AND r.workflow='review' AND s.name='review-panel' AND s.kind='step'
+            AND s.status='completed' AND json_extract(r.input_json,'$.repo')=?
+            AND json_extract(r.input_json,'$.pr')=?""", (run, repo, int(pr))).fetchone()
+        if row:
+            panel = json.loads(json.loads(row[0])).get("value")
+            if panel and panel.get("head") == head:
+                return panel["accounts"]
+        return None
     if kind == "review-thread":
         run, step, model = args
         row = db.execute("""

@@ -211,7 +211,7 @@ const { linkedComputers } = lookBack;
 const row = (name, more = {}) => JSON.stringify({ id: `id-${name}`, name, folder: '/f', ...more });
 const read = (text) => { try { return linkedComputers(text).map((c) => c.name); } catch (err) { return err.message; } };
 const list = (...rows) => `version: 1\nlook_back_computers:\n${rows.map((r) => `  - ${r}\n`).join('')}schedules:\n  a:\n    enabled: true\n`;
-same(read(fs.readFileSync(approvalsPath, 'utf8')), ['agent-host', 'budget-steward', 'homelab-steward', 'spotify-steward'], 'the shipped list');
+same(read(fs.readFileSync(approvalsPath, 'utf8')), ['agent-host', 'budget-steward', 'homelab-steward'], 'the shipped list');
 same([read(list(row('a'))), read(list(row('a'), row('b')))], [['a'], ['a', 'b']], 'a row more is a computer more');
 same(['version: 1\nschedules:\n', 'look_back_computers: []\nschedules:\n', 'look_back_computers:   # none\nschedules:\n', list()].map(read), [[], [], [], []], 'no list and an empty list are no other computer');
 const broken = {
@@ -257,18 +257,18 @@ const run = async (reply = allClear()) => {
 const NEEDS = 'It needs you to find out why, and to get the missing part checked or accept the gap.';
 const top = (r) => r.summary.split('\n').find((line) => line.startsWith('Read: '));
 const answer = (answers) => { script.computer = (name, opts) => (answers[name] ?? computerRead)(opts); };
-const FOUR = ['agent-host', 'budget-steward', 'homelab-steward', 'spotify-steward'];
-const ALL_READ = 'Read: omarchy (this computer), agent-host, budget-steward, homelab-steward, spotify-steward. Not read: none.';
+const THREE = ['agent-host', 'budget-steward', 'homelab-steward'];
+const ALL_READ = 'Read: omarchy (this computer), agent-host, budget-steward, homelab-steward. Not read: none.';
 
 // everything read, nothing found
 let r = await run();
-same([r.outcome, r.summary, r.messages.length, r.turns], ['healthy', `${ALL_READ}\nNothing new.`, 0, 1], 'all five read');
-same(r.rows.map((x) => [x.outcome, x.detail, x.read, x.not_read]), [['healthy', r.summary, ['omarchy', ...FOUR], []]], 'one row names the computers');
+same([r.outcome, r.summary, r.messages.length, r.turns], ['healthy', `${ALL_READ}\nNothing new.`, 0, 1], 'all four read');
+same(r.rows.map((x) => [x.outcome, x.detail, x.read, x.not_read]), [['healthy', r.summary, ['omarchy', ...THREE], []]], 'one row names the computers');
 same(r.helpers.map((c) => [c.name, c.opts.environment]), lookBack.linkedComputers(shipped).map((c) => [`read-${c.name}`, c.id]), 'one helper on each computer of the list and nowhere else');
 same([...new Set(r.helpers.map((c) => c.opts.timeout))], ['10 minutes'], 'the time limit is T3\'s');
-same(allCalls.pop(), { n: 4, concurrency: 'unbounded' }, 'side by side');
+same(allCalls.pop(), { n: 3, concurrency: 'unbounded' }, 'side by side');
 const scout = modelOf(seatModels.scout);
-same(r.helpers.map((c) => c.opts.model), [scout, { instanceId: 'pi', model: 'steward-hub/claude-sonnet-5-5' }, scout, scout], 'the model for scheduled reads, and the one of the row that names its own');
+same(r.helpers.map((c) => c.opts.model), [scout, { instanceId: 'pi', model: 'steward-hub/claude-sonnet-5-5' }, scout], 'the model for scheduled reads, and the one of the row that names its own');
 for (const { opts } of r.helpers) if (!/^Seat: Scout — \S/.test(opts.brief) || !opts.brief.includes('count_days.py 1`') || !opts.brief.includes('last 24 hours') || !opts.brief.includes('at most 6') || !opts.brief.includes('`skipped-` is normal')) fail(`the brief of a helper: ${opts.brief.slice(0, 900)}`);
 day(1);
 if (!(await run()).helpers.every((c) => c.opts.brief.includes('count_days.py 7`'))) fail('on Mondays the last 7 days');
@@ -301,24 +301,24 @@ const wrong = {
 };
 const notRead = async (why) => {
   r = await run(allClear('HEALTHY'));
-  same([r.outcome, r.summary, r.messages.length], ['flagged', `This look back is not complete: spotify-steward could not be read.\n${NEEDS}\nRead: omarchy (this computer), agent-host, budget-steward, homelab-steward. Not read: spotify-steward (${why}).`, 1], `not read: ${why}`);
-  same([r.rows[0].read, r.rows[0].not_read], [['omarchy', ...FOUR.slice(0, 3)], ['spotify-steward']], 'the row');
-  if (!r.messages[0].includes(`spotify-steward (${why})`) || !r.brief.includes(`### spotify-steward\nNot read: ${why}.`)) fail(`the message and the brief say it: ${r.messages[0]}`);
+  same([r.outcome, r.summary, r.messages.length], ['flagged', `This look back is not complete: homelab-steward could not be read.\n${NEEDS}\nRead: omarchy (this computer), agent-host, budget-steward. Not read: homelab-steward (${why}).`, 1], `not read: ${why}`);
+  same([r.rows[0].read, r.rows[0].not_read], [['omarchy', ...THREE.slice(0, 2)], ['homelab-steward']], 'the row');
+  if (!r.messages[0].includes(`homelab-steward (${why})`) || !r.brief.includes(`### homelab-steward\nNot read: ${why}.`)) fail(`the message and the brief say it: ${r.messages[0]}`);
 };
-for (const [why, reply] of Object.entries(wrong)) { answer({ 'read-spotify-steward': reply }); await notRead(why.trim()); }
+for (const [why, reply] of Object.entries(wrong)) { answer({ 'read-homelab-steward': reply }); await notRead(why.trim()); }
 // a text that is only an all-clear word is left out of a finding, and nothing else is
-answer({ 'read-spotify-steward': changed(() => ({ status: 'not-read', why: 'x' })) });
+answer({ 'read-homelab-steward': changed(() => ({ status: 'not-read', why: 'x' })) });
 for (const [text, kept] of [['HEALTHY', false], ['**None.**', false], ['Nothing to report.', false], ['', false], ['None of the failures repeat.', true], ['Healthy, and the queue is empty again.', true]]) {
   for (const status of ['healthy', 'finding']) {
     r = await run({ status, text });
     // the model's own finding stands first, any other text below this file's
     const [first, ...below] = r.summary.split('\n').filter((line) => !line.startsWith('Read: ') && line !== NEEDS);
-    same([first, below], kept && status === 'finding' ? [text, []] : ['This look back is not complete: spotify-steward could not be read.', kept ? [text] : []], `${status}: ${text}`);
+    same([first, below], kept && status === 'finding' ? [text, []] : ['This look back is not complete: homelab-steward could not be read.', kept ? [text] : []], `${status}: ${text}`);
   }
 }
 answer({});
 same((await run(allClear('NONE'))).summary, `${ALL_READ}\nNONE`, 'an all-clear keeps its word');
-script.fails = (name) => (name === 'read-spotify-steward' ? 'the agent could not be started: it does not answer' : null);
+script.fails = (name) => (name === 'read-homelab-steward' ? 'the agent could not be started: it does not answer' : null);
 await notRead('the agent could not be started: it does not answer');
 same(top(await run('a pattern')), top(r), 'and is still said under a finding of the model');
 if (!(await run('a pattern')).summary.startsWith('a pattern\n')) fail('and is told first');
@@ -370,15 +370,15 @@ const report = async (keep) => {
 answer({ 'read-agent-host': (o) => computerRead(o, { refused: { merge: 2 }, missing: ['landings'] }, mistakes) });
 r = await report();
 same([r.outcome, r.summary, r.messages, r.computers], ['precheck-quiet', URL_LINE, 0, ALL_READ], 'the page, all read');
-same(r.calls.map((c) => c.name), FOUR.map((n) => `read-${n}`), 'four helpers and no other model');
+same(r.calls.map((c) => c.name), THREE.map((n) => `read-${n}`), 'three helpers and no other model');
 for (const { opts } of r.calls) if (!opts.brief.includes('count_days.py 7`') || !opts.brief.includes('Leave `mistakes` empty')) fail(`counts of 7 days and nothing else: ${opts.brief.slice(0, 1500)}`);
-same([r.others.map((o) => Object.keys(o)), r.others[0].counts.refused], [FOUR.map(() => ['name', 'counts']), { merge: 2 }], 'the numbers for the tables, and no words of a helper');
-same(r.rows.map((x) => [x.outcome, x.detail, x.read, x.not_read]), [['precheck-quiet', URL_LINE, ['omarchy', ...FOUR], []]], 'its row');
+same([r.others.map((o) => Object.keys(o)), r.others[0].counts.refused], [THREE.map(() => ['name', 'counts']), { merge: 2 }], 'the numbers for the tables, and no words of a helper');
+same(r.rows.map((x) => [x.outcome, x.detail, x.read, x.not_read]), [['precheck-quiet', URL_LINE, ['omarchy', ...THREE], []]], 'its row');
 const plainBin = process.env.STEWARD_MISTAKES_REPORT_BIN;
 process.env.STEWARD_MISTAKES_REPORT_BIN = fakeBin('report-todo', `'${plainBin}' "$@" >/dev/null\necho 'todo: “A” (WORK-1) fell.'\necho 'todo: Next to repair: “B” (WORK-2).'\necho 'state: {"WORK-1": "live", "nobody has": "WORK-2"}'\necho ${URL_LINE}`);
 r = await report();
 const told = 'Failures that repeat: “A” (WORK-1) fell. Next to repair: “B” (WORK-2).\nIt needs you to finish, repeat or start repairs as your playbook says, without asking the owner.';
-same([r.outcome, r.messages, r.calls.length, r.summary.startsWith(told), r.summary.includes(URL_LINE)], ['flagged', 1, 4, true, true], 'what to do with the failures is told, and no other model runs');
+same([r.outcome, r.messages, r.calls.length, r.summary.startsWith(told), r.summary.includes(URL_LINE)], ['flagged', 1, 3, true, true], 'what to do with the failures is told, and no other model runs');
 if (!sends().at(-1).stdin.startsWith(told)) fail(`the Coordinator reads it first: ${sends().at(-1).stdin}`);
 same(r.rows.map((x) => [x.outcome, x.detail])[0], ['precheck-quiet', URL_LINE], 'the row with the page address stays');
 same(fs.readFileSync(casesRan, 'utf8'), 'run --all-models --daily\n'.repeat(2), 'each morning starts the cases that have no answer yet');
@@ -396,16 +396,16 @@ r = await report();
 same([r.outcome, r.summary, r.messages, fs.readFileSync(casesRan, 'utf8')], ['precheck-quiet', URL_LINE, 0, 'run --all-models --daily\n'.repeat(3)], 'switched off: the page alone');
 fs.rmSync(path.join(tmpState, 'agent-ops', 'agent-cases-off'));
 process.env.STEWARD_MISTAKES_REPORT_BIN = plainBin;
-script.fails = (name) => (name === 'read-spotify-steward' ? 'it is off' : null);
+script.fails = (name) => (name === 'read-homelab-steward' ? 'it is off' : null);
 r = await report();
-same([r.outcome, r.summary.split('\n').slice(0, 4), r.messages, r.others[3]], ['flagged', ['This look back is not complete: spotify-steward could not be read.', NEEDS, 'Read: omarchy (this computer), agent-host, budget-steward, homelab-steward. Not read: spotify-steward (it is off).', URL_LINE], 1, { name: 'spotify-steward', notRead: 'it is off' }], 'one not read: a finding, with the page');
-same(r.rows.map((x) => [x.outcome, x.not_read]).slice(0, 2), [['precheck-quiet', ['spotify-steward']], ['flagged', ['spotify-steward']]], 'the row with the page address stays');
+same([r.outcome, r.summary.split('\n').slice(0, 4), r.messages, r.others[2]], ['flagged', ['This look back is not complete: homelab-steward could not be read.', NEEDS, 'Read: omarchy (this computer), agent-host, budget-steward. Not read: homelab-steward (it is off).', URL_LINE], 1, { name: 'homelab-steward', notRead: 'it is off' }], 'one not read: a finding, with the page');
+same(r.rows.map((x) => [x.outcome, x.not_read]).slice(0, 2), [['precheck-quiet', ['homelab-steward']], ['flagged', ['homelab-steward']]], 'the row with the page address stays');
 r = await report(true);
-same([r.outcome, r.messages, r.rows.at(-1).not_read], ['precheck-quiet', 0, ['spotify-steward']], 'the same the next day: its row has it, and nobody is told again');
+same([r.outcome, r.messages, r.rows.at(-1).not_read], ['precheck-quiet', 0, ['homelab-steward']], 'the same the next day: its row has it, and nobody is told again');
 script.fails = () => null;
 r = await report(true);
 same([r.outcome, r.messages], ['precheck-quiet', 0], 'all read again');
-script.fails = (name) => (name === 'read-spotify-steward' ? 'it is off' : null);
+script.fails = (name) => (name === 'read-homelab-steward' ? 'it is off' : null);
 same((await report(true)).messages, 1, 'and told anew when it happens again');
 script.fails = () => null;
 
@@ -430,16 +430,16 @@ same([await page(live), await page(live)], [1, 0], 'switched on again: what came
 await page(ready);
 fs.writeFileSync(wfFile, fs.readFileSync(wfFile, 'utf8').split('\n').slice(0, -2).join('\n') + '\n');
 same([await page(ready), await page(ready)], [1, 0], 'a message of which nothing says that it was sent is sent the next day');
-script.fails = (name) => (name === 'read-spotify-steward' ? 'it is off' : null);
+script.fails = (name) => (name === 'read-homelab-steward' ? 'it is off' : null);
 process.env.STEWARD_AGENT_CASES_BIN = fakeBin('agent-cases-broken-2', 'echo "Not tried: lead" >&2; exit 1');
 day(1);
 same(await page(ready), 1, 'a computer is off and cases did not start');
 day(2);
 same(await page(ready), 0, 'on Tuesday both faults persist');
 process.env.STEWARD_AGENT_CASES_BIN = goodCases;
-script.fails = (name) => (['read-spotify-steward', 'read-agent-host'].includes(name) ? 'it is off' : null);
+script.fails = (name) => (['read-homelab-steward', 'read-agent-host'].includes(name) ? 'it is off' : null);
 same(await page(ready), 1, 'another one is off');
-script.fails = (name) => (name === 'read-spotify-steward' ? 'it is off' : null);
+script.fails = (name) => (name === 'read-homelab-steward' ? 'it is off' : null);
 same(await page(ready), 0, 'and is back');
 script.fails = () => null;
 answer({ 'read-agent-host': (o) => computerRead(o, { refused: {}, missing: ['landings'] }, mistakes) });
@@ -491,7 +491,7 @@ const days = (r) => [...new Set(r.calls.filter((c) => c.opts.environment).map((c
 
 // the daily look-back: the same helpers; a finding and an all-clear; the Monday version only when it is asked for
 let r = await tryOut(RETRO, 'a pattern');
-same([r.outcome, r.rows[0].detail, r.rows[0].read.length, r.calls.length, days(r), r.model.brief.includes('It is Monday'), r.model.brief.includes('a check keeps you read-only')], ['flagged', r.summary, 5, 5, '1', false, true], 'a finding');
+same([r.outcome, r.rows[0].detail, r.rows[0].read.length, r.calls.length, days(r), r.model.brief.includes('It is Monday'), r.model.brief.includes('a check keeps you read-only')], ['flagged', r.summary, 4, 4, '1', false, true], 'a finding');
 same((await tryOut(RETRO)).outcome, 'healthy', 'an all-clear');
 r = await tryOut(RETRO, allClear(), { tryOut: true, monday: true });
 same([days(r), r.model.brief.includes('It is Monday')], ['7', true], 'the Monday version, on a Wednesday');
@@ -501,7 +501,7 @@ same(days(await tryOut(RETRO)), '1', 'on a Monday too, only when it is asked for
 day(3);
 
 // what goes wrong is told to nobody
-script.fails = (name) => (name === 'read-spotify-steward' ? 'it is off' : null);
+script.fails = (name) => (name === 'read-homelab-steward' ? 'it is off' : null);
 same((await tryOut(RETRO)).outcome, 'flagged', 'one computer not read');
 script.fails = (name) => (name.startsWith('run-steward') ? 'it broke' : null);
 same((await tryOut(RETRO)).outcome, 'failed', 'the model fails');
