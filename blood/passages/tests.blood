@@ -174,3 +174,18 @@ test "capability and attribution need proof even without a number" {
     assert out.tags[0].check_proof
     assert out.tags[1].check_proof
 }
+
+test "a short approval keeps the rest of the offer but not adjacent choices" {
+    let r = example()
+    r.messages[0].text = "1. Wait?\n**2. Install?** Keep the backup.\n3. Stop?"
+    r.messages[1].text = "2 yes"
+    r.marks.push(Mark {
+        quote:Quote {message_id:"b",words:"2 yes"}
+        kind:"decision"
+        target:.Some(Quote {message_id:"a",words:"2. Install?"})
+    })
+    let first = resolve(r)?
+    assert first.tags[0].target_context == "**2. Install?** Keep the backup."
+    r.messages[0].text = "1. Wait?\n**2. Install?** Drop the backup.\n3. Stop?"
+    assert resolve(r)?.tags[0].tag_id != first.tags[0].tag_id
+}

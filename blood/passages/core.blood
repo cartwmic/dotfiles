@@ -61,6 +61,7 @@ pub struct Tag {
     pub uncertain: bool
     pub passage: Span
     pub target: Option<Span>
+    pub target_context: str
     pub subject: str
     pub board_items: Vec<str>
     pub links: Vec<str>
@@ -107,6 +108,17 @@ priv fn locate(messages: Map<str,Message>, q: Quote) -> Span fails { Invalid } {
 priv fn key(thread: str, p: Span, kind: str) -> str {
     let parts: Vec<str> = [thread.clone(),p.message_id.clone(),"${p.start_byte}",p.words.clone(),kind.clone()]
     std.enc.hex_32(std.hash.blake3(std.bytes.of_str(std.json.encode(parts)).view_of()))
+}
+
+// Keep conditions on the same line as a choice, even when a reader quoted
+// just the heading. The precise target still points to the reader's words.
+priv fn surrounding_lines(messages: Map<str,Message>, t: Span) -> str fails { Invalid } {
+    let .Some(m) = messages.get_view(t.message_id) else { fail Invalid { detail: "unknown target" } }
+    let start = t.start_byte
+    while start > 0 && m.text.byte(start - 1) != 10 { start -= 1 }
+    let end = t.end_byte
+    while end < m.text.len() && m.text.byte(end) != 10 { end += 1 }
+    m.text[start..end].trim()
 }
 
 priv fn assertion(kind: str) -> bool {
@@ -185,13 +197,17 @@ pub fn resolve(r: Reading) -> Record fails { Invalid } {
             .None => .None
         }
         let id = key(r.thread_id,p,m.kind)
-        if target is .Some(t) { id.push(key(r.thread_id,t,"target")) }
+        let context = ""
+        if target is .Some(t) {
+            context = surrounding_lines(messages,t)?
+            id.push(key(r.thread_id,t,context))
+        }
         if !seen.insert(id.clone()) { fail Invalid { detail: "duplicate tag" } }
         result.tags.push(Tag {
             tag_id:id,kind:m.kind.clone(),scope:m.scope.clone(),condition:m.condition.clone(),
             actor:m.actor.clone(),check_work:follow_up(p.role,m.kind),check_proof:assertion(m.kind),
             check_practice:m.kind == "promise" && m.scope == "standing" && !m.uncertain,
-            uncertain:m.uncertain,passage:p,target,subject:m.subject.clone(),
+            uncertain:m.uncertain,passage:p,target,target_context:context,subject:m.subject.clone(),
             board_items:m.board_items.clone(),links:m.links.clone()
         })
     }
