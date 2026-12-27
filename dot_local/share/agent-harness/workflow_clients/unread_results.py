@@ -750,11 +750,58 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         if not isinstance(u, dict):
             continue
         it = by_id.get(u.get("id"))
-        if not it or is_verbatim_notice_item(it):
+        if not it:
             continue
         upd_at = str(u.get("updated_at") or "")
         cur_at = item_time(it)
         incoming_links = list(u.get("links") or [])
+        if is_verbatim_notice_item(it):
+            new_res = flat(u.get("result") or "")
+            existing_urls = {_norm_url(x) for x in (it.get("links") or []) if x}
+            has_new_link = any(_norm_url(x) not in existing_urls for x in incoming_links if x)
+            existing_toks = sentence_tokens(it.get("result") or "")
+            new_toks = sentence_tokens(new_res)
+            if it.get("status") == "unread" and not has_new_link and (not new_res or new_toks <= existing_toks):
+                continue
+            if not new_res and not incoming_links:
+                continue
+            links_u = list(dict.fromkeys(str(x).strip() for x in incoming_links if str(x).strip()))
+            src_u = str(u.get("source_message_id") or "")
+            req_u = flat(f"Update on {it.get('title') or it.get('subject') or 'saved news'}")
+            if src_u and (src_u, _norm_req(req_u)) in by_replay:
+                continue
+            store["seq"] = int(store.get("seq", 0)) + 1
+            new_id = f"m-{store['seq']:04d}"
+            kind_u = "doc" if (u.get("kind") == "doc" or any(is_doc_url(l) for l in links_u)) else "answer"
+            eff_at = upd_at or now_s
+            new_item = {
+                "id": new_id,
+                "subject": flat(it.get("subject") or "Saved news")[:40],
+                "kind": kind_u,
+                "title": flat(first_sentence(new_res) if new_res else it.get("title") or req_u)[:80],
+                "request": req_u,
+                "result": new_res or "Updated link.",
+                "links": links_u,
+                "asked_at": eff_at,
+                "asked_message_id": src_u,
+                "updated_at": eff_at,
+                "recorded_at": now_s,
+                "source_message_id": src_u,
+                "in_backlog": False,
+                "status": "unread",
+                "seen_at": None,
+                "seen_version_at": None,
+                "seen_message_id": None,
+                "seen_how": None,
+                "restored_at": None,
+            }
+            store["items"].append(new_item)
+            by_id[new_id] = new_item
+            if src_u:
+                by_replay[(src_u, _norm_req(req_u))] = new_item
+            counts["added"] = int(counts["added"]) + 1
+            counts["added_ids"].append(new_id)
+            continue
         if upd_at and cur_at and upd_at < cur_at:
             if incoming_links:
                 merged = append_unique_links(list(it.get("links") or []), incoming_links)
@@ -973,7 +1020,7 @@ def split_flushed_bundle(full_text: str) -> list[tuple[int, str, str, str]]:
     return blocks
 
 
-def find_omitted_agent_results(ch: list[dict], touched_item_tokens: list[set[str]], touched_urls: set[str]) -> list[tuple[str, dict]]:
+def find_omitted_agent_results(ch: list[dict], touched_sentence_tokens: list[set[str]], touched_urls: set[str]) -> list[tuple[str, dict]]:
     omitted: list[tuple[str, dict]] = []
     seen_s: set[str] = set()
     for m in ch:
@@ -993,9 +1040,9 @@ def find_omitted_agent_results(ch: list[dict], touched_item_tokens: list[set[str
             if not stoks:
                 needs_check = url_missing
             else:
-                best_cov = max((len(stoks & itoks) / len(stoks) for itoks in touched_item_tokens), default=0.0)
+                best_cov = max((len(stoks & itoks) / len(stoks) for itoks in touched_sentence_tokens), default=0.0)
                 threshold = 1.0 if len(stoks) <= 5 else 0.75
-                needs_check = url_missing or (len(stoks) >= 2 and best_cov < threshold)
+                needs_check = url_missing or best_cov < threshold
             if needs_check and sent[:200] not in seen_s:
                 seen_s.add(sent[:200])
                 omitted.append((sent[:400], m))
@@ -1067,17 +1114,25 @@ def build_bounded_state(
             lnk = f" | links={s_links}" if s_links else ""
             lines.append(f"- [{it['id']}] ({sc(it['subject'])}, {it['kind']}) {item_time(it)[:16]} | Q: {sc(it['request'])} | A: {sc(it['result'])}{lnk}")
     if verbatim_unread:
-        lines.append("ALREADY STORED VERBATIM UPDATES (read-only; NEVER emit UPDATE for these ids; only emit a separate ADD if chat carries a distinct new question/answer):")
+        lines.append("ALREADY STORED VERBATIM UPDATES (read-only; NEVER emit UPDATE for these ids; emit a separate ADD for any correction, newer state, repeat failure, or distinct new question/answer):")
         for it in verbatim_unread:
             s_links = [sc(u) for u in (it.get("links") or [])]
             lnk = f" | links={s_links}" if s_links else ""
             lines.append(f"- [{it['id']}] ({sc(it['subject'])}, {it['kind']}) READ-ONLY | A: {sc(it['result'])}{lnk}")
-    if seen:
+    seen_updatable = [it for it in seen if not is_verbatim_notice_item(it)]
+    seen_verbatim = [it for it in seen if is_verbatim_notice_item(it)]
+    if seen_updatable:
         lines.append("RECENTLY SEEN (only update if a correction or newer version arrives):")
-        for it in seen:
+        for it in seen_updatable:
             s_links = [sc(u) for u in (it.get("links") or [])]
             lnk = f" | links={s_links}" if s_links else ""
             lines.append(f"- [{it['id']}] ({sc(it['subject'])}) SEEN | Q: {sc(it['request'])} | A: {sc(it['result'])}{lnk}")
+    if seen_verbatim:
+        lines.append("RECENTLY SEEN VERBATIM UPDATES (read-only; emit a separate ADD if a correction, resolution, or repeat failure arrives):")
+        for it in seen_verbatim:
+            s_links = [sc(u) for u in (it.get("links") or [])]
+            lnk = f" | links={s_links}" if s_links else ""
+            lines.append(f"- [{it['id']}] ({sc(it['subject'])}) SEEN READ-ONLY | A: {sc(it['result'])}{lnk}")
     return "\n".join(lines) if lines else "(none yet)"
 
 
@@ -1309,6 +1364,7 @@ def _find_matching_verbatim_notice(store: dict, source_id: str, ts: str, sender:
     low = clean_body.lower()
     want_req = f"Saved update from {sender}".lower()
     is_queue = source_id.startswith("notice:")
+    by_id = {it["id"]: it for it in (store.get("items") or [])}
     for it in store.get("items") or []:
         smid = str(it.get("source_message_id") or "")
         if smid == source_id:
@@ -1323,7 +1379,62 @@ def _find_matching_verbatim_notice(store: dict, source_id: str, ts: str, sender:
             continue
         if ts and (it.get("asked_at") == ts or it.get("updated_at") == ts):
             return it
+    if not is_queue and ts:
+        for k, cur in (store.get("cursors") or {}).items():
+            if not k.startswith("notice:") or not isinstance(cur, dict):
+                continue
+            if str(cur.get("created_at") or "") != ts:
+                continue
+            target = by_id.get(str(cur.get("message_id") or ""))
+            if target is not None and flat(target.get("request") or "").lower() == want_req:
+                return target
     return None
+
+
+def _apply_queued_correction(
+    store: dict,
+    ts: str,
+    sender: str,
+    clean_body: str,
+    now_s: str,
+) -> str | None:
+    if "Correction. Original:" not in clean_body:
+        return None
+    revised_raw, _, quoted_raw = clean_body.partition("Correction. Original:")
+    revised = flat(revised_raw)
+    quoted = flat(quoted_raw)
+    if not revised or not quoted:
+        return None
+    want_req = f"Saved update from {sender}".lower()
+    q_low = quoted.lower()
+    target = None
+    for it in reversed(store.get("items") or []):
+        if it.get("status") != "unread" or not is_verbatim_notice_item(it):
+            continue
+        if flat(it.get("request") or "").lower() != want_req:
+            continue
+        cur_low = flat(it.get("result") or "").lower()
+        if cur_low == q_low or (len(q_low) >= 12 and q_low in cur_low):
+            target = it
+            break
+    if target is None:
+        return None
+    cur_res = flat(target.get("result") or "")
+    if cur_res.lower() == q_low:
+        new_res = revised
+    else:
+        idx = cur_res.lower().find(q_low)
+        new_res = flat(cur_res[:idx] + revised + cur_res[idx + len(quoted) :])
+    new_links = list(dict.fromkeys(_norm_url(u) for u in URL_RE.findall(revised)))
+    merged_links = prepend_unique_links(list(target.get("links") or []), new_links)
+    target["result"] = new_res
+    target["links"] = merged_links
+    if any(is_doc_url(u) for u in merged_links):
+        target["kind"] = "doc"
+    target["title"] = first_sentence(new_res)[:80] or target.get("title") or f"Update from {sender}"
+    target["updated_at"] = max(item_time(target), ts)
+    target["recorded_at"] = now_s
+    return target["id"]
 
 
 def _append_verbatim_notice_item(
@@ -1404,8 +1515,12 @@ def ingest_saved_notices_deterministic(
         if matched is not None:
             item_id = matched["id"]
         else:
-            item_id = _append_verbatim_notice_item(store, key, ts, sender, clean_body, now_s)
-            added_ids.append(item_id)
+            corrected_id = _apply_queued_correction(store, ts, sender, clean_body, now_s)
+            if corrected_id is not None:
+                item_id = corrected_id
+            else:
+                item_id = _append_verbatim_notice_item(store, key, ts, sender, clean_body, now_s)
+                added_ids.append(item_id)
         cursors[key] = {"created_at": ts, "message_id": item_id, "done": True}
         dirty = True
     pruned = [k for k in list(cursors) if k.startswith("notice:") and k[7:] not in active_ids]
@@ -1434,6 +1549,8 @@ def ingest_flushed_bundles_deterministic(
             sender = flat(scrub_text(blk_sender, sign_in_prefix, extra_terms))
             matched = _find_matching_verbatim_notice(store, src_id, ts, sender, clean_body)
             if matched is not None:
+                continue
+            if _apply_queued_correction(store, ts, sender, clean_body, now_s) is not None:
                 continue
             added_ids.append(_append_verbatim_notice_item(store, src_id, ts, sender, clean_body, now_s))
     return added_ids
@@ -1781,14 +1898,17 @@ def run_sync(
             norm_ops = normalize_chunk_ops(raw_ops, by_sid, id_map, ch)
 
             sim_store = copy.deepcopy(snap)
-            before_ids = {it["id"] for it in sim_store["items"]}
-            updated_ids = {str(u.get("id") or "") for u in (norm_ops.get("updates") or []) if isinstance(u, dict)}
-            apply_ops(sim_store, norm_ops, db_path, sign_in_path)
-            touched_item_tokens: list[set[str]] = []
+            sim_c = apply_ops(sim_store, norm_ops, db_path, sign_in_path)
+            sim_touched = set(sim_c["added_ids"]) | set(sim_c["updated_ids"])
+            touched_sentence_tokens: list[set[str]] = []
             touched_urls: set[str] = set()
             for it in sim_store["items"]:
-                if it["id"] not in before_ids or it["id"] in updated_ids:
-                    touched_item_tokens.append(sentence_tokens(f"{it.get('subject')} {it.get('title')} {it.get('request')} {it.get('result')}"))
+                if it["id"] in sim_touched:
+                    for field in ("title", "request", "result"):
+                        for part in re.split(r"(?<=[.!?])\s+|\n+", str(it.get(field) or "")):
+                            ptoks = sentence_tokens(part)
+                            if ptoks:
+                                touched_sentence_tokens.append(ptoks)
                     for u in it.get("links") or []:
                         if u:
                             touched_urls.add(_norm_url(u))
@@ -1803,7 +1923,7 @@ def run_sync(
                     if nu not in by_link and nu not in seen_u:
                         seen_u.add(nu)
                         missing.append((nu, m))
-            omitted_results = find_omitted_agent_results(ch, touched_item_tokens, touched_urls)
+            omitted_results = find_omitted_agent_results(ch, touched_sentence_tokens, touched_urls)
 
             s_norm = {"adds": [], "updates": []}
             if missing or omitted_results:
