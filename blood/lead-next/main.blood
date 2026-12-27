@@ -3,7 +3,7 @@ namespace leadnext
 
 priv const CMD_TIMEOUT_NS: u64 = 30_000_000_000
 priv const WORKFLOWS_TAIL_BYTES: u64 = 2_097_152
-priv const LEAD_THREADS_SQL: str = "SELECT t.thread_id AS thread_id, json_extract(t.payload_json, '$.title') AS title, COALESCE(json_extract(t.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.modelSelection.instanceId')) AS driver, json_extract(t.payload_json, '$.modelSelection.model') AS model, t.created_at AS created_at, json_extract(t.payload_json, '$.settledAt') AS settled_at FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_json) AND json_extract(t.payload_json, '$.createdBy') = 'agent' AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL AND json_extract(t.payload_json, '$.handoff.state') IS NOT 'departed' AND (SELECT json_extract(m.payload_json, '$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%';"
+priv const LEAD_THREADS_SQL: str = "SELECT t.thread_id AS thread_id, json_extract(t.payload_json, '$.title') AS title, COALESCE(json_extract(t.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.modelSelection.instanceId')) AS driver, json_extract(t.payload_json, '$.modelSelection.model') AS model, t.created_at AS created_at, json_extract(t.payload_json, '$.settledAt') AS settled_at FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_json) AND json_extract(t.payload_json, '$.createdBy') = 'agent' AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL AND json_extract(t.payload_json, '$.handoff.state') IS NOT 'departed' AND (SELECT json_extract(m.payload_json, '$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%' ORDER BY t.created_at;"
 
 pub struct CliArgs { pub as_json: bool = false, pub project: str = "AGENT", pub state: str = "Todo", pub show_help: bool = false }
 pub struct RunError { pub detail: str }
@@ -11,9 +11,9 @@ pub struct RunError { pub detail: str }
 @derive(std.Json)
 priv struct SeatModelsFile { pub lead_rotation: Option<Vec<RotationEntry>>, pub lead: Option<RotationEntry>, pub reviewers: Option<Vec<RotationEntry>> }
 @derive(std.Json)
-priv struct FoldedCardRow { pub item: Option<str> }
+priv struct FoldedCardRow { @std.Json(rename: "runId") pub run_id: Option<str>, pub item: Option<str> }
 @derive(std.Json)
-priv struct OpenItemRow { pub kind: str = "", pub item: Option<str>, pub folded_cards: Vec<FoldedCardRow> = [] }
+priv struct OpenItemRow { @std.Json(rename: "runId") pub run_id: Option<str>, pub kind: str = "", pub item: Option<str>, pub folded_cards: Vec<FoldedCardRow> = [] }
 @derive(std.Json)
 priv struct Launch { pub key: str, pub at: str, pub item: str = "", pub id: str = "", pub kind: str = "" }
 @derive(std.Json)
@@ -257,12 +257,15 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
     let oi_json = run_cmd(env_or("LEAD_NEXT_OPEN_ITEMS_BIN", std.path.join(home, ".local/bin/open-items")), ["--json"], true)?
     let oi_rows = try { std.json.decode<Vec<OpenItemRow>>(oi_json)? } catch { e => fail RunError { detail: "open-items JSON: ${e.format()}" } }
     let owner_waits: Set<str> = Set.new()
+    let cards: Set<str> = Set.new()
     for r in oi_rows {
+        if r.run_id is .Some(id) { let _ = cards.insert(id.clone()) }
         if r.kind == "card" && r.item is .Some(k) {
             if extract_plane_key(k) is .Some(pk) { let _ = owner_waits.insert(pk) }
             else if !k.trim().is_empty() { let _ = owner_waits.insert(std.text.ascii_upper_str(k.trim())) }
         }
         for fc in r.folded_cards {
+            if fc.run_id is .Some(id) { let _ = cards.insert(id.clone()) }
             if fc.item is .Some(k) {
                 if extract_plane_key(k) is .Some(pk) { let _ = owner_waits.insert(pk) }
                 else if !k.trim().is_empty() { let _ = owner_waits.insert(std.text.ascii_upper_str(k.trim())) }
@@ -280,9 +283,13 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
         let sql_json = run_cmd(env_or("LEAD_NEXT_SQLITE_BIN", "sqlite3"), ["-readonly", "-json", t3_db, LEAD_THREADS_SQL], false)?
         threads = thread_rows(sql_json)?
         for t in threads {
-            if t.settled_at.is_some() { continue }
             let driver = t.driver ?? ""
             let pool = budget_id(driver, allowance_scope(driver, t.model ?? ""))
+            if t.settled_at.is_some() {
+                accounts.insert("last:${t.thread_id}", pool.clone())
+                if extract_plane_key(t.title ?? "") is .Some(key) { accounts.insert("last:$key", pool.clone()) }
+                continue
+            }
             accounts.insert(t.thread_id.clone(), pool.clone())
             if extract_plane_key(t.title ?? "") is .Some(key) { accounts.insert(key, pool.clone()) }
         }
@@ -315,8 +322,9 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
     }
     let local_dt = try { std.time.local(now_ts)? } catch { std.sys.IoError { .. } => std.time.utc(now_ts) }
     let today = std.time.format_date(local_dt.date)
-    let report = pick_next(items, rotation, allowances, owner_waits, net_new, today, now_ts.ns, reading_utc)
-    if !player { plan_jobs(mut report, items, accounts, owner_waits, today) }
+    let queue = current_waits(items, cards, today, now_ts.ns)
+    let report = pick_next(queue, rotation, allowances, owner_waits, net_new, today, now_ts.ns, reading_utc)
+    if !player { plan_jobs(mut report, queue, accounts, owner_waits, today) }
     report
 }
 

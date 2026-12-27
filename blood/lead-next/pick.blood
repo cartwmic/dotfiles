@@ -11,6 +11,8 @@ pub struct QueueItem {
     pub title: str = ""
     pub group: str = ""
     pub handoff: str = ""
+    pub lead: str = ""
+    pub wake_id: str = ""
     pub sort_order: Option<f64> = .None
     pub priority: str = "none"
     pub target_date: Option<str>
@@ -117,6 +119,8 @@ pub struct PickReport {
     pub waiting: Vec<PickedItem>
     pub skipped: Vec<SkippedItem>
     pub wake_model: Option<str> = .None
+    pub wake_id: str = ""
+    pub replacement: Option<PickedItem> = .None
     pub running: Vec<str> = []
     pub paused: Vec<str> = []
     pub finished: u64 = 0
@@ -363,6 +367,42 @@ priv fn room_wait(handoff: str) -> bool {
     h.starts_with("waits for: renewal:") || h.starts_with("waits for: room on ") || h.starts_with("waits for: a place") || h.starts_with("waits for: a free place")
 }
 
+pub fn current_waits(items: Vec<QueueItem>, cards: Set<str>, today: str, now_ns: i64) -> Vec<QueueItem> {
+    let done: Set<str> = Set.new()
+    for item in items { if item.group == "completed" { let _ = done.insert(item.key.clone()) } }
+    let out: Vec<QueueItem> = []
+    for item in items {
+        let row = item.clone()
+        if row.handoff.starts_with("Waits for:") && !room_wait(row.handoff) {
+            let parts = row.handoff.split(", until ")
+            if parts.len() > 1 {
+                let end = parts[parts.len() - 1].trim()
+                let words = end.split(" ")
+                let answered = words.len() == 2 && words[0] == "card" && !cards.contains(words[1])
+                let past = if end.len() == 10 {
+                    try { let _ = std.time.parse_date(end)?; std.text.cmp(end, today) != .Greater } catch { std.Malformed { .. } => false }
+                } else {
+                    try { std.time.parse_rfc3339(end)?.ns <= now_ns } catch { std.Malformed { .. } => false }
+                }
+                if done.contains(end) || answered || past { row.handoff = "" }
+            }
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn prior_pool(job: QueueItem, accounts: Map<str, str>) -> str {
+    let note = std.text.ascii_lower_str(job.handoff)
+    if note.contains("google") {
+        if note.contains("claude") || note.contains("gpt") { return "antigravity/Claude and GPT" }
+        return "antigravity"
+    }
+    if note.contains("codex") { return "codex" }
+    if note.contains("claude") { return "claudeAgent" }
+    accounts.lookup("last:${job.lead}") ?? accounts.lookup("last:${job.key}") ?? ""
+}
+
 priv fn model_pool(m: ModelStatus) -> str {
     budget_id(m.instance_id, allowance_scope(m.instance_id, m.model))
 }
@@ -387,23 +427,31 @@ pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, accounts: Map<st
         }
     }
     let new_first = false
+    let resting: Option<QueueItem> = .None
     for job in work {
         if job.key == first { new_first = report.paused.is_empty(); continue }
         let h = job.handoff
         if h.starts_with("Waits for:") {
-            if room_wait(h) { report.paused.push(job.key.clone()) }
+            if room_wait(h) {
+                if resting.is_none() { resting = .Some(job.clone()) }
+                report.paused.push(job.key.clone())
+            }
             continue
         }
         let given = h.split(" ")
         let key = if h.starts_with("Given to: ") && given.len() >= 3 { given[2].clone() } else { job.key.clone() }
-        let .Some(pool) = accounts.lookup(key) else { continue }
+        let pool = accounts.lookup(key) ?? accounts.lookup(job.key) ?? accounts.lookup(job.lead) ?? ""
+        if pool.is_empty() { continue }
         report.running.push(job.key.clone())
         if over.contains(pool) { report.pause = .Some(job.key.clone()) }
     }
-    if best is .Some(dest) && !new_first && !report.paused.is_empty() {
-        let key = report.paused[0].clone()
+    if best is .Some(dest) && !new_first && resting is .Some(job) {
+        let key = job.key.clone()
+        report.wake_id = job.wake_id.clone()
         report.wake = .Some(key.clone())
-        let current = accounts.lookup(key) ?? ""
+        let live = accounts.lookup(key) ?? accounts.lookup(job.lead) ?? ""
+        if live.is_empty() { report.replacement = .Some(to_picked(job)) }
+        let current = if live.is_empty() { prior_pool(job, accounts) } else { live.clone() }
         let model = ready.lookup(current) ?? dest.name.clone()
         report.wake_model = .Some(model.clone())
         if !current.is_empty() && ready.lookup(current).is_none() { report.move_first = report.wake.clone() }

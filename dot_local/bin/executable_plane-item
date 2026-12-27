@@ -751,12 +751,18 @@ def read_handoffs(plane, project_id, rows, prior, entries=None):
         cached = prior.get(row["key"], {})
         if (row["updated_at"] and cached.get("updated_at") == row["updated_at"]
                 and cached.get("key") == row["key"] and isinstance(cached.get("request"), bool)
-                and isinstance(cached.get("handoff"), str) and cached.get("words")):
+                and isinstance(cached.get("handoff"), str) and cached.get("words")
+                and (not cached["handoff"].startswith("Waits for:") or "wake_id" in cached)):
             return cached
         entry = entries[row["key"]] if entries is not None else plane.lookup(row["key"])[1]
         texts = [plain_text(entry.get("description_html"))]
-        texts.extend(plain_text(c.get("comment_html")) for c in plane.comments(project_id, entry["id"]))
-        return {**handoff_fields(texts), "key": row["key"], "updated_at": row["updated_at"], "created_at": row["created_at"]}
+        comments = plane.comments(project_id, entry["id"])
+        texts.extend(plain_text(c.get("comment_html")) for c in comments)
+        lead = next((line.strip().split()[2] for text in reversed(texts) for line in reversed(text.splitlines())
+                     if line.strip().startswith("Given to: ") and len(line.split()) >= 3), "")
+        wake_id = next((str(c["id"]) for c, text in zip(reversed(comments), reversed(texts))
+                        if last_handoff([text])), "")
+        return {**handoff_fields(texts), "lead": lead, "wake_id": wake_id, "key": row["key"], "updated_at": row["updated_at"], "created_at": row["created_at"]}
 
     with ThreadPoolExecutor(5) as pool:
         return list(pool.map(read, (r for r in rows if r["group"] not in ("completed", "cancelled"))))
@@ -813,6 +819,8 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False):
         by_key = {f"{project.upper()}-{e['sequence_id']}": e for e in entries}
         for row, info in zip(active, read_handoffs(plane, project_id, active, cached, by_key), strict=True):
             row["handoff"] = info["handoff"]
+            row["lead"] = info.get("lead", "")
+            row["wake_id"] = info.get("wake_id") or row["updated_at"]
     return rows if prior is None else read_handoffs(plane, project_id, rows, prior)
 
 

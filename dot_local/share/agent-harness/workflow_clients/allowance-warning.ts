@@ -153,14 +153,14 @@ async function wakeOnSlotOpen(now: number): Promise<string> {
       return row("quiet", keepPending ? "edge fired, no ready pick (kept pending)" : "edge fired, no waiting items", { trigger, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
     }
     const wakeCause = settledTrigger ? `settled:${nextSettled}` : roomTrigger ? `room:${nextAllowanceAt}:${gained.join(",")}` : `pending:${nextAllowanceAt}:${state.pendingTrigger}`;
-    const pickKey = resume ? `resume|${resume}|${pick.model.name}` : `${pick.item.key}|${pick.model.name}|${wakeCause}`;
+    const pickKey = resume ? `resume|${resume}|${parsed.wake_id || pick.model.name}` : `${pick.item.key}|${pick.model.name}|${wakeCause}`;
     if (state.lastPickKey === pickKey) {
       saveSlotWakeState({ lastSettledAt: nextSettled, lastAllowanceAt: nextAllowanceAt, lastModelRoom: nextRoom, lastPickKey: pickKey, pendingTrigger: "" });
       return row("quiet", "already woke for this pick", { trigger, pick_item: pick.item.key, pick_model: pick.model.name, lead_next_ms: leadNextMs, lead_next_action_id: actionId });
     }
     const coord = readThreadId().threadId;
     const message = resume
-      ? `Resume ${resume} before starting new work.${parsed.wake_model ? " Room on " + parsed.wake_model + "." : ""} Check the latest allowance before resuming.`
+      ? `Resume ${resume} before starting new work.${parsed.wake_model ? " Room on " + parsed.wake_model + "." : ""} ${parsed.replacement ? "Use --start for the replacement lead." : "Check the latest allowance before resuming."}`
       : `Slot open (${trigger}): next ready item is ${pick.item.key} (${pick.item.title}) on ${pick.model.label} (${pick.model.name}). Run \`lead-next\` to review and launch.`;
     const sent = await deliverNotice("slot-open", coord, message, {
       items: [pick.item.key, `lead-next:${actionId}`],

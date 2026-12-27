@@ -964,6 +964,8 @@ class PlaneItemTests(unittest.TestCase):
         second = scan(first)
         self.assertEqual(first["WORK-5"]["words"], second["WORK-5"]["words"])
         self.assertEqual(second["WORK-5"]["handoff"], "Waits for: report, until 2026-01-03")
+        self.assertEqual(second["WORK-5"]["lead"], "first")
+        self.assertEqual(second["WORK-5"]["wake_id"], "2")
         self.assertEqual(second["WORK-4"], first["WORK-4"])
         self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [BASE + PROJECT + "/issues/item-5/comments/"])
         self.assertNotIn("please compare", self.log.read_text())

@@ -96,6 +96,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
     }
     const db = new DatabaseSync(dbFile, { readOnly: true });
     try {
+      const ended = db.prepare(`SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=? AND
+        (archived_at IS NOT NULL OR deleted_at IS NOT NULL OR json_extract(payload_json,'$.settledAt') IS NOT NULL)`);
       const weekly = rows.filter((a) => a.kind === "weekly" && a.state !== "not known" && a.readingAt);
       if (args.length && !weekly.length) {
         log("wait", { kind, item: args[1], reason: "weekly reading failed" });
@@ -135,12 +137,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (
           used.length
             ? used.some((a) => a.turns.some((t) => t.id === s.id && !t.finished))
-            : !db
-                .prepare(
-                  `SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=? AND
-              (archived_at IS NOT NULL OR deleted_at IS NOT NULL OR json_extract(payload_json,'$.settledAt') IS NOT NULL)`,
-                )
-                .get(s.id)
+            : !ended.get(s.id)
         )
           continue;
         const parts = Object.entries(totals).map(([key, value]) => ({ key, ...value }));
@@ -219,12 +216,13 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         }).finally(() => unlinkSync(snapshot));
         if (board.code) throw Error("lead-next could not read the board");
         const report = JSON.parse(board.stdout);
-        if (kind === "lead" && report.wake) {
+        const next = report.replacement ?? report.pick?.item;
+        if (kind === "lead" && report.wake && report.replacement?.key !== item) {
           log("wait", { item, kind, resume: report.wake, running: report.running, paused: report.paused, finished: report.finished });
           return report.summary;
         }
-        if (kind === "lead" && !report.pick && report.waiting?.length) return wait(report.models);
-        if (kind === "lead" && report.pick?.item.key !== item) {
+        if (kind === "lead" && !next && report.waiting?.length) return wait(report.models);
+        if (kind === "lead" && next?.key !== item) {
           log("wait", { item, kind, reason: "not next on board" });
           return "Wait in Todo. " + report.summary;
         }
@@ -234,7 +232,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (!pick) return wait(report.models);
         const selected = allowed.find((r) => pool(r.instanceId, r.model) === pick.key)!;
         const prior = state.starts.find(
-          (s) => s.item === item && s.kind === kind && (!s.id || ![...groups.values()].some((ts) => ts.some((t) => t.id === s.id && t.finished))),
+          (s) => s.item === item && s.kind === kind && (!s.id ||
+            (!ended.get(s.id) && ![...groups.values()].some((ts) => ts.some((t) => t.id === s.id && t.finished)))),
         );
         if (prior)
           return prior.id ? "Already started. Check " + prior.id : "Unconfirmed start. Check T3 for " + item + " before clearing its empty-id entry in " + file;
@@ -274,7 +273,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           selected.label +
           "\nBoard item: " +
           item +
-          (kind === "lead" && report.pick.item.hard ? " (hard-build)" : "") +
+          (kind === "lead" && next.hard ? " (hard-build)" : "") +
           "\n" +
           body;
         // Save before sending. A lost reply must not cause a duplicate start.

@@ -110,9 +110,9 @@ class LeadNextCli(unittest.TestCase):
         self.plane_bin = _write_fake_bin(self.dir / "fake-plane-item", f'cat "{self.plane_file}"')
         self.open_items_bin = _write_fake_bin(self.dir / "fake-open-items", f'cat "{self.open_items_file}"')
 
-    def _add_thread(self, tid: str, driver: str, created_at: str, settled_at: str | None = None, seat: str = "Lead") -> None:
+    def _add_thread(self, tid: str, driver: str, created_at: str, settled_at: str | None = None, seat: str = "Lead", title: str = "") -> None:
         payload = {
-            "createdBy": "agent",
+            "createdBy": "agent", "title": title,
             "providerInstanceId": driver,
             "modelSelection": {"instanceId": driver},
             "lineage": {"parentThreadId": None},
@@ -386,6 +386,15 @@ cat "{self.plane_file}"
         (meters / "dispatch.json").unlink()
         (self.dir / "received").unlink()
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
+        self._add_thread("retired", "claudeAgent", at(-220), at(-180), title="JOB-9")
+        (meters / "dispatch.json").write_text(json.dumps(dict(since=at(-240), starts=[
+            dict(key="claudeAgent", at=at(-220), cost=0.01, id="retired", kind="lead", item="JOB-9")
+        ])))
+        replacement = self.run_cli("--start", "JOB-9", str(brief), now=at(0), extra_env=env)
+        self.assertIn("Started new", replacement.stdout, replacement.stderr)
+        self.assertIn("Board item: JOB-9", (self.dir / "received").read_text())
+        (meters / "dispatch.json").unlink()
+        (self.dir / "received").unlink()
         jobs[-2]["sort_order"] = 12
         self.plane_file.write_text(json.dumps(waiting + jobs))
         alone = start()
@@ -497,8 +506,42 @@ cat "{self.plane_file}"
         costs = {part["key"]: part["points"] for part in reports()[-1]["parts"]}
         self.assertEqual(costs, {"codex": 2, "claudeAgent": 5})
         outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
-        self.assertEqual(outcomes.count("started"),9)
+        self.assertEqual(outcomes.count("started"),10)
         self.assertEqual(outcomes.count("refused"),1)
+
+    def test_wait_end_and_lead_replacement(self):
+        self._add_thread("old", "codex", "2026-12-23T02:00:00Z", "2026-12-24T02:00:00Z", title="JOB-3")
+        self._add_thread("new", "codex", "2026-12-24T01:00:00Z", title="JOB-4")
+        self._write_allowances("2026-12-25T06:58:00Z", [
+            dict(driver="claudeAgent", key="kc", kind="weekly", state="ok", left=80, headroomPerHour=0.5),
+            dict(driver="codex", key="kx", kind="weekly", state="ok", left=50, headroomPerHour=-0.5)])
+        queue = [dict(key="JOB-1", group="completed"),
+                 dict(key="JOB-3", group="started", sort_order=1, handoff="Waits for: a place, until JOB-4"),
+                 dict(key="JOB-4", group="started", handoff="Given to: stale")]
+        waits = ["work, until JOB-1", "count: use, until 2026-12-24", "answer, until card " + "a"*32,
+                 "count: use, until 2026-12-25T07:06:00Z", "work, until JOB-4", "answer, until card " + "b"*32]
+        self.open_items_file.write_text(json.dumps([dict(kind="card", runId="b"*32)]))
+        queue.extend(dict(key=f"JOB-{n}", group="unstarted", sort_order=n, handoff="Waits for: "+note)
+                     for n,note in enumerate(waits,5))
+        def read():
+            self.plane_file.write_text(json.dumps(queue))
+            return json.loads(self.run_cli("--json").stdout)
+        r = read()
+        with self.subTest("stale assignment"):
+            self.assertEqual(r["running"], ["JOB-4"])
+            self.assertEqual(r["pause"], "JOB-4")
+        with self.subTest("ended waits"):
+            self.assertEqual([j["key"] for j in r["waiting"]], ["JOB-5","JOB-6","JOB-7"])
+        with self.subTest("settled account"):
+            self.assertEqual(r["move_first"], "JOB-3")
+        queue[1].update(key="JOB-11", handoff="Waits for: room on Codex, until JOB-4")
+        with self.subTest("board account"):
+            self.assertEqual(read()["move_first"], "JOB-11")
+        queue[1].update(lead="new", wake_id="second")
+        r = read()
+        self.assertIsNone(r["pick"])
+        self.assertEqual(r["wake"], "JOB-11")
+        self.assertEqual(r["wake_id"], "second")
 
     def test_end_to_end_ranking_owner_waits_tail_read_and_action_log_privacy(self) -> None:
         self.plane_file.write_text(json.dumps([
