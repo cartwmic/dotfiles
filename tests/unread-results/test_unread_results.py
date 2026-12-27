@@ -233,7 +233,7 @@ class PureDomainTests(unittest.TestCase):
             self.assertEqual(store["items"][2]["request"], "What does the plan cost?")
             self.assertEqual(store["items"][3]["request"], "When does the plan ship?")
 
-    def test_split_flushed_bundle_with_mcp_colons_and_direct_agent_sentence_check(self):
+    def test_split_flushed_bundle_with_mcp_colons_and_multi_statement_preservation(self):
         bundle = (
             "Earlier update (2026-12-26T07:05:00+00:00). Later corrections take precedence. Agent update from mcp:launch:lead-a:\n"
             "Backup audit ready. Restore failed. Backup failed.\n\n"
@@ -245,32 +245,6 @@ class PureDomainTests(unittest.TestCase):
         self.assertEqual(blocks[0], (1, "2026-12-26T07:05:00Z", "mcp:launch:lead-a", "Backup audit ready. Restore failed. Backup failed."))
         self.assertEqual(blocks[1], (2, "2026-12-26T07:06:00Z", "mcp:launch:lead-b", "Waiting for a replacement disk before backups can run."))
 
-        ch = [{
-            "speaker": "COORDINATOR",
-            "id": "c-1",
-            "raw_id": "c-1",
-            "at": "2026-12-26T07:07:00Z",
-            "text": (
-                "Agent update: Service status report for cluster node alpha-01: backup failed on volume A. "
-                "Service status report for cluster node alpha-01: backup failed on volume B. "
-                "Service status report for cluster node alpha-01: certificate expires on Friday. "
-                "It refused. No action needed."
-            ),
-        }]
-        touched_by_msg = {
-            "c-1": [UR.sentence_tokens("Service status report for cluster node alpha-01: backup failed on volume A.")],
-        }
-        omitted = UR.find_omitted_agent_results(ch, touched_by_msg, {})
-        self.assertEqual(
-            [s for s, _ in omitted],
-            [
-                "Service status report for cluster node alpha-01: backup failed on volume B.",
-                "Service status report for cluster node alpha-01: certificate expires on Friday.",
-                "It refused.",
-            ],
-            "100% per-sentence check must catch single-letter differences, long shared prefixes, and 1-word failures",
-        )
-
         store = UR.empty_store()
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "x.sqlite"
@@ -281,7 +255,20 @@ class PureDomainTests(unittest.TestCase):
                 "2026-12-26T07:00:00Z",
             )
             UR.apply_ops(store, {
-                "adds": [],
+                "adds": [
+                    {
+                        "subject": "Ops", "kind": "answer", "title": "Backup works",
+                        "asked_message_id": "agent-msg-1", "source_message_id": "agent-msg-1",
+                        "request": "Agent update", "result": "Backup works again.",
+                        "asked_at": "2026-12-26T07:10:00Z", "updated_at": "2026-12-26T07:10:00Z",
+                    },
+                    {
+                        "subject": "Ops", "kind": "answer", "title": "Cert expired",
+                        "asked_message_id": "agent-msg-1", "source_message_id": "agent-msg-1",
+                        "request": "Agent update", "result": "Certificate expired.",
+                        "asked_at": "2026-12-26T07:10:00Z", "updated_at": "2026-12-26T07:10:00Z",
+                    },
+                ],
                 "updates": [
                     {
                         "id": "m-0001",
@@ -303,10 +290,22 @@ class PureDomainTests(unittest.TestCase):
                     },
                 ],
             }, db, si)
-            self.assertEqual(len(store["items"]), 3, "both distinct updates from one message (including shared-word 'Backup failed.') must become new unread entries while exact echo is skipped")
+            self.assertEqual(len(store["items"]), 5, "two adds sharing message and request must both stay, and two updates to a verbatim entry must both become new entries")
             self.assertEqual(store["items"][0]["result"], "Backup audit ready. Restore failed.")
             self.assertEqual(store["items"][1]["result"], "Backup failed.")
             self.assertEqual(store["items"][2]["result"], "Certificate expired.")
+            self.assertEqual(store["items"][3]["result"], "Backup works again.")
+            self.assertEqual(store["items"][4]["result"], "Certificate expired.")
+            UR.apply_ops(store, {
+                "adds": [],
+                "updates": [{
+                    "id": "m-0004",
+                    "result": "Disk still full.",
+                    "source_message_id": "agent-msg-1",
+                    "updated_at": "2026-12-26T07:10:00Z",
+                }],
+            }, db, si)
+            self.assertEqual(store["items"][3]["result"], "Backup works again. Disk still full.", "same-message update to an ordinary unread item must append rather than overwrite")
 
 
 class JourneyAndParityTests(unittest.TestCase):

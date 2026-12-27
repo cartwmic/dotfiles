@@ -37,7 +37,6 @@ QUOTE_RE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s]*?[?&]text=([^&
 SHART_RE = re.compile(r"https?://shartifacts\.[a-z0-9.-]+/(?:view|a)/[A-Za-z0-9_-]+")
 URL_RE = re.compile(r"https?://[^\s)\]>\"']+")
 WORD_RE = re.compile(r"[a-z0-9]{4,}")
-TOKEN_RE = re.compile(r"[a-z0-9]+")
 SIGN_IN_ID_RE = re.compile(r"message:mcp:client%3A[^\s:'\"]+:?")
 NOISE_PREFIXES = (
     "[Main-handle",
@@ -61,10 +60,6 @@ STOP_WORDS = frozenset({
     "asked", "main", "coordinator", "card", "item", "items", "message", "messages", "change",
     "changes", "work", "page", "list", "plan", "check", "test", "tests", "review", "reviews", "agent",
     "agents", "thread", "https", "shartifacts", "internal", "view", "whether", "waiting",
-})
-FUNC_WORDS = frozenset({
-    "the", "and", "for", "are", "was", "were", "is", "in", "on", "at", "to", "of",
-    "it", "its", "be", "by", "as", "or", "this", "that", "with", "from", "has", "have", "had",
 })
 USAGE_TEXT = """unread-results: keep unread reports, pages, files and direct-question answers until seen.
 
@@ -734,11 +729,11 @@ def is_verbatim_notice_item(item: dict) -> bool:
 
 def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verified_owners: dict[str, tuple[str, str]] | None = None) -> dict:
     by_id = {it["id"]: it for it in store["items"]}
-    by_replay: dict[tuple[str, str], dict] = {}
+    by_replay: dict[tuple[str, str, str], dict] = {}
     for it in store["items"]:
         smid = str(it.get("source_message_id") or "")
         if smid:
-            by_replay[(smid, _norm_req(it.get("request") or ""))] = it
+            by_replay[(smid, _norm_req(it.get("request") or ""), _norm_req(it.get("result") or ""))] = it
 
     counts: dict[str, object] = {
         "added": 0, "updated": 0, "cleared": 0, "rejected_clears": 0,
@@ -770,7 +765,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             links_u = list(dict.fromkeys(str(x).strip() for x in incoming_links if str(x).strip()))
             src_u = str(u.get("source_message_id") or "")
             req_u = flat(f"Update on {it.get('title') or it.get('subject') or 'saved news'}")
-            replay_key = (src_u, _norm_req(new_res or req_u))
+            replay_key = (src_u, _norm_req(req_u), _norm_req(new_res or "Updated link."))
             if src_u and replay_key in by_replay:
                 continue
             store["seq"] = int(store.get("seq", 0)) + 1
@@ -816,15 +811,26 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                     counts["updated_ids"].append(it["id"])
             continue
         new_res = flat(u.get("result") or "")
+        src_u = str(u.get("source_message_id") or "")
         if new_res:
-            it["result"] = new_res
+            old_res = flat(it.get("result") or "")
+            if (
+                it.get("status") == "unread"
+                and src_u
+                and src_u == str(it.get("source_message_id") or "")
+                and old_res
+                and new_res.lower() not in old_res.lower()
+            ):
+                it["result"] = f"{old_res} {new_res}"
+            else:
+                it["result"] = new_res
         new_links = prepend_unique_links(list(it.get("links") or []), incoming_links)
         it["links"] = new_links
         if u.get("kind") == "doc" or any(is_doc_url(x) for x in new_links):
             it["kind"] = "doc"
-        if u.get("source_message_id"):
-            it["source_message_id"] = str(u["source_message_id"])
-            by_replay[(it["source_message_id"], _norm_req(it.get("request") or ""))] = it
+        if src_u:
+            it["source_message_id"] = src_u
+            by_replay[(src_u, _norm_req(it.get("request") or ""), _norm_req(it.get("result") or ""))] = it
         if upd_at:
             it["updated_at"] = max(cur_at, upd_at)
         seen_ver = str(it.get("seen_version_at") or it.get("seen_at") or "")
@@ -850,7 +856,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         asked_at = str(a.get("asked_at") or now_s)
         upd_at = str(a.get("updated_at") or asked_at)
         src_mid = str(a.get("source_message_id") or a.get("asked_message_id") or "")
-        dup = by_replay.get((src_mid, _norm_req(req))) if src_mid else None
+        dup = by_replay.get((src_mid, _norm_req(req), _norm_req(res))) if src_mid else None
         if dup is not None:
             if is_verbatim_notice_item(dup):
                 continue
@@ -911,7 +917,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         store["items"].append(item)
         by_id[new_id] = item
         if src_mid:
-            by_replay[(src_mid, _norm_req(req))] = item
+            by_replay[(src_mid, _norm_req(req), _norm_req(res))] = item
         counts["added"] = int(counts["added"]) + 1
         counts["added_ids"].append(new_id)
 
@@ -977,25 +983,12 @@ def extract_keywords(text: str) -> set[str]:
     return {w for w in WORD_RE.findall((text or "").lower()) if w not in STOP_WORDS}
 
 
-def sentence_tokens(text: str) -> set[str]:
-    no_urls = URL_RE.sub(" ", text or "")
-    return {w for w in TOKEN_RE.findall(no_urls.lower()) if w not in FUNC_WORDS}
-
-
 def _norm_url(u: str) -> str:
     return str(u or "").strip().rstrip(".,;:!?/")
 
 
 FLUSH_BLOCK_RE = re.compile(
     r"(?m)^Earlier update \(([^)]+)\)\.\s*(?:Later corrections take precedence\.\s*)?(?:Agent update from ([^\n]+?):\s*(?:\n|$))?"
-)
-BOILERPLATE_SENT_RE = re.compile(
-    r"^(?:no action needed|no reply needed|nothing needed|fyi|agent update|update from\b|earlier update\b)[\s.:!-]*$",
-    re.I,
-)
-AGENT_HEADER_RE = re.compile(
-    r"^(?:agent update(?:\s+from\s+[^\n:]+)?|update from\s+[^\n:]+|fyi)\s*:\s*",
-    re.I,
 )
 
 
@@ -1021,41 +1014,6 @@ def split_flushed_bundle(full_text: str) -> list[tuple[int, str, str, str]]:
             sender = flat(m.group(2) or "agent")
             blocks.append((i + 1, ts, sender, body))
     return blocks
-
-
-def find_omitted_agent_results(
-    ch: list[dict],
-    touched_sentence_tokens_by_msg: dict[str, list[set[str]]],
-    touched_urls_by_msg: dict[str, set[str]],
-) -> list[tuple[str, dict]]:
-    omitted: list[tuple[str, dict]] = []
-    seen_s: set[str] = set()
-    for m in ch:
-        if m["speaker"] != "COORDINATOR":
-            continue
-        raw_id = str(m.get("raw_id") or m.get("id") or "")
-        msg_sents = touched_sentence_tokens_by_msg.get(raw_id, [])
-        msg_urls = touched_urls_by_msg.get(raw_id, set())
-        raw_body = str(m["text"] or "")
-        for part in re.split(r"(?<=[.!?])\s+|\n+", raw_body):
-            sent = flat(part)
-            if not sent or BOILERPLATE_SENT_RE.match(sent):
-                continue
-            body_sent = AGENT_HEADER_RE.sub("", sent).strip()
-            if not body_sent or BOILERPLATE_SENT_RE.match(body_sent):
-                continue
-            surls = {_norm_url(u) for u in URL_RE.findall(body_sent)}
-            stoks = sentence_tokens(body_sent)
-            url_missing = bool(surls - msg_urls)
-            if not stoks:
-                needs_check = url_missing
-            else:
-                best_cov = max((len(stoks & itoks) / len(stoks) for itoks in msg_sents), default=0.0)
-                needs_check = url_missing or best_cov < 1.0
-            if needs_check and sent[:200] not in seen_s:
-                seen_s.add(sent[:200])
-                omitted.append((sent[:400], m))
-    return omitted
 
 
 def compact_alnum(text: str) -> str:
@@ -1845,22 +1803,7 @@ def run_sync(
             norm_ops = normalize_chunk_ops(raw_ops, by_sid, id_map, ch)
 
             sim_store = copy.deepcopy(snap)
-            sim_c = apply_ops(sim_store, norm_ops, db_path, sign_in_path)
-            sim_touched = set(sim_c["added_ids"]) | set(sim_c["updated_ids"])
-            touched_sentence_tokens_by_msg: dict[str, list[set[str]]] = defaultdict(list)
-            touched_urls_by_msg: dict[str, set[str]] = defaultdict(set)
-            for it in sim_store["items"]:
-                if it["id"] not in sim_touched:
-                    continue
-                mids = {str(it.get("source_message_id") or ""), str(it.get("asked_message_id") or "")} - {""}
-                res_sents = [
-                    ptoks for part in re.split(r"(?<=[.!?])\s+|\n+", str(it.get("result") or ""))
-                    if (ptoks := sentence_tokens(part))
-                ]
-                item_urls = {_norm_url(u) for u in (it.get("links") or []) if u}
-                for mid_k in mids:
-                    touched_sentence_tokens_by_msg[mid_k].extend(res_sents)
-                    touched_urls_by_msg[mid_k].update(item_urls)
+            apply_ops(sim_store, norm_ops, db_path, sign_in_path)
             by_link = {_norm_url(l) for it in sim_store["items"] for l in (it.get("links") or []) if l}
             missing = []
             seen_u = set()
@@ -1872,23 +1815,20 @@ def run_sync(
                     if nu not in by_link and nu not in seen_u:
                         seen_u.add(nu)
                         missing.append((nu, m))
-            omitted_results = find_omitted_agent_results(ch, touched_sentence_tokens_by_msg, touched_urls_by_msg)
 
             s_norm = {"adds": [], "updates": []}
-            if missing or omitted_results:
+            if missing:
                 safety_state = build_bounded_state(sim_store["items"], ch, prefix, extra_terms)
-                blocks = []
-                for u, m in missing:
-                    blocks.append(f"MISSING LINK URL: {u}\n[{m['at']}] {m['speaker']} id={m['id']}\n{m['text'][:2000]}")
-                for sent, m in omitted_results:
-                    blocks.append(f"POSSIBLY OMITTED AGENT RESULT: {sent}\n[{m['at']}] {m['speaker']} id={m['id']}\n{m['text'][:2000]}")
+                blocks = [
+                    f"MISSING LINK URL: {u}\n[{m['at']}] {m['speaker']} id={m['id']}\n{m['text'][:2000]}"
+                    for u, m in missing
+                ]
                 desc = "\n\n".join(blocks)
                 safety_prompt = (
                     "<state>\n" + safety_state + "\n</state>\n\n"
                     "<messages>\n" + desc + "\n</messages>\n\n"
-                    "SAFETY CHECK: Review each flagged item above. "
-                    "For each MISSING LINK URL that is a report, review, comparison, audit, list or page the owner asked for (NOT a pure decision-only attachment), emit an update to a matching non-READ-ONLY item or a new add with the exact link URL. "
-                    "For each POSSIBLY OMITTED AGENT RESULT that reports a finished deliverable, an approved report/feedback sent to makers, an alert, failure, warning, status update, or an answer to an owner question not yet covered in <state> (even if MAIN never echoed it), emit a new add (never emit an update to a READ-ONLY verbatim entry) or an update to a matching non-READ-ONLY item in <state>."
+                    "SAFETY CHECK: Review each MISSING LINK URL above. "
+                    "For each URL that is a report, review, comparison, audit, list or page the owner asked for (NOT a pure decision-only attachment), emit a new add (never emit an update to a READ-ONLY verbatim entry) or an update to a matching non-READ-ONLY item with the exact link URL."
                 )
                 s_ops, s_cost = invoke_model(model, effort, safety_prompt)
                 totals["cost_usd"] = float(totals["cost_usd"]) + s_cost

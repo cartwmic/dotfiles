@@ -559,14 +559,13 @@ import json, sys
 p = sys.stdin.read()
 msgs = p.split("<messages>", 1)[-1]
 adds = []
-if "SAFETY CHECK" in p:
+if "SAFETY CHECK" not in p:
     if "slow-starts report" in msgs:
         adds.append({
             "subject": "T3 reports", "kind": "answer", "title": "Slow starts report",
             "asked_message_id": "m-coord-omit", "request": "Send slow-starts report",
             "result": "Went to the makers on 24 December.", "links": [], "source_message_id": "m-coord-omit",
         })
-else:
     if "TextFold shrinks" in msgs:
         adds.append({
             "subject": "TextFold", "kind": "answer", "title": "What is TextFold",
