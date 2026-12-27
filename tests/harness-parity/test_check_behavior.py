@@ -784,13 +784,17 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         new_adapter = self._adapter_rows()[before_adapter:]
         self.assertTrue(any(r.get("reason") == "no-reply-file" for r in new_adapter), f"expected no-reply-file adapter row, got {new_adapter}")
         self.assertFalse(blocked)
-        t3_store.add(self.ep_t3_home, "orchestration_v2_projection_turn_items", thread_id="t3-thread-cursor",
-                     run_id="run-cursor", ordinal=1, type="assistant_message", status="completed",
-                     payload_json=json.dumps({"text": PROMISE_REPLY}))
         before_stop = len(self._stop_rows("empty-promise"))
-        blocked, _ = self._run_stop("cursor", mode, PROMISE_REPLY, save_cursor_reply=False)
+        outcomes = []
+        for ordinal, text in enumerate((PROMISE_REPLY, "It was only an intention.", "I take it back."), 1):
+            t3_store.add(self.ep_t3_home, "orchestration_v2_projection_turn_items", thread_id="t3-thread-cursor",
+                         run_id="run-cursor", ordinal=ordinal, type="assistant_message", status="completed",
+                         payload_json=json.dumps({"text": text}))
+            blocked, _ = self._run_stop("cursor", mode, text, save_cursor_reply=False, continuation=ordinal > 1)
+            outcomes.append(blocked)
         rows = self._stop_rows("empty-promise")[before_stop:]
-        return blocked and bool(rows) and rows[-1]["outcome"] == "refused"
+        self.assertEqual([row["outcome"] for row in rows], ["refused", "dodged-retry", "dodged-retry-exhausted"])
+        return outcomes == [True, True, False]
 
     RUNNERS = {
         "refuse-pattern-kill": _run_refuse_pattern_kill,
@@ -836,6 +840,29 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                                 new_rows = self._stop_rows("empty-promise")[before:]
                                 self.assertTrue(new_rows, f"expected empty-promise log row for {harness} ({mode}), got none (possible reply drop)")
                                 self.assertEqual(new_rows[-1]["outcome"], "counted")
+
+    def test_standalone_cursor_requires_action_then_credits_the_matching_edit(self):
+        session = "cursor-alone"
+
+        def stop(retry=False):
+            return self._run_stop("cursor", "standalone", PROMISE_REPLY, session=session, continuation=retry)[0]
+
+        self.assertTrue(stop())
+        self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], "refused")
+        repo = self.tmp / "project"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        target = repo / "notifications.py"
+        target.write_text(NOTIFICATIONS_CODE)
+        command = self._hook_cmd("cursor", "afterFileEdit", "cursor_agent_check.py")
+        self.assertIsNotNone(command)
+        edit = {"conversation_id": session, "generation_id": f"gen-{self.turn + 1}",
+                "file_path": str(target), "edits": [{"old_string": "", "new_string": NOTIFICATIONS_CODE}]}
+        done = self._sh(command, json.dumps(edit), self._env("standalone", "cursor"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(stop(retry=True))
+        self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], "followed-through")
+        self.assertTrue(stop())
 
     def test_agent_724_live_scenarios_plan_and_board_comment_retry(self):
         plan_blocked, plan_msg = self._run_stop("claude", "standalone", ONE_JOB_PLAN_REPLY, session="plan-sess")

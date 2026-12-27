@@ -2,8 +2,9 @@
 """Cursor relay for `agent-check stop` (personal profile only; closes dotfiles#1334).
 
 Cursor has no turn-end hook that carries both the reply text and the power to continue: `afterAgentResponse` has the text (stdin `text`, with
-`conversation_id` and `generation_id`) but cannot block, and `stop` can answer {"followup_message": ...} but has no text. So two hooks relay:
+`conversation_id` and `generation_id`) but cannot block, and `stop` can answer {"followup_message": ...} but has no text. The relay uses three events:
 
+  cursor_agent_check.py after-edit       saves a scrubbed repository edit for the matching conversation and generation.
   cursor_agent_check.py after-response   saves `text` to <state>/cursor-reply/<conversation_id>--<generation_id>.txt (atomic, mode 0600), prints {}.
   cursor_agent_check.py stop             reads that file, runs `agent-check stop --deadline 20` on it, and when agent-check refuses prints
                                          {"followup_message": <agent-check's message>}, which Cursor queues as the next prompt. Otherwise prints {}.
@@ -26,6 +27,7 @@ Always prints exactly one JSON object and exits 0 (fails open). Every miss is on
 (AGENT_OPS_STATE_DIR, else XDG_STATE_HOME/agent-ops, else ~/.local/state/agent-ops); tests/cursor pins the two together.
 Kill switches and modes live in agent-check (agent_check/CONTRACT.md); this file knows none of them. `AGENT_CHECK_BIN` overrides the binary (tests).
 """
+import hashlib
 import json
 import os
 import re
@@ -110,6 +112,10 @@ def after_response(data):
     if not isinstance(text, str) or not conversation:
         miss("after-response", conversation, "bad-json")
         return {}
+    return save_private(reply_path(conversation, generation), text)
+
+
+def save_private(path, text):
     directory = reply_dir()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(directory, 0o700)
@@ -120,7 +126,7 @@ def after_response(data):
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, reply_path(conversation, generation))
+        os.replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -128,6 +134,41 @@ def after_response(data):
             pass
         raise
     return {}
+
+
+def edit_prefix(conversation, generation):
+    return hashlib.sha256(json.dumps([conversation, generation]).encode()).hexdigest()
+
+
+def after_edit(data):
+    conversation, generation = data.get("conversation_id"), data.get("generation_id") or NO_GENERATION
+    path = data.get("file_path")
+    if not conversation or not isinstance(path, str) or not data.get("edits"):
+        return {}
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    try:
+        from agent_check.adapters.turn_evidence import _edit_detail, _path_in_git_repo
+        from agent_check.usecases.engine import scrub_secrets
+    finally:
+        sys.path.pop(0)
+    if not _path_in_git_repo(path):
+        return {}
+    detail = scrub_secrets(_edit_detail(data))
+    if not detail:
+        return {}
+    tool = {"name": "edit", "input": {"path": path, "new_string": detail}}
+    prefix = edit_prefix(conversation, generation)
+    return save_private(reply_dir() / f"{prefix}-{os.urandom(12).hex()}.edit", json.dumps(tool))
+
+
+def take_edits(conversation, generation):
+    tools = []
+    for path in reply_dir().glob(edit_prefix(conversation, generation) + "-*.edit"):
+        try:
+            tools.append(json.loads(path.read_text(encoding="utf-8")))
+        finally:
+            remove(path)
+    return tools
 
 
 def remove(path):
@@ -147,11 +188,11 @@ def wait_for(path, seconds):
         time.sleep(POLL_S)
 
 
-def run_check(conversation, generation, text, active):
+def run_check(conversation, generation, text, active, edits):
     """Run `agent-check stop` and return the hook answer. Anything but a recognised refusal is {} (and a miss when it was an error)."""
     deadline = env_float("CURSOR_AGENT_CHECK_DEADLINE_S", DEFAULT_DEADLINE_S)
     payload = {"hook_event_name": "Stop", "session_id": str(conversation), "turn_id": str(generation),
-               "last_assistant_message": text, "stop_hook_active": active}
+               "last_assistant_message": text, "stop_hook_active": active, "completed_tools": edits}
     stdin = json.dumps(payload)
     try:
         done = subprocess.run([agent_check_bin(), "stop", "--deadline", f"{deadline:g}"], input=stdin, capture_output=True, text=True,
@@ -176,6 +217,7 @@ def stop(data):
         miss("stop", conversation, "bad-json")
         return {}
     path = reply_path(conversation, generation)
+    edits = take_edits(conversation, generation)
     if data.get("status") != "completed":
         remove(path)
         miss("stop", conversation, "not-completed", status=str(data.get("status"))[:20])
@@ -194,14 +236,14 @@ def stop(data):
                 sys.path.pop(0)
             text = LiveTurnEvidenceAdapter(session=conversation).cursor_reply()
             if text.strip():
-                return run_check(conversation, generation, text, active)
+                return run_check(conversation, generation, text, active, edits)
             miss("stop", conversation, "no-reply-file")
         return {}
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     finally:
         remove(path)
-    return run_check(conversation, generation, text, active)
+    return run_check(conversation, generation, text, active, edits)
 
 
 def main(argv):
@@ -214,6 +256,8 @@ def main(argv):
         conversation = data.get("conversation_id")
         if event == "after-response":
             answer = after_response(data)
+        elif event == "after-edit":
+            answer = after_edit(data)
         elif event == "stop":
             answer = stop(data)
         else:

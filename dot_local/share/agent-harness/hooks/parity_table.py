@@ -135,10 +135,6 @@ LACKS = {
             reason="Cursor's hook for a shortened history shows the user a message; its text never reaches the agent.",
             card=ACCEPTED_CARD,
         ),
-        "agent-check/empty-promise@standalone": Gap(
-            reason="Standalone Cursor only counts empty promises until same-turn edits can be verified.",
-            item="AGENT-724",
-        ),
     },
     "gemini": {
         "refuse-pattern-kill/grep_search": Gap(reason=SEARCH, item="AGENT-566"),
@@ -156,6 +152,7 @@ LACKS = {
 NOT_GUARDS = {
     "lead-turn-end": "belongs to a role, on the work computer only",
     "lead_turn_end.py": "the same, in Claude Code",
+    "afterfileedit cursor_agent_check.py": "passes completed edits to the end-of-turn check",
     "afteragentresponse cursor_agent_check.py": "keeps the reply for the check at the end of the turn, which does not get it in Cursor",
     "coordinator-helper-gate": "the work computer's coordinator only",
     "axon-playbook": "the work computer's coordinator only",

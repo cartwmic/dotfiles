@@ -428,7 +428,7 @@ class LiveTurnEvidenceAdapter:
                         out.append(TurnCreation("card", f"Card decision ({card.ref}): {card.title}"))
         return tuple(out)
 
-    def _pi_events(self) -> List[TurnToolEvent]:
+    def _completed_events(self) -> List[TurnToolEvent]:
         events = []
         for tool in self.completed_tools or ():
             if not isinstance(tool, dict) or not isinstance(tool.get("input"), dict):
@@ -577,9 +577,9 @@ class LiveTurnEvidenceAdapter:
                     self.harness = harness
                     break
         events = self._current_events()
-        if self.harness == "pi" and isinstance(self.completed_tools, list):
-            self.can_verify_turn = os.environ.get("AGENT_CHECK_PI_INTERRUPTED") != "1"
-            events.extend(self._pi_events())
+        if self.harness in ("pi", "cursor") and isinstance(self.completed_tools, list):
+            self.can_verify_turn = self.harness == "cursor" or os.environ.get("AGENT_CHECK_PI_INTERRUPTED") != "1"
+            events.extend(self._completed_events())
         if self.harness == "codex" and not self.can_verify_turn:
             events.extend(self._codex_events())
         if self.harness not in ("codex", "pi", "cursor"):

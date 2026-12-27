@@ -30,6 +30,7 @@ def printing_hook(payload):
 OLDER_SRC = "process.exit(1);\n"
 GUARD = {"command": ('python3 -I' if sys.platform == "darwin" else '/usr/bin/python3 -I -B') + ' "$HOME/.cursor/hooks/shell_guard.py"', "matcher": "Shell"}
 # The personal profile also gets the agent-check relay (afterAgentResponse saves the reply, stop checks it); the work profile gets neither entry.
+RELAY_EDIT = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" after-edit', "timeout": 10}
 RELAY_AFTER = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" after-response', "timeout": 10}
 RELAY_STOP = {"command": 'python3 -I "$HOME/.local/share/agent-harness/hooks/cursor_agent_check.py" stop', "timeout": 30}
 
@@ -128,7 +129,7 @@ class CursorHooksModifyTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertEqual(
             without_t3_text(json.loads(r.stdout)),
-            {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": "echo user"}], "preToolUse": [GUARD, VOUCH_PRE], "afterAgentResponse": [RELAY_AFTER], "stop": [RELAY_STOP]}},
+            {"version": 1, "hooks": {"beforeSubmitPrompt": [{"command": "echo user"}], "preToolUse": [GUARD, VOUCH_PRE], "afterFileEdit": [RELAY_EDIT], "afterAgentResponse": [RELAY_AFTER], "stop": [RELAY_STOP]}},
         )
 
     def test_one_shell_guard_entry_beside_the_t3_entries_and_a_foreign_one_on_every_checkout(self):
@@ -163,6 +164,7 @@ class CursorHooksModifyTest(unittest.TestCase):
                 self.assertEqual((r.returncode, r.stderr), (0, ""))
                 hooks = json.loads(r.stdout)["hooks"]
                 self.assertEqual([h for h in hooks["stop"] if "cursor_agent_check" in h["command"]], [RELAY_STOP])
+                self.assertEqual(hooks["afterFileEdit"], [RELAY_EDIT])
                 self.assertEqual(hooks["afterAgentResponse"], [foreign, RELAY_AFTER])
                 self.assertIn(foreign, hooks["stop"])
                 self.assertFalse(any("src/t3-coordinator/hook.ts" in h["command"] for h in hooks["stop"]))
@@ -173,6 +175,7 @@ class CursorHooksModifyTest(unittest.TestCase):
                 self.assertEqual((w.returncode, w.stderr), (0, ""))
                 self.assertNotIn(RELAY_STOP, json.loads(w.stdout)["hooks"]["stop"])
                 self.assertEqual(any("src/t3-coordinator/hook.ts" in h["command"] for h in json.loads(w.stdout)["hooks"]["stop"]), name == "new")  # the T3 stop entry stays
+                self.assertNotIn(RELAY_EDIT, json.loads(w.stdout)["hooks"].get("afterFileEdit", []))
                 self.assertNotIn(RELAY_AFTER, json.loads(w.stdout)["hooks"].get("afterAgentResponse", []))
 
 
