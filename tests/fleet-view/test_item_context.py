@@ -202,6 +202,75 @@ class ItemContextPureTests(unittest.TestCase):
         self.assertEqual(keys, ["AGENT-700"])
         self.assertEqual(ptrs, [("main-1", "msg-9")])
 
+    def test_reply_as_first_ask_and_nested_quotes(self):
+        # 1. Nested quotes (AGENT-578) & trailing prose after quote (AGENT-636)
+        p578 = ic.parse_plane_description(
+            '<p>Michael, 5 December 2026, 01:23Z: "we\'ll migrate the agent-steward to be called the "homelab steward" that manages all things homelab".</p>'
+        )
+        self.assertEqual(p578["asks"][0]["excerpt"], 'we\'ll migrate the agent-steward to be called the "homelab steward" that manages all things homelab')
+        p636 = ic.parse_plane_description(
+            '<p>Michael, 24 December 2026, in Main: "did I have a plane item to automate starting my Nissan ariya?" There was none, so this one holds it.</p>'
+        )
+        self.assertEqual(p636["asks"][0]["excerpt"], "did I have a plane item to automate starting my Nissan ariya?")
+
+        # 2. Explicit (on ...) hint on legacy reply (AGENT-639 / AGENT-581)
+        p639 = ic.parse_plane_description(
+            '<p>Michael\'s words (2026-12-25T01:01:00Z, Main m-639): "yes" (on switching off the old Amazon backup key).</p>'
+        )
+        ctx639 = ic.build_board_context(
+            "AGENT-639",
+            {"name": "Switch off old AWS backup user", "description_html": '<p>Michael\'s words (2026-12-25T01:01:00Z, Main m-639): "yes" (on switching off the old Amazon backup key).</p>'},
+            {"m-639": {"created_at": "2026-12-25T01:01:00Z", "text": "yes", "is_owner": True}},
+            [], {}, [],
+        )
+        self.assertEqual(ctx639["first_ask"]["replied_to"], "switching off the old Amazon backup key")
+
+        # 3. Numbered reply resolving item 10 from preceding assistant catch-up (AGENT-721)
+        ctx721 = ic.build_board_context(
+            "AGENT-721",
+            {"name": "Mask camera clock text", "description_html": "<p>10 LOL if this is true, yes ignore the clock</p><p>Said: t3:main-1/m-721</p>"},
+            {"m-721": {"created_at": "2026-12-26T17:04:16Z", "text": "10 LOL if this is true, yes ignore the clock", "is_owner": True}},
+            [], {}, [],
+            prev_asst_by_msg={"m-721": ["**10. Let the cameras ignore their on-screen clock?** It counts as movement and the GPU hit 97 C."]},
+        )
+        self.assertIn("Let the cameras ignore their on-screen clock?", ctx721["first_ask"]["replied_to"])
+
+        # 4. Unlinked question with Main replies after -> "[not linked, judge from these]", NEVER false "[OPEN — no answer yet]"
+        ctx_unlinked = ic.build_board_context(
+            "AGENT-713",
+            {
+                "name": "Allowances last until renew",
+                "description_html": (
+                    "<p>why are we burning allowances too fast</p><p>Said: t3:main-1/m-first</p>"
+                    "<p>also why are we still burning the claude and gemini subs so fast</p><p>Said: t3:main-1/m-burn</p>"
+                ),
+            },
+            {
+                "m-first": {"created_at": "2026-12-26T01:00:00Z", "text": "why are we burning allowances too fast", "is_owner": True},
+                "m-burn": {"created_at": "2026-12-27T06:30:29Z", "text": "also why are we still burning the claude and gemini subs so fast", "is_owner": True},
+            },
+            [], {}, [],
+            next_asst_by_msg={
+                "m-burn": [
+                    {"created_at": "2026-12-27T06:33:33Z", "text": "# Why Claude and Gemini burn so fast\nIt's mostly reviews and coordination, not new jobs."},
+                    {"created_at": "2026-12-27T06:49:31Z", "text": "Here's the answer on why Claude burns so fast: code reviews decide it."},
+                ]
+            },
+        )
+        block = "\n".join(ic.format_context_block([ctx_unlinked]))
+        self.assertIn("[not linked, judge from these]", block)
+        self.assertIn("mostly reviews and coordination", block)
+        self.assertNotIn("[OPEN — no answer yet]", block)
+
+        # 5. Relayed ask (not owner's own typed words) labeled "Relayed ask"
+        relayed = ic.build_direct_ptr_context(
+            [("main-1", "m-relay")],
+            {"m-relay": {"created_at": "2026-12-25T10:00:00Z", "text": "From Michael: Please share the homelab plan", "is_owner": False}},
+        )
+        rel_block = "\n".join(ic.format_context_block([relayed]))
+        self.assertIn("Relayed ask", rel_block)
+        self.assertNotIn("First ask", rel_block)
+
 
 class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
     def test_fleet_view_prints_context_across_sections_and_uses_plane_cache(self):
