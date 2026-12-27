@@ -314,6 +314,56 @@ class PlaneItemTests(unittest.TestCase):
         self.assertFalse(self.state["patches"])
         self.assertFalse(self.state["comments"])
 
+    def test_handoff_wait_before_a_lead_still_blocks_closing(self):
+        text = "Waits for: next try, until 2027-01-02\n  Given to: mcp:active"
+        result = self.run_script("transition", "WORK-1", "--state", "Done", "--owner-has", text)
+        self.assertIn("Keep the goal open", result.stderr)
+        self.assertFalse(self.state["patches"])
+        self.assertFalse(self.state["comments"])
+
+    def test_handoff_quoted_wait_is_removed_from_old_lists(self):
+        words = "Waits for Michael: rack photos (card 12345678)\nWaits for: delivery: rack, until 2027-01-02"
+        result = self.new("--said", "off-t3: meeting", "--words", words)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.state["items"][-1]["updated_at"] = "2026-01-01"
+        prior = {"WORK-6": dict(key="WORK-6", updated_at="2026-01-01", request=True, words="1",
+                                card="12345678", handoff=words.splitlines()[1])}
+        board = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input=json.dumps(prior), env=self.env())
+        row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-6")
+        self.assertEqual((row["handoff"], row["card"]), ("", ""))
+        listed = json.loads(self.run_script("list", "WORK", "--json").stdout)
+        self.assertFalse(next(r for r in listed if r["key"] == "WORK-6")["waits_for_owner"])
+
+    def test_handoff_legacy_card_survives_a_new_request(self):
+        self.state["items"][0]["description_html"] = (
+            "<p>Waits for Michael: rack photos (card 12345678)</p><p>Finished when: ready</p>"
+            "<p>Extra request</p><p>Said: off-t3: call</p><p>Finished when, also: checked</p>")
+        board = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+        row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-1")
+        self.assertEqual(row["card"], "12345678")
+
+    def test_handoff_assignment_survives_a_clarification(self):
+        lead = "Given to: mcp:active"
+        result = self.new("--said", "off-t3: meeting", "--words", "Check requests", finish="Report results\n" + lead)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        added = self.run_script("add", "WORK-6", "--said", "off-t3: call",
+                                "--words", "One example\nWaits for: answer, until WORK-2")
+        self.assertEqual(added.returncode, 0, added.stderr)
+        board = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+        row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-6")
+        self.assertEqual(row["handoff"], lead)
+
+    def test_handoff_wait_in_finish_field_survives_new_words(self):
+        wait = "Waits for: count: missed checks, until 2027-01-02"
+        result = self.new("--said", "off-t3: meeting", "--words", "Count misses", finish=wait)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        added = self.run_script("add", "WORK-6", "--said", "off-t3: call",
+                                "--words", "Given to: mcp:example")
+        self.assertEqual(added.returncode, 0, added.stderr)
+        board = inproc.run(SCRIPT, "list", "WORK", "--handoffs", input="{}", env=self.env())
+        row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-6")
+        self.assertEqual(row["handoff"], wait)
+
     def test_handoff_date_is_not_a_lead(self):
         for lead in ("2027-01-02", "our next try", "mcp:"):
             with self.subTest(lead=lead):
