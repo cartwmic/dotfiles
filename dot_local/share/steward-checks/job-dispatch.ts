@@ -13,9 +13,7 @@ import type { Judged } from "./allowances.ts";
 import type { HistoryLine } from "./burn-rate.ts";
 
 type Start = Commitment & {
-  totals?: Record<string, { through: number; points: number; partial: boolean }>;
   pending?: boolean;
-  reported?: boolean;
   run: string;
   kind: string;
   item: string;
@@ -42,11 +40,12 @@ export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = [], 
   return result;
 }
 
-type Status = Pick<LeadRotationEntry, "name" | "instanceId" | "model"> & { eligible: boolean };
+type Status = Pick<LeadRotationEntry, "name" | "instanceId" | "model"> & { eligible: boolean; reason?: string };
+export function modelStatus(r: LeadRotationEntry, statuses: Status[]) {
+  return statuses.find(m => m.name === r.name && m.instanceId === r.instanceId && m.model === r.model);
+}
 export function eligibleModels(roster: LeadRotationEntry[], statuses: Status[]) {
-  return roster.filter(r =>
-    statuses.some(m => m.eligible && m.name === r.name && m.instanceId === r.instanceId && m.model === r.model)
-  );
+  return roster.filter(r => modelStatus(r, statuses)?.eligible);
 }
 
 export function jobLog(starting: boolean, run: string, now: number) {
@@ -97,12 +96,17 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
     }
     const db = new DatabaseSync(dbFile, { readOnly: true });
     try {
+      const weekly = rows.filter((a) => a.kind === "weekly" && a.state !== "not known" && a.readingAt);
+      if (args.length && !weekly.length) {
+        log("wait", { kind, item: args[1], reason: "weekly reading failed" });
+        return "Wait. The weekly allowance reading failed. Try again after the next scan.";
+      }
       if (!history.length) return "Wait for measured use";
       const first = history.reduce((min, h) => Math.min(min, Date.parse(h.at)), Infinity);
       state.starts = state.starts.filter((s) => !s.reported || Date.parse(s.at) >= first);
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
-      const measured = rows
-        .filter((a) => a.kind === "weekly" && a.state !== "not known" && a.readingAt && groups.has(account(a)))
+      const measured = weekly
+        .filter((a) => groups.has(account(a)))
         .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
       fillEstimates(measured);
       const accounts = measured.filter((a) => roster.some((r) => pool(r.instanceId, r.model) === a.key));
@@ -185,6 +189,24 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
         // Rank the board with only accounts that can pay for this job.
         const ready = available.filter(a => choose([a], kind));
+        function wait(statuses: Status[] = []) {
+          const reasons = roster.map((r) => {
+            const key = pool(r.instanceId, r.model);
+            const a = accounts.find((f) => f.key === key);
+            const name = (roster.some(other => other !== r && other.name === r.name) ? r.name + " (" + r.model + ")" : r.name) + ": ";
+            if (!a) return name + (weekly.some((w) => account(w) === key) ? "no usage history yet" : "weekly reading failed");
+            if (!(a.expires > now)) return name + "waiting for a fresh reset time";
+            if (a.recent >= a.rate) return name + "current use " + a.recent.toFixed(2) + " points/hour, budget " + a.rate.toFixed(2);
+            if (!available.includes(a)) return name + "waiting for the previous start to clear its share of the budget";
+            const quote = a.estimates[kind];
+            if (!quote) return name + "no comparable jobs yet";
+            if (!ready.includes(a)) return name + "after allowing for current work, the weekly or five-hour budget cannot cover " + quote.cost.toFixed(2) + " more points";
+            return name + (modelStatus(r, statuses)?.reason ?? "not eligible for this job");
+          });
+          log("wait", { item, kind, reasons });
+          return "Wait in Todo. " + reasons.join(". ");
+        }
+        if (!ready.length) return wait();
         const allowances = rows.filter(row => ready.some(a => a.key === account(row)));
         const snapshot = join(dir, "dispatch-reading.jsonl");
         writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances }) + "\n", { mode: 0o600 });
@@ -194,6 +216,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         }).finally(() => unlinkSync(snapshot));
         if (board.code) throw Error("lead-next could not read the board");
         const report = JSON.parse(board.stdout);
+        if (kind === "lead" && !report.pick && report.waiting?.length) return wait(report.models);
         if (kind === "lead" && report.pick?.item.key !== item) {
           log("wait", { item, kind, reason: "not next on board" });
           return "Wait in Todo. " + report.summary;
@@ -201,11 +224,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const allowed = eligibleModels(roster, report.models);
         const candidates = ready.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
         const pick = choose(candidates, kind);
-        if (!pick) {
-          log("wait", { item, kind });
-          const quotes = accounts.flatMap((a) => (a.estimates[kind] ? [a.key + " " + a.estimates[kind]!.cost.toFixed(2)] : []));
-          return "Wait. No measured job fits both limits. " + (quotes.length ? "Estimated weekly points: " + quotes.join(", ") : "No comparable jobs yet.");
-        }
+        if (!pick) return wait(report.models);
         const selected = allowed.find((r) => pool(r.instanceId, r.model) === pick.key)!;
         const prior = state.starts.find(
           (s) => s.item === item && s.kind === kind && (!s.id || ![...groups.values()].some((ts) => ts.some((t) => t.id === s.id && t.finished))),

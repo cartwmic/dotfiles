@@ -1,0 +1,6 @@
+Package {
+    name: "shx-waiting"
+    version: "0.1.0"
+    src: "."
+    entry: "waiting.main"
+}

@@ -5,7 +5,7 @@ Package {
     entry: "ur.main"
     deps: [
         Dep { name: "common", source: .Path { path: "../common" } }
-        Dep { name: "sqlite", source: .Path { path: "../sqlite" } }
+        Dep { name: "sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true }
     ]
     ffi: Ffi {
         symbols: ["ur_lock_open", "ur_lock_close"]

@@ -1,4 +1,4 @@
-import { announce, jobLog, rotation, eligibleModels, refused } from "../../dot_local/share/steward-checks/job-dispatch.ts";
+import { announce, jobLog, rotation, eligibleModels, modelStatus, refused } from "../../dot_local/share/steward-checks/job-dispatch.ts";
 import { readFileSync, mkdtempSync, rmSync, openSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -320,7 +320,10 @@ it("matching reviewer names cannot transfer eligibility across Google plans", ()
   seats.reviewers = [{ ...google, name: "neon" }];
   const entries = rotation(seats, defaults);
   const statuses = entries.map(r => ({ ...r, eligible: r.model.startsWith("gemini-") }));
-  assert.equal(entries.filter(r => r.name === "neon").length, 2);
+  const named = entries.filter(r => r.name === "neon");
+  assert.equal(named.length, 2);
+  const waiting = statuses.map(m => ({ ...m, eligible: false, reason: m.eligible ? "pending next reading" : "no weekly reading" }));
+  assert.equal(modelStatus(named.find(r => r.model.startsWith("gemini-"))!, waiting)?.reason, "pending next reading");
   assert.deepEqual(eligibleModels(entries, statuses).map(r => r.model), [statuses.find(r => r.eligible)!.model]);
 });
 
@@ -332,4 +335,22 @@ it("all eligible accounts remain available regardless of legacy hard-build tags"
   const entries = rotation(seats, defaults);
   const statuses = entries.map(r => ({ ...r, eligible: true }));
   assert.deepEqual(eligibleModels(entries, statuses), entries);
+});
+
+it("a full Google session with no deadline budgets five hours and spaces a finished player at measured cost", () => {
+  const google = { ...row, driver: "antigravity", scope: "Claude and GPT", expected: undefined,
+    left: 21, resetsAt: time(32), perHour: 0, mayUsePerHour: 0.65, sessionLeft: 100, sessionResetsAt: null };
+  const a = forecast(google, [done], history, now);
+  assert.equal(a.expires, now + 5 * hour);
+  assert.ok(a.room(18.09) > 0);
+  assert.ok(a.room(20.5) < 0);
+  assert.ok(forecast({ ...google, sessionLeft: null }, [done], history, now).room(20.5) > 0);
+  assert.ok(a.room(21.01) < 0);
+  assert.ok(forecast({ ...google, sessionLeft: 99 }, [done], history, now).room(1) < 0);
+  const charge = { points: 2, through: now, partial: false };
+  const start = { key: a.key, at: time(-3.4), cost: 3.76, reported: true, totals: { [a.key]: charge } };
+  assert.equal(availableAccounts([a], [start]).length, 1);
+  assert.equal(availableAccounts([a], [{ ...start, reported: false }]).length, 0);
+  charge.partial = true;
+  assert.equal(availableAccounts([a], [start]).length, 0);
 });

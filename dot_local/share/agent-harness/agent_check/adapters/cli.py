@@ -80,12 +80,12 @@ def _resolve_timeout(arg_timeout: Optional[float], default_ms: int) -> float:
     return float(val)
 
 
-def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool, Optional[str]]:
+def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool, Optional[str], Optional[list]]:
     if sys.stdin.isatty():
-        return "", "", None, False, None
+        return "", "", None, False, None, None
     raw = sys.stdin.read().strip()
     if not raw:
-        return "", "", None, False, None
+        return "", "", None, False, None, None
     try:
         obj = json.loads(raw)
         if isinstance(obj, dict):
@@ -97,10 +97,10 @@ def _read_text_from_stop_stdin() -> Tuple[str, str, Optional[str], bool, Optiona
                 turn_key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
             tpath = obj.get("transcript_path") or obj.get("transcriptPath")
             transcript_path = str(tpath) if isinstance(tpath, str) and tpath.strip() else None
-            return text, turn_key, stdin_session, active, transcript_path
+            return text, turn_key, stdin_session, active, transcript_path, obj.get("completed_tools")
     except json.JSONDecodeError:
         pass
-    return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12], None, False, None
+    return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12], None, False, None, None
 
 
 def _load_gold_jsonl(path: Path) -> List[Tuple[str, bool]]:
@@ -380,13 +380,14 @@ def main(
             )
 
         if args.cmd == "stop":
+            completed_tools = None
             if args.message_file:
                 text = args.message_file.read_text(encoding="utf-8")
                 turn_key = args.turn_key or hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
                 stop_hook_active = False
                 transcript_path = args.transcript_path
             else:
-                text, inferred_key, stdin_session, stop_hook_active, stdin_transcript = _read_text_from_stop_stdin()
+                text, inferred_key, stdin_session, stop_hook_active, stdin_transcript, completed_tools = _read_text_from_stop_stdin()
                 if stdin_session and not session:
                     session = stdin_session
                 turn_key = args.turn_key or inferred_key or "empty"
@@ -430,7 +431,7 @@ def main(
                         transcript_path=transcript_path,
                         stop_hook_active=True,
                         judge=CodexPromiseJudgeAdapter(deadline_at=deadline_at, clock=clock),
-                        evidence=LiveTurnEvidenceAdapter(session=session, deadline_at=deadline_at, clock=clock),
+                        evidence=LiveTurnEvidenceAdapter(session=session, completed_tools=completed_tools, deadline_at=deadline_at, clock=clock),
                         state=state,
                         log=log,
                         now_utc=_utc_now,
@@ -474,7 +475,7 @@ def main(
                         transcript_path=transcript_path,
                         stop_hook_active=False,
                         judge=CodexPromiseJudgeAdapter(deadline_at=deadline_at, clock=clock),
-                        evidence=LiveTurnEvidenceAdapter(session=session, deadline_at=deadline_at, clock=clock),
+                        evidence=LiveTurnEvidenceAdapter(session=session, completed_tools=completed_tools, deadline_at=deadline_at, clock=clock),
                         state=state,
                         log=log,
                         now_utc=_utc_now,

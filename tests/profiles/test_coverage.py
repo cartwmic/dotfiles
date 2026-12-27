@@ -63,6 +63,16 @@ class CoverageTest(unittest.TestCase):
             self.assertIn(".pi/agent/extensions/hindsight/index.ts", installed)
             self.assertEqual(installed.intersection(".pi/agent/extensions/" + f for f in files), set())
 
+    def test_command_set_tracks_executables_and_links_but_not_data(self):
+        from render_diff import commands
+        entries = {".local/bin/report": (0o755, b"first"),
+                   ".local/bin/shortcut": ("link", "report"),
+                   ".local/bin/data": (0o644, b"text"),
+                   ".local/bin/helpers/tool": (0o755, b"nested")}
+        self.assertEqual(commands(entries), {".local/bin/report", ".local/bin/shortcut"})
+        entries[".local/bin/report"] = (0o644, b"second")
+        self.assertEqual(commands(entries), {".local/bin/shortcut"})
+
     def test_table_parses(self):
         self.assertTrue(self.rows, "no rows found in %s" % DOC)
         for paths, _, _, reason in self.rows:
