@@ -310,10 +310,12 @@ const pacific = new Intl.DateTimeFormat("en-CA", {
 
 // Treat the post's calendar day as Pacific even when UTC is already a day ahead.
 function deadline(text: string, posted: number): number {
-  if (!/\breset\b/i.test(text) || /\?|\b(?:maybe|might|could|hope to|not going to|cancelled|canceled|delayed|no reset|next week|day after tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i.test(text)) return NaN;
-  const times = [...text.matchAll(/(?<![\d:])(1[0-2]|[1-9])(?::([0-5]\d))?\s*([ap])m\s+P[DS]?T\b|\b(?:EOD|midnight)\b/gi)];
-  if (times.length !== 1 || !/\b(?:by|before|around|at|landing)\s+(?:\d|EOD|midnight)/i.test(text)) return NaN;
-  const [, hour, minute, half] = times[0]!;
+  if (!/\breset\b/i.test(text) || /\?|\b(?:maybe|may|might|could|hope to|not going to|cancelled|canceled|delayed|no reset|next week|day after tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i.test(text)) return NaN;
+  if (/\b(?:UTC|GMT|[ECM][DS]?T|won['’]t|will not|not land|instead of|or \d+|on (?:\d+|[A-Za-z]+ \d+))\b/i.test(text)) return NaN;
+  const times = [...text.matchAll(/\b\d+(?::\d+)?\s*[ap]m\b|\b(?:EOD|midnight)\b/gi)];
+  const match = /\b(?:by|before|around|at|landing)\s+(?:(1[0-2]|[1-9])(?::([0-5]\d))?\s*([ap])m\s+P[DS]?T|EOD|midnight)\b/i.exec(text);
+  if (times.length !== 1 || !match) return NaN;
+  const [, hour, minute, half] = match;
   const tomorrow = /\btomorrow\b/i.test(text);
   if (tomorrow && /\btoday\b/i.test(text)) return NaN;
   const parts = (ms: number) => Object.fromEntries(pacific.formatToParts(ms).map(p => [p.type, Number(p.value)]));
@@ -391,31 +393,25 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
     const wholeWeek = a.kind === "weekly" && a.scope === "";
     const manual = wholeWeek ? expected[a.driver] : undefined;
     const post = wholeWeek && a.driver === "codex" ? announcement : undefined;
-    const override = manual && resetMs !== null && Date.parse(manual.resetsAt) > resetMs - 7 * 24 * HOUR_MS && Date.parse(manual.resetsAt) < resetMs;
-    const plan = override ? manual : post && { resetsAt: post.resetsAt, keep: 10 };
-    // A promise changes the spending horizon, never the identity of a measured week.
-    // If it passes without a renewal, protect the cushion through the old week.
-    const promised = plan && Date.parse(plan.resetsAt);
-    const inWeek = promised !== undefined && resetMs !== null && promised < resetMs && promised > resetMs - 7 * 24 * HOUR_MS;
-    // The last reading before the plan was saved is its baseline.
-    // An earlier refill belongs to the old plan, even on the same deadline.
-    let renewed = false;
-    if (inWeek) {
-      const since = override ? expectedSince ?? promised : Date.parse(post!.announcedAt);
+    // A refill retires only the plans already known when it happened.
+    function applies(date: string, since = Date.parse(date)) {
+      const promised = Date.parse(date);
+      if (resetMs === null || !(promised < resetMs && promised > resetMs - 7 * 24 * HOUR_MS)) return false;
       let peak = 0;
       for (const h of history) {
         if (h.account !== a.key || h.usedPercent == null || Date.parse(h.at) > a.at) continue;
         if (Date.parse(h.at) < since) peak = h.usedPercent;
         else {
-          if (peak > h.usedPercent + RESET_FALL) renewed = true;
+          if (peak > h.usedPercent + RESET_FALL) return false;
           peak = Math.max(peak, h.usedPercent);
         }
       }
-      renewed ||= a.at >= since && peak > a.usedPercent + RESET_FALL;
+      return a.at < since || peak <= a.usedPercent + RESET_FALL;
     }
-    const current = inWeek && !renewed;
-    const early = current && promised > now ? plan : undefined;
-    const held = current ? plan!.keep : 0;
+    const plan = manual && applies(manual.resetsAt, expectedSince) ? manual
+      : post && applies(post.resetsAt, Date.parse(post.announcedAt)) ? { resetsAt: post.resetsAt, keep: 10 } : undefined;
+    const early = plan && Date.parse(plan.resetsAt) > now ? plan : undefined;
+    const held = plan?.keep ?? 0;
     const end = early ? Date.parse(early.resetsAt) : resetMs;
     const mayUse = end !== null && end > a.at ? Math.max(0, rest - held) / ((end - a.at) / HOUR_MS) : null;
     const headroom = mayUse !== null && burn.rate !== null ? mayUse - burn.rate : null;

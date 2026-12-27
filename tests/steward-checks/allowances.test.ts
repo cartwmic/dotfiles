@@ -467,6 +467,41 @@ describe("Public reset dates", () => {
     }
     assert.equal(read(first), undefined);
   });
+  it("rejects a second time even without a Pacific label, a different date and a cancelled reset", () => {
+    for (const summaryFull of [
+      "Reset tomorrow by 4pm PST or 6pm.", "Reset tomorrow by 4pm PT on January 4.",
+      "Reset will not land by 4pm PST tomorrow.", "Reset tomorrow by midnight UTC.",
+      "We may reset by 4pm PST tomorrow.", "Reset by 4pm PST tomorrow or 18:00.",
+    ])
+      assert.equal(read({ ...last, summaryFull }), undefined, summaryFull);
+  });
+  it("reads the seven schedules in the December history and ignores completion, policy and intent notices", () => {
+    const posts = [
+      ["01T06:13:50", "Global reset tomorrow around 4pm PST.", "02T00"],
+      ["02T04:44:12", "Tomorrow, we reset again. It will be by EOD.", "03T08"],
+      ["11T21:00:18", "Tweet went out at 11:11. Reset lands by 8pm PST.", "12T04"],
+      ["19T05:41:43", "Reset landing tomorrow by 4pm PST.", "20T00"],
+      ["25T19:39:35", "Reset lands before 1pm PST today.", "25T21"],
+      ["25T22:49:48", first.summaryFull, "27T00"],
+      ["27T01:21:52", last.summaryFull, "28T00"],
+    ] as const;
+    for (const [start, summaryFull, end] of posts) {
+      const announcedAt = "2026-12-" + start + ".000Z";
+      const resetsAt = "2026-12-" + end + ":00:00.000Z";
+      const item = { ...first, announcedAt, summaryFull, targetAt: start === "27T01:21:52" ? last.targetAt : resetsAt };
+      assert.equal(announcedReset({ items: [item] }, Date.parse(announcedAt))?.resetsAt, resetsAt);
+    }
+    for (const eventKind of ["completed", "policy_change", "intent"])
+      assert.equal(read({ ...last, eventKind }), undefined);
+  });
+  it("uses a newer post after a measured refill retires the hand entry", () => {
+    const reading = t3(account("codex", [{ used: 6 }]));
+    const history = [...earlier(reading, 4, 80, 0).slice(0, 2), ...earlier(reading, 2, 3, 1)];
+    const expected = { codex: { resetsAt: at(-2), keep: 15 } };
+    const announcement = { announcedAt: at(-1), resetsAt: at(18) };
+    const got = run(reading, { history, expected, expectedSince: NOW - 4 * HOUR, announcement }).allowances[0]!;
+    assert.deepEqual(got.expected, { resetsAt: at(18), keep: 10 });
+  });
   it("honors hand entry, protects ten points after a miss and stops on a real refill", () => {
     const reading = t3(account("codex", [{ used: 30 }]));
     const announcement = { announcedAt: at(-2), resetsAt: at(20) };
