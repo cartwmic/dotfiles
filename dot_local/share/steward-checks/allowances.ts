@@ -308,6 +308,14 @@ const pacific = new Intl.DateTimeFormat("en-CA", {
   timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
 });
 
+const pacificParts = (ms: number) => Object.fromEntries(pacific.formatToParts(ms).map(p => [p.type, Number(p.value)]));
+
+function pacificMidnight(ms: number): number {
+  const p = pacificParts(ms);
+  const utc = Date.UTC(p.year!, p.month! - 1, p.day!);
+  return utc + (pacificParts(utc + 7 * HOUR_MS).hour === 0 ? 7 : 8) * HOUR_MS;
+}
+
 // Treat the post's calendar day as Pacific even when UTC is already a day ahead.
 function deadline(text: string, posted: number): number {
   if (!/\breset\b/i.test(text) || /\?|\b(?:maybe|may|might|could|hope to|not going to|cancelled|canceled|delayed|no reset|next week|day after tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i.test(text)) return NaN;
@@ -318,13 +326,12 @@ function deadline(text: string, posted: number): number {
   const [, hour, minute, half] = match;
   const tomorrow = /\btomorrow\b/i.test(text);
   if (tomorrow && /\btoday\b/i.test(text)) return NaN;
-  const parts = (ms: number) => Object.fromEntries(pacific.formatToParts(ms).map(p => [p.type, Number(p.value)]));
-  const day = parts(posted);
+  const day = pacificParts(posted);
   const h = hour ? Number(hour) % 12 + (half!.toLowerCase() === "p" ? 12 : 0) : 0;
   const m = Number(minute ?? 0);
   const local = Date.UTC(day.year!, day.month! - 1, day.day! + Number(tomorrow) + Number(!hour), h, m);
   const matches = [7, 8].map(offset => local + offset * HOUR_MS).filter(ms => {
-    const p = parts(ms);
+    const p = pacificParts(ms);
     return Date.UTC(p.year!, p.month! - 1, p.day!, p.hour!, p.minute!) === local;
   });
   return matches.length === 1 ? matches[0]! : NaN;
@@ -393,10 +400,15 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
     const wholeWeek = a.kind === "weekly" && a.scope === "";
     const manual = wholeWeek ? expected[a.driver] : undefined;
     const post = wholeWeek && a.driver === "codex" ? announcement : undefined;
-    // A refill retires only the plans already known when it happened.
-    function applies(date: string, since = Date.parse(date)) {
+    // A previous day's delayed refill cannot fulfill tomorrow's announcement.
+    // A deadline at midnight closes the preceding Pacific day.
+    function applies(date: string, since = Date.parse(date), publicPost = false) {
       const promised = Date.parse(date);
       if (resetMs === null || !(promised < resetMs && promised > resetMs - 7 * 24 * HOUR_MS)) return false;
+      if (publicPost) {
+        // Use the exact start of that day, even across a timezone transition.
+        since = Math.max(since, pacificMidnight(promised - 1));
+      }
       let peak = 0;
       for (const h of history) {
         if (h.account !== a.key || h.usedPercent == null || Date.parse(h.at) > a.at) continue;
@@ -409,7 +421,7 @@ export function judge({ now, t3, hub = [], history, marks, expected = {}, expect
       return a.at < since || peak <= a.usedPercent + RESET_FALL;
     }
     const plan = manual && applies(manual.resetsAt, expectedSince) ? manual
-      : post && applies(post.resetsAt, Date.parse(post.announcedAt)) ? { resetsAt: post.resetsAt, keep: 10 } : undefined;
+      : post && applies(post.resetsAt, Date.parse(post.announcedAt), true) ? { resetsAt: post.resetsAt, keep: 10 } : undefined;
     const early = plan && Date.parse(plan.resetsAt) > now ? plan : undefined;
     const held = plan?.keep ?? 0;
     const end = early ? Date.parse(early.resetsAt) : resetMs;

@@ -41,7 +41,13 @@ function readExpected(file: string): { expected: Expected; expectedSince?: numbe
   if (!existsSync(file)) return { expected: {} };
   try {
     const all = JSON.parse(readFileSync(file, "utf8")) as Expected;
-    const good = Object.values(all).every((e) => !Number.isNaN(Date.parse(e.resetsAt)) && e.keep >= 0 && e.keep < 100);
+    const good = Object.values(all).every(({ resetsAt, keep }) => {
+      if (typeof resetsAt !== "string" || !Number.isFinite(Date.parse(resetsAt)) ||
+          !Number.isFinite(keep) || keep < 0 || keep >= 100) return false;
+      // Date.parse silently carries November 31 into December. Check the local date before applying any offset.
+      const day = resetsAt.slice(0, 10);
+      return new Date(day + "T00:00:00Z").toISOString().slice(0, 10) === day;
+    });
     return good ? { expected: all, expectedSince: statSync(file).mtimeMs } : { expected: {}, why: "not understood" };
   } catch {
     return { expected: {}, why: "not understood" };
@@ -58,14 +64,19 @@ async function readAnnouncement(dir: string, now: number, refresh: boolean) {
     } catch { /* A broken cache does not block a new reading. */ }
   }
   if (!refresh) return { saved, status: "cached" };
+  let status = "unavailable";
   try {
     const response = await fetch("https://resetbeacon.com/api/history", {
       redirect: "error", credentials: "omit", signal: AbortSignal.timeout(5_000),
     });
     if (!response.ok) throw Error();
-    const post = announcedReset(await response.json(), now);
+    status = "invalid reply";
+    const feed = await response.json();
+    if (!Array.isArray(feed?.items)) return { saved, status };
+    const post = announcedReset(feed, now);
     if (!post) return { saved, status: "no new deadline" };
     if (!saved || post.announcedAt > saved.announcedAt) {
+      status = "cannot save";
       const tmp = file + "." + process.pid;
       writeFileSync(tmp, JSON.stringify(post) + "\n", { mode: 0o600 });
       renameSync(tmp, file);
@@ -73,7 +84,7 @@ async function readAnnouncement(dir: string, now: number, refresh: boolean) {
     }
     return { saved, status: "read" };
   } catch {
-    return { saved, status: "unavailable" };
+    return { saved, status };
   }
 }
 

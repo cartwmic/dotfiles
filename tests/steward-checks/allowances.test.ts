@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { announcedReset, fromHub, fromT3, judge, needsHub } from "../../dot_local/share/steward-checks/allowances.ts";
 import type { JudgeInput, Marks } from "../../dot_local/share/steward-checks/allowances.ts";
+import { forecast } from "../../dot_local/share/steward-checks/job-pace.ts";
 import type { HistoryLine } from "../../dot_local/share/steward-checks/burn-rate.ts";
 
 process.env.TZ = "UTC"; // the messages show local time; this file runs in a process of its own
@@ -459,6 +460,19 @@ describe("Public reset dates", () => {
     assert.equal(read(first, last)?.resetsAt, "2026-12-28T00:00:00.000Z");
     assert.equal(read({ ...last, summaryFull: "Reset tomorrow by EOD." })?.resetsAt, last.targetAt);
   });
+  it("keeps Saturday's forecast when Friday's refill straddles the second announcement", () => {
+    const checkedAt = "2026-12-25T23:08:57.907Z";
+    const now = Date.parse(checkedAt);
+    const reading = t3(account("codex", [{ used: 0, resetsAt: "2027-01-01T22:50:30.000Z" }], { checkedAt }));
+    const history = [{ account: reading!.allowances[0]!.key, at: "2026-12-25T22:08:53.289Z",
+      usedPercent: 12, resetsAt: "2027-01-01T15:20:49.000Z" }];
+    const announcement = announcedReset({ items: [first] }, now);
+    const row = run(reading, { now, history, announcement }).allowances[0]!;
+    assert.equal(row.mayUsePerHour, 3.62);
+    const budget = forecast(row, [], history, now).reviewBudget(1);
+    assert.equal(budget.spare, 89);
+    assert.equal(Number(budget.margin.toFixed(2)), 3.62);
+  });
   it("rejects invalid dates, hints, narrow offers, competing hours and stale posts", () => {
     for (const change of [{ targetAt: "2026-11-31T23:00:00.000Z" }, { targetAt: null }, { targetAt: "2027-01-06T00:00:00.000Z" },
       { announcedAt: "2026-12-27T02:00:00.000Z" }, { scope: "model" }, { eventKind: "intent" }, { status: "missed" },
@@ -489,10 +503,28 @@ describe("Public reset dates", () => {
       const announcedAt = "2026-12-" + start + ".000Z";
       const resetsAt = "2026-12-" + end + ":00:00.000Z";
       const item = { ...first, announcedAt, summaryFull, targetAt: start === "27T01:21:52" ? last.targetAt : resetsAt };
-      assert.equal(announcedReset({ items: [item] }, Date.parse(announcedAt))?.resetsAt, resetsAt);
+      const saved = announcedReset({ items: [item] }, Date.parse(announcedAt));
+      assert.equal(saved?.resetsAt, resetsAt);
+      if (["19T05:41:43", "25T19:39:35", "25T22:49:48"].includes(start)) {
+        const now = Date.parse(resetsAt) + HOUR;
+        const announcement = announcedReset({ items: [{ ...item, status: "missed" }] }, now) ?? saved;
+        const reading = t3(account("codex", [{ used: 30, resetsAt: new Date(now + 96 * HOUR).toISOString() }],
+          { checkedAt: new Date(now).toISOString() }));
+        const row = run(reading, { now, announcement }).allowances[0]!;
+        assert.equal(row.expected, undefined);
+        assert.equal(row.heldBack, 10);
+        assert.equal(forecast(row, [], [], now).reviewBudget(61).spare, -1);
+      }
     }
-    for (const eventKind of ["completed", "policy_change", "intent"])
-      assert.equal(read({ ...last, eventKind }), undefined);
+    for (const [time, eventKind] of [
+      ["02T04:44:12", "completed"], ["03T07:47:17", "completed"], ["11T19:38:50", "policy_change"],
+      ["11T21:15:22", "policy_change"], ["12T04:09:55", "completed"], ["13T18:16:35", "policy_change"],
+      ["26T06:40:48", "intent"],
+    ]) {
+      const posted = Date.parse("2026-12-" + time + ".000Z");
+      const item = { ...first, eventKind, announcedAt: new Date(posted).toISOString(), targetAt: null };
+      assert.equal(announcedReset({ items: [item] }, posted), undefined);
+    }
   });
   it("uses a newer post after a measured refill retires the hand entry", () => {
     const reading = t3(account("codex", [{ used: 6 }]));

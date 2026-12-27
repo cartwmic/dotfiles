@@ -538,8 +538,10 @@ cat "{self.plane_file}"
         self.assertTrue((self.dir/"received").read_text().startswith("Seat: Test Player"))
         self.assertIn("Try the retry button and report the result here.", (self.dir/"received").read_text())
         (meters/"dispatch.json").unlink()
+        offline = self.dir / "offline.mjs"
+        offline.write_text("globalThis.fetch = async () => { throw Error('offline') };")
         def scan(minutes=0):
-            r=subprocess.run(["node","--experimental-strip-types",str(share/"steward-checks/allowance-check.ts"),"--t3",str(t3)],
+            r=subprocess.run(["node","--experimental-strip-types","--import",str(offline),str(share/"steward-checks/allowance-check.ts"),"--t3",str(t3)],
                              input=json.dumps(dict(now=int(now.timestamp()*1000)+minutes*60000,marks={},balance=True)),
                              env={**os.environ,**env},text=True,capture_output=True,check=True)
             return json.loads(r.stdout)["balance"]
