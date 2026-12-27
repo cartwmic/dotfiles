@@ -1,0 +1,47 @@
+namespace waiting
+
+pub struct Problem { pub msg: str, pub code: u8 = 5 }
+
+pub fn component(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(id) {
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126 { out.push_byte(b) }
+        else { out.push_str("%"); out.push_str(std.text.fmt_hex_u64_upper(b.to_u64(), 2)) }
+    }
+    out.to_str() ?? ""
+}
+
+// The system curl uses the machine's trust store. Never read curlrc or copy response bodies into errors.
+pub fn fetch(url: str) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    for arg in ["-q", "--globoff", "--proto", "=http,https", "--silent", "--location", "--max-redirs", "20", "--max-time", "30",
+                "--write-out", "%{http_code}", "--url", url.clone()] { std.sys.arg(mut cmd, arg) }
+    cmd
+}
+
+pub fn get_json(url: str, label: str) -> std.json.Value needs { std.sys.Process } fails { Problem } {
+    let result = std.sys.Process.run_status(fetch(url)) ?? fail Problem { msg: "$label could not start curl" }
+    response(result, label)?
+}
+
+pub fn response(result: std.sys.Output, label: str) -> std.json.Value fails { Problem } {
+    match result.status {
+        .Code { code } if code == 0 => {}
+        .Code { code } => fail Problem { msg: "$label request failed (curl exit $code)" }
+        _ => fail Problem { msg: "$label request interrupted" }
+    }
+    let n = result.stdout.len()
+    if n < 3 || !result.stdout.is_char_boundary(n - 3) { fail Problem { msg: "$label missing HTTP status" } }
+    let status = result.stdout[n-3..n]
+    if !status.starts_with("2") { fail Problem { msg: "$label answered $status" } }
+    std.json.Value.parse(result.stdout[0..n-3]) ?? fail Problem { msg: "$label did not answer with JSON" }
+}
+
+pub fn comments(base: str, ids: [str]) -> Vec<std.json.Value> needs { std.sys.Process } fails { Problem } {
+    let requests: Vec<std.sys.Command> = []
+    for id in ids { requests.push(fetch("$base/api/artifacts/${component(id)}/comments")) }
+    let replies = std.sys.run_batch(requests, 12) ?? fail Problem { msg: "could not run curl for page ${ids[0]}" }
+    let results: Vec<std.json.Value> = []
+    for i in 0u64..ids.len() { results.push(response(replies[i], "page ${ids[i]}")?) }
+    results
+}

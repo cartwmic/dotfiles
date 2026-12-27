@@ -43,16 +43,13 @@ image with no label: `anchor_text` is empty, and nothing can tell it from its ne
 
 ## shx-waiting
 
-The launcher uses the installed Blood selector when its source fingerprint matches.
-Node uses the existing shared HTTP and file adapters so both comment commands
-keep the same request, error handling and log formats. The launcher calls
-`blood-exec --resolve true -- shx-waiting`. A previous dispatcher treats
-`true` as the fallback and returns no path, keeping JavaScript selection. The selector reads
-one JSON array of comment IDs, parent IDs, owner and resolution flags and normalized
-time keys on standard input. It returns root and message indices. Comment bodies,
-page URLs and credentials stay out of that exchange. The log counts pages handled
-by the selector in `native_pages`. Missing or stale selectors leave the original
-JavaScript selection in use. A selector failure ends the scan with exit 3.
+The launcher asks `blood-exec --resolve true -- shx-waiting` for a matching build.
+Blood reads the files, uses system curl for HTTPS and HTTP requests, selects
+threads, prints the result and appends the log. It needs no Node process.
+The launcher recognizes the older, stdin-only selector by its help text.
+That version, a missing or stale build, or an older dispatcher leaves the
+whole scan to JavaScript. If the installed program fails to start, the launcher
+reports the failure and stops. The log counts pages read by Blood in `native_pages`.
 
 ```sh
 shx-waiting [<base-url>] [--file F]... [<page-id>...]
@@ -109,7 +106,7 @@ Every run (failures and usage errors too) appends one JSON line to
 
 ```
 dot_local/bin/executable_shx-note-image   wrapper: finds node, runs shx.mjs
-dot_local/bin/executable_shx-waiting      wrapper: finds node, loads waiting.mjs, turns any load or run failure into exit 3
+dot_local/bin/executable_shx-waiting      launcher: runs Blood or loads waiting.mjs as a fallback
 dot_local/share/shx/
   shx.mjs                 wires the real adapters into the core
   waiting.mjs             the same for shx-waiting
@@ -125,7 +122,7 @@ other's adapters).
 
 - `python3 -I tests/shx/test_note_image.py` runs the command against a stdlib server that plays shartifacts, with
   real Chromium (skips without it).
-- `python3 -I tests/shx/test_waiting.py` runs `shx-waiting` against a stdlib server that plays shartifacts (needs node only).
+- `python3 -I tests/shx/test_waiting.py` runs `shx-waiting` against a stdlib server that plays shartifacts (Node fallback, curl for Blood).
 - `python3 -I tests/shx/test_boundaries.py` fails if a `core/` file imports anything outside `core/`.
 - `python3 -I tests/shx/test_skill.py` and `python3 -I tests/shx/test_agent_access.py` check the skill and what
   chezmoi renders for both desktop profiles.
