@@ -94,6 +94,16 @@ STUB_CODEX_JUDGE = r"""#!/usr/bin/env python3
 import json, sys
 
 args = sys.argv[1:]
+if args == ["app-server"]:
+    for line in sys.stdin:
+        req = json.loads(line)
+        if req["method"] == "initialized":
+            continue
+        result = {"userAgent": "test"}
+        if req["method"] == "thread/turns/list":
+            result = {"data": [{"id": "current", "itemsView": "full", "items": []}]}
+        print(json.dumps({"id": req["id"], "result": result}), flush=True)
+    sys.exit(0)
 out_path = None
 for i, a in enumerate(args):
     if a == "-o" and i + 1 < len(args):
@@ -226,6 +236,7 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         self.home = self.tmp / "home"
         hooks_dst = self.home / ".local/share/agent-harness/hooks"
         hooks_dst.mkdir(parents=True, exist_ok=True)
+        (hooks_dst.parent / "agent_check").symlink_to(ROOT / "dot_local/share/agent-harness/agent_check")
         for src in self.hooks_src.iterdir():
             if not src.is_file():
                 continue
@@ -257,7 +268,7 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         blood_bin = self.home / ".local/share/blood/bin"
         lead_next = _write_exec(blood_bin / "lead-next", FAKE_LEAD_NEXT)
         (bin_dir / "lead-next").symlink_to(lead_next)
-        self.codex_stub = _write_exec(self.tmp / "stub-codex", STUB_CODEX_JUDGE)
+        self.codex_stub = _write_exec(bin_dir / "codex", STUB_CODEX_JUDGE)
         self.plane_stub = _write_exec(self.tmp / "stub-plane", '#!/usr/bin/env python3\nimport sys; sys.exit(3)\n')
         seat_models_dir = self.home / ".config/agent-harness"
         seat_models_dir.mkdir(parents=True, exist_ok=True)
@@ -628,6 +639,8 @@ class CrossProgramCheckBehavior(unittest.TestCase):
             cmd = self._hook_cmd(harness, "Stop", "agent-check")
             self.assertIsNotNone(cmd)
             payload = {"hook_event_name": "Stop", "session_id": conv, "last_assistant_message": reply_text, "stop_hook_active": continuation}
+            if harness == "codex":
+                payload["turn_id"] = "current"
             if transcript_path:
                 payload["transcript_path"] = transcript_path
             done = self._sh(cmd, json.dumps(payload), env)
@@ -766,13 +779,18 @@ class CrossProgramCheckBehavior(unittest.TestCase):
     def _run_cursor_reply_handoff(self, harness: str, mode: str) -> bool:
         if harness != "cursor":
             return True
-        before_stop = len(self._stop_rows())
         before_adapter = len(self._adapter_rows())
         blocked, _ = self._run_stop("cursor", mode, PROMISE_REPLY, save_cursor_reply=False)
         new_adapter = self._adapter_rows()[before_adapter:]
         self.assertTrue(any(r.get("reason") == "no-reply-file" for r in new_adapter), f"expected no-reply-file adapter row, got {new_adapter}")
-        # Returns True only when Cursor Stop actually hands the reply to agent-check and refuses (not silently dropped).
-        return blocked and len(self._stop_rows()) > before_stop
+        self.assertFalse(blocked)
+        t3_store.add(self.ep_t3_home, "orchestration_v2_projection_turn_items", thread_id="t3-thread-cursor",
+                     run_id="run-cursor", ordinal=1, type="assistant_message", status="completed",
+                     payload_json=json.dumps({"text": PROMISE_REPLY}))
+        before_stop = len(self._stop_rows("empty-promise"))
+        blocked, _ = self._run_stop("cursor", mode, PROMISE_REPLY, save_cursor_reply=False)
+        rows = self._stop_rows("empty-promise")[before_stop:]
+        return blocked and bool(rows) and rows[-1]["outcome"] == "refused"
 
     RUNNERS = {
         "refuse-pattern-kill": _run_refuse_pattern_kill,
