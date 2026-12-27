@@ -982,6 +982,40 @@ class PlaneItemTests(unittest.TestCase):
         self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [BASE + PROJECT + "/issues/item-5/comments/"])
         self.assertNotIn("please compare", self.log.read_text())
 
+    def test_snapshot_reads_open_items_sequentially_and_reuses_unchanged_comments(self):
+        self.state["items"] = items(3)
+        self.state["items"][0].update(state="s-done", updated_at="2026-01-01", description_html="<p>Finished when: done work</p>")
+        self.state["items"][1].update(state="s-prog", updated_at="2026-01-01", description_html="<p>Finished when: open one</p>")
+        self.state["items"][2].update(state="s-todo", updated_at="2026-01-01", description_html="<p>Finished when: open two</p>")
+        self.state["comments"]["item-2"] = [{"id": "c1", "created_at": "2026-01-01T01:00:00Z", "comment_html": "<p>first note</p>"}]
+        self.state["comments"]["item-3"] = [{"id": "c2", "created_at": "2026-01-01T02:00:00Z", "comment_html": "<p>second note</p>"}]
+
+        def snap(prior):
+            r = inproc.run(SCRIPT, "list", "WORK", "--snapshot", input=json.dumps(prior), env=self.env())
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return {row["key"]: row for row in json.loads(r.stdout)}
+
+        first = snap({})
+        self.assertNotIn("text", first["WORK-1"])
+        self.assertEqual(first["WORK-2"]["text"], "Finished when: open one")
+        self.assertEqual(first["WORK-2"]["comments"][0]["text"], "first note")
+        self.assertEqual(first["WORK-3"]["text"], "Finished when: open two")
+        self.assertEqual(
+            [url for _, url in self.state["requests"] if "/comments/" in url],
+            [BASE + PROJECT + "/issues/item-2/comments/", BASE + PROJECT + "/issues/item-3/comments/"],
+        )
+
+        self.state["requests"].clear()
+        self.state["items"][2]["updated_at"] = "2026-01-02"
+        self.state["comments"]["item-3"].append({"id": "c3", "created_at": "2026-01-02T03:00:00Z", "comment_html": "<p>newer note</p>"})
+        second = snap({"WORK-2": first["WORK-2"], "WORK-3": first["WORK-3"]})
+        self.assertEqual(
+            [url for _, url in self.state["requests"] if "/comments/" in url],
+            [BASE + PROJECT + "/issues/item-3/comments/"],
+        )
+        self.assertEqual([c["text"] for c in second["WORK-3"]["comments"]], ["second note", "newer note"])
+        self.assertEqual(second["WORK-2"]["comments"], first["WORK-2"]["comments"])
+
     def test_list_returns_items_with_labels_dates_priority_state_filter_and_never_logs_titles(self):
         self.state["items"][0].update(priority="urgent", target_date="2026-12-27", labels=["lb-hard"], created_at="2026-12-24T01:00:00Z", updated_at="2026-12-25T02:00:00Z")
         self.state["items"][1].update(state="s-prog", start_date="2026-12-30", labels=["lb-ops"])

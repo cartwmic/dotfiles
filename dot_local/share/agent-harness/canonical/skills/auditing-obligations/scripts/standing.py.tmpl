@@ -4,7 +4,9 @@
 Usage: standing.py inputs [--now ISO] [--run-id ID] [--t3-home DIR]
        standing.py carry --out OUT
        standing.py settle --out OUT [--register F] [--verdicts F] [--empty] [--now ISO]
-       standing.py ack --run-id ID
+{{ if eq .profile "personal" }}       standing.py prepare --out OUT [--register F] [--board-snapshot F] [--cards-file F] [--answers-file F] [--project KEY] [--t3-home DIR]
+       standing.py merge-verdicts --out OUT [--judged F] [--now ISO]
+{{ end }}       standing.py ack --run-id ID
        standing.py close ID --why TEXT [--false] [--miss]
 inputs  gives the window [start, end) (end is now, start is the last settled end, or 24 hours before now when there is none) and writes, into OUT, one file for each T3 thread the owner wrote a message in: the
         owner's messages and the answers to them, nothing else (MESSAGES_SQL). The last line it prints is JSON: {"wake": bool, "text": str, ...}. It is the steward's model-free check:
@@ -27,6 +29,7 @@ import os
 import re
 import shlex
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.request
@@ -38,8 +41,9 @@ import authors  # noqa: E402
 import obligations  # noqa: E402
 import runlog  # noqa: E402
 from logged import logged  # noqa: E402
-
-COMMANDS = ["inputs", "carry", "settle", "ack", "close"]
+{{ if eq .profile "personal" }}import standing_narrow  # noqa: E402
+{{ end }}
+COMMANDS = ["inputs", "carry", "settle", "ack", "close"]{{ if eq .profile "personal" }} + ["prepare", "merge-verdicts"]{{ end }}
 # `resends` and `noticed` are not used any more. They stay, so that the version before this one can still read the ledger after a revert.
 LEDGER_COLUMNS = ["id", "state", "first_seen", "last_sent", "resends", "pending", "noticed", "thread", "source", "ref", "time", "type", "kind", "words", "target", "check", "verdict", "evidence", "why"]
 NEW_COLUMNS = ["id", "reason", "thread", "target", "words", "verdict", "evidence"]
@@ -492,6 +496,249 @@ def read_lines(path):
         return []
 
 
+{{ if eq .profile "personal" }}def board_cache_path():
+    return os.path.join(state_dir(), "board-cache.json")
+
+
+def verdict_cache_path():
+    return os.path.join(state_dir(), "verdict-cache.json")
+
+
+def read_json_dict(path):
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_json_atomic(path, payload):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def append_not_read(out, note):
+    with open(os.path.join(out, "NOT-READ.txt"), "a", encoding="utf-8") as f:
+        f.write(note.strip() + "\n")
+
+
+def fetch_board_snapshot(project, out, plane_bin=None):
+    exe = plane_bin or os.environ.get("STANDING_PLANE_ITEM_BIN") or "plane-item"
+    cached = read_json_dict(board_cache_path())
+    listed = subprocess.run(
+        [exe, "list", project, "--snapshot"],
+        input=json.dumps(cached),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if listed.returncode != 0:
+        raise Refused(f"{exe} list {project} --snapshot failed: {(listed.stderr or listed.stdout).strip()[:200]}")
+    items = json.loads(listed.stdout)
+    updated_cache = {}
+    for row in items:
+        key = row.get("key")
+        if not key or row.get("group") in ("completed", "cancelled"):
+            continue
+        if row.get("comment_error"):
+            append_not_read(out, f"{key}: {str(row['comment_error'])[:160]}")
+        updated_cache[key] = {
+            "key": key,
+            "title": row.get("title", ""),
+            "state": row.get("state", ""),
+            "group": row.get("group", ""),
+            "updated_at": row.get("updated_at", ""),
+            "text": row.get("text", ""),
+            "comments": row.get("comments", []),
+        }
+    write_json_atomic(board_cache_path(), updated_cache)
+    return items
+
+
+def load_waiting_cards(t3_home, end_iso):
+    db = open_store(t3_home)
+    try:
+        rows = db.execute(
+            "SELECT run_id, started_at, input_json FROM workflow_runs WHERE workflow = 'decision' AND status = 'waiting' AND started_at <= ? ORDER BY started_at",
+            (end_iso,),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        db.close()
+    cards = []
+    for run_id, started_at, input_json in rows:
+        try:
+            payload = json.loads(input_json or "{}")
+        except ValueError:
+            payload = {}
+        text = payload.get("decision") or payload.get("question") or payload.get("text") or ""
+        if text:
+            cards.append({"run_id": run_id, "started_at": started_at or "", "text": text})
+    return cards
+
+
+def load_direct_answers(t3_home, out, register_rows, end_iso):
+    threads = {t["thread_id"] for t in read_tsv(os.path.join(out, "THREADS.tsv")) if t.get("thread_id")}
+    _, ledger = read_ledger()
+    by_id = {r["id"]: r for r in ledger}
+    for row in register_rows:
+        led = by_id.get(row["id"])
+        if led and led.get("thread") and led["thread"] != "-":
+            threads.add(led["thread"])
+    if not threads:
+        return []
+    since_dt = parse(end_iso) - datetime.timedelta(days=14)
+    since_iso = fmt(since_dt)
+    db = open_store(t3_home)
+    answers = []
+    try:
+        placeholders = ",".join("?" for _ in threads)
+        sql = (
+            f"SELECT m.thread_id, m.created_at, json_extract(m.payload_json,'$.text') "
+            f"FROM orchestration_v2_projection_messages m "
+            f"WHERE m.thread_id IN ({placeholders}) AND m.role = 'assistant' AND m.created_at >= ? AND m.created_at <= ? "
+            f"AND {REAL.format(a='m')} ORDER BY m.created_at, m.message_id"
+        )
+        for tid, created_at, text in db.execute(sql, [*sorted(threads), since_iso, end_iso]).fetchall():
+            answers.append({"thread_id": tid, "time": created_at, "text": text})
+    finally:
+        db.close()
+    return answers
+
+
+def cmd_prepare(a, stats):
+    try:
+        win = read_window(a.out)
+        end, run_id = check_fmt(win["end"]), win["run_id"]
+        stats["run_id"] = run_id
+    except (OSError, ValueError, KeyError, Refused) as e:
+        return refuse(stats, f"{a.out}/standing-window.json is missing or damaged ({type(e).__name__}); run `inputs` first")
+    register_path = a.register or os.path.join(a.out, "OBLIGATIONS.tsv")
+    reg, problems = obligations.load_obligations(register_path)
+    if problems:
+        return refuse(stats, "; ".join(problems[:8]))
+    if a.board_snapshot:
+        with open(a.board_snapshot, encoding="utf-8") as f:
+            board_items = json.load(f)
+    else:
+        board_items = fetch_board_snapshot(a.project, a.out)
+    if a.cards_file:
+        with open(a.cards_file, encoding="utf-8") as f:
+            open_cards = json.load(f)
+    else:
+        open_cards = load_waiting_cards(a.t3_home, end)
+    if a.answers_file:
+        with open(a.answers_file, encoding="utf-8") as f:
+            answers = json.load(f)
+    else:
+        answers = load_direct_answers(a.t3_home, a.out, reg, end)
+
+    prev_cache = read_json_dict(verdict_cache_path())
+    plan = standing_narrow.build_narrow_plan(reg, board_items, open_cards, answers, prev_cache, end)
+    if plan["reopened_register_rows"]:
+        write_table(register_path, obligations.COLUMNS, reg + plan["reopened_register_rows"])
+
+    narrow_dir = os.path.join(a.out, "narrow")
+    board_dir = os.path.join(narrow_dir, "board")
+    os.makedirs(board_dir, exist_ok=True)
+    for existing in os.listdir(board_dir):
+        if existing.endswith(".md"):
+            os.unlink(os.path.join(board_dir, existing))
+
+    write_json_atomic(os.path.join(a.out, "board-snapshot.json"), board_items)
+    write_json_atomic(os.path.join(a.out, "narrow-plan.json"), {
+        "run_id": run_id,
+        "end": end,
+        "counts": plan["counts"],
+        "cached_verdicts": plan["cached_verdicts"],
+        "to_check": plan["to_check"],
+    })
+    write_table(os.path.join(a.out, "cached-verdicts.tsv"), obligations.VERDICT_COLUMNS, plan["cached_verdicts"])
+
+    task_path = ""
+    if plan["to_check"]:
+        bundle = standing_narrow.render_narrow_bundle(plan["to_check"], board_items, narrow_dir, run_id, end)
+        for key, content in bundle["board_files"].items():
+            with open(os.path.join(board_dir, f"{key}.md"), "w", encoding="utf-8") as f:
+                f.write(content)
+        with open(os.path.join(narrow_dir, "wishes.md"), "w", encoding="utf-8") as f:
+            f.write(bundle["wishes_md"])
+        task_path = os.path.join(narrow_dir, "TASK.md")
+        with open(task_path, "w", encoding="utf-8") as f:
+            f.write(bundle["task_md"])
+        write_json_atomic(os.path.join(narrow_dir, "ids.json"), bundle["ids"])
+
+    stats.update(
+        board_items=len(board_items),
+        open_cards=len(open_cards),
+        answers=len(answers),
+        **plan["counts"],
+    )
+    print(json.dumps({**plan["counts"], "board_items": len(board_items), "task": task_path}))
+    return 0
+
+
+def cmd_merge_verdicts(a, stats):
+    try:
+        win = read_window(a.out)
+        end, run_id = check_fmt(win["end"]), win["run_id"]
+        stats["run_id"] = run_id
+    except (OSError, ValueError, KeyError, Refused) as e:
+        return refuse(stats, f"{a.out}/standing-window.json is missing or damaged ({type(e).__name__}); run `inputs` first")
+    plan_path = os.path.join(a.out, "narrow-plan.json")
+    snap_path = os.path.join(a.out, "board-snapshot.json")
+    if not os.path.isfile(plan_path) or not os.path.isfile(snap_path):
+        return refuse(stats, "narrow-plan.json or board-snapshot.json missing; run `prepare` first")
+    with open(plan_path, encoding="utf-8") as f:
+        plan = json.load(f)
+    with open(snap_path, encoding="utf-8") as f:
+        board_items = json.load(f)
+
+    judged_records = []
+    if plan["to_check"]:
+        judged_path = a.judged or os.path.join(a.out, "narrow", "judged.jsonl")
+        if not os.path.isfile(judged_path):
+            return refuse(stats, f"missing judged file {judged_path}")
+        with open(judged_path, encoding="utf-8") as f:
+            for lineno, line in enumerate(f, 1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    rec = json.loads(stripped)
+                except ValueError as e:
+                    return refuse(stats, f"{judged_path} line {lineno}: invalid JSON ({e})")
+                if not isinstance(rec, dict):
+                    return refuse(stats, f"{judged_path} line {lineno}: expected JSON object")
+                judged_records.append(rec)
+
+    probed_at = fmt(parse(a.now).replace(microsecond=0)) if a.now else end
+    with locked():
+        prev_cache = read_json_dict(verdict_cache_path())
+        verdict_rows, updated_cache, tally, problems = standing_narrow.merge_narrow_verdicts(
+            plan, judged_records, board_items, prev_cache, run_id, probed_at
+        )
+        if problems:
+            return refuse(stats, "; ".join(problems[:8]))
+        write_table(os.path.join(a.out, "VERDICTS.tsv"), obligations.VERDICT_COLUMNS, verdict_rows)
+        write_json_atomic(verdict_cache_path(), updated_cache)
+
+    stats.update(
+        cached=len(plan["cached_verdicts"]),
+        judged=len(plan["to_check"]),
+        total=len(verdict_rows),
+        **{k.lower(): v for k, v in tally.items()},
+    )
+    print(f"merged {len(verdict_rows)} verdicts ({len(plan['cached_verdicts'])} cached, {len(plan['to_check'])} judged)")
+    return 0
+{{ end }}
 # ---- ack, close ----
 
 def cmd_ack(a, stats):
@@ -542,7 +789,19 @@ def cli(argv, stats):
     p.add_argument("--verdicts")
     p.add_argument("--empty", action="store_true")
     p.add_argument("--now")
-    p = sub.add_parser("ack")
+{{ if eq .profile "personal" }}    p = sub.add_parser("prepare")
+    p.add_argument("--out", required=True)
+    p.add_argument("--register")
+    p.add_argument("--board-snapshot")
+    p.add_argument("--cards-file")
+    p.add_argument("--answers-file")
+    p.add_argument("--project", default="AGENT")
+    p.add_argument("--t3-home")
+    p = sub.add_parser("merge-verdicts")
+    p.add_argument("--out", required=True)
+    p.add_argument("--judged")
+    p.add_argument("--now")
+{{ end }}    p = sub.add_parser("ack")
     p.add_argument("--run-id", required=True)
     p = sub.add_parser("close")
     p.add_argument("id")
@@ -551,7 +810,9 @@ def cli(argv, stats):
     p.add_argument("--miss", action="store_true")
     a = ap.parse_args(argv)
     try:
-        return {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close}[a.cmd](a, stats)
+        handlers = {"inputs": cmd_inputs, "carry": cmd_carry, "settle": cmd_settle, "ack": cmd_ack, "close": cmd_close}
+{{ if eq .profile "personal" }}        handlers.update({"prepare": cmd_prepare, "merge-verdicts": cmd_merge_verdicts})
+{{ end }}        return handlers[a.cmd](a, stats)
     except Refused as e:
         return refuse(stats, str(e))
     except (OSError, sqlite3.Error) as e:

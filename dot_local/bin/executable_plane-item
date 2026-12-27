@@ -768,12 +768,36 @@ def read_handoffs(plane, project_id, rows, prior, entries=None):
         return list(pool.map(read, (r for r in rows if r["group"] not in ("completed", "cancelled"))))
 
 
-def list_items(plane, project, state_name=None, prior=None, *, leads=False):
+def snapshot_items(plane, project_id, rows, prior, entries):
+    by_key = {f"{rows[0]['key'].split('-', 1)[0]}-{e.get('sequence_id')}": e for e in entries} if rows else {}
+    out = []
+    for row in rows:
+        key = row["key"]
+        entry = by_key.get(key)
+        if row["group"] in ("completed", "cancelled") or entry is None:
+            out.append(row)
+            continue
+        text = plain_text(entry.get("description_html"))
+        cached = prior.get(key, {})
+        if row["updated_at"] and cached.get("updated_at") == row["updated_at"] and isinstance(cached.get("comments"), list):
+            comments = cached["comments"]
+            out.append({**row, "text": text, "comments": comments})
+            continue
+        try:
+            raw_comments = plane.comments(project_id, entry["id"])
+            comments = [{"id": str(c.get("id") or ""), "created_at": str(c.get("created_at") or ""), "text": plain_text(c.get("comment_html"))} for c in raw_comments]
+            out.append({**row, "text": text, "comments": comments})
+        except Failure as exc:
+            out.append({**row, "text": text, "comments": cached.get("comments", []) if isinstance(cached.get("comments"), list) else [], "comment_error": str(exc)})
+    return out
+
+
+def list_items(plane, project, state_name=None, prior=None, *, leads=False, snapshot=False):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
         states_f = pool.submit(plane.states, project_id)
-        fields = {"fields": "sequence_id,state,updated_at,created_at"} if prior is not None else {}
+        fields = {"fields": "sequence_id,state,updated_at,created_at"} if (prior is not None and not snapshot) else {}
         labels_f = pool.submit(plane.labels, project_id) if prior is None else None
         entries = list(plane.pages(project_id, "issues", **fields))
         states, labels = states_f.result(), labels_f.result() if labels_f else []
@@ -827,6 +851,8 @@ def list_items(plane, project, state_name=None, prior=None, *, leads=False):
                 if dependency not in external:
                     external[dependency] = plane.group(*plane.lookup(dependency)) == "completed"
                 row["dependency_done"] = external[dependency]
+    if snapshot:
+        return snapshot_items(plane, project_id, rows, prior or {}, entries)
     return rows if prior is None else read_handoffs(plane, project_id, rows, prior)
 
 
@@ -965,6 +991,7 @@ def parser():
     p.add_argument("--json", action="store_true", help="print items as a JSON array")
     p.add_argument("--leads", action="store_true", help="include started jobs with their handoffs and completed keys")
     p.add_argument("--handoffs", action="store_true", help="read previous rows by key from stdin and return open request and handoff fields as JSON")
+    p.add_argument("--snapshot", action="store_true", help="read previous cached open items by key from stdin and return full open items sequentially as JSON")
     p = sub.add_parser("comment", help="add one comment to the item")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
     source = p.add_mutually_exclusive_group(required=True)
@@ -1007,15 +1034,15 @@ def main(argv=None):
             print(json.dumps(show(plane, args.item, not args.no_comments)))
         elif args.command == "list":
             prior = None
-            if args.handoffs:
+            if args.handoffs or args.snapshot:
                 try:
                     prior = json.load(sys.stdin)
                 except ValueError:
-                    raise Usage("expected previous handoffs by key")
+                    raise Usage("expected previous rows by key")
                 if not isinstance(prior, dict) or not all(isinstance(row, dict) for row in prior.values()):
-                    raise Usage("expected previous handoffs by key")
+                    raise Usage("expected previous rows by key")
                 args.json = True
-            rows = list_items(plane, args.item, args.state, prior, leads=args.leads)
+            rows = list_items(plane, args.item, args.state, prior, leads=args.leads, snapshot=args.snapshot)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
             if args.json:
