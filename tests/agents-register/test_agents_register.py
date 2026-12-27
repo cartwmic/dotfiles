@@ -328,6 +328,14 @@ class TestShape(Case):
             next(a for a in reg["agents"] if a["name"] == "steward-retro")["triggers"][0]["trigger"] = f"{prefix}:does-not-exist"
             self.fails("'does-not-exist' is not a k8s steward directory", reg=reg)
 
+    def test_t3_thread_trigger_rejects_empty_suffix_and_needs_no_workload(self):
+        row = self.agent("spotify-steward")
+        self.assertEqual(row["triggers"][0]["trigger"], "t3-thread:spotify-steward")
+        self.assertNotIn("workload", row)
+        reg = copy.deepcopy(self.reg)
+        next(a for a in reg["agents"] if a["name"] == "spotify-steward")["triggers"][0]["trigger"] = "t3-thread:"
+        self.fails("trigger: nothing after t3-thread:", reg=reg)
+
     def test_not_agents_entries_of_the_wrong_type(self):
         self.reg["not_agents"].append({"kind": "k8s-dir", "id": ["x"], "reason": "x"})
         self.fails("needs kind")
