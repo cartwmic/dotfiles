@@ -1,6 +1,6 @@
 namespace ur
 
-pub const USAGE_TEXT: str = "unread-results: keep unread reports, pages, files and direct-question answers until seen.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --id ID | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n"
+pub const USAGE_TEXT: str = "unread-results: keep unread reports, pages, files and direct-question answers until seen.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --id ID | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n\nScope (what this tool does not do and why):\n  - Waiting notices and flushed update bundles are stored verbatim (one notice = one entry, never rewritten or split by a model) so nothing in a notice can be lost or duplicated.\n  - The owner's English and which list was posted are interpreted by Main (as with decision-answer); `seen` verifies only the owner/voice message id, thread, non-blank text, message time >= last shown list, and version-shown guard. Cleared titles are printed and `unseen` restores in one command.\n  - Default initial lookback for unread Main chats is 7 days (use --since for earlier history).\n"
 
 @derive(std.Json)
 pub struct PartialCursor {
@@ -91,27 +91,7 @@ pub struct Store {
     @std.Json(omit_empty: true)
     pub backlog_draft: Option<BacklogDraft> = .None,
     pub last_shown: Map<str, ShownShot> = Map.new(),
-    pub shown_history: Map<str, Vec<ShownShot>> = Map.new(),
     pub items: Vec<Item> = [],
-}
-
-pub fn record_shown(mut store: Store, thread: str, shot: ShownShot) {
-    store.last_shown.insert(thread.clone(), shot.clone())
-    let hist = match store.shown_history.lookup(thread) {
-        .Some(v) => v.clone(),
-        .None => [],
-    }
-    hist.push(shot.clone())
-    if hist.len() > 15u64 {
-        let trimmed: Vec<ShownShot> = []
-        let start = hist.len() - 15u64
-        for i in start..hist.len() {
-            trimmed.push(hist[i].clone())
-        }
-        store.shown_history.insert(thread.clone(), trimmed)
-    } else {
-        store.shown_history.insert(thread.clone(), hist)
-    }
 }
 
 pub struct RenderOut {
@@ -433,7 +413,7 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
             shown_ids.push(it.id.clone())
             versions.insert(it.id.clone(), item_time(it))
             let heading = if !flat(it.title).is_empty() { flat(it.title) } else { flat(it.subject) }
-            lines.push("${n}. ${heading} — ${flat(it.request)}")
+            lines.push("${n}. [${it.id}] ${heading} — ${flat(it.request)}")
             lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
         }
     }
@@ -444,7 +424,7 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
             shown_ids.push(it.id.clone())
             versions.insert(it.id.clone(), item_time(it))
             let heading = if !flat(it.title).is_empty() { flat(it.title) } else { flat(it.subject) }
-            lines.push("${n}. ${heading} — ${flat(it.request)}")
+            lines.push("${n}. [${it.id}] ${heading} — ${flat(it.request)}")
             lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
         }
     }
@@ -464,7 +444,7 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
                 shown_ids.push(it.id.clone())
                 versions.insert(it.id.clone(), item_time(it))
                 let lnk = if !it.links.is_empty() { " ${it.links[0u64]}" } else { "" }
-                lines.push("${n}. ${flat(it.title)} — ${first_sentence(it.result)}${lnk}")
+                lines.push("${n}. [${it.id}] ${flat(it.title)} — ${first_sentence(it.result)}${lnk}")
             }
         }
     }
@@ -555,14 +535,14 @@ pub fn render_show(store: Store, subject: Option<str>, show_all: bool, show_seen
         n = n + 1u64
         shown_ids.push(it.id.clone())
         versions.insert(it.id.clone(), item_time(it))
-        lines.push("${n}. ${flat(it.title)} — ${flat(it.request)}")
+        lines.push("${n}. [${it.id}] ${flat(it.title)} — ${flat(it.request)}")
         lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
     }
     for it in others {
         n = n + 1u64
         shown_ids.push(it.id.clone())
         versions.insert(it.id.clone(), item_time(it))
-        lines.push("${n}. ${flat(it.title)} — ${flat(it.request)}")
+        lines.push("${n}. [${it.id}] ${flat(it.title)} — ${flat(it.request)}")
         lines.push("   ${flat(it.result)}${join_links(it.links.view_of())}")
     }
     lines.push("Clear with \"seen 1\", \"seen all\" (this list only), or \"seen <subject>\".")
@@ -631,53 +611,6 @@ pub fn render_backlog_page(store: Store, before: Option<str>) -> RenderOut {
     RenderOut { lines, shown_ids, versions }
 }
 
-priv fn resolve_delivered_shown_shot(
-    store: Store,
-    thread: str,
-    seen_at: str,
-    latest_assistant_at: Option<str>,
-) -> ShownShot fails { DomainErr } {
-    let candidates: Vec<ShownShot> = []
-    if store.shown_history.lookup(thread) is .Some(hist) {
-        for s in hist { candidates.push(s.clone()) }
-    }
-    if store.last_shown.lookup(thread) is .Some(last_s) {
-        let dup = !candidates.is_empty()
-            && candidates[candidates.len() - 1u64].utc == last_s.utc
-            && candidates[candidates.len() - 1u64].ids.len() == last_s.ids.len()
-        if !dup { candidates.push(last_s.clone()) }
-    }
-    if candidates.is_empty() {
-        fail DomainErr { detail: "nothing was shown in this thread yet: run render or show first", code: 2u8 }
-    }
-    let eff_cap = match latest_assistant_at {
-        .Some(a_at) => {
-            if a_at.is_empty() {
-                fail DomainErr { detail: "no delivered reply found in this thread for the shown list", code: 2u8 }
-            }
-            if std.text.cmp(a_at, seen_at) is .Less { a_at } else { seen_at }
-        },
-        .None => seen_at,
-    }
-    let idx = candidates.len()
-    while idx > 0u64 {
-        idx = idx - 1u64
-        let shot = candidates[idx].clone()
-        if !shot.utc.is_empty() && (std.text.cmp(eff_cap, shot.utc) is .Less) {
-            continue
-        }
-        if shot.ids.is_empty() {
-            fail DomainErr { detail: "nothing was shown in this thread yet: run render or show first", code: 2u8 }
-        }
-        return shot
-    }
-    let last_c = candidates[candidates.len() - 1u64].clone()
-    if !last_c.utc.is_empty() && (std.text.cmp(seen_at, last_c.utc) is .Less) {
-        fail DomainErr { detail: "owner message predates the last shown list", code: 2u8 }
-    }
-    fail DomainErr { detail: "no delivered reply found in this thread for the shown list", code: 2u8 }
-}
-
 pub fn apply_seen(
     mut store: Store,
     thread: str,
@@ -689,7 +622,6 @@ pub fn apply_seen(
     except_pages: bool,
     owner_msg_id: str,
     seen_at: str,
-    latest_assistant_at: Option<str>,
 ) -> IdVersionsOut fails { DomainErr } {
     let clear_vers = Map.new<str, str>()
     if backlog {
@@ -765,7 +697,15 @@ pub fn apply_seen(
             }
         }
     } else {
-        let shot = resolve_delivered_shown_shot(store, thread, seen_at, latest_assistant_at)?
+        let .Some(shot) = store.last_shown.lookup(thread) else {
+            fail DomainErr { detail: "nothing was shown in this thread yet: run render or show first", code: 2u8 }
+        }
+        if shot.ids.is_empty() {
+            fail DomainErr { detail: "nothing was shown in this thread yet: run render or show first", code: 2u8 }
+        }
+        if !shot.utc.is_empty() && (std.text.cmp(seen_at, shot.utc) is .Less) {
+            fail DomainErr { detail: "owner message predates the last shown list", code: 2u8 }
+        }
         let shown_ids = shot.ids.clone()
         let except_set = Set.new<u64>()
         for tok in except_tokens {

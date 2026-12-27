@@ -76,6 +76,11 @@ Usage:
   unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]
   unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]
   unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
+
+Scope (what this tool does not do and why):
+  - Waiting notices and flushed update bundles are stored verbatim (one notice = one entry, never rewritten or split by a model) so nothing in a notice can be lost or duplicated.
+  - The owner's English and which list was posted are interpreted by Main (as with decision-answer); `seen` verifies only the owner/voice message id, thread, non-blank text, message time >= last shown list, and version-shown guard. Cleared titles are printed and `unseen` restores in one command.
+  - Default initial lookback for unread Main chats is 7 days (use --since for earlier history).
 """
 
 SYNC_SYSTEM_PROMPT = """You maintain a persistent unread list of reports, pages, files, task outputs and direct-question answers (including unanswered direct questions) from Main's chat.
@@ -87,13 +92,13 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
   "adds": [
     {
       "subject": "Reuse one from EXISTING SUBJECTS when it fits (e.g. Homelab, Blood, Reading reviews, Catch-up, Code reviews, Allowances, Board & backlog, Change workflow, Car voice, Voice & Beeper, Seats & rules, Dogfooding & logs, Skills & PR tools, Saved news)",
-      "kind": "doc | answer | news",
+      "kind": "doc | answer",
       "title": "2-6 word plain title",
-      "asked_message_id": "exact message_id of OWNER/OWNER_VOICE ask, or of COORDINATOR/SAVED_NOTICE/MAIN delivery if original ask predates this chunk",
+      "asked_message_id": "exact message_id of OWNER/OWNER_VOICE ask, or of COORDINATOR/MAIN delivery if original ask predates this chunk",
       "request": "One plain sentence saying what the owner asked for, asked about, or what update arrived",
-      "result": "One or two plain sentences giving the newest answer, result, or saved news (or 'Waiting — no answer yet.' if a direct question is unanswered)",
+      "result": "One or two plain sentences giving the newest answer or result (or 'Waiting — no answer yet.' if a direct question is unanswered)",
       "links": ["https://..."],
-      "source_message_id": "exact message_id supplying the answer/result/news (or asked_message_id if unanswered)"
+      "source_message_id": "exact message_id supplying the answer/result (or asked_message_id if unanswered)"
     }
   ],
   "updates": [
@@ -109,11 +114,11 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
 
 Rules:
 1. One entry per matter, newest state only: if an existing item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
-2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link. Use kind="news" for ordinary saved news updates from SAVED_NOTICE.
+2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link.
 3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet.".
 4. NEVER auto-clear items. Clearing happens only through the explicit seen command.
 5. Plain English only; assume the reader remembers nothing; no jargon or internal IDs.
-6. Messages labeled COORDINATOR or SAVED_NOTICE carry results and news sent to Main by agents or the catch-up queue. Check every part of each COORDINATOR or SAVED_NOTICE message independently — even if it ends with "No action needed" and even if MAIN's reply omitted or ignored part of it. For SAVED_NOTICE, capture EVERY update, result, report, alert, failure, or ordinary news item so nothing in a saved notice is ever dropped; emit a separate entry for each distinct matter when one message contains multiple unrelated results or news items.
+6. Messages labeled COORDINATOR carry results sent to Main by agents. Check every part of each COORDINATOR message independently — even if it ends with "No action needed" and even if MAIN's reply omitted or ignored part of it.
 """
 
 
@@ -230,7 +235,6 @@ def empty_store() -> dict:
         "cursors": {},
         "backlog": None,
         "last_shown": {},
-        "shown_history": {},
         "items": [],
     }
 
@@ -254,16 +258,7 @@ def load_store(path: Path) -> dict:
     doc.setdefault("cursors", {})
     doc.setdefault("backlog", None)
     doc.setdefault("last_shown", {})
-    doc.setdefault("shown_history", {})
     return doc
-
-
-def record_shown(store: dict, thread: str, shot: dict) -> None:
-    store.setdefault("last_shown", {})[thread] = shot
-    hist = store.setdefault("shown_history", {}).setdefault(thread, [])
-    hist.append(shot)
-    if len(hist) > 15:
-        del hist[:-15]
 
 
 def write_private_json(path: Path, payload: dict) -> None:
@@ -348,7 +343,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
             shown_ids.append(it["id"])
             versions[it["id"]] = item_time(it)
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
-            lines.append(f"{n}. {flat(it.get('title') or it.get('subject'))} — {flat(it.get('request'))}")
+            lines.append(f"{n}. [{it['id']}] {flat(it.get('title') or it.get('subject'))} — {flat(it.get('request'))}")
             lines.append(f"   {flat(it.get('result'))}{lnk}")
 
     if new_ans:
@@ -358,7 +353,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
             shown_ids.append(it["id"])
             versions[it["id"]] = item_time(it)
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
-            lines.append(f"{n}. {flat(it.get('title') or it.get('subject'))} — {flat(it.get('request'))}")
+            lines.append(f"{n}. [{it['id']}] {flat(it.get('title') or it.get('subject'))} — {flat(it.get('request'))}")
             lines.append(f"   {flat(it.get('result'))}{lnk}")
 
     if old_docs:
@@ -378,7 +373,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
                 shown_ids.append(it["id"])
                 versions[it["id"]] = item_time(it)
                 lnk = f" {it['links'][0]}" if it.get("links") else ""
-                lines.append(f"{n}. {flat(it.get('title'))} — {first_sentence(it.get('result') or '')}{lnk}")
+                lines.append(f"{n}. [{it['id']}] {flat(it.get('title'))} — {first_sentence(it.get('result') or '')}{lnk}")
 
     if old_ans:
         lines.append("## Older unread answers, results and news")
@@ -444,7 +439,7 @@ def render_show(store: dict, subject: str | None, show_all: bool, show_seen: boo
         shown_ids.append(it["id"])
         versions[it["id"]] = item_time(it)
         lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
-        lines.append(f"{i}. {flat(it.get('title'))} — {flat(it.get('request'))}")
+        lines.append(f"{i}. [{it['id']}] {flat(it.get('title'))} — {flat(it.get('request'))}")
         lines.append(f"   {flat(it.get('result'))}{lnk}")
     lines.append('Clear with "seen 1", "seen all" (this list only), or "seen <subject>".')
     return lines, shown_ids, versions
@@ -504,7 +499,7 @@ def verify_owner_message(
     sign_in_path: Path,
     message_id: str,
     expected_thread: str = "",
-) -> tuple[str, str, str]:
+) -> str:
     if not message_id or not message_id.strip():
         raise Failure("--owner-message requires a non-empty message id", 2)
     safe_id = scrub_sign_in_ids(message_id)
@@ -521,20 +516,6 @@ def verify_owner_message(
                 "SELECT thread_id, role, created_at, payload_json FROM orchestration_v2_projection_messages WHERE message_id = ?",
                 (message_id,),
             ).fetchone()
-            latest_assistant_at = ""
-            if row is not None:
-                m_thread = row[0] or expected_thread
-                m_created = str(row[2] or "") or now_utc_str()
-                if m_thread:
-                    arow = con.execute(
-                        "SELECT coalesce(max(created_at), '') "
-                        "FROM orchestration_v2_projection_messages "
-                        "WHERE thread_id = ? AND role = 'assistant' AND created_at <= ? "
-                        "AND trim(coalesce(json_extract(payload_json, '$.text'), '')) != ''",
-                        (m_thread, m_created),
-                    ).fetchone()
-                    if arow and arow[0]:
-                        latest_assistant_at = str(arow[0])
         finally:
             con.close()
     except sqlite3.Error as exc:
@@ -557,45 +538,7 @@ def verify_owner_message(
     is_owner = (created_by == "user") or bool(prefix and message_id.startswith(prefix))
     if not is_owner:
         raise Failure(f"message {safe_id} was not sent by the owner or configured voice assistant", 2)
-    return str(created_at or now_utc_str()), text, latest_assistant_at
-
-
-def resolve_delivered_shown_shot(
-    store: dict,
-    thread: str,
-    seen_at: str,
-    latest_assistant_at: str | None,
-) -> dict:
-    hist = (store.get("shown_history") or {}).get(thread)
-    candidates: list[dict] = [s for s in hist if isinstance(s, dict)] if isinstance(hist, list) and hist else []
-    last_shot = (store.get("last_shown") or {}).get(thread)
-    if isinstance(last_shot, dict):
-        dup = bool(
-            candidates
-            and str(candidates[-1].get("utc") or "") == str(last_shot.get("utc") or "")
-            and len(candidates[-1].get("ids") or []) == len(last_shot.get("ids") or [])
-        )
-        if not dup:
-            candidates.append(last_shot)
-    if not candidates:
-        raise Failure("nothing was shown in this thread yet: run render or show first", 2)
-    if latest_assistant_at is not None:
-        if not latest_assistant_at:
-            raise Failure("no delivered reply found in this thread for the shown list", 2)
-        eff_cap = latest_assistant_at if latest_assistant_at < seen_at else seen_at
-    else:
-        eff_cap = seen_at
-    for shot in reversed(candidates):
-        shot_utc = str(shot.get("utc") or "")
-        if shot_utc and eff_cap < shot_utc:
-            continue
-        if not (shot.get("ids") or []):
-            raise Failure("nothing was shown in this thread yet: run render or show first", 2)
-        return shot
-    last_utc = str(candidates[-1].get("utc") or "")
-    if last_utc and seen_at < last_utc:
-        raise Failure("owner message predates the last shown list", 2)
-    raise Failure("no delivered reply found in this thread for the shown list", 2)
+    return str(created_at or now_utc_str())
 
 
 def apply_seen(
@@ -609,7 +552,6 @@ def apply_seen(
     except_pages: bool,
     owner_msg_id: str,
     seen_at: str,
-    latest_assistant_at: str | None = None,
 ) -> tuple[list[str], dict[str, str], list[str]]:
     by_id = {it["id"]: it for it in store.get("items") or []}
     clear_vers: dict[str, str] = {}
@@ -655,9 +597,13 @@ def apply_seen(
             if item_time(it) <= shown_ver and item_time(it) <= seen_at:
                 clear_vers[it["id"]] = shown_ver
     else:
-        shot = resolve_delivered_shown_shot(store, thread, seen_at, latest_assistant_at)
-        shown_ids = list(shot.get("ids") or [])
+        shot = (store.get("last_shown") or {}).get(thread)
+        if not isinstance(shot, dict) or not (shot.get("ids") or []):
+            raise Failure("nothing was shown in this thread yet: run render or show first", 2)
         shot_utc = str(shot.get("utc") or "")
+        if shot_utc and seen_at < shot_utc:
+            raise Failure("owner message predates the last shown list", 2)
+        shown_ids = list(shot.get("ids") or [])
         shot_vers = shot.get("versions") if isinstance(shot.get("versions"), dict) else {}
         except_set: set[int] = set()
         for tok in except_tokens:
@@ -813,17 +759,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             continue
         new_res = flat(u.get("result") or "")
         if new_res:
-            old_res = flat(it.get("result") or "")
-            if (
-                it.get("status") == "unread"
-                and it.get("kind") == "news"
-                and old_res
-                and not new_res.lower().startswith("correction")
-                and old_res.lower() not in new_res.lower()
-            ):
-                it["result"] = f"{new_res} (earlier unread: {old_res})"
-            else:
-                it["result"] = new_res
+            it["result"] = new_res
         new_links = prepend_unique_links(list(it.get("links") or []), incoming_links)
         it["links"] = new_links
         if u.get("kind") == "doc" or any(is_doc_url(x) for x in new_links):
@@ -991,8 +927,19 @@ def _norm_url(u: str) -> str:
 
 
 FLUSH_BLOCK_RE = re.compile(
-    r"(?m)^Earlier update \(([^)]+)\)\.\s*(?:Later corrections take precedence\.\s*)?(?:Agent update from ([^:\n]+):\s*)?"
+    r"(?m)^Earlier update \(([^)]+)\)\.\s*(?:Later corrections take precedence\.\s*)?(?:Agent update from ([^\n]+?):\s*(?:\n|$))?"
 )
+BOILERPLATE_SENT_RE = re.compile(
+    r"^(?:no action needed|no reply needed|nothing needed|fyi|agent update|update from\b|earlier update\b)[\s.:!-]*$",
+    re.I,
+)
+
+
+def _norm_iso_utc(ts: str) -> str:
+    s = str(ts or "").strip()
+    if s.endswith("+00:00"):
+        return s[:-6] + "Z"
+    return s
 
 
 def split_flushed_bundle(full_text: str) -> list[tuple[int, str, str, str]]:
@@ -1006,7 +953,7 @@ def split_flushed_bundle(full_text: str) -> list[tuple[int, str, str, str]]:
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
         body = flat(text[start:end])
         if body:
-            ts = m.group(1).strip()
+            ts = _norm_iso_utc(m.group(1))
             sender = flat(m.group(2) or "agent")
             blocks.append((i + 1, ts, sender, body))
     return blocks
@@ -1016,18 +963,20 @@ def find_omitted_agent_results(ch: list[dict], touched_tokens: set[str], touched
     omitted: list[tuple[str, dict]] = []
     seen_s: set[str] = set()
     for m in ch:
-        if m["speaker"] not in ("COORDINATOR", "SAVED_NOTICE"):
+        if m["speaker"] != "COORDINATOR":
             continue
-        body = flat(m["text"])
-        if not body:
-            continue
-        surls = {_norm_url(u) for u in URL_RE.findall(body)}
-        stoks = sentence_tokens(body)
-        url_missing = bool(surls - touched_urls)
-        tok_cov = (len(stoks & touched_tokens) / len(stoks)) if stoks else 1.0
-        if (url_missing or (len(stoks) >= 4 and tok_cov < 0.25)) and body[:200] not in seen_s:
-            seen_s.add(body[:200])
-            omitted.append((body[:400], m))
+        raw_body = str(m["text"] or "")
+        for part in re.split(r"(?<=[.!?])\s+|\n+", raw_body):
+            sent = flat(part)
+            if not sent or BOILERPLATE_SENT_RE.match(sent):
+                continue
+            surls = {_norm_url(u) for u in URL_RE.findall(sent)}
+            stoks = sentence_tokens(sent)
+            url_missing = bool(surls - touched_urls)
+            tok_cov = (len(stoks & touched_tokens) / len(stoks)) if stoks else 1.0
+            if (url_missing or (len(stoks) >= 2 and tok_cov < 0.5)) and sent[:200] not in seen_s:
+                seen_s.add(sent[:200])
+                omitted.append((sent[:400], m))
     return omitted
 
 
@@ -1051,10 +1000,6 @@ def build_bounded_state(
     chunk_compact = compact_alnum(chunk_text)
     chunk_urls = {u.rstrip("/") for u in URL_RE.findall(chunk_text)}
     chunk_kw = extract_keywords(chunk_text)
-    has_seen_ack = any(
-        m.get("speaker") in ("OWNER", "OWNER_VOICE") and "seen" in (m.get("text") or "").lower()
-        for m in chunk_msgs
-    )
 
     unread = [it for it in items if it.get("status") == "unread"]
     recent = unread[-30:]
@@ -1070,11 +1015,10 @@ def build_bounded_state(
         ov = len(item_kw & chunk_kw)
         compact_hit = any(len(w) >= 6 and w in chunk_compact for w in item_kw)
         score = (100 if url_hit else 0) + (10 if compact_hit else 0) + ov
-        if url_hit or compact_hit or ov >= (1 if has_seen_ack else 2):
+        if url_hit or compact_hit or ov >= 2:
             scored.append((score, 1 if is_doc_item(it) else 0, it))
     scored.sort(key=lambda x: (-x[0], -x[1]))
-    limit = 45 if has_seen_ack else 25
-    selected = [it for _, _, it in scored[:limit]] + recent
+    selected = [it for _, _, it in scored[:25]] + recent
 
     all_seen = [it for it in items if it.get("status") == "seen"]
     recent_seen = all_seen[-10:]
@@ -1241,7 +1185,7 @@ def read_messages_range(
     partial: dict | None = None,
     is_backfill: bool = False,
     inclusive_start: bool | None = None,
-) -> tuple[list[dict], dict[str, str], dict[str, str]]:
+) -> tuple[list[dict], dict[str, str], list[dict]]:
     if not db_path.is_file():
         raise Failure(f"T3 database missing at {db_path}", 1)
     uri = db_path.resolve().as_uri() + "?mode=ro"
@@ -1274,7 +1218,7 @@ def read_messages_range(
     p_done = int(partial.get("parts_done") or 0) if isinstance(partial, dict) else 0
     kept: list[dict] = []
     id_map: dict[str, str] = {}
-    coord_full_texts: dict[str, str] = {}
+    flushed_bundles: list[dict] = []
     for mid, role, created_at, raw in rows:
         try:
             payload = json.loads(raw or "{}")
@@ -1298,11 +1242,20 @@ def read_messages_range(
             speaker = "MAIN"
         else:
             continue
+        if speaker == "COORDINATOR":
+            blocks = split_flushed_bundle(raw_text)
+            if blocks:
+                flushed_bundles.append({
+                    "raw_id": mid,
+                    "thread_id": thread_id,
+                    "at": str(created_at or ""),
+                    "blocks": blocks,
+                    "is_backfill": is_backfill,
+                })
+                continue
         scrubbed_id = scrub_text(mid, prefix, extra_terms)
         id_map[scrubbed_id] = mid
         scrubbed_text = scrub_text(raw_text, prefix, extra_terms)
-        if speaker == "COORDINATOR":
-            coord_full_texts[mid] = scrubbed_text
         segments = [scrubbed_text] if speaker in ("OWNER", "OWNER_VOICE") else split_long_text(scrubbed_text, 10000)
         part_count = len(segments)
         for p_idx, seg in enumerate(segments, 1):
@@ -1315,32 +1268,79 @@ def read_messages_range(
                 "at": str(created_at or ""),
                 "speaker": speaker,
                 "text": seg,
-                "raw_owner_text": raw_text if speaker in ("OWNER", "OWNER_VOICE") else "",
                 "part_index": p_idx,
                 "part_count": part_count,
                 "is_backfill": is_backfill,
             })
-    return kept, id_map, coord_full_texts
+    return kept, id_map, flushed_bundles
 
 
-def read_saved_notices(
-    notices_path: Path | None,
+def _find_matching_verbatim_notice(store: dict, source_id: str, ts: str, clean_body: str) -> dict | None:
+    low = clean_body.lower()
+    for it in store.get("items") or []:
+        smid = str(it.get("source_message_id") or "")
+        if smid == source_id:
+            return it
+        if not (smid.startswith("notice:") or "#block:" in smid):
+            continue
+        if flat(it.get("result") or "").lower() != low:
+            continue
+        if it.get("status") == "unread" or (ts and (it.get("asked_at") == ts or it.get("updated_at") == ts)):
+            return it
+    return None
+
+
+def _append_verbatim_notice_item(
     store: dict,
-    sign_in_prefix: str | None,
-    extra_terms: list[str],
-) -> tuple[list[dict], set[str], dict[str, str]]:
+    source_id: str,
+    ts: str,
+    sender: str,
+    clean_body: str,
+    now_s: str,
+) -> str:
+    body_links = list(dict.fromkeys(_norm_url(u) for u in URL_RE.findall(clean_body)))
+    store["seq"] = int(store.get("seq", 0)) + 1
+    new_id = f"m-{store['seq']:04d}"
+    kind = "doc" if any(is_doc_url(u) for u in body_links) else "news"
+    title = first_sentence(clean_body)[:80] or f"Update from {sender}"
+    store["items"].append({
+        "id": new_id,
+        "subject": "Saved news",
+        "kind": kind,
+        "title": title,
+        "request": f"Saved update from {sender} ({source_id})",
+        "result": clean_body,
+        "links": body_links,
+        "asked_at": ts,
+        "asked_message_id": source_id,
+        "updated_at": ts,
+        "recorded_at": now_s,
+        "source_message_id": source_id,
+        "in_backlog": False,
+        "status": "unread",
+        "seen_at": None,
+        "seen_version_at": None,
+        "seen_message_id": None,
+        "seen_how": None,
+        "restored_at": None,
+    })
+    return new_id
+
+
+def ingest_saved_notices_deterministic(store: dict, notices_path: Path | None) -> tuple[set[str], list[str], bool]:
     if notices_path is None or not notices_path.exists():
-        return [], set(), {}
+        return set(), [], False
     try:
         raw = json.loads(notices_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise Failure(f"cannot read notices file {notices_path}: {exc}", 1) from exc
     if not isinstance(raw, list):
         raise Failure(f"notices file {notices_path} must contain a JSON list", 1)
-    cursors = store.get("cursors") or {}
+    cursors = store.setdefault("cursors", {})
     active_ids: set[str] = set()
-    kept: list[dict] = []
-    full_texts: dict[str, str] = {}
+    added_ids: list[str] = []
+    dirty = False
+    now_s = now_utc_str()
     entries = [e for e in raw if isinstance(e, dict) and e.get("id")]
     entries.sort(key=lambda e: (float(e.get("at") or 0), str(e.get("id") or "")))
     for entry in entries:
@@ -1348,43 +1348,78 @@ def read_saved_notices(
         active_ids.add(nid)
         key = f"notice:{nid}"
         existing = cursors.get(key)
-        p_done = 0
-        if isinstance(existing, dict):
-            if existing.get("done", True) is True:
-                continue
-            p_cur = existing.get("partial")
-            if isinstance(p_cur, dict):
-                p_done = int(p_cur.get("parts_done") or 0)
+        if isinstance(existing, dict) and existing.get("done", True) is True and existing.get("message_id"):
+            continue
         at_val = entry.get("at")
         if isinstance(at_val, (int, float)) and not isinstance(at_val, bool) and at_val > 0:
             ts = datetime.fromtimestamp(float(at_val), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         else:
-            ts = now_utc_str()
-        text = str(entry.get("text") or "").strip()
-        if not text:
+            ts = now_s
+        clean_body = flat(entry.get("text") or "")
+        if not clean_body:
             continue
         sender = flat(entry.get("sender") or "agent")
-        scrubbed = scrub_text(text, sign_in_prefix, extra_terms)
-        full_texts[key] = scrubbed
-        segments = split_long_text(scrubbed, 10000)
-        part_count = len(segments)
-        for p_idx, seg in enumerate(segments, 1):
-            if p_idx <= p_done:
+        matched = _find_matching_verbatim_notice(store, key, ts, clean_body)
+        if matched is not None:
+            item_id = matched["id"]
+        else:
+            item_id = _append_verbatim_notice_item(store, key, ts, sender, clean_body, now_s)
+            added_ids.append(item_id)
+        cursors[key] = {"created_at": ts, "message_id": item_id, "done": True}
+        dirty = True
+    pruned = [k for k in list(cursors) if k.startswith("notice:") and k[7:] not in active_ids]
+    for k in pruned:
+        del cursors[k]
+        dirty = True
+    return active_ids, added_ids, dirty
+
+
+def ingest_flushed_bundles_deterministic(store: dict, flushed_bundles: list[dict]) -> list[str]:
+    added_ids: list[str] = []
+    now_s = now_utc_str()
+    for fb in flushed_bundles:
+        for blk_idx, blk_ts, blk_sender, blk_body in fb["blocks"]:
+            src_id = f"{fb['raw_id']}#block:{blk_idx}"
+            ts = blk_ts or fb["at"] or now_s
+            matched = _find_matching_verbatim_notice(store, src_id, ts, blk_body)
+            if matched is not None:
                 continue
-            kept.append({
-                "id": key,
-                "raw_id": key,
-                "thread_id": "",
-                "at": ts,
-                "speaker": "SAVED_NOTICE",
-                "sender": sender,
-                "text": f"Saved notice from {sender}:\n{seg}",
-                "notice_id": nid,
-                "part_index": p_idx,
-                "part_count": part_count,
-                "is_backfill": False,
-            })
-    return kept, active_ids, full_texts
+            added_ids.append(_append_verbatim_notice_item(store, src_id, ts, blk_sender, blk_body, now_s))
+    return added_ids
+
+
+def _advance_cursors_for_flushed_bundles(store: dict, flushed_bundles: list[dict]) -> bool:
+    if not flushed_bundles:
+        return False
+    cursors_map = store.setdefault("cursors", {})
+    changed = False
+    touched_bf_threads: set[str] = set()
+    for fb in flushed_bundles:
+        tid = fb.get("thread_id") or ""
+        if not tid:
+            continue
+        entry = cursors_map.setdefault(tid, {"created_at": "", "message_id": ""})
+        if fb.get("is_backfill"):
+            r_since = str(fb.get("bf_range_since") or "")
+            r_end = str(fb.get("bf_range_end") or "")
+            for r in (entry.get("backfill_ranges") or []):
+                if isinstance(r, dict) and str(r.get("since") or "") == r_since and str(r.get("end") or "") == r_end:
+                    if fb["at"] >= str(r.get("created_at") or ""):
+                        r["created_at"] = fb["at"]
+                        r["message_id"] = fb["raw_id"]
+                        r.pop("partial", None)
+                        changed = True
+                    touched_bf_threads.add(tid)
+                    break
+        else:
+            if fb["at"] >= str(entry.get("created_at") or ""):
+                entry["created_at"] = fb["at"]
+                entry["message_id"] = fb["raw_id"]
+                entry.pop("partial", None)
+                changed = True
+    for tid in touched_bf_threads:
+        _settle_completed_backfill_ranges(cursors_map[tid])
+    return changed
 
 
 def default_fresh_since() -> str:
@@ -1505,86 +1540,17 @@ def _chunk_already_consumed(store: dict, ch: list[dict]) -> bool:
             if isinstance(p_cur, dict) and p_cur.get("raw_id") == m["raw_id"] and m["part_index"] <= int(p_cur.get("parts_done") or 0):
                 continue
             return False
-        if m["speaker"] == "SAVED_NOTICE":
-            cur = cursors.get(m["raw_id"])
-            if not isinstance(cur, dict):
-                return False
-            if cur.get("done", True) is True:
-                continue
+        tid = m.get("thread_id") or ""
+        cur = cursors.get(tid)
+        if not isinstance(cur, dict):
+            return False
+        cur_at = str(cur.get("created_at") or "")
+        if m["at"] > cur_at:
             p_cur = cur.get("partial")
-            done_parts = int(p_cur.get("parts_done") or 0) if isinstance(p_cur, dict) else 0
-            if m["part_index"] > done_parts:
-                return False
-        else:
-            tid = m.get("thread_id") or ""
-            cur = cursors.get(tid)
-            if not isinstance(cur, dict):
-                return False
-            cur_at = str(cur.get("created_at") or "")
-            if m["at"] > cur_at:
-                p_cur = cur.get("partial")
-                if isinstance(p_cur, dict) and p_cur.get("raw_id") == m["raw_id"] and m["part_index"] <= int(p_cur.get("parts_done") or 0):
-                    continue
-                return False
+            if isinstance(p_cur, dict) and p_cur.get("raw_id") == m["raw_id"] and m["part_index"] <= int(p_cur.get("parts_done") or 0):
+                continue
+            return False
     return True
-
-
-def _ensure_notice_preserved(
-    store: dict,
-    source_id: str,
-    unique_key: str,
-    ts: str,
-    full_body: str,
-    sender_lbl: str,
-    matched_items: list[dict],
-    db_path: Path,
-    sign_in_path: Path,
-    totals: dict[str, object],
-) -> None:
-    clean_body = flat(full_body)
-    if not clean_body:
-        return
-    body_links = list(dict.fromkeys(_norm_url(u) for u in URL_RE.findall(clean_body)))
-    if not matched_items:
-        fb_title = first_sentence(clean_body)[:80] or f"Update from {sender_lbl}"
-        fb_ops = {
-            "adds": [{
-                "subject": "Saved news",
-                "kind": "doc" if any(is_doc_url(u) for u in body_links) else "news",
-                "title": fb_title,
-                "asked_message_id": source_id,
-                "source_message_id": source_id,
-                "asked_at": ts,
-                "updated_at": ts,
-                "request": f"Saved update from {sender_lbl} ({unique_key})",
-                "result": clean_body,
-                "links": body_links,
-            }],
-            "updates": [],
-        }
-        fb_c = apply_ops(store, fb_ops, db_path, sign_in_path)
-        for k in ("added", "updated"):
-            totals[k] = int(totals[k]) + int(fb_c[k])
-        totals["added_ids"].extend(fb_c["added_ids"])
-        totals["updated_ids"].extend(fb_c["updated_ids"])
-        return
-
-    present_links = {_norm_url(u) for it in matched_items for u in (it.get("links") or []) if u}
-    missing_links = [u for u in body_links if u not in present_links]
-    changed = False
-    if missing_links:
-        matched_items[0]["links"] = prepend_unique_links(list(matched_items[0].get("links") or []), missing_links)
-        if any(is_doc_url(u) for u in missing_links):
-            matched_items[0]["kind"] = "doc"
-        changed = True
-    if len(matched_items) == 1:
-        cur_res = flat(matched_items[0].get("result") or "")
-        if clean_body.lower() not in cur_res.lower():
-            matched_items[0]["result"] = clean_body
-            changed = True
-    if changed:
-        totals["updated"] = int(totals["updated"]) + 1
-        totals["updated_ids"].append(matched_items[0]["id"])
 
 
 def _collect_notice_results(store: dict, active_notice_ids: set[str]) -> tuple[list[str], list[str]]:
@@ -1640,20 +1606,14 @@ def run_sync(
                 for tid in all_main_threads:
                     if isinstance(cursors.get(tid), dict) and _ensure_backfill_range(cursors[tid], since_override):
                         dirty = True
-            notice_msgs, active_notice_ids, notice_full_texts = read_saved_notices(notices_path, store, prefix, extra_terms)
-            if notices_path is not None:
-                pruned = [k for k in list(cursors) if k.startswith("notice:") and k[7:] not in active_notice_ids]
-                for k in pruned:
-                    del cursors[k]
-                if pruned:
-                    dirty = True
-            if dirty:
+            active_notice_ids, notice_added_ids, notice_dirty = ingest_saved_notices_deterministic(store, notices_path)
+            if dirty or notice_dirty:
                 save_store(state_path, store)
             cursors_snap = copy.deepcopy(cursors)
 
         chat_msgs: list[dict] = []
         id_map: dict[str, str] = {}
-        coord_full_texts: dict[str, str] = {}
+        flushed_bundles: list[dict] = []
         empty_bf_ranges: list[tuple[str, str, str]] = []
 
         for tid in [k for k in cursors_snap if not k.startswith("notice:")]:
@@ -1669,7 +1629,7 @@ def run_sync(
                 if not r_since or not r_end:
                     continue
                 bf_start = r_at or r_since
-                bf_msgs, bf_map, bf_full = read_messages_range(
+                bf_msgs, bf_map, bf_flushed = read_messages_range(
                     db_path, tid, bf_start, r_end, prefix, extra_terms,
                     partial=r.get("partial"), is_backfill=True,
                     inclusive_start=not bool(r_at),
@@ -1679,26 +1639,32 @@ def run_sync(
                 for m in bf_msgs:
                     m["bf_range_since"] = r_since
                     m["bf_range_end"] = r_end
+                for fb in bf_flushed:
+                    fb["bf_range_since"] = r_since
+                    fb["bf_range_end"] = r_end
                 chat_msgs.extend(bf_msgs)
                 id_map.update(bf_map)
-                coord_full_texts.update(bf_full)
+                flushed_bundles.extend(bf_flushed)
 
             t_since = t_cur.get("created_at") or t_cur.get("oldest_read_at") or init_oldest
-            t_msgs, t_map, t_full = read_messages_range(
+            t_msgs, t_map, t_flushed = read_messages_range(
                 db_path, tid, t_since, None, prefix, extra_terms,
                 partial=t_cur.get("partial"), is_backfill=False,
                 inclusive_start=not bool(t_cur.get("created_at")),
             )
             chat_msgs.extend(t_msgs)
             id_map.update(t_map)
-            coord_full_texts.update(t_full)
+            flushed_bundles.extend(t_flushed)
 
-        for nm in notice_msgs:
-            id_map[nm["id"]] = nm["raw_id"]
-
-        if empty_bf_ranges:
+        flushed_added_ids: list[str] = []
+        if flushed_bundles or empty_bf_ranges:
             with state_lock(state_path):
                 st_e = load_store(state_path)
+                flushed_added_ids = ingest_flushed_bundles_deterministic(st_e, flushed_bundles)
+                st_dirty = bool(flushed_added_ids)
+                if not chat_msgs and flushed_bundles:
+                    if _advance_cursors_for_flushed_bundles(st_e, flushed_bundles):
+                        st_dirty = True
                 for tid, r_since, r_end in empty_bf_ranges:
                     c_ent = (st_e.get("cursors") or {}).get(tid)
                     if not isinstance(c_ent, dict):
@@ -1707,17 +1673,20 @@ def run_sync(
                         if isinstance(r, dict) and str(r.get("since") or "") == r_since and str(r.get("end") or "") == r_end:
                             r["done"] = True
                             r.pop("partial", None)
+                            st_dirty = True
                     _settle_completed_backfill_ranges(c_ent)
-                save_store(state_path, st_e)
+                if st_dirty:
+                    save_store(state_path, st_e)
 
-        msgs = sorted(chat_msgs + notice_msgs, key=lambda m: (m["at"], 0 if m["speaker"] != "SAVED_NOTICE" else 1, m["id"], m["part_index"]))
+        det_added_ids = notice_added_ids + flushed_added_ids
+        msgs = sorted(chat_msgs, key=lambda m: (m["at"], m["id"], m["part_index"]))
         if not msgs:
             with state_lock(state_path):
                 latest = load_store(state_path)
                 ingested, pending = _collect_notice_results(latest, active_notice_ids)
             return {
-                "messages": 0, "added": 0, "updated": 0, "cleared": 0,
-                "added_ids": [], "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
+                "messages": len(flushed_bundles), "added": len(det_added_ids), "updated": 0, "cleared": 0,
+                "added_ids": det_added_ids, "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
                 "cost_usd": 0.0, "model": None, "chunks": 0, "remaining_chunks": 0,
                 "pending_from_utc": None, "pending_to_utc": None,
                 "ingested_notice_ids": ingested,
@@ -1728,8 +1697,8 @@ def run_sync(
         chunks = chunk_messages(msgs, 18000)
 
         totals: dict[str, object] = {
-            "messages": 0, "added": 0, "updated": 0, "cleared": 0,
-            "added_ids": [], "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
+            "messages": len(flushed_bundles), "added": len(det_added_ids), "updated": 0, "cleared": 0,
+            "added_ids": list(det_added_ids), "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
             "cost_usd": 0.0, "model": model, "chunks": 0, "remaining_chunks": 0,
             "pending_from_utc": None, "pending_to_utc": None,
         }
@@ -1774,7 +1743,7 @@ def run_sync(
             missing = []
             seen_u = set()
             for m in ch:
-                if m["speaker"] not in ("MAIN", "COORDINATOR", "SAVED_NOTICE"):
+                if m["speaker"] not in ("MAIN", "COORDINATOR"):
                     continue
                 for u in SHART_RE.findall(m["text"]):
                     nu = _norm_url(u)
@@ -1825,7 +1794,7 @@ def run_sync(
                     cursors_map = store.setdefault("cursors", {})
                     touched_bf_threads: set[str] = set()
                     for m in ch:
-                        if m["speaker"] != "SAVED_NOTICE" and m.get("thread_id"):
+                        if m.get("thread_id"):
                             tid = m["thread_id"]
                             entry = cursors_map.setdefault(tid, {"created_at": "", "message_id": ""})
                             if m.get("is_backfill"):
@@ -1865,76 +1834,6 @@ def run_sync(
                                 }
                     for tid in touched_bf_threads:
                         _settle_completed_backfill_ranges(cursors_map[tid])
-
-                    for nm in (m for m in ch if m["speaker"] == "SAVED_NOTICE"):
-                        if nm["part_index"] < nm["part_count"]:
-                            cursors_map[nm["raw_id"]] = {
-                                "created_at": nm["at"],
-                                "message_id": "",
-                                "done": False,
-                                "partial": {
-                                    "raw_id": nm["raw_id"],
-                                    "at": nm["at"],
-                                    "parts_done": nm["part_index"],
-                                },
-                            }
-                            continue
-                        matched_items = [
-                            it for it in store["items"]
-                            if it.get("status") == "unread"
-                            and (it.get("source_message_id") == nm["raw_id"] or it.get("asked_message_id") == nm["raw_id"])
-                        ]
-                        full_t = notice_full_texts.get(nm["raw_id"], nm["text"])
-                        sender_lbl = flat(nm.get("sender") or "agent")
-                        _ensure_notice_preserved(
-                            store, nm["raw_id"], nm["raw_id"], nm["at"], full_t, sender_lbl,
-                            matched_items, db_path, sign_in_path, totals,
-                        )
-                        matched_items = [
-                            it for it in store["items"]
-                            if it.get("status") == "unread"
-                            and (it.get("source_message_id") == nm["raw_id"] or it.get("asked_message_id") == nm["raw_id"])
-                        ]
-                        cursors_map[nm["raw_id"]] = {
-                            "created_at": nm["at"],
-                            "message_id": ",".join(sorted(it["id"] for it in matched_items)),
-                            "done": True,
-                        }
-
-                    for cm in (m for m in ch if m["speaker"] == "COORDINATOR" and m["part_index"] == m["part_count"]):
-                        full_cm = coord_full_texts.get(cm["raw_id"], cm["text"])
-                        blocks = split_flushed_bundle(full_cm)
-                        if not blocks:
-                            continue
-                        existing_notice_results = {
-                            flat(it.get("result") or "").lower()
-                            for it in store["items"]
-                            if it.get("status") == "unread"
-                            and str(it.get("source_message_id") or "").startswith("notice:")
-                        }
-                        cm_items = [
-                            it for it in store["items"]
-                            if it.get("status") == "unread"
-                            and (it.get("source_message_id") == cm["raw_id"] or it.get("asked_message_id") == cm["raw_id"])
-                        ]
-                        for blk_idx, blk_ts, blk_sender, blk_body in blocks:
-                            if blk_body.lower() in existing_notice_results:
-                                continue
-                            if len(blocks) == 1:
-                                blk_matched = cm_items
-                            else:
-                                blk_matched = [
-                                    it for it in cm_items
-                                    if blk_body.lower() in flat(it.get("result") or "").lower()
-                                    or (
-                                        URL_RE.findall(blk_body)
-                                        and any(_norm_url(u) in {_norm_url(x) for x in (it.get("links") or [])} for u in URL_RE.findall(blk_body))
-                                    )
-                                ]
-                            _ensure_notice_preserved(
-                                store, cm["raw_id"], f"{cm['raw_id']}#block:{blk_idx}", cm["at"], blk_body, blk_sender,
-                                blk_matched, db_path, sign_in_path, totals,
-                            )
                     save_store(state_path, store)
             processed_chunks += 1
             totals["messages"] = int(totals["messages"]) + len(ch)
@@ -1945,6 +1844,11 @@ def run_sync(
         if remaining:
             totals["pending_from_utc"] = remaining[0][0]["at"]
             totals["pending_to_utc"] = remaining[-1][-1]["at"]
+        elif flushed_bundles:
+            with state_lock(state_path):
+                st_f = load_store(state_path)
+                if _advance_cursors_for_flushed_bundles(st_f, flushed_bundles):
+                    save_store(state_path, st_f)
 
         with state_lock(state_path):
             final_store = load_store(state_path)
@@ -2041,7 +1945,7 @@ def main(argv: list[str] | None = None) -> int:
                         shot["check_in_id"] = ns.check_in_id
                     if ns.snapshot_out:
                         write_private_json(Path(ns.snapshot_out), shot)
-                    record_shown(store, ns.thread, shot)
+                    store.setdefault("last_shown", {})[ns.thread] = shot
                     save_store(sp, store)
                     sys.stdout.write("\n".join(lines) + "\n")
                     sys.stdout.flush()
@@ -2086,7 +1990,7 @@ def main(argv: list[str] | None = None) -> int:
                         shot["check_in_id"] = ns.check_in_id
                     if ns.snapshot_out:
                         write_private_json(Path(ns.snapshot_out), shot)
-                    record_shown(store, ns.thread, shot)
+                    store.setdefault("last_shown", {})[ns.thread] = shot
                     save_store(sp, store)
                     sys.stdout.write("\n".join(lines) + "\n")
                     sys.stdout.flush()
@@ -2121,7 +2025,7 @@ def main(argv: list[str] | None = None) -> int:
                     shot["check_in_id"] = ns.check_in_id
                 elif shot.get("check_in_id"):
                     check_in_ref[0] = str(shot["check_in_id"])
-                record_shown(store, ns.thread, shot)
+                store.setdefault("last_shown", {})[ns.thread] = shot
                 save_store(sp, store)
             return finish(0, "ok", shown=len(shot["ids"]), item_ids=shot["ids"], item_versions=shot.get("versions") or {})
 
@@ -2148,7 +2052,7 @@ def main(argv: list[str] | None = None) -> int:
             if not ns.backlog and not ns.subject and not id_tokens and not ns.targets:
                 raise Failure("seen requires item numbers, 'all', --id, --subject, or --backlog", 2)
             except_tokens = [p.strip() for raw_ex in ns.except_vals for p in raw_ex.split(",") if p.strip()]
-            seen_at, _, latest_assistant_at = verify_owner_message(
+            seen_at = verify_owner_message(
                 Path(ns.db), Path(ns.sign_in), ns.owner_message, expected_thread=ns.thread,
             )
             sel_base = "backlog" if ns.backlog else (f"id:{','.join(id_tokens)}" if id_tokens else (f"subject:{ns.subject}" if ns.subject else ",".join(ns.targets)))
@@ -2159,7 +2063,6 @@ def main(argv: list[str] | None = None) -> int:
                 cleared_ids, cleared_versions, cleared_titles = apply_seen(
                     store, ns.thread, ns.targets, id_tokens, ns.subject, ns.backlog,
                     except_tokens, ns.except_pages, ns.owner_message, seen_at,
-                    latest_assistant_at=latest_assistant_at,
                 )
                 save_store(sp, store)
             cleared = len(cleared_ids)

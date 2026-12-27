@@ -34,9 +34,9 @@ test "render catchup splits new, older linked reports, folded answers, backlog, 
     let out = render_catchup(store, .Some("2026-12-26T06:29:00Z"))
     let text = std.text.join(out.lines, "\n")
     assert text.contains("## New answers, results and news")
-    assert text.contains("1. Codex pace — Will Codex last?")
+    assert text.contains("1. [m-0003] Codex pace — Will Codex last?")
     assert text.contains("## Older unread reports, pages and files")
-    assert text.contains("2. AlphaSignal review —")
+    assert text.contains("2. [m-0001] AlphaSignal review —")
     assert text.contains("… https://shartifacts.example.invalid/view/a1")
     assert text.contains("- Homelab, 1 unread, oldest 25 December; say \"show Homelab\"")
     assert text.contains("- 19 December backlog: 1 unread (1 pages/files/trials, 0 answers & results) — https://shartifacts.example.invalid/view/bk1; say \"seen <subject>\" or \"seen backlog\"")
@@ -70,17 +70,14 @@ test "seen version-shown guard, strict owner-text check, backlog draft, and pdf 
 
     let no_ex: Vec<str> = []
     let no_ids: Vec<str> = []
-    let predate: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["1"], no_ids.view_of(), .None, false, no_ex.view_of(), false, "msg-old", "2026-12-26T09:59:00Z", .Some("2026-12-26T10:01:00Z"))?) } catch { e => .Err(e) }
+    let predate: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["1"], no_ids.view_of(), .None, false, no_ex.view_of(), false, "msg-old", "2026-12-26T09:59:00Z")?) } catch { e => .Err(e) }
     assert predate is .Err(_)
 
-    let unposted: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["1"], no_ids.view_of(), .None, false, no_ex.view_of(), false, "msg-unpost", "2026-12-26T10:30:00Z", .Some(""))?) } catch { e => .Err(e) }
-    assert unposted is .Err(_)
-
-    let stale = try { apply_seen(mut store, "main", ["1"], no_ids.view_of(), .None, false, no_ex.view_of(), false, "msg-4", "2026-12-26T10:30:00Z", .Some("2026-12-26T10:05:00Z"))? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    let stale = try { apply_seen(mut store, "main", ["1"], no_ids.view_of(), .None, false, no_ex.view_of(), false, "msg-4", "2026-12-26T10:30:00Z")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
     assert stale.ids.is_empty()
     assert store.items[0u64].status == "unread"
 
-    let ex_pages = try { apply_seen(mut store, "main", ["all"], no_ids.view_of(), .None, false, no_ex.view_of(), true, "msg-ep", "2026-12-26T10:30:00Z", .Some("2026-12-26T10:05:00Z"))? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    let ex_pages = try { apply_seen(mut store, "main", ["all"], no_ids.view_of(), .None, false, no_ex.view_of(), true, "msg-ep", "2026-12-26T10:30:00Z")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
     assert ex_pages.ids.is_empty()
     assert store.items[1u64].status == "unread"
 
@@ -95,7 +92,7 @@ test "seen version-shown guard, strict owner-text check, backlog draft, and pdf 
     assert marked.ids[0u64] == "m-0002"
     assert store.items[1u64].in_backlog
 
-    let bk = try { apply_seen(mut store, "main", [], no_ids.view_of(), .None, true, no_ex.view_of(), false, "msg-bk", "2026-12-26T10:35:00Z", .Some("2026-12-26T10:05:00Z"))? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    let bk = try { apply_seen(mut store, "main", [], no_ids.view_of(), .None, true, no_ex.view_of(), false, "msg-bk", "2026-12-26T10:35:00Z")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
     assert bk.ids.len() == 1u64
     assert bk.ids[0u64] == "m-0002"
     assert store.items[1u64].status == "seen"

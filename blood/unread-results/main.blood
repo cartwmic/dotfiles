@@ -41,11 +41,6 @@ priv struct MsgPayload {
     pub created_by: Option<str> = .None,
 }
 
-priv struct VerifiedOwner {
-    pub created_at: str,
-    pub latest_assistant_at: str,
-}
-
 priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     match std.sys.Env.var(name) {
         .Some(v) if !std.text.trim(v).is_empty() => v,
@@ -187,7 +182,7 @@ priv fn verify_owner_message(
     message_id: str,
     expected_thread: str,
     fallback_now: str,
-) -> VerifiedOwner needs { std.sys.Fs, sqlite.SqlShim } fails { DomainErr } {
+) -> str needs { std.sys.Fs, sqlite.SqlShim } fails { DomainErr } {
     if std.text.trim(message_id).is_empty() {
         fail DomainErr { detail: "--owner-message requires a non-empty message id", code: 2u8 }
     }
@@ -234,27 +229,7 @@ priv fn verify_owner_message(
     if !is_typed && !is_voice {
         fail DomainErr { detail: "message ${safe_id} was not sent by the owner or configured voice assistant", code: 2u8 }
     }
-    let eff_at = if created_at.is_empty() { fallback_now.clone() } else { created_at.clone() }
-    let eff_thread = if !msg_thread.is_empty() { msg_thread.clone() } else { expected_thread.clone() }
-    let latest_assistant_at = ""
-    if !eff_thread.is_empty() {
-        let a_rows = try {
-            sqlite.query(
-                db_path,
-                "SELECT coalesce(max(created_at), '') FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND role = 'assistant' AND created_at <= ?2 AND trim(coalesce(json_extract(payload_json, '$.text'), '')) != ''",
-                eff_thread,
-                eff_at,
-                2,
-                1,
-            )?
-        } catch {
-            e => fail DomainErr { detail: "cannot read T3 database ${db_path}: ${e.detail}", code: 1u8 }
-        }
-        if !a_rows.is_empty() {
-            latest_assistant_at = a_rows[0u64].clone()
-        }
-    }
-    VerifiedOwner { created_at: eff_at, latest_assistant_at }
+    if created_at.is_empty() { fallback_now.clone() } else { created_at.clone() }
 }
 
 priv fn run_sync_python(raw_args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
@@ -412,7 +387,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
                 write_private_text(snap_path, "${common.encode_pretty_ascii(shot)}\n")?
             }
             if save_shown {
-                record_shown(mut store, thread.clone(), shot)
+                store.last_shown.insert(thread.clone(), shot)
                 save_store(sp, store)?
             }
             let text = "${std.text.join(out.lines, "\n")}\n"
@@ -432,7 +407,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
                 write_private_text(snap_path, "${common.encode_pretty_ascii(shot)}\n")?
             }
             if save_shown && !show_seen {
-                record_shown(mut store, thread.clone(), shot)
+                store.last_shown.insert(thread.clone(), shot)
                 save_store(sp, store)?
             }
             let text = "${std.text.join(out.lines, "\n")}\n"
@@ -448,7 +423,7 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             let eff_cid = shot.check_in_id.clone()
             let ids = shot.ids.clone()
             let vers = shot.versions.clone()
-            record_shown(mut store, thread.clone(), shot)
+            store.last_shown.insert(thread.clone(), shot)
             save_store(sp, store)?
             write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: eff_cid, cleared: .None, count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(ids.clone()), item_versions: .Some(vers), outcome: "ok", restored: .None, selection: .None, shown: .Some(ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
@@ -459,10 +434,10 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             if !clear_backlog && subject_arg.is_none() && id_tokens.is_empty() && pos.is_empty() {
                 fail DomainErr { detail: "seen requires item numbers, 'all', --id, --subject, or --backlog", code: 2u8 }
             }
-            let owner = verify_owner_message(db_path, sign_in_path, mid, thread, utc)?
+            let seen_at = verify_owner_message(db_path, sign_in_path, mid, thread, utc)?
             let sel_base = if clear_backlog { "backlog" } else if !id_tokens.is_empty() { "id:${std.text.join(id_tokens.clone(), ",")}" } else if subject_arg is .Some(s) { "subject:${s}" } else { std.text.join(pos.clone(), ",") }
             let sel = if except_pages { "${sel_base}!pages" } else if !except_tokens.is_empty() { "${sel_base}!${std.text.join(except_tokens.clone(), ",")}" } else { sel_base }
-            let out = apply_seen(mut store, thread, pos.view_of(), id_tokens.view_of(), subject_arg, clear_backlog, except_tokens.view_of(), except_pages, mid, owner.created_at, .Some(owner.latest_assistant_at))?
+            let out = apply_seen(mut store, thread, pos.view_of(), id_tokens.view_of(), subject_arg, clear_backlog, except_tokens.view_of(), except_pages, mid, seen_at)?
             save_store(sp, store)?
             let cleared = out.ids.len()
             let suffix = if cleared == 1u64 { "" } else { "s" }

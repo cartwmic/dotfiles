@@ -504,7 +504,7 @@ class CatchUp(FleetCase):
         self.assertIn("Saved result", self.view("--since", NOW, HOME=self.home()), "ordinary saved news must stay until explicitly acknowledged")
         self.assertEqual(self.rows()[-1]["notice_ids"], ["a"])
 
-    def test_saved_news_ingests_into_unread_list_without_loss_or_duplication_and_stays_until_seen(self):
+    def test_saved_news_ingests_verbatim_into_unread_list_without_model_or_duplication_and_stays_until_seen(self):
         workflows = Path(self.home()) / ".t3/workflows"
         workflows.mkdir(parents=True)
         (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
@@ -512,32 +512,9 @@ class CatchUp(FleetCase):
         scrub = self.dir / "scrub-terms"
         scrub.write_text("AcmeCorp\n")
         queue = self.state / "waiting-main.json"
-        fake_runner = self.dir / "scout-dedup.py"
-        fake_runner.write_text(
-            """#!/usr/bin/env python3
-import json, sys
-p = sys.stdin.read()
-msgs = p.split("<messages>", 1)[-1]
-adds = []
-if "notice:rep-1" in msgs and "SAFETY CHECK" not in p:
-    adds.append({
-        "subject": "Audits", "kind": "doc", "title": "Garden audit",
-        "asked_message_id": "notice:rep-1", "request": "Garden audit ready",
-        "result": "Garden audit ready.", "links": ["https://shartifacts.example.invalid/view/aud1"],
-        "source_message_id": "notice:rep-1",
-    })
-if "notice:mix-3" in msgs and "SAFETY CHECK" not in p:
-    adds.append({
-        "subject": "Audits", "kind": "doc", "title": "Roof audit",
-        "asked_message_id": "notice:mix-3", "request": "Roof audit ready",
-        "result": "Roof audit ready.", "links": ["https://shartifacts.example.invalid/view/roof1"],
-        "source_message_id": "notice:mix-3",
-    })
-print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001}))
-""",
-            encoding="utf-8",
-        )
-        fake_runner.chmod(0o755)
+        fail_runner = self.dir / "scout-must-not-run.py"
+        fail_runner.write_text('#!/usr/bin/env python3\nimport sys\nsys.exit(9)\n', encoding="utf-8")
+        fail_runner.chmod(0o755)
         queue.write_text(json.dumps([
             dict(id="rep-1", at=10, sender="lead", text="Garden audit ready: https://shartifacts.example.invalid/view/aud1", routine=True),
             dict(id="ord-2", at=11, sender="land", text="Background chore merged citing https://github.com/example/repo/pull/42", routine=True),
@@ -547,22 +524,21 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
             HOME=self.home(),
             FLEET_VIEW_UNREAD_SYNC="1",
             UNREAD_RESULTS_SCRUB_TERMS=str(scrub),
-            UNREAD_RESULTS_RUNNER=f"{sys.executable} {fake_runner}",
+            UNREAD_RESULTS_RUNNER=f"{sys.executable} {fail_runner}",
             UNREAD_RESULTS_MODEL="test-scout",
         )
         combined = self.view(**env)
         self.assertNotIn("# Saved news for catch-up", combined, "ingested notices must not duplicate into Saved news")
-        self.assertIn("Garden audit", combined)
-        self.assertIn("Roof audit", combined)
-        self.assertIn("Background chore merged", combined, "ordinary saved news skipped by the model must be captured deterministically")
-        self.assertIn("Backup failed.", combined, "short uncovered sentence in a mixed notice must be captured deterministically")
+        self.assertIn("Garden audit ready: https://shartifacts.example.invalid/view/aud1", combined)
+        self.assertIn("Roof audit ready: https://shartifacts.example.invalid/view/roof1. Backup failed.", combined)
+        self.assertIn("Background chore merged", combined)
         self.assertEqual(self.rows()[-1]["ingested_notice_ids"], ["mix-3", "ord-2", "rep-1"])
         self.assertFalse(queue.exists())
 
         follow = self.view("--since", NOW, **env)
-        self.assertIn("Garden audit", follow)
-        self.assertIn("Roof audit", follow)
-        self.assertIn('Saved news, 1 unread', follow, "unacknowledged older ordinary saved news must fold by subject and stay until seen without duplicating mixed notices")
+        self.assertIn("Garden audit ready", follow)
+        self.assertIn("Roof audit ready", follow)
+        self.assertIn('Saved news, 1 unread', follow, "unacknowledged older ordinary saved news must fold by subject and stay until seen")
 
     def test_existing_unread_answer_survives_compaction_and_new_main_chat_until_seen_and_no_save_shown(self):
         workflows = Path(self.home()) / ".t3/workflows"
@@ -701,19 +677,13 @@ print(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))
         out = self.view(
             "--since", hours_ago(4),
             HOME=self.home(),
-            FLEET_VIEW_UNREAD_SYNC="1",
-            FLEET_VIEW_UNREAD_SYNC_BUDGET="0.000001",
-            UNREAD_RESULTS_SCRUB_TERMS=str(scrub),
-            UNREAD_RESULTS_RUNNER=f"{sys.executable} {fake_runner}",
-            UNREAD_RESULTS_MODEL="test-scout",
+            FLEET_VIEW_UNREAD_SYNC="0",
         )
-        self.assertIn("Note: unread-results sync incomplete:", out)
-        self.assertIn("Could not be read:", out)
-        remaining = json.loads(queue.read_text())
-        self.assertEqual([e["id"] for e in remaining], ["n-later"])
-        self.assertNotIn("shown", remaining[0], "unsynced notice must not be stamped shown before unread-results reads it")
+        self.assertIn("# Saved news for catch-up", out, "notice must stay visible in Saved news while sync is off")
+        self.assertIn("Later report", out)
 
         (self.state / "notice-minutes").write_text("20")
+        remaining = json.loads(queue.read_text())
         remaining[0]["chat_delivered"] = True
         queue.write_text(json.dumps(remaining))
         still_visible = self.view(
@@ -723,16 +693,54 @@ print(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))
         )
         self.assertIn("# Saved news for catch-up", still_visible, "chat_delivered notice must stay visible in catch-up while sync is off or failing")
         self.assertIn("Later report", still_visible)
-        switched = self.view(
+
+        partial = self.view(
             "--since", hours_ago(4),
             HOME=self.home(),
             FLEET_VIEW_UNREAD_SYNC="1",
+            FLEET_VIEW_UNREAD_SYNC_BUDGET="0.000001",
             UNREAD_RESULTS_SCRUB_TERMS=str(scrub),
             UNREAD_RESULTS_RUNNER=f"{sys.executable} {fake_runner}",
             UNREAD_RESULTS_MODEL="test-scout",
         )
-        self.assertIn("Later report", switched, "queued notice marked chat_delivered must still be ingested and retired after unread-results saves it")
+        self.assertIn("Note: unread-results sync incomplete:", partial)
+        self.assertIn("Could not be read:", partial)
+        self.assertIn("Later report", partial, "waiting notice is captured verbatim immediately even when chat sync hits budget")
         self.assertFalse(queue.exists())
+
+    def test_failed_unread_save_shown_preserves_previous_decision_numbers(self):
+        workflows = Path(self.home()) / ".t3/workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
+        self.oi["json"]["stdout"] = json.dumps([card_entry("r-old", "Approve old plan?")])
+        first = self.view(HOME=self.home(), FLEET_VIEW_UNREAD_SYNC="0")
+        self.assertIn("Approve old plan?", first)
+        self.assertIn("Approve old plan?", self.view("--item", "1", HOME=self.home()))
+
+        self.oi["json"]["stdout"] = json.dumps([card_entry("r-new", "Approve new plan?")])
+        broken_ur = self.dir / "broken-ur.py"
+        broken_ur.write_text(
+            """#!/usr/bin/env python3
+import sys
+if sys.argv[1] == "render":
+    print("Nothing unread.")
+    sys.exit(0)
+if sys.argv[1] == "save-shown":
+    sys.stderr.write("disk full\\n")
+    sys.exit(1)
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        broken_ur.chmod(0o755)
+        failed = self.run_view(
+            HOME=self.home(),
+            FLEET_VIEW_UNREAD_SYNC="0",
+            FLEET_VIEW_UNREAD_RESULTS=str(broken_ur),
+        )
+        self.assertEqual(failed.returncode, 1)
+        self.assertEqual(failed.stdout, "")
+        self.assertIn("Approve old plan?", self.view("--item", "1", HOME=self.home()), "failed save-shown must not overwrite previous decision numbers")
 
     def test_status_material_includes_work_changes_finishes_and_waits(self):
         self.say("19:59", "so whats currently in flight?", "owner")

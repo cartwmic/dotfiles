@@ -1048,12 +1048,9 @@ def commit_unread_shown(unread_save_ctx, row):
             pass
 
 
-def print_check_in(lines, row, now, pending_queue, pending_news, ingested_notice_ids, unread_save_ctx):
+def print_check_in(lines, row, now, pending_queue, pending_news, ingested_notice_ids):
     import notice_delivery as notices
     state = state_dir()
-    commit_unread_shown(unread_save_ctx, row)
-    if "unread_save_shown" in (row.get("errors") or {}):
-        return
     if pending_queue is None:
         print_lines(lines)
         return
@@ -1160,19 +1157,20 @@ def check_in(now, row, start, save_shown=True):
     if errors:
         lines += ["", "Could not be read: %s." % ", ".join(title for key, title in UNREAD.items() if key in errors)]
     lines += ["", "End of the material."]
-    save_shot({"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs})
     row.update(outcome="partial" if errors else "ok", needs=None if count == "not known" else len(needs),
                needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
                merged=None if "merged" in errors else len(merged), groups={k: len(v) for k, v in groups.items()},
                hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=errors)
-    print_check_in(
-        lines, row, now, pending_queue, pending_news,
-        ingested_notice_ids, unread_save_ctx,
-    )
-    row["chars"] = len(markdown(lines))
+    commit_unread_shown(unread_save_ctx, row)
     if "unread_save_shown" in (row.get("errors") or {}):
         row["outcome"] = "partial"
         return 1
+    save_shot({"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs})
+    print_check_in(
+        lines, row, now, pending_queue, pending_news,
+        ingested_notice_ids,
+    )
+    row["chars"] = len(markdown(lines))
     return 0
 
 

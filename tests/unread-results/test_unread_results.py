@@ -119,9 +119,9 @@ class PureDomainTests(unittest.TestCase):
         lines, shown, versions = UR.render_catchup(store, "2026-12-26T06:29:00Z", "main")
         text = "\n".join(lines)
         self.assertIn("## New answers, results and news", text)
-        self.assertIn("1. Codex pace — Will Codex last?", text)
+        self.assertIn("1. [m-0003] Codex pace — Will Codex last?", text)
         self.assertIn("## Older unread reports, pages and files", text)
-        self.assertIn("2. AlphaSignal review — Not worth it; 0 of 10 saved posts. https://shartifacts.example.invalid/view/a1", text)
+        self.assertIn("2. [m-0001] AlphaSignal review — Not worth it; 0 of 10 saved posts. https://shartifacts.example.invalid/view/a1", text)
         self.assertIn('- Homelab, 1 unread, oldest 25 December; say "show Homelab"', text)
         self.assertIn('- 19 December backlog: 1 unread (1 pages/files/trials, 0 answers & results) — https://shartifacts.example.invalid/view/bk1; say "seen <subject>" or "seen backlog"', text)
         self.assertEqual(shown, ["m-0003", "m-0001"])
@@ -233,42 +233,28 @@ class PureDomainTests(unittest.TestCase):
             self.assertEqual(store["items"][2]["request"], "What does the plan cost?")
             self.assertEqual(store["items"][3]["request"], "When does the plan ship?")
 
-    def test_split_flushed_bundle_and_unread_news_update_preservation(self):
+    def test_split_flushed_bundle_with_mcp_colons_and_direct_agent_sentence_check(self):
         bundle = (
-            "Earlier update (2026-12-26T07:05:00Z). Later corrections take precedence. Agent update from lead-a:\n"
+            "Earlier update (2026-12-26T07:05:00+00:00). Later corrections take precedence. Agent update from mcp:launch:lead-a:\n"
             "Backup audit ready. Restore failed. Backup failed.\n\n"
-            "Earlier update (2026-12-26T07:06:00Z). Later corrections take precedence. Agent update from lead-b:\n"
+            "Earlier update (2026-12-26T07:06:00+00:00). Later corrections take precedence. Agent update from mcp:launch:lead-b:\n"
             "Waiting for a replacement disk before backups can run."
         )
         blocks = UR.split_flushed_bundle(bundle)
         self.assertEqual(len(blocks), 2)
-        self.assertEqual(blocks[0][3], "Backup audit ready. Restore failed. Backup failed.")
-        self.assertEqual(blocks[1][3], "Waiting for a replacement disk before backups can run.")
+        self.assertEqual(blocks[0], (1, "2026-12-26T07:05:00Z", "mcp:launch:lead-a", "Backup audit ready. Restore failed. Backup failed."))
+        self.assertEqual(blocks[1], (2, "2026-12-26T07:06:00Z", "mcp:launch:lead-b", "Waiting for a replacement disk before backups can run."))
 
-        store = UR.empty_store()
-        with tempfile.TemporaryDirectory() as td:
-            db = Path(td) / "x.sqlite"
-            si = Path(td) / "si"
-            UR.apply_ops(store, {
-                "adds": [{
-                    "subject": "Saved news", "kind": "news", "title": "Backup failed",
-                    "request": "Saved update from lead (notice:n1)",
-                    "result": "Backup failed; the certificate expires on Friday.",
-                    "asked_at": "2026-12-26T07:00:00Z", "updated_at": "2026-12-26T07:00:00Z",
-                    "source_message_id": "notice:n1",
-                }],
-                "updates": [],
-            }, db, si)
-            UR.apply_ops(store, {
-                "adds": [],
-                "updates": [{
-                    "id": "m-0001",
-                    "result": "Backup works again.",
-                    "updated_at": "2026-12-26T07:10:00Z",
-                }],
-            }, db, si)
-            self.assertIn("Backup works again.", store["items"][0]["result"])
-            self.assertIn("certificate expires on Friday", store["items"][0]["result"])
+        ch = [{
+            "speaker": "COORDINATOR",
+            "id": "c-1",
+            "at": "2026-12-26T07:07:00Z",
+            "text": "Agent update: Roof audit ready: https://shartifacts.example.invalid/view/roof1. Backup failed. No action needed.",
+        }]
+        touched_tokens = UR.sentence_tokens("Audits Roof audit ready")
+        touched_urls = {"https://shartifacts.example.invalid/view/roof1"}
+        omitted = UR.find_omitted_agent_results(ch, touched_tokens, touched_urls)
+        self.assertEqual([s for s, _ in omitted], ["Backup failed."])
 
 
 class JourneyAndParityTests(unittest.TestCase):
@@ -305,40 +291,19 @@ class JourneyAndParityTests(unittest.TestCase):
         self.sign_in.write_text("voice-client-99\n", encoding="utf-8")
         self.scrub_file = self.tmp / "private-scrub-terms"
         self.scrub_file.write_text("acme-work-computer\nAcmeCorp\n", encoding="utf-8")
-        add_msg(
-            self.t3_home, "main-reply-catchup", "thread-main", "assistant", "2026-12-26T08:03:00Z",
-            "1. Fresh post-backlog item — Fresh answer.\n2. Homelab plan — https://shartifacts.example.invalid/a/plan2",
-        )
         add_msg(self.t3_home, "owner-typed-all", "thread-main", "user", "2026-12-26T08:05:00Z", "seen all", "user")
         add_msg(self.t3_home, "owner-typed-1", "thread-main", "user", "2026-12-26T08:05:30Z", "seen 1", "user")
-        add_msg(self.t3_home, "owner-vote", "thread-main", "user", "2026-12-26T08:05:45Z", "1 yes", "user")
         add_msg(
             self.t3_home, "owner-all-but-pages", "thread-main", "user", "2026-12-26T08:05:50Z",
             "9 yes 10 i'd like everything to remain until explicitly acked from me. ack the new since last catch up. ack in progress. ack seen, all but the pages.",
             "user",
         )
         add_msg(self.t3_home, "owner-except-2", "thread-main", "user", "2026-12-26T08:05:52Z", "seen all except 2", "user")
-        add_msg(self.t3_home, "owner-keep-2-after", "thread-main", "user", "2026-12-26T08:05:53Z", "Seen all. Keep 2.", "user")
-        add_msg(self.t3_home, "owner-keep-2-before", "thread-main", "user", "2026-12-26T08:05:53Z", "Keep 2. Seen all.", "user")
-        add_msg(self.t3_home, "owner-havent-seen-2", "thread-main", "user", "2026-12-26T08:05:54Z", "I haven't seen 2 yet", "user")
-        add_msg(self.t3_home, "owner-dont-clear-2", "thread-main", "user", "2026-12-26T08:05:54Z", "Don't clear 2", "user")
-        add_msg(self.t3_home, "owner-except-reports", "thread-main", "user", "2026-12-26T08:05:54Z", "Seen all except the reports", "user")
-        add_msg(self.t3_home, "owner-sub-except-plan", "thread-main", "user", "2026-12-26T08:05:54Z", "Seen Homelab except the plan", "user")
-        add_msg(self.t3_home, "owner-blood-keep-homelab", "thread-main", "user", "2026-12-26T08:05:54Z", "Seen Blood, keep Homelab", "user")
-        add_msg(self.t3_home, "owner-vote-no-then-all", "thread-main", "user", "2026-12-26T08:05:54Z", "1 yes 2 no. seen all", "user")
-        add_msg(self.t3_home, "owner-question-read", "thread-main", "user", "2026-12-26T08:05:55Z", "Have you read 2?", "user")
-        add_msg(self.t3_home, "owner-question-seen", "thread-main", "user", "2026-12-26T08:05:56Z", "Have you seen 1?", "user")
         add_msg(self.t3_home, "owner-old-predate", "thread-main", "user", "2026-12-26T07:00:00Z", "seen 1", "user")
         add_msg(self.t3_home, "owner-other-thread", "thread-other", "user", "2026-12-26T08:05:00Z", "seen 1", "user")
-        add_msg(
-            self.t3_home, "main-reply-textfold", "thread-main", "assistant", "2026-12-26T08:05:58Z",
-            "1. What is TextFold — Free tool that shrinks long papers into summaries.",
-        )
         add_msg(self.t3_home, "message:mcp:client%3Avoice-client-99:v-all", "thread-main", "user", "2026-12-26T08:06:00Z", "seen all", "agent")
         add_msg(self.t3_home, "message:mcp:client%3Avoice-client-99:v-hl", "thread-main", "user", "2026-12-26T08:06:30Z", "seen Homelab", "agent")
-        add_msg(self.t3_home, "main-reply-empty-show", "thread-main", "assistant", "2026-12-26T08:07:30Z", "No unread items for NonexistentSubject.")
         add_msg(self.t3_home, "owner-after-empty", "thread-main", "user", "2026-12-26T08:07:45Z", "seen all", "user")
-        add_msg(self.t3_home, "owner-bk-except", "thread-main", "user", "2026-12-26T08:07:55Z", "seen backlog except 2", "user")
         add_msg(self.t3_home, "message:mcp:client%3Avoice-client-99:v-bk", "thread-main", "user", "2026-12-26T08:08:00Z", "seen backlog", "agent")
         add_msg(self.t3_home, "message:mcp:client%3Awrong-client-77:bad", "thread-main", "user", "2026-12-26T08:07:00Z", "seen 1", "agent")
         add_msg(self.t3_home, "agent-msg-1", "thread-main", "user", "2026-12-26T08:07:00Z", "seen 1", "agent")
@@ -436,8 +401,8 @@ class JourneyAndParityTests(unittest.TestCase):
                 )
                 self.assertEqual(r_render.returncode, 0, r_render.stderr)
                 rec["render"] = (r_render.returncode, r_render.stdout)
-                self.assertIn("1. Fresh post-backlog item", r_render.stdout)
-                self.assertIn("2. Homelab plan —", r_render.stdout)
+                self.assertIn("1. [m-0004] Fresh post-backlog item", r_render.stdout)
+                self.assertIn("2. [m-0002] Homelab plan —", r_render.stdout)
                 self.assertIn("… https://shartifacts.example.invalid/a/plan2", r_render.stdout)
                 self.assertIn('- TextFold, 1 unread, oldest 25 December; say "show TextFold"', r_render.stdout)
 
@@ -463,24 +428,29 @@ class JourneyAndParityTests(unittest.TestCase):
                 self.assertEqual(r_ex_pages.stdout, "Cleared 1 item: Fresh post-backlog item.\n")
                 self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
 
+                r_inspect = self.run_cli(runner, ["show", "Homelab"], state=st, log=lg, now="2026-12-26T08:05:35Z")
+                self.assertEqual(r_inspect.returncode, 0, r_inspect.stderr)
+                self.assertIn("[m-0003] Dell test speed", r_inspect.stdout, "show must print item ids for seen --id")
                 r_by_id = self.run_cli(runner, ["seen", "--id", "m-0003", "--owner-message", "owner-typed-1"], state=st, log=lg)
                 self.assertEqual(r_by_id.returncode, 0, r_by_id.stderr)
                 self.assertEqual(r_by_id.stdout, "Cleared 1 item: Dell test speed.\n")
                 self.assertEqual(self.run_cli(runner, ["unseen", "m-0003"], state=st, log=lg).returncode, 0)
 
-                r_unposted = self.run_cli(runner, ["show", "Homelab", "--save-shown"], state=st, log=lg, now="2026-12-26T08:04:00Z")
-                self.assertEqual(r_unposted.returncode, 0, r_unposted.stderr)
                 r_seen1 = self.run_cli(runner, ["seen", "1", "--owner-message", "owner-typed-1"], state=st, log=lg)
                 self.assertEqual(r_seen1.returncode, 0, r_seen1.stderr)
                 rec["seen1"] = (r_seen1.returncode, r_seen1.stdout)
-                after_interrupted = json.loads(st.read_text(encoding="utf-8"))
-                self.assertEqual(next(it["status"] for it in after_interrupted["items"] if it["id"] == "m-0004"), "seen", "seen 1 must clear item 1 of the delivered catch-up, not unposted Homelab")
-                self.assertEqual(next(it["status"] for it in after_interrupted["items"] if it["id"] == "m-0003"), "unread", "unposted show Homelab must stay unread")
+                after_seen1 = json.loads(st.read_text(encoding="utf-8"))
+                self.assertEqual(next(it["status"] for it in after_seen1["items"] if it["id"] == "m-0004"), "seen")
+
+                r_newer_show = self.run_cli(runner, ["show", "Homelab", "--save-shown"], state=st, log=lg, now="2026-12-26T08:05:40Z")
+                self.assertEqual(r_newer_show.returncode, 0, r_newer_show.stderr)
+                r_predate_newer = self.run_cli(runner, ["seen", "1", "--owner-message", "owner-typed-1"], state=st, log=lg)
+                self.assertEqual(r_predate_newer.returncode, 2, "seen 1 with a message older than the newest saved list must fail closed instead of clearing an older list")
 
                 r_show = self.run_cli(runner, ["show", "TextFold", "--save-shown"], state=st, log=lg, now="2026-12-26T08:05:57Z")
                 self.assertEqual(r_show.returncode, 0, r_show.stderr)
                 rec["show"] = (r_show.returncode, r_show.stdout)
-                self.assertIn("What is TextFold?", r_show.stdout)
+                self.assertIn("1. [m-0001] What is TextFold", r_show.stdout)
 
                 r_voice = self.run_cli(runner, ["seen", "all", "--owner-message", "message:mcp:client%3Avoice-client-99:v-all"], state=st, log=lg)
                 self.assertEqual(r_voice.returncode, 0, r_voice.stderr)
@@ -768,26 +738,44 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         ov_store = json.loads(st_ov.read_text(encoding="utf-8"))
         self.assertEqual(len(ov_store["items"]), 1, "overlapping sync must never duplicate unlinked answers")
 
-    def test_flushed_chat_bundle_is_captured_even_when_model_skips_it(self):
+    def test_flushed_chat_bundle_and_waiting_notices_ingest_verbatim_without_model_or_duplicates(self):
         filler = "Routine progress line for another module. " * 260
         shared_prefix = "Service status report for production cluster storage node alpha-storage-primary-01: "
         long_bundle = (
-            "Earlier update (2026-12-26T07:05:00Z). Later corrections take precedence. Agent update from lead:\n"
+            "Earlier update (2026-12-26T07:05:00+00:00). Later corrections take precedence. Agent update from mcp:launch:lead-1:\n"
             + filler
-            + "\n\nEarlier update (2026-12-26T07:06:00Z). Later corrections take precedence. Agent update from lead:\n"
+            + "\n\nEarlier update (2026-12-26T07:06:00+00:00). Later corrections take precedence. Agent update from mcp:launch:lead-2:\n"
             + shared_prefix + "backup failed on volume A."
-            + "\n\nEarlier update (2026-12-26T07:07:00Z). Later corrections take precedence. Agent update from lead:\n"
+            + "\n\nEarlier update (2026-12-26T07:07:00+00:00). Later corrections take precedence. Agent update from mcp:launch:lead-3:\n"
             + shared_prefix + "certificate expires on Friday."
         )
         self.assertGreater(len(long_bundle), 10000)
         add_msg(self.t3_home, "flush-1", "thread-flush", "user", "2026-12-26T07:10:00Z", long_bundle, "agent")
+        notices_file = self.tmp / "waiting-flush.json"
+        notices_file.write_text(json.dumps([
+            {
+                "id": "n-dup",
+                "at": 1798268760,
+                "sender": "mcp:launch:lead-2",
+                "text": shared_prefix + "backup failed on volume A.",
+                "routine": True,
+                "chat_delivered": True,
+            },
+            {
+                "id": "n-only",
+                "at": 1798268880,
+                "sender": "mcp:launch:lead-4",
+                "text": "Roof audit ready: https://shartifacts.example.invalid/view/r1. Backup failed.",
+                "routine": True,
+            },
+        ]), encoding="utf-8")
         st = self.tmp / "flush-state.json"
-        empty_runner = self.tmp / "empty-model.py"
-        empty_runner.write_text('#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\nprint(json.dumps({"adds": [], "updates": [], "cost_usd": 0.001}))\n', encoding="utf-8")
-        empty_runner.chmod(0o755)
+        fail_if_called = self.tmp / "fail-model.py"
+        fail_if_called.write_text('#!/usr/bin/env python3\nimport sys\nsys.stderr.write("model must not be called\\n")\nsys.exit(9)\n', encoding="utf-8")
+        fail_if_called.chmod(0o755)
         env = dict(
             os.environ,
-            UNREAD_RESULTS_RUNNER=f"{sys.executable} {empty_runner}",
+            UNREAD_RESULTS_RUNNER=f"{sys.executable} {fail_if_called}",
             UNREAD_RESULTS_MODEL="test-small-model",
             UNREAD_RESULTS_STATE=str(st),
             UNREAD_RESULTS_LOG=str(self.tmp / "flush-log.jsonl"),
@@ -797,15 +785,35 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
             UNREAD_RESULTS_NOW=NOW,
         )
         r = subprocess.run(
-            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-flush", "--since", "2026-12-26T06:50:00Z"],
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-flush", "--since", "2026-12-26T06:50:00Z", "--notices-file", str(notices_file)],
             capture_output=True, text=True, env=env, timeout=30,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
+        info = json.loads(r.stdout)
+        self.assertEqual(info["cost_usd"], 0.0)
+        self.assertEqual(info["chunks"], 0)
+        self.assertEqual(sorted(info["ingested_notice_ids"]), ["n-dup", "n-only"])
         saved = json.loads(st.read_text(encoding="utf-8"))
-        self.assertEqual(len(saved["items"]), 3, "three flushed update blocks must become three entries, not sentence fragments or 80-char collisions")
+        self.assertEqual(len(saved["items"]), 4, "3 flushed blocks + 1 non-duplicate waiting notice must produce exactly 4 verbatim entries")
         joined = "\n".join(it["result"] for it in saved["items"])
         self.assertIn("backup failed on volume A.", joined)
         self.assertIn("certificate expires on Friday.", joined)
+        self.assertIn("Roof audit ready: https://shartifacts.example.invalid/view/r1. Backup failed.", joined)
+
+        st_rev = self.tmp / "flush-state-rev.json"
+        env_rev = dict(env, UNREAD_RESULTS_STATE=str(st_rev))
+        r_rev1 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-flush", "--since", "2026-12-26T06:50:00Z"],
+            capture_output=True, text=True, env=env_rev, timeout=30,
+        )
+        self.assertEqual(r_rev1.returncode, 0, r_rev1.stderr)
+        r_rev2 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-flush", "--since", "2026-12-26T06:50:00Z", "--notices-file", str(notices_file)],
+            capture_output=True, text=True, env=env_rev, timeout=30,
+        )
+        self.assertEqual(r_rev2.returncode, 0, r_rev2.stderr)
+        self.assertEqual(sorted(json.loads(r_rev2.stdout)["ingested_notice_ids"]), ["n-dup", "n-only"])
+        self.assertEqual(len(json.loads(st_rev.read_text(encoding="utf-8"))["items"]), 4, "flush-first then waiting-main.json must also produce exactly 4 entries")
 
     def test_sync_discovers_unvisited_main_chat_persists_backfill_and_widens_ranges(self):
         add_thread(self.t3_home, "thread-brand-new-main", "proj-main", "Main", "2026-12-26T08:00:00Z")
@@ -895,23 +903,15 @@ print(json.dumps({{"adds": adds, "updates": [], "clears": [{{"id": "m-0001", "se
         self.assertEqual(s_final["cursors"]["thread-brand-new-main"]["oldest_read_at"], "2026-12-17T00:00:00Z")
         self.assertNotIn("backfill_ranges", s_final["cursors"]["thread-brand-new-main"])
 
-    def test_unposted_list_refused_and_delivered_list_survives_many_replies_in_both_runners(self):
-        add_msg(self.t3_home, "owner-no-reply", "thread-unposted", "user", "2026-12-26T08:05:00Z", "seen all", "user")
-        add_msg(self.t3_home, "main-many-0", "thread-many", "assistant", "2026-12-26T08:03:00Z", "Catch-up delivered.")
-        for i in range(1, 16):
-            add_msg(self.t3_home, f"main-many-{i}", "thread-many", "assistant", f"2026-12-26T08:04:{i:02d}Z", f"Side reply {i}.")
+    def test_seen_predating_list_refused_in_both_runners(self):
         add_msg(self.t3_home, "owner-many-all", "thread-many", "user", "2026-12-26T08:06:00Z", "seen all", "user")
+        add_msg(self.t3_home, "owner-early-all", "thread-many", "user", "2026-12-26T08:01:00Z", "seen all", "user")
         for name, runner in self.runners():
-            st_u = self.tmp / f"unp-{name}.json"
-            lg_u = self.tmp / f"unp-{name}.jsonl"
-            self._seed_store(st_u)
-            self.assertEqual(self.run_cli(runner, ["render", "--thread", "thread-unposted", "--since", "2026-12-25T08:30:00Z", "--save-shown"], state=st_u, log=lg_u).returncode, 0)
-            self.assertEqual(self.run_cli(runner, ["seen", "all", "--thread", "thread-unposted", "--owner-message", "owner-no-reply"], state=st_u, log=lg_u).returncode, 2)
-
             st_m = self.tmp / f"many-{name}.json"
             lg_m = self.tmp / f"many-{name}.jsonl"
             self._seed_store(st_m)
             self.assertEqual(self.run_cli(runner, ["render", "--thread", "thread-many", "--since", "2026-12-25T08:30:00Z", "--save-shown"], state=st_m, log=lg_m).returncode, 0)
+            self.assertEqual(self.run_cli(runner, ["seen", "all", "--thread", "thread-many", "--owner-message", "owner-early-all"], state=st_m, log=lg_m).returncode, 2)
             r_ok = self.run_cli(runner, ["seen", "all", "--thread", "thread-many", "--owner-message", "owner-many-all"], state=st_m, log=lg_m)
             self.assertEqual(r_ok.returncode, 0, f"{name}: {r_ok.stderr}")
             self.assertEqual(r_ok.stdout, "Cleared 2 items: Homelab plan, Fresh post-backlog item.\n")
