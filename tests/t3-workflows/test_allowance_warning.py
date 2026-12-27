@@ -398,10 +398,11 @@ addSettled('mcp:launch:same-pause', at(8.051));
 hour = 8.06;
 await scan();
 same(slotCoordSends().length, 5, 'same pause stays quiet through another settlement');
-setPick({ pick: null, wake_id: 'pause-2', wake: 'AGENT-400', wake_model: 'neon', paused: ['AGENT-400'] });
+setPick({ pick: null, wake_id: 'pause-2', wake: 'AGENT-400', wake_model: null, paused: ['AGENT-400'] });
 addSettled('mcp:launch:later-pause', at(8.07));
 hour = 8.08;
 await scan();
+if (!slotCoordSends().at(-1).stdin.includes('choose the account manually')) fail('no automatic replacement');
 same(slotCoordSends().length, 6, 'a later pause of the same job needs a fresh notice');
 
 // 7. STEWARD_WATCHDOG_SLOT_WAKE=0 suppresses wakes on the next scan.

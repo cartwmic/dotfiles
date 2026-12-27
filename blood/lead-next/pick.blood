@@ -121,7 +121,6 @@ pub struct PickReport {
     pub skipped: Vec<SkippedItem>
     pub wake_model: Option<str> = .None
     pub wake_id: str = ""
-    pub replacement: Option<PickedItem> = .None
     pub running: Vec<str> = []
     pub paused: Vec<str> = []
     pub finished: u64 = 0
@@ -403,17 +402,6 @@ pub fn current_waits(items: Vec<QueueItem>, cards: Set<str>, today: str, now_ns:
     out
 }
 
-priv fn prior_pool(job: QueueItem, accounts: Map<str, str>) -> str {
-    let note = std.text.ascii_lower_str(job.handoff)
-    if note.contains("google") {
-        if note.contains("claude") || note.contains("gpt") { return "antigravity/Claude and GPT" }
-        return "antigravity"
-    }
-    if note.contains("codex") { return "codex" }
-    if note.contains("claude") { return "claudeAgent" }
-    accounts.lookup("last:${job.key}") ?? accounts.lookup("last:${job.lead}") ?? ""
-}
-
 priv fn model_pool(m: ModelStatus) -> str {
     budget_id(m.instance_id, allowance_scope(m.instance_id, m.model))
 }
@@ -459,12 +447,14 @@ pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, accounts: Map<st
         report.wake_id = job.wake_id.clone()
         report.wake = .Some(key.clone())
         let live = accounts.lookup(key) ?? accounts.lookup(job.lead) ?? ""
-        if live.is_empty() { report.replacement = .Some(to_picked(job)) }
-        let current = if live.is_empty() { prior_pool(job, accounts) } else { live.clone() }
-        let model = ready.lookup(current) ?? dest.name.clone()
-        report.wake_model = .Some(model.clone())
-        if !current.is_empty() && ready.lookup(current).is_none() { report.move_first = report.wake.clone() }
         report.pick = .None
-        report.summary = "Resume $key on $model before starting new work."
+        if live.is_empty() {
+            report.summary = "Resume $key before starting new work. Check the lead and choose the account manually."
+        } else {
+            let model = ready.lookup(live) ?? dest.name.clone()
+            report.wake_model = .Some(model.clone())
+            if ready.lookup(live).is_none() { report.move_first = report.wake.clone() }
+            report.summary = "Resume $key on $model before starting new work."
+        }
     }
 }

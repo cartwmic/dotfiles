@@ -391,20 +391,14 @@ cat "{self.plane_file}"
             dict(key="claudeAgent", at=at(-220), cost=0.01, id="retired", kind="lead", item="JOB-9")
         ])))
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[google, competing])))
-        replacement = self.run_cli("--start", "JOB-9", str(brief), now=at(0), extra_env=env)
-        self.assertIn("Started new", replacement.stdout, replacement.stderr)
-        self.assertIn("Board item: JOB-9", (self.dir / "received").read_text())
-        (meters / "dispatch.json").unlink()
-        (self.dir / "received").unlink()
-        (self.dir / "limits").write_text(json.dumps(dict(accounts=[google])))
         env["EXPECTED_MODEL"] = "antigravity/gemini-4-neon"
-        move = self.run_cli("--start", "JOB-9", str(brief), now=at(0), extra_env=env)
-        self.assertFalse((self.dir / "received").exists())
-        self.assertIn("LEAD_NEXT_MOVE=JOB-9:neon", move.stdout)
-        moved = self.run_cli("--start", "JOB-9", str(brief), now=at(0), extra_env=dict(env, LEAD_NEXT_MOVE="JOB-9:neon"))
-        self.assertIn("Started new", moved.stdout, moved.stderr)
+        jobs[-2]["handoff"] = "Waits for: Google and Cursor gaps, until 2020-01-01"
+        self.plane_file.write_text(json.dumps(waiting + jobs))
+        for options in (env, dict(env, LEAD_NEXT_MOVE="JOB-9:neon")):
+            replacement = self.run_cli("--start", "JOB-9", str(brief), now=at(0), extra_env=options)
+            self.assertFalse((self.dir / "received").exists(), replacement.stdout)
+            self.assertIn("Resume JOB-9", replacement.stdout)
         (meters / "dispatch.json").unlink()
-        (self.dir / "received").unlink()
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
         jobs[-2]["sort_order"] = 12
@@ -518,7 +512,7 @@ cat "{self.plane_file}"
         costs = {part["key"]: part["points"] for part in reports()[-1]["parts"]}
         self.assertEqual(costs, {"codex": 2, "claudeAgent": 5})
         outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
-        self.assertEqual(outcomes.count("started"),11)
+        self.assertEqual(outcomes.count("started"),9)
         self.assertEqual(outcomes.count("refused"),1)
 
     def test_shared_titles_previous_lead_and_utc(self):
@@ -539,7 +533,8 @@ cat "{self.plane_file}"
         with self.subTest("titles"):
             self.assertEqual(r["running"], ["JOB-5","JOB-6"])
         with self.subTest("previous"):
-            self.assertEqual(r["move_first"], "JOB-3")
+            self.assertIsNone(r["wake_model"])
+            self.assertIsNone(r["move_first"])
         with self.subTest("expiry"):
             self.assertEqual([w["key"] for w in r["waiting"]], ["JOB-7","JOB-8"])
 
@@ -567,10 +562,11 @@ cat "{self.plane_file}"
         with self.subTest("ended waits"):
             self.assertEqual([j["key"] for j in r["waiting"]], ["JOB-5","JOB-6","JOB-7"])
         with self.subTest("settled account"):
-            self.assertEqual(r["move_first"], "JOB-3")
+            self.assertIsNone(r["wake_model"])
+            self.assertIsNone(r["move_first"])
         queue[1].update(key="JOB-11", handoff="Waits for: room on Codex, until JOB-4")
         with self.subTest("board account"):
-            self.assertEqual(read()["move_first"], "JOB-11")
+            self.assertIsNone(read()["wake_model"])
         queue[1].update(lead="new", wake_id="second")
         r = read()
         self.assertIsNone(r["pick"])
@@ -584,11 +580,11 @@ cat "{self.plane_file}"
                 queue[1]["group"] = "started"
                 returned = read()
                 self.assertEqual(returned["wake"], "JOB-11")
-                self.assertEqual(returned["replacement"]["key"], "JOB-11")
+                self.assertIsNone(returned["wake_model"])
                 queue[1]["lead"] = "new"
                 returned = read()
                 self.assertEqual(returned["wake"], "JOB-11")
-                self.assertIsNone(returned["replacement"])
+                self.assertIsNotNone(returned["wake_model"])
                 self.assertNotIn("JOB-11", returned["running"])
         queue[1].update(handoff="Waits for: count: use, until 2026-12-25T07:05:00.001Z")
         self.assertNotIn("JOB-11", read()["paused"])

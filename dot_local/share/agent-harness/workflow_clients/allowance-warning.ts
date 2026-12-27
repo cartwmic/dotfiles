@@ -160,7 +160,7 @@ async function wakeOnSlotOpen(now: number): Promise<string> {
     }
     const coord = readThreadId().threadId;
     const message = resume
-      ? `Resume ${resume} before starting new work.${parsed.wake_model ? " Room on " + parsed.wake_model + "." : ""} ${parsed.replacement ? "Use --start for the replacement lead." : "Check the latest allowance before resuming."}`
+      ? `Resume ${resume} before starting new work.${parsed.wake_model ? " Room on " + parsed.wake_model + "." : ""} ${parsed.wake_model ? "Check the latest allowance before resuming." : "Check the lead and choose the account manually."}`
       : `Slot open (${trigger}): next ready item is ${pick.item.key} (${pick.item.title}) on ${pick.model.label} (${pick.model.name}). Run \`lead-next\` to review and launch.`;
     const sent = await deliverNotice("slot-open", coord, message, {
       items: [pick.item.key, `lead-next:${actionId}`],

@@ -285,9 +285,9 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
         for t in threads {
             let driver = t.driver ?? ""
             let pool = budget_id(driver, allowance_scope(driver, t.model ?? ""))
-            let prefix = if t.settled_at.is_some() { "last:" } else { "" }
-            accounts.insert("${prefix}${t.thread_id}", pool.clone())
-            for key in plane_keys(t.title ?? "") { accounts.insert("${prefix}$key", pool.clone()) }
+            if t.settled_at.is_some() { continue }
+            accounts.insert(t.thread_id.clone(), pool.clone())
+            for key in plane_keys(t.title ?? "") { accounts.insert(key.clone(), pool.clone()) }
         }
     }
     if reading_utc is .Some(ru) {
