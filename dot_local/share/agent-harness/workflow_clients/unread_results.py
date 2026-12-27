@@ -1060,6 +1060,16 @@ def save_links_store(state_path: Path, doc: dict) -> None:
     write_private_json(links_store_path(state_path), doc)
 
 
+def stamp_last_sync_at(state_path: Path, ts: str) -> None:
+    """Persist `last_sync_at` in `.links.json` (which native Blood save-shown/seen never overwrites, 2-astra-6)."""
+    try:
+        doc = load_links_store(state_path)
+    except Failure:
+        return
+    doc["last_sync_at"] = ts
+    save_links_store(state_path, doc)
+
+
 def merge_board_links(state_path: Path, updates: dict[str, dict]) -> None:
     if not updates:
         return
@@ -1984,10 +1994,59 @@ def check_pending_sync(
         except (OSError, ValueError):
             pending_notices = 0
     eff_msgs = 0 if (not t_flushed and _is_only_bare_checkin(t_msgs)) else (len(t_msgs) + len(t_flushed))
+    sync_at = store.get("last_sync_at")
+    if not sync_at:
+        try:
+            sync_at = load_links_store(state_path).get("last_sync_at")
+        except Failure:
+            sync_at = None
     return {
         "pending_messages": eff_msgs,
         "pending_notices": pending_notices,
-        "last_sync_at": store.get("last_sync_at"),
+        "last_sync_at": sync_at,
+    }
+
+
+def run_notices_only_sync(
+    state_path: Path,
+    thread_id: str,
+    db_path: Path,
+    sign_in_path: Path,
+    notices_path: Path | None = None,
+) -> dict:
+    """Deterministic foreground catch-up helper (0 model calls, never waits on LLM sync_lock):
+    ingests waiting notices into the unread store and reports how many unsynced chat messages remain."""
+    prefix = read_sign_in_prefix(sign_in_path)
+    extra_terms = read_scrub_terms()
+    with state_lock(state_path):
+        store = load_store(state_path)
+        active_notice_ids, notice_added_ids, notice_dirty = ingest_saved_notices_deterministic(
+            store, notices_path, prefix, extra_terms,
+        )
+        if notice_dirty:
+            save_store(state_path, store)
+        ingested, pending_n = _collect_notice_results(store, active_notice_ids)
+    pending_info = check_pending_sync(state_path, thread_id, db_path, sign_in_path, notices_path=notices_path)
+    return {
+        "messages": 0,
+        "added": len(notice_added_ids),
+        "updated": 0,
+        "cleared": 0,
+        "added_ids": notice_added_ids,
+        "updated_ids": [],
+        "cleared_ids": [],
+        "cleared_versions": {},
+        "cost_usd": 0.0,
+        "model": None,
+        "chunks": 0,
+        "remaining_chunks": 0,
+        "pending_from_utc": None,
+        "pending_to_utc": None,
+        "ingested_notice_ids": ingested,
+        "pending_notice_ids": pending_n,
+        "pending_messages": int(pending_info.get("pending_messages") or 0),
+        "last_sync_at": pending_info.get("last_sync_at"),
+        "notices_only": True,
     }
 
 
@@ -2009,12 +2068,27 @@ def run_sync(
     lock_cm = try_sync_lock(state_path) if skip_if_locked else sync_lock(state_path)
     with lock_cm as lock_ok:
         if skip_if_locked and not lock_ok:
+            ing_busy: list[str] = []
+            pend_busy: list[str] = []
+            if notices_path and notices_path.is_file():
+                try:
+                    raw_nb = json.loads(notices_path.read_text(encoding="utf-8"))
+                    act_ids = {
+                        str(rec.get("id") or "").strip()
+                        for rec in (raw_nb if isinstance(raw_nb, list) else [])
+                        if isinstance(rec, dict) and str(rec.get("id") or "").strip()
+                    }
+                    if act_ids:
+                        with state_lock(state_path):
+                            ing_busy, pend_busy = _collect_notice_results(load_store(state_path), act_ids)
+                except (OSError, ValueError):
+                    pass
             return {
                 "messages": 0, "added": 0, "updated": 0, "cleared": 0,
                 "added_ids": [], "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
                 "cost_usd": 0.0, "model": None, "chunks": 0, "remaining_chunks": 0,
                 "pending_from_utc": None, "pending_to_utc": None,
-                "ingested_notice_ids": [], "pending_notice_ids": [],
+                "ingested_notice_ids": ing_busy, "pending_notice_ids": pend_busy,
                 "skipped_locked": True,
             }
         default_lookback = default_fresh_since()
@@ -2122,8 +2196,10 @@ def run_sync(
             with state_lock(state_path):
                 latest = load_store(state_path)
                 if not bare_only:
-                    latest["last_sync_at"] = now_utc_str()
+                    ts_sync = now_utc_str()
+                    latest["last_sync_at"] = ts_sync
                     save_store(state_path, latest)
+                    stamp_last_sync_at(state_path, ts_sync)
                 ingested, pending = _collect_notice_results(latest, active_notice_ids)
             return {
                 "messages": len(flushed_bundles), "added": len(det_added_ids), "updated": 0, "cleared": 0,
@@ -2280,8 +2356,10 @@ def run_sync(
                                 }
                     for tid in touched_bf_threads:
                         _settle_completed_backfill_ranges(cursors_map[tid])
-                    store["last_sync_at"] = now_utc_str()
+                    ts_sync = now_utc_str()
+                    store["last_sync_at"] = ts_sync
                     save_store(state_path, store)
+                    stamp_last_sync_at(state_path, ts_sync)
             processed_chunks += 1
             totals["messages"] = int(totals["messages"]) + len(ch)
             totals["chunks"] = processed_chunks
@@ -2586,6 +2664,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.add_argument("--max-chunks", type=int, default=0)
             ap.add_argument("--budget-seconds", type=float, default=0.0)
             ap.add_argument("--check-pending", action="store_true")
+            ap.add_argument("--notices-only", action="store_true")
             ap.add_argument("--skip-if-locked", action="store_true")
             ap.add_argument("--check-in-id")
             ap.add_argument("--db", default=os.environ.get("FLEET_VIEW_T3_DB") or str(DEFAULT_DB))
@@ -2604,6 +2683,10 @@ def main(argv: list[str] | None = None) -> int:
                 info = check_pending_sync(sp, ns.thread, Path(ns.db), Path(ns.sign_in), notices_path=notices_path)
                 sys.stdout.write(json.dumps(info, sort_keys=True) + "\n")
                 return finish(0, "ok", action="check-pending", **info)
+            if ns.notices_only:
+                info = run_notices_only_sync(sp, ns.thread, Path(ns.db), Path(ns.sign_in), notices_path=notices_path)
+                sys.stdout.write(json.dumps(info, sort_keys=True) + "\n")
+                return finish(0, "ok", action="notices-only", **info)
             totals = run_sync(
                 sp, ns.thread, ns.since, Path(ns.db), Path(ns.sign_in),
                 notices_path=notices_path, max_chunks=ns.max_chunks,

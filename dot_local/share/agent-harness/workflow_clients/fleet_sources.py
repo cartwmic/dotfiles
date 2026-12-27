@@ -603,6 +603,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                 run["needsOpenChange"] = True
             (failed_runs if failed else active_runs).append(run)
         decisions_ended = []
+        off_cutoff = min(cutoff, closed_since or cutoff, now - timedelta(days=7))
         for rid, title, status, input_json, result_json, ended_at in con.execute(
             """
             SELECT run_id, title, status, input_json, result_json, ended_at
@@ -614,7 +615,8 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             res = json_object(result_json)
             key, outcome, choice = (value if isinstance(value, str) else "" for value in map(res.get, ("key", "outcome", "choice")))
             ended = parse_time(ended_at)
-            if ended is not None and in_window(ended, cutoff, until):
+            win_start = off_cutoff if outcome == "off" else cutoff
+            if ended is not None and in_window(ended, win_start, until):
                 decisions_ended.append({"runId": rid, "title": title or rid, "status": status, "key": key, "outcome": outcome,
                                         "choice": choice, "endedAt": ended_at, "asked": json_object(input_json)})
 

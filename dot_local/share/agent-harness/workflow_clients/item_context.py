@@ -239,21 +239,34 @@ def extract_plane_keys(text: object, allowed_projects: set[str] | None = None) -
     return out
 
 
+MD_PR_LINK_RE = re.compile(
+    r"\[[^\]]*\]\(\s*https?://[^/\s]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:pull|pulls)/\d+[^)]*\)"
+)
+
+
 def extract_pr_refs(text: object) -> list[tuple[str, str, int]]:
     """Extract host-qualified `(host, repo, number)` tuples from `/pull/1` URLs and bare `owner/repo#1` refs."""
     s = str(text or "")
     out: list[tuple[str, str, int]] = []
     seen: set[tuple[str, str, int]] = set()
+    non_gh_pairs: set[tuple[str, int]] = set()
     for host, repo, n_str in PR_URL_RE.findall(s):
-        triple = (host.lower(), repo, int(n_str))
+        h = host.lower()
+        n = int(n_str)
+        triple = (h, repo, n)
+        if h != "github.com":
+            non_gh_pairs.add((repo.lower(), n))
         if triple not in seen:
             seen.add(triple)
             out.append(triple)
-    # Strip URLs before scanning bare `owner/repo#N` refs so non-GitHub URLs are never mis-tagged as github.com
-    bare_s = PR_URL_RE.sub(" ", s)
+    # Strip full Markdown PR links `[label](url)` and bare PR URLs before scanning bare `owner/repo#N` refs (2-astra-13)
+    bare_s = PR_URL_RE.sub(" ", MD_PR_LINK_RE.sub(" ", s))
     for repo, nums_str in PR_REF_RE.findall(bare_s):
         for n_str in PR_NUM_RE.findall(nums_str):
-            triple = ("github.com", repo, int(n_str))
+            n = int(n_str)
+            if (repo.lower(), n) in non_gh_pairs:
+                continue
+            triple = ("github.com", repo, n)
             if triple not in seen:
                 seen.add(triple)
                 out.append(triple)
@@ -288,7 +301,7 @@ def strip_html_lines(raw_html: str) -> list[str]:
     return [flat(line) for line in text.splitlines() if flat(line)]
 
 
-def clean_owner_text(text: str) -> str:
+def clean_owner_text(text: str, *, clip_quote: int = 70) -> str:
     """Turn inline T3 citations into compact `(re: "...")` notes (preserving `comment=`) and scrub sign-in prefixes."""
     raw = str(text or "")
 
@@ -298,7 +311,8 @@ def clean_owner_text(text: str) -> str:
         comment = flat((qs.get("comment") or [""])[0])
         parts = []
         if quoted:
-            parts.append(f'(re: "{clip(quoted, 70)}")')
+            q_out = clip(quoted, clip_quote) if clip_quote > 0 else quoted
+            parts.append(f'(re: "{q_out}")')
         if comment:
             parts.append(comment)
         return (" ".join(parts) + " ") if parts else ""
@@ -306,6 +320,11 @@ def clean_owner_text(text: str) -> str:
     cleaned = CITATION_RE.sub(repl_citation, raw)
     cleaned = SIGN_IN_MSG_RE.sub("[voice]:", cleaned)
     return flat(cleaned)
+
+
+def clean_owner_text_full(text: str) -> str:
+    """Unclipped owner text (preserving full citation quotes) for memo fingerprint hashing (2-astra-10)."""
+    return clean_owner_text(text, clip_quote=0)
 
 
 def fmt_date(iso_or_hint: str | None) -> str:
@@ -366,6 +385,23 @@ def is_unanswered_result(result_text: str | None, open_question: bool = False) -
 def _is_metadata_line(line: str) -> bool:
     low = line.lower()
     return any(low.startswith(p) for p in METADATA_PREFIXES)
+
+
+LEGACY_REPLY_HINT_RE = re.compile(
+    r"(?:,\s*|\(\s*)(?:on|to:?|re:?)\s+([^()]+?)\s*\)?$",
+    re.I,
+)
+
+
+def _extract_legacy_reply_hint(meta: str) -> str:
+    s = flat(meta)
+    m = LEGACY_REPLY_HINT_RE.search(s)
+    if m:
+        return flat(m.group(1)).rstrip(".,;:")
+    m_paren = re.search(r"\((?:on|to:?|re:?)\s+([^()]+)\)", s, re.I)
+    if m_paren:
+        return flat(m_paren.group(1)).rstrip(".,;:")
+    return ""
 
 
 def parse_plane_description(description_html: str, comments: list[dict] | None = None) -> dict:
@@ -518,7 +554,8 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                 prev_date_hint = fmt_date(meta)
                 prev_year_m = re.search(r"\b(20\d{2})\b", meta)
                 prev_year = prev_year_m.group(1) if prev_year_m else ""
-                sig = (tuple(ptrs), meta.lower() if not ptrs else "", "", _norm_q(quote))
+                reply_hint1 = _extract_legacy_reply_hint(meta)
+                sig = (tuple(ptrs), meta.lower() if not ptrs else "", reply_hint1.lower(), _norm_q(quote))
                 if sig not in seen_blocks:
                     seen_blocks.add(sig)
                     has_legacy_quotes = True
@@ -530,6 +567,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                         "said_raw": meta,
                         "off_t3": not bool(ptrs),
                         "date_hint": prev_date_hint,
+                        "reply_hint": reply_hint1,
                         "explicit_owner_quote": True,
                     })
                 # Also capture additional dated/timed quotes on the same line (e.g. `. 07:18Z, on ...: "..."`)
@@ -559,7 +597,8 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                     d_hint2 = fmt_date(eff_meta2) or prev_date_hint
                     if d_hint2:
                         prev_date_hint = d_hint2
-                    sig2 = (tuple(ptrs2), eff_meta2.lower() if not ptrs2 else "", "", _norm_q(quote2))
+                    reply_hint2 = _extract_legacy_reply_hint(meta2)
+                    sig2 = (tuple(ptrs2), eff_meta2.lower() if not ptrs2 else "", reply_hint2.lower(), _norm_q(quote2))
                     if sig2 not in seen_blocks:
                         seen_blocks.add(sig2)
                         asks.append({
@@ -570,6 +609,7 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                             "said_raw": eff_meta2,
                             "off_t3": not bool(ptrs2),
                             "date_hint": d_hint2,
+                            "reply_hint": reply_hint2,
                             "explicit_owner_quote": True,
                         })
                 pending.clear()
@@ -800,7 +840,7 @@ def _chronological_next_replies(
             continue
         dt = fs.parse_time(ts)
         t_lbl = dt.astimezone(timezone.utc).strftime("%-d %b %H:%MZ") if dt else fmt_date(ts)
-        out.append({"time": t_lbl, "ts": ts, "snippet": snip})
+        out.append({"time": t_lbl, "ts": ts, "snippet": snip, "full_text": flat(txt)})
         if len(out) >= limit:
             break
     return out
@@ -850,6 +890,24 @@ def _classify_unanswered(
     return True, False, []
 
 
+def _readable_plane_state(pe: dict | None, states_map: dict[str, str] | None = None) -> tuple[str, str]:
+    """Return `(raw_state_id_or_name, human_readable_state_name)`."""
+    if not isinstance(pe, dict):
+        return "", ""
+    raw = pe.get("state")
+    if isinstance(raw, dict):
+        sid = str(raw.get("id") or raw.get("name") or "")
+        sname = flat(raw.get("name") or "")
+        return sid, sname
+    s_raw = str(raw or "").strip()
+    sname = flat(pe.get("state_name") or "")
+    if not sname and s_raw and states_map:
+        sname = flat(states_map.get(s_raw) or "")
+    if not sname and s_raw and not UUID_RE.fullmatch(s_raw):
+        sname = s_raw
+    return s_raw, sname
+
+
 def build_board_context(
     key: str,
     plane_entry: dict | None,
@@ -859,6 +917,8 @@ def build_board_context(
     prev_asst_by_msg: dict[str, list[str]] | None = None,
     next_asst_by_msg: dict[str, list[dict]] | None = None,
     looked_up_mids: set[str] | None = None,
+    states_map: dict[str, str] | None = None,
+    plane_item_error: str = "",
 ) -> dict:
     """Assemble first ask, all ask changes, and chronological Q&A for one board key (zero word-overlap guessing)."""
     parsed = parse_plane_description(
@@ -960,14 +1020,17 @@ def build_board_context(
         else:
             s_date, s_time = parse_meta_datetime(said_raw)
 
+        best_row = t3_messages.get(best_mid) if best_mid else None
+        full_excerpt_unclipped = flat(raw_excerpt or (clean_owner_text_full(str(best_row.get("text") or "")) if best_row else fallback_text))
         rec = {
             "date": date_str,
             "ts": best_ts,
             "sort_date": s_date,
             "sort_time": s_time,
+            "said_raw": said_raw,
             "msg_id": best_mid,
             "ptrs": [mid for _, mid in block["ptrs"]],
-            "full_text": full_excerpt,
+            "full_text": full_excerpt_unclipped,
             "text": clip(full_excerpt, 1500),
             "off_t3": block["off_t3"],
             "reply_hint": block.get("reply_hint") or "",
@@ -995,9 +1058,23 @@ def build_board_context(
     def _is_multi_part_excerpt(full_t3: str, excerpt: str) -> bool:
         if not full_t3:
             return False
-        if full_t3.count("?") >= 2 or len([ln for ln in full_t3.splitlines() if ln.strip()]) >= 2:
-            return _norm_full(full_t3) != _norm_full(excerpt)
-        return len(full_t3) > max(200, len(excerpt) + 80)
+        norm_full = _norm_full(full_t3)
+        norm_ex = _norm_full(excerpt)
+        if not norm_ex:
+            return bool(
+                full_t3.count("?") >= 2
+                or len([ln for ln in full_t3.splitlines() if ln.strip()]) >= 2
+                or re.search(r"[.?!]\s+\S", full_t3)
+            )
+        if norm_full == norm_ex:
+            return False
+        # Board quoted a strict subset of a longer/multi-part message (even single-line 'Does X and how big is Y?')
+        return bool(
+            len(norm_full) > len(norm_ex) + 8
+            or full_t3.count("?") >= 2
+            or len([ln for ln in full_t3.splitlines() if ln.strip()]) >= 2
+            or re.search(r"[.?!]\s+\S", full_t3)
+        )
 
     # Greedy best-overlap pairing for question asks sharing a message ID (or when multiple tagged answers exist, or board quotes a passage of a multi-question message)
     pre_matched_ur: dict[int, dict] = {}
@@ -1154,11 +1231,14 @@ def build_board_context(
 
     qa_entries.sort(key=lambda x: (x.get("ts") or "9999", x.get("msg_id") or ""))
 
+    raw_state, state_name = _readable_plane_state(plane_entry, states_map)
     return {
         "key": key,
         "title": board_title,
-        "state": str((plane_entry or {}).get("state") or ""),
+        "state": raw_state,
+        "state_name": state_name,
         "missing_plane": plane_entry is None,
+        "plane_item_error": str(plane_item_error or ""),
         "first_ask": first_ask,
         "ask_updates": ask_updates,
         "agent_filed_note": agent_filed_notes[0] if (not first_ask and agent_filed_notes) else None,
@@ -1175,14 +1255,16 @@ def build_direct_ptr_context(
     for _tid, mid in ptrs:
         row = t3_messages.get(mid)
         if row:
-            txt = clean_owner_text(str(row.get("text") or ""))
+            raw_t = str(row.get("text") or "")
+            txt = clean_owner_text(raw_t)
+            full_txt = clean_owner_text_full(raw_t)
             if txt:
                 is_relayed = bool(not row.get("is_owner", True) or RELAYED_PREFIX_RE.match(txt))
                 asks.append({
                     "date": fmt_date(row.get("created_at")),
                     "ts": str(row.get("created_at") or ""),
                     "msg_id": mid,
-                    "full_text": txt,
+                    "full_text": full_txt,
                     "text": clip(txt, 1500),
                     "relayed": is_relayed,
                 })
@@ -1222,13 +1304,20 @@ def _first_ask_status_suffix(first: dict, *, inline: bool = False) -> str:
 def _is_duplicate_of_first(first: dict | None, upd: dict) -> bool:
     if not first or upd["text"] != first["text"]:
         return False
-    # Keep distinct-source or distinct-date approvals (e.g. two separate "yes" answers on different messages/dates/topics)
+    # Keep distinct-source, distinct-date, distinct-time, or distinct-choice approvals (including pointerless legacy approvals)
     if upd.get("msg_id") and first.get("msg_id") and upd["msg_id"] != first["msg_id"]:
         return False
     if (upd.get("date") or "") != (first.get("date") or ""):
         return False
+    if (upd.get("sort_time") or "") != (first.get("sort_time") or ""):
+        return False
     if (upd.get("replied_to") or "") != (first.get("replied_to") or ""):
         return False
+    if (upd.get("reply_hint") or "").lower() != (first.get("reply_hint") or "").lower():
+        return False
+    if not upd.get("msg_id") and not first.get("msg_id"):
+        if (upd.get("said_raw") or "").lower() != (first.get("said_raw") or "").lower():
+            return False
     return True
 
 
@@ -1252,19 +1341,24 @@ def format_context_block(
                 continue
             seen_keys.add(key)
         if ctx.get("missing_plane"):
-            reason = f"Plane unreachable: {plane_error}" if plane_error else "board item not found in Plane"
+            eff_err = ctx.get("plane_item_error") or plane_error
+            reason = f"Plane unreachable: {eff_err}" if eff_err else "board item not found in Plane"
             lines.append(f"{label} none on record ({reason}; writer: explain why he hears of this)")
             continue
+        state_name = flat(ctx.get("state_name") or "")
         first = ctx.get("first_ask")
         updates = ctx.get("ask_updates") or []
         qa = ctx.get("qa") or []
         if not first and not qa:
+            st_bit = f"State: {state_name}; " if state_name else ""
             if ctx.get("agent_filed_note"):
-                lines.append(f"{label} none of his words on record (filed by agent: {ctx['agent_filed_note']}; writer: explain why he hears of this)")
+                lines.append(f"{label} {st_bit}none of his words on record (filed by agent: {ctx['agent_filed_note']}; writer: explain why he hears of this)")
             else:
-                lines.append(f"{label} none on record (no Said: pointer on board item; writer: explain why he hears of this)")
+                lines.append(f"{label} {st_bit}none on record (no Said: pointer on board item; writer: explain why he hears of this)")
             continue
         lines.append(label)
+        if state_name:
+            lines.append(f"- State: {state_name}")
         if first:
             d = f" ({first['date']})" if first.get("date") else ""
             ans_s = _first_ask_status_suffix(first, inline=False)
@@ -1322,19 +1416,24 @@ def format_context_inline(
                 continue
             seen_keys.add(key)
         if ctx.get("missing_plane"):
-            reason = "Plane unreachable" if plane_error else "not found in Plane"
+            eff_err = ctx.get("plane_item_error") or plane_error
+            reason = "Plane unreachable" if eff_err else "not found in Plane"
             parts.append(f"{tag} none on record ({reason}; writer: explain why he hears of this)".strip())
             continue
+        state_name = flat(ctx.get("state_name") or "")
         first = ctx.get("first_ask")
         updates = ctx.get("ask_updates") or []
         qa = ctx.get("qa") or []
         if not first and not qa:
+            st_bit = f"State: {state_name}; " if state_name else ""
             if ctx.get("agent_filed_note"):
-                parts.append(f"{tag} none of his words on record (filed by agent: {ctx['agent_filed_note']}; writer: explain why he hears of this)".strip())
+                parts.append(f"{tag} {st_bit}none of his words on record (filed by agent: {ctx['agent_filed_note']}; writer: explain why he hears of this)".strip())
             else:
-                parts.append(f"{tag} none on record (no Said: pointer; writer: explain why he hears of this)".strip())
+                parts.append(f"{tag} {st_bit}none on record (no Said: pointer; writer: explain why he hears of this)".strip())
             continue
         segs: list[str] = []
+        if state_name:
+            segs.append(f"State: {state_name}")
         if first:
             d = f" ({first['date']})" if first.get("date") else ""
             rt = f' (in reply to "{clip(first["replied_to"], 140)}")' if first.get("replied_to") else ""
@@ -1499,6 +1598,7 @@ def fetch_plane_index(cache_path: Path, project_prefixes: tuple[str, ...] = ("AG
     base_path = parsed.path.rstrip("/")
     cache, cache_err = load_plane_cache(cache_path)
     projects: dict[str, str] = dict(cache.get("projects") or {})
+    states_map: dict[str, str] = dict(cache.get("states") or {})
     items_cache: dict[str, dict] = dict(cache.get("items") or {})
     headers = {"Accept": "application/json", "X-API-Key": api_key, "Connection": "keep-alive"}
     index: dict[str, dict] = {}
@@ -1528,6 +1628,17 @@ def fetch_plane_index(cache_path: Path, project_prefixes: tuple[str, ...] = ("AG
                     pid = projects.get(ident.upper())
                     if not pid:
                         continue
+                    if not states_map:
+                        sst, sdata, _sra = _http_get_json(
+                            conn,
+                            f"{base_path}/api/v1/workspaces/{urllib.parse.quote(workspace, safe='')}/projects/{urllib.parse.quote(pid, safe='')}/states/",
+                            headers,
+                        )
+                        if sst == 200:
+                            srows = sdata.get("results", sdata) if isinstance(sdata, dict) else (sdata if isinstance(sdata, list) else [])
+                            for sr in srows:
+                                if isinstance(sr, dict) and sr.get("id") and sr.get("name"):
+                                    states_map[str(sr["id"])] = str(sr["name"])
                     cursor = None
                     seen_cursors: set[str] = set()
                     while True:
@@ -1553,9 +1664,15 @@ def fetch_plane_index(cache_path: Path, project_prefixes: tuple[str, ...] = ("AG
                             upd = str(r.get("updated_at") or "")
                             name = str(r.get("name") or "")
                             iid = str(r.get("id") or "")
-                            state_val = str(r.get("state") or "")
+                            raw_st = r.get("state")
+                            if isinstance(raw_st, dict):
+                                state_val = str(raw_st.get("id") or raw_st.get("name") or "")
+                                state_name = str(raw_st.get("name") or "")
+                            else:
+                                state_val = str(raw_st or "")
+                                state_name = states_map.get(state_val, "") if state_val else ""
                             has_desc = "description_html" in r
-                            index[k] = {"id": iid, "project": pid, "name": name, "updated_at": upd, "state": state_val, "has_desc": has_desc}
+                            index[k] = {"id": iid, "project": pid, "name": name, "updated_at": upd, "state": state_val, "state_name": state_name, "has_desc": has_desc}
                             if has_desc:
                                 prev = items_cache.get(k) if isinstance(items_cache.get(k), dict) else {}
                                 prev_comments = prev.get("comments") if prev.get("comments_for_updated_at") == upd else None
@@ -1566,6 +1683,7 @@ def fetch_plane_index(cache_path: Path, project_prefixes: tuple[str, ...] = ("AG
                                     "name": name,
                                     "updated_at": upd,
                                     "state": state_val,
+                                    "state_name": state_name,
                                     "description_html": str(r.get("description_html") or ""),
                                     "comments": prev_comments if isinstance(prev_comments, list) else [],
                                     "comments_for_updated_at": upd if prev_comments is not None else "",
@@ -1583,8 +1701,10 @@ def fetch_plane_index(cache_path: Path, project_prefixes: tuple[str, ...] = ("AG
     except (OSError, http.client.HTTPException, ValueError) as exc:
         errors.append(f"Plane index: {clip(str(exc), 140)}")
 
-    if index or projects != cache.get("projects"):
+    if index or projects != cache.get("projects") or states_map != cache.get("states"):
         cache["projects"] = projects
+        if states_map:
+            cache["states"] = states_map
         cache["items"] = items_cache
         if index:
             cache["active_titles"] = _build_active_titles_list(index, limit=100)
@@ -1596,6 +1716,7 @@ def fetch_plane_index(cache_path: Path, project_prefixes: tuple[str, ...] = ("AG
     return {
         "index": index,
         "projects": projects,
+        "states": states_map,
         "api_key": api_key,
         "error": "; ".join(errors) or None,
         "rate_limited": rate_limited,
@@ -1682,16 +1803,24 @@ def sync_plane_items(
     cache_path: Path,
     prefetched: dict | None = None,
     priority_keys: set[str] | None = None,
+    *,
+    item_errors_out: dict[str, str] | None = None,
+    global_errors_out: list[str] | None = None,
 ) -> tuple[dict[str, dict], str | None]:
     """Ensure `needed_keys` are up-to-date in `plane-context-cache.json` without exceeding Plane's 60 req/min limit."""
     cache, cache_err = load_plane_cache(cache_path)
     items_cache: dict[str, dict] = dict(cache.get("items") or {})
+    states_map: dict[str, str] = dict((prefetched or {}).get("states") or cache.get("states") or {})
     if not _plane_enabled() or not needed_keys:
+        if cache_err and global_errors_out is not None:
+            global_errors_out.append(cache_err)
         return {k: items_cache[k] for k in needed_keys if k in items_cache}, cache_err
 
     pre = prefetched or {}
     index = pre.get("index") or {}
     err = "; ".join(x for x in (cache_err, pre.get("error")) if x) or None
+    if err and global_errors_out is not None:
+        global_errors_out.append(err)
     if pre.get("rate_limited"):
         return {k: items_cache[k] for k in needed_keys if k in items_cache}, err
     api_key = pre.get("api_key")
@@ -1699,6 +1828,8 @@ def sync_plane_items(
         api_key, key_err = _plane_api_key()
         if key_err:
             err = "; ".join(x for x in (err, key_err) if x) or None
+            if global_errors_out is not None:
+                global_errors_out.append(key_err)
     if not api_key:
         return {k: items_cache[k] for k in needed_keys if k in items_cache}, err
 
@@ -1744,7 +1875,10 @@ def sync_plane_items(
         try:
             conn = _http_conn(parsed, timeout=10.0)
         except (OSError, http.client.HTTPException) as exc:
-            fetch_errors.append(f"connect: {clip(str(exc), 100)}")
+            c_msg = f"connect: {clip(str(exc), 100)}"
+            fetch_errors.append(c_msg)
+            if global_errors_out is not None:
+                global_errors_out.append(c_msg)
             conn = None
         if conn is not None:
             try:
@@ -1760,10 +1894,16 @@ def sync_plane_items(
                         if st == 429:
                             stop_429 = True
                             ra = f" (Retry-After {retry_after}s)" if retry_after else ""
-                            fetch_errors.append(f"Plane HTTP 429 rate-limited{ra}")
+                            m429 = f"Plane HTTP 429 rate-limited{ra}"
+                            fetch_errors.append(m429)
+                            if global_errors_out is not None:
+                                global_errors_out.append(m429)
                             break
                         if st != 200 or not isinstance(it, dict):
-                            fetch_errors.append(f"{k}: HTTP {st}")
+                            kerr = f"{k}: HTTP {st}"
+                            fetch_errors.append(kerr)
+                            if item_errors_out is not None:
+                                item_errors_out[k] = kerr
                             continue
                         desc_html = str(it.get("description_html") or "")
                         upd = str(it.get("updated_at") or "")
@@ -1783,7 +1923,10 @@ def sync_plane_items(
                                 if cst == 429:
                                     stop_429 = True
                                     ra = f" (Retry-After {cra}s)" if cra else ""
-                                    fetch_errors.append(f"Plane HTTP 429 rate-limited{ra}")
+                                    m429 = f"Plane HTTP 429 rate-limited{ra}"
+                                    fetch_errors.append(m429)
+                                    if global_errors_out is not None:
+                                        global_errors_out.append(m429)
                                 elif cst == 200:
                                     crows = cdata.get("results", cdata) if isinstance(cdata, dict) else (cdata if isinstance(cdata, list) else [])
                                     comments = [
@@ -1791,20 +1934,31 @@ def sync_plane_items(
                                         for c in crows if isinstance(c, dict) and "said:" in str(c.get("comment_html") or "").lower()
                                     ]
                                     comments_checked_for = upd
+                        raw_st = it.get("state")
+                        if isinstance(raw_st, dict):
+                            st_val = str(raw_st.get("id") or raw_st.get("name") or "")
+                            st_name = str(raw_st.get("name") or "")
+                        else:
+                            st_val = str(raw_st or "")
+                            st_name = states_map.get(st_val, "") if st_val else ""
                         items_cache[k] = {
                             "key": k,
                             "id": str(it.get("id") or ""),
                             "project": str(it.get("project") or ""),
                             "name": str(it.get("name") or ""),
                             "updated_at": upd,
-                            "state": str(it.get("state") or ""),
+                            "state": st_val,
+                            "state_name": st_name,
                             "description_html": desc_html,
                             "comments": comments,
                             "comments_for_updated_at": comments_checked_for or upd,
                             "fetched_at": now_ts,
                         }
                     except (OSError, http.client.HTTPException, ValueError) as exc:
-                        fetch_errors.append(f"{k}: {clip(str(exc), 80)}")
+                        kerr = f"{k}: {clip(str(exc), 80)}"
+                        fetch_errors.append(kerr)
+                        if item_errors_out is not None:
+                            item_errors_out[k] = kerr
                         try:
                             conn.close()
                             conn = _http_conn(parsed, timeout=10.0)
@@ -2374,20 +2528,20 @@ def resolve_all_context(
                 all_needed_keys.update(ks)
                 priority_keys.update(ks)
 
-    # Build related live state per board key (open/merged PRs, running/failed jobs, threads, refused merges) so memo hashes invalidate when live status changes!
+    # Build related live state per board key (open/merged PRs, running/failed jobs, helper failures, threads, refused merges) so memo hashes invalidate when live status changes!
     related_state_by_key: dict[str, dict] = {}
 
     def _rel_bucket(bk: str) -> dict:
         return related_state_by_key.setdefault(
             bk,
-            {"open_prs": [], "merged_prs": [], "active_runs": [], "failed_runs": [], "threads": [], "refused": []},
+            {"open_prs": [], "merged_prs": [], "active_runs": [], "failed_runs": [], "failures": [], "threads": [], "refused": []},
         )
 
     for pr in data.get("opened") or []:
         repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
         num = pr.get("number")
         if repo and isinstance(num, int):
-            rec_p = [repo, num, bool(pr.get("isDraft")), flat(pr.get("title"))]
+            rec_p = [repo, num, bool(pr.get("isDraft")), flat(pr.get("title")), flat(pr.get("body"))]
             for bk in pr_keys.get((_pr_host_of(pr), repo, num), []):
                 _rel_bucket(bk)["open_prs"].append(rec_p)
     for pr in data.get("merged") or []:
@@ -2409,9 +2563,33 @@ def resolve_all_context(
             rec_f = [rid, str(run.get("workflow") or ""), str(run.get("status") or ""), str(run.get("endedAt") or "")]
             for bk in run_keys.get(rid, []):
                 _rel_bucket(bk)["failed_runs"].append(rec_f)
+    for fail_txt in db.get("failures") or []:
+        ft = flat(fail_txt)
+        if not ft:
+            continue
+        f_ks: list[str] = []
+        for tid in THREAD_LINK_RE.findall(ft):
+            for bk in thread_keys.get(tid, []):
+                if bk not in f_ks:
+                    f_ks.append(bk)
+        if not f_ks:
+            head_t = flat(ft.split(":", 1)[0])
+            for bk in thread_title_keys.get(head_t, []):
+                if bk not in f_ks:
+                    f_ks.append(bk)
+        for bk in extract_plane_keys(ft, allowed_projects=allowed_projects):
+            if bk not in f_ks:
+                f_ks.append(bk)
+        for host, repo, pnum in extract_pr_refs(ft):
+            for bk in pr_keys.get((host, repo, pnum), []):
+                if bk not in f_ks:
+                    f_ks.append(bk)
+        for bk in f_ks:
+            _rel_bucket(bk)["failures"].append(ft)
+    last_msgs_map = db.get("last_messages") if isinstance(db.get("last_messages"), dict) else {}
     for t in all_threads:
         tid = str(t.get("threadId") or "")
-        rec_t = [tid, str(t.get("status") or ""), str(t.get("settledAt") or "")]
+        rec_t = [tid, str(t.get("status") or ""), str(t.get("settledAt") or ""), flat(last_msgs_map.get(tid) or "")]
         for bk in thread_keys.get(tid, []):
             _rel_bucket(bk)["threads"].append(rec_t)
     for rec in data.get("refused") or []:
@@ -2430,16 +2608,21 @@ def resolve_all_context(
             bkt[fld].sort()
 
     # Fetch/sync Plane items via cache + paced REST (bulk `AGENT` descriptions already cached!)
+    plane_item_errors: dict[str, str] = {}
+    plane_global_errors: list[str] = []
     plane_items, plane_err = sync_plane_items(
-        all_needed_keys, cache_path, prefetched=plane_prefetched, priority_keys=priority_keys
+        all_needed_keys, cache_path, prefetched=plane_prefetched, priority_keys=priority_keys,
+        item_errors_out=plane_item_errors, global_errors_out=plane_global_errors,
     )
+    plane_global_err = "; ".join(dict.fromkeys(e for e in plane_global_errors if e)) or None
+    states_map = dict((plane_prefetched or {}).get("states") or cached_plane.get("states") or {})
     if (plane_prefetched or {}).get("index"):
         cache_age_seconds = 0
 
-    # Deterministic existing-unread backfill (1-neon-3 / 1-astra-16 / 1-astra-17):
+    # Deterministic existing-unread backfill (1-neon-3 / 1-astra-16 / 1-astra-17 / 2-astra-12 / 2-astra-15):
     # Scan the FULL cached Plane items map (not just already-selected plane_items) so old unread answers whose
-    # card/thread closed still link to their Plane board item. Guard against multi-question/multi-line messages
-    # so an untagged answer to Q2 is never falsely attached to a board item that only quoted Q1.
+    # card/thread closed still link to their Plane board item. Also propagate ALL `unread_resolved_keys` (e.g.
+    # PR-URL links) into `effective_links_map` so board Q&A and unread groups share one unified link map!
     all_known_plane: dict[str, dict] = {}
     if isinstance(cached_plane.get("items"), dict):
         for bk, rec_c in cached_plane["items"].items():
@@ -2455,6 +2638,14 @@ def resolve_all_context(
             for _ptid, pmid in blk["ptrs"]:
                 mid_to_boards.setdefault(pmid, []).append((bkey, ex))
     effective_links_map: dict[str, dict] = {k: dict(v) for k, v in links_map.items()}
+    # Unify PR-URL / delivery-resolved keys into effective_links_map so build_board_context sees them too (2-astra-15)
+    for uid_r, ks_r in unread_resolved_keys.items():
+        if not ks_r:
+            continue
+        prev_l = effective_links_map.get(uid_r) or {}
+        merged_bks = list(dict.fromkeys(list(prev_l.get("board_items") or []) + list(ks_r)))
+        effective_links_map[uid_r] = {**prev_l, "board_items": merged_bks}
+
     for it in unread_items:
         uid = str(it.get("id") or "")
         if not uid:
@@ -2471,17 +2662,27 @@ def resolve_all_context(
             continue
         full_msg = clean_owner_text(str(row.get("text") or ""))
         full_norm = _norm_full(full_msg)
+        req_norm = _norm_full(clean_owner_text(str(it.get("request") or "")))
         cands = mid_to_boards[am]
         matched_bks: list[str] = []
-        if full_norm:
-            for bkey, ex in cands:
-                if ex and _norm_full(ex) == full_norm and bkey not in matched_bks:
+        # Exact match on either full owner message OR the unread item's specific request against a board quote (2-astra-12)
+        for bkey, ex in cands:
+            ex_norm = _norm_full(ex)
+            if ex_norm and ((full_norm and ex_norm == full_norm) or (req_norm and ex_norm == req_norm)):
+                if bkey not in matched_bks:
                     matched_bks.append(bkey)
         if not matched_bks:
             uniq_bks = list(dict.fromkeys(bkey for bkey, _ in cands))
+            has_any_quote = any(bool(_norm_full(ex)) for _bk, ex in cands)
             non_empty_lines = [ln for ln in str(row.get("text") or "").splitlines() if ln.strip()]
-            is_single_part = (full_msg.count("?") < 2 and len(non_empty_lines) < 2)
-            if len(uniq_bks) == 1 and len(full_msg) <= 350 and is_single_part:
+            has_multi_sentence = bool(re.search(r"[.?!]\s+\S", full_msg))
+            is_single_part = (
+                full_msg.count("?") < 2
+                and len(non_empty_lines) < 2
+                and not has_multi_sentence
+            )
+            # Only use the <=350-char fallback when the board has a bare pointer with no quote (2-neon-2 / 2-astra-12)
+            if len(uniq_bks) == 1 and len(full_msg) <= 350 and not has_any_quote and is_single_part:
                 matched_bks = uniq_bks
         if matched_bks:
             unread_resolved_keys[uid] = matched_bks
@@ -2624,6 +2825,8 @@ def resolve_all_context(
             prev_asst_by_msg=prev_asst_by_msg,
             next_asst_by_msg=next_asst_by_msg,
             looked_up_mids=looked_up_mids,
+            states_map=states_map,
+            plane_item_error=plane_item_errors.get(k, ""),
         )
 
     def contexts_for(keys: list[str], ptrs: list[tuple[str, str]] = ()) -> list[dict]:
@@ -2654,6 +2857,7 @@ def resolve_all_context(
         "next_asst_by_msg": next_asst_by_msg,
         "looked_up_mids": looked_up_mids,
         "plane_error": plane_err,
+        "plane_global_error": plane_global_err,
         "context_error": "; ".join(dict.fromkeys(context_errors)) or None,
         "cache_age_seconds": cache_age_seconds,
         "elapsed_ms": round((time.monotonic() - t0_ctx) * 1000, 1),
@@ -2698,7 +2902,7 @@ def _context_for_text(
     return contexts_for(ks, ptrs)
 
 
-def _owner_ask_from_t3(it: dict, t3_messages: dict[str, dict]) -> tuple[str, str]:
+def _owner_ask_from_t3(it: dict, t3_messages: dict[str, dict], *, full: bool = False) -> tuple[str, str]:
     """Return `(owner_words, date_str)` ONLY when `asked_message_id` points to a real owner/voice message in T3."""
     am = str(it.get("asked_message_id") or "")
     if not am or am.startswith("notice:"):
@@ -2706,7 +2910,8 @@ def _owner_ask_from_t3(it: dict, t3_messages: dict[str, dict]) -> tuple[str, str
     row = t3_messages.get(am)
     if not row or not row.get("is_owner"):
         return "", ""
-    txt = clean_owner_text(str(row.get("text") or ""))
+    raw = str(row.get("text") or "")
+    txt = clean_owner_text_full(raw) if full else clean_owner_text(raw)
     if not txt:
         return "", ""
     return txt, fmt_date(row.get("created_at"))
@@ -2983,6 +3188,18 @@ def compute_subject_fingerprint(payload: object) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def _scoped_plane_error(contexts: list[dict], plane_global_error: str | None) -> str:
+    """Return only errors that actually affect `contexts` (never leak another board's HTTP 500 onto a 404 card, 2-astra-11)."""
+    errs: list[str] = []
+    for c in contexts:
+        i_err = str(c.get("plane_item_error") or "")
+        if i_err and i_err not in errs:
+            errs.append(i_err)
+        elif c.get("missing_plane") and plane_global_error and plane_global_error not in errs:
+            errs.append(str(plane_global_error))
+    return " | ".join(sorted(errs))
+
+
 def _canonical_context_facts(contexts: list[dict]) -> list[dict]:
     out = []
     for c in contexts:
@@ -2991,6 +3208,7 @@ def _canonical_context_facts(contexts: list[dict]) -> list[dict]:
             "key": c.get("key") or "",
             "title": c.get("title") or "",
             "state": c.get("state") or "",
+            "state_name": c.get("state_name") or "",
             "missing_plane": bool(c.get("missing_plane")),
             "agent_filed_note": c.get("agent_filed_note") or "",
             "first_ask": {
@@ -3002,7 +3220,7 @@ def _canonical_context_facts(contexts: list[dict]) -> list[dict]:
                 "open": bool(first.get("open")),
                 "unlinked": bool(first.get("unlinked")),
                 "next_replies": [
-                    {"time": r.get("time") or "", "snippet": r.get("snippet") or ""}
+                    {"time": r.get("time") or "", "text": r.get("full_text") or r.get("snippet") or ""}
                     for r in (first.get("next_replies") or [])
                 ],
             } if isinstance(first, dict) else None,
@@ -3023,7 +3241,7 @@ def _canonical_context_facts(contexts: list[dict]) -> list[dict]:
                     "open": bool(q.get("open")),
                     "unlinked": bool(q.get("unlinked")),
                     "next_replies": [
-                        {"time": r.get("time") or "", "snippet": r.get("snippet") or ""}
+                        {"time": r.get("time") or "", "text": r.get("full_text") or r.get("snippet") or ""}
                         for r in (q.get("next_replies") or [])
                     ],
                 }
@@ -3060,7 +3278,7 @@ def build_need_memo_key_and_hash(
         "repo": str(req.get("repo") or ""),
         "exceptions": list(req.get("exceptions") or []),
     } if isinstance(req, dict) else None
-    scoped_plane_err = str(plane_error or "") if any(c.get("missing_plane") for c in contexts) else ""
+    scoped_plane_err = _scoped_plane_error(contexts, plane_error)
     payload = {
         "kind": "need",
         "runId": run_id,
@@ -3081,6 +3299,38 @@ def build_need_memo_key_and_hash(
     return memo_id, compute_subject_fingerprint(payload)
 
 
+TICKING_AGE_RE = re.compile(r",\s+(?:less than an hour|\d+\s+(?:hours?|days?))\s+old\b", re.I)
+
+
+def build_section_item_memo_key_and_hash(
+    section: str,
+    item_text: str,
+    contexts: list[dict],
+    *,
+    plane_error: str | None = None,
+    related_state: dict | None = None,
+    stable_id: str = "",
+) -> tuple[str, str]:
+    """Stable memo ID + canonical fingerprint for any bullet/section item (PRs, jobs, threads, chat questions, refused merges, held threads)."""
+    clean_text = TICKING_AGE_RE.sub("", flat(item_text))
+    sec_slug = _slugify_subject(section)
+    if stable_id:
+        safe_id = re.sub(r"[^A-Za-z0-9._:/-]+", "-", str(stable_id)).strip("-")[:64]
+        memo_id = f"{sec_slug}:{safe_id}" if safe_id else f"{sec_slug}:{compute_subject_fingerprint(clean_text)}"
+    else:
+        memo_id = f"{sec_slug}:{compute_subject_fingerprint(clean_text)}"
+    scoped_plane_err = _scoped_plane_error(contexts, plane_error)
+    payload = {
+        "kind": "section_item",
+        "section": section,
+        "text": clean_text,
+        "plane_error": scoped_plane_err,
+        "related_state": related_state or {},
+        "contexts": _canonical_context_facts(contexts),
+    }
+    return memo_id, compute_subject_fingerprint(payload)
+
+
 def build_note_memo_key_and_hash(
     note_text: str,
     contexts: list[dict],
@@ -3091,7 +3341,7 @@ def build_note_memo_key_and_hash(
     """Stable memo ID + canonical fingerprint for one Coordinator FYI note."""
     clean_note = flat(note_text)
     memo_id = f"note:{compute_subject_fingerprint(clean_note)}"
-    scoped_plane_err = str(plane_error or "") if any(c.get("missing_plane") for c in contexts) else ""
+    scoped_plane_err = _scoped_plane_error(contexts, plane_error)
     payload = {
         "kind": "note",
         "text": clean_note,
@@ -3164,15 +3414,23 @@ def _saved_news_shared_prefixes(items: list[dict]) -> dict[str, str]:
 
 
 def _is_merged_notice_item(it: dict) -> bool:
-    """True ONLY for short single-line 'Merged ...' announcements naming a PR, never substantive reports."""
-    title = flat(it.get("title") or "")
+    """True ONLY for bare 'Merged <title> <PR_URL>.' receipts with an explicit PR URL and NO extra text after the URL (2-astra-1 / 2-astra-2)."""
     raw_res = str(it.get("result") or "").strip()
     res = flat(raw_res)
-    if not (MERGED_PREFIX_RE.match(title) or MERGED_PREFIX_RE.match(res)):
+    title = flat(it.get("title") or "")
+    body = res or title
+    if not MERGED_PREFIX_RE.match(body):
         return False
-    if "\n" in raw_res or len(res) > 240:
+    if "\n" in raw_res or len(body) > 240:
         return False
-    return bool(_item_pr_refs(it) or PR_NUM_RE.search(f"{title} {res}"))
+    url_matches = list(PR_URL_RE.finditer(body))
+    if not url_matches:
+        return False
+    # Any trailing words after the last PR URL (e.g. 'Findings left as they are: ...' or a warning) mean this is NOT a bare merge receipt!
+    tail = body[url_matches[-1].end():].strip(" .;:)!?\"'")
+    if tail:
+        return False
+    return True
 
 
 def _is_verbatim_news(it: dict) -> bool:
@@ -3377,28 +3635,19 @@ def consolidate_unread_lines(
         gitems = sorted(grp["items"], key=_item_ts, reverse=True)
         g_board_keys = grp["board_keys"]
 
-        # Suppress a merge notice ONLY when a non-Merged, non-open report in this group covers the EXACT same PR
+        # Suppress a merge notice ONLY when a non-Merged, non-open report in this group covers the EXACT same (host, repo, num) PR (2-astra-1 / 2-astra-2)
         eligible_reports = [it for it in gitems if not _is_merged_notice_item(it) and not _is_open_item(it)]
         report_pr_triples: set[tuple[str, str, int]] = set()
-        report_pr_nums: set[int] = set()
         for rit in eligible_reports:
             for pr_t in _item_pr_refs(rit):
                 report_pr_triples.add(pr_t)
-                report_pr_nums.add(pr_t[2])
-            for n_s in PR_NUM_RE.findall(f"{rit.get('title') or ''} {rit.get('result') or ''}"):
-                report_pr_nums.add(int(n_s))
 
         kept_items: list[dict] = []
         suppressed_merges: list[dict] = []
         for it in gitems:
             if _is_merged_notice_item(it) and eligible_reports:
                 m_prs = _item_pr_refs(it)
-                if m_prs:
-                    is_dup_merge = all(p in report_pr_triples for p in m_prs)
-                else:
-                    m_nums = {int(n_s) for n_s in PR_NUM_RE.findall(f"{it.get('title') or ''} {it.get('result') or ''}")}
-                    is_dup_merge = bool(g_board_keys and m_nums and m_nums <= report_pr_nums)
-                if is_dup_merge:
+                if m_prs and all(p in report_pr_triples for p in m_prs):
                     suppressed_merges.append(it)
                     continue
             kept_items.append(it)
@@ -3441,13 +3690,22 @@ def consolidate_unread_lines(
             newest, t3_messages, newest_open_flag, next_asst_by_msg=next_asst_by_msg, looked_up_mids=looked_up_mids
         )
         memo_id = f"unread:{g_board_keys[0]}" if g_board_keys else gk
-        scoped_plane_err = str(plane_err or "") if any(c.get("missing_plane") for c in ctxs) else ""
+        scoped_plane_err = _scoped_plane_error(ctxs, ctx_bundle.get("plane_global_error"))
         rel_state = related_state_for_keys(ctx_bundle, g_board_keys)
         fp_items = []
         for it in kept_items:
             am = str(it.get("asked_message_id") or "")
-            owner_txt_i, owner_date_i = _owner_ask_from_t3(it, t3_messages)
+            owner_txt_i, owner_date_i = _owner_ask_from_t3(it, t3_messages, full=True)
             it_open = _is_open_item(it)
+            unlinked_replies_full = []
+            if it_open:
+                c_o, _c_u, nxt_r = _classify_unanswered(
+                    am, next_asst_by_msg, looked_up_mids, after_ts=str(it.get("updated_at") or "") or None
+                )
+                unlinked_replies_full = [
+                    {"open": c_o, "time": r.get("time") or "", "text": r.get("full_text") or r.get("snippet") or ""}
+                    for r in nxt_r
+                ] if nxt_r else [{"open": c_o}]
             fp_items.append({
                 "id": str(it.get("id") or ""),
                 "updated_at": _item_ts(it),
@@ -3460,7 +3718,7 @@ def consolidate_unread_lines(
                 "owner_message_date": owner_date_i,
                 "owner_message_text": owner_txt_i,
                 "open": it_open,
-                "open_tag": _format_open_status_tag(it, next_asst_by_msg, looked_up_mids, prefix=" ") if it_open else "",
+                "unlinked_replies": unlinked_replies_full,
             })
         fp_payload = {
             "kind": "unread_subject",

@@ -182,12 +182,30 @@ def run_worker(thread_id: str, db_path: Path, state_dir: Path, delay_s: float) -
             if outcome == "ok" and int(info.get("remaining_chunks") or 0) > 0:
                 outcome = "partial"
 
-            # Refresh Plane cache if older than 5 minutes (pure HTTP, 0 model calls)
+            # Refresh Plane cache if last actual Plane fetch is older than 5 minutes (use fetched_at, not mtime, 2-astra-16)
             plane_refreshed = False
             plane_err = None
             if ic is not None:
                 pc = state_dir / "plane-context-cache.json"
-                stale = (not pc.is_file()) or ((time.time() - pc.stat().st_mtime) > 300)
+                fetched_at = 0.0
+                if pc.is_file():
+                    try:
+                        pdoc = json.loads(pc.read_text(encoding="utf-8"))
+                        if isinstance(pdoc, dict):
+                            ft = pdoc.get("fetched_at")
+                            if isinstance(ft, (int, float)) and ft > 0:
+                                fetched_at = float(ft)
+                            elif isinstance(pdoc.get("items"), dict) and pdoc["items"]:
+                                ts_vals = [
+                                    float(v.get("fetched_at") or 0.0)
+                                    for v in pdoc["items"].values()
+                                    if isinstance(v, dict) and isinstance(v.get("fetched_at"), (int, float))
+                                ]
+                                if ts_vals:
+                                    fetched_at = max(ts_vals)
+                    except (OSError, ValueError):
+                        fetched_at = 0.0
+                stale = (fetched_at <= 0.0) or ((time.time() - fetched_at) > 300)
                 if stale:
                     try:
                         pf = ic.fetch_plane_index(pc)

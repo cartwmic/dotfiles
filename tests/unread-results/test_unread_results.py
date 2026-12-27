@@ -1328,6 +1328,46 @@ else:
         chk_info = json.loads(r_chk.stdout)
         self.assertEqual(chk_info["pending_notices"], 1)
 
+        # 2-astra-4 / 2-astra-6 / 2-astra-7: --notices-only ingests waiting notices with ZERO model calls,
+        # reports pending_messages, AND last_sync_at survives inside .links.json even if unread-results.json drops it!
+        r_no = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1", "--notices-only", "--notices-file", str(notices_file)],
+            capture_output=True, text=True, env=env_fail, timeout=15,
+        )
+        self.assertEqual(r_no.returncode, 0, r_no.stderr)
+        no_info = json.loads(r_no.stdout)
+        self.assertTrue(no_info.get("notices_only"))
+        self.assertEqual(sorted(no_info.get("ingested_notice_ids") or []), ["n-done-1", "n-new-2"])
+        self.assertEqual(no_info.get("pending_messages"), 0)
+
+        # 2-astra-6: deleting last_sync_at from unread-results.json (simulating native Blood save-shown/seen) still preserves it in .links.json!
+        st_doc = json.loads(st.read_text(encoding="utf-8"))
+        st_doc.pop("last_sync_at", None)
+        st.write_text(json.dumps(st_doc), encoding="utf-8")
+        links_doc = json.loads(st.with_suffix(".links.json").read_text(encoding="utf-8"))
+        self.assertTrue(links_doc.get("last_sync_at"))
+        r_cp2 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1", "--check-pending"],
+            capture_output=True, text=True, env=env_fail, timeout=15,
+        )
+        self.assertEqual(r_cp2.returncode, 0, r_cp2.stderr)
+        self.assertEqual(json.loads(r_cp2.stdout).get("last_sync_at"), links_doc["last_sync_at"])
+
+        # 2-astra-7: --skip-if-locked while lock is held still reports already-ingested notice IDs!
+        with lock_file.open("a", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                r_lock2 = subprocess.run(
+                    [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-r1", "--skip-if-locked", "--notices-file", str(notices_file)],
+                    capture_output=True, text=True, env=env_fail, timeout=10,
+                )
+                self.assertEqual(r_lock2.returncode, 0, r_lock2.stderr)
+                l2 = json.loads(r_lock2.stdout)
+                self.assertTrue(l2.get("skipped_locked"))
+                self.assertEqual(sorted(l2.get("ingested_notice_ids") or []), ["n-done-1", "n-new-2"])
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
 
 if __name__ == "__main__":
     unittest.main()

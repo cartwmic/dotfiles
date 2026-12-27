@@ -43,6 +43,8 @@ class MainTurnEndSyncTests(unittest.TestCase):
         }), encoding="utf-8")
 
         log_file = root / "sync-calls.jsonl"
+        done_fifo = root / "sync-done.fifo"
+        os.mkfifo(done_fifo)
         fake_ur = root / "fake-unread-results"
         fake_ur.write_text(
             f"""#!/usr/bin/env python3
@@ -50,6 +52,14 @@ import json, os, sys
 from pathlib import Path
 with Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"args": sys.argv[1:], "in_sync": os.environ.get("UNREAD_RESULTS_IN_SYNC")}}) + "\\n")
+try:
+    fd = os.open({str(done_fifo)!r}, os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        os.write(fd, b"1\\n")
+    finally:
+        os.close(fd)
+except OSError:
+    pass
 print(json.dumps({{"added": 1, "updated": 0}}))
 """,
             encoding="utf-8",
@@ -68,11 +78,11 @@ print(json.dumps({{"added": 1, "updated": 0}}))
             MAIN_TURN_END_SYNC_DELAY_SECONDS="0",
         )
         env.pop("UNREAD_RESULTS_IN_SYNC", None)
-        return env, state, db_path, log_file
+        return env, state, db_path, log_file, done_fifo
 
     def test_non_main_thread_skips_without_calling_unread_results(self):
         with tempfile.TemporaryDirectory() as td:
-            env, state, db_path, log_file = self._setup_env(Path(td), pending_msg=True)
+            env, state, db_path, log_file, _ = self._setup_env(Path(td), pending_msg=True)
             r = subprocess.run(
                 [sys.executable, str(HOOK_SCRIPT), "--thread", "other-lead", "--db", str(db_path), "--delay", "0"],
                 capture_output=True, text=True, env=env, check=False,
@@ -82,7 +92,7 @@ print(json.dumps({{"added": 1, "updated": 0}}))
 
     def test_in_sync_guard_prevents_recursive_hook_trigger(self):
         with tempfile.TemporaryDirectory() as td:
-            env, state, db_path, log_file = self._setup_env(Path(td), pending_msg=True)
+            env, state, db_path, log_file, _ = self._setup_env(Path(td), pending_msg=True)
             env["UNREAD_RESULTS_IN_SYNC"] = "1"
             r = subprocess.run(
                 [sys.executable, str(HOOK_SCRIPT), "--thread", "main-1", "--db", str(db_path)],
@@ -93,7 +103,7 @@ print(json.dumps({{"added": 1, "updated": 0}}))
 
     def test_zero_pending_messages_skips_model_sync(self):
         with tempfile.TemporaryDirectory() as td:
-            env, state, db_path, log_file = self._setup_env(Path(td), pending_msg=False)
+            env, state, db_path, log_file, _ = self._setup_env(Path(td), pending_msg=False)
             r = subprocess.run(
                 [sys.executable, str(HOOK_SCRIPT), "--thread", "main-1", "--db", str(db_path), "--delay", "0"],
                 capture_output=True, text=True, env=env, check=False,
@@ -105,7 +115,7 @@ print(json.dumps({{"added": 1, "updated": 0}}))
 
     def test_main_thread_with_pending_messages_runs_sync_with_recursion_guard(self):
         with tempfile.TemporaryDirectory() as td:
-            env, state, db_path, log_file = self._setup_env(Path(td), pending_msg=True)
+            env, state, db_path, log_file, _ = self._setup_env(Path(td), pending_msg=True)
             r = subprocess.run(
                 [sys.executable, str(HOOK_SCRIPT), "--thread", "main-1", "--db", str(db_path), "--delay", "0"],
                 capture_output=True, text=True, env=env, check=False,
@@ -121,7 +131,7 @@ print(json.dumps({{"added": 1, "updated": 0}}))
         1-neon-4 / 1-astra-22: sync timeout/OSError is caught and logged cleanly with action_id."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            env, state, db_path, log_file = self._setup_env(root, pending_msg=True)
+            env, state, db_path, log_file, _ = self._setup_env(root, pending_msg=True)
             # Write a current check-in with Decision #1 -> AGENT-999
             (state / "check-ins").mkdir(parents=True)
             (state / "check-ins/main-1.json").write_text(json.dumps({
@@ -156,25 +166,72 @@ print(json.dumps({{"added": 1, "updated": 0}}))
 
     def test_agent_check_stop_kicks_main_turn_end_sync(self):
         """1-astra-23: agent-check stop actually triggers main_turn_end_sync.py in the background for Main."""
+        import select
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            env, state, db_path, log_file = self._setup_env(root, pending_msg=True)
+            env, state, db_path, log_file, done_fifo = self._setup_env(root, pending_msg=True)
             env["T3CODE_THREAD_ID"] = "main-1"
             agent_check_bin = REPO_ROOT / "dot_local/bin/executable_agent-check"
             payload = json.dumps({"session_id": "main-1", "last_assistant_message": "Done."})
-            r = subprocess.run(
-                [sys.executable, str(agent_check_bin), "stop"],
-                input=payload, capture_output=True, text=True, env=env, check=False,
-            )
-            self.assertEqual(r.returncode, 0, r.stderr)
-            # Wait briefly for detached background worker to write main-turn-sync.jsonl and call fake-unread-results
-            import time
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline and not log_file.is_file():
-                time.sleep(0.1)
+            fifo_fd = os.open(str(done_fifo), os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                r = subprocess.run(
+                    [sys.executable, str(agent_check_bin), "stop"],
+                    input=payload, capture_output=True, text=True, env=env, check=False,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                ready, _, _ = select.select([fifo_fd], [], [], 10.0)
+                self.assertTrue(ready, "agent-check stop must launch main_turn_end_sync.py")
+                os.read(fifo_fd, 16)
+            finally:
+                os.close(fifo_fd)
             self.assertTrue(log_file.is_file(), "agent-check stop must launch main_turn_end_sync.py")
             calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(calls[0]["args"][0], "sync")
+
+    def test_foreground_catchup_never_waits_for_model_and_kicks_background_sort(self):
+        """2-astra-4 / 2-astra-5: default foreground fleet-view (no --since) runs --notices-only (0 model calls)
+        and kicks off detached background sorting when unsynced chat exists."""
+        import select
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, state, db_path, log_file, done_fifo = self._setup_env(root, pending_msg=True)
+            env["T3CODE_THREAD_ID"] = "main-1"
+            workflows = Path(env["HOME"]) / ".t3/workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "main-1";', encoding="utf-8")
+            # Real unread-results.py for foreground --notices-only + fail runner if model were ever invoked!
+            fail_runner = root / "must-not-call-model.py"
+            fail_runner.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(99)\n", encoding="utf-8")
+            fail_runner.chmod(0o755)
+            fake_gh = root / "gh"
+            fake_gh.write_text("#!/bin/sh\necho '[]'\n", encoding="utf-8")
+            fake_gh.chmod(0o755)
+            fake_oi = root / "open-items"
+            fake_oi.write_text("#!/bin/sh\necho '[]'\n", encoding="utf-8")
+            fake_oi.chmod(0o755)
+            state_md = root / "STATE.md"
+            state_md.write_text("## Unsent FYIs\n", encoding="utf-8")
+            fv_env = dict(
+                env,
+                PATH=f"{root}:{env.get('PATH', '')}",
+                FLEET_VIEW_OPEN_ITEMS=str(fake_oi),
+                FLEET_VIEW_STATE_MD=str(state_md),
+                FLEET_VIEW_UNREAD_RESULTS=str(REPO_ROOT / "dot_local/bin/executable_unread-results"),
+                UNREAD_RESULTS_PY=str(REPO_ROOT / "dot_local/share/agent-harness/workflow_clients/unread_results.py"),
+                UNREAD_RESULTS_RUNNER=f"{sys.executable} {fail_runner}",
+                UNREAD_RESULTS_MODEL="test-scout",
+                UNREAD_RESULTS_SCRUB_TERMS=str(Path(env["HOME"]) / ".config/agent-harness/private-scrub-terms"),
+                FLEET_VIEW_NOW="2026-12-27T06:00:00Z",
+                MAIN_TURN_END_SYNC_DISABLE="1",  # isolate foreground --notices-only proof (0 model calls!)
+            )
+            r = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "dot_local/bin/executable_fleet-view"), "--no-save-shown"],
+                capture_output=True, text=True, env=fv_env, check=False, timeout=20,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("sorting 1 new message in background", r.stdout)
+            self.assertNotIn("unread-results sync exit", r.stdout)
 
 
 if __name__ == "__main__":

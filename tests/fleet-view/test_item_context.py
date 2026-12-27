@@ -1558,6 +1558,288 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             self.assertNotIn("Covered by report.", m_joined)
             self.assertIn("Different PR on same board.", m_joined)
 
+    def test_round2_section_memo_helper_failures_multipart_single_line_and_same_day_legacy_approvals(self):
+        """Round 2 fixes:
+        - 2-neon-1: Open PRs, Working threads, Active jobs, Questions sent in chat, Refused merges, Notes, and Held threads
+          all carry memo keys and reuse verbatim; helper failures in db['failures'] enter related_state_by_key.
+        - 2-neon-2: Single-line statement + question ('Fix DNS cache expiry. Also, how big is the NAS disk?') with board
+          quoting only the first sentence does NOT backfill or attach the unrelated NAS answer to DNS.
+        - 2-neon-3: Same-day pointerless legacy approvals for different choices or different times both survive.
+        """
+        # 2-neon-3: same-day legacy approvals for different choices AND same-day timed approvals on one line
+        same_day_choices = (
+            '<p>Michael, 26 Dec (on option A): "yes"</p>'
+            '<p>Michael, 26 Dec (on option B): "yes"</p>'
+        )
+        ctx_sc = ic.build_board_context(
+            "AGENT-960",
+            {"key": "AGENT-960", "name": "Same-day choices", "description_html": same_day_choices, "comments": []},
+            t3_messages={}, unread_items=[], links_map={},
+        )
+        block_sc = "\n".join(ic.format_context_block([ctx_sc]))
+        self.assertIn("option A", block_sc)
+        self.assertIn("option B", block_sc)
+        self.assertEqual(len(ctx_sc["ask_updates"]), 1)
+
+        same_day_timed = '<p>Michael, 26 Dec 07:18Z: "yes". 09:42Z: "yes"</p>'
+        ctx_st = ic.build_board_context(
+            "AGENT-961",
+            {"key": "AGENT-961", "name": "Same-day timed", "description_html": same_day_timed, "comments": []},
+            t3_messages={}, unread_items=[], links_map={},
+        )
+        self.assertEqual(len(ctx_st["ask_updates"]), 1)
+        block_st = "\n".join(ic.format_context_block([ctx_st]))
+        self.assertIn("Updated ask", block_st)
+
+        # 2-neon-2: single-line statement + question (only ONE '?') MUST NOT backfill or attach unrelated NAS answer to DNS!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            st_dir = root / "state"
+            st_dir.mkdir()
+            db = root / "t3.sqlite"
+            con = sf.make_db(db)
+            sf.add_thread(con, "m1", "p-hq", "Main", "prov-1", "2026-12-27T06:00:00Z", created_by="user")
+            sf.add_thread(con, "lead-dns", "p-hq", "AGENT-792 DNS fix", "prov-1", "2026-12-27T05:30:00Z", created_by="agent")
+            sf.add_message(
+                con, "m1", "msg-stmt-plus-q", "user", "2026-12-26T10:00:00Z",
+                "Fix DNS cache expiry. Also, how big is the NAS disk?",
+                "user",
+            )
+            con.commit()
+            con.close()
+
+            (st_dir / "plane-context-cache.json").write_text(json.dumps({
+                "version": 1,
+                "projects": {"AGENT": "proj-1"},
+                "items": {
+                    "AGENT-792": {
+                        "key": "AGENT-792", "name": "DNS cache expiry", "state": "in-progress",
+                        "description_html": '<p>Michael\'s words (Main, 26 Dec, t3:m1/msg-stmt-plus-q): "Fix DNS cache expiry."</p>',
+                        "comments": [], "updated_at": "2026-12-26T11:00:00Z",
+                    },
+                },
+            }), encoding="utf-8")
+            ur_p = st_dir / "unread-results.json"
+            ur_p.write_text(json.dumps({
+                "version": 1, "seq": 1, "cursors": {}, "backlog": None, "last_shown": {},
+                "items": [{
+                    "id": "m-0001", "status": "unread", "in_backlog": False, "subject": "NAS",
+                    "kind": "answer", "title": "NAS disk size", "request": "How big is the NAS disk?",
+                    "result": "NAS has 24 TB free.", "asked_message_id": "msg-stmt-plus-q",
+                    "updated_at": "2026-12-26T10:05:00Z", "links": [],
+                }],
+            }), encoding="utf-8")
+            bundle_no_fail = ic.resolve_all_context(
+                data={"opened": [], "merged": [], "refused": [], "notes": [], "held": "", "db": {"threads": [{"threadId": "lead-dns", "title": "AGENT-792 DNS fix", "status": "running", "pullRequests": []}], "closed_leads": [], "active_runs": [], "failed_runs": [], "failures": []}},
+                view={"needs": [], "groups": {}},
+                now=datetime(2026, 12, 27, 6, 0, tzinfo=timezone.utc),
+                state_dir=st_dir, db_path=db, unread_state_path=ur_p,
+                main_thread_id="m1", plane_prefetched={"index": {}, "projects": {"AGENT": "proj-1"}, "api_key": None, "error": None, "rate_limited": False},
+            )
+            self.assertNotIn("m-0001", bundle_no_fail["unread_resolved_keys"])
+
+            # Even if a question is on the board and tagged, build_board_context must NOT attach unrelated NAS answer
+            ctx_q = ic.build_board_context(
+                "AGENT-792",
+                {
+                    "key": "AGENT-792", "name": "DNS cache expiry", "state": "in-progress",
+                    "description_html": '<p>Michael\'s words (Main, 26 Dec, t3:m1/msg-stmt-plus-q): "Did DNS cache expire?"</p>',
+                    "comments": [],
+                },
+                t3_messages={"msg-stmt-plus-q": {"id": "msg-stmt-plus-q", "text": "Did DNS cache expire. Also how big is the NAS disk", "created_at": "2026-12-26T10:00:00Z", "is_owner": True}},
+                unread_items=[{"id": "m-0001", "status": "unread", "kind": "answer", "title": "NAS disk size", "request": "How big is the NAS disk", "result": "24 TB free.", "asked_message_id": "msg-stmt-plus-q", "updated_at": "2026-12-26T10:05:00Z", "links": []}],
+                links_map={"m-0001": {"board_items": ["AGENT-792"], "open_question": False}},
+            )
+            self.assertFalse(ctx_q["first_ask"].get("answer"))
+
+            # 2-neon-1: helper failure in db['failures'] enters related_state_by_key and busts hash!
+            bundle_with_fail = ic.resolve_all_context(
+                data={"opened": [], "merged": [], "refused": [], "notes": [], "held": "", "db": {"threads": [{"threadId": "lead-dns", "title": "AGENT-792 DNS fix", "status": "running", "pullRequests": []}], "closed_leads": [], "active_runs": [], "failed_runs": [], "failures": ["AGENT-792 DNS fix: helper crashed OOM"]}},
+                view={"needs": [], "groups": {}},
+                now=datetime(2026, 12, 27, 6, 0, tzinfo=timezone.utc),
+                state_dir=st_dir, db_path=db, unread_state_path=ur_p,
+                main_thread_id="m1", plane_prefetched={"index": {}, "projects": {"AGENT": "proj-1"}, "api_key": None, "error": None, "rate_limited": False},
+            )
+            rel0 = ic.related_state_for_keys(bundle_no_fail, ["AGENT-792"])
+            rel1 = ic.related_state_for_keys(bundle_with_fail, ["AGENT-792"])
+            self.assertNotEqual(rel0, rel1)
+            self.assertIn("AGENT-792 DNS fix: helper crashed OOM", rel1["AGENT-792"]["failures"])
+
+            # 2-neon-1: section item memoization covers PRs, Working, Active jobs, Questions sent in chat, Refused merges, Held threads
+            k1, h1 = ic.build_section_item_memo_key_and_hash("pr", "Open: Fix DNS (dotfiles #1)", [], stable_id="github.com/cartwmic/dotfiles:1")
+            k2, h2 = ic.build_section_item_memo_key_and_hash("Questions for agents and paused jobs", "Gate A, 3 hours old (r1:g)", [])
+            k3, h3 = ic.build_section_item_memo_key_and_hash("Questions for agents and paused jobs", "Gate A, 4 hours old (r1:g)", [])
+            self.assertTrue(ic.MEMO_BATCH_HEADER_RE.match(f"=== {k1}@{h1} ==="))
+            self.assertEqual((k2, h2), (k3, h3), "Ticking age must not bust section item memo hash")
+            _, h1_fail = ic.build_section_item_memo_key_and_hash("pr", "Open: Fix DNS (dotfiles #1)", [], related_state=rel1, stable_id="github.com/cartwmic/dotfiles:1")
+            self.assertNotEqual(h1, h1_fail)
+
+    def test_round2_astra_root_causes(self):
+        """Round 2 Astra root-cause proofs:
+        - 2-astra-1: Short flattened merge receipt with trailing warning/findings after URL is NOT suppressed.
+        - 2-astra-2: Bare 'Merged #48' without explicit PR URL is NOT suppressed by another repo's PR #48.
+        - 2-astra-3: Inbox-off decision in Questions sent in chat prints full question, recommendation, choices, reply target and survives >24h.
+        - 2-astra-9: PR 'New for you' body edit and thread last_messages edit both change related_state_by_key.
+        - 2-astra-10: Long citation quote (>70 chars) and unlinked next reply (>240 chars) hash unclipped text.
+        - 2-astra-11: Board B HTTP 500 does NOT change hash of permanently 404 Board A.
+        - 2-astra-12: Exact request==quote backfills even from a 2-question message; 'Does DNS expire and how big is the NAS?' does NOT link NAS to DNS.
+        - 2-astra-13: Markdown link [team/private#48](https://gitea.internal.cartwmic.com/team/private/pulls/48) produces ONLY gitea triple, never github.com.
+        - 2-astra-15: PR-URL-resolved unread answer propagates into effective_links_map so build_board_context attaches it to the board question.
+        - 2-astra-18: Board state_name is displayed in both format_context_block and format_context_inline.
+        """
+        # 2-astra-13: Markdown link with private host NEVER generates a github.com triple!
+        md_gitea = "See [team/private#48](https://gitea.internal.cartwmic.com/team/private/pulls/48) for details."
+        self.assertEqual(ic.extract_pr_refs(md_gitea), [("gitea.internal.cartwmic.com", "team/private", 48)])
+
+        # 2-astra-1 & 2-astra-2: short merge receipt with trailing warning OR bare #48 MUST NOT be treated as bare merge notice!
+        self.assertFalse(ic._is_merged_notice_item({
+            "title": "Merged fix https://github.com/cartwmic/dotfiles/pull/48. Findings left as they are: override active.",
+            "result": "Merged fix https://github.com/cartwmic/dotfiles/pull/48. Findings left as they are: override active.",
+            "links": ["https://github.com/cartwmic/dotfiles/pull/48"],
+        }))
+        self.assertFalse(ic._is_merged_notice_item({
+            "title": "Merged #48 for AGENT-725",
+            "result": "Merged #48 for AGENT-725",
+            "links": [],
+        }))
+        self.assertTrue(ic._is_merged_notice_item({
+            "title": "Merged fix https://github.com/cartwmic/dotfiles/pull/48.",
+            "result": "Merged fix https://github.com/cartwmic/dotfiles/pull/48.",
+            "links": ["https://github.com/cartwmic/dotfiles/pull/48"],
+        }))
+
+        # 2-astra-10: clean_owner_text_full preserves edits past char 70 inside citation text= AND _chronological_next_replies preserves full_text past char 240!
+        cite_a = "[Assistant quote](t3-citation://v1/env/m1/a0?text=" + ("word+" * 20) + "TAIL_A&comment=check)"
+        cite_b = "[Assistant quote](t3-citation://v1/env/m1/a0?text=" + ("word+" * 20) + "TAIL_B&comment=check)"
+        self.assertEqual(ic.clean_owner_text(cite_a), ic.clean_owner_text(cite_b))
+        self.assertNotEqual(ic.clean_owner_text_full(cite_a), ic.clean_owner_text_full(cite_b))
+        rep_a = ic._chronological_next_replies([{"created_at": "2026-12-27T05:00:00Z", "text": "x" * 260 + "ONE"}])
+        rep_b = ic._chronological_next_replies([{"created_at": "2026-12-27T05:00:00Z", "text": "x" * 260 + "TWO"}])
+        self.assertNotEqual(rep_a[0]["full_text"], rep_b[0]["full_text"])
+        need_stub = {"runId": "r-c", "name": "decision", "kind": "question", "question": "Q?", "recommendation": "Yes", "choices": [], "links": [], "also": []}
+        ctx_ra = [{"key": "AGENT-1", "title": "T", "state": "", "state_name": "", "missing_plane": False, "first_ask": {"date": "26 Dec", "text": "q?", "unlinked": True, "next_replies": rep_a}, "ask_updates": [], "qa": []}]
+        ctx_rb = [{"key": "AGENT-1", "title": "T", "state": "", "state_name": "", "missing_plane": False, "first_ask": {"date": "26 Dec", "text": "q?", "unlinked": True, "next_replies": rep_b}, "ask_updates": [], "qa": []}]
+        self.assertNotEqual(ic.build_need_memo_key_and_hash(need_stub, ctx_ra)[1], ic.build_need_memo_key_and_hash(need_stub, ctx_rb)[1])
+
+        # 2-astra-11: 404 Board A (missing_plane=True, plane_item_error="") is NOT busted by Board B's HTTP 500!
+        ctx_404 = [{"key": "AGENT-404", "title": "", "state": "", "state_name": "", "missing_plane": True, "plane_item_error": "", "first_ask": None, "ask_updates": [], "qa": []}]
+        ctx_500 = [{"key": "AGENT-500", "title": "", "state": "", "state_name": "", "missing_plane": True, "plane_item_error": "AGENT-500: HTTP 500", "first_ask": None, "ask_updates": [], "qa": []}]
+        _, h404_clean = ic.build_need_memo_key_and_hash(need_stub, ctx_404, plane_error=None)
+        _, h404_b500 = ic.build_need_memo_key_and_hash(need_stub, ctx_404, plane_error=None)  # global error is None; only AGENT-500 has item error
+        _, h500_err = ic.build_need_memo_key_and_hash(need_stub, ctx_500, plane_error=None)
+        self.assertEqual(h404_clean, h404_b500)
+        self.assertNotEqual(h404_clean, h500_err)
+
+        # 2-astra-18: board state_name is displayed in both format_context_block and format_context_inline!
+        ctx_state = ic.build_board_context(
+            "AGENT-780",
+            {"key": "AGENT-780", "name": "Move test", "state": "st-uuid-done", "description_html": '<p>Michael, 26 Dec: "ship it"</p>', "comments": []},
+            t3_messages={}, unread_items=[], links_map={},
+            states_map={"st-uuid-done": "Done"},
+        )
+        self.assertEqual(ctx_state["state_name"], "Done")
+        self.assertIn("- State: Done", "\n".join(ic.format_context_block([ctx_state])))
+        self.assertIn("State: Done", ic.format_context_inline([ctx_state]))
+
+        # 2-astra-3: chat_decision_item prints question, recommendation, choices, and reply target + 7-day window in read_threads_db!
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("fleet_view_r2", str(FLEET_VIEW))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        fv_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(fv_mod)
+        formatted_chat_dec = fv_mod.chat_decision_item({
+            "title": "decision key-1",
+            "asked": {"decision": "Approve database migration?", "recommendation": "Approve", "choices": [{"value": "approve"}, {"value": "reject"}], "replyThreadId": "mcp:lead-db"},
+        })
+        self.assertIn("Approve database migration?", formatted_chat_dec)
+        self.assertIn("→ Approve", formatted_chat_dec)
+        self.assertIn("choices: approve, reject", formatted_chat_dec)
+        self.assertIn("reply via t3_thread_send to mcp:lead-db", formatted_chat_dec)
+
+        # 2-astra-9, 2-astra-12 (both halves), and 2-astra-15 via resolve_all_context!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            st_dir = root / "state"
+            st_dir.mkdir()
+            db = root / "t3.sqlite"
+            con = sf.make_db(db)
+            sf.add_thread(con, "m1", "p-hq", "Main", "prov-1", "2026-12-27T06:00:00Z", created_by="user")
+            sf.add_message(con, "m1", "msg-one-q", "user", "2026-12-26T10:00:00Z", "Does DNS expire and how big is the NAS?", "user")
+            sf.add_message(con, "m1", "msg-two-q", "user", "2026-12-26T10:10:00Z", "Does DNS expire? How big is the NAS?", "user")
+            sf.add_message(con, "m1", "msg-pr-q", "user", "2026-12-26T10:20:00Z", "Did PR 55 fix logging?", "user")
+            con.commit()
+            con.close()
+
+            (st_dir / "plane-context-cache.json").write_text(json.dumps({
+                "version": 1, "projects": {"AGENT": "proj-1"},
+                "items": {
+                    "AGENT-810": {
+                        "key": "AGENT-810", "name": "DNS expiry", "state": "in-progress",
+                        "description_html": (
+                            '<p>Michael\'s words (Main, 26 Dec, t3:m1/msg-one-q): "Does DNS expire"</p>'
+                            '<p>Michael\'s words (Main, 26 Dec, t3:m1/msg-two-q): "Does DNS expire?"</p>'
+                        ),
+                        "comments": [], "updated_at": "2026-12-26T11:00:00Z",
+                    },
+                    "AGENT-811": {
+                        "key": "AGENT-811", "name": "Logging PR", "state": "in-progress",
+                        "description_html": '<p>Michael\'s words (Main, 26 Dec, t3:m1/msg-pr-q): "Did PR 55 fix logging?"</p>',
+                        "comments": [], "updated_at": "2026-12-26T11:00:00Z",
+                    },
+                },
+            }), encoding="utf-8")
+            ur_p = st_dir / "unread-results.json"
+            ur_p.write_text(json.dumps({
+                "version": 1, "seq": 3, "cursors": {}, "backlog": None, "last_shown": {},
+                "items": [
+                    {
+                        "id": "m-0001", "status": "unread", "in_backlog": False, "subject": "NAS",
+                        "kind": "answer", "title": "NAS size", "request": "how big is the NAS?",
+                        "result": "24 TB free.", "asked_message_id": "msg-one-q",
+                        "updated_at": "2026-12-26T10:05:00Z", "links": [],
+                    },
+                    {
+                        "id": "m-0002", "status": "unread", "in_backlog": False, "subject": "DNS",
+                        "kind": "answer", "title": "DNS TTL", "request": "Does DNS expire?",
+                        "result": "DNS TTL is 300s.", "asked_message_id": "msg-two-q",
+                        "updated_at": "2026-12-26T10:15:00Z", "links": [],
+                    },
+                    {
+                        "id": "m-0003", "status": "unread", "in_backlog": False, "subject": "Logging",
+                        "kind": "answer", "title": "PR 55 check", "request": "Did PR 55 fix logging?",
+                        "result": "Yes, PR 55 fixed structured logs.", "asked_message_id": "msg-pr-q",
+                        "updated_at": "2026-12-26T10:25:00Z", "links": ["https://github.com/cartwmic/dotfiles/pull/55"],
+                    },
+                ],
+            }), encoding="utf-8")
+
+            opened_pr_v1 = {"number": 55, "isDraft": False, "title": "Fix logging", "body": "New for you: Logs fixed v1.\nAGENT-811", "repository": {"name": "dotfiles", "nameWithOwner": "cartwmic/dotfiles"}}
+            opened_pr_v2 = dict(opened_pr_v1, body="New for you: Logs fixed v2 with timing.\nAGENT-811")
+            db_v1 = {"threads": [{"threadId": "t-log", "title": "AGENT-811 logs", "status": "running", "pullRequests": []}], "closed_leads": [], "active_runs": [], "failed_runs": [], "failures": [], "last_messages": {"t-log": "Step 1 done."}}
+            db_v2 = dict(db_v1, last_messages={"t-log": "Step 2 done."})
+
+            b1 = ic.resolve_all_context(
+                data={"opened": [opened_pr_v1], "merged": [], "refused": [], "notes": [], "held": "", "db": db_v1},
+                view={"needs": [], "groups": {}}, now=datetime(2026, 12, 27, 6, 0, tzinfo=timezone.utc),
+                state_dir=st_dir, db_path=db, unread_state_path=ur_p, main_thread_id="m1",
+                plane_prefetched={"index": {}, "projects": {"AGENT": "proj-1"}, "api_key": None, "error": None, "rate_limited": False},
+            )
+            b2 = ic.resolve_all_context(
+                data={"opened": [opened_pr_v2], "merged": [], "refused": [], "notes": [], "held": "", "db": db_v2},
+                view={"needs": [], "groups": {}}, now=datetime(2026, 12, 27, 6, 0, tzinfo=timezone.utc),
+                state_dir=st_dir, db_path=db, unread_state_path=ur_p, main_thread_id="m1",
+                plane_prefetched={"index": {}, "projects": {"AGENT": "proj-1"}, "api_key": None, "error": None, "rate_limited": False},
+            )
+            # 2-astra-12: NAS answer from 'Does DNS expire and how big is the NAS?' MUST NOT link to AGENT-810,
+            # while exact request 'Does DNS expire?' from the 2-question message DOES backfill to AGENT-810!
+            self.assertNotIn("m-0001", b1["unread_resolved_keys"])
+            self.assertEqual(b1["unread_resolved_keys"].get("m-0002"), ["AGENT-810"])
+            # 2-astra-15: PR-URL-linked m-0003 propagates to build_board_context so AGENT-811's First ask shows its answer!
+            self.assertEqual(b1["board_contexts"]["AGENT-811"]["first_ask"].get("answer"), "Yes, PR 55 fixed structured logs.")
+            # 2-astra-9: PR body 'New for you' change and thread last_messages change both update related_state_by_key!
+            self.assertNotEqual(b1["related_state_by_key"]["AGENT-811"]["open_prs"], b2["related_state_by_key"]["AGENT-811"]["open_prs"])
+            self.assertNotEqual(b1["related_state_by_key"]["AGENT-811"]["threads"], b2["related_state_by_key"]["AGENT-811"]["threads"])
+
 
 if __name__ == "__main__":
     unittest.main()

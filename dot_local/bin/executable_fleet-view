@@ -405,6 +405,31 @@ def answered_item(decision):
     return "%s: %s" % (key, decision["choice"] or decision["outcome"] or decision["status"])
 
 
+def chat_decision_item(decision):
+    """Format an inbox-off decision sent in chat with its full question, recommendation, choices, and reply target (2-astra-3)."""
+    asked = decision.get("asked") if isinstance(decision.get("asked"), dict) else {}
+    q = flat(asked.get("decision") or decision.get("title") or "")
+    rec = flat(asked.get("recommendation") or "")
+    raw_choices = asked.get("choices") or []
+    choices = [
+        flat(c.get("value") if isinstance(c, dict) else c)
+        for c in raw_choices
+        if (isinstance(c, dict) and c.get("value")) or (isinstance(c, str) and c.strip())
+    ]
+    reply_to = flat(asked.get("replyThreadId") or "")
+    parts = [q or flat(decision.get("title") or "Question sent in chat")]
+    meta = []
+    if rec:
+        meta.append("→ " + rec)
+    if choices:
+        meta.append("choices: " + ", ".join(choices))
+    if reply_to:
+        meta.append("reply via t3_thread_send to " + reply_to)
+    if meta:
+        parts.append("(%s)" % "; ".join(meta))
+    return " ".join(parts)
+
+
 def gather_view(data, now, compact=False, results_since=None):
     """Sort every record that was read into the view. Each thing is in one place, so the numbers add up."""
     db, entries = data["db"], data["entries"] or []
@@ -436,7 +461,7 @@ def gather_view(data, now, compact=False, results_since=None):
         "Waiting on purpose": threads["held"],
         "Idle or interrupted": threads["idle"],
         "Questions for agents and paused jobs": [row_item(r, now) for r in rows if r["section"] != "needs"],
-        "Questions sent in chat": [flat(d["title"]) for d in chat],
+        "Questions sent in chat": [chat_decision_item(d) for d in chat],
         "Decisions closed": [answered_item(d) for d in answered],
         "Refused merges": [refused_item(r) for r in data["refused"]],
         "Alerts": [flat("%s: %s. %s" % (a["workflow"], a["outcome"], a["detail"])) for a in data["alerts"]],
@@ -768,9 +793,31 @@ def _run_unread_with_pgkill(argv, env, timeout_s):
     return proc.returncode, stdout, stderr
 
 
+def _kick_background_turn_sync(thread):
+    """Start detached main_turn_end_sync.py (--delay 0) so foreground catch-up never waits on model sorting (2-astra-4)."""
+    if os.environ.get("UNREAD_RESULTS_IN_SYNC") == "1" or os.environ.get("MAIN_TURN_END_SYNC_DISABLE") == "1":
+        return False
+    here = Path(__file__).resolve().parent
+    hook = here.parent / "share/agent-harness/workflow_clients/main_turn_end_sync.py"
+    if not hook.is_file():
+        return False
+    try:
+        subprocess.Popen(
+            [sys.executable, str(hook), "--thread", str(thread), "--delay", "0"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
 def read_unread_results(thread, since, now, explicit_since=None, notices_file=None, check_in_id=None, save_shown=True):
     if not is_main_thread(thread):
-        return [], None, set(), set(), None, False
+        return [], None, set(), set(), None, False, 0
     state_file = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
     cmd = unread_results_bin()
     here = Path(__file__).resolve().parent
@@ -784,41 +831,72 @@ def read_unread_results(thread, since, now, explicit_since=None, notices_file=No
     ingested = set()
     pending_notices = set()
     sync_locked = False
-    if os.environ.get("FLEET_VIEW_UNREAD_SYNC", "1") != "0":
-        timeout_s = int(os.environ.get("FLEET_VIEW_UNREAD_SYNC_TIMEOUT") or 45)
-        budget_env = os.environ.get("FLEET_VIEW_UNREAD_SYNC_BUDGET", "").strip()
-        budget_s = float(budget_env) if budget_env else float(max(10, timeout_s - 15))
-        sync_argv = [cmd, "sync", "--thread", thread, "--state", str(state_file), "--budget-seconds", str(budget_s), "--skip-if-locked"]
-        if check_in_id:
-            sync_argv += ["--check-in-id", str(check_in_id)]
-        if explicit_since is not None:
-            sync_argv += ["--since", fs.utc_stamp(explicit_since)]
-        if notices_file is not None:
-            sync_argv += ["--notices-file", str(notices_file)]
-        try:
-            rc, out, err = _run_unread_with_pgkill(sync_argv, env, timeout_s)
-            if rc != 0:
-                sync_error = "unread-results sync exit %s: %s" % (rc, one_line(err or out, 180))
-            else:
-                try:
-                    info = json.loads(out)
-                    sync_locked = bool(info.get("skipped_locked"))
-                    for nid in info.get("ingested_notice_ids") or []:
-                        ingested.add(str(nid))
-                    for nid in info.get("pending_notice_ids") or []:
-                        pending_notices.add(str(nid))
-                    rem = int(info.get("remaining_chunks") or 0)
-                    if rem > 0:
-                        p_from = info.get("pending_from_utc") or "earlier"
-                        p_to = info.get("pending_to_utc") or "now"
-                        sync_error = (
-                            "unread-results sync incomplete: %d newer batch%s (%s to %s) not read yet; rerun catch-up to finish reading them"
-                            % (rem, "" if rem == 1 else "es", p_from, p_to)
-                        )
-                except (ValueError, TypeError):
-                    sync_error = "unread-results sync returned unreadable output"
-        except (OSError, subprocess.TimeoutExpired) as error:
-            sync_error = "unread-results sync: %s" % one_line(error, 180)
+    pending_bg_msgs = 0
+    sync_mode = os.environ.get("FLEET_VIEW_UNREAD_SYNC", "1").strip().lower()
+    if sync_mode != "0":
+        # Default foreground catch-up (no explicit --since and not 'force') NEVER blocks on model sorting (2-astra-4):
+        # it deterministically ingests waiting notices (--notices-only, 0 model calls) and kicks off detached sorting if new chat awaits.
+        # Explicit --since lookbacks run full sync without --skip-if-locked so historical ranges are never lost (2-astra-5).
+        foreground_model_sync = (explicit_since is not None) or (sync_mode == "force")
+        if foreground_model_sync:
+            timeout_s = int(os.environ.get("FLEET_VIEW_UNREAD_SYNC_TIMEOUT") or 45)
+            budget_env = os.environ.get("FLEET_VIEW_UNREAD_SYNC_BUDGET", "").strip()
+            budget_s = float(budget_env) if budget_env else float(max(10, timeout_s - 15))
+            sync_argv = [cmd, "sync", "--thread", thread, "--state", str(state_file), "--budget-seconds", str(budget_s)]
+            if check_in_id:
+                sync_argv += ["--check-in-id", str(check_in_id)]
+            if explicit_since is not None:
+                sync_argv += ["--since", fs.utc_stamp(explicit_since)]
+            if notices_file is not None:
+                sync_argv += ["--notices-file", str(notices_file)]
+            try:
+                rc, out, err = _run_unread_with_pgkill(sync_argv, env, timeout_s)
+                if rc != 0:
+                    sync_error = "unread-results sync exit %s: %s" % (rc, one_line(err or out, 180))
+                else:
+                    try:
+                        info = json.loads(out)
+                        sync_locked = bool(info.get("skipped_locked"))
+                        for nid in info.get("ingested_notice_ids") or []:
+                            ingested.add(str(nid))
+                        for nid in info.get("pending_notice_ids") or []:
+                            pending_notices.add(str(nid))
+                        rem = int(info.get("remaining_chunks") or 0)
+                        if rem > 0:
+                            p_from = info.get("pending_from_utc") or "earlier"
+                            p_to = info.get("pending_to_utc") or "now"
+                            sync_error = (
+                                "unread-results sync incomplete: %d newer batch%s (%s to %s) not read yet; rerun catch-up to finish reading them"
+                                % (rem, "" if rem == 1 else "es", p_from, p_to)
+                            )
+                    except (ValueError, TypeError):
+                        sync_error = "unread-results sync returned unreadable output"
+            except (OSError, subprocess.TimeoutExpired) as error:
+                sync_error = "unread-results sync: %s" % one_line(error, 180)
+        else:
+            sync_argv = [cmd, "sync", "--thread", thread, "--state", str(state_file), "--notices-only"]
+            if check_in_id:
+                sync_argv += ["--check-in-id", str(check_in_id)]
+            if notices_file is not None:
+                sync_argv += ["--notices-file", str(notices_file)]
+            try:
+                rc, out, err = _run_unread_with_pgkill(sync_argv, env, 15)
+                if rc != 0:
+                    sync_error = "unread-results sync exit %s: %s" % (rc, one_line(err or out, 180))
+                else:
+                    try:
+                        info = json.loads(out)
+                        for nid in info.get("ingested_notice_ids") or []:
+                            ingested.add(str(nid))
+                        for nid in info.get("pending_notice_ids") or []:
+                            pending_notices.add(str(nid))
+                        pending_bg_msgs = int(info.get("pending_messages") or 0)
+                        if pending_bg_msgs > 0:
+                            _kick_background_turn_sync(thread)
+                    except (ValueError, TypeError):
+                        sync_error = "unread-results sync returned unreadable output"
+            except (OSError, subprocess.TimeoutExpired) as error:
+                sync_error = "unread-results sync: %s" % one_line(error, 180)
     render_argv = [cmd, "render", "--thread", thread, "--state", str(state_file)]
     if check_in_id:
         render_argv += ["--check-in-id", str(check_in_id)]
@@ -840,19 +918,19 @@ def read_unread_results(thread, since, now, explicit_since=None, notices_file=No
                 snap_path.unlink()
             except OSError:
                 pass
-        return [], "unread-results render: %s" % one_line(error, 180), set(), set(), None, sync_locked
+        return [], "unread-results render: %s" % one_line(error, 180), set(), set(), None, sync_locked, pending_bg_msgs
     if rc != 0:
         if snap_path is not None:
             try:
                 snap_path.unlink()
             except OSError:
                 pass
-        return [], "unread-results render exit %s: %s" % (rc, one_line(err or out, 180)), set(), set(), None, sync_locked
+        return [], "unread-results render exit %s: %s" % (rc, one_line(err or out, 180)), set(), set(), None, sync_locked, pending_bg_msgs
     rendered = [line.rstrip() for line in out.splitlines()]
     if sync_error:
         rendered = ["Note: %s." % sync_error] + rendered
     save_ctx = (cmd, thread, state_file, snap_path, check_in_id, env) if snap_path is not None else None
-    return rendered, sync_error, ingested, pending_notices, save_ctx, sync_locked
+    return rendered, sync_error, ingested, pending_notices, save_ctx, sync_locked, pending_bg_msgs
 
 
 def run_open_items(args, stdin_text=None):
@@ -1153,14 +1231,15 @@ def _fmt_age_seconds(secs):
 
 
 def _unread_sync_age_seconds(state_file, now):
-    try:
-        doc = json.loads(state_file.read_text(encoding="utf-8"))
-        ts = fs.parse_time(doc.get("last_sync_at"))
-        if ts is not None:
-            return max(0, int((now - ts).total_seconds()))
-        return None
-    except (OSError, ValueError):
-        return None
+    for p in (state_file, state_file.with_suffix(".links.json")):
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            ts = fs.parse_time(doc.get("last_sync_at"))
+            if ts is not None:
+                return max(0, int((now - ts).total_seconds()))
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 DEFAULT_RUNNING_GROUPS = frozenset({
@@ -1228,8 +1307,8 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
             save_shown=effective_save_shown,
         ) if main else None
         data = gather_fut.result()
-        unread_lines, unread_error, ingested_notice_ids, _, unread_save_ctx, unread_sync_locked = (
-            unread_fut.result() if unread_fut is not None else ([], None, set(), set(), None, False)
+        unread_lines, unread_error, ingested_notice_ids, _, unread_save_ctx, unread_sync_locked, pending_bg_msgs = (
+            unread_fut.result() if unread_fut is not None else ([], None, set(), set(), None, False, 0)
         )
 
     errors = data["errors"]
@@ -1265,12 +1344,13 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         if combined_ctx_err:
             errors["owner_context"] = combined_ctx_err
         plane_err = ctx_bundle.get("plane_error")
+        plane_global_err = ctx_bundle.get("plane_global_error")
         memo_entries = memo_store.get("entries") if isinstance(memo_store, dict) else {}
         for need in needs:
             need["board_keys"] = list(ctx_bundle["need_keys"].get(need["n"], []))
             n_ctxs = ctx_bundle["need_contexts"].get(need["n"], [])
             rel_state = ic.related_state_for_keys(ctx_bundle, need["board_keys"])
-            memo_id, fp_hash = ic.build_need_memo_key_and_hash(need, n_ctxs, plane_error=plane_err, related_state=rel_state)
+            memo_id, fp_hash = ic.build_need_memo_key_and_hash(need, n_ctxs, plane_error=plane_global_err, related_state=rel_state)
             need["memo_tag"] = "%s@%s" % (memo_id, fp_hash)
             cached = memo_entries.get(memo_id) if (use_memo and isinstance(memo_entries, dict)) else None
             if isinstance(cached, dict) and str(cached.get("hash") or "") == fp_hash and str(cached.get("text") or "").strip():
@@ -1291,35 +1371,141 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     elif pre_context_error:
         errors["owner_context"] = pre_context_error
 
-    # Prepare Coordinator FYI notes (memoized so unchanged notes are reused verbatim too)
-    note_sec_lines = []
-    if groups.get("Notes from the Coordinator") and ctx_bundle is not None and ic is not None:
-        note_keys_list = ctx_bundle.get("note_keys") or [[] for _ in ctx_bundle["note_cleaned"]]
-        plane_err = ctx_bundle.get("plane_error")
-        for note_txt, n_ks, n_ctxs in zip(ctx_bundle["note_cleaned"], note_keys_list, ctx_bundle["note_contexts"]):
-            rel_state = ic.related_state_for_keys(ctx_bundle, n_ks)
-            n_memo_id, n_fp_hash = ic.build_note_memo_key_and_hash(note_txt, n_ctxs, plane_error=plane_err, related_state=rel_state)
-            n_cached = memo_entries.get(n_memo_id) if (use_memo and isinstance(memo_entries, dict)) else None
-            if isinstance(n_cached, dict) and str(n_cached.get("hash") or "") == n_fp_hash and str(n_cached.get("text") or "").strip():
+    # Render `# Open changes`, every visible group (including Coordinator notes IN DISPLAY ORDER, 2-astra-17), and `# Held threads` with memo keys!
+    def _render_memo_bullet(section_name, bullet_text, ctxs, board_ks, *, stable_id="", require_context_line=False):
+        if ctx_bundle is None or ic is None:
+            return ["- " + bullet_text]
+        rel_state = ic.related_state_for_keys(ctx_bundle, board_ks)
+        p_err = ctx_bundle.get("plane_error")
+        p_gerr = ctx_bundle.get("plane_global_error")
+        m_id, fp_h = ic.build_section_item_memo_key_and_hash(
+            section_name, bullet_text, ctxs, plane_error=p_gerr, related_state=rel_state, stable_id=stable_id,
+        )
+        cached = memo_entries.get(m_id) if (use_memo and isinstance(memo_entries, dict)) else None
+        if isinstance(cached, dict) and str(cached.get("hash") or "") == fp_h and str(cached.get("text") or "").strip():
+            memo_stats["hits"] += 1
+            memo_hit_ids.append(m_id)
+            return ["- [CACHED — unchanged, paste verbatim; key=%s@%s] %s" % (m_id, fp_h, str(cached["text"]).strip())]
+        memo_stats["misses"] += 1
+        out_b = ["- %s [WRITE NEW — save as === %s@%s ===]" % (bullet_text, m_id, fp_h)]
+        if ctxs or require_context_line:
+            out_b.append(ic.format_context_inline(ctxs, p_err, seen_keys=seen_keys))
+        return out_b
+
+    opened = []
+    for pr in data["opened"]:
+        prefix_o = "Draft: " if pr["isDraft"] else "Open: "
+        item_o = prefix_o + pr_item(pr)
+        if ctx_bundle is not None and ic is not None:
+            repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
+            host = ic._pr_host_of(pr)
+            pnum = pr.get("number")
+            ks = ctx_bundle["pr_keys"].get((host, repo, pnum), [])
+            ctxs = ctx_bundle["contexts_for"](ks)
+            opened.extend(_render_memo_bullet(
+                "pr", item_o, ctxs, ks, stable_id="%s/%s:%s" % (host, repo, pnum), require_context_line=True,
+            ))
+        else:
+            opened.append("- " + item_o)
+
+    ALWAYS_CONTEXT_GROUPS = {
+        "Working", "Active jobs", "Closed threads", "Waiting on purpose",
+        "Idle or interrupted", "Questions for agents and paused jobs",
+        "Questions sent in chat", "Refused merges", "Notes from the Coordinator",
+    }
+    show_chat = bool(include_chat or all_sections or not main)
+    merged_omitted_count = 0
+    if not effective_all and "merged" not in errors:
+        merged_omitted_count = sum(
+            1 for ln in merged_lines(data["merged"], since, now, compact, skip_pr_refs=covered_pr_refs)
+            if ln.startswith("- ")
+        )
+    omitted_counts = []
+    if not show_chat and talk["said"]:
+        omitted_counts.append("Said in this chat (%d messages; use --with-chat or --chat-for <ITEM>)" % len(talk["said"]))
+    if not effective_all:
+        omitted_counts.append("Merged PR list (%d; use --all-sections)" % merged_omitted_count)
+
+    rendered_group_sections = []
+    for title, items in groups.items():
+        if not items:
+            continue
+        if not effective_all and title not in DEFAULT_RUNNING_GROUPS:
+            omitted_counts.append("%s (%d)" % (title, len(items)))
+            continue
+        if compact and title in ("Failed or interrupted helpers", "Failed or incomplete jobs"):
+            items = [one_line(value, 180) for value in items]
+        sec_lines = ["", "# " + title]
+        if title == "Notes from the Coordinator" and ctx_bundle is not None and ic is not None:
+            note_keys_list = ctx_bundle.get("note_keys") or [[] for _ in ctx_bundle["note_cleaned"]]
+            p_err = ctx_bundle.get("plane_error")
+            p_gerr = ctx_bundle.get("plane_global_error")
+            for note_txt, n_ks, n_ctxs in zip(ctx_bundle["note_cleaned"], note_keys_list, ctx_bundle["note_contexts"]):
+                rel_state = ic.related_state_for_keys(ctx_bundle, n_ks)
+                n_memo_id, n_fp_hash = ic.build_note_memo_key_and_hash(note_txt, n_ctxs, plane_error=p_gerr, related_state=rel_state)
+                n_cached = memo_entries.get(n_memo_id) if (use_memo and isinstance(memo_entries, dict)) else None
+                if isinstance(n_cached, dict) and str(n_cached.get("hash") or "") == n_fp_hash and str(n_cached.get("text") or "").strip():
+                    memo_stats["hits"] += 1
+                    memo_hit_ids.append(n_memo_id)
+                    sec_lines.append("- [CACHED — unchanged, paste verbatim; key=%s@%s] %s" % (n_memo_id, n_fp_hash, str(n_cached["text"]).strip()))
+                else:
+                    memo_stats["misses"] += 1
+                    sec_lines.append("- %s [WRITE NEW — save as === %s@%s ===]" % (note_txt, n_memo_id, n_fp_hash))
+                    sec_lines.append(ic.format_context_inline(n_ctxs, p_err, seen_keys=seen_keys))
+        else:
+            for value in items:
+                if ctx_bundle is not None and ic is not None:
+                    ctxs = ctx_bundle["context_for_text"](value)
+                    b_ks = [str(c.get("key") or "") for c in ctxs if c.get("key")]
+                    tids = ic.THREAD_LINK_RE.findall(str(value or ""))
+                    sid = tids[0] if tids else ""
+                    sec_lines.extend(_render_memo_bullet(
+                        title, value, ctxs, b_ks, stable_id=sid, require_context_line=(title in ALWAYS_CONTEXT_GROUPS),
+                    ))
+                else:
+                    sec_lines.append("- " + value)
+        rendered_group_sections.extend(sec_lines)
+
+    held_section_lines = []
+    if data["held"]:
+        if ctx_bundle is not None and ic is not None:
+            h_ctxs = ctx_bundle.get("held_contexts") or []
+            h_ks = [str(c.get("key") or "") for c in h_ctxs if c.get("key")]
+            h_rel = ic.related_state_for_keys(ctx_bundle, h_ks)
+            h_id, h_fp = ic.build_section_item_memo_key_and_hash(
+                "held", data["held"], h_ctxs, plane_error=ctx_bundle.get("plane_global_error"), related_state=h_rel, stable_id="threads",
+            )
+            h_cached = memo_entries.get(h_id) if (use_memo and isinstance(memo_entries, dict)) else None
+            if isinstance(h_cached, dict) and str(h_cached.get("hash") or "") == h_fp and str(h_cached.get("text") or "").strip():
                 memo_stats["hits"] += 1
-                memo_hit_ids.append(n_memo_id)
-                note_sec_lines.append("- [CACHED — unchanged, paste verbatim; key=%s@%s] %s" % (n_memo_id, n_fp_hash, str(n_cached["text"]).strip()))
+                memo_hit_ids.append(h_id)
+                held_section_lines = [
+                    "", "# Held threads [CACHED — unchanged, paste verbatim; key=%s@%s]" % (h_id, h_fp),
+                    str(h_cached["text"]).strip(),
+                ]
             else:
                 memo_stats["misses"] += 1
-                note_sec_lines.append("- %s [WRITE NEW — save as === %s@%s ===]" % (note_txt, n_memo_id, n_fp_hash))
-                note_sec_lines.append(ic.format_context_inline(n_ctxs, plane_err, seen_keys=seen_keys))
+                held_section_lines = [
+                    "", "# Held threads [WRITE NEW — save as === %s@%s ===]" % (h_id, h_fp),
+                    data["held"],
+                    ic.format_context_inline(h_ctxs, ctx_bundle.get("plane_error"), seen_keys=seen_keys),
+                ]
+        else:
+            held_section_lines = ["", "# Held threads", data["held"]]
 
     if use_memo and memo_hit_ids and ic is not None:
         touch_err = ic.touch_memo_hits(state_dir(), memo_hit_ids, now=now)
         if touch_err:
             errors["owner_context"] = "; ".join(x for x in (errors.get("owner_context"), touch_err) if x)
 
-    # First-line data freshness note (how old pre-read caches are + memo hit count)
+    # First-line data freshness note (how old pre-read caches are + memo hit count across ALL sections)
     fresh_bits = []
     if main:
         u_age = _unread_sync_age_seconds(unread_state_path, now)
         u_txt = "unread list synced %s" % _fmt_age_seconds(u_age)
-        if unread_sync_locked:
+        if pending_bg_msgs > 0:
+            u_txt += " (sorting %d new message%s in background)" % (pending_bg_msgs, "" if pending_bg_msgs == 1 else "s")
+        elif unread_sync_locked:
             u_txt += " (background sort in progress)"
         fresh_bits.append(u_txt)
     if ctx_bundle is not None:
@@ -1333,13 +1519,6 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         data["merged"], since, now, compact, ctx_bundle=ctx_bundle,
         seen_keys=seen_keys, skip_pr_refs=covered_pr_refs,
     ) if effective_all else []
-    merged_omitted_count = 0
-    if not effective_all and "merged" not in errors:
-        merged_omitted_count = sum(
-            1 for ln in merged_lines(data["merged"], since, now, compact, skip_pr_refs=covered_pr_refs)
-            if ln.startswith("- ")
-        )
-    show_chat = bool(include_chat or all_sections or not main)
     lines = check_in_lines(
         needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now,
         unread_lines=unread_lines, include_chat=show_chat, include_merged=effective_all, freshness_note=freshness_note,
@@ -1349,48 +1528,9 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         lines.insert(1, "No start time supplied. If the last full update was earlier, rerun with --since.")
     if compact:
         lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
-    opened = []
-    for pr in data["opened"]:
-        opened.append(("- Draft: " if pr["isDraft"] else "- Open: ") + pr_item(pr))
-        if ctx_bundle is not None and ic is not None:
-            repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
-            host = ic._pr_host_of(pr)
-            ks = ctx_bundle["pr_keys"].get((host, repo, pr.get("number")), [])
-            opened.append(ic.format_context_inline(ctx_bundle["contexts_for"](ks), ctx_bundle.get("plane_error"), seen_keys=seen_keys))
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
-    ALWAYS_CONTEXT_GROUPS = {
-        "Working", "Active jobs", "Closed threads", "Waiting on purpose",
-        "Idle or interrupted", "Questions for agents and paused jobs",
-        "Questions sent in chat", "Refused merges", "Notes from the Coordinator",
-    }
-    omitted_counts = []
-    if not show_chat and talk["said"]:
-        omitted_counts.append("Said in this chat (%d messages; use --with-chat or --chat-for <ITEM>)" % len(talk["said"]))
-    if not effective_all:
-        omitted_counts.append("Merged PR list (%d; use --all-sections)" % merged_omitted_count)
-    for title, items in groups.items():
-        if not items:
-            continue
-        if not effective_all and title not in DEFAULT_RUNNING_GROUPS:
-            omitted_counts.append("%s (%d)" % (title, len(items)))
-            continue
-        if compact and title in ("Failed or interrupted helpers", "Failed or incomplete jobs"):
-            items = [one_line(value, 180) for value in items]
-        sec_lines = ["", "# " + title]
-        if title == "Notes from the Coordinator" and note_sec_lines:
-            sec_lines.extend(note_sec_lines)
-        else:
-            for value in items:
-                sec_lines.append("- " + value)
-                if ctx_bundle is not None and ic is not None:
-                    ctxs = ctx_bundle["context_for_text"](value)
-                    if ctxs or title in ALWAYS_CONTEXT_GROUPS:
-                        sec_lines.append(ic.format_context_inline(ctxs, ctx_bundle.get("plane_error"), seen_keys=seen_keys))
-        lines += sec_lines
-    if data["held"]:
-        lines += ["", "# Held threads", data["held"]]
-        if ctx_bundle is not None and ic is not None:
-            lines.append(ic.format_context_inline(ctx_bundle.get("held_contexts") or [], ctx_bundle.get("plane_error"), seen_keys=seen_keys))
+    lines += rendered_group_sections
+    lines += held_section_lines
     if omitted_counts:
         lines += ["", "Omitted by default (pass --with-chat, --chat-for <ITEM>, or --all-sections to read): " + "; ".join(omitted_counts) + "."]
     if errors:
