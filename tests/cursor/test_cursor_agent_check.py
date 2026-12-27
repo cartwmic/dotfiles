@@ -39,7 +39,7 @@ with open(os.environ["STUB_RECORD"], "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "stdin": json.loads(stdin) if stdin else None}) + "\\n")
 mode = os.environ.get("STUB_MODE", "pass")
 if mode == "refuse":
-    sys.stderr.write("agent-check [unverified-assertion / playbook:752e92b4]: This claim lacks evidence. Run the command or say what you did not run.\\n")
+    sys.stderr.write("agent-check [unverified-assertion / playbook:752e92b4]: Check the claim or omit it.\\n")
     sys.exit(2)
 if mode == "refuse-promise":
     sys.stderr.write("agent-check [empty-promise / playbook:9a4c2e17]: follow through now")

@@ -37,7 +37,7 @@ QUOTE_RE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s]*?[?&]text=([^&
 SHART_RE = re.compile(r"https?://shartifacts\.[a-z0-9.-]+/(?:view|a)/[A-Za-z0-9_-]+")
 URL_RE = re.compile(r"https?://[^\s)\]>\"']+")
 WORD_RE = re.compile(r"[a-z0-9]{4,}")
-TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+TOKEN_RE = re.compile(r"[a-z0-9]{2,}|\d+")
 SIGN_IN_ID_RE = re.compile(r"message:mcp:client%3A[^\s:'\"]+:?")
 SEEN_CMD_RE = re.compile(r"(?i)^\s*seen\b")
 BOILERPLATE_SENTENCE_RE = re.compile(
@@ -76,7 +76,7 @@ SEEN_STOP_WORDS = frozenset({
     "just", "more", "some", "also", "only", "than", "then", "does", "done", "still", "like", "make",
     "seen", "clear", "cleared", "read", "item", "items",
 })
-ACK_WORDS = frozenset({"seen", "clear", "cleared", "read", "done", "ack", "acked", "acknowledged", "saw", "got"})
+ACK_WORDS = frozenset({"seen", "clear", "cleared", "ack", "acked", "acknowledged", "saw"})
 EXCEPT_WORDS = frozenset({"but", "except", "without", "keep", "not"})
 
 USAGE_TEXT = """unread-results: keep unread reports, pages, files and direct-question answers until seen.
@@ -554,65 +554,95 @@ def split_words_lower(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", (text or "").lower())
 
 
-def extract_ack_numbers(text: str) -> set[int]:
-    low = (text or "").lower()
-    nums: set[int] = set()
-    i = 0
-    n = len(low)
-    active = False
-    while i < n:
-        ch = low[i]
-        if ch in (";", "\n") or (ch == "." and low[i : i + 2] != ".."):
-            active = False
-            i += 1
-            continue
-        if "a" <= ch <= "z":
-            start = i
-            while i < n and low[i].isalnum():
-                i += 1
-            w = low[start:i]
-            if w in ACK_WORDS:
-                active = True
-            elif w in ("yes", "no"):
-                active = False
-            continue
-        if ch.isdigit():
-            prev_alnum = i > 0 and low[i - 1].isalnum()
-            start = i
-            while i < n and low[i].isdigit():
-                i += 1
-            next_alpha = i < n and "a" <= low[i] <= "z"
-            if active and not prev_alnum and not next_alpha:
-                n1 = int(low[start:i])
-                nums.add(n1)
-                j = i
-                while j < n and low[j] == " ":
-                    j += 1
-                is_range = False
-                if j < n and low[j] == "-":
-                    j += 1
-                    is_range = True
-                elif low[j : j + 2] == "..":
-                    j += 2
-                    is_range = True
-                elif low[j : j + 3] == "to ":
-                    j += 3
-                    is_range = True
-                if is_range:
+def clause_is_question(clause: str) -> bool:
+    t = clause.strip().lower()
+    if not t:
+        return False
+    if t.endswith("?"):
+        return True
+    return t.startswith(("have you ", "did you ", "would you ", "can you ", "could you "))
+
+
+def extract_non_question_ack_clauses(text: str) -> list[str]:
+    out: list[str] = []
+    start = 0
+    n = len(text)
+    for i in range(n + 1):
+        is_end = i == n
+        is_sep = (not is_end) and (
+            text[i] in ("?", "!", ";", "\n")
+            or (text[i] == "." and text[i : i + 2] != ".." and (i == 0 or text[i - 1] != "."))
+        )
+        if is_end or is_sep:
+            end_idx = i + 1 if (not is_end and text[i] == "?") else i
+            trimmed = text[start:end_idx].strip()
+            if trimmed and not clause_is_question(trimmed):
+                if set(split_words_lower(trimmed)) & ACK_WORDS:
+                    out.append(trimmed)
+            start = i + 1
+    return out
+
+
+def extract_ack_and_except_numbers(clauses: list[str]) -> tuple[set[int], set[int]]:
+    ack: set[int] = set()
+    exc: set[int] = set()
+    for cl in clauses:
+        low = cl.lower()
+        i = 0
+        n = len(low)
+        mode = 0
+        while i < n:
+            ch = low[i]
+            if "a" <= ch <= "z":
+                start = i
+                while i < n and low[i].isalnum():
+                    i += 1
+                w = low[start:i]
+                if w in EXCEPT_WORDS:
+                    if mode == 1:
+                        mode = 2
+                elif w in ACK_WORDS:
+                    mode = 1
+                elif w in ("yes", "no"):
+                    mode = 0
+                continue
+            if ch.isdigit():
+                prev_alnum = i > 0 and low[i - 1].isalnum()
+                start = i
+                while i < n and low[i].isdigit():
+                    i += 1
+                next_alpha = i < n and "a" <= low[i] <= "z"
+                if mode != 0 and not prev_alnum and not next_alpha:
+                    n1 = int(low[start:i])
+                    (exc if mode == 2 else ack).add(n1)
+                    j = i
                     while j < n and low[j] == " ":
                         j += 1
-                    s2 = j
-                    while j < n and low[j].isdigit():
+                    is_range = False
+                    if j < n and low[j] == "-":
                         j += 1
-                    after_alpha = j < n and "a" <= low[j] <= "z"
-                    if j > s2 and not after_alpha:
-                        n2 = int(low[s2:j])
-                        if n2 >= n1 and n2 - n1 <= 500:
-                            nums.update(range(n1, n2 + 1))
-                            i = j
-        else:
-            i += 1
-    return nums
+                        is_range = True
+                    elif low[j : j + 2] == "..":
+                        j += 2
+                        is_range = True
+                    elif low[j : j + 3] == "to ":
+                        j += 3
+                        is_range = True
+                    if is_range:
+                        while j < n and low[j] == " ":
+                            j += 1
+                        s2 = j
+                        while j < n and low[j].isdigit():
+                            j += 1
+                        after_alpha = j < n and "a" <= low[j] <= "z"
+                        if j > s2 and not after_alpha:
+                            n2 = int(low[s2:j])
+                            if n2 >= n1 and n2 - n1 <= 500:
+                                (exc if mode == 2 else ack).update(range(n1, n2 + 1))
+                                i = j
+            else:
+                i += 1
+    return ack, exc
 
 
 def subject_matches_words(subject: str, low_text: str, words: list[str]) -> bool:
@@ -644,51 +674,62 @@ def validate_owner_seen_text(
     target_items: list[dict],
     shown_subjects: list[str],
 ) -> None:
-    low = flat(owner_msg_text).lower()
-    words = split_words_lower(low)
-    wset = set(words)
-    if not (wset & ACK_WORDS):
+    ack_clauses = extract_non_question_ack_clauses(owner_msg_text)
+    if not ack_clauses:
         raise Failure("owner message does not acknowledge or clear items", 2)
+    ack_text = ". ".join(ack_clauses).lower()
+    words = split_words_lower(ack_text)
+    wset = set(words)
     if backlog:
-        if not ("backlog" in wset or "19 dec" in low or "dec 19" in low or "december" in wset):
+        if not ("backlog" in wset or "19 dec" in ack_text or "dec 19" in ack_text or "december" in wset):
             raise Failure("owner message does not clear the backlog", 2)
         return
     if subject and subject.strip():
-        if not subject_matches_words(subject, low, words):
+        if not subject_matches_words(subject, ack_text, words):
             raise Failure(f"owner message does not name subject '{subject}'", 2)
         return
-    nums = extract_ack_numbers(low)
+    nums, exc_in_text = extract_ack_and_except_numbers(ack_clauses)
+    names_pages = bool(wset & {"page", "pages", "report", "reports", "link", "links"})
     if len(targets) == 1 and targets[0].lower() == "all":
         if not (wset & {"all", "everything", "them", "both"}):
             raise Failure("owner message does not say to clear all shown items", 2)
         if except_pages:
-            if not (wset & EXCEPT_WORDS) or not (wset & {"page", "pages", "report", "reports", "link", "links"}):
+            if not (wset & EXCEPT_WORDS) or not names_pages:
                 raise Failure("owner message does not exclude pages", 2)
             return
         if except_nums:
             if not (wset & EXCEPT_WORDS):
                 raise Failure("owner message does not state an exception", 2)
+            if exc_in_text:
+                if set(except_nums) != exc_in_text:
+                    raise Failure("excluded numbers do not match owner message", 2)
+            elif not names_pages:
+                raise Failure("owner message does not name excluded items", 2)
             return
         if nums:
             raise Failure("owner message names specific item numbers instead of all", 2)
+        if exc_in_text:
+            raise Failure("owner message excludes specific items; pass --except", 2)
         if (wset & EXCEPT_WORDS) and (wset & {"page", "pages"}):
             raise Failure("owner message excludes pages; pass --except-pages or --except", 2)
         distinct_subs = {s.strip().lower() for s in shown_subjects if s.strip()}
         if len(distinct_subs) > 1:
             for s in shown_subjects:
-                if subject_matches_words(s, low, words):
+                if subject_matches_words(s, ack_text, words):
                     raise Failure("owner message names a single subject instead of all shown items", 2)
-        if low.startswith("seen "):
-            rest = low[5:].strip()
+        if ack_text.startswith("seen "):
+            rest = ack_text[5:].strip()
             if rest and rest not in ("all", "them", "both", "everything", "them all"):
                 rest_words = split_words_lower(rest)
                 if not any(subject_matches_words(s, rest, rest_words) for s in shown_subjects) and "all" not in rest_words:
                     raise Failure("owner message names a subject outside the last shown list", 2)
         return
     for n, it in zip(target_nums, target_items):
+        if n in exc_in_text:
+            raise Failure(f"owner message explicitly excluded item {n}", 2)
         if n in nums:
             continue
-        if nums or not text_matches_item(words, it):
+        if nums or exc_in_text or not text_matches_item(words, it):
             raise Failure(f"owner message does not match item {n}", 2)
 
 
@@ -1026,7 +1067,13 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             except Failure:
                 counts["rejected_clears"] = int(counts["rejected_clears"]) + 1
                 continue
-        if SEEN_CMD_RE.match(seen_text or "") or not (set(split_words_lower(seen_text or "")) & ACK_WORDS):
+        ack_clauses = extract_non_question_ack_clauses(seen_text or "")
+        ack_joined = ". ".join(ack_clauses).lower()
+        ack_words = split_words_lower(ack_joined)
+        if SEEN_CMD_RE.match(seen_text or "") or not ack_clauses or not (
+            text_matches_item(ack_words, it)
+            or subject_matches_words(str(it.get("subject") or ""), ack_joined, ack_words)
+        ):
             counts["rejected_clears"] = int(counts["rejected_clears"]) + 1
             continue
         cur_ver = item_time(it)
@@ -1151,25 +1198,25 @@ def find_omitted_agent_results(ch: list[dict], touched_tokens: set[str], touched
 
 
 def uncovered_notice_sentences(notice_text: str, matched_items: list[dict]) -> list[str]:
-    sents = split_notice_sentences(notice_text)
+    sents = [s for s in split_notice_sentences(notice_text) if not BOILERPLATE_SENTENCE_RE.match(s)]
     if not sents:
         return []
     if not matched_items:
         return sents
-    covered_tokens: set[str] = set()
-    covered_urls: set[str] = set()
+    per_item: list[tuple[set[str], set[str]]] = []
     for it in matched_items:
-        covered_tokens |= sentence_tokens(f"{it.get('subject')} {it.get('title')} {it.get('request')} {it.get('result')}")
-        for u in it.get("links") or []:
-            if u:
-                covered_urls.add(_norm_url(u))
+        toks = sentence_tokens(f"{it.get('subject')} {it.get('title')} {it.get('request')} {it.get('result')}")
+        urls = {_norm_url(u) for u in (it.get("links") or []) if u}
+        per_item.append((toks, urls))
     uncovered: list[str] = []
     for sent in sents:
         surls = {_norm_url(u) for u in URL_RE.findall(sent)}
         stoks = sentence_tokens(sent)
-        urls_ok = surls <= covered_urls
-        toks_ok = (stoks <= covered_tokens) if stoks else bool(surls and urls_ok)
-        if not (urls_ok and toks_ok):
+        covered_by_one = any(
+            (surls <= it_urls) and ((stoks <= it_toks) if stoks else bool(surls))
+            for it_toks, it_urls in per_item
+        )
+        if not covered_by_one:
             uncovered.append(sent)
     return uncovered
 
@@ -1785,6 +1832,39 @@ def run_sync(
                                     "at": m["at"],
                                     "parts_done": m["part_index"],
                                 }
+                    for cm in (m for m in ch if m["speaker"] == "COORDINATOR" and m["part_index"] == m["part_count"]):
+                        if not cm["text"].startswith("Earlier update ("):
+                            continue
+                        cm_matched = [
+                            it for it in store["items"]
+                            if it.get("status") == "unread"
+                            and (it.get("source_message_id") == cm["raw_id"] or it.get("asked_message_id") == cm["raw_id"])
+                        ]
+                        cm_uncovered = uncovered_notice_sentences(cm["text"], cm_matched)
+                        if not cm_matched or cm_uncovered:
+                            rem_body = " ".join(cm_uncovered) if cm_uncovered else flat(cm["text"])
+                            rem_links = list(dict.fromkeys(_norm_url(u) for u in URL_RE.findall(rem_body)))
+                            fb_ops = {
+                                "adds": [{
+                                    "subject": "Saved news",
+                                    "kind": "doc" if any(is_doc_url(u) for u in rem_links) else "news",
+                                    "title": first_sentence(rem_body)[:80] or "Delivered update",
+                                    "asked_message_id": cm["raw_id"],
+                                    "source_message_id": cm["raw_id"],
+                                    "asked_at": cm["at"],
+                                    "updated_at": cm["at"],
+                                    "request": "Delivered saved update",
+                                    "result": rem_body,
+                                    "links": rem_links,
+                                }],
+                                "updates": [],
+                                "clears": [],
+                            }
+                            fb_c = apply_ops(store, fb_ops, db_path, sign_in_path, verified_owners=verified_owners)
+                            for k in ("added", "updated", "cleared"):
+                                totals[k] = int(totals[k]) + int(fb_c[k])
+                            totals["added_ids"].extend(fb_c["added_ids"])
+                            totals["updated_ids"].extend(fb_c["updated_ids"])
                     for nm in (m for m in ch if m["speaker"] == "SAVED_NOTICE"):
                         if nm["part_index"] < nm["part_count"]:
                             cursors_map[nm["raw_id"]] = {
@@ -1956,6 +2036,8 @@ def main(argv: list[str] | None = None) -> int:
                         shot["check_in_id"] = ns.check_in_id
                     if ns.snapshot_out:
                         write_private_json(Path(ns.snapshot_out), shot)
+                    sys.stdout.write("\n".join(lines) + "\n")
+                    sys.stdout.flush()
                     store.setdefault("last_shown", {})[ns.thread] = shot
                     save_store(sp, store)
             else:
@@ -1966,7 +2048,8 @@ def main(argv: list[str] | None = None) -> int:
                     if ns.check_in_id:
                         shot["check_in_id"] = ns.check_in_id
                     write_private_json(Path(ns.snapshot_out), shot)
-            sys.stdout.write("\n".join(lines) + "\n")
+                sys.stdout.write("\n".join(lines) + "\n")
+                sys.stdout.flush()
             unread_cnt = sum(1 for it in store["items"] if it.get("status") == "unread")
             return finish(0, "ok", count=unread_cnt, shown=len(shown_ids), item_ids=shown_ids, item_versions=versions)
 
@@ -1998,6 +2081,8 @@ def main(argv: list[str] | None = None) -> int:
                         shot["check_in_id"] = ns.check_in_id
                     if ns.snapshot_out:
                         write_private_json(Path(ns.snapshot_out), shot)
+                    sys.stdout.write("\n".join(lines) + "\n")
+                    sys.stdout.flush()
                     store.setdefault("last_shown", {})[ns.thread] = shot
                     save_store(sp, store)
             else:
@@ -2008,7 +2093,8 @@ def main(argv: list[str] | None = None) -> int:
                     if ns.check_in_id:
                         shot["check_in_id"] = ns.check_in_id
                     write_private_json(Path(ns.snapshot_out), shot)
-            sys.stdout.write("\n".join(lines) + "\n")
+                sys.stdout.write("\n".join(lines) + "\n")
+                sys.stdout.flush()
             return finish(0, "ok", shown=len(shown_ids), item_ids=shown_ids, item_versions=versions)
 
         if cmd == "save-shown":

@@ -1166,6 +1166,12 @@ printf "LN=%s\\n" "$ln_out"
             self.assertEqual(r_glibc.returncode, 1)
             self.assertIn("GLIBC_2.38", r_glibc.stderr)
 
+    def test_checkout_selector_never_becomes_a_home_command(self):
+        shutil.copytree(ROOT / "blood/test-changed", self.src / "blood/test-changed")
+        subprocess.run([sys.executable, BLOOD_SCRIPT, "build", self.src], env=self.env(cc=self.fake_clang), check=True)
+        self.assertTrue((self.home / ".local/share/blood/bin/my tool").exists())
+        self.assertFalse((self.home / ".local/share/blood/bin/test-changed").exists())
+
     def test_installed_stamps_match_package_inputs(self):
         # The live audit must be able to compare this file without running source commands.
         manifest = ROOT / "dot_local/share/blood/expected.txt"

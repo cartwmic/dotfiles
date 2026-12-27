@@ -247,6 +247,18 @@ class PureDomainTests(unittest.TestCase):
             ),
             ["Deploy failed."],
         )
+        split_items = [
+            {"subject": "Audits", "title": "Backup audit", "request": "Backup audit", "result": "Backup audit ready.", "links": []},
+            {"subject": "Audits", "title": "Restore status", "request": "Restore", "result": "Restore failed.", "links": []},
+        ]
+        self.assertEqual(
+            UR.uncovered_notice_sentences(
+                "Backup audit ready. Restore failed. Backup failed. 1 of 3.",
+                split_items,
+            ),
+            ["Backup failed.", "1 of 3."],
+            "per-item matching must catch 'Backup failed.' even when 'backup' and 'failed' appear in separate items, and must keep '1 of 3.'",
+        )
 
 
 class JourneyAndParityTests(unittest.TestCase):
@@ -291,6 +303,9 @@ class JourneyAndParityTests(unittest.TestCase):
             "9 yes 10 i'd like everything to remain until explicitly acked from me. ack the new since last catch up. ack in progress. ack seen, all but the pages.",
             "user",
         )
+        add_msg(self.t3_home, "owner-except-2", "thread-main", "user", "2026-12-26T08:05:52Z", "seen all except 2", "user")
+        add_msg(self.t3_home, "owner-question-read", "thread-main", "user", "2026-12-26T08:05:55Z", "Have you read 2?", "user")
+        add_msg(self.t3_home, "owner-question-seen", "thread-main", "user", "2026-12-26T08:05:56Z", "Have you seen 1?", "user")
         add_msg(self.t3_home, "owner-old-predate", "thread-main", "user", "2026-12-26T07:00:00Z", "seen 1", "user")
         add_msg(self.t3_home, "owner-other-thread", "thread-other", "user", "2026-12-26T08:05:00Z", "seen 1", "user")
         add_msg(self.t3_home, "message:mcp:client%3Avoice-client-99:v-all", "thread-main", "user", "2026-12-26T08:06:00Z", "seen all", "agent")
@@ -410,6 +425,14 @@ class JourneyAndParityTests(unittest.TestCase):
                 self.assertEqual(self.run_cli(runner, ["seen", "--backlog", "--owner-message", "owner-typed-1"], state=st, log=lg).returncode, 2, "'seen 1' must never clear backlog")
                 self.assertEqual(self.run_cli(runner, ["seen", "1", "--owner-message", "owner-vote"], state=st, log=lg).returncode, 2, "decision vote '1 yes' must never clear unread item")
                 self.assertEqual(self.run_cli(runner, ["seen", "all", "--owner-message", "owner-all-but-pages"], state=st, log=lg).returncode, 2, "plain 'seen all' must refuse when owner excluded pages")
+                self.assertEqual(self.run_cli(runner, ["seen", "all", "--except", "1", "--owner-message", "owner-except-2"], state=st, log=lg).returncode, 2, "'seen all except 2' must refuse --except 1")
+                self.assertEqual(self.run_cli(runner, ["seen", "2", "--owner-message", "owner-except-2"], state=st, log=lg).returncode, 2, "'seen all except 2' must never clear item 2")
+                self.assertEqual(self.run_cli(runner, ["seen", "2", "--owner-message", "owner-question-read"], state=st, log=lg).returncode, 2, "question 'Have you read 2?' must never clear item 2")
+                self.assertEqual(self.run_cli(runner, ["seen", "1", "--owner-message", "owner-question-seen"], state=st, log=lg).returncode, 2, "question 'Have you seen 1?' must never clear item 1")
+                r_ex2 = self.run_cli(runner, ["seen", "all", "--except", "2", "--owner-message", "owner-except-2"], state=st, log=lg)
+                self.assertEqual(r_ex2.returncode, 0, r_ex2.stderr)
+                self.assertEqual(r_ex2.stdout, "Cleared 1 item.\n")
+                self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
                 r_ex_pages = self.run_cli(runner, ["seen", "all", "--except-pages", "--owner-message", "owner-all-but-pages"], state=st, log=lg)
                 self.assertEqual(r_ex_pages.returncode, 0, r_ex_pages.stderr)
                 rec["seen_except_pages"] = (r_ex_pages.returncode, r_ex_pages.stdout)
@@ -676,12 +699,19 @@ print(json.dumps({{"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001}
         add_msg(self.t3_home, "ov-ask", "thread-ov", "user", "2026-12-26T07:00:00Z", "Overlap question?", "user")
         add_msg(self.t3_home, "ov-ans", "thread-ov", "assistant", "2026-12-26T07:01:00Z", "Overlap answer.")
         ov_calls = self.tmp / "ov-calls.txt"
+        started_fifo = self.tmp / "ov-started.fifo"
+        release_fifo = self.tmp / "ov-release.fifo"
+        os.mkfifo(started_fifo)
+        os.mkfifo(release_fifo)
         ov_runner = self.tmp / "ov-model.py"
         ov_runner.write_text(
             f"""#!/usr/bin/env python3
-import json, sys, time
+import json, sys
 sys.stdin.read()
-time.sleep(0.4)
+with open({str(started_fifo)!r}, "w", encoding="utf-8") as f:
+    f.write("ready\\n")
+with open({str(release_fifo)!r}, "r", encoding="utf-8") as f:
+    f.read()
 with open({str(ov_calls)!r}, "a", encoding="utf-8") as f:
     f.write("1\\n")
 print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "Overlap answer", "asked_message_id": "ov-ask", "request": "Overlap question?", "result": "Overlap answer.", "links": [], "source_message_id": "ov-ans"}}], "updates": [], "clears": [], "cost_usd": 0.001}}))
@@ -701,14 +731,48 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         t1 = threading.Thread(target=run_one)
         t2 = threading.Thread(target=run_one)
         t1.start()
-        time.sleep(0.08)
+        with open(started_fifo, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), "ready")
         t2.start()
+        with open(release_fifo, "w", encoding="utf-8") as f:
+            f.write("go\\n")
         t1.join()
         t2.join()
         self.assertEqual([r.returncode for r in results], [0, 0])
         self.assertEqual(len(ov_calls.read_text(encoding="utf-8").splitlines()), 1, "overlapping sync must serialize and call model only once")
         ov_store = json.loads(st_ov.read_text(encoding="utf-8"))
         self.assertEqual(len(ov_store["items"]), 1, "overlapping sync must never duplicate unlinked answers")
+
+    def test_flushed_chat_bundle_is_captured_even_when_model_skips_it(self):
+        add_msg(
+            self.t3_home, "flush-1", "thread-flush", "user", "2026-12-26T07:10:00Z",
+            "Earlier update (2026-12-26T07:05:00Z). Later corrections take precedence. Agent update from lead:\nFlushed backup alert. 1 of 3.",
+            "agent",
+        )
+        st = self.tmp / "flush-state.json"
+        empty_runner = self.tmp / "empty-model.py"
+        empty_runner.write_text('#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\nprint(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))\n', encoding="utf-8")
+        empty_runner.chmod(0o755)
+        env = dict(
+            os.environ,
+            UNREAD_RESULTS_RUNNER=f"{sys.executable} {empty_runner}",
+            UNREAD_RESULTS_MODEL="test-small-model",
+            UNREAD_RESULTS_STATE=str(st),
+            UNREAD_RESULTS_LOG=str(self.tmp / "flush-log.jsonl"),
+            UNREAD_RESULTS_SCRUB_TERMS=str(self.scrub_file),
+            FLEET_VIEW_T3_DB=str(self.db),
+            UNREAD_RESULTS_SIGN_IN=str(self.sign_in),
+            UNREAD_RESULTS_NOW=NOW,
+        )
+        r = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-flush", "--since", "2026-12-26T06:50:00Z"],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        saved = json.loads(st.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved["items"]), 1)
+        self.assertIn("Flushed backup alert.", saved["items"][0]["result"])
+        self.assertIn("1 of 3.", saved["items"][0]["result"])
 
     def test_sync_atomic_pass1_pass2_rollback_on_pass2_failure(self):
         add_msg(self.t3_home, "a1-ask", "thread-atomic", "user", "2026-12-26T07:00:00Z", "Ask?", "user")

@@ -630,13 +630,14 @@ priv fn is_ack_token(w: str) -> bool {
     w == "seen"
         || w == "clear"
         || w == "cleared"
-        || w == "read"
-        || w == "done"
         || w == "ack"
         || w == "acked"
         || w == "acknowledged"
         || w == "saw"
-        || w == "got"
+}
+
+priv fn is_except_token(w: str) -> bool {
+    w == "but" || w == "except" || w == "without" || w == "keep" || w == "not"
 }
 
 priv fn has_ack_word(words: [str]) -> bool {
@@ -647,86 +648,127 @@ priv fn has_ack_word(words: [str]) -> bool {
 }
 
 priv fn has_exception_word(words: [str]) -> bool {
-    has_word(words, "but")
-        || has_word(words, "except")
-        || has_word(words, "without")
-        || has_word(words, "keep")
-        || has_word(words, "not")
+    for w in words {
+        if is_except_token(w) { return true }
+    }
+    false
 }
 
-priv fn extract_ack_numbers(s: str) -> Set<u64> {
-    let low = ascii_lower(s)
-    let b = std.bytes.of_str(low)
-    let nums = Set.new<u64>()
+priv fn clause_is_question(clause: str) -> bool {
+    let t = std.text.trim(ascii_lower(clause))
+    if t.is_empty() { return false }
+    if t.ends_with("?") { return true }
+    t.starts_with("have you ")
+        || t.starts_with("did you ")
+        || t.starts_with("would you ")
+        || t.starts_with("can you ")
+        || t.starts_with("could you ")
+}
+
+priv fn extract_non_question_ack_clauses(s: str) -> Vec<str> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let start = 0u64
     let i = 0u64
-    let active = false
-    while i < b.len() {
-        if b[i] == 46u8 || b[i] == 59u8 || b[i] == 10u8 {
-            if !(i + 1u64 < b.len() && b[i] == 46u8 && b[i + 1u64] == 46u8) {
-                active = false
+    while i <= b.len() {
+        let is_end = i == b.len()
+        let is_sep = !is_end && (
+            b[i] == 63u8 || b[i] == 33u8 || b[i] == 59u8 || b[i] == 10u8
+            || (b[i] == 46u8 && !(i + 1u64 < b.len() && b[i + 1u64] == 46u8) && !(i > 0u64 && b[i - 1u64] == 46u8))
+        )
+        if is_end || is_sep {
+            let end_idx = if !is_end && b[i] == 63u8 { i + 1u64 } else { i }
+            let raw = try { std.text.from_utf8_slice(b[start..end_idx])? } catch { _ => "" }
+            let trimmed = std.text.trim(raw)
+            if !trimmed.is_empty() && !clause_is_question(trimmed) {
+                let cw = split_words_lower(trimmed)
+                if has_ack_word(cw.view_of()) {
+                    out.push(trimmed)
+                }
             }
-            i = i + 1u64
-            continue
+            start = i + 1u64
         }
-        if b[i] >= 97u8 && b[i] <= 122u8 {
-            let start = i
-            while i < b.len() && is_ascii_alnum(b[i]) { i = i + 1u64 }
-            let w = try { std.text.from_utf8_slice(b[start..i])? } catch { _ => "" }
-            if is_ack_token(w) {
-                active = true
-            } else if w == "yes" || w == "no" {
-                active = false
+        i = i + 1u64
+    }
+    out
+}
+
+priv struct ParsedAckNums {
+    pub ack: Set<u64>,
+    pub exc: Set<u64>,
+}
+
+priv fn extract_ack_and_except_numbers(clauses: [str]) -> ParsedAckNums {
+    let ack = Set.new<u64>()
+    let exc = Set.new<u64>()
+    for cl in clauses {
+        let low = ascii_lower(cl)
+        let b = std.bytes.of_str(low)
+        let i = 0u64
+        let mode = 0u8
+        while i < b.len() {
+            if b[i] >= 97u8 && b[i] <= 122u8 {
+                let start = i
+                while i < b.len() && is_ascii_alnum(b[i]) { i = i + 1u64 }
+                let w = try { std.text.from_utf8_slice(b[start..i])? } catch { _ => "" }
+                if is_except_token(w) {
+                    if mode == 1u8 { mode = 2u8 }
+                } else if is_ack_token(w) {
+                    mode = 1u8
+                } else if w == "yes" || w == "no" {
+                    mode = 0u8
+                }
+                continue
             }
-            continue
-        }
-        if b[i] >= 48u8 && b[i] <= 57u8 {
-            let prev_alnum = i > 0u64 && is_ascii_alnum(b[i - 1u64])
-            let start = i
-            while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 { i = i + 1u64 }
-            let next_alpha = i < b.len() && b[i] >= 97u8 && b[i] <= 122u8
-            if active && !prev_alnum && !next_alpha {
-                let first_str = try { std.text.from_utf8_slice(b[start..i])? } catch { _ => "" }
-                if parse_u64_digits(first_str) is .Some(n1) {
-                    let _ = nums.insert(n1)
-                    let j = i
-                    while j < b.len() && b[j] == 32u8 { j = j + 1u64 }
-                    let is_range = false
-                    if j < b.len() && b[j] == 45u8 {
-                        j = j + 1u64
-                        is_range = true
-                    } else if j + 1u64 < b.len() && b[j] == 46u8 && b[j + 1u64] == 46u8 {
-                        j = j + 2u64
-                        is_range = true
-                    } else if j + 2u64 < b.len() && b[j] == 116u8 && b[j + 1u64] == 111u8 && b[j + 2u64] == 32u8 {
-                        j = j + 3u64
-                        is_range = true
-                    }
-                    if is_range {
+            if b[i] >= 48u8 && b[i] <= 57u8 {
+                let prev_alnum = i > 0u64 && is_ascii_alnum(b[i - 1u64])
+                let start = i
+                while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 { i = i + 1u64 }
+                let next_alpha = i < b.len() && b[i] >= 97u8 && b[i] <= 122u8
+                if mode != 0u8 && !prev_alnum && !next_alpha {
+                    let first_str = try { std.text.from_utf8_slice(b[start..i])? } catch { _ => "" }
+                    if parse_u64_digits(first_str) is .Some(n1) {
+                        if mode == 2u8 { let _ = exc.insert(n1) } else { let _ = ack.insert(n1) }
+                        let j = i
                         while j < b.len() && b[j] == 32u8 { j = j + 1u64 }
-                        let s2 = j
-                        while j < b.len() && b[j] >= 48u8 && b[j] <= 57u8 { j = j + 1u64 }
-                        let after_alpha = j < b.len() && b[j] >= 97u8 && b[j] <= 122u8
-                        if j > s2 && !after_alpha {
-                            let second_str = try { std.text.from_utf8_slice(b[s2..j])? } catch { _ => "" }
-                            if parse_u64_digits(second_str) is .Some(n2) {
-                                if n2 >= n1 && n2 - n1 <= 500u64 {
-                                    let k = n1
-                                    while k <= n2 {
-                                        let _ = nums.insert(k)
-                                        k = k + 1u64
+                        let is_range = false
+                        if j < b.len() && b[j] == 45u8 {
+                            j = j + 1u64
+                            is_range = true
+                        } else if j + 1u64 < b.len() && b[j] == 46u8 && b[j + 1u64] == 46u8 {
+                            j = j + 2u64
+                            is_range = true
+                        } else if j + 2u64 < b.len() && b[j] == 116u8 && b[j + 1u64] == 111u8 && b[j + 2u64] == 32u8 {
+                            j = j + 3u64
+                            is_range = true
+                        }
+                        if is_range {
+                            while j < b.len() && b[j] == 32u8 { j = j + 1u64 }
+                            let s2 = j
+                            while j < b.len() && b[j] >= 48u8 && b[j] <= 57u8 { j = j + 1u64 }
+                            let after_alpha = j < b.len() && b[j] >= 97u8 && b[j] <= 122u8
+                            if j > s2 && !after_alpha {
+                                let second_str = try { std.text.from_utf8_slice(b[s2..j])? } catch { _ => "" }
+                                if parse_u64_digits(second_str) is .Some(n2) {
+                                    if n2 >= n1 && n2 - n1 <= 500u64 {
+                                        let k = n1
+                                        while k <= n2 {
+                                            if mode == 2u8 { let _ = exc.insert(k) } else { let _ = ack.insert(k) }
+                                            k = k + 1u64
+                                        }
+                                        i = j
                                     }
-                                    i = j
                                 }
                             }
                         }
                     }
                 }
+            } else {
+                i = i + 1u64
             }
-        } else {
-            i = i + 1u64
         }
     }
-    nums
+    ParsedAckNums { ack, exc }
 }
 
 priv fn is_stop_word(w: str) -> bool {
@@ -780,15 +822,16 @@ priv fn validate_owner_seen_text(
     target_items: [Item],
     shown_subjects: [str],
 ) -> bool fails { DomainErr } {
-    let low = ascii_lower(flat(owner_msg_text))
-    let words = split_words_lower(low)
-    if !has_ack_word(words.view_of()) {
+    let ack_clauses = extract_non_question_ack_clauses(owner_msg_text)
+    if ack_clauses.is_empty() {
         fail DomainErr { detail: "owner message does not acknowledge or clear items", code: 2u8 }
     }
+    let ack_text = ascii_lower(std.text.join(ack_clauses.clone(), ". "))
+    let words = split_words_lower(ack_text)
     if backlog {
         let ok = has_word(words.view_of(), "backlog")
-            || low.contains("19 dec")
-            || low.contains("dec 19")
+            || ack_text.contains("19 dec")
+            || ack_text.contains("dec 19")
             || has_word(words.view_of(), "december")
         if !ok {
             fail DomainErr { detail: "owner message does not clear the backlog", code: 2u8 }
@@ -796,12 +839,20 @@ priv fn validate_owner_seen_text(
         return true
     }
     if subject is .Some(sub) && !std.text.trim(sub).is_empty() {
-        if !subject_matches_words(sub, low, words.view_of()) {
+        if !subject_matches_words(sub, ack_text, words.view_of()) {
             fail DomainErr { detail: "owner message does not name subject '${sub}'", code: 2u8 }
         }
         return true
     }
-    let nums = extract_ack_numbers(low)
+    let parsed = extract_ack_and_except_numbers(ack_clauses.view_of())
+    let nums = parsed.ack
+    let exc_in_text = parsed.exc
+    let names_pages = has_word(words.view_of(), "page")
+        || has_word(words.view_of(), "pages")
+        || has_word(words.view_of(), "report")
+        || has_word(words.view_of(), "reports")
+        || has_word(words.view_of(), "link")
+        || has_word(words.view_of(), "links")
     if targets.len() == 1u64 && ascii_lower(targets[0u64]) == "all" {
         let has_all = has_word(words.view_of(), "all")
             || has_word(words.view_of(), "everything")
@@ -811,12 +862,6 @@ priv fn validate_owner_seen_text(
             fail DomainErr { detail: "owner message does not say to clear all shown items", code: 2u8 }
         }
         if except_pages {
-            let names_pages = has_word(words.view_of(), "page")
-                || has_word(words.view_of(), "pages")
-                || has_word(words.view_of(), "report")
-                || has_word(words.view_of(), "reports")
-                || has_word(words.view_of(), "link")
-                || has_word(words.view_of(), "links")
             if !has_exception_word(words.view_of()) || !names_pages {
                 fail DomainErr { detail: "owner message does not exclude pages", code: 2u8 }
             }
@@ -826,10 +871,25 @@ priv fn validate_owner_seen_text(
             if !has_exception_word(words.view_of()) {
                 fail DomainErr { detail: "owner message does not state an exception", code: 2u8 }
             }
+            if !exc_in_text.is_empty() {
+                if except_nums.len() != exc_in_text.len() {
+                    fail DomainErr { detail: "excluded numbers do not match owner message", code: 2u8 }
+                }
+                for en in except_nums {
+                    if !exc_in_text.contains(en) {
+                        fail DomainErr { detail: "excluded item ${en} is not excluded in owner message", code: 2u8 }
+                    }
+                }
+            } else if !names_pages {
+                fail DomainErr { detail: "owner message does not name excluded items", code: 2u8 }
+            }
             return true
         }
         if !nums.is_empty() {
             fail DomainErr { detail: "owner message names specific item numbers instead of all", code: 2u8 }
+        }
+        if !exc_in_text.is_empty() {
+            fail DomainErr { detail: "owner message excludes specific items; pass --except", code: 2u8 }
         }
         if has_exception_word(words.view_of()) && (has_word(words.view_of(), "page") || has_word(words.view_of(), "pages")) {
             fail DomainErr { detail: "owner message excludes pages; pass --except-pages or --except", code: 2u8 }
@@ -841,13 +901,13 @@ priv fn validate_owner_seen_text(
         }
         if distinct_subs.len() > 1u64 {
             for s in shown_subjects {
-                if subject_matches_words(s, low, words.view_of()) {
+                if subject_matches_words(s, ack_text, words.view_of()) {
                     fail DomainErr { detail: "owner message names a single subject instead of all shown items", code: 2u8 }
                 }
             }
         }
-        if low.starts_with("seen ") {
-            let rest = std.text.trim(low[5u64..low.len()].clone())
+        if ack_text.starts_with("seen ") {
+            let rest = std.text.trim(ack_text[5u64..ack_text.len()].clone())
             if !rest.is_empty() && rest != "all" && rest != "them" && rest != "both" && rest != "everything" && rest != "them all" {
                 let any_sub = false
                 for s in shown_subjects {
@@ -862,8 +922,11 @@ priv fn validate_owner_seen_text(
     }
     for idx in 0u64..target_nums.len() {
         let n = target_nums[idx]
+        if exc_in_text.contains(n) {
+            fail DomainErr { detail: "owner message explicitly excluded item ${n}", code: 2u8 }
+        }
         if nums.contains(n) { continue }
-        if !nums.is_empty() || !text_matches_item(words.view_of(), target_items[idx]) {
+        if !nums.is_empty() || !exc_in_text.is_empty() || !text_matches_item(words.view_of(), target_items[idx]) {
             fail DomainErr { detail: "owner message does not match item ${n}", code: 2u8 }
         }
     }

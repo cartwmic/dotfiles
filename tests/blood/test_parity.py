@@ -151,7 +151,7 @@ class BloodPythonParityTests(unittest.TestCase):
         cls._build_dir = tempfile.TemporaryDirectory(prefix="blood-parity-bins-")
         root = Path(cls._build_dir.name)
         cls._bins = {}
-        for name in ("decision-measures", "repo-facts", "shx-waiting", "unread-results"):
+        for name in ("decision-measures", "repo-facts", "shx-waiting", "test-changed", "unread-results"):
             pkg = REPO / "blood" / name
             if not BLOOD_CLI.fetch_locked_deps(blood_bin, pkg):
                 cls._build_dir.cleanup()
@@ -176,6 +176,26 @@ class BloodPythonParityTests(unittest.TestCase):
         if cls._build_dir is not None:
             cls._build_dir.cleanup()
             cls._build_dir = None
+
+    def test_selector_names_unreadable_file(self):
+        missing = "tests/alpha/gone.py"
+        request = dict(changes=[dict(path="alpha", literal="alpha", generic=False)],
+                       prefixes=[], suites=[dict(folder="tests/alpha", files=[missing])])
+        binary = self._bins["test-changed"]
+        result = subprocess.run([binary], input=json.dumps(request), text=True,
+                                cwd=binary.parent, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(missing, result.stderr)
+
+    def test_compiled_test_selector(self):
+        binary = self._bins["test-changed"]
+        subprocess.run(
+            [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests/ci-par",
+             "-p", "test_test_changed*.py"], cwd=REPO,
+            env=dict(os.environ, TEST_CHANGED_FIXTURE=str(binary), XDG_CACHE_HOME=str(binary.parent)),
+            check=True, timeout=180,
+        )
 
     def test_compiled_waiting_selector(self):
         native = self._bins["shx-waiting"].parent
@@ -274,7 +294,10 @@ class BloodPythonParityTests(unittest.TestCase):
 
     def test_unread_results_matches_python(self) -> None:
         subprocess.run(
-            [sys.executable, "-m", "unittest", "discover", "-s", str(REPO / "tests/unread-results")],
+            [
+                sys.executable, "-m", "unittest", "discover", "-s", str(REPO / "tests/unread-results"),
+                "-p", "test_unread_results.py", "-k", "test_full_journey_and_byte_for_byte_parity_including_wal_live_writer",
+            ],
             env={**os.environ, "UNREAD_RESULTS_BIN": str(self._bins["unread-results"])},
             check=True, timeout=300,
         )

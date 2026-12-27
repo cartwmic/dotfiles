@@ -684,7 +684,7 @@ def read_saved_news_snapshot(thread):
     import notice_delivery as notices
     state = state_dir()
     queue = state / "waiting-main.json"
-    if not queue.exists() or notices.setting(state / "notice-minutes") != "catch-up":
+    if not queue.exists():
         return None, None
     try:
         if thread.removeprefix("mcp:") != notices.destination("main").removeprefix("mcp:"):
@@ -1078,7 +1078,7 @@ def print_check_in(lines, row, now, pending_queue, pending_news, ingested_notice
             return
         with (state / "notice.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if not pending_queue.exists() or notices.setting(state / "notice-minutes") != "catch-up":
+            if not pending_queue.exists():
                 return
             remaining = [entry for entry in json.loads(pending_queue.read_text()) if str(entry["id"]) not in ingested]
             if remaining:
@@ -1169,6 +1169,10 @@ def check_in(now, row, start, save_shown=True):
         ingested_notice_ids, unread_save_ctx,
     )
     row["chars"] = len(markdown(lines))
+    if "unread_save_shown" in (row.get("errors") or {}):
+        row["outcome"] = "partial"
+        return 1
+    return 0
     return 0
 
 

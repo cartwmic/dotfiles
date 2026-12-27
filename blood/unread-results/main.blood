@@ -383,14 +383,14 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             if snapshot_out is .Some(snap_path) {
                 write_private_text(snap_path, "${common.encode_pretty_ascii(shot)}\n")?
             }
+            let text = "${std.text.join(out.lines, "\n")}\n"
+            let _ = try { std.sys.Stdio.write_out(text)? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
             if save_shown {
                 store.last_shown.insert(thread.clone(), shot)
                 save_store(sp, store)?
             }
             let unread_cnt = 0u64
             for it in store.items { if it.status == "unread" { unread_cnt = unread_cnt + 1u64 } }
-            let text = "${std.text.join(out.lines, "\n")}\n"
-            let _ = try { std.sys.Stdio.write_out(text)? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
             write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .None, count: .Some(unread_cnt), duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.shown_ids.clone()), item_versions: .Some(out.versions.clone()), outcome: "ok", restored: .None, selection: .None, shown: .Some(out.shown_ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "show" {
@@ -403,12 +403,12 @@ priv fn run_cli() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.
             if snapshot_out is .Some(snap_path) && !show_seen {
                 write_private_text(snap_path, "${common.encode_pretty_ascii(shot)}\n")?
             }
+            let text = "${std.text.join(out.lines, "\n")}\n"
+            let _ = try { std.sys.Stdio.write_out(text)? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
             if save_shown && !show_seen {
                 store.last_shown.insert(thread.clone(), shot)
                 save_store(sp, store)?
             }
-            let text = "${std.text.join(out.lines, "\n")}\n"
-            let _ = try { std.sys.Stdio.write_out(text)? } catch { e => fail DomainErr { detail: "stdout failed: ${e.kind.message()}", code: 1u8 } }
             write_log(log_path, LogRow { action: cmd.clone(), action_id: action_id.clone(), check_in_id: check_in_id.clone(), cleared: .None, count: .None, duration_ms: timer.elapsed_ms(), error: .None, item_ids: .Some(out.shown_ids.clone()), item_versions: .Some(out.versions.clone()), outcome: "ok", restored: .None, selection: .None, shown: .Some(out.shown_ids.len()), thread: .Some(thread.clone()), utc: utc.clone() })
             .Ok(0u8)
         } else if cmd == "save-shown" {

@@ -687,9 +687,8 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
         fake_runner = self.dir / "scout-slow.py"
         fake_runner.write_text(
             """#!/usr/bin/env python3
-import json, sys, time
+import json, sys
 sys.stdin.read()
-time.sleep(0.25)
 print(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))
 """,
             encoding="utf-8",
@@ -699,7 +698,7 @@ print(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))
             "--since", hours_ago(4),
             HOME=self.home(),
             FLEET_VIEW_UNREAD_SYNC="1",
-            FLEET_VIEW_UNREAD_SYNC_BUDGET="0.05",
+            FLEET_VIEW_UNREAD_SYNC_BUDGET="0.000001",
             UNREAD_RESULTS_SCRUB_TERMS=str(scrub),
             UNREAD_RESULTS_RUNNER=f"{sys.executable} {fake_runner}",
             UNREAD_RESULTS_MODEL="test-scout",
@@ -709,6 +708,18 @@ print(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))
         remaining = json.loads(queue.read_text())
         self.assertEqual([e["id"] for e in remaining], ["n-later"])
         self.assertNotIn("shown", remaining[0], "unsynced notice must not be stamped shown before unread-results reads it")
+
+        (self.state / "notice-minutes").write_text("20")
+        switched = self.view(
+            "--since", hours_ago(4),
+            HOME=self.home(),
+            FLEET_VIEW_UNREAD_SYNC="1",
+            UNREAD_RESULTS_SCRUB_TERMS=str(scrub),
+            UNREAD_RESULTS_RUNNER=f"{sys.executable} {fake_runner}",
+            UNREAD_RESULTS_MODEL="test-scout",
+        )
+        self.assertIn("Later report", switched, "queued notice must still be ingested even after switching off catch-up mode")
+        self.assertFalse(queue.exists())
 
     def test_status_material_includes_work_changes_finishes_and_waits(self):
         self.say("19:59", "so whats currently in flight?", "owner")
