@@ -298,14 +298,24 @@ class PureDomainTests(unittest.TestCase):
             self.assertEqual(store["items"][4]["result"], "Certificate expired.")
             UR.apply_ops(store, {
                 "adds": [],
-                "updates": [{
-                    "id": "m-0004",
-                    "result": "Disk still full.",
-                    "source_message_id": "agent-msg-1",
-                    "updated_at": "2026-12-26T07:10:00Z",
-                }],
+                "updates": [
+                    {
+                        "id": "m-0004",
+                        "result": "Disk still full.",
+                        "source_message_id": "agent-msg-1",
+                        "updated_at": "2026-12-26T07:10:00Z",
+                    },
+                    {
+                        "id": "m-0004",
+                        "result": "Backup works again.",
+                        "links": ["https://shartifacts.example.invalid/view/aud1"],
+                        "source_message_id": "agent-msg-1",
+                        "updated_at": "2026-12-26T07:10:00Z",
+                    },
+                ],
             }, db, si)
-            self.assertEqual(store["items"][3]["result"], "Backup works again. Disk still full.", "same-message update to an ordinary unread item must append rather than overwrite")
+            self.assertEqual(store["items"][3]["result"], "Backup works again. Disk still full.", "same-message update already contained in unread item must keep full text while adding links")
+            self.assertEqual(store["items"][3]["links"], ["https://shartifacts.example.invalid/view/aud1"])
 
 
 class JourneyAndParityTests(unittest.TestCase):

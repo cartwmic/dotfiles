@@ -819,9 +819,9 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 and src_u
                 and src_u == str(it.get("source_message_id") or "")
                 and old_res
-                and new_res.lower() not in old_res.lower()
             ):
-                it["result"] = f"{old_res} {new_res}"
+                if new_res.lower() not in old_res.lower():
+                    it["result"] = f"{old_res} {new_res}"
             else:
                 it["result"] = new_res
         new_links = prepend_unique_links(list(it.get("links") or []), incoming_links)
