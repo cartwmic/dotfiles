@@ -138,18 +138,30 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const plane = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
       const handoffs = existsSync(handoffFile) ? JSON.parse(readFileSync(handoffFile, "utf8")).handoffs ?? {} : {};
       let queue = "";
-      if (args.length && args[0] !== "--review") {
-        const project = args[1]?.split("-")[0];
-        if (!project || !/^[A-Z][A-Z0-9]*$/.test(project)) throw Error("Supply a project key");
-        const fresh = await runCommandResult(plane, ["list", project, "--state", "Todo", "--json", "--leads"], {
-          timeout: 90000, env: { ...process.env, LEAD_NEXT_JOB_KIND: "lead" },
-        });
-        if (fresh.code !== 0 || fresh.timedOut) throw Error("Cannot refresh lead assignments");
-        queue = fresh.stdout;
-        for (const key of Object.keys(handoffs)) if (key.startsWith(project + "-")) delete handoffs[key];
-        for (const row of JSON.parse(queue)) if (row.group === "started") handoffs[row.key] = row;
+      const report = args[0] === "--forecast";
+      if (args.length) {
+        const requested = report ? args[1] : args[0] === "--review" ? undefined : args[1]?.split("-")[0];
+        const projects = new Set<string>(["AGENT"]);
+        if (requested) projects.add(requested);
+        for (const key of Object.keys(handoffs)) projects.add(key.split("-")[0]!);
+        for (const start of state.starts) {
+          if (!start.reported && start.kind === "lead" && start.item && (!start.id || !ended.get(start.id)))
+            projects.add(start.item.split("-")[0]!);
+        }
+        await Promise.all([...projects].map(async project => {
+          if (!/^[A-Z][A-Z0-9]*$/.test(project)) throw Error("Supply a project key");
+          const stateName = report && project === requested ? args[2]! : "Todo";
+          const fresh = await runCommandResult(plane, ["list", project, "--state", stateName, "--json", "--leads"], {
+            timeout: 90000, env: { ...process.env, LEAD_NEXT_JOB_KIND: "lead" },
+          });
+          if (fresh.code !== 0 || fresh.timedOut) throw Error("Cannot refresh lead assignments for " + project);
+          if (project === requested) queue = fresh.stdout;
+          for (const key of Object.keys(handoffs)) if (key.startsWith(project + "-")) delete handoffs[key];
+          for (const row of JSON.parse(fresh.stdout)) if (row.group === "started") handoffs[row.key] = row;
+        }));
       }
       const paused = pausedLeads(handoffs);
+      for (const turns of groups.values()) for (const t of turns) if (t.end == null) paused.delete(t.id);
       for (const turns of groups.values()) for (const t of turns) t.paused = paused.has(t.id);
       const measured = weekly
         .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
@@ -210,9 +222,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const active = db.prepare(`SELECT 1 FROM workflow_runs WHERE workflow='review' AND run_id=?
         AND status NOT IN ('completed','failed','cancelled')`);
       for (const id of Object.keys(panels)) if (!active.get(id)) delete panels[id];
-      const holds = Object.entries(panels).filter(([id]) => id !== args[1]).map(([id, reviews]) => ({ id, reviews }));
+      const holds = Object.entries(panels).filter(([id]) => !request || id !== args[1]).map(([id, reviews]) => ({ id, reviews }));
       for (const s of state.starts) {
-        if (s.reviews && !s.reported && (!s.id || (!ended.get(s.id) && (!request || request.lead !== s.id))))
+        if (s.reviews && !s.reported && !paused.has(s.id) && (!s.id || (!ended.get(s.id) && (!request || request.lead !== s.id))))
           holds.push({ id: "", reviews: s.reviews });
       }
       reserveReviews(measured, holds, id => db.prepare(`SELECT DISTINCT turn_id FROM workflow_steps
@@ -294,6 +306,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             costs("lead") + " or " + costs("player"),
         });
       }
+      if (report) return JSON.stringify({ utc, allowances: rows, items: JSON.parse(queue) });
       if (args.length) {
         const [, item, path] = args as [string, string, string];
         const brief = readFileSync(path, "utf8").trim();

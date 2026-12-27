@@ -151,8 +151,9 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   // Measure from the beginning of the preceding meter value. One flat
   // reading alone cannot tell us that the account has stopped spending.
   let current = a.perHour ?? a.range?.perHour ?? 0;
-  if (a.basisHours && samples.length) {
-    let from = at - a.basisHours * HOUR;
+  const basis = a.perHour == null ? a.range?.hours : a.basisHours;
+  if (basis && samples.length) {
+    let from = at - basis * HOUR;
     const last = samples.at(-1)!;
     let i = samples.length - 1;
     const sameWindow = (j: number) => j >= 0 && Date.parse(samples[j]!.at) >= from &&

@@ -19,6 +19,8 @@ priv struct Launch { pub key: str, pub at: str, pub item: str = "", pub id: str 
 @derive(std.Json)
 priv struct Dispatch { pub starts: Vec<Launch> = [] }
 @derive(std.Json)
+priv struct Forecast { pub items: Vec<QueueItem>, pub utc: str, pub allowances: Vec<AllowanceRow> }
+@derive(std.Json)
 priv struct WorkflowsRow { pub action: str = "", @std.Json(rename: "test") pub is_test: Option<bool>, pub utc: Option<str>, @std.Json(rename: "checkedAt") pub checked_at: Option<str>, pub allowances: Option<Vec<AllowanceRow>> }
 @derive(std.Json)
 pub struct SqlThreadRow { pub title: Option<str>, pub model: Option<str>, pub thread_id: str = "", pub driver: Option<str>, pub created_at: Option<str>, pub settled_at: Option<str> }
@@ -74,7 +76,7 @@ priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
 priv fn run_cmd(program: str, argv: Vec<str>, allow_exit_2: bool) -> str needs { std.sys.Process } fails { RunError } {
     let cmd = std.sys.command(program)
     for a in argv { std.sys.arg(mut cmd, a) }
-    std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
+    std.sys.timeout(mut cmd, if argv.contains("--forecast") { 120_000_000_000 } else { CMD_TIMEOUT_NS })
     let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail RunError { detail: "$program failed to start: ${e.kind.message()}" } }
     if out.timed_out { fail RunError { detail: "$program timed out" } }
     match out.status {
@@ -272,10 +274,24 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
     let query: Vec<str> = ["list", cli.project.clone(), "--state", cli.state.clone(), "--json"]
     if !player { query.push("--leads") }
     let snapshot = env_or("LEAD_NEXT_BOARD_FILE", "")
-    let plane_json = if snapshot.is_empty() {
-        run_cmd(env_or("LEAD_NEXT_PLANE_BIN", std.path.join(home, ".local/bin/plane-item")), query, false)?
-    } else { read_opt(snapshot) ?? "" }
-    let items = try { std.json.decode<Vec<QueueItem>>(plane_json)? } catch { e => fail RunError { detail: "plane-item JSON: ${e.format()}" } }
+    let replay = env_or("LEAD_NEXT_WORKFLOWS_LOG", "")
+    let script = std.path.join(home, ".local/share/steward-checks/allowance-check.ts")
+    let meters = std.path.join(env_or("XDG_STATE_HOME", std.path.join(home, ".local/state")), "steward-checks/allowances")
+    let live = try { std.sys.Fs.exists(script)? && std.sys.Fs.exists(std.path.join(meters, "history.jsonl"))? && !std.sys.Fs.exists(std.path.join(meters, "manual"))? } catch { std.sys.IoError { .. } => false }
+    let (items, reading_utc, allowances) = if live && snapshot.is_empty() && replay.is_empty() && !player {
+        let raw = run_cmd("node", ["--experimental-strip-types", script, "--forecast", cli.project.clone(), cli.state.clone()], false)?
+        let report = try { std.json.decode<Forecast>(raw)? } catch { e => fail RunError { detail: "forecast unavailable: ${e.format()}" } }
+        let utc: Option<str> = .Some(report.utc)
+        (report.items, utc, report.allowances)
+    } else {
+        let plane_json = if snapshot.is_empty() {
+            run_cmd(env_or("LEAD_NEXT_PLANE_BIN", std.path.join(home, ".local/bin/plane-item")), query, false)?
+        } else { read_opt(snapshot) ?? "" }
+        let board = try { std.json.decode<Vec<QueueItem>>(plane_json)? } catch { e => fail RunError { detail: "plane-item JSON: ${e.format()}" } }
+        let log = if replay.is_empty() { std.path.join(ops, "workflows.jsonl") } else { replay }
+        let (utc, rows) = latest_allowances(read_tail(log, WORKFLOWS_TAIL_BYTES) ?? "")
+        (board, utc, rows)
+    }
 
     let oi_json = run_cmd(env_or("LEAD_NEXT_OPEN_ITEMS_BIN", std.path.join(home, ".local/bin/open-items")), ["--json"], true)?
     let oi_rows = try { std.json.decode<Vec<OpenItemRow>>(oi_json)? } catch { e => fail RunError { detail: "open-items JSON: ${e.format()}" } }
@@ -296,7 +312,6 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
         }
     }
 
-    let (reading_utc, allowances) = latest_allowances(read_tail(env_or("LEAD_NEXT_WORKFLOWS_LOG", std.path.join(ops, "workflows.jsonl")), WORKFLOWS_TAIL_BYTES) ?? "")
     let net_new: Map<str, i64> = Map.new()
     let t3_db = env_or("LEAD_NEXT_T3_DB", std.path.join(home, ".t3/userdata/statev2.sqlite"))
     let accounts: Map<str, str> = Map.new()

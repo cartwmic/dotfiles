@@ -359,6 +359,24 @@ esac""")
             self.assertIn("opus: current use", held.stdout, held.stderr)
             self.assertIn("points/hour, budget", held.stdout)
             self.assertIn("neon: weekly reading failed", held.stdout)
+        # A different project uses the same account, including for review requests.
+        env["LEAD_NEXT_PLANE_BIN"] = str(self.plane_bin)
+        state_file = meters / "dispatch.json"
+        other = dict(key="OTHER-8", group="started", lead="quiet", handoff="Waits for: a place")
+        cache.write_text(json.dumps(dict(handoffs={"OTHER-8": dict(other, handoff="Waits for: build")})))
+        state_file.write_text(json.dumps(dict(since=at(-240), starts=[
+            dict(item="OTHER-8", id="quiet", kind="lead", key="codex", at=at(-90), cost=1, reviews=["claudeAgent"])])))
+        _write_fake_bin(self.plane_bin, f'if test "$2" = OTHER; then cat "{self.dir}/other"; else cat "{self.plane_file}"; fi')
+        for paused_now in (True, False):
+            (self.dir / "other").write_text(json.dumps([other if paused_now else dict(other, handoff="Waits for: build")]))
+            held = start()
+            rows = [json.loads(line) for line in (cache.parent / "workflows.jsonl").read_text().splitlines()]
+            measured = next(r for r in reversed(rows) if r.get("outcome") == "measured")
+            self.assertEqual(measured["accounts"][0]["reviewHold"], 0 if paused_now else 0.15)
+        live = self.run_cli("--project", "JOB", "--json", now=at(0), extra_env={**env, "LEAD_NEXT_WORKFLOWS_LOG": ""})
+        self.assertEqual(live.returncode, 0, live.stderr)
+        self.assertTrue(any(m["capacity"] for m in json.loads(live.stdout)["models"]))
+        state_file.unlink()
         cache.unlink()
         self.plane_file.write_text(old_board)
         self.assertTrue(marker.exists(), "a stale pause must not decide a start before the board read")
@@ -387,6 +405,8 @@ esac""")
                                      "--review",run,*prior],env={**os.environ,**env},text=True,capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
+        marker.unlink()
+        _write_fake_bin(self.plane_bin, f'touch "{marker}"; cat "{self.plane_file}"')
         import sqlite3
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0],google])))
         import threading
@@ -397,6 +417,7 @@ esac""")
             release.start()
             try:
                 self.assertEqual(select("review")["accounts"], ["codex","antigravity"])
+                self.assertTrue(marker.exists(), "review selection must refresh the board")
             finally:
                 release.join()
         self.assertEqual(select("review", "codex", "antigravity", "claudeAgent")["accounts"], ["codex","antigravity"])

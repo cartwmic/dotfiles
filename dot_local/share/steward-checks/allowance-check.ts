@@ -50,7 +50,7 @@ function readExpected(file: string): { expected: Expected; expectedSince?: numbe
 
 const env = process.env;
 const home = env.HOME || homedir();
-const starting = ["--start","--player","--review"].includes(process.argv[2] ?? "");
+const starting = ["--start","--player","--review","--forecast"].includes(process.argv[2] ?? "");
 const input = (starting ? { now: Date.now(), marks: {} } : JSON.parse(readFileSync(0,"utf8"))) as
   { now: number; marks: Marks; test?: boolean; balance?: boolean };
 const reply = await readT3(starting ? join(home, ".local/bin/t3") : process.argv[process.argv.indexOf("--t3") + 1]!);

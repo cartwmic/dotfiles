@@ -533,3 +533,12 @@ it("stops reserving a paused lead for reviews while keeping build waits and paid
   assert.equal(paused.measured, waiting.measured);
   assert.ok(paused.reviewBudget(0).spare > waiting.reviewBudget(0).spare);
 });
+
+it("uses the fallback rate's own window to remove stopped work after renewal", () => {
+  const meter = { ...row, perHour: null, basisHours: null,
+    range: { side: "too fast" as const, hours: 0.5, perHour: 3.99, mayUsePerHour: 0.59 } };
+  const burst = { ...done, start: now - hour / 2 };
+  assert.equal(forecast(meter, [burst], history, now).recent, 0);
+  assert.equal(forecast(meter, [{ ...burst, finished: false, paused: true }], history, now).recent, 0);
+  assert.equal(forecast(meter, [{ ...burst, finished: false }], history, now).recent, 3.99);
+});
