@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { intentBody } from "../../.local/share/agent-harness/change/intent.ts";
 import { askedRound, assignment, circles as judgeCircles, claimedLines, doubts, finished, firstLook, firstLookPassed, lastThread, fitsKey, fitsQuestion, lineKeys, madeUp, markKey, matchesExecution, mustHold, needsAnswer, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
-import type { Finding, Reviewed } from "../../.local/share/agent-harness/change/review.ts";
+import type { Finding, Reviewed, Seat } from "../../.local/share/agent-harness/change/review.ts";
 import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change/units.ts";
 import { harnessOfInstance, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
@@ -160,14 +160,15 @@ workflow("review", {
     return value ?? { outcome: "failed", summary: reason! };
   });
 
-  // One pass is one round. After "fixed", the first pass may be a first look: only the one or two reviewers who raised the
-  // serious findings read the repair, in their own chat. When they find it done, a second pass is the full round of all.
-  const pass = (s: string, full: boolean) => Effect.gen(function* () {
+  const pass = (s: string, checked?: Loaded) => Effect.gen(function* () {
   const opened = yield* attempt("load" + s, "load", async () => {
     const start = Date.now();
     const pins = [await io.pin(p.pr)];
     const base = await io.fetchAll(pins);
     const item = await io.load(pins[0], base, true);
+    if (checked && (checked.head !== item.head || checked.intent.sha256 !== item.intent.sha256 || checked.fork !== item.fork)) {
+      throw Error("The change moved during the first look. Run change review " + p.pr + " again");
+    }
     const principlesText = fs.readFileSync(principles, "utf8"), all = lineKeys(item.intent, principlesText);
     await io.take(p.pr, run.id);
     const covers = claimedLines(item.body, item.intent.lines.length);
@@ -176,7 +177,7 @@ workflow("review", {
     const at = { head: item.head, fork: item.fork, intent: item.intent.sha256, run: run.id, required: reviewers.map(({ name, model }) => ({ name, model })) };
     const record = addEntry(p.repo, p.pr, now => {
       mustHold(now, p.pr, run.id);
-      const raisers = full ? [] : firstLook(now, at, reviewers).map(({ name, model }) => ({ name, model }));
+      const raisers = firstLook(now, at, at.required);
       const opening = raisers.length ? { ...at, look: "first" as const, required: raisers } : at;
       return newRound(now, opening) === now ? null : { type: "round", ...opening };
     });
@@ -200,7 +201,6 @@ workflow("review", {
       const { choice = "approve" } = await io.evidence("answer", markKey(record, item.id)) ?? {};
       if (choice !== "approve") refused.push(item);
     }
-    // A reviewer starts fresh each round, so it knows only what is told here. The brief already tells what `settled` says of its last doubt, so that one is left out.
     const answered = (seat: Reviewer, before?: Reviewed): Answered[] => (["declined", "follow-up"] as const).flatMap(mark => withMark(record, mark).map(finding => ({ ...finding, mark })))
       .filter(({ id }) => !refused.some(item => item.id === id))
       .filter(({ id }) => id !== (before && !before.fits && settled(seat) ? lastDoubt(seat)?.id : ""));
@@ -213,7 +213,10 @@ workflow("review", {
       if (before && same && !fixed.length) {
         await saveAnswer(io, p, run.id, at, round, { ...before, kind: "unchanged" }, []);
         log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, covers, fits: before.fits, reason: "nothing changed since this reviewer last finished" });
-      } else jobs.push({ seat, kind: since ? "fixes" : "full", from, conflict, fixed, before, settled: settled(seat), answered: answered(seat, before), refused, ...(first ? { thread: lastThread(record, seat) } : {}) });
+      } else {
+        const thread = first ? lastThread(record, seat) || (since && await io.evidence("review-thread", since.run, "review-" + seat.name, seat.model)) : undefined;
+        jobs.push({ seat, kind: since ? "fixes" : "full", from, conflict, fixed, before, settled: settled(seat), answered: answered(seat, before), refused, thread });
+      }
     }
     // The same text for every reviewer that reads the same diff. Which files are generated is read from main, so an old branch or folder has it too.
     const texts: Record<string, Texts> = {};
@@ -225,9 +228,12 @@ workflow("review", {
       const diff = await read(":(exclude,attr:linguist-generated)").catch(() => "");
       texts[from] = { principles: principlesText, diff: diff.length < LONGEST_BRIEF ? diff : "", left };
     }
-    return { item, at, round, jobs, start, all, reviewers, covers, texts, refused: refused.map(({ id }) => id), first };
+    return { item, at, round, jobs, start, all, reviewers, covers, texts, refused: refused.map(({ id }) => id), first, required: current.required };
   });
-  if (opened.reason) return { reason: opened.reason } as any;
+  if (opened.reason) return { ok: false as const, reason: opened.reason };
+  const first = !!opened.value.first;
+  const askedSeats: Seat[] = first ? opened.value.required : opened.value.reviewers;
+  const phase = first ? { look: "first" } : {};
   const { item, at, round, start, all, reviewers, covers }: { item: Loaded; at: { head: string; intent: string }; round: number; start: number; all: string[]; reviewers: Reviewer[]; covers: number[] } = opened.value;
   const jobs: Job[] = opened.value.jobs, texts: Record<string, Texts> = opened.value.texts, refused: string[] = opened.value.refused ?? [];
 
@@ -278,7 +284,8 @@ workflow("review", {
     if (!threadId) return false;
     const linkNote = linkReason ? " This looks like it is going in circles: " + linkReason + "." : "";
     const sent = await sendToThread((bin, args, opts) => runCommand(bin, args, { ...opts, cwd: p.projectPath }), threadId, p.repo + "#" + p.pr + ": " + seat.name +
-      " found " + count + " serious so far." + linkNote + " Read it with change settle " + p.pr + " and start the repair. The other reviewers still read " + item.head.slice(0, 9) +
+      " found " + count + " serious so far." + linkNote + " Read it with change settle " + p.pr + " and start the repair. " +
+      (reading.size > 1 ? "The other reviewers still read " : "The first check continues on ") + item.head.slice(0, 9) +
       ". Mark nothing until the notice that the review ended.");
     if (!sent.ok) throw Error("The notice was not sent: " + sent.detail);
     return true;
@@ -301,7 +308,6 @@ workflow("review", {
     const missing = (rows: { key: string }[]) => keys.filter(key => !rows.some(row => row.key === key));
     // In plan mode Claude asks a person before it uses a connected tool that is not marked read-only, and nobody answers. For Claude only the brief says to change nothing.
     const text = fittingBrief(texts[job.from], fitting => brief(p, item, job, all, principles, hints, covers, fitting));
-    // A first look goes on in the reviewer's own chat, which still knows the finding. T3 continuations inherit the project, the model and the mode.
     const answer = job.thread ? yield* agent.try(name, { thread: { threadId: job.thread }, brief: text, returns: Answer, timeout: "20 minutes" }) : yield* agent.try(name, { project: p.project, interactionMode: harnessOfInstance(seat.instanceId) === "claude" ? "default" : "plan", model: modelOf(seat),
       title: "Review " + p.repo + "#" + p.pr + " " + seat.name, brief: text, returns: Answer, timeout: "20 minutes" });
     const ran = yield* attempt("check-" + seat.name + s, "review", () => observed(answer, name, seat));
@@ -315,7 +321,7 @@ workflow("review", {
       ];
       await saveAnswer(io, p, run.id, at, round, { name: seat.name, model: seat.model, executedModel,
         kind: job.kind, covered: keys.filter(key => !skipped.includes(key)), skipped, fits, fitsReason, thread: answer.thread.threadId }, found);
-      log("review", skipped.length ? "incomplete" : "recorded", start, { reviewer: seat.name, model: executedModel, head: item.head, round, kind: job.kind, covers, findings: found.length, dropped: found.filter(madeUp).length, skipped, fits });
+      log("review", skipped.length ? "incomplete" : "recorded", start, { ...phase, reviewer: seat.name, model: executedModel, head: item.head, round, kind: job.kind, covers, findings: found.length, dropped: found.filter(madeUp).length, skipped, fits });
       // The record decides what is serious, so a repair that failed and a misfit count too.
       const serious = withMark(readRecord(p.repo, p.pr)!).filter(item => item.round === round && item.reviewer === seat.name && item.serious && needsAnswer(item)).length;
       return { left: skipped.length ? seat.name + " skipped " + skipped.join(", ") : "", serious };
@@ -330,7 +336,7 @@ workflow("review", {
         earlyCircles = earlyLink.reason;
         if (logLinksNow) circlesLogged = true;
       }
-      const sendFirst = Boolean(value?.serious && !told && reading.size > 1);
+      const sendFirst = Boolean(value?.serious && !told && (reading.size > 1 || (first && value.left)));
       const sendCircles = Boolean(!sendFirst && linkReason && !toldCircles && reading.size > 1);
       if (sendFirst) {
         told = true;
@@ -366,20 +372,21 @@ workflow("review", {
     reading.delete(job.seat.name);
     return why;
   })), { concurrency: "unbounded" });
-  return { item, at, round, start, reviewers, refused, jobs, left, circlesLogged, earlyCircles, first: !!opened.value.first };
+  return { ok: true as const, item, at, round, start, reviewers, refused, jobs, left, circlesLogged, earlyCircles, first, askedSeats };
   });
 
-  const once = yield* pass("", false);
-  if (once.reason) return yield* end(Date.now(), () => ({ outcome: "refused", summary: once.reason }));
+  const once = yield* pass("");
+  if (!once.ok) return yield* end(Date.now(), () => ({ outcome: "refused", summary: once.reason }));
   let ran = once, firstNote = "";
   if (once.first) {
-    const names = once.jobs.map((job: Job) => job.seat.name).join(" and ") || "the reviewers who raised them";
+    const names = once.askedSeats.map(({ name }) => name).join(" and ");
     const done = yield* attempt("first-look", "load", async () => firstLookPassed(readRecord(p.repo, p.pr)!, once.round));
+    if (done.reason) return yield* end(once.start, () => ({ outcome: "refused", summary: done.reason! }));
     if (done.value) {
-      const all = yield* pass("-full", true);
-      if (all.reason) return yield* end(Date.now(), () => ({ outcome: "refused", summary: all.reason }));
+      const all = yield* pass("-full", once.item);
+      if (!all.ok) return yield* end(once.start, () => ({ outcome: "refused", summary: all.reason }));
       ran = all;
-      firstNote = "First look: " + names + " found the repair done, so every reviewer read it again.";
+      firstNote = "First look: " + names + " finished. The whole review started.";
     } else firstNote = "First look: only " + names + " read the repair, and it is not done yet. The other reviewers were not woken.";
   }
   const { item, at, round, start, reviewers, refused, jobs, left } = ran;
@@ -432,12 +439,12 @@ workflow("review", {
     circles = judged.value ?? "";
   }
 
-  return yield* end(start, () => {
+  return yield* end(once.start, () => {
     const record = readRecord(p.repo, p.pr);
     const open = record ? withMark(record) : [];
     const asked = askedRound(record, round, at);
-    // A first look waits only for those it asked.
-    const waiting = reviewers.filter(seat => !asked?.look || asked.required!.some(({ name }) => name === seat.name)).filter(seat => !asked || !finished(asked, seat)).map(seat => seat.name);
+    const waiting = ran.askedSeats.filter(seat => !asked || !finished(asked, seat)).map(seat => seat.name);
+    if (ran.first && waiting.length) firstNote = "First look: incomplete. The other reviewers were not woken.";
     const answers = open.filter(finding => needsAnswer(finding)).length;
     return { outcome: waiting.length ? "incomplete" : "reviewed", summary: [
       "Review of " + item.head.slice(0, 9) + ": " + answers + " findings to answer, " + (open.length - answers) + " that stop nothing.",

@@ -207,16 +207,26 @@ its request has one, the same holds.
    When the record gets a serious finding of this change from one reviewer while
    another one still reads, the lead's thread hears of it at once, one time in each run. The lead can
    start the repair. Marks wait for the end of the review.
-   After serious findings are marked fixed, the run first takes a first look
-   when one or two reviewers raised them: only those read the repair, each
-   going on in its own chat, which still knows the finding. If one is not
-   satisfied, the run ends there and the others are not woken. If all are,
-   the same run then opens a whole round in which every reviewer reads the
-   head, as before. A first look is a round with `look: "first"` and only the
-   raisers in `required`; `land` never takes it, and counts of rounds leave it
-   out. A whole round comes at once when all reviewers raised a serious
-   finding, or when the approved request or the merge base changed since the
-   last whole round.
+   After a repair, the reviewers who raised serious findings marked fixed
+   check them first. This includes serious doubts about fit. Each resumes
+   its chat. For older answers the completed review step supplies the chat
+   when available. If all reviewers raised serious findings, even if some
+   were declined, or the approved request or merge base changed, all read
+   at once. This review system runs only on the personal profile. The work
+   computer excludes it even after an update.
+
+   An unfinished first look resumes with the missing answers. A new serious
+   finding or doubt goes back to the lead. The others wait. Once the
+   reviewers finish without open objections the same run starts a whole
+   review. After a decline or follow-up, run `change review 42` again on
+   the same commit to continue. A fix needs another check. All existing
+   owner decisions and landing checks still apply.
+
+   The record lists only the reviewers asked in `required`. The round
+   and its answer log rows carry `look: "first"`. These checks count
+   toward cost and elapsed time. Only whole rounds count in the weekly
+   round total. Only a whole review can complete a change or reset the
+   warning about repeated findings.
 3. The record is a folder, `coordinator/reviews/<owner>-<repo>-<pr>/` in the
    state directory. Each opened round, each answer and each mark is a file of
    its own, `1.json`, `2.json` and so on, and none is ever overwritten. Two
@@ -330,7 +340,7 @@ if that answer is wrong or the new lines make it so.
 
 Show a reported fault failing before you repair it. After a fix, run
 `change review 42` again. Reviewers that finished an
-earlier round under the same approved text read only the diff since then
+earlier whole round under the same approved text read only the diff since then
 and the findings marked fixed. A reviewer that has never finished reads
 everything. If nothing changed since a reviewer last finished, as after a
 clean merge of main, that reviewer is not asked: its earlier answer
@@ -351,7 +361,7 @@ any earlier finding in the current episode marked `fixed` before that round (inc
 small or pre-existing parents); if so, it logs `source: "links"` and alerts immediately
 with zero model calls (independently of the first serious notice, including personal
 non-serious fit doubts, and even if another reviewer is still reading or fails to
-finish). Only when every configured reviewer finished the round and links found nothing
+finish). Only when every reviewer asked for that round finished and links found nothing
 across two or more consecutive failing rounds does the workflow invoke `agent-check
 churn` with the full secret-scrubbed stopping findings of the episode (`source:
 "model"`). When OpenRouter credit is empty or the model cannot

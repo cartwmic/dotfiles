@@ -17,11 +17,8 @@ export type Finding = {
 export type Reviewed = {
   name: string; model: string; executedModel: string; kind: "full" | "fixes" | "unchanged";
   covered: string[]; skipped: string[]; fits: boolean; fitsReason: string;
-  // The reviewer's chat, so a first look can go on in it. Answers from before this field have none.
   thread?: string;
 };
-// A round with `look` "first" is a first look: only its `required` reviewers read the repair. It is not a whole round,
-// so counts of rounds leave it out, but what it cost counts. `land` never takes one, because the others have not finished it.
 export type Round = { head: string; fork: string; intent: string; run: string; required?: Seat[]; look?: "first"; reviewers: Reviewed[] };
 export type ReviewRecord = {
   repo: string; pr: number; rounds: Round[]; findings: Finding[]; marks: Record<string, Mark>;
@@ -104,32 +101,33 @@ function openRound(record: ReviewRecord, { head, fork, intent, run, required, lo
 // Stay in the last round when it is for this head and intent and no fix is waiting for a recheck.
 export function newRound(record: ReviewRecord, at: Omit<Round, "reviewers">): ReviewRecord {
   const last = record.rounds.at(-1);
-  if (last?.head === at.head && last.intent === at.intent && last.look === at.look && !fixesBetween(record, record.rounds.length, Infinity).length) return record;
+  if (last?.head === at.head && last.intent === at.intent && last.fork === at.fork && last.look === at.look && !fixesBetween(record, record.rounds.length, Infinity).length) return record;
   return openRound(record, at);
 }
 
-// Who takes the first look at the repairs: the one or two reviewers who raised the serious findings marked fixed since the
-// last whole round. None, and so a whole round as before, when all raised one, when the request or the base changed since,
-// or when the last first look at this head found the repairs done.
 export function firstLook(record: ReviewRecord, at: { head: string; fork: string; intent: string }, reviewers: Seat[]): Seat[] {
   const index = record.rounds.findLastIndex(round => !round.look), whole = record.rounds[index];
   if (!whole || whole.intent !== at.intent || whole.fork !== at.fork) return [];
-  if (record.rounds.at(-1)!.look && record.rounds.at(-1)!.head === at.head && firstLookPassed(record, record.rounds.length)) return [];
-  const names = new Set(fixesBetween(record, index + 1, Infinity).filter(item => item.serious && !item.already && item.key !== "fits").map(item => item.reviewer));
+  if (record.rounds.at(-1)?.head === at.head && firstLookPassed(record, record.rounds.length)) return [];
+  const serious = (item: Finding) => item.serious && !item.already;
+  const raised = new Set(record.findings.filter(item => item.round > index && serious(item)).map(item => item.reviewer));
+  if (reviewers.every(seat => raised.has(seat.name))) return [];
+  const names = new Set(fixesBetween(record, index + 1, Infinity).filter(serious).map(item => item.reviewer));
   const seats = reviewers.filter(seat => names.has(seat.name));
-  return seats.length === names.size && seats.length < reviewers.length ? seats : [];
+  return seats.length === names.size && seats.length < reviewers.length &&
+    seats.every(seat => whole.reviewers.some(r => r.name === seat.name && r.model === seat.model)) ? seats : [];
 }
 
-// A first look found the repairs done: each of its reviewers finished, says the work fits and raised nothing that needs an answer.
 export function firstLookPassed(record: ReviewRecord, number: number): boolean {
   const round = record.rounds[number - 1];
-  return !!round?.look && !!round.required?.length && round.required.every(seat => finished(round, seat)?.fits) &&
-    !record.findings.some(item => item.round === number && needsAnswer(item));
+  return !!round?.look && !!round.required?.length && round.required.every(seat => finished(round, seat)) &&
+    !fixesBetween(record, number, Infinity).length &&
+    !record.findings.some(item => item.round === number && !record.marks[item.id] && needsAnswer(item));
 }
 
-// The newest chat of this reviewer on this change.
 export function lastThread(record: ReviewRecord, seat: Seat): string | undefined {
-  return record.rounds.flatMap(round => round.reviewers).findLast(item => item.name === seat.name && item.model === seat.model && item.thread)?.thread;
+  const index = record.rounds.findLastIndex(round => !round.look);
+  return record.rounds.slice(index).flatMap(round => round.reviewers).findLast(item => item.name === seat.name && item.model === seat.model && item.thread)?.thread;
 }
 
 // What one reviewer still has to read in the last round. `since` is the last round it finished under this
@@ -210,6 +208,7 @@ export function openReasons(record: ReviewRecord | null, head: string, intent: s
   const last = record?.rounds.at(-1);
   if (!record || !last) return ["there is no review"];
   const reasons: string[] = [];
+  if (last.look) reasons.push("a first look still needs a whole review. Run change review " + record.pr);
   if (last.head !== head) reasons.push("the last review is for " + last.head.slice(0, 9) + ", not " + head.slice(0, 9));
   if (last.intent !== intent) reasons.push("the last review is for an earlier approved text");
   for (const seat of reviewers) if (!finished(last, seat)) {
@@ -353,6 +352,7 @@ export function circles(record: ReviewRecord, reviewers?: Seat[]): CirclesDecisi
   const latestRaw = record.rounds.at(-1);
   if (!latestRaw || !latestRaw.reviewers.some(({ kind }) => kind !== "unchanged")) return null;
   const isComplete = (round: Round, isLatest: boolean): boolean => {
+    if (round.look) return !!round.required?.length && round.required.every(seat => !!finished(round, seat));
     if (isLatest) {
       return reviewers?.length
         ? reviewers.every(seat => !!finished(round, seat))
@@ -374,8 +374,9 @@ export function circles(record: ReviewRecord, reviewers?: Seat[]): CirclesDecisi
     });
   });
   if (readRounds.length < 2) return null;
-  const lastClean = readRounds.findLastIndex(r => r.complete && r.findings.length === 0);
   const latest = readRounds.at(-1)!;
+  if (latestRaw.look && !latest.findings.length) return null;
+  const lastClean = readRounds.findLastIndex(r => !record.rounds[r.round - 1].look && r.complete && r.findings.length === 0);
   if (lastClean === readRounds.length - 1) return { kind: "progress", reason: "no stopping findings" };
   const episode = lastClean >= 0 ? readRounds.slice(lastClean + 1) : readRounds;
   const episodeStart = episode[0]!.round;

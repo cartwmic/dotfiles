@@ -75,6 +75,15 @@ def evidence(db, kind, args):
     if kind == "project":
         checkout, = args
         return project_id(db, checkout)
+    if kind == "review-thread":
+        run, step, model = args
+        row = db.execute("""
+          SELECT s.thread_id FROM workflow_steps s JOIN orchestration_v2_projection_runs r
+          ON r.run_id=s.turn_id AND r.thread_id=s.thread_id
+          WHERE s.run_id=? AND s.name=? AND s.kind='agent'
+            AND s.status='completed' AND r.status='completed'
+            AND json_extract(r.payload_json, '$.modelSelection.model')=?""", (run, step, model)).fetchone()
+        return row[0] if row and is_open_thread(db, row[0]) else ""
     if kind == "review":
         run, step, thread = args
         row = db.execute("""
