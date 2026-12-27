@@ -1047,29 +1047,30 @@ print(json.dumps({"adds": [{"subject": "Atomic", "kind": "answer", "title": "Pas
     def test_sync_passes_scrubbed_board_items_and_records_links_file(self):
         st = self.tmp / "links-state.json"
         cache = self.tmp / "plane-context-cache.json"
+        # 85 items with newest AGENT-785 first in recency-ordered list -> MUST appear in prompt (not dropped by alphabetical sort!)
+        active_list = [
+            {"key": "AGENT-785", "name": "Claims check with SecretCorpToken", "updated_at": "2026-12-27T07:00:00Z"},
+            {"key": "AGENT-713", "name": "Allowances last until they renew", "updated_at": "2026-12-27T06:00:00Z"},
+        ] + [
+            {"key": f"AGENT-{i}", "name": f"Older item {i}", "updated_at": "2026-12-20T00:00:00Z"}
+            for i in range(100, 183)
+        ]
         cache.write_text(json.dumps({
             "version": 1,
-            "active_titles": {
-                "AGENT-725": "Claims check with SecretCorpToken",
-                "AGENT-713": "Allowances last until they renew",
-            },
+            "active_titles": active_list,
+            "active_decisions": [{"n": 9, "keys": ["AGENT-785"], "text": "Switch on second reader?"}],
             "items": {},
         }), encoding="utf-8")
         self.scrub_file.write_text("SecretCorpToken\n", encoding="utf-8")
-        con = sqlite3.connect(self.db)
-        con.execute(
-            "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, role, created_at, payload_json) VALUES (?, ?, ?, ?, ?)",
-            ("asst-quote-1", "thread-links", "assistant", "2026-12-26T06:55:00Z", json.dumps({"text": "## 9. Stop made-up claims\nSecond reader scored 17 of 29."})),
+        add_msg(
+            self.t3_home, "asst-quote-1", "thread-links", "assistant", "2026-12-26T06:55:00Z",
+            "## 9. Stop made-up claims\nSecond reader scored 17 of 29.",
         )
-        con.execute(
-            "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, role, created_at, payload_json) VALUES (?, ?, ?, ?, ?)",
-            ("u-links-1", "thread-links", "user", "2026-12-26T07:00:00Z", json.dumps({
-                "createdBy": "user",
-                "text": "[Assistant quote](t3-citation://v1/env/thread-links/asst-quote-1?text=Second+reader+scored+17+of+29.&start=25) is this still being tested?",
-            })),
+        add_msg(
+            self.t3_home, "u-links-1", "thread-links", "user", "2026-12-26T07:00:00Z",
+            "[Assistant quote](t3-citation://v1/env/thread-links/asst-quote-1?text=Second+reader+scored+17+of+29.&start=25) is this still being tested?",
+            created_by="user",
         )
-        con.commit()
-        con.close()
         prompt_dump = self.tmp / "links-prompt.txt"
         runner = self.tmp / "links-model.py"
         runner.write_text(
@@ -1078,7 +1079,7 @@ import json, sys
 from pathlib import Path
 p = sys.stdin.read()
 Path({str(prompt_dump)!r}).write_text(p, encoding="utf-8")
-print(json.dumps({{"adds": [{{"subject": "Change workflow", "kind": "answer", "title": "Second reader status", "asked_message_id": "u-links-1", "request": "Asked if second reader is still being tested", "result": "Waiting — no answer yet.", "links": [], "source_message_id": "u-links-1", "board_items": ["AGENT-725"], "open_question": True}}], "updates": [], "clears": [], "cost_usd": 0.001}}))
+print(json.dumps({{"adds": [{{"subject": "Change workflow", "kind": "answer", "title": "Second reader status", "asked_message_id": "u-links-1", "request": "Asked if second reader is still being tested", "result": "Waiting — no answer yet.", "links": [], "source_message_id": "u-links-1", "board_items": ["AGENT-785"], "open_question": True}}], "updates": [], "clears": [], "cost_usd": 0.001}}))
 """,
             encoding="utf-8",
         )
@@ -1101,10 +1102,10 @@ print(json.dumps({{"adds": [{{"subject": "Change workflow", "kind": "answer", "t
         self.assertEqual(r.returncode, 0, r.stderr)
         prompt_text = prompt_dump.read_text(encoding="utf-8")
         self.assertIn("<board_items>", prompt_text)
-        self.assertIn("AGENT-725", prompt_text)
+        self.assertIn("AGENT-785", prompt_text)
+        self.assertIn("Decision #9 -> AGENT-785", prompt_text)
         self.assertNotIn("SecretCorpToken", prompt_text)
         self.assertIn("[quoted under: ## 9. Stop made-up claims]", prompt_text)
-        # Main unread-results.json keeps its exact schema (no extra keys); links live in sibling .links.json (mode 0600)
         saved = json.loads(st.read_text(encoding="utf-8"))
         self.assertEqual(len(saved["items"]), 1)
         self.assertNotIn("board_items", saved["items"][0])
@@ -1112,7 +1113,24 @@ print(json.dumps({{"adds": [{{"subject": "Change workflow", "kind": "answer", "t
         self.assertTrue(links_path.is_file())
         self.assertEqual(links_path.stat().st_mode & 0o777, 0o600)
         links = json.loads(links_path.read_text(encoding="utf-8"))
-        self.assertEqual(links["items"]["m-0001"], {"board_items": ["AGENT-725"], "open_question": True})
+        self.assertEqual(links["items"]["m-0001"], {"board_items": ["AGENT-785"], "open_question": True})
+
+        # Corrupt .links.json MUST fail sync BEFORE advancing cursors!
+        st_bad = self.tmp / "links-bad-state.json"
+        st_bad.with_suffix(".links.json").write_text("{broken", encoding="utf-8")
+        env_bad = dict(env, UNREAD_RESULTS_STATE=str(st_bad))
+        r_bad = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-links", "--since", "2026-12-26T06:50:00Z"],
+            capture_output=True, text=True, env=env_bad, timeout=30,
+        )
+        self.assertEqual(r_bad.returncode, 1)
+        bad_saved = json.loads(st_bad.read_text(encoding="utf-8"))
+        self.assertEqual(bad_saved["items"], [], "sync must not commit items when .links.json fails")
+        self.assertEqual(
+            (bad_saved.get("cursors") or {}).get("thread-links", {}).get("message_id", ""),
+            "",
+            "sync must not advance cursors past lost assignments when .links.json fails",
+        )
 
 
 if __name__ == "__main__":

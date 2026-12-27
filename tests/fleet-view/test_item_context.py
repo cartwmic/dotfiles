@@ -25,9 +25,10 @@ FLEET_VIEW = ROOT / "dot_local/bin/executable_fleet-view"
 
 
 class FakePlaneServer:
-    def __init__(self, items: dict[str, dict], comments: dict[str, list[dict]] | None = None):
+    def __init__(self, items: dict[str, dict], comments: dict[str, list[dict]] | None = None, force_status: int | None = None):
         self.items = items
         self.comments = comments or {}
+        self.force_status = force_status
         self.calls: list[str] = []
         parent = self
 
@@ -41,19 +42,29 @@ class FakePlaneServer:
                     self.send_response(401)
                     self.end_headers()
                     return
+                if parent.force_status is not None and "/projects/" in self.path and "/issues/?" in self.path:
+                    self.send_response(parent.force_status)
+                    if parent.force_status == 429:
+                        self.send_header("Retry-After", "60")
+                    self.end_headers()
+                    return
                 if self.path.endswith("/projects/"):
                     body = {"results": [{"id": "proj-agent", "identifier": "AGENT"}]}
                 elif "/projects/proj-agent/issues/?" in self.path:
+                    want_desc = "description_html" in self.path
                     rows = []
                     for k, it in parent.items.items():
                         seq = int(k.split("-")[1])
-                        rows.append({
+                        row = {
                             "id": it["id"],
                             "sequence_id": seq,
                             "name": it["name"],
                             "updated_at": it["updated_at"],
                             "state": "st-1",
-                        })
+                        }
+                        if want_desc:
+                            row["description_html"] = it.get("description_html", "")
+                        rows.append(row)
                     body = {"results": rows, "next_page_results": False}
                 elif "/work-items/" in self.path:
                     k = self.path.rstrip("/").split("/")[-1]
@@ -241,12 +252,12 @@ class ItemContextPureTests(unittest.TestCase):
             {
                 "name": "Allowances last until renew",
                 "description_html": (
-                    "<p>why are we burning allowances too fast</p><p>Said: t3:main-1/m-first</p>"
+                    "<p>make our allowances last until they renew</p><p>Said: t3:main-1/m-first</p>"
                     "<p>also why are we still burning the claude and gemini subs so fast</p><p>Said: t3:main-1/m-burn</p>"
                 ),
             },
             {
-                "m-first": {"created_at": "2026-12-26T01:00:00Z", "text": "why are we burning allowances too fast", "is_owner": True},
+                "m-first": {"created_at": "2026-12-26T01:00:00Z", "text": "make our allowances last until they renew", "is_owner": True},
                 "m-burn": {"created_at": "2026-12-27T06:30:29Z", "text": "also why are we still burning the claude and gemini subs so fast", "is_owner": True},
             },
             [], {}, [],
@@ -271,9 +282,168 @@ class ItemContextPureTests(unittest.TestCase):
         self.assertIn("Relayed ask", rel_block)
         self.assertNotIn("First ask", rel_block)
 
+    def test_pr_refs_with_space_and_multiple_numbers(self):
+        self.assertEqual(ic.extract_pr_refs("land cartwmic/dotfiles #2963 running"), [("cartwmic/dotfiles", 2963)])
+        self.assertEqual(ic.extract_pr_refs("cartwmic/dotfiles#2963"), [("cartwmic/dotfiles", 2963)])
+        self.assertEqual(
+            ic.extract_pr_refs("cartwmic/dotfiles #2963, #2964, at the step land"),
+            [("cartwmic/dotfiles", 2963), ("cartwmic/dotfiles", 2964)],
+        )
+
+    def test_multiple_excerpts_same_pointer_multiple_updates_long_question_and_strict_elsewhere(self):
+        long_q = (
+            "Before we dive into another experiment with small models, let's be clear about the core architecture "
+            "we want here so we stop wasting compute and token budget across every single catch-up and report we generate. "
+            "Every claim must be verified before it reaches me with zero excuses or shortcuts. "
+            "Wait, why is this so hard and has splitting claim extraction from checking been tried yet?"
+        )
+        self.assertGreater(len(long_q), 380)
+        desc = (
+            "<p>stop unproven claims from reaching me</p><p>Said: t3:main-1/m-1</p>"
+            "<p>move work between providers when allowance is tight</p><p>Said: t3:main-1/m-2, t3:main-1/m-2b</p>"
+            "<p>also prioritize trust jobs first</p><p>Said: t3:main-1/m-2</p>"
+            f"<p>{long_q}</p><p>Said: t3:main-1/m-3</p>"
+            "<p>Elsewhere: small models check => answered: Small models caught 8 of 10.</p>"
+            "<p>why is the check still burning claude tokens?</p><p>Said: t3:main-1/m-4</p>"
+        )
+        t3_msgs = {
+            "m-1": {"created_at": "2026-12-24T01:00:00Z", "text": "stop unproven claims", "is_owner": True},
+            "m-2": {"created_at": "2026-12-25T01:00:00Z", "text": "move work + prioritize", "is_owner": True},
+            "m-2b": {"created_at": "2026-12-26T01:00:00Z", "text": "follow up", "is_owner": True},
+            "m-3": {"created_at": "2026-12-26T05:00:00Z", "text": long_q, "is_owner": True},
+            "m-4": {"created_at": "2026-12-26T06:00:00Z", "text": "why is the check still burning claude tokens?", "is_owner": True},
+        }
+        ctx = ic.build_board_context("AGENT-725", {"name": "Claims check", "description_html": desc}, t3_msgs, [], {}, [])
+        # Both directives sharing m-2 survived (not dropped by seen_ptrs or later_directives[-1])
+        self.assertEqual(len(ctx["ask_updates"]), 2)
+        self.assertIn("move work between providers", ctx["ask_updates"][0]["text"])
+        self.assertIn("25 Dec, 26 Dec", ctx["ask_updates"][0]["date"])
+        self.assertIn("prioritize trust jobs first", ctx["ask_updates"][1]["text"])
+        # Long 393-char question beyond char 303 was NOT clipped before is_owner_question
+        qs_text = [q["question"] for q in ctx["qa"]]
+        self.assertTrue(any("has splitting claim extraction" in q for q in qs_text), qs_text)
+        # "check" alone must NOT false-match "Elsewhere: small models check => answered: ..."
+        q4 = next(q for q in ctx["qa"] if "burning claude tokens" in q["question"])
+        self.assertIsNone(q4["answer"])
+        self.assertTrue(q4["open"])
+
+    def test_inline_keeps_all_board_items_all_qa_and_first_ask_answer(self):
+        ctxs = []
+        for idx, k in enumerate(("AGENT-1", "AGENT-2", "AGENT-3"), 1):
+            ctxs.append({
+                "key": k,
+                "title": f"Item {idx}",
+                "missing_plane": False,
+                "first_ask": {"date": "25 Dec", "text": f"why is item {idx} slow?", "answer": f"Root cause {idx} fixed."},
+                "ask_updates": [{"date": "26 Dec", "text": f"update {idx}a"}, {"date": "27 Dec", "text": f"update {idx}b"}],
+                "qa": [
+                    {"date": "25 Dec", "question": f"q{idx}-1?", "answer": f"ans{idx}-1", "open": False, "unlinked": False},
+                    {"date": "26 Dec", "question": f"q{idx}-2?", "answer": f"ans{idx}-2", "open": False, "unlinked": False},
+                    {"date": "27 Dec", "question": f"q{idx}-3?", "answer": f"ans{idx}-3", "open": False, "unlinked": False},
+                ],
+            })
+        inline = ic.format_context_inline(ctxs)
+        for k in ("AGENT-1", "AGENT-2", "AGENT-3"):
+            self.assertIn(f"({k})", inline)
+        for q_tag in ("ans1-1", "ans1-2", "ans1-3", "Root cause 1 fixed.", "update 1a", "update 1b"):
+            self.assertIn(q_tag, inline)
+        self.assertNotIn("earlier)", inline)
+
+    def test_citation_comment_punctuated_number_and_short_quote_boundary(self):
+        asst_text = (
+            "## 4. Short item\n"
+            "Done.\n"
+            "## 5. Server plan\n"
+            "See https://shartifacts.example.test/view/serverplan1\n"
+        )
+        asst_by_id = {"asst-1": {"message_id": "asst-1", "created_at": "2026-12-27T06:31:00Z", "text": asst_text}}
+        # Short quote "Done." in section 4 must NOT cross into section 5's serverplan1 URL!
+        keys_short = ic.resolve_citation_section(
+            asst_text, "Done.", None, {4: ["AGENT-400"], 5: ["AGENT-591"]},
+            {"https://shartifacts.example.test/view/serverplan1": ["AGENT-591"]}, use_shot_numbers=True,
+        )
+        self.assertEqual(keys_short, ["AGENT-400"])
+        # Question inside citation `comment=` AND punctuated numbered reply "4. why?"
+        owner_msgs = [{
+            "message_id": "u-c1",
+            "created_at": "2026-12-27T06:33:00Z",
+            "text": (
+                f"[Assistant quote](t3-citation://v1/env/main/asst-1?text=Done.&comment={quote_plus('is this live yet?')})\n"
+                "5: when does the server plan ship?"
+            ),
+        }]
+        fus = ic.extract_chat_followups(
+            owner_msgs, asst_by_id, "2026-12-27T06:30:00Z", {4: ["AGENT-400"], 5: ["AGENT-591"]}, {}
+        )
+        self.assertIn("AGENT-400", fus)
+        self.assertIn("is this live yet?", fus["AGENT-400"][0]["question"])
+        self.assertIn("AGENT-591", fus)
+        self.assertIn("when does the server plan ship?", fus["AGENT-591"][0]["question"])
+
+    def test_plane_429_stops_fetching_and_bulk_recency_list_preserves_newest(self):
+        items = {
+            f"AGENT-{i}": {
+                "id": f"id-{i}", "project": "proj-agent", "sequence_id": i,
+                "name": f"Task {i}", "updated_at": f"2026-12-{1 + (i % 27):02d}T{i % 24:02d}:00:00Z",
+                "description_html": f"<p>ask for {i}</p><p>Said: t3:main-1/m-{i}</p>",
+            }
+            for i in range(650, 740)
+        }
+        # Make AGENT-739 strictly newest
+        items["AGENT-739"]["updated_at"] = "2026-12-27T23:59:59Z"
+        with tempfile.TemporaryDirectory() as td:
+            cache_path = Path(td) / "plane-context-cache.json"
+            srv = FakePlaneServer(items=items)
+            old_env = {k: os.environ.get(k) for k in ("PLANE_BASE_URL", "PLANE_API_KEY", "FLEET_VIEW_PLANE_CONTEXT")}
+            try:
+                os.environ["PLANE_BASE_URL"] = srv.base_url
+                os.environ["PLANE_API_KEY"] = "test-key"
+                os.environ["FLEET_VIEW_PLANE_CONTEXT"] = "1"
+                pre = ic.fetch_plane_index(cache_path)
+                self.assertIsNone(pre["error"])
+                # Single bulk request populated cache["items"] AND newest-first list active_titles!
+                saved, err = ic.load_plane_cache(cache_path)
+                self.assertIsNone(err)
+                self.assertIsInstance(saved["active_titles"], list)
+                self.assertEqual(saved["active_titles"][0]["key"], "AGENT-739")
+                # sync_plane_items needs ZERO /work-items/ calls for all 90 AGENT items!
+                srv.calls.clear()
+                got, serr = ic.sync_plane_items({"AGENT-739", "AGENT-700"}, cache_path, prefetched=pre)
+                self.assertIsNone(serr)
+                self.assertIn("AGENT-739", got)
+                self.assertEqual([c for c in srv.calls if "/work-items/" in c], [])
+            finally:
+                srv.close()
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            # HTTP 429 on index reports rate-limit error and prevents cascading /work-items/ calls
+            srv429 = FakePlaneServer(items=items, force_status=429)
+            try:
+                os.environ["PLANE_BASE_URL"] = srv429.base_url
+                os.environ["PLANE_API_KEY"] = "test-key"
+                os.environ["FLEET_VIEW_PLANE_CONTEXT"] = "1"
+                pre429 = ic.fetch_plane_index(Path(td) / "cache429.json")
+                self.assertTrue(pre429["rate_limited"])
+                self.assertIn("429", pre429["error"])
+                srv429.calls.clear()
+                _, serr2 = ic.sync_plane_items({"AGENT-739"}, Path(td) / "cache429.json", prefetched=pre429)
+                self.assertIn("429", serr2)
+                self.assertEqual(srv429.calls, [])
+            finally:
+                srv429.close()
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
-    def test_fleet_view_prints_context_across_sections_and_uses_plane_cache(self):
+    def test_fleet_view_prints_context_across_all_sections_persists_followups_and_surfaces_errors(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             state_dir = tmp / "state"
@@ -284,10 +454,20 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
             con = sf.make_db(db_path)
             sf.add_thread(con, "main-1", "p-hq", "Main", "prov-1", "2026-12-27T06:00:00Z", created_by="user")
             sf.add_thread(con, "lead-725", "p-dot", "Claims check (AGENT-725)", "prov-1", "2026-12-27T06:00:00Z", run_status="running")
+            # Active running job AND paused job referencing PR #42 with space before '#' (`cartwmic/dotfiles #42`)
+            sf.add_workflow(
+                con, "run-land-42", "land", "land cartwmic/dotfiles #42", "running", "2026-12-27T05:30:00Z",
+                asked={"repo": "cartwmic/dotfiles", "prs": [42]},
+            )
+            sf.add_workflow(
+                con, "run-rev-42", "review", "review cartwmic/dotfiles #42", "paused", "2026-12-27T05:20:00Z",
+                asked={"repo": "cartwmic/dotfiles", "prs": [42]},
+            )
             for mid, ts, txt in [
                 ("msg-ask-1", "2026-12-26T01:00:00Z", "stop made-up claims from reaching me"),
                 ("msg-q-open", "2026-12-27T04:00:00Z", "is the small model tested on full history yet?"),
                 ("msg-q-ans", "2026-12-26T18:00:00Z", "why weren't we using the newest decision models?"),
+                ("msg-doc-ask", "2026-12-25T10:00:00Z", "compare TextFold alternatives for phone reading"),
             ]:
                 con.execute(
                     "INSERT INTO fixture_rows VALUES ('message', ?)",
@@ -298,6 +478,18 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                 )
             con.commit()
             con.close()
+
+            # Refused merge referencing PR #42 (`cartwmic/dotfiles #42, at the step land`)
+            (coord_dir / "actions.jsonl").write_text(json.dumps({
+                "stage": "result",
+                "ts": "2026-12-27T05:10:00Z",
+                "action": "land",
+                "outcome": "refused",
+                "repo": "cartwmic/dotfiles",
+                "prs": [42],
+                "failed_stage": "review",
+                "reason": "One serious finding remains.",
+            }) + "\n", encoding="utf-8")
 
             # Fake open-items binary returning 2 cards: one linked to AGENT-725, one with no board item
             open_items_bin = tmp / "fake-open-items"
@@ -314,7 +506,7 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
             )
             open_items_bin.chmod(0o755)
 
-            # Fake gh binary returning one open PR linked to AGENT-725
+            # Fake gh binary returning BOTH an open PR (#42) AND a merged PR (#41) linked to AGENT-725
             gh_dir = tmp / "bin"
             gh_dir.mkdir()
             gh_bin = gh_dir / "gh"
@@ -323,6 +515,9 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                 "if '--state' in sys.argv:\n"
                 "  print(json.dumps([{'number':42,'title':'Second reader','repository':{'name':'dotfiles','nameWithOwner':'cartwmic/dotfiles'},"
                 "   'body':'Plane: AGENT-725\\nNew for you: second reader live.','isDraft':False}]))\n"
+                "elif '--merged' in sys.argv:\n"
+                "  print(json.dumps([{'number':41,'title':'Claims harness','repository':{'name':'dotfiles','nameWithOwner':'cartwmic/dotfiles'},"
+                "   'body':'Plane: AGENT-725\\nNew for you: claims harness landed.','closedAt':'2026-12-27T03:00:00Z'}]))\n"
                 "else:\n"
                 "  print('[]')\n"
             )
@@ -336,22 +531,42 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                 "- Backup moved to 11 pm.\n"
             )
 
-            # Unread results store + sibling links file linking msg-q-ans to AGENT-725
+            # Unread results store with:
+            # - m-0001 (unread, shares msg-q-ans Said: pointer with AGENT-725 -> auto reverse-linked!)
+            # - m-0002 (unread older doc with NO board item -> prints actual request + date!)
+            # - m-0003 (older unread answer folded into subject "Allowances" -> enriched under folded line!)
             ur_path = state_dir / "unread-results.json"
             ur_path.write_text(json.dumps({
-                "version": 1, "seq": 1, "cursors": {}, "items": [{
-                    "id": "m-0001", "subject": "Change workflow", "kind": "answer",
-                    "title": "Newest decision models", "request": "Asked why we did not use newest decision models",
-                    "result": "Gemini Decision 2 plus Guardian is best value at $1.37 per 1,000.",
-                    "links": [], "asked_at": "2026-12-26T18:00:00Z", "asked_message_id": "msg-q-ans",
-                    "updated_at": "2026-12-26T18:10:00Z", "recorded_at": "2026-12-26T18:10:00Z",
-                    "source_message_id": "asst-ans", "in_backlog": False, "status": "seen",
-                    "seen_at": "2026-12-26T19:00:00Z", "seen_version_at": "2026-12-26T18:10:00Z",
-                    "seen_message_id": "u-seen", "seen_how": "number", "restored_at": None,
-                }]
-            }))
-            ur_path.with_suffix(".links.json").write_text(json.dumps({
-                "version": 1, "items": {"m-0001": {"board_items": ["AGENT-725"], "open_question": False}}
+                "version": 1, "seq": 3, "cursors": {}, "items": [
+                    {
+                        "id": "m-0001", "subject": "Change workflow", "kind": "answer",
+                        "title": "Newest decision models", "request": "Asked why we did not use newest decision models",
+                        "result": "Gemini Decision 2 plus Guardian is best value at $1.37 per 1,000.",
+                        "links": [], "asked_at": "2026-12-26T18:00:00Z", "asked_message_id": "msg-q-ans",
+                        "updated_at": "2026-12-27T05:30:00Z", "recorded_at": "2026-12-27T05:30:00Z",
+                        "source_message_id": "asst-ans", "in_backlog": False, "status": "unread",
+                        "seen_at": None, "seen_version_at": None, "seen_message_id": None, "seen_how": None, "restored_at": None,
+                    },
+                    {
+                        "id": "m-0002", "subject": "Reading reviews", "kind": "doc",
+                        "title": "TextFold alternatives", "request": "Asked to compare TextFold alternatives for phone reading",
+                        "result": "Keep TextFold; nothing older folds text the same way.",
+                        "links": ["https://shartifacts.internal.cartwmic.com/view/textfold1"],
+                        "asked_at": "2026-12-25T10:00:00Z", "asked_message_id": "msg-doc-ask",
+                        "updated_at": "2026-12-25T10:15:00Z", "recorded_at": "2026-12-25T10:15:00Z",
+                        "source_message_id": "asst-doc", "in_backlog": False, "status": "unread",
+                        "seen_at": None, "seen_version_at": None, "seen_message_id": None, "seen_how": None, "restored_at": None,
+                    },
+                    {
+                        "id": "m-0003", "subject": "Allowances", "kind": "answer",
+                        "title": "Weekly burn rate", "request": "Asked how fast weekly Codex allowance burns",
+                        "result": "About 0.5% per hour during idle hours.",
+                        "links": [], "asked_at": "2026-12-24T10:00:00Z", "asked_message_id": "msg-old-allow",
+                        "updated_at": "2026-12-24T10:05:00Z", "recorded_at": "2026-12-24T10:05:00Z",
+                        "source_message_id": "asst-old-allow", "in_backlog": False, "status": "unread",
+                        "seen_at": None, "seen_version_at": None, "seen_message_id": None, "seen_how": None, "restored_at": None,
+                    },
+                ]
             }))
 
             fake_plane = FakePlaneServer(items={
@@ -372,6 +587,7 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
             try:
                 env = {
                     **os.environ,
+                    "HOME": str(tmp),
                     "PATH": f"{gh_dir}:{os.environ.get('PATH', '')}",
                     "T3CODE_THREAD_ID": "main-1",
                     "FLEET_VIEW_STATE": str(state_dir),
@@ -381,35 +597,91 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                     "FLEET_VIEW_STATE_MD": str(state_md),
                     "FLEET_VIEW_NOW": "2026-12-27T06:00:00Z",
                     "FLEET_VIEW_UNREAD_SYNC": "0",
+                    "BLOOD_EXEC": str(ROOT / "dot_local/bin/executable_blood-exec"),
+                    "FLEET_VIEW_UNREAD_RESULTS": str(ROOT / "dot_local/bin/executable_unread-results"),
+                    "UNREAD_RESULTS_PY": str(ROOT / "dot_local/share/agent-harness/workflow_clients/unread_results.py"),
                     "UNREAD_RESULTS_STATE": str(ur_path),
+                    "UNREAD_RESULTS_LOG": str(state_dir / "unread-results.jsonl"),
                     "PLANE_BASE_URL": fake_plane.base_url,
                     "PLANE_API_KEY": "test-key",
                 }
-                # Run 1 (cold cache)
-                r1 = subprocess.run([sys.executable, str(FLEET_VIEW), "--no-save-shown"], capture_output=True, text=True, env=env, check=False)
+                # Run 1 (cold cache, saving shot so check-ins/main-1.json is written)
+                r1 = subprocess.run([sys.executable, str(FLEET_VIEW), "--since", "2026-12-26T20:00:00Z"], capture_output=True, text=True, env=env, check=False)
                 self.assertEqual(r1.returncode, 0, r1.stderr)
                 out1 = r1.stdout
-                self.assertIn("Owner context (AGENT-725):", out1)
-                self.assertIn("stop made-up claims from reaching me", out1)
-                self.assertIn("[OPEN — no answer yet]", out1)
-                self.assertIn("Gemini Decision 2 plus Guardian", out1)
-                # Open question comes before answered question in card block
-                self.assertLess(out1.index("[OPEN — no answer yet]"), out1.index("Gemini Decision 2 plus Guardian"))
-                # Freezer card has writer-only none-on-record line
-                self.assertIn("Owner context (for writer only — none on record", out1)
-                # STATE.md tag [AGENT-725] stripped from display while context attached
-                self.assertIn("- Second reader scored 17 of 29 in replay.", out1)
-                self.assertNotIn("in replay. [AGENT-725]", out1)
-                # Work-items fetched once on cold cache
-                wi_calls_1 = [c for c in fake_plane.calls if "/work-items/" in c]
-                self.assertEqual(len(wi_calls_1), 1)
 
-                # Run 2 (warm cache, unchanged updated_at -> ZERO /work-items/ calls!)
-                fake_plane.calls.clear()
-                r2 = subprocess.run([sys.executable, str(FLEET_VIEW), "--no-save-shown"], capture_output=True, text=True, env=env, check=False)
+                def section(text: str, heading: str) -> str:
+                    marker = f"\n# {heading}"
+                    start = text.index(marker)
+                    nxt = text.find("\n# ", start + len(marker))
+                    return text[start:nxt] if nxt >= 0 else text[start:]
+
+                # 1. Waits for the owner: linked card + open-before-answered + unlinked card writer-only note
+                waits_sec = section(out1, "Waits for the owner")
+                self.assertIn("Owner context (AGENT-725):", waits_sec)
+                self.assertIn("stop made-up claims from reaching me", waits_sec)
+                self.assertLess(waits_sec.index("[OPEN — no answer yet]"), waits_sec.index("Gemini Decision 2 plus Guardian"))
+                self.assertIn("Owner context (for writer only — none on record", waits_sec)
+
+                # 2. Unread results: reverse-linked m-0001, unlinked doc m-0002 with actual request, AND folded Allowances m-0003!
+                unread_sec = section(out1, "Unread results and answers")
+                self.assertIn("[m-0001]", unread_sec)
+                self.assertIn("(AGENT-725) First ask", unread_sec)
+                self.assertIn('First ask (25 Dec): "Asked to compare TextFold alternatives for phone reading"', unread_sec)
+                self.assertIn("[m-0003] Weekly burn rate", unread_sec)
+                self.assertIn("About 0.5% per hour during idle hours", unread_sec)
+
+                # 3. Merged PR, Open PR, Working thread, Active job, Paused job, Refused merge, Coordinator notes ALL carry AGENT-725 context!
+                for sec_name in (
+                    "Merged since the start of finished work",
+                    "Open changes",
+                    "Working",
+                    "Active jobs",
+                    "Questions for agents and paused jobs",
+                    "Refused merges",
+                    "Notes from the Coordinator",
+                ):
+                    sec_txt = section(out1, sec_name)
+                    self.assertIn("(AGENT-725)", sec_txt, f"Missing AGENT-725 context in section {sec_name}:\n{sec_txt}")
+
+                notes_sec = section(out1, "Notes from the Coordinator")
+                self.assertIn("- Second reader scored 17 of 29 in replay.", notes_sec)
+                self.assertNotIn("in replay. [AGENT-725]", notes_sec)
+                self.assertIn("Owner context (for writer only — none on record", notes_sec)
+
+                # Bulk description_html fetch required ZERO /work-items/ calls even on cold cache!
+                self.assertEqual([c for c in fake_plane.calls if "/work-items/" in c], [])
+
+                # Add a numbered follow-up after Run 1 ("1. why was this still failing?"), then run TWO check-ins:
+                # Run 2 resolves & persists it; Run 3 overwrites check-ins/main-1.json and MUST STILL show the persisted follow-up!
+                con2 = sqlite3.connect(db_path)
+                con2.execute(
+                    "INSERT INTO fixture_rows VALUES ('message', ?)",
+                    (json.dumps({
+                        "message_id": "msg-fu-1", "thread_id": "main-1", "role": "user",
+                        "created_at": "2026-12-27T06:05:00Z",
+                        "payload_json": json.dumps({"createdBy": "user", "text": "1. why was the second reader still failing?"}),
+                    }),),
+                )
+                con2.commit()
+                con2.close()
+
+                env2 = {**env, "FLEET_VIEW_NOW": "2026-12-27T06:10:00Z"}
+                r2 = subprocess.run([sys.executable, str(FLEET_VIEW), "--since", "2026-12-26T20:00:00Z"], capture_output=True, text=True, env=env2, check=False)
                 self.assertEqual(r2.returncode, 0, r2.stderr)
-                wi_calls_2 = [c for c in fake_plane.calls if "/work-items/" in c]
-                self.assertEqual(len(wi_calls_2), 0)
+                self.assertIn("why was the second reader still failing?", r2.stdout)
+
+                env3 = {**env, "FLEET_VIEW_NOW": "2026-12-27T06:20:00Z"}
+                r3 = subprocess.run([sys.executable, str(FLEET_VIEW), "--since", "2026-12-26T20:00:00Z"], capture_output=True, text=True, env=env3, check=False)
+                self.assertEqual(r3.returncode, 0, r3.stderr)
+                self.assertIn("why was the second reader still failing?", r3.stdout)
+
+                # Corrupt .links.json MUST surface in "Could not be read:" (never silent empty dict)
+                ur_path.with_suffix(".links.json").write_text("{corrupt", encoding="utf-8")
+                r4 = subprocess.run([sys.executable, str(FLEET_VIEW), "--no-save-shown", "--since", "2026-12-26T20:00:00Z"], capture_output=True, text=True, env=env3, check=False)
+                self.assertEqual(r4.returncode, 0, r4.stderr)
+                self.assertIn("Could not be read:", r4.stdout)
+                self.assertIn("owner ask context", r4.stdout)
             finally:
                 fake_plane.close()
 

@@ -20,6 +20,14 @@ import uuid
 import urllib.parse
 from urllib.parse import unquote_plus
 
+_WORKFLOW_CLIENTS = str(Path(__file__).resolve().parent)
+if _WORKFLOW_CLIENTS not in sys.path:
+    sys.path.insert(0, _WORKFLOW_CLIENTS)
+try:
+    import item_context as _ic
+except ImportError:
+    _ic = None
+
 DEFAULT_DB = Path.home() / ".t3/userdata/statev2.sqlite"
 DEFAULT_SIGN_IN = Path.home() / ".config/agent-harness/owner-sign-in"
 DEFAULT_SCRUB_TERMS = Path.home() / ".config/agent-harness/private-scrub-terms"
@@ -955,25 +963,15 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
     return counts
 
 
-_BOARD_KEY_RE = re.compile(r"\b([A-Z]{2,12})-(\d+)\b")
-_BOARD_IGNORED_PREFIXES = frozenset({
-    "UTF", "SHA", "ISO", "HTTP", "HTTPS", "GPT", "TLS", "SSL", "RFC", "CVE",
-    "IEEE", "POSIX", "ASCII", "YAML", "JSON", "HTML", "SQL", "CPU", "GPU",
-    "RAM", "SSD", "NVME", "USB", "API", "CLI", "SDK", "URL", "URI", "UUID",
-    "UID", "GID", "PID", "PR", "MR", "OS", "IP", "DNS", "SSH", "VPN", "MCP",
-    "LLM", "PDF", "PNG", "JPG", "MP4", "ZIP", "TAR", "APK", "DMG", "EXE",
-    "MSI", "RPM", "DEB", "ARM", "AMD", "INT", "STR", "UTC", "PST", "PDT",
-    "EST", "EDT", "CST", "MST", "GMT", "JAN", "FEB", "MAR", "APR", "MAY",
-    "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
-})
-_CITATION_URL_RE = re.compile(r"\[Assistant quote\]\(t3-citation://v1/[^/\s]+/([^/\s]+)/([^?\s)]+)\?([^)]*)\)")
-
-
-def _extract_board_keys(text: str) -> list[str]:
+def _extract_board_keys(text: str, allowed_projects: set[str] | None = None) -> list[str]:
+    if _ic is not None:
+        return _ic.extract_plane_keys(text, allowed_projects=allowed_projects)
     out: list[str] = []
     seen: set[str] = set()
-    for p, n in _BOARD_KEY_RE.findall(str(text or "")):
-        if p in _BOARD_IGNORED_PREFIXES or int(n) <= 0:
+    for p, n in re.findall(r"\b([A-Z]{2,12})-(\d+)\b", str(text or "")):
+        if int(n) <= 0:
+            continue
+        if allowed_projects and p not in allowed_projects:
             continue
         k = f"{p}-{int(n)}"
         if k not in seen:
@@ -982,39 +980,38 @@ def _extract_board_keys(text: str) -> list[str]:
     return out
 
 
+_CITATION_URL_RE = _ic.CITATION_RE if _ic is not None else re.compile(
+    r"\[Assistant quote\]\(t3-citation://v1/[^/\s]+/([^/\s]+)/([^?\s)]+)\?([^)]*)\)"
+)
+
+
 def links_store_path(state_path: Path) -> Path:
     return state_path.with_suffix(".links.json")
 
 
 def load_links_store(state_path: Path) -> dict:
     p = links_store_path(state_path)
+    if not p.exists():
+        return {"version": 1, "items": {}, "followups": {}}
     try:
-        doc = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(doc, dict) and isinstance(doc.get("items"), dict):
-            return doc
-    except (OSError, ValueError):
-        pass
-    return {"version": 1, "items": {}}
+        raw = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise Failure(f"cannot read links store {p}: {exc}", 1) from exc
+    if not raw.strip():
+        return {"version": 1, "items": {}, "followups": {}}
+    try:
+        doc = json.loads(raw)
+    except ValueError as exc:
+        raise Failure(f"invalid JSON in {p}: {exc}", 1) from exc
+    if not isinstance(doc, dict) or not isinstance(doc.get("items"), dict):
+        raise Failure(f"invalid links store schema in {p}", 1)
+    doc.setdefault("version", 1)
+    doc.setdefault("followups", {})
+    return doc
 
 
 def save_links_store(state_path: Path, doc: dict) -> None:
-    p = links_store_path(state_path)
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=".unread-links-")
-        try:
-            os.chmod(tmp, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(doc, fh, sort_keys=True)
-            os.replace(tmp, p)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-    except OSError:
-        pass
+    write_private_json(links_store_path(state_path), doc)
 
 
 def merge_board_links(state_path: Path, updates: dict[str, dict]) -> None:
@@ -1044,9 +1041,9 @@ def load_board_items_for_prompt(
     state_path: Path,
     sign_in_prefix: str | None,
     extra_terms: list[str],
-    limit: int = 60,
+    limit: int = 80,
 ) -> str:
-    """Read compact scrubbed `KEY: title` lines from sibling `plane-context-cache.json` for Pass 1 assignment."""
+    """Read recency-ordered scrubbed `KEY: title` lines (and active decision numbers) from sibling `plane-context-cache.json`."""
     cache_path = state_path.parent / "plane-context-cache.json"
     try:
         doc = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -1054,21 +1051,45 @@ def load_board_items_for_prompt(
         return ""
     if not isinstance(doc, dict):
         return ""
-    titles: dict[str, str] = {}
-    if isinstance(doc.get("active_titles"), dict):
-        for k, v in doc["active_titles"].items():
-            if k and v:
-                titles[str(k)] = str(v)
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    raw_active = doc.get("active_titles")
+    if isinstance(raw_active, list):
+        for entry in raw_active:
+            if isinstance(entry, dict) and entry.get("key") and entry.get("name"):
+                k = str(entry["key"])
+                if k not in seen:
+                    seen.add(k)
+                    ordered.append((k, str(entry["name"])))
+    elif isinstance(raw_active, dict):
+        for k, v in raw_active.items():
+            if k and v and str(k) not in seen:
+                seen.add(str(k))
+                ordered.append((str(k), str(v)))
     if isinstance(doc.get("items"), dict):
+        rest = []
         for k, rec in doc["items"].items():
-            if isinstance(rec, dict) and rec.get("name") and str(k) not in titles:
-                titles[str(k)] = str(rec["name"])
-    if not titles:
-        return ""
-    lines = []
-    for k in list(titles.keys())[:limit]:
-        clean_title = scrub_text(flat(titles[k])[:100], sign_in_prefix, extra_terms)
+            if isinstance(rec, dict) and rec.get("name") and str(k) not in seen:
+                rest.append((str(rec.get("updated_at") or ""), str(k), str(rec["name"])))
+        rest.sort(key=lambda x: x[0], reverse=True)
+        for _upd, k, name in rest:
+            seen.add(k)
+            ordered.append((k, name))
+    lines: list[str] = []
+    for k, name in ordered[:limit]:
+        clean_title = scrub_text(flat(name)[:100], sign_in_prefix, extra_terms)
         lines.append(f"- {k}: {clean_title}")
+    raw_decs = doc.get("active_decisions")
+    if isinstance(raw_decs, list) and raw_decs:
+        dec_lines = []
+        for d in raw_decs:
+            if isinstance(d, dict) and d.get("n") and d.get("keys"):
+                ks_s = ", ".join(str(x) for x in d["keys"])
+                txt_s = scrub_text(flat(d.get("text") or "")[:90], sign_in_prefix, extra_terms)
+                dec_lines.append(f"- Decision #{d['n']} -> {ks_s}: {txt_s}")
+        if dec_lines:
+            lines.append("Active check-in decision numbers (use these when owner replies by number):")
+            lines.extend(dec_lines)
     return "\n".join(lines)
 
 
@@ -1078,7 +1099,7 @@ def annotate_chunk_citations(
     sign_in_prefix: str | None,
     extra_terms: list[str],
 ) -> dict[str, str]:
-    """Resolve `[Assistant quote](t3-citation://...)` headings so Pass 1 knows which section a quote stood under."""
+    """Resolve `[Assistant quote](t3-citation://...)` headings using shared `item_context.find_citation_heading`."""
     cited_ids: set[str] = set()
     msg_quotes: list[tuple[str, str, str, int | None]] = []
     for m in ch:
@@ -1127,25 +1148,9 @@ def annotate_chunk_citations(
         atxt = asst_texts.get(cmid) or ""
         if not atxt:
             continue
-        idx = -1
-        if qtxt:
-            first_ln = next((x.strip() for x in qtxt.splitlines() if x.strip()), "")
-            for probe in (qtxt[:60], first_ln[:60], qtxt[:35], first_ln[:35]):
-                if probe:
-                    idx = atxt.find(probe)
-                    if idx >= 0:
-                        break
-        if idx < 0 and shint is not None and 0 <= shint < len(atxt):
-            idx = shint
-        if idx < 0:
-            continue
-        lines_before = atxt[: idx + len(qtxt[:60])].splitlines()
         heading = ""
-        for ln in reversed(lines_before):
-            s = ln.strip()
-            if re.match(r"^(?:#{1,4}\s+|\*\*\d{1,3}\.)", s):
-                heading = s
-                break
+        if _ic is not None:
+            heading, _, _ = _ic.find_citation_heading(atxt, qtxt, shint)
         if heading:
             clean_h = scrub_text(flat(heading)[:140], sign_in_prefix, extra_terms)
             notes.setdefault(sid, [])
@@ -1994,16 +1999,6 @@ def run_sync(
                     save_store(state_path, st_e)
 
         det_added_ids = notice_added_ids + flushed_added_ids
-        if det_added_ids:
-            with state_lock(state_path):
-                st_det = load_store(state_path)
-                det_links = {}
-                for it in st_det.get("items") or []:
-                    if it.get("id") in det_added_ids:
-                        ks = _extract_board_keys(f"{it.get('title') or ''} {it.get('request') or ''} {it.get('result') or ''}")
-                        if ks:
-                            det_links[it["id"]] = {"board_items": ks}
-                merge_board_links(state_path, det_links)
         msgs = sorted(chat_msgs, key=lambda m: (m["at"], m["id"], m["part_index"]))
         if not msgs:
             with state_lock(state_path):

@@ -62,6 +62,7 @@ UNREAD = {
     "actions": "refused merges", "workflows": "alerts", "notes": "notes from the Coordinator",
     "paused_since": "how long jobs were paused", "talk": "what was said in this chat",
     "unread_results": "unread reports and answers", "plane_context": "owner ask context from Plane",
+    "owner_context": "owner ask context",
 }
 
 
@@ -1149,6 +1150,8 @@ def check_in(now, row, start, save_shown=True):
     unread_since = explicit_since if explicit_since is not None else (prev_shot_since or prev_shot_utc)
     pending_queue, pending_news = read_saved_news_snapshot(thread) if main else (None, None)
     data = gather(now, context)
+    if main and ic is not None and prev_shot is not None:
+        ic.save_active_decisions_to_cache(state_dir() / "plane-context-cache.json", prev_shot, data.get("entries"))
     effective_save_shown = save_shown and os.environ.get("FLEET_VIEW_SAVE_SHOWN", "1") != "0"
     unread_lines, unread_error, ingested_notice_ids, _, unread_save_ctx = (
         read_unread_results(
@@ -1181,9 +1184,12 @@ def check_in(now, row, start, save_shown=True):
             main_thread_id=thread if main else None,
             prev_shot=prev_shot,
             plane_prefetched=data.get("plane_prefetched"),
+            persist_followups=effective_save_shown,
         )
         if ctx_bundle.get("plane_error"):
             errors["plane_context"] = ctx_bundle["plane_error"]
+        if ctx_bundle.get("context_error"):
+            errors["owner_context"] = ctx_bundle["context_error"]
         plane_err = ctx_bundle.get("plane_error")
         for need in needs:
             need["context_lines"] = ic.format_context_block(
