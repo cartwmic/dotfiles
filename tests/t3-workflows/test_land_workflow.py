@@ -1385,7 +1385,9 @@ assert.equal(failed.agents.length,1);
 assert(failed.agents[0].brief.includes(observed));
 const list=cli('settle','7');
 assert(list.includes(next+' | NOT MARKED') && list.includes('Traced autosave too.'),list);
-assert(list.indexOf(next+' |')<list.indexOf(id+' | fixed') && list.indexOf(observed)<list.indexOf('An older suggestion.'),list);
+const report=list.slice(list.indexOf(id+' | fixed'),list.indexOf('An older suggestion.'));
+for(const text of ['It loses a space.',observed,'Traced the save button.']) assert(report.includes(text),list);
+assert(list.indexOf(next+' |')<list.indexOf(id+' | fixed'),list);
 const proof='Autosave and the button kept both spaces.';
 cli('settle','7',next,'fixed',proof);
 data[7]=pin(commit('autosave',data[7].head.sha,{'price.py':"print('a  b  c')\n"}));
@@ -2303,6 +2305,7 @@ await review();
 mergeMain({unrelated:'two\n'});
 const clean=await review();
 assert.equal(clean.agents.length,0); assert.equal(clean.outcome,'reviewed');
+assert(clean.record.rounds.at(-1).reviewers.every(x=>!x.checks?.length));
 same(clean.record.rounds.at(-1).reviewers.map(x=>[x.kind,x.fits]),[['unchanged',false],['unchanged',true]]);
 same(clean.trace.filter(r=>r.outcome==='unchanged').map(r=>r.reason),Array(2).fill('nothing changed since this reviewer last finished'));
 await reject('',/1-.*-1 is not marked/,[7],'',{change:null});
@@ -3249,19 +3252,36 @@ const second=R.addReview(R.newRound(fixed,at('b')),2,done(a),[{...risk,key:'1-no
 const third=R.addReview(R.newRound(R.addMark(second,'2-astra-1',mark('fixed')),at('c')),3,done(b),
  [{...risk,key:'2-astra-1'}, {...risk,key:'1-nova-1',breaks:'Also on exit.'}]);
 same(R.repairList(third).map(({item,active,checks})=>[item.id,active,checks]),[
- ['1-astra-2',true,[]],['3-nova-1',true,[]],['2-astra-1',true,[]],
- ['1-nova-1',true,[{key:'line-1',checked:'Read the caller.'}]],['3-nova-2',true,[]],['1-astra-1',false,[]]]);
+ ['1-astra-2',true,[{reviewer:'nova',key:'line-1',checked:'Read the caller.'}]],['3-nova-1',true,[]],['2-astra-1',true,[]],
+ ['1-nova-1',true,[]],['3-nova-2',true,[]],['1-astra-1',false,[]]]);
 same(R.repairList(earlier).map(row=>row.checks),[[],[]]);
 const recheck=R.addReview(R.newRound(fixed,at('b')),2,done(a,{checks:[
  {key:'1-nova-1',checked:'Read the other caller.'},{key:'1-astra-1',checked:'Read the first path.'},
  {key:'line-2',checked:'Another promise.'}
 ]}),[{...risk,breaks:'Retry loses spaces.'},{...risk,breaks:'Cancel loses spaces.'}]);
 const related=R.repairList(recheck).filter(row=>row.item.round===2);
-same(related.flatMap(row=>row.checks),[
+same(related.flatMap(row=>row.rechecks).map(({key,checked})=>({key,checked})),[
  {key:'1-nova-1',checked:'Read the other caller.'},{key:'1-astra-1',checked:'Read the first path.'}]);
 const changed=R.addReview(R.newRound(fixed,at('b','different')),2,recheck.rounds[1].reviewers[0],[risk]);
 same(R.repairList(changed).flatMap(row=>row.checks),
- [{key:'line-1',checked:'Read the caller.'}]);
+ [{reviewer:'nova',key:'line-1',checked:'Read the caller.'}]);
+""")
+
+    def test_fit_and_other_promises_keep_the_original_repair_evidence(self):
+        self.check(r"""
+const fit={fits:false,fitsReason:'It moves the job.'};
+const original=R.addReview(R.newRound(empty,at('a')),1,done(a,fit),[risk]);
+const fixed=R.addMark(R.addMark(original,'1-astra-fits',mark('fixed')),'1-astra-1',mark('fixed'));
+const checks=[{key:'1-astra-fits',checked:'Followed the job.'},{key:'1-astra-1',checked:'Read the save path.'}];
+const retry=R.addReview(R.newRound(fixed,at('b')),2,done(a,{...fit,checks,covered:checks.map(c=>c.key)}),[]);
+const both=R.addReview(retry,2,done(b,{checks:[checks[1]]}),[{...risk,key:'line-2'}]);
+const rows=R.repairList(both).filter(r=>r.active);
+same(rows.map(r=>r.item.id),['2-astra-fits','1-astra-fits','2-nova-1']);
+same(rows.flatMap(r=>r.rechecks).map(x=>[x.reviewer,x.key,x.checked]),[
+ ['astra','1-astra-fits','Followed the job.'],['astra','1-astra-1','Read the save path.'],['nova','1-astra-1','Read the save path.']]);
+const personal=R.addReview(R.newRound(fixed,at('c','changed')),2,done(b,fit),[
+ {...risk,key:'fits',breaks:'1-astra-1: Still missing the text.'}]);
+same(R.repairList(personal).filter(r=>r.active).map(r=>r.item.id),['2-nova-1','1-astra-1']);
 """)
 
     def test_the_mark_dates_the_fix_and_the_finding_identifies_its_reviewer(self):

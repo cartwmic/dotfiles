@@ -221,7 +221,7 @@ workflow("review", {
       if (!since && same) throw Error("Nothing to review");
       if (since && same && !fixed.length) {
         const previous = finished(since, seat)!;
-        await saveAnswer(io, p, run.id, at, round, { ...previous, kind: "unchanged" }, []);
+        await saveAnswer(io, p, run.id, at, round, { ...previous, kind: "unchanged", checks: undefined }, []);
         log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, covers, fits: previous.fits, reason: "nothing changed since this reviewer last finished" });
       } else {
         const source = raiser?.answerRun;
