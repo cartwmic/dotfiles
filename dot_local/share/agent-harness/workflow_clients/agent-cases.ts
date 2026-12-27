@@ -148,6 +148,12 @@ async function planCases(request: CasesRequest): Promise<Plan> {
       plan.entries.push(...group);
     }
   });
+  const { OPENROUTER_API_KEY, AGENT_CHECK_OP_REF, OPENROUTER_API_BASE, AGENT_CHECK_ALLOW_TEST_LOOPBACK } = process.env;
+  const fixture = AGENT_CHECK_ALLOW_TEST_LOOPBACK === "1" && /^http:\/\/(localhost|127\.0\.0\.1|\[::1\]):\d+\/api\/v1\/systemone\/?$/i.test(OPENROUTER_API_BASE ?? "")
+    && /^(sk-or-v1-test-|test-).+/.test(OPENROUTER_API_KEY ?? "");
+  if (plan.jobs.length && !fixture && (OPENROUTER_API_KEY?.trim() || (AGENT_CHECK_OP_REF !== undefined && AGENT_CHECK_OP_REF !== "op://developer/OpenRouter key - tests/credential"))) {
+    throw Error("Case grading requires the tests key. Please unset OPENROUTER_API_KEY and AGENT_CHECK_OP_REF.");
+  }
   return plan;
 }
 
@@ -204,18 +210,25 @@ async function askClaude({ prompt, model, effort }: Pick<Job, "prompt" | "model"
 }
 
 // Grade one answer and log the run. An empty answer is no answer.
-async function gradeAndLog(job: Job, from: { run: string; why: string }, start: number, { answer, cost, steps }: Answer): Promise<void> {
+async function gradeAndLog(job: Job, from: { run: string; why: string }, start: number, { answer, cost, steps }: Answer): Promise<boolean> {
   const seconds = Math.round((Date.now() - start) / 1000);
-  const outcome = !answer.trim() ? "no-answer" : await inFolder(async folder => {
+  const grade = !answer.trim() ? { outcome: "no-answer" } : await inFolder(async folder => {
     const [claim, evidence] = ["claim", "evidence"].map(name => path.join(folder, name));
     fs.writeFileSync(claim, job.right);
     fs.writeFileSync(evidence, answer);
     // Its refusals stay out of the real logs: a replayed old mistake is no failure of today, and the page of repeated failures counts those rows.
-    return gradeOf(await runCommand(agentCheckBin(undefined), ["claim-check", "--claim-file", claim, "--evidence-file", evidence, "--timeout", "20"],
-      { timeout: MINUTE, env: { ...process.env, AGENT_OPS_LOG: path.join(folder, "checks"), AGENT_HARNESS_GUARD_LOG: path.join(folder, "refusals") } }));
+    const checks = path.join(folder, "checks");
+    const result = await runCommand(agentCheckBin(undefined), ["claim-check", "--claim-file", claim, "--evidence-file", evidence, "--timeout", "20", "--grade"],
+      { timeout: MINUTE, env: { ...process.env, AGENT_OPS_LOG: checks, AGENT_HARNESS_GUARD_LOG: path.join(folder, "refusals") } });
+    const row = fs.existsSync(checks) ? JSON.parse(fs.readFileSync(checks, "utf8").trim()) : {};
+    const tests_key_empty = row.error === "openrouter HTTP 402 openrouter_key_limit" || row.error === "openrouter HTTP 403 openrouter_key_limit";
+    const account_empty = row.error === "openrouter HTTP 402 openrouter_credits" || row.error === "openrouter HTTP 403 openrouter_credits";
+    return { outcome: gradeOf(result), grader_cost_usd: row.cost_usd ?? null, tests_key_empty,
+      credit_issue: account_empty ? "account credit empty" : tests_key_empty ? "tests key empty" : row.error === "openrouter HTTP 402" ? "credit unavailable" : undefined };
   });
   appendWorkflowRow({ workflow: "agent-cases", action: "case", ...from, agent: job.agent, case: job.id, control: job.control, key: job.key, model: job.model.model,
-    effort: job.effort, version: job.version, ...(job.old && { old: true }), outcome, seconds, cost_usd: cost, steps, answer: answer.slice(0, 1500) });
+    effort: job.effort, version: job.version, ...(job.old && { old: true }), ...grade, seconds, cost_usd: cost, steps, answer: answer.slice(0, 1500) });
+  return Boolean(grade.credit_issue);
 }
 
 export { askClaude, byClaude, gradeAndLog, isOff, makeCopy, planCases, startCases, switchCases };

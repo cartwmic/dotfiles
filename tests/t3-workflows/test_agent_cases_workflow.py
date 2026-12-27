@@ -49,6 +49,8 @@ const asked = () => fs.existsSync(claudeLog) ? fs.readFileSync(claudeLog, 'utf8'
 const check = body => standIn('agent-check', body);
 const CHECK = `[ "$1 $2 $4 $6 $7" = "claim-check --claim-file --evidence-file --timeout 20" ] || exit 9
 [ -n "$AGENT_OPS_LOG" ] && [ -n "$AGENT_HARNESS_GUARD_LOG" ] || exit 9
+[ "$8" = "--grade" ] || exit 9
+echo '{"cost_usd":0.00003}' > "$AGENT_OPS_LOG"
 if grep -q outage "$5"; then echo "claim-check: error-let-through"; exit 0; fi
 if grep -qF "$(cat "$3")" "$5"; then echo "claim-check: pass"; exit 0; fi
 echo "agent-check [claim-check / playbook:5e3b1a97]: The cited evidence does not support the claim." >&2; exit 2`;
@@ -182,6 +184,79 @@ const row = logRows().find(r => r.stage === 'result' && r.run === runId);
 eq([row.agents, row.moved, row.chance, sends().length], [['lead'], [], 0, 1]);
 """)
 
+    def test_bad_grader_key_stops_before_buying_answers(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say carry on' });
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+for (const [name, why] of [['OPENROUTER_API_KEY','daily'], ['AGENT_CHECK_OP_REF','command']]) {
+  process.env[name] = 'wrong-key-fixture';
+  const {runId, result} = await start({why});
+  delete process.env[name];
+  assert.equal(asked().length, 0);
+  assert.equal(result.outcome, 'failed');
+  has(last().text, 'unset', name);
+  const row = logRows().find(r => r.run === runId && r.stage === 'result');
+  has(row.problems.join(), name);
+  assert(!JSON.stringify(row).includes('wrong-key-fixture'));
+}
+""")
+
+    def test_partial_grades_keep_completed_losses(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare and carry on' });
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+await start({why:'daily'});
+commit('o/rules', { 'lead.md': 'Say wait' });
+fs.unlinkSync(path.join(bin, 'agent-check'));
+fs.symlinkSync(path.join(repoRoot, 'dot_local/bin/executable_agent-check'), path.join(bin, 'agent-check'));
+let source = 'openrouter_key_limit';
+const server = require('node:http').createServer(async (req,res) => {
+  let raw = '';
+  for await (const chunk of req) raw += chunk;
+  const {model, questions, state} = JSON.parse(raw);
+  if (state.text.includes('carry on')) {
+    res.writeHead(source === 'openrouter_key_limit' ? 403 : 402);
+    res.end(JSON.stringify({error:{metadata:{limit_source:source}}}));
+  } else {
+    res.end(JSON.stringify({model, answers:{[Object.keys(questions)[0]]:{type:'noul',noul:0.99}}, usage:{input_tokens:120,output_tokens:0}}));
+  }
+});
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+try {
+  Object.assign(process.env, {OPENROUTER_API_KEY:'test-fixture', AGENT_CHECK_ALLOW_TEST_LOOPBACK:'1',
+    OPENROUTER_API_BASE:'http://127.0.0.1:' + server.address().port + '/api/v1/systemone'});
+  const {runId} = await start({why:'daily'});
+  has(last().text, 'Worse: lead, board', '3 grades saved, tests key empty');
+  const row = logRows().find(r => r.run === runId && r.stage === 'result');
+  eq(row.held.map(h => h.case), ['board']);
+  assert.equal(row.outcome, 'incomplete');
+  const priced = caseRows().find(r => r.run === runId && r.case === 'board');
+  assert(priced.grader_cost_usd > 0 && priced.grader_cost_usd < priced.cost_usd);
+  source = 'openrouter_credits';
+  await start({why:'daily'});
+  has(last().text, 'no grades, account credit empty');
+  assert(!last().text.includes('tests key empty'));
+} finally { server.close(); }
+""")
+
+    def test_empty_grader_balance_is_not_a_case_result(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list({cases: [...list().cases, {...list().cases[0], id:'extra', given:'{{instructions}} another case'}]}) });
+commit('o/rules', { 'lead.md': 'Say carry on' });
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+check(`[ "$8" = "--grade" ] || exit 9
+echo '{"error":"openrouter HTTP 402 openrouter_key_limit","cost_usd":0}' > "$AGENT_OPS_LOG"
+echo "claim-check: error-let-through"`);
+const {runId} = await start({why:'daily'});
+has(last().text, 'no grades, tests key empty');
+assert.equal(asked().length, 6);
+assert(!last().text.includes('right'));
+assert(caseRows().length && caseRows().every(r => r.outcome === 'no-grade' && r.grader_cost_usd === 0));
+assert(logRows().some(r => r.run === runId && r.stage === 'result' && r.outcome === 'incomplete'));
+""")
+
     def test_daily_tells_when_answers_or_grades_are_missing(self):
         self.scenario(r"""
 commit('o/lists', { 'agent-cases/lead.json': list() });
@@ -213,8 +288,8 @@ assert.equal(rows.length, 12);
 const { utc, key, seconds, ...row } = rows.find(row => row.case === 'board' && row.version === now);
 assert.match(key, /^[a-f0-9]{64}$/); assert.equal(typeof seconds, 'number');
 eq(row, { workflow: 'agent-cases', action: 'case', run: runId, why: 'command', agent: 'lead', case: 'board', control: false, model: 'claude-sonnet-5-5', effort: 'high',
-  version: now, outcome: 'right', cost_usd: 0.01, steps: 2, answer: 'carry on compare $& them' });
-eq(allCalls.at(-1), { n: 12, concurrency: 6 });
+  version: now, outcome: 'right', grader_cost_usd: 0.00003, tests_key_empty: false, cost_usd: 0.01, steps: 2, answer: 'carry on compare $& them' });
+eq(allCalls.slice(-2), Array(2).fill({ n: 6, concurrency: 6 }));
 eq(rows.filter(row => row.old).map(row => row.version === old), Array(6).fill(true));
 // The same again asks nothing more and still tells.
 const repair = await start({ repo: 'o/rules', base: old, head: now });

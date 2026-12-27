@@ -53,6 +53,7 @@ A `render` script is code of the commit it runs in, also of a pull request that 
 ## What a result means
 
 - **"2 of 3 right"**: three runs, graded one by one. **"1 of 2 right, 1 no answer"**: one run failed, ran out of time or said nothing. That is not wrong, and it does not make the agent look worse. **"no grade"**: the agent answered, and the check could not run.
+- **Grading costs.** Daily and manual runs use `claim-check --grade` with the tests key. Each answered case in `workflows.jsonl` records `grader_cost_usd` separately from the answering agent’s `cost_usd`. A missing price is null. An explicit key limit (HTTP 402 or 403) sets `tests_key_empty` and leaves the case ungraded. Account exhaustion is reported separately. An unspecified 402 means credit unavailable. Cases run in batches of six. A credit failure stops the next batch. The run reports “no grades, tests key empty” or the number already graded if credit ran out partway through.
 - **Kept results.** A case has a result for each full prompt, model with its effort, `right` and `at`. With three graded runs it is not run again. A run without an answer or a grade is made up for next time.
 - **"before"** without `--base` is what main had on the last morning with three graded answers, for the same question and the same place of the list, whatever model filled it. A seat that goes back to an earlier model is compared too. A question with new words has nothing to compare with.
 - **"Warning: ... misses a known fault more often than before"**: a non-control case got worse than before, with both scores named. It blocks nothing; check the change before landing.
@@ -60,7 +61,7 @@ A `render` script is code of the commit it runs in, also of a pull request that 
 - **Failed planning.** If a list cannot be planned, the run ends `incomplete` (or `failed` when no case was tried), never `done`.
 - With three runs, one more or one fewer right answer can be chance. Read the answers.
 
-The `result` row records the agents that were compared, each case and model that moved by at least two right answers with both sets fully graded, the number that moved by one, and in `held` what main has now (the key of each case and model). The next morning compares with `held`. The dollars on the page are those of the answers; the grading has no known price. Manual comparisons carry `repair: true` and appear separately.
+The `result` row records the agents that were compared, each case and model that moved by at least two right answers with both sets fully graded, the number that moved by one, and in `held` what main has now (the key of each case and model). The next morning compares with `held`. The page totals answer costs only. Manual comparisons carry `repair: true` and appear separately.
 
 Every attempt is a row in `~/.local/state/agent-ops/workflows.jsonl` (`workflow` `agent-cases`, `action` `case`), with the start of its answer. The kept results are these rows. Each use of the command is a row with `action` `command`. How many runs had no answer:
 

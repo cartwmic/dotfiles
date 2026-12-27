@@ -138,7 +138,7 @@ def run_churn(
     rounds: Tuple[ChurnRound, ...],
     model: str,
     session: Optional[str],
-    get_classifier: Callable[[], ClassifierPort],
+    classifier: ClassifierPort,
     log: LogPort,
     now_utc: Callable[[], str],
     now_ms: Callable[[], int],
@@ -151,7 +151,6 @@ def run_churn(
     error: Optional[str] = None
     score: Optional[float] = None
     try:
-        classifier = get_classifier()
         text = format_churn_text(rounds)
         routed = route.question_spec("repeat")
         question = CHURN_REPEAT_QUESTION if routed.instructions == LEGACY_CHURN_REPEAT_INSTRUCTIONS else routed
