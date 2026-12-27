@@ -101,6 +101,8 @@ class TestChanged(unittest.TestCase):
 
     def run_it(self, *args):
         env = {**os.environ, "XDG_STATE_HOME": str(self.state)}
+        if hasattr(self, "download"):
+            env.update(CI_TOOL_BASE_URL=self.download.as_uri(), XDG_CACHE_HOME=str(self.state / "cache"))
         if os.environ.get("CI_OLD_SUITE") == "1" or "--list" not in args:
             return subprocess.run([sys.executable, "scripts/test-changed", *args], cwd=self.root, capture_output=True, text=True, timeout=120, env=env)
         return inproc.run(self.root / "scripts/test-changed", *args, cwd=self.root, env=env, command="test-changed", timeout=120, isolated=False)
@@ -133,9 +135,34 @@ class TestChanged(unittest.TestCase):
                 self.assertIn("tests/alpha", result.stdout)
                 self.assertNotIn("tests/beta", result.stdout)
 
+    @unittest.skipUnless(os.environ.get("TEST_CHANGED_FIXTURE"), "needs the compiled selector")
+    def test_failed_download_retries_and_damaged_cache_is_never_run(self):
+        self.edit("dot_local/bin/executable_alpha-tool")
+        self.download = self.state / "release"
+        name, tag, _, repo, filename, digest, _ = (self.root / "scripts/ci-tool-pins.txt").read_text().split()
+        archive = self.download / repo / "releases/download" / tag / filename
+        archive.parent.mkdir(parents=True)
+        good = Path(os.environ["XDG_CACHE_HOME"]) / "blood" / name / f"{digest}.tar.gz"
+        cache = self.state / "cache/blood" / name / good.name
+        original = self.run_it("--list", "main")
+        self.assertEqual(original.returncode, 0, original.stderr)
+        self.assertEqual(self.log()[-1]["selector"], "python")
+        for data, route in [(b"changed", "python"), (good.read_bytes(), "blood"),
+                            (b"changed", "python"), (good.read_bytes(), "blood")]:
+            if cache.exists():
+                cache.write_bytes(b"damaged")
+            archive.write_bytes(data)
+            result = self.run_it("--list", "main")
+            self.assertEqual((result.stdout, result.stderr, result.returncode), (original.stdout, original.stderr, 0))
+            self.assertEqual(self.log()[-1]["selector"], route, self.log()[-1])
+        archive.unlink()
+        self.run_it("--list", "main")
+        self.assertEqual(self.log()[-1]["selector"], "blood")
+
     def test_checkout_rules_and_stale_binary(self):
         self.edit("dot_local/bin/executable_alpha-tool")
         self.edit("tests/beta/test_boundary.py", "# alpha-tool")
+        git(self.root, "commit", "-qm", "new rule", "tests/beta/test_boundary.py")
         r = self.run_it("--list", "main")
         self.assertIn("tests/beta", r.stdout)
         if os.environ.get("TEST_CHANGED_FIXTURE"):

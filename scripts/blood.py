@@ -237,6 +237,7 @@ def read_pin(pins_path: Path, tool: str, plat: str) -> tuple[str, str, str, str,
 
 
 def checkout_selector(directory: Path) -> Path:
+    import http.client
     import urllib.request
 
     name = "test-changed"
@@ -252,9 +253,13 @@ def checkout_selector(directory: Path) -> Path:
     archive = cache / f"{digest}.tar.gz"
     data = archive.read_bytes() if archive.is_file() else b""
     if hashlib.sha256(data).hexdigest() != digest:
-        url = f"https://github.com/{repo}/releases/download/{tag}/{filename}"
-        with urllib.request.urlopen(url, timeout=5) as response:
-            data = response.read()
+        base = os.environ.get("CI_TOOL_BASE_URL", "https://github.com")
+        url = f"{base}/{repo}/releases/download/{tag}/{filename}"
+        try:
+            with urllib.request.urlopen(url, timeout=5) as response:
+                data = response.read()
+        except http.client.HTTPException as error:
+            raise ValueError("incomplete selector download") from error
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError("selector checksum mismatch")
         cache.mkdir(parents=True, exist_ok=True)
