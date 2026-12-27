@@ -72,7 +72,12 @@ SENT_ALREADY = (
 )
 MAIN_INBOX_HEADING = "## Main: what's open and what happened"
 MAIN_INBOX_TOKENS = ("load the `main-inbox` skill", "forwarding inbox-off decisions", "In Main (the Antigravity chat thread), for any inbox, status or check-in question")
-BLOOD_DEFAULT = "New programs are written in Blood; name the reason when one is not."
+BLOOD_DEFAULT = (
+    "Write new programs and all approved rewrites in Blood. A small gain is no reason to skip or delay a rewrite. "
+    "Never ask for an exception. Name any technical blocker and make solving it the next job. "
+    "For each rewrite, compare speed, size, correctness and test coverage before and after.\n"
+    "Use the supplied pieces first (std and Blood's pkg/*) before writing your own."
+)
 SCHEDULE_HEADING = "## Scheduled work"
 SCHEDULE_RULE = (
     "A schedule is agent work if a run starts or messages a model. On personal hosts, standing agent schedules run "
@@ -205,12 +210,12 @@ class InstructionProfileTests(unittest.TestCase):
                 self.assertNotIn("[tier:", render(template, profile))
 
     def test_the_blood_default_rule_is_in_every_personal_render_only(self):
-        self.assertEqual(render(GEMINI, "personal").split("\n").count(BLOOD_DEFAULT), 1)
+        self.assertEqual(render(GEMINI, "personal").count(BLOOD_DEFAULT), 1)
         for name, template in {**TEMPLATES, "cursor": CURSOR, "worker": WORKER}.items():
             for profile in ("personal", "axon-work-computer", "termux"):
                 with self.subTest(harness=name, profile=profile):
                     text = render(template, profile)
-                    self.assertEqual(text.split("\n").count(BLOOD_DEFAULT), int(profile == "personal"))
+                    self.assertEqual(text.count(BLOOD_DEFAULT), int(profile == "personal"))
                     if profile != "personal":
                         self.assertNotIn("blood", text.lower())
         principles = (ROOT / "dot_local" / "share" / "agent-harness" / "design-principles.md").read_text(encoding="utf-8")
