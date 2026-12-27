@@ -28,3 +28,6 @@ repo-facts blood-bins-f09cf7b96661 linux-arm64 cartwmic/dotfiles repo-facts-e5de
 shx-waiting blood-bins-78f527deb5b8 darwin-arm64 cartwmic/dotfiles shx-waiting-76bd09d664c5-darwin-arm64.tar.gz 6098d5295dbe8f4a85e47c3dabe923bc0f17d012a5a02e3d55f3c5bee7b0dc53 shx-waiting
 shx-waiting blood-bins-78f527deb5b8 linux-amd64 cartwmic/dotfiles shx-waiting-76bd09d664c5-linux-amd64.tar.gz d7ef90ff8acceafe092d0b2590f458053b41887beb516c7b7dd2de7f13a43566 shx-waiting
 shx-waiting blood-bins-78f527deb5b8 linux-arm64 cartwmic/dotfiles shx-waiting-76bd09d664c5-linux-arm64.tar.gz 964378b377ebe43b2ee03c2e9ccc1f1c1dc80c41bfb93c8f227407159f1f7b34 shx-waiting
+unread-results blood-bins-be2700e4ebf6 darwin-arm64 cartwmic/dotfiles unread-results-994a5069788c-darwin-arm64.tar.gz debbe77f37a8431bd570d84217b75e1f44603ee9991c0cc4f6cfd5cbf7f58e35 unread-results
+unread-results blood-bins-be2700e4ebf6 linux-amd64 cartwmic/dotfiles unread-results-994a5069788c-linux-amd64.tar.gz 97f113f2f6df84d0503885a8f1b07381a6669ec82ee3118b72f7173563887b36 unread-results
+unread-results blood-bins-be2700e4ebf6 linux-arm64 cartwmic/dotfiles unread-results-994a5069788c-linux-arm64.tar.gz 4eb0a989c8de5c65c7a59871532e372717ffeb1380834f92ef35a291b5d3837d unread-results
