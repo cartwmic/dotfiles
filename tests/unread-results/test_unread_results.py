@@ -105,7 +105,7 @@ class PureDomainTests(unittest.TestCase):
         ]
         lines, shown, versions = UR.render_catchup(store, "2026-12-26T06:29:00Z", "main")
         text = "\n".join(lines)
-        self.assertIn("## New answers and results", text)
+        self.assertIn("## New answers, results and news", text)
         self.assertIn("1. Codex pace — Will Codex last?", text)
         self.assertIn("## Older unread reports, pages and files", text)
         self.assertIn("2. AlphaSignal review — Not worth it; 0 of 10 saved posts. https://shartifacts.example.invalid/view/a1", text)
@@ -220,38 +220,33 @@ class PureDomainTests(unittest.TestCase):
             self.assertEqual(store["items"][2]["request"], "What does the plan cost?")
             self.assertEqual(store["items"][3]["request"], "When does the plan ship?")
 
-    def test_evaluate_notice_coverage_never_drops_short_or_word_overlapping_news(self):
+    def test_uncovered_notice_sentences_never_drops_short_or_word_overlapping_news(self):
         promoted = [{
             "subject": "Homelab", "title": "Homelab backup audit",
             "request": "Homelab backup audit", "result": "Homelab backup audit is ready.",
             "links": ["https://shartifacts.example.invalid/view/aud1"],
         }]
-        full, rem = UR.evaluate_notice_coverage(
-            "Homelab backup audit is ready: https://shartifacts.example.invalid/view/aud1",
-            promoted, model_claimed_full=True,
+        self.assertEqual(
+            UR.uncovered_notice_sentences(
+                "Homelab backup audit is ready: https://shartifacts.example.invalid/view/aud1",
+                promoted,
+            ),
+            [],
         )
-        self.assertTrue(full)
-        self.assertIsNone(rem)
-
-        full_unclaimed, _ = UR.evaluate_notice_coverage(
-            "Homelab backup audit is ready: https://shartifacts.example.invalid/view/aud1",
-            promoted, model_claimed_full=False,
+        self.assertEqual(
+            UR.uncovered_notice_sentences(
+                "Homelab backup audit is ready: https://shartifacts.example.invalid/view/aud1. The homelab backup failed last night and the disk is full.",
+                promoted,
+            ),
+            ["The homelab backup failed last night and the disk is full."],
         )
-        self.assertFalse(full_unclaimed, "notice must not be retired without model confirmation")
-
-        full_overlap, rem_overlap = UR.evaluate_notice_coverage(
-            "Homelab backup audit is ready: https://shartifacts.example.invalid/view/aud1. The homelab backup failed last night and the disk is full.",
-            promoted, model_claimed_full=True,
+        self.assertEqual(
+            UR.uncovered_notice_sentences(
+                "Homelab backup audit is ready: https://shartifacts.example.invalid/view/aud1. Deploy failed.",
+                promoted,
+            ),
+            ["Deploy failed."],
         )
-        self.assertFalse(full_overlap)
-        self.assertEqual(rem_overlap, "The homelab backup failed last night and the disk is full.")
-
-        full_short, rem_short = UR.evaluate_notice_coverage(
-            "Homelab backup audit is ready: https://shartifacts.example.invalid/view/aud1. Deploy failed.",
-            promoted, model_claimed_full=True,
-        )
-        self.assertFalse(full_short)
-        self.assertEqual(rem_short, "Deploy failed.")
 
 
 class JourneyAndParityTests(unittest.TestCase):

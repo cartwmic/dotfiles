@@ -489,7 +489,7 @@ class CatchUp(FleetCase):
     def material(self):
         return self.view(HOME=self.home())
 
-    def test_main_catch_up_preserves_news_outside_chat_and_across_rereads(self):
+    def test_main_catch_up_preserves_news_outside_chat_and_never_expires_without_ack(self):
         workflows = Path(self.home()) / ".t3/workflows"
         workflows.mkdir(parents=True)
         (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
@@ -501,10 +501,10 @@ class CatchUp(FleetCase):
         self.assertEqual(self.rows()[-1]["notice_ids"], ["a"])
         for _ in range(2):
             self.assertIn("Saved result", self.view("--since", hours_ago(1), HOME=self.home()))
-        self.assertNotIn("Saved result", self.view("--since", NOW, HOME=self.home()))
-        self.assertEqual(self.rows()[-1]["notices"], 0)
+        self.assertIn("Saved result", self.view("--since", NOW, HOME=self.home()), "ordinary saved news must stay until explicitly acknowledged")
+        self.assertEqual(self.rows()[-1]["notice_ids"], ["a"])
 
-    def test_requested_result_in_unread_list_does_not_duplicate_into_saved_news(self):
+    def test_saved_news_ingests_into_unread_list_without_loss_or_duplication_and_stays_until_seen(self):
         workflows = Path(self.home()) / ".t3/workflows"
         workflows.mkdir(parents=True)
         (workflows / "decision.ts").write_text('const MAIN_THREAD_ID = "thread-main";')
@@ -517,31 +517,30 @@ class CatchUp(FleetCase):
             """#!/usr/bin/env python3
 import json, sys
 p = sys.stdin.read()
+msgs = p.split("<messages>", 1)[-1]
 adds = []
-full = []
-if "notice:rep-1" in p:
+if "notice:rep-1" in msgs and "SAFETY CHECK" not in p:
     adds.append({
         "subject": "Audits", "kind": "doc", "title": "Garden audit",
         "asked_message_id": "notice:rep-1", "request": "Garden audit ready",
         "result": "Garden audit ready.", "links": ["https://shartifacts.example.invalid/view/aud1"],
         "source_message_id": "notice:rep-1",
     })
-    full.append("notice:rep-1")
-if "notice:mix-3" in p:
+if "notice:mix-3" in msgs and "SAFETY CHECK" not in p:
     adds.append({
         "subject": "Audits", "kind": "doc", "title": "Roof audit",
         "asked_message_id": "notice:mix-3", "request": "Roof audit ready",
         "result": "Roof audit ready.", "links": ["https://shartifacts.example.invalid/view/roof1"],
         "source_message_id": "notice:mix-3",
     })
-print(json.dumps({"adds": adds, "updates": [], "clears": [], "fully_covered_notice_ids": full, "cost_usd": 0.001}))
+print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001}))
 """,
             encoding="utf-8",
         )
         fake_runner.chmod(0o755)
         queue.write_text(json.dumps([
             dict(id="rep-1", at=10, sender="lead", text="Garden audit ready: https://shartifacts.example.invalid/view/aud1", routine=True),
-            dict(id="ord-2", at=11, sender="land", text="Background chore merged citing https://shartifacts.example.invalid/view/aud1", routine=True),
+            dict(id="ord-2", at=11, sender="land", text="Background chore merged citing https://github.com/example/repo/pull/42", routine=True),
             dict(id="mix-3", at=12, sender="lead", text="Roof audit ready: https://shartifacts.example.invalid/view/roof1. Backup failed.", routine=True),
         ]))
         env = dict(
@@ -552,21 +551,18 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "fully_covered_noti
             UNREAD_RESULTS_MODEL="test-scout",
         )
         combined = self.view(**env)
+        self.assertNotIn("# Saved news for catch-up", combined, "ingested notices must not duplicate into Saved news")
         self.assertIn("Garden audit", combined)
-        self.assertIn("Background chore merged", combined, "ordinary saved news sharing a URL must never be deleted")
-        saved_section = combined.split("# Saved news for catch-up", 1)[1]
-        self.assertIn("Backup failed.", saved_section, "short ordinary news sentence in a mixed notice must never be lost")
-        self.assertNotIn("Roof audit ready", saved_section, "promoted report sentence in a mixed notice must not duplicate into Saved news")
-        self.assertEqual(self.rows()[-1]["notice_ids"], ["ord-2", "mix-3"])
-        self.assertEqual(self.rows()[-1]["deduped_notice_ids"], ["rep-1"])
-        self.assertEqual(self.rows()[-1]["retired_notice_ids"], ["rep-1"])
-        remaining = json.loads(queue.read_text())
-        self.assertEqual([e["id"] for e in remaining], ["ord-2", "mix-3"])
+        self.assertIn("Roof audit", combined)
+        self.assertIn("Background chore merged", combined, "ordinary saved news skipped by the model must be captured deterministically")
+        self.assertIn("Backup failed.", combined, "short uncovered sentence in a mixed notice must be captured deterministically")
+        self.assertEqual(self.rows()[-1]["ingested_notice_ids"], ["mix-3", "ord-2", "rep-1"])
+        self.assertFalse(queue.exists())
 
         follow = self.view("--since", NOW, **env)
         self.assertIn("Garden audit", follow)
-        self.assertNotIn("Background chore merged", follow)
-        self.assertFalse(queue.exists())
+        self.assertIn("Roof audit", follow)
+        self.assertIn('Saved news, 2 unread', follow, "unacknowledged older ordinary saved news must fold by subject and stay until seen")
 
     def test_existing_unread_answer_survives_compaction_and_new_main_chat_until_seen_and_no_save_shown(self):
         workflows = Path(self.home()) / ".t3/workflows"
@@ -633,7 +629,7 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
         self.assertEqual(saved_before_bg, saved_after_bg, "--no-save-shown must not overwrite last_shown")
 
         rerun = self.view("--since", hours_ago(3), **env)
-        self.assertIn("## New answers and results", rerun, "explicit --since rerun must keep new answers in full")
+        self.assertIn("## New answers, results and news", rerun, "explicit --since rerun must keep new answers in full")
         self.assertIn("What is TextFold", rerun)
 
         other = self.view(T3CODE_THREAD_ID="thread-unrelated-project", **env)
@@ -686,7 +682,7 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
         self.say("17:15", "Second reply. " + big, "main")
         queue = self.state / "waiting-main.json"
         queue.write_text(json.dumps([
-            dict(id="n-later", at=1765224000, sender="lead", text="Later report: https://shartifacts.example.invalid/view/later1", routine=True),
+            dict(id="n-later", at=1796760000, sender="lead", text="Later report: https://shartifacts.example.invalid/view/later1", routine=True),
         ]))
         fake_runner = self.dir / "scout-slow.py"
         fake_runner.write_text(

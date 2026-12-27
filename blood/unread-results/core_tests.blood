@@ -33,7 +33,7 @@ test "render catchup splits new, older linked reports, folded answers, backlog, 
 
     let out = render_catchup(store, .Some("2026-12-26T06:29:00Z"))
     let text = std.text.join(out.lines, "\n")
-    assert text.contains("## New answers and results")
+    assert text.contains("## New answers, results and news")
     assert text.contains("1. Codex pace — Will Codex last?")
     assert text.contains("## Older unread reports, pages and files")
     assert text.contains("2. AlphaSignal review —")

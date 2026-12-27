@@ -98,14 +98,14 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
 {
   "adds": [
     {
-      "subject": "Reuse one from EXISTING SUBJECTS when it fits (e.g. Homelab, Blood, Reading reviews, Catch-up, Code reviews, Allowances, Board & backlog, Change workflow, Car voice, Voice & Beeper, Seats & rules, Dogfooding & logs, Skills & PR tools)",
-      "kind": "doc | answer",
+      "subject": "Reuse one from EXISTING SUBJECTS when it fits (e.g. Homelab, Blood, Reading reviews, Catch-up, Code reviews, Allowances, Board & backlog, Change workflow, Car voice, Voice & Beeper, Seats & rules, Dogfooding & logs, Skills & PR tools, Saved news)",
+      "kind": "doc | answer | news",
       "title": "2-6 word plain title",
       "asked_message_id": "exact message_id of OWNER/OWNER_VOICE ask, or of COORDINATOR/SAVED_NOTICE/MAIN delivery if original ask predates this chunk",
-      "request": "One plain sentence saying what the owner asked for or asked about",
-      "result": "One or two plain sentences giving the newest answer or result (or 'Waiting — no answer yet.' if a direct question is unanswered)",
+      "request": "One plain sentence saying what the owner asked for, asked about, or what update arrived",
+      "result": "One or two plain sentences giving the newest answer, result, or saved news (or 'Waiting — no answer yet.' if a direct question is unanswered)",
       "links": ["https://..."],
-      "source_message_id": "exact message_id supplying the answer/result (or asked_message_id if unanswered)"
+      "source_message_id": "exact message_id supplying the answer/result/news (or asked_message_id if unanswered)"
     }
   ],
   "updates": [
@@ -120,22 +120,18 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
   "clears": [
     {
       "id": "existing item id from <state>",
-      "seen_message_id": "exact message_id of an OWNER or OWNER_VOICE message that explicitly quotes or plainly answers THIS VERY ITEM"
+      "seen_message_id": "exact message_id of an OWNER or OWNER_VOICE message that explicitly acknowledges THIS VERY ITEM as seen/acked by name"
     }
-  ],
-  "fully_covered_notice_ids": [
-    "exact notice:... id ONLY when EVERY SINGLE sentence, fact, warning, failure and status in that SAVED_NOTICE is completely captured by your adds/updates with NOTHING left over"
   ]
 }
 
 Rules:
 1. One entry per matter, newest state only: if an existing item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
-2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Everything else (answers, unanswered questions, finished results without a page/file/trial link) uses kind="answer".
+2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link. Use kind="news" for ordinary saved news updates from SAVED_NOTICE.
 3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog", "I've seen A, what could be rewritten in B, and C" — NEVER turn a title inside a seen-list into a new question!), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet.".
-4. NEVER auto-clear an item just because time passed or the owner sent another message on a different topic. NEVER emit CLEAR for generic commands like "seen 1", "seen all", "seen backlog", or "seen <subject>" — those are handled by the seen command, not sync. Emit CLEAR ONLY when an OWNER/OWNER_VOICE message specifically quotes or plainly answers THAT VERY ITEM's content.
+4. NEVER auto-clear an item just because time passed, the owner asked a follow-up question about it, or the owner sent another message on a different topic. NEVER emit CLEAR for generic commands like "seen 1", "seen all", "seen backlog", or "seen <subject>" — those are handled by the seen command, not sync. Emit CLEAR ONLY when an OWNER/OWNER_VOICE message explicitly acknowledges THAT VERY ITEM by name as seen/acked.
 5. Plain English only; assume the reader remembers nothing; no jargon or internal IDs.
-6. Messages labeled COORDINATOR or SAVED_NOTICE carry results sent to Main by agents or the catch-up queue. Check every sentence of each COORDINATOR or SAVED_NOTICE message independently — even if it ends with "No action needed" and even if MAIN's reply omitted or ignored part of it. Capture EVERY finished report, page, file, submitted report/feedback/action the owner approved, or direct answer to an owner question; emit a separate entry for each distinct matter when one message contains multiple results. Skip purely unsolicited internal chores or routine merge receipts that have no owner ask, requested page/file, or direct answer.
-7. Include a SAVED_NOTICE id in fully_covered_notice_ids ONLY when nothing else remains in that notice (no extra failure, alert, warning, status, or unrelated fact — even a short sentence like 'Deploy failed.' must keep it OUT of fully_covered_notice_ids).
+6. Messages labeled COORDINATOR or SAVED_NOTICE carry results and news sent to Main by agents or the catch-up queue. Check every sentence of each COORDINATOR or SAVED_NOTICE message independently — even if it ends with "No action needed" and even if MAIN's reply omitted or ignored part of it. For SAVED_NOTICE, capture EVERY update, result, report, alert, failure, or ordinary news item so nothing in a saved notice is ever dropped; emit a separate entry for each distinct matter when one message contains multiple results or news items.
 """
 
 
@@ -364,7 +360,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
             lines.append(f"   {flat(it.get('result'))}{lnk}")
 
     if new_ans:
-        lines.append("## New answers and results")
+        lines.append("## New answers, results and news")
         for it in new_ans:
             n += 1
             shown_ids.append(it["id"])
@@ -393,7 +389,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
                 lines.append(f"{n}. {flat(it.get('title'))} — {first_sentence(it.get('result') or '')}{lnk}")
 
     if old_ans:
-        lines.append("## Older unread answers and results")
+        lines.append("## Older unread answers, results and news")
         by_sub_a: dict[str, list[dict]] = defaultdict(list)
         for it in old_ans:
             by_sub_a[str(it.get("subject") or "General")].append(it)
@@ -903,7 +899,8 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
 
         store["seq"] = int(store.get("seq", 0)) + 1
         new_id = f"m-{store['seq']:04d}"
-        kind = "doc" if (a.get("kind") == "doc" or any(is_doc_url(l) for l in links)) else "answer"
+        raw_kind = str(a.get("kind") or "answer")
+        kind = "doc" if (raw_kind == "doc" or any(is_doc_url(l) for l in links)) else ("news" if raw_kind == "news" else "answer")
         item = {
             "id": new_id,
             "subject": flat(a.get("subject") or "General")[:40],
@@ -948,7 +945,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             except Failure:
                 counts["rejected_clears"] = int(counts["rejected_clears"]) + 1
                 continue
-        if SEEN_CMD_RE.match(seen_text or ""):
+        if SEEN_CMD_RE.match(seen_text or "") or not (set(split_words_lower(seen_text or "")) & ACK_WORDS):
             counts["rejected_clears"] = int(counts["rejected_clears"]) + 1
             continue
         cur_ver = item_time(it)
@@ -1072,13 +1069,12 @@ def find_omitted_agent_results(ch: list[dict], touched_tokens: set[str], touched
     return omitted
 
 
-def evaluate_notice_coverage(
-    notice_text: str,
-    matched_items: list[dict],
-    model_claimed_full: bool,
-) -> tuple[bool, str | None]:
+def uncovered_notice_sentences(notice_text: str, matched_items: list[dict]) -> list[str]:
+    sents = split_notice_sentences(notice_text)
+    if not sents:
+        return []
     if not matched_items:
-        return False, None
+        return sents
     covered_tokens: set[str] = set()
     covered_urls: set[str] = set()
     for it in matched_items:
@@ -1086,25 +1082,15 @@ def evaluate_notice_coverage(
         for u in it.get("links") or []:
             if u:
                 covered_urls.add(_norm_url(u))
-    sents = split_notice_sentences(notice_text)
-    if not sents:
-        return model_claimed_full, None
-    covered: list[str] = []
     uncovered: list[str] = []
     for sent in sents:
         surls = {_norm_url(u) for u in URL_RE.findall(sent)}
         stoks = sentence_tokens(sent)
         urls_ok = surls <= covered_urls
         toks_ok = (stoks <= covered_tokens) if stoks else bool(surls and urls_ok)
-        if urls_ok and toks_ok:
-            covered.append(sent)
-        else:
+        if not (urls_ok and toks_ok):
             uncovered.append(sent)
-    if not uncovered and model_claimed_full:
-        return True, None
-    if uncovered and covered:
-        return False, " ".join(uncovered)
-    return False, None
+    return uncovered
 
 
 def compact_alnum(text: str) -> str:
@@ -1401,6 +1387,7 @@ def read_saved_notices(
                 "thread_id": "",
                 "at": ts,
                 "speaker": "SAVED_NOTICE",
+                "sender": sender,
                 "text": f"Saved notice from {sender}:\n{seg}",
                 "notice_id": nid,
                 "part_index": p_idx,
@@ -1491,22 +1478,18 @@ def _chunk_already_consumed(store: dict, ch: list[dict]) -> bool:
     return True
 
 
-def _collect_notice_results(store: dict, active_notice_ids: set[str]) -> tuple[list[str], dict[str, str], list[str]]:
+def _collect_notice_results(store: dict, active_notice_ids: set[str]) -> tuple[list[str], list[str]]:
     cursors = store.get("cursors") or {}
-    promoted: list[str] = []
-    partial_texts: dict[str, str] = {}
+    ingested: list[str] = []
     pending: list[str] = []
     for nid in sorted(active_notice_ids):
         key = f"notice:{nid}"
         cur = cursors.get(key)
-        if not isinstance(cur, dict) or cur.get("done", True) is False:
+        if not isinstance(cur, dict) or cur.get("done", True) is False or not cur.get("message_id"):
             pending.append(nid)
-            continue
-        if cur.get("message_id"):
-            promoted.append(nid)
-        elif cur.get("partial_text"):
-            partial_texts[nid] = str(cur["partial_text"])
-    return promoted, partial_texts, pending
+        else:
+            ingested.append(nid)
+    return ingested, pending
 
 
 def run_sync(
@@ -1594,14 +1577,13 @@ def run_sync(
                 if backfill_target:
                     latest.setdefault("cursors", {}).setdefault(thread_id, {"created_at": "", "message_id": ""})["oldest_read_at"] = backfill_target
                     save_store(state_path, latest)
-                promoted, partial_texts, pending = _collect_notice_results(latest, active_notice_ids)
+                ingested, pending = _collect_notice_results(latest, active_notice_ids)
             return {
                 "messages": 0, "added": 0, "updated": 0, "cleared": 0,
                 "added_ids": [], "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
                 "cost_usd": 0.0, "model": None, "chunks": 0, "remaining_chunks": 0,
                 "pending_from_utc": None, "pending_to_utc": None,
-                "promoted_notice_ids": promoted,
-                "partial_notice_texts": partial_texts,
+                "ingested_notice_ids": ingested,
                 "pending_notice_ids": pending,
             }
 
@@ -1637,16 +1619,11 @@ def run_sync(
             prompt = (
                 "<state>\n" + build_bounded_state(snap["items"], ch, prefix, extra_terms) + "\n</state>\n\n"
                 "<messages>\n" + formatted + "\n</messages>\n\n"
-                "Return the single JSON object with adds, updates, clears, fully_covered_notice_ids."
+                "Return the single JSON object with adds, updates, clears."
             )
             raw_ops, cost = invoke_model(model, effort, prompt)
             totals["cost_usd"] = float(totals["cost_usd"]) + cost
             norm_ops = normalize_chunk_ops(raw_ops, by_sid, id_map, ch)
-            claimed_full: set[str] = {
-                id_map.get(str(x), str(x))
-                for x in (raw_ops.get("fully_covered_notice_ids") or [])
-                if str(x).strip()
-            }
 
             sim_store = copy.deepcopy(snap)
             before_ids = {it["id"] for it in sim_store["items"]}
@@ -1692,11 +1669,6 @@ def run_sync(
                 s_ops, s_cost = invoke_model(model, effort, safety_prompt)
                 totals["cost_usd"] = float(totals["cost_usd"]) + s_cost
                 s_norm = normalize_chunk_ops(s_ops, by_sid, id_map, ch)
-                claimed_full |= {
-                    id_map.get(str(x), str(x))
-                    for x in (s_ops.get("fully_covered_notice_ids") or [])
-                    if str(x).strip()
-                }
 
             with state_lock(state_path):
                 store = load_store(state_path)
@@ -1751,17 +1723,43 @@ def run_sync(
                             and (it.get("source_message_id") == nm["raw_id"] or it.get("asked_message_id") == nm["raw_id"])
                         ]
                         full_t = notice_full_texts.get(nm["raw_id"], nm["text"])
-                        fully, rem_text = evaluate_notice_coverage(
-                            full_t, matched_items, nm["raw_id"] in claimed_full
-                        )
-                        rec_cur: dict[str, object] = {
+                        uncovered = uncovered_notice_sentences(full_t, matched_items)
+                        if not matched_items or uncovered:
+                            rem_body = " ".join(uncovered) if uncovered else flat(full_t)
+                            rem_links = list(dict.fromkeys(_norm_url(u) for u in URL_RE.findall(rem_body)))
+                            sender_lbl = flat(nm.get("sender") or "agent")
+                            fb_title = first_sentence(rem_body)[:80] or f"Update from {sender_lbl}"
+                            fb_ops = {
+                                "adds": [{
+                                    "subject": "Saved news",
+                                    "kind": "doc" if any(is_doc_url(u) for u in rem_links) else "news",
+                                    "title": fb_title,
+                                    "asked_message_id": nm["raw_id"],
+                                    "source_message_id": nm["raw_id"],
+                                    "asked_at": nm["at"],
+                                    "updated_at": nm["at"],
+                                    "request": f"Saved update from {sender_lbl}",
+                                    "result": rem_body,
+                                    "links": rem_links,
+                                }],
+                                "updates": [],
+                                "clears": [],
+                            }
+                            fb_c = apply_ops(store, fb_ops, db_path, sign_in_path, verified_owners=verified_owners)
+                            for k in ("added", "updated", "cleared"):
+                                totals[k] = int(totals[k]) + int(fb_c[k])
+                            totals["added_ids"].extend(fb_c["added_ids"])
+                            totals["updated_ids"].extend(fb_c["updated_ids"])
+                            matched_items = [
+                                it for it in store["items"]
+                                if it.get("status") == "unread"
+                                and (it.get("source_message_id") == nm["raw_id"] or it.get("asked_message_id") == nm["raw_id"])
+                            ]
+                        cursors_map[nm["raw_id"]] = {
                             "created_at": nm["at"],
-                            "message_id": ",".join(sorted(it["id"] for it in matched_items)) if fully else "",
+                            "message_id": ",".join(sorted(it["id"] for it in matched_items)),
                             "done": True,
                         }
-                        if rem_text:
-                            rec_cur["partial_text"] = rem_text
-                        cursors_map[nm["raw_id"]] = rec_cur
                     save_store(state_path, store)
             processed_chunks += 1
             totals["messages"] = int(totals["messages"]) + len(ch)
@@ -1778,11 +1776,10 @@ def run_sync(
             if backfill_target and not remaining:
                 final_store.setdefault("cursors", {}).setdefault(thread_id, {"created_at": "", "message_id": ""})["oldest_read_at"] = backfill_target
                 save_store(state_path, final_store)
-            promoted, partial_texts, pending = _collect_notice_results(final_store, active_notice_ids)
+            ingested, pending = _collect_notice_results(final_store, active_notice_ids)
 
     totals["cost_usd"] = round(float(totals["cost_usd"]), 6)
-    totals["promoted_notice_ids"] = promoted
-    totals["partial_notice_texts"] = partial_texts
+    totals["ingested_notice_ids"] = ingested
     totals["pending_notice_ids"] = pending
     return totals
 
@@ -2071,7 +2068,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(totals, sort_keys=True) + "\n")
             log_fields = {
                 k: v for k, v in totals.items()
-                if k not in ("promoted_notice_ids", "partial_notice_texts", "pending_notice_ids")
+                if k not in ("ingested_notice_ids", "pending_notice_ids")
             }
             return finish(0, "ok", **log_fields)
 

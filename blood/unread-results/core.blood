@@ -405,7 +405,7 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
         }
     }
     if !new_ans.is_empty() {
-        lines.push("## New answers and results")
+        lines.push("## New answers, results and news")
         for it in new_ans {
             n = n + 1u64
             shown_ids.push(it.id.clone())
@@ -436,7 +436,7 @@ pub fn render_catchup(store: Store, since: Option<str>) -> RenderOut {
         }
     }
     if !old_ans.is_empty() {
-        lines.push("## Older unread answers and results")
+        lines.push("## Older unread answers, results and news")
         let buckets = group_by_subject(old_ans.view_of())
         buckets.sort_by() { a, b =>
             if a.items.len() > b.items.len() { std.Ordering.Less }

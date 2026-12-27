@@ -719,7 +719,7 @@ def _run_unread_with_pgkill(argv, env, timeout_s):
 
 def read_unread_results(thread, since, now, explicit_since=None, notices_file=None, check_in_id=None, save_shown=True):
     if not is_main_thread(thread):
-        return [], None, set(), {}, set(), None
+        return [], None, set(), set(), None
     state_file = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
     cmd = unread_results_bin()
     here = Path(__file__).resolve().parent
@@ -730,8 +730,7 @@ def read_unread_results(thread, since, now, explicit_since=None, notices_file=No
     if not env.get("UNREAD_RESULTS_PY") and fallback_py.is_file():
         env["UNREAD_RESULTS_PY"] = str(fallback_py)
     sync_error = None
-    promoted = set()
-    partial_texts = {}
+    ingested = set()
     pending_notices = set()
     if os.environ.get("FLEET_VIEW_UNREAD_SYNC", "1") != "0":
         timeout_s = int(os.environ.get("FLEET_VIEW_UNREAD_SYNC_TIMEOUT") or 180)
@@ -751,12 +750,8 @@ def read_unread_results(thread, since, now, explicit_since=None, notices_file=No
             else:
                 try:
                     info = json.loads(out)
-                    for nid in info.get("promoted_notice_ids") or []:
-                        promoted.add(str(nid))
-                    if isinstance(info.get("partial_notice_texts"), dict):
-                        for nid, txt in info["partial_notice_texts"].items():
-                            if txt:
-                                partial_texts[str(nid)] = str(txt)
+                    for nid in info.get("ingested_notice_ids") or []:
+                        ingested.add(str(nid))
                     for nid in info.get("pending_notice_ids") or []:
                         pending_notices.add(str(nid))
                     rem = int(info.get("remaining_chunks") or 0)
@@ -792,19 +787,19 @@ def read_unread_results(thread, since, now, explicit_since=None, notices_file=No
                 snap_path.unlink()
             except OSError:
                 pass
-        return [], "unread-results render: %s" % one_line(error, 180), set(), {}, set(), None
+        return [], "unread-results render: %s" % one_line(error, 180), set(), set(), None
     if rc != 0:
         if snap_path is not None:
             try:
                 snap_path.unlink()
             except OSError:
                 pass
-        return [], "unread-results render exit %s: %s" % (rc, one_line(err or out, 180)), set(), {}, set(), None
+        return [], "unread-results render exit %s: %s" % (rc, one_line(err or out, 180)), set(), set(), None
     rendered = [line.rstrip() for line in out.splitlines()]
     if sync_error:
         rendered = ["Note: %s." % sync_error] + rendered
     save_ctx = (cmd, thread, state_file, snap_path, check_in_id, env) if snap_path is not None else None
-    return rendered, sync_error, promoted, partial_texts, pending_notices, save_ctx
+    return rendered, sync_error, ingested, pending_notices, save_ctx
 
 
 def run_open_items(args, stdin_text=None):
@@ -1053,7 +1048,7 @@ def commit_unread_shown(unread_save_ctx, row):
             pass
 
 
-def print_check_in(lines, row, now, since, pending_queue, pending_news, promoted_notice_ids, partial_notice_texts, pending_notice_ids, unread_save_ctx):
+def print_check_in(lines, row, now, pending_queue, pending_news, ingested_notice_ids, unread_save_ctx):
     import notice_delivery as notices
     state = state_dir()
     if pending_queue is None:
@@ -1061,24 +1056,12 @@ def print_check_in(lines, row, now, since, pending_queue, pending_news, promoted
         commit_unread_shown(unread_save_ctx, row)
         return
     try:
-        unread_err = "unread_results" in (row.get("errors") or {})
-        unsynced = set(pending_notice_ids)
-        if unread_err and not unsynced and os.environ.get("FLEET_VIEW_UNREAD_SYNC", "1") != "0":
-            unsynced = {str(entry["id"]) for entry in pending_news} - set(promoted_notice_ids)
-        covered = {
-            entry["id"] for entry in pending_news
-            if since and entry.get("shown", float("inf")) <= since.timestamp() and str(entry["id"]) not in unsynced
-        }
-        deduped = set()
+        ingested = set()
         news = []
         for entry in pending_news:
             eid = str(entry["id"])
-            if eid in covered:
-                continue
-            if eid in promoted_notice_ids and not unread_err:
-                deduped.add(eid)
-            elif eid in partial_notice_texts:
-                news.append({**entry, "text": partial_notice_texts[eid]})
+            if eid in ingested_notice_ids:
+                ingested.add(eid)
             else:
                 news.append(entry)
         if news:
@@ -1088,26 +1071,21 @@ def print_check_in(lines, row, now, since, pending_queue, pending_news, promoted
         row["notices"] = len(news)
         row["notice_ids"] = [entry["id"] for entry in news]
         row["notice_oldest_seconds"] = round(now.timestamp() - min(entry["at"] for entry in news), 3) if news else None
-        if deduped:
-            row["deduped_notice_ids"] = sorted(deduped)
+        if ingested:
+            row["ingested_notice_ids"] = sorted(ingested)
         non_unread_errors = set(row.get("errors") or {}) - {"unread_results", "unread_save_shown"}
-        if non_unread_errors:
+        if non_unread_errors or not ingested:
             return
-        shown = {eid for eid in row["notice_ids"] if str(eid) not in unsynced}
-        retire = covered | deduped
         with (state / "notice.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not pending_queue.exists() or notices.setting(state / "notice-minutes") != "catch-up":
                 return
-            remaining = [entry for entry in json.loads(pending_queue.read_text()) if entry["id"] not in retire]
-            for entry in remaining:
-                if entry["id"] in shown:
-                    entry.setdefault("shown", now.timestamp())
+            remaining = [entry for entry in json.loads(pending_queue.read_text()) if str(entry["id"]) not in ingested]
             if remaining:
                 notices.save(pending_queue, json.dumps(remaining))
             else:
                 pending_queue.unlink()
-            row["retired_notice_ids"] = sorted(retire)
+            row["retired_notice_ids"] = sorted(ingested)
     except (OSError, ValueError, KeyError) as error:
         raise Failure("could not hand over saved news: %s" % error) from error
 
@@ -1144,7 +1122,7 @@ def check_in(now, row, start, save_shown=True):
     pending_queue, pending_news = read_saved_news_snapshot(thread) if main else (None, None)
     data = gather(now, context)
     effective_save_shown = save_shown and os.environ.get("FLEET_VIEW_SAVE_SHOWN", "1") != "0"
-    unread_lines, unread_error, promoted_notice_ids, partial_notice_texts, pending_notice_ids, unread_save_ctx = (
+    unread_lines, unread_error, ingested_notice_ids, _, unread_save_ctx = (
         read_unread_results(
             thread, unread_since, now,
             explicit_since=explicit_since,
@@ -1152,7 +1130,7 @@ def check_in(now, row, start, save_shown=True):
             check_in_id=row["id"],
             save_shown=effective_save_shown,
         )
-        if main else ([], None, set(), {}, set(), None)
+        if main else ([], None, set(), set(), None)
     )
     errors = data["errors"]
     if talk_error:
@@ -1187,8 +1165,8 @@ def check_in(now, row, start, save_shown=True):
                merged=None if "merged" in errors else len(merged), groups={k: len(v) for k, v in groups.items()},
                hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=errors)
     print_check_in(
-        lines, row, now, since if start else None, pending_queue, pending_news,
-        promoted_notice_ids, partial_notice_texts, pending_notice_ids, unread_save_ctx,
+        lines, row, now, pending_queue, pending_news,
+        ingested_notice_ids, unread_save_ctx,
     )
     row["chars"] = len(markdown(lines))
     return 0
