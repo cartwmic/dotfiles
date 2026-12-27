@@ -37,7 +37,7 @@ QUOTE_RE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s]*?[?&]text=([^&
 SHART_RE = re.compile(r"https?://shartifacts\.[a-z0-9.-]+/(?:view|a)/[A-Za-z0-9_-]+")
 URL_RE = re.compile(r"https?://[^\s)\]>\"']+")
 WORD_RE = re.compile(r"[a-z0-9]{4,}")
-TOKEN_RE = re.compile(r"[a-z0-9]{2,}|\d+")
+TOKEN_RE = re.compile(r"[a-z0-9]+")
 SIGN_IN_ID_RE = re.compile(r"message:mcp:client%3A[^\s:'\"]+:?")
 NOISE_PREFIXES = (
     "[Main-handle",
@@ -78,7 +78,7 @@ Usage:
   unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
 
 Scope (what this tool does not do and why):
-  - Waiting notices and flushed update bundles are stored verbatim (one notice = one entry, never rewritten or split by a model) so nothing in a notice can be lost or duplicated.
+  - Waiting notices (including queued corrections) and flushed update bundles are stored verbatim (one notice = one entry, never rewritten, split, or merged in place by a model) so nothing in an earlier notice can be lost or duplicated.
   - The owner's English and which list was posted are interpreted by Main (as with decision-answer); `seen` verifies only the owner/voice message id, thread, non-blank text, message time >= last shown list, and version-shown guard. Cleared titles are printed and `unseen` restores in one command.
   - Default initial lookback for unread Main chats is 7 days (use --since for earlier history).
 """
@@ -113,7 +113,7 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
 }
 
 Rules:
-1. One entry per matter, newest state only: if an existing item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
+1. One entry per matter, newest state only: if an existing non-READ-ONLY item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. For READ-ONLY verbatim entries, NEVER emit UPDATE — emit a separate ADD if chat carries a correction, newer state, repeat failure, or distinct new question. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
 2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link.
 3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet.".
 4. NEVER auto-clear items. Clearing happens only through the explicit seen command.
@@ -759,16 +759,19 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             new_res = flat(u.get("result") or "")
             existing_urls = {_norm_url(x) for x in (it.get("links") or []) if x}
             has_new_link = any(_norm_url(x) not in existing_urls for x in incoming_links if x)
-            existing_toks = sentence_tokens(it.get("result") or "")
-            new_toks = sentence_tokens(new_res)
-            if it.get("status") == "unread" and not has_new_link and (not new_res or new_toks <= existing_toks):
+            if (
+                it.get("status") == "unread"
+                and not has_new_link
+                and (not new_res or new_res.lower() == flat(it.get("result") or "").lower())
+            ):
                 continue
             if not new_res and not incoming_links:
                 continue
             links_u = list(dict.fromkeys(str(x).strip() for x in incoming_links if str(x).strip()))
             src_u = str(u.get("source_message_id") or "")
             req_u = flat(f"Update on {it.get('title') or it.get('subject') or 'saved news'}")
-            if src_u and (src_u, _norm_req(req_u)) in by_replay:
+            replay_key = (src_u, _norm_req(new_res or req_u))
+            if src_u and replay_key in by_replay:
                 continue
             store["seq"] = int(store.get("seq", 0)) + 1
             new_id = f"m-{store['seq']:04d}"
@@ -798,7 +801,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             store["items"].append(new_item)
             by_id[new_id] = new_item
             if src_u:
-                by_replay[(src_u, _norm_req(req_u))] = new_item
+                by_replay[replay_key] = new_item
             counts["added"] = int(counts["added"]) + 1
             counts["added_ids"].append(new_id)
             continue
@@ -1020,12 +1023,19 @@ def split_flushed_bundle(full_text: str) -> list[tuple[int, str, str, str]]:
     return blocks
 
 
-def find_omitted_agent_results(ch: list[dict], touched_sentence_tokens: list[set[str]], touched_urls: set[str]) -> list[tuple[str, dict]]:
+def find_omitted_agent_results(
+    ch: list[dict],
+    touched_sentence_tokens_by_msg: dict[str, list[set[str]]],
+    touched_urls_by_msg: dict[str, set[str]],
+) -> list[tuple[str, dict]]:
     omitted: list[tuple[str, dict]] = []
     seen_s: set[str] = set()
     for m in ch:
         if m["speaker"] != "COORDINATOR":
             continue
+        raw_id = str(m.get("raw_id") or m.get("id") or "")
+        msg_sents = touched_sentence_tokens_by_msg.get(raw_id, [])
+        msg_urls = touched_urls_by_msg.get(raw_id, set())
         raw_body = str(m["text"] or "")
         for part in re.split(r"(?<=[.!?])\s+|\n+", raw_body):
             sent = flat(part)
@@ -1036,13 +1046,12 @@ def find_omitted_agent_results(ch: list[dict], touched_sentence_tokens: list[set
                 continue
             surls = {_norm_url(u) for u in URL_RE.findall(body_sent)}
             stoks = sentence_tokens(body_sent)
-            url_missing = bool(surls - touched_urls)
+            url_missing = bool(surls - msg_urls)
             if not stoks:
                 needs_check = url_missing
             else:
-                best_cov = max((len(stoks & itoks) / len(stoks) for itoks in touched_sentence_tokens), default=0.0)
-                threshold = 1.0 if len(stoks) <= 5 else 0.75
-                needs_check = url_missing or best_cov < threshold
+                best_cov = max((len(stoks & itoks) / len(stoks) for itoks in msg_sents), default=0.0)
+                needs_check = url_missing or best_cov < 1.0
             if needs_check and sent[:200] not in seen_s:
                 seen_s.add(sent[:200])
                 omitted.append((sent[:400], m))
@@ -1364,7 +1373,6 @@ def _find_matching_verbatim_notice(store: dict, source_id: str, ts: str, sender:
     low = clean_body.lower()
     want_req = f"Saved update from {sender}".lower()
     is_queue = source_id.startswith("notice:")
-    by_id = {it["id"]: it for it in (store.get("items") or [])}
     for it in store.get("items") or []:
         smid = str(it.get("source_message_id") or "")
         if smid == source_id:
@@ -1379,62 +1387,7 @@ def _find_matching_verbatim_notice(store: dict, source_id: str, ts: str, sender:
             continue
         if ts and (it.get("asked_at") == ts or it.get("updated_at") == ts):
             return it
-    if not is_queue and ts:
-        for k, cur in (store.get("cursors") or {}).items():
-            if not k.startswith("notice:") or not isinstance(cur, dict):
-                continue
-            if str(cur.get("created_at") or "") != ts:
-                continue
-            target = by_id.get(str(cur.get("message_id") or ""))
-            if target is not None and flat(target.get("request") or "").lower() == want_req:
-                return target
     return None
-
-
-def _apply_queued_correction(
-    store: dict,
-    ts: str,
-    sender: str,
-    clean_body: str,
-    now_s: str,
-) -> str | None:
-    if "Correction. Original:" not in clean_body:
-        return None
-    revised_raw, _, quoted_raw = clean_body.partition("Correction. Original:")
-    revised = flat(revised_raw)
-    quoted = flat(quoted_raw)
-    if not revised or not quoted:
-        return None
-    want_req = f"Saved update from {sender}".lower()
-    q_low = quoted.lower()
-    target = None
-    for it in reversed(store.get("items") or []):
-        if it.get("status") != "unread" or not is_verbatim_notice_item(it):
-            continue
-        if flat(it.get("request") or "").lower() != want_req:
-            continue
-        cur_low = flat(it.get("result") or "").lower()
-        if cur_low == q_low or (len(q_low) >= 12 and q_low in cur_low):
-            target = it
-            break
-    if target is None:
-        return None
-    cur_res = flat(target.get("result") or "")
-    if cur_res.lower() == q_low:
-        new_res = revised
-    else:
-        idx = cur_res.lower().find(q_low)
-        new_res = flat(cur_res[:idx] + revised + cur_res[idx + len(quoted) :])
-    new_links = list(dict.fromkeys(_norm_url(u) for u in URL_RE.findall(revised)))
-    merged_links = prepend_unique_links(list(target.get("links") or []), new_links)
-    target["result"] = new_res
-    target["links"] = merged_links
-    if any(is_doc_url(u) for u in merged_links):
-        target["kind"] = "doc"
-    target["title"] = first_sentence(new_res)[:80] or target.get("title") or f"Update from {sender}"
-    target["updated_at"] = max(item_time(target), ts)
-    target["recorded_at"] = now_s
-    return target["id"]
 
 
 def _append_verbatim_notice_item(
@@ -1515,12 +1468,8 @@ def ingest_saved_notices_deterministic(
         if matched is not None:
             item_id = matched["id"]
         else:
-            corrected_id = _apply_queued_correction(store, ts, sender, clean_body, now_s)
-            if corrected_id is not None:
-                item_id = corrected_id
-            else:
-                item_id = _append_verbatim_notice_item(store, key, ts, sender, clean_body, now_s)
-                added_ids.append(item_id)
+            item_id = _append_verbatim_notice_item(store, key, ts, sender, clean_body, now_s)
+            added_ids.append(item_id)
         cursors[key] = {"created_at": ts, "message_id": item_id, "done": True}
         dirty = True
     pruned = [k for k in list(cursors) if k.startswith("notice:") and k[7:] not in active_ids]
@@ -1549,8 +1498,6 @@ def ingest_flushed_bundles_deterministic(
             sender = flat(scrub_text(blk_sender, sign_in_prefix, extra_terms))
             matched = _find_matching_verbatim_notice(store, src_id, ts, sender, clean_body)
             if matched is not None:
-                continue
-            if _apply_queued_correction(store, ts, sender, clean_body, now_s) is not None:
                 continue
             added_ids.append(_append_verbatim_notice_item(store, src_id, ts, sender, clean_body, now_s))
     return added_ids
@@ -1900,18 +1847,20 @@ def run_sync(
             sim_store = copy.deepcopy(snap)
             sim_c = apply_ops(sim_store, norm_ops, db_path, sign_in_path)
             sim_touched = set(sim_c["added_ids"]) | set(sim_c["updated_ids"])
-            touched_sentence_tokens: list[set[str]] = []
-            touched_urls: set[str] = set()
+            touched_sentence_tokens_by_msg: dict[str, list[set[str]]] = defaultdict(list)
+            touched_urls_by_msg: dict[str, set[str]] = defaultdict(set)
             for it in sim_store["items"]:
-                if it["id"] in sim_touched:
-                    for field in ("title", "request", "result"):
-                        for part in re.split(r"(?<=[.!?])\s+|\n+", str(it.get(field) or "")):
-                            ptoks = sentence_tokens(part)
-                            if ptoks:
-                                touched_sentence_tokens.append(ptoks)
-                    for u in it.get("links") or []:
-                        if u:
-                            touched_urls.add(_norm_url(u))
+                if it["id"] not in sim_touched:
+                    continue
+                mids = {str(it.get("source_message_id") or ""), str(it.get("asked_message_id") or "")} - {""}
+                res_sents = [
+                    ptoks for part in re.split(r"(?<=[.!?])\s+|\n+", str(it.get("result") or ""))
+                    if (ptoks := sentence_tokens(part))
+                ]
+                item_urls = {_norm_url(u) for u in (it.get("links") or []) if u}
+                for mid_k in mids:
+                    touched_sentence_tokens_by_msg[mid_k].extend(res_sents)
+                    touched_urls_by_msg[mid_k].update(item_urls)
             by_link = {_norm_url(l) for it in sim_store["items"] for l in (it.get("links") or []) if l}
             missing = []
             seen_u = set()
@@ -1923,7 +1872,7 @@ def run_sync(
                     if nu not in by_link and nu not in seen_u:
                         seen_u.add(nu)
                         missing.append((nu, m))
-            omitted_results = find_omitted_agent_results(ch, touched_sentence_tokens, touched_urls)
+            omitted_results = find_omitted_agent_results(ch, touched_sentence_tokens_by_msg, touched_urls_by_msg)
 
             s_norm = {"adds": [], "updates": []}
             if missing or omitted_results:
@@ -1938,8 +1887,8 @@ def run_sync(
                     "<state>\n" + safety_state + "\n</state>\n\n"
                     "<messages>\n" + desc + "\n</messages>\n\n"
                     "SAFETY CHECK: Review each flagged item above. "
-                    "For each MISSING LINK URL that is a report, review, comparison, audit, list or page the owner asked for (NOT a pure decision-only attachment), emit an update or add with the exact link URL. "
-                    "For each POSSIBLY OMITTED AGENT RESULT that reports a finished deliverable, an approved report/feedback sent to makers, an alert, failure, warning, status update, or an answer to an owner question not yet covered in <state> (even if MAIN never echoed it), emit an update to the matching item in <state> or a new add."
+                    "For each MISSING LINK URL that is a report, review, comparison, audit, list or page the owner asked for (NOT a pure decision-only attachment), emit an update to a matching non-READ-ONLY item or a new add with the exact link URL. "
+                    "For each POSSIBLY OMITTED AGENT RESULT that reports a finished deliverable, an approved report/feedback sent to makers, an alert, failure, warning, status update, or an answer to an owner question not yet covered in <state> (even if MAIN never echoed it), emit a new add (never emit an update to a READ-ONLY verbatim entry) or an update to a matching non-READ-ONLY item in <state>."
                 )
                 s_ops, s_cost = invoke_model(model, effort, safety_prompt)
                 totals["cost_usd"] = float(totals["cost_usd"]) + s_cost
