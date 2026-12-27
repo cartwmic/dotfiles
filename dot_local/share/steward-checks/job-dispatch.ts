@@ -182,13 +182,17 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       });
       log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), first, now) });
       const available = availableAccounts(accounts, state.starts);
+      const ready = available.filter(a => choose([a], kind));
+      // Share the same constraints with the scheduled scan and the locked start.
+      for (const row of weekly) {
+        const a = accounts.find(f => f.key === account(row));
+        Object.assign(row, { jobReady: !!a && ready.includes(a), overPace: !!a && a.recent > a.rate });
+      }
       if (args.length) {
         const [, item, path] = args as [string, string, string];
         const brief = readFileSync(path, "utf8").trim();
         if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item) || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
-        // Rank the board with only accounts that can pay for this job.
-        const ready = available.filter(a => choose([a], kind));
         function wait(statuses: Status[] = []) {
           const reasons = roster.map((r) => {
             const key = pool(r.instanceId, r.model);
@@ -216,6 +220,10 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         }).finally(() => unlinkSync(snapshot));
         if (board.code) throw Error("lead-next could not read the board");
         const report = JSON.parse(board.stdout);
+        if (kind === "lead" && report.held) {
+          log("wait", { item, kind, resume: report.wake, running: report.running, paused: report.paused, finished: report.finished });
+          return report.summary;
+        }
         if (kind === "lead" && !report.pick && report.waiting?.length) return wait(report.models);
         if (kind === "lead" && report.pick?.item.key !== item) {
           log("wait", { item, kind, reason: "not next on board" });

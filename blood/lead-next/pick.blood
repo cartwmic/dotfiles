@@ -9,6 +9,9 @@ pub const FRESH_NS: i64 = 7_200_000_000_000 // 2 hours
 pub struct QueueItem {
     pub key: str
     pub title: str = ""
+    pub group: str = ""
+    pub handoff: str = ""
+    pub sort_order: Option<f64> = .None
     pub priority: str = "none"
     pub target_date: Option<str>
     pub start_date: Option<str>
@@ -34,6 +37,10 @@ pub struct AllowanceRow {
     pub kind: str = ""
     pub scope: str = ""
     pub state: str = "not known"
+    @std.Json(rename: "jobReady")
+    pub job_ready: Option<bool> = .None
+    @std.Json(rename: "overPace")
+    pub over_pace: bool = false
     pub left: Option<f64>
     @std.Json(rename: "mayUsePerHour")
     pub may_use_per_hour: Option<f64>
@@ -53,6 +60,7 @@ pub struct AllowanceRow {
 
 @derive(std.Json)
 pub struct ModelStatus {
+    pub over_pace: bool = false
     pub name: str
     pub label: str
     @std.Json(rename: "instanceId")
@@ -108,6 +116,13 @@ pub struct PickReport {
     pub owner_waits: Vec<str> = []
     pub waiting: Vec<PickedItem>
     pub skipped: Vec<SkippedItem>
+    pub held: bool = false
+    pub running: Vec<str> = []
+    pub paused: Vec<str> = []
+    pub finished: u64 = 0
+    pub pause: Option<str> = .None
+    pub wake: Option<str> = .None
+    pub move_first: Option<str> = .None
     pub models: Vec<ModelStatus>
     pub summary: str
 }
@@ -140,8 +155,16 @@ pub fn row_reading_ns(row: AllowanceRow, scan_ns: i64) -> i64 {
     scan_ns - pre_ns
 }
 
-priv fn cmp_items(a: QueueItem, b: QueueItem) -> Ordering {
-    // 1. Deadlines first (earliest target_date), 2. urgent asks, 3. longest waiting (created_at), 4. key.
+priv fn cmp_items(a: QueueItem, b: QueueItem, today: str) -> Ordering {
+    let due_a = a.target_date is .Some(ad) && std.text.cmp(ad, today) != .Greater
+    let due_b = b.target_date is .Some(bd) && std.text.cmp(bd, today) != .Greater
+    if due_a != due_b { return if due_a { .Less } else { .Greater } }
+    if !due_a || a.target_date == b.target_date {
+        let x = a.sort_order ?? 1e30
+        let y = b.sort_order ?? 1e30
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    // Equal board positions use the original queue tie breakers.
     if a.target_date.is_some() != b.target_date.is_some() { return if a.target_date.is_some() { .Less } else { .Greater } }
     if a.target_date is .Some(ta) && b.target_date is .Some(tb) {
         let c = std.text.cmp(ta, tb)
@@ -186,6 +209,7 @@ pub fn rank_waiting(items: Vec<QueueItem>, owner_waits: Set<str>, today_date: st
     let out: Vec<QueueItem> = []
     let held: Vec<str> = []
     for item in items {
+        if item.group == "started" || item.group == "completed" { continue }
         let by_card = owner_waits.contains(std.text.ascii_upper_str(item.key))
         if item.waits_for_owner || by_card {
             let tag = if by_card && item.waits_for_owner { "card+description" } else if by_card { "card" } else { "description" }
@@ -195,7 +219,7 @@ pub fn rank_waiting(items: Vec<QueueItem>, owner_waits: Set<str>, today_date: st
         if item.start_date is .Some(sd) && !sd.is_empty() && std.text.cmp(sd, today_date) == .Greater { continue }
         out.push(item.clone())
     }
-    out.sort_by { a, b => cmp_items(a, b) }
+    out.sort_by { a, b => cmp_items(a, b, today_date) }
     held.sort_by { a, b => std.text.cmp(a, b) }
     (out, held)
 }
@@ -215,10 +239,10 @@ priv fn weekly_reset(row: AllowanceRow, now_ns: i64) -> bool {
     try { std.time.parse_rfc3339(ra)?.ns <= now_ns } catch { std.Malformed { .. } => false }
 }
 
-priv fn mk_status(entry: RotationEntry, ok: bool, acct: str, score: Option<f64>, cold: bool, reason: str) -> ModelStatus {
+priv fn mk_status(entry: RotationEntry, over_pace: bool, ok: bool, acct: str, score: Option<f64>, cold: bool, reason: str) -> ModelStatus {
     let lbl = if entry.label.is_empty() { entry.model.clone() } else { entry.label.clone() }
     ModelStatus {
-        name: entry.name.clone(), label: lbl, instance_id: entry.instance_id.clone(),
+        over_pace, name: entry.name.clone(), label: lbl, instance_id: entry.instance_id.clone(),
         model: entry.model.clone(), account_key: acct.clone(), eligible: ok, headroom_per_hour: score, cold_start: cold, reason: reason.clone(),
     }
 }
@@ -240,12 +264,14 @@ priv fn eval_model(
 ) -> ModelStatus {
     let best: Option<(f64, bool, str)> = .None
     let seen_score: Option<(f64, bool)> = .None
+    let over = false
     let reason = "no weekly reading"
     for row in allowances {
         if row.driver != entry.instance_id || row.kind != "weekly" || row.scope != allowance_scope(entry.instance_id, entry.model) { continue }
         if row.state == "not known" { reason = "reading not known"; continue }
         if weekly_reset(row, now_ns) { reason = "weekly window reset; awaiting fresh scan"; continue }
         if scan_ns is .Some(sn) && now_ns - row_reading_ns(row, sn) > FRESH_NS { reason = "reading stale (>2h)"; continue }
+        if row.over_pace || (row.headroom_per_hour ?? 0.0) < 0.0 { over = true }
         if (row.left ?? 0.0) <= 0.0 {
             if seen_score is .None { seen_score = .Some((0.0, false)) }
             reason = "weekly allowance used up"
@@ -257,16 +283,17 @@ priv fn eval_model(
         if seen_score is .None || (seen_score is .Some((p, _)) && score > p) { seen_score = .Some((score, cold)) }
         if session_blocked(row, now_ns) { reason = "5h window low (${fmt_f2(row.session_left ?? 0.0)}% left)"; continue }
         if score <= 0.0 { reason = "over budget (${fmt_signed_f2(score)} pts/h)"; continue }
+        if row.job_ready is .Some(ready) && !ready { reason = "current work or start spacing leaves no room for this job"; continue }
         if best is .None || (best is .Some((p, _, _)) && score > p) { best = .Some((score, cold, row.key.clone())) }
     }
     let (sc, cd): (Option<f64>, bool) = match seen_score { .Some((s, c)) => (.Some(s), c), .None => (.None, false) }
     let nn = net_new.lookup(budget_id(entry.instance_id, allowance_scope(entry.instance_id, entry.model))) ?? 0
-    if nn >= 1 { return mk_status(entry, false, "", sc, cd, "pending next reading ($nn new started since last scan)") }
+    if nn >= 1 { return mk_status(entry, over, false, "", sc, cd, "pending next reading ($nn new started since last scan)") }
     if best is .Some((s, cold, key)) {
         let mode = if cold { "cold-start" } else { "recent pace" }
-        return mk_status(entry, true, key, .Some(s), cold, "${fmt_signed_f2(s)} pts/h ($mode)")
+        return mk_status(entry, over, true, key, .Some(s), cold, "${fmt_signed_f2(s)} pts/h ($mode)")
     }
-    mk_status(entry, false, "", sc, cd, reason)
+    mk_status(entry, over, false, "", sc, cd, reason)
 }
 
 pub fn pick_model(
@@ -329,4 +356,45 @@ pub fn pick_next(
         .None => if waiting.is_empty() { "Idle: no ready waiting items" } else { "Wait: no model has spare room (${waiting.len()} waiting)" },
     }
     PickReport { pick: picked, reading_utc: reading_utc.clone(), owner_wait_count, owner_waits: held_owner_waits, waiting, skipped, models, summary }
+}
+
+pub fn plan_jobs(mut report: PickReport, items: Vec<QueueItem>, leads: Set<str>, assigned: Set<str>, owners: Set<str>, today: str) {
+    let work: Vec<QueueItem> = []
+    let first = if report.waiting.is_empty() { "" } else { report.waiting[0].key.clone() }
+    for item in items {
+        if item.group == "completed" { report.finished += 1; continue }
+        if item.waits_for_owner || owners.contains(item.key) { continue }
+        if item.group == "started" || item.key == first { work.push(item.clone()) }
+    }
+    work.sort_by { a, b => cmp_items(a, b, today) }
+    let new_first = false
+    for job in work {
+        if job.key == first { new_first = report.paused.is_empty(); continue }
+        let h = job.handoff
+        if h.starts_with("Waits for:") {
+            if !h.starts_with("Waits for: renewal:") && !h.starts_with("Waits for: room on ") && !h.starts_with("Waits for: a place among ") { continue }
+            report.paused.push(job.key.clone())
+        } else {
+            let given = h.split(" ")
+            let matched = h.starts_with("Given to: ") && given.len() >= 3 && leads.contains(given[2])
+            if !matched && !assigned.contains(job.key) { continue }
+            report.running.push(job.key.clone())
+        }
+    }
+    let over = false
+    let room = false
+    for m in report.models {
+        if m.eligible { room = true }
+        if m.over_pace { over = true }
+    }
+    let n = report.running.len()
+    if over && n > 0 { report.pause = .Some(report.running[n - 1].clone()) }
+    if room && !new_first && !report.paused.is_empty() {
+        let key = report.paused[0].clone()
+        report.wake = .Some(key.clone())
+        if over { report.move_first = report.wake.clone() }
+        report.held = true
+        report.pick = .None
+        report.summary = "Resume $key before starting new work."
+    }
 }

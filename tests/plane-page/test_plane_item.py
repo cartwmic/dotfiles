@@ -921,6 +921,18 @@ class PlaneItemTests(unittest.TestCase):
         item["description_html"] += "<p>Fix both</p><p>Said: off-t3: meeting</p>"
         self.assertNotEqual(read()["words"], prior["words"])
 
+    def test_lead_queue_includes_board_position_and_started_handoffs(self):
+        self.state["items"][0].update(state="s-prog", sort_order=2.5)
+        self.state["items"][1].update(state="s-todo", sort_order=1)
+        self.state["items"][2].update(state="s-done")
+        self.state["comments"]["item-1"] = [{"id": "1", "created_at": "1", "comment_html": "<p>Given to: lead</p>"}]
+        result = self.run_script("list", "WORK", "--state", "Todo", "--json", "--leads")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(result.stdout)
+        self.assertEqual(rows[0]["handoff"], "Given to: lead")
+        self.assertEqual([r["sort_order"] for r in rows[:2]], [2.5, 1])
+        self.assertEqual(rows[2], {"key": "WORK-3", "group": "completed"})
+
     def test_handoffs_read_only_changed_open_items(self):
         self.state["states"] = [*STATES, {"id": "s-back", "name": "Backlog", "group": "backlog"}]
         self.state["items"] = items(6)

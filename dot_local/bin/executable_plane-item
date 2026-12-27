@@ -762,7 +762,7 @@ def read_handoffs(plane, project_id, rows, prior):
         return list(pool.map(read, (r for r in rows if r["group"] not in ("completed", "cancelled"))))
 
 
-def list_items(plane, project, state_name=None, prior=None):
+def list_items(plane, project, state_name=None, prior=None, *, leads=False):
     """Every item of `project` (optionally filtered to one state name), sorted by sequence number."""
     project_id = plane.project(project)
     with ThreadPoolExecutor(3) as pool:
@@ -776,9 +776,12 @@ def list_items(plane, project, state_name=None, prior=None):
     label_by_id = {lb.get("id"): str(lb.get("name") or "") for lb in labels if isinstance(lb, dict) and lb.get("id")}
     rows = []
     for entry in sorted(entries, key=lambda e: (e.get("sequence_id") is None, e.get("sequence_id") or 0)):
-        if wanted_state is not None and entry.get("state") != wanted_state:
-            continue
         state = state_by_id.get(entry.get("state"), {})
+        if wanted_state is not None and entry.get("state") != wanted_state and not (leads and state.get("group") in ("started", "completed")):
+            continue
+        if leads and state.get("group") == "completed":
+            rows.append({"key": "%s-%s" % (project.upper(), entry["sequence_id"]), "group": "completed"})
+            continue
         raw_labels = entry.get("labels") if isinstance(entry.get("labels"), list) else []
         resolved = []
         for lb in raw_labels:
@@ -791,6 +794,7 @@ def list_items(plane, project, state_name=None, prior=None):
             "title": str(entry.get("name") or ""),
             "state": state.get("name"),
             "group": state.get("group"),
+            **({"sort_order": entry.get("sort_order")} if leads else {}),
             "priority": str(entry.get("priority") or "none"),
             "target_date": entry.get("target_date") or None,
             "start_date": entry.get("start_date") or None,
@@ -799,6 +803,15 @@ def list_items(plane, project, state_name=None, prior=None):
             "created_at": str(entry.get("created_at") or ""),
             "updated_at": str(entry.get("updated_at") or ""),
         })
+    if leads:
+        root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        try:
+            cached = json.loads((root / "agent-ops/watchdog-alerted.json").read_text()).get("handoffs", {})
+        except (OSError, ValueError):
+            cached = {}
+        started = [r for r in rows if r["group"] == "started"]
+        for row, info in zip(started, read_handoffs(plane, project_id, started, cached), strict=True):
+            row["handoff"] = info["handoff"]
     return rows if prior is None else read_handoffs(plane, project_id, rows, prior)
 
 
@@ -935,6 +948,7 @@ def parser():
     p.add_argument("item", metavar="project", help="the project's identifier, for example AGENT")
     p.add_argument("--state", help='filter to one state name (case-insensitive), for example "Todo"')
     p.add_argument("--json", action="store_true", help="print items as a JSON array")
+    p.add_argument("--leads", action="store_true", help="include started jobs with their handoffs and completed keys")
     p.add_argument("--handoffs", action="store_true", help="read previous rows by key from stdin and return open request and handoff fields as JSON")
     p = sub.add_parser("comment", help="add one comment to the item")
     p.add_argument("item", help="PROJECT-SEQ, for example WORK-12")
@@ -986,7 +1000,7 @@ def main(argv=None):
                 if not isinstance(prior, dict) or not all(isinstance(row, dict) for row in prior.values()):
                     raise Usage("expected previous handoffs by key")
                 args.json = True
-            rows = list_items(plane, args.item, args.state, prior)
+            rows = list_items(plane, args.item, args.state, prior, leads=args.leads)
             args.item, outcome = args.item.upper(), "listed"
             extra = {"count": len(rows), "keys": [row["key"] for row in rows], "waits_for_owner": [row["key"] for row in rows if row.get("waits_for_owner")]}
             if args.json:

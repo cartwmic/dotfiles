@@ -122,14 +122,14 @@ test "cold-start uses mayUsePerHour and anti-stampede uses exact readingAt acros
     ]
     let since_map = reading_since_by_driver(allowances, scan2_ns)
     let sql_one = "[{\"thread_id\":\"l1\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T06:58:15Z\",\"settled_at\":null}]"
-    let nn1 = net_new_from_sql(sql_one, since_map, scan2_ns, "coord", Set.new())?
+    let nn1 = net_new_from_rows(thread_rows(sql_one)?, since_map, scan2_ns, "coord", Set.new())
     let (c1, st1) = pick_model(rot(), allowances, nn1, now_ns, .Some(scan2_ns))
     assert c1 is .Some(m) && m.name == "opus"
     assert st1[1].reason.contains("pending next reading") && st1[1].headroom_per_hour is .Some(h) && h > 1.0
 
     // Once an older Google lead settles after 06:58:00Z (1-for-1 replacement), cold-start Google unlocks.
     let sql_rep = "[{\"thread_id\":\"l1\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T06:58:15Z\",\"settled_at\":null},{\"thread_id\":\"l0\",\"driver\":\"antigravity\",\"created_at\":\"2026-12-25T05:00:00Z\",\"settled_at\":\"2026-12-25T07:02:00Z\"}]"
-    let nn0 = net_new_from_sql(sql_rep, since_map, scan2_ns, "coord", Set.new())?
+    let nn0 = net_new_from_rows(thread_rows(sql_rep)?, since_map, scan2_ns, "coord", Set.new())
     let (c0, _) = pick_model(rot(), allowances, nn0, now_ns, .Some(scan2_ns))
     assert c0 is .Some(m) && m.name == "neon" && m.cold_start
 }
@@ -141,4 +141,33 @@ test "Google Claude and Gemini have separate weekly and short limits" {
     row.scope = "Claude and GPT"
     let (choice, _) = pick_model([rot()[1].clone(), google], [row], Map.new(), now, .Some(now))
     assert choice is .Some(c) && c.account_key == "third" && c.name == "third"
+}
+
+test "one board order for starting, pausing and returning" {
+    let a = qi("JOB-1", "none", .None, .None, [], "")
+    let b = qi("JOB-2", "urgent", .Some("2026-12-28"), .None, [], "")
+    a.sort_order = .Some(1.0)
+    b.sort_order = .Some(2.0)
+    let (first, _) = rank_waiting([b.clone(),a.clone()], Set.new(), "2026-12-27")
+    assert first[0].key == "JOB-1"
+    let (due, _) = rank_waiting([a.clone(),b.clone()], Set.new(), "2026-12-28")
+    assert due[0].key == "JOB-2"
+    let rep = pick_next([], rot(), [al("codex", "c", 50.0, .Some(0.4), .None, .None, .None, .None, .None)], Set.new(), Map.new(), "2026-12-27", 0, .None)
+    let ids: Set<str> = Set.new()
+    let _ = ids.insert("lead")
+    a.group = "started"
+    b.group = "started"
+    a.handoff = "Given to: lead"
+    b.handoff = "Given to: lead"
+    rep.models[0].over_pace = true
+    plan_jobs(mut rep, [b.clone(),a.clone()], ids, Set.new(), Set.new(), "2026-12-27")
+    assert rep.pause is .Some(k) && k == "JOB-2"
+    a.handoff = "Waits for: renewal: allowance, until tomorrow"
+    b.handoff = "Waits for: a place among active jobs, until JOB-1"
+    let next = pick_next([], rot(), [al("codex", "c", 50.0, .Some(0.4), .None, .None, .None, .None, .None)], Set.new(), Map.new(), "2026-12-27", 0, .None)
+    b.sort_order = .Some(0.5)
+    next.models[0].over_pace = true
+    plan_jobs(mut next, [a,b], ids, Set.new(), Set.new(), "2026-12-27")
+    assert next.move_first is .Some(k) && k == "JOB-2"
+    assert next.wake is .Some(k) && k == "JOB-2"
 }

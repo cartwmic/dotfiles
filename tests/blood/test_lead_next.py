@@ -350,7 +350,28 @@ esac""")
         competing["limits"]["windows"][0]["usedPercent"] = 11
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
+        self._add_thread("active", "codex", at(-200))
+        queue = self.plane_file.read_text()
+        jobs = [dict(key=f"JOB-{n}", group="started", handoff="Given to: active", sort_order=n)
+                for n in range(3, 9)]
+        jobs.append(dict(key="JOB-9", group="started", sort_order=1, handoff="Waits for: renewal: room, until tomorrow"))
+        jobs.append(dict(key="JOB-10", group="started", sort_order=0, handoff="Waits for: delivery: laptop, until tomorrow"))
+        waiting = json.loads(queue)
+        waiting[0]["sort_order"] = 2
+        self.plane_file.write_text(json.dumps(waiting + jobs))
+        held = start()
+        self.assertIn("Resume JOB-9", held.stdout, held.stderr)
+        self.assertNotIn("JOB-10", held.stdout)
+        self.assertFalse((self.dir / "received").exists())
+        env["EXPECTED_MODEL"] = "claudeAgent/claude-sonnet-5-5"
+        self.assertIn("Started new", start("--player").stdout)
+        (meters / "dispatch.json").unlink()
+        (self.dir / "received").unlink()
+        env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
+        jobs[-2]["sort_order"] = 12
+        self.plane_file.write_text(json.dumps(waiting + jobs))
         alone = start()
+        self.plane_file.write_text(queue)
         self.assertIn("Started new", alone.stdout, alone.stderr)
         (meters / "dispatch.json").unlink()
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[google, competing])))
@@ -458,7 +479,7 @@ esac""")
         costs = {part["key"]: part["points"] for part in reports()[-1]["parts"]}
         self.assertEqual(costs, {"codex": 2, "claudeAgent": 5})
         outcomes=[json.loads(line)["outcome"] for line in self.workflows_log.read_text().splitlines()]
-        self.assertEqual(outcomes.count("started"),8)
+        self.assertEqual(outcomes.count("started"),9)
         self.assertEqual(outcomes.count("refused"),1)
 
     def test_end_to_end_ranking_owner_waits_tail_read_and_action_log_privacy(self) -> None:
