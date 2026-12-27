@@ -6,7 +6,7 @@ import { answered, legacyReservedDecision, reservedQuestion } from "../change/in
 import type { overrideTarget } from "../change/override.ts";
 import { fitsKey, fitsQuestion, markKey, markQuestion, openReasons, refusedBefore, shownDoubts } from "../change/review.ts";
 import { loadSeatModels } from "../seats/load-seat-models.ts";
-import { landIo, readRecord, sha } from "./land-io.ts";
+import { landIo, readRecord, requiredReviewers, sha } from "./land-io.ts";
 import type { Loaded, Pin } from "./land-io.ts";
 
 export type Protection = { names: string[]; strict: boolean } | null;
@@ -54,7 +54,7 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
   // Every reason the review does not allow this merge. With an override that is only the owner's later "no", and no card is opened.
   const reviewOpen = async (item: Loaded, override: Override): Promise<string[]> => {
     const record = readRecord(p.repo, item.pr);
-    const reasons = override ? [] : openReasons(record, item.head, item.intent.sha256, loadSeatModels().reviewers);
+    const reasons = override ? [] : openReasons(record, item.head, item.intent.sha256, await requiredReviewers(record, loadSeatModels().reviewers, evidence));
     if (!record) return reasons;
     for (const [id, mark] of Object.entries(record.marks)) if ((mark.card || override) && mark.mark !== "fixed") {
       await (override ? laterNo(markKey(record, id), override) : approved(mark.card, markQuestion(record, id, mark))).catch(error => reasons.push(id + ": " + error.message));

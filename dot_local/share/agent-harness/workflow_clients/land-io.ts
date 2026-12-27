@@ -7,6 +7,8 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { authorize, question, verifyIntent } from "../change/intent.ts";
 import type { RecordFile } from "../change/intent.ts";
+import { reviewRule, selectedReviewers } from "../seats/load-seat-models.ts";
+import type { Reviewer } from "../seats/load-seat-models.ts";
 import { mustHold, replay } from "../change/review.ts";
 import type { Entry, ReviewRecord } from "../change/review.ts";
 import { loadBars, normalizeRemote, resolveBarWithPaths } from "../seats/load-bars.ts";
@@ -84,7 +86,7 @@ export type Caused = {
   // The change that brought the fault in, as OWNER/REPO#N, and the rest of the line as written.
   cause?: string; text?: string;
   // Whether a reviewer had named it. Left out when the line does not say.
-  named?: boolean;
+  named?: boolean; serious?: boolean;
 };
 
 // A merge is a repair when its PR body has the line, or when its title or its branch starts with the word fix, repair or revert.
@@ -98,7 +100,8 @@ export function causedBy({ title, branch, body }: { title: string; branch: strin
   if (!said) return { outcome: "missing" };
   const [, other = repo, number, text] = said;
   const named = /A reviewer had named it: *(yes|no)\.?$/i.exec(text)?.[1].toLowerCase();
-  return { outcome: "fault", cause: other + "#" + number, text, ...(named && { named: named === "yes" }) };
+  const serious = /(?:^|\. )Serious: *(yes|no)\. A reviewer had named it: *(?:yes|no)\.?$/i.exec(text)?.[1].toLowerCase();
+  return { outcome: "fault", ...(serious && { serious: serious === "yes" }), cause: other + "#" + number, text, ...(named && { named: named === "yes" }) };
 }
 
 // Copy the fault that a merged repair names into the review log, as an `escape` of the change that brought it in (findings-contract.md).
@@ -294,3 +297,19 @@ export function steps(T3: any, deps: { Effect: any; Schema: any }, log: Log) {
     return JSON.parse(json) as { value?: any; reason?: string };
   });
 }
+
+// A local round can require just the finder. Only the workflow step can
+// authorize fewer reviewers at merge, for this exact change and head.
+const requiredReviewers = async (record: ReviewRecord | null, all: Reviewer[], evidence: (...args: string[]) => Promise<any>) => {
+  const last = record?.rounds.at(-1);
+  const rule = reviewRule();
+  selectedReviewers(all, all.map(r => r.instanceId));
+  if (rule !== "any-two" || !record || !last || last.look || !last.required) return all;
+  const accounts = await evidence("review-panel", last.run, record.repo, String(record.pr), last.head);
+  if (!accounts) return all;
+  if (accounts.some((key: string) => !all.some(r => r.instanceId === key))) return all;
+  const selected = selectedReviewers(all, accounts);
+  return selected.length === last.required.length && selected.every(s =>
+    last.required!.some(r => r.model === s.model && r.name === s.name)) ? selected : all;
+}
+export { requiredReviewers };
