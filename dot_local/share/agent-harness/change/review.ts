@@ -225,22 +225,38 @@ export function needsAnswer({ serious, key, already }: Finding, mark?: Mark): bo
 
 export function repairList(record: ReviewRecord) {
   const byId = new Map(record.findings.map(item => [item.id, item]));
+  const parent = (item: Finding, key = item.key) => {
+    const earlier = byId.get(key);
+    return earlier && earlier.round < item.round &&
+      record.rounds[earlier.round - 1].intent === record.rounds[item.round - 1].intent ? earlier : undefined;
+  };
   const ordered = new Set<Finding>();
   for (const current of record.findings) {
     if (record.marks[current.id] || !needsAnswer(current)) continue;
     let item: Finding | undefined = current;
     while (item && !ordered.has(item)) {
       ordered.add(item);
-      const earlier = byId.get(item.key);
-      item = earlier && earlier.round < item.round ? earlier : undefined;
+      item = parent(item);
     }
   }
   const active = ordered.size;
   for (const item of record.findings) ordered.add(item);
-  return [...ordered].map((item, index) => ({
-    item, active: index < active,
-    checks: [...new Set(raisedBy(record, item)?.checks?.filter(row => row.key === item.key).map(row => row.checked))],
-  }));
+  const shown = new Set<string>();
+  return [...ordered].map((item, index) => {
+    const checks = (raisedBy(record, item)?.checks ?? []).filter(row => {
+      if (row.key !== item.key) {
+        if (!/^(line|exclusion|principle)-\d+$/.test(item.key)) return false;
+        let source = parent(item, row.key);
+        while (source && source.key !== item.key) source = parent(source);
+        if (!source) return false;
+      }
+      const id = JSON.stringify([item.round, item.reviewer, row.key, row.checked]);
+      if (shown.has(id)) return false;
+      shown.add(id);
+      return true;
+    });
+    return { item, active: index < active, checks };
+  });
 }
 
 // Every reason the review is not complete for this head. What the reviewers thought of the work is not one.

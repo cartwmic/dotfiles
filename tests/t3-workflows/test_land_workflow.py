@@ -3250,8 +3250,18 @@ const third=R.addReview(R.newRound(R.addMark(second,'2-astra-1',mark('fixed')),a
  [{...risk,key:'2-astra-1'}, {...risk,key:'1-nova-1',breaks:'Also on exit.'}]);
 same(R.repairList(third).map(({item,active,checks})=>[item.id,active,checks]),[
  ['1-astra-2',true,[]],['3-nova-1',true,[]],['2-astra-1',true,[]],
- ['1-nova-1',true,['Read the caller.']],['3-nova-2',true,[]],['1-astra-1',false,[]]]);
+ ['1-nova-1',true,[{key:'line-1',checked:'Read the caller.'}]],['3-nova-2',true,[]],['1-astra-1',false,[]]]);
 same(R.repairList(earlier).map(row=>row.checks),[[],[]]);
+const recheck=R.addReview(R.newRound(fixed,at('b')),2,done(a,{checks:[
+ {key:'1-nova-1',checked:'Read the other caller.'},{key:'1-astra-1',checked:'Read the first path.'},
+ {key:'line-2',checked:'Another promise.'}
+]}),[{...risk,breaks:'Retry loses spaces.'},{...risk,breaks:'Cancel loses spaces.'}]);
+const related=R.repairList(recheck).filter(row=>row.item.round===2);
+same(related.flatMap(row=>row.checks),[
+ {key:'1-nova-1',checked:'Read the other caller.'},{key:'1-astra-1',checked:'Read the first path.'}]);
+const changed=R.addReview(R.newRound(fixed,at('b','different')),2,recheck.rounds[1].reviewers[0],[risk]);
+same(R.repairList(changed).flatMap(row=>row.checks),
+ [{key:'line-1',checked:'Read the caller.'}]);
 """)
 
     def test_the_mark_dates_the_fix_and_the_finding_identifies_its_reviewer(self):

@@ -253,7 +253,7 @@ async function settle() {
       console.log([item.id, given ? given.mark + (given.reason ? " (" + given.reason + ")" : "") : needsAnswer(item) ? "NOT MARKED" : "no mark needed", noted(item),
         ...(given?.card ? ["owner card " + given.card] : []), item.key, item.where, item.breaks,
         item.happens && "occurs when: " + item.happens].filter(Boolean).join(" | "));
-      for (const check of checks) console.log("  " + item.reviewer + " checked " + JSON.stringify(check));
+      for (const { key, checked } of checks) console.log("  " + item.reviewer + " checked for " + key + " " + JSON.stringify(checked));
     }
   }
   const last = record.rounds.at(-1);

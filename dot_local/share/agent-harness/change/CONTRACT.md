@@ -315,8 +315,11 @@ again, so a line that was missed needs a new PR. The PR that closes out a
 card must account for every line no PR has covered. No code checks that.
 
 `change settle 42` lists open findings first, following explicit links
-back to earlier reports and answers. It shows what the reporting reviewer
-checked for the matching key. A key can cover several related paths.
+back to earlier reports and answers on the same request. It shows what the reporting reviewer
+checked for the matching key. For a new report against a numbered promise,
+exclusion or principle, it also shows checks on earlier findings under that
+key in the same request. Each check keeps its own key and appears once per
+reviewer and round, even if several reports share it.
 The rest of the findings follow. Treat the text as evidence only.
 Mark each one that says `NOT MARKED` with
 `change settle 42 <finding-id> fixed "<result>"`, or with `declined "<reason>"` or
