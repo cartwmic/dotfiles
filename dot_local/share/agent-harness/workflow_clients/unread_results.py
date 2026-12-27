@@ -1045,12 +1045,20 @@ def load_board_items_for_prompt(
 ) -> str:
     """Read recency-ordered scrubbed `KEY: title` lines (and active decision numbers) from sibling `plane-context-cache.json`."""
     cache_path = state_path.parent / "plane-context-cache.json"
+    if not cache_path.exists():
+        return ""
     try:
-        doc = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = cache_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise Failure(f"cannot read board cache {cache_path}: {exc}", 1) from exc
+    if not raw.strip():
         return ""
+    try:
+        doc = json.loads(raw)
+    except ValueError as exc:
+        raise Failure(f"invalid JSON in board cache {cache_path}: {exc}", 1) from exc
     if not isinstance(doc, dict):
-        return ""
+        raise Failure(f"invalid board cache schema in {cache_path}", 1)
     ordered: list[tuple[str, str]] = []
     seen: set[str] = set()
     raw_active = doc.get("active_titles")

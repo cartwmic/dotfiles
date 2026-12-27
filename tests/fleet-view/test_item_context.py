@@ -363,7 +363,16 @@ class ItemContextPureTests(unittest.TestCase):
             {"https://shartifacts.example.test/view/serverplan1": ["AGENT-591"]}, use_shot_numbers=True,
         )
         self.assertEqual(keys_short, ["AGENT-400"])
-        # Question inside citation `comment=` AND punctuated numbered reply "4. why?"
+        # Blank line between heading and quoted paragraph MUST still resolve enclosing heading!
+        asst_blank = "## 9. Stop made-up claims\n\nIntro paragraph.\n\nSecond reader scored 17 of 29.\n"
+        h_line, h_num, _ = ic.find_citation_heading(asst_blank, "Second reader scored 17 of 29.", None)
+        self.assertEqual(h_line, "## 9. Stop made-up claims")
+        self.assertEqual(h_num, 9)
+        self.assertEqual(
+            ic.resolve_citation_section(asst_blank, "Second reader scored 17 of 29.", None, {9: ["AGENT-725"]}, {}, use_shot_numbers=True),
+            ["AGENT-725"],
+        )
+        # Question inside citation `comment=` AND punctuated numbered reply "5: ..."
         owner_msgs = [{
             "message_id": "u-c1",
             "created_at": "2026-12-27T06:33:00Z",
@@ -377,8 +386,152 @@ class ItemContextPureTests(unittest.TestCase):
         )
         self.assertIn("AGENT-400", fus)
         self.assertIn("is this live yet?", fus["AGENT-400"][0]["question"])
+        # 2-astra-9: numbered reply "5: ..." on next line MUST NOT bleed into quoted AGENT-400!
+        self.assertNotIn("server plan", fus["AGENT-400"][0]["question"])
         self.assertIn("AGENT-591", fus)
         self.assertIn("when does the server plan ship?", fus["AGENT-591"][0]["question"])
+
+    def test_round2_opus_fixes_owner_only_unlinked_multi_item_followups_late_question_and_long_legacy_meta(self):
+        # 1. 2-opus-1: unlinked unread item with agent asked_message_id -> writer-only none on record (NEVER quote summary!)
+        it_agent = {
+            "id": "m-0312", "title": "OpenRouter credit", "request": "Asked how much OpenRouter credit is left",
+            "result": "Balance is $10.81.", "asked_at": "2026-12-26T10:00:00Z", "asked_message_id": "msg-agent",
+        }
+        t3_mix = {
+            "msg-agent": {"created_at": "2026-12-26T10:00:00Z", "text": "One question for you alone, about OpenRouter", "is_owner": False},
+            "msg-owner": {"created_at": "2026-12-25T10:00:00Z", "text": "how much OpenRouter credit is left?", "is_owner": True},
+        }
+        self.assertIn("none on record", ic._format_unlinked_unread_context(it_agent, t3_mix, False))
+        it_owner = {**it_agent, "asked_message_id": "msg-owner"}
+        out_owner = ic._format_unlinked_unread_context(it_owner, t3_mix, False)
+        self.assertIn('First ask (25 Dec): "how much OpenRouter credit is left?"', out_owner)
+
+        # 2. 2-opus-2: multi-item follow-up in ONE message persists distinct questions per board item (never overwrites!)
+        owner_multi = [{
+            "message_id": "u-multi-9-12",
+            "created_at": "2026-12-27T06:35:00Z",
+            "text": "9 where is my context?\n12 why is this slow?\n9 also is the second reader live?",
+        }]
+        fus = ic.extract_chat_followups(
+            owner_multi, {}, "2026-12-27T06:30:00Z", {9: ["AGENT-725"], 12: ["AGENT-713"]}, {}
+        )
+        self.assertEqual(len(fus["AGENT-725"]), 2)
+        self.assertEqual(len(fus["AGENT-713"]), 1)
+        self.assertIn("why is this slow?", fus["AGENT-713"][0]["question"])
+        with tempfile.TemporaryDirectory() as td:
+            st_p = Path(td) / "unread-results.json"
+            self.assertIsNone(ic.persist_chat_followups(st_p, fus))
+            _, _, loaded_fu, errs = ic.load_unread_store_and_links(st_p)
+            self.assertEqual(errs, [])
+            self.assertEqual(len(loaded_fu), 3)
+            by_bk = {}
+            for rec in loaded_fu.values():
+                by_bk.setdefault(rec["board_key"], []).append(rec["question"])
+            self.assertIn("why is this slow?", by_bk["AGENT-713"][0])
+            self.assertEqual(len(by_bk["AGENT-725"]), 2)
+
+        # 3. 2-opus-3: clip_keep_question preserves late question sentence in an 800-char message
+        long_msg = ("Background context about unrelated items and systems. " * 12) + "Why are review rounds still repeating?"
+        self.assertGreater(len(long_msg), 600)
+        clipped = ic.clip_keep_question(long_msg, 260)
+        self.assertIn("Why are review rounds still repeating?", clipped)
+
+        # 4. 2-opus-4: long legacy owner metadata (>60 chars) + agent prose before Said: filtered out
+        desc_658 = (
+            '<p>Michael, 25 December 2026, 08:05Z (message 03804a63-2479-449c-9d8d-7082da449739): "write everything in blood by default"</p>'
+            '<p>Finished when</p>'
+            '<p>New programs are written in Blood by default. Where one is not, the reason is named.</p>'
+            '<p>Limits</p>'
+            '<p>Nothing in Blood on the work computer.</p>'
+            '<p>why maintain 2 versions?</p>'
+            '<p>Said: t3:main-1/m-2ver</p>'
+        )
+        t3_658 = {
+            "03804a63-2479-449c-9d8d-7082da449739": {"created_at": "2026-12-25T08:05:00Z", "text": "write everything in blood by default", "is_owner": True},
+            "m-2ver": {"created_at": "2026-12-25T20:00:00Z", "text": ("long intro " * 25) + "why maintain 2 versions?", "is_owner": True},
+        }
+        ctx_658 = ic.build_board_context("AGENT-658", {"name": "Blood by default", "description_html": desc_658}, t3_658, [], {}, [])
+        self.assertEqual(ctx_658["first_ask"]["text"], "write everything in blood by default")
+        self.assertEqual(len(ctx_658["qa"]), 1)
+        self.assertEqual(ctx_658["qa"][0]["question"], "why maintain 2 versions?")
+        self.assertNotIn("New programs are written in Blood", "\n".join(ic.format_context_block([ctx_658])))
+
+    def test_round2_astra_fixes_chronological_order_zero_overlap_open_strict_elsewhere_and_specific_answer(self):
+        # 2-astra-16: earlier message added later to board MUST still become First ask (chronological by T3 timestamp)
+        desc_order = (
+            "<p>keep everything until I say seen</p><p>Said: t3:main-1/m-26</p>"
+            "<p>include unanswered questions too</p><p>Said: t3:main-1/m-25</p>"
+        )
+        t3_order = {
+            "m-26": {"created_at": "2026-12-26T08:00:00Z", "text": "keep everything until I say seen", "is_owner": True},
+            "m-25": {"created_at": "2026-12-25T08:00:00Z", "text": "include unanswered questions too", "is_owner": True},
+        }
+        ctx_ord = ic.build_board_context("AGENT-717", {"name": "Keep results until seen", "description_html": desc_order}, t3_order, [], {}, [])
+        self.assertIn("include unanswered questions too", ctx_ord["first_ask"]["text"])
+        self.assertEqual(ctx_ord["first_ask"]["date"], "25 Dec")
+        self.assertIn("keep everything until I say seen", ctx_ord["ask_updates"][0]["text"])
+
+        # 2-astra-3: zero-overlap unrelated Main reply MUST NOT clear [OPEN — no answer yet]
+        ctx_open = ic.build_board_context(
+            "AGENT-636",
+            {
+                "name": "Voice reading on Android",
+                "description_html": "<p>read pages aloud on phone</p><p>Said: t3:main-1/m-1</p><p>does voice reading work offline?</p><p>Said: t3:main-1/m-q</p>",
+            },
+            {
+                "m-1": {"created_at": "2026-12-25T01:00:00Z", "text": "read pages aloud on phone", "is_owner": True},
+                "m-q": {"created_at": "2026-12-26T01:00:00Z", "text": "does voice reading work offline?", "is_owner": True},
+            },
+            [], {}, [],
+            next_asst_by_msg={"m-q": [{"created_at": "2026-12-26T01:05:00Z", "text": "Please send photos of the server rack cables."}]},
+        )
+        self.assertTrue(ctx_open["qa"][0]["open"])
+        self.assertFalse(ctx_open["qa"][0]["unlinked"])
+
+        # 2-astra-2: short 1-word Elsewhere: part MUST NOT match an unrelated question
+        ctx_short_part = ic.build_board_context(
+            "AGENT-700",
+            {
+                "name": "Audit tool",
+                "description_html": (
+                    "<p>build audit tool</p><p>Said: t3:main-1/m-1</p>"
+                    "<p>Elsewhere: check => answered: The check passed.</p>"
+                    "<p>why did the second check fail on mac?</p><p>Said: t3:main-1/m-2</p>"
+                ),
+            },
+            {
+                "m-1": {"created_at": "2026-12-25T01:00:00Z", "text": "build audit tool", "is_owner": True},
+                "m-2": {"created_at": "2026-12-26T01:00:00Z", "text": "why did the second check fail on mac?", "is_owner": True},
+            },
+            [], {}, [],
+        )
+        self.assertIsNone(ctx_short_part["qa"][0]["answer"])
+        self.assertTrue(ctx_short_part["qa"][0]["open"])
+
+        # 2-astra-1: multi-subject message picks claims answer (m-0266), NOT hourly checks correction (m-0265)
+        ctx_725 = ic.build_board_context(
+            "AGENT-725",
+            {
+                "name": "Claims nobody tested are caught",
+                "description_html": "<p>where is small models for hourly checks and same thing for unproven claims?</p><p>Said: t3:main-1/m-both</p>",
+            },
+            {"m-both": {"created_at": "2026-12-26T01:00:00Z", "text": "hourly checks and unproven claims?", "is_owner": True}},
+            [
+                {
+                    "id": "m-0265", "title": "Hourly checks cost estimate", "request": "Asked about hourly checks cost",
+                    "result": "Hourly estimate $62 down to $39 does not hold.", "asked_message_id": "m-both",
+                    "updated_at": "2026-12-26T02:05:00Z",
+                },
+                {
+                    "id": "m-0266", "title": "Unproven claims small model test", "request": "Asked where unproven claims small models stand",
+                    "result": "Small models caught 87 of 96 unproven claims.", "asked_message_id": "m-both",
+                    "updated_at": "2026-12-26T02:00:00Z",
+                },
+            ],
+            {}, [],
+        )
+        self.assertIn("87 of 96 unproven claims", ctx_725["first_ask"].get("answer") or "")
+        self.assertNotIn("$62 down to $39", ctx_725["first_ask"].get("answer") or "")
 
     def test_plane_429_stops_fetching_and_bulk_recency_list_preserves_newest(self):
         items = {
@@ -451,9 +604,14 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
             coord_dir = tmp / "coord"
             coord_dir.mkdir(parents=True)
             db_path = tmp / "statev2.sqlite"
+            (tmp / "environment-id").write_text("env-test-1\n", encoding="utf-8")
             con = sf.make_db(db_path)
             sf.add_thread(con, "main-1", "p-hq", "Main", "prov-1", "2026-12-27T06:00:00Z", created_by="user")
-            sf.add_thread(con, "lead-725", "p-dot", "Claims check (AGENT-725)", "prov-1", "2026-12-27T06:00:00Z", run_status="running")
+            # Thread title intentionally omits AGENT-725 (resolved via linked PR #42!) so section assertion proves real context (2-astra-14)
+            sf.add_thread(
+                con, "lead-725", "p-dot", "Claims check", "prov-1", "2026-12-27T06:00:00Z",
+                run_status="running", prs=[sf.pr_obj("cartwmic/dotfiles", 42)],
+            )
             # Active running job AND paused job referencing PR #42 with space before '#' (`cartwmic/dotfiles #42`)
             sf.add_workflow(
                 con, "run-land-42", "land", "land cartwmic/dotfiles #42", "running", "2026-12-27T05:30:00Z",
@@ -479,14 +637,14 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
             con.commit()
             con.close()
 
-            # Refused merge referencing PR #42 (`cartwmic/dotfiles #42, at the step land`)
+            # Refused merge referencing PR #99 (NOT in opened or merged — resolved via `gh pr view` fallback!)
             (coord_dir / "actions.jsonl").write_text(json.dumps({
                 "stage": "result",
                 "ts": "2026-12-27T05:10:00Z",
                 "action": "land",
                 "outcome": "refused",
                 "repo": "cartwmic/dotfiles",
-                "prs": [42],
+                "prs": [99],
                 "failed_stage": "review",
                 "reason": "One serious finding remains.",
             }) + "\n", encoding="utf-8")
@@ -506,13 +664,15 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
             )
             open_items_bin.chmod(0o755)
 
-            # Fake gh binary returning BOTH an open PR (#42) AND a merged PR (#41) linked to AGENT-725
+            # Fake gh binary returning open PR (#42), merged PR (#41), AND `gh pr view 99` for refused merge PR #99
             gh_dir = tmp / "bin"
             gh_dir.mkdir()
             gh_bin = gh_dir / "gh"
             gh_bin.write_text(
                 "#!/usr/bin/env python3\nimport json, sys\n"
-                "if '--state' in sys.argv:\n"
+                "if len(sys.argv) >= 4 and sys.argv[1] == 'pr' and sys.argv[2] == 'view' and sys.argv[3] == '99':\n"
+                "  print(json.dumps({'title':'Older PR 99','body':'Plane: AGENT-725'}))\n"
+                "elif '--state' in sys.argv:\n"
                 "  print(json.dumps([{'number':42,'title':'Second reader','repository':{'name':'dotfiles','nameWithOwner':'cartwmic/dotfiles'},"
                 "   'body':'Plane: AGENT-725\\nNew for you: second reader live.','isDraft':False}]))\n"
                 "elif '--merged' in sys.argv:\n"
@@ -623,15 +783,15 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                 self.assertLess(waits_sec.index("[OPEN — no answer yet]"), waits_sec.index("Gemini Decision 2 plus Guardian"))
                 self.assertIn("Owner context (for writer only — none on record", waits_sec)
 
-                # 2. Unread results: reverse-linked m-0001, unlinked doc m-0002 with actual request, AND folded Allowances m-0003!
+                # 2. Unread results: reverse-linked m-0001, unlinked doc m-0002 with owner's real T3 words, AND folded Allowances m-0003!
                 unread_sec = section(out1, "Unread results and answers")
                 self.assertIn("[m-0001]", unread_sec)
                 self.assertIn("(AGENT-725) First ask", unread_sec)
-                self.assertIn('First ask (25 Dec): "Asked to compare TextFold alternatives for phone reading"', unread_sec)
+                self.assertIn('First ask (25 Dec): "compare TextFold alternatives for phone reading"', unread_sec)
                 self.assertIn("[m-0003] Weekly burn rate", unread_sec)
                 self.assertIn("About 0.5% per hour during idle hours", unread_sec)
 
-                # 3. Merged PR, Open PR, Working thread, Active job, Paused job, Refused merge, Coordinator notes ALL carry AGENT-725 context!
+                # 3. Merged PR, Open PR, Working thread, Active job, Paused job, Refused merge, Coordinator notes ALL carry real ask + Q&A!
                 for sec_name in (
                     "Merged since the start of finished work",
                     "Open changes",
@@ -642,7 +802,8 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                     "Notes from the Coordinator",
                 ):
                     sec_txt = section(out1, sec_name)
-                    self.assertIn("(AGENT-725)", sec_txt, f"Missing AGENT-725 context in section {sec_name}:\n{sec_txt}")
+                    self.assertIn("stop made-up claims from reaching me", sec_txt, f"Missing ask in section {sec_name}:\n{sec_txt}")
+                    self.assertIn("Gemini Decision 2 plus Guardian", sec_txt, f"Missing Q&A in section {sec_name}:\n{sec_txt}")
 
                 notes_sec = section(out1, "Notes from the Coordinator")
                 self.assertIn("- Second reader scored 17 of 29 in replay.", notes_sec)
@@ -652,29 +813,36 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                 # Bulk description_html fetch required ZERO /work-items/ calls even on cold cache!
                 self.assertEqual([c for c in fake_plane.calls if "/work-items/" in c], [])
 
-                # Add a numbered follow-up after Run 1 ("1. why was this still failing?"), then run TWO check-ins:
-                # Run 2 resolves & persists it; Run 3 overwrites check-ins/main-1.json and MUST STILL show the persisted follow-up!
+                # Add a numbered follow-up after Run 1 ("1. why was this still failing?"):
+                # - First, a background `--no-save-shown` read MUST NOT overwrite check-ins/main-1.json (2-astra-11)!
+                # - Then Run 2 resolves & persists it; Run 3 overwrites check-ins/main-1.json and MUST STILL show it INSIDE Waits for the owner (2-astra-14)!
                 con2 = sqlite3.connect(db_path)
                 con2.execute(
                     "INSERT INTO fixture_rows VALUES ('message', ?)",
                     (json.dumps({
                         "message_id": "msg-fu-1", "thread_id": "main-1", "role": "user",
                         "created_at": "2026-12-27T06:05:00Z",
-                        "payload_json": json.dumps({"createdBy": "user", "text": "1. why was the second reader still failing?"}),
+                        "payload_json": json.dumps({"createdBy": "user", "text": "2. why was the second reader still failing?"}),
                     }),),
                 )
                 con2.commit()
                 con2.close()
 
+                shot_before_bg = (state_dir / "check-ins/main-1.json").read_text(encoding="utf-8")
+                env_bg = {**env, "FLEET_VIEW_NOW": "2026-12-27T06:07:00Z"}
+                r_bg = subprocess.run([sys.executable, str(FLEET_VIEW), "--no-save-shown", "--since", "2026-12-26T20:00:00Z"], capture_output=True, text=True, env=env_bg, check=False)
+                self.assertEqual(r_bg.returncode, 0, r_bg.stderr)
+                self.assertEqual((state_dir / "check-ins/main-1.json").read_text(encoding="utf-8"), shot_before_bg)
+
                 env2 = {**env, "FLEET_VIEW_NOW": "2026-12-27T06:10:00Z"}
                 r2 = subprocess.run([sys.executable, str(FLEET_VIEW), "--since", "2026-12-26T20:00:00Z"], capture_output=True, text=True, env=env2, check=False)
                 self.assertEqual(r2.returncode, 0, r2.stderr)
-                self.assertIn("why was the second reader still failing?", r2.stdout)
+                self.assertIn("why was the second reader still failing?", section(r2.stdout, "Waits for the owner"))
 
                 env3 = {**env, "FLEET_VIEW_NOW": "2026-12-27T06:20:00Z"}
                 r3 = subprocess.run([sys.executable, str(FLEET_VIEW), "--since", "2026-12-26T20:00:00Z"], capture_output=True, text=True, env=env3, check=False)
                 self.assertEqual(r3.returncode, 0, r3.stderr)
-                self.assertIn("why was the second reader still failing?", r3.stdout)
+                self.assertIn("why was the second reader still failing?", section(r3.stdout, "Waits for the owner"))
 
                 # Corrupt .links.json MUST surface in "Could not be read:" (never silent empty dict)
                 ur_path.with_suffix(".links.json").write_text("{corrupt", encoding="utf-8")

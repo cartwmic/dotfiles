@@ -1150,9 +1150,19 @@ def check_in(now, row, start, save_shown=True):
     unread_since = explicit_since if explicit_since is not None else (prev_shot_since or prev_shot_utc)
     pending_queue, pending_news = read_saved_news_snapshot(thread) if main else (None, None)
     data = gather(now, context)
-    if main and ic is not None and prev_shot is not None:
-        ic.save_active_decisions_to_cache(state_dir() / "plane-context-cache.json", prev_shot, data.get("entries"))
     effective_save_shown = save_shown and os.environ.get("FLEET_VIEW_SAVE_SHOWN", "1") != "0"
+    pre_context_error = None
+    if main and ic is not None and prev_shot is not None:
+        pre_context_error = ic.save_active_decisions_to_cache(
+            state_dir() / "plane-context-cache.json",
+            prev_shot,
+            data.get("entries"),
+            db_path=Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB),
+            unread_state_path=Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json"),
+            main_thread_id=thread,
+            now=now,
+            persist_followups=effective_save_shown,
+        )
     unread_lines, unread_error, ingested_notice_ids, _, unread_save_ctx = (
         read_unread_results(
             thread, unread_since, now,
@@ -1188,8 +1198,9 @@ def check_in(now, row, start, save_shown=True):
         )
         if ctx_bundle.get("plane_error"):
             errors["plane_context"] = ctx_bundle["plane_error"]
-        if ctx_bundle.get("context_error"):
-            errors["owner_context"] = ctx_bundle["context_error"]
+        combined_ctx_err = "; ".join(x for x in (pre_context_error, ctx_bundle.get("context_error")) if x)
+        if combined_ctx_err:
+            errors["owner_context"] = combined_ctx_err
         plane_err = ctx_bundle.get("plane_error")
         for need in needs:
             need["context_lines"] = ic.format_context_block(
@@ -1197,6 +1208,8 @@ def check_in(now, row, start, save_shown=True):
             )
         if unread_lines:
             unread_lines = ic.enrich_unread_lines(unread_lines, ctx_bundle)
+    elif pre_context_error:
+        errors["owner_context"] = pre_context_error
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
     merged = merged_lines(data["merged"], since, now, compact, ctx_bundle=ctx_bundle)
     lines = check_in_lines(needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now, unread_lines=unread_lines)
@@ -1247,31 +1260,39 @@ def check_in(now, row, start, save_shown=True):
                merged=None if "merged" in errors else sum(1 for ln in merged if ln.startswith("- ")),
                groups={k: len(v) for k, v in groups.items()},
                hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=errors)
-    try:
-        staged_name, staged_path = stage_shot({"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs})
-    except Failure:
+    keep_prev_shot = (not effective_save_shown) or bool(ctx_bundle and ctx_bundle.get("followup_save_failed")) or bool(pre_context_error)
+    if keep_prev_shot:
         if unread_save_ctx is not None:
             try:
                 unread_save_ctx[3].unlink()
             except OSError:
                 pass
-        raise
-    replaced = False
-    try:
-        commit_unread_shown(unread_save_ctx, row)
-        if "unread_save_shown" in (row.get("errors") or {}):
-            row["outcome"] = "partial"
-            return 1
-        os.replace(staged_name, staged_path)
-        replaced = True
-    except OSError as error:
-        raise Failure("could not save the check-in, so nothing was printed: %s" % error) from error
-    finally:
-        if not replaced:
-            try:
-                os.unlink(staged_name)
-            except OSError:
-                pass
+    else:
+        try:
+            staged_name, staged_path = stage_shot({"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs})
+        except Failure:
+            if unread_save_ctx is not None:
+                try:
+                    unread_save_ctx[3].unlink()
+                except OSError:
+                    pass
+            raise
+        replaced = False
+        try:
+            commit_unread_shown(unread_save_ctx, row)
+            if "unread_save_shown" in (row.get("errors") or {}):
+                row["outcome"] = "partial"
+                return 1
+            os.replace(staged_name, staged_path)
+            replaced = True
+        except OSError as error:
+            raise Failure("could not save the check-in, so nothing was printed: %s" % error) from error
+        finally:
+            if not replaced:
+                try:
+                    os.unlink(staged_name)
+                except OSError:
+                    pass
     print_check_in(
         lines, row, now, pending_queue, pending_news,
         ingested_notice_ids,

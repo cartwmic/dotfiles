@@ -54,7 +54,7 @@ SAID_LINE_RE = re.compile(r"^Said:\s*(.+)$", re.I)
 ELSEWHERE_ANSWERED_RE = re.compile(r"^Elsewhere:\s*(.+?)\s*=>\s*answered:\s*(.+)$", re.I)
 EXACT_SOURCE_RE = re.compile(r"^Exact source of quoted words:\s*(.+)$", re.I)
 LEGACY_OWNER_QUOTE_RE = re.compile(
-    r'^(?:Michael|Owner),\s*([^"“\n]{4,60}):\s*["“]((?:[^"”]|"[^"”]{1,40}"(?=\s+[a-z]))+)["”]',
+    r'^(?:Michael|Owner),\s*([^"“\n]{4,320}?):\s*["“]((?:[^"”]|"[^"”]{1,40}"(?=\s+[a-z]))+)["”]',
     re.I,
 )
 MICHAELS_WORDS_RE = re.compile(
@@ -83,6 +83,8 @@ FOLDED_SUBJECT_RE = re.compile(r"^-\s+([^,]+),\s+(\d+)\s+unread,\s+oldest\s+")
 
 METADATA_PREFIXES = (
     "finished when",
+    "start from",
+    "limits",
     "who does it:",
     "elsewhere:",
     "no place yet:",
@@ -146,23 +148,49 @@ def flat(text: object) -> str:
 
 
 def clip(text: str, limit: int) -> str:
-    """Clip cleanly at a sentence or word boundary (never mid-word)."""
+    """Clip cleanly at a sentence or word boundary (never mid-word), always marking truncation with `…`."""
     line = flat(text)
     if len(line) <= limit:
         return line
-    cut = line[: limit - 1]
+    cut = line[: max(1, limit - 2)]
     for sep in (". ", "? ", "! "):
         pos = cut.rfind(sep)
         if pos >= limit // 2:
-            return cut[: pos + 1].rstrip()
+            return cut[: pos + 1].rstrip() + " …"
     sp = cut.rfind(" ")
     if sp >= limit // 2:
         cut = cut[:sp]
     return cut.rstrip(" ,;:-") + "…"
 
 
+def clip_keep_question(text: str, limit: int) -> str:
+    """Clip to `limit`, but never cut off a question sentence that appears later in a long message."""
+    line = flat(text)
+    if len(line) <= limit:
+        return line
+    front = clip(line, limit)
+    # Split into sentence-like segments (also breaking before `[on:` multi-quote blocks)
+    segs = [s.strip() for s in re.split(r"(?=\[on:)|(?<=[.!?])\s+", line) if s.strip()]
+    q_segs = [s for s in segs if "?" in URL_RE.sub("", s) or is_owner_question(s)]
+    if not q_segs:
+        return front
+    missing_qs = [s for s in q_segs if s.lower() not in front.lower()]
+    if not missing_qs:
+        return front
+    tail = " ".join(missing_qs)
+    if len(tail) >= limit - 20:
+        return "… " + tail
+    head_budget = max(40, limit - len(tail) - 4)
+    head = clip(line, head_budget).rstrip("… ").rstrip(" ,;:-")
+    return f"{head} … {tail}"
+
+
+def _norm_full(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+
+
 def _norm_q(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()[:120]
+    return _norm_full(text)[:120]
 
 
 def is_owner_question(text: str) -> bool:
@@ -293,33 +321,45 @@ def _is_metadata_line(line: str) -> bool:
 
 
 def parse_plane_description(description_html: str, comments: list[dict] | None = None) -> dict:
-    """Extract ordered owner ask blocks (`Said:`) and `Elsewhere: ... => answered:` notes from Plane."""
+    """Extract ordered owner ask blocks (`Said:` and `Michael, <date>...: "..."`) and `Elsewhere: ... => answered:` notes."""
     asks: list[dict] = []
     answered: list[dict] = []
     seen_blocks: set[tuple[tuple[tuple[str, str], ...], str]] = set()
-    legacy_quotes: list[dict] = []
+    has_legacy_quotes = False
 
     def process_lines(lines: list[str], from_comment: bool = False) -> None:
+        nonlocal has_legacy_quotes
         pending: list[str] = []
+        in_agent_section = False
         for line in lines:
             m_ans = ELSEWHERE_ANSWERED_RE.match(line)
             if m_ans:
                 answered.append({"part": flat(m_ans.group(1)), "answer": flat(m_ans.group(2))})
                 pending.clear()
+                in_agent_section = True
                 continue
             m_said = SAID_LINE_RE.match(line)
             if m_said:
                 val = m_said.group(1).strip()
                 ptrs = extract_t3_ptrs(val)
-                excerpt = clean_owner_text(" ".join(pending))
+                cand_lines = [clean_owner_text(x) for x in pending if clean_owner_text(x)]
+                # If we crossed an agent section heading (`Finished when`, `Start from`, `Limits`), keep raw lines
+                # separately so build_board_context can filter out agent prose against the real T3 message (or take last line)
+                if in_agent_section and len(cand_lines) > 1 and not any(x.startswith("[on:") for x in cand_lines):
+                    excerpt = cand_lines[-1]
+                else:
+                    excerpt = flat(" ".join(cand_lines))
+                was_after_agent = in_agent_section
                 pending.clear()
-                # Deduplicate by (ptrs, normalized excerpt) so two distinct excerpts from one long message both survive
+                in_agent_section = False
                 sig = (tuple(ptrs), _norm_q(excerpt))
                 if sig in seen_blocks:
                     continue
                 seen_blocks.add(sig)
                 asks.append({
                     "excerpt": excerpt,
+                    "pending_lines": cand_lines,
+                    "after_agent_section": bool(cand_lines and was_after_agent),
                     "ptrs": ptrs,
                     "off_t3": not bool(ptrs),
                     "date_hint": fmt_date(val) if not ptrs else "",
@@ -327,18 +367,21 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                 continue
             m_exact = EXACT_SOURCE_RE.match(line)
             if m_exact:
-                if not legacy_quotes:
+                if not has_legacy_quotes:
                     for p in extract_t3_ptrs(m_exact.group(1)):
                         sig = ((p,), "")
                         if sig not in seen_blocks and not any(p in blk["ptrs"] for blk in asks):
                             seen_blocks.add(sig)
                             asks.append({
                                 "excerpt": "",
+                                "pending_lines": [],
+                                "after_agent_section": False,
                                 "ptrs": [p],
                                 "off_t3": False,
                                 "date_hint": "",
                             })
                 pending.clear()
+                in_agent_section = True
                 continue
             m_mw = MICHAELS_WORDS_RE.match(line)
             if m_mw and not from_comment:
@@ -353,14 +396,18 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                 sig = (tuple(ptrs), _norm_q(quote))
                 if sig not in seen_blocks:
                     seen_blocks.add(sig)
-                    legacy_quotes.append({
+                    has_legacy_quotes = True
+                    asks.append({
                         "excerpt": quote,
+                        "pending_lines": [quote],
+                        "after_agent_section": False,
                         "ptrs": ptrs,
                         "off_t3": not bool(ptrs),
                         "date_hint": fmt_date(meta),
                         "reply_hint": on_hint,
                     })
                 pending.clear()
+                in_agent_section = False
                 continue
             m_legacy = LEGACY_OWNER_QUOTE_RE.match(line)
             if m_legacy and not from_comment:
@@ -374,16 +421,21 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
                 sig = (tuple(ptrs), _norm_q(quote))
                 if sig not in seen_blocks:
                     seen_blocks.add(sig)
-                    legacy_quotes.append({
+                    has_legacy_quotes = True
+                    asks.append({
                         "excerpt": quote,
+                        "pending_lines": [quote],
+                        "after_agent_section": False,
                         "ptrs": ptrs,
                         "off_t3": not bool(ptrs),
                         "date_hint": fmt_date(meta),
                     })
                 pending.clear()
+                in_agent_section = False
                 continue
             if _is_metadata_line(line):
                 pending.clear()
+                in_agent_section = True
                 continue
             if not from_comment:
                 pending.append(line)
@@ -393,9 +445,6 @@ def parse_plane_description(description_html: str, comments: list[dict] | None =
         c_html = c.get("comment_html") or c.get("text") or ""
         if "said:" in str(c_html).lower():
             process_lines(strip_html_lines(str(c_html)), from_comment=True)
-
-    if legacy_quotes:
-        asks = legacy_quotes + asks if asks else legacy_quotes
 
     return {"asks": asks, "answered": answered}
 
@@ -471,16 +520,21 @@ def find_citation_heading(assistant_text: str, quoted_text: str, start_hint: int
 
     heading_line = ""
     heading_num: int | None = None
+    seen_blank = False
     for ln in reversed(before_lines):
         s = ln.strip()
         if not s:
-            break
+            seen_blank = True
+            continue
         m_head = re.match(r"^(?:#{1,4}\s+|\*\*|[-*]\s+\*\*)(\d{1,3})\.(?:\s|$)", s)
         if m_head:
             heading_line = ln
             heading_num = int(m_head.group(1))
             break
-        if re.match(r"^(?:#{1,4}\s+|[-*]\s+\*\*)", s):
+        if re.match(r"^#{1,4}\s+", s):
+            heading_line = ln
+            break
+        if not seen_blank and re.match(r"^[-*]\s+\*\*", s):
             heading_line = ln
             break
     if heading_num is None:
@@ -549,7 +603,12 @@ def extract_chat_followups(
             start_hint = int(start_raw) if start_raw and str(start_raw).isdigit() else None
             after_start = m.end()
             after_end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-            after_seg = flat(text[after_start:after_end])
+            raw_after = text[after_start:after_end]
+            # Stop quoted reply before a separately numbered reply line (e.g. "\n9 where is my context?")
+            m_next_num = re.search(r"\n\s*\d{1,3}[.:)]?\s+\S", raw_after)
+            if m_next_num:
+                raw_after = raw_after[: m_next_num.start()]
+            after_seg = flat(raw_after)
             reply_seg = flat(" ".join(x for x in (comment, after_seg) if x))
             if not reply_seg or BARE_VOTE_RE.fullmatch(reply_seg):
                 continue
@@ -574,7 +633,7 @@ def extract_chat_followups(
                     "msg_id": mid,
                     "created_at": created_at,
                     "date": fmt_date(created_at),
-                    "question": clip(reply_seg, 240),
+                    "question": clip_keep_question(reply_seg, 2000),
                 })
 
         # 2. Numbered follow-ups after the current saved check-in (e.g. "9 where...", "9. why...", "9: why...")
@@ -591,15 +650,16 @@ def extract_chat_followups(
                     continue
                 if not is_owner_question(rest):
                     continue
+                q_norm = _norm_q(rest)
                 for k in shot_needs_by_num[num]:
-                    existing_mids = {x["msg_id"] for x in by_key.get(k, [])}
-                    if mid in existing_mids:
+                    existing_sigs = {(x["msg_id"], _norm_q(x.get("question") or "")) for x in by_key.get(k, [])}
+                    if (mid, q_norm) in existing_sigs:
                         continue
                     by_key.setdefault(k, []).append({
                         "msg_id": mid,
                         "created_at": created_at,
                         "date": fmt_date(created_at),
-                        "question": clip(rest, 240),
+                        "question": clip_keep_question(rest, 2000),
                     })
 
     return by_key
@@ -722,19 +782,26 @@ def _select_next_replies(
     next_replies: list[dict],
     question_text: str,
     board_kw: set[str],
+    *,
+    after_ts: str | None = None,
 ) -> list[dict]:
-    """Pick up to 2 best-matching assistant replies after an unlinked question (skipping bare 'Sources:' messages)."""
+    """Pick up to 2 topically-overlapping assistant replies after an unlinked question (never zero-overlap unrelated replies)."""
     if not next_replies:
         return []
-    q_kw = _content_tokens(RE_QUOTE_STRIP.sub("", question_text)) | board_kw
+    q_only_kw = _content_tokens(RE_QUOTE_STRIP.sub("", question_text))
+    q_kw = q_only_kw | board_kw
+    min_ov = 1 if len(q_kw) <= 3 else 2
     candidates = []
     for idx, r in enumerate(next_replies):
+        ts = str(r.get("created_at") or "")
+        if after_ts and ts and ts <= after_ts:
+            continue
         txt = str(r.get("text") or "").strip()
         if not txt or txt.lower().startswith("sources:"):
             continue
-        sc, snip = _best_reply_snippet(txt, q_kw, limit=220)
-        if snip:
-            candidates.append((sc, -idx, idx, str(r.get("created_at") or ""), snip))
+        sc, snip = _best_reply_snippet(txt, q_kw, limit=240)
+        if snip and sc >= min_ov:
+            candidates.append((sc, -idx, idx, ts, snip))
     if not candidates:
         return []
     picked = sorted(candidates, key=lambda x: (x[0], x[1]), reverse=True)[:2]
@@ -756,8 +823,8 @@ def _unlinked_item_matches_ask(
 ) -> int:
     """Strict topical-match score between an unlinked unread-results item and a board ask (0 = reject).
 
-    Matches ONLY against the unread item's `title` + `request` (never arbitrary `result` prose) and rejects
-    any item already tagged to a different board item.
+    Matches ONLY against `title` + `request` (never arbitrary `result` prose), rejects items tagged to
+    another board key, and requires board-subject alignment when `board_kw` is present.
     """
     uid = str(it.get("id") or "")
     lrec = links_map.get(uid) or {}
@@ -771,10 +838,23 @@ def _unlinked_item_matches_ask(
     if not req_kw or not ask_kw:
         return 0
     ask_ov = len(ask_kw & req_kw)
+    board_ov = len(board_kw & req_kw)
     comb_ov = len((ask_kw | board_kw) & req_kw)
-    if ask_ov >= 2 and (comb_ov >= 3 or ask_ov >= 3 or ask_kw <= req_kw):
-        return ask_ov * 2 + comb_ov
+    if (board_ov >= 1 and ask_ov >= 2) or ask_ov >= 3 or (ask_ov >= 2 and ask_ov * 2 >= len(ask_kw)):
+        return ask_ov * 2 + board_ov * 5 + comb_ov
     return 0
+
+
+def _date_hint_sort_iso(date_hint: str) -> str:
+    """Convert a short date hint like `25 Dec` to a sortable pseudo-ISO key for chronological ask ordering."""
+    m = re.match(r"^(\d{1,2})\s+([A-Z][a-z]{2})$", str(date_hint or "").strip())
+    if not m:
+        return ""
+    months = {"Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6, "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12}
+    mon = months.get(m.group(2))
+    if not mon:
+        return ""
+    return f"2026-{mon:02d}-{int(m.group(1)):02d}T12:00:00Z"
 
 
 def build_board_context(
@@ -817,12 +897,13 @@ def build_board_context(
     board_title = flat((plane_entry or {}).get("name"))
     board_kw = _content_tokens(board_title)
 
-    # Enrich each Plane Said: block with ALL pointer dates & unclipped full_text
+    # Enrich each Plane Said: block with ALL pointer dates & unclipped full_text (filtering out agent prose)
     enriched_asks: list[dict] = []
     for block in asks:
         best_ts = ""
         best_mid = ""
         fallback_text = ""
+        raw_t3_texts: list[str] = []
         ptr_dates_ordered: list[tuple[str, str]] = []
         for _tid, mid in block["ptrs"]:
             row = t3_messages.get(mid)
@@ -831,13 +912,31 @@ def build_board_context(
                 d_lbl = fmt_date(ts)
                 if d_lbl:
                     ptr_dates_ordered.append((ts, d_lbl))
+                rtxt = clean_owner_text(str(row.get("text") or ""))
+                if rtxt:
+                    raw_t3_texts.append(rtxt)
                 if not best_ts or (ts and ts < best_ts):
                     best_ts = ts
                     best_mid = mid
-                    fallback_text = clean_owner_text(str(row.get("text") or ""))
+                    fallback_text = rtxt
             elif not best_mid:
                 best_mid = mid
-        full_excerpt = flat(block["excerpt"] or fallback_text)
+        # When `Said:` followed an agent section (`Finished when` / `Limits`), keep only pending lines that actually match
+        # the owner's T3 message (never agent prose!)
+        raw_excerpt = block["excerpt"]
+        if block.get("after_agent_section") and raw_t3_texts and block.get("pending_lines"):
+            joined_t3_norm = _norm_full(" ".join(raw_t3_texts))
+            matched_lines = []
+            for pl in block["pending_lines"]:
+                probe = re.sub(r"^\[on:[^\]]*\]\s*", "", pl).strip() or pl
+                pn = _norm_full(probe)
+                if pn and (pn[:40] in joined_t3_norm or pl.startswith("[on:")):
+                    matched_lines.append(pl)
+            if matched_lines:
+                raw_excerpt = flat(" ".join(matched_lines))
+            elif fallback_text:
+                raw_excerpt = fallback_text
+        full_excerpt = flat(raw_excerpt or fallback_text)
         if not full_excerpt:
             continue
         ptr_dates_ordered.sort(key=lambda x: x[0])
@@ -850,10 +949,11 @@ def build_board_context(
         rec = {
             "date": date_str,
             "ts": best_ts,
+            "sort_ts": best_ts or _date_hint_sort_iso(date_str),
             "msg_id": best_mid,
             "ptrs": [mid for _, mid in block["ptrs"]],
             "full_text": full_excerpt,
-            "text": clip(full_excerpt, 500),
+            "text": clip_keep_question(full_excerpt, 900),
             "off_t3": block["off_t3"],
             "reply_hint": block.get("reply_hint") or "",
             "relayed": is_relayed,
@@ -863,53 +963,75 @@ def build_board_context(
             rec["replied_to"] = rt
         enriched_asks.append(rec)
 
+    # Sort asks chronologically by actual message timestamp (or parsed date hint), keeping document order for undated ties
+    if len(enriched_asks) > 1 and any(a.get("sort_ts") for a in enriched_asks):
+        last_ts = ""
+        keyed_asks = []
+        for orig_i, a in enumerate(enriched_asks):
+            eff_ts = a.get("sort_ts") or last_ts or "9999-12-31T23:59:59Z"
+            if a.get("sort_ts"):
+                last_ts = a["sort_ts"]
+            keyed_asks.append((eff_ts, orig_i, a))
+        keyed_asks.sort(key=lambda x: (x[0], x[1]))
+        enriched_asks = [x[2] for x in keyed_asks]
+
     first_ask = enriched_asks[0] if enriched_asks else None
     qa_entries: list[dict] = []
     seen_ur_ids: set[str] = set()
     seen_qa_keys: set[tuple[str, str]] = set()
     next_map = next_asst_by_msg or {}
 
-    def _find_answer_for_ask(ask_rec: dict, *, allow_unlinked: bool = True) -> tuple[str | None, bool]:
+    def _find_answer_for_ask(ask_rec: dict, *, allow_unlinked: bool = True) -> tuple[str | None, bool, str | None]:
+        """Return `(answer_text, is_open, explicit_open_ts)`.
+
+        When multiple unread-results items share a message ID, pick the one with the strongest topical overlap
+        against this specific ask's wording (not just newest timestamp).
+        """
         ask_full = ask_rec.get("full_text") or ask_rec["text"]
         ask_kw = _content_tokens(RE_QUOTE_STRIP.sub("", ask_full))
-        # 1. Exact unread-results match for this board item & asked_message_id
         for mid in ask_rec.get("ptrs") or []:
-            cands = linked_ur_by_mid.get(mid) or []
-            if not cands and allow_unlinked:
-                scored = []
+            linked_cands = [it for it in (linked_ur_by_mid.get(mid) or []) if str(it.get("id") or "") not in seen_ur_ids]
+            scored: list[tuple[int, str, dict]] = []
+            for it in linked_cands:
+                req_kw = _content_tokens(f"{it.get('title') or ''} {it.get('request') or ''}")
+                ov = len(ask_kw & req_kw) * 2 + len(board_kw & req_kw)
+                scored.append((ov, str(it.get("updated_at") or ""), it))
+            if not scored and allow_unlinked:
                 for it in by_asked_mid.get(mid) or []:
+                    if str(it.get("id") or "") in seen_ur_ids:
+                        continue
                     sc = _unlinked_item_matches_ask(it, key, ask_kw, board_kw, links_map)
                     if sc > 0:
                         scored.append((sc, str(it.get("updated_at") or ""), it))
-                if scored:
-                    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                    cands = [scored[0][2]]
-            if cands:
-                best = sorted(cands, key=lambda x: str(x.get("updated_at") or ""), reverse=True)[0]
+            if scored:
+                scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                best = scored[0][2]
                 seen_ur_ids.add(str(best.get("id") or ""))
                 lrec = links_map.get(str(best.get("id") or "")) or {}
                 res = flat(best.get("result"))
                 if is_unanswered_result(res, bool(lrec.get("open_question"))):
-                    return None, True
-                return clip(res, 420), False
-        # 2. Plane Elsewhere: <part> => answered: <words> — require normalized substring match (never 1-word overlap!)
-        ask_norm = _norm_q(ask_full)
+                    return None, True, str(best.get("updated_at") or "")
+                return clip(res, 420), False, None
+        # 2. Plane Elsewhere: <part> => answered: <words> — require full normalized match (never 1-word/short false match!)
+        ask_norm = _norm_full(ask_full)
         for ans in plane_answered:
-            part_norm = _norm_q(ans["part"])
+            part_norm = _norm_full(ans["part"])
             if not part_norm:
                 continue
-            if part_norm in ask_norm or (len(ask_norm) >= 20 and ask_norm in part_norm):
-                return clip(ans["answer"], 420), False
-        return None, True
+            if part_norm == ask_norm or (len(part_norm) >= 15 and len(part_norm.split()) >= 3 and part_norm in ask_norm):
+                return clip(ans["answer"], 420), False, None
+        return None, True, None
 
     # If the first ask itself contains a question, attach its answer, unlinked Main replies, or open marker
     if first_ask and is_owner_question(first_ask["full_text"]):
-        f_ans, f_open = _find_answer_for_ask(first_ask, allow_unlinked=True)
+        f_ans, f_open, f_open_ts = _find_answer_for_ask(first_ask, allow_unlinked=True)
         if f_ans:
             first_ask = {**first_ask, "answer": f_ans}
         elif f_open:
             f_mid = first_ask.get("msg_id") or ""
-            f_nxt = _select_next_replies(next_map.get(f_mid) or [], first_ask["full_text"], board_kw)
+            f_nxt = _select_next_replies(
+                next_map.get(f_mid) or [], first_ask["full_text"], board_kw, after_ts=f_open_ts
+            )
             if f_nxt:
                 first_ask = {**first_ask, "unlinked": True, "next_replies": f_nxt}
             else:
@@ -919,20 +1041,21 @@ def build_board_context(
     ask_updates: list[dict] = []
     for ask in enriched_asks[1:]:
         is_question = is_owner_question(ask["full_text"])
-        ans_text, is_open = _find_answer_for_ask(ask, allow_unlinked=is_question)
+        ans_text, is_open, open_ts = _find_answer_for_ask(ask, allow_unlinked=is_question)
         if is_question or ans_text is not None:
             q_key = (ask.get("msg_id") or "", _norm_q(ask["full_text"]))
             if q_key not in seen_qa_keys:
                 seen_qa_keys.add(q_key)
                 mid_q = ask.get("msg_id") or ""
                 nxt_replies = (
-                    _select_next_replies(next_map.get(mid_q) or [], ask["full_text"], board_kw)
+                    _select_next_replies(next_map.get(mid_q) or [], ask["full_text"], board_kw, after_ts=open_ts)
                     if (is_open and not ans_text) else []
                 )
                 qa_entries.append({
                     "ts": ask.get("ts") or "",
                     "date": ask.get("date") or "",
-                    "question": clip(ask["full_text"], 460),
+                    "question": clip_keep_question(ask["full_text"], 900),
+                    "full_question": ask["full_text"],
                     "answer": ans_text,
                     "next_replies": nxt_replies,
                     "open": bool(is_open and not nxt_replies),
@@ -941,6 +1064,62 @@ def build_board_context(
                 })
         else:
             ask_updates.append(ask)
+
+    # Add deterministic T3 quote/number follow-up questions FIRST so owner's exact wording takes priority over a model summary
+    first_sig = (first_ask.get("msg_id") or "", _norm_q(first_ask.get("full_text") or "")) if first_ask else None
+    for fu in chat_followups:
+        mid = fu.get("msg_id") or ""
+        fu_q = fu.get("question") or ""
+        q_key = (mid, _norm_q(fu_q))
+        if q_key in seen_qa_keys or (first_sig and q_key == first_sig):
+            continue
+        fu_norm = _norm_full(fu_q)
+        if mid and fu_norm and any(
+            q.get("msg_id") == mid and (fu_norm in _norm_full(q.get("full_question") or q.get("question") or "") or _norm_full(q.get("full_question") or q.get("question") or "") in fu_norm)
+            for q in qa_entries
+        ):
+            continue
+        ans_text, is_open, open_ts = None, True, None
+        fu_kw = _content_tokens(fu_q)
+        linked_fu = [it for it in (linked_ur_by_mid.get(mid) or []) if str(it.get("id") or "") not in seen_ur_ids]
+        scored_fu = [
+            (len(fu_kw & _content_tokens(f"{it.get('title') or ''} {it.get('request') or ''}")) * 2 + len(board_kw & _content_tokens(f"{it.get('title') or ''} {it.get('request') or ''}")), str(it.get("updated_at") or ""), it)
+            for it in linked_fu
+        ]
+        if not scored_fu:
+            for it in by_asked_mid.get(mid) or []:
+                if str(it.get("id") or "") in seen_ur_ids:
+                    continue
+                sc = _unlinked_item_matches_ask(it, key, fu_kw, board_kw, links_map)
+                if sc > 0:
+                    scored_fu.append((sc, str(it.get("updated_at") or ""), it))
+        if scored_fu:
+            scored_fu.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            best = scored_fu[0][2]
+            seen_ur_ids.add(str(best.get("id") or ""))
+            lrec = links_map.get(str(best.get("id") or "")) or {}
+            res = flat(best.get("result"))
+            if is_unanswered_result(res, bool(lrec.get("open_question"))):
+                open_ts = str(best.get("updated_at") or "")
+            else:
+                ans_text, is_open = clip(res, 420), False
+        seen_qa_keys.add(q_key)
+        q_fu = clip_keep_question(fu_q, 900)
+        nxt_replies = (
+            _select_next_replies(next_map.get(mid) or [], fu_q, board_kw, after_ts=open_ts)
+            if (is_open and not ans_text) else []
+        )
+        qa_entries.append({
+            "ts": fu.get("created_at") or "",
+            "date": fu.get("date") or "",
+            "question": q_fu,
+            "full_question": fu_q,
+            "answer": ans_text,
+            "next_replies": nxt_replies,
+            "open": bool(is_open and not nxt_replies),
+            "unlinked": bool(is_open and nxt_replies),
+            "msg_id": mid,
+        })
 
     # Add remaining linked unread-results Q&A entries (both unread and seen!)
     for it in sorted(linked_ur, key=lambda x: (str(x.get("asked_at") or ""), str(x.get("id") or ""))):
@@ -954,62 +1133,28 @@ def build_board_context(
         lrec = links_map.get(uid) or {}
         is_open = is_unanswered_result(res, bool(lrec.get("open_question")))
         am = str(it.get("asked_message_id") or "")
-        if first_ask and am and am in (first_ask.get("ptrs") or []) and not is_owner_question(req):
-            continue
+        if first_ask and am and am in (first_ask.get("ptrs") or []):
+            if (not is_open and first_ask.get("answer") == clip(res, 420)) or _norm_q(req) == _norm_q(first_ask["full_text"]):
+                continue
         q_key = (am, _norm_q(req))
         if q_key in seen_qa_keys:
             continue
         seen_qa_keys.add(q_key)
         seen_ur_ids.add(uid)
         asked_at = str(it.get("asked_at") or "")
-        q_txt = clip(req or flat(it.get("title")), 400)
-        nxt_replies = _select_next_replies(next_map.get(am) or [], q_txt, board_kw) if is_open else []
+        q_txt = clip_keep_question(req or flat(it.get("title")), 460)
+        open_ts = str(it.get("updated_at") or "") if is_open else None
+        nxt_replies = _select_next_replies(next_map.get(am) or [], q_txt, board_kw, after_ts=open_ts) if is_open else []
         qa_entries.append({
             "ts": asked_at,
             "date": fmt_date(asked_at),
             "question": q_txt,
+            "full_question": req or flat(it.get("title")),
             "answer": None if is_open else clip(res, 420),
             "next_replies": nxt_replies,
             "open": bool(is_open and not nxt_replies),
             "unlinked": bool(is_open and nxt_replies),
             "msg_id": am,
-        })
-
-    # Add deterministic T3 quote/number follow-up questions not already represented
-    seen_mids = {q.get("msg_id") for q in qa_entries if q.get("msg_id")}
-    if first_ask and first_ask.get("msg_id"):
-        seen_mids.add(first_ask["msg_id"])
-    for fu in chat_followups:
-        mid = fu.get("msg_id") or ""
-        if mid and mid in seen_mids:
-            continue
-        q_key = (mid, _norm_q(fu.get("question") or ""))
-        if q_key in seen_qa_keys:
-            continue
-        ans_text, is_open = None, True
-        fu_kw = _content_tokens(fu.get("question") or "")
-        cands = linked_ur_by_mid.get(mid) or [
-            it for it in (by_asked_mid.get(mid) or [])
-            if _unlinked_item_matches_ask(it, key, fu_kw, board_kw, links_map) > 0
-        ]
-        if cands:
-            best = sorted(cands, key=lambda x: str(x.get("updated_at") or ""), reverse=True)[0]
-            lrec = links_map.get(str(best.get("id") or "")) or {}
-            res = flat(best.get("result"))
-            if not is_unanswered_result(res, bool(lrec.get("open_question"))):
-                ans_text, is_open = clip(res, 420), False
-        seen_qa_keys.add(q_key)
-        q_fu = clip(fu.get("question") or "", 400)
-        nxt_replies = _select_next_replies(next_map.get(mid) or [], q_fu, board_kw) if (is_open and not ans_text) else []
-        qa_entries.append({
-            "ts": fu.get("created_at") or "",
-            "date": fu.get("date") or "",
-            "question": q_fu,
-            "answer": ans_text,
-            "next_replies": nxt_replies,
-            "open": bool(is_open and not nxt_replies),
-            "unlinked": bool(is_open and nxt_replies),
-            "msg_id": mid,
         })
 
     qa_entries.sort(key=lambda x: (x.get("ts") or "9999", x.get("msg_id") or ""))
@@ -1149,15 +1294,16 @@ def format_context_inline(contexts: list[dict], plane_error: str | None = None) 
             d = f" ({first['date']})" if first.get("date") else ""
             rt = f' (in reply to "{clip(first["replied_to"], 140)}")' if first.get("replied_to") else ""
             st_s = _first_ask_status_suffix(first, inline=True)
+            first_src = first.get("full_text") or first["text"]
             if first.get("relayed"):
-                segs.append(f'Relayed ask{d}: {clip(first["text"], 260)}{st_s}')
+                segs.append(f'Relayed ask{d}: {clip_keep_question(first_src, 450)}{st_s}')
             else:
-                segs.append(f'First ask{d}{rt}: "{clip(first["text"], 260)}"{st_s}')
+                segs.append(f'First ask{d}{rt}: "{clip_keep_question(first_src, 450)}"{st_s}')
         for upd in updates:
             if first and upd["text"] == first["text"]:
                 continue
             d = f" ({upd['date']})" if upd.get("date") else ""
-            segs.append(f'Updated{d}: "{clip(upd["text"], 220)}"')
+            segs.append(f'Updated{d}: "{clip_keep_question(upd.get("full_text") or upd["text"], 400)}"')
         if qa:
             open_qs = [q for q in qa if q.get("open") and not q.get("answer")]
             unlinked_qs = [q for q in qa if q.get("unlinked") and not q.get("answer")]
@@ -1165,16 +1311,17 @@ def format_context_inline(contexts: list[dict], plane_error: str | None = None) 
             qa_bits = []
             for q in open_qs + unlinked_qs + ans_qs:
                 d = f"{q['date']} " if q.get("date") else ""
+                q_src = q.get("full_question") or q["question"]
                 if q.get("open") and not q.get("answer"):
-                    qa_bits.append(f'[OPEN {d}"{clip(q["question"], 420)}"]')
+                    qa_bits.append(f'[OPEN {d}"{clip_keep_question(q_src, 420)}"]')
                 elif q.get("unlinked") and not q.get("answer"):
                     r_bits = "; ".join(
                         f'({r["time"]}) "{clip(r.get("snippet", ""), 200)}"'
                         for r in (q.get("next_replies") or [])
                     )
-                    qa_bits.append(f'[not linked, judge from these: {d}"{clip(q["question"], 420)}" -> {r_bits}]')
+                    qa_bits.append(f'[not linked, judge from these: {d}"{clip_keep_question(q_src, 420)}" -> {r_bits}]')
                 else:
-                    qa_bits.append(f'[{d}"{clip(q["question"], 420)}" -> {clip(q["answer"], 280)}]')
+                    qa_bits.append(f'[{d}"{clip_keep_question(q_src, 420)}" -> {clip(q["answer"], 280)}]')
             segs.append("Q&A: " + "; ".join(qa_bits))
         prefix = f"{tag} " if tag else ""
         parts.append(prefix + " | ".join(segs))
@@ -1418,15 +1565,22 @@ def save_active_decisions_to_cache(
     cache_path: Path,
     prev_shot: dict | None,
     entries: list[dict] | None,
+    *,
+    db_path: Path | None = None,
+    unread_state_path: Path | None = None,
+    main_thread_id: str | None = None,
+    now: datetime | None = None,
+    persist_followups: bool = False,
 ) -> str | None:
-    """Persist previous check-in's decision-number -> board-key map into `plane-context-cache.json` for `unread-results sync`."""
-    if not isinstance(prev_shot, dict) or not (prev_shot.get("needs") or []):
+    """Persist previous check-in's decision-number -> board-key map (clearing when empty) and pre-resolve numbered/quoted follow-ups before sync."""
+    if not isinstance(prev_shot, dict):
         return None
-    cache, _ = load_plane_cache(cache_path)
+    cache, load_err = load_plane_cache(cache_path)
     entries_by_run = {str(e["runId"]): e for e in (entries or []) if isinstance(e, dict) and e.get("runId")}
     allowed_projects = set((cache.get("projects") or {}).keys()) or None
     card_run_to_keys, url_to_keys = _index_cached_plane_refs(cache.get("items") or {})
     decisions: list[dict] = []
+    shot_needs_by_num: dict[int, list[str]] = {}
     for sn in prev_shot.get("needs") or []:
         if not isinstance(sn, dict) or not sn.get("n"):
             continue
@@ -1453,13 +1607,31 @@ def save_active_decisions_to_cache(
                         if k not in s_ks:
                             s_ks.append(k)
         if s_ks:
+            shot_needs_by_num[s_num] = s_ks
             decisions.append({
                 "n": s_num,
                 "keys": s_ks,
                 "text": clip(flat(sn.get("text") or sn.get("question")), 100),
             })
     cache["active_decisions"] = decisions
-    return save_plane_cache(cache_path, cache)
+    errs: list[str] = [load_err] if load_err else []
+    save_err = save_plane_cache(cache_path, cache)
+    if save_err:
+        errs.append(save_err)
+    # Deterministically resolve & persist numbered/quoted follow-ups BEFORE unread-results sync runs (2-astra-15)
+    if persist_followups and db_path and unread_state_path and main_thread_id and now and shot_needs_by_num:
+        _, _, owner_msgs, cited_asst, db_err = _batch_read_t3(db_path, set(), set(), main_thread_id, now)
+        if db_err:
+            errs.append(db_err)
+        else:
+            pre_fus = extract_chat_followups(
+                owner_msgs, cited_asst, prev_shot.get("utc"), shot_needs_by_num, url_to_keys, allowed_projects=allowed_projects
+            )
+            if pre_fus:
+                fu_err = persist_chat_followups(unread_state_path, pre_fus)
+                if fu_err:
+                    errs.append(fu_err)
+    return "; ".join(errs) or None
 
 
 def _index_cached_plane_refs(items_map: dict) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
@@ -1713,24 +1885,25 @@ def load_unread_store_and_links(unread_state_path: Path) -> tuple[list[dict], di
 
 
 def persist_chat_followups(unread_state_path: Path, followups_by_key: dict[str, list[dict]]) -> str | None:
-    """Persist resolved deterministic numbered/quoted chat follow-ups into `unread-results.links.json` so they survive subsequent check-ins."""
+    """Persist resolved deterministic numbered/quoted chat follow-ups keyed by `(msg_id, board_key, norm_q)`."""
     to_store: dict[str, dict] = {}
     for k, fus in followups_by_key.items():
         for fu in fus:
             mid = str(fu.get("msg_id") or "")
-            if not mid:
+            q = str(fu.get("question") or "")
+            if not mid or not q:
                 continue
-            rec = to_store.setdefault(mid, {
-                "board_items": [],
+            entry_key = f"{mid}|{k}|{_norm_q(q)}"
+            to_store[entry_key] = {
+                "msg_id": mid,
+                "board_key": k,
                 "created_at": str(fu.get("created_at") or ""),
-                "question": str(fu.get("question") or ""),
-            })
-            if k not in rec["board_items"]:
-                rec["board_items"].append(k)
+                "question": q,
+            }
     if not to_store:
         return None
     links_path = unread_state_path.with_suffix(".links.json")
-    lock_path = unread_state_path.with_suffix(".lock")
+    lock_path = Path(str(unread_state_path) + ".lock")
     try:
         links_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with lock_path.open("a", encoding="utf-8") as lock_fh:
@@ -1747,16 +1920,9 @@ def persist_chat_followups(unread_state_path: Path, followups_by_key: dict[str, 
                         doc.setdefault("followups", {})
             fus_map = doc.setdefault("followups", {})
             changed = False
-            for mid, rec in to_store.items():
-                prev = fus_map.get(mid) if isinstance(fus_map.get(mid), dict) else {}
-                merged_ks = list(dict.fromkeys(list(prev.get("board_items") or []) + rec["board_items"]))
-                nxt = {
-                    "board_items": merged_ks,
-                    "created_at": rec["created_at"] or str(prev.get("created_at") or ""),
-                    "question": rec["question"] or str(prev.get("question") or ""),
-                }
-                if nxt != prev:
-                    fus_map[mid] = nxt
+            for ekey, rec in to_store.items():
+                if fus_map.get(ekey) != rec:
+                    fus_map[ekey] = rec
                     changed = True
             if changed:
                 fd, tmp = tempfile.mkstemp(dir=links_path.parent, prefix=".unread-links-")
@@ -1907,8 +2073,16 @@ def resolve_all_context(
     known_projects_map = (plane_prefetched or {}).get("projects") or cached_plane.get("projects") or {}
     allowed_projects = set(known_projects_map.keys()) or None
 
-    # Map PR (repo, number) -> Plane keys from PR bodies already fetched in gather()
+    # Map PR (repo, number) -> Plane keys from PR bodies already fetched in gather() + cached PR lookups
     pr_keys: dict[tuple[str, int], list[str]] = {}
+    cached_pr_map = cached_plane.get("pr_keys") if isinstance(cached_plane.get("pr_keys"), dict) else {}
+    for ck, cvals in cached_pr_map.items():
+        if "#" in str(ck) and isinstance(cvals, list):
+            r_part, n_part = str(ck).rsplit("#", 1)
+            if n_part.isdigit():
+                ks_c = [str(x) for x in cvals if x]
+                if ks_c:
+                    pr_keys[(r_part, int(n_part))] = ks_c
     for pr in (data.get("opened") or []) + (data.get("merged") or []):
         repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
         num = pr.get("number")
@@ -1917,8 +2091,62 @@ def resolve_all_context(
             if ks:
                 pr_keys[(repo, num)] = ks
 
-    # Map structured active/failed workflow runId -> Plane keys via run["repo"] + run["prs"]
+    # Look up any uncached PRs referenced by refused merges, active/failed jobs, or threads outside opened+merged
     db = data.get("db") or {}
+    missing_pr_refs: list[tuple[str, int]] = []
+    seen_missing_prs: set[tuple[str, int]] = set()
+
+    def _note_pr_ref(repo: str, num: int) -> None:
+        pair = (repo, num)
+        if not repo or num <= 0 or pair in pr_keys or pair in seen_missing_prs:
+            return
+        if f"{repo}#{num}" in cached_pr_map:
+            return
+        seen_missing_prs.add(pair)
+        missing_pr_refs.append(pair)
+
+    for rec in data.get("refused") or []:
+        if isinstance(rec, dict) and isinstance(rec.get("repo"), str):
+            for pnum in rec.get("prs") or []:
+                if isinstance(pnum, int):
+                    _note_pr_ref(rec["repo"], pnum)
+    for run in list(db.get("active_runs") or []) + list(db.get("failed_runs") or []):
+        if isinstance(run, dict) and isinstance(run.get("repo"), str):
+            for pnum in run.get("prs") or []:
+                if isinstance(pnum, int):
+                    _note_pr_ref(run["repo"], pnum)
+    for t in list(db.get("threads") or []) + list(db.get("closed_leads") or []):
+        for pr in t.get("pullRequests") or []:
+            if isinstance(pr, dict) and isinstance(pr.get("repository"), str) and isinstance(pr.get("number"), int):
+                _note_pr_ref(pr["repository"], pr["number"])
+
+    if missing_pr_refs and _plane_enabled():
+        new_pr_cache: dict[str, list[str]] = {}
+        for repo, num in missing_pr_refs[:10]:
+            try:
+                done = subprocess.run(
+                    ["gh", "pr", "view", str(num), "--repo", repo, "--json", "title,body"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False,
+                )
+                if done.returncode == 0 and done.stdout.strip():
+                    pdoc = json.loads(done.stdout)
+                    if isinstance(pdoc, dict):
+                        ks = extract_plane_keys(
+                            f"{pdoc.get('body') or ''} {pdoc.get('title') or ''}",
+                            allowed_projects=allowed_projects,
+                        )
+                        new_pr_cache[f"{repo}#{num}"] = ks
+                        if ks:
+                            pr_keys[(repo, num)] = ks
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                pass
+        if new_pr_cache:
+            merged_pr_cache = dict(cached_pr_map)
+            merged_pr_cache.update(new_pr_cache)
+            cached_plane["pr_keys"] = merged_pr_cache
+            save_plane_cache(cache_path, cached_plane)
+
+    # Map structured active/failed workflow runId -> Plane keys via run["repo"] + run["prs"]
     run_keys: dict[str, list[str]] = {}
     for run in list(db.get("active_runs") or []) + list(db.get("failed_runs") or []):
         if not isinstance(run, dict):
@@ -1971,6 +2199,7 @@ def resolve_all_context(
     held_text = str(data.get("held") or "")
     held_thread_ids = set(THREAD_ID_BACKTICK_RE.findall(held_text))
     thread_keys: dict[str, list[str]] = {}
+    thread_title_keys: dict[str, list[str]] = {}
     threads_needing_first_msg: set[str] = set()
     for t in all_threads:
         tid = str(t.get("threadId") or "")
@@ -1982,6 +2211,12 @@ def resolve_all_context(
                     ks.extend(k for k in pks if k not in ks)
         if ks:
             thread_keys[tid] = ks
+            tt = flat(t.get("title") or "")
+            if tt:
+                thread_title_keys.setdefault(tt, [])
+                for k in ks:
+                    if k not in thread_title_keys[tt]:
+                        thread_title_keys[tt].append(k)
         elif tid:
             threads_needing_first_msg.add(tid)
     for htid in held_thread_ids:
@@ -2066,17 +2301,16 @@ def resolve_all_context(
         note_ptrs.append(ps)
         priority_keys.update(ks)
 
-    # Build reverse index `msg_id -> [board_keys]` from cached Plane descriptions so unread items sharing a Said: pointer resolve automatically
-    msg_to_board_keys: dict[str, list[str]] = {}
+    # Build reverse index `msg_id -> [(board_key, excerpt_text)]` from cached Plane descriptions so unread items sharing
+    # a Said: pointer match ONLY the relevant excerpt/subject (never cross-contaminating multi-subject messages!)
+    msg_to_board_excerpts: dict[str, list[tuple[str, str]]] = {}
     for pk, prec in (cached_plane.get("items") or {}).items():
         if not isinstance(prec, dict):
             continue
         parsed_c = parse_plane_description(str(prec.get("description_html") or ""), prec.get("comments") or [])
         for blk in parsed_c["asks"]:
             for _tid, mid in blk["ptrs"]:
-                msg_to_board_keys.setdefault(mid, [])
-                if pk not in msg_to_board_keys[mid]:
-                    msg_to_board_keys[mid].append(pk)
+                msg_to_board_excerpts.setdefault(mid, []).append((pk, blk["excerpt"]))
 
     all_needed_keys: set[str] = set()
     all_direct_ptrs: set[str] = set()
@@ -2124,17 +2358,25 @@ def resolve_all_context(
         am = str(it.get("asked_message_id") or "")
         if am and not am.startswith("notice:"):
             unread_asked_mids.add(am)
-        if not ks and am and am in msg_to_board_keys:
-            cand_ks = msg_to_board_keys[am]
-            if len(cand_ks) == 1:
-                ks.extend(cand_ks)
-            else:
-                it_kw = _content_tokens(f"{it.get('title') or ''} {it.get('request') or ''}")
-                for ck in cand_ks:
-                    prec = (cached_plane.get("items") or {}).get(ck) or {}
-                    ck_kw = _content_tokens(str(prec.get("name") or ""))
-                    if len(it_kw & ck_kw) >= 2:
-                        ks.append(ck)
+        if not ks and am and am in msg_to_board_excerpts:
+            it_kw = _content_tokens(f"{it.get('title') or ''} {it.get('request') or ''}")
+            best_matches: list[tuple[int, str]] = []
+            seen_ck: set[str] = set()
+            for ck, ex_txt in msg_to_board_excerpts[am]:
+                if ck in seen_ck:
+                    continue
+                prec = (cached_plane.get("items") or {}).get(ck) or {}
+                title_kw = _content_tokens(str(prec.get("name") or ""))
+                ex_kw = _content_tokens(ex_txt)
+                t_ov = len(it_kw & title_kw)
+                e_ov = len(it_kw & ex_kw)
+                comb = len(it_kw & (title_kw | ex_kw))
+                if comb >= 2 and (t_ov >= 1 or e_ov >= 2):
+                    seen_ck.add(ck)
+                    best_matches.append((t_ov * 3 + comb, ck))
+            if best_matches:
+                best_matches.sort(reverse=True)
+                ks.append(best_matches[0][1])
         if uid and ks:
             unread_resolved_keys[uid] = ks
             all_needed_keys.update(ks)
@@ -2217,20 +2459,26 @@ def resolve_all_context(
     )
 
     # Persist newly resolved follow-ups and merge any previously persisted follow-ups so they NEVER vanish on subsequent catch-ups
+    followup_save_failed = False
     if persist_followups and chat_followups_by_key:
         fu_err = persist_chat_followups(unread_state_path, chat_followups_by_key)
         if fu_err:
             context_errors.append(fu_err)
+            followup_save_failed = True
 
-    for p_mid, p_rec in persisted_followups.items():
-        p_ks = p_rec.get("board_items") or []
+    for p_key, p_rec in persisted_followups.items():
+        if not isinstance(p_rec, dict):
+            continue
         p_ts = str(p_rec.get("created_at") or "")
         p_q = str(p_rec.get("question") or "")
         if not p_q:
             continue
+        p_mid = str(p_rec.get("msg_id") or (p_key.split("|", 1)[0] if "|" in p_key else p_key))
+        p_ks = [str(p_rec["board_key"])] if p_rec.get("board_key") else list(p_rec.get("board_items") or [])
+        q_norm = _norm_q(p_q)
         for pk in p_ks:
-            existing = {x.get("msg_id") for x in chat_followups_by_key.get(pk, [])}
-            if p_mid not in existing:
+            existing_sigs = {(x.get("msg_id"), _norm_q(x.get("question") or "")) for x in chat_followups_by_key.get(pk, [])}
+            if (p_mid, q_norm) not in existing_sigs:
                 chat_followups_by_key.setdefault(pk, []).append({
                     "msg_id": p_mid,
                     "created_at": p_ts,
@@ -2368,15 +2616,17 @@ def resolve_all_context(
         "t3_messages": t3_messages,
         "plane_error": plane_err,
         "context_error": "; ".join(dict.fromkeys(context_errors)) or None,
+        "followup_save_failed": followup_save_failed,
         "allowed_projects": allowed_projects,
         "contexts_for": contexts_for,
-        "context_for_text": lambda txt: _context_for_text(txt, thread_keys, pr_keys, run_keys, allowed_projects, contexts_for),
+        "context_for_text": lambda txt: _context_for_text(txt, thread_keys, thread_title_keys, pr_keys, run_keys, allowed_projects, contexts_for),
     }
 
 
 def _context_for_text(
     text: str,
     thread_keys: dict[str, list[str]],
+    thread_title_keys: dict[str, list[str]],
     pr_keys: dict[tuple[str, int], list[str]],
     run_keys: dict[str, list[str]],
     allowed_projects: set[str] | None,
@@ -2385,6 +2635,11 @@ def _context_for_text(
     ks: list[str] = []
     for tid in THREAD_LINK_RE.findall(str(text or "")):
         for k in thread_keys.get(tid, []):
+            if k not in ks:
+                ks.append(k)
+    if not ks:
+        head_title = flat(str(text or "").split(":", 1)[0])
+        for k in thread_title_keys.get(head_title, []):
             if k not in ks:
                 ks.append(k)
     for k in extract_plane_keys(text, allowed_projects=allowed_projects):
@@ -2403,22 +2658,28 @@ def _context_for_text(
     return contexts_for(ks, ptrs)
 
 
+def _owner_ask_from_t3(it: dict, t3_messages: dict[str, dict]) -> tuple[str, str]:
+    """Return `(owner_words, date_str)` ONLY when `asked_message_id` points to a real owner/voice message in T3."""
+    am = str(it.get("asked_message_id") or "")
+    if not am or am.startswith("notice:"):
+        return "", ""
+    row = t3_messages.get(am)
+    if not row or not row.get("is_owner"):
+        return "", ""
+    txt = clean_owner_text(str(row.get("text") or ""))
+    if not txt:
+        return "", ""
+    return txt, fmt_date(row.get("created_at"))
+
+
 def _format_unlinked_unread_context(it: dict, t3_messages: dict[str, dict], is_open: bool) -> str:
-    """Honest owner context for an unread item with no linked board item (shows actual request + date, or writer-only none on record)."""
-    asked_date = fmt_date(it.get("asked_at"))
-    req = flat(it.get("request"))
-    if req.lower().startswith("saved update from "):
+    """Honest owner context for an unread item with no board item: owner's own T3 words, or writer-only none on record."""
+    owner_txt, owner_date = _owner_ask_from_t3(it, t3_messages)
+    if not owner_txt:
         return "Owner context (for writer only — none on record; explain in one sentence why he hears of this)"
-    if not req:
-        am = str(it.get("asked_message_id") or "")
-        row = t3_messages.get(am) if am else None
-        if row and row.get("is_owner"):
-            req = clean_owner_text(str(row.get("text") or ""))
-    if not req:
-        return "Owner context (for writer only — none on record; explain in one sentence why he hears of this)"
-    d_part = f" ({asked_date})" if asked_date else ""
+    d_part = f" ({owner_date})" if owner_date else ""
     open_s = " | Status: [OPEN — no answer yet]" if is_open else ""
-    return f'Owner context: First ask{d_part}: "{clip(req, 260)}"{open_s}'
+    return f'Owner context: First ask{d_part}: "{clip_keep_question(owner_txt, 260)}"{open_s}'
 
 
 def enrich_unread_lines(unread_lines: list[str], ctx_bundle: dict) -> list[str]:
@@ -2511,17 +2772,19 @@ def enrich_unread_lines(unread_lines: list[str], ctx_bundle: dict) -> list[str]:
                         out.append(format_context_inline(ctxs, plane_err))
                 for fit in folded_items:
                     fid = str(fit.get("id") or "")
-                    fdate = fmt_date(fit.get("asked_at"))
                     ftitle = flat(fit.get("title"))
-                    freq = flat(fit.get("request"))
                     fres = clip(flat(fit.get("result")), 220)
                     flrec = links_map.get(fid) or {}
                     fopen = is_unanswered_result(flat(fit.get("result")), bool(flrec.get("open_question")))
                     open_tag = " [OPEN — no answer yet]" if fopen else ""
-                    if freq.lower().startswith("saved update from ") or not freq:
-                        ask_s = "no ask on record"
+                    owner_txt, owner_date = _owner_ask_from_t3(fit, t3_messages)
+                    if owner_txt:
+                        ask_s = (
+                            f'owner asked {owner_date}: "{clip_keep_question(owner_txt, 180)}"'
+                            if owner_date else f'owner asked: "{clip_keep_question(owner_txt, 180)}"'
+                        )
                     else:
-                        ask_s = f'asked {fdate}: "{clip(freq, 160)}"' if fdate else f'asked: "{clip(freq, 160)}"'
+                        ask_s = "no owner message on record"
                     out.append(f"  - [{fid}] {ftitle} ({ask_s}) -> {fres}{open_tag}")
             continue
 

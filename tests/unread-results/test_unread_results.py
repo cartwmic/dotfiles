@@ -1132,6 +1132,18 @@ print(json.dumps({{"adds": [{{"subject": "Change workflow", "kind": "answer", "t
             "sync must not advance cursors past lost assignments when .links.json fails",
         )
 
+        # Corrupt plane-context-cache.json MUST also fail sync rather than silently dropping board context (2-astra-12)
+        bad_dir = self.tmp / "bad-cache-dir"
+        bad_dir.mkdir()
+        (bad_dir / "plane-context-cache.json").write_text("{corrupt", encoding="utf-8")
+        st_bad_cache = bad_dir / "state.json"
+        env_bad_cache = dict(env, UNREAD_RESULTS_STATE=str(st_bad_cache))
+        r_bad_cache = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-links", "--since", "2026-12-26T06:50:00Z"],
+            capture_output=True, text=True, env=env_bad_cache, timeout=30,
+        )
+        self.assertEqual(r_bad_cache.returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
