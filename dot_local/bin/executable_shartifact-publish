@@ -110,8 +110,11 @@ def log_record(fields):
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a") as handle:
             handle.write(json.dumps(record) + "\n")
-    except OSError:
-        pass
+    except OSError as exc:
+        if fields["outcome"] == "published":
+            print(f"shartifact-publish: page published, but could not save the local receipt ({exc.strerror})", file=sys.stderr)
+        else:
+            print(f"shartifact-publish: could not save the local log ({exc.strerror})", file=sys.stderr)
 
 
 def main(argv=None):
