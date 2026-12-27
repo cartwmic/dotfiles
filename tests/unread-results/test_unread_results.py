@@ -22,6 +22,7 @@ import t3_store  # noqa: E402
 PY_SCRIPT = REPO / "dot_local/share/agent-harness/workflow_clients/unread_results.py"
 NOW = "2026-12-26T08:02:00Z"
 MSG_TABLE = "orchestration_v2_projection_messages"
+THREAD_TABLE = "orchestration_v2_projection_threads"
 
 
 def load_module(name: str, path: Path):
@@ -47,6 +48,18 @@ def add_msg(t3_home: Path, mid: str, tid: str, role: str, created_at: str, text:
         role=role,
         created_at=created_at,
         payload_json=json.dumps(payload),
+    )
+
+
+def add_thread(t3_home: Path, tid: str, project_id: str, title: str, updated_at: str) -> None:
+    t3_store.add(
+        t3_home,
+        THREAD_TABLE,
+        thread_id=tid,
+        project_id=project_id,
+        title=title,
+        updated_at=updated_at,
+        deleted_at=None,
     )
 
 
@@ -879,25 +892,9 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         )
 
     def test_sync_discovers_unvisited_main_chat_persists_backfill_and_rejects_negated_clears(self):
-        con = sqlite3.connect(str(self.db))
-        con.execute(
-            "CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads ("
-            "thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, updated_at TEXT, deleted_at TEXT)"
-        )
-        con.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_threads VALUES (?,?,?,?,NULL)",
-            ("thread-brand-new-main", "proj-main", "Main", "2026-12-26T08:00:00Z"),
-        )
-        con.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_threads VALUES (?,?,?,?,NULL)",
-            ("thread-never-synced-main", "proj-main", "Main", "2026-12-26T07:30:00Z"),
-        )
-        con.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_threads VALUES (?,?,?,?,NULL)",
-            ("thread-lead-ignore", "proj-main", "Lead work", "2026-12-26T07:30:00Z"),
-        )
-        con.commit()
-        con.close()
+        add_thread(self.t3_home, "thread-brand-new-main", "proj-main", "Main", "2026-12-26T08:00:00Z")
+        add_thread(self.t3_home, "thread-never-synced-main", "proj-main", "Main", "2026-12-26T07:30:00Z")
+        add_thread(self.t3_home, "thread-lead-ignore", "proj-main", "Lead work", "2026-12-26T07:30:00Z")
 
         add_msg(self.t3_home, "ns-ask", "thread-never-synced-main", "user", "2026-12-26T07:20:00Z", "Unvisited chat question?", "user")
         add_msg(self.t3_home, "ns-ans", "thread-never-synced-main", "assistant", "2026-12-26T07:21:00Z", "Unvisited chat answer.")
