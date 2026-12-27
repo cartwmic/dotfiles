@@ -2723,6 +2723,38 @@ MEMO_TTL_DAYS = 30
 MEMO_BATCH_HEADER_RE = re.compile(r"^===\s*([A-Za-z0-9._:/-]+)@([0-9a-f]{8,64})\s*===\s*$")
 MERGED_PREFIX_RE = re.compile(r"^Merged\s+", re.I)
 
+# Relative-time phrases forbidden inside stored memo paragraphs (they go stale tomorrow).
+RELATIVE_TIME_RE = re.compile(
+    r"\b(?:"
+    r"less\s+than\s+an?\s+(?:hour|minute|day)\s+old"
+    r"|today|tonight|yesterday|tomorrow"
+    r"|this\s+(?:morning|afternoon|evening)"
+    r"|running\s+now|right\s+now|just\s+now"
+    r"|\d+\s+(?:seconds?|minutes?|mins?|hours?|hrs?|days?|weeks?)\s+(?:ago|old)"
+    r"|(?:an?|one|two|three|four|five|six|several|a\s+few)\s+(?:minutes?|hours?|days?)\s+(?:ago|old)"
+    r")\b",
+    re.I,
+)
+_QUOTED_SPAN_RE = re.compile(r'"[^"\n]*"|“[^”\n]*”')
+
+
+def find_relative_time_wording(text: str) -> list[tuple[str, str]]:
+    """Return `[(matched_phrase, containing_sentence)]` for unquoted relative-time words that would go stale in memoized text."""
+    hits: list[tuple[str, str]] = []
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        for sent in re.split(r"(?<=[.!?])\s+", line):
+            s = sent.strip()
+            if not s:
+                continue
+            unquoted = _QUOTED_SPAN_RE.sub(" ", s)
+            m = RELATIVE_TIME_RE.search(unquoted)
+            if m:
+                hits.append((m.group(0), clip(s, 200)))
+    return hits
+
 
 def memo_path(state_dir: Path) -> Path:
     return state_dir / MEMO_FILENAME
@@ -2755,6 +2787,17 @@ def save_memo_entries(
     """Atomically store `{subject_id: (fingerprint_hash, finished_text)}` in `catchup-memo.json` (mode 0600)."""
     if not updates:
         return 0, None
+    # Reject relative-time wording before touching catchup-memo.json so stored text never goes stale tomorrow.
+    bad_msgs: list[str] = []
+    for sid, (_fp, txt) in updates.items():
+        hits = find_relative_time_wording(str(txt or ""))
+        for phrase, sent in hits:
+            bad_msgs.append(f'{sid}: "{phrase}" in "{sent}"')
+    if bad_msgs:
+        return 0, (
+            "refused relative-time wording in stored catch-up text (use exact dates/times; relative ages stay outside): "
+            + "; ".join(bad_msgs[:5])
+        )
     ts_now = now or datetime.now(timezone.utc)
     now_iso = ts_now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     cutoff_iso = (ts_now - timedelta(days=MEMO_TTL_DAYS)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -3246,7 +3289,8 @@ def consolidate_unread_lines(
             memo_stats["hits"] += 1
             if seen_keys is not None:
                 seen_keys.update(g_board_keys)
-            out.append(f"### {grp['title']}{key_label} — [CACHED — unchanged, paste verbatim; key={memo_id}@{fp_hash}]")
+            d_s = f"; newest {newest_date}" if newest_date else ""
+            out.append(f"### {grp['title']}{key_label} — [CACHED — unchanged, paste verbatim{d_s}; key={memo_id}@{fp_hash}]")
             out.append(str(cached["text"]).strip())
             out.append(f"To clear ({len(gitems)} unread): {clear_hint}")
             out.append("")

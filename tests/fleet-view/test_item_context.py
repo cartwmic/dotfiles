@@ -1007,6 +1007,36 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                 # --no-memo forces full rewrite of all 4 items
                 out_nomemo = run_fv("--no-memo")
                 self.assertEqual(len(write_new_keys(out_nomemo)), 4)
+
+                # Fresh relative age ("4 hours old") stays OUTSIDE the stored text on cached cards!
+                self.assertIn("; 4 hours old; key=card:run-alpha-000001@", out1)
+
+                # cache-put MUST refuse relative-time wording ("less than an hour old", "today", "tonight", "running now", "3 hours ago")
+                # with the offending sentence and write NOTHING; exact dates/times & quoted owner words are accepted!
+                memo_before = (state_dir / "catchup-memo.json").read_text(encoding="utf-8")
+                for bad_phrase, bad_sent in (
+                    ("less than an hour old", "This card is less than an hour old and needs approval."),
+                    ("today", "The report landed today with two links."),
+                    ("tonight", "Will deploy tonight after checks."),
+                    ("running now", "Two jobs are running now on the server."),
+                    ("3 hours ago", "Checked 3 hours ago with zero failures."),
+                ):
+                    r_bad = subprocess.run(
+                        [sys.executable, str(FLEET_VIEW), "cache-put", "card:stale-test", "0123456789abcdef", "--text", bad_sent],
+                        capture_output=True, text=True, env=env, check=False,
+                    )
+                    self.assertNotEqual(r_bad.returncode, 0, f"Should refuse {bad_phrase!r}")
+                    self.assertIn(bad_phrase, r_bad.stderr.lower())
+                    self.assertIn(bad_sent, r_bad.stderr)
+                self.assertEqual((state_dir / "catchup-memo.json").read_text(encoding="utf-8"), memo_before)
+
+                # Exact dates/times + quoted owner words ("tonight?") ARE allowed!
+                ok_sent = 'Asked 26 Dec ("can we ship tonight?"): landed 27 Dec at 08:40Z.'
+                r_ok = subprocess.run(
+                    [sys.executable, str(FLEET_VIEW), "cache-put", "card:dated-ok", "0123456789abcdef", "--text", ok_sent],
+                    capture_output=True, text=True, env=env, check=False,
+                )
+                self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
             finally:
                 fake_plane.close()
 

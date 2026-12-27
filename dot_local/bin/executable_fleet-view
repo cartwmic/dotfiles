@@ -446,15 +446,16 @@ def gather_view(data, now, compact=False, results_since=None):
 
 
 def need_lines(need, now, *, expand_cached=False):
-    """One numbered item in full (or its memoized text verbatim when unchanged)."""
+    """One numbered item in full (or its memoized text verbatim when unchanged, with fresh age outside)."""
+    asked = fs.parse_time(need["askedAt"])
     if not expand_cached and need.get("cached_text"):
         tag = need.get("memo_tag") or ""
+        age_s = ("; %s old" % ago(now - asked)) if asked else ""
         return [
-            "**%d. [CACHED — unchanged, paste verbatim; key=%s]**" % (need["n"], tag),
+            "**%d. [CACHED — unchanged, paste verbatim%s; key=%s]**" % (need["n"], age_s, tag),
             str(need["cached_text"]).strip(),
             "(Current card #%d; to answer: fleet-view --item %d)" % (need["n"], need["n"]),
         ]
-    asked = fs.parse_time(need["askedAt"])
     tag_s = (" [WRITE NEW — save as === %s ===]" % need["memo_tag"]) if (not expand_cached and need.get("memo_tag")) else ""
     out = ["**%d. %s%s**%s" % (need["n"], need["kind"].capitalize(), ", %s old" % ago(now - asked) if asked else "", tag_s)]
     if need["request"]:
