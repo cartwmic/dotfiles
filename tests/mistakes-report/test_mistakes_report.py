@@ -82,6 +82,9 @@ class Shartifacts(http.server.BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
 
     def do_POST(self):
+        if self.path == "/unavailable/api/artifacts":
+            return self._send(503, {"error": "unavailable"})
+        Shartifacts.writer = (self.headers.get("X-Origin"), self.headers.get("X-Thread"))
         b = self._body()
         Shartifacts.store["id1"] = [b["content"]]
         Shartifacts.log.append(("POST", b["title"]))
@@ -92,6 +95,7 @@ class Shartifacts(http.server.BaseHTTPRequestHandler):
         self._send(200, {"revisions": [{"version": i + 1} for i in range(len(revs))]})
 
     def do_PUT(self):
+        Shartifacts.updates.append((self.headers.get("X-Origin"), self.headers.get("X-Thread")))
         b = self._body()
         aid = self.path.rsplit("/", 1)[1]
         Shartifacts.log.append(("PUT", b["base_version"]))
@@ -113,7 +117,7 @@ class Base(unittest.TestCase):
         self.review, self.sessions, self.state, self.logs = t / "review", t / "sessions", t / "state", t / "logs"
         review_log(self.review)
         jsonl(self.sessions / "p/s1.jsonl", [])
-        Shartifacts.store, Shartifacts.conflicts, Shartifacts.log = {}, 0, []
+        Shartifacts.store, Shartifacts.conflicts, Shartifacts.log, Shartifacts.updates = {}, 0, [], []
         FAKE.calls = []
         self.server = http.server.HTTPServer(("127.0.0.1", 0), Shartifacts)
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -274,16 +278,13 @@ class WeeklyTest(Base):
         self.assertEqual(len(Shartifacts.log), 1)
 
     def test_a_run_that_paid_and_made_no_page_leaves_its_cost(self):
-        old, mr.publish = mr.publish, lambda *a: (_ for _ in ()).throw(OSError("the page server is down"))
-        self.addCleanup(setattr, mr, "publish", old)
         for hour in (0, 1):
             with self.assertRaises(OSError):
-                self.run_at(NOW + timedelta(hours=hour), fake_model, "--others", json.dumps([{"name": "b", "notRead": "it is off"}] * hour))
-        mr.publish = old
+                self.run_at(NOW + timedelta(hours=hour), fake_model, "--shartifacts", self.url + "/unavailable", "--others", json.dumps([{"name": "b", "notRead": "it is off"}] * hour))
         self.run_at(NOW + timedelta(hours=2), fake_model, "--others", json.dumps([{"name": "a", "notRead": "it is off"}]))
         rows = [json.loads(l) for l in (self.state / "runs.jsonl").read_text().splitlines()]
         self.assertEqual([(r["published"], r["calls"], r["input_tokens"]) for r in rows], [(False, 1, 400), (False, 0, 0), (True, 0, 0)])
-        self.assertEqual((rows[0]["error"], [(r["helpers"], r.get("helpers_cost")) for r in rows]), ("OSError", [([], None), (["b"], "not known"), (["a"], "not known")]), "a sum of the costs never looks complete when it is not")
+        self.assertEqual((rows[0]["error"], [(r["helpers"], r.get("helpers_cost")) for r in rows]), ("HTTPError", [([], None), (["b"], "not known"), (["a"], "not known")]), "a sum of the costs never looks complete when it is not")
 
     def test_a_run_record_is_appended(self):
         self.run_at(NOW)
@@ -349,14 +350,37 @@ class EscapesTest(Base):
 
 
 class PublishTest(Base):
+    def test_each_edition_records_its_publishing_conversation(self):
+        old = os.environ.get("T3CODE_THREAD_ID")
+        try:
+            os.environ["T3CODE_THREAD_ID"] = "writer"
+            self.run_at(NOW)
+            self.assertEqual(Shartifacts.writer, ("personal", "writer"))
+            os.environ["T3CODE_THREAD_ID"] = "editor"
+            Shartifacts.conflicts = 1
+            self.run_at(NOW + DAY)
+            os.environ["T3CODE_THREAD_ID"] = ""
+            self.run_at(NOW + 2 * DAY)
+            self.assertEqual(Shartifacts.updates, [("personal", "editor"), ("personal", "editor"), (None, None)])
+            rows = [json.loads(line) for line in (self.state / "runs.jsonl").read_text().splitlines()]
+            self.assertEqual([(r["page_id"], r["version"], r["writer_thread"]) for r in rows],
+                             [("id1", 1, "writer"), ("id1", 3, "editor"), ("id1", 4, None)])
+            self.run_at(NOW + 3 * DAY, fake_model, "--state-dir", str(self.state / "scheduled"))
+            self.assertEqual(Shartifacts.writer, (None, None))
+        finally:
+            if old is None:
+                del os.environ["T3CODE_THREAD_ID"]
+            else:
+                os.environ["T3CODE_THREAD_ID"] = old
+
     def test_one_409_is_retried_and_three_fail(self):
-        mr.publish(self.url, self.state, "<p>1</p>")
+        mr.publish(self.url, self.state, "<p>1</p>", writer=None)
         Shartifacts.conflicts = 1
-        aid, before, after, created = mr.publish(self.url, self.state, "<p>2</p>")
+        aid, before, after, created = mr.publish(self.url, self.state, "<p>2</p>", writer=None)
         self.assertEqual((before, after, created), (2, 3, False))            # the first PUT met a version that landed after our GET; the retry read v2
         Shartifacts.conflicts = 3
         with self.assertRaises(RuntimeError):
-            mr.publish(self.url, self.state, "<p>3</p>")
+            mr.publish(self.url, self.state, "<p>3</p>", writer=None)
 
 
 def session_rows():

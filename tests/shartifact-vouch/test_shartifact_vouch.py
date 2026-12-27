@@ -330,6 +330,25 @@ class RawCurl(Base):
 
 
 class Publisher(Base):
+    def test_writer_is_the_publishing_thread_for_drafts_and_final_pages(self):
+        for mode, thread in (("--draft", "first"), ("--sign-off", "second"), ("--draft", "")):
+            r = self.run_publish("--title", "Private page title", mode, str(self.doc), T3CODE_THREAD_ID=thread)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.server.writer, ("personal", thread) if thread else (None, None))
+            row = self.publish_rows()[-1]
+            self.assertEqual(row["id"], r.stdout.split()[0])
+            self.assertEqual(row["writer_thread"], thread or None)
+            self.assertNotIn("Private page title", self.publish_log.read_text())
+            self.assertNotIn(PLAN_TEXT.strip()[:20], self.publish_log.read_text())
+
+    def test_failed_receipt_warns_without_inviting_a_duplicate_publish(self):
+        r = self.run_publish("--title", "Private page title", "--draft", str(self.doc),
+                             T3CODE_THREAD_ID="writer", SHARTIFACT_PUBLISH_LOG=str(self.dir))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.split()[0])
+        self.assertIn("receipt", r.stderr)
+        self.assertNotIn("Private page title", r.stderr)
+
     def run_publish(self, *args, **env):
         global _PUB_CONTRACT_RAN
         run_env = self.env(**env)
