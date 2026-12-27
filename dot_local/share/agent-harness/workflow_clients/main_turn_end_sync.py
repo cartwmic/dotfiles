@@ -22,7 +22,7 @@ import subprocess
 import sys
 import time
 
-_WORKFLOW_CLIENTS = str(Path(__file__).resolve().parent.parent / "workflow_clients")
+_WORKFLOW_CLIENTS = str(Path(__file__).resolve().parent)
 if _WORKFLOW_CLIENTS not in sys.path:
     sys.path.insert(0, _WORKFLOW_CLIENTS)
 

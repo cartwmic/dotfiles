@@ -73,7 +73,7 @@ def _maybe_kick_main_turn_sync() -> None:
     tid = os.environ.get("T3CODE_THREAD_ID", "").strip()
     if not tid:
         return
-    hook = Path(__file__).resolve().parents[2] / "hooks/main_turn_end_sync.py"
+    hook = Path(__file__).resolve().parents[2] / "workflow_clients/main_turn_end_sync.py"
     if not hook.is_file():
         return
     try:

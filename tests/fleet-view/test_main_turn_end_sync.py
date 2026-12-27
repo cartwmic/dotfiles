@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for hooks/main_turn_end_sync.py — detached Main-only sort-on-arrival helper."""
+"""Tests for workflow_clients/main_turn_end_sync.py — detached Main-only sort-on-arrival helper."""
 
 import json
 import os
@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sqlite_fixture as sf
 
-HOOK_SCRIPT = REPO_ROOT / "dot_local/share/agent-harness/hooks/main_turn_end_sync.py"
+HOOK_SCRIPT = REPO_ROOT / "dot_local/share/agent-harness/workflow_clients/main_turn_end_sync.py"
 
 
 class MainTurnEndSyncTests(unittest.TestCase):
