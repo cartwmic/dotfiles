@@ -62,8 +62,9 @@ workflow("agent-cases", {
       answer = await askClaude({ ...job, prompt: folder ? fill(job.prompt, "repo", folder) : job.prompt }, folder);
     } catch (error) { failed = error; }         // it counts as no answer
     if (folder) fs.rmSync(folder, { recursive: true, force: true });
-    await gradeAndLog(job, from, start, answer);
+    const outOfCredit = await gradeAndLog(job, from, start, answer);
     if (failed) throw failed;
+    return outOfCredit;
   });
   // Another model reads through T3, in plan mode as in review.ts. T3 says no cost and no steps.
   const throughT3 = (job: Job, name: string, place: string) => Effect.gen(function* () {
@@ -73,35 +74,45 @@ workflow("agent-cases", {
     const tried = copied.reason ? null : yield* agent.try(name, { project: p.project, workspace: { type: "existing_worktree", worktreePath: folder },
       interactionMode: "plan", model: job.model, title: "Work " + place,
       brief: fill(job.prompt, "repo", folder), returns: Schema.Struct({ answer: Schema.String }), timeout: "20 minutes" });
-    yield* attempt("grade-" + name, "case", async () => {
+    return yield* attempt("grade-" + name, "case", async () => {
       fs.rmSync(folder, { recursive: true, force: true });
-      await gradeAndLog(job, from, copied.value ?? Date.now(), { answer: tried?.outcome === "done" ? tried.value.answer : "", cost: null, steps: null });
+      return gradeAndLog(job, from, copied.value ?? Date.now(), { answer: tried?.outcome === "done" ? tried.value.answer : "", cost: null, steps: null });
     });
   });
-  yield* Effect.all(jobs.flatMap((job, n) => Array.from({ length: job.runs }, (_, i) => {
+  const attempts = jobs.flatMap((job, n) => Array.from({ length: job.runs }, (_, i) => {
     const name = [job.agent, job.id, job.key.slice(0, 8), i + 1].join("-");
     // The agent can see its folder and its title, so they say nothing about the case.
     const place = (n + 1) + "-" + (i + 1);
     return byClaude(job) ? claude(job, name, place) : throughT3(job, name, place);
-  })), { concurrency: 6 });
+  }));
+  const concurrency = 6;
+  for (let i = 0; i < attempts.length; i += concurrency) {
+    const batch = yield* Effect.all(attempts.slice(i, i + concurrency), { concurrency });
+    if (batch.some(({ value }) => value === true)) break;
+  }
 
-  const outcome = planned.reason || (problems.length && !jobs.length) ? "failed" : problems.length ? "incomplete" : "done";
   const ended = yield* attempt("finish", "finish", async () => {
     const rows = caseRows();
-    const summary = report(entries, rows, run.id, problems);
+    const mine = rows.filter(row => row.run === run.id);
+    const credit = mine.find(row => row.credit_issue)?.credit_issue;
+    const outcome = planned.reason || (problems.length && !jobs.length) ? "failed" : problems.length || credit ? "incomplete" : "done";
+    const graded = mine.filter(row => row.outcome === "right" || row.outcome === "wrong").length;
+    const notice = credit ? (graded ? graded + " grades saved" : "no grades") + ", " + credit : "";
+    const compared = credit ? entries.filter(entry => complete(entry, rows)) : entries;
+    const summary = [notice, report(compared, rows, run.id, problems)].filter(Boolean).join("\n");
     const result = changes(entries, rows);
-    log("result", outcome, Date.now(), { problems, ...result, ...(p.base ? { repair: true } : { held: heldNow(entries, rows) }) });
+    log("result", outcome, Date.now(), { problems, ...(notice && { summary: notice }), ...result, ...(p.base ? { repair: true } : { held: heldNow(entries, rows) }) });
     let alert = "";
     if (p.why === "daily") {
       for (const move of result.moved) if (move.now < move.before) {
         alert += `Worse: ${move.agent}, ${move.case}, ${move.model}: ${move.before} → ${move.now} right out of 3.\n`;
       }
       for (const entry of entries) {
-        if (!complete(entry, rows)) alert += `Incomplete: ${entry.agent}, ${entry.id}, ${entry.label}: ${shown(tally(current(entry, rows), entry.now))}. The next morning asks again.\n`;
+        if (!credit && !complete(entry, rows)) alert += `Incomplete: ${entry.agent}, ${entry.id}, ${entry.label}: ${shown(tally(current(entry, rows), entry.now))}. The next morning asks again.\n`;
       }
     }
     await finish(p, run.id, outcome, summary, alert);
-    return summary;
+    return { outcome, summary };
   });
-  return { outcome, summary: ended.value ?? ended.reason! };
+  return ended.value ?? { outcome: "failed", summary: ended.reason! };
 }));
