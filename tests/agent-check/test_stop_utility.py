@@ -91,7 +91,7 @@ class StopPolicy(unittest.TestCase):
 
     def test_refusals_describe_the_gap_and_the_fix(self):
         for rule, phrases in ((ASSERTION, ("without evidence", "cite its output", "match the evidence or remove it")),
-                              (MATH, ("without", "arithmetic", "source", "Verify each input"))):
+                              (MATH, ("without", "arithmetic", "source", "Verify each input", "State assumptions"))):
             guidance = refusal_guidance(rule)
             for phrase in phrases:
                 self.assertIn(phrase, guidance)

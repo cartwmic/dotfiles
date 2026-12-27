@@ -478,7 +478,7 @@ def refusal_guidance(rule: str) -> str:
         ),
         "quantitative-show-work": (
             "The reply gives a figure without showing how you got it. "
-            "Cite the source for each input and show the arithmetic (for example, 3 of 12 = 25%). Verify each input."
+            "Verify each input and cite its source. State assumptions and show the arithmetic (3 of 12 = 25%)."
         ),
         "intent-preservation": "The work appears to miss part of the owner’s request. Compare it with the request and restore the missing part.",
         "claim-check": "The cited evidence does not support the claim. Supply a matching source or narrow the claim to what it proves.",
