@@ -288,9 +288,11 @@ class LeadNextCli(unittest.TestCase):
             self._add_thread(driver, driver, at(-240), at(-120))
         (meters / "history.jsonl").write_text("".join(json.dumps(r)+"\n" for r in sorted(readings, key=lambda r:r["at"])))
         (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
-        for driver in ("codex", "claudeAgent", "antigravity"):
+        def add_turn(driver):
             t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=driver, provider_instance_id=driver,
                          requested_at=at(-240), completed_at=at(-120), status="completed", payload_json=json.dumps(dict(startedAt=at(-240))))
+        add_turn("codex")
+        add_turn("claudeAgent")
         (self.dir / ".local/bin").mkdir()
         # A committed launch can still lose its reply. Simulate that in the fixture store.
         (self.dir / "accept.py").write_text(f"""
@@ -371,8 +373,6 @@ esac""")
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
         import sqlite3
-        with sqlite3.connect(self.t3_home / "userdata/statev2.sqlite") as db:
-            db.execute("update orchestration_v2_projection_runs set provider_instance_id='idle' where thread_id='antigravity'")
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0],google])))
         import threading
         with sqlite3.connect(meters / "dispatch.lock", check_same_thread=False) as lock:
@@ -398,12 +398,11 @@ esac""")
         choice = select("another")
         self.assertEqual(len(choice["accounts"]), 3)
         self.assertEqual(len(json.loads((meters / "dispatch.json").read_text())["panels"]), 2)
-        with sqlite3.connect(self.t3_home / "userdata/statev2.sqlite") as db:
-            db.execute("update orchestration_v2_projection_runs set provider_instance_id='antigravity' where thread_id='antigravity'")
-            db.execute("update workflow_runs set status='completed' where run_id='review'")
+        t3_store.finish_workflow(self.t3_home, "review")
         again = select("another")
         self.assertAlmostEqual(again["budgets"][0]["spare"]-choice["budgets"][0]["spare"], 0.18, places=3)
         self.assertEqual(list(json.loads((meters / "dispatch.json").read_text())["panels"]), ["another"])
+        add_turn("antigravity")
         (meters / "dispatch.json").unlink()
         (self.dir / "received").unlink()
         policy.write_text(json.dumps(dict(json.loads(policy.read_text()), review_rule=None)))

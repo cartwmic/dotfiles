@@ -32,3 +32,11 @@ def message_run_index(home):
     with sqlite3.connect(home / "userdata" / "statev2.sqlite") as db:
         db.execute("CREATE INDEX orchestration_v2_projection_messages_run_idx ON orchestration_v2_projection_messages(run_id)")
     db.close()
+
+
+def finish_workflow(home, run_id):
+    """Finish one previously added run in the scratch store."""
+    with sqlite3.connect(home / "userdata" / "statev2.sqlite") as db:
+        changed = db.execute("UPDATE workflow_runs SET status='completed' WHERE run_id=?", (run_id,))
+        if changed.rowcount != 1:
+            raise ValueError("Expected one fixture workflow run")
