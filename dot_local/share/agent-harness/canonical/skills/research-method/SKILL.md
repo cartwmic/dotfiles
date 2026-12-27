@@ -30,7 +30,7 @@ If two readings of the question would give different answers, ask once. If you c
 
 Every claim in the report carries the source id, the **verbatim extract** (copied, short) and a **locator** (heading, section, page, line, anchor or API field) a reader can open.
 - Copy numbers, names and versions from the raw page. Never from memory or a summary.
-- If you cannot quote it, it is not a finding. Move it to "could not find or check", or label it a guess.
+- If you cannot quote it, omit it or ask an open question under “What I could not find or check”.
 - Never cite a source you did not open.
 - Save the raw text you took each extract from (the fetched page, file or PDF text) in a folder next to the report, named by source id, so the extracts can be checked again later.
 
@@ -43,14 +43,14 @@ Every claim in the report carries the source id, the **verbatim extract** (copie
 
 1. **Answer** in 2 to 5 lines, with your confidence and why.
 2. **Findings**: one row per claim: claim | source id | extract | locator.
-3. **Conflicts and counter-search**: where sources disagree, and which you trust and why. Name the counter-search you ran (the queries for the opposite) and what it returned. If you ran none, say so.
-4. **What I could not find or check**: required in every report, never empty. List pages that would not load, sub-questions with no primary source, numbers you could not confirm, anything you inferred. If nothing, say what you did to be sure.
+3. **Conflicts and counter-search**: where sources disagree, and which you trust and why. Search for opposing evidence before publishing. Give the queries and results.
+4. **What I could not find or check**: required in every report, never empty. List inaccessible pages and open questions. Omit unsupported figures and conclusions. If nothing, say what you did to be sure.
 5. **Sources**: the id list.
 6. **Spot check** result (below).
 
 ## 6. Spot check before the report goes out
 
-Freeze the report, then hand it whole, and nothing else, to a fresh reader: a new subagent or session with no access to your notes. Do not choose the claims for it or give it a shortlist: the reader picks five (the ones that carry the answer, numbers first), opens each source at the locator, and returns for each: extract found there verbatim, yes or no; claim supported by it, yes or no. One failure: fix every claim from that source, then run a new five. Put the result in the report as "Spot check: 5 of N claims, chosen by the reader", with what failed and was fixed. Do not write "5 of 5 confirmed" if a part of an extract could not be matched. Claims you add or change after the check were not checked: say so, or run it again. With five claims or fewer, check all of them. If you cannot start a fresh reader, re-open the sources yourself at the end and say so.
+Freeze the report, then hand it whole, and nothing else, to a fresh reader: a new subagent or session with no access to your notes. Do not choose the claims for it or give it a shortlist: the reader picks five (the ones that carry the answer, numbers first), opens each source at the locator, and returns for each: extract found there verbatim, yes or no; claim supported by it, yes or no. One failure: fix every claim from that source, then run a new five. Put the result in the report as "Spot check: 5 of N claims, chosen by the reader", with what failed and was fixed. Do not write "5 of 5 confirmed" if a part of an extract could not be matched. Check each new or changed claim before publication or remove it. With five claims or fewer, check all of them. If you cannot start a fresh reader, re-open the sources yourself at the end and say so.
 
 ## 7. Fan-out for broad questions
 

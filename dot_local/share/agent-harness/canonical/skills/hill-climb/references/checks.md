@@ -80,7 +80,7 @@ list of tests grows as the climb finds bugs:
    one failing test, in the locked test folder.
 3. `relock --why "found <bug>"` after you add tests. The score rises for an
    honest reason, and the log records why.
-4. Fix one finding per step with `try`.
+4. Use `try` for a fix or combination.
 5. Stop when the count is 0 and a last hunt finds nothing new.
 
 Keep each step's check to the affected tests, and the full suites as guards.

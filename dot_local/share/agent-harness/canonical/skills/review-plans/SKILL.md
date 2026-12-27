@@ -23,7 +23,7 @@ Gather these before reviewing:
 If the user did not specify a plan, pause and request it first with concise wording:
 - "Please specify the exact plan to review (path, pasted content, or link)."
 
-For other missing inputs (requirements/constraints), state assumptions explicitly in the review.
+Ask about missing requirements or constraints instead of assuming them.
 
 ## Review Workflow
 
@@ -67,7 +67,7 @@ Always return:
 1. Findings (highest severity first, each with impact + exact fix direction)
 2. Challenged assumptions (what was challenged and why)
 3. Stronger alternatives for key design/implementation decisions
-4. Open questions/assumptions
+4. Open questions
 5. Follow-ups (problems outside the plan's scope or that existed before it; not part of the verdict)
 6. Verdict (`approve` or `needs revision`)
 7. Minimal revision checklist the author can apply

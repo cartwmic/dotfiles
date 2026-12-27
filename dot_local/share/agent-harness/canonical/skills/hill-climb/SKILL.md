@@ -330,15 +330,15 @@ start if a guard already fails, and saves the check as a kit for next time.
 
 Run independent experiments in parallel, each in its own worktree. Do not wait for one experiment to merge before starting another.
 
-Each step is one idea, one change, one `try`:
+Use one `try` per idea or combination:
 
 1. Read `status`, and `.hill-climb/judge-notes.md` if judges are in use.
    Don't retry an idea the log already undid unless you can say what is
    different this time. Try one idea at most twice. If you still believe in
    it after that, the check can't see it: make the check finer and `relock`.
-2. Make one change for one reason, and guess its effect. Put the guess in the
-   idea, like `"cache the parser (expect -10%)"`. When a guess is far off,
-   your model of the code is wrong: profile before the next step.
+2. Use overall progress to pick the best combination for the least time and
+   churn. Predict its effect in the idea. If it misses, profile and isolate
+   a variable only if needed to explain why.
 3. `python3 "$CLIMB" try "<idea>"`. It commits a win or resets the tree.
    It commits exactly the code it scored. A check or guard that edits a
    file breaks the step, so guard with `prettier --check`, not `--write`.
