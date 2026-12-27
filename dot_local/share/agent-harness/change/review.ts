@@ -106,7 +106,8 @@ export function newRound(record: ReviewRecord, at: Omit<Round, "reviewers">): Re
 }
 
 export function firstLook(record: ReviewRecord, at: { head: string; fork: string; intent: string }, reviewers: Seat[]): Seat[] {
-  const index = record.rounds.findLastIndex(round => !round.look), whole = record.rounds[index];
+  const index = record.rounds.findLastIndex(round => !round.look && round.reviewers.some(r => r.kind !== "unchanged"));
+  const whole = record.rounds[index];
   if (!whole || whole.intent !== at.intent || whole.fork !== at.fork) return [];
   if (record.rounds.at(-1)?.head === at.head && firstLookPassed(record, record.rounds.length)) return [];
   const serious = (item: Finding) => item.serious && !item.already;
