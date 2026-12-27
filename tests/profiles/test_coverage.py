@@ -8,6 +8,7 @@ tests/profiles/test_windows_rows.py checks those rows.
 """
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -77,26 +78,29 @@ class CoverageTest(unittest.TestCase):
         picker = ".local/share/blood/bin/lead-next"
         self.assertEqual(commands(entries, REPO, "personal"), {".local/bin/shortcut", picker})
         self.assertEqual(commands(entries, REPO, "axon-work-computer"), {".local/bin/shortcut"})
-        self.assertEqual(check_command_diff([("personal/linux/desktop", "personal", set(), {picker})]), 1)
+        base = {".local/bin/existing"}
+        for profile in PROFILES:
+            label = f"{profile}/linux/desktop"
+            for path in (picker, ".local/bin/brand-new"):
+                self.assertEqual(check_command_diff([(label, base, base | {path})]), 1)
+            self.assertEqual(check_command_diff([(label, base, set())]), 1)
+            self.assertEqual(check_command_diff([(label, base, base)]), 0)
 
-        base_personal = {".local/bin/existing"}
-        base_work = {".local/bin/shared"}
-        self.assertEqual(check_command_diff([
-            ("personal/linux/desktop", "personal", base_personal, base_personal | {".local/bin/brand-new"}),
-            ("axon-work-computer/darwin/desktop", "axon-work-computer", base_work, base_work),
-        ]), 0)
-        self.assertEqual(check_command_diff([
-            ("personal/linux/desktop", "personal", base_personal, base_personal),
-            ("axon-work-computer/darwin/desktop", "axon-work-computer", base_work, base_work | {".local/bin/brand-new"}),
-        ]), 1)
-        self.assertEqual(check_command_diff([
-            ("personal/linux/desktop", "personal", base_personal, base_personal),
-            ("axon-work-computer/darwin/desktop", "axon-work-computer", base_work, base_work | {".local/bin/existing"}),
-        ]), 1)
-        self.assertEqual(check_command_diff([
-            ("personal/linux/desktop", "personal", base_personal, set()),
-            ("axon-work-computer/darwin/desktop", "axon-work-computer", base_work, base_work),
-        ]), 1)
+    def test_commands_use_the_installer_from_each_tree(self):
+        from render_diff import GateFailed, commands
+        entries = {"68_blood.sh": (0o755, b"setup")}
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            (src / "scripts").mkdir()
+            installer = src / "scripts/blood.py"
+            installer.write_text("")
+            with self.assertRaises(GateFailed):
+                commands(entries, src, "personal")
+            for wrapped in ({"report"}, set()):
+                installer.write_text("def install_packages(src, *, work_tools):\n"
+                                     f"    return [src / 'blood/report'], {wrapped!r}\n")
+                self.assertEqual(commands(entries, src, "personal"),
+                                 set() if wrapped else {".local/share/blood/bin/report"})
 
     def test_table_parses(self):
         self.assertTrue(self.rows, "no rows found in %s" % DOC)

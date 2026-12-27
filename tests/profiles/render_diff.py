@@ -31,6 +31,7 @@ import difflib
 import io
 import json
 import os
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -41,8 +42,6 @@ HEAD = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(HEAD / "tests" / "support"))
 import source_tree  # noqa: E402  (the repo's source with stand-in archives: `chezmoi archive` reads the externals table)
 import work_data  # noqa: E402
-sys.path.insert(0, str(HEAD / "scripts"))
-from blood import install_packages  # noqa: E402
 
 PROFILES = work_data.PROFILES
 OS_NAMES = ("linux", "darwin")
@@ -242,29 +241,36 @@ def covers(spec, observed):
 BLOOD_BIN = Path(".local/share/blood/bin")
 
 
-def commands(entries, src, profile):
+def commands(entries, src, profile, *, baseline=False):
     result = {path for path, (mode, _) in entries.items()
               if Path(path).parent in (Path(".local/bin"), BLOOD_BIN) and (mode == "link" or mode & 0o111)}
     if "68_blood.sh" in entries:
-        pkgs, wrapped = install_packages(src, work_tools=profile == "axon-work-computer")
+        installer = runpy.run_path(str(src / "scripts/blood.py"))
+        work = profile == "axon-work-computer"
+        if "install_packages" in installer:
+            pkgs, wrapped = installer["install_packages"](src, work_tools=work)
+        elif not baseline:
+            raise GateFailed("the proposed installer does not expose install_packages")
+        elif not work:
+            # Before install_packages, cmd_apply selected home commands inline.
+            pkgs = [p for p in installer["find_packages"](src)
+                    if installer["has_entry"](p) and p.name != "test-changed"]
+            wrapped = {p.name for p in pkgs if installer["has_fallback_wrapper"](src, p.name)}
+        else:
+            return result  # Both legacy work downloads were hidden behind wrappers.
         result.update(str(BLOOD_BIN / pkg.name) for pkg in pkgs if pkg.name not in wrapped)
     return result
 
 
 def check_command_diff(rendered):
-    all_old = set().union(*(old for _, _, old, _ in rendered))
     changed = False
-    for label, profile, old, new in rendered:
+    for label, old, new in rendered:
         print(f"{label}: {len(old)} commands before, {len(new)} after")
         for path in sorted(old - new):
             print(f"{label}: removed {path}")
-            changed = True
         for path in sorted(new - old):
-            if path in all_old or profile == "axon-work-computer" or Path(path).parent == BLOOD_BIN:
-                print(f"{label}: added {path}")
-                changed = True
-            else:
-                print(f"{label}: new command {path}")
+            print(f"{label}: added {path}")
+        changed |= old != new
     return int(changed)
 
 
@@ -274,10 +280,11 @@ def compare_commands(head, base, cfg, scratch):
     rendered = []
     for os_name, profile, host in cases:
         label = f"{profile}/{os_name}/{host or 'desktop'}"
-        old, new = (commands(target_state(src, os_name, profile, cfg, scratch, host), src, profile) for src in (base, head))
+        old = commands(target_state(base, os_name, profile, cfg, scratch, host), base, profile, baseline=True)
+        new = commands(target_state(head, os_name, profile, cfg, scratch, host), head, profile)
         if not old or not new:
             raise GateFailed(f"no commands rendered for {label}")
-        rendered.append((label, profile, old, new))
+        rendered.append((label, old, new))
     return check_command_diff(rendered)
 
 
