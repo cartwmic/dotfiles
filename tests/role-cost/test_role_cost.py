@@ -90,6 +90,26 @@ class RoleCost(unittest.TestCase):
         env = {"PATH": str(self.bin), "HOME": str(self.userdata.parent), "T3CODE_HOME": str(self.userdata.parent)}
         return subprocess.run([sys.executable, str(COMMAND), *(args or ("--since", DAY, "--until", DAY))], env=env, capture_output=True, text=True, timeout=30)
 
+    def test_breakdown(self):
+        self.turn("Seat: Lead\nBoard item: AGENT-12 (private text)", "codex", "codex", usage(3, 1, 0, 0, "a"))
+        self.turn("Seat: Lead\nYour job is board item AGENT-13", "codex", "codex", usage(1, 3, 0, 0, "a"))
+        self.turn("Seat: Reviewer\nRead-only independent review of owner/repo#31 at abc", "codex", "codex", usage(0, 0, 1, 0, "a"))
+        self.turn("Seat: Lead\nSee also AGENT-12", "codex", "codex", usage(0, 0, 0, 2, "a"))
+        self.turn("Seat: Lead", "codex", "codex", None)
+        self.cost(bucket("codex", "a", 8, 4, 3, 1), bucket("codex", "missing", 1, 0, 0, 0))
+        result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("private", result.stdout)
+        report = json.loads(result.stdout)
+        rows = {(r["job"], r["role"], r["kind"]): (r["tokens"], r["cents"]) for r in report["rows"]}
+        self.assertEqual(rows["AGENT-12", "lead", "input"], (3, 600))
+        self.assertEqual(rows["AGENT-13", "lead", "cacheRead"], (3, 300))
+        self.assertEqual(rows["owner/repo#31", "reviewer", "cacheWrite"], (1, 300))
+        self.assertEqual(rows["unassigned", "lead", "output"], (2, 100))
+        self.assertEqual(report["turnsWithoutTokens"], 1)
+        self.assertEqual(sum(v for _, v in rows.values()), 1700)
+        self.assertEqual(sum(n for n, _ in rows.values()), 11)
+
     def table(self, *args):
         """{role: dollars} of a run that worked, after checking that the rows add up to the printed total and to T3's own."""
         result = self.run_it(*args)
