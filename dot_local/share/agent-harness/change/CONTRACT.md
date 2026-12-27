@@ -112,7 +112,7 @@ refuses or stops a PR without the line; fleet-view only counts it.
 ### The fault a repair names
 
 The PR body of a repair has one line about the fault it repairs, in one of two
-forms: `Caused by: #<number>, <what went wrong>. A reviewer had named it: yes|no`,
+forms: `Caused by: #<number>, <what went wrong>. Serious: yes|no. A reviewer had named it: yes|no`,
 or `Caused by: not a recent change`. The number is the PR that brought the fault
 in, as `OWNER/REPO#N` in another repository. A merge is a repair when it has the
 line, or when its title or its branch starts with the word fix, repair or revert.
@@ -190,7 +190,7 @@ its request has one, the same holds.
    that fails or abstains is only logged.
 2. With `review_rule` set to `any-two` in `seats/seats.json`, the allowance
    check chooses two different families from the reviewer seats. The writer's
-   family can count. Use `never-the-writer` to require the other two. Prefer
+   family can count. Prefer
    Codex and Gemini for the pair. Reserve expected use by Main, Coordinator
    and Homelab through renewal, plus work already started. A third joins
    when its weekly and session budgets cover this change and the review
@@ -198,7 +198,11 @@ its request has one, the same holds.
    `three` to restore the full roster. The workflow records the choice against
    the change and head. The merge check verifies that record independently.
    A repair keeps its reviewers while they have allowance. A replacement gets
-   the earlier findings, decisions and checks.
+   the earlier findings, decisions and checks. Each replacement must answer
+   the outstanding repair IDs even on its first whole review. Available
+   reviewers who raised a fault still check first if another is replaced.
+   Each review run reserves its actual selection until it ends. The first
+   selection replaces the estimate held at job launch.
 
    The selected reviewers read the change in parallel, each
    in a fresh thread. Each runs in plan mode except the Claude reviewer:

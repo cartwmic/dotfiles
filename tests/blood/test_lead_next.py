@@ -321,9 +321,10 @@ esac""")
                    T3CODE_THREAD_ID="parent", SEAT_MODELS_PATH=str(self.seat_models),
                    SEATS_POLICY_PATH=str(REPO / "dot_local/share/agent-harness/seats/seats.json"))
         t3_store.add(self.t3_home, "workflow_runs", run_id="review", workflow="review",
-                     started_at=at(-1), input_json=json.dumps({"repo": "test", "pr": 1}))
+                     started_at=at(-1), status="running", input_json=json.dumps({"repo": "test", "pr": 1, "notifyThreadId": "new"}))
+        t3_store.add(self.t3_home, "workflow_steps", run_id="other", kind="agent", name="review-test", thread_id="codex")
         policy = self.dir / "seats.json"
-        policy.write_text(json.dumps(dict(json.loads(Path(env["SEATS_POLICY_PATH"]).read_text()), review_rule="three")))
+        policy.write_text(json.dumps(dict(json.loads(Path(env["SEATS_POLICY_PATH"]).read_text()), review_rule=None)))
         env["SEATS_POLICY_PATH"] = str(policy)
         env["PATH"] = str(share / "blood/bin") + os.pathsep + os.environ["PATH"]
         for name, field, seat, flag in [("t3_code__t3_thread_launch","message","Lead","--start"),
@@ -364,9 +365,47 @@ esac""")
         self.assertIn("Started new", start().stdout)
         saved = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
         self.assertEqual(sorted(saved["reviews"]), ["claudeAgent", "codex"])
+        def select(run, *prior):
+            result = subprocess.run(["node","--experimental-strip-types",str(share / "steward-checks/allowance-check.ts"),
+                                     "--review",run,*prior],env={**os.environ,**env},text=True,capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+        import sqlite3
+        with sqlite3.connect(self.t3_home / "userdata/statev2.sqlite") as db:
+            db.execute("update orchestration_v2_projection_runs set provider_instance_id='idle' where thread_id='antigravity'")
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0],google])))
+        import threading
+        with sqlite3.connect(meters / "dispatch.lock", check_same_thread=False) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            release = threading.Timer(1, lock.rollback)
+            release.start()
+            try:
+                self.assertEqual(select("review")["accounts"], ["codex","antigravity"])
+            finally:
+                release.join()
+        self.assertIn("reading", select("review", *saved["reviews"])["reason"])
+        empty = json.loads(json.dumps(competing))
+        empty["limits"]["windows"][0]["usedPercent"] = 100
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0], google, empty])))
+        self.assertEqual(select("review", *saved["reviews"])["accounts"], ["codex","antigravity"])
+        state = json.loads((meters / "dispatch.json").read_text())
+        self.assertFalse(state["starts"][-1].get("reviews"))
+        self.assertEqual(state["panels"]["review"], ["codex","antigravity"])
+        t3_store.add(self.t3_home, "workflow_runs", run_id="another", workflow="review",
+                     started_at=at(-1), status="running", input_json=json.dumps({"repo":"test","pr":2}))
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0],google,competing])))
+        choice = select("another")
+        self.assertEqual(len(choice["accounts"]), 3)
+        self.assertEqual(len(json.loads((meters / "dispatch.json").read_text())["panels"]), 2)
+        with sqlite3.connect(self.t3_home / "userdata/statev2.sqlite") as db:
+            db.execute("update orchestration_v2_projection_runs set provider_instance_id='antigravity' where thread_id='antigravity'")
+            db.execute("update workflow_runs set status='completed' where run_id='review'")
+        again = select("another")
+        self.assertAlmostEqual(again["budgets"][0]["spare"]-choice["budgets"][0]["spare"], 0.18, places=3)
+        self.assertEqual(list(json.loads((meters / "dispatch.json").read_text())["panels"]), ["another"])
         (meters / "dispatch.json").unlink()
         (self.dir / "received").unlink()
-        policy.write_text(json.dumps(dict(json.loads(policy.read_text()), review_rule="three")))
+        policy.write_text(json.dumps(dict(json.loads(policy.read_text()), review_rule=None)))
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
         for n in range(3, 9):

@@ -176,7 +176,7 @@ const [first,second]=seatModels.reviewers;
 const reviewPolicy=path.join(installed,'seats/seats.json');
 const setReviewRule=review_rule=>fs.writeFileSync(reviewPolicy,JSON.stringify({...JSON.parse(fs.readFileSync(path.join(harnessDir,'seats/seats.json'))),review_rule}));
 process.env.SEATS_POLICY_PATH=reviewPolicy;
-setReviewRule('three');
+setReviewRule(undefined);
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first]);
 const reviewers=()=>JSON.parse(fs.readFileSync(process.env.SEAT_MODELS_PATH)).reviewers;
 // A finished review of the PR's current head, as the review workflow leaves it.
@@ -214,8 +214,8 @@ script.reply=(name,opts)=>{
  event('agent',{id:curRunId,name,thread,turn:curRunId+name,
   ...JSON.parse(command('python3',path.join(repoRoot,'tests/t3-workflows/land_backend.py'),seat.model,fault))});
  const since=opts.brief.indexOf('This change was reviewed before');
- const fixes=[...opts.brief.slice(since).matchAll(/^(\d+-[a-z0-9-]+-(?:\d+|fits)): /gm)].map(m=>m[1]);
- const keys=since>=0?fixes:R.lineKeys(record,principlesText);
+ const fixes=[...opts.brief.slice(Math.max(0,since)).matchAll(/^(\d+-[a-z0-9-]+-(?:\d+|fits)): /gm)].map(m=>m[1]);
+ const keys=since>=0?fixes:[...R.lineKeys(record,principlesText),...fixes];
  return {findings:[],rows:keys.map(key=>({key,checked:'read it'})),fits:true,fitsReason:'',...said};
 };
 // change review, then the workflow it starts.
@@ -1717,7 +1717,7 @@ const row=(pr,outcome,more={})=>({pr,stage:'after-merge',outcome,cause:undefined
 
     def test_a_repair_that_names_its_cause_is_one_escape_in_the_review_log(self):
         self.journey(self.REPAIRS + r"""
-assert.match(cli('brief'),/repairs a fault, put one line in the PR body: 'Caused by: #<number>, <what went wrong>\. A reviewer had named it: yes\|no'.*OWNER\/REPO#N.*'Caused by: not a recent change'/);
+assert.match(cli('brief'),/repairs a fault, put one line in the PR body: 'Caused by: #<number>, <what went wrong>\. Serious: yes\|no\. A reviewer had named it: yes\|no'.*OWNER\/REPO#N.*'Caused by: not a recent change'/);
 // The change that brought it in was reviewed here twice, so its last round and head are known.
 for(const sha of ['a','b']) addEntry(repo,5,()=>({type:'round',head:sha.repeat(40),fork:base,intent:'x',run:'r'}));
 repair(7,'Caused by: #5, prices lost their spaces. A reviewer had named it: yes');
@@ -1892,6 +1892,13 @@ assert.match(cli('settle','7'),/Still open/);
 sql("DELETE FROM transcript WHERE kind='step'");
 writeProof(proof);
 assert.match(cli('settle','7'),/is complete/);
+setReviewRule('three');
+assert.match(cli('settle','7'),/Still open/);
+await reject('',/has not finished/,[7],'',{change:null});
+setReviewRule('any-two');
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[three[0]]);
+await reject('',/distinct configured families/,[7],'',{change:null});
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=three);
 const forged=structuredClone(one.record);
 forged.rounds[0].required=[three[0]];
 saveRecord(forged);
@@ -1943,6 +1950,7 @@ same(three.record.rounds.map(r=>r.look||'whole'),['whole','first','first','whole
 assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: .*finished. The whole review started/);
 assert.match(three.agents.at(-1).brief,/Earlier review rounds/);
 assert(three.agents.at(-1).brief.includes('1-'+first.name+'-1'));
+assert(three.record.rounds.at(-1).reviewers.find(r=>r.name===roster[2].name).covered.includes('2-'+first.name+'-1'));
 same((await land('',[7],'',{change:null})).outcome,'merged');
 """)
 
@@ -3274,10 +3282,12 @@ for(const [line,want] of [
  ['#5, it broke. A reviewer had named it: yes',fault('o/app#5','it broke. A reviewer had named it: yes',true)],
  ['#5 it broke. a reviewer had named it: No.',fault('o/app#5','it broke. a reviewer had named it: No.',false)],
  ['some-owner/other.repo#12, it broke',fault('some-owner/other.repo#12','it broke')],
- ['#5, <what went wrong>. A reviewer had named it: yes|no',fault('o/app#5','<what went wrong>. A reviewer had named it: yes|no')],
+ ['#5, <what went wrong>. Serious: yes|no. A reviewer had named it: yes|no',fault('o/app#5','<what went wrong>. Serious: yes|no. A reviewer had named it: yes|no')],
  ...['Not a recent change.','not a recent change. A reviewer had named it: yes'].map(line=>[line,{outcome:'not-recent'}]),
- ...['','somebody','#5','12, it broke','#0, it broke','#<number>, <what went wrong>. A reviewer had named it: yes|no','../..#5, it broke','a/b/c#5, it broke'].map(line=>[line,{outcome:'missing'}]),
+ ...['','somebody','#5','12, it broke','#0, it broke','#<number>, <what went wrong>. Serious: yes|no. A reviewer had named it: yes|no','../..#5, it broke','a/b/c#5, it broke'].map(line=>[line,{outcome:'missing'}]),
 ]) assert.deepEqual(read('Caused by: '+line),want,line);
+assert.equal(read('Caused by: #5, it broke. Serious: yes. A reviewer had named it: no').serious,true);
+assert.equal(read('Caused by: #5, it broke. Serious: no. A reviewer had named it: yes').serious,false);
 assert.deepEqual(read('caused by:#5, it broke'),fault('o/app#5','it broke'));
 for(const at of ['fix: the price','Fix the price','fix(price): it','Repair it','Revert "Price"','fix/price','revert-5-price']) for(const args of [[at,'x'],['x',at]]) assert.deepEqual(read(null,...args),{outcome:'missing'},at);
 for(const at of ['Price','Fixture','fixtures/x','Prefix it','land: fix it','Reverting it']) assert.equal(read(null,at,at),null,at);
@@ -3386,6 +3396,17 @@ const merged={...at('b'),fork:'new'};
 same(late(R.newRound(original,merged),merged),[]);
 same(late(R.newRound(original,at('b','new')),at('b','new')),[]);
 same(R.firstLook(R.newRound(R.addMark(original,'1-astra-1',mark('fixed')),at('b')),at('b'),[a,b]),[]);
+""")
+
+    def test_available_finder_checks_first_even_when_the_other_is_replaced(self):
+        self.check(r"""
+let r=R.newRound(empty,at('a'));
+r=R.addReview(r,1,done(a),[risk]);
+r=R.addReview(r,1,done(b),[risk]);
+for(const id of ['1-astra-1','1-nova-1']) r=R.addMark(r,id,mark('fixed'));
+const replacement={name:'third',model:'m3'};
+same(R.firstLook(r,at('b'),[a,replacement]),[a]);
+same(R.assignment(R.newRound(r,at('b')),replacement).fixed.map(f=>f.id),['1-astra-1','1-nova-1']);
 """)
 
     def test_first_look_rechecks_serious_fit_and_respects_answers(self):

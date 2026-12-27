@@ -135,7 +135,9 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
       const elapsed = ms + (turn.priorMs ?? 0);
       if (turn.end == null) {
         // An active turn beyond the mean already contributes to recentRate.
-        pending += estimate.cost * Math.max(0, 1 - elapsed / estimate.ms);
+        pending += reserved && elapsed >= estimate.ms
+          ? estimate.cost * horizon * HOUR / estimate.ms
+          : estimate.cost * Math.max(0, 1 - elapsed / estimate.ms);
         continue;
       }
       // A pause can precede many more turns, even beyond the longest
@@ -303,15 +305,13 @@ export function comparison(accounts: Pick<Forecast, "key" | "turns">[], since: n
 // Average weekly points per merged change, including repairs, from the
 // 62 changes with complete prices in the day ending Dec 27 at 02:39 UTC.
 export const reviewCost: Record<string, number> = { claudeAgent: 0.15, codex: 0.18, antigravity: 0.15 };
-export type ReviewRule = "any-two" | "never-the-writer";
+export type ReviewRule = "any-two" | "three";
 type ReviewOptions = { changesPerHour?: number; leadCost?: number; prior?: string[] };
 
-export function reviewPlan(meters: Forecast[], rule: ReviewRule, writer: string, options: ReviewOptions = {}) {
-  const family = writer === "antigravity/Claude and GPT" ? "claudeAgent" : writer;
-  if (rule === "never-the-writer" && !Object.hasOwn(reviewCost, family)) return null;
-  const { prior = [], leadCost } = options;
+export function reviewBudgets(meters: Forecast[], writer: string, options: ReviewOptions = {}) {
+  const { leadCost } = options;
   // Prefer Codex for its findings. Keep Claude available for standing work.
-  const budgets = ["codex", "antigravity", "claudeAgent"].flatMap(key => {
+  return ["codex", "antigravity", "claudeAgent"].flatMap(key => {
     const cost = reviewCost[key]!;
     const meter = meters.find(m => m.key === key && m.usable);
     if (!meter) return [];
@@ -320,18 +320,20 @@ export function reviewPlan(meters: Forecast[], rule: ReviewRule, writer: string,
     const demand = (options.changesPerHour ?? 0) * cost;
     return [{ key, cost, ...budget, demand, fits: budget.spare >= 0, sustainable: budget.margin >= demand }];
   });
-  const ranked = budgets.filter(b => leadCost == null || b.fits)
-    .sort((a, b) => Number(b.fits) - Number(a.fits));
-  const counts = (key: string) => rule === "any-two" || key !== family;
+}
+
+export function reviewPlan(meters: Forecast[], rule: ReviewRule, writer: string, options: ReviewOptions = {}) {
+  const prior = options.prior ?? [];
+  const budgets = reviewBudgets(meters, writer, options);
+  const ranked = budgets.filter(b => b.fits);
+  const minimum = rule === "three" ? 3 : 2;
   const accounts = [...new Set(prior.filter(key => ranked.some(b => b.key === key)))];
-  // Finish already-started changes with two available families. A new job
-  // has no such commitment and must fit both budgets before starting.
   for (const b of ranked) {
-    if (accounts.filter(counts).length >= 2) break;
-    if (counts(b.key) && !accounts.includes(b.key)) accounts.push(b.key);
+    if (accounts.length >= minimum) break;
+    if (!accounts.includes(b.key)) accounts.push(b.key);
   }
-  if (accounts.filter(counts).length < 2) return null;
-  if (!prior.length) for (const b of ranked) if (b.fits && b.sustainable && !accounts.includes(b.key)) accounts.push(b.key);
+  if (accounts.length < minimum) return null;
+  if (!prior.length) for (const b of ranked) if (b.sustainable && !accounts.includes(b.key)) accounts.push(b.key);
   const spare = Math.min(...budgets.filter(b => accounts.includes(b.key)).map(b => b.spare));
   return { accounts, budgets, spare };
 }

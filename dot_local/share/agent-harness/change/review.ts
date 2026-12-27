@@ -132,11 +132,10 @@ export function firstLook(record: ReviewRecord, at: { head: string; fork: string
   if (record.rounds.slice(from - 1).some(r => r.intent !== at.intent || r.fork !== at.fork)) return [];
   const raised = new Set(record.findings.filter(item => item.round >= from && serious(item)).map(item => item.reviewer));
   if (reviewers.every(seat => raised.has(seat.name))) return [];
-  for (const item of pending) {
+  return reviewers.filter(seat => pending.some(item => {
     const author = raisedBy(record, item);
-    if (!author || !reviewers.some(s => s.name === author.name && s.model === author.model)) return [];
-  }
-  return reviewers.filter(seat => pending.some(item => item.reviewer === seat.name));
+    return author?.name === seat.name && author.model === seat.model;
+  }));
 }
 
 export function firstLookPassed(record: ReviewRecord, number: number): boolean {

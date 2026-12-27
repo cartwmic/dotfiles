@@ -361,7 +361,6 @@ it("budgets the lead and its reviews together on the accounts that would read it
     forecast({ ...row, driver, left: driver === "claudeAgent" ? 10.1 : 60 }, [done], history, now));
   const plan = reviewPlan(meters, "any-two", "codex", { leadCost: 2 });
   assert.deepEqual(plan?.accounts.sort(), ["antigravity", "codex"]);
-  assert.equal(reviewPlan(meters, "never-the-writer", "codex", { leadCost: 2 }), null);
   assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 49.9 }), null);
   meters[2]!.setReviewHold(50);
   assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 2 }), null);
@@ -377,9 +376,7 @@ it("a review keeps its families until exhaustion and cannot count a writer twice
   assert.equal(reviewPlan(meters, "any-two", "codex")?.accounts.length, 3);
   assert.deepEqual(reviewPlan(meters, "any-two", "codex", { prior })?.accounts, prior);
   assert.deepEqual(reviewPlan(meters.slice(1), "any-two", "codex", { prior })?.accounts.sort(), ["antigravity", "claudeAgent"]);
-  assert.equal(reviewPlan(meters.slice(1), "never-the-writer", "antigravity/Claude and GPT", { prior }), null);
   assert.equal(reviewPlan([meters[0]!, meters[0]!], "any-two", "codex"), null);
-  assert.equal(reviewPlan(meters, "never-the-writer", ""), null);
 });
 
 it("replaces a reservation with measured reviewer work once, then releases it on settlement", async () => {
@@ -412,4 +409,22 @@ it("reserves the ongoing Homelab lead but not a one-off task about it", async ()
   const { standingThread } = await import("../../dot_local/share/steward-checks/job-records.ts");
   for (const title of ["Main", "Coordinator", "Homelab", "Homelab Lead: ongoing work"]) assert.ok(standingThread(title));
   assert.equal(standingThread("Homelab: one repair"), false);
+});
+
+it("replaces an unaffordable prior reviewer and waits if no replacement fits", async () => {
+  const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const meters = ["codex", "antigravity", "claudeAgent"].map(driver =>
+    forecast({ ...row, driver }, [], history, now));
+  const prior = ["codex", "antigravity"];
+  assert.equal(reviewPlan(meters, "three", "", { prior })?.accounts.length, 3);
+  meters[1]!.setReviewHold(50);
+  assert.deepEqual(reviewPlan(meters, "any-two", "", { prior })?.accounts, ["codex", "claudeAgent"]);
+  assert.equal(reviewPlan(meters, "three", ""), null);
+  assert.equal(reviewPlan(meters.slice(0, 2), "any-two", ""), null);
+});
+
+it("reserves ongoing work after its average duration even for reviews", () => {
+  const active = { ...lead("long"), start: now - 3 * hour, end: null };
+  const meter = forecast(row, [done, active], history, now);
+  assert.ok(meter.reviewBudget(0).margin < forecast(row, [done], history, now).reviewBudget(0).margin);
 });

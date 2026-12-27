@@ -54,6 +54,8 @@ export function brief(p: Payload, item: Loaded, job: Job, all: string[], princip
     (job.before && !job.before.fits ? " Last time you said it does not fit: " + job.before.fitsReason +
       (job.settled ? " " + job.settled : "") : "");
   const asked = job.kind === "full" ? [
+    ...(job.fixed.length ? ["Check each repair below and include a row for its ID as well.",
+      ...job.fixed.map(f => f.id + ": " + f.where + " " + f.breaks)] : []),
     "Answer in this order.",
     "1. findings: what would break for a user? " + wrong,
     "2. findings: what could be deleted without losing anything the owner asked for?",
@@ -176,10 +178,11 @@ workflow("review", {
     const prior = last && await io.evidence("review-panel", last.run, p.repo, String(p.pr), last.head);
     const pathToCheck = path.join(io.home, ".local/share/steward-checks/allowance-check.ts");
     const result = await runCommand("node", ["--experimental-strip-types", pathToCheck, "--review", run.id, ...(prior ?? [])],
-      { timeout: 60000, cwd: io.home });
+      { timeout: 120000, cwd: io.home });
     if (result.code !== 0) throw Error("Cannot read reviewer allowances");
     const choice = JSON.parse(result.stdout);
-    if (!choice.accounts) throw Error("Wait for two reviewer families with allowance");
+    if (choice.reading) log("selection", "reading", Date.now(), choice.reading);
+    if (!choice.accounts) throw Error(choice.reason ?? "Wait for reviewer allowances");
     selectedReviewers(loadSeatModels().reviewers, choice.accounts);
     return { head: pin.head, accounts: choice.accounts };
   }) : undefined;
@@ -246,7 +249,7 @@ workflow("review", {
         const source = raiser?.answerRun;
         const thread = first ? raiser?.thread || (source && await io.evidence("review-thread", source, "review-" + seat.name, seat.model)) : undefined;
         const repairs = fixed.map(finding => ({ ...finding, reason: record.marks[finding.id].reason }));
-        const history = panel && !since && round > 1 ? JSON.stringify({
+        const history = panel && round > 1 && (!since || since !== record.rounds.slice(0,-1).findLast(r => !r.look)) ? JSON.stringify({
           ...repairList(record),
           answers: Object.entries(record.marks).map(([id, { mark, reason }]) => ({ id, mark, reason })),
         }) : undefined;
@@ -338,7 +341,7 @@ workflow("review", {
   const readOne = (job: Job) => Effect.gen(function* () {
     const { seat } = job;
     const name = "review-" + seat.name + s;
-    const keys = job.kind === "full" ? all : job.fixed.map(finding => finding.id);
+    const keys = [...(job.kind === "full" ? all : []), ...job.fixed.map(finding => finding.id)];
     // Only that there is a row for the key. What it says is never judged.
     const missing = (rows: { key: string }[]) => keys.filter(key => !rows.some(row => row.key === key));
     // In plan mode Claude asks a person before it uses a connected tool that is not marked read-only, and nobody answers. For Claude only the brief says to change nothing.
