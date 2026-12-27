@@ -142,6 +142,33 @@ class WaitTests(unittest.TestCase):
             row = read(before + "<p>More words</p><p>Said: off-t3: call</p>" + finish, [])
             self.assertEqual((row["card"], row["lead"]), ("12345678", "mcp:active"))
 
+    def test_saved_clarification_after_the_assignment_field(self):
+        read = runpy.run_path(str(SCRIPT))["handoff_fields"]
+        original = "<p>Fix</p><p>Said: off-t3: call</p><p>Finished when: fixed</p><p>Who does it: pending</p>"
+        quote = "<p>Waits for: delivery: drive, until 2027-01-02</p><p>That is the example to fix</p>"
+        previous = "<p>Other words</p><p>Said: off-t3: note</p>"
+        for earlier in ("", previous, previous + "<p>Finished when, also: tested</p>"):
+            with self.subTest(earlier=earlier):
+                row = read(original + earlier + quote + "<p>Said: off-t3: email</p>", [])
+                self.assertEqual(row["handoff"], "")
+
+    def test_pasted_source_or_finish_cannot_erase_real_fields(self):
+        read = runpy.run_path(str(SCRIPT))["handoff_fields"]
+        original = "<p>Waits for Michael: answer (card 12345678)</p><p>Finished when: checked</p><p>Given to: mcp:active</p>"
+        first = "<p>One clarification</p><p>Said: off-t3: note</p>"
+        for paste in ("Finished when: copied", "Said: off-t3: call"):
+            with self.subTest(paste=paste):
+                row = read(original + first + "<p>" + paste + "</p><p>Said: off-t3: email</p>", [])
+                self.assertEqual((row["card"], row["lead"]), ("12345678", "mcp:active"))
+
+    def test_contractions_inside_quoted_waits(self):
+        read = runpy.run_path(str(SCRIPT))["handoff_fields"]
+        for phrase in ("‘I’d like this fixed<br>Waits for: answer, until WORK-1<br>’",
+                       "'I'd like this fixed<br>Given to: mcp:example<br>'"):
+            comment = {"id": "2", "comment_html": "<p>The owner said " + phrase + "</p>"}
+            row = read("<p>Given to: mcp:active</p>", [comment])
+            self.assertEqual((row["handoff"], row["wake_id"]), ("Given to: mcp:active", ""))
+
     def test_dated_wait_declares_what_takes_time(self):
         script = runpy.run_path(str(SCRIPT))
         classify = script["wait_kind"]
@@ -410,6 +437,14 @@ class PlaneItemTests(unittest.TestCase):
         row = next(row for row in json.loads(board.stdout) if row["key"] == "WORK-6")
         self.assertEqual(row["handoff"], "")
 
+    def test_new_request_pasting_a_whole_job_has_no_assignment(self):
+        words = ("Copy\n\nSaid: off-t3: example\n\nFinished when: ready\n\n"
+                 "Given to: mcp:example\n\nWhat do we do?")
+        result = self.new("--said", "off-t3: call", "--words", words)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(self.run_script("list", "WORK", "--leads", "--json").stdout)
+        self.assertEqual((rows[-1]["handoff"], rows[-1]["lead"]), ("", ""))
+
     def test_handoff_example_in_a_routed_part_is_not_a_wait(self):
         example = "Waits for: our next try, until 2027-01-02"
         result = self.new("--said", "off-t3: meeting", "--words", "Fix this example\n" + example,
@@ -553,7 +588,7 @@ class PlaneItemTests(unittest.TestCase):
         slow.write_text("import urllib.request,json\nurllib.request.urlopen(urllib.request.Request(%r, method='PATCH', headers={'X-API-Key': %r}, data=json.dumps({'description_html': '<p>added meanwhile</p>'}).encode()))\n" % (
             self.env()["PLANE_BASE_URL"] + BASE + PROJECT + "/issues/item-1/", KEY) + slow.read_text())
         self.assertEqual(self.run_script("add", "WORK-1", "--said", "off-t3: meeting", "--words", "her phone too", "--finished-when", "both phones", **env).returncode, 0)
-        self.assertTrue(self.state["items"][0]["description_html"].startswith("<p>added meanwhile</p><p>her phone too</p>"))
+        self.assertTrue(self.state["items"][0]["description_html"].startswith("<p>added meanwhile</p><blockquote><p>her phone too</p></blockquote>"))
 
     def test_two_agents_that_add_words_at_once_both_keep_them(self):
         env = self.env(**self.reader())
@@ -615,7 +650,7 @@ class PlaneItemTests(unittest.TestCase):
         r = self.run_script(*words, "--finished-when", "his wife starts it from hers", **self.reader())
         self.assertEqual((r.returncode, r.stdout), (0, "WORK-1 added\n"), r.stderr)
         self.assertEqual(self.asked()["finish_line"], "Finished when: he starts it from his phone\nFinished when, also: his wife starts it from hers")
-        self.assertEqual(self.state["items"][0]["description_html"], "<p>start my car by voice, finished when I am home</p><p>Finished when: he starts it from his phone</p><p>my wife should be able to use it too</p>"
+        self.assertEqual(self.state["items"][0]["description_html"], "<p>start my car by voice, finished when I am home</p><p>Finished when: he starts it from his phone</p><blockquote><p>my wife should be able to use it too</p></blockquote>"
                          "<p>Said: off-t3: meeting</p><p>Finished when, also: his wife starts it from hers</p>")
         self.assertEqual((len(self.state["items"]), self.state["comments"]), (5, {}))
         self.assertEqual(self.run_script(*words, "--title", "x").returncode, 2, "an item that exists keeps its title")

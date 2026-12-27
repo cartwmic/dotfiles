@@ -85,7 +85,7 @@ PROJECT = r"[A-Za-z][A-Za-z0-9]*"
 ITEM = re.compile("(%s)-([0-9]+)" % PROJECT)
 MESSAGE_PTR = re.compile(r"(?<![A-Za-z0-9._:/-])t3:([A-Za-z0-9._:%-]{1,200})/([A-Za-z0-9._:%-]+)")
 NO_REQUEST = "Request: none"
-HANDOFF_READER = 3
+HANDOFF_READER = 4
 SAID_LINE = re.compile(r"(?im)^said:[ \t]*(.*)$")
 OFF_T3 = re.compile(r"^off-t3:\s*(\S.*)$", re.I | re.S)
 TIMEOUT_SECONDS = 30
@@ -309,7 +309,7 @@ class Plane:
                     before, _, after = description.rpartition(comment_to_html(NO_REQUEST))
                     description = before + after
             if request_words is not None:
-                description += comment_to_html(request_words).replace("</p><p>", "<br><br>")
+                description += "<blockquote>" + comment_to_html(request_words) + "</blockquote>"
             self.change(project_id, now["id"], {"description_html": description + comment_to_html(text)})
 
     def change(self, project_id, item_id, fields):
@@ -735,27 +735,43 @@ def last_handoff(texts):
                  if line.lstrip().startswith(("Given to:", "Waits for:"))), "")
 
 
+BOARD_QUOTE = re.compile(r"<blockquote\b[^>]*>.*?</blockquote>", re.I | re.S)
+QUOTED_PASSAGE = re.compile(r'''"[^"]*"|“[^”]*”|‘(?:[^’]|(?<=\w)’(?=\w))*’|(?<!\w)'(?:[^']|(?<=\w)'(?=\w))*'(?!\w)''')
+
+
 def writer_fields(description):
-    paragraphs = [plain_text(p) for p in re.split(r"</p>", description or "", flags=re.I)]
-    paragraphs = [p for p in paragraphs if p]
+    markup = BOARD_QUOTE.sub("<p></p>", description or "")
+    paragraphs = [plain_text(p) for p in re.split(r"</p>", markup, flags=re.I)]
     fields = []
-    first = True
-    for i, paragraph in enumerate(paragraphs):
-        if not SAID_LINE.match(paragraph):
-            fields.append(paragraph)
-            continue
-        if first and i + 1 < len(paragraphs) and paragraphs[i + 1].startswith("Finished when:"):
-            fields.clear()
-        elif fields:
-            fields.pop()
-        first = False
-    return re.sub(r"(?m)^(?:Who does it|Finished when(?:, also)?): ", "", "\n".join(fields))
+    end = len(paragraphs)
+    while end:
+        source = next((i for i in range(end - 1, -1, -1) if SAID_LINE.match(paragraphs[i])), None)
+        if source is None:
+            fields[:0] = paragraphs[:end]
+            break
+        section = paragraphs[source + 1:end]
+        fields[:0] = section
+        if section and section[0].startswith("Finished when:"):
+            break
+        end = max(0, source - 1)
+        if end and paragraphs[end]:
+            for i in range(end - 1, -1, -1):
+                if SAID_LINE.match(paragraphs[i]):
+                    boundary = i + 1
+                    while boundary < end and paragraphs[boundary].startswith(
+                            ("Finished when:", "Finished when, also:", "Elsewhere:", OPEN_PART)):
+                        boundary += 1
+                    end = boundary
+                    break
+                if paragraphs[i].startswith("Who does it:"):
+                    end = i + 1
+                    break
+    return re.sub(r"(?m)^(?:Who does it|Finished when(?:, also)?): ", "", "\n".join(fields)).strip()
 
 
 def comment_fields(markup):
-    text = plain_text(re.sub(r"<blockquote\b[^>]*>.*?</blockquote>", "\n", markup or "", flags=re.I | re.S))
-    return re.sub(r'"[^"]*"|“[^”]*”|‘[^’]*’' r"|(?<!\w)'[^']*'(?!\w)",
-                  lambda match: " " if "\n" in match[0] else match[0], text)
+    text = plain_text(BOARD_QUOTE.sub("\n", markup or ""))
+    return QUOTED_PASSAGE.sub(lambda match: " " if "\n" in match[0] else match[0], text)
 
 
 def handoff_fields(description, comments):
