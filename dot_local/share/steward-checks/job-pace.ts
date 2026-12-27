@@ -293,16 +293,16 @@ export function comparison(accounts: Pick<Forecast, "key" | "turns">[], since: n
 // 62 changes with complete prices in the day ending Dec 27 at 02:39 UTC.
 export const reviewCost: Record<string, number> = { claudeAgent: 0.15, codex: 0.18, antigravity: 0.15 };
 export type ReviewRule = "any-two" | "never-the-writer";
-type ReviewOptions = { leadCost?: number; prior?: string[]; held?: Record<string, number> };
+type ReviewOptions = { leadCost?: number; prior?: string[] };
 
 export function reviewPlan(meters: Forecast[], rule: ReviewRule, writer: string, options: ReviewOptions = {}) {
   const family = writer === "antigravity/Claude and GPT" ? "claudeAgent" : writer;
   if (rule === "never-the-writer" && !Object.hasOwn(reviewCost, family)) return null;
-  const { prior = [], held = {}, leadCost } = options;
+  const { prior = [], leadCost } = options;
   const budgets = Object.entries(reviewCost).flatMap(([key, cost]) => {
     const meter = meters.find(m => m.key === key && m.usable);
     if (!meter) return [];
-    const charge = cost + (held[key] ?? 0) + (writer === key ? leadCost ?? 0 : 0);
+    const charge = cost + (writer === key ? leadCost ?? 0 : 0);
     const spare = meter.room(charge);
     return [{ key, cost, spare, fits: spare >= 0, margin: meter.rate - meter.recent }];
   });

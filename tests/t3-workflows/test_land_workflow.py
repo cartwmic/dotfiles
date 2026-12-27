@@ -104,7 +104,7 @@ CREATE VIEW workflow_runs AS SELECT event->>'$.id' run_id, 'decision' workflow, 
  UNION ALL SELECT event->>'$.id','review','completed',event->>'$.request',NULL FROM transcript WHERE kind='review';
 CREATE VIEW workflow_steps AS SELECT event->>'$.id' run_id,coalesce(event->>'$.name','decision') name,kind,
  '2026-12-19T00:01:00Z' started_at,'completed' status,event->>'$.thread' thread_id,event->>'$.turn' turn_id,event->>'$.answer' result_json
- FROM transcript WHERE kind IN ('agent','decision');
+ FROM transcript WHERE kind IN ('agent','decision','step');
 CREATE VIEW orchestration_v2_projection_runs AS SELECT event->>'$.turn' run_id,event->>'$.thread' thread_id,
  'completed' status,event payload_json FROM transcript WHERE kind='agent';
 CREATE VIEW orchestration_v2_projection_run_attempts AS SELECT event->>'$.activeAttemptId' attempt_id,
@@ -173,6 +173,10 @@ const t3Runs=states=>fs.writeFileSync(file('runs'),JSON.stringify(states));
 t3Runs({});
 const ended={status:'cancelled',endedAt:'then'}, crashed={status:'paused'}, retired={status:'waiting',retired:true};
 const [first,second]=seatModels.reviewers;
+const reviewPolicy=path.join(installed,'seats/seats.json');
+const setReviewRule=review_rule=>fs.writeFileSync(reviewPolicy,JSON.stringify({...JSON.parse(fs.readFileSync(path.join(harnessDir,'seats/seats.json'))),review_rule}));
+process.env.SEATS_POLICY_PATH=reviewPolicy;
+setReviewRule('three');
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first]);
 const reviewers=()=>JSON.parse(fs.readFileSync(process.env.SEAT_MODELS_PATH)).reviewers;
 // A finished review of the PR's current head, as the review workflow leaves it.
@@ -1864,6 +1868,82 @@ Object.assign(data[7],{state:'open',merged:false});
 fix('try-4',"print('a     b')\n"); says=()=>({findings:[note({key:id,breaks:'It charges twice again.',serious:true})]}); await review(); cli('settle','7','5-'+first.name+'-1','declined','It is meant to.');
 await refused('5-'+first.name+'-1 is '+id+' again');
 forget(); decision('risk',asked,'approve','yes'); assert.equal((await tried()).outcome,'merged');
+""")
+
+    def test_only_the_workflow_can_choose_a_pair(self):
+        self.journey(r"""
+const three=seatModels.reviewers;
+assert.equal(three.length,3);
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=three);
+setReviewRule('any-two');
+const meter=path.join(scratchHome,'.local/share/steward-checks/allowance-check.ts');
+fs.mkdirSync(path.dirname(meter),{recursive:true});
+const accounts=three.slice(0,2).map(r=>r.instanceId);
+fs.writeFileSync(meter,'console.log(JSON.stringify('+JSON.stringify({rule:'any-two',accounts})+'))');
+const one=await review();
+assert.equal(one.agents.length,2,JSON.stringify(one));
+const last=one.record.rounds.at(-1);
+const lead=last.run;
+event('review',{id:lead,request:{repo,pr:7}});
+const proof={head:last.head,accounts,rule:'any-two'};
+const writeProof=panel=>event('step',{id:lead,name:'review-panel',answer:JSON.stringify(JSON.stringify({value:panel}))});
+writeProof({...proof,head:'b'.repeat(40)});
+assert.match(cli('settle','7'),/Still open/);
+sql("DELETE FROM transcript WHERE kind='step'");
+writeProof(proof);
+assert.match(cli('settle','7'),/is complete/);
+const forged=structuredClone(one.record);
+forged.rounds[0].required=[three[0]];
+saveRecord(forged);
+assert.match(cli('settle','7'),/Still open/);
+await reject('',/has not finished/,[7],'',{change:null});
+saveRecord(one.record);
+same((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
+    def test_replacement_after_the_first_check_gets_the_earlier_record(self):
+        self.journey(r"""
+const roster=seatModels.reviewers;
+assert.equal(roster.length,3);
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=roster);
+setReviewRule('any-two');
+const meter=path.join(scratchHome,'.local/share/steward-checks/allowance-check.ts');
+fs.mkdirSync(path.dirname(meter),{recursive:true});
+const accounts=roster.slice(0,2).map(r=>r.instanceId);
+fs.writeFileSync(meter,'console.log(JSON.stringify('+JSON.stringify({rule:'any-two',accounts})+'))');
+const fix=(name,text)=>{ data[7]=pin(commit(name,data[7].head.sha,{'price.py':text})); };
+let bad=true;
+says=name=>name===first.name&&bad?{findings:[note({serious:true})]}:{};
+const one=await review();
+same(one.agents.length,2);
+const prove=result=>{
+ const id=result.record.rounds.at(-1).run;
+ event('review',{id,request:{repo,pr:7}});
+ event('step',{id,name:'review-panel',answer:JSON.stringify(JSON.stringify({value:{head:result.record.rounds.at(-1).head,accounts}}))});
+};
+prove(one);
+const chat=one.record.rounds[0].reviewers.find(r=>r.name===first.name).thread; assert(chat);
+openThread(chat);
+for(const answer of one.record.rounds[0].reviewers) delete answer.thread;
+saveRecord(one.record);
+cli('settle','7','1-'+first.name+'-1','fixed'); fix('try-1',"print('a  b')\n");
+// The repair is not done: only the reviewer who raised it reads it, in its own chat, and the others are not woken.
+const two=await review(); prove(two);
+same(two.agents.map(c=>c.name),['review-'+first.name]); same(two.agents[0].thread?.threadId,chat);
+same(two.record.rounds[1].look,'first'); same(two.record.rounds[1].required.map(r=>r.name),[first.name]);
+assert.match(two.sends.at(-1).body,/First look: only .* not done yet\. The other reviewers were not woken\./);
+await reject('',/has not finished/,[7],'',{change:null});
+// It is done: the raiser says so, then all three read the final commit as before, and it can land.
+cli('settle','7','2-'+first.name+'-1','fixed'); fix('try-2',"print('a   b')\n"); bad=false;
+accounts[1]=roster[2].instanceId;
+fs.writeFileSync(meter,'console.log(JSON.stringify('+JSON.stringify({rule:'any-two',accounts})+'))');
+const three=await review(); prove(three);
+same(three.agents.map(c=>c.name),['review-'+first.name,...[first,roster[2]].map(s=>'review-'+s.name+'-full')]);
+same(three.record.rounds.map(r=>r.look||'whole'),['whole','first','first','whole']);
+assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-1).body,/First look: .*finished. The whole review started/);
+assert.match(three.agents.at(-1).brief,/Earlier review rounds/);
+assert(three.agents.at(-1).brief.includes('1-'+first.name+'-1'));
+same((await land('',[7],'',{change:null})).outcome,'merged');
 """)
 
     def test_after_a_fix_only_its_raiser_looks_first_in_its_own_chat(self):

@@ -320,6 +320,10 @@ esac""")
         env = dict(HOME=str(self.dir), XDG_STATE_HOME=str(self.dir), ASK_OWNER_T3_BIN=str(t3),
                    T3CODE_THREAD_ID="parent", SEAT_MODELS_PATH=str(self.seat_models),
                    SEATS_POLICY_PATH=str(REPO / "dot_local/share/agent-harness/seats/seats.json"))
+        # The launch-only fixture has no review workflow database.
+        policy = self.dir / "seats.json"
+        policy.write_text(json.dumps(dict(json.loads(Path(env["SEATS_POLICY_PATH"]).read_text()), review_rule="three")))
+        env["SEATS_POLICY_PATH"] = str(policy)
         env["PATH"] = str(share / "blood/bin") + os.pathsep + os.environ["PATH"]
         for name, field, seat, flag in [("t3_code__t3_thread_launch","message","Lead","--start"),
                                         ("t3_code_direct__delegate_task","task","Test Player","--player")]:
@@ -348,6 +352,19 @@ esac""")
         google = accounts.pop()
         competing = json.loads(json.dumps(accounts[1]))
         competing["limits"]["windows"][0]["usedPercent"] = 11
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing])))
+        env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
+        policy.write_text(json.dumps(dict(json.loads(policy.read_text()), review_rule="any-two")))
+        self.assertIn("two review families cannot fit", start().stdout)
+        self.assertFalse((self.dir / "received").exists())
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, accounts[0]])))
+        env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
+        self.assertIn("Started new", start().stdout)
+        saved = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
+        self.assertEqual(sorted(saved["reviews"]), ["claudeAgent", "codex"])
+        (meters / "dispatch.json").unlink()
+        (self.dir / "received").unlink()
+        policy.write_text(json.dumps(dict(json.loads(policy.read_text()), review_rule="three")))
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
         for n in range(3, 9):

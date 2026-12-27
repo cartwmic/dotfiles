@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, writeSync, unlinkSync, readFileSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import type { SeatModels, LeadRotationEntry } from "../agent-harness/seats/load-seat-models.ts";
-import { loadSeatModels, seatsPolicyPath } from "../agent-harness/seats/load-seat-models.ts";
+import { loadSeatModels, reviewRule } from "../agent-harness/seats/load-seat-models.ts";
 import { appendWorkflowRow, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
 import { runCommandResult } from "../agent-harness/workflow_clients/scheduled-runtime.ts";
 import { type ReviewRule, reviewPlan, reserveReviews, type Commitment, account, choose, forecast, pool, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
@@ -73,12 +73,6 @@ export function refused({ code, timedOut, stderr }: { code: number; timedOut: bo
   return /^(?:The server refused the (?:arguments|request):|Model .+ (?:on provider .+ rejected options:|is not advertised by provider |needs provider )|Provider instance .+ is disabled for project |No running T3 Code server uses |Thread .+ (?:was not found|is no longer available)\b|Invalid arguments\b|Unknown option\b)/i.test(
     stderr.trim(),
   );
-}
-
-export function reviewRule(): ReviewRule | undefined {
-  const file = seatsPolicyPath();
-  const rule = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).review_rule : undefined;
-  return rule === "any-two" || rule === "never-the-writer" ? rule : undefined;
 }
 
 export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number) {
@@ -163,19 +157,19 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       }
       if (!args.length) save();
       const rule = reviewRule();
+      const request = args[0] === "--review" && db.prepare(`SELECT json_extract(input_json,'$.notifyThreadId') AS lead,
+        json_extract(input_json,'$.repo') AS repo, json_extract(input_json,'$.pr') AS pr
+        FROM workflow_runs WHERE workflow='review' AND run_id=?`).get(args[1]!);
       if (rule && state.starts.some(s => s.reviews && !s.reported)) {
         const readers = db.prepare(`SELECT DISTINCT s.thread_id FROM workflow_runs r
           JOIN workflow_steps s ON s.run_id=r.run_id
           WHERE r.workflow='review' AND json_extract(r.input_json,'$.notifyThreadId')=?
             AND s.kind='agent' AND s.name LIKE 'review-%' AND s.thread_id IS NOT NULL`);
-        reserveReviews(measured, state.starts.filter(s => !s.id || !ended.get(s.id)),
+        reserveReviews(measured, state.starts.filter(s => !s.id || (!ended.get(s.id) && (!request || s.id !== request.lead))),
           id => readers.all(id).map(row => String(row.thread_id)));
       }
       if (args[0] === "--review") {
         if (!rule) return JSON.stringify({ rule: "three" });
-        const request = db.prepare(`SELECT json_extract(input_json,'$.notifyThreadId') AS lead,
-          json_extract(input_json,'$.repo') AS repo, json_extract(input_json,'$.pr') AS pr
-          FROM workflow_runs WHERE workflow='review' AND run_id=?`).get(args[1]!);
         if (!request) throw Error("No review workflow for this request");
         const lead = String(request.lead ?? "");
         const launch = state.starts.find(s => lead && s.id === lead);
@@ -185,8 +179,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           AND json_extract(payload_json,'$.startedAt') IS NOT NULL ORDER BY requested_at DESC LIMIT 1`).get(lead, utc);
         const writer = launch?.key ?? (author && pool(String(author.driver), String(author.model))) ?? "";
         const prior = args.slice(2);
-        const plan = reviewPlan(measured, rule, writer, { prior: prior.length ? prior : launch?.reviews });
-        const detail = { rule, writer, repo: request.repo, pr: request.pr, reviewRun: args[1], ...plan };
+        const plan = reviewPlan(measured, rule, writer, { prior });
+        const detail = { rule, writer, forecast: launch?.reviews, repo: request.repo, pr: request.pr, reviewRun: args[1], ...plan };
         log(plan ? "reviewers" : "review-wait", detail);
         return JSON.stringify(detail);
       }

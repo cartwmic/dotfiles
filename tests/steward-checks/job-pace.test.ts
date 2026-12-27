@@ -363,8 +363,10 @@ it("budgets the lead and its reviews together on the accounts that would read it
   assert.deepEqual(plan?.accounts.sort(), ["antigravity", "codex"]);
   assert.equal(reviewPlan(meters, "never-the-writer", "codex", { leadCost: 2 }), null);
   assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 33.9 }), null);
-  assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 2, held: { antigravity: 34 } }), null);
-  assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 2, held: { antigravity: 0 } })?.accounts.length, 2);
+  meters[2]!.setReviewHold(34);
+  assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 2 }), null);
+  meters[2]!.setReviewHold(0);
+  assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 2 })?.accounts.length, 2);
 });
 
 it("a review keeps its families until exhaustion and cannot count a writer twice", async () => {

@@ -214,7 +214,7 @@ async function settle() {
   const repo = here();
   const { loadSeatModels } = require(root + "/seats/load-seat-models.ts");
   const { addMark, markQuestion, needsAnswer, noted, openReasons, refusedBefore, repairList } = require(root + "/change/review.ts");
-  const { landIo, readRecord } = require(root + "/workflow_clients/land-io.ts");
+  const { landIo, readRecord, requiredReviewers } = require(root + "/workflow_clients/land-io.ts");
   // Load before anything is saved, so a refusal in the log always means nothing changed.
   const { reviewers } = loadSeatModels();
   let record = readRecord(repo, Number(arg));
@@ -263,7 +263,7 @@ async function settle() {
     }
   }
   const last = record.rounds.at(-1);
-  const open = openReasons(record, last.head, last.intent, reviewers);
+  const open = openReasons(record, last.head, last.intent, await requiredReviewers(record, reviewers, landIo({ repo, projectPath: process.cwd() }).evidence));
   console.log(open.length ? "Still open for " + last.head.slice(0, 9) + ": " + open.join("; ") : "The review of " + last.head.slice(0, 9) + " is complete.");
   return { repo, pr: record.pr, open: open.length, ...(id ? { finding: id, mark, reason, owner, trigger: !!record.findings.find(item => item.id === id).happens } : {}) };
 }

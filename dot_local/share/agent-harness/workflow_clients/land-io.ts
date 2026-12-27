@@ -7,6 +7,8 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { authorize, question, verifyIntent } from "../change/intent.ts";
 import type { RecordFile } from "../change/intent.ts";
+import { selectedReviewers } from "../seats/load-seat-models.ts";
+import type { Reviewer } from "../seats/load-seat-models.ts";
 import { mustHold, replay } from "../change/review.ts";
 import type { Entry, ReviewRecord } from "../change/review.ts";
 import { loadBars, normalizeRemote, resolveBarWithPaths } from "../seats/load-bars.ts";
@@ -294,3 +296,16 @@ export function steps(T3: any, deps: { Effect: any; Schema: any }, log: Log) {
     return JSON.parse(json) as { value?: any; reason?: string };
   });
 }
+
+// A local round can require just the finder. Only the workflow step can
+// authorize fewer reviewers at merge, for this exact change and head.
+const requiredReviewers = async (record: ReviewRecord | null, all: Reviewer[], evidence: (...args: string[]) => Promise<any>) => {
+  const last = record?.rounds.at(-1);
+  if (!record || !last || last.look || !last.required || last.required.length >= all.length) return all;
+  const accounts = await evidence("review-panel", last.run, record.repo, String(record.pr), last.head);
+  if (!accounts) return all;
+  const selected = selectedReviewers(all, accounts);
+  return selected.length === last.required.length && selected.every(s =>
+    last.required!.some(r => r.model === s.model && r.name === s.name)) ? selected : all;
+}
+export { requiredReviewers };

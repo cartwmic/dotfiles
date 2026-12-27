@@ -188,7 +188,16 @@ its request has one, the same holds.
    `agent-check pragmatism` looks for work that is bigger than the request.
    Both only add hints to the full review. They cannot block it, and a hint
    that fails or abstains is only logged.
-2. Every reviewer in `seat-models.json` reads the change in parallel, each
+2. With `review_rule` set to `any-two` in `seats/seats.json`, the allowance
+   check chooses two different families from the reviewer seats. The writer's
+   family can count. Use `never-the-writer` to require the other two. A third
+   joins if its weekly and session budgets cover the review. Set the rule to
+   `three` to restore the full roster. The workflow records the choice against
+   the change and head. The merge check verifies that record independently.
+   A repair keeps its reviewers while they have allowance. A replacement gets
+   the earlier findings, decisions and checks.
+
+   The selected reviewers read the change in parallel, each
    in a fresh thread. Each runs in plan mode except the Claude reviewer:
    in that mode Claude asks a person before it uses a connected tool that is
    not marked read-only, and nobody answers. For Claude the brief alone says
