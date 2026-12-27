@@ -209,8 +209,9 @@ its request has one, the same holds.
    start the repair. Marks wait for the end of the review.
    After a repair, the reviewers who raised serious findings marked fixed
    check them first. This includes serious doubts about fit. Each resumes
-   its chat. For older answers the completed review step supplies the chat
-   when available. If all reviewers raised serious findings, even if some
+   its chat. For older answers the completed step of the run that saved
+   each answer supplies the chat when available, including on retry.
+   If all reviewers raised serious findings, even if some
    were declined, or the approved request or merge base changed, all read
    at once. This review system runs only on the personal profile. The work
    computer excludes it even after an update.
@@ -218,7 +219,10 @@ its request has one, the same holds.
    An unfinished first look resumes with the missing answers. A new serious
    finding or doubt goes back to the lead. The others wait. Once the
    reviewers finish without open objections the same run starts a whole
-   review. After a decline or follow-up, run `change review 42` again on
+   review. An interrupted whole review resumes there even if no answer
+   reached the record. Reviewers see the diff since their last whole
+   review and the response to their most recent objection, including
+   one from the first check. After a decline or follow-up, run `change review 42` again on
    the same commit to continue. A fix needs another check. All existing
    owner decisions and landing checks still apply.
 

@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { appendAction } from "../../.local/share/agent-harness/change/actionlog.ts";
 import { intentBody } from "../../.local/share/agent-harness/change/intent.ts";
-import { askedRound, assignment, circles as judgeCircles, claimedLines, doubts, finished, firstLook, firstLookPassed, lastThread, fitsKey, fitsQuestion, lineKeys, madeUp, markKey, matchesExecution, mustHold, needsAnswer, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
+import { askedRound, assignment, circles as judgeCircles, claimedLines, doubts, finished, firstLook, firstLookPassed, fitsKey, fitsQuestion, lineKeys, madeUp, markKey, matchesExecution, mustHold, needsAnswer, newRound, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import type { Finding, Reviewed, Seat } from "../../.local/share/agent-harness/change/review.ts";
 import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change/units.ts";
 import { harnessOfInstance, loadSeatModels, modelOf } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
@@ -210,11 +210,13 @@ workflow("review", {
       const { since, before, fixed } = assignment(record, seat);
       const { from, conflict, same } = await io.diffSince(item, since?.head);
       if (!since && same) throw Error("Nothing to review");
-      if (before && same && !fixed.length) {
-        await saveAnswer(io, p, run.id, at, round, { ...before, kind: "unchanged" }, []);
-        log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, covers, fits: before.fits, reason: "nothing changed since this reviewer last finished" });
+      if (since && same && !fixed.length) {
+        const previous = finished(since, seat)!;
+        await saveAnswer(io, p, run.id, at, round, { ...previous, kind: "unchanged" }, []);
+        log("review", "unchanged", start, { reviewer: seat.name, head: item.head, round, covers, fits: previous.fits, reason: "nothing changed since this reviewer last finished" });
       } else {
-        const thread = first ? lastThread(record, seat) || (since && await io.evidence("review-thread", since.run, "review-" + seat.name, seat.model)) : undefined;
+        const source = before?.answerRun ?? since?.run;
+        const thread = first ? before?.thread || (source && await io.evidence("review-thread", source, "review-" + seat.name, seat.model)) : undefined;
         jobs.push({ seat, kind: since ? "fixes" : "full", from, conflict, fixed, before, settled: settled(seat), answered: answered(seat, before), refused, thread });
       }
     }

@@ -1857,6 +1857,38 @@ assert(three.agents.slice(1).every(c=>!c.thread)); assert.match(three.sends.at(-
 same((await land('',[7],'',{change:null})).outcome,'merged');
 """)
 
+    def test_retry_uses_the_chat_that_answered_and_resumes_the_whole_review(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+says=()=>({fault:'wrong-model'});
+same((await review()).outcome,'incomplete');
+says=name=>name===first.name?{fits:false,fitsReason:'The checklist changed.'}:{};
+const retry=await review();
+same(retry.record.rounds.length,1);
+const chat=retry.record.rounds[0].reviewers.find(r=>r.name===first.name).thread;
+openThread(chat);
+for(const file of fs.readdirSync(recordDir(7))){
+ const pathName=path.join(recordDir(7),file), entry=JSON.parse(fs.readFileSync(pathName));
+ if(entry.type==='answer'){ delete entry.reviewer.thread; fs.writeFileSync(pathName,JSON.stringify(entry)); }
+}
+cli('settle','7',doubt(first),'fixed');
+data[7]=pin(commit('fix',data[7].head.sha,{'price.py':"print('a  b')\n"}));
+says=()=>({fits:false,fitsReason:'The date changed.'});
+const firstCheck=await review();
+same(firstCheck.agents.map(a=>a.thread?.threadId),[chat]);
+cli('settle','7','2-'+first.name+'-fits','declined','The date was requested.');
+says=()=>({fault:'wrong-model'});
+const interrupted=await review();
+same(interrupted.outcome,'incomplete');
+same(interrupted.record.rounds[2].reviewers,[]);
+assert(interrupted.agents[0].brief.includes('The date changed. The lead marked that declined (The date was requested.)'));
+says=()=>({});
+const resumed=await review();
+same(resumed.agents.length,2);
+same(resumed.record.rounds.map(r=>r.look||'whole'),['whole','first','whole']);
+same((await land('',[7],'',{change:null})).outcome,'merged');
+""")
+
     def test_two_raisers_finish_before_the_whole_round_even_after_a_decline(self):
         self.journey(r"""
 const third={...second,name:'third'};
@@ -3170,12 +3202,12 @@ same(pick(r,{...at('b'),fork:'new'}),[]);
 const merged={...at('m'),fork:'new'};
 const carried=R.addReview(R.newRound(r,merged),2,done(a,{kind:'unchanged'}),[]);
 same(pick(carried,{...at('b'),fork:'new'}),[]);
-same(R.lastThread(r,a),'original');
-assert.equal(R.lastThread(r,{...a,model:'other'}),undefined);
+same(R.assignment(r,a).before.thread,'original');
+assert.equal(R.assignment(r,{...a,model:'other'}).before,undefined);
 const first=R.newRound(r,{...at('b'),look:'first',required:[a]});
 assert(!R.firstLookPassed(first,2));
 const rejected=R.addReview(first,2,done(a,{thread:'again'}),[risk]);
-same(R.lastThread(rejected,a),'again');
+same(R.assignment(rejected,a).before.thread,'again');
 assert(!R.firstLookPassed(rejected,2));
 same(R.circles(rejected,[a,b]).kind,'check-model');
 for(const answer of [mark('declined'),mark('follow-up','later','card')]){
@@ -3188,6 +3220,8 @@ same(pick(R.addMark(rejected,'2-astra-1',mark('fixed'))),[a]);
 const clean=R.addReview(first,2,done(a),[]);
 assert(R.firstLookPassed(clean,2));
 const whole=R.newRound(clean,at('b'));
+same(pick(whole),[]);
+same(R.newRound(whole,at('b')),whole);
 same(R.assignment(whole,a).fixed.map(f=>f.id),['1-astra-fits']);
 const linked=R.addReview(whole,3,done(b),[{...risk,key:'1-astra-fits'}]);
 same(R.circles(linked,[a,b]).kind,'churn');
@@ -3482,10 +3516,14 @@ for(const [model,executed,want] of [
     def test_entries_add_up_to_the_record(self):
         self.check(r"""
 const entries=[{type:'lock',run:'one'},{type:'round',...at('a')},{type:'answer',round:1,reviewer:done(a),findings:[found]},{type:'lock',run:'two'}];
-const round={...at('a'),reviewers:[done(a)]}, finding={id:'1-astra-1',round:1,reviewer:'astra',...found};
+const round={...at('a'),reviewers:[done(a,{answerRun:'one'})]}, finding={id:'1-astra-1',round:1,reviewer:'astra',...found};
 same(R.replay(intent.repo,7,[]),{...empty,runs:[]});
 const held=R.replay(intent.repo,7,entries);
 assert.equal(held.lock,'two');
+const partial=R.replay(intent.repo,7,[...entries.slice(0,2),entries[3],{...entries[2],reviewer:done(a,{skipped:['line-1']})}]);
+const retry=R.assignment(R.newRound(partial,{...at('b'),look:'first',required:[a]}),a);
+same(retry.before.answerRun,'two');
+assert.equal(retry.since,undefined);
 same([held.repo,held.pr,held.rounds,held.findings,held.marks,held.runs],[intent.repo,7,[round],[finding],{},['one','two']]);
 const marked=R.replay(intent.repo,7,[...entries,{type:'mark',id:'1-astra-1',mark:mark('declined')}]);
 assert.equal(marked.lock,undefined,'a mark ends the hold');
