@@ -23,7 +23,7 @@ The deadline is CURSOR_AGENT_CHECK_DEADLINE_S (default 20); the subprocess is ki
 
 Always prints exactly one JSON object and exits 0 (fails open). Every miss is one line in <state>/agent-check-adapter.jsonl:
 {ts, adapter: "cursor", event, conversation_id (sanitised), reason, ...}. The reply text is never logged. The state directory follows agent_check/adapters/storage.py
-(AGENT_OPS_STATE_DIR, else XDG_STATE_HOME/agent-ops, else ~/.local/state/agent-ops); this file runs as `python3 -I` and cannot import it, so tests/cursor pins the two together.
+(AGENT_OPS_STATE_DIR, else XDG_STATE_HOME/agent-ops, else ~/.local/state/agent-ops); tests/cursor pins the two together.
 Kill switches and modes live in agent-check (agent_check/CONTRACT.md); this file knows none of them. `AGENT_CHECK_BIN` overrides the binary (tests).
 """
 import json
@@ -187,7 +187,6 @@ def stop(data):
         if others:
             miss("stop", conversation, "generation-mismatch", other_files=len(others))
         else:
-            # In T3 the last message can be available even if the reply file never appears.
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
             try:
                 from agent_check.adapters.turn_evidence import LiveTurnEvidenceAdapter
