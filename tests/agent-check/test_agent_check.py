@@ -50,8 +50,8 @@ class _StubHandler(BaseHTTPRequestHandler):
             ).encode("utf-8")
 
         pass_body = make_resp(0.05)
-        if mode == "http400":
-            self.send_response(400)
+        if mode in ("http400", "http402"):
+            self.send_response(int(mode[4:]))
             self.end_headers()
             self.wfile.write(b"bad request")
             return
@@ -755,6 +755,40 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         c.write_text(claim)
         e.write_text(evidence)
         return ["claim-check", "--claim-file", str(c), "--evidence-file", str(e)]
+
+    def test_case_grader_records_an_empty_balance_without_a_verdict(self):
+        _StubHandler.behavior = "http402"
+        result = self._run(*self._claim_check_files("It worked.", "Output"), "--grade")
+        self.assertEqual(result.stdout.strip(), "claim-check: error-let-through")
+        row = self._action_logs()[-1]
+        self.assertEqual((row["error"], row["cost_usd"]), ("openrouter HTTP 402", 0.0))
+
+    def test_experiments_select_only_tests_before_lookup(self):
+        ref = self.root / "requested"
+        helper = self.root / "lookup"
+        helper.write_text('#!/bin/sh\necho "$1" >> "$HOME/requested"\nexit 1\n')
+        helper.chmod(0o755)
+        env = dict(self.env, HOME=str(self.root), OPENROUTER_API_KEY="", OPENROUTER_API_BASE="",
+                   AGENT_CHECK_OP_HELPER=str(helper), AGENT_CHECK_DISABLE_OP="0")
+        env.pop("AGENT_CHECK_OP_REF", None)
+        args = self._claim_check_files("It worked.", "Output")
+        self._run(*args, env=env)
+        self.assertEqual(ref.read_text().strip(), "op://developer/OpenRouter key - eval-system-one/credential")
+        ref.unlink()
+        model = json.loads(Path(env["AGENT_CHECK_ROUTING_FILE"]).read_text())["roles"]["claim-check"]["model"]
+        for command in (["utility-sample"], [*args, "--grade"], [*args, "--model", model],
+                        ["stop", "--message-file", str(self.root / "claim.txt"), "--rule", "unverified-assertion"],
+                        ["bench", "--rule", "unverified-assertion", "--gold", str(PKG / "gold/unverified-assertion.jsonl")]):
+            with self.subTest(command=command):
+                self._run(*command, env=env)
+                self.assertEqual(ref.read_text().strip(), "op://developer/OpenRouter key - tests/credential")
+                ref.unlink()
+                for override in ({"AGENT_CHECK_OP_REF": "op://developer/OpenRouter key - eval-system-one/credential"},
+                                 {"OPENROUTER_API_KEY": self.env["OPENROUTER_API_KEY"]}):
+                    result = self._run(*command, env={**env, **override})
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("Experiments require the tests key", result.stderr)
+                    self.assertFalse(ref.exists())
 
     def test_claim_check_pass_refuse_fail_open_and_log_replay(self):
         # Pass: model says the evidence supports the claim -> exit 0, `claim-check: pass`, one action row

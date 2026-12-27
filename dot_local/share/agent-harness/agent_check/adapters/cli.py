@@ -155,6 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_intent.add_argument("--kind", choices=INTENT_KINDS, default="delivered", help="What the third file holds: a delivered diff stat (default), a PLAN, or a spotter changed hunk.")
 
     p_claim = sub.add_parser("claim-check", help="Check that cited evidence actually supports a claim.")
+    p_claim.add_argument("--grade", action="store_true", help="Grade an agent case with the tests key.")
     p_claim.add_argument("--claim-file", type=Path, required=True, help="File holding the claim text.")
     p_claim.add_argument("--evidence-file", type=Path, required=True, help="File holding the cited evidence.")
     p_claim.add_argument("--model", default=None, help="Approved OpenRouter decision model (default from routing).")
@@ -300,7 +301,9 @@ def main(
             return 0
 
         ep_only_stop = args.cmd == "stop" and bool(args.rule) and all(r == EMPTY_PROMISE_RULE.name for r in args.rule)
-        adapter_limits_kw: dict = {}
+        experiment = (args.cmd in ("bench", "utility-sample") or getattr(args, "grade", False)
+                      or getattr(args, "model", None) is not None or bool(getattr(args, "message_file", None)))
+        adapter_options: dict = {"experiment": experiment}
         route = None
         if args.cmd != "pragmatism" and not ep_only_stop:
             role = role_for_rule(args.rule) if args.cmd == "bench" else args.cmd
@@ -309,12 +312,12 @@ def main(
             routing_cfg = load_routing_config()
             route = routing_cfg.role(role).require_active()
             if routing_cfg.has_model_limits:
-                adapter_limits_kw = {"model_limits": routing_cfg.model_limits_map()}
+                adapter_options["model_limits"] = routing_cfg.model_limits_map()
             args.model = validate_model(args.model if args.model is not None else route.model)
             args.timeout = _resolve_timeout(args.timeout, route.max_latency_ms)
 
         if args.cmd == "utility-sample":
-            judge = OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw)
+            judge = OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_options)
             return _sample_utility(log.action_log, judge, args.model)
 
         if args.cmd == "churn":
@@ -326,7 +329,7 @@ def main(
                 rounds=rounds,
                 model=args.model,
                 session=session,
-                get_classifier=lambda: OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw),
+                get_classifier=lambda: OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_options),
                 log=log,
                 now_utc=_utc_now,
                 now_ms=_ms_now,
@@ -372,7 +375,7 @@ def main(
 
         def retrying_classifier() -> RetryingClassifier:
             return RetryingClassifier(
-                OpenRouterDecisionAdapter(timeout_s=args.timeout, transport=transport, key_lookup=key_lookup, **adapter_limits_kw),
+                OpenRouterDecisionAdapter(timeout_s=args.timeout, transport=transport, key_lookup=key_lookup, **adapter_options),
                 timeout_s=args.timeout,
                 deadline_s=args.deadline,
                 started_at=started if args.cmd == "stop" else None,
@@ -499,7 +502,7 @@ def main(
                 model=args.model,
                 session=session,
                 turn_key=args.turn_key,
-                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw),
+                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_options),
                 state=state,
                 log=log,
                 now_utc=_utc_now,
@@ -533,7 +536,7 @@ def main(
                 model=args.model,
                 session=session,
                 turn_key=turn_key,
-                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_limits_kw),
+                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_options),
                 state=state,
                 log=log,
                 now_utc=_utc_now,

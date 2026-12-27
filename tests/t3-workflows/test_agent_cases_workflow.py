@@ -49,6 +49,8 @@ const asked = () => fs.existsSync(claudeLog) ? fs.readFileSync(claudeLog, 'utf8'
 const check = body => standIn('agent-check', body);
 const CHECK = `[ "$1 $2 $4 $6 $7" = "claim-check --claim-file --evidence-file --timeout 20" ] || exit 9
 [ -n "$AGENT_OPS_LOG" ] && [ -n "$AGENT_HARNESS_GUARD_LOG" ] || exit 9
+[ "$8" = "--grade" ] || exit 9
+echo '{"cost_usd":0.00003}' > "$AGENT_OPS_LOG"
 if grep -q outage "$5"; then echo "claim-check: error-let-through"; exit 0; fi
 if grep -qF "$(cat "$3")" "$5"; then echo "claim-check: pass"; exit 0; fi
 echo "agent-check [claim-check / playbook:5e3b1a97]: The cited evidence does not support the claim." >&2; exit 2`;
@@ -182,6 +184,21 @@ const row = logRows().find(r => r.stage === 'result' && r.run === runId);
 eq([row.agents, row.moved, row.chance, sends().length], [['lead'], [], 0, 1]);
 """)
 
+    def test_empty_grader_balance_is_not_a_case_result(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say carry on' });
+process.env.AGENT_COORDINATOR_THREAD_ID = 'coordinator';
+check(`[ "$8" = "--grade" ] || exit 9
+echo '{"error":"openrouter HTTP 402","cost_usd":0}' > "$AGENT_OPS_LOG"
+echo "claim-check: error-let-through"`);
+const {runId} = await start({why:'daily'});
+has(last().text, 'no grades, tests key empty');
+assert(!last().text.includes('right'));
+assert(caseRows().length && caseRows().every(r => r.outcome === 'no-grade' && r.grader_cost_usd === 0));
+assert(logRows().some(r => r.run === runId && r.stage === 'result' && r.outcome === 'incomplete'));
+""")
+
     def test_daily_tells_when_answers_or_grades_are_missing(self):
         self.scenario(r"""
 commit('o/lists', { 'agent-cases/lead.json': list() });
@@ -213,7 +230,7 @@ assert.equal(rows.length, 12);
 const { utc, key, seconds, ...row } = rows.find(row => row.case === 'board' && row.version === now);
 assert.match(key, /^[a-f0-9]{64}$/); assert.equal(typeof seconds, 'number');
 eq(row, { workflow: 'agent-cases', action: 'case', run: runId, why: 'command', agent: 'lead', case: 'board', control: false, model: 'claude-sonnet-5-5', effort: 'high',
-  version: now, outcome: 'right', cost_usd: 0.01, steps: 2, answer: 'carry on compare $& them' });
+  version: now, outcome: 'right', grader_cost_usd: 0.00003, tests_key_empty: false, cost_usd: 0.01, steps: 2, answer: 'carry on compare $& them' });
 eq(allCalls.at(-1), { n: 12, concurrency: 6 });
 eq(rows.filter(row => row.old).map(row => row.version === old), Array(6).fill(true));
 // The same again asks nothing more and still tells.

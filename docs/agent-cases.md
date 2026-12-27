@@ -53,6 +53,7 @@ A `render` script is code of the commit it runs in, also of a pull request that 
 ## What a result means
 
 - **"2 of 3 right"**: three runs, graded one by one. **"1 of 2 right, 1 no answer"**: one run failed, ran out of time or said nothing. That is not wrong, and it does not make the agent look worse. **"no grade"**: the agent answered, and the check could not run.
+- **Grading costs.** Daily and manual runs use `claim-check --grade` with the tests key. Each answered case in `workflows.jsonl` records `grader_cost_usd` separately from the answering agent’s `cost_usd`. A missing price is null. HTTP 402 sets `tests_key_empty` and leaves the case ungraded. The run reports “no grades, tests key empty” or the number already graded if credit ran out partway through.
 - **Kept results.** A case has a result for each full prompt, model with its effort, `right` and `at`. With three graded runs it is not run again. A run without an answer or a grade is made up for next time.
 - **"before"** without `--base` is what main had on the last morning with three graded answers, for the same question and the same place of the list, whatever model filled it. A seat that goes back to an earlier model is compared too. A question with new words has nothing to compare with.
 - **"Warning: ... misses a known fault more often than before"**: a non-control case got worse than before, with both scores named. It blocks nothing; check the change before landing.

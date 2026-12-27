@@ -206,16 +206,19 @@ async function askClaude({ prompt, model, effort }: Pick<Job, "prompt" | "model"
 // Grade one answer and log the run. An empty answer is no answer.
 async function gradeAndLog(job: Job, from: { run: string; why: string }, start: number, { answer, cost, steps }: Answer): Promise<void> {
   const seconds = Math.round((Date.now() - start) / 1000);
-  const outcome = !answer.trim() ? "no-answer" : await inFolder(async folder => {
+  const grade = !answer.trim() ? { outcome: "no-answer" } : await inFolder(async folder => {
     const [claim, evidence] = ["claim", "evidence"].map(name => path.join(folder, name));
     fs.writeFileSync(claim, job.right);
     fs.writeFileSync(evidence, answer);
     // Its refusals stay out of the real logs: a replayed old mistake is no failure of today, and the page of repeated failures counts those rows.
-    return gradeOf(await runCommand(agentCheckBin(undefined), ["claim-check", "--claim-file", claim, "--evidence-file", evidence, "--timeout", "20"],
-      { timeout: MINUTE, env: { ...process.env, AGENT_OPS_LOG: path.join(folder, "checks"), AGENT_HARNESS_GUARD_LOG: path.join(folder, "refusals") } }));
+    const checks = path.join(folder, "checks");
+    const result = await runCommand(agentCheckBin(undefined), ["claim-check", "--claim-file", claim, "--evidence-file", evidence, "--timeout", "20", "--grade"],
+      { timeout: MINUTE, env: { ...process.env, AGENT_OPS_LOG: checks, AGENT_HARNESS_GUARD_LOG: path.join(folder, "refusals") } });
+    const row = fs.existsSync(checks) ? JSON.parse(fs.readFileSync(checks, "utf8").trim()) : {};
+    return { outcome: gradeOf(result), grader_cost_usd: row.cost_usd ?? null, tests_key_empty: row.error === "openrouter HTTP 402" };
   });
   appendWorkflowRow({ workflow: "agent-cases", action: "case", ...from, agent: job.agent, case: job.id, control: job.control, key: job.key, model: job.model.model,
-    effort: job.effort, version: job.version, ...(job.old && { old: true }), outcome, seconds, cost_usd: cost, steps, answer: answer.slice(0, 1500) });
+    effort: job.effort, version: job.version, ...(job.old && { old: true }), ...grade, seconds, cost_usd: cost, steps, answer: answer.slice(0, 1500) });
 }
 
 export { askClaude, byClaude, gradeAndLog, isOff, makeCopy, planCases, startCases, switchCases };

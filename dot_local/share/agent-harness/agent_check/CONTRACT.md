@@ -28,9 +28,10 @@ Before any HTTP dispatch (across both single `classify` and batched `classify_ma
 ## OpenRouter System One Wire Contract & Pinning
 - Endpoint: `POST https://openrouter.ai/api/v1/systemone`. Production mode rejects every other URL (other scheme, host, port, path, query, fragment, userinfo, and loopback) before key lookup or HTTP dispatch. Loopback `http://(127.0.0.1|localhost|[::1]):<port>/api/v1/systemone` is permitted only with explicit test opt-in (`AGENT_CHECK_ALLOW_TEST_LOOPBACK=1` or unit-test `allow_loopback=True`) and an explicit test credential (`sk-or-v1-test-...` or `test-...`); non-test keys on loopback are rejected before dispatch.
 - Redirects: HTTP 3xx redirects are never followed (`ResponseValidationError`, permanent error, never retried).
-- Auth: `Authorization: Bearer <key>`. Key resolution order:
+- Auth: `Authorization: Bearer <key>`. Live key resolution order:
   1. `OPENROUTER_API_KEY` environment variable.
   2. Cached 1Password helper `~/.local/user_scripts/op_read_cached.sh` (overridable via `AGENT_CHECK_OP_HELPER`) reading `op://developer/OpenRouter key - eval-system-one/credential` (overridable via `AGENT_CHECK_OP_REF`; disabled when `AGENT_CHECK_DISABLE_OP=1`). Never invoked when targeting loopback unless `AGENT_CHECK_OP_HELPER` is explicitly set.
+- Experiments (`bench`, `utility-sample`, `claim-check --grade`, explicit `--model` or `stop --message-file`) use only `op://developer/OpenRouter key - tests/credential`. A raw key or another reference fails before lookup with exit 2 and an invalid-arg row. Local loopback fixtures still require fake keys.
 - Request body (per-question contrastive `criteria` from routing config on both single and batched calls; no fallback/provider fields):
   ```json
   {

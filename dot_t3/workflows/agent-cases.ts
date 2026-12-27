@@ -88,6 +88,14 @@ workflow("agent-cases", {
   const outcome = planned.reason || (problems.length && !jobs.length) ? "failed" : problems.length ? "incomplete" : "done";
   const ended = yield* attempt("finish", "finish", async () => {
     const rows = caseRows();
+    const mine = rows.filter(row => row.run === run.id);
+    if (mine.some(row => row.tests_key_empty)) {
+      const graded = mine.filter(row => row.outcome === "right" || row.outcome === "wrong").length;
+      const summary = graded ? graded + " grades saved, tests key empty" : "no grades, tests key empty";
+      log("result", "incomplete", Date.now(), { summary, problems, agents: [], moved: [], chance: 0 });
+      await finish(p, run.id, "incomplete", summary);
+      return { outcome: "incomplete", summary };
+    }
     const summary = report(entries, rows, run.id, problems);
     const result = changes(entries, rows);
     log("result", outcome, Date.now(), { problems, ...result, ...(p.base ? { repair: true } : { held: heldNow(entries, rows) }) });
@@ -101,7 +109,7 @@ workflow("agent-cases", {
       }
     }
     await finish(p, run.id, outcome, summary, alert);
-    return summary;
+    return { outcome, summary };
   });
-  return { outcome, summary: ended.value ?? ended.reason! };
+  return ended.value ?? { outcome: "failed", summary: ended.reason! };
 }));
