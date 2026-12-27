@@ -28,3 +28,5 @@ def seed(root, binary, cache):
 def install_fixture(root):
     if binary := os.environ.get("TEST_CHANGED_FIXTURE"):
         seed(root, binary, Path(os.environ["XDG_CACHE_HOME"]))
+    else:
+        shutil.copy(ROOT / "scripts/blood.py", root / "scripts")

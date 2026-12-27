@@ -236,7 +236,7 @@ def read_pin(pins_path: Path, tool: str, plat: str) -> tuple[str, str, str, str,
     return None
 
 
-def checkout_selector(directory: Path) -> Path:
+def selector_archive() -> bytes:
     import http.client
     import urllib.request
 
@@ -251,24 +251,38 @@ def checkout_selector(directory: Path) -> Path:
         raise ValueError("selector does not match this checkout")
     cache = cache_dir() / "blood" / name
     archive = cache / f"{digest}.tar.gz"
-    data = archive.read_bytes() if archive.is_file() else b""
+    try:
+        data = archive.read_bytes()
+    except FileNotFoundError:
+        data = b""
     if hashlib.sha256(data).hexdigest() != digest:
         base = os.environ.get("CI_TOOL_BASE_URL", "https://github.com")
         url = f"{base}/{repo}/releases/download/{tag}/{filename}"
         try:
             with urllib.request.urlopen(url, timeout=5) as response:
                 data = response.read()
-        except http.client.HTTPException as error:
-            raise ValueError("incomplete selector download") from error
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError("selector checksum mismatch")
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError("selector checksum mismatch")
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            if isinstance(error, PermissionError) or isinstance(getattr(error, "reason", None), PermissionError):
+                raise PermissionError("selector download refused") from error
+            state_dir().mkdir(parents=True, exist_ok=True)
+            (state_dir() / "retry-selector").touch()
+            (state_dir() / "retry").write_text(str(uuid.uuid4()))
+            raise ValueError(f"selector download unavailable: {error}") from error
         cache.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=cache, delete=False) as tmp:
             tmp.write(data)
         os.replace(tmp.name, archive)
-    exe = directory / name
+    (state_dir() / "retry-selector").unlink(missing_ok=True)
+    return data
+
+
+def checkout_selector(directory: Path) -> Path:
+    data = selector_archive()
+    exe = directory / "test-changed"
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as bundle:
-        exe.write_bytes(bundle.extractfile(member).read())
+        exe.write_bytes(bundle.extractfile(exe.name).read())
     exe.chmod(0o700)
     return exe
 
@@ -998,6 +1012,14 @@ def main(argv: list[str]) -> int:
         retry = state_dir() / "retry"
         if retry.is_file():
             retry.replace(state_dir() / "last-attempt")
+        if (state_dir() / "retry-selector").is_file():
+            try:
+                selector_archive()
+            except ValueError as error:
+                print(f"[blood] test-changed: {error}. Keeping the original matcher.", file=sys.stderr)
+            except OSError as error:
+                print(f"[blood] STOP: {error}. Report this failure. Do not bypass protection.", file=sys.stderr)
+                return 1
     if argv == ["work-tools"]:
         start = int(time.time() * 1000)
         names = ("repo-facts", "shx-waiting")

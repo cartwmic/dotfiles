@@ -177,6 +177,17 @@ class BloodPythonParityTests(unittest.TestCase):
             cls._build_dir.cleanup()
             cls._build_dir = None
 
+    def test_selector_names_unreadable_file(self):
+        missing = "tests/alpha/gone.py"
+        request = dict(changes=[dict(path="alpha", literal="alpha", generic=False)],
+                       prefixes=[], suites=[dict(folder="tests/alpha", files=[missing])])
+        binary = self._bins["test-changed"]
+        result = subprocess.run([binary], input=json.dumps(request), text=True,
+                                cwd=binary.parent, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(missing, result.stderr)
+
     def test_compiled_test_selector(self):
         binary = self._bins["test-changed"]
         subprocess.run(

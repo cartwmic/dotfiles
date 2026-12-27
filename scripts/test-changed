@@ -40,7 +40,7 @@ USAGE = "usage: scripts/test-changed [--list] [--slow] [BASE]"
 GENERIC = {"index", "SKILL", "README", "main", "utils", "config", "setup", "init"}
 FULL = "scripts/ci-linux.sh"
 # Files every suite may lean on, or that decide how suites run: a change to one is never answered with a few suites.
-SHARED = ("tests/support/", "scripts/ci-", ".github/", "scripts/test-changed", "blood/test-changed/", "scripts/blood.py", ".chezmoi", "scripts/check-ci-coverage.py")
+SHARED = ("tests/support/", "scripts/ci-", ".github/", "scripts/test-changed", "blood/test-changed/", ".chezmoi", "scripts/check-ci-coverage.py")
 NODE_TEST = re.compile(r"\.test\.(?:m?[jt]s|tsx)$")
 
 
@@ -167,7 +167,7 @@ def select(changed, suites, apart=(), cwd=ROOT, record=None):
     with tempfile.TemporaryDirectory() as scratch:
         try:
             binary = runpy.run_path(str(ROOT / "scripts/blood.py"))["checkout_selector"](Path(scratch))
-        except (OSError, ValueError) as error:
+        except ValueError as error:
             if record is not None:
                 record.update(selector="python", selector_error=str(error))
             why = original_selection(request, cwd)
@@ -175,7 +175,9 @@ def select(changed, suites, apart=(), cwd=ROOT, record=None):
             if record is not None:
                 record["selector"] = "blood"
             result = subprocess.run([binary], input=json.dumps(request), text=True,
-                                    capture_output=True, cwd=cwd, check=True)
+                                    capture_output=True, cwd=cwd)
+            if result.returncode:
+                raise ValueError(f"selector status {result.returncode}: {result.stderr.strip() or 'no output'}")
             why = json.loads(result.stdout)
     placed = {path for paths in why.values() for path in paths}
     return sorted(why), why, [path for path in changed if path not in placed]

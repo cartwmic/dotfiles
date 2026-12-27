@@ -55,7 +55,9 @@ pub fn mentions(text: str, change: Change, prefixes: Vec<str>) -> bool {
     false
 }
 
-pub fn select(input: Request) -> Map<str,Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError } {
+pub struct ReadFailure { pub path: str }
+
+pub fn select(input: Request) -> Map<str,Vec<str>> needs { std.sys.Fs } fails { ReadFailure } {
     let result = Map.new<str,Vec<str>>()
     for suite in input.suites {
         let hits: Vec<str> = []
@@ -68,7 +70,8 @@ pub fn select(input: Request) -> Map<str,Vec<str>> needs { std.sys.Fs } fails { 
         }
         for file in suite.files {
             if remaining.is_empty() { break }
-            let text = std.sys.decode_utf8_lossy(std.sys.Fs.read(file)?)
+            let data = try { std.sys.Fs.read(file)? } catch { _ => fail ReadFailure { path: file.clone() } }
+            let text = std.sys.decode_utf8_lossy(data)
             let next: Vec<u64> = []
             for i in remaining {
                 let change = input.changes[i]
@@ -93,7 +96,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         while std.sys.Stdio.read_in(mut buf)? > 0 {}
         let input = std.json.decode<Request>(buf.to_str()?)?
         std.sys.Stdio.write_out(std.json.encode(select(input)?))?
-    } catch { _ => return 2 }
+    } catch {
+        ReadFailure { path } => { std.sys.Stdio.eprintln("cannot read test file $path"); return 2 }
+        _ => return 2
+    }
     0
 }
 

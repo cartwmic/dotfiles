@@ -83,9 +83,8 @@ class TestChanged(unittest.TestCase):
         for name, text in FILES.items():
             (cls.template / name).parent.mkdir(parents=True, exist_ok=True)
             (cls.template / name).write_text(text)
-        if os.environ.get("TEST_CHANGED_FIXTURE"):
-            import runpy
-            runpy.run_path(str(Path(__file__).with_name("selector_fixture.py")))["install_fixture"](cls.template)
+        import runpy
+        runpy.run_path(str(Path(__file__).with_name("selector_fixture.py")))["install_fixture"](cls.template)
         git(cls.template, "init", "-q", "-b", "main")
         git(cls.template, "add", "-A")
         git(cls.template, "commit", "-q", "-m", "seed")
@@ -157,6 +156,61 @@ class TestChanged(unittest.TestCase):
             self.assertEqual(self.log()[-1]["selector"], route, self.log()[-1])
         archive.unlink()
         self.run_it("--list", "main")
+        self.assertEqual(self.log()[-1]["selector"], "blood")
+
+    @unittest.skipUnless(os.environ.get("TEST_CHANGED_FIXTURE"), "needs the compiled selector")
+    def test_staging_refusals_stop_before_selection(self):
+        self.edit("dot_local/bin/executable_alpha-tool")
+        for event in ("open", "os.chmod"):
+            for flag in ("--list", "--plain"):
+                with self.subTest(event=event, flag=flag):
+                    code = """
+import runpy, sys
+event, flag = sys.argv[1:]
+def protect(name, args):
+    if name == event and str(args[0]).endswith("/test-changed") and (name == "os.chmod" or args[1] == "w"):
+        raise PermissionError("blocked by policy")
+sys.addaudithook(protect)
+sys.argv = ["scripts/test-changed", flag, "main"]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+                    r = subprocess.run([sys.executable, "-IB", "-c", code, event, flag],
+                                       cwd=self.root, text=True, capture_output=True,
+                                       env=dict(os.environ, XDG_STATE_HOME=str(self.state)))
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(r.stdout, "")
+                    self.assertIn("Report this failure", r.stderr)
+                    self.assertIn("blocked by policy", self.log()[-1]["selector_error"])
+                    self.assertEqual(self.log()[-1]["outcome"], "refused")
+
+    def test_installer_edit_still_selects_tests_that_name_it(self):
+        self.edit("tests/alpha/test_literal.py", "# blood.py")
+        git(self.root, "commit", "-qm", "installer test", "tests/alpha/test_literal.py")
+        self.edit("scripts/blood.py", "# update\n" + (REPO / "scripts/blood.py").read_text())
+        result = self.run_it("--list", "main")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("tests/alpha", result.stdout)
+
+    @unittest.skipUnless(os.environ.get("TEST_CHANGED_FIXTURE"), "needs the compiled selector")
+    def test_next_update_retries_a_failed_download_before_an_offline_listing(self):
+        self.edit("dot_local/bin/executable_alpha-tool")
+        self.download = self.state / "release"
+        name, tag, _, repo, filename, digest, _ = (self.root / "scripts/ci-tool-pins.txt").read_text().split()
+        original = self.run_it("--list", "main")
+        self.assertEqual(self.log()[-1]["selector"], "python")
+        self.assertTrue((self.state / "blood/retry").is_file())
+        archive = self.download / repo / "releases/download" / tag / filename
+        archive.parent.mkdir(parents=True)
+        shutil.copy(Path(os.environ["XDG_CACHE_HOME"]) / "blood" / name / f"{digest}.tar.gz", archive)
+        empty = self.state / "empty"
+        empty.mkdir()
+        subprocess.run([sys.executable, "-IB", "scripts/blood.py", "apply", str(empty)],
+                       cwd=self.root, check=True, env=dict(os.environ, HOME=str(self.state),
+                       XDG_STATE_HOME=str(self.state), XDG_CACHE_HOME=str(self.state / "cache"),
+                       CI_TOOL_BASE_URL=self.download.as_uri(), BLOOD_CC="/missing"))
+        archive.unlink()
+        result = self.run_it("--list", "main")
+        self.assertEqual(result.stdout, original.stdout)
         self.assertEqual(self.log()[-1]["selector"], "blood")
 
     def test_blocked_execution_stops_instead_of_selecting_with_python(self):
