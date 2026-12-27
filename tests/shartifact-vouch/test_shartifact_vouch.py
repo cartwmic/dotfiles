@@ -330,6 +330,15 @@ class RawCurl(Base):
 
 
 class Publisher(Base):
+    def test_writer_is_the_publishing_thread_for_drafts_and_final_pages(self):
+        for mode, thread in (("--draft", "first"), ("--sign-off", "second"), ("--draft", "")):
+            r = self.run_publish("--title", "Page", mode, str(self.doc), T3CODE_THREAD_ID=thread)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.server.writer, ("personal", thread) if thread else (None, None))
+            row = self.publish_rows()[-1]
+            self.assertEqual(row["id"], r.stdout.split()[0])
+            self.assertEqual(row["writer_thread"], thread or None)
+
     def run_publish(self, *args, **env):
         global _PUB_CONTRACT_RAN
         run_env = self.env(**env)

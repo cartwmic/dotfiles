@@ -452,6 +452,11 @@ def find_snapshot(state_dir, last_end, hash_):
 def http(base, method, path, body=None):
     req = urllib.request.Request(base + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Content-Type": "application/json"})
+    if method == "POST" and path == "/api/artifacts":
+        writer = os.environ.get("T3CODE_THREAD_ID", "").strip()
+        if writer:
+            req.add_header("X-Origin", "personal")
+            req.add_header("X-Thread", writer)
     with urllib.request.urlopen(req, timeout=60) as resp:
         return json.loads(resp.read())
 

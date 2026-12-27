@@ -82,6 +82,7 @@ class Shartifacts(http.server.BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
 
     def do_POST(self):
+        Shartifacts.writer = (self.headers.get("X-Origin"), self.headers.get("X-Thread"))
         b = self._body()
         Shartifacts.store["id1"] = [b["content"]]
         Shartifacts.log.append(("POST", b["title"]))
@@ -349,6 +350,18 @@ class EscapesTest(Base):
 
 
 class PublishTest(Base):
+    def test_first_report_records_the_agent_that_published_it(self):
+        old = os.environ.get("T3CODE_THREAD_ID")
+        try:
+            os.environ["T3CODE_THREAD_ID"] = "writer"
+            mr.publish(self.url, self.state, "<p>Report</p>")
+            self.assertEqual(Shartifacts.writer, ("personal", "writer"))
+        finally:
+            if old is None:
+                del os.environ["T3CODE_THREAD_ID"]
+            else:
+                os.environ["T3CODE_THREAD_ID"] = old
+
     def test_one_409_is_retried_and_three_fail(self):
         mr.publish(self.url, self.state, "<p>1</p>")
         Shartifacts.conflicts = 1
