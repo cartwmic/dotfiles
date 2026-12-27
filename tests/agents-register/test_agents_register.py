@@ -195,10 +195,12 @@ class TestClean(Case):
             self.assertIn("workflow:" + name, triggers)
             row = next(a for a in self.reg["agents"] if any(t["trigger"] == "workflow:" + name for t in a["triggers"]))
             self.assertEqual(row["brain"], "thread:" + key, name)
+        excluded = {e["id"] for e in self.reg["not_agents"] if e["kind"] == "k8s-dir"}
         by_wl_ns = {a["workload"]["namespace"]: a["workload"] for a in self.reg["agents"] if "workload" in a}
         for d, wl in self.pinned["k8s_workloads"].items():
+            if d in excluded:
+                continue
             self.assertEqual(by_wl_ns.get(wl["namespace"]), wl, d)
-        excluded = {e["id"] for e in self.reg["not_agents"] if e["kind"] == "k8s-dir"}
         for d in self.pinned["k8s_steward_dirs"]:
             self.assertTrue("own-pod:" + d in hosts or "bridge:" + d in triggers or "shim:" + d in triggers or d in excluded, d)
         used = {t["approval_row"] for a in self.reg["agents"] for t in a["triggers"]} | {e["id"] for e in self.reg["not_agents"] if e["kind"] == "approval-row"}
@@ -337,9 +339,9 @@ class TestShape(Case):
             self.fails(f"agents[{name}].workload: missing", reg=reg)
 
     def test_duplicate_workload_and_namespace(self):
-        self.agent("spotify-steward")["workload"] = copy.deepcopy(self.agent("budget-steward")["workload"])
-        self.fails("agents[spotify-steward].workload.namespace: duplicate of budget-steward")
-        self.fails("agents[spotify-steward].workload: duplicate of budget-steward")
+        self.agent("homelab-steward")["workload"] = copy.deepcopy(self.agent("budget-steward")["workload"])
+        self.fails("agents[homelab-steward].workload.namespace: duplicate of budget-steward")
+        self.fails("agents[homelab-steward].workload: duplicate of budget-steward")
 
     def test_bad_workload_kind_name_and_namespace(self):
         reg = copy.deepcopy(self.reg)
@@ -372,8 +374,8 @@ class TestCoverage(Case):
         self.fails("workflow:steward-ghost is not a spec in stewards.ts")
 
     def test_a_pinned_k8s_workload_mismatch(self):
-        self.pinned["k8s_workloads"]["spotify-steward"]["name"] = "other-pod"
-        self.fails("agents[spotify-steward].workload: expected deployment other-pod from k8s/spotify-steward, got deployment agent-pod")
+        self.pinned["k8s_workloads"]["budget-steward"]["name"] = "other-pod"
+        self.fails("agents[budget-steward].workload: expected deployment other-pod from k8s/budget-steward, got deployment budget-steward")
 
     def test_an_extra_workload_on_non_k8s_row(self):
         self.agent("steward-retro")["workload"] = {"namespace": "steward-retro", "kind": "deployment", "name": "retro"}
@@ -410,8 +412,8 @@ class TestCoverage(Case):
         self.fails("not_agents k8s-dir gone-steward: no such k8s directory")
 
     def test_a_pod_host_without_a_directory(self):
-        self.pinned["k8s_steward_dirs"].remove("spotify-steward")
-        self.fails("agents: host own-pod:spotify-steward has no k8s/spotify-steward directory")
+        self.pinned["k8s_steward_dirs"].remove("budget-steward")
+        self.fails("agents: host own-pod:budget-steward has no k8s/budget-steward directory")
 
     def test_a_lead_type_removed_from_lead_types(self):
         self.agent("budget-steward")["lead_types"] = []

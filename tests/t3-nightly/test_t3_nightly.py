@@ -34,7 +34,7 @@ LOGIN, TICKET = "login-that-must-stay-secret", "ticket-that-must-stay-secret"
 HERE = os.uname().nodename.split(".")[0]
 ROW = '  t3-nightly:\n    enabled: true\n    hosts: [%s]\n    approved_by: x\n    approved_at: "2026-12-24"\n  other:\n    enabled: true\n' % HERE
 OFF = ".config/agent-harness/t3-nightly.off"
-ALL = ["agent-host", "homelab-steward", "spotify-steward", "budget-steward", "omarchy"]   # the machines that are on as delivered
+ALL = ["agent-host", "homelab-steward", "budget-steward", "omarchy"]   # the machines that are on as delivered
 
 
 class Case(unittest.TestCase):
@@ -133,7 +133,7 @@ class Nights(Case):
     def test_a_new_build_reaches_every_machine_in_order_the_same_night(self):
         lines = self.night()
         self.assertEqual(self.asked, [(name, NEW) for name in ALL])
-        self.assertEqual([(line["result"], line["before"], line["after"], line["minutes_away"]) for line in lines], [("done", OLD, NEW, 4.0)] * 5)
+        self.assertEqual([(line["result"], line["before"], line["after"], line["minutes_away"]) for line in lines], [("done", OLD, NEW, 4.0)] * len(ALL))
         self.assertEqual(self.told, [])
 
     def test_an_agent_host_that_does_not_come_back_stops_the_night_and_is_told(self):
@@ -188,7 +188,7 @@ class Nights(Case):
                 self.setUp()
                 lines = self.night({"homelab-steward": says})
                 self.assertEqual([name for name, _ in self.asked], self.names)
-                self.assertEqual([line["result"] for line in lines], ["done", "left out", "done", "done", "done"])
+                self.assertEqual([line["result"] for line in lines], ["done", "left out"] + ["done"] * (len(ALL) - 2))
                 self.assertEqual(self.versions, {**dict.fromkeys(ALL, NEW), "homelab-steward": OLD})
                 self.assertNotIn("programs", lines[1])
                 self.assertEqual(len(self.told), 1)
@@ -196,8 +196,8 @@ class Nights(Case):
 
     def test_a_launcher_older_than_its_t3_is_renewed_before_the_new_build_is_asked_for(self):
         lines = self.night(launchers={**dict.fromkeys(ALL, "0.1.18-nightly.20261221.6587"), "omarchy": OLD})   # omarchy's fits
-        self.assertEqual(self.asked, [ask for name in ALL[:4] for ask in ((name, "renew"), (name, NEW))] + [("omarchy", NEW)])
-        self.assertEqual([(line["result"], line.get("launcher"), line.get("launcher_minutes"), line["minutes_away"]) for line in lines], [("done", OLD, 0.5, 4.0)] * 4 + [("done", None, None, 4.0)])
+        self.assertEqual(self.asked, [ask for name in ALL[:-1] for ask in ((name, "renew"), (name, NEW))] + [("omarchy", NEW)])
+        self.assertEqual([(line["result"], line.get("launcher"), line.get("launcher_minutes"), line["minutes_away"]) for line in lines], [("done", OLD, 0.5, 4.0)] * (len(ALL) - 1) + [("done", None, None, 4.0)])
         self.assertEqual(self.told, [])
 
     def test_a_night_without_a_new_build_restarts_nothing(self):
@@ -237,17 +237,17 @@ class Nights(Case):
 
     def test_the_checks_are_made_again_before_each_machine(self):
         lines = self.night(why=lambda asked, now: "a backup runs" if asked == 2 else None)
-        self.assertEqual([(line["machine"], line["result"]) for line in lines], [("agent-host", "done"), ("homelab-steward", "done"), ("spotify-steward", "skipped")])
+        self.assertEqual([(line["machine"], line["result"]) for line in lines], [("agent-host", "done"), ("homelab-steward", "done"), ("budget-steward", "skipped")])
         self.assertEqual(({line["run"] for line in lines}, self.told), ({self.job.RUN}, []))
 
     def test_a_machine_with_the_newest_build_gets_only_its_programs(self):
         lines = self.night(versions={"agent-host": NEW, "homelab-steward": "0.1.19-nightly.20261225.6800"})
-        self.assertEqual([name for name, _ in self.asked], ["spotify-steward", "budget-steward", "omarchy"])
-        self.assertEqual([len(line.get("programs", [])) for line in lines], [1, 1, 1, 0, 1])   # the budget steward's programs are part of its image
+        self.assertEqual([name for name, _ in self.asked], ["budget-steward", "omarchy"])
+        self.assertEqual([len(line.get("programs", [])) for line in lines], [1, 1, 0, 1])   # the budget steward's programs are part of its image
 
     def test_a_program_that_fails_is_told_and_does_not_stop_the_order(self):
         lines = self.night(programs=[{"program": "claudeAgent", "result": "left", "why": "Active turns"}, {"program": "pi", "result": "failed", "why": "exit 1"}])
-        self.assertEqual([line["result"] for line in lines], ["done"] * 5)
+        self.assertEqual([line["result"] for line in lines], ["done"] * len(ALL))
         self.assertEqual(len(self.told), 1)
         self.assertIn("pi could not be updated on omarchy: exit 1.", self.told[0])
         self.assertNotIn("claudeAgent", self.told[0])

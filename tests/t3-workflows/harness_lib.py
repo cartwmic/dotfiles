@@ -265,7 +265,7 @@ const t3DbFile = path.join(tmpRoot, 'statev2.sqlite');
 try { makeT3Db(t3DbFile, healthyDbRows()); } catch (e) { console.error(`no scratch T3 database: ${e.message}`); }
 process.env.WATCHDOG_T3_DB = t3DbFile;
 
-const K8S_STEWARDS_UNDER_TEST = [['media-steward', 'StatefulSet', 'media-steward-bridge'], ['homelab-steward', 'Deployment', 'homelab-steward'], ['budget-steward', 'Deployment', 'budget-steward'], ['spotify-steward', 'Deployment', 'agent-pod']];
+const K8S_STEWARDS_UNDER_TEST = [['media-steward', 'StatefulSet', 'media-steward-bridge'], ['homelab-steward', 'Deployment', 'homelab-steward'], ['budget-steward', 'Deployment', 'budget-steward']];
 const k8sDir = path.join(tmpRoot, 'k8s');
 fs.mkdirSync(k8sDir, { recursive: true });
 const k8sCalls = path.join(tmpRoot, 'kubectl-calls.log');
@@ -2516,7 +2516,7 @@ fresh12();
   same([row.stalledThreads, row.orphanSubagents, row.stewardFaults, row.outcome], [0, 0, 0, 'quiet'], 'healthy scan counts');
   same([row.threadCheckFailures, row.threadCheckStreak], [0, 0], 'a healthy scan has no failed read');
   const kube = calls(k8sCalls);
-  same(kube.map((l) => l.split(' ')[0]).sort(), ['budget-steward', 'homelab-steward', 'media-steward', 'spotify-steward'], 'kubectl was asked about the four namespaces');
+  same(kube.map((l) => l.split(' ')[0]).sort(), ['budget-steward', 'homelab-steward', 'media-steward'], 'kubectl was asked about the three namespaces');
   for (const l of kube) { const [, mode, file, secret] = l.split(' '); same([mode, secret], ['600', '1'], `the kubeconfig is 0600 and holds the secret while kubectl reads it (${l})`); if (fs.existsSync(file) || fs.existsSync(path.dirname(file))) fail(`the kubeconfig was left behind: ${file}`); }
   same(calls(opCalls), ['read op://developer/homelab-bot/kubeconfig', 'read op://developer/homelab-bot/kubeconfig'].slice(0, 1), 'op was asked for the view-only kubeconfig once');
   for (const f of [wfLog, alertedFile]) if (fs.existsSync(f) && fs.readFileSync(f, 'utf8').includes(KUBECONFIG_SENTINEL)) fail(`the kubeconfig reached ${f}`);
@@ -2743,10 +2743,10 @@ const k8sFault = async (what, i, opts, expectDetail, n = 1) => {
   await k8sFault('media-steward with no ready replica', 0, { ready: 0 }, 'media-steward: 0 of 1 replicas ready');
   await k8sFault('homelab-steward below its replicas', 1, { desired: 2, ready: 1 }, 'homelab-steward: 1 of 2 replicas ready');
   await k8sFault('budget-steward with a pod that is not ready', 2, { podReady: false, ready: 1 }, 'budget-steward: budget-steward-0 is Running, not Ready');
-  await k8sFault('spotify-steward with a pending pod', 3, { phase: 'Pending', podReady: false, ready: 0 }, 'spotify-steward: agent-pod-0 is Pending', 2);
+  await k8sFault('homelab-steward with a pending pod', 1, { phase: 'Pending', podReady: false, ready: 0 }, 'homelab-steward: homelab-steward-0 is Pending', 2);
   await k8sFault('a restart storm', 1, { restarts: 4, lastTerminatedMinAgo: 6 }, 'homelab-steward: restart storm');
   await k8sFault('a crash loop', 2, { restarts: 1, waiting: 'CrashLoopBackOff' }, 'budget-steward: restart storm');
-  await k8sFault('a workload that is gone', 3, { noWorkload: true }, 'spotify-steward: deployment agent-pod is not in namespace spotify-steward');
+  await k8sFault('a workload that is gone', 2, { noWorkload: true }, 'budget-steward: deployment budget-steward is not in namespace budget-steward');
   await k8sFault('empty selector.matchLabels', 1, { matchLabels: {} }, 'homelab-steward: deployment homelab-steward has no selector.matchLabels');
   await k8sFault('missing selector.matchLabels', 1, { matchLabels: null }, 'homelab-steward: deployment homelab-steward has no selector.matchLabels');
   await k8sFault('misdirected selector matching zero pods', 1, { matchLabels: { app: 'wrong-pod' } }, 'homelab-steward: deployment homelab-steward selector matched 0 pods while 1/1 ready');
@@ -2759,10 +2759,10 @@ const k8sFault = async (what, i, opts, expectDetail, n = 1) => {
   if (!newestScan().stewards.includes('homelab-steward=0/1 rolling-out')) fail(`the rollout is not shown: ${newestScan().stewards}`);
   // a fault clears and alerts again; a fault in two stewards is two alerts
   fresh12();
-  setK8s(0, { ready: 0, podReady: false }); setK8s(3, { desired: 2, ready: 1 });
+  setK8s(0, { ready: 0, podReady: false }); setK8s(2, { desired: 2, ready: 1 });
   alerted12('two stewards fault', await runAsync(WD, {}));
-  same(newestScan().stewardFaults, 3, 'media-steward zero-ready and its pod, and spotify-steward short: three faults');
-  told('two stewards fault', 'media-steward', 'media-steward', 'spotify-steward');
+  same(newestScan().stewardFaults, 3, 'media-steward zero-ready and its pod, and budget-steward short: three faults');
+  told('two stewards fault', 'media-steward', 'media-steward', 'budget-steward');
   healthyK8s();
   await stillQuiet('the stewards recover');
   same(alertedNow().stewards, {}, 'recovered stewards are forgotten');
