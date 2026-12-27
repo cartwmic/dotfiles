@@ -60,6 +60,7 @@ class RoleCost(unittest.TestCase):
         (self.bin / "t3").write_text(FAKE_T3)
         (self.bin / "t3").chmod(0o755)
         self.count = 0
+        t3_store.add(self.userdata.parent, TABLES + "threads", thread_id="root", payload_json="{}")
         self.turn("Seat: Old", "claudeAgent", "seat-old", usage(9, 9, 9, 9, "claude-a"), at="2026-01-01T12:00:00.000Z")
 
     def sql(self, script):
@@ -90,16 +91,39 @@ class RoleCost(unittest.TestCase):
         env = {"PATH": str(self.bin), "HOME": str(self.userdata.parent), "T3CODE_HOME": str(self.userdata.parent)}
         return subprocess.run([sys.executable, str(COMMAND), *(args or ("--since", DAY, "--until", DAY))], env=env, capture_output=True, text=True, timeout=30)
 
-    def test_breakdown_prices_saved_history_once_across_models(self):
-        # Replay the cache-read example using the recorded list price per million.
-        count = 286_649_612
-        self.turn("Seat: Lead\nBoard item: JOB-12", "codex", "codex", usage(0, count, 0, 0, "a", "b"))
-        self.cost(bucket("codex", "a", 0, count * 0.40 / 1_000_000, 0, 0))
+    def test_breakdown_prices_saved_history_once_across_days_and_models(self):
+        first, second = "2026-12-26", "2026-12-27"
+        brief = "Seat: Lead\nBoard item: JOB-12"
+        for time, count in [(first + "T23:53:58Z", 248_972_805), (second + "T02:36:02Z", 37_676_807),
+                            (second + "T02:44:21Z", 7_753_465)]:
+            self.turn(brief, "codex", "codex", usage(0, count, 0, 0, "a", "b"), at=time)
+        # Daily billing includes cache reads missing from the finished-turn log.
+        self.cost(dict(bucket("codex", "a", 0, 100, 0, 0, first), pricedCachedInputTokens=250_000_000),
+                  dict(bucket("codex", "a", 0, 20, 0, 0, second), pricedCachedInputTokens=50_000_000))
+        result = self.run_it("--since", first, "--until", second, "--breakdown", "--through", second + "T02:36:02Z")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["rows"], [dict(job="JOB-12", role="lead", kind="cacheRead", tokens=286_649_612, cents=11466)])
+        self.assertEqual((report["totalCents"], report["turns"]), (11466, 2))
+
+    def test_breakdown_inherits_only_missing_jobs_and_keeps_helper_counts_separate(self):
+        self.turn("Seat: Lead\nYour job is the part of JOB-12", "codex", "codex", usage(1, 0, 0, 0, "a"))
+        self.turn("Seat: Builder", "codex", "codex", dict(usage(2, 0, 0, 0, "a"), otherUsage={"inputTokens": 40, "outputTokens": 2}))
+        self.turn("Seat: Reviewer", "codex", "codex", usage(3, 0, 0, 0, "a"))
+        self.turn("Seat: Test Player\nBoard item JOB-14", "codex", "codex", usage(4, 0, 0, 0, "a"))
+        self.turn("Seat: Lead\nYour job is one part of board item JOB-15", "codex", "codex", usage(5, 0, 0, 0, "a"))
+        for child, parent in [("t3", "t2"), ("t4", "t3"), ("t5", "t2")]:
+            t3_store.add(self.userdata.parent, TABLES + "threads", thread_id=child,
+                         payload_json=json.dumps({"lineage":{"parentThreadId":parent}}))
+        self.cost(bucket("codex", "a", 15, 0, 0, 0))
         result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
-        self.assertEqual(report["rows"], [dict(job="JOB-12", role="lead", kind="cacheRead", tokens=count, cents=11466)])
-        self.assertEqual(report["totalCents"], 11466)
+        self.assertEqual([(r["job"], r["role"], r["tokens"], r["cents"]) for r in report["rows"]], [
+            ("JOB-12", "builder", 2, 200), ("JOB-12", "lead", 1, 100), ("JOB-12", "reviewer", 3, 300),
+            ("JOB-14", "test", 4, 400), ("JOB-15", "lead", 5, 500)])
+        self.assertEqual(report["unpricedHelpers"], [dict(job="JOB-12", role="builder", inputTokens=40, outputTokens=2)])
+        self.assertEqual(report["totalCents"], 1500)
 
     def test_breakdown(self):
         self.turn("Seat: Lead\nBoard item: AGENT-12 (private text)", "codex", "codex", usage(3, 1, 0, 0, "a"))
@@ -113,6 +137,10 @@ class RoleCost(unittest.TestCase):
         self.assertNotIn("private", result.stdout)
         report = json.loads(result.stdout)
         rows = {(r["job"], r["role"], r["kind"]): (r["tokens"], r["cents"]) for r in report["rows"]}
+        self.assertEqual(len(rows), len(report["rows"]))
+        self.assertEqual(rows["AGENT-12", "lead", "cacheRead"], (1, 100))
+        self.assertEqual(rows["AGENT-13", "lead", "input"], (1, 200))
+        self.assertEqual(rows["unassigned", "not placed", "input"], (0, 100))
         self.assertEqual(rows["AGENT-12", "lead", "input"], (3, 600))
         self.assertEqual(rows["AGENT-13", "lead", "cacheRead"], (3, 300))
         self.assertEqual(rows["owner/repo#31", "reviewer", "cacheWrite"], (1, 300))
