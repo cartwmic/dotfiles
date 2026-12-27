@@ -20,6 +20,8 @@ pub struct Quote {
 pub struct Mark {
     pub quote: Quote
     pub kind: str
+    pub scope: str = ""
+    pub condition: str = ""
     pub uncertain: bool = false
     pub target: Option<Quote> = .None
     pub subject: str = ""
@@ -49,6 +51,9 @@ pub struct Span {
 pub struct Tag {
     pub tag_id: str
     pub kind: str
+    pub scope: str
+    pub condition: str
+    pub check_practice: bool
     pub uncertain: bool
     pub passage: Span
     pub target: Option<Span>
@@ -130,6 +135,16 @@ pub fn resolve(r: Reading) -> Record fails { Invalid } {
     for m in r.marks {
         let p = locate(messages,m.quote)?
         if !allowed(p.role,m.kind) { fail Invalid { detail: "invalid tag for speaker" } }
+        if m.kind == "promise" {
+            if m.scope != "standing" && m.scope != "next" && !(m.uncertain && m.scope.is_empty()) {
+                fail Invalid { detail: "promise needs a scope" }
+            }
+            if !m.condition.is_empty() && (m.condition.trim().is_empty() || !p.words.contains(m.condition)) {
+                fail Invalid { detail: "quote must include the promise condition" }
+            }
+        } else if !m.scope.is_empty() || !m.condition.is_empty() {
+            fail Invalid { detail: "scope and condition require a promise" }
+        }
         let target: Option<Span> = match m.target {
             .Some(q) => {
                 let t = locate(messages,q)?
@@ -152,7 +167,12 @@ pub fn resolve(r: Reading) -> Record fails { Invalid } {
         let id = key(r.thread_id,p,m.kind)
         if target is .Some(t) { id.push(key(r.thread_id,t,"target")) }
         if !seen.insert(id.clone()) { fail Invalid { detail: "duplicate tag" } }
-        result.tags.push(Tag { tag_id: id,kind: m.kind.clone(),uncertain:m.uncertain,passage: p,target,subject:m.subject.clone(),board_items:m.board_items.clone(),links:m.links.clone() })
+        result.tags.push(Tag {
+            tag_id:id,kind:m.kind.clone(),scope:m.scope.clone(),condition:m.condition.clone(),
+            check_practice:m.kind == "promise" && m.scope == "standing" && !m.uncertain,
+            uncertain:m.uncertain,passage:p,target,subject:m.subject.clone(),
+            board_items:m.board_items.clone(),links:m.links.clone()
+        })
     }
     result
 }

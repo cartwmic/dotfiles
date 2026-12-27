@@ -22,7 +22,7 @@ test "overlapping marks preserve mixed messages and exact byte offsets" {
     let r = example()
     let q = Quote {message_id:"a",words:"Done.",start_byte:.Some(4)}
     r.marks.push(Mark {quote:q.clone(),kind:"state"})
-    r.marks.push(Mark {quote:Quote {message_id:"a",words:"I'll check."},kind:"promise"})
+    r.marks.push(Mark {quote:Quote {message_id:"a",words:"I'll check."},kind:"promise",scope:"next"})
     r.marks.push(Mark {quote:Quote {message_id:"b",words:"Fix it."},kind:"ask",target:.Some(q.clone())})
     r.marks.push(Mark {quote:Quote {message_id:"b",words:"Fix it."},kind:"rule"})
     let out = resolve(r)?
@@ -32,6 +32,27 @@ test "overlapping marks preserve mixed messages and exact byte offsets" {
     assert out.tags[2].tag_id != out.tags[3].tag_id
     assert out.tags[2].target.is_some()
     assert out.candidates.is_empty()
+}
+
+test "only a settled standing promise triggers the practice check" {
+    let r = example()
+    r.messages[0].text = "If a test fails, I'll check the log."
+    r.marks.push(Mark {quote:Quote {message_id:"a",words:r.messages[0].text.clone()},kind:"promise"})
+    assert refused(r)
+    r.marks[0].scope = "next"
+    assert !resolve(r)?.tags[0].check_practice
+    r.marks[0].scope = "standing"
+    r.marks[0].condition = "If a test fails"
+    let result = resolve(r)?
+    assert result.tags[0].check_practice
+    assert result.tags[0].condition == "If a test fails"
+    r.marks[0].uncertain = true
+    assert !resolve(r)?.tags[0].check_practice
+    r.marks[0].condition = "If the build fails"
+    assert refused(r)
+    r.marks[0].condition = ""
+    r.marks[0].kind = "state"
+    assert refused(r)
 }
 
 test "a later correction creates one candidate per question without inventing an answer" {
@@ -63,7 +84,7 @@ test "refuse ambiguous, stale, split UTF-8 or future references" {
         assert refused(r)
     }
     let r = example()
-    r.marks.push(Mark {quote:Quote {message_id:"a",words:"I'll check."},kind:"promise",target:.Some(Quote {message_id:"b",words:"Fix it."})})
+    r.marks.push(Mark {quote:Quote {message_id:"a",words:"I'll check."},kind:"promise",scope:"next",target:.Some(Quote {message_id:"b",words:"Fix it."})})
     assert refused(r)
 }
 
