@@ -383,12 +383,34 @@ await scan();
 same([slotRows().at(-1).outcome, Boolean(slotRows().at(-1).lead_next_action_id), slotCoordSends().length], ['unavailable', true, 4], 'failed lead-next logs correlated lead_next_action_id');
 process.env.WATCHDOG_LEAD_NEXT_BIN = leadNextBin;
 
+setPick({ pick: null, wake_id: 'pause-1', wake: 'AGENT-400', wake_model: 'neon', paused: ['AGENT-400'], waiting: [{ key: 'AGENT-300' }],
+  models: [{ name: 'neon', instanceId: 'antigravity', eligible: true, headroomPerHour: 0.6 }] });
+addSettled('mcp:launch:resume', at(8.01));
+hour = 8.04;
+await scan();
+same([slotRows().at(-1).outcome, slotRows().at(-1).pick_item, slotCoordSends().length], ['told', 'AGENT-400', 5], 'a return wins over the new start');
+if (!slotCoordSends().at(-1).stdin.includes('Resume AGENT-400 before starting new work. Room on neon.')) fail('name the resting job');
+hour = 8.05;
+await scan();
+same(slotCoordSends().length, 5, 'do not repeat a return');
+
+addSettled('mcp:launch:same-pause', at(8.051));
+hour = 8.06;
+await scan();
+same(slotCoordSends().length, 5, 'same pause stays quiet through another settlement');
+setPick({ pick: null, wake_id: 'pause-2', wake: 'AGENT-400', wake_model: null, paused: ['AGENT-400'] });
+addSettled('mcp:launch:later-pause', at(8.07));
+hour = 8.08;
+await scan();
+if (!slotCoordSends().at(-1).stdin.includes('choose the account manually')) fail('no automatic replacement');
+same(slotCoordSends().length, 6, 'a later pause of the same job needs a fresh notice');
+
 // 7. STEWARD_WATCHDOG_SLOT_WAKE=0 suppresses wakes on the next scan.
 fs.writeFileSync(watchdogEnv, 'STEWARD_WATCHDOG_SLOT_WAKE=0\n');
 addSettled('mcp:launch:while-off', new Date(START + 8.05 * HOUR).toISOString(), 'Lead');
 hour = 8.1;
 await scan();
-same([slotRows().at(-1).outcome, slotCoordSends().length], ['off', 4], 'off switch suppresses slot-open wake');
+same([slotRows().at(-1).outcome, slotCoordSends().length], ['off', 6], 'off switch suppresses slot-open wake');
 """)
 
 
