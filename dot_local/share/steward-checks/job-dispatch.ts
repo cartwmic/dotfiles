@@ -27,7 +27,12 @@ interface State {
 // Match build_rotation in lead-next for tables installed before lead_rotation.
 export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = [], kind: "lead" | "player" = "lead"): LeadRotationEntry[] {
   const allowedModel = (r: LeadRotationEntry) => kind === "player" || r.instanceId !== "claudeAgent" || r.model.startsWith("claude-opus-");
-  if (seats.lead_rotation?.length) return seats.lead_rotation.filter(allowedModel);
+  function effort(r: LeadRotationEntry) {
+    if (kind !== "lead" || r.instanceId !== "antigravity" || r.model !== "gemini-4-neon") return r;
+    return { ...r, label: "Gemini 4 Neon high (via Antigravity)",
+      options: [...r.options.filter(o => o.id !== "thought_level"), { id: "thought_level", value: "high" }] };
+  }
+  if (seats.lead_rotation?.length) return seats.lead_rotation.filter(allowedModel).map(effort);
   const result: LeadRotationEntry[] = [];
   for (const r of [{ name: "lead", ...seats.lead }, ...seats.reviewers]) {
     if (!allowedModel(r)) continue;
@@ -38,7 +43,7 @@ export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = [], 
   for (const r of defaults) {
     if (r.instanceId === "antigravity" && !result.some(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model))) result.push(r);
   }
-  return result;
+  return result.map(effort);
 }
 
 type Status = Pick<LeadRotationEntry, "name" | "instanceId" | "model"> & { eligible: boolean; reason?: string };
@@ -75,6 +80,18 @@ export function refused({ code, timedOut, stderr }: { code: number; timedOut: bo
   );
 }
 
+export function pausedLeads(handoffs: Record<string, {lead?: string; handoff?: string}>) {
+  const paused = new Set<string>(), running = new Set<string>();
+  for (const row of Object.values(handoffs)) {
+    const lead = row.lead || /^Given to:\s+(\S+)/.exec(row.handoff ?? "")?.[1];
+    if (!lead) continue;
+    const waiting = /^Waits for: (renewal:|room on |a (free )?place)/i.test(row.handoff ?? "");
+    (waiting ? paused : running).add(lead);
+  }
+  for (const lead of running) paused.delete(lead);
+  return paused;
+}
+
 export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number) {
   const dbFile = join(home, ".t3/userdata/statev2.sqlite");
   const lock = join(dir, "dispatch.lock");
@@ -109,17 +126,22 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       state.starts = state.starts.filter((s) => !s.reported || Date.parse(s.at) >= first);
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
       const handoffFile = join(dir, "../../agent-ops/watchdog-alerted.json");
-      if (existsSync(handoffFile)) {
-        const handoffs = JSON.parse(readFileSync(handoffFile, "utf8")).handoffs ?? {};
-        const paused = new Set<string>(), running = new Set<string>();
-        for (const row of Object.values(handoffs) as {lead?: string; handoff?: string}[]) {
-          if (!row.lead) continue;
-          const waiting = /^Waits for: (renewal:|room on |a (free )?place)/i.test(row.handoff ?? "");
-          (waiting ? paused : running).add(row.lead);
-        }
-        for (const turns of groups.values()) for (const t of turns)
-          t.paused = paused.has(t.id) && !running.has(t.id);
+      const plane = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
+      const handoffs = existsSync(handoffFile) ? JSON.parse(readFileSync(handoffFile, "utf8")).handoffs ?? {} : {};
+      let queue = "";
+      if (args.length) {
+        const project = args[1]?.split("-")[0];
+        if (!project || !/^[A-Z][A-Z0-9]*$/.test(project)) throw Error("Supply a project key");
+        const fresh = await runCommandResult(plane, ["list", project, "--state", "Todo", "--json", "--leads"], {
+          timeout: 90000, env: { ...process.env, LEAD_NEXT_JOB_KIND: "lead" },
+        });
+        if (fresh.code !== 0 || fresh.timedOut) throw Error("Cannot refresh lead assignments");
+        queue = fresh.stdout;
+        for (const key of Object.keys(handoffs)) if (key.startsWith(project + "-")) delete handoffs[key];
+        for (const row of JSON.parse(queue)) if (row.group === "started") handoffs[row.key] = row;
       }
+      const paused = pausedLeads(handoffs);
+      for (const turns of groups.values()) for (const t of turns) t.paused = paused.has(t.id);
       const measured = weekly
         .filter((a) => groups.has(account(a)))
         .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
@@ -177,6 +199,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         return {
           account: a.key,
           reading: a.at,
+          paused: [...a.jobs.values()].filter(j => j.turn.paused && j.turn.end != null).map(j => j.turn.id),
           rate: a.rate,
           recent: a.recent,
           pending: a.pending,
@@ -194,7 +217,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const available = availableAccounts(accounts, state.starts);
       const ready = available.filter(a => choose([a], kind));
       for (const row of weekly) {
-        const a = accounts.find(f => f.key === account(row));
+        const a = accounts.find(f => f.meter === row.key);
         const canStart = !!a && ready.includes(a);
         Object.assign(row, { jobReady: canStart, overPace: !!a && a.recent > a.rate });
         if (!a) continue;
@@ -234,13 +257,18 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           return "Wait in Todo. " + reasons.join(". ");
         }
         if (!ready.length) return wait();
-        const allowances = rows.filter(row => ready.some(a => a.key === account(row)));
+        const allowances = rows.filter(row => ready.some(a => a.meter === row.key));
         const snapshot = join(dir, "dispatch-reading.jsonl");
         writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances }) + "\n", { mode: 0o600 });
+        const boardFile = join(dir, "dispatch-board.json");
+        if (kind === "lead") writeFileSync(boardFile, queue, { mode: 0o600 });
         const board = await runCommandResult(picker, ["--json", "--project", item.split("-")[0]!], {
           timeout: 90000,
-          env: { ...process.env, LEAD_NEXT_WORKFLOWS_LOG: snapshot, LEAD_NEXT_JOB_KIND: kind },
-        }).finally(() => unlinkSync(snapshot));
+          env: { ...process.env, LEAD_NEXT_BOARD_FILE: kind === "lead" ? boardFile : "", LEAD_NEXT_WORKFLOWS_LOG: snapshot, LEAD_NEXT_JOB_KIND: kind },
+        }).finally(() => {
+          unlinkSync(snapshot);
+          if (kind === "lead") unlinkSync(boardFile);
+        });
         if (board.code) throw Error("lead-next could not read the board");
         const report = JSON.parse(board.stdout);
         const next = report.pick?.item;
@@ -334,7 +362,6 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
         log("started", { id: start.id, item, kind, account: pick.key, points: start.cost });
         if (kind === "lead") {
-          const plane = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
           for (const command of [["transition", item, "--state", "In Progress"], ["comment", item, "--text", "Given to: " + start.id]]) {
             const result = await runCommandResult(plane, command, { timeout: 30000 });
             if (result.code !== 0 || result.timedOut) {
@@ -342,6 +369,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
               return "Started " + start.id + ". Board update failed at " + command[0] + " for " + item + ". Record the assignment before starting more work.";
             }
           }
+          log("board-updated", { item, id: start.id });
         }
         return "Started " + start.id;
       }

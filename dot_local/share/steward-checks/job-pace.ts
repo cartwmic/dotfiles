@@ -126,7 +126,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   function pendingCost(horizon = hours) {
     let pending = unmetered;
     for (const { turn, ms, first } of entries) {
-      if (turn.finished || turn.paused || turn.kind === "other" || turn.movedAway) continue;
+      if (turn.finished || (turn.paused && turn.end != null) || turn.kind === "other" || turn.movedAway) continue;
       const estimate = estimates[turn.kind];
       if (!estimate) {
         pending = Infinity;
@@ -157,12 +157,15 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
       sameReset(samples[j]!.resetsAt, last.resetsAt);
     while (sameWindow(i - 1) && samples[i - 1]!.usedPercent === last.usedPercent) i--;
     if (i < samples.length - 1 && sameWindow(i - 1)) {
+      const rose = Date.parse(samples[i]!.at);
       const previous = samples[--i]!.usedPercent!;
       while (sameWindow(i - 1) && samples[i - 1]!.usedPercent === previous) i--;
       const since = Date.parse(samples[i]!.at);
       if (previous < last.usedPercent! && since < at) {
         from = since;
-        current = (last.usedPercent! - previous) * HOUR / (at - since);
+        // Compare rising edges. A flat value only slows the estimate once
+        // it has lasted longer than the preceding interval.
+        current = (last.usedPercent! - previous) * HOUR / Math.max(rose - since, at - rose);
       }
     }
     let total = 0, stopped = 0;
@@ -170,13 +173,13 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
       const ms = overlap(t, from, at);
       total += ms;
       const latest = jobs.get(t.id)!.turn;
-      if (latest.finished || latest.movedAway || latest.paused) stopped += ms;
+      if (latest.finished || latest.movedAway || (latest.paused && latest.end != null)) stopped += ms;
     }
     if (total) current *= (total - stopped) / total;
   }
   function recentRate() {
     const activeRate = entries.reduce((sum, { turn, ms }) => {
-      if (turn.end || turn.finished || turn.movedAway || turn.paused) return sum;
+      if (turn.end || turn.finished || turn.movedAway) return sum;
       if (turn.kind === "other") return sum + (a.perHour == null ? price * HOUR : 0);
       const q = estimates[turn.kind];
       return q && ms + (turn.priorMs ?? 0) >= q.ms ? sum + (HOUR * q.cost) / q.ms : sum;
@@ -214,6 +217,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
       return Math.min(1 + Math.floor(spare / q.cost), Math.max(1, concurrent));
     },
     key: account(a),
+    meter: a.key,
     resetsAt: a.resetsAt,
     expires: Math.min(reset, sessionEnd),
     reflectedAt,

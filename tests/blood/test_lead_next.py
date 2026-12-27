@@ -331,14 +331,29 @@ esac""")
             self.assertIn("lead-next "+flag+" JOB-1 BRIEF_FILE",hook.stderr)
         def start(flag="--start"):
             return self.run_cli(flag,"JOB-1",str(brief),now=at(0),extra_env=env)
+        marker = self.dir / "board-read"
+        _write_fake_bin(self.plane_bin, f'touch "{marker}"; cat "{self.plane_file}"')
         # A pace hold must not turn into a missing reading in the board picker.
         env["XDG_CONFIG_HOME"] = str(self.dir / ".config")
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[1]])))
+        old_board = self.plane_file.read_text()
+        cache = self.dir / "agent-ops/watchdog-alerted.json"
+        cache.parent.mkdir(exist_ok=True)
         for flag in ("--start", "--player"):
+            paused = dict(key="JOB-8", group="started", lead="claudeAgent", handoff="Waits for: a place, until JOB-7")
+            running = dict(paused, handoff="Waits for: build")
+            cache.write_text(json.dumps(dict(handoffs={"JOB-8": running if flag == "--start" else paused})))
+            self.plane_file.write_text(json.dumps([paused if flag == "--start" else running]))
             held = start(flag)
+            rows = [json.loads(line) for line in (cache.parent / "workflows.jsonl").read_text().splitlines()]
+            measured = next(r for r in reversed(rows) if r.get("outcome") == "measured")
+            self.assertEqual(measured["accounts"][0]["paused"], ["claudeAgent"] if flag == "--start" else [])
             self.assertIn("opus: current use", held.stdout, held.stderr)
             self.assertIn("points/hour, budget", held.stdout)
             self.assertIn("neon: weekly reading failed", held.stdout)
+        cache.unlink()
+        self.plane_file.write_text(old_board)
+        self.assertTrue(marker.exists(), "a stale pause must not decide a start before the board read")
         (self.dir / "limits").write_text("invalid")
         self.assertIn("weekly allowance reading failed", start().stdout)
         self.assertFalse((self.dir / "received").exists())
@@ -438,7 +453,14 @@ cat "{self.plane_file}"
         (meters / "dispatch.json").unlink()
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[google, competing])))
         env["EXPECTED_MODEL"] = "antigravity/gemini-4-neon"
+        env["UPDATE_BOARD"] = "1"
         neon = start()
+        del env["UPDATE_BOARD"]
+        updated = json.loads(self.plane_file.read_text())
+        started = next(j for j in updated if j["key"] == "JOB-1")
+        self.assertEqual((started["group"], started["handoff"]), ("started", "Given to: new"))
+        self.assertNotIn("JOB-1", [j["key"] for j in json.loads(self.run_cli("--json", now=at(0), extra_env=env).stdout)["waiting"]])
+        self.plane_file.write_text(queue)
         self.assertIn("Started new", neon.stdout, neon.stderr)
         self.assertIn("JOB-1 (hard-build)", (self.dir / "received").read_text())
         del env["EXPECTED_MODEL"]
@@ -633,7 +655,8 @@ cat "{self.plane_file}"
         self._write_allowances("2026-12-25T06:58:00Z", [
             {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 16.0, "headroomPerHour": 0.23, "mayUsePerHour": 0.84, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 2},
             {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": -1.31, "jobHeadroom": 0.74, "capacity": "1 more lead at 0.74 pts/h", "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 2},
-            {"driver": "codex", "key": "kx", "kind": "weekly", "scope": "", "state": "low", "left": 13.0, "headroomPerHour": -3.94, "mayUsePerHour": 0.33, "sessionLeft": 90.0, "resetsAt": "2026-12-26T22:21:07Z", "ageMinutes": 2},
+            {"driver": "codex", "key": "kx", "kind": "weekly", "scope": "", "state": "low", "left": 13.0, "headroomPerHour": -3.94, "capacity": "0 more leads at 1.21 pts/h", "mayUsePerHour": 0.33, "sessionLeft": 90.0, "resetsAt": "2026-12-26T22:21:07Z", "ageMinutes": 2},
+            {"driver": "antigravity", "kind": "weekly", "scope": "", "key": "unused", "state": "not known", "capacity": "wrong account"},
         ], pad_bytes=2_300_000)
 
         r_json = self.run_cli("--json")
@@ -649,6 +672,7 @@ cat "{self.plane_file}"
         r_text = self.run_cli()
         self.assertEqual(r_text.returncode, 0, r_text.stderr)
         self.assertIn("1 more lead at 0.74 pts/h", r_text.stdout)
+        self.assertIn("0 more leads at 1.21 pts/h", r_text.stdout)
         self.assertIn("Pick AGENT-623 on neon (+0.74 pts/h)", r_text.stdout)
         self.assertIn("AGENT-478 (description)", r_text.stdout)
 

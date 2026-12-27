@@ -260,11 +260,21 @@ priv fn execute(cli: CliArgs, now_ts: std.time.Timestamp) -> PickReport needs { 
     let defaults = try { std.json.decode<Vec<RotationEntry>>(defaults_text)? } catch { e => fail RunError { detail: "lead defaults: ${e.format()}" } }
     let player = env_or("LEAD_NEXT_JOB_KIND", "lead") == "player"
     let rotation = build_rotation(seats, defaults, player)
+    if !player {
+        for i in 0..rotation.len() {
+            if rotation[i].instance_id == "antigravity" && rotation[i].model == "gemini-4-neon" {
+                rotation[i].label = "Gemini 4 Neon high (via Antigravity)"
+            }
+        }
+    }
     if rotation.is_empty() { fail RunError { detail: "no lead_rotation or lead entries in $seat_path" } }
 
     let query: Vec<str> = ["list", cli.project.clone(), "--state", cli.state.clone(), "--json"]
     if !player { query.push("--leads") }
-    let plane_json = run_cmd(env_or("LEAD_NEXT_PLANE_BIN", std.path.join(home, ".local/bin/plane-item")), query, false)?
+    let snapshot = env_or("LEAD_NEXT_BOARD_FILE", "")
+    let plane_json = if snapshot.is_empty() {
+        run_cmd(env_or("LEAD_NEXT_PLANE_BIN", std.path.join(home, ".local/bin/plane-item")), query, false)?
+    } else { read_opt(snapshot) ?? "" }
     let items = try { std.json.decode<Vec<QueueItem>>(plane_json)? } catch { e => fail RunError { detail: "plane-item JSON: ${e.format()}" } }
 
     let oi_json = run_cmd(env_or("LEAD_NEXT_OPEN_ITEMS_BIN", std.path.join(home, ".local/bin/open-items")), ["--json"], true)?

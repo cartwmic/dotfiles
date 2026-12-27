@@ -281,12 +281,14 @@ priv fn eval_model(
     now_ns: i64,
     scan_ns: Option<i64>,
 ) -> ModelStatus {
-    let best: Option<(f64, bool, str)> = .None
+    let best: Option<(f64, bool, str, str)> = .None
     let seen_score: Option<(f64, bool)> = .None
     let over = false
     let reason = "no weekly reading"
+    let blocked_capacity = ""
     for row in allowances {
         if row.driver != entry.instance_id || row.kind != "weekly" || row.scope != allowance_scope(entry.instance_id, entry.model) { continue }
+        blocked_capacity = ""
         if row.state == "not known" { reason = "reading not known"; continue }
         if weekly_reset(row, now_ns) { reason = "weekly window reset; awaiting fresh scan"; continue }
         if scan_ns is .Some(sn) && now_ns - row_reading_ns(row, sn) > FRESH_NS { reason = "reading stale (>2h)"; continue }
@@ -302,18 +304,23 @@ priv fn eval_model(
             else { reason = "pace and budget not known"; continue }
         if seen_score is .None || (seen_score is .Some((p, _)) && score > p) { seen_score = .Some((score, cold)) }
         if session_blocked(row, now_ns) { reason = "5h window low (${fmt_f2(row.session_left ?? 0.0)}% left)"; continue }
+        blocked_capacity = row.capacity.clone()
         if score <= 0.0 { reason = "over budget (${fmt_signed_f2(score)} pts/h)"; continue }
         if row.job_ready is .Some(ready) && !ready { reason = "current work or start spacing leaves no room for this job"; continue }
-        if best is .None || (best is .Some((p, _, _)) && score > p) { best = .Some((score, cold, row.key.clone())) }
+        if best is .None || (best is .Some((p, _, _, _)) && score > p) { best = .Some((score, cold, row.key.clone(), row.capacity.clone())) }
     }
     let (sc, cd): (Option<f64>, bool) = match seen_score { .Some((s, c)) => (.Some(s), c), .None => (.None, false) }
     let nn = net_new.lookup(budget_id(entry.instance_id, allowance_scope(entry.instance_id, entry.model))) ?? 0
     if nn >= 1 { return mk_status(entry, over, false, "", sc, cd, "pending next reading ($nn new started since last scan)") }
-    if best is .Some((s, cold, key)) {
+    if best is .Some((s, cold, key, capacity)) {
         let mode = if cold { "cold-start" } else { "recent pace" }
-        return mk_status(entry, over, true, key, .Some(s), cold, "${fmt_signed_f2(s)} pts/h ($mode)")
+        let status = mk_status(entry, over, true, key, .Some(s), cold, "${fmt_signed_f2(s)} pts/h ($mode)")
+        status.capacity = capacity.clone()
+        return status
     }
-    mk_status(entry, over, false, "", sc, cd, reason)
+    let waiting = mk_status(entry, over, false, "", sc, cd, reason)
+    waiting.capacity = blocked_capacity.clone()
+    waiting
 }
 
 pub fn pick_model(
@@ -327,11 +334,6 @@ pub fn pick_model(
     let best: Option<ModelStatus> = .None
     for entry in rotation {
         let st = eval_model(entry, allowances, net_new, now_ns, scan_ns)
-        for row in allowances {
-            if row.driver == entry.instance_id && row.kind == "weekly" && row.scope == allowance_scope(entry.instance_id, entry.model) {
-                st.capacity = row.capacity.clone()
-            }
-        }
         if st.eligible {
             let take = match best {
                 .None => true,

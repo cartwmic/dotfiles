@@ -1,4 +1,4 @@
-import { announce, jobLog, rotation, eligibleModels, modelStatus, refused } from "../../dot_local/share/steward-checks/job-dispatch.ts";
+import { pausedLeads, announce, jobLog, rotation, eligibleModels, modelStatus, refused } from "../../dot_local/share/steward-checks/job-dispatch.ts";
 import { readFileSync, mkdtempSync, rmSync, openSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -372,6 +372,8 @@ it("drops stopped work from the projection but charges a quiet open lead", () =>
 it("uses the lead effort for Neon without changing the reviewer", () => {
   const seats = JSON.parse(readFileSync("dot_config/private_agent-harness/create_seat-models.json", "utf8"));
   const defaults = seats.lead_rotation;
+  const players = rotation(seats, defaults, "player");
+  assert.equal(players.find(r => r.name === "neon")?.options[0]?.value, "medium");
   const explicit = rotation(seats, defaults);
   delete seats.lead_rotation;
   for (const roster of [rotation(seats, defaults), explicit])
@@ -387,7 +389,27 @@ it("replays the saved whole-point readings without mistaking a flat reading for 
     ({ ...history[0]!, at: "2026-12-27T" + stamp + "Z", usedPercent: i < 2 ? 19 : 20 }));
   const a = forecast(meter, [], samples, at);
   a.estimates.lead = { ms: 3194055, cost: 1.0350163367430287, count: 42 };
-  assert.ok(Math.abs(a.recent - 2) < 0.01);
+  assert.ok(Math.abs(a.recent - 3) < 0.01);
   assert.equal(a.capacity("lead"), 1);
-  assert.ok(choose([a], "lead"));
+  const quiet = { ...done, start: at - 1800000, end: at, finished: false };
+  const filtered = forecast(meter, [quiet, { ...quiet, id: "parked", paused: true }], samples, at);
+  filtered.estimates.lead = a.estimates.lead;
+  assert.ok(Math.abs(filtered.recent - 1.5) < 0.01);
+  assert.ok(choose([filtered], "lead"));
+});
+
+it("a stale board pause cannot hide an active turn", () => {
+  const active = { ...done, end: null, finished: false };
+  const meter = { ...row, basisHours: 2 };
+  const running = forecast(meter, [active], history, now);
+  const paused = forecast(meter, [{ ...active, paused: true }], history, now);
+  assert.equal(paused.recent, running.recent);
+  assert.equal(paused.pending, running.pending);
+});
+
+it("only pauses leads whose assignments all wait for room, including old cache rows", () => {
+  const parked = { lead: "one", handoff: "Waits for: room on the account" };
+  assert.deepEqual([...pausedLeads({ parked })], ["one"]);
+  assert.equal(pausedLeads({ parked, old: { handoff: "Given to: one" } }).size, 0);
+  assert.equal(pausedLeads({ parked, build: { lead: "one", handoff: "Waits for: build" } }).size, 0);
 });
