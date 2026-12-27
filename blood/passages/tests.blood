@@ -189,3 +189,21 @@ test "a short approval keeps the rest of the offer but not adjacent choices" {
     r.messages[0].text = "1. Wait?\n**2. Install?** Drop the backup.\n3. Stop?"
     assert resolve(r)?.tags[0].tag_id != first.tags[0].tag_id
 }
+
+test "register uses the window reference and preserves terms from the earlier choice" {
+    let r = example()
+    r.messages[0].text = "Turn it on? Keep a backup."
+    r.messages[1].text = "Yes.\nPlease."
+    r.marks.push(Mark {quote:Quote {message_id:"b",words:"Yes.\nPlease."},kind:"decision",target:.Some(Quote {message_id:"a",words:"Turn it on?"})})
+    r.marks.push(Mark {quote:Quote {message_id:"a",words:"Keep a backup."},kind:"advice"})
+    let data = Export {
+        record:resolve(r)?,source:"threads/chat.json",
+        window:Window {thread_id:"chat",messages:[Entry {ref:"message 4",time:r.messages[1].created_at.clone(),author:"owner"}]}
+    }
+    let table = obligations(data)?
+    assert table.contains("\tmessage 4\t")
+    assert table.contains("\tdecision\texplicit\tYes. Please.\tTurn it on? Keep a backup.\t")
+    data.window.thread_id = "other"
+    let bad = try { let _ = obligations(data)?; false } catch { Invalid { .. } => true }
+    assert bad
+}

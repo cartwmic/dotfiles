@@ -2,9 +2,11 @@ namespace passages
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if std.os.args().contains("--help") {
-        try { std.sys.Stdio.write_out("passages: resolve one JSON reading on stdin against original messages and collect linked correction candidates. Offsets are UTF-8 bytes.\n")? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("passages: help output failed"); return 2 } }
+        try { std.sys.Stdio.write_out("passages: resolve one JSON reading on stdin. Offsets are UTF-8 bytes. Use --obligations with a record, source and window to export hourly TSV.\n")? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("passages: help output failed"); return 2 } }
         return 0
     }
+    let export_rows = std.os.args().contains("--obligations")
+    let action = if export_rows { "obligations" } else { "resolve" }
     let run = common.start_run("passages")
     let utc = std.time.format_rfc3339(std.sys.Clock.wall())
     let count = 0u64
@@ -12,10 +14,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
     let error = try {
         let buf = std.bytes.Bytes.new()
         while std.sys.Stdio.read_in(mut buf)? > 0 {}
-        let record = resolve(std.json.decode<Reading>(buf.to_str()?)?)?
-        count = record.tags.len()
-        feedback = record.candidates.len()
-        std.sys.Stdio.write_out("${std.json.encode(record)}\n")?
+        if export_rows {
+            let input = std.json.decode<Export>(buf.to_str()?)?
+            count = input.record.tags.len()
+            std.sys.Stdio.write_out(obligations(input)?)?
+        } else {
+            let record = resolve(std.json.decode<Reading>(buf.to_str()?)?)?
+            count = record.tags.len()
+            feedback = record.candidates.len()
+            std.sys.Stdio.write_out("${std.json.encode(record)}\n")?
+        }
         ""
     } catch {
         Invalid { detail } => detail
@@ -24,7 +32,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
         std.sys.IoError { kind, .. } => kind.message().clone()
     }
     let outcome = if error.is_empty() { "ok" } else { "failed" }
-    let line = "{\"action\":\"resolve\",\"action_id\":${std.json.encode(run.action_id)},\"utc\":${std.json.encode(utc)},\"outcome\":${std.json.encode(outcome)},\"duration_ms\":${run.timer.elapsed_ms()},\"tags\":$count,\"candidates\":$feedback,\"error\":${std.json.encode(error)}}\n"
+    let line = "{\"action\":\"$action\",\"action_id\":${std.json.encode(run.action_id)},\"utc\":${std.json.encode(utc)},\"outcome\":${std.json.encode(outcome)},\"duration_ms\":${run.timer.elapsed_ms()},\"tags\":$count,\"candidates\":$feedback,\"error\":${std.json.encode(error)}}\n"
     if !common.append_state_jsonl("passages","runs.jsonl",line) { std.sys.Stdio.eprintln("passages: log unavailable") }
     if !error.is_empty() { std.sys.Stdio.eprintln("passages: $error"); return 2 }
     0
