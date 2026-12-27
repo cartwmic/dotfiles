@@ -15,7 +15,7 @@ entry takes `timeout` in seconds; several `stop` hooks are merged. `stop` carrie
 `stop` checks the cheap cases first and polls only when it must:
   status is not "completed"   remove any reply file, miss `not-completed`, print {}.            (no wait)
   loop_count > 0              use the same wait for the follow-up and set stop_hook_active true.
-  otherwise                   poll up to 3 s (CURSOR_AGENT_CHECK_WAIT_S) for this turn's file; missing: miss `no-reply-file`, or `generation-mismatch` when the
+  otherwise                   poll up to 3 s (CURSOR_AGENT_CHECK_WAIT_S) for this turn's file; missing: use the final completed reply in the active Cursor run if available, otherwise miss `no-reply-file`, or `generation-mismatch` when the
                               conversation has a reply file under another generation id (so a key mismatch is not mistaken for a missing reply); print {}.
 Refusal: agent-check exit 2 AND stderr has a line starting `agent-check [<rule> / playbook:` for one of the four rules. Any other exit 2 (usage text of an old
 binary that rejects --deadline) or any other non-zero exit is a miss `bad-exit`, never a followup: a failed check must not become a prompt.
@@ -23,7 +23,7 @@ The deadline is CURSOR_AGENT_CHECK_DEADLINE_S (default 20); the subprocess is ki
 
 Always prints exactly one JSON object and exits 0 (fails open). Every miss is one line in <state>/agent-check-adapter.jsonl:
 {ts, adapter: "cursor", event, conversation_id (sanitised), reason, ...}. The reply text is never logged. The state directory follows agent_check/adapters/storage.py
-(AGENT_OPS_STATE_DIR, else XDG_STATE_HOME/agent-ops, else ~/.local/state/agent-ops); this file runs as `python3 -I` and cannot import it, so tests/cursor pins the two together.
+(AGENT_OPS_STATE_DIR, else XDG_STATE_HOME/agent-ops, else ~/.local/state/agent-ops); tests/cursor pins the two together.
 Kill switches and modes live in agent-check (agent_check/CONTRACT.md); this file knows none of them. `AGENT_CHECK_BIN` overrides the binary (tests).
 """
 import json
@@ -187,6 +187,14 @@ def stop(data):
         if others:
             miss("stop", conversation, "generation-mismatch", other_files=len(others))
         else:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            try:
+                from agent_check.adapters.turn_evidence import LiveTurnEvidenceAdapter
+            finally:
+                sys.path.pop(0)
+            text = LiveTurnEvidenceAdapter(session=conversation).cursor_reply()
+            if text.strip():
+                return run_check(conversation, generation, text, active)
             miss("stop", conversation, "no-reply-file")
         return {}
     try:

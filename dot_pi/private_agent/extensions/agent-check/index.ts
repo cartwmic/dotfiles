@@ -70,7 +70,7 @@ export function agentCheckBin(env: NodeJS.ProcessEnv): string {
 	return env.AGENT_CHECK_BIN || join(homedir(), ".local", "bin", "agent-check");
 }
 
-type CompletedTool = { name: string; input: unknown; output?: string };
+type CompletedTool = { name: string; input: unknown; output?: string; startedAt?: string };
 
 /**
  * Hands the reply to `agent-check stop` the way Claude Code's Stop hook does: one JSON object on stdin (`last_assistant_message`, `session_id`, `completed_tools` and
@@ -120,13 +120,14 @@ interface Ctx {
 
 export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage" | "events">, deps: { env: NodeJS.ProcessEnv; run?: Run }): void {
 	let completed: CompletedTool[] = [];
+	let startedAt = new Date().toISOString();
 	pi.on("tool_result", (event) => {
 		if (event.isError !== false) return;
 		const { toolName: name, input } = event;
 		if (name === "write" || name === "edit") completed.push({ name, input });
 		if (name === "bash" || name.endsWith("__workitem") || name.endsWith("__t3_thread_launch")) {
 			const output = event.content.filter(c => c.type === "text").map(c => c.text).join("\n");
-			completed.push({ name, input, output });
+			completed.push(name === "bash" ? { name, input: {}, output, startedAt } : { name, input, output });
 		}
 	});
 	let refusedText: string | undefined;
@@ -138,7 +139,10 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage" | "even
 	pi.on("agent_start", () => { resuming = false; });
 	pi.on("input", async (event) => {
 		if (event.streamingBehavior) return { action: "continue" as const };
-		if (!resuming) completed = [];
+		if (!resuming && event.text !== refusedText) {
+			completed = [];
+			startedAt = new Date().toISOString();
+		}
 		if (event.source !== "extension") interrupted = resuming;
 		if (!interrupted && event.source !== "extension" && event.text !== refusedText) {
 			refusedText = undefined;
@@ -173,6 +177,7 @@ export function register(pi: Pick<ExtensionAPI, "on" | "sendUserMessage" | "even
 				logLine(deps.env, session, "after-refusal", "agent-check refused an end that already followed a refusal", startedAt);
 				return;
 			}
+			completed = completedTools;
 			sentDodge = retry;
 			refusedText = result.message;
 			pi.sendUserMessage(result.message, { deliverAs: "followUp" });

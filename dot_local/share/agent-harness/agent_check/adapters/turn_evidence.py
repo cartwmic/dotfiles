@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import sqlite3
 import subprocess
+import threading
 import time
+from collections import Counter
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -18,6 +20,7 @@ from agent_check.domain.promise_check import (
     TurnCreation,
     TurnToolEvent,
     extract_turn_creations,
+    is_note_path,
 )
 
 
@@ -30,8 +33,7 @@ _AGY_TASK_ID_RE = re.compile(r"task id:\s*(\S+)", re.IGNORECASE)
 _AGY_TASK_DONE_RE = re.compile(r'Task id\s+"([^"]+)"\s+finished with result:(.*)', re.DOTALL)
 _HEX_RE = re.compile(r"^[0-9a-f]{8,32}$")
 _CARD_OPEN_RUN_RE = re.compile(r"\bCard(?: open:\s*run\s+|:\s*)([0-9a-f]{8,32})\b", re.IGNORECASE)
-_DECISION_NOT_CARD_RE = re.compile(r"The decision inbox is off|Not opened:", re.IGNORECASE)
-_REPO_HINT_RE = re.compile(r"(?:github\.com/|-R\s+|--repo(?:=|\s+))([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
+_REPO_HINT_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
 
 
 def _read_tail_lines(path: Path) -> List[str]:
@@ -94,16 +96,6 @@ def _result_text(content: object) -> str:
     return ""
 
 
-def _compact_output(full_text: str) -> str:
-    head = full_text[:400]
-    extras = []
-    for m in _CARD_OPEN_RUN_RE.finditer(full_text):
-        marker = m.group(0)
-        if marker not in head and marker not in extras:
-            extras.append(marker)
-    return f"{head} {' '.join(extras)}" if extras else head
-
-
 def _unquote_arg(val: object) -> str:
     if not isinstance(val, str):
         return json.dumps(val, separators=(",", ":")) if isinstance(val, (dict, list)) else str(val or "")
@@ -116,43 +108,6 @@ def _unquote_arg(val: object) -> str:
         except ValueError:
             pass
     return val
-
-
-def _fold_excerpt(raw: str, limit: int = 2400) -> str:
-    folded = " ".join(raw.split())
-    if len(folded) <= limit:
-        return folded
-    half = limit // 2
-    return f"{folded[:half]} ... {folded[-half:]}"
-
-
-def _edit_detail(inp: dict) -> str:
-    for key in ("new_string", "Replacement", "content", "Content", "new_source", "newText", "contents"):
-        val = inp.get(key)
-        if isinstance(val, str) and val.strip():
-            return _fold_excerpt(_unquote_arg(val), 2400)
-    for list_key in ("Edits", "edits"):
-        edits = inp.get(list_key)
-        if isinstance(edits, str) and edits.lstrip().startswith("["):
-            try:
-                edits = json.loads(edits)
-            except ValueError:
-                edits = None
-        if isinstance(edits, list) and edits:
-            parts = []
-            for item in edits[:8]:
-                if isinstance(item, dict):
-                    for k in ("Replacement", "newText", "new_string"):
-                        if isinstance(item.get(k), str) and item[k].strip():
-                            parts.append(" ".join(item[k].split())[:400])
-                            break
-            if parts:
-                return "; ".join(parts)
-    return ""
-
-
-def _decision_open_failed_output(command: str, output: str) -> bool:
-    return bool(command and "decision-open" in command and _DECISION_NOT_CARD_RE.search(output))
 
 
 def _events_from_claude_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEvent], Optional[str]]:
@@ -178,16 +133,14 @@ def _events_from_claude_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEvent],
                             is_err = bool(block.get("is_error"))
                             for idx in by_call_id[cid]:
                                 ev = events[idx]
-                                failed = is_err or _decision_open_failed_output(ev.command, out_text)
                                 events[idx] = TurnToolEvent(
                                     ev.kind,
                                     ev.name,
-                                    ev.command,
+                                    ev.cwd,
                                     ev.args_text,
                                     ev.path,
-                                    ev.detail,
-                                    _compact_output(out_text),
-                                    failed,
+                                    out_text,
+                                    is_err,
                                     True,
                                     ev.in_repo,
                                 )
@@ -206,16 +159,15 @@ def _events_from_claude_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEvent],
                 cid = str(block.get("id") or "")
                 inp = block.get("input") if isinstance(block.get("input"), dict) else {}
                 if name == "Bash":
-                    ev = TurnToolEvent(kind="command", name=name, command=str(inp.get("command") or ""), confirmed=False)
+                    ev = TurnToolEvent(kind="command", name=name, cwd=session_cwd or "", confirmed=False)
                 else:
                     path = str(inp.get("file_path") or inp.get("path") or inp.get("Path") or "")
                     in_repo = _path_in_git_repo(path, cwd=session_cwd) if path else False
                     ev = TurnToolEvent(
                         kind="tool",
                         name=name,
-                        args_text=json.dumps(inp, separators=(",", ":"))[:1500],
+                        args_text="" if name in ("Write", "Edit", "NotebookEdit") else json.dumps(inp, separators=(",", ":")),
                         path=path,
-                        detail=_edit_detail(inp),
                         confirmed=False,
                         in_repo=in_repo,
                     )
@@ -249,7 +201,7 @@ def _events_from_antigravity_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEv
             tid = m.group(1)
             body = m.group(2)
             failed = bool(_AGY_LINE_EXIT_RE.search(body))
-            finished_tasks[tid] = (failed, _compact_output(body))
+            finished_tasks[tid] = (failed, body)
 
     events: List[TurnToolEvent] = []
     for pos, step in enumerate(turn_steps):
@@ -288,14 +240,8 @@ def _events_from_antigravity_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEv
                             or (isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0)
                             or status in ("ERROR", "CANCELLED", "CANCELED", "FAILED")
                         )
-                compact = _compact_output(nxt_text)
                 if name == "run_command":
-                    cmd = args.get("CommandLine", "")
-                    if _decision_open_failed_output(cmd, nxt_text):
-                        failed = True
-                    events.append(
-                        TurnToolEvent(kind="command", name=name, command=cmd, output=compact, failed=failed, confirmed=confirmed)
-                    )
+                    events.append(TurnToolEvent("command", name, cwd=args.get("Cwd") or session_cwd or "", output=nxt_text, failed=failed, confirmed=confirmed))
                 elif name in ("write_file", "edit_file"):
                     path = args.get("Path", "")
                     events.append(
@@ -303,8 +249,7 @@ def _events_from_antigravity_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEv
                             kind="tool",
                             name=name,
                             path=path,
-                            detail=_edit_detail(args),
-                            output=compact,
+                            output=nxt_text,
                             failed=failed,
                             confirmed=confirmed,
                             in_repo=_path_in_git_repo(path, cwd=session_cwd),
@@ -318,8 +263,8 @@ def _events_from_antigravity_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEv
                         TurnToolEvent(
                             kind="tool",
                             name=full,
-                            args_text=args.get("Arguments", "")[:1500],
-                            output=compact,
+                            args_text=args.get("Arguments", ""),
+                            output=nxt_text,
                             failed=failed,
                             confirmed=confirmed,
                         )
@@ -330,8 +275,8 @@ def _events_from_antigravity_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEv
                         TurnToolEvent(
                             kind="tool",
                             name=tname or name,
-                            args_text=args.get("arguments", "")[:1500],
-                            output=compact,
+                            args_text=args.get("arguments", ""),
+                            output=nxt_text,
                             failed=failed,
                             confirmed=confirmed,
                         )
@@ -341,8 +286,8 @@ def _events_from_antigravity_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEv
                         TurnToolEvent(
                             kind="tool",
                             name=name,
-                            args_text=json.dumps(args, separators=(",", ":"))[:1500],
-                            output=compact,
+                            args_text=json.dumps(args, separators=(",", ":")),
+                            output=nxt_text,
                             failed=failed,
                             confirmed=confirmed,
                         )
@@ -356,6 +301,7 @@ class LiveTurnEvidenceAdapter:
         *,
         session: Optional[str] = None,
         completed_tools: Optional[list] = None,
+        turn_id: Optional[str] = None,
         plane_bin: Optional[str] = None,
         gh_bin: Optional[str] = None,
         t3_db: Optional[Path] = None,
@@ -364,6 +310,7 @@ class LiveTurnEvidenceAdapter:
     ) -> None:
         self.session = session
         self.completed_tools = completed_tools
+        self.turn_id = turn_id
         self.harness = os.environ.get("AGENT_CHECK_HARNESS") or ("codex" if os.environ.get("CODEX_THREAD_ID") else "")
         self.can_verify_turn = False
         self._turn_start: Optional[str] = None
@@ -403,17 +350,90 @@ class LiveTurnEvidenceAdapter:
             pass
         return None
 
-    def _verified_creations(self, creations: Sequence[TurnCreation]) -> Tuple[TurnCreation, ...]:
-        out: List[TurnCreation] = []
-        for creation in creations:
-            if creation.kind != "card-candidate":
-                out.append(creation)
-            elif self._turn_start:
-                for rid in dict.fromkeys(_CARD_OPEN_RUN_RE.findall(creation.description)):
-                    card, _ = self._lookup_card(rid.lower(), since=self._turn_start)
-                    if card:
-                        out.append(TurnCreation("card", f"Card decision ({card.ref}): {card.title}"))
-        return tuple(out)
+    def _receipts(self, events):
+        if not self._turn_start:
+            return
+        try:
+            start = self._turn_start
+            since = int(start if isinstance(start, (float, int)) else datetime.fromisoformat(start).timestamp())
+        except (ValueError, TypeError, OverflowError):
+            return
+        repos = {Path(ev.path).parent for ev in events if ev.path and ev.confirmed and not ev.failed}
+        repos.update(Path(ev.cwd) for ev in events if ev.cwd and ev.confirmed and not ev.failed)
+        repos.add(Path(self._session_cwd or os.getcwd()))
+        reported = set()
+        for ev in events:
+            if ev.kind != "command" or ev.failed or not ev.confirmed:
+                continue
+            for rid in dict.fromkeys(_CARD_OPEN_RUN_RE.findall(ev.output)):
+                card, _ = self._lookup_card(rid.lower(), since=self._turn_start)
+                if card:
+                    yield TurnCreation("card", f"Card decision ({card.ref}): {card.title}", source_id=card.ref)
+            for key in re.findall(r"(?m)^([A-Z][A-Z0-9]+-[1-9]\d*) added$", ev.output):
+                if self._board_added(key, since):
+                    timeout = self._lookup_timeout()
+                    if timeout:
+                        item, _ = self._lookup_plane(key, timeout)
+                        if item:
+                            yield TurnCreation("board-item", f"{key}: {item.title}", source_id=key)
+            reported.update(re.findall(r"(?m)^\[.+? ([a-f0-9]{4,64})\] ", ev.output))
+        if reported:
+            for repo in repos:
+                yield from self._commits(repo, since, reported)
+
+    def _board_added(self, key, since):
+        state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        path = Path(os.environ.get("PLANE_ITEM_LOG") or state / "agent-harness/plane-item.jsonl")
+        try:
+            for line in reversed(_read_tail_lines(path)):
+                try:
+                    row = json.loads(line)
+                    if row.get("item") == key and row.get("command") == "add" and row.get("outcome") == "added":
+                        return datetime.fromisoformat(row["ts"]).timestamp() >= since
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    continue
+        except OSError:
+            return False
+        return False
+
+    def _commits(self, repo, since, hashes):
+        timeout = self._lookup_timeout()
+        if not timeout:
+            return
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(repo), "reflog", "show", "--all", f"--since=@{since}",
+                 "--date=unix", "--format=%H%x00%gd%x00%gs%x00%s"],
+                capture_output=True, text=True, errors="replace", timeout=timeout,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return
+        if result.returncode:
+            return
+        for line in result.stdout.splitlines():
+            fields = line.split("\0")
+            if len(fields) != 4:
+                continue
+            sha, selector, action, subject = fields
+            stamp = re.fullmatch(r"(?:worktrees/[^/]+/)?HEAD@\{(\d+)\}", selector)
+            if not stamp or int(stamp[1]) < since:
+                continue
+            if not action.startswith(("commit:", "commit (")) or not sha.startswith(tuple(hashes)):
+                continue
+            # A subject alone cannot distinguish a real change from a committed note.
+            timeout = self._lookup_timeout()
+            if not timeout:
+                return
+            try:
+                paths = subprocess.check_output(
+                    ["git", "-C", str(repo), "diff-tree", "--root", "--no-commit-id",
+                     "--name-only", "--no-renames", "-r", "-z", sha],
+                    stderr=subprocess.DEVNULL, timeout=timeout,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if any(path and not is_note_path(os.fsdecode(path)) for path in paths.split(b"\0")):
+                yield TurnCreation("commit", f"{sha}: {subject}", source_id=sha)
 
     def _pi_events(self) -> List[TurnToolEvent]:
         events = []
@@ -425,14 +445,93 @@ class LiveTurnEvidenceAdapter:
             if name in ("write", "edit"):
                 path = args.get("path")
                 if isinstance(path, str) and _path_in_git_repo(path):
-                    events.append(TurnToolEvent("file_change", "", path=path, detail=_edit_detail(args)))
+                    events.append(TurnToolEvent("file_change", "", path=path))
             elif name == "bash":
-                command = args.get("command")
-                if isinstance(command, str) and not _decision_open_failed_output(command, output):
-                    events.append(TurnToolEvent("command", "", command=command, output=_compact_output(output)))
+                if not self._turn_start:
+                    self._turn_start = tool.get("startedAt")
+                events.append(TurnToolEvent("command", "", output=output))
             elif isinstance(name, str) and output:
-                events.append(TurnToolEvent("tool", name, args_text=json.dumps(args), output=_compact_output(output)))
+                events.append(TurnToolEvent("tool", name, args_text=json.dumps(args), output=output))
         return events
+
+    def _codex_events(self) -> List[TurnToolEvent]:
+        """Ask Codex for structured results only when T3 cannot supply them."""
+        timeout = self._lookup_timeout()
+        if not self.session or not self.turn_id or not timeout:
+            return []
+        try:
+            with subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True) as server:
+                timer = threading.Timer(timeout, server.kill)
+                timer.start()
+                try:
+                    def request(number, method, params):
+                        print(json.dumps(dict(id=number, method=method, params=params)), file=server.stdin, flush=True)
+                        for line in server.stdout:
+                            response = json.loads(line)
+                            if response.get("id") == number:
+                                return response.get("result")
+                        return None
+
+                    if not request(1, "initialize", {"clientInfo": {"name": "agent_check", "version": "1"}, "capabilities": {}}):
+                        return []
+                    print('{"method":"initialized"}', file=server.stdin)
+                    response = request(2, "thread/turns/list", {"threadId": self.session, "itemsView": "full", "limit": 1})
+                finally:
+                    timer.cancel()
+                    server.kill()
+            turn = response["data"][0]
+            if turn["id"] != self.turn_id or turn["itemsView"] != "full":
+                return []
+            self._turn_start = turn.get("startedAt")
+            events = []
+            for item in turn["items"]:
+                if item.get("status") != "completed":
+                    continue
+                if item["type"] == "fileChange":
+                    for change in item["changes"]:
+                        if _path_in_git_repo(change["path"]):
+                            events.append(TurnToolEvent("file_change", "", path=change["path"]))
+                elif item["type"] == "commandExecution" and item.get("exitCode") == 0:
+                    events.append(TurnToolEvent("command", "", cwd=item.get("cwd") or "", output=item.get("aggregatedOutput") or ""))
+                elif item["type"] == "mcpToolCall" and item.get("result") and not item.get("error"):
+                    result = item["result"]
+                    if not result.get("isError"):
+                        events.append(TurnToolEvent("tool", f'{item["server"]}__{item["tool"]}',
+                                                    args_text=json.dumps(item["arguments"]), output=json.dumps(result)))
+            self.can_verify_turn = True
+            return events
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+            return []
+
+    def _running_turn(self, conn):
+        return conn.execute("""
+            SELECT r.run_id, p.driver, json_extract(r.payload_json, '$.startedAt'), r.thread_id FROM orchestration_v2_projection_runs r
+            JOIN orchestration_v2_projection_provider_threads p USING (provider_thread_id)
+            WHERE r.status IN ('queued','preparing','starting','running','waiting')
+              AND r.status = 'running'
+              AND (r.thread_id = ? OR json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?)
+        """, (self.session, self.session)).fetchone()
+
+    def cursor_reply(self) -> str:
+        """The last item must itself be a finished answer. Never search back past a tool or another prompt."""
+        if not self.session or not self.t3_db.is_file():
+            return ""
+        try:
+            with closing(sqlite3.connect(self.t3_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as conn:
+                run = self._running_turn(conn)
+                if not run or run[1] != "cursor":
+                    return ""
+                row = conn.execute("""
+                    SELECT type, status, json_extract(payload_json, '$.text')
+                    FROM orchestration_v2_projection_turn_items WHERE run_id = ?
+                    ORDER BY ordinal DESC LIMIT 1
+                """, (run[0],)).fetchone()
+                if row and row[:2] == ("assistant_message", "completed") and isinstance(row[2], str):
+                    return row[2]
+        except sqlite3.Error:
+            pass
+        return ""
 
     def _current_events(self) -> List[TurnToolEvent]:
         if not self.session or not self.t3_db.is_file():
@@ -440,13 +539,7 @@ class LiveTurnEvidenceAdapter:
         events = []
         try:
             with closing(sqlite3.connect(self.t3_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
-                run = conn.execute("""
-                    SELECT r.run_id, p.driver, json_extract(r.payload_json, '$.startedAt'), r.thread_id FROM orchestration_v2_projection_runs r
-                    JOIN orchestration_v2_projection_provider_threads p USING (provider_thread_id)
-                    WHERE r.status IN ('queued','preparing','starting','running','waiting')
-                      AND r.status = 'running'
-                      AND (r.thread_id = ? OR json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?)
-                """, (self.session, self.session)).fetchone()
+                run = self._running_turn(conn)
                 if not run or (self.harness and self.harness != run[1]):
                     return []
                 self._turn_start, self._thread_id = run[2:]
@@ -461,7 +554,7 @@ class LiveTurnEvidenceAdapter:
                     if kind == "file_change":
                         path = item.get("fileName")
                         if path and _path_in_git_repo(path):
-                            events.append(TurnToolEvent(kind, "", path=path, detail=item.get("diffStr") or ""))
+                            events.append(TurnToolEvent(kind, "", path=path))
                         continue
                     args = item.get("input")
                     if kind == "dynamic_tool":
@@ -473,20 +566,12 @@ class LiveTurnEvidenceAdapter:
                         if not re.search(r'"isError"\s*:\s*true', result):
                             events.append(TurnToolEvent("tool", name.replace(".", "__"),
                                                         args_text=args if isinstance(args, str) else json.dumps(args),
-                                                        output=_compact_output(result)))
-                        continue
-                    if not isinstance(args, str):
+                                                        output=result))
                         continue
                     result = str(item.get("output") or "")
                     if kind == "command_execution" and item.get("exitCode") == 0:
-                        try:
-                            parts = shlex.split(args)
-                        except ValueError:
-                            continue
-                        command = parts[2] if len(parts) == 3 and parts[1] in ("-lc", "-c") else args
-                        if not _decision_open_failed_output(command, result):
-                            events.append(TurnToolEvent("command", "", command=command, output=_compact_output(result)))
-                self.can_verify_turn = run[1] in ("codex", "pi")
+                        events.append(TurnToolEvent("command", "", cwd=item.get("cwd") or "", output=result))
+                self.can_verify_turn = run[1] in ("codex", "pi", "cursor")
         except (sqlite3.Error, ValueError):
             return []
         return events
@@ -498,21 +583,30 @@ class LiveTurnEvidenceAdapter:
                     self.harness = harness
                     break
         events = self._current_events()
+        projected_count = len(events)
         if self.harness == "pi" and isinstance(self.completed_tools, list):
             self.can_verify_turn = os.environ.get("AGENT_CHECK_PI_INTERRUPTED") != "1"
             events.extend(self._pi_events())
+        if self.harness == "codex" and not self.can_verify_turn:
+            events.extend(self._codex_events())
         if self.harness not in ("codex", "pi", "cursor"):
             self.can_verify_turn = True
-        events.extend(self._transcript_events(transcript_path))
+            events.extend(self._transcript_events(transcript_path))
         repos: List[str] = []
         for ev in events:
-            for src in (ev.command, ev.args_text, ev.output):
-                for m in _REPO_HINT_RE.finditer(src):
-                    r = m.group(1).rstrip(".")
-                    if r not in repos:
-                        repos.append(r)
+            if ev.failed or not ev.confirmed:
+                continue
+            for m in _REPO_HINT_RE.finditer(ev.output):
+                repo = m.group(1).rstrip(".").removesuffix(".git")
+                if repo not in repos:
+                    repos.append(repo)
         self._turn_repos = repos
-        return self._verified_creations(extract_turn_creations(events))
+        # A tool can appear in both T3 and the native history. Keep repeated
+        # edits within one source without counting the other copy as follow-through.
+        projected = Counter(extract_turn_creations(events[:projected_count]))
+        native = Counter(extract_turn_creations(events[projected_count:]))
+        receipts = dict.fromkeys(self._receipts(events))
+        return (*(projected | native).elements(), *receipts)
 
     def _transcript_events(self, transcript_path: Optional[str]) -> Sequence[TurnToolEvent]:
         if not transcript_path:
@@ -537,8 +631,19 @@ class LiveTurnEvidenceAdapter:
                 rows.append(obj)
         if is_agy:
             events, cwd = _events_from_antigravity_rows(rows)
+            if not self._turn_start:
+                self._turn_start = next((row.get("created_at") or row.get("timestamp") for row in reversed(rows) if row.get("source") == "USER_EXPLICIT"), None)
         else:
             events, cwd = _events_from_claude_rows(rows)
+            if not self._turn_start:
+                for row in reversed(rows):
+                    message = row.get("message")
+                    content = message.get("content") if isinstance(message, dict) else row.get("content")
+                    if row.get("type") == "user" and not row.get("isMeta") and not _is_stop_feedback_text(content):
+                        if isinstance(content, list) and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                            continue
+                        self._turn_start = row.get("timestamp")
+                        break
         if cwd:
             self._session_cwd = cwd
         return events

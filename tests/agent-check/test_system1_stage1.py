@@ -276,6 +276,8 @@ class Stage1CliTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def _run(self, *args, env=None, stdin_text=None):
+        if args[0] == "stop" and "--rule" not in args:
+            args = (*args, "--rule", "unverified-assertion", "--rule", "quantitative-show-work")
         return inproc.run(CLI, *args, env=env or self.env, input=stdin_text, timeout=15, isolated=False)
 
     def _logs(self):
