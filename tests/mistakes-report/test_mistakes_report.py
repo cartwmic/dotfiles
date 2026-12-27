@@ -82,7 +82,7 @@ class Shartifacts(http.server.BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
 
     def do_POST(self):
-        Shartifacts.writer = (self.headers.get("X-Origin"), self.headers.get("X-Thread"), self.headers.get("X-Writer-Status"))
+        Shartifacts.writer = (self.headers.get("X-Origin"), self.headers.get("X-Thread"))
         b = self._body()
         Shartifacts.store["id1"] = [b["content"]]
         Shartifacts.log.append(("POST", b["title"]))
@@ -355,10 +355,10 @@ class PublishTest(Base):
         try:
             os.environ["T3CODE_THREAD_ID"] = "writer"
             mr.publish(self.url, self.state, "<p>Report</p>")
-            self.assertEqual(Shartifacts.writer, ("personal", "writer", None))
+            self.assertEqual(Shartifacts.writer, ("personal", "writer"))
             os.environ["T3CODE_THREAD_ID"] = ""
             mr.publish(self.url, self.state / "scheduled", "<p>Scheduled</p>")
-            self.assertEqual(Shartifacts.writer, (None, None, "none"))
+            self.assertEqual(Shartifacts.writer, (None, None))
         finally:
             if old is None:
                 del os.environ["T3CODE_THREAD_ID"]

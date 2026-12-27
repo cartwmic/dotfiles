@@ -59,8 +59,6 @@ def post(title, kind, content, writer):
     headers = {"Content-Type": "application/json"}
     if writer:
         headers.update({"X-Origin": "personal", "X-Thread": writer})
-    else:
-        headers["X-Writer-Status"] = "none"
     request = urllib.request.Request(sv.api_url(), data=body, method="POST", headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:

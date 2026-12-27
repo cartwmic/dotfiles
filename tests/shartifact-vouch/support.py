@@ -65,7 +65,7 @@ class FakeShartifacts:
                 self.wfile.write(body)
 
             def do_POST(self):
-                outer.writer = (self.headers.get("X-Origin"), self.headers.get("X-Thread"), self.headers.get("X-Writer-Status"))
+                outer.writer = (self.headers.get("X-Origin"), self.headers.get("X-Thread"))
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.posts.append(body)
                 if outer.fail_post:

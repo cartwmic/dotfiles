@@ -334,7 +334,7 @@ class Publisher(Base):
         for mode, thread in (("--draft", "first"), ("--sign-off", "second"), ("--draft", "")):
             r = self.run_publish("--title", "Page", mode, str(self.doc), T3CODE_THREAD_ID=thread)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(self.server.writer, ("personal", thread, None) if thread else (None, None, "none"))
+            self.assertEqual(self.server.writer, ("personal", thread) if thread else (None, None))
             row = self.publish_rows()[-1]
             self.assertEqual(row["id"], r.stdout.split()[0])
             self.assertEqual(row["writer_thread"], thread or None)
