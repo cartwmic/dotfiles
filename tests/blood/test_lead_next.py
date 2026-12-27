@@ -358,7 +358,7 @@ esac""")
         jobs.append(dict(key="JOB-9", group="started", sort_order=1, handoff="Waits for: renewal: room, until tomorrow"))
         jobs.append(dict(key="JOB-10", group="started", sort_order=0, handoff="Waits for: delivery: laptop, until tomorrow"))
         waiting = json.loads(queue)
-        waiting[0]["sort_order"] = 2
+        waiting[0].update(sort_order=2, group="unstarted", handoff="Waits for: a free place, until JOB-3")
         self.plane_file.write_text(json.dumps(waiting + jobs))
         self._write_allowances(at(-1), [dict(driver="claudeAgent", key="kc", kind="weekly", scope="", state="ok",
             left=80, headroomPerHour=0.5, sessionLeft=80, resetsAt=at(60), jobReady=True)])

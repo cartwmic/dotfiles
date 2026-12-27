@@ -190,3 +190,15 @@ test "one board order for starting, pausing and returning" {
     assert moved.move_first is .Some(k) && k == "JOB-1"
     assert moved.wake_model is .Some(m) && m == "opus"
 }
+
+test "a wait for capacity stays in Todo while an outside dependency stays out" {
+    let job = qi("JOB-1", "none", .None, .None, [], "")
+    job.group = "unstarted"
+    let blocked = qi("JOB-2", "urgent", .Some("2026-12-01"), .None, [], "")
+    blocked.handoff = "Waits for: the linked work, until JOB-3"
+    for note in ["a place, until JOB-3", "a free place, until JOB-3", "a place in the order, until JOB-3", "room on the account, until JOB-3", "renewal: allowance, until 2027-01-01"] {
+        job.handoff = "Waits for: $note"
+        let (ranked, _) = rank_waiting([blocked.clone(), job.clone()], Set.new(), "2026-12-27")
+        assert ranked.len() == 1 && ranked[0].key == "JOB-1"
+    }
+}

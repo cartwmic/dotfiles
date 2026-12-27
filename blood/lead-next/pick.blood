@@ -209,7 +209,7 @@ pub fn rank_waiting(items: Vec<QueueItem>, owner_waits: Set<str>, today_date: st
     let held: Vec<str> = []
     for item in items {
         if item.group == "started" || item.group == "completed" || item.group == "cancelled" { continue }
-        if item.handoff.starts_with("Waits for:") { continue }
+        if item.handoff.starts_with("Waits for:") && !room_wait(item.handoff) { continue }
         let by_card = owner_waits.contains(std.text.ascii_upper_str(item.key))
         if item.waits_for_owner || by_card {
             let tag = if by_card && item.waits_for_owner { "card+description" } else if by_card { "card" } else { "description" }
