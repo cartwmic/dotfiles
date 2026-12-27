@@ -176,15 +176,18 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       }
       const rule = reviewRule();
       const changesPerHour = Number(db.prepare(`SELECT count(DISTINCT
-        json_array(json_extract(input_json,'$.repo'),json_extract(input_json,'$.pr'))) AS changes
-        FROM workflow_runs WHERE workflow='review' AND started_at>=? AND started_at<=?`)
+        CASE WHEN workflow='vouch' THEN json_extract(input_json,'$.file')
+          ELSE json_array(json_extract(input_json,'$.repo'),json_extract(input_json,'$.pr')) END) AS changes
+        FROM workflow_runs WHERE workflow IN ('review','vouch') AND started_at>=? AND started_at<=?`)
         .get(new Date(now - 48 * 3600000).toISOString(), utc)?.changes) / 48;
-      const request = args[0] === "--review" && db.prepare(`SELECT json_extract(input_json,'$.notifyThreadId') AS lead,
+      // Only a code review can spend the lead's reservation for that change.
+      const request = args[0] === "--review" && db.prepare(`SELECT workflow,
+        CASE WHEN workflow='review' THEN json_extract(input_json,'$.notifyThreadId') END AS lead,
         json_extract(input_json,'$.repo') AS repo, json_extract(input_json,'$.pr') AS pr
-        FROM workflow_runs WHERE workflow='review' AND run_id=?`).get(args[1]!);
+        FROM workflow_runs WHERE workflow IN ('review','vouch') AND run_id=?`).get(args[1]!);
       const reviewers = measured.filter(m => seats.reviewers.some(r => r.instanceId === m.key));
       const panels = state.panels ??= {};
-      const active = db.prepare(`SELECT 1 FROM workflow_runs WHERE workflow='review' AND run_id=?
+      const active = db.prepare(`SELECT 1 FROM workflow_runs WHERE workflow IN ('review','vouch') AND run_id=?
         AND status NOT IN ('completed','failed','cancelled')`);
       for (const id of Object.keys(panels)) if (!active.get(id)) delete panels[id];
       const holds = Object.entries(panels).filter(([id]) => id !== args[1]).map(([id, reviews]) => ({ id, reviews }));
@@ -193,7 +196,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           holds.push({ id: "", reviews: s.reviews });
       }
       reserveReviews(measured, holds, id => db.prepare(`SELECT DISTINCT turn_id FROM workflow_steps
-        WHERE run_id=? AND kind='agent' AND name LIKE 'review-%' AND turn_id IS NOT NULL`)
+        WHERE run_id=? AND kind='agent' AND (name LIKE 'review-%' OR name LIKE 'retry-%') AND turn_id IS NOT NULL`)
         .all(id).map(row => String(row.turn_id)));
       if (!args.length) save();
       if (args[0] === "--review") {
@@ -212,7 +215,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const claude = weekly.find(a => account(a) === "claudeAgent");
         const detail = { rule, writer, prior,
           reading: claude?.resetsAt ? { claude_left: claude.left, claude_at: claude.readingAt, claude_reset: claude.resetsAt } : undefined,
-          forecast: launch?.reviews, repo: request.repo, pr: request.pr, reviewRun: args[1],
+          forecast: launch?.reviews, workflow: request.workflow, repo: request.repo, pr: request.pr, reviewRun: args[1],
           ...(plan ?? { reason: unread.length ? "Wait for a fresh allowance reading for " + unread.join(", ") :
             "Wait for " + (rule === "three" ? "three" : "two") + " funded reviewer families",
             budgets: reviewBudgets(reviewers, writer, { changesPerHour, overPacePlans }) }) };

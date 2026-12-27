@@ -272,8 +272,8 @@ def reviewer_list(text):
         named = {r["name"].strip() for r in items if r["model"].strip()} - {""}
     except (ValueError, TypeError, KeyError, AttributeError):
         named = items = []
-    if not items or len(named) != len(items):
-        raise VouchError("The seat table needs reviewers with a name and a model, each name once. Run: seat-models check")
+    if len({r["model"].split("-")[0] for r in items}) < 2 or len(named) != len(items):
+        raise VouchError("The seat table needs at least two reviewer families, each with a name and model, each name once. Run: seat-models check")
     return items
 
 

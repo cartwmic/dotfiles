@@ -373,12 +373,13 @@ class Publisher(Base):
         source = self.dir / "input.txt"
         source.write_text("approved")
         self.doc.write_text('input.txt:1 "approved"')
-        reviewer = dict(name="neon", model="gemini-4-neon")
+        reviewers = [dict(name="neon", model="gemini-4-neon"), dict(name="astra", model="gpt-6.3-astra")]
         seats = self.home / ".config/agent-harness/seat-models.json"
         seats.parent.mkdir(parents=True, exist_ok=True)
-        seats.write_text(json.dumps(dict(reviewers=[reviewer])))
+        seats.write_text(json.dumps(dict(reviewers=reviewers)))
         receipt = json.loads(subprocess.check_output([binary, "check", self.doc, "--json", "--by", "author"], env=self.env()))
-        answers = {"neon": dict(model=reviewer["model"], tries=[dict(reader="thread", reply=dict(file_sha256=receipt["sha256"], unread=[], findings=[]))])}
+        answers = {r["name"]: dict(model=r["model"], tries=[dict(reader=r["name"], reply=dict(
+            file_sha256=receipt["sha256"], unread=[], findings=[]))]) for r in reviewers}
         subprocess.run([binary, "judge", self.doc, "--submission", receipt["submission"]],
                        text=True, input=json.dumps(answers), env=self.env(), check=True)
         published = self.run_publish("--title", "Notes", "--sign-off", str(self.doc))

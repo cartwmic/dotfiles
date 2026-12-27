@@ -398,6 +398,13 @@ esac""")
             return json.loads(result.stdout)
         import sqlite3
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0],google])))
+        t3_store.add(self.t3_home, "workflow_runs", run_id="page", workflow="vouch",
+                     started_at=at(-1), status="running", input_json=json.dumps({"file":"report.md","notifyThreadId":"new"}))
+        self.assertEqual(select("page")["accounts"], ["codex","antigravity"])
+        page_state = json.loads((meters / "dispatch.json").read_text())
+        self.assertEqual(page_state["starts"][-1]["reviews"], saved["reviews"])
+        self.assertEqual(page_state["panels"]["page"], ["codex","antigravity"])
+        t3_store.finish_workflow(self.t3_home, "page")
         import threading
         with sqlite3.connect(meters / "dispatch.lock", check_same_thread=False) as lock:
             lock.execute("BEGIN EXCLUSIVE")

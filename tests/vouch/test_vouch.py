@@ -474,7 +474,7 @@ class Reviews(Base):
         self.assertEqual(reviewer_list(json.dumps(dict(reviewers=[dict(REVIEWERS[0], seat="x"), REVIEWERS[1]]))), REVIEWERS[:2])
         a = dict(name="a", model="one")
         for bad in ("x", "3", "null", "{}", "[]", *(json.dumps(dict(reviewers=r)) for r in (
-                [], ["a"], None,
+                [], ["a"], None, [a], [REVIEWERS[0], dict(REVIEWERS[0], name="other")],
                 [dict(name="a")], [dict(model="one")], [dict(a, model=" ")], [dict(a, name=" ")], [dict(a, name=1)], [dict(a, model=None)], [a, a], [a, dict(a, name=" a ")]))):
             with self.assertRaises(VouchError, msg=bad):
                 reviewer_list(bad)
