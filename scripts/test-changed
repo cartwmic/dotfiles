@@ -13,15 +13,19 @@ This command never runs fewer suites without saying so. It REFUSES (exit 2, nami
 (tests/support, the CI scripts and workflows, the chezmoi source settings, this script) or when no suite holds, names or is named for a changed file, whatever
 its type. Slow suites it skips (over 45 s alone, scripts/test-changed-seconds.txt; --slow runs them) and suites only ci-linux.sh runs (tests/kgate, the node and bun tests) are printed by name in a banner before the run and again as its last lines.
 --list prints the selection and runs nothing. Exit 0 when every selected suite passes (or none is selected), 1 when one fails, 2 when it refuses or is misused.
+The checkout supplies the suite list and filename rules. A verified Blood selector reads the tests and returns the matches.
+A missing, damaged or outdated download uses the original matcher and retries next time. A blocked selector stops the run.
 Every call appends one JSON line, a misused one too (time, base, head, changed files, outcome, suites, seconds, exit code) to $XDG_STATE_HOME/test-changed/runs.jsonl (default
 ~/.local/state/test-changed/runs.jsonl), so "this passed here and failed the merge check" can be counted.
 """
 import json
 import os
 import re
+import runpy
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -36,7 +40,7 @@ USAGE = "usage: scripts/test-changed [--list] [--slow] [BASE]"
 GENERIC = {"index", "SKILL", "README", "main", "utils", "config", "setup", "init"}
 FULL = "scripts/ci-linux.sh"
 # Files every suite may lean on, or that decide how suites run: a change to one is never answered with a few suites.
-SHARED = ("tests/support/", "scripts/ci-", ".github/", "scripts/test-changed", ".chezmoi", "scripts/check-ci-coverage.py")
+SHARED = ("tests/support/", "scripts/ci-", ".github/", "scripts/test-changed", "blood/test-changed/", ".chezmoi", "scripts/check-ci-coverage.py")
 NODE_TEST = re.compile(r"\.test\.(?:m?[jt]s|tsx)$")
 
 
@@ -44,15 +48,17 @@ def git(*args, cwd=ROOT):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
 
 
-PREFIX = r"(?:(?:executable|private|readonly|dot)_)"
+PREFIXES = ("executable_", "private_", "readonly_", "dot_")
 
 
-def name_pattern(path):
-    """Match the deployed name as a whole word, or the last two path parts for a generic name."""
-    name = re.sub(r"^" + PREFIX + "+", "", Path(path).name).removesuffix(".tmpl").removesuffix(".py")
-    if name.split(".")[0] in GENERIC:
-        return re.compile(re.escape("/".join(Path(path).parts[-2:])))
-    return re.compile(r"(?<![A-Za-z0-9_-])" + PREFIX + "*" + re.escape(name) + r"(?![A-Za-z0-9_-])")
+def change_name(path):
+    name = Path(path).name
+    while name.startswith(PREFIXES):
+        name = name.split("_", 1)[1]
+    name = name.removesuffix(".tmpl").removesuffix(".py")
+    generic = name.split(".")[0] in GENERIC
+    literal = "/".join(Path(path).parts[-2:]) if generic else name
+    return dict(path=path, literal=literal, generic=generic)
 
 
 def changed_files(base, cwd=ROOT):
@@ -121,38 +127,60 @@ def suite_seconds(text):
     return {folder: float(seconds) for folder, seconds in rows}
 
 
-def test_files(folder, cwd, node=False, cache={}):
-    """(path, text) of the files whose text can name a changed file: a Python suite's .py and .sh files; a node folder's test files."""
-    key = (str(cwd), folder, node)
-    if key not in cache:
-        keep = (lambda p: bool(NODE_TEST.search(p.name))) if node else (lambda p: p.suffix in (".py", ".sh"))
-        cache[key] = [(str(p.relative_to(cwd)), p.read_text(errors="replace")) for p in sorted((cwd / folder).rglob("*"))
-                      if p.is_file() and "__pycache__" not in p.parts and keep(p)]
-    return cache[key]
+def test_files(folder, cwd, node):
+    return [str(p.relative_to(cwd)) for p in (cwd / folder).rglob("*")
+            if "__pycache__" not in p.parts and (NODE_TEST.search(p.name) if node else p.suffix in (".py", ".sh"))
+            and p.is_file()]
 
 
-def select(changed, suites, apart=(), cwd=ROOT, name_pattern=name_pattern):
-    """(selected folders, why each, changed files that nothing holds, names or is named for). `suites` and `apart` are the folders to look in."""
+def original_selection(request, cwd):
+    prefix = "(?:" + "|".join(map(re.escape, request["prefixes"])) + ")*"
+    edge = "[A-Za-z0-9_-]"
+    patterns = {}
+    for change in request["changes"]:
+        literal = change["literal"]
+        pattern = re.escape(literal)
+        if not change["generic"]:
+            pattern = f"(?<!{edge}){prefix}{pattern}(?!{edge})"
+        patterns[change["path"]] = literal, re.compile(pattern)
+    why = {}
+    for suite in request["suites"]:
+        folder = suite["folder"]
+        hits = {p for p in patterns if p.startswith(folder + "/") or
+                any("tests/" + part == folder for part in Path(p).parts[:-1])}
+        for file in suite["files"]:
+            text = (cwd / file).read_text(errors="replace")
+            for path, (literal, pattern) in patterns.items():
+                if path != file and path not in hits and literal in text and pattern.search(text):
+                    hits.add(path)
+        if hits:
+            why[folder] = sorted(hits)
+    return why
+
+
+def select(changed, suites, apart=(), cwd=ROOT, record=None):
     folders = {**{f: False for f in suites}, **{f: apart[f] == "node or bun tests" for f in apart}}
-    why, unplaced = {}, []
-    for path in changed:
-        inside = [s for s in folders if path.startswith(s + "/")]
-        for folder in inside:
-            why.setdefault(folder, set()).add(path)
-        pattern = name_pattern(path)
-        named = False
-        for folder, node in folders.items():
-            for name, text in test_files(folder, cwd, node):
-                if name != path and pattern.search(text):
-                    why.setdefault(folder, set()).add(path)
-                    named = True
-        for ancestor in Path(path).parts[:-1]:
-            if "tests/" + ancestor in folders:
-                why.setdefault("tests/" + ancestor, set()).add(path)
-                named = True
-        if not inside and not named:
-            unplaced.append(path)
-    return sorted(why), why, unplaced
+    request = dict(changes=[change_name(path) for path in changed], prefixes=PREFIXES,
+                   suites=[dict(folder=f, files=test_files(f, cwd, node)) for f, node in folders.items()])
+    if not changed:
+        return [], {}, []
+    with tempfile.TemporaryDirectory() as scratch:
+        try:
+            binary = runpy.run_path(str(ROOT / "scripts/blood.py"))["checkout_selector"](Path(scratch))
+        except ValueError as error:
+            if record is not None:
+                record.update(selector="python", selector_error=str(error))
+            why = original_selection(request, cwd)
+        else:
+            if record is not None:
+                record["selector"] = "blood"
+            result = subprocess.run([binary], input=json.dumps(request), text=True,
+                                    capture_output=True, cwd=cwd)
+            if result.returncode:
+                raise ValueError(f"selector status {result.returncode}: {result.stderr.strip() or 'no output'}")
+            why = json.loads(result.stdout)
+    placed = {path for paths in why.values() for path in paths}
+    return sorted(why), why, [path for path in changed if path not in placed]
 
 
 def banner(skipped, seconds, apart):
@@ -206,7 +234,11 @@ def main(argv):
         log_run(record)
         return 2
     suites, apart = ci_commands((ROOT / "scripts/ci-linux.sh").read_text())
-    folders, why, unplaced = select(changed, suites, apart)
+    try:
+        folders, why, unplaced = select(changed, suites, apart, record=record)
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        record.update(changed=changed, selector_error=str(error))
+        return plain_refuse(record, started, "selector", [], f"{error} Report this failure. Run {FULL}.")
     shared, unmapped = refusals(changed, unplaced)
     seconds = suite_seconds((ROOT / "scripts/test-changed-seconds.txt").read_text())
     record.update(changed=changed)
@@ -324,7 +356,11 @@ def plain_run(base, slow):
         return plain_refuse(record, started, "error", [], "cannot read the change or scripts/ci-linux.sh against %s: %s" % (base, e))
     record["changed"] = changed
     suites, apart = ci_commands(runner_text)
-    folders, why, unplaced = select(changed, suites, apart)
+    try:
+        folders, why, unplaced = select(changed, suites, apart, record=record)
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        record.update(changed=changed, selector_error=str(error))
+        return plain_refuse(record, started, "selector", [], f"{error} Report this failure. Run {FULL}.")
     shared, unmapped = refusals(changed, unplaced)
     if shared:
         return plain_refuse(record, started, "shared", shared)

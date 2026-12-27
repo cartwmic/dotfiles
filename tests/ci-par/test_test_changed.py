@@ -45,6 +45,8 @@ FILES = {
     "tests/alpha/test_alpha.py": PASS + "# covers executable_alpha-tool\n",
     "tests/beta/test_beta.py": PASS + "import helper_lib\n# reads ref.md\n",
     "tests/heavy/test_heavy.py": PASS,
+    "tests/alpha/test_literal.py": PASS + "# reads a+b[1].data and folder (v2)/index.ts\n",
+    "tests/beta/test_boundary.py": PASS + "# reads pre-a+b[1].data and folder v2/index.ts\n",
     "tests/skillish/test_skill.py": PASS,
     "tests/kgateish/test_k.py": PASS + "# covers executable_kg\n",
     "tests/lazy/test_l.py": PASS + "# covers executable_lz\n",
@@ -81,6 +83,8 @@ class TestChanged(unittest.TestCase):
         for name, text in FILES.items():
             (cls.template / name).parent.mkdir(parents=True, exist_ok=True)
             (cls.template / name).write_text(text)
+        import runpy
+        runpy.run_path(str(Path(__file__).with_name("selector_fixture.py")))["install_fixture"](cls.template)
         git(cls.template, "init", "-q", "-b", "main")
         git(cls.template, "add", "-A")
         git(cls.template, "commit", "-q", "-m", "seed")
@@ -96,6 +100,8 @@ class TestChanged(unittest.TestCase):
 
     def run_it(self, *args):
         env = {**os.environ, "XDG_STATE_HOME": str(self.state)}
+        if hasattr(self, "download"):
+            env.update(CI_TOOL_BASE_URL=self.download.as_uri(), XDG_CACHE_HOME=str(self.state / "cache"))
         if os.environ.get("CI_OLD_SUITE") == "1" or "--list" not in args:
             return subprocess.run([sys.executable, "scripts/test-changed", *args], cwd=self.root, capture_output=True, text=True, timeout=120, env=env)
         return inproc.run(self.root / "scripts/test-changed", *args, cwd=self.root, env=env, command="test-changed", timeout=120, isolated=False)
@@ -115,7 +121,150 @@ class TestChanged(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("tests/alpha", r.stdout)
         self.assertNotIn("tests/beta", r.stdout)
+        self.assertEqual(self.log()[-1]["selector"], "blood" if os.environ.get("TEST_CHANGED_FIXTURE") else "python")
         self.assertIn("1 suite(s) selected, 1 run, 0 skipped as slow, 0 only in the merge check", r.stdout)
+
+    def test_literal_punctuation_after_stripping_prefixes_and_for_generic_paths(self):
+        for path in ("bin/private_executable_a+b[1].data.py.tmpl", "docs/folder (v2)/index.ts"):
+            with self.subTest(path):
+                self.setUp()
+                self.edit(path)
+                result = self.run_it("--list", "main")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("tests/alpha", result.stdout)
+                self.assertNotIn("tests/beta", result.stdout)
+
+    @unittest.skipUnless(os.environ.get("TEST_CHANGED_FIXTURE"), "needs the compiled selector")
+    def test_failed_download_retries_and_damaged_cache_is_never_run(self):
+        self.edit("dot_local/bin/executable_alpha-tool")
+        self.download = self.state / "release"
+        name, tag, _, repo, filename, digest, _ = (self.root / "scripts/ci-tool-pins.txt").read_text().split()
+        archive = self.download / repo / "releases/download" / tag / filename
+        archive.parent.mkdir(parents=True)
+        good = Path(os.environ["XDG_CACHE_HOME"]) / "blood" / name / f"{digest}.tar.gz"
+        cache = self.state / "cache/blood" / name / good.name
+        original = self.run_it("--list", "main")
+        self.assertEqual(original.returncode, 0, original.stderr)
+        self.assertEqual(self.log()[-1]["selector"], "python")
+        for data, route in [(b"changed", "python"), (good.read_bytes(), "blood"),
+                            (b"changed", "python"), (good.read_bytes(), "blood")]:
+            if cache.exists():
+                cache.write_bytes(b"damaged")
+            archive.write_bytes(data)
+            result = self.run_it("--list", "main")
+            self.assertEqual((result.stdout, result.stderr, result.returncode), (original.stdout, original.stderr, 0))
+            self.assertEqual(self.log()[-1]["selector"], route, self.log()[-1])
+        archive.unlink()
+        self.run_it("--list", "main")
+        self.assertEqual(self.log()[-1]["selector"], "blood")
+
+    @unittest.skipUnless(os.environ.get("TEST_CHANGED_FIXTURE"), "needs the compiled selector")
+    def test_staging_refusals_stop_before_selection(self):
+        self.edit("dot_local/bin/executable_alpha-tool")
+        for event in ("open", "os.chmod"):
+            for flag in ("--list", "--plain"):
+                with self.subTest(event=event, flag=flag):
+                    code = """
+import runpy, sys
+event, flag = sys.argv[1:]
+def protect(name, args):
+    if name == event and str(args[0]).endswith("/test-changed") and (name == "os.chmod" or args[1] == "w"):
+        raise PermissionError("blocked by policy")
+sys.addaudithook(protect)
+sys.argv = ["scripts/test-changed", flag, "main"]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+                    r = subprocess.run([sys.executable, "-IB", "-c", code, event, flag],
+                                       cwd=self.root, text=True, capture_output=True,
+                                       env=dict(os.environ, XDG_STATE_HOME=str(self.state)))
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(r.stdout, "")
+                    self.assertIn("Report this failure", r.stderr)
+                    self.assertIn("blocked by policy", self.log()[-1]["selector_error"])
+                    self.assertEqual(self.log()[-1]["outcome"], "refused")
+
+    def test_installer_edit_still_selects_tests_that_name_it(self):
+        self.edit("tests/alpha/test_literal.py", "# blood.py")
+        git(self.root, "commit", "-qm", "installer test", "tests/alpha/test_literal.py")
+        self.edit("scripts/blood.py", "# update\n" + (REPO / "scripts/blood.py").read_text())
+        result = self.run_it("--list", "main")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("tests/alpha", result.stdout)
+
+    @unittest.skipUnless(os.environ.get("TEST_CHANGED_FIXTURE"), "needs the compiled selector")
+    def test_next_update_retries_a_failed_download_before_an_offline_listing(self):
+        self.edit("dot_local/bin/executable_alpha-tool")
+        self.download = self.state / "release"
+        name, tag, _, repo, filename, digest, _ = (self.root / "scripts/ci-tool-pins.txt").read_text().split()
+        original = self.run_it("--list", "main")
+        self.assertEqual(self.log()[-1]["selector"], "python")
+        self.assertTrue((self.state / "blood/retry").is_file())
+        archive = self.download / repo / "releases/download" / tag / filename
+        archive.parent.mkdir(parents=True)
+        shutil.copy(Path(os.environ["XDG_CACHE_HOME"]) / "blood" / name / f"{digest}.tar.gz", archive)
+        empty = self.state / "empty"
+        empty.mkdir()
+        subprocess.run([sys.executable, "-IB", "scripts/blood.py", "apply", str(empty)],
+                       cwd=self.root, check=True, env=dict(os.environ, HOME=str(self.state),
+                       XDG_STATE_HOME=str(self.state), XDG_CACHE_HOME=str(self.state / "cache"),
+                       CI_TOOL_BASE_URL=self.download.as_uri(), BLOOD_CC="/missing"))
+        archive.unlink()
+        result = self.run_it("--list", "main")
+        self.assertEqual(result.stdout, original.stdout)
+        self.assertEqual(self.log()[-1]["selector"], "blood")
+
+    def test_blocked_execution_stops_instead_of_selecting_with_python(self):
+        binary = self.state / "blocked"
+        binary.write_text("#!/bin/sh\nexit 77\n")
+        binary.chmod(0o755)
+        import runpy
+        fixture = runpy.run_path(str(Path(__file__).with_name("selector_fixture.py")))
+        if (self.root / "blood/test-changed").exists():
+            shutil.rmtree(self.root / "blood/test-changed")
+            (self.root / "scripts/ci-tool-pins.txt").unlink()
+        self.download = self.state / "release"
+        fixture["seed"](self.root, binary, self.state / "cache")
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-qm", "blocked selector")
+        self.edit("dot_local/bin/executable_alpha-tool")
+        for flag in ("--list", "--plain"):
+            r = self.run_it(flag, "main")
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("77", r.stderr)
+            self.assertEqual(self.log()[-1]["outcome"], "refused")
+
+    def test_a_non_utf8_test_can_still_name_a_file(self):
+        (self.root / "tests/beta/test_boundary.py").write_bytes(b"# \xff alpha-tool\n")
+        git(self.root, "commit", "-qm", "encoded test", "tests/beta/test_boundary.py")
+        self.edit("dot_local/bin/executable_alpha-tool")
+        r = self.run_it("--list", "main")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("tests/beta", r.stdout)
+
+    def test_checkout_rules_and_stale_binary(self):
+        self.edit("dot_local/bin/executable_alpha-tool")
+        self.edit("tests/beta/test_boundary.py", "# alpha-tool")
+        git(self.root, "commit", "-qm", "new rule", "tests/beta/test_boundary.py")
+        r = self.run_it("--list", "main")
+        self.assertIn("tests/beta", r.stdout)
+        if os.environ.get("TEST_CHANGED_FIXTURE"):
+            self.edit("blood/test-changed/main.blood")
+            git(self.root, "commit", "-qam", "change selector")
+            self.edit("dot_local/bin/executable_alpha-tool")
+            r = self.run_it("--list", "main")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("tests/alpha", r.stdout)
+            self.assertIn("tests/beta", r.stdout)
+            self.assertEqual(self.log()[-1]["selector"], "python")
+            self.assertIn("does not match", self.log()[-1]["selector_error"])
+
+    def test_an_uncovered_literal_name_still_refuses_a_partial_run(self):
+        self.edit("bin/executable_a+b[2].data.py.tmpl")
+        result = self.run_it("--list", "main")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("no suite holds or names it: bin/executable_a+b[2].data.py.tmpl", result.stdout)
+        self.assertIn("Run the whole check: scripts/ci-linux.sh", result.stdout)
 
     def test_a_changed_file_in_a_suite_folder_selects_that_suite_and_the_suites_that_import_it(self):
         self.edit("tests/libs/helper_lib.py")

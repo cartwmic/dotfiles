@@ -176,7 +176,7 @@ class FourHarnessParity(unittest.TestCase):
                 blocked, message = self.turn_end(harness, POSITIVE)
                 self.assertTrue(blocked)
                 self.assertIn("agent-check [unverified-assertion / playbook:752e92b4]", message)
-                self.assertIn("Run the relevant command", message)
+                self.assertIn("Run the relevant command or tool now and cite its output. Correct the claim to match the evidence or remove it.", message)
                 self.assertNotIn("disable", message)
         refused = [r for r in self.rows() if r["outcome"] == "refused" and r["rule"] == "unverified-assertion"]
         self.assertEqual(len(refused), 4)

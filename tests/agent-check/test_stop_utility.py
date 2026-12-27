@@ -90,8 +90,8 @@ class StopPolicy(unittest.TestCase):
             self.assertIsNone(stop_skip(MATH, metric), metric)
 
     def test_refusals_describe_the_gap_and_the_fix(self):
-        for rule, phrases in ((ASSERTION, ("without evidence", "command", "did not run")),
-                              (MATH, ("without", "arithmetic", "source"))):
+        for rule, phrases in ((ASSERTION, ("without evidence", "cite its output", "match the evidence or remove it")),
+                              (MATH, ("without", "arithmetic", "source", "Verify each input", "State assumptions"))):
             guidance = refusal_guidance(rule)
             for phrase in phrases:
                 self.assertIn(phrase, guidance)

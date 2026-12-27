@@ -474,11 +474,11 @@ def refusal_guidance(rule: str) -> str:
     return {
         "unverified-assertion": (
             "The reply asserts a result or capability without evidence. "
-            "Run the relevant command or tool and cite its output, or say what you did not run and leave the result unconfirmed."
+            "Run the relevant command or tool now and cite its output. Correct the claim to match the evidence or remove it."
         ),
         "quantitative-show-work": (
             "The reply gives a figure without showing how you got it. "
-            "Cite the source for each input and show the arithmetic (for example, 3 of 12 = 25%). State any assumptions."
+            "Verify each input and cite its source. State assumptions and show the arithmetic (3 of 12 = 25%)."
         ),
         "intent-preservation": "The work appears to miss part of the owner’s request. Compare it with the request and restore the missing part.",
         "claim-check": "The cited evidence does not support the claim. Supply a matching source or narrow the claim to what it proves.",
