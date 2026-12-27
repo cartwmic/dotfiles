@@ -89,6 +89,26 @@ class PinAndChangedTests(unittest.TestCase):
                 if good is not None:
                     path.write_bytes(good)
 
+    def test_publish_requires_a_reviewed_pin_commit_after_the_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            (root / "scripts").mkdir(parents=True)
+            for name in ("blood.py", "blood_release.py"):
+                shutil.copy2(ROOT / "scripts" / name, root / "scripts")
+            for args in (["init", "-q"], ["add", "."], ["-c", "user.name=test", "-c", "user.email=t@example.invalid",
+                                                      "commit", "-qm", "build"]):
+                subprocess.run(["git", *args], cwd=root, check=True)
+            build = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            info = dict(headSha=build, headBranch="blood-bins-" + build[:12],
+                        conclusion="success", workflowName="Blood Release", event="push")
+            exe(Path(tmp) / "gh", f"""[ "$4" = view ] || exit 99
+echo '{json.dumps(info)}'""")
+            result = subprocess.run([sys.executable, "-IB", root / "scripts/blood_release.py", "publish", "1", "2"],
+                                    env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]),
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("reviewed download rows", result.stderr)
+
     def test_shipping_download_names_match_the_unmodified_installer(self):
         spec = importlib.util.spec_from_file_location("installer", BLOOD_SCRIPT)
         installer = importlib.util.module_from_spec(spec)
@@ -512,7 +532,6 @@ exit 2
             timeout=60,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("decision-measures", r.stderr)
         self.assertIn("missing: my tool", r.stderr)
         self.assertIn("fallback: decision-measures", r.stderr)
         rows = [json.loads(line) for line in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -941,7 +960,7 @@ printf "LN=%s\\n" "$ln_out"
             shutil.copy2(ROOT / "dot_local/bin" / f, cm_src / "dot_local/bin" / f)
         (cm_src / "dot_hello").write_text("v1\n", encoding="utf-8")
 
-        for pkg_name, entry in (("decision-measures", "dm.main"), ("design-matrix", "dmat.main")):
+        for pkg_name, entry in (("decision-measures", "dm.main"), ("design-matrix", "dmat.main"), ("test-changed", "selector.main")):
             p = cm_src / "blood" / pkg_name
             p.mkdir(parents=True)
             (p / "package.blood").write_text(f'Package {{\n    name: "{pkg_name.replace("-", "_")}"\n    entry: "{entry}"\n}}\n', encoding="utf-8")
@@ -952,13 +971,17 @@ printf "LN=%s\\n" "$ln_out"
         web_root = self.tmp / "pod-web"
         rel_dir = web_root / "cartwmic/dotfiles/releases/download" / tag
         rel_dir.mkdir(parents=True)
-        dm_src = exe(self.tmp / "pod-dm", 'if [ "${1:-}" = "--help" ]; then echo "POD-DM-HELP"; exit 0; fi; echo "POD-DM-BLOOD"')
+        dm_src = exe(self.tmp / "pod-dm", 'test -z "$FAIL_START" || exit 1; if [ "${1:-}" = "--help" ]; then echo "POD-DM-HELP"; exit 0; fi; echo "POD-DM-BLOOD"')
         dmat_src = exe(self.tmp / "pod-dmat", 'if [ "${1:-}" = "--help" ]; then echo "POD-DMAT-HELP"; exit 0; fi; echo "POD-DMAT-BLOOD"')
         dm_tar = f"decision-measures-{hashes['decision-measures'][:12]}-{plat}.tar.gz"
         dmat_tar = f"design-matrix-{hashes['design-matrix'][:12]}-{plat}.tar.gz"
         mod._write_deterministic_tar_gz(rel_dir / dm_tar, "decision-measures", dm_src)
         mod._write_deterministic_tar_gz(rel_dir / dmat_tar, "design-matrix", dmat_src)
+        selector = rel_dir / f"test-changed-{hashes['test-changed'][:12]}-{plat}.tar.gz"
+        mod._write_deterministic_tar_gz(selector, "test-changed", dm_src)
+        selector_sha = mod.sha256_file(selector)
         (cm_src / "scripts/ci-tool-pins.txt").write_text(
+            f"test-changed {tag} {plat} cartwmic/dotfiles {selector.name} {selector_sha} test-changed\n"
             f"decision-measures {tag} {plat} cartwmic/dotfiles {dm_tar} {mod.sha256_file(rel_dir / dm_tar)} decision-measures\n"
             f"design-matrix {tag} {plat} cartwmic/dotfiles {dmat_tar} {mod.sha256_file(rel_dir / dmat_tar)} design-matrix\n",
             encoding="utf-8",
@@ -1058,7 +1081,6 @@ printf "LN=%s\\n" "$ln_out"
                 self.assertEqual(r_dmat.returncode, 0, r_dmat.stderr)
                 self.assertIn("design_matrix.py", r_dmat.stdout)
 
-        # A successful update must still name the fallback when the download is rejected.
         report_home, report_state, report_env, _ = setup_pod_home("report")
         state_online["online"] = True
         archive = rel_dir / dm_tar
@@ -1074,9 +1096,26 @@ printf "LN=%s\\n" "$ln_out"
         self.assertIn("fallback: decision-measures", update())
         self.assertTrue((report_state / "blood/retry").exists())
         archive.write_bytes(valid)
+        report_env["FAIL_START"] = "1"
+        self.assertIn("fallback: decision-measures", update())
+        self.assertTrue((report_state / "blood/retry").exists())
+        del report_env["FAIL_START"]
         self.assertNotIn("fallback:", update())
         self.assertFalse((report_state / "blood/retry").exists())
         check_wrappers(report_home, report_env, expect_blood=True)
+
+        saved = selector.read_bytes()
+        selector.write_bytes(b"corrupt")
+        marker = report_state / "blood/retry-selector"
+        marker.touch()
+        (report_state / "blood/retry").write_text("offline")
+        self.assertIn("fallback: test-changed", update())
+        self.assertTrue(marker.exists())
+        selector.write_bytes(saved)
+        self.assertNotIn("fallback:", update())
+        self.assertFalse(marker.exists())
+        cache = Path(report_env["XDG_CACHE_HOME"]) / "blood/test-changed"
+        self.assertEqual((cache / f"{selector_sha}.tar.gz").read_bytes(), saved)
 
         # --- Route A: Steward pod plain `chezmoi apply` (offline failure + online clean apply + repeat no-op) ---
         state_online["online"] = False

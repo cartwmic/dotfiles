@@ -653,14 +653,13 @@ def _apply_prebuilt(
         availability=availability,
     )
 
-    if not (work_tools and refusal) and outcomes_set.intersection({"prebuilt-failed", "prebuilt-stale"}):
+    if plat and skipped and not (work_tools and refusal):
         (state_dir() / "retry").write_text(apply_id)
     if work_tools and refusal:
         print(f"[blood] {name}: {refusal}", file=sys.stderr)
         print("[blood] STOP: Report this failure. Do not bypass protection. Later setup steps did not run.", file=sys.stderr)
         return 1
     if skipped:
-        # The normal updater shows only the first two warnings, 160 characters each.
         groups = []
         for status in ("missing", "kept previous", "fallback"):
             names = [tool for tool, state in availability.items() if state == status]
@@ -674,15 +673,23 @@ def _apply_prebuilt(
     return 0
 
 
+def install_packages(source_dir: Path, *, work_tools: bool = False) -> tuple[list[Path], set[str]]:
+    """The update and profile comparison must agree on which programs go on PATH."""
+    if work_tools:
+        names = ("repo-facts", "shx-waiting")
+        return [source_dir / "blood" / name for name in names], set(names)
+    pkgs = [p for p in find_packages(source_dir) if has_entry(p) and p.name != "test-changed"]
+    return pkgs, {p.name for p in pkgs if has_fallback_wrapper(source_dir, p.name)}
+
+
 def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     start_ms = int(time.time() * 1000)
     out_bin = Path(os.environ.get("BLOOD_INSTALL_BIN") or Path.home() / ".local/share/blood/bin")
     out_native = Path(os.environ.get("BLOOD_INSTALL_NATIVE") or out_bin / ".native")
     installed_path = state_dir() / "installed.json"
 
-    pkgs = [p for p in find_packages(source_dir) if has_entry(p) and p.name != "test-changed"]
+    pkgs, wrapped_names = install_packages(source_dir)
     expected = expected_source_hashes(source_dir, pkgs)
-    wrapped_names = {p.name for p in pkgs if has_fallback_wrapper(source_dir, p.name)}
 
     # Check Clang BEFORE downloading the 130 MB Blood compiler: hosts without Clang 16+ use prebuilt binaries instead.
     cc_ok, _, cc_detail = check_clang()
@@ -1035,10 +1042,9 @@ def main(argv: list[str]) -> int:
                 log_jsonl("install.jsonl", "blood_selector", "cached", started, package="test-changed")
     if argv == ["work-tools"]:
         start = int(time.time() * 1000)
-        names = ("repo-facts", "shx-waiting")
-        packages = [REPO / "blood" / name for name in names]
+        packages, wrapped = install_packages(REPO, work_tools=True)
         out = Path.home() / ".local/share/blood/bin"
-        return _apply_prebuilt(REPO, packages, expected_source_hashes(REPO, packages), set(names),
+        return _apply_prebuilt(REPO, packages, expected_source_hashes(REPO, packages), wrapped,
                                out, out / ".native", state_dir() / "installed.json", start,
                                "work downloads only", work_tools=True)
     if argv == ["stamps"]:

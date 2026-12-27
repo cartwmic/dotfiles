@@ -69,9 +69,15 @@ class CoverageTest(unittest.TestCase):
                    ".local/bin/shortcut": ("link", "report"),
                    ".local/bin/data": (0o644, b"text"),
                    ".local/bin/helpers/tool": (0o755, b"nested")}
-        self.assertEqual(commands(entries), {".local/bin/report", ".local/bin/shortcut"})
+        self.assertEqual(commands(entries, REPO, "personal"), {".local/bin/report", ".local/bin/shortcut"})
         entries[".local/bin/report"] = (0o644, b"second")
-        self.assertEqual(commands(entries), {".local/bin/shortcut"})
+        self.assertEqual(commands(entries, REPO, "personal"), {".local/bin/shortcut"})
+
+        entries["68_blood.sh"] = (0o755, b"setup")
+        picker = ".local/share/blood/bin/lead-next"
+        self.assertEqual(commands(entries, REPO, "personal"), {".local/bin/shortcut", picker})
+        self.assertEqual(commands(entries, REPO, "axon-work-computer"), {".local/bin/shortcut"})
+        self.assertEqual(check_command_diff([("personal/linux/desktop", "personal", set(), {picker})]), 1)
 
         base_personal = {".local/bin/existing"}
         base_work = {".local/bin/shared"}

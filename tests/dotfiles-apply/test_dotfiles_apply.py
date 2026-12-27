@@ -574,6 +574,7 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         r = self.apply("--contains", change, "68_blood.sh")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("[blood] WARN: fallback: test-changed", r.stderr)
+        self.assertEqual(self.log()[-1]["warnings"], ["[blood] WARN: fallback: test-changed"])
         self.assertNotIn("private", r.stderr)
 
     def test_a_named_script_is_run_through_chezmoi_and_recorded(self):

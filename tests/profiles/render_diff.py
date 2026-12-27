@@ -41,6 +41,8 @@ HEAD = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(HEAD / "tests" / "support"))
 import source_tree  # noqa: E402  (the repo's source with stand-in archives: `chezmoi archive` reads the externals table)
 import work_data  # noqa: E402
+sys.path.insert(0, str(HEAD / "scripts"))
+from blood import install_packages  # noqa: E402
 
 PROFILES = work_data.PROFILES
 OS_NAMES = ("linux", "darwin")
@@ -237,9 +239,16 @@ def covers(spec, observed):
     return spec[0] == observed[0] and spec[1] == observed[1] and (spec[2] is None or spec[2] == observed[2])
 
 
-def commands(entries):
-    return {path for path, (mode, _) in entries.items()
-            if Path(path).parent == Path(".local/bin") and (mode == "link" or mode & 0o111)}
+BLOOD_BIN = Path(".local/share/blood/bin")
+
+
+def commands(entries, src, profile):
+    result = {path for path, (mode, _) in entries.items()
+              if Path(path).parent in (Path(".local/bin"), BLOOD_BIN) and (mode == "link" or mode & 0o111)}
+    if "68_blood.sh" in entries:
+        pkgs, wrapped = install_packages(src, work_tools=profile == "axon-work-computer")
+        result.update(str(BLOOD_BIN / pkg.name) for pkg in pkgs if pkg.name not in wrapped)
+    return result
 
 
 def check_command_diff(rendered):
@@ -251,7 +260,7 @@ def check_command_diff(rendered):
             print(f"{label}: removed {path}")
             changed = True
         for path in sorted(new - old):
-            if path in all_old or profile == "axon-work-computer":
+            if path in all_old or profile == "axon-work-computer" or Path(path).parent == BLOOD_BIN:
                 print(f"{label}: added {path}")
                 changed = True
             else:
@@ -265,7 +274,7 @@ def compare_commands(head, base, cfg, scratch):
     rendered = []
     for os_name, profile, host in cases:
         label = f"{profile}/{os_name}/{host or 'desktop'}"
-        old, new = (commands(target_state(src, os_name, profile, cfg, scratch, host)) for src in (base, head))
+        old, new = (commands(target_state(src, os_name, profile, cfg, scratch, host), src, profile) for src in (base, head))
         if not old or not new:
             raise GateFailed(f"no commands rendered for {label}")
         rendered.append((label, profile, old, new))
