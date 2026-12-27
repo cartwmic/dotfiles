@@ -76,7 +76,8 @@ SEEN_STOP_WORDS = frozenset({
     "just", "more", "some", "also", "only", "than", "then", "does", "done", "still", "like", "make",
     "seen", "clear", "cleared", "read", "item", "items",
 })
-ACK_WORDS = frozenset({"seen", "clear", "cleared", "read", "done", "ack", "acknowledged", "saw", "got"})
+ACK_WORDS = frozenset({"seen", "clear", "cleared", "read", "done", "ack", "acked", "acknowledged", "saw", "got"})
+EXCEPT_WORDS = frozenset({"but", "except", "without", "keep", "not"})
 
 USAGE_TEXT = """unread-results: keep unread reports, pages, files and direct-question answers until seen.
 
@@ -84,7 +85,7 @@ Usage:
   unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]
   unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]
   unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--state PATH] [--log PATH]
-  unread-results seen (<N>... | all | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
+  unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
   unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]
   unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]
   unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
@@ -553,16 +554,64 @@ def split_words_lower(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", (text or "").lower())
 
 
-def extract_mentioned_numbers(text: str) -> set[int]:
+def extract_ack_numbers(text: str) -> set[int]:
     low = (text or "").lower()
     nums: set[int] = set()
-    for m in re.finditer(r"(?<![a-z0-9])(\d+)(?:\s*(?:-|\.\.|to\s)\s*(\d+))?(?![a-z])", low):
-        n1 = int(m.group(1))
-        nums.add(n1)
-        if m.group(2):
-            n2 = int(m.group(2))
-            if n2 >= n1 and n2 - n1 <= 500:
-                nums.update(range(n1, n2 + 1))
+    i = 0
+    n = len(low)
+    active = False
+    while i < n:
+        ch = low[i]
+        if ch in (";", "\n") or (ch == "." and low[i : i + 2] != ".."):
+            active = False
+            i += 1
+            continue
+        if "a" <= ch <= "z":
+            start = i
+            while i < n and low[i].isalnum():
+                i += 1
+            w = low[start:i]
+            if w in ACK_WORDS:
+                active = True
+            elif w in ("yes", "no"):
+                active = False
+            continue
+        if ch.isdigit():
+            prev_alnum = i > 0 and low[i - 1].isalnum()
+            start = i
+            while i < n and low[i].isdigit():
+                i += 1
+            next_alpha = i < n and "a" <= low[i] <= "z"
+            if active and not prev_alnum and not next_alpha:
+                n1 = int(low[start:i])
+                nums.add(n1)
+                j = i
+                while j < n and low[j] == " ":
+                    j += 1
+                is_range = False
+                if j < n and low[j] == "-":
+                    j += 1
+                    is_range = True
+                elif low[j : j + 2] == "..":
+                    j += 2
+                    is_range = True
+                elif low[j : j + 3] == "to ":
+                    j += 3
+                    is_range = True
+                if is_range:
+                    while j < n and low[j] == " ":
+                        j += 1
+                    s2 = j
+                    while j < n and low[j].isdigit():
+                        j += 1
+                    after_alpha = j < n and "a" <= low[j] <= "z"
+                    if j > s2 and not after_alpha:
+                        n2 = int(low[s2:j])
+                        if n2 >= n1 and n2 - n1 <= 500:
+                            nums.update(range(n1, n2 + 1))
+                            i = j
+        else:
+            i += 1
     return nums
 
 
@@ -589,6 +638,8 @@ def validate_owner_seen_text(
     targets: list[str],
     subject: str | None,
     backlog: bool,
+    except_nums: list[int],
+    except_pages: bool,
     target_nums: list[int],
     target_items: list[dict],
     shown_subjects: list[str],
@@ -606,12 +657,22 @@ def validate_owner_seen_text(
         if not subject_matches_words(subject, low, words):
             raise Failure(f"owner message does not name subject '{subject}'", 2)
         return
-    nums = extract_mentioned_numbers(low)
+    nums = extract_ack_numbers(low)
     if len(targets) == 1 and targets[0].lower() == "all":
         if not (wset & {"all", "everything", "them", "both"}):
             raise Failure("owner message does not say to clear all shown items", 2)
+        if except_pages:
+            if not (wset & EXCEPT_WORDS) or not (wset & {"page", "pages", "report", "reports", "link", "links"}):
+                raise Failure("owner message does not exclude pages", 2)
+            return
+        if except_nums:
+            if not (wset & EXCEPT_WORDS):
+                raise Failure("owner message does not state an exception", 2)
+            return
         if nums:
             raise Failure("owner message names specific item numbers instead of all", 2)
+        if (wset & EXCEPT_WORDS) and (wset & {"page", "pages"}):
+            raise Failure("owner message excludes pages; pass --except-pages or --except", 2)
         distinct_subs = {s.strip().lower() for s in shown_subjects if s.strip()}
         if len(distinct_subs) > 1:
             for s in shown_subjects:
@@ -637,6 +698,8 @@ def apply_seen(
     targets: list[str],
     subject: str | None,
     backlog: bool,
+    except_tokens: list[str],
+    except_pages: bool,
     owner_msg_id: str,
     seen_at: str,
     owner_msg_text: str = "",
@@ -645,7 +708,7 @@ def apply_seen(
     clear_vers: dict[str, str] = {}
 
     if backlog:
-        validate_owner_seen_text(owner_msg_text, targets, subject, True, [], [], [])
+        validate_owner_seen_text(owner_msg_text, targets, subject, True, [], False, [], [], [])
         b_meta = store.get("backlog") or {}
         b_vers = b_meta.get("versions") if isinstance(b_meta, dict) and isinstance(b_meta.get("versions"), dict) else {}
         b_cut = str(b_meta.get("cutoff") or "") if isinstance(b_meta, dict) else ""
@@ -661,7 +724,7 @@ def apply_seen(
             if item_time(it) <= shown_ver:
                 clear_vers[it["id"]] = shown_ver
     elif subject and subject.strip():
-        validate_owner_seen_text(owner_msg_text, targets, subject, False, [], [], [])
+        validate_owner_seen_text(owner_msg_text, targets, subject, False, [], False, [], [], [])
         want = subject.strip().lower()
         shot = (store.get("last_shown") or {}).get(thread)
         shot_vers = shot.get("versions") if isinstance(shot, dict) and isinstance(shot.get("versions"), dict) else {}
@@ -684,10 +747,28 @@ def apply_seen(
         if shot_utc and seen_at < shot_utc:
             raise Failure("owner message predates the last shown list", 2)
         shown_subs = [str(by_id[iid].get("subject") or "") for iid in shown_ids if iid in by_id]
+        except_set: set[int] = set()
+        except_nums: list[int] = []
+        for tok in except_tokens:
+            if not tok.isdigit():
+                raise Failure(f"--except requires item numbers, got {tok!r}", 2)
+            idx = int(tok)
+            if idx < 1 or idx > len(shown_ids):
+                raise Failure(f"excluded item {idx} is out of range (last shown has 1..{len(shown_ids)})", 2)
+            except_set.add(idx)
+            except_nums.append(idx)
         if len(targets) == 1 and targets[0].lower() == "all":
-            validate_owner_seen_text(owner_msg_text, targets, None, False, [], [], shown_subs)
-            selected_ids = shown_ids
+            validate_owner_seen_text(owner_msg_text, targets, None, False, except_nums, except_pages, [], [], shown_subs)
+            selected_ids = []
+            for idx, sid in enumerate(shown_ids, 1):
+                if idx in except_set:
+                    continue
+                if except_pages and sid in by_id and is_doc_item(by_id[sid]):
+                    continue
+                selected_ids.append(sid)
         else:
+            if except_nums or except_pages:
+                raise Failure("--except and --except-pages require 'seen all'", 2)
             selected_ids = []
             target_nums: list[int] = []
             target_items: list[dict] = []
@@ -701,7 +782,7 @@ def apply_seen(
                 selected_ids.append(sid)
                 target_nums.append(idx)
                 target_items.append(by_id.get(sid) or {})
-            validate_owner_seen_text(owner_msg_text, targets, None, False, target_nums, target_items, shown_subs)
+            validate_owner_seen_text(owner_msg_text, targets, None, False, [], False, target_nums, target_items, shown_subs)
         for iid in selected_ids:
             shown_ver = str(shot_vers.get(iid) or shot_utc or seen_at)
             clear_vers[iid] = shown_ver
@@ -1958,6 +2039,8 @@ def main(argv: list[str] | None = None) -> int:
             ap.add_argument("targets", nargs="*")
             ap.add_argument("--subject")
             ap.add_argument("--backlog", action="store_true")
+            ap.add_argument("--except", dest="except_vals", action="append", default=[])
+            ap.add_argument("--except-pages", action="store_true")
             ap.add_argument("--owner-message", required=True)
             ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or "cli")
             ap.add_argument("--check-in-id")
@@ -1971,12 +2054,17 @@ def main(argv: list[str] | None = None) -> int:
             check_in_ref[0] = ns.check_in_id
             if not ns.backlog and not ns.subject and not ns.targets:
                 raise Failure("seen requires item numbers, 'all', --subject, or --backlog", 2)
+            except_tokens = [p.strip() for raw_ex in ns.except_vals for p in raw_ex.split(",") if p.strip()]
             seen_at, owner_text = verify_owner_message(Path(ns.db), Path(ns.sign_in), ns.owner_message, expected_thread=ns.thread)
-            sel = "backlog" if ns.backlog else (f"subject:{ns.subject}" if ns.subject else ",".join(ns.targets))
+            sel_base = "backlog" if ns.backlog else (f"subject:{ns.subject}" if ns.subject else ",".join(ns.targets))
+            sel = f"{sel_base}!pages" if ns.except_pages else (f"{sel_base}!{','.join(except_tokens)}" if except_tokens else sel_base)
             sp = resolve_state_path(ns.state)
             with state_lock(sp):
                 store = load_store(sp)
-                cleared_ids, cleared_versions = apply_seen(store, ns.thread, ns.targets, ns.subject, ns.backlog, ns.owner_message, seen_at, owner_text)
+                cleared_ids, cleared_versions = apply_seen(
+                    store, ns.thread, ns.targets, ns.subject, ns.backlog,
+                    except_tokens, ns.except_pages, ns.owner_message, seen_at, owner_text,
+                )
                 save_store(sp, store)
             cleared = len(cleared_ids)
             sys.stdout.write(f"Cleared {cleared} item{'' if cleared == 1 else 's'}.\n")

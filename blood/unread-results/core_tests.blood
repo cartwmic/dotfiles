@@ -68,16 +68,17 @@ test "seen version-shown guard, strict owner-text check, backlog draft, and pdf 
     vers.insert("m-0002", "2026-12-20T09:00:00Z")
     store.last_shown.insert("main", ShownShot { utc: "2026-12-26T10:00:00Z", ids: ["m-0001", "m-0002"], versions: vers })
 
-    let bad_all: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["all"], .None, false, "msg-1", "2026-12-26T10:30:00Z", "seen 1")?) } catch { e => .Err(e) }
+    let no_ex: Vec<str> = []
+    let bad_all: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["all"], .None, false, no_ex.view_of(), false, "msg-1", "2026-12-26T10:30:00Z", "seen 1")?) } catch { e => .Err(e) }
     assert bad_all is .Err(_)
 
-    let bad_sub: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["all"], .None, false, "msg-2", "2026-12-26T10:30:00Z", "seen Homelab")?) } catch { e => .Err(e) }
+    let bad_sub: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["all"], .None, false, no_ex.view_of(), false, "msg-2", "2026-12-26T10:30:00Z", "seen Homelab")?) } catch { e => .Err(e) }
     assert bad_sub is .Err(_)
 
-    let bad_num: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["2"], .None, false, "msg-3", "2026-12-26T10:30:00Z", "seen 1")?) } catch { e => .Err(e) }
+    let bad_num: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["2"], .None, false, no_ex.view_of(), false, "msg-3", "2026-12-26T10:30:00Z", "seen 1")?) } catch { e => .Err(e) }
     assert bad_num is .Err(_)
 
-    let stale = try { apply_seen(mut store, "main", ["1"], .None, false, "msg-4", "2026-12-26T10:30:00Z", "seen 1")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    let stale = try { apply_seen(mut store, "main", ["1"], .None, false, no_ex.view_of(), false, "msg-4", "2026-12-26T10:30:00Z", "seen 1")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
     assert stale.ids.is_empty()
     assert store.items[0u64].status == "unread"
 
@@ -92,7 +93,7 @@ test "seen version-shown guard, strict owner-text check, backlog draft, and pdf 
     assert marked.ids[0u64] == "m-0002"
     assert store.items[1u64].in_backlog
 
-    let bk = try { apply_seen(mut store, "main", [], .None, true, "msg-bk", "2026-12-26T10:35:00Z", "seen backlog")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    let bk = try { apply_seen(mut store, "main", [], .None, true, no_ex.view_of(), false, "msg-bk", "2026-12-26T10:35:00Z", "seen backlog")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
     assert bk.ids.len() == 1u64
     assert bk.ids[0u64] == "m-0002"
     assert store.items[1u64].status == "seen"

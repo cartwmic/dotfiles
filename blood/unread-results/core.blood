@@ -1,6 +1,6 @@
 namespace ur
 
-pub const USAGE_TEXT: str = "unread-results: keep unread reports, pages, files and direct-question answers until seen.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n"
+pub const USAGE_TEXT: str = "unread-results: keep unread reports, pages, files and direct-question answers until seen.\n\nUsage:\n  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--state PATH] [--log PATH]\n  unread-results seen (<N>... | all [--except N[,N...]] [--except-pages] | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n  unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]\n  unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]\n  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]\n"
 
 @derive(std.Json)
 pub struct PartialCursor {
@@ -626,30 +626,65 @@ priv fn has_word(words: [str], target: str) -> bool {
     false
 }
 
-priv fn has_ack_word(words: [str]) -> bool {
-    has_word(words, "seen")
-        || has_word(words, "clear")
-        || has_word(words, "cleared")
-        || has_word(words, "read")
-        || has_word(words, "done")
-        || has_word(words, "ack")
-        || has_word(words, "acknowledged")
-        || has_word(words, "saw")
-        || has_word(words, "got")
+priv fn is_ack_token(w: str) -> bool {
+    w == "seen"
+        || w == "clear"
+        || w == "cleared"
+        || w == "read"
+        || w == "done"
+        || w == "ack"
+        || w == "acked"
+        || w == "acknowledged"
+        || w == "saw"
+        || w == "got"
 }
 
-priv fn extract_mentioned_numbers(s: str) -> Set<u64> {
+priv fn has_ack_word(words: [str]) -> bool {
+    for w in words {
+        if is_ack_token(w) { return true }
+    }
+    false
+}
+
+priv fn has_exception_word(words: [str]) -> bool {
+    has_word(words, "but")
+        || has_word(words, "except")
+        || has_word(words, "without")
+        || has_word(words, "keep")
+        || has_word(words, "not")
+}
+
+priv fn extract_ack_numbers(s: str) -> Set<u64> {
     let low = ascii_lower(s)
     let b = std.bytes.of_str(low)
     let nums = Set.new<u64>()
     let i = 0u64
+    let active = false
     while i < b.len() {
+        if b[i] == 46u8 || b[i] == 59u8 || b[i] == 10u8 {
+            if !(i + 1u64 < b.len() && b[i] == 46u8 && b[i + 1u64] == 46u8) {
+                active = false
+            }
+            i = i + 1u64
+            continue
+        }
+        if b[i] >= 97u8 && b[i] <= 122u8 {
+            let start = i
+            while i < b.len() && is_ascii_alnum(b[i]) { i = i + 1u64 }
+            let w = try { std.text.from_utf8_slice(b[start..i])? } catch { _ => "" }
+            if is_ack_token(w) {
+                active = true
+            } else if w == "yes" || w == "no" {
+                active = false
+            }
+            continue
+        }
         if b[i] >= 48u8 && b[i] <= 57u8 {
             let prev_alnum = i > 0u64 && is_ascii_alnum(b[i - 1u64])
             let start = i
             while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 { i = i + 1u64 }
             let next_alpha = i < b.len() && b[i] >= 97u8 && b[i] <= 122u8
-            if !prev_alnum && !next_alpha {
+            if active && !prev_alnum && !next_alpha {
                 let first_str = try { std.text.from_utf8_slice(b[start..i])? } catch { _ => "" }
                 if parse_u64_digits(first_str) is .Some(n1) {
                     let _ = nums.insert(n1)
@@ -739,6 +774,8 @@ priv fn validate_owner_seen_text(
     targets: [str],
     subject: Option<str>,
     backlog: bool,
+    except_nums: [u64],
+    except_pages: bool,
     target_nums: [u64],
     target_items: [Item],
     shown_subjects: [str],
@@ -764,7 +801,7 @@ priv fn validate_owner_seen_text(
         }
         return true
     }
-    let nums = extract_mentioned_numbers(low)
+    let nums = extract_ack_numbers(low)
     if targets.len() == 1u64 && ascii_lower(targets[0u64]) == "all" {
         let has_all = has_word(words.view_of(), "all")
             || has_word(words.view_of(), "everything")
@@ -773,8 +810,29 @@ priv fn validate_owner_seen_text(
         if !has_all {
             fail DomainErr { detail: "owner message does not say to clear all shown items", code: 2u8 }
         }
+        if except_pages {
+            let names_pages = has_word(words.view_of(), "page")
+                || has_word(words.view_of(), "pages")
+                || has_word(words.view_of(), "report")
+                || has_word(words.view_of(), "reports")
+                || has_word(words.view_of(), "link")
+                || has_word(words.view_of(), "links")
+            if !has_exception_word(words.view_of()) || !names_pages {
+                fail DomainErr { detail: "owner message does not exclude pages", code: 2u8 }
+            }
+            return true
+        }
+        if !except_nums.is_empty() {
+            if !has_exception_word(words.view_of()) {
+                fail DomainErr { detail: "owner message does not state an exception", code: 2u8 }
+            }
+            return true
+        }
         if !nums.is_empty() {
             fail DomainErr { detail: "owner message names specific item numbers instead of all", code: 2u8 }
+        }
+        if has_exception_word(words.view_of()) && (has_word(words.view_of(), "page") || has_word(words.view_of(), "pages")) {
+            fail DomainErr { detail: "owner message excludes pages; pass --except-pages or --except", code: 2u8 }
         }
         let distinct_subs = Set.new<str>()
         for s in shown_subjects {
@@ -818,6 +876,8 @@ pub fn apply_seen(
     targets: [str],
     subject: Option<str>,
     backlog: bool,
+    except_tokens: [str],
+    except_pages: bool,
     owner_msg_id: str,
     seen_at: str,
     owner_msg_text: str,
@@ -827,7 +887,7 @@ pub fn apply_seen(
     let no_items: Vec<Item> = []
     let no_subs: Vec<str> = []
     if backlog {
-        let _ = validate_owner_seen_text(owner_msg_text, targets, subject, true, no_nums.view_of(), no_items.view_of(), no_subs.view_of())?
+        let _ = validate_owner_seen_text(owner_msg_text, targets, subject, true, no_nums.view_of(), false, no_nums.view_of(), no_items.view_of(), no_subs.view_of())?
         let b_vers = match store.backlog {
             .Some(m) => m.versions.clone(),
             .None => Map.new<str, str>(),
@@ -847,7 +907,7 @@ pub fn apply_seen(
             }
         }
     } else if subject is .Some(sub) && !std.text.trim(sub).is_empty() {
-        let _ = validate_owner_seen_text(owner_msg_text, targets, subject, false, no_nums.view_of(), no_items.view_of(), no_subs.view_of())?
+        let _ = validate_owner_seen_text(owner_msg_text, targets, subject, false, no_nums.view_of(), false, no_nums.view_of(), no_items.view_of(), no_subs.view_of())?
         let want = ascii_lower(std.text.trim(sub))
         let shot_opt = store.last_shown.lookup(thread)
         let b_vers = match store.backlog {
@@ -890,13 +950,40 @@ pub fn apply_seen(
                 if it.id == id { shown_subs.push(it.subject.clone()); break }
             }
         }
+        let except_set = Set.new<u64>()
+        let except_nums: Vec<u64> = []
+        for tok in except_tokens {
+            let .Some(num) = parse_u64_digits(tok) else {
+                fail DomainErr { detail: "--except requires item numbers, got '${tok}'", code: 2u8 }
+            }
+            if num < 1u64 || num > shown_ids.len() {
+                fail DomainErr { detail: "excluded item ${num} is out of range (last shown has 1..${shown_ids.len()})", code: 2u8 }
+            }
+            let _ = except_set.insert(num)
+            except_nums.push(num)
+        }
         let selected_ids: Vec<str> = []
         let target_nums: Vec<u64> = []
         let target_items: Vec<Item> = []
         if targets.len() == 1u64 && ascii_lower(targets[0u64]) == "all" {
-            let _ = validate_owner_seen_text(owner_msg_text, targets, .None, false, no_nums.view_of(), no_items.view_of(), shown_subs.view_of())?
-            for id in shown_ids { selected_ids.push(id.clone()) }
+            let _ = validate_owner_seen_text(owner_msg_text, targets, .None, false, except_nums.view_of(), except_pages, no_nums.view_of(), no_items.view_of(), shown_subs.view_of())?
+            for idx in 0u64..shown_ids.len() {
+                let n = idx + 1u64
+                if except_set.contains(n) { continue }
+                let sid = shown_ids[idx].clone()
+                if except_pages {
+                    let is_doc = false
+                    for it in store.items {
+                        if it.id == sid { is_doc = is_doc_item(it); break }
+                    }
+                    if is_doc { continue }
+                }
+                selected_ids.push(sid)
+            }
         } else {
+            if !except_nums.is_empty() || except_pages {
+                fail DomainErr { detail: "--except and --except-pages require 'seen all'", code: 2u8 }
+            }
             for tok in targets {
                 let .Some(num) = parse_u64_digits(tok) else {
                     fail DomainErr { detail: "expected item number or 'all', got '${tok}'", code: 2u8 }
@@ -913,7 +1000,7 @@ pub fn apply_seen(
                 }
                 target_items.push(found_item)
             }
-            let _ = validate_owner_seen_text(owner_msg_text, targets, .None, false, target_nums.view_of(), target_items.view_of(), shown_subs.view_of())?
+            let _ = validate_owner_seen_text(owner_msg_text, targets, .None, false, no_nums.view_of(), false, target_nums.view_of(), target_items.view_of(), shown_subs.view_of())?
         }
         for id in selected_ids {
             let shown_ver = match shot.versions.lookup(id) {

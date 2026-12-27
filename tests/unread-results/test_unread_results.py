@@ -286,6 +286,11 @@ class JourneyAndParityTests(unittest.TestCase):
         add_msg(self.t3_home, "owner-typed-all", "thread-main", "user", "2026-12-26T08:05:00Z", "seen all", "user")
         add_msg(self.t3_home, "owner-typed-1", "thread-main", "user", "2026-12-26T08:05:30Z", "seen 1", "user")
         add_msg(self.t3_home, "owner-vote", "thread-main", "user", "2026-12-26T08:05:45Z", "1 yes", "user")
+        add_msg(
+            self.t3_home, "owner-all-but-pages", "thread-main", "user", "2026-12-26T08:05:50Z",
+            "9 yes 10 i'd like everything to remain until explicitly acked from me. ack the new since last catch up. ack in progress. ack seen, all but the pages.",
+            "user",
+        )
         add_msg(self.t3_home, "owner-old-predate", "thread-main", "user", "2026-12-26T07:00:00Z", "seen 1", "user")
         add_msg(self.t3_home, "owner-other-thread", "thread-other", "user", "2026-12-26T08:05:00Z", "seen 1", "user")
         add_msg(self.t3_home, "message:mcp:client%3Avoice-client-99:v-all", "thread-main", "user", "2026-12-26T08:06:00Z", "seen all", "agent")
@@ -404,6 +409,12 @@ class JourneyAndParityTests(unittest.TestCase):
                 self.assertEqual(self.run_cli(runner, ["seen", "--subject", "Homelab", "--owner-message", "owner-typed-1"], state=st, log=lg).returncode, 2, "'seen 1' must never clear subject Homelab")
                 self.assertEqual(self.run_cli(runner, ["seen", "--backlog", "--owner-message", "owner-typed-1"], state=st, log=lg).returncode, 2, "'seen 1' must never clear backlog")
                 self.assertEqual(self.run_cli(runner, ["seen", "1", "--owner-message", "owner-vote"], state=st, log=lg).returncode, 2, "decision vote '1 yes' must never clear unread item")
+                self.assertEqual(self.run_cli(runner, ["seen", "all", "--owner-message", "owner-all-but-pages"], state=st, log=lg).returncode, 2, "plain 'seen all' must refuse when owner excluded pages")
+                r_ex_pages = self.run_cli(runner, ["seen", "all", "--except-pages", "--owner-message", "owner-all-but-pages"], state=st, log=lg)
+                self.assertEqual(r_ex_pages.returncode, 0, r_ex_pages.stderr)
+                rec["seen_except_pages"] = (r_ex_pages.returncode, r_ex_pages.stdout)
+                self.assertEqual(r_ex_pages.stdout, "Cleared 1 item.\n")
+                self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
                 r_bad_sign = self.run_cli(runner, ["seen", "1", "--owner-message", "message:mcp:client%3Awrong-client-77:bad"], state=st, log=lg)
                 self.assertEqual(r_bad_sign.returncode, 2)
                 self.assertNotIn("wrong-client-77", r_bad_sign.stderr)
