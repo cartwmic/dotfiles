@@ -144,6 +144,10 @@ class ClassifyTest(Base):
 
     def test_the_page_names_the_classes_and_prints_tokens_and_cost(self):
         html = htmllib.unescape(Path(self.run_at(NOW)["page_html"]).read_text())
+        for label in ("Promise check", "Claim check", "Forgotten requests"):
+            self.assertIn(label, html)
+        self.assertIn("not yet scored against your answers", html)
+        self.assertIn("Requests lead", html)
         self.assertIn("A journey test failed after merge and the change's own test run did not catch it", html)
         self.assertIn("1 of 1", html)       # the escapes' all-records column
         self.assertIn("4 new items sorted in 1 call, 400 input tokens and 10 output tokens, list-price cost $0.0010", html)

@@ -360,6 +360,11 @@ def render_page(m):
         out[-1] = out[-1].replace("</section>", "<p><strong>The detailed figures on this page are of %s only%s.</strong> %s</p></section>"
                                   % (h(m["counted"]), "; the other computers have a small table each" if m["others"] else "", h(m["computers"])))
     out.append(m["failures_html"])
+    if m.get("judgments"):
+        out.append("<section><h2>Checks against your answers</h2><ul>")
+        for check in m["judgments"]:
+            out.append("<li><strong>" + h(check["label"]) + "</strong> · " + h(check["owner"]) + " · " + h(check["detail"]) + "</li>")
+        out.append("</ul></section>")
     out.append(m["process_html"])
     out.append(other_computers.render(m["others"]))
     out.append('<section><div class="card"><h2>How to read this</h2><ul>'
@@ -588,6 +593,10 @@ def make(a, model_fn, now, paid):
              "tools": tool_rows(this_rows, last_rows, failures), "exits": {"this": this_exits, "last": last_exits}, "partial_logs": partial,
              "usage": usage, "cached": cached, "stats": stats, "totals": totals, "process_html": process_html, "failures_html": failures_html, "first_lines": first_lines,
              "computers": a.computers, "others": others, "counted": " and ".join(m.name for m in where), "sessions_from": where[0].name if len(where) > 1 else ""}
+    sys.path.insert(0, str(HERE.parent / "agent-harness"))
+    if (HERE.parent / "agent-harness/agent_check").is_dir():
+        from agent_check.adapters.judgments import status
+        model["judgments"] = status()
     html = render_page(model)
     Path(a.state_dir).mkdir(parents=True, exist_ok=True)
     Path(a.state_dir, "page.html").write_text(html)

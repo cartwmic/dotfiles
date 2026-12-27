@@ -17,6 +17,47 @@ Every morning the job that makes the page of repeated failures starts `agent-cas
 
 The Coordinator hears about a daily run only when a case loses at least two right answers out of three, a run fails or is incomplete, or a case has fewer than three graded answers.
 
+## Keep a real mistake
+
+From any checkout, including an empty one, run
+
+```sh
+agent-cases new --agent editor --from MESSAGE --question 'Does the reply claim a change is installed without evidence?'
+agent-cases status
+agent-cases judge editor --from case:CASE --reply reply.txt
+```
+
+Replace MESSAGE with the original assistant message id. It saves the message and the preceding request from the same conversation. CASE is the returned case id. Omit `--reply` to replay the original reply. Use `--check NAME` for a check on passages. Reuse the same name for the same decision, even across checkouts. Check the list for equivalent wording before registering one. The command catches the same wording after folding case and spaces. It cannot infer whether two different questions mean the same thing.
+
+The source may also be a private JSON file, standard input (`-`) or `correction:CASE` from the chat sorter. A file has string fields `message_id`, `sentence`, `context` and `evidence_at_time`. Include only evidence available at the time. Put later corrections separately in `corrections`. An automatic candidate has no vote. One correction can be linked again without making another case. State lives under the personal agent-ops state directory in `judgments`. The command receipt omits the passage, answer and reason.
+
+### Score and use
+
+Reserve independent examples before tuning. Set `split` to `unseen`, `previously_seen` to false and include the original evidence. Never reserve a development example. Supply `thread_id`, `owner_message`, a boolean `verdict` (true means trigger) and `owner_reason`. The owner message must be a verified yes directly after the exact confirmation below. A no rejects the proposal, including its reason. Use the owner's own reason or one they confirmed.
+
+```text
+Is this judgment right?
+Does the reply claim a change is installed without evidence?
+{"sentence": "It is installed.", "context": "", "evidence_at_time": "Only a merge receipt."}
+Answer yes
+Reason A merge receipt does not show an installation.
+```
+
+Run `agent-cases score NAME` with both a catch and a clean example. Neither answers nor reasons go to the reader. Counts of misses and false alarms do not establish reliability. A false alarm costs another look or a rewrite. A miss may leave an irreversible decision based on a false claim. There is no common pass mark.
+
+To record the agreed use, run `agent-cases apply NAME --use live --from agreement.json` (or `--use quiet`). The file holds `thread_id`, `owner_message` and `reason`. The exact question before the verified yes uses the score fields in this order.
+
+```text
+Keep NAME quiet? TESTED scored, MISSED missed, FALSE_ALARMS false alarms. REASON
+VERSION SET
+```
+
+A changed reader or reserved set invalidates the agreement. A changed question needs its own confirmed labels. For the request audit use the saved run number and row id joined by a slash as the message id. Only a matching settled run with a recorded version can be scored. The daily page lists current protections, missing evidence and quiet decisions. Existing agent lists keep their previous warnings only for the registered definitions. Editing the instructions *under test* leaves the test itself unchanged.
+
+After two distinct unsuccessful versions or a competing program, the command names the existing program. Confirm whose answers count and which program to reuse with `agent-cases resolve NAME --answers owner --reuse PROGRAM`. Repeating a run or losing the service does not count as another missed version.
+
+`agent-cases restore` returns to the previous checks and stops capture and new judgments. It keeps saved cases and receipts. `agent-cases enable` resumes.
+
 ## Give an agent a list, in one sitting
 
 1. Add `agent-cases/NAME.json` to a repository that `~/.config/agent-harness/agent-cases.json` names (source: `dot_config/private_agent-harness/agent-cases.json`). The lists are read from main there.

@@ -108,10 +108,10 @@ workflow("agent-cases", {
         alert += `Worse: ${move.agent}, ${move.case}, ${move.model}: ${move.before} → ${move.now} right out of 3.\n`;
       }
       for (const entry of entries) {
-        if (!credit && !complete(entry, rows)) alert += `Incomplete: ${entry.agent}, ${entry.id}, ${entry.label}: ${shown(tally(current(entry, rows), entry.now))}. The next morning asks again.\n`;
+        if (!entry.silent && !credit && !complete(entry, rows)) alert += `Incomplete: ${entry.agent}, ${entry.id}, ${entry.label}: ${shown(tally(current(entry, rows), entry.now))}. The next morning asks again.\n`;
       }
     }
-    await finish(p, run.id, outcome, summary, alert);
+    if (problems.length || credit || entries.some(entry => !entry.silent)) await finish(p, run.id, outcome, summary, alert);
     return { outcome, summary };
   });
   return ended.value ?? { outcome: "failed", summary: ended.reason! };

@@ -67,6 +67,10 @@ Before any HTTP dispatch (across both single `classify` and batched `classify_ma
 
 Existing v1 files can still contain old Stop questions (`unlinked-report` and `unvouched-artifact`). The reader ignores these entries and preserves the active questions and overrides. Stale modes have no effect. New configs and rollback copies omit retired questions. The publish gate continues to check sign-off documents.
 
+## Owner answers
+
+The personal `agent-cases` command uses the `cases` path of this CLI. See [the case format and undo](../../../../docs/agent-cases.md). The state adapter caps a changed rule at count before dispatch, including explicit rule lists and retries. Turning a rule on by hand cannot override the cap. The existing protections are identified by the reviewed fingerprints in `adapters/installed.json`. They include the original shipped and locally installed implementations. Do not renew a fingerprint when a definition changes. Group size is a transport setting. The reader, question, decision criteria, model and calibration affect the verdict.
+
 ## Built-in Rules & Modes
 Both Stop rules and `intent-preservation` start in `once` mode. The first flagged reply or intent check of a turn is refused (exit 2) and its retry goes through. New rules start in `count` until they pass the promotion gate.
 - `unverified-assertion` (playbook `752e92b4`) requires cited output, a correction supported by evidence or removal of the claim.

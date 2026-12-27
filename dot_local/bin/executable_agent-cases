@@ -9,7 +9,13 @@ const { compareBuilding, planLines, takeBuilding } = require(root + "/agent_case
 const { caseRows, planCases, resultOf, startCases, switchCases } = require(root + "/workflow_clients/agent-cases.ts");
 const { appendWorkflowRow, safeWorkflowRow } = require(root + "/workflow_clients/ask-owner.ts");
 
-const USAGE = `agent-cases run [--agent NAME] [--all-models] [--dry-run]
+const USAGE = `agent-cases new --agent NAME|--check NAME --from CASE.json|MESSAGE --question TEXT
+    save one real passage privately, even outside a configured repository
+agent-cases score NAME | judge NAME --from INPUT.json|case:ID [--reply FILE] | status | restore | enable
+    score on unseen owner answers, judge a new passage, list counts or restore the old checks
+agent-cases apply NAME --use live|quiet --from AGREEMENT.json
+agent-cases resolve NAME --answers owner --reuse PROGRAM
+agent-cases run [--agent NAME] [--all-models] [--dry-run]
     every list, at main: runs what has no three answers yet
 agent-cases run --repo OWNER/NAME --base SHA --head SHA [--checkout PATH] [the options above]
     only the agents whose prompts differ between the two commits, the old and the new version
@@ -33,6 +39,15 @@ A new agent, or one that made a mistake, gets its cases in three steps:
 Each morning the newest instructions and model are tried if they need answers. All fields: ~/.local/share/chezmoi/docs/agent-cases.md`;
 
 async function main() {
+  if (["new", "score", "judge", "apply", "resolve", "status", "restore", "enable"].includes(process.argv[2])) {
+    const check = require("node:fs").existsSync(path.join(__dirname, "executable_agent-check")) ? "executable_agent-check" : "agent-check";
+    const run = require("node:child_process").spawnSync("python3", ["-IB", path.join(__dirname, check), "cases", ...process.argv.slice(2)], { stdio: ["inherit", "pipe", "inherit"], encoding: "utf8" });
+    if (run.error) throw run.error;
+    if (run.status !== 0) { process.exitCode = run.status || 1; return { outcome: "refused" }; }
+    const result = JSON.parse(run.stdout);
+    console.log(run.stdout.trim());
+    return { outcome: result.outcome, operation: process.argv[2], cost_usd: result.cost_usd, case: result.case };
+  }
   const text = { type: "string" }, flag = { type: "boolean" };
   const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, daily: flag, faults: text, version: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });
   if (values.daily && (positionals.join() !== "run" || Object.keys(values).some(key => !["daily", "all-models"].includes(key)))) throw Error("Use agent-cases run --all-models --daily");

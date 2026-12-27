@@ -3,6 +3,7 @@ The workflow it starts is in tests/t3-workflows/test_agent_cases_workflow.py.
 
     python3 tests/agent-cases/test_agent_cases.py -v
 """
+import hashlib
 import json
 import os
 import shutil
@@ -25,7 +26,10 @@ class Command(unittest.TestCase):
         (self.home / "gitconfig").write_text('[url "file://%s/"]\n\tinsteadOf = https://github.com/\n[user]\n\tname = t\n\temail = t@example.com\n' % self.home)
         config = self.home / ".config/agent-harness/agent-cases.json"
         config.parent.mkdir(parents=True)
-        config.write_text('{"repos": ["o/lists"]}')
+        definition = {k: v for k, v in LIST.items() if k != "cases"}
+        pins = [hashlib.sha256(json.dumps(["o/lists", "agent-cases/lead.json", definition, item],
+                                          separators=(",", ":")).encode()).hexdigest() for item in LIST["cases"]]
+        config.write_text(json.dumps({"repos": ["o/lists"], "installed": pins}))
         self.started = self.home / "started"
         t3 = self.home / "bin/t3"
         t3.parent.mkdir()
@@ -55,6 +59,22 @@ class Command(unittest.TestCase):
     def log(self, action="command"):
         rows = (self.home / "state/agent-ops/workflows.jsonl").read_text().splitlines()
         return [row for row in map(json.loads, rows) if row["action"] == action]
+
+    def test_one_private_case_in_a_new_repository_survives_restore(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.home, env=self.env, check=True)
+        source = self.home / "case.json"
+        source.write_text(json.dumps(dict(message_id="old", sentence="Send twelve cards.", evidence_at_time="No questions.",
+                                          question="Does this need an owner decision?")))
+        args = ("new", "--agent", "inbox", "--from", str(source))
+        first = json.loads(self.run_it(*args))
+        self.assertEqual(first["owner"], "pending")
+        self.assertEqual(first, json.loads(self.run_it(*args)))
+        self.assertEqual(first["cases"], 1)
+        self.assertFalse(self.started.exists())
+        self.run_it("restore")
+        self.assertEqual(json.loads(self.run_it("judge", "inbox", "--from", str(source)))["outcome"], "off")
+        self.assertEqual(json.loads(self.run_it("status"))["checks"][0]["cases"], 1)
+        self.assertNotIn("Send twelve cards", str(self.log()))
 
     def test_a_run_of_every_list_starts_one_workflow_for_the_thread_that_asked(self):
         self.assertIn("Started. The result comes as one message. Read t3 workflow show run-1", self.run_it("run"))

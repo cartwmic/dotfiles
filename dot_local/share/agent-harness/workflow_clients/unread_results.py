@@ -94,6 +94,9 @@ A MISS costs a lost result; a WRONG EXTRA costs one line and "seen". Lean to kee
 
 Output ONLY one valid JSON object (no prose, no markdown fences):
 {
+  "corrections": [
+    {"correction": "OWNER or OWNER_VOICE message id correcting MAIN", "target": "earlier MAIN message id in the same chat", "sentence": "exact unique quotation of the corrected MAIN passage"}
+  ],
   "adds": [
     {
       "subject": "Reuse one from EXISTING SUBJECTS when it fits (e.g. Homelab, Blood, Reading reviews, Catch-up, Code reviews, Allowances, Board & backlog, Change workflow, Car voice, Voice & Beeper, Seats & rules, Dogfooding & logs, Skills & PR tools, Saved news)",
@@ -122,6 +125,7 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
 }
 
 Rules:
+For each explicit correction of MAIN, also give its link in corrections. Use [] if none. Do not infer a verdict or quote a later message as the original. Prior context is for locating the target only.
 1. One entry per matter, newest state only: if an existing non-READ-ONLY item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. For READ-ONLY verbatim entries, NEVER emit UPDATE — emit a separate ADD if chat carries a correction, newer state, repeat failure, or distinct new question. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
 2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link.
 3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet." and "open_question": true.
@@ -2224,18 +2228,40 @@ def run_sync(
         board_block = load_board_items_for_prompt(state_path, prefix, extra_terms)
         board_section = f"<board_items>\n{board_block}\n</board_items>\n\n" if board_block else ""
 
-        def _invoke_pass1(snap_items: list[dict], ch: list[dict]) -> tuple[dict, float]:
+        def previous_replies(ch):
+            previous = {}
+            for m in ch:
+                tid = m.get("thread_id")
+                if not tid or tid in previous or m["speaker"] not in ("OWNER", "OWNER_VOICE"):
+                    continue
+                before = next(x for x in ch if x.get("thread_id") == tid)["at"]
+                con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+                try:
+                    prior = con.execute(
+                        "SELECT message_id,created_at,json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages "
+                        "WHERE thread_id=? AND created_at<? AND role='assistant' ORDER BY created_at DESC LIMIT 1",
+                        (tid, before)).fetchone()
+                finally:
+                    con.close()
+                if prior and prior[2]:
+                    previous[tid] = dict(id=scrub_text(prior[0], prefix, extra_terms), raw_id=prior[0],
+                                         at=prior[1], thread_id=tid, speaker="MAIN",
+                                         text=scrub_text(prior[2], prefix, extra_terms)[-2000:])
+            return list(previous.values())
+
+        def _invoke_pass1(snap_items: list[dict], ch: list[dict], previous) -> tuple[dict, float]:
             cite_notes = annotate_chunk_citations(ch, db_path, prefix, extra_terms)
             formatted_parts = []
             for m in ch:
                 extra_note = f"\n{cite_notes[m['id']]}" if m["id"] in cite_notes else ""
                 formatted_parts.append(f"[{m['at']}] {m['speaker']} id={m['id']}\n{m['text']}{extra_note}")
             formatted = "\n\n---\n\n".join(formatted_parts)
+            context = "".join(f"Prior context only. MAIN id={m['id']}\n{m['text']}\n" for m in previous)
             prompt = (
                 "<state>\n" + build_bounded_state(snap_items, ch, prefix, extra_terms) + "\n</state>\n\n"
-                + board_section
+                + board_section + context
                 + "<messages>\n" + formatted + "\n</messages>\n\n"
-                "Return the single JSON object with adds and updates."
+                "Return the single JSON object with adds, updates and corrections."
             )
             return invoke_model(model, effort, prompt)
 
@@ -2253,7 +2279,8 @@ def run_sync(
                 continue
 
             by_sid = {m["id"]: m for m in ch}
-            raw_ops, cost = _invoke_pass1(cur_snap["items"], ch)
+            previous = previous_replies(ch)
+            raw_ops, cost = _invoke_pass1(cur_snap["items"], ch, previous)
             totals["cost_usd"] = float(totals["cost_usd"]) + cost
             norm_ops = normalize_chunk_ops(raw_ops, by_sid, id_map, ch)
 
@@ -2298,6 +2325,19 @@ def run_sync(
             with state_lock(state_path):
                 store = load_store(state_path)
                 if not _chunk_already_consumed(store, ch):
+                    if raw_ops.get("corrections"):
+                        sys.path.insert(0, str(Path(_WORKFLOW_CLIENTS).parent))
+                        from agent_check.adapters.judgments import capture
+                        messages = {}
+                        prior = {}
+                        for m in previous + ch:
+                            tid = m["thread_id"]
+                            if m["speaker"] == "MAIN":
+                                messages[m["id"]] = dict(m, evidence_at_time=prior.get(tid, ""))
+                            else:
+                                messages[m["id"]] = m
+                                prior[tid] = m["text"]
+                        capture(raw_ops["corrections"], messages)
                     c1 = apply_ops(store, norm_ops, db_path, sign_in_path)
                     c2 = apply_ops(store, s_norm, db_path, sign_in_path) if (s_norm["adds"] or s_norm["updates"]) else None
                     bl_updates: dict[str, dict] = {}

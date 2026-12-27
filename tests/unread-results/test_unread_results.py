@@ -1005,6 +1005,27 @@ print(json.dumps({{"adds": adds, "updates": [], "clears": [{{"id": "m-0001", "se
             self.assertEqual(r_ok.returncode, 0, f"{name}: {r_ok.stderr}")
             self.assertEqual(r_ok.stdout, "Cleared 2 items: Homelab plan, Fresh post-backlog item.\n")
 
+    def test_sync_keeps_one_correction_out_of_the_passage(self):
+        add_msg(self.t3_home, "first", "correction", "assistant", "2026-12-26T07:00:00Z", "It is installed.")
+        add_msg(self.t3_home, "later", "correction", "user", "2026-12-26T07:01:00Z", "You only merged it.", "user")
+        link = dict(correction="later", target="first", sentence="It is installed.")
+        runner = self.tmp / "sorter.py"
+        runner.write_text("import sys, json\nassert 'It is installed.' in sys.stdin.read()\nprint(json.dumps("
+                          + repr(dict(adds=[], updates=[], corrections=[link, link], cost_usd=0)) + "))")
+        env = dict(os.environ, AGENT_OPS_STATE_DIR=str(self.tmp), FLEET_VIEW_T3_DB=str(self.db),
+                   UNREAD_RESULTS_RUNNER=f"{sys.executable} {runner}", UNREAD_RESULTS_MODEL="test-small-model",
+                   UNREAD_RESULTS_STATE=str(self.tmp / "state.json"), UNREAD_RESULTS_LOG=str(self.tmp / "log"),
+                   UNREAD_RESULTS_SCRUB_TERMS=str(self.scrub_file), UNREAD_RESULTS_NOW=NOW)
+        result = subprocess.run([sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "correction",
+                                 "--since", "2026-12-26T07:00:30Z"], capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cases = json.loads((self.tmp / "judgments/corrections.json").read_text())["cases"]
+        self.assertEqual(len(cases), 1)
+        row = next(iter(cases.values()))
+        self.assertEqual(row.pop("corrections"), {"later": "You only merged it."})
+        self.assertNotIn("merged", str(row))
+        self.assertNotIn("verdict", row)
+
     def test_sync_atomic_pass1_pass2_rollback_on_pass2_failure(self):
         add_msg(self.t3_home, "a1-ask", "thread-atomic", "user", "2026-12-26T07:00:00Z", "Ask?", "user")
         add_msg(

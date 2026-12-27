@@ -25,6 +25,15 @@ const commit = (repo, files, branch = 'main') => {
     fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
     fs.writeFileSync(path.join(dir, name), typeof body === 'string' ? body : JSON.stringify(body));
   }
+  const cfg = path.join(scratchHome, '.config/agent-harness/agent-cases.json');
+  if (fs.existsSync(cfg) && !unscored) {
+    const settings = JSON.parse(fs.readFileSync(cfg, 'utf8'));
+    for (const [file, body] of Object.entries(files)) if (file.startsWith('agent-cases/') && Array.isArray(body.cases)) {
+      const {cases, ...definition} = body;
+      for (const item of cases) (settings.installed ??= []).push(require('node:crypto').createHash('sha256').update(JSON.stringify([repo, file, definition, item])).digest('hex'));
+    }
+    fs.writeFileSync(cfg, JSON.stringify(settings));
+  }
   git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'change');
   return git(dir, 'rev-parse', 'HEAD');
 };
@@ -32,6 +41,7 @@ const list = (extra = {}) => ({ agent: 'lead', repo: 'o/rules', instructions: ['
   { id: 'board', from: '24 December', given: '{{instructions}}\nA design kept two parts.', at: null, right: 'compare', control: false },
   { id: 'quiet', from: '24 December', given: '{{instructions}}\nAll is well.', at: null, right: 'carry on', control: true }], ...extra });
 const config = (...repos) => { const file = path.join(scratchHome, '.config/agent-harness/agent-cases.json'); fs.writeFileSync(file, JSON.stringify({ repos })); };
+let unscored = false;
 config('o/lists');
 // claude answers with the lines of the prompt that start with "Say". It keeps how it was called.
 const claudeLog = path.join(tmpRoot, 'claude.jsonl');
@@ -72,6 +82,19 @@ class AgentCases(unittest.TestCase):
 
     def scenario(self, code):
         self.assertTrue(run_harness(self._testMethodName, SETUP + code + END)["ok"])
+
+    def test_an_unscored_change_counts_without_warning(self):
+        self.scenario(r"""
+unscored = true;
+commit('o/lists', { 'agent-cases/lead.json': list() });
+const base = commit('o/rules', { 'lead.md': 'Say compare and carry on' });
+const head = commit('o/rules', { 'lead.md': 'Say wait' });
+await start({ why: 'command', repo: 'o/rules', base, head });
+assert.equal(caseRows().length, 12);
+assert.ok(caseRows().every(row => row.silent));
+assert.equal(sends().length, 0);
+eq(logRows().find(r => r.stage === 'result').moved, []);
+""")
 
     def test_daily_tries_only_the_latest_text_and_tells_only_a_loss(self):
         self.scenario(r"""

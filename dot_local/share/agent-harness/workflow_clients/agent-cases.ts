@@ -1,6 +1,7 @@
 // What the agent-cases command and its workflow share: reading the lists, making the prompts, starting the run, and one try
 // of a case. The rules are in agent_cases/cases.ts, and docs/agent-cases.md explains the whole.
 import * as fs from "node:fs";
+import { createHash } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
 import { current, fill, gradeOf, keyOf, label, missing, parseList, readClaude, seatModel, slotOf } from "../agent_cases/cases.ts";
@@ -12,7 +13,7 @@ import { appendWorkflowRow, workflowLogPath } from "./ask-owner.ts";
 // With `base` and `head` it compares two commits of `repo`. Without them it takes main of every repository.
 export type CasesRequest = { repo?: string; base?: string; head?: string; checkout?: string; agent?: string; allModels?: boolean };
 export type Job = {
-  key: string; runs: number; agent: string; id: string; control: boolean; right: string; at: string | null; tools: List["tools"]; repo: string;
+  silent?: boolean; key: string; runs: number; agent: string; id: string; control: boolean; right: string; at: string | null; tools: List["tools"]; repo: string;
   version: string; prompt: string; model: Model; effort: string | null; label: string; old?: boolean;
 };
 export type Plan = { entries: Entry[]; jobs: Job[]; problems: string[] };
@@ -95,18 +96,35 @@ async function prompts(list: List, dir: string, version: string): Promise<string
   });
 }
 
+export function judgmentMode(key: string, version: string, installed: string[]): "live" | "count" | "paused" {
+  const root = path.join(process.env.AGENT_OPS_STATE_DIR || path.dirname(workflowLogPath()), "judgments");
+  if (fs.existsSync(path.join(root, "restored"))) return "live";
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(key)) return "paused";
+  const file = path.join(root, key + ".json");
+  const record = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  if (installed.includes(version) && !record.retired) return "live";
+  if (record.score?.version === version && record.score?.use === "live" && record.score?.approval && record.current === version) return "live";
+  return record.duplicate || record.misses?.length >= 2 ? "paused" : "count";
+}
+
 async function planCases(request: CasesRequest): Promise<Plan> {
-  const { repos } = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".config/agent-harness/agent-cases.json"), "utf8"));
+  const { repos, installed = [] } = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".config/agent-harness/agent-cases.json"), "utf8"));
   const plan: Plan = { entries: [], jobs: [], problems: [] };
   // A list that cannot be used is named, and the others still run.
   const guarded = async (name: string, task: () => Promise<void>) => { try { await task(); } catch (error) { plan.problems.push(name + ": " + (error as Error).message); } };
   const mains = new Map<string, Promise<string>>();
   const main = (repo: string) => { if (!mains.has(repo)) mains.set(repo, mainOf(repo)); return mains.get(repo)!; };
   const lists: List[] = [];
+  const versionsByList = new Map<List, string[]>();
   for (const repo of repos) await guarded(repo, async () => {
     const sha = await main(repo), dir = await clone(repo);
     const files = (await git(dir, "ls-tree", "--name-only", sha, "agent-cases/")).split("\n").filter(file => file.endsWith(".json"));
-    for (const file of files) await guarded(repo + " " + file, async () => { lists.push(parseList(await git(dir, "show", sha + ":" + file))); });
+    for (const file of files) await guarded(repo + " " + file, async () => {
+      const list = parseList(await git(dir, "show", sha + ":" + file));
+      const { cases, ...definition } = list;
+      versionsByList.set(list, cases.map(item => createHash("sha256").update(JSON.stringify([repo, file, definition, item])).digest("hex")));
+      lists.push(list);
+    });
   });
   if (request.agent && !lists.some(list => list.agent === request.agent)) plan.problems.push("There is no list for " + request.agent);
   const wanted = lists.filter(list => (!request.agent || list.agent === request.agent) && (!request.repo || list.repo.toLowerCase() === request.repo.toLowerCase()));
@@ -135,15 +153,19 @@ async function planCases(request: CasesRequest): Promise<Plan> {
     for (const { model, effort, label, place } of models) {
       const group: Entry[] = [];
       for (const [i, item] of list.cases.entries()) {
-        const keys = made.map(all => keyOf(all[i], model.model, effort, item)), now = keys.at(-1)!, slot = slotOf(list.agent, place, item);
+        const definition = versionsByList.get(list)![i];
+        const mode = judgmentMode(list.agent, definition, installed);
+        if (mode === "paused") throw Error("Whose answers count? Which program already checks this? Run agent-cases status and resolve " + list.agent);
+        const silent = mode !== "live";
+        const keys = made.map(all => keyOf(all[i] + (silent ? "\\n" + definition : ""), model.model, effort, item)), now = keys.at(-1)!, slot = slotOf(list.agent, place, item);
         const before = request.base ? { old: keys[0], oldLabel: label, since: undefined } : earlier(slot);
         for (const [v, key] of keys.entries()) {
           const runs = !request.base && before.old === now ? 0 : missing(v === keys.length - 1 ? current({ now, since: before.since }, rows) : rows, key);
-          if (runs && !plan.jobs.some(job => job.key === key)) plan.jobs.push({ key, runs, agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
+          if (runs && !plan.jobs.some(job => job.key === key)) plan.jobs.push({ ...(silent && { silent }), key, runs, agent: list.agent, id: item.id, control: item.control, right: item.right, at: item.at ?? null,
             tools: list.tools, repo: list.repo, version: versions[v], prompt: made[v][i], model, effort, label, ...(request.base && v === 0 && { old: true }) });
         }
         // Without two commits, only what differs from the last morning is compared, so nothing is told or counted twice.
-        if (request.base || before.old !== now) group.push({ agent: list.agent, id: item.id, control: item.control, label, now, slot, ...before });
+        if (request.base || before.old !== now) group.push({ ...(silent && { silent }), agent: list.agent, id: item.id, control: item.control, label, now, slot, ...before });
       }
       plan.entries.push(...group);
     }
@@ -226,7 +248,7 @@ async function gradeAndLog(job: Job, from: { run: string; why: string }, start: 
     return { outcome: gradeOf(result), grader_cost_usd: row.cost_usd ?? null, tests_key_empty,
       credit_issue: account_empty ? "account credit empty" : tests_key_empty ? "tests key empty" : row.error === "openrouter HTTP 402" ? "credit unavailable" : undefined };
   });
-  appendWorkflowRow({ workflow: "agent-cases", action: "case", ...from, agent: job.agent, case: job.id, control: job.control, key: job.key, model: job.model.model,
+  appendWorkflowRow({ workflow: "agent-cases", action: "case", ...from, ...(job.silent && { silent: true }), agent: job.agent, case: job.id, control: job.control, key: job.key, model: job.model.model,
     effort: job.effort, version: job.version, ...(job.old && { old: true }), ...grade, seconds, cost_usd: cost, steps, answer: answer.slice(0, 1500) });
   return Boolean(grade.credit_issue);
 }

@@ -23,7 +23,6 @@ from agent_check.adapters.openrouter import (
     RetryingClassifier,
 )
 from agent_check.adapters.storage import (
-    FileStateAdapter,
     JsonlLogAdapter,
     load_routing_config,
     prepare_serial_rollback,
@@ -246,9 +245,19 @@ def main(
     key_lookup: Optional[Callable[[bool], str]] = None,
 ) -> int:
     started = clock()  # first: the stop deadline counts the key lookup that the adapter's constructor does
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["cases"]:
+        from agent_check.adapters.judgments import command
+        try:
+            print(json.dumps(command(arguments[1:])))
+            return 0
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"agent-cases: {exc}", file=sys.stderr)
+            return 2
     parser = build_parser()
     args = parser.parse_args(argv)
-    state = FileStateAdapter()
+    from agent_check.adapters.judgments import GuardedState
+    state = GuardedState()
     log = JsonlLogAdapter(by_hand=args.cmd == "stop" and bool(args.message_file or args.model))  # no hook names a file or a model
     session = _session_id()
 
@@ -435,6 +444,7 @@ def main(
                 loopback_only = os.environ.get("AGENT_CHECK_ALLOW_TEST_LOOPBACK") == "1" and not os.environ.get("AGENT_CHECK_CODEX_BIN")
                 run_ep = not loopback_only
 
+            state.prepare(system1_rules + ([EMPTY_PROMISE_RULE.name] if run_ep else []), route, args.model)
             if stop_hook_active:
                 if system1_rules:
                     log.record_action(
@@ -521,6 +531,14 @@ def main(
                 _maybe_kick_main_turn_sync()
             return 2 if refused else 0
 
+        if args.cmd in ("intent", "claim-check", "bench"):
+            key = args.rule if args.cmd == "bench" else "intent-preservation" if args.cmd == "intent" else args.cmd
+            state.prepare([key], route, args.model)
+            if args.cmd == "bench" and state.paused:
+                raise ValueError("Whose answers count? Which program already checks this? Run agent-cases status")
+            if args.cmd == "bench" and state.quiet:
+                args.promote = False
+
         if args.cmd == "intent":
             asks_text = args.asks.read_text(encoding="utf-8") if args.asks else "(none provided)"
             outcome = run_intent_check(
@@ -548,7 +566,7 @@ def main(
             # The checked 429 diagnostic (fixed-list names and codes, numbers, Retry-After): one stderr line for the workflow client. Stdout is unchanged.
             if outcome.rate_limit:
                 print("rate-limit: " + json.dumps(outcome.rate_limit, sort_keys=True, separators=(",", ":")), file=sys.stderr)
-            print(f"intent-preservation: {outcome.outcome}")
+            print("intent-preservation: counted" if state.quiet else f"intent-preservation: {outcome.outcome}")
             return 0
 
         if args.cmd == "claim-check":
@@ -575,7 +593,7 @@ def main(
             if outcome.exit_code != 0:
                 print(outcome.message, file=sys.stderr)
                 return outcome.exit_code
-            print(f"claim-check: {outcome.outcome}")
+            print("claim-check: counted" if state.quiet else f"claim-check: {outcome.outcome}")
             return 0
 
         if args.cmd == "bench":

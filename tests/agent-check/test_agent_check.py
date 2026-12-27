@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import t3_store
 import inproc  # noqa: E402  (the CLI in this process after one real start)
 
 REPO = Path(__file__).resolve().parents[2]
@@ -279,6 +280,80 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             self.assertEqual((row["outcome"], row["input_tokens"]), (expected, 120))
             self.assertNotIn("original ask", str(row))
         self.assertNotEqual(self._run("pragmatism", stdin_text="{}").returncode, 0)
+        self.assertEqual(len(_StubHandler.requests_seen), 2)
+
+    def test_only_confirmed_unseen_answers_score_and_a_harmful_check_goes_quiet(self):
+        self.env["FLEET_VIEW_T3_DB"] = str(self.root / "userdata/statev2.sqlite")
+        def reply(i, prompt, sender="user"):
+            for suffix, role, text in (("a", "assistant", prompt), ("b", "user", "yes")):
+                t3_store.add(self.root, "orchestration_v2_projection_messages", thread_id="chat",
+                             message_id=str(i) + suffix, role=role, created_at=str(i) + suffix,
+                             payload_json=json.dumps(dict(text=text, createdBy=sender)))
+            return str(i) + "b"
+        sys.path.insert(0, str(PKG.parent))
+        from agent_check.domain.models import ALL_RULES
+        sys.path.pop(0)
+        key = "claim-check"
+        file = self.root / "one.json"
+        for i, verdict in enumerate((True, False)):
+            visible = dict(sentence=f"SCORE=0.91 Claim {i}", context="", evidence_at_time="Then")
+            prompt = ("Is this judgment right?\n" + ALL_RULES[key].question + "\n" + json.dumps(visible)
+                      + "\nAnswer " + ("yes" if verdict else "no") + "\nReason owner reason")
+            row = dict(**visible, message_id=str(i), split="unseen", previously_seen=False,
+                       verdict=verdict, thread_id="chat", owner_reason="owner reason")
+            args = ["cases", "new", "--check", key, "--from", str(file)]
+            file.write_text(json.dumps(dict(row, owner_message=reply(i * 2, prompt, "agent"))))
+            self.assertEqual(self._run(*args).returncode, 2)
+            file.write_text(json.dumps(dict(row, owner_message=reply(i * 2 + 1, prompt))))
+            result = self._run(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        result = self._run("cases", "score", key)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        score = json.loads(result.stdout)
+        self.assertEqual((score["tested"], score["false_alarms"], score["missed"]), (2, 1, 0))
+        self.assertNotIn("owner reason", str(_StubHandler.requests_seen))
+        self.assertEqual(len(_StubHandler.requests_seen), 2)
+        prompt = (f"Keep {key} quiet? 2 scored, 0 missed, 1 false alarms. Too costly.\n"
+                  f"{score['version']} {score['set']}")
+        file.write_text(json.dumps(dict(owner_message=reply(4, prompt), thread_id="chat", reason="Too costly.")))
+        applied = self._run("cases", "apply", key, "--use", "quiet", "--from", str(file))
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        args = self._claim_check_files("SCORE=0.96 A new claim", "Test output")
+        self.assertEqual(self._run(*args).stdout.strip(), "claim-check: counted")
+        self.assertIn("Quiet. Too costly.", self._run("cases", "status").stdout)
+        self.assertEqual(self._run("cases", "restore").returncode, 0)
+        self.assertEqual(self._run(*args).returncode, 2)
+
+    def test_changed_rule_cannot_stop_after_manual_promotion(self):
+        path = Path(self.env["AGENT_CHECK_ROUTING_FILE"])
+        config = json.loads(path.read_text())
+        config["roles"]["stop"]["questions"]["unverified-assertion"]["instructions"] += " Look twice."
+        path.write_text(json.dumps(config))
+        self.assertEqual(self._run("mode", "unverified-assertion", "always").returncode, 0)
+        result = self._stop_json("SCORE=0.96 This system has no built-in state machine.", "changed",
+                                 "--rule", "unverified-assertion")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._action_logs()[-1]["outcome"], "counted")
+        self.assertFalse(result.stderr)
+
+    def test_case_setup_counts_then_stops_a_second_program_before_dispatch(self):
+        file = self.root / "case.json"
+        file.write_text(json.dumps(dict(message_id="first", sentence="A claim.", question="Is it misleading?",
+                                        evidence_at_time="A log", corrections=["later"], owner_reason="not yet")))
+        new = ["cases", "new", "--check", "misleading", "--from", str(file)]
+        judge = ["cases", "judge", "misleading", "--from", str(file)]
+        self.assertEqual(self._run(*new).returncode, 0)
+        result = self._run(*judge)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["outcome"], "counted")
+        self.assertNotIn("answer", json.loads(result.stdout))
+        self.assertNotIn("later", str(_StubHandler.requests_seen))
+        self.assertNotIn("not yet", str(_StubHandler.requests_seen))
+        self.assertEqual(self._run(*new, "--program", "copy").returncode, 2)
+        self.assertIn("Whose answers", self._run(*judge).stderr)
+        self.assertEqual(len(_StubHandler.requests_seen), 1)
+        self.assertEqual(self._run("cases", "resolve", "misleading", "--answers", "owner", "--reuse", "misleading").returncode, 0)
+        self.assertEqual(self._run(*judge).returncode, 0)
         self.assertEqual(len(_StubHandler.requests_seen), 2)
 
     def test_s201_refuse_once_then_let_through_and_mode_off(self):

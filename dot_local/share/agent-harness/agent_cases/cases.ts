@@ -10,7 +10,7 @@ export type List = {
 };
 // One line of the report: a case on one model. `old` and `now` are keys of results, and `old` is "" when there is no earlier version. `since`: when main last had
 // something else; answers to `now` from before that do not count, so an old text that comes back is asked again.
-export type Entry = { agent: string; id: string; control: boolean; label: string; old: string; oldLabel: string; now: string; slot?: string; since?: string };
+export type Entry = { silent?: boolean; agent: string; id: string; control: boolean; label: string; old: string; oldLabel: string; now: string; slot?: string; since?: string };
 export type Row = { grader_cost_usd?: number | null; tests_key_empty?: boolean; credit_issue?: string; utc?: string; run: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null; seconds?: number | null; steps?: number | null };
 // What main had on one morning: the key of a case with its three graded answers. `slot` is what stays the same when the instructions or the model change (slotOf).
 export type Held = { agent: string; case: string; slot?: string; label: string; key: string };
@@ -204,7 +204,7 @@ export function takeBuilding(lines: string, faults: Record<string, string[]>, ve
 }
 
 export function planLines(entries: Entry[], jobs: { key: string; runs: number; label: string; agent: string; id: string; version: string }[], rows: Row[]): string[] {
-  return [...entries.filter(entry => [entry.now, entry.old].some(key => rows.some(row => row.key === key))).map(entry => "Kept: " + line(entry, rows)),
+  return [...entries.filter(entry => !entry.silent && [entry.now, entry.old].some(key => rows.some(row => row.key === key))).map(entry => "Kept: " + line(entry, rows)),
     ...jobs.map(job => "To run: " + job.agent + ", " + job.id + ", " + job.label + " at " + job.version.slice(0, 9) + ": " + job.runs + " times")];
 }
 
@@ -225,7 +225,7 @@ export function changes(entries: Entry[], rows: Row[]) {
   const moved = [], agents = new Set<string>();
   let chance = 0;
   for (const entry of entries) {
-    if (entry.old === entry.now || missing(rows, entry.old) || !complete(entry, rows)) continue;
+    if (entry.silent || entry.old === entry.now || missing(rows, entry.old) || !complete(entry, rows)) continue;
     const before = tally(rows, entry.old), now = tally(current(entry, rows), entry.now);
     agents.add(entry.agent);
     const difference = Math.abs(now.right - before.right);
@@ -237,6 +237,7 @@ export function changes(entries: Entry[], rows: Row[]) {
 
 export function report(entries: Entry[], rows: Row[], run: string, problems: string[]): string {
   const mine = rows.filter(row => row.run === run), priced = mine.filter(row => typeof row.cost_usd === "number");
+  entries = entries.filter(entry => !entry.silent);
   const regressed = entries.filter(entry => entry.old && worse(tally(rows, entry.old), tally(current(entry, rows), entry.now)));
   return [
     ...entries.map(entry => line(entry, rows)),
