@@ -271,7 +271,9 @@ async function settle() {
   const last = record.rounds.at(-1);
   const open = openReasons(record, last.head, last.intent, required);
   console.log(open.length ? "Still open for " + last.head.slice(0, 9) + ": " + open.join("; ") : "The review of " + last.head.slice(0, 9) + " is complete.");
-  return { repo, pr: record.pr, open: open.length, ...(id ? { finding: id, mark, reason, owner, trigger: !!record.findings.find(item => item.id === id).happens } : {}) };
+  const withdrawn = record.marks[id]?.withdrawn;
+  return { repo, pr: record.pr, open: open.length, ...(withdrawn ? { withdrawn } : {}),
+    ...(id ? { finding: id, mark, reason, owner, trigger: !!record.findings.find(item => item.id === id).happens } : {}) };
 }
 function readActionRows() {
   const file = path.join(state, "actions.jsonl");

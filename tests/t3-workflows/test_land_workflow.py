@@ -1813,6 +1813,7 @@ assert.throws(()=>cli('settle','7',id,'fixed','--owner'),/Use change settle/);
 // The lead can say a serious risk is not real. Leaving a real one for later is the owner's call.
 fs.rmSync(file('decision'),{force:true});
 assert.throws(()=>cli('settle','7',id,'follow-up','Fix it next week.'),/serious\. .*no question.*repair.*fixed.*wrong.*declined.*what you checked.*--owner.*question card.*owner.*approve/i);
+assert.throws(()=>cli('settle','7',id,'follow-up'),/repair.*declined.*--owner.*question card/i);
 assert(!fs.existsSync(file('decision')));
 await reject('',new RegExp(id+' is not marked'),[7],'',{change:null});
 // A refusal saves nothing.
@@ -1868,15 +1869,53 @@ decline();
 assert(!fs.existsSync(file('decision')));
 const current=()=>readRecord(repo,7).marks[id];
 same([current().mark,current().card,current().withdrawn],['declined','',withdrawn]);
+const action=log().findLast(row=>row.action==='change-settle'&&row.finding===id);
+same(JSON.parse(cli('replay',action.change_id)).withdrawn,withdrawn);
 assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 start();
+clear();
+const timeout={key:request.key,outcome:'timeout',choice:''};
+event('decision',{id:'risk',request,result:timeout,answer:{}});
+assert.throws(decline,/The owner was asked/);
+clear();
+event('decision',{id:'risk',request,result:timeout,answer:{withdrawn:{by:'cli',reason:withdrawn.reason}}});
 cli('settle','7',id,'fixed');
 same([current().card,current().withdrawn],['',withdrawn]);
 await reject('',/fixed but not rechecked/,[7],'',{change:null});
 start();
+clear();
+close();
 decision('old',{...request,key:R.markKey(readRecord(repo,7),id)+'earlier'},'reject','no');
 assert.throws(decline,/The owner was asked/);
-await reject('',/Await owner decision/,[7],'',{change:null});
+await reject('',/answered owner card/,[7],'',{change:null});
+""")
+
+    def test_withdrawing_a_duplicate_keeps_approval_only_for_the_identical_risk(self):
+        self.journey(r"""
+const id='1-'+first.name+'-1';
+const original=mark('follow-up',{card:'original',at:'2026-12-21T00:00:00Z'});
+reviewed(7,marked('follow-up',original,{serious:true}));
+const reviewRecord=readRecord(repo,7);
+decision('original',R.markQuestion(reviewRecord,id,original),'approve','yes');
+const again=mark('follow-up',{card:'duplicate'});
+addEntry(repo,7,()=>({type:'mark',id,mark:again}));
+const request=R.markQuestion(reviewRecord,id,again);
+await reject('',/Await owner decision duplicate/,[7],'',{change:null});
+event('decision',{id:'duplicate',request,result:{key:request.key,outcome:'withdrawn',choice:''},
+ answer:{withdrawn:{by:'cli',reason:'Asked twice.'}}});
+event('decision',{id:'open',request:{...request,key:request.key+'-open'}});
+await reject('',/Await owner decision duplicate/,[7],'',{change:null});
+sql("DELETE FROM transcript WHERE event->>'$.id'='open'");
+assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
+const changed=mark('follow-up',{card:'different',reason:'Leave another risk.',at:'2026-12-23T00:00:00Z'});
+addEntry(repo,7,()=>({type:'mark',id,mark:changed}));
+const other=R.markQuestion(reviewRecord,id,changed);
+event('decision',{id:'different',request:other,result:{key:other.key,outcome:'withdrawn',choice:''},
+ answer:{withdrawn:{by:'cli',reason:'Sent by mistake.'}}});
+await reject('',/does not match|Await owner decision/,[7],'',{change:null});
+decision('later',R.markQuestion(reviewRecord,id,{...original,at:'2026-12-21T12:00:00Z'}),'reject','no','',
+ {answer:{answeredAt:'2026-12-19T00:04:00Z'}});
+await reject('',/answered owner card/,[7],'',{change:null});
 """)
 
     def test_the_owners_no_holds_when_a_later_round_gives_the_fault_a_new_number(self):

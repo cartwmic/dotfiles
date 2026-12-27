@@ -200,7 +200,6 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
   const finding = record.findings.find(item => item.id === id);
   if (!finding) throw Error("No finding " + id);
   if (!["fixed", "declined", "follow-up"].includes(mark.mark)) throw Error("Mark " + id + " fixed, declined or follow-up");
-  if (mark.mark !== "fixed" && !mark.reason.trim()) throw Error("Give a reason to mark " + id + " " + mark.mark);
   const next = putMark(record, id, mark);
   if (next.marks[id].card && !mark.card && mark.mark !== "fixed") throw Error("The owner was asked about " + id + ". Mark it fixed, or add --owner to ask again");
   // A follow-up leaves a real risk in place. Declined says the risk is not real, and the owner reads that after the merge.
@@ -209,6 +208,7 @@ export function addMark(record: ReviewRecord, id: string, mark: Omit<Mark, "roun
       "Repair it and mark it fixed. If the report is wrong, mark it declined and say what you checked. " +
       "Add --owner only to open a question card asking the owner to approve leaving a real risk for later.");
   }
+  if (mark.mark !== "fixed" && !mark.reason.trim()) throw Error("Give a reason to mark " + id + " " + mark.mark);
   return next;
 }
 

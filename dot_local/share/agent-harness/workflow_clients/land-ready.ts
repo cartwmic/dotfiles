@@ -57,7 +57,17 @@ export function landReady(p: { repo: string; projectPath: string }, openCard?: (
     const reasons = override ? [] : openReasons(record, item.head, item.intent.sha256, await requiredReviewers(record, loadSeatModels().reviewers, evidence));
     if (!record) return reasons;
     for (const [id, mark] of Object.entries(record.marks)) if ((mark.card || override) && mark.mark !== "fixed") {
-      await (override ? laterNo(markKey(record, id), override) : approved(mark.card, markQuestion(record, id, mark))).catch(error => reasons.push(id + ": " + error.message));
+      const prefix = markKey(record, id);
+      try {
+        if (override) await laterNo(prefix, override);
+        else {
+          const request = markQuestion(record, id, mark);
+          const previous = await evidence("duplicate", mark.card, prefix, request.key);
+          await approved(previous?.id ?? mark.card, { key: previous?.key ?? request.key, decision: request.decision });
+        }
+      } catch (error) {
+        reasons.push(id + ": " + (error as Error).message);
+      }
     }
     // The owner's no is about the fault, whatever ID a later round gives it. So the fault has to be fixed.
     for (const { id, before, answeredAt } of await refusedBefore(record, key => evidence("answer", key))) {

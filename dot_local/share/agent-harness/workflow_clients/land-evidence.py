@@ -122,8 +122,8 @@ def evidence(db, kind, args):
                     executed = models[0][0]
             if isinstance(executed, str) and executed.strip():
                 return dict(model=requested, executedModel=executed)
-    if kind == "withdrawal":
-        card, prefix = args
+    if kind in ("withdrawal", "duplicate"):
+        card, prefix, *expected = args
         rows = db.execute("""
           SELECT w.run_id, w.status, json_extract(w.input_json, '$.key'), w.result_json, s.status, s.result_json
           FROM workflow_runs w LEFT JOIN workflow_steps s ON s.run_id=w.run_id AND s.name='decision'
@@ -133,13 +133,19 @@ def evidence(db, kind, args):
             if status != 'completed' or step != 'completed' or not result or not reply:
                 return None
             outcome, answer = json.loads(result), json.loads(reply)
-            if outcome != dict(key=key, outcome="withdrawn", choice="") or set(answer) != {"withdrawn"}:
+            if kind == "duplicate" and run != card and outcome.get("outcome") == "answered":
+                continue
+            if (outcome.get("outcome") not in ("withdrawn", "timeout") or outcome.get("key") != key
+                    or outcome.get("choice") != "" or set(answer) != {"withdrawn"}):
                 return None
             reason = answer["withdrawn"].get("reason")
             if not isinstance(reason, str) or not reason.strip():
                 return None
-            if run == card:
+            if run == card and (not expected or expected == [key]):
                 withdrawal = dict(card=card, reason=reason)
+        if kind == "duplicate" and withdrawal:
+            previous = evidence(db, "answer", [prefix])
+            return previous and dict(id=previous["id"], key=previous["key"])
         return withdrawal
     if kind == "answer":
         # The newest answer to any card whose key starts so, or null. One without a time comes first: it may be the newest.
