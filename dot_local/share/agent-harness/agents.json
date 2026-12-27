@@ -155,18 +155,15 @@
       },
       "triggers": [
         {
-          "trigger": "shim:homelab-steward",
+          "trigger": "t3-thread:homelab-steward",
           "schedule": "event: Alertmanager alerts",
           "approval_row": "none",
-          "note": "event-driven, no schedule."
+          "note": "direct Alertmanager -> T3 webhook task in its own pod; no trigger shim."
         }
       ],
       "replaces": [
-        "k8s/homelab-steward/configmap.yaml STATE_DIR",
         "k8s/homelab-steward/configmap.yaml T3_PROJECT_DIR",
-        "k8s/homelab-steward/configmap.yaml THREAD_TITLE",
         "k8s/homelab-steward/pod.patch.yaml mkdir",
-        "k8s/homelab-steward/brief.md createdBy",
         "k8s/homelab-steward/brief.md message-tag",
         "coordinator:leads/alert-steward.json",
         "coordinator:leads/alert-steward.md",
@@ -236,7 +233,7 @@
     {
       "kind": "k8s-dir",
       "id": "steward-shim",
-      "reason": "Shared trigger code mounted by the homelab and spotify pods; no brain of its own."
+      "reason": "Retired trigger code kept only for rollback while k8s/spotify-steward remains at 0 replicas; no brain of its own."
     },
     {
       "kind": "lead-type",
