@@ -41,9 +41,11 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "share/agent-harness/workflow_clients"))
 try:
     import fleet_sources as fs
+    import item_context as ic
     from plain_sentence import first_sentence, is_plain
 except ImportError as error:
     fs = None
+    ic = None
     SOURCE_ERROR = str(error)
 
 WINDOW = timedelta(hours=24)
@@ -59,7 +61,8 @@ UNREAD = {
     "some_threads": "some threads", "standing": "which threads are the standing agents'",
     "actions": "refused merges", "workflows": "alerts", "notes": "notes from the Coordinator",
     "paused_since": "how long jobs were paused", "talk": "what was said in this chat",
-    "unread_results": "unread reports and answers",
+    "unread_results": "unread reports and answers", "plane_context": "owner ask context from Plane",
+    "owner_context": "owner ask context",
 }
 
 
@@ -459,6 +462,8 @@ def need_lines(need, now):
     if need.get("missing"):
         out.append("Missing: %s" % need["missing"])
     out += [line.rstrip() for text in need["also"] for line in ("Also: " + text).splitlines()] + need["links"]
+    if need.get("context_lines"):
+        out += [""] + list(need["context_lines"])
     answers = ["- %s%s%s" % (c.get("value"), ": " + flat(c["description"]) if c.get("description") else "", " (needs a reason)" if c.get("requireReason") else "")
                for c in need["choices"]]
     return out + (["", "Answers:"] + answers if answers else [])
@@ -482,15 +487,22 @@ def clock(when):
     return when.astimezone().strftime("%-d %B %H:%M")
 
 
-def merged_lines(merged, since, now, compact=False):
+def merged_lines(merged, since, now, compact=False, ctx_bundle=None):
     """What each pull request merged since then says is new for the owner, newest first; its title when it says nothing."""
     out = []
+    pr_keys = (ctx_bundle or {}).get("pr_keys") or {}
+    contexts_for = (ctx_bundle or {}).get("contexts_for")
+    plane_err = (ctx_bundle or {}).get("plane_error")
     for pr in sorted(merged, key=lambda p: p.get("closedAt") or "", reverse=True):
         closed, said = fs.parse_time(pr.get("closedAt")), pr_field(pr["body"], "New for you")
         if pr["title"].startswith("Land #") or closed is None or not since <= closed <= now or said.lower().rstrip(".") in ("nothing new", "nothing yet"):
             continue
         summary = flat(said) or "Does not say what is new: " + flat(pr["title"])
         out.append("- %s (%s)" % (one_line(summary, 160) if compact else summary, pr_link(pr)))
+        if ctx_bundle is not None and ic is not None and contexts_for is not None:
+            repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
+            ks = pr_keys.get((repo, pr.get("number")), [])
+            out.append(ic.format_context_inline(contexts_for(ks), plane_err))
     return out
 
 
@@ -593,11 +605,12 @@ def gather(now, merged_since=None):
             errors[key] = "gh: %s" % error
             return []
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         entries = pool.submit(read_entries)
         merged = pool.submit(prs, "merged", "--merged", "--merged-at", ">=" + since, "--json", "number,title,repository,body,closedAt")
         opened = pool.submit(prs, "opened", "--state", "open", "--archived=false", "--json", "number,title,repository,body,isDraft")
         db = pool.submit(read_t3, now, errors, merged_since)
+        plane_idx = pool.submit(ic.fetch_plane_index, state_dir() / "plane-context-cache.json") if ic is not None else None
     read = entries.result()
     if read["entries"] is None:
         errors["open_items"] = read["json_error"]
@@ -611,7 +624,8 @@ def gather(now, merged_since=None):
     errors.update({key: error for key, error in (("actions", actions_error), ("workflows", workflows_error), ("notes", notes_error),
                                                  ("paused_since", paused_error)) if error})
     return {"db": db.result(), "entries": read["entries"], "merged": merged.result(), "opened": opened.result(), "refused": actions["refused"],
-            "alerts": alerts, "notes": notes["fyis"], "held": notes.get("held"), "paused_since": paused_since, "errors": errors}
+            "alerts": alerts, "notes": notes["fyis"], "held": notes.get("held"), "paused_since": paused_since,
+            "plane_prefetched": plane_idx.result() if plane_idx is not None else None, "errors": errors}
 
 
 def asking_thread():
@@ -1111,6 +1125,7 @@ def check_in(now, row, start, save_shown=True):
         raise Failure("--since needs a past ISO date or timestamp")
     talk, talk_error = {"since": None, "said": []}, None
     main = thread not in ("cli", fs.coordinator_thread_id(state_dir())[0])
+    prev_shot = None
     prev_shot_utc = None
     prev_shot_since = None
     if main:
@@ -1136,6 +1151,13 @@ def check_in(now, row, start, save_shown=True):
     pending_queue, pending_news = read_saved_news_snapshot(thread) if main else (None, None)
     data = gather(now, context)
     effective_save_shown = save_shown and os.environ.get("FLEET_VIEW_SAVE_SHOWN", "1") != "0"
+    pre_context_error = None
+    if main and ic is not None and prev_shot is not None:
+        pre_context_error = ic.save_active_decisions_to_cache(
+            state_dir() / "plane-context-cache.json",
+            prev_shot,
+            data.get("entries"),
+        )
     unread_lines, unread_error, ingested_notice_ids, _, unread_save_ctx = (
         read_unread_results(
             thread, unread_since, now,
@@ -1153,55 +1175,117 @@ def check_in(now, row, start, save_shown=True):
         errors["unread_results"] = unread_error
     view = gather_view(data, now, compact, since)
     needs, groups = view["needs"], view["groups"]
+    ctx_bundle = None
+    if ic is not None and os.environ.get("FLEET_VIEW_OWNER_CONTEXT", "1") != "0":
+        unread_state_path = Path(os.environ.get("UNREAD_RESULTS_STATE") or state_dir() / "unread-results.json")
+        db_path = Path(os.environ.get("FLEET_VIEW_T3_DB") or fs.DEFAULT_DB)
+        ctx_bundle = ic.resolve_all_context(
+            data=data,
+            view=view,
+            now=now,
+            state_dir=state_dir(),
+            db_path=db_path,
+            unread_state_path=unread_state_path,
+            main_thread_id=thread if main else None,
+            plane_prefetched=data.get("plane_prefetched"),
+        )
+        if ctx_bundle.get("plane_error"):
+            errors["plane_context"] = ctx_bundle["plane_error"]
+        combined_ctx_err = "; ".join(x for x in (pre_context_error, ctx_bundle.get("context_error")) if x)
+        if combined_ctx_err:
+            errors["owner_context"] = combined_ctx_err
+        plane_err = ctx_bundle.get("plane_error")
+        for need in needs:
+            need["board_keys"] = list(ctx_bundle["need_keys"].get(need["n"], []))
+            need["context_lines"] = ic.format_context_block(
+                ctx_bundle["need_contexts"].get(need["n"], []), plane_err
+            )
+        if unread_lines:
+            unread_lines = ic.enrich_unread_lines(unread_lines, ctx_bundle)
+    elif pre_context_error:
+        errors["owner_context"] = pre_context_error
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
-    merged = merged_lines(data["merged"], since, now, compact)
+    merged = merged_lines(data["merged"], since, now, compact, ctx_bundle=ctx_bundle)
     lines = check_in_lines(needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now, unread_lines=unread_lines)
     lines.insert(1, "Finished work from %s." % fs.utc_stamp(since))
     if start is None:
         lines.insert(1, "No start time supplied. If the last full update was earlier, rerun with --since.")
     if compact:
         lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
-    opened = [("- Draft: " if pr["isDraft"] else "- Open: ") + pr_item(pr) for pr in data["opened"]]
+    opened = []
+    for pr in data["opened"]:
+        opened.append(("- Draft: " if pr["isDraft"] else "- Open: ") + pr_item(pr))
+        if ctx_bundle is not None and ic is not None:
+            repo = str((pr.get("repository") or {}).get("nameWithOwner") or "")
+            ks = ctx_bundle["pr_keys"].get((repo, pr.get("number")), [])
+            opened.append(ic.format_context_inline(ctx_bundle["contexts_for"](ks), ctx_bundle.get("plane_error")))
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
+    ALWAYS_CONTEXT_GROUPS = {
+        "Working", "Active jobs", "Closed threads", "Waiting on purpose",
+        "Idle or interrupted", "Questions for agents and paused jobs",
+        "Refused merges", "Notes from the Coordinator",
+    }
     for title, items in groups.items():
         if compact and title in ("Failed or interrupted helpers", "Failed or incomplete jobs"):
             items = [one_line(value, 180) for value in items]
         if items:
-            lines += ["", "# " + title] + ["- " + value for value in items]
+            sec_lines = ["", "# " + title]
+            if title == "Notes from the Coordinator" and ctx_bundle is not None and ic is not None:
+                for note_txt, n_ctxs in zip(ctx_bundle["note_cleaned"], ctx_bundle["note_contexts"]):
+                    sec_lines.append("- " + note_txt)
+                    sec_lines.append(ic.format_context_inline(n_ctxs, ctx_bundle.get("plane_error")))
+            else:
+                for value in items:
+                    sec_lines.append("- " + value)
+                    if ctx_bundle is not None and ic is not None:
+                        ctxs = ctx_bundle["context_for_text"](value)
+                        if ctxs or title in ALWAYS_CONTEXT_GROUPS:
+                            sec_lines.append(ic.format_context_inline(ctxs, ctx_bundle.get("plane_error")))
+            lines += sec_lines
     if data["held"]:
         lines += ["", "# Held threads", data["held"]]
+        if ctx_bundle is not None and ic is not None:
+            lines.append(ic.format_context_inline(ctx_bundle.get("held_contexts") or [], ctx_bundle.get("plane_error")))
     if errors:
         lines += ["", "Could not be read: %s." % ", ".join(title for key, title in UNREAD.items() if key in errors)]
     lines += ["", "End of the material."]
     row.update(outcome="partial" if errors else "ok", needs=None if count == "not known" else len(needs),
                needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
-               merged=None if "merged" in errors else len(merged), groups={k: len(v) for k, v in groups.items()},
+               merged=None if "merged" in errors else sum(1 for ln in merged if ln.startswith("- ")),
+               groups={k: len(v) for k, v in groups.items()},
                hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None, db_ms=data["db"]["elapsed_ms"], errors=errors)
-    try:
-        staged_name, staged_path = stage_shot({"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs})
-    except Failure:
+    if not effective_save_shown:
         if unread_save_ctx is not None:
             try:
                 unread_save_ctx[3].unlink()
             except OSError:
                 pass
-        raise
-    replaced = False
-    try:
-        commit_unread_shown(unread_save_ctx, row)
-        if "unread_save_shown" in (row.get("errors") or {}):
-            row["outcome"] = "partial"
-            return 1
-        os.replace(staged_name, staged_path)
-        replaced = True
-    except OSError as error:
-        raise Failure("could not save the check-in, so nothing was printed: %s" % error) from error
-    finally:
-        if not replaced:
-            try:
-                os.unlink(staged_name)
-            except OSError:
-                pass
+    else:
+        try:
+            staged_name, staged_path = stage_shot({"utc": fs.utc_stamp(now), "since": saved, "id": row["id"], "needs": needs})
+        except Failure:
+            if unread_save_ctx is not None:
+                try:
+                    unread_save_ctx[3].unlink()
+                except OSError:
+                    pass
+            raise
+        replaced = False
+        try:
+            commit_unread_shown(unread_save_ctx, row)
+            if "unread_save_shown" in (row.get("errors") or {}):
+                row["outcome"] = "partial"
+                return 1
+            os.replace(staged_name, staged_path)
+            replaced = True
+        except OSError as error:
+            raise Failure("could not save the check-in, so nothing was printed: %s" % error) from error
+        finally:
+            if not replaced:
+                try:
+                    os.unlink(staged_name)
+                except OSError:
+                    pass
     print_check_in(
         lines, row, now, pending_queue, pending_news,
         ingested_notice_ids,

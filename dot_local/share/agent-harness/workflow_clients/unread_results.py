@@ -17,7 +17,16 @@ import sys
 import tempfile
 import time
 import uuid
+import urllib.parse
 from urllib.parse import unquote_plus
+
+_WORKFLOW_CLIENTS = str(Path(__file__).resolve().parent)
+if _WORKFLOW_CLIENTS not in sys.path:
+    sys.path.insert(0, _WORKFLOW_CLIENTS)
+try:
+    import item_context as _ic
+except ImportError:
+    _ic = None
 
 DEFAULT_DB = Path.home() / ".t3/userdata/statev2.sqlite"
 DEFAULT_SIGN_IN = Path.home() / ".config/agent-harness/owner-sign-in"
@@ -93,7 +102,9 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
       "request": "One plain sentence saying what the owner asked for, asked about, or what update arrived",
       "result": "One or two plain sentences giving the newest answer or result (or 'Waiting — no answer yet.' if a direct question is unanswered)",
       "links": ["https://..."],
-      "source_message_id": "exact message_id supplying the answer/result (or asked_message_id if unanswered)"
+      "source_message_id": "exact message_id supplying the answer/result (or asked_message_id if unanswered)",
+      "board_items": ["optional board item key(s) from <board_items> if clearly about that item, else []"],
+      "open_question": false
     }
   ],
   "updates": [
@@ -102,7 +113,9 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
       "kind": "optional 'doc' when a waiting question now delivers a linked report, page, file or trial",
       "result": "Updated 1-2 plain sentences with the newer answer, finished report, newer version, or correction",
       "links": ["https://..."],
-      "source_message_id": "exact message_id supplying the update"
+      "source_message_id": "exact message_id supplying the update",
+      "board_items": ["optional board item key(s) from <board_items> if clearly about that item"],
+      "open_question": false
     }
   ]
 }
@@ -110,10 +123,11 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
 Rules:
 1. One entry per matter, newest state only: if an existing non-READ-ONLY item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. For READ-ONLY verbatim entries, NEVER emit UPDATE — emit a separate ADD if chat carries a correction, newer state, repeat failure, or distinct new question. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
 2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Use kind="answer" for direct answers, unanswered questions, and finished task results without a page/file/trial link.
-3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet.".
+3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog"), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet." and "open_question": true.
 4. NEVER auto-clear items. Clearing happens only through the explicit seen command.
 5. Plain English only; assume the reader remembers nothing; no jargon or internal IDs.
 6. Messages labeled COORDINATOR carry results sent to Main by agents. Check every part of each COORDINATOR message independently — even if it ends with "No action needed" and even if MAIN's reply omitted or ignored part of it.
+7. If <board_items> is present, set "board_items" to matching key(s) ONLY when the question, quote, decision number, or result clearly belongs to that item; leave [] when unsure (never guess). Never invent an answer: when an owner question has no answer in <messages>, write "Waiting — no answer yet." and set "open_question": true.
 """
 
 
@@ -738,7 +752,29 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
     counts: dict[str, object] = {
         "added": 0, "updated": 0, "cleared": 0, "rejected_clears": 0,
         "added_ids": [], "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
+        "board_links": {},
     }
+
+    def _record_link(item_id: str, op: dict, fallback_text: str = "") -> None:
+        raw_b = op.get("board_items")
+        keys = [
+            str(k).strip().upper()
+            for k in (raw_b if isinstance(raw_b, list) else [])
+            if re.fullmatch(r"[A-Z]{2,12}-\d+", str(k).strip().upper())
+        ]
+        for k in _extract_board_keys(fallback_text):
+            if k not in keys:
+                keys.append(k)
+        oq = op.get("open_question")
+        if keys or isinstance(oq, bool):
+            prev = counts["board_links"].get(item_id) or {}
+            merged_k = list(dict.fromkeys(list(prev.get("board_items") or []) + keys))
+            rec = {"board_items": merged_k}
+            if isinstance(oq, bool):
+                rec["open_question"] = oq
+            elif "open_question" in prev:
+                rec["open_question"] = prev["open_question"]
+            counts["board_links"][item_id] = rec
     now_s = now_utc_str()
 
     for u in ops.get("updates") or []:
@@ -799,6 +835,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
                 by_replay[replay_key] = new_item
             counts["added"] = int(counts["added"]) + 1
             counts["added_ids"].append(new_id)
+            _record_link(new_id, u, f"{req_u} {new_res}")
             continue
         if upd_at and cur_at and upd_at < cur_at:
             if incoming_links:
@@ -844,6 +881,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             it["recorded_at"] = now_s
         counts["updated"] = int(counts["updated"]) + 1
         counts["updated_ids"].append(it["id"])
+        _record_link(it["id"], u, f"{it.get('title') or ''} {it.get('request') or ''} {it.get('result') or ''}")
 
     for a in ops.get("adds") or []:
         if not isinstance(a, dict):
@@ -920,8 +958,213 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             by_replay[(src_mid, _norm_req(req), _norm_req(res))] = item
         counts["added"] = int(counts["added"]) + 1
         counts["added_ids"].append(new_id)
+        _record_link(new_id, a, f"{item['title']} {item['request']} {item['result']}")
 
     return counts
+
+
+def _extract_board_keys(text: str, allowed_projects: set[str] | None = None) -> list[str]:
+    if _ic is not None:
+        return _ic.extract_plane_keys(text, allowed_projects=allowed_projects)
+    out: list[str] = []
+    seen: set[str] = set()
+    for p, n in re.findall(r"\b([A-Z]{2,12})-(\d+)\b", str(text or "")):
+        if int(n) <= 0:
+            continue
+        if allowed_projects and p not in allowed_projects:
+            continue
+        k = f"{p}-{int(n)}"
+        if k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+_CITATION_URL_RE = _ic.CITATION_RE if _ic is not None else re.compile(
+    r"\[Assistant quote\]\(t3-citation://v1/[^/\s]+/([^/\s]+)/([^?\s)]+)\?([^)]*)\)"
+)
+
+
+def links_store_path(state_path: Path) -> Path:
+    return state_path.with_suffix(".links.json")
+
+
+def load_links_store(state_path: Path) -> dict:
+    p = links_store_path(state_path)
+    if not p.exists():
+        return {"version": 1, "items": {}, "followups": {}}
+    try:
+        raw = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise Failure(f"cannot read links store {p}: {exc}", 1) from exc
+    if not raw.strip():
+        return {"version": 1, "items": {}, "followups": {}}
+    try:
+        doc = json.loads(raw)
+    except ValueError as exc:
+        raise Failure(f"invalid JSON in {p}: {exc}", 1) from exc
+    if not isinstance(doc, dict) or not isinstance(doc.get("items"), dict):
+        raise Failure(f"invalid links store schema in {p}", 1)
+    doc.setdefault("version", 1)
+    doc.setdefault("followups", {})
+    return doc
+
+
+def save_links_store(state_path: Path, doc: dict) -> None:
+    write_private_json(links_store_path(state_path), doc)
+
+
+def merge_board_links(state_path: Path, updates: dict[str, dict]) -> None:
+    if not updates:
+        return
+    doc = load_links_store(state_path)
+    items = doc.setdefault("items", {})
+    changed = False
+    for iid, rec in updates.items():
+        if not isinstance(rec, dict):
+            continue
+        prev = items.get(iid) if isinstance(items.get(iid), dict) else {}
+        merged_k = list(dict.fromkeys(list(prev.get("board_items") or []) + list(rec.get("board_items") or [])))
+        nxt = {"board_items": merged_k}
+        if "open_question" in rec:
+            nxt["open_question"] = bool(rec["open_question"])
+        elif "open_question" in prev:
+            nxt["open_question"] = bool(prev["open_question"])
+        if nxt != prev:
+            items[iid] = nxt
+            changed = True
+    if changed:
+        save_links_store(state_path, doc)
+
+
+def load_board_items_for_prompt(
+    state_path: Path,
+    sign_in_prefix: str | None,
+    extra_terms: list[str],
+    limit: int = 80,
+) -> str:
+    """Read recency-ordered scrubbed `KEY: title` lines (and active decision numbers) from sibling `plane-context-cache.json`."""
+    cache_path = state_path.parent / "plane-context-cache.json"
+    if not cache_path.exists():
+        return ""
+    try:
+        raw = cache_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise Failure(f"cannot read board cache {cache_path}: {exc}", 1) from exc
+    if not raw.strip():
+        return ""
+    try:
+        doc = json.loads(raw)
+    except ValueError as exc:
+        raise Failure(f"invalid JSON in board cache {cache_path}: {exc}", 1) from exc
+    if not isinstance(doc, dict):
+        raise Failure(f"invalid board cache schema in {cache_path}", 1)
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    raw_active = doc.get("active_titles")
+    if isinstance(raw_active, list):
+        for entry in raw_active:
+            if isinstance(entry, dict) and entry.get("key") and entry.get("name"):
+                k = str(entry["key"])
+                if k not in seen:
+                    seen.add(k)
+                    ordered.append((k, str(entry["name"])))
+    elif isinstance(raw_active, dict):
+        for k, v in raw_active.items():
+            if k and v and str(k) not in seen:
+                seen.add(str(k))
+                ordered.append((str(k), str(v)))
+    if isinstance(doc.get("items"), dict):
+        rest = []
+        for k, rec in doc["items"].items():
+            if isinstance(rec, dict) and rec.get("name") and str(k) not in seen:
+                rest.append((str(rec.get("updated_at") or ""), str(k), str(rec["name"])))
+        rest.sort(key=lambda x: x[0], reverse=True)
+        for _upd, k, name in rest:
+            seen.add(k)
+            ordered.append((k, name))
+    lines: list[str] = []
+    for k, name in ordered[:limit]:
+        clean_title = scrub_text(flat(name)[:100], sign_in_prefix, extra_terms)
+        lines.append(f"- {k}: {clean_title}")
+    raw_decs = doc.get("active_decisions")
+    if isinstance(raw_decs, list) and raw_decs:
+        dec_lines = []
+        for d in raw_decs:
+            if isinstance(d, dict) and d.get("n") and d.get("keys"):
+                ks_s = ", ".join(str(x) for x in d["keys"])
+                txt_s = scrub_text(flat(d.get("text") or "")[:90], sign_in_prefix, extra_terms)
+                dec_lines.append(f"- Decision #{d['n']} -> {ks_s}: {txt_s}")
+        if dec_lines:
+            lines.append("Active check-in decision numbers (use these when owner replies by number):")
+            lines.extend(dec_lines)
+    return "\n".join(lines)
+
+
+def annotate_chunk_citations(
+    ch: list[dict],
+    db_path: Path,
+    sign_in_prefix: str | None,
+    extra_terms: list[str],
+) -> dict[str, str]:
+    """Resolve `[Assistant quote](t3-citation://...)` headings using shared `item_context.find_citation_heading`."""
+    cited_ids: set[str] = set()
+    msg_quotes: list[tuple[str, str, str, int | None]] = []
+    for m in ch:
+        if m.get("speaker") not in ("OWNER", "OWNER_VOICE"):
+            continue
+        raw_cites = m.get("raw_citations")
+        if raw_cites is None:
+            raw_cites = []
+            for cm in _CITATION_URL_RE.finditer(m.get("text") or ""):
+                raw_id = cm.group(2)
+                qs = urllib.parse.parse_qs(cm.group(3))
+                qtxt = (qs.get("text") or [""])[0]
+                sraw = (qs.get("start") or [None])[0]
+                shint = int(sraw) if sraw and str(sraw).isdigit() else None
+                raw_cites.append((raw_id, urllib.parse.unquote(raw_id), qtxt, shint))
+        for raw_id, unq_id, qtxt, shint in raw_cites:
+            cited_ids.add(raw_id)
+            cited_ids.add(unq_id)
+            msg_quotes.append((m["id"], unq_id, qtxt, shint))
+    if not cited_ids or not db_path.is_file():
+        return {}
+    asst_texts: dict[str, str] = {}
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=0.5)
+        try:
+            con.execute("PRAGMA query_only=1")
+            con.execute("PRAGMA busy_timeout=500")
+            clist = sorted(cited_ids)
+            ph = ",".join("?" for _ in clist)
+            for mid, raw in con.execute(
+                f"SELECT message_id, payload_json FROM orchestration_v2_projection_messages WHERE message_id IN ({ph})",
+                clist,
+            ):
+                try:
+                    p = json.loads(raw or "{}")
+                except ValueError:
+                    p = {}
+                asst_texts[str(mid)] = str(p.get("text") or "")
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
+    notes: dict[str, list[str]] = {}
+    for sid, cmid, qtxt, shint in msg_quotes:
+        atxt = asst_texts.get(cmid) or ""
+        if not atxt:
+            continue
+        heading = ""
+        if _ic is not None:
+            heading, _, _ = _ic.find_citation_heading(atxt, qtxt, shint)
+        if heading:
+            clean_h = scrub_text(flat(heading)[:140], sign_in_prefix, extra_terms)
+            notes.setdefault(sid, [])
+            if clean_h not in notes[sid]:
+                notes[sid].append(clean_h)
+    return {sid: "\n".join(f"[quoted under: {h}]" for h in hs) for sid, hs in notes.items()}
 
 
 def _read_terms_file(target: Path, *, required: bool) -> list[str]:
@@ -1276,7 +1519,16 @@ def read_messages_range(
             payload = json.loads(raw or "{}")
         except ValueError:
             continue
-        raw_text = QUOTE_RE.sub(lambda m: f"“{unquote_plus(m.group(1))}”", str(payload.get("text") or "")).strip()
+        orig_text = str(payload.get("text") or "")
+        raw_citations = []
+        for cm in _CITATION_URL_RE.finditer(orig_text):
+            raw_cid = cm.group(2)
+            qs = urllib.parse.parse_qs(cm.group(3))
+            qtxt = (qs.get("text") or [""])[0]
+            sraw = (qs.get("start") or [None])[0]
+            shint = int(sraw) if sraw and str(sraw).isdigit() else None
+            raw_citations.append((raw_cid, urllib.parse.unquote(raw_cid), qtxt, shint))
+        raw_text = QUOTE_RE.sub(lambda m: f"“{unquote_plus(m.group(1))}”", orig_text).strip()
         if not raw_text:
             continue
         created_by = payload.get("createdBy")
@@ -1320,6 +1572,7 @@ def read_messages_range(
                 "at": str(created_at or ""),
                 "speaker": speaker,
                 "text": seg,
+                "raw_citations": raw_citations if p_idx == 1 else [],
                 "part_index": p_idx,
                 "part_count": part_count,
                 "is_backfill": is_backfill,
@@ -1792,10 +2045,18 @@ def run_sync(
                     processed_chunks += 1
                     continue
 
-            formatted = "\n\n---\n\n".join(f"[{m['at']}] {m['speaker']} id={m['id']}\n{m['text']}" for m in ch)
+            cite_notes = annotate_chunk_citations(ch, db_path, prefix, extra_terms)
+            formatted_parts = []
+            for m in ch:
+                extra_note = f"\n{cite_notes[m['id']]}" if m["id"] in cite_notes else ""
+                formatted_parts.append(f"[{m['at']}] {m['speaker']} id={m['id']}\n{m['text']}{extra_note}")
+            formatted = "\n\n---\n\n".join(formatted_parts)
+            board_block = load_board_items_for_prompt(state_path, prefix, extra_terms)
+            board_section = f"<board_items>\n{board_block}\n</board_items>\n\n" if board_block else ""
             prompt = (
                 "<state>\n" + build_bounded_state(snap["items"], ch, prefix, extra_terms) + "\n</state>\n\n"
-                "<messages>\n" + formatted + "\n</messages>\n\n"
+                + board_section
+                + "<messages>\n" + formatted + "\n</messages>\n\n"
                 "Return the single JSON object with adds and updates."
             )
             raw_ops, cost = invoke_model(model, effort, prompt)
@@ -1845,6 +2106,7 @@ def run_sync(
                 if not _chunk_already_consumed(store, ch):
                     c1 = apply_ops(store, norm_ops, db_path, sign_in_path)
                     c2 = apply_ops(store, s_norm, db_path, sign_in_path) if (s_norm["adds"] or s_norm["updates"]) else None
+                    bl_updates: dict[str, dict] = {}
                     for c in (c1, c2):
                         if not c:
                             continue
@@ -1852,6 +2114,10 @@ def run_sync(
                             totals[k] = int(totals[k]) + int(c[k])
                         totals["added_ids"].extend(c["added_ids"])
                         totals["updated_ids"].extend(c["updated_ids"])
+                        for iid, rec in (c.get("board_links") or {}).items():
+                            bl_updates[iid] = rec
+                    if bl_updates:
+                        merge_board_links(state_path, bl_updates)
 
                     cursors_map = store.setdefault("cursors", {})
                     touched_bf_threads: set[str] = set()
