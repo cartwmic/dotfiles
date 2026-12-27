@@ -64,6 +64,10 @@ class FakePlane(BaseHTTPRequestHandler):
                 if item["sequence_id"] == seq:
                     return self.reply(200, dict(item, project=PROJECT))
             return self.reply(403, {})
+        if parsed.path == "/api/v1/workspaces/personal/work-items/OTH-12/":
+            return self.reply(200, dict(id="other-12", project="other", sequence_id=12, state=state["other_state"]))
+        if parsed.path == BASE + "other/states/":
+            return self.reply(200, {"results": STATES})
         if parsed.path == BASE:
             return self.reply(200, {"results": [{"id": PROJECT, "identifier": state.get("identifier", "WORK"), "name": "Work stream"}, {"id": "other", "identifier": "OTH", "name": "Other"}]})
         if parsed.path == BASE + PROJECT + "/states/":
@@ -921,6 +925,30 @@ class PlaneItemTests(unittest.TestCase):
         item["description_html"] += "<p>Fix both</p><p>Said: off-t3: meeting</p>"
         self.assertNotEqual(read()["words"], prior["words"])
 
+    def test_lead_queue_includes_board_position_and_started_handoffs(self):
+        self.state["items"][0].update(state="s-prog", sort_order=2.5)
+        self.state["items"][1].update(state="s-todo", sort_order=1)
+        self.state["items"][2].update(state="s-done")
+        self.state["comments"]["item-1"] = [{"id": "1", "created_at": "1", "comment_html": "<p>Given to: lead</p>"}]
+        self.state["comments"]["item-2"] = [{"id": "2", "created_at": "2", "comment_html": "<p>Waits for: delivery: drive, until Monday</p>"}]
+        result = self.run_script("list", "WORK", "--state", "Todo", "--json", "--leads")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = json.loads(result.stdout)
+        self.assertEqual(rows[0]["handoff"], "Given to: lead")
+        self.assertEqual([r["sort_order"] for r in rows[:2]], [2.5, 1])
+        self.assertEqual(rows[1]["handoff"], "Waits for: delivery: drive, until Monday")
+        self.assertEqual(rows[2]["group"], "completed")
+        text = self.run_script("list", "WORK", "--state", "Todo", "--leads")
+        self.assertIn("WORK-3", text.stdout, text.stderr)
+
+    def test_lead_dependency_on_another_board(self):
+        self.state["comments"]["item-1"] = [{"id":"1", "created_at":"1", "comment_html":"Waits for: build, until OTH-12"}]
+        for state in ("s-prog","s-done"):
+            self.state["other_state"] = state
+            r = self.run_script("list", "WORK", "--state", "Todo", "--json", "--leads")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout)[0].get("dependency_done", False), state == "s-done")
+
     def test_handoffs_read_only_changed_open_items(self):
         self.state["states"] = [*STATES, {"id": "s-back", "name": "Backlog", "group": "backlog"}]
         self.state["items"] = items(6)
@@ -948,6 +976,8 @@ class PlaneItemTests(unittest.TestCase):
         second = scan(first)
         self.assertEqual(first["WORK-5"]["words"], second["WORK-5"]["words"])
         self.assertEqual(second["WORK-5"]["handoff"], "Waits for: report, until 2026-01-03")
+        self.assertEqual(second["WORK-5"]["lead"], "first")
+        self.assertEqual(second["WORK-5"]["wake_id"], "2")
         self.assertEqual(second["WORK-4"], first["WORK-4"])
         self.assertEqual([url for _, url in self.state["requests"] if "/comments/" in url], [BASE + PROJECT + "/issues/item-5/comments/"])
         self.assertNotIn("please compare", self.log.read_text())
