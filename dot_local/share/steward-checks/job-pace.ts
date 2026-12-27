@@ -135,18 +135,13 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
         pending = Infinity;
         break;
       }
-      const elapsed = ms + (turn.priorMs ?? 0);
-      if (turn.end == null) {
-        // An active turn beyond the mean already contributes to recentRate.
-        pending += reserved && elapsed >= estimate.ms
-          ? estimate.cost * horizon * HOUR / estimate.ms
-          : estimate.cost * Math.max(0, 1 - elapsed / estimate.ms);
+      if (!reserved && turn.end == null) {
+        // The launch forecast also counts long active turns in recentRate.
+        const elapsed = ms + (turn.priorMs ?? 0);
+        pending += estimate.cost * Math.max(0, 1 - elapsed / estimate.ms);
         continue;
       }
-      // A pause can precede many more turns, even beyond the longest
-      // completed job. Project the observed fraction of time active until
-      // this window renews, up to a full job at this account's price.
-      const fraction = ms / Math.max(now - first, ms, 1);
+      const fraction = ms ? ms / Math.max(now - first, ms) : 1;
       pending += price * Math.min(estimate.ms, fraction * Math.max(0, horizon) * HOUR);
     }
     return pending;

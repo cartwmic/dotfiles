@@ -438,3 +438,19 @@ it("only this review's turns spend its hold when a finder resumes the same chat"
   assert.ok(cost.codex! > 0.16 && cost.codex! < 0.18);
   assert.equal(reserveReviews([m], [{ id: "run", reviews: ["codex"] }], () => ["old"]).codex, 0);
 });
+
+it("a lead crossing the average keeps a bounded reserve for its review and the next launch", async () => {
+  const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const weekly = { ...row, expected: undefined };
+  const other = forecast({ ...weekly, driver: "antigravity" }, [], history, now);
+  for (const offset of [0, -1, 1, hour]) {
+    const active = { ...lead("writer"), start: now - 2 * hour - offset, end: null };
+    const meter = forecast(weekly, [done, active], history, now);
+    const held = weekly.left! - meter.reviewBudget(0).spare;
+    assert.ok(held > 0 && held <= meter.estimates.lead!.ms * meter.price + 1e-8, String(held));
+    for (const leadCost of [0, 1])
+      assert.deepEqual(reviewPlan([meter, other], "any-two", "codex", { leadCost })?.accounts, ["codex", "antigravity"]);
+    const short = forecast({ ...weekly, sessionLeft: 20, sessionResetsAt: time(0.5) }, [done, active], history, now);
+    assert.ok(Math.abs(short.reviewBudget(0).spare - (4 - short.price * hour / 2)) < 1e-8);
+  }
+});
