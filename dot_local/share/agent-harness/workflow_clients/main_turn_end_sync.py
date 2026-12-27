@@ -132,46 +132,87 @@ def run_worker(thread_id: str, db_path: Path, state_dir: Path, delay_s: float) -
                     break
                 continue
 
+            # Sync active_decisions from Main's latest saved check-in before running unread-results sync (1-astra-11)
+            if ic is not None:
+                safe_tid = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in thread_id)
+                shot_p = state_dir / "check-ins" / f"{safe_tid}.json"
+                if shot_p.is_file():
+                    try:
+                        shot_doc = json.loads(shot_p.read_text(encoding="utf-8"))
+                        if isinstance(shot_doc, dict):
+                            ic.save_active_decisions_to_cache(state_dir / "plane-context-cache.json", shot_doc, None)
+                    except (OSError, ValueError):
+                        pass
+
+            action_id = f"turn-sync-{int(time.time() * 1000)}"
             cmd = [
                 _unread_bin(), "sync",
                 "--thread", thread_id,
                 "--state", str(ur_state),
                 "--db", str(db_path),
+                "--check-in-id", action_id,
                 "--budget-seconds", "90",
             ]
             if notices_file.is_file():
                 cmd += ["--notices-file", str(notices_file)]
             env = dict(os.environ, UNREAD_RESULTS_IN_SYNC="1")
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=110, env=env)
             info = {}
-            if proc.returncode == 0:
-                try:
-                    info = json.loads(proc.stdout)
-                except ValueError:
-                    info = {}
+            sync_err = ""
+            rc = None
+            outcome = "ok"
+            try:
+                proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=110, env=env)
+                rc = proc.returncode
+                if rc == 0:
+                    try:
+                        info = json.loads(proc.stdout)
+                    except ValueError:
+                        outcome = "failed"
+                        sync_err = "unreadable sync JSON"
+                else:
+                    outcome = "failed"
+                    sync_err = (proc.stderr or proc.stdout or "").strip()[-200:]
+            except subprocess.TimeoutExpired:
+                outcome = "timeout"
+                sync_err = "unread-results sync timed out after 110s"
+            except OSError as exc:
+                outcome = "error"
+                sync_err = str(exc)[:200]
+
+            if outcome == "ok" and int(info.get("remaining_chunks") or 0) > 0:
+                outcome = "partial"
 
             # Refresh Plane cache if older than 5 minutes (pure HTTP, 0 model calls)
             plane_refreshed = False
+            plane_err = None
             if ic is not None:
                 pc = state_dir / "plane-context-cache.json"
                 stale = (not pc.is_file()) or ((time.time() - pc.stat().st_mtime) > 300)
                 if stale:
                     try:
-                        ic.fetch_plane_index(pc)
-                        plane_refreshed = True
-                    except Exception:
-                        pass
+                        pf = ic.fetch_plane_index(pc)
+                        plane_err = pf.get("error") if isinstance(pf, dict) else None
+                        plane_refreshed = not bool(plane_err)
+                        if plane_err and outcome == "ok":
+                            outcome = "partial"
+                    except Exception as exc:
+                        plane_err = str(exc)[:200]
+                        if outcome == "ok":
+                            outcome = "partial"
 
             _append_log(state_dir, {
                 "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "action_id": action_id,
                 "thread": thread_id,
-                "outcome": "ok" if proc.returncode == 0 else "failed",
-                "exit": proc.returncode,
+                "outcome": outcome,
+                "exit": rc,
+                "error": sync_err or plane_err or None,
                 "duration_ms": int((time.monotonic() - t0) * 1000),
                 "messages": info.get("messages"),
                 "added": info.get("added"),
                 "updated": info.get("updated"),
                 "chunks": info.get("chunks"),
+                "remaining_chunks": info.get("remaining_chunks"),
                 "cost_usd": info.get("cost_usd"),
                 "plane_refreshed": plane_refreshed,
             })
@@ -188,7 +229,6 @@ def run_worker(thread_id: str, db_path: Path, state_dir: Path, delay_s: float) -
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="main_turn_end_sync")
-    ap.add_argument("--trigger", action="store_true")
     ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID", ""))
     ap.add_argument("--db", default=os.environ.get("FLEET_VIEW_T3_DB") or str(Path.home() / ".t3/userdata/statev2.sqlite"))
     ap.add_argument("--state-dir", default="")

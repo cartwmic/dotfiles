@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from urllib.parse import unquote_plus
+from urllib.parse import parse_qs, unquote_plus
 
 DEFAULT_DB = Path.home() / ".t3/userdata/statev2.sqlite"
 DEFAULT_HQ_ROOT = Path.home() / ".local/share/coordinator-workspace"
@@ -643,7 +643,17 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
 
 SAME_MOMENT = timedelta(minutes=15)
 CATCH_UP_STRETCH = timedelta(hours=6)
-QUOTE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s]*?[?&]text=([^&)\s]*)[^)\s]*\)")
+QUOTE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s?]+\?([^)\s]*)\)")
+
+
+def _decode_quote(m):
+    qs = parse_qs(m.group(1))
+    quoted = (qs.get("text") or [""])[0]
+    comment = (qs.get("comment") or [""])[0].strip()
+    out = "“%s”" % quoted if quoted else ""
+    if comment:
+        out = ("%s %s" % (out, comment)).strip()
+    return out
 
 
 def owner_message_prefix():
@@ -660,7 +670,7 @@ def _is_owner(message_id, role, payload, prefix):
 
 
 def _message_text(payload):
-    return QUOTE.sub(lambda m: "“%s”" % unquote_plus(m.group(1)), str(payload.get("text") or "")).strip()
+    return QUOTE.sub(_decode_quote, str(payload.get("text") or "")).strip()
 
 
 def read_talk(db_path, thread_id, now, *, since=None, connect=connect_ro):

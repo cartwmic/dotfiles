@@ -78,7 +78,7 @@ def _maybe_kick_main_turn_sync() -> None:
         return
     try:
         subprocess.Popen(
-            [sys.executable, str(hook), "--trigger", "--thread", tid],
+            [sys.executable, str(hook), "--thread", tid],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

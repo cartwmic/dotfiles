@@ -116,6 +116,66 @@ print(json.dumps({{"added": 1, "updated": 0}}))
             self.assertEqual(calls[0]["args"][0], "sync")
             self.assertEqual(calls[0]["in_sync"], "1")
 
+    def test_worker_refreshes_active_decisions_from_check_in_and_logs_timeout(self):
+        """1-astra-11: worker copies current check-ins/<thread>.json decisions into plane-context-cache.json before sorting;
+        1-neon-4 / 1-astra-22: sync timeout/OSError is caught and logged cleanly with action_id."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, state, db_path, log_file = self._setup_env(root, pending_msg=True)
+            # Write a current check-in with Decision #1 -> AGENT-999
+            (state / "check-ins").mkdir(parents=True)
+            (state / "check-ins/main-1.json").write_text(json.dumps({
+                "id": "chk-1", "utc": "2026-12-27T05:52:00Z", "since": None,
+                "needs": [{"n": 1, "runId": "r-999", "text": "Approve rollout?", "board_keys": ["AGENT-999"]}],
+            }), encoding="utf-8")
+            (state / "plane-context-cache.json").write_text(json.dumps({
+                "version": 1, "projects": {"AGENT": "p1"}, "items": {},
+                "active_decisions": [{"n": 1, "keys": ["AGENT-OLD"], "text": "Old decision"}],
+            }), encoding="utf-8")
+
+            r = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT), "--thread", "main-1", "--db", str(db_path), "--delay", "0"],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            cache = json.loads((state / "plane-context-cache.json").read_text(encoding="utf-8"))
+            self.assertEqual(cache["active_decisions"][0]["keys"], ["AGENT-999"])
+            calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+            self.assertIn("--check-in-id", calls[0]["args"])
+
+            # 1-neon-4 / 1-astra-22: bad/missing unread-results binary logs outcome=error instead of crashing silently
+            env_bad = dict(env, FLEET_VIEW_UNREAD_RESULTS=str(root / "missing-bin"))
+            r_err = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT), "--thread", "main-1", "--db", str(db_path), "--delay", "0"],
+                capture_output=True, text=True, env=env_bad, check=False,
+            )
+            self.assertEqual(r_err.returncode, 0, r_err.stderr)
+            hist = [json.loads(ln) for ln in (state / "main-turn-sync.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(hist[-1]["outcome"], "error")
+            self.assertTrue(hist[-1].get("action_id"))
+
+    def test_agent_check_stop_kicks_main_turn_end_sync(self):
+        """1-astra-23: agent-check stop actually triggers main_turn_end_sync.py in the background for Main."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, state, db_path, log_file = self._setup_env(root, pending_msg=True)
+            env["T3CODE_THREAD_ID"] = "main-1"
+            agent_check_bin = REPO_ROOT / "dot_local/bin/executable_agent-check"
+            payload = json.dumps({"session_id": "main-1", "last_assistant_message": "Done."})
+            r = subprocess.run(
+                [sys.executable, str(agent_check_bin), "stop"],
+                input=payload, capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            # Wait briefly for detached background worker to write main-turn-sync.jsonl and call fake-unread-results
+            import time
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not log_file.is_file():
+                time.sleep(0.1)
+            self.assertTrue(log_file.is_file(), "agent-check stop must launch main_turn_end_sync.py")
+            calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(calls[0]["args"][0], "sync")
+
 
 if __name__ == "__main__":
     unittest.main()

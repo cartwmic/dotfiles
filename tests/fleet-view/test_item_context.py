@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "dot_local/share/agent-harness/workflow_clients"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import fleet_sources as fs
 import item_context as ic
 import sqlite_fixture as sf
 
@@ -179,10 +180,14 @@ class ItemContextPureTests(unittest.TestCase):
         self.assertEqual(clean, "Backup runs at 11 pm now.")
         self.assertEqual(keys, ["AGENT-700"])
         self.assertEqual(ptrs, [("main-1", "msg-9")])
-        self.assertEqual(ic.extract_pr_refs("land cartwmic/dotfiles #2963 running"), [("cartwmic/dotfiles", 2963)])
+        self.assertEqual(ic.extract_pr_refs("land cartwmic/dotfiles #2963 running"), [("github.com", "cartwmic/dotfiles", 2963)])
         self.assertEqual(
             ic.extract_pr_refs("cartwmic/dotfiles #2963, #2964, at the step land"),
-            [("cartwmic/dotfiles", 2963), ("cartwmic/dotfiles", 2964)],
+            [("github.com", "cartwmic/dotfiles", 2963), ("github.com", "cartwmic/dotfiles", 2964)],
+        )
+        self.assertEqual(
+            ic.extract_pr_refs("https://gitea.internal.cartwmic.com/cartwmic/budget-steward/pull/48"),
+            [("gitea.internal.cartwmic.com", "cartwmic/budget-steward", 48)],
         )
 
     def test_find_citation_heading_own_line_blank_line_and_bold_boundary(self):
@@ -754,17 +759,28 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                 self.assertEqual(r_bg.returncode, 0, r_bg.stderr)
                 self.assertEqual((state_dir / "check-ins/main-1.json").read_text(encoding="utf-8"), shot_raw)
 
+                # After Run 1 saved shot1 (with board_keys), active_decisions already reflects Run 1 immediately (1-astra-11)
+                cache_after_1 = json.loads((state_dir / "plane-context-cache.json").read_text(encoding="utf-8"))
+                self.assertTrue(
+                    any(d["n"] == claims_need["n"] and d["keys"] == ["AGENT-725"] for d in cache_after_1.get("active_decisions") or []),
+                    cache_after_1.get("active_decisions"),
+                )
+                # Even if the claims card closes (empty entries), save_active_decisions_to_cache resolves from shot1's saved board_keys
+                self.assertIsNone(ic.save_active_decisions_to_cache(state_dir / "plane-context-cache.json", shot1, []))
+                cache_closed = json.loads((state_dir / "plane-context-cache.json").read_text(encoding="utf-8"))
+                self.assertTrue(
+                    any(d["n"] == claims_need["n"] and d["keys"] == ["AGENT-725"] for d in cache_closed.get("active_decisions") or []),
+                    cache_closed.get("active_decisions"),
+                )
+
                 # Now CLOSE the claims card (remove r-claims from open-items!) and run Run 2:
-                # `save_active_decisions_to_cache` MUST still record Decision #2 -> AGENT-725 from saved `board_keys`!
+                # After Run 2 saves its new 0-card check-in, active_decisions immediately clears to [] (1-astra-11)!
                 cards_file.write_text("[]", encoding="utf-8")
                 env2 = {**env, "FLEET_VIEW_NOW": "2026-12-27T06:10:00Z"}
                 r2 = subprocess.run([sys.executable, str(FLEET_VIEW), "--since", "2026-12-26T20:00:00Z"], capture_output=True, text=True, env=env2, check=False)
                 self.assertEqual(r2.returncode, 0, r2.stderr)
                 cache_after = json.loads((state_dir / "plane-context-cache.json").read_text(encoding="utf-8"))
-                self.assertTrue(
-                    any(d["n"] == claims_need["n"] and d["keys"] == ["AGENT-725"] for d in cache_after.get("active_decisions") or []),
-                    cache_after.get("active_decisions"),
-                )
+                self.assertEqual(cache_after.get("active_decisions"), [])
 
                 # Corrupt .links.json MUST surface in "Could not be read:"
                 ur_path.with_suffix(".links.json").write_text("{corrupt", encoding="utf-8")
@@ -1088,7 +1104,7 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         self.assertNotIn("### Merged", joined)
         self.assertIn("also clears 1 duplicate Merged notice: m-0011", joined)
         self.assertIn("unread-results seen 2 1", joined)
-        self.assertIn(("cartwmic/dotfiles", 2950), covered_prs)
+        self.assertIn(("github.com", "cartwmic/dotfiles", 2950), covered_prs)
         self.assertIn("AGENT-725", covered_keys)
         # Generic Saved news prefix grouping consolidated m-0012 + m-0013 under "Widget audit" with NO hardcoded names!
         self.assertIn("### Widget audit — 2 unread", joined)
@@ -1223,7 +1239,324 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
                     os.environ["FLEET_VIEW_PLANE_CONTEXT"] = old_flag
             self.assertIsNone(bundle.get("context_error"))
             cached = json.loads((st_dir / "plane-context-cache.json").read_text(encoding="utf-8"))
-            self.assertEqual((cached.get("pr_keys") or {}).get("cartwmic/budget-steward#48"), [])
+            self.assertEqual((cached.get("pr_keys") or {}).get("github.com/cartwmic/budget-steward#48"), [])
+
+    def test_round1_merged_suppression_comma_folded_verbatim_and_seen_keys(self):
+        """Round 1 fixes:
+        - 1-neon-1 / 1-astra-1: Merged notice for PR #2 on same board item as open question or PR #1 report is NOT suppressed;
+          substantive multi-line 'Merged ...' report (>240 chars) is NOT suppressed; merged_lines skips ONLY exact PR ref.
+        - 1-astra-3: Folded subject with comma ('Garden, plumbing') is parsed and NOT dropped; unrecognized lines survive.
+        - 1-astra-4: Verbatim Saved news >900 chars is NOT truncated; earlier unlinked items keep requests & owner context.
+        - 1-neon-6: Cached unread/card hit does NOT add board keys to seen_keys.
+        - 1-astra-8: Unrelated plane_error does NOT change hash when item has no missing_plane.
+        """
+        long_news = "Verbatim alert: " + ("detail sentence about deployment step. " * 30) + "FINAL_TOKEN_END"
+        self.assertGreater(len(long_news), 1000)
+        long_merged_report = "Merged analysis:\n" + ("detailed finding line. " * 15) + "SUBSTANTIVE_END"
+        ctx_bundle = {
+            "unread_items": [
+                {"id": "m-0101", "status": "unread", "in_backlog": False, "subject": "Claims",
+                 "kind": "answer", "title": "Open question on AGENT-725", "request": "Does it cover logs?",
+                 "result": "Waiting — no answer yet.", "links": [], "updated_at": "2026-12-27T05:00:00Z"},
+                {"id": "m-0102", "status": "unread", "in_backlog": False, "subject": "Saved news",
+                 "kind": "news", "title": "Merged PR #2999 for AGENT-725 https://github.com/cartwmic/dotfiles/pull/2999",
+                 "request": "", "result": "Merged PR #2999 for AGENT-725 https://github.com/cartwmic/dotfiles/pull/2999",
+                 "links": ["https://github.com/cartwmic/dotfiles/pull/2999"], "updated_at": "2026-12-27T05:05:00Z"},
+                {"id": "m-0103", "status": "unread", "in_backlog": False, "subject": "Claims",
+                 "kind": "doc", "title": "Report on PR #2950", "request": "Check 2950",
+                 "result": "PR https://github.com/cartwmic/dotfiles/pull/2950 verified.",
+                 "links": ["https://shartifacts.internal.cartwmic.com/view/rep2950"], "updated_at": "2026-12-27T05:02:00Z"},
+                {"id": "m-0104", "status": "unread", "in_backlog": False, "subject": "Saved news",
+                 "kind": "doc", "title": "Merged analysis for AGENT-725", "request": "",
+                 "result": long_merged_report, "links": ["https://github.com/cartwmic/dotfiles/pull/2950"],
+                 "updated_at": "2026-12-27T05:03:00Z"},
+                {"id": "m-0105", "status": "unread", "in_backlog": False, "subject": "Garden, plumbing",
+                 "kind": "answer", "title": "Valve timer answer", "request": "Which valve timer?",
+                 "result": "Rain Bird ESP-TM2 works with Home Assistant.", "links": [], "updated_at": "2026-12-25T10:00:00Z",
+                 "asked_message_id": "m-own-g1"},
+                {"id": "m-0106", "status": "unread", "in_backlog": False, "subject": "Saved news",
+                 "kind": "news", "title": "Long verbatim notice", "request": "",
+                 "result": long_news, "links": [], "updated_at": "2026-12-27T06:00:00Z",
+                 "asked_message_id": "notice:n-long"},
+                {"id": "m-0107", "status": "unread", "in_backlog": False, "subject": "Backups",
+                 "kind": "answer", "title": "Backup target check", "request": "Where do snapshots land?",
+                 "result": "Snapshots land on NAS pool tank/backups.", "links": [], "updated_at": "2026-12-27T04:00:00Z",
+                 "asked_message_id": "m-own-b2"},
+                {"id": "m-0108", "status": "unread", "in_backlog": False, "subject": "Backups",
+                 "kind": "answer", "title": "Backup retention check", "request": "How many days kept?",
+                 "result": "30 daily snapshots kept.", "links": [], "updated_at": "2026-12-27T03:00:00Z",
+                 "asked_message_id": "m-own-b1"},
+            ],
+            "unread_by_id": {},
+            "unread_resolved_keys": {"m-0101": ["AGENT-725"], "m-0102": ["AGENT-725"], "m-0103": ["AGENT-725"], "m-0104": ["AGENT-725"]},
+            "board_contexts": {"AGENT-725": {"key": "AGENT-725", "title": "Claims", "state": "in-progress", "missing_plane": False, "first_ask": None, "ask_updates": [], "qa": []}},
+            "related_state_by_key": {},
+            "links_map": {"m-0101": {"board_items": ["AGENT-725"], "open_question": True}},
+            "t3_messages": {
+                "m-own-b1": {"id": "m-own-b1", "text": "How many days of backups are kept?", "created_at": "2026-12-27T02:50:00Z", "is_owner": True},
+                "m-own-b2": {"id": "m-own-b2", "text": "Where do snapshots land?", "created_at": "2026-12-27T03:50:00Z", "is_owner": True},
+                "m-own-g1": {"id": "m-own-g1", "text": "Which valve timer works locally?", "created_at": "2026-12-25T09:50:00Z", "is_owner": True},
+            },
+            "next_asst_by_msg": {}, "looked_up_mids": set(),
+            "pr_keys": {}, "allowed_projects": {"AGENT"}, "plane_error": None,
+            "contexts_for": lambda ks: [ctx_bundle["board_contexts"][k] for k in ks if k in ctx_bundle["board_contexts"]],
+        }
+        ctx_bundle["unread_by_id"] = {it["id"]: it for it in ctx_bundle["unread_items"]}
+        raw_lines = [
+            "1. [m-0101] Open question on AGENT-725",
+            "2. [m-0102] Merged PR #2999 for AGENT-725",
+            "3. [m-0103] Report on PR #2950",
+            "4. [m-0104] Merged analysis for AGENT-725",
+            "5. [m-0106] Long verbatim notice",
+            "6. [m-0107] Backup target check",
+            "7. [m-0108] Backup retention check",
+            "- Garden, plumbing, 1 unread, oldest 25 Dec",
+            "Unrecognized custom status line",
+        ]
+        out, covered_prs, _covered_keys, _stats = ic.consolidate_unread_lines(raw_lines, ctx_bundle, use_memo=False)
+        joined = "\n".join(out)
+        # 1-neon-1 / 1-astra-1: PR #2999 merge notice is NOT suppressed by PR #2950 report or open question!
+        self.assertIn("m-0102", joined)
+        self.assertNotIn("also clears", joined)
+        # Substantive multi-line 'Merged analysis:' report is NOT suppressed either!
+        self.assertIn("SUBSTANTIVE_END", joined)
+        self.assertIn(("github.com", "cartwmic/dotfiles", 2950), covered_prs)
+        self.assertNotIn(("github.com", "cartwmic/dotfiles", 2999), covered_prs)
+        # 1-astra-3: Comma subject folded heading AND unrecognized line BOTH survive!
+        self.assertIn("Garden, plumbing", joined)
+        self.assertIn("Rain Bird ESP-TM2", joined)
+        self.assertIn("Unrecognized custom status line", joined)
+        # 1-astra-4: Verbatim news >900 chars is NOT truncated, AND earlier unlinked item keeps request + owner ask!
+        self.assertIn("FINAL_TOKEN_END", joined)
+        self.assertIn("How many days kept?", joined)
+        self.assertIn("How many days of backups are kept?", joined)
+
+        # 1-astra-8: global plane_error does NOT change hash of items with no missing_plane!
+        need_ok = {"runId": "r-1", "name": "decision", "kind": "question", "question": "Ship?", "recommendation": "Yes", "choices": [], "links": [], "also": []}
+        ctx_ok = [{"key": "AGENT-725", "title": "Claims", "state": "in-progress", "missing_plane": False, "first_ask": None, "ask_updates": [], "qa": []}]
+        _, h_clean = ic.build_need_memo_key_and_hash(need_ok, ctx_ok, plane_error=None)
+        _, h_other_err = ic.build_need_memo_key_and_hash(need_ok, ctx_ok, plane_error="AGENT-999: HTTP 500")
+        self.assertEqual(h_clean, h_other_err)
+
+        # 1-astra-5 / 1-astra-6: state change, related_state change, and tail change past char 1500 / 420 ALL bust hash!
+        ctx_done = [dict(ctx_ok[0], state="done")]
+        _, h_done = ic.build_need_memo_key_and_hash(need_ok, ctx_done)
+        self.assertNotEqual(h_clean, h_done)
+        _, h_rel = ic.build_need_memo_key_and_hash(need_ok, ctx_ok, related_state={"AGENT-725": {"active_runs": [["r1", "review", "running", ""]]}})
+        self.assertNotEqual(h_clean, h_rel)
+        long_prefix = "x" * 1600
+        ctx_long_a = [dict(ctx_ok[0], first_ask={"date": "26 Dec", "text": long_prefix[:1500], "full_text": long_prefix + "ALPHA", "answer": "a" * 420, "full_answer": "a" * 500 + "ONE"})]
+        ctx_long_b = [dict(ctx_ok[0], first_ask={"date": "26 Dec", "text": long_prefix[:1500], "full_text": long_prefix + "BETA", "answer": "a" * 420, "full_answer": "a" * 500 + "ONE"})]
+        ctx_long_c = [dict(ctx_ok[0], first_ask={"date": "26 Dec", "text": long_prefix[:1500], "full_text": long_prefix + "ALPHA", "answer": "a" * 420, "full_answer": "a" * 500 + "TWO"})]
+        _, h_la = ic.build_need_memo_key_and_hash(need_ok, ctx_long_a)
+        _, h_lb = ic.build_need_memo_key_and_hash(need_ok, ctx_long_b)
+        _, h_lc = ic.build_need_memo_key_and_hash(need_ok, ctx_long_c)
+        self.assertNotEqual(h_la, h_lb, "1-astra-6: change past char 1500 in first_ask must invalidate")
+        self.assertNotEqual(h_la, h_lc, "1-astra-6: change past char 420 in answer must invalidate")
+
+        # 1-neon-6: memo hit does NOT populate seen_keys!
+        seen_k: set[str] = set()
+        h_u = re.search(r"=== unread:AGENT-725@([0-9a-f]{16}) ===", joined).group(1)
+        memo_s = {"version": 1, "entries": {"unread:AGENT-725": {"hash": h_u, "text": "Cached summary."}}}
+        out_hit, _, _, hit_stats = ic.consolidate_unread_lines(raw_lines, ctx_bundle, seen_keys=seen_k, memo_store=memo_s, use_memo=True)
+        self.assertIn("Cached summary.", "\n".join(out_hit))
+        self.assertNotIn("AGENT-725", seen_k)
+        self.assertIn("unread:AGENT-725", hit_stats["hit_ids"])
+
+    def test_round1_ttl_retention_backfill_multipart_gitea_legacy_approvals_and_chat_for_cli(self):
+        """Round 1 fixes:
+        - 1-astra-7: Active memo entry >30 days since saved_at survives pruning when touched via touch_memo_hits.
+        - 1-neon-3 / 1-astra-16: Existing unread answer behind cursor links via full cached_plane['items'] even after card closed.
+        - 1-astra-17: Two short questions in one message -> untagged answer to Q2 is NOT falsely attached to Q1's board item.
+        - 1-astra-18: Gitea PR URL NEVER calls `gh pr view` and never collides with github.com same repo/num.
+        - 1-astra-21: Two dated legacy approvals with identical 'yes' text and no message IDs both survive.
+        - 1-astra-19: fleet_sources.read_talk preserves citation comment= text.
+        - 1-astra-14 / 1-astra-23: CLI `fleet-view --chat-for AGENT-725` labels voice messages as 'Owner (voice)' and scrubs sign-in IDs.
+        - 1-astra-2: 'Questions sent in chat' stays visible in default concise Main output.
+        """
+        # 1-astra-21: two dated legacy approvals with same wording and no message IDs
+        legacy_desc = (
+            '<p>Michael, 24 Dec (on option A): "yes"</p>'
+            '<p>Michael, 26 Dec (on option B): "yes"</p>'
+        )
+        parsed_leg = ic.parse_plane_description(legacy_desc)
+        self.assertEqual(len(parsed_leg["asks"]), 2)
+        ctx_leg = ic.build_board_context(
+            "AGENT-950",
+            {"key": "AGENT-950", "name": "Legacy approvals", "description_html": legacy_desc, "comments": []},
+            t3_messages={}, unread_items=[], links_map={},
+        )
+        block_leg = "\n".join(ic.format_context_block([ctx_leg]))
+        self.assertIn("24 Dec", block_leg)
+        self.assertIn("26 Dec", block_leg)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            (home / ".config/agent-harness").mkdir(parents=True)
+            (home / ".config/agent-harness/owner-sign-in").write_text("secret.user%40example.com\n", encoding="utf-8")
+            st_dir = root / "state"
+            st_dir.mkdir()
+
+            # 1-astra-7: active memo >30 days old survives pruning after touch_memo_hits
+            day0 = datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc)
+            day29 = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+            day35 = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+            saved_n, err = ic.save_memo_entries(
+                st_dir,
+                {"card:active": ("0123456789abcdef", "Still active item."), "card:stale": ("fedcba9876543210", "Idle item.")},
+                now=day0,
+            )
+            self.assertEqual((saved_n, err), (2, None))
+            self.assertIsNone(ic.touch_memo_hits(st_dir, ["card:active"], now=day29))
+            saved_n2, err2 = ic.save_memo_entries(st_dir, {"card:new": ("1111222233334444", "New item.")}, now=day35)
+            self.assertEqual((saved_n2, err2), (1, None))
+            store_after, _ = ic.load_memo_store(st_dir)
+            self.assertIn("card:active", store_after["entries"], "Active item touched at day 29 must NOT be pruned at day 35")
+            self.assertNotIn("card:stale", store_after["entries"], "Untouched item from day 0 must be pruned at day 35")
+
+            # 1-neon-3 / 1-astra-16 / 1-astra-17 / 1-astra-18: full-cache backfill + multi-question guard + Gitea never calls gh
+            db = root / "t3.sqlite"
+            con = sf.make_db(db)
+            sf.add_thread(con, "m1", "p-hq", "Main", "prov-1", "2026-12-27T06:00:00Z", created_by="user")
+            sf.add_message(con, "m1", "msg-closed-ask", "user", "2026-12-24T10:00:00Z", "Can we fix the homelab DNS timeout?", "user")
+            sf.add_message(con, "m1", "msg-two-qs", "user", "2026-12-25T10:00:00Z", "Does DNS cache expire? And how big is the NAS disk?", "user")
+            sf.add_message(
+                con, "m1", "message:mcp:client%3Asecret.user%40example.com:voice-99", "user", "2026-12-26T10:00:00Z",
+                "[Assistant quote](t3-citation://v1/env/m1/a0?text=Old+DNS+note&comment=Check+AGENT-790+DNS+logs) please",
+                "agent",
+            )
+            sf.add_message(con, "m1", "a-after-voice", "assistant", "2026-12-26T10:01:00Z", "Checked AGENT-790 DNS logs: clean.", "agent")
+            con.commit()
+            con.close()
+
+            # 1-astra-19: read_talk preserves citation comment= text
+            old_home = os.environ.get("HOME")
+            os.environ["HOME"] = str(home)
+            try:
+                talk = fs.read_talk(db, "m1", datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc))
+            finally:
+                if old_home is not None:
+                    os.environ["HOME"] = old_home
+            self.assertTrue(any("Check AGENT-790 DNS logs" in m["text"] and m["owner"] for m in talk["said"]))
+
+            # Seed plane-context-cache.json with closed board item AGENT-790 and AGENT-791 (NO active cards/threads mention them!)
+            (st_dir / "plane-context-cache.json").write_text(json.dumps({
+                "version": 1,
+                "projects": {"AGENT": "proj-1"},
+                "items": {
+                    "AGENT-790": {
+                        "key": "AGENT-790", "name": "Homelab DNS timeout", "state": "done",
+                        "description_html": "<p>Can we fix the homelab DNS timeout?</p><p>Said: t3:m1/msg-closed-ask</p>",
+                        "comments": [], "updated_at": "2026-12-24T12:00:00Z",
+                    },
+                    "AGENT-791": {
+                        "key": "AGENT-791", "name": "DNS cache expiry", "state": "in-progress",
+                        "description_html": '<p>Michael\'s words (Main, 25 Dec, t3:m1/msg-two-qs): "Does DNS cache expire?"</p>',
+                        "comments": [], "updated_at": "2026-12-25T12:00:00Z",
+                    },
+                },
+            }), encoding="utf-8")
+
+            ur_p = st_dir / "unread-results.json"
+            ur_p.write_text(json.dumps({
+                "version": 1, "seq": 3, "cursors": {}, "backlog": None, "last_shown": {},
+                "items": [
+                    {
+                        "id": "m-0001", "status": "unread", "in_backlog": False, "subject": "DNS",
+                        "kind": "answer", "title": "DNS timeout fixed", "request": "Can we fix the homelab DNS timeout?",
+                        "result": "Switched CoreDNS forwarder to TCP; timeouts dropped to zero.",
+                        "asked_message_id": "msg-closed-ask", "updated_at": "2026-12-26T05:00:00Z", "links": [],
+                    },
+                    {
+                        "id": "m-0002", "status": "unread", "in_backlog": False, "subject": "NAS",
+                        "kind": "answer", "title": "NAS disk size", "request": "How big is the NAS disk?",
+                        "result": "NAS has 24 TB free.",
+                        "asked_message_id": "msg-two-qs", "updated_at": "2026-12-26T05:05:00Z", "links": [],
+                    },
+                    {
+                        "id": "m-0003", "status": "unread", "in_backlog": False, "subject": "Saved news",
+                        "kind": "news", "title": "Gitea change merged", "request": "",
+                        "result": "Landed budget fix.",
+                        "links": ["https://gitea.internal.cartwmic.com/cartwmic/private-app/pull/48"],
+                        "updated_at": "2026-12-26T05:10:00Z",
+                    },
+                ],
+            }), encoding="utf-8")
+
+            gh_called = root / "gh-called"
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            gh = fake_bin / "gh"
+            gh.write_text(f"#!/bin/sh\necho \"$@\" >> {str(gh_called)!r}\nexit 1\n", encoding="utf-8")
+            gh.chmod(0o755)
+            old_path = os.environ.get("PATH", "")
+            old_flag = os.environ.get("FLEET_VIEW_PLANE_CONTEXT")
+            os.environ["PATH"] = f"{fake_bin}:{old_path}"
+            os.environ["FLEET_VIEW_PLANE_CONTEXT"] = "1"
+            try:
+                bundle = ic.resolve_all_context(
+                    data={"opened": [], "merged": [], "refused": [], "notes": [], "held": "", "db": {"threads": [], "closed_leads": [], "active_runs": [], "failed_runs": []}},
+                    view={"needs": [], "groups": {}},
+                    now=datetime(2026, 12, 27, 6, 0, tzinfo=timezone.utc),
+                    state_dir=st_dir, db_path=db, unread_state_path=ur_p,
+                    main_thread_id="m1", plane_prefetched={"index": {}, "projects": {"AGENT": "proj-1"}, "api_key": None, "error": None, "rate_limited": False},
+                )
+            finally:
+                os.environ["PATH"] = old_path
+                if old_flag is None:
+                    os.environ.pop("FLEET_VIEW_PLANE_CONTEXT", None)
+                else:
+                    os.environ["FLEET_VIEW_PLANE_CONTEXT"] = old_flag
+
+            # 1-astra-18: Gitea URL MUST NEVER invoke `gh pr view`!
+            self.assertFalse(gh_called.exists(), "Gitea PR URL must never invoke gh pr view")
+            # 1-neon-3 / 1-astra-16: m-0001 linked to closed cached board item AGENT-790 with real First ask!
+            self.assertEqual(bundle["unread_resolved_keys"].get("m-0001"), ["AGENT-790"])
+            self.assertIn("AGENT-790", bundle["board_contexts"])
+            self.assertEqual(bundle["board_contexts"]["AGENT-790"]["first_ask"]["text"], "Can we fix the homelab DNS timeout?")
+            # 1-astra-17: m-0002 (NAS answer from 2-question message) MUST NOT link to AGENT-791 (DNS cache expiry)!
+            self.assertNotIn("m-0002", bundle["unread_resolved_keys"])
+
+            # 1-astra-14 / 1-astra-23: CLI `fleet-view --chat-for AGENT-790` labels voice as Owner (voice) and scrubs sign-in ID!
+            env_cli = {
+                **os.environ,
+                "HOME": str(home),
+                "T3CODE_THREAD_ID": "m1",
+                "FLEET_VIEW_STATE": str(st_dir),
+                "FLEET_VIEW_T3_DB": str(db),
+                "FLEET_VIEW_NOW": "2026-12-27T06:00:00Z",
+            }
+            r_cf = subprocess.run(
+                [sys.executable, str(FLEET_VIEW), "--chat-for", "AGENT-790"],
+                capture_output=True, text=True, env=env_cli, check=False,
+            )
+            self.assertEqual(r_cf.returncode, 0, r_cf.stderr)
+            self.assertIn("Owner (voice)", r_cf.stdout)
+            self.assertNotIn("secret.user", r_cf.stdout)
+            self.assertIn("Check AGENT-790 DNS logs", r_cf.stdout)
+
+            # 1-astra-2: 'Questions sent in chat' stays visible in default concise Main output!
+            import importlib.machinery, importlib.util
+            loader = importlib.machinery.SourceFileLoader("fleet_view_r1", str(FLEET_VIEW))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            fv_mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(fv_mod)
+            self.assertIn("Questions sent in chat", fv_mod.DEFAULT_RUNNING_GROUPS)
+            # Also verify merged_lines skips ONLY exact PR ref, NOT unrelated PRs on same board key (1-neon-1 / 1-astra-1)!
+            merged_sample = [
+                {"number": 2950, "title": "PR 2950", "body": "New for you: Covered by report.\nAGENT-725", "closedAt": "2026-12-27T05:00:00Z", "repository": {"name": "dotfiles", "nameWithOwner": "cartwmic/dotfiles"}},
+                {"number": 2999, "title": "PR 2999", "body": "New for you: Different PR on same board.\nAGENT-725", "closedAt": "2026-12-27T05:05:00Z", "repository": {"name": "dotfiles", "nameWithOwner": "cartwmic/dotfiles"}},
+            ]
+            m_lines = fv_mod.merged_lines(
+                merged_sample,
+                datetime(2026, 12, 26, 0, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 27, 6, 0, tzinfo=timezone.utc),
+                skip_pr_refs={("github.com", "cartwmic/dotfiles", 2950)},
+            )
+            m_joined = "\n".join(m_lines)
+            self.assertNotIn("Covered by report.", m_joined)
+            self.assertIn("Different PR on same board.", m_joined)
 
 
 if __name__ == "__main__":
