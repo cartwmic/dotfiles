@@ -17,6 +17,7 @@ export type Finding = {
 export type Reviewed = {
   name: string; model: string; executedModel: string; kind: "full" | "fixes" | "unchanged";
   covered: string[]; skipped: string[]; fits: boolean; fitsReason: string;
+  checks?: { key: string; checked: string }[];
   thread?: string;
   answerRun?: string;
 };
@@ -176,7 +177,9 @@ export function addReview(record: ReviewRecord, number: number, result: Reviewed
   const round = record.rounds[number - 1];
   const before = round.reviewers.find(item => item.name === result.name);
   const unfit = [before, result].filter(item => item && !item.fits).map(item => item!.fitsReason);
-  const entry = { ...(finished(round, result) ?? result), ...(unfit.length ? { fits: false, fitsReason: [...new Set(unfit)].join(" ") } : {}) };
+  const checks = [...(before?.checks ?? []), ...(result.checks ?? [])];
+  const entry = { ...(finished(round, result) ?? result), ...(checks.length ? { checks } : {}),
+    ...(unfit.length ? { fits: false, fitsReason: [...new Set(unfit)].join(" ") } : {}) };
   const mine = record.findings.filter(item => item.round === number && item.reviewer === result.name && !isDoubt(item));
   const same = (old: Found, item: Found) => old.key === item.key && old.where === item.where && old.breaks === item.breaks;
   const copy = (old: Found, item: Found) => same(old, item) || record.findings.some(named => named.id === item.key && same(old, named));
@@ -218,6 +221,44 @@ function putMark(record: ReviewRecord, id: string, mark: Omit<Mark, "round">): R
 // that does not fit the request: on personal work review.ts calls that not serious, but no reviewer said so.
 export function needsAnswer({ serious, key, already }: Finding, mark?: Mark): boolean {
   return (serious && !already) || key === "fits" || !!mark?.card;
+}
+
+function refersTo(item: Finding, earlier: Finding) {
+  return item.key === earlier.id || (item.key === "fits" && (" " + item.breaks).includes(" " + earlier.id + ":"));
+}
+
+export function repairList(record: ReviewRecord) {
+  const ordered = new Set<Finding>();
+  const include = (item: Finding) => {
+    if (ordered.has(item)) return;
+    ordered.add(item);
+    for (const earlier of record.findings) {
+      if (earlier.round >= item.round) continue;
+      const sameScope = item.key === "fits" && earlier.key === "fits" && item.reviewer === earlier.reviewer &&
+        record.rounds[item.round - 1].intent === record.rounds[earlier.round - 1].intent;
+      if (sameScope || refersTo(item, earlier)) include(earlier);
+    }
+  };
+  for (const item of record.findings) if (!record.marks[item.id] && needsAnswer(item)) include(item);
+  const active = ordered.size;
+  for (const item of record.findings) ordered.add(item);
+  const ids = new Set(record.findings.map(item => item.id));
+  const rounds = record.rounds.map(({ reviewers }, index) => {
+    const rows = reviewers.flatMap(({ name, kind, checks }) => kind === "unchanged" ? [] :
+      (checks ?? []).map(({ key, checked }) => ({ reviewer: name, key, checked })));
+    const unique = [...new Map(rows.map(row => [JSON.stringify(row), row])).values()];
+    return { round: index + 1, rows: unique };
+  });
+  const repairs = rounds.map(({ round, rows }) => ({ round, checks: rows.filter(row => ids.has(row.key)) }))
+    .filter(group => group.checks.length).reverse();
+  const shown = new Set<string>();
+  const findings = [...ordered].map((item, index) => {
+    const key = JSON.stringify([item.round, item.key]);
+    const checks = shown.has(key) || ids.has(item.key) ? [] : rounds[item.round - 1].rows.filter(row => row.key === item.key);
+    shown.add(key);
+    return { item, active: index < active, checks };
+  });
+  return { findings, repairs };
 }
 
 // Every reason the review is not complete for this head. What the reviewers thought of the work is not one.
@@ -405,9 +446,7 @@ export function circles(record: ReviewRecord, reviewers?: Seat[]): CirclesDecisi
   const linkedIds: string[] = [];
   for (const f of latest.findings) {
     for (const parent of priorFixed) {
-      const direct = f.key === parent.id;
-      const fitRef = f.key === "fits" && (" " + f.breaks).includes(" " + parent.id + ":");
-      if (direct || fitRef) linkedIds.push(parent.id);
+      if (refersTo(f, parent)) linkedIds.push(parent.id);
     }
   }
   if (linkedIds.length) {

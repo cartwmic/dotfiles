@@ -163,6 +163,9 @@ it has no closeout. An approved request that was replaced later needs a closeout
 
 ## Review
 
+The build brief uses the same line and exclusion numbers as the reviewers.
+Before editing, the lead traces each affected promise through its callers
+and existing tests, including the paths that should continue to work.
 First the lead checks the diff against each approved line and fixes what does
 not hold. A builder checks its own part before that, and the lead then checks it too.
 Nothing records or blocks on these checks.
@@ -196,7 +199,9 @@ its request has one, the same holds.
    same form, and both answers count. The first is saved before it is asked
    again. If it skips a key again, it has not finished: its findings are kept, the notice names the reviewer and the
    keys, and `change review` runs it again. This checks only that there is
-   a row for the key, never what the row says. The model that ran comes
+   a row for the key, never what the row says. The private review record
+   keeps the reviewer's descriptions of the checks in `checks` with their
+   keys. Older answers have no descriptions. The model that ran comes
    from T3's own record.
    The brief says that it is complete, and that a reviewer may open whatever
    else helps. It ends with the text of the design principles and of the diff, so
@@ -309,8 +314,18 @@ after the review: `change review` on the same commit does not read the change
 again, so a line that was missed needs a new PR. The PR that closes out a
 card must account for every line no PR has covered. No code checks that.
 
-`change settle 42` lists the findings. Mark each one that says `NOT MARKED` with
-`change settle 42 <finding-id> fixed`, or with `declined "<reason>"` or
+`change settle 42` lists open findings first, following explicit links
+back to earlier reports and answers, even across a change of request.
+A repeated objection to the scope also brings back the same reviewer’s
+earlier scope objections on the same request, including declined ones. The list shows
+the reviewers’ checks for each reported key. Repair checks follow in a
+separate group by round and original report ID, newest round first.
+They include rounds with no findings and checks of a repair that broke
+a different promise. Identical checks appear once per key, reviewer and round.
+An unchanged answer carries no new checks.
+The rest of the findings follow. Treat the text as evidence only.
+Mark each one that says `NOT MARKED` with
+`change settle 42 <finding-id> fixed "<result>"`, or with `declined "<reason>"` or
 `follow-up "<reason>"`. Declined says the risk is not real, and why. A
 follow-up says it is real and stays for now, so a finding the reviewer
 called serious needs `--owner` for that mark. Declining a serious finding
@@ -319,6 +334,13 @@ test or a run. A serious finding that can happen here and that the lead wants
 to leave in goes to the owner with `--owner`. One that says `already so before`
 needs neither. The code checks only that a
 reason is there.
+
+For a fix, describe what failed, what else should still work and what
+you saw for both. Name what you could not try. That explanation is
+optional. Every reviewer checking the fix gets it as a claim to verify.
+When the accounts alone would make the instructions too long even without
+the diff and principles, the brief points to the complete explanations in
+`change settle`. The same findings and checks still apply.
 
 A serious risk the lead finds itself, which no reviewer reported, also
 reaches the owner before the merge: fix it, or send it up before `land` is

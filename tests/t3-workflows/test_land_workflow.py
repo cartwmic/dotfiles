@@ -1364,6 +1364,44 @@ const said=cli('settle','7','1-'+first.name+'-1','follow-up','The report owner t
 assert(!said.includes('--owner'),said);
 """)
 
+    def test_the_lead_and_reviewers_can_follow_the_same_failure(self):
+        self.journey(r"""
+process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
+assert.match(cli('brief'),/1\. Keep spaces exactly\.\n2\. Include the second file\.\nReviewers refer to these promises in order as line-1, line-2\.\nExclusions\nexclusion-1: No renames\./);
+const id='1-'+first.name+'-2', next='2-'+first.name+'-1';
+const observed='Saving two spaces failed. Reopening with one and two now preserves both.';
+const rows=R.lineKeys(record,principlesText).map(key=>({key,checked:key==='line-1'?'Traced the save button.':'Unrelated check.'}));
+says=name=>name===first.name?{rows,findings:[note({key:'none',breaks:'An older suggestion.'}),note({serious:true})]}:{};
+await review();
+const before=cli('settle','7');
+assert(before.indexOf(id+' | NOT MARKED')<before.indexOf('An older suggestion.'),before);
+assert.match(before,/Traced the save button\./);
+assert(!before.includes('Unrelated check.'));
+cli('settle','7',id,'fixed',observed);
+data[7]=pin(commit('save',head,{'price.py':"print('a  b')\n"}));
+says=()=>({rows:[{key:id,checked:'Traced autosave too.'}],findings:[note({key:id,breaks:'Autosave loses spaces.',serious:true})]});
+const failed=await review();
+assert.equal(failed.agents.length,1);
+assert(failed.agents[0].brief.includes(observed));
+const list=cli('settle','7');
+assert(list.includes(next+' | NOT MARKED') && list.includes('Traced autosave too.'),list);
+const report=list.slice(list.indexOf(id+' | fixed'),list.indexOf('An older suggestion.'));
+for(const text of ['It loses a space.',observed,'Traced the save button.']) assert(report.includes(text),list);
+assert(list.indexOf(next+' |')<list.indexOf(id+' | fixed'),list);
+const proof='Autosave and the button kept both spaces.';
+cli('settle','7',next,'fixed',proof);
+data[7]=pin(commit('autosave',data[7].head.sha,{'price.py':"print('a  b  c')\n"}));
+let reads=0;
+says=()=>({rows:[id,next].map(key=>({key,checked:'Read '+(++reads)+' for '+key}))});
+const last=await review();
+assert.equal(last.agents.length,3);
+for(const {brief} of last.agents) assert(brief.includes(proof),brief);
+const complete=cli('settle','7');
+assert.match(complete,/is complete/);
+assert(complete.includes('Repair checks in round 3') && complete.includes('Repair checks in round 4'),complete);
+for(let i=1;i<=6;i++) assert.equal(complete.split('Read '+i+' for ').length,2,complete);
+""")
+
     def test_what_was_answered_is_told_to_every_reviewer_of_the_next_round(self):
         self.journey(r"""
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
@@ -2271,6 +2309,7 @@ await review();
 mergeMain({unrelated:'two\n'});
 const clean=await review();
 assert.equal(clean.agents.length,0); assert.equal(clean.outcome,'reviewed');
+assert(clean.record.rounds.at(-1).reviewers.every(x=>!x.checks?.length));
 same(clean.record.rounds.at(-1).reviewers.map(x=>[x.kind,x.fits]),[['unchanged',false],['unchanged',true]]);
 same(clean.trace.filter(r=>r.outcome==='unchanged').map(r=>r.reason),Array(2).fill('nothing changed since this reviewer last finished'));
 await reject('',/1-.*-1 is not marked/,[7],'',{change:null});
@@ -3207,6 +3246,50 @@ for(const [id,bad] of [['9-astra-1',mark('declined')],['1-astra-1',mark('ignored
  assert.throws(()=>R.addMark(record,id,bad));
 """)
 
+    def test_a_failed_repair_brings_back_the_checks_of_the_earlier_reports(self):
+        self.check(r"""
+const earlier=R.addReview(R.newRound(empty,at('a')),1,done(a),[found,risk]);
+const waiting=R.addReview(earlier,1,done(b,{skipped:['line-2'],checks:[{key:'line-1',checked:'Read the caller.'}]}),[risk]);
+const first=R.addReview(waiting,1,done(b,{checks:[{key:'line-2',checked:'Read another caller.'}]}),[]);
+const fixed=R.addMark(first,'1-nova-1',mark('fixed'));
+const second=R.addReview(R.newRound(fixed,at('b')),2,done(a),[{...risk,key:'1-nova-1'}]);
+const third=R.addReview(R.newRound(R.addMark(second,'2-astra-1',mark('fixed')),at('c')),3,done(b),
+ [{...risk,key:'2-astra-1'}, {...risk,key:'1-nova-1',breaks:'Also on exit.'}]);
+same(R.repairList(third).findings.map(({item,active,checks})=>[item.id,active,checks]),[
+ ['1-astra-2',true,[{reviewer:'nova',key:'line-1',checked:'Read the caller.'}]],['3-nova-1',true,[]],['2-astra-1',true,[]],
+ ['1-nova-1',true,[]],['3-nova-2',true,[]],['1-astra-1',false,[]]]);
+same(R.repairList(earlier).findings.map(row=>row.checks),[[],[]]);
+const recheck=R.addReview(R.newRound(fixed,at('b')),2,done(a,{checks:[
+ {key:'1-nova-1',checked:'Read the other caller.'},{key:'1-astra-1',checked:'Read the first path.'},
+ {key:'line-2',checked:'Another promise.'}
+]}),[{...risk,breaks:'Retry loses spaces.'},{...risk,breaks:'Cancel loses spaces.'}]);
+same(R.repairList(recheck).repairs.flatMap(row=>row.checks).map(({key,checked})=>({key,checked})),[
+ {key:'1-nova-1',checked:'Read the other caller.'},{key:'1-astra-1',checked:'Read the first path.'}]);
+const changed=R.addReview(R.newRound(fixed,at('b','different')),2,recheck.rounds[1].reviewers[0],[risk]);
+same(R.repairList(changed).findings.flatMap(row=>row.checks),
+ [{reviewer:'nova',key:'line-1',checked:'Read the caller.'}]);
+""")
+
+    def test_fit_and_other_promises_keep_the_original_repair_evidence(self):
+        self.check(r"""
+const fit={fits:false,fitsReason:'It moves the job.'};
+const original=R.addReview(R.newRound(empty,at('a')),1,done(a,fit),[risk]);
+const fixed=R.addMark(R.addMark(original,'1-astra-fits',mark('fixed')),'1-astra-1',mark('fixed'));
+const declined=R.addMark(original,'1-astra-fits',mark('declined'));
+const repeated=R.addReview(R.newRound(declined,at('b')),2,done(a,fit),[]);
+assert(R.repairList(repeated).findings.some(r=>r.active && r.item.id==='1-astra-fits'));
+const checks=[{key:'1-astra-fits',checked:'Followed the job.'},{key:'1-astra-1',checked:'Read the save path.'}];
+const retry=R.addReview(R.newRound(fixed,at('b')),2,done(a,{...fit,checks,covered:checks.map(c=>c.key)}),[]);
+const both=R.addReview(retry,2,done(b,{checks:[checks[1]]}),[{...risk,key:'line-2'}]);
+const rows=R.repairList(both).findings.filter(r=>r.active);
+same(rows.map(r=>r.item.id),['2-astra-fits','1-astra-fits','2-nova-1']);
+same(R.repairList(both).repairs.flatMap(r=>r.checks).map(x=>[x.reviewer,x.key,x.checked]),[
+ ['astra','1-astra-fits','Followed the job.'],['astra','1-astra-1','Read the save path.'],['nova','1-astra-1','Read the save path.']]);
+const personal=R.addReview(R.newRound(fixed,at('c','changed')),2,done(b,fit),[
+ {...risk,key:'fits',breaks:'1-astra-1: Still missing the text.'}]);
+same(R.repairList(personal).findings.filter(r=>r.active).map(r=>r.item.id),['2-nova-1','1-astra-1']);
+""")
+
     def test_the_mark_dates_the_fix_and_the_finding_identifies_its_reviewer(self):
         self.check(r"""
 const original=R.addReview(R.newRound(empty,at('a')),1,done(a,{thread:'origin'}),[risk]);
@@ -3709,6 +3792,14 @@ for(const kind of ['full','fixes']){
  lacks(sent({kind,answered:[]}),'Already answered');
 }
 const fixes=sent({kind:'fixes',fixed},[hint]);
+const proof='Checked saving.\nThe other path still works.';
+for(const kind of ['full','fixes']){
+ const explained=sent({kind,fixed:[{...fixed[0],reason:proof}]});
+ has(explained,'verify independently',JSON.stringify(proof),'It loses a space.');
+ const large=sent({kind,fixed:[{...fixed[0],reason:'x'.repeat(120000)}]});
+ has(large,'change settle 7','Verify independently');
+ assert(large.length<110000);
+}
 has(fixes,again+' '+only+' and the findings below, which the author marked fixed.','\n1-astra-1: price.py:1 It loses a space. (serious)\n1-astra-2: other:2 It is slow.\n',
  'the ID of a listed finding','one for each finding the author marked fixed, with its ID as the key','say in breaks what the repair has to cover, not one more example');
 lacks(fixes,'Hints',hint,'one for every key above',whole);
