@@ -501,6 +501,9 @@ exit 2
             'Package {\n    name: "decision_measures"\n    entry: "dm.main"\n}\n',
             encoding="utf-8",
         )
+        wrapper = self.src / "dot_local/bin/executable_decision-measures"
+        wrapper.parent.mkdir(parents=True)
+        shutil.copy2(ROOT / "dot_local/bin/executable_decision-measures", wrapper)
         r = subprocess.run(
             [sys.executable, str(BLOOD_SCRIPT), "build", str(self.src)],
             env=self.env(cc=self.tmp / "no-clang"),
@@ -510,7 +513,8 @@ exit 2
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("decision-measures", r.stderr)
-        self.assertIn("Python fallback commands stay in place", r.stderr)
+        self.assertIn("missing: my tool", r.stderr)
+        self.assertIn("fallback: decision-measures", r.stderr)
         rows = [json.loads(line) for line in (self.tmp / "state/blood/install.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
         dm_rows = [row for row in rows if row.get("package") == "decision-measures"]
         self.assertEqual(len(dm_rows), 1)
@@ -796,7 +800,9 @@ printf "LN=%s\\n" "$ln_out"
         pending = subprocess.run([sys.executable, str(BLOOD_SCRIPT), "apply", str(self.src)],
                                  env=dict(base_env, CI_TOOL_RETRY_DELAY="1"), capture_output=True, text=True, timeout=60)
         self.assertEqual(pending.returncode, 0, pending.stderr)
-        self.assertIn("lead-next", pending.stderr)
+        self.assertIn("kept previous: lead-next", pending.stderr)
+        last = json.loads((self.tmp / "state/blood/install.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(last["availability"], {"lead-next": "kept previous"})
         self.assertEqual(subprocess.check_output([picker], text=True).strip(), "PREBUILT-LN-RUN")
         source.write_bytes(prior)
         pins.write_text(original)
@@ -828,6 +834,7 @@ printf "LN=%s\\n" "$ln_out"
         self.assertEqual(summary_rows[-1]["outcome"], "prebuilt-failed")
         self.assertEqual(summary_rows[-1]["packages"], {"decision-measures": "prebuilt-failed", "lead-next": "prebuilt-ok"})
         ln_pkg_rows = [r for r in all_rows if r["action"] == "blood_apply_package" and r["apply_id"] == summary_rows[-1]["id"] and r["package"] == "lead-next"]
+        self.assertEqual(summary_rows[-1]["availability"], {"decision-measures": "fallback"})
         self.assertTrue(ln_pkg_rows[-1].get("reused"), "already-current package must be reused without re-downloading")
 
         empty_log = self.tmp / "empty.jsonl"
@@ -1050,6 +1057,26 @@ printf "LN=%s\\n" "$ln_out"
                 r_dmat = subprocess.run(["/bin/bash", "-c", "design-matrix --help"], env=w_env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(r_dmat.returncode, 0, r_dmat.stderr)
                 self.assertIn("design_matrix.py", r_dmat.stdout)
+
+        # A successful update must still name the fallback when the download is rejected.
+        report_home, report_state, report_env, _ = setup_pod_home("report")
+        state_online["online"] = True
+        archive = rel_dir / dm_tar
+        valid = archive.read_bytes()
+        archive.write_bytes(b"corrupt")
+
+        def update():
+            result = subprocess.run(["dotfiles-update", "--no-pull"], env=report_env,
+                                    capture_output=True, text=True, timeout=90)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout
+
+        self.assertIn("fallback: decision-measures", update())
+        self.assertTrue((report_state / "blood/retry").exists())
+        archive.write_bytes(valid)
+        self.assertNotIn("fallback:", update())
+        self.assertFalse((report_state / "blood/retry").exists())
+        check_wrappers(report_home, report_env, expect_blood=True)
 
         # --- Route A: Steward pod plain `chezmoi apply` (offline failure + online clean apply + repeat no-op) ---
         state_online["online"] = False

@@ -567,6 +567,15 @@ dotfiles: NO  curated: PR #12 (merged as c12) has no green kgate receipt for its
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.read(".dir/file"), "new\n")
 
+    def test_named_blood_apply_surfaces_fallback_without_printing_unrelated_output(self):
+        self.write("run_onchange_after_68_blood.sh", "#!/bin/sh\necho private >&2\necho '[blood] WARN: fallback: test-changed' >&2\n")
+        change = self.commit("selector download unavailable")
+        self.set_green(change)
+        r = self.apply("--contains", change, "68_blood.sh")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("[blood] WARN: fallback: test-changed", r.stderr)
+        self.assertNotIn("private", r.stderr)
+
     def test_a_named_script_is_run_through_chezmoi_and_recorded(self):
         self.write("run_onchange_after_10_mark.sh", "#!/bin/sh\necho ran >> \"$HOME/script-ran\"\n# v2\n")
         change = self.commit("script change")

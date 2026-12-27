@@ -491,7 +491,11 @@ def apply_paths(named, entries, home, leave=(), guard=None, may_write=check_stop
     if files:
         chezmoi("apply", "--recursive=false", "--exclude=scripts", *files)
     for path in scripts:
-        chezmoi("apply", "--include=scripts", path)
+        result = chezmoi("apply", "--include=scripts", path)
+        if os.path.basename(path) == "68_blood.sh":
+            for line in result.stderr.splitlines():
+                if line.startswith("[blood] WARN:"):
+                    print(line, file=sys.stderr)
     return parents + todo
 
 

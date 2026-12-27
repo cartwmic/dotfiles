@@ -631,6 +631,14 @@ def _apply_prebuilt(
         overall = "prebuilt-unsupported"
     else:
         overall = "prebuilt-stale"
+    availability = {}
+    for tool in skipped:
+        if tool in wrapped_names:
+            availability[tool] = "fallback"
+        elif (out_bin / tool).is_file() and os.access(out_bin / tool, os.X_OK):
+            availability[tool] = "kept previous"
+        else:
+            availability[tool] = "missing"
     log_jsonl(
         "install.jsonl",
         "blood_apply",
@@ -642,25 +650,25 @@ def _apply_prebuilt(
         skipped=skipped,
         removed=removed,
         packages=pkg_outcomes,
+        availability=availability,
     )
 
     if not (work_tools and refusal) and outcomes_set.intersection({"prebuilt-failed", "prebuilt-stale"}):
         (state_dir() / "retry").write_text(apply_id)
-    if work_tools and skipped:
-        if refusal:
-            print(f"[blood] {name}: {refusal}", file=sys.stderr)
-            print("[blood] STOP: Report this failure. Do not bypass protection. Later setup steps did not run.", file=sys.stderr)
-            return 1
-        print(f"[blood] {', '.join(skipped)} download unavailable ({overall}). Using the original until the next update.", file=sys.stderr)
-        return 0
+    if work_tools and refusal:
+        print(f"[blood] {name}: {refusal}", file=sys.stderr)
+        print("[blood] STOP: Report this failure. Do not bypass protection. Later setup steps did not run.", file=sys.stderr)
+        return 1
     if skipped:
-        fallback = "Python fallback commands stay in place for wrapped tools"
-        if "shx-waiting" in skipped:
-            fallback += ". shx-waiting keeps its JavaScript selector"
-        print(
-            f"[blood] WARN: {cc_detail}; skipping Blood builds ({', '.join(skipped)}) — {fallback} (install with: {clang_hint()})",
-            file=sys.stderr,
-        )
+        # The normal updater shows only the first two warnings, 160 characters each.
+        groups = []
+        for status in ("missing", "kept previous", "fallback"):
+            names = [tool for tool, state in availability.items() if state == status]
+            if names:
+                groups.append(f"{status}: {', '.join(names)}")
+        print("[blood] WARN: " + "; ".join(groups), file=sys.stderr)
+        if not work_tools:
+            print(f"[blood] {cc_detail}. To build locally: {clang_hint()}", file=sys.stderr)
     if installed_ok or not skipped:
         print(f"[blood] prebuilt ok: installed={installed_ok} skipped={skipped} removed={removed}")
     return 0
@@ -1013,13 +1021,18 @@ def main(argv: list[str]) -> int:
         if retry.is_file():
             retry.replace(state_dir() / "last-attempt")
         if (state_dir() / "retry-selector").is_file():
+            started = int(time.time() * 1000)
             try:
                 selector_archive()
             except ValueError as error:
-                print(f"[blood] test-changed: {error}. Keeping the original matcher.", file=sys.stderr)
+                log_jsonl("install.jsonl", "blood_selector", "fallback", started, package="test-changed", error=str(error))
+                print(f"[blood] WARN: fallback: test-changed ({error})", file=sys.stderr)
             except OSError as error:
+                log_jsonl("install.jsonl", "blood_selector", "failed", started, package="test-changed", error=str(error))
                 print(f"[blood] STOP: {error}. Report this failure. Do not bypass protection.", file=sys.stderr)
                 return 1
+            else:
+                log_jsonl("install.jsonl", "blood_selector", "cached", started, package="test-changed")
     if argv == ["work-tools"]:
         start = int(time.time() * 1000)
         names = ("repo-facts", "shx-waiting")
