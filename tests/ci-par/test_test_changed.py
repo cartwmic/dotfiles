@@ -83,6 +83,9 @@ class TestChanged(unittest.TestCase):
         for name, text in FILES.items():
             (cls.template / name).parent.mkdir(parents=True, exist_ok=True)
             (cls.template / name).write_text(text)
+        if os.environ.get("TEST_CHANGED_FIXTURE"):
+            import runpy
+            runpy.run_path(str(Path(__file__).with_name("selector_fixture.py")))["install_fixture"](cls.template)
         git(cls.template, "init", "-q", "-b", "main")
         git(cls.template, "add", "-A")
         git(cls.template, "commit", "-q", "-m", "seed")
@@ -117,6 +120,7 @@ class TestChanged(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("tests/alpha", r.stdout)
         self.assertNotIn("tests/beta", r.stdout)
+        self.assertEqual(self.log()[-1]["selector"], "blood" if os.environ.get("TEST_CHANGED_FIXTURE") else "python")
         self.assertIn("1 suite(s) selected, 1 run, 0 skipped as slow, 0 only in the merge check", r.stdout)
 
     def test_literal_punctuation_after_stripping_prefixes_and_for_generic_paths(self):
@@ -128,6 +132,22 @@ class TestChanged(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("tests/alpha", result.stdout)
                 self.assertNotIn("tests/beta", result.stdout)
+
+    def test_checkout_rules_and_stale_binary(self):
+        self.edit("dot_local/bin/executable_alpha-tool")
+        self.edit("tests/beta/test_boundary.py", "# alpha-tool")
+        r = self.run_it("--list", "main")
+        self.assertIn("tests/beta", r.stdout)
+        if os.environ.get("TEST_CHANGED_FIXTURE"):
+            self.edit("blood/test-changed/main.blood")
+            git(self.root, "commit", "-qam", "change selector")
+            self.edit("dot_local/bin/executable_alpha-tool")
+            r = self.run_it("--list", "main")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("tests/alpha", r.stdout)
+            self.assertIn("tests/beta", r.stdout)
+            self.assertEqual(self.log()[-1]["selector"], "python")
+            self.assertIn("does not match", self.log()[-1]["selector_error"])
 
     def test_an_uncovered_literal_name_still_refuses_a_partial_run(self):
         self.edit("bin/executable_a+b[2].data.py.tmpl")

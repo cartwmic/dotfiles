@@ -40,6 +40,9 @@ class PlainFixture(unittest.TestCase):
         root = Path(cls.tmp.name) / "repo"
         (root / "scripts").mkdir(parents=True)
         shutil.copy(REPO / "scripts/test-changed", root / "scripts/test-changed")
+        if os.environ.get("TEST_CHANGED_FIXTURE"):
+            import runpy
+            runpy.run_path(str(Path(__file__).with_name("selector_fixture.py")))["install_fixture"](root)
         (root / "scripts/ci-linux.sh").write_text(CI_LINUX)
         (root / "scripts/test-changed-seconds.txt").write_text("tests/beta 99\ntests/t3-workflows 99\n")
         files = {

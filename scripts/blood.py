@@ -3,7 +3,7 @@
 
 Subcommands:
   apply [SOURCE_DIR]      With Clang 16+: install pinned blood via ci-install-tool.sh and build all
-                          blood/*/ entry packages into ~/.local/share/blood/bin (standalone tools)
+                          home commands into ~/.local/share/blood/bin (standalone tools)
                           and ~/.local/share/blood/bin/.native (wrapped rewrites).
                           Without Clang 16+: skip downloading blood and install SHA-256-verified
                           prebuilt binaries from scripts/ci-tool-pins.txt after verifying src12
@@ -234,6 +234,38 @@ def read_pin(pins_path: Path, tool: str, plat: str) -> tuple[str, str, str, str,
         if len(parts) >= 7 and parts[0] == tool and parts[2] == plat:
             return (parts[1], parts[3], parts[4], parts[5], parts[6])
     return None
+
+
+def checkout_selector(directory: Path) -> Path:
+    import urllib.request
+
+    name = "test-changed"
+    plat = host_platform()
+    pin = read_pin(REPO / "scripts/ci-tool-pins.txt", name, plat) if plat else None
+    if not pin:
+        raise ValueError("no selector for this platform")
+    tag, repo, filename, digest, member = pin
+    stamp = expected_source_hashes(REPO, [REPO / "blood" / name])[name]
+    if filename != f"{name}-{stamp[:12]}-{plat}.tar.gz" or member != name or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("selector does not match this checkout")
+    cache = cache_dir() / "blood" / name
+    archive = cache / f"{digest}.tar.gz"
+    data = archive.read_bytes() if archive.is_file() else b""
+    if hashlib.sha256(data).hexdigest() != digest:
+        url = f"https://github.com/{repo}/releases/download/{tag}/{filename}"
+        with urllib.request.urlopen(url, timeout=5) as response:
+            data = response.read()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("selector checksum mismatch")
+        cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as tmp:
+            tmp.write(data)
+        os.replace(tmp.name, archive)
+    exe = directory / name
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as bundle:
+        exe.write_bytes(bundle.extractfile(member).read())
+    exe.chmod(0o700)
+    return exe
 
 
 def _write_stamp(dest_dir: Path, name: str, src_hash: str) -> None:
@@ -621,7 +653,7 @@ def cmd_apply(source_dir: Path, install_tool: bool) -> int:
     out_native = Path(os.environ.get("BLOOD_INSTALL_NATIVE") or out_bin / ".native")
     installed_path = state_dir() / "installed.json"
 
-    pkgs = [p for p in find_packages(source_dir) if has_entry(p)]
+    pkgs = [p for p in find_packages(source_dir) if has_entry(p) and p.name != "test-changed"]
     expected = expected_source_hashes(source_dir, pkgs)
     wrapped_names = {p.name for p in pkgs if has_fallback_wrapper(source_dir, p.name)}
 

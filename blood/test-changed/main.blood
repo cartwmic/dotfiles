@@ -27,6 +27,7 @@ priv fn word(b: u8) -> bool {
 pub fn mentions(text: str, change: Change, prefixes: Vec<str>) -> bool {
     let name = change.literal
     if change.generic { return text.contains(name) }
+    if !text.contains(name) { return false }
     let data = std.bytes.of_str(text)
     let bytes = data.view_of()
     let start = 0u64
@@ -61,7 +62,7 @@ pub fn select(input: Request) -> Map<str,Vec<str>> needs { std.sys.Fs } fails { 
         let remaining: Vec<u64> = []
         for i in 0u64..input.changes.len() {
             let path = input.changes[i].path
-            if path.starts_with("${suite.folder}/") || (suite.folder.starts_with("tests/") && "/$path".contains("/${suite.folder[6..suite.folder.len()]}/")) {
+            if path.starts_with("${suite.folder}/") || (suite.folder.starts_with("tests/") && !suite.folder[6..suite.folder.len()].contains("/") && "/$path".contains("/${suite.folder[6..suite.folder.len()]}/")) {
                 hits.push(path.clone())
             } else { remaining.push(i) }
         }
@@ -82,7 +83,11 @@ pub fn select(input: Request) -> Map<str,Vec<str>> needs { std.sys.Fs } fails { 
     result
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if std.os.args().contains("--help") {
+        try { std.sys.Stdio.write_out("test-changed: select suites from checkout paths and rules on stdin (JSON)\n")? } catch { _ => return 2 }
+        return 0
+    }
     let buf = std.bytes.Bytes.new()
     try {
         while std.sys.Stdio.read_in(mut buf)? > 0 {}

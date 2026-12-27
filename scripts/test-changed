@@ -19,7 +19,9 @@ Every call appends one JSON line, a misused one too (time, base, head, changed f
 import json
 import os
 import re
+import runpy
 import shlex
+import tempfile
 import subprocess
 import sys
 import time
@@ -36,7 +38,7 @@ USAGE = "usage: scripts/test-changed [--list] [--slow] [BASE]"
 GENERIC = {"index", "SKILL", "README", "main", "utils", "config", "setup", "init"}
 FULL = "scripts/ci-linux.sh"
 # Files every suite may lean on, or that decide how suites run: a change to one is never answered with a few suites.
-SHARED = ("tests/support/", "scripts/ci-", ".github/", "scripts/test-changed", ".chezmoi", "scripts/check-ci-coverage.py")
+SHARED = ("tests/support/", "scripts/ci-", ".github/", "scripts/test-changed", "blood/test-changed/", "scripts/blood.py", ".chezmoi", "scripts/check-ci-coverage.py")
 NODE_TEST = re.compile(r"\.test\.(?:m?[jt]s|tsx)$")
 
 
@@ -129,13 +131,49 @@ def test_files(folder, cwd, node):
             and p.is_file()]
 
 
-def select(changed, suites, apart=(), cwd=ROOT):
+def original_selection(request, cwd):
+    prefix = "(?:" + "|".join(map(re.escape, request["prefixes"])) + ")*"
+    edge = "[A-Za-z0-9_-]"
+    patterns = {}
+    for change in request["changes"]:
+        literal = change["literal"]
+        pattern = re.escape(literal)
+        if not change["generic"]:
+            pattern = f"(?<!{edge}){prefix}{pattern}(?!{edge})"
+        patterns[change["path"]] = literal, re.compile(pattern)
+    why = {}
+    for suite in request["suites"]:
+        folder = suite["folder"]
+        hits = {p for p in patterns if p.startswith(folder + "/") or
+                any("tests/" + part == folder for part in Path(p).parts[:-1])}
+        for file in suite["files"]:
+            text = (cwd / file).read_text(errors="replace")
+            for path, (literal, pattern) in patterns.items():
+                if path != file and path not in hits and literal in text and pattern.search(text):
+                    hits.add(path)
+        if hits:
+            why[folder] = sorted(hits)
+    return why
+
+
+def select(changed, suites, apart=(), cwd=ROOT, record=None):
     folders = {**{f: False for f in suites}, **{f: apart[f] == "node or bun tests" for f in apart}}
     request = dict(changes=[change_name(path) for path in changed], prefixes=PREFIXES,
                    suites=[dict(folder=f, files=test_files(f, cwd, node)) for f, node in folders.items()])
-    result = subprocess.run([os.environ["TEST_CHANGED_BIN"]], input=json.dumps(request),
-                            text=True, capture_output=True, cwd=cwd, check=True)
-    why = json.loads(result.stdout)
+    if not changed:
+        return [], {}, []
+    try:
+        with tempfile.TemporaryDirectory() as scratch:
+            binary = runpy.run_path(str(ROOT / "scripts/blood.py"))["checkout_selector"](Path(scratch))
+            result = subprocess.run([binary], input=json.dumps(request), text=True,
+                                    capture_output=True, cwd=cwd, check=True)
+            why = json.loads(result.stdout)
+        if record is not None:
+            record["selector"] = "blood"
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        if record is not None:
+            record.update(selector="python", selector_error=str(error))
+        why = original_selection(request, cwd)
     placed = {path for paths in why.values() for path in paths}
     return sorted(why), why, [path for path in changed if path not in placed]
 
@@ -191,7 +229,7 @@ def main(argv):
         log_run(record)
         return 2
     suites, apart = ci_commands((ROOT / "scripts/ci-linux.sh").read_text())
-    folders, why, unplaced = select(changed, suites, apart)
+    folders, why, unplaced = select(changed, suites, apart, record=record)
     shared, unmapped = refusals(changed, unplaced)
     seconds = suite_seconds((ROOT / "scripts/test-changed-seconds.txt").read_text())
     record.update(changed=changed)
@@ -309,7 +347,7 @@ def plain_run(base, slow):
         return plain_refuse(record, started, "error", [], "cannot read the change or scripts/ci-linux.sh against %s: %s" % (base, e))
     record["changed"] = changed
     suites, apart = ci_commands(runner_text)
-    folders, why, unplaced = select(changed, suites, apart)
+    folders, why, unplaced = select(changed, suites, apart, record=record)
     shared, unmapped = refusals(changed, unplaced)
     if shared:
         return plain_refuse(record, started, "shared", shared)
