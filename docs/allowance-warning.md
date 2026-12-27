@@ -35,7 +35,7 @@ lead-next --start "$item" "$brief"
 lead-next --player "$item" "$brief"
 ```
 
-The estimate shows usable weekly points, hours until renewal and the cost per active hour of a lead or a test player. These are alternative uses of the same allowance. Start one at a time and check again. The count also allows for the shorter session and earlier commitments. A short job can fit even if its hourly rate would be too high to sustain until renewal.
+The estimate shows usable weekly points, hours until renewal and the cost per active hour of a lead or a test player. These are alternative uses of the same allowance. Start one at a time and check again. The count also allows for the shorter session and earlier commitments. Each additional lead must have room for its reviewers. Test players do not reserve reviews. A short job can fit even if its hourly rate would be too high to sustain until renewal.
 
 Each start reads the board before checking room. A lead still spending on a turn or assigned to another running job counts even when one job is paused. The picker discounts finished work and quiet leads whose jobs are all paused for room. It still reserves work for open jobs between turns, including waits for builds or reviews. When the latest readings are flat, it includes the preceding rise in usage. A flat reading alone does not show that spending stopped.
 

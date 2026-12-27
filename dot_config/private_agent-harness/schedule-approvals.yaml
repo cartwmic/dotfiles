@@ -19,7 +19,6 @@ look_back_computers:
   - {"id": "7ad32af8-9b48-4bfa-b26c-11941e5aadac", "name": "agent-host", "folder": "/home/agent/.t3/scratch"}
   - {"id": "20ae0de8-5e82-4a28-8a23-04297a811dd2", "name": "budget-steward", "folder": "/data/agent/work", "model": {"instanceId": "pi", "model": "steward-hub/claude-sonnet-5-5"}}
   - {"id": "b02c9d78-14e1-42cf-8bdf-6212a10bb917", "name": "homelab-steward", "folder": "/home/agent/.t3/scratch"}
-  - {"id": "03a02725-381c-482f-8342-759723cd7110", "name": "spotify-steward", "folder": "/home/agent/spotify-steward"}
 schedules:
   steward-token-efficiency:
     kind: t3-workflow

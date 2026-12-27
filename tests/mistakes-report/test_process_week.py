@@ -231,6 +231,15 @@ class RepairsTest(unittest.TestCase):
         self.assertNotIn(SECRET, html)
         return {week: [change(p, label)[week] for label in self.LABELS] for week in ("this", "last")}
 
+    def test_hourly_claude_use_and_serious_repairs_leave_gaps_visible(self):
+        rows = [review(at(day), "reading", "v%d" % day, 7, stage="selection",
+                       claude_at=at(day), claude_left=left, claude_reset=at(reset))
+                for day, left, reset in [(5, 62, 3), (4, 50, 3), (2, 95, 0), (1, 83, 0)]]
+        p, _ = section({"land": [*self.ROWS, *rows, repair(1, 46, "fault", cause="o/app#20", serious=True)]})
+        self.assertEqual(change(p, "Claude allowance points per hour")["this"]["value"], "0.50")
+        self.assertTrue(change(p, "Claude allowance points per hour")["last"]["gap"])
+        self.assertEqual(change(p, "Serious faults found after merge")["this"], pw.cell(1, note="not known for 3 of them"))
+
     def test_faults_named_ones_and_gaps_for_both_weeks(self):
         self.assertEqual(self.rows(self.ROWS), {"this": [pw.cell(3), pw.cell(1), pw.cell(2)], "last": [pw.cell(1)] * 3})
 
@@ -363,6 +372,7 @@ class NewMergeToolTest(unittest.TestCase):
         rows = [*new_round(3, "v1", 7, 1), *new_round(2.5, "v2", 7, 2), *new_land(2, "l1", 7)]
         circles = [review(at(2.4), outcome, "v2", 7, stage="circles", **({} if outcome in pw.STEP else {"round": 2, "reason": SECRET})) for outcome in ("ok", "refused", "progress", "churn", "uncertain")]
         circles += [review(at(2.4), outcome, "v2", 7, stage="agent-cases") for outcome in ("ok", "refused", "started", "nothing")]
+        circles += [review(at(2.4), outcome, "v2", 7, stage="selection", step="review-panel") for outcome in pw.STEP]
         p, html = section({"land": [*self.OLD, *rows, *circles]})
         self.assertEqual((p["bad"], html), ([], section({"land": [*self.OLD, *rows]})[1]))
 

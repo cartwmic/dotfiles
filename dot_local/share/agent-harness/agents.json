@@ -183,24 +183,19 @@
     },
     {
       "name": "spotify-steward",
-      "host": "own-pod:spotify-steward",
-      "brain": "pod:spotify-steward",
+      "host": "agent-host",
+      "brain": "thread:spotify-steward",
       "seat": "lead",
       "owner_repo": "cartwmic/cartwmic-homelab-v2",
-      "workload": {
-        "namespace": "spotify-steward",
-        "kind": "deployment",
-        "name": "agent-pod"
-      },
       "triggers": [
         {
-          "trigger": "shim:spotify-steward",
-          "schedule": "event: #music messages",
+          "trigger": "t3-thread:spotify-steward",
+          "schedule": "event: T3 messages",
           "approval_row": "none",
-          "note": "event-driven, no schedule."
+          "note": "event-driven plain T3 thread on agent-host; no schedule."
         }
       ],
-      "note": "Opus is configured here, which the seat table does not list for this seat; no exception record was found. Retired by S8 if the D2 cutover passes."
+      "note": "Moved from own-pod:spotify-steward to a plain T3 thread on agent-host with native model switching."
     },
     {
       "name": "media-steward",
@@ -232,6 +227,11 @@
       "kind": "approval-row",
       "id": "coordinator-clear",
       "reason": "Scheduled 12-hour context clear for the pinned Coordinator thread; not a steward or separate durable brain."
+    },
+    {
+      "kind": "k8s-dir",
+      "id": "spotify-steward",
+      "reason": "Old pod scaled to 0 after moving the music steward to a plain T3 thread on agent-host; folder stays only to keep its 12 GB volume until deletion is approved."
     },
     {
       "kind": "k8s-dir",

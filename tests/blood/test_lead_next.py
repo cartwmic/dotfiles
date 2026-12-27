@@ -288,9 +288,11 @@ class LeadNextCli(unittest.TestCase):
             self._add_thread(driver, driver, at(-240), at(-120))
         (meters / "history.jsonl").write_text("".join(json.dumps(r)+"\n" for r in sorted(readings, key=lambda r:r["at"])))
         (self.dir / "limits").write_text(json.dumps(dict(accounts=accounts)))
-        for driver in ("codex", "claudeAgent", "antigravity"):
-            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", thread_id=driver, provider_instance_id=driver,
+        def add_turn(driver):
+            t3_store.add(self.t3_home, "orchestration_v2_projection_runs", run_id=driver, thread_id=driver, provider_instance_id=driver,
                          requested_at=at(-240), completed_at=at(-120), status="completed", payload_json=json.dumps(dict(startedAt=at(-240))))
+        add_turn("codex")
+        add_turn("claudeAgent")
         (self.dir / ".local/bin").mkdir()
         # A committed launch can still lose its reply. Simulate that in the fixture store.
         (self.dir / "accept.py").write_text(f"""
@@ -321,6 +323,12 @@ esac""")
         env = dict(HOME=str(self.dir), XDG_STATE_HOME=str(self.dir), ASK_OWNER_T3_BIN=str(t3),
                    T3CODE_THREAD_ID="parent", SEAT_MODELS_PATH=str(self.seat_models),
                    SEATS_POLICY_PATH=str(REPO / "dot_local/share/agent-harness/seats/seats.json"))
+        t3_store.add(self.t3_home, "workflow_runs", run_id="review", workflow="review",
+                     started_at=at(-1), status="running", input_json=json.dumps({"repo": "test", "pr": 1, "notifyThreadId": "new"}))
+        t3_store.add(self.t3_home, "workflow_steps", run_id="other", kind="agent", name="review-test", thread_id="codex", turn_id="codex")
+        policy = self.dir / "seats.json"
+        policy.write_text(json.dumps(dict(json.loads(Path(env["SEATS_POLICY_PATH"]).read_text()), review_rule=None)))
+        env["SEATS_POLICY_PATH"] = str(policy)
         env["PATH"] = str(share / "blood/bin") + os.pathsep + os.environ["PATH"]
         for name, field, seat, flag in [("t3_code__t3_thread_launch","message","Lead","--start"),
                                         ("t3_code_direct__delegate_task","task","Test Player","--player")]:
@@ -365,6 +373,57 @@ esac""")
         competing = json.loads(json.dumps(accounts[1]))
         competing["limits"]["windows"][0]["usedPercent"] = 11
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing])))
+        env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
+        held = start()
+        self.assertIn("two review families cannot fit", held.stdout, held.stderr)
+        self.assertFalse((self.dir / "received").exists())
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, accounts[0]])))
+        env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
+        self.assertIn("Started new", start().stdout)
+        saved = json.loads((meters / "dispatch.json").read_text())["starts"][-1]
+        self.assertEqual(sorted(saved["reviews"]), ["claudeAgent", "codex"])
+        def select(run, *prior):
+            result = subprocess.run(["node","--experimental-strip-types",str(share / "steward-checks/allowance-check.ts"),
+                                     "--review",run,*prior],env={**os.environ,**env},text=True,capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+        import sqlite3
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0],google])))
+        import threading
+        with sqlite3.connect(meters / "dispatch.lock", check_same_thread=False) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            # real-clock: SQLite waits in the Node process, which cannot see a Python fake clock or signal a blocked BEGIN.
+            release = threading.Timer(1, lock.rollback)
+            release.start()
+            try:
+                self.assertEqual(select("review")["accounts"], ["codex","antigravity"])
+            finally:
+                release.join()
+        self.assertEqual(select("review", "codex", "antigravity", "claudeAgent")["accounts"], ["codex","antigravity"])
+        self.assertIn("reading", select("review", *saved["reviews"])["reason"])
+        empty = json.loads(json.dumps(competing))
+        empty["limits"]["windows"][0]["usedPercent"] = 100
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0], google, empty])))
+        self.assertEqual(select("review", *saved["reviews"])["accounts"], ["codex","antigravity"])
+        state = json.loads((meters / "dispatch.json").read_text())
+        self.assertFalse(state["starts"][-1].get("reviews"))
+        self.assertEqual(state["panels"]["review"], ["codex","antigravity"])
+        t3_store.add(self.t3_home, "workflow_runs", run_id="another", workflow="review",
+                     started_at=at(-1), status="running", input_json=json.dumps({"repo":"test","pr":2}))
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[0],google,competing])))
+        choice = select("another")
+        self.assertEqual(len(choice["accounts"]), 3)
+        self.assertEqual(len(json.loads((meters / "dispatch.json").read_text())["panels"]), 2)
+        t3_store.finish_workflow(self.t3_home, "review")
+        again = select("another")
+        self.assertAlmostEqual(again["budgets"][0]["spare"]-choice["budgets"][0]["spare"], 0.18, places=3)
+        self.assertEqual(list(json.loads((meters / "dispatch.json").read_text())["panels"]), ["another"])
+        add_turn("antigravity")
+        (meters / "dispatch.json").unlink()
+        (self.dir / "received").unlink()
+        reviewer_only = json.loads(json.dumps(google))
+        reviewer_only["limits"]["windows"][0]["usedPercent"] = 98
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, reviewer_only])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
         for n in range(3, 9):
             self._add_thread(f"active-{n}", "codex", at(-200))
@@ -436,7 +495,7 @@ cat "{self.plane_file}"
             self.assertFalse((self.dir / "received").exists(), replacement.stdout)
             self.assertIn("Resume JOB-9", replacement.stdout)
         (meters / "dispatch.json").unlink()
-        (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing])))
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, reviewer_only])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
         jobs[-2]["sort_order"] = 12
         self.plane_file.write_text(json.dumps(waiting + jobs))

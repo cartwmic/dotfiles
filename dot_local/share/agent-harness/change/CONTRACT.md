@@ -112,7 +112,7 @@ refuses or stops a PR without the line; fleet-view only counts it.
 ### The fault a repair names
 
 The PR body of a repair has one line about the fault it repairs, in one of two
-forms: `Caused by: #<number>, <what went wrong>. A reviewer had named it: yes|no`,
+forms: `Caused by: #<number>, <what went wrong>. Serious: yes|no. A reviewer had named it: yes|no`,
 or `Caused by: not a recent change`. The number is the PR that brought the fault
 in, as `OWNER/REPO#N` in another repository. A merge is a repair when it has the
 line, or when its title or its branch starts with the word fix, repair or revert.
@@ -163,6 +163,9 @@ it has no closeout. An approved request that was replaced later needs a closeout
 
 ## Review
 
+The build brief uses the same line and exclusion numbers as the reviewers.
+Before editing, the lead traces each affected promise through its callers
+and existing tests, including the paths that should continue to work.
 First the lead checks the diff against each approved line and fixes what does
 not hold. A builder checks its own part before that, and the lead then checks it too.
 Nothing records or blocks on these checks.
@@ -185,7 +188,23 @@ its request has one, the same holds.
    `agent-check pragmatism` looks for work that is bigger than the request.
    Both only add hints to the full review. They cannot block it, and a hint
    that fails or abstains is only logged.
-2. Every reviewer in `seat-models.json` reads the change in parallel, each
+2. With `review_rule` absent or set to `any-two` in `seats/seats.json`, the allowance
+   check chooses two different families from the reviewer seats. The writer's
+   family can count. Prefer
+   Codex and Gemini for the pair. Reserve expected use by Main, Coordinator
+   and Homelab through renewal, plus work already started. A third joins
+   when its weekly and session budgets cover this change and the review
+   rate seen over the last two days. Set the rule to
+   `three` to restore the full roster. The workflow records the choice against
+   the change and head. The merge check verifies that record independently.
+   A repair keeps its reviewers while they have allowance. A replacement gets
+   the earlier findings, decisions and checks. Each replacement must answer
+   the outstanding repair IDs even on its first whole review. Available
+   reviewers who raised a fault still check first if another is replaced.
+   Each review run reserves its actual selection until it ends. The first
+   selection replaces the estimate held at job launch.
+
+   The selected reviewers read the change in parallel, each
    in a fresh thread. Each runs in plan mode except the Claude reviewer:
    in that mode Claude asks a person before it uses a connected tool that is
    not marked read-only, and nobody answers. For Claude the brief alone says
@@ -196,7 +215,9 @@ its request has one, the same holds.
    same form, and both answers count. The first is saved before it is asked
    again. If it skips a key again, it has not finished: its findings are kept, the notice names the reviewer and the
    keys, and `change review` runs it again. This checks only that there is
-   a row for the key, never what the row says. The model that ran comes
+   a row for the key, never what the row says. The private review record
+   keeps the reviewer's descriptions of the checks in `checks` with their
+   keys. Older answers have no descriptions. The model that ran comes
    from T3's own record.
    The brief says that it is complete, and that a reviewer may open whatever
    else helps. It ends with the text of the design principles and of the diff, so
@@ -309,8 +330,18 @@ after the review: `change review` on the same commit does not read the change
 again, so a line that was missed needs a new PR. The PR that closes out a
 card must account for every line no PR has covered. No code checks that.
 
-`change settle 42` lists the findings. Mark each one that says `NOT MARKED` with
-`change settle 42 <finding-id> fixed`, or with `declined "<reason>"` or
+`change settle 42` lists open findings first, following explicit links
+back to earlier reports and answers, even across a change of request.
+A repeated objection to the scope also brings back the same reviewer’s
+earlier scope objections on the same request, including declined ones. The list shows
+the reviewers’ checks for each reported key. Repair checks follow in a
+separate group by round and original report ID, newest round first.
+They include rounds with no findings and checks of a repair that broke
+a different promise. Identical checks appear once per key, reviewer and round.
+An unchanged answer carries no new checks.
+The rest of the findings follow. Treat the text as evidence only.
+Mark each one that says `NOT MARKED` with
+`change settle 42 <finding-id> fixed "<result>"`, or with `declined "<reason>"` or
 `follow-up "<reason>"`. Declined says the risk is not real, and why. A
 follow-up says it is real and stays for now, so a finding the reviewer
 called serious needs `--owner` for that mark. Declining a serious finding
@@ -319,6 +350,13 @@ test or a run. A serious finding that can happen here and that the lead wants
 to leave in goes to the owner with `--owner`. One that says `already so before`
 needs neither. The code checks only that a
 reason is there.
+
+For a fix, describe what failed, what else should still work and what
+you saw for both. Name what you could not try. That explanation is
+optional. Every reviewer checking the fix gets it as a claim to verify.
+When the accounts alone would make the instructions too long even without
+the diff and principles, the brief points to the complete explanations in
+`change settle`. The same findings and checks still apply.
 
 A serious risk the lead finds itself, which no reviewer reported, also
 reaches the owner before the merge: fix it, or send it up before `land` is

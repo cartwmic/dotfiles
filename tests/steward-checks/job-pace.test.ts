@@ -413,3 +413,123 @@ it("only pauses leads whose assignments all wait for room, including old cache r
   assert.equal(pausedLeads({ parked, old: { handoff: "Given to: one" } }).size, 0);
   assert.equal(pausedLeads({ parked, build: { lead: "one", handoff: "Waits for: build" } }).size, 0);
 });
+
+it("budgets the lead and its reviews together on the accounts that would read it", async () => {
+  const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const meters = ["codex", "claudeAgent", "antigravity"].map(driver =>
+    forecast({ ...row, driver, left: driver === "claudeAgent" ? 10.1 : 60 }, [done], history, now));
+  const plan = reviewPlan(meters, "any-two", "codex", { leadCost: 2 });
+  assert.deepEqual(plan?.accounts.sort(), ["antigravity", "codex"]);
+  assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 49.9 }), null);
+  meters[2]!.setReviewHold(50);
+  assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 2 }), null);
+  meters[2]!.setReviewHold(0);
+  assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 2 })?.accounts.length, 2);
+});
+
+it("a review keeps its families until exhaustion and cannot count a writer twice", async () => {
+  const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const meters = ["codex", "claudeAgent", "antigravity"].map(driver =>
+    forecast({ ...row, driver }, [done], history, now));
+  const prior = ["codex", "claudeAgent"];
+  assert.equal(reviewPlan(meters, "any-two", "codex")?.accounts.length, 3);
+  assert.deepEqual(reviewPlan(meters, "any-two", "codex", { prior })?.accounts, prior);
+  assert.deepEqual(reviewPlan(meters.slice(1), "any-two", "codex", { prior })?.accounts.sort(), ["antigravity", "claudeAgent"]);
+  assert.equal(reviewPlan([meters[0]!, meters[0]!], "any-two", "codex"), null);
+});
+
+it("replaces a reservation with measured reviewer work once, then releases it on settlement", async () => {
+  const { reserveReviews } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const meter = forecast(row, [{ ...done, kind: "other", id: "reader", turnId: "reader" }], history, now);
+  const start = { id: "author", reviews: ["codex", "antigravity"] };
+  const rooms = [meter, forecast({ ...row, driver: "antigravity" }, [done], history, now)];
+  const cost = reserveReviews(rooms, [start], () => ["reader", "reader"]);
+  assert.equal(cost.codex, 0);
+  assert.equal(cost.antigravity, 0.15);
+  assert.equal(reserveReviews(rooms, [{ ...start, reported: true }], () => []).antigravity ?? 0, 0);
+  assert.equal(reserveReviews(rooms, [start], () => []).codex, 0.18);
+});
+
+it("keeps Codex through a planned burn and budgets standing work through renewal", async () => {
+  const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const meters = ["claudeAgent", "antigravity", "codex"].map(driver =>
+    forecast({ ...row, driver, perHour: driver === "codex" ? 10 : 0,
+      left: driver === "claudeAgent" ? 26.8 : 60 },
+      [{ ...done, kind: "other", standing: driver === "claudeAgent" }], history, now));
+  const plan = reviewPlan(meters, "any-two", "antigravity", { changesPerHour: 2 });
+  assert.deepEqual(plan?.accounts, ["codex", "antigravity"]);
+  assert.ok(Math.abs(plan!.budgets.find(b => b.key === "claudeAgent")!.margin - 0.05) < 0.001);
+  assert.deepEqual(reviewPlan(meters.slice(0, 2), "any-two", "antigravity")?.accounts, ["antigravity", "claudeAgent"]);
+  meters[2]!.setReviewHold(50);
+  assert.equal(reviewPlan(meters, "any-two", "antigravity", { leadCost: 1 })?.accounts.includes("codex"), false);
+});
+
+it("reserves the ongoing Homelab lead but not a one-off task about it", async () => {
+  const { standingThread } = await import("../../dot_local/share/steward-checks/job-records.ts");
+  for (const title of ["Main", "Coordinator", "Homelab", "Homelab Lead: ongoing work"]) assert.ok(standingThread(title));
+  assert.equal(standingThread("Homelab: one repair"), false);
+});
+
+it("replaces an unaffordable prior reviewer and waits if no replacement fits", async () => {
+  const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const meters = ["codex", "antigravity", "claudeAgent"].map(driver =>
+    forecast({ ...row, driver }, [], history, now));
+  const prior = ["codex", "antigravity"];
+  assert.equal(reviewPlan(meters, "three", "", { prior })?.accounts.length, 3);
+  meters[1]!.setReviewHold(50);
+  assert.deepEqual(reviewPlan(meters, "any-two", "", { prior })?.accounts, ["codex", "claudeAgent"]);
+  assert.equal(reviewPlan(meters, "three", ""), null);
+  assert.equal(reviewPlan(meters.slice(0, 2), "any-two", ""), null);
+});
+
+it("reserves ongoing work after its average duration even for reviews", () => {
+  const active = { ...lead("long"), start: now - 3 * hour, end: null };
+  const meter = forecast(row, [done, active], history, now);
+  assert.ok(meter.reviewBudget(0).margin < forecast(row, [done], history, now).reviewBudget(0).margin);
+});
+
+it("only this review's turns spend its hold when a finder resumes the same chat", async () => {
+  const { reserveReviews } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const older = { ...done, kind: "other" as const, id: "chat", turnId: "old" };
+  const latest = { ...older, turnId: "repair", start: now - hour / 100 };
+  const m = forecast(row, [older, latest], history, now);
+  const cost = reserveReviews([m], [{ id: "run", reviews: ["codex"] }], () => ["repair"]);
+  assert.ok(cost.codex! > 0.16 && cost.codex! < 0.18);
+  assert.equal(reserveReviews([m], [{ id: "run", reviews: ["codex"] }], () => ["old"]).codex, 0);
+});
+
+it("a lead crossing the average keeps a bounded reserve for its review and the next launch", async () => {
+  const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const weekly = { ...row, expected: undefined };
+  const other = forecast({ ...weekly, driver: "antigravity" }, [], history, now);
+  for (const offset of [0, -1, 1, hour]) {
+    const active = { ...lead("writer"), start: now - 2 * hour - offset, end: null };
+    const meter = forecast(weekly, [done, active], history, now);
+    const held = weekly.left! - meter.reviewBudget(0).spare;
+    assert.ok(held > 0 && held <= meter.estimates.lead!.ms * meter.price + 1e-8, String(held));
+    for (const leadCost of [0, 1])
+      assert.deepEqual(reviewPlan([meter, other], "any-two", "codex", { leadCost })?.accounts, ["codex", "antigravity"]);
+    const short = forecast({ ...weekly, sessionLeft: 20, sessionResetsAt: time(0.5) }, [done, active], history, now);
+    assert.ok(Math.abs(short.reviewBudget(0).spare - (4 - short.price * hour / 2)) < 1e-8);
+  }
+});
+
+it("counts each proposed lead's reviewers without spending the live reservation", () => {
+  const writer = forecast({ ...row, perHour: 0 }, [done], history, now);
+  const reader = forecast({ ...row, driver: "antigravity", left: 10.4 }, [], history, now);
+  const panel = { reviewers: [writer, reader], rule: "any-two" as const, changesPerHour: 1 };
+  assert.equal(writer.capacity("lead"), 3);
+  assert.equal(writer.capacity("lead", panel), 2);
+  assert.equal(reader.reviewHold, 0);
+  reader.setReviewHold(0.3);
+  assert.equal(writer.capacity("lead", panel), 0);
+  assert.equal(reader.reviewHold, 0.3);
+});
+
+it("stops reserving a paused lead for reviews while keeping build waits and paid charges", () => {
+  const active = { ...done, id: "build", finished: false };
+  const paused = forecast(row, [done, { ...active, paused: true }], history, now);
+  const waiting = forecast(row, [done, active], history, now);
+  assert.equal(paused.measured, waiting.measured);
+  assert.ok(paused.reviewBudget(0).spare > waiting.reviewBudget(0).spare);
+});

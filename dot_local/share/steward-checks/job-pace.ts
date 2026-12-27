@@ -8,10 +8,12 @@ const HOUR = 3_600_000;
 export type Kind = "lead" | "player";
 export interface Turn {
   id: string;
+  turnId?: string;
   kind: Kind | "other";
   start: number;
   end: number | null;
   finished: boolean;
+  standing?: boolean;
   priorMs?: number;
   movedAway?: boolean;
   paused?: boolean;
@@ -35,6 +37,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   const samples = history
     .filter((h) => h.account === a.key && h.usedPercent != null && Date.parse(h.at) <= at)
     .sort((x, y) => Date.parse(x.at) - Date.parse(y.at));
+  const turnPoints = new Map<string, number>();
   const jobs = new Map<
     string,
     { turn: Turn; first: number; points: number; ms: number; seen: boolean; partial: boolean; charges: { at: number; points: number }[] }
@@ -85,6 +88,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
       const job = jobs.get(t.id)!;
       const charge = (delta * overlap(t, from, to)) / total;
       job.points += charge;
+      if (t.turnId) turnPoints.set(t.turnId, (turnPoints.get(t.turnId) ?? 0) + charge);
       if (t.kind !== "other") job.charges.push({ at: to, points: charge });
       job.seen = true;
     }
@@ -123,25 +127,23 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   // Charge unobserved work even if it finished or crossed a reset. The recent
   // rate already includes measured turns, so never charge their full cost twice.
   const unmetered = turns.reduce((sum, t) => sum + overlap(t, reflectedAt, now) * price, 0);
-  function pendingCost(horizon = hours) {
+  function pendingCost(horizon = hours, reserved = false) {
     let pending = unmetered;
     for (const { turn, ms, first } of entries) {
-      if (turn.finished || (turn.paused && turn.end != null) || turn.kind === "other" || turn.movedAway) continue;
+      if (turn.finished || turn.kind === "other" || turn.movedAway ||
+          (turn.paused && turn.end != null) || (reserved && turn.standing)) continue;
       const estimate = estimates[turn.kind];
       if (!estimate) {
         pending = Infinity;
         break;
       }
-      const elapsed = ms + (turn.priorMs ?? 0);
-      if (turn.end == null) {
-        // An active turn beyond the mean already contributes to recentRate.
+      if (!reserved && turn.end == null) {
+        // The launch forecast also counts long active turns in recentRate.
+        const elapsed = ms + (turn.priorMs ?? 0);
         pending += estimate.cost * Math.max(0, 1 - elapsed / estimate.ms);
         continue;
       }
-      // A pause can precede many more turns, even beyond the longest
-      // completed job. Project the observed fraction of time active until
-      // this window renews, up to a full job at this account's price.
-      const fraction = ms / Math.max(now - first, ms, 1);
+      const fraction = ms ? ms / Math.max(now - first, ms) : 1;
       pending += price * Math.min(estimate.ms, fraction * Math.max(0, horizon) * HOUR);
     }
     return pending;
@@ -198,26 +200,48 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   // Without a measured conversion, budget one five-hour share of a week.
   const initial = a.driver !== "antigravity" ? 5 / 168 : a.scope === "Claude and GPT" ? 47.22 / 94.45 : 18 / 78.32;
   const shortRoom = short ? a.sessionLeft! * (weekPoints ? weekPoints / sessionPoints : initial) : Infinity;
+  const observed = (at - Date.parse(samples[0]?.at ?? "")) / HOUR;
+  const standing = observed > 0 ? entries.reduce((n, j) => n + (j.turn.standing ? j.points : 0), 0) / observed : 0;
+  let reviewHold = 0;
+  function reviewBudget(cost: number, planned = 0) {
+    const weekly = remaining - pendingCost(hours, true) - reviewHold - planned;
+    const session = short ? shortRoom - pendingCost(sessionHours, true) - reviewHold - planned : Infinity;
+    const margin = Math.min(weekly / hours, short ? session / sessionHours : Infinity) - standing;
+    const spare = Math.min(weekly - standing * hours, short ? session - standing * sessionHours : Infinity) - cost;
+    return { standing, margin, spare };
+  }
   function room(cost: number) {
     const recent = recentRate();
     if (!(hours > 0 && sessionHours > 0 && rate > recent && cost > 0)) return -Infinity;
     const weekly = remaining - recent * hours - pendingCost();
     const session = short ? shortRoom - recent * sessionHours - pendingCost(sessionHours) : Infinity;
-    return Math.min(weekly, session) - cost;
+    return Math.min(weekly, session) - cost - reviewHold;
   }
   return {
     remaining,
     hours,
-    capacity(kind: Kind) {
+    capacity(kind: Kind, panel?: { reviewers: Forecast[]; rule: ReviewRule; changesPerHour: number }): number {
       const q = estimates[kind];
       if (!q || !(q.cost > 0)) return 0;
       const spare = room(q.cost);
       if (!(spare >= 0)) return 0;
       const concurrent = Math.floor((rate - recentRate()) * q.ms / (HOUR * q.cost));
-      return Math.min(1 + Math.floor(spare / q.cost), Math.max(1, concurrent));
+      const limit = Math.min(1 + Math.floor(spare / q.cost), Math.max(1, concurrent));
+      if (kind === "player" || !panel) return limit;
+      const planned = new Map<string, number>();
+      const writer = account(a);
+      for (let count = 0; count < limit; count++) {
+        const leadCost = (count + 1) * q.cost;
+        if (room(leadCost + (planned.get(writer) ?? 0)) < 0) return count;
+        const plan = reviewPlan(panel.reviewers, panel.rule, writer, { changesPerHour: panel.changesPerHour, leadCost, planned });
+        if (!plan) return count;
+        for (const key of plan.accounts) planned.set(key, (planned.get(key) ?? 0) + reviewCost[key]!);
+      }
+      return limit;
     },
     key: account(a),
     meter: a.key,
+    usable: remaining > 0 && hours > 0 && sessionHours > 0 && shortRoom > 0,
     resetsAt: a.resetsAt,
     expires: Math.min(reset, sessionEnd),
     reflectedAt,
@@ -234,8 +258,12 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     },
     now,
     jobs,
+    turnPoints,
     estimates,
     room,
+    reviewBudget,
+    setReviewHold(points: number) { reviewHold = points; },
+    get reviewHold() { return reviewHold; },
     measured: points,
     other: entries.filter((j) => j.turn.kind === "other").reduce((n, j) => n + j.points, 0),
   };
@@ -268,12 +296,14 @@ export function nextSlot(a: Forecast, cost: number, start: number, resetsAt?: st
   return a.rate > a.recent ? start + (HOUR * cost) / (a.rate - a.recent) : Infinity;
 }
 
-export function choose(accounts: Forecast[], kind: Kind) {
+export function choose(accounts: Forecast[], kind: Kind, plans?: Map<Forecast, ReturnType<typeof reviewPlan> | undefined>) {
   return accounts
     .flatMap((a) => {
       const quote = a.estimates[kind];
       if (!quote) return [];
-      const spare = a.room(quote.cost);
+      const plan = plans?.get(a);
+      if (plan === null) return [];
+      const spare = Math.min(a.room(quote.cost), plan?.spare ?? Infinity);
       return spare >= 0 ? [{ key: a.key, quote, spare }] : [];
     })
     .sort((a, b) => b.spare - a.spare)[0];
@@ -324,4 +354,62 @@ export function comparison(accounts: Pick<Forecast, "key" | "turns">[], since: n
     else if (previous !== key) period.moves++;
   }
   return result;
+}
+
+// Average weekly points per merged change, including repairs, from the
+// 62 changes with complete prices in the day ending Dec 27 at 02:39 UTC.
+export const reviewCost: Record<string, number> = { claudeAgent: 0.15, codex: 0.18, antigravity: 0.15 };
+export type ReviewRule = "any-two" | "three";
+type ReviewOptions = { changesPerHour?: number; leadCost?: number; planned?: Map<string, number>; prior?: string[] };
+
+export function reviewBudgets(meters: Forecast[], writer: string, options: ReviewOptions = {}) {
+  const { leadCost } = options;
+  // Prefer Codex for its findings. Keep Claude available for standing work.
+  return ["codex", "antigravity", "claudeAgent"].flatMap(key => {
+    const cost = reviewCost[key]!;
+    const meter = meters.find(m => m.key === key && m.usable);
+    if (!meter) return [];
+    const charge = cost + (writer === key ? leadCost ?? 0 : 0);
+    const budget = meter.reviewBudget(charge, options.planned?.get(key));
+    const demand = (options.changesPerHour ?? 0) * cost;
+    return [{ key, cost, ...budget, demand, fits: budget.spare >= 0, sustainable: budget.margin >= demand }];
+  });
+}
+
+export function reviewPlan(meters: Forecast[], rule: ReviewRule, writer: string, options: ReviewOptions = {}) {
+  const prior = options.prior ?? [];
+  const budgets = reviewBudgets(meters, writer, options);
+  const ranked = budgets.filter(b => b.fits);
+  const minimum = rule === "three" ? 3 : 2;
+  const accounts = [...new Set(prior.filter(key => ranked.some(b => b.key === key)))];
+  for (const b of ranked) {
+    if (accounts.length >= minimum) break;
+    if (!accounts.includes(b.key)) accounts.push(b.key);
+  }
+  if (accounts.length < minimum) return null;
+  if (!prior.length) for (const b of ranked) if (b.sustainable && !accounts.includes(b.key)) accounts.push(b.key);
+  const spare = Math.min(...budgets.filter(b => accounts.includes(b.key)).map(b => b.spare));
+  return { accounts, budgets, spare };
+}
+
+type Reserved = { id: string; reviews?: string[]; reported?: boolean };
+
+export function reserveReviews(meters: Forecast[], starts: Reserved[], reviewTurns: (run: string) => string[]) {
+  const held: Record<string, number> = {};
+  for (const start of starts) {
+    if (!start.reviews || start.reported) continue;
+    const readers = new Set(start.id ? reviewTurns(start.id) : []);
+    for (const key of start.reviews) {
+      const meter = meters.find(m => m.key === key);
+      let spent = 0;
+      if (meter) {
+        for (const id of readers) spent += meter.turnPoints.get(id) ?? 0;
+        for (const turn of meter.turns) if (turn.turnId && readers.has(turn.turnId))
+          spent += overlap(turn, meter.reflectedAt, meter.now) * meter.price;
+      }
+      held[key] = (held[key] ?? 0) + Math.max(0, reviewCost[key]! - spent);
+    }
+  }
+  for (const meter of meters) meter.setReviewHold(held[meter.key] ?? 0);
+  return held;
 }
