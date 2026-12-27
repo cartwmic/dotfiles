@@ -31,7 +31,7 @@ Before any HTTP dispatch (across both single `classify` and batched `classify_ma
 - Auth: `Authorization: Bearer <key>`. Live key resolution order:
   1. `OPENROUTER_API_KEY` environment variable.
   2. Cached 1Password helper `~/.local/user_scripts/op_read_cached.sh` (overridable via `AGENT_CHECK_OP_HELPER`) reading `op://developer/OpenRouter key - eval-system-one/credential` (overridable via `AGENT_CHECK_OP_REF`; disabled when `AGENT_CHECK_DISABLE_OP=1`). Never invoked when targeting loopback unless `AGENT_CHECK_OP_HELPER` is explicitly set.
-- Experiments (`bench`, `utility-sample`, `claim-check --grade`, explicit `--model` or `stop --message-file`) use only `op://developer/OpenRouter key - tests/credential`. A raw key or another reference fails before lookup with exit 2 and an invalid-arg row. Local loopback fixtures still require fake keys.
+- Experiments (`bench`, `utility-sample`, `claim-check --grade`, explicit `--model` or `stop --message-file`) use only `op://developer/OpenRouter key - tests/credential`. A raw key or another reference fails before lookup with exit 2 and an invalid-arg row. Local loopback fixtures still require fake keys. HTTP 402 and 403 errors retain only the status and a recognized credit source (`openrouter_key_limit` or `openrouter_credits`).
 - Request body (per-question contrastive `criteria` from routing config on both single and batched calls; no fallback/provider fields):
   ```json
   {

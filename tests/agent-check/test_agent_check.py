@@ -776,16 +776,17 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(ref.read_text().strip(), "op://developer/OpenRouter key - eval-system-one/credential")
         ref.unlink()
         model = json.loads(Path(env["AGENT_CHECK_ROUTING_FILE"]).read_text())["roles"]["claim-check"]["model"]
-        for command in (["utility-sample"], [*args, "--grade"], [*args, "--model", model],
+        rounds = json.dumps({"rounds": [[{"where": "file", "breaks": "comparison"}]] * 2})
+        for command in (["utility-sample"], ["churn", "--model", model], [*args, "--grade"], [*args, "--model", model],
                         ["stop", "--message-file", str(self.root / "claim.txt"), "--rule", "unverified-assertion"],
                         ["bench", "--rule", "unverified-assertion", "--gold", str(PKG / "gold/unverified-assertion.jsonl")]):
             with self.subTest(command=command):
-                self._run(*command, env=env)
+                self._run(*command, env=env, stdin_text=rounds)
                 self.assertEqual(ref.read_text().strip(), "op://developer/OpenRouter key - tests/credential")
                 ref.unlink()
                 for override in ({"AGENT_CHECK_OP_REF": "op://developer/OpenRouter key - eval-system-one/credential"},
                                  {"OPENROUTER_API_KEY": self.env["OPENROUTER_API_KEY"]}):
-                    result = self._run(*command, env={**env, **override})
+                    result = self._run(*command, env={**env, **override}, stdin_text=rounds)
                     self.assertEqual(result.returncode, 2)
                     self.assertIn("Experiments require the tests key", result.stderr)
                     self.assertFalse(ref.exists())

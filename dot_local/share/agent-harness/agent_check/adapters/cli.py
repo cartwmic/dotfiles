@@ -329,7 +329,7 @@ def main(
                 rounds=rounds,
                 model=args.model,
                 session=session,
-                get_classifier=lambda: OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_options),
+                classifier=OpenRouterDecisionAdapter(timeout_s=args.timeout, **adapter_options),
                 log=log,
                 now_utc=_utc_now,
                 now_ms=_ms_now,

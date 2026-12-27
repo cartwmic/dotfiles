@@ -11,7 +11,7 @@ export type List = {
 // One line of the report: a case on one model. `old` and `now` are keys of results, and `old` is "" when there is no earlier version. `since`: when main last had
 // something else; answers to `now` from before that do not count, so an old text that comes back is asked again.
 export type Entry = { agent: string; id: string; control: boolean; label: string; old: string; oldLabel: string; now: string; slot?: string; since?: string };
-export type Row = { grader_cost_usd?: number | null; tests_key_empty?: boolean; utc?: string; run: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null; seconds?: number | null; steps?: number | null };
+export type Row = { grader_cost_usd?: number | null; tests_key_empty?: boolean; credit_issue?: string; utc?: string; run: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null; seconds?: number | null; steps?: number | null };
 // What main had on one morning: the key of a case with its three graded answers. `slot` is what stays the same when the instructions or the model change (slotOf).
 export type Held = { agent: string; case: string; slot?: string; label: string; key: string };
 type Tally = { right: number; graded: number; noAnswer: number; noGrade: number };

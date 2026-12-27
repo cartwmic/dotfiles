@@ -187,13 +187,7 @@ def validate_api_base(api_base: str, *, allow_loopback: Optional[bool] = None) -
     raise ValueError(f"unapproved System One endpoint; only {DEFAULT_API_BASE} is allowed")
 
 
-def _rate_limit_diagnostic(exc: urllib.error.HTTPError) -> dict:
-    """The checked diagnostic of an HTTP 429: the status, the recognized names and codes, the rate-limit numbers and Retry-After. Only values that
-    pass a check are kept. A present value that does not pass is left out and its field name (never its value) goes to `omitted`. A missing hint is
-    left out, and nothing is inferred from its absence. Each part is read on its own: a failure leaves out only that part."""
-    diag: dict = {"status": 429}
-    omitted: List[str] = []
-    meta: dict = {}
+def _error_metadata(exc: urllib.error.HTTPError) -> dict:
     try:
         raw = exc.read(ERROR_BODY_MAX + 1)
         if raw and len(raw) <= ERROR_BODY_MAX:
@@ -201,10 +195,19 @@ def _rate_limit_diagnostic(exc: urllib.error.HTTPError) -> dict:
             head = outer.get("error") if isinstance(outer, dict) else None
             found = head.get("metadata") if isinstance(head, dict) else None
             if isinstance(found, dict):
-                meta = found
+                return found
     except Exception:
-        meta = {}
+        pass
+    return {}
 
+
+def _rate_limit_diagnostic(exc: urllib.error.HTTPError) -> dict:
+    """The checked diagnostic of an HTTP 429: the status, the recognized names and codes, the rate-limit numbers and Retry-After. Only values that
+    pass a check are kept. A present value that does not pass is left out and its field name (never its value) goes to `omitted`. A missing hint is
+    left out, and nothing is inferred from its absence. Each part is read on its own: a failure leaves out only that part."""
+    diag: dict = {"status": 429}
+    omitted: List[str] = []
+    meta = _error_metadata(exc)
     for key, allowed in (("provider_name", KNOWN_PROVIDER_NAMES), ("error_type", KNOWN_ERROR_TYPES), ("limit_source", KNOWN_LIMIT_SOURCES)):
         val = meta.get(key)
         if val is None:
@@ -283,6 +286,10 @@ def classify_error(exc: BaseException) -> RuntimeError:
         if exc.code == 429:
             return RateLimitError(_rate_limit_diagnostic(exc))
         msg = f"openrouter HTTP {exc.code}"
+        if exc.code in (402, 403):
+            source = _error_metadata(exc).get("limit_source")
+            if source in ("openrouter_key_limit", "openrouter_credits"):
+                msg += f" {source}"
         return TransientError(msg) if exc.code >= 500 else RuntimeError(msg)
     msg = f"openrouter request failed: {exc}"
     if isinstance(exc, urllib.error.URLError):
