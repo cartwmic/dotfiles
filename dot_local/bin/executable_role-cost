@@ -95,6 +95,9 @@ def job_of(text):
     item = re.search(r"(?im)^(?:Board item:?|Plane:|Task:|Your job is(?:(?: the| one)? part of)?(?: board item)?)[ \t]*([A-Z][A-Z0-9]*-\d+)\b", text)
     if item:
         return item[1].upper()
+    scope = re.search(r'(?im)^Scope: \["Final report for ([A-Z][A-Z0-9]*-\d+)\b', text)
+    if scope:
+        return scope[1].upper()
     review = re.search(r"(?im)^Read-only independent review of ([\w.-]+/[\w.-]+#\d+) at ", text)
     return review[1] if review else "unassigned"
 
@@ -306,6 +309,9 @@ def main():
         if days.breakdown:
             units = collections.defaultdict(collections.Counter) if days.through else None
             total, costs, unpriced = read_cost(t3, units)
+            missing = {day for day, _, _ in costs} - {day for day, _ in turns[0]}
+            if missing:
+                raise Stop("T3 has a cost but no turn with a token count for " + ", ".join(sorted(missing)))
             amounts = share(costs, turns[0], breakdown=True, units=units)
             if days.through:
                 total = sum(amounts.values())

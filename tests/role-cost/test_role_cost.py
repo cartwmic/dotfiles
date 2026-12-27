@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -90,6 +91,16 @@ class RoleCost(unittest.TestCase):
     def run_it(self, *args):
         env = {"PATH": str(self.bin), "HOME": str(self.userdata.parent), "T3CODE_HOME": str(self.userdata.parent)}
         return subprocess.run([sys.executable, str(COMMAND), *(args or ("--since", DAY, "--until", DAY))], env=env, capture_output=True, text=True, timeout=30)
+
+    def test_opening_scope_and_cost_allocation(self):
+        command = runpy.run_path(str(COMMAND))
+        job = command["job_of"]
+        self.assertEqual(job('Seat: Reviewer\nScope: ["Final report for JOB-42", null]'), "JOB-42")
+        self.assertEqual(job('Scope: ["Compare against JOB-42", null]'), "unassigned")
+        amounts = command["share"]({(DAY, "codex", "a"): {"cacheRead": 6}},
+                                   {(DAY, "codex"): {"a": {("JOB-42", "lead"): {"cacheRead": 3},
+                                                            ("JOB-41", "builder"): {"cacheRead": 1}}}}, breakdown=True)
+        self.assertEqual(amounts, {("JOB-42", "lead", "cacheRead"): 4.5, ("JOB-41", "builder", "cacheRead"): 1.5})
 
     def test_breakdown_prices_saved_history_once_across_days_and_models(self):
         first, second = "2026-12-26", "2026-12-27"
@@ -374,6 +385,9 @@ class RoleCost(unittest.TestCase):
         self.turn("Seat: Lead", "claudeAgent", "seat-lead", None)
         self.cost(bucket("claude", "claude-a", 1, 1, 1, 1))
         self.stops("no turn", DAY)
+        result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("no turn", result.stderr)
 
     def test_one_thread_costs_what_its_own_turns_since_a_time_cost(self):
         self.turn("Seat: Lead", "claudeAgent", "claudeAgent", dict(usage(1, 1, 1, 1, "claude-a"), otherUsage={"inputTokens": 40, "outputTokens": 2}))   # t2, 12:00
