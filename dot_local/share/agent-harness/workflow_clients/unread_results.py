@@ -2230,24 +2230,55 @@ def run_sync(
 
         def previous_replies(ch):
             previous = {}
-            for m in ch:
-                tid = m.get("thread_id")
-                if not tid or tid in previous or m["speaker"] not in ("OWNER", "OWNER_VOICE"):
-                    continue
-                before = next(x for x in ch if x.get("thread_id") == tid)["at"]
-                con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
-                try:
-                    prior = con.execute(
-                        "SELECT message_id,created_at,json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages "
-                        "WHERE thread_id=? AND created_at<? AND role='assistant' ORDER BY created_at DESC LIMIT 1",
-                        (tid, before)).fetchone()
-                finally:
-                    con.close()
-                if prior and prior[2]:
-                    previous[tid] = dict(id=scrub_text(prior[0], prefix, extra_terms), raw_id=prior[0],
-                                         at=prior[1], thread_id=tid, speaker="MAIN",
-                                         text=scrub_text(prior[2], prefix, extra_terms)[-2000:])
+            con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                for m in ch:
+                    tid = m.get("thread_id")
+                    if not tid or m["speaker"] not in ("OWNER", "OWNER_VOICE"):
+                        continue
+                    ids = {cid for pair in m.get("raw_citations", []) for cid in pair[:2]}
+                    ids.add(None)
+                    for cid in ids:
+                        prior = con.execute(
+                            "SELECT message_id,created_at,json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages "
+                            "WHERE thread_id=? AND created_at<? AND role='assistant' AND (? IS NULL OR message_id=?) "
+                            "ORDER BY created_at DESC LIMIT 1", (tid, m["at"], cid, cid)).fetchone()
+                        if not prior or not prior[2] or prior[0] in previous:
+                            continue
+                        previous[prior[0]] = dict(id=scrub_text(prior[0], prefix, extra_terms), raw_id=prior[0],
+                                                  at=prior[1], thread_id=tid, speaker="MAIN",
+                                                  text=scrub_text(prior[2], prefix, extra_terms))
+            finally:
+                con.close()
             return list(previous.values())
+
+        def save_corrections(links, ch, previous):
+            messages = {m["id"]: m for m in ch + previous}
+            con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                for link in links:
+                    target = messages.get(str(link.get("target"))) if isinstance(link, dict) else None
+                    if not target or target["speaker"] != "MAIN":
+                        continue
+                    full = con.execute(
+                        "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages "
+                        "WHERE thread_id=? AND message_id=? AND role='assistant'",
+                        (target["thread_id"], target["raw_id"])).fetchone()
+                    evidence = con.execute(
+                        "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages "
+                        "WHERE thread_id=? AND created_at<? AND role='user' ORDER BY created_at DESC LIMIT 1",
+                        (target["thread_id"], target["at"])).fetchone()
+                    if full and full[0]:
+                        messages[target["id"]] = dict(target, text=scrub_text(full[0], prefix, extra_terms),
+                            evidence_at_time=scrub_text(evidence[0] or "", prefix, extra_terms) if evidence else "")
+            finally:
+                con.close()
+            folder = Path(_WORKFLOW_CLIENTS).parents[2] / "bin"
+            binary = folder / ("executable_agent-check" if (folder / "executable_agent-check").exists() else "agent-check")
+            result = subprocess.run([sys.executable, "-IB", str(binary), "cases", "capture"],
+                                    input=json.dumps(dict(links=links, messages=messages)), capture_output=True, text=True)
+            if result.returncode:
+                raise Failure("Could not save the correction with agent-check cases capture")
 
         def _invoke_pass1(snap_items: list[dict], ch: list[dict], previous) -> tuple[dict, float]:
             cite_notes = annotate_chunk_citations(ch, db_path, prefix, extra_terms)
@@ -2256,7 +2287,8 @@ def run_sync(
                 extra_note = f"\n{cite_notes[m['id']]}" if m["id"] in cite_notes else ""
                 formatted_parts.append(f"[{m['at']}] {m['speaker']} id={m['id']}\n{m['text']}{extra_note}")
             formatted = "\n\n---\n\n".join(formatted_parts)
-            context = "".join(f"Prior context only. MAIN id={m['id']}\n{m['text']}\n" for m in previous)
+            context = "".join(f"Prior context only. MAIN id={m['id']}\n{m['text']}\n" for m in previous
+                              if not any(x["id"] == m["id"] and x.get("part_count") == 1 for x in ch))
             prompt = (
                 "<state>\n" + build_bounded_state(snap_items, ch, prefix, extra_terms) + "\n</state>\n\n"
                 + board_section + context
@@ -2326,18 +2358,7 @@ def run_sync(
                 store = load_store(state_path)
                 if not _chunk_already_consumed(store, ch):
                     if raw_ops.get("corrections"):
-                        sys.path.insert(0, str(Path(_WORKFLOW_CLIENTS).parent))
-                        from agent_check.adapters.judgments import capture
-                        messages = {}
-                        prior = {}
-                        for m in previous + ch:
-                            tid = m["thread_id"]
-                            if m["speaker"] == "MAIN":
-                                messages[m["id"]] = dict(m, evidence_at_time=prior.get(tid, ""))
-                            else:
-                                messages[m["id"]] = m
-                                prior[tid] = m["text"]
-                        capture(raw_ops["corrections"], messages)
+                        save_corrections(raw_ops["corrections"], ch, previous)
                     c1 = apply_ops(store, norm_ops, db_path, sign_in_path)
                     c2 = apply_ops(store, s_norm, db_path, sign_in_path) if (s_norm["adds"] or s_norm["updates"]) else None
                     bl_updates: dict[str, dict] = {}

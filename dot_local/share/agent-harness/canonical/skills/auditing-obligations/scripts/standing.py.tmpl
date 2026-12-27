@@ -275,7 +275,7 @@ def cmd_inputs(a, stats):
         out = os.path.join(state_dir(), "runs", run_id)
         os.makedirs(os.path.join(out, "threads"), exist_ok=True)
         with open(os.path.join(out, "standing-window.json"), "w", encoding="utf-8") as f:
-            json.dump({"start": start, "end": end, "run_id": run_id, "now": fmt(now.replace(microsecond=0))}, f)
+            json.dump({"start": start, "end": end, "run_id": run_id, "count_only": a.count_only, "now": fmt(now.replace(microsecond=0))}, f)
         write_table(os.path.join(out, "OPEN-TARGETS.tsv"), ["id", "target"], rows)
         db.row_factory = sqlite3.Row
         tsv = []
@@ -478,6 +478,10 @@ def cmd_settle(a, stats):
                      unverified_share=round(tally["UNVERIFIED"] / total, 3) if total else 0, not_read=len(read_lines(os.path.join(a.out, "NOT-READ.txt"))), unmapped=c["unmapped"],
                      closed_midrun=c["closed_midrun"], to_tracked=c["to_tracked"], folded=c["folded"], run_id=run_id, **tally)
         # validate first, write last: NEW.tsv, then the ledger and the window in one rename
+        if win.get("count_only"):
+            stats["count_only"] = True
+            print(f"counted {total} requests")
+            return 0
         write_table(os.path.join(a.out, "NEW.tsv"), NEW_COLUMNS, sent)
         write_ledger({"window_end": end, "run_id": run_id, "settled_at": fmt(now.replace(microsecond=0))}, out_rows)
     print(f"settled {run_id}: {len(sent)} to send ({c['new']} new, {c['changed']} changed, {c['resend']} standing, {c['redeliver']} redelivered); {counts['open']} open, {counts['tracked']} tracked, {c['done']} done")
@@ -531,6 +535,7 @@ def cli(argv, stats):
     ap = argparse.ArgumentParser(prog="standing.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("inputs")
+    p.add_argument("--count-only", action="store_true")
     p.add_argument("--now")
     p.add_argument("--run-id")
     p.add_argument("--t3-home")

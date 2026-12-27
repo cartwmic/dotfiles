@@ -444,7 +444,8 @@ def main(
                 loopback_only = os.environ.get("AGENT_CHECK_ALLOW_TEST_LOOPBACK") == "1" and not os.environ.get("AGENT_CHECK_CODEX_BIN")
                 run_ep = not loopback_only
 
-            state.prepare(system1_rules + ([EMPTY_PROMISE_RULE.name] if run_ep else []), route, args.model)
+            state.prepare(system1_rules + ([EMPTY_PROMISE_RULE.name] if run_ep else []), route, args.model,
+                          "promise-retry" if stop_hook_active else None)
             if stop_hook_active:
                 if system1_rules:
                     log.record_action(
@@ -533,7 +534,8 @@ def main(
 
         if args.cmd in ("intent", "claim-check", "bench"):
             key = args.rule if args.cmd == "bench" else "intent-preservation" if args.cmd == "intent" else args.cmd
-            state.prepare([key], route, args.model)
+            purpose = {"plan": "intent-plan", "spotter": "intent-spotter"}.get(getattr(args, "kind", None))
+            state.prepare([key], route, args.model, purpose)
             if args.cmd == "bench" and state.paused:
                 raise ValueError("Whose answers count? Which program already checks this? Run agent-cases status")
             if args.cmd == "bench" and state.quiet:

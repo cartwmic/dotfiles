@@ -65,12 +65,20 @@ class Command(unittest.TestCase):
         source = self.home / "case.json"
         source.write_text(json.dumps(dict(message_id="old", sentence="Send twelve cards.", evidence_at_time="No questions.",
                                           question="Does this need an owner decision?")))
-        args = ("new", "--agent", "inbox", "--from", str(source))
+        args = ("new", "--agent", "inbox", "--seat", "lead", "--from", str(source))
         first = json.loads(self.run_it(*args))
         self.assertEqual(first["owner"], "pending")
         self.assertEqual(first, json.loads(self.run_it(*args)))
         self.assertEqual(first["cases"], 1)
         self.assertFalse(self.started.exists())
+        (self.home / ".config/agent-harness/agent-cases.json").unlink()
+        (self.home / "AGENTS.md").write_text("Read the request.")
+        self.run_it("run", "--agent", "inbox")
+        self.assertIn("inbox", self.started.read_text())
+        self.run_it("off")
+        for verb in ("judge", "score"):
+            self.assertEqual(json.loads(self.run_it(verb, "inbox", "--from", str(source)))["outcome"], "off")
+        self.run_it("on")
         self.run_it("restore")
         self.assertEqual(json.loads(self.run_it("judge", "inbox", "--from", str(source)))["outcome"], "off")
         self.assertEqual(json.loads(self.run_it("status"))["checks"][0]["cases"], 1)
@@ -120,7 +128,8 @@ class Command(unittest.TestCase):
     def keys(self):
         code = "const m = require(process.argv[1]); m.planCases({}).then(plan => console.log(JSON.stringify(Object.fromEntries(plan.jobs.map(job => [job.id, job.key])))))"
         module = ROOT / "dot_local/share/agent-harness/workflow_clients/agent-cases.ts"
-        return json.loads(subprocess.run(["node", "-e", code, module], env=self.env, check=True, capture_output=True, text=True).stdout)
+        return json.loads(subprocess.run(["node", "-e", code, module], env=dict(self.env, CASE_CHECK_BIN=str(COMMAND.with_name("executable_agent-check"))),
+                                         check=True, capture_output=True, text=True).stdout)
 
     def test_two_commits_with_the_same_prompts_start_nothing(self):
         other = self.commit("o/rules", "notes.md", "Nothing an agent is told.")

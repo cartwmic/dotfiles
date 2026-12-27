@@ -160,6 +160,14 @@ class T(unittest.TestCase):
         self.assertEqual((Path(out2) / "NEW.tsv").read_text().strip(), "\t".join(standing.NEW_COLUMNS))
         self.assertEqual([r["id"] for r in w.ledger()], ["F20300103-1"])
 
+    def test_counting_a_run_does_not_advance_the_live_window(self):
+        w = self.w
+        w.chat(0)
+        folder = Path(w.inputs(0, "--count-only")["out"])
+        w.assertion_ok(stand("settle", "--out", str(folder), "--empty"))
+        self.assertFalse(Path(standing.ledger_path()).exists())
+        self.assertTrue(w.inputs(0)["wake"])
+
     def test_the_window_moves_only_when_settle_succeeds(self):
         w = self.w
         w.chat(0)

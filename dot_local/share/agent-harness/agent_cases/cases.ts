@@ -217,7 +217,7 @@ export function complete(entry: Entry, rows: Row[]): boolean {
 }
 
 export function heldNow(entries: Entry[], rows: Row[]): Held[] {
-  return entries.filter(entry => complete(entry, rows)).map(({ agent, id, slot, label, now }) => ({ agent, case: id, slot, label, key: now }));
+  return entries.filter(entry => !entry.silent && complete(entry, rows)).map(({ agent, id, slot, label, now }) => ({ agent, case: id, slot, label, key: now }));
 }
 
 // Only what has three graded answers on both sides.

@@ -11,6 +11,9 @@ CURRENT = {
     "quantitative-show-work": ("Figures", "Claims lead", "sourced and unsourced figures"),
     "claim-check": ("Evidence", "Claims lead", "supported and unsupported claims"),
     "intent-preservation": ("Intent", "Review lead", "kept and dropped requirements"),
+    "intent-plan": ("Plan", "Review lead", "kept and dropped requirements in plans"),
+    "intent-spotter": ("Changed sections", "Review lead", "kept and dropped requirements in sections"),
+    "promise-retry": ("Retried promises", "Promise lead", "supported and unsupported retries"),
     "dropped-requests": ("Forgotten requests", "Requests lead", "kept and missed requests"),
 }
 
@@ -42,12 +45,19 @@ def sample(row):
 def add_case(record, row):
     sentence = required(row, "sentence")
     incident = required(row, "message_id")
-    key = fingerprint(incident, row.get("start_byte"), sentence)
+    start = row.get("start_byte", 0)
+    if type(start) is not int or start < 0:
+        raise ValueError("A passage needs a nonnegative byte offset")
     cases = record.setdefault("cases", {})
+    key = next((cid for cid, saved in cases.items() if saved["message_id"] == incident
+                and saved["sentence"] == sentence and saved.get("start_byte", 0) == start),
+               fingerprint(incident, start, sentence))
     old = cases.get(key)
     if old and old.get("owner_message"):
         if row.get("owner_message") and row != old:
             raise ValueError("An owner answer is already bound to this passage")
+        if row.get("corrections"):
+            old.setdefault("corrections", {}).update(row["corrections"])
         return key
     if row.get("split") == "unseen":
         if row.get("previously_seen") is not False or not row.get("evidence_at_time"):
@@ -63,6 +73,14 @@ def add_case(record, row):
         raise ValueError("Do not expose an incident reserved for scoring")
     if old and old.get("split") != "unseen" and row.get("split") == "unseen":
         raise ValueError("This incident was already visible during development")
+    if old:
+        for field in ("evidence_at_time", "context", "cutoff_utc"):
+            if old.get(field):
+                if row.get("owner_message") and row.get(field) != old[field]:
+                    raise ValueError("Confirm the original passage and evidence")
+                row[field] = old[field]
+        if old.get("corrections"):
+            row["corrections"] = {**old["corrections"], **row.get("corrections", {})}
     cases[key] = row
     return key
 
@@ -71,6 +89,11 @@ def reserved(record):
     return {key: row for key, row in record.get("cases", {}).items()
             if row.get("split") == "unseen" and row.get("owner_message") and row.get("owner_reason")
             and row.get("question") == record.get("question") and type(row.get("verdict")) is bool}
+
+
+def fresh(record):
+    used = set(record.get("used", []))
+    return {k: row for k, row in reserved(record).items() if k not in used}
 
 
 def permission(record, program, version):
@@ -84,16 +107,22 @@ def permission(record, program, version):
     return bool(existing and authorized(record, version))
 
 
-def authorized(record, version):
+def current_score(record, version):
     score = record.get("score", {})
     cases = reserved(record)
     return (score.get("version") == version and score.get("set") == fingerprint(cases)
-            and score.get("tested") == len(cases) and {x["verdict"] for x in cases.values()} == {True, False}
-            and score.get("use") == "live" and bool(score.get("approval")))
+            and score.get("tested") == len(score.get("ids", []))
+            and {cases[k]["verdict"] for k in score.get("ids", []) if k in cases} == {True, False}
+            and all(k in cases for k in score["ids"]))
+
+
+def authorized(record, version):
+    score = record.get("score", {})
+    return current_score(record, version) and score.get("use") == "live" and bool(score.get("approval"))
 
 
 def finish_score(record, version, answers):
-    cases = reserved(record)
+    cases = fresh(record)
     if not cases or set(answers) != set(cases) or any(type(v) is not bool for v in answers.values()):
         raise ValueError("Incomplete answers cannot authorize a check")
     expected = {k: row["verdict"] for k, row in cases.items()}
@@ -101,11 +130,12 @@ def finish_score(record, version, answers):
         raise ValueError("Keep both a catch and a clean case unseen")
     missed = sum(expected[k] and not answer for k, answer in answers.items())
     false = sum(not expected[k] and answer for k, answer in answers.items())
-    score = dict(version=version, set=fingerprint(cases), tested=len(cases),
+    record.setdefault("used", []).extend(cases)
+    score = dict(version=version, set=fingerprint(reserved(record)), ids=list(cases), tested=len(cases),
                  missed=missed, false_alarms=false, use="pending")
     record["score"] = score
     if not (missed or false):
         record["misses"] = []
-    elif version not in record.setdefault("misses", []):
-        record["misses"].append(version)
+    else:
+        record.setdefault("misses", []).append(fingerprint(version, sorted(cases)))
     return score

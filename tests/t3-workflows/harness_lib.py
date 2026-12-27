@@ -111,6 +111,7 @@ fs.copyFileSync(path.resolve(wfDir, '../../dot_local/share/agent-harness/workflo
 delete process.env.TIER0_PREFLIGHT_SKIP;
 delete process.env.TIER0_PREFLIGHT_LOG;
 process.env.HOME = scratchHome;
+process.env.CASE_CHECK_BIN = path.resolve(wfDir, '../../dot_local/bin/executable_agent-check');
 delete process.env.WATCHDOG_AGENTS_REGISTER;
 delete process.env.WATCHDOG_MAIN_MERGE_AUDIT;
 delete process.env.WATCHDOG_MAIN_MERGE_AUDIT_SINCE;
@@ -354,6 +355,9 @@ const settleLog = path.join(tmpState, 'auditing-obligations', 'log.jsonl');
 const realStanding = path.join(tmpRoot, 'real', 'auditing-obligations', 'scripts');
 fs.cpSync(path.resolve(path.dirname(process.argv[3]), '../..', 'dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts'), realStanding, { recursive: true });
 execFileSync('python3', ['-I', '-B', path.resolve(path.dirname(process.argv[3]), '../..', 'tests/support/personal_copy.py'), realStanding]);
+const skillDir = path.dirname(standingScripts);
+fs.copyFileSync(path.resolve(wfDir, '../../dot_local/share/agent-harness/canonical/skills/auditing-obligations/SKILL.md.tmpl'), path.join(skillDir, 'SKILL.md.tmpl'));
+execFileSync('python3', ['-IB', path.resolve(wfDir, '../../tests/support/personal_copy.py'), skillDir]);
 const standingStandIn = path.join(standingScripts, 'stand_in.py');
 fs.writeFileSync(path.join(standingScripts, 'standing.py'), `import os, runpy, sys
 sys.dont_write_bytecode = True

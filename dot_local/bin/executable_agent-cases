@@ -4,12 +4,13 @@ const { readFileSync } = require("node:fs");
 const path = require("node:path");
 const { parseArgs } = require("node:util");
 const { randomUUID } = require("node:crypto");
+if (require("node:fs").existsSync(path.join(__dirname, "executable_agent-check"))) process.env.CASE_CHECK_BIN = path.join(__dirname, "executable_agent-check");
 const root = path.resolve(__dirname, "../share/agent-harness");
 const { compareBuilding, planLines, takeBuilding } = require(root + "/agent_cases/cases.ts");
 const { caseRows, planCases, resultOf, startCases, switchCases } = require(root + "/workflow_clients/agent-cases.ts");
 const { appendWorkflowRow, safeWorkflowRow } = require(root + "/workflow_clients/ask-owner.ts");
 
-const USAGE = `agent-cases new --agent NAME|--check NAME --from CASE.json|MESSAGE --question TEXT
+const USAGE = `agent-cases new --agent NAME|--check NAME --from CASE.json|MESSAGE --question TEXT [--seat SEAT]
     save one real passage privately, even outside a configured repository
 agent-cases score NAME | judge NAME --from INPUT.json|case:ID [--reply FILE] | status | restore | enable
     score on unseen owner answers, judge a new passage, list counts or restore the old checks
@@ -40,13 +41,18 @@ Each morning the newest instructions and model are tried if they need answers. A
 
 async function main() {
   if (["new", "score", "judge", "apply", "resolve", "status", "restore", "enable"].includes(process.argv[2])) {
-    const check = require("node:fs").existsSync(path.join(__dirname, "executable_agent-check")) ? "executable_agent-check" : "agent-check";
-    const run = require("node:child_process").spawnSync("python3", ["-IB", path.join(__dirname, check), "cases", ...process.argv.slice(2)], { stdio: ["inherit", "pipe", "inherit"], encoding: "utf8" });
+    const action_id = randomUUID();
+    const check = process.env.CASE_CHECK_BIN || path.join(__dirname, "agent-check");
+    const run = require("node:child_process").spawnSync("python3", ["-IB", check, "cases", ...process.argv.slice(2)], { stdio: ["inherit", "pipe", "inherit"], encoding: "utf8", env: { ...process.env, CASE_ACTION_ID: action_id } });
     if (run.error) throw run.error;
-    if (run.status !== 0) { process.exitCode = run.status || 1; return { outcome: "refused" }; }
+    if (run.status !== 0) { process.exitCode = run.status || 1; return { outcome: "refused", action_id }; }
+    if (process.argv.includes("--help") || process.argv.includes("-h")) {
+      process.stdout.write(run.stdout);
+      return { outcome: "help" };
+    }
     const result = JSON.parse(run.stdout);
     console.log(run.stdout.trim());
-    return { outcome: result.outcome, operation: process.argv[2], cost_usd: result.cost_usd, case: result.case };
+    return { outcome: result.outcome, action_id, operation: process.argv[2], cost_usd: result.cost_usd, case: result.case };
   }
   const text = { type: "string" }, flag = { type: "boolean" };
   const { values, positionals } = parseArgs({ allowPositionals: true, options: { repo: text, base: text, head: text, checkout: text, agent: text, daily: flag, faults: text, version: text, "all-models": flag, "dry-run": flag, help: { ...flag, short: "h" } } });
@@ -82,7 +88,7 @@ async function main() {
   for (const problem of plan.problems) console.error("Not tried: " + problem);
   if (plan.problems.length) process.exitCode = 1;
   const nothing = compare || values.daily ? !plan.entries.length : !plan.jobs.length;
-  if (run) console.log((values.daily ? "Started. " : "Started. The result comes as one message. ") + "Read t3 workflow show " + run);
+  if (run) console.log((values.daily || plan.entries.every(entry => entry.silent) ? "Started. " : "Started. The result comes as one message. ") + "Read t3 workflow show " + run);
   else if (nothing && !plan.problems.length) console.log(compare ? "No prompt differs between the two commits. Nothing was started." : "Every case has its three answers. Nothing was started.");
   else if (nothing) console.log("No case was tried. Nothing was started.");
   // The page is made next and shows these results. The longest of seven runs took 15 minutes; one that takes over an hour is told, and is on the page of the next day.

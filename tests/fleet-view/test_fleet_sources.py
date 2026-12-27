@@ -225,6 +225,11 @@ class FleetSourcesPure(unittest.TestCase):
         self.assertEqual(written - fs.ROUTINE_OUTCOMES, self.SHOWN_OUTCOMES, "sort each new outcome: routine in fleet_sources.py, or shown here")
         self.assertEqual(fs.ROUTINE_OUTCOMES - written, {"confirmed", "superseded", "judged", "left", "skipped"}, "a routine outcome that nobody writes")
 
+    def test_an_unscored_request_check_stays_out_of_catch_up(self):
+        rows = [json.dumps(dict(utc=NOW_ISO, workflow="steward-obligations", outcome=outcome, detail="finding"))
+                for outcome in ("counted", "deliver-failed")]
+        self.assertEqual([a["outcome"] for a in fs.parse_workflow_alerts(rows)], ["deliver-failed"])
+
     def test_a_late_notice_is_shown_only_when_it_was_lost(self):
         for settled, shown in (("run-end-notified", []), ("relay-confirmed", []), ("notify-failed", ["notify-failed"])):
             with self.subTest(settled=settled):

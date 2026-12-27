@@ -568,11 +568,11 @@ if (!sentText().includes('Findings: 1 (1 reason not known; 1 DROPPED)') || !sent
   const table = (file, columns, rows) => fs.writeFileSync(file, [columns, ...rows.map((x) => columns.map((k) => x[k]))].map((cells) => cells.join('\t') + '\n').join(''));
   script.reply = () => {
     const out = path.join(path.dirname(ledgerFile), 'runs', String(runIdOfRun()));
-    fs.writeFileSync(path.join(out, 'standing-window.json'), JSON.stringify({ start: '2030-01-01T00:00:00.000Z', end: '2030-01-02T00:00:00.000Z', run_id: String(runIdOfRun()), now: '2030-01-03T00:00:00Z' }));
+    fs.writeFileSync(path.join(out, 'standing-window.json'), JSON.stringify({ start: '2030-01-01T00:00:00.000Z', end: '2030-01-02T00:00:00.000Z', run_id: String(runIdOfRun()), now: '2030-01-03T12:00:00Z' }));
     const register = [...before.filter((x) => x.id !== 'SENT-TODAY'), finding('O1')];   // told today: not judged again before tomorrow
     table(path.join(out, 'OBLIGATIONS.tsv'), ['id', 'source', 'ref', 'time', 'type', 'kind', 'words', 'target', 'check'], register);
     table(path.join(out, 'VERDICTS.tsv'), ['id', 'verdict', 'probe', 'probed_at', 'evidence'], register.map(({ id }) => ({ id, verdict: id === 'DONE-NOW' ? 'DONE' : 'DROPPED', probe: 'a live read', probed_at: '2030-01-03T00:00:00Z', evidence: `found ${id}` })));
-    execFileSync('python3', ['-I', '-B', path.join(realStanding, 'standing.py'), 'settle', '--out', out, '--now', '2030-01-03T00:00:00Z'], { stdio: 'pipe' });
+    execFileSync('python3', ['-I', '-B', path.join(realStanding, 'standing.py'), 'settle', '--out', out, '--now', '2030-01-03T12:00:00Z'], { stdio: 'pipe', env: { ...process.env, TZ: 'UTC' } });
     return 'SETTLED';
   };
   r = await runAsync(NAME, {});
@@ -659,7 +659,7 @@ for (const settledMeanwhile of [true, false]) {
   const recorded = { 'run-steward': JSON.parse(JSON.stringify(script.agentOutcomes['run-steward'])) };
   const until = journal['settle-deadline'].until;
   const runId = runIdOfRun();
-  for (const k of Object.keys(journal)) if (!['check-approval', 'check-earlier-run', 'run-precheck', 'load-steward-thread', 'set-thread-model', 'save-steward-thread', 'settle-deadline'].includes(k)) delete journal[k];
+  for (const k of Object.keys(journal)) if (!['check-approval', 'request-check', 'check-earlier-run', 'run-precheck', 'load-steward-thread', 'set-thread-model', 'save-steward-thread', 'settle-deadline'].includes(k)) delete journal[k];
   clearAll();
   setSettle('none');
   const settleNow = () => {
@@ -737,6 +737,14 @@ r = await runAsync(NAME, {});
 process.env.STEWARD_SKILLS_DIR = skillsDir;
 same([r.result.outcome, r.calls.length], ['precheck-failed', 0], 'no skills folder');
 if (!rowsOf(NAME).some((x) => x.outcome === 'precheck-failed' && x.detail.includes('not found'))) fail('the failed precheck must say what was missing');
+
+clearAll();
+setStanding(woke);
+setReport([ROW]);
+script.reply = () => 'a finding';
+fs.appendFileSync(path.join(skillDir, 'SKILL.md'), 'Ask a different question.');
+r = await runAsync(NAME, {});
+same([r.result.outcome, sends().length, ackCalls().length, standingCalls()[0].includes('--count-only')], ['counted', 0, 0, true], 'a changed skill cannot change the ledger or send findings');
 
 // pinned to omarchy: another host starts nothing and does not even run the check
 clearAll();

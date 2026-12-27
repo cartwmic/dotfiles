@@ -228,7 +228,7 @@ def pick_run(r):
                     and all(pw.number(m, k, (int,)) in range(4) for k in ("before", "now")) and abs(m["before"] - m["now"]) >= 2):
                 raise ValueError("invalid case comparison")
         return Result(pw.when(r.get("utc") or r["ts"]), r["run"], r.get("repair") is True, r["agents"], r["moved"], r["chance"])
-    if pw.text(r, "action") != "case" or r.get("old") is True:
+    if pw.text(r, "action") != "case" or r.get("old") is True or r.get("silent") is True:
         return None
     version = str(r["version"]) if type(r["version"]) is int else pw.text(r, "version")
     if not (pw.NAME.fullmatch(pw.text(r, "agent")) and version):

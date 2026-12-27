@@ -25,7 +25,7 @@ const readOnly = (copy: string) => ["--tools", "Read,Grep,Glob,Bash", "--disallo
 
 async function output(bin: string, args: string[], opts: { timeout?: number; cwd?: string; input?: string; env?: NodeJS.ProcessEnv } = {}): Promise<string> {
   const { code, stdout, stderr } = await runCommand(bin, args, { timeout: MINUTE, ...opts });
-  if (code !== 0) throw Error([path.basename(bin), ...args].join(" ").slice(0, 200) + " failed: " + (stderr.trim().split("\n").at(-1) || "exit " + code).slice(0, 300));
+  if (code !== 0) throw Error([path.basename(bin), ...args].join(" ").slice(0, 200) + " failed: " + (stderr.trim().split("\n").at(-1) || "exit " + code).slice(0, 600));
   return stdout;
 }
 const git = (dir: string, ...args: string[]) => output("git", ["-C", dir, ...args], { timeout: 10 * MINUTE });
@@ -96,38 +96,41 @@ async function prompts(list: List, dir: string, version: string): Promise<string
   });
 }
 
-export function judgmentMode(key: string, version: string, installed: string[]): "live" | "count" | "paused" {
-  const root = path.join(process.env.AGENT_OPS_STATE_DIR || path.dirname(workflowLogPath()), "judgments");
-  if (fs.existsSync(path.join(root, "restored"))) return "live";
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(key)) return "paused";
-  const file = path.join(root, key + ".json");
-  const record = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
-  if (installed.includes(version) && !record.retired) return "live";
-  if (record.score?.version === version && record.score?.use === "live" && record.score?.approval && record.current === version) return "live";
-  return record.duplicate || record.misses?.length >= 2 ? "paused" : "count";
+type Definition = { key: string; label?: string; version: string; installed: boolean; right?: string; given?: unknown };
+type Decisions = { modes: Record<string, "live" | "count" | "off">; agent?: List & { silent: boolean; version: string } };
+async function judgments(items: Definition[], agent?: string): Promise<Decisions> {
+  const check = agentCheckBin(process.env.CASE_CHECK_BIN);
+  return JSON.parse(await output("python3", ["-IB", check, "cases", "gate"], { input: JSON.stringify({ items, agent }) }));
 }
 
 async function planCases(request: CasesRequest): Promise<Plan> {
-  const { repos, installed = [] } = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".config/agent-harness/agent-cases.json"), "utf8"));
+  const saved = request.agent && !request.repo ? (await judgments([], request.agent)).agent : undefined;
+  const { repos, installed = [] } = saved ? { repos: [] } : JSON.parse(fs.readFileSync(path.join(os.homedir(), ".config/agent-harness/agent-cases.json"), "utf8"));
   const plan: Plan = { entries: [], jobs: [], problems: [] };
   // A list that cannot be used is named, and the others still run.
   const guarded = async (name: string, task: () => Promise<void>) => { try { await task(); } catch (error) { plan.problems.push(name + ": " + (error as Error).message); } };
   const mains = new Map<string, Promise<string>>();
   const main = (repo: string) => { if (!mains.has(repo)) mains.set(repo, mainOf(repo)); return mains.get(repo)!; };
-  const lists: List[] = [];
-  const versionsByList = new Map<List, string[]>();
+  const lists: List[] = saved ? [saved] : [];
+  const versionsByList = new Map<List, Definition[]>();
+  const hash = (parts: unknown[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
   for (const repo of repos) await guarded(repo, async () => {
     const sha = await main(repo), dir = await clone(repo);
     const files = (await git(dir, "ls-tree", "--name-only", sha, "agent-cases/")).split("\n").filter(file => file.endsWith(".json"));
     for (const file of files) await guarded(repo + " " + file, async () => {
       const list = parseList(await git(dir, "show", sha + ":" + file));
       const { cases, ...definition } = list;
-      versionsByList.set(list, cases.map(item => createHash("sha256").update(JSON.stringify([repo, file, definition, item])).digest("hex")));
+      versionsByList.set(list, cases.map(item => {
+        const version = hash([repo, file, definition, item]);
+        return { key: "list-" + hash([repo, file, list.agent, item.id]), version, label: list.agent + " / " + item.id, installed: installed.includes(version), right: item.right, given: item.given };
+      }));
       lists.push(list);
     });
   });
   if (request.agent && !lists.some(list => list.agent === request.agent)) plan.problems.push("There is no list for " + request.agent);
   const wanted = lists.filter(list => (!request.agent || list.agent === request.agent) && (!request.repo || list.repo.toLowerCase() === request.repo.toLowerCase()));
+  const definitions = wanted.flatMap(list => versionsByList.get(list) ?? []);
+  const modes = definitions.length ? (await judgments(definitions)).modes : {};
   const rows = wanted.length ? caseRows() : [];
   // What main had on each earlier morning, newest first. A commit cannot say it: a squash has another one than the branch that was tried, and main can go back to an old text.
   const mornings: (Held & { since: string })[] = wanted.length ? logged(row => row.stage === "result" && row.why === "daily" && Array.isArray(row.held)).reverse().flatMap(row => row.held.map((held: Held) => ({ ...held, since: row.utc }))) : [];
@@ -141,10 +144,16 @@ async function planCases(request: CasesRequest): Promise<Plan> {
       const effort = String(model.options.find(({ id }) => id === effortOptionOf(harness))?.value ?? "") || null;
       return { model, effort, label: label(model.model, effort), place: !i ? "own" : typeof name === "string" ? name : "other " + i };
     });
-    const dir = await clone(list.repo), versions = request.base ? [request.base, request.head!] : [await main(list.repo)];
-    for (const sha of versions) await bring(dir, sha, request.checkout);
+    const versions = saved ? [saved.version] : request.base ? [request.base, request.head!] : [await main(list.repo)];
     const made: string[][] = [];
-    for (const sha of versions) made.push(await prompts(list, dir, sha));
+    if (saved) made.push(saved.cases.map(item => String(item.given)));
+    else {
+      const dir = await clone(list.repo);
+      for (const sha of versions) {
+        await bring(dir, sha, request.checkout);
+        made.push(await prompts(list, dir, sha));
+      }
+    }
     if (request.base && JSON.stringify(made[0]) === JSON.stringify(made[1])) return;
     const earlier = (slot: string) => {
       const held = mornings.find(held => held.slot === slot);
@@ -153,9 +162,10 @@ async function planCases(request: CasesRequest): Promise<Plan> {
     for (const { model, effort, label, place } of models) {
       const group: Entry[] = [];
       for (const [i, item] of list.cases.entries()) {
-        const definition = versionsByList.get(list)![i];
-        const mode = judgmentMode(list.agent, definition, installed);
-        if (mode === "paused") throw Error("Whose answers count? Which program already checks this? Run agent-cases status and resolve " + list.agent);
+        const entry = versionsByList.get(list)?.[i];
+        const definition = saved?.version ?? entry!.version;
+        const mode = saved ? (saved.silent ? "count" : "live") : modes[entry!.key];
+        if (mode === "off") continue;
         const silent = mode !== "live";
         const keys = made.map(all => keyOf(all[i] + (silent ? "\\n" + definition : ""), model.model, effort, item)), now = keys.at(-1)!, slot = slotOf(list.agent, place, item);
         const before = request.base ? { old: keys[0], oldLabel: label, since: undefined } : earlier(slot);
@@ -253,4 +263,4 @@ async function gradeAndLog(job: Job, from: { run: string; why: string }, start: 
   return Boolean(grade.credit_issue);
 }
 
-export { askClaude, byClaude, gradeAndLog, isOff, makeCopy, planCases, startCases, switchCases };
+export { judgments, askClaude, byClaude, gradeAndLog, isOff, makeCopy, planCases, startCases, switchCases };

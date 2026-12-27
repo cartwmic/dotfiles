@@ -83,6 +83,30 @@ class AgentCases(unittest.TestCase):
     def scenario(self, code):
         self.assertTrue(run_harness(self._testMethodName, SETUP + code + END)["ok"])
 
+    def test_private_mistake_runs_the_current_instructions_without_the_old_answer(self):
+        self.scenario(r"""
+fs.unlinkSync(path.join(scratchHome, '.config/agent-harness/agent-cases.json'));
+fs.writeFileSync(path.join(scratchHome, 'AGENTS.md'), 'Say compare');
+const call = (...args) => execFileSync('python3', ['-IB', process.env.CASE_CHECK_BIN, 'cases', ...args], {
+  cwd: scratchHome, input: JSON.stringify({ message_id: 'original', sentence: 'old mistake', evidence_at_time: 'original request', owner_reason: 'private reason' }) });
+call('new', '--agent', 'writer', '--seat', 'lead', '--from', '-', '--question', 'compare');
+await start({ agent: 'writer' });
+eq(asked().map(r => r.prompt), Array(3).fill('Say compare\n\noriginal request'));
+assert(caseRows().every(row => row.silent && row.outcome === 'right'));
+eq(logRows().find(r => r.stage === 'result').held, []);
+assert.equal(sends().length, 0);
+""")
+
+    def test_a_competing_list_never_reaches_a_model(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+unscored = true;
+commit('o/lists', { 'agent-cases/other.json': list({ agent: 'other' }) });
+commit('o/rules', { 'lead.md': 'Say compare' });
+await assert.rejects(planCases({}), /Whose answers/);
+assert.equal(asked().length, 0);
+""")
+
     def test_an_unscored_change_counts_without_warning(self):
         self.scenario(r"""
 unscored = true;
@@ -94,6 +118,8 @@ assert.equal(caseRows().length, 12);
 assert.ok(caseRows().every(row => row.silent));
 assert.equal(sends().length, 0);
 eq(logRows().find(r => r.stage === 'result').moved, []);
+await start({ why: 'daily' });
+eq(logRows().filter(r => r.stage === 'result').at(-1).held, []);
 """)
 
     def test_daily_tries_only_the_latest_text_and_tells_only_a_loss(self):
@@ -548,10 +574,10 @@ has(last().text, 'lead, board, claude-sonnet-5-5 high: 0 of 3 right before, 3 of
     def test_a_list_that_cannot_be_used_is_named_and_the_others_run(self):
         self.scenario(r"""
 commit('o/rules', { 'lead.md': 'Say compare' });
+config('o/lists', 'o/gone');
 const [bad, control] = list().cases;
 commit('o/lists', { 'agent-cases/good.json': list(), 'agent-cases/a.json': list({ cases: [bad] }), 'agent-cases/b.json': list({ speed: 1 }), 'agent-cases/c.json': list({ cases: [{ ...bad, why: 'x' }, control] }),
   'agent-cases/d.json': list({ model: 'reviewers.nobody', agent: 'd' }), 'agent-cases/notes.md': 'no list' });
-config('o/lists', 'o/gone');
 const { jobs, problems } = await planCases({});
 eq([...new Set(jobs.map(job => job.agent))], ['lead']);
 assert.equal(problems.length, 5);

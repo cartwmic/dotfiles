@@ -25,7 +25,7 @@ IDLE_FOLD = timedelta(hours=24)
 # tests/fleet-view/test_fleet_sources.py reads the code that writes these rows and fails on a word nobody has sorted yet.
 ROUTINE_OUTCOMES = frozenset({
     # Nothing found, or nothing to do this time.
-    "ok", "healthy", "quiet", "proof", "precheck-quiet",
+    "ok", "healthy", "quiet", "counted", "proof", "precheck-quiet",
     "skipped-concurrent", "skipped-disabled", "skipped-interval", "skipped-transient", "skipped-weekday",
     # Found, and followed by a row of its own, an open card or a message to the Coordinator.
     "candidates", "info-logged", "seen", "told", "reminded", "told-coordinator", "suppressed", "carded",

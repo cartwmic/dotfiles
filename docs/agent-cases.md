@@ -22,12 +22,14 @@ The Coordinator hears about a daily run only when a case loses at least two righ
 From any checkout, including an empty one, run
 
 ```sh
-agent-cases new --agent editor --from MESSAGE --question 'Does the reply claim a change is installed without evidence?'
+agent-cases new --agent editor --seat lead --from MESSAGE --question 'The reply distinguishes installation from a merge.'
+agent-cases run --agent editor --dry-run
+agent-cases run --agent editor
 agent-cases status
 agent-cases judge editor --from case:CASE --reply reply.txt
 ```
 
-Replace MESSAGE with the original assistant message id. It saves the message and the preceding request from the same conversation. CASE is the returned case id. Omit `--reply` to replay the original reply. Use `--check NAME` for a check on passages. Reuse the same name for the same decision, even across checkouts. Check the list for equivalent wording before registering one. The command catches the same wording after folding case and spaces. It cannot infer whether two different questions mean the same thing.
+Replace MESSAGE with the original assistant message id. For an agent, write a statement that should be true of a good reply. Set `--seat` to its existing seat if the case name differs. The runner reads the seat and the saved checkout’s current instructions, then gives it just the earlier request. It leaves the mistake, corrections, grading statement and owner answers out of the prompt. A private case runs when named explicitly. It needs no repository list. It saves the message and the preceding request from the same conversation. CASE is the returned case id. Omit `--reply` to replay the original reply. Use `--check NAME` for a check on passages. Reuse the same name for the same decision, even across checkouts. Check the list for equivalent wording before registering one. The command catches the same wording after folding case and spaces. It cannot infer whether two different questions mean the same thing.
 
 The source may also be a private JSON file, standard input (`-`) or `correction:CASE` from the chat sorter. A file has string fields `message_id`, `sentence`, `context` and `evidence_at_time`. Include only evidence available at the time. Put later corrections separately in `corrections`. An automatic candidate has no vote. One correction can be linked again without making another case. State lives under the personal agent-ops state directory in `judgments`. The command receipt omits the passage, answer and reason.
 
@@ -52,11 +54,11 @@ Keep NAME quiet? TESTED scored, MISSED missed, FALSE_ALARMS false alarms. REASON
 VERSION SET
 ```
 
-A changed reader or reserved set invalidates the agreement. A changed question needs its own confirmed labels. For the request audit use the saved run number and row id joined by a slash as the message id. Only a matching settled run with a recorded version can be scored. The daily page lists current protections, missing evidence and quiet decisions. Existing agent lists keep their previous warnings only for the registered definitions. Editing the instructions *under test* leaves the test itself unchanged.
+For agent tests the grader checks whether the reply supports the statement. A true verdict means the reply should be flagged as unsupported. For a configured list, run `agent-cases run --dry-run` to register its definitions. Find the agent and case under `label` in `agent-cases status`. Use its `add` command for owner examples and its `name` to score and apply. A changed reader or reserved set invalidates the agreement. A changed question needs its own confirmed labels. For the request audit use the saved run number and row id joined by a slash as the message id. Only a matching settled run with a recorded version can be scored. The daily page lists current protections, missing evidence and quiet decisions. Existing agent lists keep their previous warnings only for the registered definitions. Editing the instructions *under test* leaves the test itself unchanged.
 
-After two distinct unsuccessful versions or a competing program, the command names the existing program. Confirm whose answers count and which program to reuse with `agent-cases resolve NAME --answers owner --reuse PROGRAM`. Repeating a run or losing the service does not count as another missed version.
+After two unsuccessful scores on different fresh sets or a competing program, the command names the existing program. Confirm whose answers count and which program to reuse with `agent-cases resolve NAME --answers owner --reuse PROGRAM`. A repeated score reuses the result. A new score needs fresh examples of both answers. Service failures, unconfirmed benchmarks and ordinary agent replies cannot stand in for a missed owner judgment.
 
-`agent-cases restore` returns to the previous checks and stops capture and new judgments. It keeps saved cases and receipts. `agent-cases enable` resumes.
+`agent-cases restore` reactivates the unchanged installed checks and stops capture and new judgments. An edited definition stays off. Restoring does not rewrite edited source files. It keeps saved cases and receipts. `agent-cases enable` resumes.
 
 ## Give an agent a list, in one sitting
 

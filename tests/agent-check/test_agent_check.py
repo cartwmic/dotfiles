@@ -321,6 +321,16 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         args = self._claim_check_files("SCORE=0.96 A new claim", "Test output")
         self.assertEqual(self._run(*args).stdout.strip(), "claim-check: counted")
         self.assertIn("Quiet. Too costly.", self._run("cases", "status").stdout)
+        path = Path(self.env["AGENT_CHECK_ROUTING_FILE"])
+        config = json.loads(path.read_text())
+        config["roles"]["claim-check"]["questions"]["claim-check"]["instructions"] += " Look twice."
+        path.write_text(json.dumps(config))
+        current = json.loads(self._run("cases", "status").stdout)["current"]
+        detail = next(x["detail"] for x in current if x["name"] == key)
+        self.assertIn("Quiet", detail)
+        self.assertNotIn("Too costly", detail)
+        self.assertIn("not yet scored", detail)
+        path.write_text((REPO / "dot_config/private_agent-harness/create_system1-routing.json").read_text())
         self.assertEqual(self._run("cases", "restore").returncode, 0)
         self.assertEqual(self._run(*args).returncode, 2)
 
@@ -335,6 +345,75 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self._action_logs()[-1]["outcome"], "counted")
         self.assertFalse(result.stderr)
+        self.assertEqual(self._run("cases", "restore").returncode, 0)
+        calls = len(_StubHandler.requests_seen)
+        self.assertEqual(self._stop_json("SCORE=0.99 This system has no built-in state machine.", "restored",
+                                        "--rule", "unverified-assertion").returncode, 0)
+        self.assertEqual(len(_StubHandler.requests_seen), calls)
+
+    def test_a_changed_list_and_a_changed_audit_can_each_earn_only_their_own_permission(self):
+        self.env["FLEET_VIEW_T3_DB"] = str(self.root / "userdata/statev2.sqlite")
+        def confirm(i, prompt):
+            for suffix, role, text in (("a", "assistant", prompt), ("b", "user", "yes")):
+                t3_store.add(self.root, "orchestration_v2_projection_messages", thread_id="chat",
+                             message_id=str(i) + suffix, role=role, created_at=str(i) + suffix,
+                             payload_json=json.dumps(dict(text=text, createdBy="user")))
+            return dict(owner_message=str(i) + "b", thread_id="chat")
+        def run(*args, data=None):
+            result = self._run("cases", *args, stdin_text=json.dumps(data))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+        def mode(item):
+            return run("gate", data={"items": [item]})["modes"][item["key"]]
+        folder = self.root / "auditing-obligations/standing/runs/7"
+        folder.mkdir(parents=True)
+        (folder / "judgment-version").write_text("edited")
+        (folder / "OBLIGATIONS.tsv").write_text("id\twords\n0\tPOSITIVE_CASE\n1\tclean\n")
+        (folder / "VERDICTS.tsv").write_text("id\tverdict\n0\tDROPPED\n1\tDONE\n")
+        for n, (key, question) in enumerate((("list-requests", "The work is supported."), ("dropped-requests", "Was the request dropped?"))):
+            item = dict(key=key, version="edited", right=question, given="The request", installed=False)
+            self.assertEqual(mode(item), "count")
+            for i, sentence in enumerate(("POSITIVE_CASE", "clean")):
+                visible = dict(sentence=sentence, context="", evidence_at_time="then")
+                prompt = ("Is this judgment right?\n" + question + "\n" + json.dumps(visible)
+                          + "\nAnswer " + ("yes" if not i else "no") + "\nReason checked")
+                run("new", "--check", key, "--from", "-", data=dict(**visible, **confirm(3*n+i, prompt),
+                    message_id=f"7/{i}", split="unseen", previously_seen=False, owner_reason="checked", verdict=not i))
+            score = run("score", key)
+            self.assertEqual((score["missed"], score["false_alarms"]), (0, 0))
+            self.assertEqual(mode(item), "count")
+            prompt = f"Keep {key} live? 2 scored, 0 missed, 0 false alarms. Agreed.\n{score['version']} {score['set']}"
+            run("apply", key, "--use", "live", "--from", "-", data=dict(**confirm(3*n+2, prompt), reason="Agreed."))
+            self.assertEqual(mode(item), "live")
+            self.assertEqual(mode(dict(item, version="different")), "count")
+        self.assertEqual(len(_StubHandler.requests_seen), 2)
+
+    def test_a_duplicate_stops_even_an_installed_question_until_reuse_is_confirmed(self):
+        first = dict(key="list-first", version="old", right="Wait for proof.", given="Original", installed=True)
+        def gate(*items):
+            return self._run("cases", "gate", stdin_text=json.dumps(dict(items=items)))
+        self.assertEqual(json.loads(gate(first).stdout)["modes"]["list-first"], "live")
+        copy = dict(first, key="list-extra", installed=False)
+        self.assertIn("Whose answers", gate(copy, first).stderr)
+        self.assertIn("Whose answers", gate(first).stderr)
+        self.assertEqual(self._run("cases", "resolve", "list-first", "--answers", "owner", "--reuse", "list-first").returncode, 0)
+        self.assertEqual(json.loads(gate(copy, first).stdout)["modes"], {"list-first": "live", "list-extra": "off"})
+        self.assertEqual(self._run("cases", "restore").returncode, 0)
+        self.assertEqual(json.loads(gate(copy, first).stdout)["modes"], {"list-first": "live", "list-extra": "off"})
+        self.assertEqual(_StubHandler.requests_seen, [])
+
+    def test_changing_the_grader_silences_the_installed_lists_too(self):
+        item = dict(key="list-prior", version="installed", installed=True, right="The work is checked.", given="Check it")
+        def mode():
+            return json.loads(self._run("cases", "gate", stdin_text=json.dumps({"items": [item]})).stdout)["modes"][item["key"]]
+        self.assertEqual(mode(), "live")
+        path = Path(self.env["AGENT_CHECK_ROUTING_FILE"])
+        config = json.loads(path.read_text())
+        config["roles"]["claim-check"]["questions"]["claim-check"]["instructions"] += " Check again."
+        path.write_text(json.dumps(config))
+        self.assertEqual(mode(), "count")
+        self.assertEqual(self._run("cases", "restore").returncode, 0)
+        self.assertEqual(mode(), "off")
 
     def test_case_setup_counts_then_stops_a_second_program_before_dispatch(self):
         file = self.root / "case.json"

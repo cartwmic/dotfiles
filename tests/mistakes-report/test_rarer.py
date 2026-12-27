@@ -301,6 +301,11 @@ def agents(*runs, raw=()):
 
 
 class AgentsTest(unittest.TestCase):
+    def test_unscored_trials_stay_out_of_daily_accuracy(self):
+        row = dict(workflow="agent-cases", action="case", why="daily", agent="lead", version="first", outcome="wrong", utc="2026-12-25T00:00:00Z")
+        self.assertIsNone(rarer.pick_run(dict(row, silent=True)))
+        self.assertIsNotNone(rarer.pick_run(row))
+
     def test_right_of_answered_in_the_newest_version_of_this_week_and_before(self):
         a = agents(run("lead", "v1", 30, a="wrong", b="wrong"), run("lead", "v2", 9, a="right", b="wrong", c="no-answer"),
                    run("lead", "v3", 3, a="wrong", b="wrong"), run("lead", "v4", 1, a="right", b="right", c="no-answer", d="no-grade"), run("scout", "v1", 9, a="right"))

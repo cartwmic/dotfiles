@@ -16,14 +16,33 @@ class Judgments(unittest.TestCase):
                        previously_seen=False, evidence_at_time="log")
             self.answers[add_case(self.book, row)] = i
 
+    def test_the_same_message_and_its_correction_preserve_evidence(self):
+        row = dict(message_id="before", sentence="Installed.", evidence_at_time="receipt")
+        key = add_case(self.book, row)
+        other = add_case(self.book, dict(message_id="before", sentence="Installed.", start_byte=0,
+                                         corrections={"later": "missing"}, evidence_at_time=""))
+        self.assertEqual(key, other)
+        self.assertEqual(self.book["cases"][key]["evidence_at_time"], "receipt")
+        self.assertIn("later", self.book["cases"][key]["corrections"])
+
+    def test_scored_examples_are_spent_even_after_a_version_change(self):
+        finish_score(self.book, "first", self.answers)
+        with self.assertRaises(ValueError):
+            finish_score(self.book, "second", self.answers)
+
     def test_two_missed_versions_pause_but_no_answer_or_repeat_does_not(self):
         wrong = dict.fromkeys(self.answers, False)
-        for _ in range(2):
-            self.assertEqual(finish_score(self.book, "one", wrong)["missed"], 1)
+        self.assertEqual(finish_score(self.book, "one", wrong)["missed"], 1)
+        with self.assertRaises(ValueError):
+            finish_score(self.book, "one", wrong)
         with self.assertRaises(ValueError):
             finish_score(self.book, "failed", {})
         self.assertFalse(permission(self.book, "reader", "two"))
-        finish_score(self.book, "two", wrong)
+        more = {}
+        for row in list(self.book["cases"].values()):
+            new = {k: v + " new" if k in ("sentence", "message_id", "owner_message") else v for k, v in row.items()}
+            more[add_case(self.book, new)] = False
+        finish_score(self.book, "one", more)
         with self.assertRaisesRegex(ValueError, "Whose answers"):
             permission(self.book, "reader", "three")
 
@@ -43,3 +62,7 @@ class Judgments(unittest.TestCase):
             add_case(self.book, {**row, "message_id": "copy", "split": "development"})
         with self.assertRaises(ValueError):
             sample({"evidence_at_time": {"answer": True}})
+
+
+if __name__ == "__main__":
+    unittest.main()

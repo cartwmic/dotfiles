@@ -13,7 +13,7 @@ import { runCommand as runIntentCommand } from "../../.local/share/agent-harness
 import { appendWorkflowRow, makeAskOwner, readThreadId, sendToThread, setThreadModel, t3Bin } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import type { OwnerCtx } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { scheduleApproval, scheduleApprovalNow, approvalsPath, approvalSkipDetail, stewardHostname } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
-import { isOff as casesAreOff, judgmentMode } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
+import { isOff as casesAreOff, judgments } from "../../.local/share/agent-harness/workflow_clients/agent-cases.ts";
 import { LOG_PATH, DAY_MS, DAILY_SLACK_MS, appendWorkflowLog, checkPath, runCommandResult, stewardCheckPath, runStewardCheck, lastLineOf, readLines, rowTime } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import { computersBrief, computersReport, helperBrief, linkedComputers, readingOf, readWithGitHub } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
 import type { HelperResult, LinkedComputer, Reading } from "../../.local/share/agent-harness/workflow_clients/look-back.ts";
@@ -868,7 +868,7 @@ function newsOf(r: PrecheckResult, finding: string, notRead: string[], before: T
 }
 
 // `computers`: which computers were read, for a report that says it at its top. `readings`: their numbers, for its tables.
-async function runPrecheck(spec: StewardSpec, computers: string, readings: Reading[], tryOut?: TryOut): Promise<PrecheckResult> {
+async function runPrecheck(spec: StewardSpec, computers: string, readings: Reading[], tryOut?: TryOut, countOnly = false): Promise<PrecheckResult> {
   const pre = spec.precheck!;
   const now = new Date();
   const runId = pre.kind === "steward-check" || pre.kind === "skill-script" ? now.getTime() : 0;
@@ -895,7 +895,7 @@ async function runPrecheck(spec: StewardSpec, computers: string, readings: Readi
   if (pre.kind === "skill-script") {
     const script = path.join(stewardSkillsDir(), pre.skill, "scripts", pre.script);
     if (!fs.existsSync(script)) return fail(`${script} not found`);
-    const r = await runCommandResult(pythonBin(), ["-I", script, ...pre.args, "--run-id", String(runId)], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
+    const r = await runCommandResult(pythonBin(), ["-I", script, ...pre.args, ...(countOnly ? ["--count-only"] : []), "--run-id", String(runId)], { timeout: pre.timeoutMs, env: { ...process.env, PATH: checkPath() } });
     if (r.code !== 0) return fail(`${pre.script} exited ${r.code}: ${lastLineOf(r.stderr)}`);
     const parsed = parseCheckOutput(pre.script, r.stdout, runId, fail);
     // The brief carries the check's text (it names the run folder), so a wake with none is a broken script.
@@ -1011,10 +1011,31 @@ for (const spec of STEWARDS) {
         return { outcome: "skipped-disabled", summary: "Disabled in schedule-approvals.yaml" };
       }
 
-      const requestVersion = createHash("sha256").update(spec.task).digest("hex");
-      const requestMode = spec.name === "steward-obligations" ? judgmentMode("dropped-requests",
-        requestVersion, ["9ca68f32c470db7a9cc7b07da9d312d70a18b8be8c15b5224f35d348bf6013de"]) : "live";
-      if (requestMode === "paused") return { outcome: "skipped-disabled", summary: "Whose answers count? Which program already checks forgotten requests?" };
+      let requestMode = "live", requestVersion = "";
+      if (spec.name === "steward-obligations") {
+        const decision = yield* step("request-check", {
+          returns: Schema.Struct({ version: Schema.String, mode: Schema.String, error: Schema.String }),
+        }, Effect.gen(function* () {
+          const file = path.join(stewardSkillsDir(), "auditing-obligations", "SKILL.md");
+          if (!fs.existsSync(file)) return { version: "", mode: "off", error: file + " not found" };
+          const task = createHash("sha256").update(spec.task).digest("hex");
+          const skill = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+          const version = task + "." + skill;
+          const installed = task === "9ca68f32c470db7a9cc7b07da9d312d70a18b8be8c15b5224f35d348bf6013de"
+            && skill === "0cf50cdaa2df48f449c0210085582f6fb469e37b9c04e0d678b3c71aff881156";
+          const key = "dropped-requests";
+          return yield* Effect.promise(() => judgments([{ key, version, installed }]).then(
+            result => ({ version, mode: result.modes[key], error: "" }),
+            err => ({ version, mode: "off", error: String(err) })));
+        }));
+        requestMode = decision.mode;
+        requestVersion = decision.version;
+        if (decision.error) {
+          appendWorkflowLog(spec.name, "precheck-failed", decision.error);
+          return { outcome: "precheck-failed", summary: decision.error };
+        }
+        if (requestMode === "off") return { outcome: "skipped-disabled", summary: "The request check is switched off." };
+      }
 
       if (spec.oneAtATime) {
         const busy = yield* step(
@@ -1082,7 +1103,7 @@ for (const spec of STEWARDS) {
           "run-precheck",
           { returns: Schema.Struct({ status: Schema.String, text: Schema.String, detail: Schema.String, runId: Schema.Number, report: Schema.optionalKey(Schema.Struct({ top: Schema.String, rest: Schema.String, finding: Schema.String, replay: Schema.optionalKey(Schema.Struct({ read: Schema.String, given: Schema.Array(Schema.String), failed: Schema.Array(Schema.String) })) })) }) },
           Effect.gen(function* () {
-            const checked = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut));
+            const checked = yield* Effect.promise(() => runPrecheck(spec, ownReport?.top ?? "", readings, tryOut, requestMode === "count"));
             const daily = spec.precheck!.kind === "mistakes-report" && !tryOut;
             const news = daily && checked.status === "quiet" ? newsOf(checked, ownReport?.finding ?? "", readings.flatMap((x) => (x.counts ? Object.keys(x.counts.failed).map((log) => `${log} on ${x.name}`) : [x.name])), lastTold(spec.name)) : undefined;
             const r = news ? { ...checked, text: news.text } : checked;
@@ -1261,6 +1282,14 @@ for (const spec of STEWARDS) {
         );
         yield* logCost(threadId);
         if (!settled.ok) return yield* end({ outcome: "incomplete", summary: "the audit did not finish (no standing.py settle for this run); no findings were sent" });
+        const folder = path.join(skillStateDir(ack.skill), "standing", "runs", settleRunId);
+        if (fs.existsSync(path.join(folder, "VERDICTS.tsv"))) {
+          fs.writeFileSync(path.join(folder, "judgment-version"), requestVersion, { mode: 0o600 });
+        }
+        if (requestMode === "count") {
+          appendWorkflowLog(spec.name, "counted", "", { ...runExtra, threadId });
+          return { outcome: "counted", summary: "" };
+        }
         const report = yield* step(
           "read-report",
           { returns: Schema.Struct({ ok: Schema.Boolean, text: Schema.String }) },
@@ -1269,10 +1298,6 @@ for (const spec of STEWARDS) {
               (text) => ({ ok: true, text }),
               (err) => ({ ok: false, text: `the audit settled but its findings could not be read: ${String((err as Error).message ?? err)}`.slice(0, 240) }),
             ));
-            const folder = path.join(skillStateDir(ack.skill), "standing", "runs", settleRunId);
-            if (got.ok && fs.existsSync(path.join(folder, "VERDICTS.tsv"))) {
-              fs.writeFileSync(path.join(folder, "judgment-version"), requestVersion, { mode: 0o600 });
-            }
             if (!got.ok) appendWorkflowLog(spec.name, "report-failed", got.text, { ...runExtra, threadId });
             return got;
           }),
@@ -1285,10 +1310,6 @@ for (const spec of STEWARDS) {
       // The status decides, and this file's own finding stands when the model found nothing. A PR without a verdict is a finding whatever the model says of its work.
       // A finding starts with what was found and what it needs: the model's two lines, or this file's when the model has none.
       const words = BARE_ALL_CLEAR.test(reply) ? "" : reply;
-      if (requestMode === "count") {
-        appendWorkflowLog(spec.name, "counted", status);
-        return { outcome: "counted", summary: "" };
-      }
       if (status === "finding") return yield* tellFinding(words || ownFinding(ownReport));
       if (ownReport?.finding && (status === "healthy" || ownReport.replay)) return yield* tellFinding(`${ownFinding(ownReport)}\n${words}`);
       if (ownReport) reply = [ownReport.top, reply, ownReport.rest].filter(Boolean).join("\n");
