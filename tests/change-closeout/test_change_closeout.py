@@ -306,10 +306,12 @@ class ChangeCloseout(unittest.TestCase):
         record = self.read("intent.json")
         self.save("intent.json", {**record, "card": "an-answer-that-cannot-be-verified"})
         self.change("brief", ok=False)
+        self.save("intent.json", {**record, "lines": ["1. Something else."]})
+        self.assertIn("SHA-256 mismatch", self.change("closeout", ok=False))
+        self.assertEqual(self.friction(), [])
+        self.save("intent.json", {**record, "card": "an-answer-that-cannot-be-verified"})
         self.assertIn("Not done: 0.", self.change("closeout"))
         self.assertEqual([row[0] for row in self.friction()], [record["sha256"]])
-        self.save("intent.json", {**record, "lines": ["1. Something else."]})
-        self.assertNotIn("Not done", self.change("closeout", ok=False))
 
     def test_a_closeout_that_logs_nothing_stays_open(self):
         out = self.closed_intent()

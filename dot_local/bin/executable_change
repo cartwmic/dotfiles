@@ -402,10 +402,7 @@ function main() {
   // Only land has the pinned diff needed to escalate shared paths.
   if (bar.bar === "shared" && !record.card) throw Error("Run change intent " + file + " --ask for an owner card");
   // A closeout is a report and approves nothing, so it needs no valid answer: a request that was replaced because its answer was recorded wrongly can still be reported.
-  if (command === "closeout") {
-    store(record);
-    return closeout(record);
-  }
+  if (command === "closeout") return closeout(record);
   const card = record.card ? evidence("card", record.card) : null;
   if (card) authorize(record, card);
   store(record);
