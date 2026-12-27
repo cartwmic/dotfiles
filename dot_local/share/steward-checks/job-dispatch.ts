@@ -4,15 +4,16 @@ import { randomUUID } from "node:crypto";
 import { existsSync, writeSync, unlinkSync, readFileSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import type { SeatModels, LeadRotationEntry } from "../agent-harness/seats/load-seat-models.ts";
-import { loadSeatModels } from "../agent-harness/seats/load-seat-models.ts";
+import { loadSeatModels, seatsPolicyPath } from "../agent-harness/seats/load-seat-models.ts";
 import { appendWorkflowRow, t3Bin } from "../agent-harness/workflow_clients/ask-owner.ts";
 import { runCommandResult } from "../agent-harness/workflow_clients/scheduled-runtime.ts";
-import { type Commitment, account, choose, forecast, pool, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
+import { type ReviewRule, reviewPlan, reserveReviews, type Commitment, account, choose, forecast, pool, availableAccounts, fillEstimates, comparison } from "./job-pace.ts";
 import { recentTurns } from "./job-records.ts";
 import type { Judged } from "./allowances.ts";
 import type { HistoryLine } from "./burn-rate.ts";
 
 type Start = Commitment & {
+  reviews?: string[];
   pending?: boolean;
   run: string;
   kind: string;
@@ -74,6 +75,12 @@ export function refused({ code, timedOut, stderr }: { code: number; timedOut: bo
   );
 }
 
+export function reviewRule(): ReviewRule | undefined {
+  const file = seatsPolicyPath();
+  const rule = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).review_rule : undefined;
+  return rule === "any-two" || rule === "never-the-writer" ? rule : undefined;
+}
+
 export async function dispatch(home: string, dir: string, rows: Judged[], history: HistoryLine[], args: string[], now: number) {
   const dbFile = join(home, ".t3/userdata/statev2.sqlite");
   const lock = join(dir, "dispatch.lock");
@@ -81,7 +88,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
   const utc = new Date(now).toISOString();
   const run = randomUUID();
   const log = jobLog(!!args.length, run, now);
-  if (existsSync(join(dir, "manual"))) return "Manual starts enabled";
+  if (args[0] !== "--review" && existsSync(join(dir, "manual"))) return "Manual starts enabled";
   const defaults = join(home, ".local/share/agent-harness/seats/lead-defaults.json");
   const kind = args[0] === "--player" ? "player" : "lead";
   const roster = rotation(loadSeatModels(), existsSync(defaults) ? JSON.parse(readFileSync(defaults, "utf8")) : [], kind);
@@ -155,6 +162,34 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         s.reported = final;
       }
       if (!args.length) save();
+      const rule = reviewRule();
+      if (rule && state.starts.some(s => s.reviews && !s.reported)) {
+        const readers = db.prepare(`SELECT DISTINCT s.thread_id FROM workflow_runs r
+          JOIN workflow_steps s ON s.run_id=r.run_id
+          WHERE r.workflow='review' AND json_extract(r.input_json,'$.notifyThreadId')=?
+            AND s.kind='agent' AND s.name LIKE 'review-%' AND s.thread_id IS NOT NULL`);
+        reserveReviews(measured, state.starts.filter(s => !s.id || !ended.get(s.id)),
+          id => readers.all(id).map(row => String(row.thread_id)));
+      }
+      if (args[0] === "--review") {
+        if (!rule) return JSON.stringify({ rule: "three" });
+        const request = db.prepare(`SELECT json_extract(input_json,'$.notifyThreadId') AS lead,
+          json_extract(input_json,'$.repo') AS repo, json_extract(input_json,'$.pr') AS pr
+          FROM workflow_runs WHERE workflow='review' AND run_id=?`).get(args[1]!);
+        if (!request) throw Error("No review workflow for this request");
+        const lead = String(request.lead ?? "");
+        const launch = state.starts.find(s => lead && s.id === lead);
+        const author = db.prepare(`SELECT provider_instance_id AS driver,
+          json_extract(payload_json,'$.modelSelection.model') AS model
+          FROM orchestration_v2_projection_runs WHERE thread_id=? AND requested_at<=?
+          AND json_extract(payload_json,'$.startedAt') IS NOT NULL ORDER BY requested_at DESC LIMIT 1`).get(lead, utc);
+        const writer = launch?.key ?? (author && pool(String(author.driver), String(author.model))) ?? "";
+        const prior = args.slice(2);
+        const plan = reviewPlan(measured, rule, writer, { prior: prior.length ? prior : launch?.reviews });
+        const detail = { rule, writer, repo: request.repo, pr: request.pr, reviewRun: args[1], ...plan };
+        log(plan ? "reviewers" : "review-wait", detail);
+        return JSON.stringify(detail);
+      }
       // Spending outside the launch rotation still counts against the plan.
       const summary = measured.map((a) => {
         const started = [...a.jobs.values()].filter((j) => state.starts.some((s) => s.id === j.turn.id));
@@ -167,6 +202,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           rate: a.rate,
           recent: a.recent,
           pending: a.pending,
+          reviewHold: a.reviewHold,
           estimates: a.estimates,
           started: started.length,
           startedPoints: started.reduce((n, j) => n + j.points, 0),
@@ -179,7 +215,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       });
       log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), first, now) });
       const available = availableAccounts(accounts, state.starts);
-      const ready = available.filter(a => choose([a], kind));
+      const plans = new Map(available.map(a => [a, rule && kind === "lead" && a.estimates.lead
+        ? reviewPlan(measured, rule, a.key, { leadCost: a.estimates.lead.cost }) : undefined]));
+      const ready = available.filter(a => choose([a], kind, plans));
       for (const row of weekly) {
         const a = accounts.find(f => f.key === account(row));
         Object.assign(row, { jobReady: !!a && ready.includes(a), overPace: !!a && a.recent > a.rate });
@@ -200,6 +238,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             if (!available.includes(a)) return name + "waiting for the previous start to clear its share of the budget";
             const quote = a.estimates[kind];
             if (!quote) return name + "no comparable jobs yet";
+            if (plans.get(a) === null) return name + "two review families cannot fit this job";
             if (!ready.includes(a)) return name + "after allowing for current work, the weekly or five-hour budget cannot cover " + quote.cost.toFixed(2) + " more points";
             return name + (modelStatus(r, statuses)?.reason ?? "not eligible for this job");
           });
@@ -228,7 +267,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         }
         const allowed = eligibleModels(roster, report.models);
         const candidates = ready.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
-        const pick = choose(candidates, kind);
+        const pick = choose(candidates, kind, plans);
         if (!pick) return wait(report.models);
         const selected = allowed.find((r) => pool(r.instanceId, r.model) === pick.key)!;
         const prior = state.starts.find(
@@ -243,7 +282,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (context.code) throw Error("Cannot read the requesting thread");
         const project = JSON.parse(context.stdout).thread.projectId;
         const chosen = candidates.find((a) => a.key === pick.key)!;
-        if (Date.now() >= chosen.expires) {
+        const reviewAccounts = plans.get(chosen)?.accounts;
+        if (Date.now() >= chosen.expires || measured.some(m => reviewAccounts?.includes(m.key) && Date.now() >= m.expires)) {
           log("wait", { kind, item, reason: "renewal during lookup" });
           return "Wait for a fresh reading after renewal";
         }
@@ -255,6 +295,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           at: new Date().toISOString(),
           item,
           cost: pick.quote.cost,
+          reviews: reviewAccounts,
           id: "",
         };
         announce(start, selected.label, pick.quote.count, log);

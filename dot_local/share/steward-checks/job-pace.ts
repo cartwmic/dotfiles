@@ -166,15 +166,17 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   // Without a measured conversion, budget one five-hour share of a week.
   const initial = a.driver !== "antigravity" ? 5 / 168 : a.scope === "Claude and GPT" ? 47.22 / 94.45 : 18 / 78.32;
   const shortRoom = short ? a.sessionLeft! * (weekPoints ? weekPoints / sessionPoints : initial) : Infinity;
+  let reviewHold = 0;
   function room(cost: number) {
     const recent = recentRate();
     if (!(hours > 0 && sessionHours > 0 && rate > recent && cost > 0)) return -Infinity;
     const weekly = remaining - recent * hours - pendingCost();
     const session = short ? shortRoom - recent * sessionHours - pendingCost(sessionHours) : Infinity;
-    return Math.min(weekly, session) - cost;
+    return Math.min(weekly, session) - cost - reviewHold;
   }
   return {
     key: account(a),
+    usable: remaining > 0 && hours > 0 && sessionHours > 0 && shortRoom > 0,
     resetsAt: a.resetsAt,
     expires: Math.min(reset, sessionEnd),
     reflectedAt,
@@ -193,6 +195,8 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     jobs,
     estimates,
     room,
+    setReviewHold(points: number) { reviewHold = points; },
+    get reviewHold() { return reviewHold; },
     measured: points,
     other: entries.filter((j) => j.turn.kind === "other").reduce((n, j) => n + j.points, 0),
   };
@@ -225,12 +229,14 @@ export function nextSlot(a: Forecast, cost: number, start: number, resetsAt?: st
   return a.rate > a.recent ? start + (HOUR * cost) / (a.rate - a.recent) : Infinity;
 }
 
-export function choose(accounts: Forecast[], kind: Kind) {
+export function choose(accounts: Forecast[], kind: Kind, plans?: Map<Forecast, ReturnType<typeof reviewPlan> | undefined>) {
   return accounts
     .flatMap((a) => {
       const quote = a.estimates[kind];
       if (!quote) return [];
-      const spare = a.room(quote.cost);
+      const plan = plans?.get(a);
+      if (plan === null) return [];
+      const spare = Math.min(a.room(quote.cost), plan?.spare ?? Infinity);
       return spare >= 0 ? [{ key: a.key, quote, spare }] : [];
     })
     .sort((a, b) => b.spare - a.spare)[0];
@@ -281,4 +287,59 @@ export function comparison(accounts: Pick<Forecast, "key" | "turns">[], since: n
     else if (previous !== key) period.moves++;
   }
   return result;
+}
+
+// Average weekly points per merged change, including repairs, from the
+// 62 changes with complete prices in the day ending Dec 27 at 02:39 UTC.
+export const reviewCost: Record<string, number> = { claudeAgent: 0.15, codex: 0.18, antigravity: 0.15 };
+export type ReviewRule = "any-two" | "never-the-writer";
+type ReviewOptions = { leadCost?: number; prior?: string[]; held?: Record<string, number> };
+
+export function reviewPlan(meters: Forecast[], rule: ReviewRule, writer: string, options: ReviewOptions = {}) {
+  const family = writer === "antigravity/Claude and GPT" ? "claudeAgent" : writer;
+  if (rule === "never-the-writer" && !Object.hasOwn(reviewCost, family)) return null;
+  const { prior = [], held = {}, leadCost } = options;
+  const budgets = Object.entries(reviewCost).flatMap(([key, cost]) => {
+    const meter = meters.find(m => m.key === key && m.usable);
+    if (!meter) return [];
+    const charge = cost + (held[key] ?? 0) + (writer === key ? leadCost ?? 0 : 0);
+    const spare = meter.room(charge);
+    return [{ key, cost, spare, fits: spare >= 0, margin: meter.rate - meter.recent }];
+  });
+  const ranked = budgets.filter(b => leadCost == null || b.fits)
+    .sort((a, b) => Number(b.fits) - Number(a.fits) || b.margin - a.margin);
+  const counts = (key: string) => rule === "any-two" || key !== family;
+  const accounts = [...new Set(prior.filter(key => ranked.some(b => b.key === key)))];
+  // Finish already-started changes with two available families. A new job
+  // has no such commitment and must fit both budgets before starting.
+  for (const b of ranked) {
+    if (accounts.filter(counts).length >= 2) break;
+    if (counts(b.key) && !accounts.includes(b.key)) accounts.push(b.key);
+  }
+  if (accounts.filter(counts).length < 2) return null;
+  if (!prior.length) for (const b of ranked) if (b.fits && !accounts.includes(b.key)) accounts.push(b.key);
+  const spare = Math.min(...budgets.filter(b => accounts.includes(b.key)).map(b => b.spare));
+  return { accounts, budgets, spare };
+}
+
+type Reserved = { id: string; reviews?: string[]; reported?: boolean };
+
+export function reserveReviews(meters: Forecast[], starts: Reserved[], reviewers: (lead: string) => string[]) {
+  const held: Record<string, number> = {};
+  for (const start of starts) {
+    if (!start.reviews || start.reported) continue;
+    const readers = new Set(start.id ? reviewers(start.id) : []);
+    for (const key of start.reviews) {
+      const meter = meters.find(m => m.key === key);
+      let spent = 0;
+      if (meter) {
+        for (const id of readers) spent += meter.jobs.get(id)?.points ?? 0;
+        for (const turn of meter.turns) if (readers.has(turn.id))
+          spent += overlap(turn, meter.reflectedAt, meter.now) * meter.price;
+      }
+      held[key] = (held[key] ?? 0) + Math.max(0, reviewCost[key]! - spent);
+    }
+  }
+  for (const meter of meters) meter.setReviewHold(held[meter.key] ?? 0);
+  return held;
 }

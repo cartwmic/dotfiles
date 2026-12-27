@@ -354,3 +354,40 @@ it("a full Google session with no deadline budgets five hours and spaces a finis
   charge.partial = true;
   assert.equal(availableAccounts([a], [start]).length, 0);
 });
+
+it("budgets the lead and its reviews together on the accounts that would read it", async () => {
+  const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const meters = ["codex", "claudeAgent", "antigravity"].map(driver =>
+    forecast({ ...row, driver, perHour: driver === "claudeAgent" ? 4 : 1 }, [done], history, now));
+  const plan = reviewPlan(meters, "any-two", "codex", { leadCost: 2 });
+  assert.deepEqual(plan?.accounts.sort(), ["antigravity", "codex"]);
+  assert.equal(reviewPlan(meters, "never-the-writer", "codex", { leadCost: 2 }), null);
+  assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 33.9 }), null);
+  assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 2, held: { antigravity: 34 } }), null);
+  assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 2, held: { antigravity: 0 } })?.accounts.length, 2);
+});
+
+it("a review keeps its families until exhaustion and cannot count a writer twice", async () => {
+  const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const meters = ["codex", "claudeAgent", "antigravity"].map(driver =>
+    forecast({ ...row, driver }, [done], history, now));
+  const prior = ["codex", "claudeAgent"];
+  assert.equal(reviewPlan(meters, "any-two", "codex")?.accounts.length, 3);
+  assert.deepEqual(reviewPlan(meters, "any-two", "codex", { prior })?.accounts, prior);
+  assert.deepEqual(reviewPlan(meters.slice(1), "any-two", "codex", { prior })?.accounts.sort(), ["antigravity", "claudeAgent"]);
+  assert.equal(reviewPlan(meters.slice(1), "never-the-writer", "antigravity/Claude and GPT", { prior }), null);
+  assert.equal(reviewPlan([meters[0]!, meters[0]!], "any-two", "codex"), null);
+  assert.equal(reviewPlan(meters, "never-the-writer", ""), null);
+});
+
+it("replaces a reservation with measured reviewer work once, then releases it on settlement", async () => {
+  const { reserveReviews } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const meter = forecast(row, [{ ...done, kind: "other", id: "reader" }], history, now);
+  const start = { id: "author", reviews: ["codex", "antigravity"] };
+  const rooms = [meter, forecast({ ...row, driver: "antigravity" }, [done], history, now)];
+  const cost = reserveReviews(rooms, [start], () => ["reader", "reader"]);
+  assert.equal(cost.codex, 0);
+  assert.equal(cost.antigravity, 0.15);
+  assert.equal(reserveReviews(rooms, [{ ...start, reported: true }], () => []).antigravity ?? 0, 0);
+  assert.equal(reserveReviews(rooms, [start], () => []).codex, 0.18);
+});
