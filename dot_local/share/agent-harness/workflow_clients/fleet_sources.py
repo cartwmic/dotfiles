@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from urllib.parse import unquote_plus
+from urllib.parse import parse_qs, unquote_plus
 
 DEFAULT_DB = Path.home() / ".t3/userdata/statev2.sqlite"
 DEFAULT_HQ_ROOT = Path.home() / ".local/share/coordinator-workspace"
@@ -531,11 +531,16 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
         parents = {t["threadId"]: t["title"] for t in threads + closed_leads}
         failures = []
         recorded = set()
-        for parent, child, status, updated, raw in con.execute(
-            """SELECT thread_id, child_thread_id, status, updated_at, payload_json
-               FROM orchestration_v2_projection_subagents WHERE status IN ('failed', 'interrupted')"""
-        ):
-            if parent in parents:
+        parent_ids = list(parents)
+        for i in range(0, len(parent_ids), 200):
+            batch = parent_ids[i : i + 200]
+            ph = ",".join("?" * len(batch))
+            for parent, child, status, updated, raw in con.execute(
+                f"""SELECT thread_id, child_thread_id, status, updated_at, payload_json
+                    FROM orchestration_v2_projection_subagents
+                    WHERE thread_id IN ({ph}) AND status IN ('failed', 'interrupted')""",
+                batch,
+            ):
                 recorded.add(child)
                 helper = json_object(raw)
                 if status == "interrupted" and _omit_interruption(con, child, helper.get("result"), updated, helper.get("id")):
@@ -598,6 +603,7 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
                 run["needsOpenChange"] = True
             (failed_runs if failed else active_runs).append(run)
         decisions_ended = []
+        off_cutoff = min(cutoff, closed_since or cutoff, now - timedelta(days=7))
         for rid, title, status, input_json, result_json, ended_at in con.execute(
             """
             SELECT run_id, title, status, input_json, result_json, ended_at
@@ -609,7 +615,8 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
             res = json_object(result_json)
             key, outcome, choice = (value if isinstance(value, str) else "" for value in map(res.get, ("key", "outcome", "choice")))
             ended = parse_time(ended_at)
-            if ended is not None and in_window(ended, cutoff, until):
+            win_start = off_cutoff if outcome == "off" else cutoff
+            if ended is not None and in_window(ended, win_start, until):
                 decisions_ended.append({"runId": rid, "title": title or rid, "status": status, "key": key, "outcome": outcome,
                                         "choice": choice, "endedAt": ended_at, "asked": json_object(input_json)})
 
@@ -638,7 +645,17 @@ def read_threads_db(db_path, now, cutoff=None, *, closed_since=None, coordinator
 
 SAME_MOMENT = timedelta(minutes=15)
 CATCH_UP_STRETCH = timedelta(hours=6)
-QUOTE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s]*?[?&]text=([^&)\s]*)[^)\s]*\)")
+QUOTE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s?]+\?([^)\s]*)\)")
+
+
+def _decode_quote(m):
+    qs = parse_qs(m.group(1))
+    quoted = (qs.get("text") or [""])[0]
+    comment = (qs.get("comment") or [""])[0].strip()
+    out = "“%s”" % quoted if quoted else ""
+    if comment:
+        out = ("%s %s" % (out, comment)).strip()
+    return out
 
 
 def owner_message_prefix():
@@ -655,7 +672,7 @@ def _is_owner(message_id, role, payload, prefix):
 
 
 def _message_text(payload):
-    return QUOTE.sub(lambda m: "“%s”" % unquote_plus(m.group(1)), str(payload.get("text") or "")).strip()
+    return QUOTE.sub(_decode_quote, str(payload.get("text") or "")).strip()
 
 
 def read_talk(db_path, thread_id, now, *, since=None, connect=connect_ro):
