@@ -43,7 +43,7 @@ Every claim in the report carries the source id, the **verbatim extract** (copie
 
 1. **Answer** in 2 to 5 lines, with your confidence and why.
 2. **Findings**: one row per claim: claim | source id | extract | locator.
-3. **Conflicts and counter-search**: where sources disagree, and which you trust and why. Name the counter-search you ran (the queries for the opposite) and what it returned. If you ran none, say so.
+3. **Conflicts and counter-search**: where sources disagree, and which you trust and why. Search for opposing evidence before publishing. Give the queries and results.
 4. **What I could not find or check**: required in every report, never empty. List inaccessible pages and open questions. Omit unsupported figures and conclusions. If nothing, say what you did to be sure.
 5. **Sources**: the id list.
 6. **Spot check** result (below).

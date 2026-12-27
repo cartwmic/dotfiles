@@ -60,7 +60,7 @@ Write a ≤1-page orientation a cold agent could read instead of the repo.
 Then write the level-1 FRs. Do this **before the parts inventory of Step 2A or 2B**, so the parts do not anchor them (Step 4b uses them): 5 to 9 outcomes the owner would still want after a rewrite, from the owner's words, an interview answers file, and the README or PRD purpose; never from the code's structure. Bad: "Ledger module stores asks" (a DP). Good: "Every owner ask is kept until answered". `quality` and `technical` rows are constraints, not FRs, unless the owner names one as a top-level FR. The owner confirms the list when the session can ask; else mark it `unconfirmed` and put it under Section 8 "Decide": the design is a draft, not final, until the owner confirms them.
 
 **4. Diagnose.** Name the 3–5 tensions that matter (§13): where requirements, simplicity, accuracy and reuse pull apart, and what each resolution costs. That is usually the most valuable part. Then:
-- **A:** give each principle a verdict with its **scope** (pass at module level, fail inside one module: write both) and evidence; rank failures by proven harm; **reproduce each** with a small script against the extracted pin (symlink `node_modules`; no installs; on Node 22.18+ a `.ts` or `.mjs` script runs and imports `.ts` directly) or a scratch clone, else ask what happens and test it in the first increment. Check that each test double the proof relies on does what the real adapter does, and re-run the reproduction with the double the unit tests use.
+- **A:** give the scope and evidence for each verdict (record both if a module passes but a part fails). Rank failures by proven harm; **reproduce each** with a small script against the extracted pin (symlink `node_modules`; no installs; on Node 22.18+ a `.ts` or `.mjs` script runs and imports `.ts` directly) or a scratch clone, else ask what happens and test it in the first increment. Check that each test double the proof relies on does what the real adapter does, and re-run the reproduction with the double the unit tests use.
 - **B:** list gaps (a requirement with no home, an open question), ranked by consequence. Cite evidence or ask a question and name the test.
 - Where the owner's goal is "separable" or "testable on its own", that is not reuse: use a contract-level test and an import fence, not a folder, unless a second user exists.
 
@@ -104,14 +104,14 @@ Mode (A redesign | B new capability) · Goal · Scope · Names in the goal that 
 ## 9. Principles table
 | # | Principle | As found | Target | Evidence |
 |---|---|---|---|---|
-| 1 | Composable components | fail | pass | scope: …; key or decision id; read / sampled / untested |
+| 1 | Composable components | fail | pass | scope: …; key or decision id; read / sampled |
 … one row for each principle; keep each Evidence cell to about 40 words and point to the Section 4 item …
 
 ## 10. Design matrix         (Step 4b; after the principles table so sections 1-9 keep their numbers; FRs come from Step 3)
 FR list and its status (confirmed by the owner | `unconfirmed`) · constraints (Cs) · as-found matrix (mode A) and target matrix, both as rendered by {{ if $blood }}design-matrix{{ else }}design_matrix.py{{ end }} · classification and DP order · fixes (each linked to a Section 5 decision and a Section 6 increment) and simplifications (removal candidates, FRs without a DP) · one honest line on what the matrix shows that {{ if $report }}repo-facts{{ else }}repo_facts.py{{ end }} and an auditing-design-principles pass do not ("nothing new" is allowed)
 ```
 
-Verdicts: `pass`, `fail`, `n/a`; Target may also say `fail (accepted)`. In mode B, write `new` once for the whole As found column unless a row has something real today (say what); an `n/a` row takes one sentence at most. Evidence says what you read and what you did not, and `untested` where the test needs a live run (§14's replay). **Target means after the last increment in Section 6.** The table is required; a design without it is not finished.
+Verdicts: `pass`, `fail`, `n/a`; Target may also say `fail (accepted)`. In mode B, write `new` once for the whole As found column unless a row has something real today (say what); an `n/a` row takes one sentence at most. Cite evidence. If a live test is needed, replace the verdict with a link to the question and experiment in Section 8. **Target means after the last increment in Section 6.** The table is required; a design without it is not finished.
 
 ## How this differs from nearby skills
 
