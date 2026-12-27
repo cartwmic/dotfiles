@@ -377,6 +377,7 @@ esac""")
         import threading
         with sqlite3.connect(meters / "dispatch.lock", check_same_thread=False) as lock:
             lock.execute("BEGIN EXCLUSIVE")
+            # real-clock: SQLite waits in the Node process, which cannot see a Python fake clock or signal a blocked BEGIN.
             release = threading.Timer(1, lock.rollback)
             release.start()
             try:
