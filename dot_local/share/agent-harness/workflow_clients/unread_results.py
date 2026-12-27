@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""unread-results: persistent store and incremental sync for unread reports, pages, files and answers."""
 from __future__ import annotations
 
 import argparse
 from collections import defaultdict
 from contextlib import contextmanager
+import copy
 from datetime import datetime, timedelta, timezone
 import fcntl
 import json
@@ -28,10 +28,16 @@ MONTHS = (
     "July", "August", "September", "October", "November", "December",
 )
 DOC_MARKERS = ("shartifacts.", ".apk", "-trial.internal", "trial.internal")
+DOC_EXTS = (
+    ".pdf", ".html", ".htm", ".csv", ".xlsx", ".docx", ".pptx",
+    ".png", ".jpg", ".jpeg", ".mp4", ".mov", ".zip", ".dmg",
+    ".md", ".json", ".txt",
+)
 QUOTE_RE = re.compile(r"\[Assistant quote\]\(t3-citation://[^)\s]*?[?&]text=([^&)\s]*)[^)\s]*\)")
 SHART_RE = re.compile(r"https?://shartifacts\.[a-z0-9.-]+/(?:view|a)/[A-Za-z0-9_-]+")
 URL_RE = re.compile(r"https?://[^\s)\]>\"']+")
 WORD_RE = re.compile(r"[a-z0-9]{4,}")
+TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 SIGN_IN_ID_RE = re.compile(r"message:mcp:client%3A[^\s:'\"]+:?")
 SEEN_CMD_RE = re.compile(r"(?i)^\s*seen\b")
 BOILERPLATE_SENTENCE_RE = re.compile(
@@ -39,7 +45,6 @@ BOILERPLATE_SENTENCE_RE = re.compile(
 )
 NOISE_PREFIXES = (
     "[Main-handle",
-    "Delegated task ",
     "Background task completed",
     "[run-and-wake",
     "/compact",
@@ -61,16 +66,28 @@ STOP_WORDS = frozenset({
     "changes", "work", "page", "list", "plan", "check", "test", "tests", "review", "reviews", "agent",
     "agents", "thread", "https", "shartifacts", "internal", "view", "whether", "waiting",
 })
+FUNC_WORDS = frozenset({
+    "the", "and", "for", "are", "was", "were", "is", "in", "on", "at", "to", "of",
+    "it", "its", "be", "by", "as", "or", "this", "that", "with", "from", "has", "have", "had",
+})
+SEEN_STOP_WORDS = frozenset({
+    "that", "this", "with", "from", "have", "your", "what", "when", "where", "which", "about",
+    "there", "their", "they", "them", "been", "were", "will", "would", "could", "should", "into",
+    "just", "more", "some", "also", "only", "than", "then", "does", "done", "still", "like", "make",
+    "seen", "clear", "cleared", "read", "item", "items",
+})
+ACK_WORDS = frozenset({"seen", "clear", "cleared", "read", "done", "ack", "acknowledged", "saw", "got"})
 
 USAGE_TEXT = """unread-results: keep unread reports, pages, files and direct-question answers until seen.
 
 Usage:
-  unread-results render [--since ISO] [--thread ID] [--save-shown] [--state PATH] [--log PATH]
-  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--state PATH] [--log PATH]
+  unread-results render [--since ISO] [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]
+  unread-results show (<subject> | --all | --seen) [--thread ID] [--save-shown] [--snapshot-out PATH] [--check-in-id ID] [--state PATH] [--log PATH]
+  unread-results save-shown --thread ID --snapshot PATH [--check-in-id ID] [--state PATH] [--log PATH]
   unread-results seen (<N>... | all | --subject NAME | --backlog) --owner-message ID [--thread ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
   unread-results unseen (<id> | --subject NAME | --match TEXT) [--state PATH] [--log PATH]
-  unread-results backlog-page [--before ISO] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]
-  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
+  unread-results backlog-page [--before ISO] [--save-draft] [--set-url URL] [--label TEXT] [--state PATH] [--log PATH]
+  unread-results sync [--thread ID] [--since ISO] [--notices-file PATH] [--max-chunks N] [--budget-seconds N] [--check-in-id ID] [--db PATH] [--sign-in PATH] [--state PATH] [--log PATH]
 """
 
 SYNC_SYSTEM_PROMPT = """You maintain a persistent unread list of reports, pages, files, task outputs and direct-question answers (including unanswered direct questions) from Main's chat.
@@ -94,6 +111,7 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
   "updates": [
     {
       "id": "existing item id from <state>",
+      "kind": "optional 'doc' when a waiting question now delivers a linked report, page, file or trial",
       "result": "Updated 1-2 plain sentences with the newer answer, finished report, newer version, or correction",
       "links": ["https://..."],
       "source_message_id": "exact message_id supplying the update"
@@ -104,16 +122,20 @@ Output ONLY one valid JSON object (no prose, no markdown fences):
       "id": "existing item id from <state>",
       "seen_message_id": "exact message_id of an OWNER or OWNER_VOICE message that explicitly quotes or plainly answers THIS VERY ITEM"
     }
+  ],
+  "fully_covered_notice_ids": [
+    "exact notice:... id ONLY when EVERY SINGLE sentence, fact, warning, failure and status in that SAVED_NOTICE is completely captured by your adds/updates with NOTHING left over"
   ]
 }
 
 Rules:
-1. One entry per matter, newest state only: if an existing item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD.
+1. One entry per matter, newest state only: if an existing item in <state> is about the same matter (same question answered again, waiting question now answered, newer version or correction of a report/plan), emit UPDATE instead of ADD. If the owner asks a NEW distinct question about an existing report or page, emit a SEPARATE ADD — never overwrite the report's summary with an answer to a separate question.
 2. kind="doc" ONLY for reports, reading reviews, comparisons, audits, shopping/action lists, downloadable files, or hosted trials that have a page/file/trial link. Everything else (answers, unanswered questions, finished results without a page/file/trial link) uses kind="answer".
 3. Do NOT add pure check-in commands ("catch me up", "status?"), pure decision votes ("1 yes", "yes to all"), pure decision-card prompts that belong in Needs me with no requested report/answer, clear/seen commands ("seen 3", "seen all", "seen backlog", "I've seen A, what could be rewritten in B, and C" — NEVER turn a title inside a seen-list into a new question!), or work orders whose only reply so far is "sent to Coordinator / started, not live yet" with no report/answer yet. DO add unanswered direct questions with "Waiting — no answer yet.".
 4. NEVER auto-clear an item just because time passed or the owner sent another message on a different topic. NEVER emit CLEAR for generic commands like "seen 1", "seen all", "seen backlog", or "seen <subject>" — those are handled by the seen command, not sync. Emit CLEAR ONLY when an OWNER/OWNER_VOICE message specifically quotes or plainly answers THAT VERY ITEM's content.
 5. Plain English only; assume the reader remembers nothing; no jargon or internal IDs.
 6. Messages labeled COORDINATOR or SAVED_NOTICE carry results sent to Main by agents or the catch-up queue. Check every sentence of each COORDINATOR or SAVED_NOTICE message independently — even if it ends with "No action needed" and even if MAIN's reply omitted or ignored part of it. Capture EVERY finished report, page, file, submitted report/feedback/action the owner approved, or direct answer to an owner question; emit a separate entry for each distinct matter when one message contains multiple results. Skip purely unsolicited internal chores or routine merge receipts that have no owner ask, requested page/file, or direct answer.
+7. Include a SAVED_NOTICE id in fully_covered_notice_ids ONLY when nothing else remains in that notice (no extra failure, alert, warning, status, or unrelated fact — even a short sentence like 'Deploy failed.' must keep it OUT of fully_covered_notice_ids).
 """
 
 
@@ -140,7 +162,10 @@ def scrub_sign_in_ids(text: str) -> str:
 
 def is_doc_url(url: str) -> bool:
     low = (url or "").lower()
-    return any(m in low for m in DOC_MARKERS)
+    if any(m in low for m in DOC_MARKERS):
+        return True
+    path = low.split("?", 1)[0].split("#", 1)[0]
+    return path.endswith(DOC_EXTS)
 
 
 def is_doc_item(item: dict) -> bool:
@@ -196,13 +221,12 @@ def resolve_log_path(given: str | None) -> Path:
 
 
 @contextmanager
-def state_lock(state_path: Path):
+def file_lock(lock_path: Path):
     try:
-        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        lock_path = Path(str(state_path) + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     except OSError as exc:
-        raise Failure(f"cannot open lock for {state_path}: {exc}", 1) from exc
+        raise Failure(f"cannot open lock {lock_path}: {exc}", 1) from exc
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -211,6 +235,14 @@ def state_lock(state_path: Path):
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+
+def state_lock(state_path: Path):
+    return file_lock(Path(str(state_path) + ".lock"))
+
+
+def sync_lock(state_path: Path):
+    return file_lock(Path(str(state_path) + ".sync.lock"))
 
 
 def empty_store() -> dict:
@@ -246,13 +278,13 @@ def load_store(path: Path) -> dict:
     return doc
 
 
-def save_store(path: Path, store: dict) -> None:
+def write_private_json(path: Path, payload: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".unread-results-")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(store, handle, indent=2, ensure_ascii=True)
+                json.dump(payload, handle, indent=2, ensure_ascii=True)
                 handle.write("\n")
             os.chmod(tmp, 0o600)
             os.replace(tmp, path)
@@ -263,7 +295,27 @@ def save_store(path: Path, store: dict) -> None:
                 pass
             raise
     except OSError as exc:
-        raise Failure(f"cannot save state {path}: {exc}", 1) from exc
+        raise Failure(f"cannot save {path}: {exc}", 1) from exc
+
+
+def save_store(path: Path, store: dict) -> None:
+    write_private_json(path, store)
+
+
+def load_snapshot(path: Path) -> dict:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise Failure(f"cannot read snapshot {path}: {exc}", 1) from exc
+    try:
+        doc = json.loads(raw)
+    except ValueError as exc:
+        raise Failure(f"invalid snapshot JSON in {path}: {exc}", 2) from exc
+    if not isinstance(doc, dict) or not isinstance(doc.get("ids"), list):
+        raise Failure(f"invalid snapshot schema in {path}", 2)
+    doc.setdefault("utc", "")
+    doc.setdefault("versions", {})
+    return doc
 
 
 def write_log(path: Path, row: dict) -> None:
@@ -275,13 +327,13 @@ def write_log(path: Path, row: dict) -> None:
         pass
 
 
-def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[str], list[str]]:
+def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[str], list[str], dict[str, str]]:
     items = store.get("items") or []
     active = [it for it in items if it.get("status") == "unread" and not it.get("in_backlog")]
     backlog_unread = [it for it in items if it.get("status") == "unread" and it.get("in_backlog")]
 
     if not active and not backlog_unread:
-        return ["Nothing unread."], []
+        return ["Nothing unread."], [], {}
 
     new_docs, new_ans, old_docs, old_ans = [], [], [], []
     for it in active:
@@ -298,6 +350,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
 
     lines: list[str] = []
     shown_ids: list[str] = []
+    versions: dict[str, str] = {}
     n = 0
 
     if new_docs:
@@ -305,6 +358,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
         for it in new_docs:
             n += 1
             shown_ids.append(it["id"])
+            versions[it["id"]] = item_time(it)
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
             lines.append(f"{n}. {flat(it.get('title') or it.get('subject'))} — {flat(it.get('request'))}")
             lines.append(f"   {flat(it.get('result'))}{lnk}")
@@ -314,6 +368,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
         for it in new_ans:
             n += 1
             shown_ids.append(it["id"])
+            versions[it["id"]] = item_time(it)
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
             lines.append(f"{n}. {flat(it.get('title') or it.get('subject'))} — {flat(it.get('request'))}")
             lines.append(f"   {flat(it.get('result'))}{lnk}")
@@ -333,6 +388,7 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
             for it in sorted(lst, key=lambda x: (item_time(x), str(x.get("id") or "")), reverse=True):
                 n += 1
                 shown_ids.append(it["id"])
+                versions[it["id"]] = item_time(it)
                 lnk = f" {it['links'][0]}" if it.get("links") else ""
                 lines.append(f"{n}. {flat(it.get('title'))} — {first_sentence(it.get('result') or '')}{lnk}")
 
@@ -342,6 +398,8 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
         for it in old_ans:
             by_sub_a[str(it.get("subject") or "General")].append(it)
         for sub, lst in sorted(by_sub_a.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            for it in lst:
+                versions[it["id"]] = item_time(it)
             oldest = min(str(x.get("asked_at") or x.get("updated_at") or "") for x in lst)
             lines.append(f'- {sub}, {len(lst)} unread, oldest {format_day_month(oldest)}; say "show {sub}"')
 
@@ -358,22 +416,22 @@ def render_catchup(store: dict, since: str | None, thread: str) -> tuple[list[st
         )
 
     lines.append('Clear with "seen 1", "seen all" (this list only), "seen <subject>", "seen backlog", "show <subject>", or "bring back ...".')
-    return lines, shown_ids
+    return lines, shown_ids, versions
 
 
-def render_show(store: dict, subject: str | None, show_all: bool, show_seen: bool) -> tuple[list[str], list[str]]:
+def render_show(store: dict, subject: str | None, show_all: bool, show_seen: bool) -> tuple[list[str], list[str], dict[str, str]]:
     items = store.get("items") or []
     if show_seen:
         matched = [it for it in items if it.get("status") == "seen"]
         matched.sort(key=lambda x: (str(x.get("seen_at") or ""), str(x.get("id") or "")), reverse=True)
         if not matched:
-            return ["No seen items."], []
+            return ["No seen items."], [], {}
         lines = [f"## Seen items ({len(matched)})"]
         for i, it in enumerate(matched, 1):
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
             lines.append(f"{i}. [{it['id']}] ({it.get('subject')}) {flat(it.get('title'))} — {flat(it.get('request'))}")
             lines.append(f"   {flat(it.get('result'))}{lnk}")
-        return lines, []
+        return lines, [], {}
 
     unread = [it for it in items if it.get("status") == "unread"]
     if show_all:
@@ -385,7 +443,7 @@ def render_show(store: dict, subject: str | None, show_all: bool, show_seen: boo
         heading = f"## {subject} ({len(matched)} unread)"
 
     if not matched:
-        return [f"No unread items for {subject}." if subject else "Nothing unread."], []
+        return [f"No unread items for {subject}." if subject else "Nothing unread."], [], {}
 
     docs = sorted([it for it in matched if is_doc_item(it)], key=lambda x: (item_time(x), str(x.get("id") or "")), reverse=True)
     others = sorted([it for it in matched if not is_doc_item(it)], key=lambda x: (item_time(x), str(x.get("id") or "")), reverse=True)
@@ -393,20 +451,24 @@ def render_show(store: dict, subject: str | None, show_all: bool, show_seen: boo
 
     lines = [heading]
     shown_ids: list[str] = []
+    versions: dict[str, str] = {}
     for i, it in enumerate(ordered, 1):
         shown_ids.append(it["id"])
+        versions[it["id"]] = item_time(it)
         lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
         lines.append(f"{i}. {flat(it.get('title'))} — {flat(it.get('request'))}")
         lines.append(f"   {flat(it.get('result'))}{lnk}")
     lines.append('Clear with "seen 1", "seen all" (this list only), or "seen <subject>".')
-    return lines, shown_ids
+    return lines, shown_ids, versions
 
 
-def render_backlog_page(store: dict, before: str | None = None) -> list[str]:
+def render_backlog_page(store: dict, before: str | None = None) -> tuple[list[str], list[str], dict[str, str]]:
     unread = [
         it for it in (store.get("items") or [])
         if it.get("status") == "unread" and (not before or item_time(it) <= before)
     ]
+    shown_ids = [it["id"] for it in unread]
+    versions = {it["id"]: item_time(it) for it in unread}
     meta = store.get("backlog") or {}
     label = flat(meta.get("label") or "19 December backlog")
     n_docs = sum(1 for it in unread if is_doc_item(it))
@@ -414,7 +476,7 @@ def render_backlog_page(store: dict, before: str | None = None) -> list[str]:
     lines = [f"# {label} ({len(unread)} unread: {n_docs} pages/files/trials, {n_other} answers & results)", ""]
     if not unread:
         lines.append("Nothing unread.")
-        return lines
+        return lines, shown_ids, versions
     by_sub: dict[str, list[dict]] = defaultdict(list)
     for it in unread:
         by_sub[str(it.get("subject") or "General")].append(it)
@@ -438,7 +500,7 @@ def render_backlog_page(store: dict, before: str | None = None) -> list[str]:
             lnk = " " + " ".join(it.get("links") or []) if it.get("links") else ""
             lines.append(f"{idx}. **{flat(it.get('title'))}** ({date_s}) — {first_sentence(it.get('result') or '')}{lnk}")
         lines.append("")
-    return lines
+    return lines, shown_ids, versions
 
 
 def read_sign_in_prefix(sign_in_path: Path) -> str | None:
@@ -491,18 +553,86 @@ def verify_owner_message(db_path: Path, sign_in_path: Path, message_id: str, exp
     return str(created_at or now_utc_str()), text
 
 
-def msg_names_other_subject(msg_text: str, shown_subjects: list[str]) -> bool:
-    low = flat(msg_text).lower()
-    if not low.startswith("seen "):
+def split_words_lower(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", (text or "").lower())
+
+
+def extract_mentioned_numbers(text: str) -> set[int]:
+    low = (text or "").lower()
+    nums: set[int] = set()
+    for m in re.finditer(r"(?<![a-z0-9])(\d+)(?:\s*(?:-|\.\.|to\s)\s*(\d+))?(?![a-z])", low):
+        n1 = int(m.group(1))
+        nums.add(n1)
+        if m.group(2):
+            n2 = int(m.group(2))
+            if n2 >= n1 and n2 - n1 <= 500:
+                nums.update(range(n1, n2 + 1))
+    return nums
+
+
+def subject_matches_words(subject: str, low_text: str, words: list[str]) -> bool:
+    want = flat(subject).lower()
+    if not want:
         return False
-    rest = low[5:].strip()
-    if not rest or rest in ("all", "them", "both", "everything", "backlog") or rest.isdigit():
-        return False
-    for sub in shown_subjects:
-        sl = sub.strip().lower()
-        if sl and (rest == sl or sl in rest):
-            return False
-    return True
+    if want in low_text:
+        return True
+    wset = set(words)
+    sig = [w for w in split_words_lower(want) if len(w) >= 3 and w != "and"]
+    return bool(sig) and all(w in wset for w in sig)
+
+
+def text_matches_item(words: list[str], item: dict) -> bool:
+    wset = set(words)
+    item_words = split_words_lower(f"{item.get('title') or ''} {item.get('request') or ''}")
+    hits = {w for w in item_words if len(w) >= 4 and w not in SEEN_STOP_WORDS and w in wset}
+    return len(hits) >= 2
+
+
+def validate_owner_seen_text(
+    owner_msg_text: str,
+    targets: list[str],
+    subject: str | None,
+    backlog: bool,
+    target_nums: list[int],
+    target_items: list[dict],
+    shown_subjects: list[str],
+) -> None:
+    low = flat(owner_msg_text).lower()
+    words = split_words_lower(low)
+    wset = set(words)
+    if not (wset & ACK_WORDS):
+        raise Failure("owner message does not acknowledge or clear items", 2)
+    if backlog:
+        if not ("backlog" in wset or "19 dec" in low or "dec 19" in low or "december" in wset):
+            raise Failure("owner message does not clear the backlog", 2)
+        return
+    if subject and subject.strip():
+        if not subject_matches_words(subject, low, words):
+            raise Failure(f"owner message does not name subject '{subject}'", 2)
+        return
+    nums = extract_mentioned_numbers(low)
+    if len(targets) == 1 and targets[0].lower() == "all":
+        if not (wset & {"all", "everything", "them", "both"}):
+            raise Failure("owner message does not say to clear all shown items", 2)
+        if nums:
+            raise Failure("owner message names specific item numbers instead of all", 2)
+        distinct_subs = {s.strip().lower() for s in shown_subjects if s.strip()}
+        if len(distinct_subs) > 1:
+            for s in shown_subjects:
+                if subject_matches_words(s, low, words):
+                    raise Failure("owner message names a single subject instead of all shown items", 2)
+        if low.startswith("seen "):
+            rest = low[5:].strip()
+            if rest and rest not in ("all", "them", "both", "everything", "them all"):
+                rest_words = split_words_lower(rest)
+                if not any(subject_matches_words(s, rest, rest_words) for s in shown_subjects) and "all" not in rest_words:
+                    raise Failure("owner message names a subject outside the last shown list", 2)
+        return
+    for n, it in zip(target_nums, target_items):
+        if n in nums:
+            continue
+        if nums or not text_matches_item(words, it):
+            raise Failure(f"owner message does not match item {n}", 2)
 
 
 def apply_seen(
@@ -514,62 +644,93 @@ def apply_seen(
     owner_msg_id: str,
     seen_at: str,
     owner_msg_text: str = "",
-) -> list[str]:
+) -> tuple[list[str], dict[str, str]]:
     by_id = {it["id"]: it for it in store.get("items") or []}
-    to_clear: list[dict] = []
+    clear_vers: dict[str, str] = {}
 
     if backlog:
-        to_clear = [
-            it for it in (store.get("items") or [])
-            if it.get("status") == "unread" and it.get("in_backlog") and item_time(it) <= seen_at
-        ]
-    elif subject:
+        validate_owner_seen_text(owner_msg_text, targets, subject, True, [], [], [])
+        b_meta = store.get("backlog") or {}
+        b_vers = b_meta.get("versions") if isinstance(b_meta, dict) and isinstance(b_meta.get("versions"), dict) else {}
+        b_cut = str(b_meta.get("cutoff") or "") if isinstance(b_meta, dict) else ""
+        for it in store.get("items") or []:
+            if it.get("status") != "unread" or not it.get("in_backlog"):
+                continue
+            if b_vers:
+                shown_ver = str(b_vers.get(it["id"]) or "")
+                if not shown_ver:
+                    continue
+            else:
+                shown_ver = b_cut or seen_at
+            if item_time(it) <= shown_ver:
+                clear_vers[it["id"]] = shown_ver
+    elif subject and subject.strip():
+        validate_owner_seen_text(owner_msg_text, targets, subject, False, [], [], [])
         want = subject.strip().lower()
-        to_clear = [
-            it for it in (store.get("items") or [])
-            if it.get("status") == "unread" and str(it.get("subject") or "").strip().lower() == want and item_time(it) <= seen_at
-        ]
+        shot = (store.get("last_shown") or {}).get(thread)
+        shot_vers = shot.get("versions") if isinstance(shot, dict) and isinstance(shot.get("versions"), dict) else {}
+        shot_utc = str(shot.get("utc") or "") if isinstance(shot, dict) else ""
+        b_meta = store.get("backlog") or {}
+        b_vers = b_meta.get("versions") if isinstance(b_meta, dict) and isinstance(b_meta.get("versions"), dict) else {}
+        for it in store.get("items") or []:
+            if it.get("status") != "unread" or str(it.get("subject") or "").strip().lower() != want:
+                continue
+            shown_ver = str(shot_vers.get(it["id"]) or b_vers.get(it["id"]) or (shot_utc if isinstance(shot, dict) and shot_utc else seen_at))
+            if item_time(it) <= shown_ver and item_time(it) <= seen_at:
+                clear_vers[it["id"]] = shown_ver
     else:
         shot = (store.get("last_shown") or {}).get(thread)
         shown_ids = list(shot.get("ids") or []) if isinstance(shot, dict) else []
         if not shown_ids:
             raise Failure("nothing was shown in this thread yet: run render or show first", 2)
         shot_utc = str(shot.get("utc") or "") if isinstance(shot, dict) else ""
+        shot_vers = shot.get("versions") if isinstance(shot, dict) and isinstance(shot.get("versions"), dict) else {}
         if shot_utc and seen_at < shot_utc:
             raise Failure("owner message predates the last shown list", 2)
+        shown_subs = [str(by_id[iid].get("subject") or "") for iid in shown_ids if iid in by_id]
         if len(targets) == 1 and targets[0].lower() == "all":
-            shown_subs = [str(by_id[iid].get("subject") or "") for iid in shown_ids if iid in by_id]
-            if msg_names_other_subject(owner_msg_text, shown_subs):
-                raise Failure("owner message names a subject outside the last shown list", 2)
+            validate_owner_seen_text(owner_msg_text, targets, None, False, [], [], shown_subs)
             selected_ids = shown_ids
         else:
             selected_ids = []
+            target_nums: list[int] = []
+            target_items: list[dict] = []
             for tok in targets:
                 if not tok.isdigit():
                     raise Failure(f"expected item number or 'all', got {tok!r}", 2)
                 idx = int(tok)
                 if idx < 1 or idx > len(shown_ids):
                     raise Failure(f"item {idx} is out of range (last shown has 1..{len(shown_ids)})", 2)
-                selected_ids.append(shown_ids[idx - 1])
-        seen_set = set()
+                sid = shown_ids[idx - 1]
+                selected_ids.append(sid)
+                target_nums.append(idx)
+                target_items.append(by_id.get(sid) or {})
+            validate_owner_seen_text(owner_msg_text, targets, None, False, target_nums, target_items, shown_subs)
         for iid in selected_ids:
-            if iid not in seen_set and iid in by_id and by_id[iid].get("status") == "unread":
-                seen_set.add(iid)
-                if item_time(by_id[iid]) <= seen_at:
-                    to_clear.append(by_id[iid])
+            shown_ver = str(shot_vers.get(iid) or shot_utc or seen_at)
+            clear_vers[iid] = shown_ver
 
     cleared_ids: list[str] = []
-    for it in to_clear:
+    cleared_versions: dict[str, str] = {}
+    for it in store.get("items") or []:
+        if it.get("status") != "unread" or it["id"] not in clear_vers:
+            continue
+        shown_ver = clear_vers[it["id"]]
+        if item_time(it) > shown_ver:
+            continue
         it["status"] = "seen"
         it["seen_at"] = seen_at
+        it["seen_version_at"] = shown_ver
         it["seen_message_id"] = owner_msg_id
         it["seen_how"] = "explicit"
         cleared_ids.append(it["id"])
-    return cleared_ids
+        cleared_versions[it["id"]] = shown_ver
+    return cleared_ids, cleared_versions
 
 
-def apply_unseen(store: dict, item_id: str | None, subject: str | None, match_text: str | None, now_utc: str) -> list[str]:
+def apply_unseen(store: dict, item_id: str | None, subject: str | None, match_text: str | None, now_utc: str) -> tuple[list[str], dict[str, str]]:
     restored_ids: list[str] = []
+    restored_versions: dict[str, str] = {}
     for it in store.get("items") or []:
         if it.get("status") != "seen":
             continue
@@ -586,11 +747,39 @@ def apply_unseen(store: dict, item_id: str | None, subject: str | None, match_te
         if hit:
             it["status"] = "unread"
             it["seen_at"] = None
+            it["seen_version_at"] = None
             it["seen_message_id"] = None
             it["seen_how"] = None
             it["restored_at"] = now_utc
             restored_ids.append(it["id"])
-    return restored_ids
+            restored_versions[it["id"]] = item_time(it)
+    return restored_ids, restored_versions
+
+
+def apply_backlog_set_url(store: dict, url: str, label: str) -> tuple[list[str], dict[str, str]]:
+    draft = store.get("backlog_draft")
+    if not isinstance(draft, dict) or not isinstance(draft.get("versions"), dict):
+        raise Failure("no saved backlog draft: run 'unread-results backlog-page --save-draft' first", 2)
+    draft_vers = draft["versions"]
+    marked_ids: list[str] = []
+    marked_versions: dict[str, str] = {}
+    for it in store.get("items") or []:
+        if it.get("status") != "unread":
+            continue
+        draft_ver = draft_vers.get(it["id"])
+        if not draft_ver or item_time(it) > str(draft_ver):
+            continue
+        it["in_backlog"] = True
+        marked_ids.append(it["id"])
+        marked_versions[it["id"]] = str(draft_ver)
+    store["backlog"] = {
+        "label": label,
+        "url": url.strip(),
+        "cutoff": str(draft.get("before") or ""),
+        "versions": marked_versions,
+    }
+    store.pop("backlog_draft", None)
+    return marked_ids, marked_versions
 
 
 def prepend_unique_links(existing: list[str], incoming: list[str]) -> list[str]:
@@ -598,20 +787,32 @@ def prepend_unique_links(existing: list[str], incoming: list[str]) -> list[str]:
     return list(dict.fromkeys(added + [s for s in existing if s]))
 
 
+def append_unique_links(existing: list[str], incoming: list[str]) -> list[str]:
+    added = [s for s in (str(x or "").strip() for x in incoming) if s]
+    return list(dict.fromkeys([s for s in existing if s] + added))
+
+
+def _norm_req(text: str) -> str:
+    return flat(text).lower()
+
+
 def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verified_owners: dict[str, tuple[str, str]] | None = None) -> dict:
     by_id = {it["id"]: it for it in store["items"]}
-    by_doc_link: dict[str, dict] = {}
+    by_replay: dict[tuple[str, str], dict] = {}
     explicit_seen_ids = {
         str(it.get("seen_message_id") or "")
         for it in store["items"]
         if it.get("seen_how") == "explicit" and it.get("seen_message_id")
     }
     for it in store["items"]:
-        for u in it.get("links") or []:
-            if u and is_doc_url(u):
-                by_doc_link[u.rstrip("/")] = it
+        smid = str(it.get("source_message_id") or "")
+        if smid:
+            by_replay[(smid, _norm_req(it.get("request") or ""))] = it
 
-    counts = {"added": 0, "updated": 0, "cleared": 0, "rejected_clears": 0}
+    counts: dict[str, object] = {
+        "added": 0, "updated": 0, "cleared": 0, "rejected_clears": 0,
+        "added_ids": [], "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
+    }
     owners = verified_owners or {}
     now_s = now_utc_str()
 
@@ -623,30 +824,40 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             continue
         upd_at = str(u.get("updated_at") or "")
         cur_at = item_time(it)
+        incoming_links = list(u.get("links") or [])
         if upd_at and cur_at and upd_at < cur_at:
+            if incoming_links:
+                merged = append_unique_links(list(it.get("links") or []), incoming_links)
+                if merged != list(it.get("links") or []):
+                    it["links"] = merged
+                    if u.get("kind") == "doc" or any(is_doc_url(x) for x in merged):
+                        it["kind"] = "doc"
+                    counts["updated"] = int(counts["updated"]) + 1
+                    counts["updated_ids"].append(it["id"])
             continue
         new_res = flat(u.get("result") or "")
         if new_res:
             it["result"] = new_res
-        new_links = prepend_unique_links(list(it.get("links") or []), list(u.get("links") or []))
+        new_links = prepend_unique_links(list(it.get("links") or []), incoming_links)
         it["links"] = new_links
-        for lnk in new_links:
-            if is_doc_url(lnk):
-                by_doc_link[lnk.rstrip("/")] = it
-        if any(is_doc_url(x) for x in new_links):
+        if u.get("kind") == "doc" or any(is_doc_url(x) for x in new_links):
             it["kind"] = "doc"
         if u.get("source_message_id"):
             it["source_message_id"] = str(u["source_message_id"])
+            by_replay[(it["source_message_id"], _norm_req(it.get("request") or ""))] = it
         if upd_at:
             it["updated_at"] = max(cur_at, upd_at)
-        if it.get("status") != "seen" or (upd_at and upd_at > str(it.get("seen_at") or "")):
+        seen_ver = str(it.get("seen_version_at") or it.get("seen_at") or "")
+        if it.get("status") != "seen" or (upd_at and upd_at > seen_ver):
             it["status"] = "unread"
             it["in_backlog"] = False
             it["seen_at"] = None
+            it["seen_version_at"] = None
             it["seen_message_id"] = None
             it["seen_how"] = None
             it["recorded_at"] = now_s
-        counts["updated"] += 1
+        counts["updated"] = int(counts["updated"]) + 1
+        counts["updated_ids"].append(it["id"])
 
     for a in ops.get("adds") or []:
         if not isinstance(a, dict):
@@ -658,28 +869,36 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         links = list(dict.fromkeys(str(x).strip() for x in (a.get("links") or []) if str(x).strip()))
         asked_at = str(a.get("asked_at") or now_s)
         upd_at = str(a.get("updated_at") or asked_at)
-        dup = next((by_doc_link[l.rstrip("/")] for l in links if is_doc_url(l) and l.rstrip("/") in by_doc_link), None)
+        src_mid = str(a.get("source_message_id") or a.get("asked_message_id") or "")
+        dup = by_replay.get((src_mid, _norm_req(req))) if src_mid else None
         if dup is not None:
             cur_at = item_time(dup)
             if cur_at and upd_at < cur_at:
+                if links:
+                    merged = append_unique_links(list(dup.get("links") or []), links)
+                    if merged != list(dup.get("links") or []):
+                        dup["links"] = merged
+                        if a.get("kind") == "doc" or any(is_doc_url(x) for x in merged):
+                            dup["kind"] = "doc"
+                        counts["updated"] = int(counts["updated"]) + 1
+                        counts["updated_ids"].append(dup["id"])
                 continue
             dup["result"] = res
             dup["links"] = prepend_unique_links(list(dup.get("links") or []), links)
-            for l in dup["links"]:
-                if is_doc_url(l):
-                    by_doc_link[l.rstrip("/")] = dup
-            dup["kind"] = "doc"
+            if a.get("kind") == "doc" or any(is_doc_url(x) for x in dup["links"]):
+                dup["kind"] = "doc"
             dup["updated_at"] = max(cur_at, upd_at)
-            if a.get("source_message_id"):
-                dup["source_message_id"] = str(a["source_message_id"])
-            if dup.get("status") != "seen" or upd_at > str(dup.get("seen_at") or ""):
+            seen_ver = str(dup.get("seen_version_at") or dup.get("seen_at") or "")
+            if dup.get("status") != "seen" or upd_at > seen_ver:
                 dup["status"] = "unread"
                 dup["in_backlog"] = False
                 dup["seen_at"] = None
+                dup["seen_version_at"] = None
                 dup["seen_message_id"] = None
                 dup["seen_how"] = None
                 dup["recorded_at"] = now_s
-            counts["updated"] += 1
+            counts["updated"] = int(counts["updated"]) + 1
+            counts["updated_ids"].append(dup["id"])
             continue
 
         store["seq"] = int(store.get("seq", 0)) + 1
@@ -697,20 +916,21 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             "asked_message_id": str(a.get("asked_message_id") or ""),
             "updated_at": upd_at,
             "recorded_at": now_s,
-            "source_message_id": str(a.get("source_message_id") or a.get("asked_message_id") or ""),
+            "source_message_id": src_mid,
             "in_backlog": bool(a.get("in_backlog", False)),
             "status": "unread",
             "seen_at": None,
+            "seen_version_at": None,
             "seen_message_id": None,
             "seen_how": None,
             "restored_at": None,
         }
         store["items"].append(item)
         by_id[new_id] = item
-        for l in links:
-            if is_doc_url(l):
-                by_doc_link[l.rstrip("/")] = item
-        counts["added"] += 1
+        if src_mid:
+            by_replay[(src_mid, _norm_req(req))] = item
+        counts["added"] = int(counts["added"]) + 1
+        counts["added_ids"].append(new_id)
 
     for c in ops.get("clears") or []:
         if not isinstance(c, dict):
@@ -718,7 +938,7 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
         it = by_id.get(c.get("id"))
         seen_id = str(c.get("seen_message_id") or "")
         if not it or it.get("status") != "unread" or not seen_id or seen_id in explicit_seen_ids:
-            counts["rejected_clears"] += 1
+            counts["rejected_clears"] = int(counts["rejected_clears"]) + 1
             continue
         if seen_id in owners:
             seen_at, seen_text = owners[seen_id]
@@ -726,19 +946,23 @@ def apply_ops(store: dict, ops: dict, db_path: Path, sign_in_path: Path, verifie
             try:
                 seen_at, seen_text = verify_owner_message(db_path, sign_in_path, seen_id)
             except Failure:
-                counts["rejected_clears"] += 1
+                counts["rejected_clears"] = int(counts["rejected_clears"]) + 1
                 continue
         if SEEN_CMD_RE.match(seen_text or ""):
-            counts["rejected_clears"] += 1
+            counts["rejected_clears"] = int(counts["rejected_clears"]) + 1
             continue
-        if seen_at < item_time(it) or seen_at <= str(it.get("restored_at") or ""):
-            counts["rejected_clears"] += 1
+        cur_ver = item_time(it)
+        if seen_at < cur_ver or seen_at <= str(it.get("restored_at") or ""):
+            counts["rejected_clears"] = int(counts["rejected_clears"]) + 1
             continue
         it["status"] = "seen"
         it["seen_at"] = seen_at
+        it["seen_version_at"] = cur_ver
         it["seen_message_id"] = seen_id
         it["seen_how"] = "reacted"
-        counts["cleared"] += 1
+        counts["cleared"] = int(counts["cleared"]) + 1
+        counts["cleared_ids"].append(it["id"])
+        counts["cleared_versions"][it["id"]] = cur_ver
 
     return counts
 
@@ -772,8 +996,18 @@ def read_scrub_terms(path: Path | None = None) -> list[str]:
         if env_path:
             terms.update(_read_terms_file(Path(env_path), required=True))
         else:
-            terms.update(_read_terms_file(DEFAULT_SCRUB_TERMS, required=False))
-            terms.update(_read_terms_file(DEFAULT_PTC_TERMS, required=False))
+            found = False
+            for candidate in (DEFAULT_SCRUB_TERMS, DEFAULT_PTC_TERMS):
+                if candidate.exists():
+                    terms.update(_read_terms_file(candidate, required=True))
+                    found = True
+            if not found:
+                raise Failure(
+                    f"private scrub terms missing: create {DEFAULT_SCRUB_TERMS} or {DEFAULT_PTC_TERMS} before syncing",
+                    1,
+                )
+    if not terms:
+        raise Failure("private scrub terms file contains no usable terms", 1)
     return sorted(terms, key=len, reverse=True)
 
 
@@ -792,7 +1026,12 @@ def extract_keywords(text: str) -> set[str]:
     return {w for w in WORD_RE.findall((text or "").lower()) if w not in STOP_WORDS}
 
 
-def non_boilerplate_sentences(text: str) -> list[str]:
+def sentence_tokens(text: str) -> set[str]:
+    no_urls = URL_RE.sub(" ", text or "")
+    return {w for w in TOKEN_RE.findall(no_urls.lower()) if w not in FUNC_WORDS}
+
+
+def split_notice_sentences(text: str) -> list[str]:
     cleaned = re.sub(
         r"(?m)^(?:Earlier update \([^)]*\)\.\s*|Later corrections take precedence\.\s*|Agent update from [^:\n]+:\s*|Saved notice from [^:\n]+:\s*|\[Part \d+/\d+\]\s*)+",
         "",
@@ -801,46 +1040,71 @@ def non_boilerplate_sentences(text: str) -> list[str]:
     out: list[str] = []
     for part in re.split(r"(?<=[.!?])\s+|\n+", cleaned):
         sent = flat(part)
-        if len(sent) < 25 or BOILERPLATE_SENTENCE_RE.match(sent):
+        if not sent:
             continue
-        if len(extract_keywords(sent)) >= 3:
+        if sentence_tokens(sent) or URL_RE.search(sent):
             out.append(sent)
     return out
 
 
-def find_omitted_agent_results(ch: list[dict], touched_kw: set[str]) -> list[tuple[str, dict]]:
+def _norm_url(u: str) -> str:
+    return str(u or "").strip().rstrip(".,;:!?/")
+
+
+def find_omitted_agent_results(ch: list[dict], touched_tokens: set[str], touched_urls: set[str]) -> list[tuple[str, dict]]:
     omitted: list[tuple[str, dict]] = []
     seen_s: set[str] = set()
     for m in ch:
         if m["speaker"] not in ("COORDINATOR", "SAVED_NOTICE"):
             continue
-        for sent in non_boilerplate_sentences(m["text"]):
-            skw = extract_keywords(sent)
-            if len(skw & touched_kw) < 2 and sent not in seen_s:
+        for sent in split_notice_sentences(m["text"]):
+            if BOILERPLATE_SENTENCE_RE.match(sent):
+                continue
+            surls = {_norm_url(u) for u in URL_RE.findall(sent)}
+            stoks = sentence_tokens(sent)
+            if not surls and len(stoks) < 2:
+                continue
+            url_missing = bool(surls - touched_urls)
+            tok_cov = (len(stoks & touched_tokens) / len(stoks)) if stoks else 1.0
+            if (url_missing or tok_cov < 0.6) and sent not in seen_s:
                 seen_s.add(sent)
                 omitted.append((sent, m))
     return omitted
 
 
-def notice_fully_promoted(notice_text: str, promoted_items: list[dict]) -> bool:
-    if not promoted_items:
-        return False
-    covered_kw: set[str] = set()
+def evaluate_notice_coverage(
+    notice_text: str,
+    matched_items: list[dict],
+    model_claimed_full: bool,
+) -> tuple[bool, str | None]:
+    if not matched_items:
+        return False, None
+    covered_tokens: set[str] = set()
     covered_urls: set[str] = set()
-    for it in promoted_items:
-        covered_kw |= extract_keywords(f"{it.get('subject')} {it.get('title')} {it.get('request')} {it.get('result')}")
+    for it in matched_items:
+        covered_tokens |= sentence_tokens(f"{it.get('subject')} {it.get('title')} {it.get('request')} {it.get('result')}")
         for u in it.get("links") or []:
             if u:
-                covered_urls.add(str(u).rstrip("/"))
-    sents = non_boilerplate_sentences(notice_text)
+                covered_urls.add(_norm_url(u))
+    sents = split_notice_sentences(notice_text)
     if not sents:
-        return True
+        return model_claimed_full, None
+    covered: list[str] = []
+    uncovered: list[str] = []
     for sent in sents:
-        skw = extract_keywords(sent)
-        surls = {u.rstrip("/") for u in URL_RE.findall(sent)}
-        if not ((surls and (surls & covered_urls)) or len(skw & covered_kw) >= 2):
-            return False
-    return True
+        surls = {_norm_url(u) for u in URL_RE.findall(sent)}
+        stoks = sentence_tokens(sent)
+        urls_ok = surls <= covered_urls
+        toks_ok = (stoks <= covered_tokens) if stoks else bool(surls and urls_ok)
+        if urls_ok and toks_ok:
+            covered.append(sent)
+        else:
+            uncovered.append(sent)
+    if not uncovered and model_claimed_full:
+        return True, None
+    if uncovered and covered:
+        return False, " ".join(uncovered)
+    return False, None
 
 
 def compact_alnum(text: str) -> str:
@@ -861,7 +1125,7 @@ def build_bounded_state(
     subjects = sorted({sc(it.get("subject") or "General") for it in items})
     chunk_text = "\n".join(m["text"] for m in chunk_msgs)
     chunk_compact = compact_alnum(chunk_text)
-    chunk_urls = {u.rstrip("/") for u in SHART_RE.findall(chunk_text)}
+    chunk_urls = {u.rstrip("/") for u in URL_RE.findall(chunk_text)}
     chunk_kw = extract_keywords(chunk_text)
     has_seen_ack = any(
         m.get("speaker") in ("OWNER", "OWNER_VOICE") and "seen" in (m.get("text") or "").lower()
@@ -887,7 +1151,19 @@ def build_bounded_state(
     scored.sort(key=lambda x: (-x[0], -x[1]))
     limit = 45 if has_seen_ack else 25
     selected = [it for _, _, it in scored[:limit]] + recent
-    seen = [it for it in items if it.get("status") == "seen"][-10:]
+
+    all_seen = [it for it in items if it.get("status") == "seen"]
+    recent_seen = all_seen[-10:]
+    recent_seen_ids = {it["id"] for it in recent_seen}
+    extra_seen = []
+    for it in all_seen:
+        if it["id"] in recent_seen_ids:
+            continue
+        url_hit = any(l.rstrip("/") in chunk_urls for l in (it.get("links") or []))
+        item_kw = extract_keywords(f"{it.get('title')} {it.get('request')} {it.get('result')}")
+        if url_hit or len(item_kw & chunk_kw) >= 2:
+            extra_seen.append(it)
+    seen = extra_seen[-10:] + recent_seen
 
     lines = []
     if subjects:
@@ -984,13 +1260,15 @@ def split_long_text(text: str, limit: int = 10000) -> list[str]:
     return [f"[Part {i}/{len(parts)}]\n{seg}" for i, seg in enumerate(parts, 1)]
 
 
-def read_new_messages(
+def read_messages_range(
     db_path: Path,
-    sign_in_path: Path,
     thread_id: str,
     since_at: str | None,
+    until_exclusive: str | None,
     prefix: str | None,
     extra_terms: list[str],
+    partial: dict | None = None,
+    is_backfill: bool = False,
 ) -> tuple[list[dict], dict[str, str]]:
     if not db_path.is_file():
         raise Failure(f"T3 database missing at {db_path}", 1)
@@ -1000,23 +1278,27 @@ def read_new_messages(
         try:
             con.execute("PRAGMA query_only=1")
             con.execute("PRAGMA busy_timeout=500")
+            clauses = ["thread_id = ?"]
+            params: list[object] = [thread_id]
             if since_at:
-                rows = con.execute(
-                    "SELECT message_id, role, created_at, payload_json FROM orchestration_v2_projection_messages "
-                    "WHERE thread_id = ? AND created_at > ? ORDER BY created_at ASC, message_id ASC",
-                    (thread_id, since_at),
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    "SELECT message_id, role, created_at, payload_json FROM orchestration_v2_projection_messages "
-                    "WHERE thread_id = ? ORDER BY created_at ASC, message_id ASC",
-                    (thread_id,),
-                ).fetchall()
+                op = ">=" if is_backfill else ">"
+                clauses.append(f"created_at {op} ?")
+                params.append(since_at)
+            if until_exclusive:
+                clauses.append("created_at < ?")
+                params.append(until_exclusive)
+            sql = (
+                "SELECT message_id, role, created_at, payload_json FROM orchestration_v2_projection_messages "
+                f"WHERE {' AND '.join(clauses)} ORDER BY created_at ASC, message_id ASC"
+            )
+            rows = con.execute(sql, params).fetchall()
         finally:
             con.close()
     except sqlite3.Error as exc:
         raise Failure(f"cannot read T3 database {db_path}: {exc}", 1) from exc
 
+    p_raw_id = str(partial.get("raw_id") or "") if isinstance(partial, dict) else ""
+    p_done = int(partial.get("parts_done") or 0) if isinstance(partial, dict) else 0
     kept: list[dict] = []
     id_map: dict[str, str] = {}
     for mid, role, created_at, raw in rows:
@@ -1046,7 +1328,10 @@ def read_new_messages(
         id_map[scrubbed_id] = mid
         scrubbed_text = scrub_text(raw_text, prefix, extra_terms)
         segments = [scrubbed_text] if speaker in ("OWNER", "OWNER_VOICE") else split_long_text(scrubbed_text, 10000)
-        for seg in segments:
+        part_count = len(segments)
+        for p_idx, seg in enumerate(segments, 1):
+            if p_raw_id and mid == p_raw_id and p_idx <= p_done:
+                continue
             kept.append({
                 "id": scrubbed_id,
                 "raw_id": mid,
@@ -1055,6 +1340,9 @@ def read_new_messages(
                 "speaker": speaker,
                 "text": seg,
                 "raw_owner_text": raw_text if speaker in ("OWNER", "OWNER_VOICE") else "",
+                "part_index": p_idx,
+                "part_count": part_count,
+                "is_backfill": is_backfill,
             })
     return kept, id_map
 
@@ -1083,8 +1371,14 @@ def read_saved_notices(
         nid = str(entry["id"])
         active_ids.add(nid)
         key = f"notice:{nid}"
-        if key in cursors:
-            continue
+        existing = cursors.get(key)
+        p_done = 0
+        if isinstance(existing, dict):
+            if existing.get("done", True) is True:
+                continue
+            p_cur = existing.get("partial")
+            if isinstance(p_cur, dict):
+                p_done = int(p_cur.get("parts_done") or 0)
         at_val = entry.get("at")
         if isinstance(at_val, (int, float)) and not isinstance(at_val, bool) and at_val > 0:
             ts = datetime.fromtimestamp(float(at_val), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1096,7 +1390,11 @@ def read_saved_notices(
         sender = flat(entry.get("sender") or "agent")
         scrubbed = scrub_text(text, sign_in_prefix, extra_terms)
         full_texts[key] = scrubbed
-        for seg in split_long_text(scrubbed, 10000):
+        segments = split_long_text(scrubbed, 10000)
+        part_count = len(segments)
+        for p_idx, seg in enumerate(segments, 1):
+            if p_idx <= p_done:
+                continue
             kept.append({
                 "id": key,
                 "raw_id": key,
@@ -1105,6 +1403,9 @@ def read_saved_notices(
                 "speaker": "SAVED_NOTICE",
                 "text": f"Saved notice from {sender}:\n{seg}",
                 "notice_id": nid,
+                "part_index": p_idx,
+                "part_count": part_count,
+                "is_backfill": False,
             })
     return kept, active_ids, full_texts
 
@@ -1117,6 +1418,97 @@ def default_fresh_since() -> str:
     return (base - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def chunk_messages(msgs: list[dict], max_chars: int = 18000) -> list[list[dict]]:
+    grouped: list[list[dict]] = []
+    cur_group: list[dict] = []
+    cur_key: tuple[str, str] | None = None
+    for m in msgs:
+        key = (m.get("thread_id") or "", m["raw_id"])
+        if cur_group and key == cur_key:
+            cur_group.append(m)
+        else:
+            if cur_group:
+                grouped.append(cur_group)
+            cur_group = [m]
+            cur_key = key
+    if cur_group:
+        grouped.append(cur_group)
+
+    chunks: list[list[dict]] = []
+    batch: list[dict] = []
+    batch_chars = 0
+    for grp in grouped:
+        grp_sz = sum(len(m["text"]) + 90 for m in grp)
+        if grp_sz <= max_chars:
+            if batch and batch_chars + grp_sz > max_chars:
+                chunks.append(batch)
+                batch, batch_chars = [], 0
+            batch.extend(grp)
+            batch_chars += grp_sz
+        else:
+            for m in grp:
+                sz = len(m["text"]) + 90
+                if batch and batch_chars + sz > max_chars:
+                    chunks.append(batch)
+                    batch, batch_chars = [], 0
+                batch.append(m)
+                batch_chars += sz
+    if batch:
+        chunks.append(batch)
+    return chunks
+
+
+def _chunk_already_consumed(store: dict, ch: list[dict]) -> bool:
+    cursors = store.get("cursors") or {}
+    for m in ch:
+        if m.get("is_backfill"):
+            cur = cursors.get(m["thread_id"])
+            oldest = (cur.get("oldest_read_at") or "") if isinstance(cur, dict) else ""
+            if not oldest or m["at"] < oldest:
+                return False
+            continue
+        if m["speaker"] == "SAVED_NOTICE":
+            cur = cursors.get(m["raw_id"])
+            if not isinstance(cur, dict):
+                return False
+            if cur.get("done", True) is True:
+                continue
+            p_cur = cur.get("partial")
+            done_parts = int(p_cur.get("parts_done") or 0) if isinstance(p_cur, dict) else 0
+            if m["part_index"] > done_parts:
+                return False
+        else:
+            tid = m.get("thread_id") or ""
+            cur = cursors.get(tid)
+            if not isinstance(cur, dict):
+                return False
+            cur_at = str(cur.get("created_at") or "")
+            if m["at"] > cur_at:
+                p_cur = cur.get("partial")
+                if isinstance(p_cur, dict) and p_cur.get("raw_id") == m["raw_id"] and m["part_index"] <= int(p_cur.get("parts_done") or 0):
+                    continue
+                return False
+    return True
+
+
+def _collect_notice_results(store: dict, active_notice_ids: set[str]) -> tuple[list[str], dict[str, str], list[str]]:
+    cursors = store.get("cursors") or {}
+    promoted: list[str] = []
+    partial_texts: dict[str, str] = {}
+    pending: list[str] = []
+    for nid in sorted(active_notice_ids):
+        key = f"notice:{nid}"
+        cur = cursors.get(key)
+        if not isinstance(cur, dict) or cur.get("done", True) is False:
+            pending.append(nid)
+            continue
+        if cur.get("message_id"):
+            promoted.append(nid)
+        elif cur.get("partial_text"):
+            partial_texts[nid] = str(cur["partial_text"])
+    return promoted, partial_texts, pending
+
+
 def run_sync(
     state_path: Path,
     thread_id: str,
@@ -1124,182 +1516,274 @@ def run_sync(
     db_path: Path,
     sign_in_path: Path,
     notices_path: Path | None = None,
-    max_chunks: int = 8,
+    max_chunks: int = 0,
+    budget_seconds: float = 0.0,
 ) -> dict:
     prefix = read_sign_in_prefix(sign_in_path)
     extra_terms = read_scrub_terms()
+    t_start = time.monotonic()
 
-    with state_lock(state_path):
-        store = load_store(state_path)
-        cursors = dict(store.get("cursors") or {})
-        prior_threads = [k for k in cursors if not k.startswith("notice:") and k != thread_id]
-        cur = cursors.get(thread_id)
-        since_at = since_override or (cur.get("created_at") if isinstance(cur, dict) else None) or default_fresh_since()
-        notice_msgs, active_notice_ids, notice_full_texts = read_saved_notices(notices_path, store, prefix, extra_terms)
-        if notices_path is not None:
-            pruned = [k for k in list(store.setdefault("cursors", {})) if k.startswith("notice:") and k[7:] not in active_notice_ids]
-            for k in pruned:
-                del store["cursors"][k]
-            if pruned or not state_path.exists():
-                save_store(state_path, store)
-        elif not state_path.exists():
-            save_store(state_path, store)
-
-    chat_msgs: list[dict] = []
-    id_map: dict[str, str] = {}
-    for prev_tid in prior_threads:
-        prev_cur = cursors.get(prev_tid)
-        prev_since = prev_cur.get("created_at") if isinstance(prev_cur, dict) else None
-        if prev_since:
-            p_msgs, p_map = read_new_messages(db_path, sign_in_path, prev_tid, prev_since, prefix, extra_terms)
-            chat_msgs.extend(p_msgs)
-            id_map.update(p_map)
-    cur_msgs, cur_map = read_new_messages(db_path, sign_in_path, thread_id, since_at, prefix, extra_terms)
-    chat_msgs.extend(cur_msgs)
-    id_map.update(cur_map)
-    for nm in notice_msgs:
-        id_map[nm["id"]] = nm["raw_id"]
-
-    msgs = sorted(chat_msgs + notice_msgs, key=lambda m: (m["at"], 0 if m["speaker"] != "SAVED_NOTICE" else 1, m["id"]))
-    if not msgs:
-        with state_lock(state_path):
-            latest = load_store(state_path)
-            promoted = sorted(
-                k[7:] for k, v in (latest.get("cursors") or {}).items()
-                if k.startswith("notice:") and k[7:] in active_notice_ids and isinstance(v, dict) and v.get("message_id")
-            )
-        return {
-            "messages": 0, "added": 0, "updated": 0, "cleared": 0,
-            "cost_usd": 0.0, "model": None, "chunks": 0, "remaining_chunks": 0,
-            "promoted_notice_ids": promoted,
-        }
-
-    model, effort = load_scout_model()
-    chunks: list[list[dict]] = []
-    batch: list[dict] = []
-    batch_chars = 0
-    for m in msgs:
-        sz = len(m["text"]) + 90
-        if batch and batch_chars + sz > 18000:
-            chunks.append(batch)
-            batch, batch_chars = [], 0
-        batch.append(m)
-        batch_chars += sz
-    if batch:
-        chunks.append(batch)
-
-    run_chunks = chunks[:max_chunks] if max_chunks > 0 else chunks
-    remaining_chunks = max(0, len(chunks) - len(run_chunks))
-    totals = {
-        "messages": sum(len(c) for c in run_chunks),
-        "added": 0, "updated": 0, "cleared": 0,
-        "cost_usd": 0.0, "model": model,
-        "chunks": len(run_chunks), "remaining_chunks": remaining_chunks,
-    }
-
-    for ch in run_chunks:
-        by_sid = {m["id"]: m for m in ch}
-        verified_owners = {
-            m["raw_id"]: (m["at"], m.get("raw_owner_text") or "")
-            for m in ch if m["speaker"] in ("OWNER", "OWNER_VOICE")
-        }
-        with state_lock(state_path):
-            snap = load_store(state_path)
-        formatted = "\n\n---\n\n".join(f"[{m['at']}] {m['speaker']} id={m['id']}\n{m['text']}" for m in ch)
-        prompt = (
-            "<state>\n" + build_bounded_state(snap["items"], ch, prefix, extra_terms) + "\n</state>\n\n"
-            "<messages>\n" + formatted + "\n</messages>\n\n"
-            "Return the single JSON object with adds, updates, clears."
-        )
-        raw_ops, cost = invoke_model(model, effort, prompt)
-        totals["cost_usd"] += cost
-
-        norm_ops = normalize_chunk_ops(raw_ops, by_sid, id_map, ch)
+    with sync_lock(state_path):
         with state_lock(state_path):
             store = load_store(state_path)
-            before_ids = {it["id"] for it in store["items"]}
+            cursors = store.setdefault("cursors", {})
+            prior_threads = [k for k in list(cursors) if not k.startswith("notice:") and k != thread_id]
+            cur = cursors.get(thread_id)
+            fresh_since = since_override or default_fresh_since()
+            if not isinstance(cur, dict):
+                cursors[thread_id] = {"created_at": "", "message_id": "", "oldest_read_at": fresh_since}
+                cur = cursors[thread_id]
+                dirty = True
+            else:
+                dirty = not state_path.exists()
+                if not cur.get("oldest_read_at"):
+                    cur["oldest_read_at"] = cur.get("created_at") or fresh_since
+                    dirty = True
+            notice_msgs, active_notice_ids, notice_full_texts = read_saved_notices(notices_path, store, prefix, extra_terms)
+            if notices_path is not None:
+                pruned = [k for k in list(cursors) if k.startswith("notice:") and k[7:] not in active_notice_ids]
+                for k in pruned:
+                    del cursors[k]
+                if pruned:
+                    dirty = True
+            if dirty:
+                save_store(state_path, store)
+            cursors_snap = copy.deepcopy(cursors)
+
+        chat_msgs: list[dict] = []
+        id_map: dict[str, str] = {}
+        backfill_target: str | None = None
+
+        for prev_tid in prior_threads:
+            prev_cur = cursors_snap.get(prev_tid)
+            if not isinstance(prev_cur, dict):
+                continue
+            prev_since = prev_cur.get("created_at") or prev_cur.get("oldest_read_at") or default_fresh_since()
+            p_msgs, p_map = read_messages_range(
+                db_path, prev_tid, prev_since, None, prefix, extra_terms,
+                partial=prev_cur.get("partial"), is_backfill=False,
+            )
+            chat_msgs.extend(p_msgs)
+            id_map.update(p_map)
+
+        cur_entry = cursors_snap.get(thread_id) or {}
+        cur_oldest = str(cur_entry.get("oldest_read_at") or "")
+        if since_override and cur_oldest and since_override < cur_oldest:
+            bf_msgs, bf_map = read_messages_range(
+                db_path, thread_id, since_override, cur_oldest, prefix, extra_terms,
+                partial=None, is_backfill=True,
+            )
+            chat_msgs.extend(bf_msgs)
+            id_map.update(bf_map)
+            backfill_target = since_override
+
+        cur_since = cur_entry.get("created_at") or cur_oldest or fresh_since
+        cur_msgs, cur_map = read_messages_range(
+            db_path, thread_id, cur_since, None, prefix, extra_terms,
+            partial=cur_entry.get("partial"), is_backfill=False,
+        )
+        chat_msgs.extend(cur_msgs)
+        id_map.update(cur_map)
+        for nm in notice_msgs:
+            id_map[nm["id"]] = nm["raw_id"]
+
+        msgs = sorted(chat_msgs + notice_msgs, key=lambda m: (m["at"], 0 if m["speaker"] != "SAVED_NOTICE" else 1, m["id"], m["part_index"]))
+        if not msgs:
+            with state_lock(state_path):
+                latest = load_store(state_path)
+                if backfill_target:
+                    latest.setdefault("cursors", {}).setdefault(thread_id, {"created_at": "", "message_id": ""})["oldest_read_at"] = backfill_target
+                    save_store(state_path, latest)
+                promoted, partial_texts, pending = _collect_notice_results(latest, active_notice_ids)
+            return {
+                "messages": 0, "added": 0, "updated": 0, "cleared": 0,
+                "added_ids": [], "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
+                "cost_usd": 0.0, "model": None, "chunks": 0, "remaining_chunks": 0,
+                "pending_from_utc": None, "pending_to_utc": None,
+                "promoted_notice_ids": promoted,
+                "partial_notice_texts": partial_texts,
+                "pending_notice_ids": pending,
+            }
+
+        model, effort = load_scout_model()
+        chunks = chunk_messages(msgs, 18000)
+
+        totals: dict[str, object] = {
+            "messages": 0, "added": 0, "updated": 0, "cleared": 0,
+            "added_ids": [], "updated_ids": [], "cleared_ids": [], "cleared_versions": {},
+            "cost_usd": 0.0, "model": model, "chunks": 0, "remaining_chunks": 0,
+            "pending_from_utc": None, "pending_to_utc": None,
+        }
+
+        processed_chunks = 0
+        for idx, ch in enumerate(chunks):
+            if max_chunks > 0 and processed_chunks >= max_chunks:
+                break
+            if idx > 0 and budget_seconds > 0 and (time.monotonic() - t_start) >= budget_seconds:
+                break
+
+            by_sid = {m["id"]: m for m in ch}
+            verified_owners = {
+                m["raw_id"]: (m["at"], m.get("raw_owner_text") or "")
+                for m in ch if m["speaker"] in ("OWNER", "OWNER_VOICE")
+            }
+            with state_lock(state_path):
+                snap = load_store(state_path)
+                if _chunk_already_consumed(snap, ch):
+                    processed_chunks += 1
+                    continue
+
+            formatted = "\n\n---\n\n".join(f"[{m['at']}] {m['speaker']} id={m['id']}\n{m['text']}" for m in ch)
+            prompt = (
+                "<state>\n" + build_bounded_state(snap["items"], ch, prefix, extra_terms) + "\n</state>\n\n"
+                "<messages>\n" + formatted + "\n</messages>\n\n"
+                "Return the single JSON object with adds, updates, clears, fully_covered_notice_ids."
+            )
+            raw_ops, cost = invoke_model(model, effort, prompt)
+            totals["cost_usd"] = float(totals["cost_usd"]) + cost
+            norm_ops = normalize_chunk_ops(raw_ops, by_sid, id_map, ch)
+            claimed_full: set[str] = {
+                id_map.get(str(x), str(x))
+                for x in (raw_ops.get("fully_covered_notice_ids") or [])
+                if str(x).strip()
+            }
+
+            sim_store = copy.deepcopy(snap)
+            before_ids = {it["id"] for it in sim_store["items"]}
             updated_ids = {str(u.get("id") or "") for u in (norm_ops.get("updates") or []) if isinstance(u, dict)}
-            c = apply_ops(store, norm_ops, db_path, sign_in_path, verified_owners=verified_owners)
-            for k in ("added", "updated", "cleared"):
-                totals[k] += c[k]
-            touched_kw: set[str] = set()
-            for it in store["items"]:
+            apply_ops(sim_store, norm_ops, db_path, sign_in_path, verified_owners=verified_owners)
+            touched_tokens: set[str] = set()
+            touched_urls: set[str] = set()
+            for it in sim_store["items"]:
                 if it["id"] not in before_ids or it["id"] in updated_ids:
-                    touched_kw |= extract_keywords(f"{it.get('subject')} {it.get('title')} {it.get('request')} {it.get('result')}")
-            by_link = {l.rstrip("/") for it in store["items"] for l in (it.get("links") or []) if l}
+                    touched_tokens |= sentence_tokens(f"{it.get('subject')} {it.get('title')} {it.get('request')} {it.get('result')}")
+                    for u in it.get("links") or []:
+                        if u:
+                            touched_urls.add(_norm_url(u))
+            by_link = {_norm_url(l) for it in sim_store["items"] for l in (it.get("links") or []) if l}
             missing = []
             seen_u = set()
             for m in ch:
                 if m["speaker"] not in ("MAIN", "COORDINATOR", "SAVED_NOTICE"):
                     continue
                 for u in SHART_RE.findall(m["text"]):
-                    nu = u.rstrip("/")
+                    nu = _norm_url(u)
                     if nu not in by_link and nu not in seen_u:
                         seen_u.add(nu)
-                        missing.append((u, m))
-            omitted_results = find_omitted_agent_results(ch, touched_kw)
-            safety_state = build_bounded_state(store["items"], ch, prefix, extra_terms) if (missing or omitted_results) else ""
-            save_store(state_path, store)
+                        missing.append((nu, m))
+            omitted_results = find_omitted_agent_results(ch, touched_tokens, touched_urls)
 
-        if missing or omitted_results:
-            blocks = []
-            for u, m in missing:
-                blocks.append(f"MISSING LINK URL: {u}\n[{m['at']}] {m['speaker']} id={m['id']}\n{m['text'][:2000]}")
-            for sent, m in omitted_results:
-                blocks.append(f"POSSIBLY OMITTED AGENT RESULT: {sent}\n[{m['at']}] {m['speaker']} id={m['id']}\n{m['text'][:2000]}")
-            desc = "\n\n".join(blocks)
-            safety_prompt = (
-                "<state>\n" + safety_state + "\n</state>\n\n"
-                "<messages>\n" + desc + "\n</messages>\n\n"
-                "SAFETY CHECK: Review each flagged item above. "
-                "For each MISSING LINK URL that is a report, review, comparison, audit, list or page the owner asked for (NOT a pure decision-only attachment), emit an update or add with the exact link URL. "
-                "For each POSSIBLY OMITTED AGENT RESULT that reports a finished deliverable, an approved report/feedback sent to makers, or an answer to an owner question not yet covered in <state> (even if MAIN never echoed it), emit an update to the matching item in <state> or a new add."
-            )
-            s_ops, s_cost = invoke_model(model, effort, safety_prompt)
-            totals["cost_usd"] += s_cost
-            s_norm = normalize_chunk_ops(s_ops, by_sid, id_map, ch)
+            s_norm = {"adds": [], "updates": [], "clears": []}
+            if missing or omitted_results:
+                safety_state = build_bounded_state(sim_store["items"], ch, prefix, extra_terms)
+                blocks = []
+                for u, m in missing:
+                    blocks.append(f"MISSING LINK URL: {u}\n[{m['at']}] {m['speaker']} id={m['id']}\n{m['text'][:2000]}")
+                for sent, m in omitted_results:
+                    blocks.append(f"POSSIBLY OMITTED AGENT RESULT: {sent}\n[{m['at']}] {m['speaker']} id={m['id']}\n{m['text'][:2000]}")
+                desc = "\n\n".join(blocks)
+                safety_prompt = (
+                    "<state>\n" + safety_state + "\n</state>\n\n"
+                    "<messages>\n" + desc + "\n</messages>\n\n"
+                    "SAFETY CHECK: Review each flagged item above. "
+                    "For each MISSING LINK URL that is a report, review, comparison, audit, list or page the owner asked for (NOT a pure decision-only attachment), emit an update or add with the exact link URL. "
+                    "For each POSSIBLY OMITTED AGENT RESULT that reports a finished deliverable, an approved report/feedback sent to makers, or an answer to an owner question not yet covered in <state> (even if MAIN never echoed it), emit an update to the matching item in <state> or a new add."
+                )
+                s_ops, s_cost = invoke_model(model, effort, safety_prompt)
+                totals["cost_usd"] = float(totals["cost_usd"]) + s_cost
+                s_norm = normalize_chunk_ops(s_ops, by_sid, id_map, ch)
+                claimed_full |= {
+                    id_map.get(str(x), str(x))
+                    for x in (s_ops.get("fully_covered_notice_ids") or [])
+                    if str(x).strip()
+                }
+
             with state_lock(state_path):
                 store = load_store(state_path)
-                sc = apply_ops(store, s_norm, db_path, sign_in_path, verified_owners=verified_owners)
-                for k in ("added", "updated", "cleared"):
-                    totals[k] += sc[k]
-                save_store(state_path, store)
+                if not _chunk_already_consumed(store, ch):
+                    c1 = apply_ops(store, norm_ops, db_path, sign_in_path, verified_owners=verified_owners)
+                    c2 = apply_ops(store, s_norm, db_path, sign_in_path, verified_owners=verified_owners) if (s_norm["adds"] or s_norm["updates"] or s_norm["clears"]) else None
+                    for c in (c1, c2):
+                        if not c:
+                            continue
+                        for k in ("added", "updated", "cleared"):
+                            totals[k] = int(totals[k]) + int(c[k])
+                        totals["added_ids"].extend(c["added_ids"])
+                        totals["updated_ids"].extend(c["updated_ids"])
+                        totals["cleared_ids"].extend(c["cleared_ids"])
+                        totals["cleared_versions"].update(c["cleared_versions"])
+
+                    cursors_map = store.setdefault("cursors", {})
+                    for m in ch:
+                        if m["speaker"] != "SAVED_NOTICE" and m.get("thread_id"):
+                            if m.get("is_backfill"):
+                                continue
+                            tid = m["thread_id"]
+                            entry = cursors_map.setdefault(tid, {"created_at": "", "message_id": ""})
+                            prev_at = str(entry.get("created_at") or "")
+                            if m["part_index"] == m["part_count"]:
+                                if m["at"] >= prev_at:
+                                    entry["created_at"] = m["at"]
+                                    entry["message_id"] = m["raw_id"]
+                                    entry.pop("partial", None)
+                            else:
+                                entry["partial"] = {
+                                    "raw_id": m["raw_id"],
+                                    "at": m["at"],
+                                    "parts_done": m["part_index"],
+                                }
+                    for nm in (m for m in ch if m["speaker"] == "SAVED_NOTICE"):
+                        if nm["part_index"] < nm["part_count"]:
+                            cursors_map[nm["raw_id"]] = {
+                                "created_at": nm["at"],
+                                "message_id": "",
+                                "done": False,
+                                "partial": {
+                                    "raw_id": nm["raw_id"],
+                                    "at": nm["at"],
+                                    "parts_done": nm["part_index"],
+                                },
+                            }
+                            continue
+                        matched_items = [
+                            it for it in store["items"]
+                            if it.get("status") == "unread"
+                            and (it.get("source_message_id") == nm["raw_id"] or it.get("asked_message_id") == nm["raw_id"])
+                        ]
+                        full_t = notice_full_texts.get(nm["raw_id"], nm["text"])
+                        fully, rem_text = evaluate_notice_coverage(
+                            full_t, matched_items, nm["raw_id"] in claimed_full
+                        )
+                        rec_cur: dict[str, object] = {
+                            "created_at": nm["at"],
+                            "message_id": ",".join(sorted(it["id"] for it in matched_items)) if fully else "",
+                            "done": True,
+                        }
+                        if rem_text:
+                            rec_cur["partial_text"] = rem_text
+                        cursors_map[nm["raw_id"]] = rec_cur
+                    save_store(state_path, store)
+            processed_chunks += 1
+            totals["messages"] = int(totals["messages"]) + len(ch)
+            totals["chunks"] = processed_chunks
+
+        remaining = chunks[processed_chunks:]
+        totals["remaining_chunks"] = len(remaining)
+        if remaining:
+            totals["pending_from_utc"] = remaining[0][0]["at"]
+            totals["pending_to_utc"] = remaining[-1][-1]["at"]
 
         with state_lock(state_path):
-            store = load_store(state_path)
-            cursors_map = store.setdefault("cursors", {})
-            for m in ch:
-                if m["speaker"] != "SAVED_NOTICE" and m.get("thread_id"):
-                    tid = m["thread_id"]
-                    prev_at = (cursors_map.get(tid) or {}).get("created_at") or ""
-                    if m["at"] >= prev_at:
-                        cursors_map[tid] = {"created_at": m["at"], "message_id": m["raw_id"]}
-            seen_notice_keys: set[str] = set()
-            for nm in (m for m in ch if m["speaker"] == "SAVED_NOTICE"):
-                if nm["raw_id"] in seen_notice_keys:
-                    continue
-                seen_notice_keys.add(nm["raw_id"])
-                matched_items = [
-                    it for it in store["items"]
-                    if it.get("status") == "unread"
-                    and (it.get("source_message_id") == nm["raw_id"] or it.get("asked_message_id") == nm["raw_id"])
-                ]
-                full_t = notice_full_texts.get(nm["raw_id"], nm["text"])
-                fully = notice_fully_promoted(full_t, matched_items)
-                cursors_map[nm["raw_id"]] = {
-                    "created_at": nm["at"],
-                    "message_id": ",".join(sorted(it["id"] for it in matched_items)) if fully else "",
-                }
-            save_store(state_path, store)
+            final_store = load_store(state_path)
+            if backfill_target and not remaining:
+                final_store.setdefault("cursors", {}).setdefault(thread_id, {"created_at": "", "message_id": ""})["oldest_read_at"] = backfill_target
+                save_store(state_path, final_store)
+            promoted, partial_texts, pending = _collect_notice_results(final_store, active_notice_ids)
 
-    with state_lock(state_path):
-        final_store = load_store(state_path)
-        promoted = sorted(
-            k[7:] for k, v in (final_store.get("cursors") or {}).items()
-            if k.startswith("notice:") and k[7:] in active_notice_ids and isinstance(v, dict) and v.get("message_id")
-        )
-    totals["cost_usd"] = round(totals["cost_usd"], 6)
+    totals["cost_usd"] = round(float(totals["cost_usd"]), 6)
     totals["promoted_notice_ids"] = promoted
+    totals["partial_notice_texts"] = partial_texts
+    totals["pending_notice_ids"] = pending
     return totals
 
 
@@ -1353,6 +1837,7 @@ def main(argv: list[str] | None = None) -> int:
     action_id = uuid.uuid4().hex[:12]
     log_path_ref = [resolve_log_path(None)]
     thread_ref = [os.environ.get("T3CODE_THREAD_ID") or "cli"]
+    check_in_ref: list[str | None] = [None]
 
     def finish(code: int, outcome: str, **extra: object) -> int:
         row = {
@@ -1362,6 +1847,7 @@ def main(argv: list[str] | None = None) -> int:
             "outcome": outcome,
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "thread": thread_ref[0],
+            **({"check_in_id": check_in_ref[0]} if check_in_ref[0] else {}),
             **{k: v for k, v in extra.items() if v is not None},
         }
         write_log(log_path_ref[0], row)
@@ -1373,24 +1859,38 @@ def main(argv: list[str] | None = None) -> int:
             ap.add_argument("--since")
             ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or "cli")
             ap.add_argument("--save-shown", action="store_true")
+            ap.add_argument("--snapshot-out")
+            ap.add_argument("--check-in-id")
             ap.add_argument("--state")
             ap.add_argument("--log")
             ns = ap.parse_args(rest)
             log_path_ref[0] = resolve_log_path(ns.log)
             thread_ref[0] = ns.thread
+            check_in_ref[0] = ns.check_in_id
             sp = resolve_state_path(ns.state)
+            utc = now_utc_str()
             if ns.save_shown:
                 with state_lock(sp):
                     store = load_store(sp)
-                    lines, shown_ids = render_catchup(store, ns.since, ns.thread)
-                    store.setdefault("last_shown", {})[ns.thread] = {"utc": now_utc_str(), "ids": shown_ids}
+                    lines, shown_ids, versions = render_catchup(store, ns.since, ns.thread)
+                    shot = {"utc": utc, "ids": shown_ids, "versions": versions}
+                    if ns.check_in_id:
+                        shot["check_in_id"] = ns.check_in_id
+                    if ns.snapshot_out:
+                        write_private_json(Path(ns.snapshot_out), shot)
+                    store.setdefault("last_shown", {})[ns.thread] = shot
                     save_store(sp, store)
             else:
                 store = load_store(sp)
-                lines, shown_ids = render_catchup(store, ns.since, ns.thread)
+                lines, shown_ids, versions = render_catchup(store, ns.since, ns.thread)
+                if ns.snapshot_out:
+                    shot = {"utc": utc, "ids": shown_ids, "versions": versions}
+                    if ns.check_in_id:
+                        shot["check_in_id"] = ns.check_in_id
+                    write_private_json(Path(ns.snapshot_out), shot)
             sys.stdout.write("\n".join(lines) + "\n")
             unread_cnt = sum(1 for it in store["items"] if it.get("status") == "unread")
-            return finish(0, "ok", count=unread_cnt, shown=len(shown_ids), item_ids=shown_ids)
+            return finish(0, "ok", count=unread_cnt, shown=len(shown_ids), item_ids=shown_ids, item_versions=versions)
 
         if cmd == "show":
             ap = argparse.ArgumentParser(prog="unread-results show", add_help=False)
@@ -1399,25 +1899,62 @@ def main(argv: list[str] | None = None) -> int:
             ap.add_argument("--seen", dest="show_seen", action="store_true")
             ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or "cli")
             ap.add_argument("--save-shown", action="store_true")
+            ap.add_argument("--snapshot-out")
+            ap.add_argument("--check-in-id")
             ap.add_argument("--state")
             ap.add_argument("--log")
             ns = ap.parse_args(rest)
             log_path_ref[0] = resolve_log_path(ns.log)
             thread_ref[0] = ns.thread
+            check_in_ref[0] = ns.check_in_id
             if not ns.subject and not ns.show_all and not ns.show_seen:
                 raise Failure("show requires a subject, --all, or --seen", 2)
             sp = resolve_state_path(ns.state)
+            utc = now_utc_str()
             if ns.save_shown and not ns.show_seen:
                 with state_lock(sp):
                     store = load_store(sp)
-                    lines, shown_ids = render_show(store, ns.subject, ns.show_all, ns.show_seen)
-                    store.setdefault("last_shown", {})[ns.thread] = {"utc": now_utc_str(), "ids": shown_ids}
+                    lines, shown_ids, versions = render_show(store, ns.subject, ns.show_all, ns.show_seen)
+                    shot = {"utc": utc, "ids": shown_ids, "versions": versions}
+                    if ns.check_in_id:
+                        shot["check_in_id"] = ns.check_in_id
+                    if ns.snapshot_out:
+                        write_private_json(Path(ns.snapshot_out), shot)
+                    store.setdefault("last_shown", {})[ns.thread] = shot
                     save_store(sp, store)
             else:
                 store = load_store(sp)
-                lines, shown_ids = render_show(store, ns.subject, ns.show_all, ns.show_seen)
+                lines, shown_ids, versions = render_show(store, ns.subject, ns.show_all, ns.show_seen)
+                if ns.snapshot_out and not ns.show_seen:
+                    shot = {"utc": utc, "ids": shown_ids, "versions": versions}
+                    if ns.check_in_id:
+                        shot["check_in_id"] = ns.check_in_id
+                    write_private_json(Path(ns.snapshot_out), shot)
             sys.stdout.write("\n".join(lines) + "\n")
-            return finish(0, "ok", shown=len(shown_ids), item_ids=shown_ids)
+            return finish(0, "ok", shown=len(shown_ids), item_ids=shown_ids, item_versions=versions)
+
+        if cmd == "save-shown":
+            ap = argparse.ArgumentParser(prog="unread-results save-shown", add_help=False)
+            ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or "cli")
+            ap.add_argument("--snapshot", required=True)
+            ap.add_argument("--check-in-id")
+            ap.add_argument("--state")
+            ap.add_argument("--log")
+            ns = ap.parse_args(rest)
+            log_path_ref[0] = resolve_log_path(ns.log)
+            thread_ref[0] = ns.thread
+            check_in_ref[0] = ns.check_in_id
+            sp = resolve_state_path(ns.state)
+            with state_lock(sp):
+                store = load_store(sp)
+                shot = load_snapshot(Path(ns.snapshot))
+                if ns.check_in_id:
+                    shot["check_in_id"] = ns.check_in_id
+                elif shot.get("check_in_id"):
+                    check_in_ref[0] = str(shot["check_in_id"])
+                store.setdefault("last_shown", {})[ns.thread] = shot
+                save_store(sp, store)
+            return finish(0, "ok", shown=len(shot["ids"]), item_ids=shot["ids"], item_versions=shot.get("versions") or {})
 
         if cmd == "seen":
             ap = argparse.ArgumentParser(prog="unread-results seen", add_help=False)
@@ -1426,6 +1963,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.add_argument("--backlog", action="store_true")
             ap.add_argument("--owner-message", required=True)
             ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or "cli")
+            ap.add_argument("--check-in-id")
             ap.add_argument("--db", default=os.environ.get("FLEET_VIEW_T3_DB") or str(DEFAULT_DB))
             ap.add_argument("--sign-in", default=os.environ.get("UNREAD_RESULTS_SIGN_IN") or str(DEFAULT_SIGN_IN))
             ap.add_argument("--state")
@@ -1433,6 +1971,7 @@ def main(argv: list[str] | None = None) -> int:
             ns = ap.parse_args(rest)
             log_path_ref[0] = resolve_log_path(ns.log)
             thread_ref[0] = ns.thread
+            check_in_ref[0] = ns.check_in_id
             if not ns.backlog and not ns.subject and not ns.targets:
                 raise Failure("seen requires item numbers, 'all', --subject, or --backlog", 2)
             seen_at, owner_text = verify_owner_message(Path(ns.db), Path(ns.sign_in), ns.owner_message, expected_thread=ns.thread)
@@ -1440,67 +1979,79 @@ def main(argv: list[str] | None = None) -> int:
             sp = resolve_state_path(ns.state)
             with state_lock(sp):
                 store = load_store(sp)
-                cleared_ids = apply_seen(store, ns.thread, ns.targets, ns.subject, ns.backlog, ns.owner_message, seen_at, owner_text)
+                cleared_ids, cleared_versions = apply_seen(store, ns.thread, ns.targets, ns.subject, ns.backlog, ns.owner_message, seen_at, owner_text)
                 save_store(sp, store)
             cleared = len(cleared_ids)
             sys.stdout.write(f"Cleared {cleared} item{'' if cleared == 1 else 's'}.\n")
-            return finish(0, "ok", cleared=cleared, item_ids=cleared_ids, selection=sel)
+            return finish(0, "ok", cleared=cleared, item_ids=cleared_ids, item_versions=cleared_versions, selection=sel)
 
         if cmd == "unseen":
             ap = argparse.ArgumentParser(prog="unread-results unseen", add_help=False)
             ap.add_argument("item_id", nargs="?")
             ap.add_argument("--subject")
             ap.add_argument("--match")
+            ap.add_argument("--check-in-id")
             ap.add_argument("--state")
             ap.add_argument("--log")
             ns = ap.parse_args(rest)
             log_path_ref[0] = resolve_log_path(ns.log)
+            check_in_ref[0] = ns.check_in_id
             if not ns.item_id and not ns.subject and not ns.match:
                 raise Failure("unseen requires an item id, --subject, or --match", 2)
             sp = resolve_state_path(ns.state)
             with state_lock(sp):
                 store = load_store(sp)
-                restored_ids = apply_unseen(store, ns.item_id, ns.subject, ns.match, now_utc_str())
+                restored_ids, restored_versions = apply_unseen(store, ns.item_id, ns.subject, ns.match, now_utc_str())
                 save_store(sp, store)
             restored = len(restored_ids)
             sys.stdout.write(f"Restored {restored} item{'' if restored == 1 else 's'}.\n")
-            return finish(0, "ok", restored=restored, item_ids=restored_ids)
+            return finish(0, "ok", restored=restored, item_ids=restored_ids, item_versions=restored_versions)
 
         if cmd == "backlog-page":
             ap = argparse.ArgumentParser(prog="unread-results backlog-page", add_help=False)
             ap.add_argument("--before")
+            ap.add_argument("--save-draft", action="store_true")
             ap.add_argument("--set-url")
             ap.add_argument("--label", default="19 December backlog")
+            ap.add_argument("--check-in-id")
             ap.add_argument("--state")
             ap.add_argument("--log")
             ns = ap.parse_args(rest)
             log_path_ref[0] = resolve_log_path(ns.log)
+            check_in_ref[0] = ns.check_in_id
             sp = resolve_state_path(ns.state)
             if ns.set_url:
-                cut = ns.before or now_utc_str()
                 with state_lock(sp):
                     store = load_store(sp)
-                    store["backlog"] = {"label": ns.label, "url": ns.set_url.strip(), "cutoff": cut}
-                    marked_ids = []
-                    for it in store["items"]:
-                        if it.get("status") == "unread" and not it.get("in_backlog") and item_time(it) <= cut:
-                            it["in_backlog"] = True
-                            marked_ids.append(it["id"])
+                    marked_ids, marked_versions = apply_backlog_set_url(store, ns.set_url, ns.label)
                     save_store(sp, store)
                 sys.stdout.write(f"Recorded backlog page for {len(marked_ids)} unread items.\n")
-                return finish(0, "ok", count=len(marked_ids), item_ids=marked_ids)
-            store = load_store(sp)
-            lines = render_backlog_page(store, before=ns.before)
+                return finish(0, "ok", count=len(marked_ids), item_ids=marked_ids, item_versions=marked_versions)
+            if ns.save_draft:
+                with state_lock(sp):
+                    store = load_store(sp)
+                    lines, shown_ids, versions = render_backlog_page(store, before=ns.before)
+                    utc = now_utc_str()
+                    store["backlog_draft"] = {
+                        "rendered_at": utc,
+                        "before": ns.before or utc,
+                        "versions": versions,
+                    }
+                    save_store(sp, store)
+            else:
+                store = load_store(sp)
+                lines, shown_ids, versions = render_backlog_page(store, before=ns.before)
             sys.stdout.write("\n".join(lines) + "\n")
-            cnt = sum(1 for it in store["items"] if it.get("status") == "unread" and (not ns.before or item_time(it) <= ns.before))
-            return finish(0, "ok", count=cnt)
+            return finish(0, "ok", count=len(shown_ids), item_ids=shown_ids, item_versions=versions)
 
         if cmd == "sync":
             ap = argparse.ArgumentParser(prog="unread-results sync", add_help=False)
             ap.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID") or "")
             ap.add_argument("--since")
             ap.add_argument("--notices-file")
-            ap.add_argument("--max-chunks", type=int, default=8)
+            ap.add_argument("--max-chunks", type=int, default=0)
+            ap.add_argument("--budget-seconds", type=float, default=0.0)
+            ap.add_argument("--check-in-id")
             ap.add_argument("--db", default=os.environ.get("FLEET_VIEW_T3_DB") or str(DEFAULT_DB))
             ap.add_argument("--sign-in", default=os.environ.get("UNREAD_RESULTS_SIGN_IN") or str(DEFAULT_SIGN_IN))
             ap.add_argument("--state")
@@ -1508,13 +2059,21 @@ def main(argv: list[str] | None = None) -> int:
             ns = ap.parse_args(rest)
             log_path_ref[0] = resolve_log_path(ns.log)
             thread_ref[0] = ns.thread or thread_ref[0]
+            check_in_ref[0] = ns.check_in_id
             if not ns.thread:
                 raise Failure("sync requires --thread or T3CODE_THREAD_ID", 2)
             sp = resolve_state_path(ns.state)
             notices_path = Path(ns.notices_file) if ns.notices_file else None
-            totals = run_sync(sp, ns.thread, ns.since, Path(ns.db), Path(ns.sign_in), notices_path=notices_path, max_chunks=ns.max_chunks)
+            totals = run_sync(
+                sp, ns.thread, ns.since, Path(ns.db), Path(ns.sign_in),
+                notices_path=notices_path, max_chunks=ns.max_chunks, budget_seconds=ns.budget_seconds,
+            )
             sys.stdout.write(json.dumps(totals, sort_keys=True) + "\n")
-            return finish(0, "ok", **{k: v for k, v in totals.items() if k != "promoted_notice_ids"})
+            log_fields = {
+                k: v for k, v in totals.items()
+                if k not in ("promoted_notice_ids", "partial_notice_texts", "pending_notice_ids")
+            }
+            return finish(0, "ok", **log_fields)
 
         raise Failure(f"unknown subcommand: {cmd}", 2)
     except SystemExit as exc:

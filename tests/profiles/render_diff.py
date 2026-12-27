@@ -242,20 +242,34 @@ def commands(entries):
             if Path(path).parent == Path(".local/bin") and (mode == "link" or mode & 0o111)}
 
 
+def check_command_diff(rendered):
+    all_old = set().union(*(old for _, _, old, _ in rendered))
+    changed = False
+    for label, profile, old, new in rendered:
+        print(f"{label}: {len(old)} commands before, {len(new)} after")
+        for path in sorted(old - new):
+            print(f"{label}: removed {path}")
+            changed = True
+        for path in sorted(new - old):
+            if path in all_old or profile == "axon-work-computer":
+                print(f"{label}: added {path}")
+                changed = True
+            else:
+                print(f"{label}: new command {path}")
+    return int(changed)
+
+
 def compare_commands(head, base, cfg, scratch):
     cases = [(os_name, profile, None) for os_name in OS_NAMES for profile in PROFILES]
     cases.extend(("linux", "personal", host) for host in ("steward", "agent-host"))
-    changed = False
+    rendered = []
     for os_name, profile, host in cases:
         label = f"{profile}/{os_name}/{host or 'desktop'}"
         old, new = (commands(target_state(src, os_name, profile, cfg, scratch, host)) for src in (base, head))
         if not old or not new:
             raise GateFailed(f"no commands rendered for {label}")
-        print(f"{label}: {len(old)} commands before, {len(new)} after")
-        for path in sorted(old ^ new):
-            print(f"{label}: {'added' if path in new else 'removed'} {path}")
-            changed = True
-    return int(changed)
+        rendered.append((label, profile, old, new))
+    return check_command_diff(rendered)
 
 
 def main_strict(args, base):

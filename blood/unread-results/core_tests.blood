@@ -43,37 +43,66 @@ test "render catchup splits new, older linked reports, folded answers, backlog, 
     assert out.shown_ids.len() == 2u64
     assert out.shown_ids[0u64] == "m-0003"
     assert out.shown_ids[1u64] == "m-0001"
+    assert (out.versions.lookup("m-0002") ?? "") == "2026-12-25T07:10:00Z"
 }
 
-test "seen backlog, stale version guard, unseen restored_at, and sign-in scrub" {
+test "seen version-shown guard, strict owner-text check, backlog draft, and pdf links" {
+    assert is_doc_url("https://example.invalid/files/audit.pdf?download=1")
+    assert !is_doc_url("https://github.com/org/repo/pull/1")
+
     let store = empty_store()
     store.items.push(Item {
-        id: "m-0001", subject: "Homelab", kind: "answer", title: "Plan",
-        request: "Plan", result: "v2", links: [],
-        asked_at: "2026-12-25T08:00:00Z", updated_at: "2026-12-26T09:00:00Z",
+        id: "m-0001", subject: "Homelab", kind: "answer", title: "Roof audit",
+        request: "Check roof audit", result: "v2 correction", links: [],
+        asked_at: "2026-12-25T08:00:00Z", updated_at: "2026-12-26T10:20:00Z",
         in_backlog: false, status: "unread",
     })
     store.items.push(Item {
         id: "m-0002", subject: "Old", kind: "doc", title: "Old doc",
         request: "Old", result: "Done", links: ["https://shartifacts.example.invalid/view/o1"],
         asked_at: "2026-12-20T08:00:00Z", updated_at: "2026-12-20T09:00:00Z",
-        in_backlog: true, status: "unread",
+        in_backlog: false, status: "unread",
     })
-    store.last_shown.insert("main", ShownShot { utc: "2026-12-26T08:30:00Z", ids: ["m-0001"] })
+    let vers = Map.new<str, str>()
+    vers.insert("m-0001", "2026-12-26T09:50:00Z")
+    vers.insert("m-0002", "2026-12-20T09:00:00Z")
+    store.last_shown.insert("main", ShownShot { utc: "2026-12-26T10:00:00Z", ids: ["m-0001", "m-0002"], versions: vers })
 
-    let stale = try { apply_seen(mut store, "main", ["1"], .None, false, "msg-old", "2026-12-26T08:45:00Z", "seen 1")? } catch { _ => [] }
-    assert stale.is_empty()
+    let bad_all: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["all"], .None, false, "msg-1", "2026-12-26T10:30:00Z", "seen 1")?) } catch { e => .Err(e) }
+    assert bad_all is .Err(_)
+
+    let bad_sub: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["all"], .None, false, "msg-2", "2026-12-26T10:30:00Z", "seen Homelab")?) } catch { e => .Err(e) }
+    assert bad_sub is .Err(_)
+
+    let bad_num: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["2"], .None, false, "msg-3", "2026-12-26T10:30:00Z", "seen 1")?) } catch { e => .Err(e) }
+    assert bad_num is .Err(_)
+
+    let stale = try { apply_seen(mut store, "main", ["1"], .None, false, "msg-4", "2026-12-26T10:30:00Z", "seen 1")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    assert stale.ids.is_empty()
     assert store.items[0u64].status == "unread"
 
-    let bk = try { apply_seen(mut store, "main", [], .None, true, "msg-bk", "2026-12-26T09:05:00Z", "seen backlog")? } catch { _ => [] }
-    assert bk.len() == 1u64
-    assert bk[0u64] == "m-0002"
-    assert store.items[1u64].status == "seen"
+    let no_draft: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_backlog_set_url(mut store, "https://shartifacts.example.invalid/view/bk1", "19 December backlog")?) } catch { e => .Err(e) }
+    assert no_draft is .Err(_)
 
-    let restored = apply_unseen(mut store, .Some("m-0002"), .None, .None, "2026-12-26T09:10:00Z")
-    assert restored.len() == 1u64
+    let d_vers = Map.new<str, str>()
+    d_vers.insert("m-0002", "2026-12-20T09:00:00Z")
+    store.backlog_draft = .Some(BacklogDraft { rendered_at: "2026-12-26T10:00:00Z", before: "2026-12-25T00:00:00Z", versions: d_vers })
+    let marked = try { apply_backlog_set_url(mut store, "https://shartifacts.example.invalid/view/bk1", "19 December backlog")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    assert marked.ids.len() == 1u64
+    assert marked.ids[0u64] == "m-0002"
+    assert store.items[1u64].in_backlog
+
+    let bk = try { apply_seen(mut store, "main", [], .None, true, "msg-bk", "2026-12-26T10:35:00Z", "seen backlog")? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    assert bk.ids.len() == 1u64
+    assert bk.ids[0u64] == "m-0002"
+    assert store.items[1u64].status == "seen"
+    assert (store.items[1u64].seen_version_at ?? "") == "2026-12-20T09:00:00Z"
+
+    let restored = apply_unseen(mut store, .Some("m-0002"), .None, .None, "2026-12-26T10:40:00Z")
+    assert restored.ids.len() == 1u64
     assert store.items[1u64].status == "unread"
-    assert (store.items[1u64].restored_at ?? "") == "2026-12-26T09:10:00Z"
+    assert store.items[1u64].seen_version_at is .None
+    assert (store.items[1u64].restored_at ?? "") == "2026-12-26T10:40:00Z"
 
     let scrubbed = scrub_sign_in_ids("message message:mcp:client%3Asecret-uuid-99:v1 rejected")
     assert !scrubbed.contains("secret-uuid-99")
