@@ -725,6 +725,12 @@ def home_coverage(seen, pending):
             and len(pending) == len(set(pending)))
 
 
+def guest_passed(pending, returncode, output):
+    """Require a clean shutdown and one success for each case the pool handed off."""
+    passed = [line[5:] for line in output.splitlines() if line.startswith("PASS ")]
+    return returncode == 0 and output.endswith("GUEST_END\n") and sorted(passed) == sorted(pending)
+
+
 def home_check(path):
     """Finish the pending cases in this same checkout before the job can pass."""
     if not os.path.isfile(path):
@@ -740,11 +746,10 @@ def home_check(path):
         return 0
     guest = subprocess.run(["bash", "scripts/ci-linux-guest.sh", path], stdout=subprocess.PIPE, text=True)
     print(guest.stdout, end="")
-    passed = [line[5:] for line in guest.stdout.splitlines() if line.startswith("PASS ")]
-    if guest.returncode or not guest.stdout.endswith("GUEST_END\n") or sorted(passed) != sorted(pending):
+    if not guest_passed(pending, guest.returncode, guest.stdout):
         print("Home fallback not complete: guest results differ from the pending cases.")
         return 1
-    print(f"Home fallback complete: pool and {len(passed)} guest cases passed.")
+    print(f"Home fallback complete: pool and {len(pending)} guest cases passed.")
     return 0
 
 

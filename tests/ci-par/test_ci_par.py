@@ -18,7 +18,6 @@ import textwrap
 import threading
 import time
 import unittest
-from unittest import mock
 from collections import Counter
 from pathlib import Path
 
@@ -257,8 +256,6 @@ class CiParTest(unittest.TestCase):
     def test_home_check_needs_exactly_one_guest_pass_per_missing_case(self):
         runner = load_runner()
         required = sorted(runner.SESSION_TESTS | runner.VERIFY_TESTS)
-        pending = self.root / "pending"
-        pending.write_text("".join("guest " + t + "\n" for t in required))
         good = "".join(f"PASS {tid}\n" for tid in required)
         for rc, output, success in [
             (0, good + "GUEST_END\n", True),
@@ -270,9 +267,7 @@ class CiParTest(unittest.TestCase):
             (143, good + "GUEST_END\n", False),
         ]:
             with self.subTest(rc=rc, success=success):
-                run = subprocess.CompletedProcess([], rc, stdout=output)
-                with mock.patch.object(runner.subprocess, "run", return_value=run):
-                    self.assertEqual(runner.home_check(str(pending)) == 0, success)
+                self.assertEqual(runner.guest_passed(required, rc, output), success)
 
     def test_home_pool_cannot_omit_or_duplicate_a_required_case(self):
         runner = load_runner()
