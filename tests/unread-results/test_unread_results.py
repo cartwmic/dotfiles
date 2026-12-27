@@ -259,6 +259,37 @@ class PureDomainTests(unittest.TestCase):
             ["Backup failed.", "1 of 3."],
             "per-item matching must catch 'Backup failed.' even when 'backup' and 'failed' appear in separate items, and must keep '1 of 3.'",
         )
+        single_overlapping = [{
+            "subject": "Audits", "title": "Backup audit", "request": "Backup audit",
+            "result": "Backup audit is ready but the restore failed.", "links": [],
+        }]
+        self.assertIn(
+            "Backup failed.",
+            UR.uncovered_notice_sentences(
+                "Backup audit ready. Restore failed. Backup failed.",
+                single_overlapping,
+            ),
+            "contiguous sentence check must catch 'Backup failed.' even when one item has both 'backup' and 'failed'",
+        )
+        no_failed = [{
+            "subject": "Audits", "title": "Backup audit", "request": "Backup audit",
+            "result": "Backup audit ready: no failed checks.", "links": [],
+        }]
+        self.assertEqual(
+            UR.uncovered_notice_sentences(
+                "Backup audit ready: no failed checks. Backup failed.",
+                no_failed,
+            ),
+            ["Backup failed."],
+        )
+        self.assertEqual(
+            UR.uncovered_notice_sentences(
+                "Backup failed. Waiting for a replacement disk before backups can run.",
+                [],
+            ),
+            ["Backup failed.", "Waiting for a replacement disk before backups can run."],
+            "sentences starting with 'Waiting for' must never be stripped by boilerplate regex",
+        )
 
 
 class JourneyAndParityTests(unittest.TestCase):
@@ -295,6 +326,10 @@ class JourneyAndParityTests(unittest.TestCase):
         self.sign_in.write_text("voice-client-99\n", encoding="utf-8")
         self.scrub_file = self.tmp / "private-scrub-terms"
         self.scrub_file.write_text("acme-work-computer\nAcmeCorp\n", encoding="utf-8")
+        add_msg(
+            self.t3_home, "main-reply-catchup", "thread-main", "assistant", "2026-12-26T08:03:00Z",
+            "1. Fresh post-backlog item — Fresh answer.\n2. Homelab plan — https://shartifacts.example.invalid/a/plan2",
+        )
         add_msg(self.t3_home, "owner-typed-all", "thread-main", "user", "2026-12-26T08:05:00Z", "seen all", "user")
         add_msg(self.t3_home, "owner-typed-1", "thread-main", "user", "2026-12-26T08:05:30Z", "seen 1", "user")
         add_msg(self.t3_home, "owner-vote", "thread-main", "user", "2026-12-26T08:05:45Z", "1 yes", "user")
@@ -304,15 +339,30 @@ class JourneyAndParityTests(unittest.TestCase):
             "user",
         )
         add_msg(self.t3_home, "owner-except-2", "thread-main", "user", "2026-12-26T08:05:52Z", "seen all except 2", "user")
+        add_msg(self.t3_home, "owner-keep-2-after", "thread-main", "user", "2026-12-26T08:05:53Z", "Seen all. Keep 2.", "user")
+        add_msg(self.t3_home, "owner-keep-2-before", "thread-main", "user", "2026-12-26T08:05:53Z", "Keep 2. Seen all.", "user")
+        add_msg(self.t3_home, "owner-havent-seen-2", "thread-main", "user", "2026-12-26T08:05:54Z", "I haven't seen 2 yet", "user")
+        add_msg(self.t3_home, "owner-dont-clear-2", "thread-main", "user", "2026-12-26T08:05:54Z", "Don't clear 2", "user")
+        add_msg(self.t3_home, "owner-except-reports", "thread-main", "user", "2026-12-26T08:05:54Z", "Seen all except the reports", "user")
+        add_msg(self.t3_home, "owner-sub-except-plan", "thread-main", "user", "2026-12-26T08:05:54Z", "Seen Homelab except the plan", "user")
+        add_msg(self.t3_home, "owner-blood-keep-homelab", "thread-main", "user", "2026-12-26T08:05:54Z", "Seen Blood, keep Homelab", "user")
+        add_msg(self.t3_home, "owner-vote-no-then-all", "thread-main", "user", "2026-12-26T08:05:54Z", "1 yes 2 no. seen all", "user")
         add_msg(self.t3_home, "owner-question-read", "thread-main", "user", "2026-12-26T08:05:55Z", "Have you read 2?", "user")
         add_msg(self.t3_home, "owner-question-seen", "thread-main", "user", "2026-12-26T08:05:56Z", "Have you seen 1?", "user")
         add_msg(self.t3_home, "owner-old-predate", "thread-main", "user", "2026-12-26T07:00:00Z", "seen 1", "user")
         add_msg(self.t3_home, "owner-other-thread", "thread-other", "user", "2026-12-26T08:05:00Z", "seen 1", "user")
+        add_msg(
+            self.t3_home, "main-reply-textfold", "thread-main", "assistant", "2026-12-26T08:05:58Z",
+            "1. What is TextFold — Free tool that shrinks long papers into summaries.",
+        )
         add_msg(self.t3_home, "message:mcp:client%3Avoice-client-99:v-all", "thread-main", "user", "2026-12-26T08:06:00Z", "seen all", "agent")
         add_msg(self.t3_home, "message:mcp:client%3Avoice-client-99:v-hl", "thread-main", "user", "2026-12-26T08:06:30Z", "seen Homelab", "agent")
+        add_msg(self.t3_home, "main-reply-empty-show", "thread-main", "assistant", "2026-12-26T08:07:30Z", "No unread items for NonexistentSubject.")
+        add_msg(self.t3_home, "owner-after-empty", "thread-main", "user", "2026-12-26T08:07:45Z", "seen all", "user")
+        add_msg(self.t3_home, "owner-bk-except", "thread-main", "user", "2026-12-26T08:07:55Z", "seen backlog except 2", "user")
         add_msg(self.t3_home, "message:mcp:client%3Avoice-client-99:v-bk", "thread-main", "user", "2026-12-26T08:08:00Z", "seen backlog", "agent")
-        add_msg(self.t3_home, "message:mcp:client%3Awrong-client-77:bad", "thread-main", "user", "2026-12-26T08:07:00Z", "From Stranger", "agent")
-        add_msg(self.t3_home, "agent-msg-1", "thread-main", "user", "2026-12-26T08:07:00Z", "From Coordinator", "agent")
+        add_msg(self.t3_home, "message:mcp:client%3Awrong-client-77:bad", "thread-main", "user", "2026-12-26T08:07:00Z", "seen 1", "agent")
+        add_msg(self.t3_home, "agent-msg-1", "thread-main", "user", "2026-12-26T08:07:00Z", "seen 1", "agent")
         con = sqlite3.connect(str(self.db))
         con.execute("PRAGMA journal_mode=WAL")
         con.commit()
@@ -425,10 +475,31 @@ class JourneyAndParityTests(unittest.TestCase):
                 self.assertEqual(self.run_cli(runner, ["seen", "--backlog", "--owner-message", "owner-typed-1"], state=st, log=lg).returncode, 2, "'seen 1' must never clear backlog")
                 self.assertEqual(self.run_cli(runner, ["seen", "1", "--owner-message", "owner-vote"], state=st, log=lg).returncode, 2, "decision vote '1 yes' must never clear unread item")
                 self.assertEqual(self.run_cli(runner, ["seen", "all", "--owner-message", "owner-all-but-pages"], state=st, log=lg).returncode, 2, "plain 'seen all' must refuse when owner excluded pages")
+                self.assertEqual(self.run_cli(runner, ["seen", "all", "--except", "1", "--owner-message", "owner-all-but-pages"], state=st, log=lg).returncode, 2, "'all but the pages' must refuse --except 1 when item 2 is the page")
                 self.assertEqual(self.run_cli(runner, ["seen", "all", "--except", "1", "--owner-message", "owner-except-2"], state=st, log=lg).returncode, 2, "'seen all except 2' must refuse --except 1")
                 self.assertEqual(self.run_cli(runner, ["seen", "2", "--owner-message", "owner-except-2"], state=st, log=lg).returncode, 2, "'seen all except 2' must never clear item 2")
+                self.assertEqual(self.run_cli(runner, ["seen", "all", "--owner-message", "owner-keep-2-after"], state=st, log=lg).returncode, 2, "'Seen all. Keep 2.' must refuse plain 'seen all'")
+                self.assertEqual(self.run_cli(runner, ["seen", "all", "--owner-message", "owner-keep-2-before"], state=st, log=lg).returncode, 2, "'Keep 2. Seen all.' must refuse plain 'seen all'")
+                self.assertEqual(self.run_cli(runner, ["seen", "2", "--owner-message", "owner-havent-seen-2"], state=st, log=lg).returncode, 2, "negated 'I haven't seen 2 yet' must refuse clearing 2")
+                self.assertEqual(self.run_cli(runner, ["seen", "2", "--owner-message", "owner-dont-clear-2"], state=st, log=lg).returncode, 2, "negated 'Don't clear 2' must refuse clearing 2")
+                self.assertEqual(self.run_cli(runner, ["seen", "all", "--owner-message", "owner-except-reports"], state=st, log=lg).returncode, 2, "'Seen all except the reports' must refuse plain 'seen all'")
+                self.assertEqual(self.run_cli(runner, ["seen", "--subject", "Homelab", "--owner-message", "owner-sub-except-plan"], state=st, log=lg).returncode, 2, "'Seen Homelab except the plan' must refuse clearing Homelab")
+                self.assertEqual(self.run_cli(runner, ["seen", "--subject", "Homelab", "--owner-message", "owner-blood-keep-homelab"], state=st, log=lg).returncode, 2, "'Seen Blood, keep Homelab' must refuse clearing Homelab")
                 self.assertEqual(self.run_cli(runner, ["seen", "2", "--owner-message", "owner-question-read"], state=st, log=lg).returncode, 2, "question 'Have you read 2?' must never clear item 2")
                 self.assertEqual(self.run_cli(runner, ["seen", "1", "--owner-message", "owner-question-seen"], state=st, log=lg).returncode, 2, "question 'Have you seen 1?' must never clear item 1")
+                r_keep_after = self.run_cli(runner, ["seen", "all", "--except", "2", "--owner-message", "owner-keep-2-after"], state=st, log=lg)
+                self.assertEqual(r_keep_after.returncode, 0, r_keep_after.stderr)
+                self.assertEqual(r_keep_after.stdout, "Cleared 1 item.\n")
+                self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
+                r_keep_before = self.run_cli(runner, ["seen", "all", "--except", "2", "--owner-message", "owner-keep-2-before"], state=st, log=lg)
+                self.assertEqual(r_keep_before.returncode, 0, r_keep_before.stderr)
+                self.assertEqual(r_keep_before.stdout, "Cleared 1 item.\n")
+                self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
+                r_vote_no = self.run_cli(runner, ["seen", "all", "--owner-message", "owner-vote-no-then-all"], state=st, log=lg)
+                self.assertEqual(r_vote_no.returncode, 0, r_vote_no.stderr)
+                self.assertEqual(r_vote_no.stdout, "Cleared 2 items.\n")
+                self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
+                self.assertEqual(self.run_cli(runner, ["unseen", "m-0002"], state=st, log=lg).returncode, 0)
                 r_ex2 = self.run_cli(runner, ["seen", "all", "--except", "2", "--owner-message", "owner-except-2"], state=st, log=lg)
                 self.assertEqual(r_ex2.returncode, 0, r_ex2.stderr)
                 self.assertEqual(r_ex2.stdout, "Cleared 1 item.\n")
@@ -438,15 +509,24 @@ class JourneyAndParityTests(unittest.TestCase):
                 rec["seen_except_pages"] = (r_ex_pages.returncode, r_ex_pages.stdout)
                 self.assertEqual(r_ex_pages.stdout, "Cleared 1 item.\n")
                 self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
+                r_ex_rep = self.run_cli(runner, ["seen", "all", "--except-pages", "--owner-message", "owner-except-reports"], state=st, log=lg)
+                self.assertEqual(r_ex_rep.returncode, 0, r_ex_rep.stderr)
+                self.assertEqual(r_ex_rep.stdout, "Cleared 1 item.\n")
+                self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
                 r_bad_sign = self.run_cli(runner, ["seen", "1", "--owner-message", "message:mcp:client%3Awrong-client-77:bad"], state=st, log=lg)
                 self.assertEqual(r_bad_sign.returncode, 2)
                 self.assertNotIn("wrong-client-77", r_bad_sign.stderr)
 
-                r_seen1 = self.run_cli(runner, ["seen", "1", "--owner-message", "owner-wal-live"], state=st, log=lg)
+                r_unposted = self.run_cli(runner, ["show", "Homelab", "--save-shown"], state=st, log=lg, now="2026-12-26T08:04:00Z")
+                self.assertEqual(r_unposted.returncode, 0, r_unposted.stderr)
+                r_seen1 = self.run_cli(runner, ["seen", "1", "--owner-message", "owner-typed-1"], state=st, log=lg)
                 self.assertEqual(r_seen1.returncode, 0, r_seen1.stderr)
                 rec["seen1"] = (r_seen1.returncode, r_seen1.stdout)
+                after_interrupted = json.loads(st.read_text(encoding="utf-8"))
+                self.assertEqual(next(it["status"] for it in after_interrupted["items"] if it["id"] == "m-0004"), "seen", "seen 1 must clear item 1 of the delivered catch-up, not unposted Homelab")
+                self.assertEqual(next(it["status"] for it in after_interrupted["items"] if it["id"] == "m-0003"), "unread", "unposted show Homelab must stay unread")
 
-                r_show = self.run_cli(runner, ["show", "TextFold", "--save-shown"], state=st, log=lg)
+                r_show = self.run_cli(runner, ["show", "TextFold", "--save-shown"], state=st, log=lg, now="2026-12-26T08:05:57Z")
                 self.assertEqual(r_show.returncode, 0, r_show.stderr)
                 rec["show"] = (r_show.returncode, r_show.stdout)
                 self.assertIn("What is TextFold?", r_show.stdout)
@@ -461,11 +541,11 @@ class JourneyAndParityTests(unittest.TestCase):
                 self.assertEqual(r_voice.returncode, 0, r_voice.stderr)
                 rec["seen_voice"] = (r_voice.returncode, r_voice.stdout)
 
-                r_empty = self.run_cli(runner, ["show", "NonexistentSubject", "--save-shown"], state=st, log=lg)
+                r_empty = self.run_cli(runner, ["show", "NonexistentSubject", "--save-shown"], state=st, log=lg, now="2026-12-26T08:07:20Z")
                 self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
                 rec["show_empty"] = (r_empty.returncode, r_empty.stdout)
                 self.assertEqual(
-                    self.run_cli(runner, ["seen", "all", "--owner-message", "owner-typed-all"], state=st, log=lg).returncode,
+                    self.run_cli(runner, ["seen", "all", "--owner-message", "owner-after-empty"], state=st, log=lg).returncode,
                     2,
                     "empty show --save-shown must clear last_shown",
                 )
@@ -504,6 +584,12 @@ class JourneyAndParityTests(unittest.TestCase):
                 self.assertEqual(r_bp_set.returncode, 0, r_bp_set.stderr)
                 rec["backlog-set"] = (r_bp_set.returncode, r_bp_set.stdout)
                 self.assertIn("3 unread items", r_bp_set.stdout, "late item not in saved draft must NOT be marked in_backlog")
+
+                self.assertEqual(
+                    self.run_cli(runner, ["seen", "--backlog", "--owner-message", "owner-bk-except"], state=st, log=lg).returncode,
+                    2,
+                    "'seen backlog except 2' must refuse clearing the whole backlog",
+                )
 
                 r_seen_bk = self.run_cli(runner, ["seen", "--backlog", "--owner-message", "message:mcp:client%3Avoice-client-99:v-bk"], state=st, log=lg)
                 self.assertEqual(r_seen_bk.returncode, 0, r_seen_bk.stderr)
@@ -744,11 +830,15 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         self.assertEqual(len(ov_store["items"]), 1, "overlapping sync must never duplicate unlinked answers")
 
     def test_flushed_chat_bundle_is_captured_even_when_model_skips_it(self):
-        add_msg(
-            self.t3_home, "flush-1", "thread-flush", "user", "2026-12-26T07:10:00Z",
-            "Earlier update (2026-12-26T07:05:00Z). Later corrections take precedence. Agent update from lead:\nFlushed backup alert. 1 of 3.",
-            "agent",
+        filler = "Routine progress line for another module. " * 260
+        long_bundle = (
+            "Earlier update (2026-12-26T07:05:00Z). Later corrections take precedence. Agent update from lead:\n"
+            + filler
+            + "\n\nEarlier update (2026-12-26T07:06:00Z). Later corrections take precedence. Agent update from lead:\n"
+            + "Backup failed. The certificate expires on Friday. 1 of 3."
         )
+        self.assertGreater(len(long_bundle), 10000)
+        add_msg(self.t3_home, "flush-1", "thread-flush", "user", "2026-12-26T07:10:00Z", long_bundle, "agent")
         st = self.tmp / "flush-state.json"
         empty_runner = self.tmp / "empty-model.py"
         empty_runner.write_text('#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\nprint(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))\n', encoding="utf-8")
@@ -770,9 +860,142 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         saved = json.loads(st.read_text(encoding="utf-8"))
-        self.assertEqual(len(saved["items"]), 1)
-        self.assertIn("Flushed backup alert.", saved["items"][0]["result"])
-        self.assertIn("1 of 3.", saved["items"][0]["result"])
+        results = [it["result"] for it in saved["items"]]
+        self.assertIn("Backup failed.", results)
+        self.assertIn("The certificate expires on Friday.", results)
+        self.assertIn("1 of 3.", results)
+        backup_id = next(it["id"] for it in saved["items"] if it["result"] == "Backup failed.")
+        cert_id = next(it["id"] for it in saved["items"] if it["result"] == "The certificate expires on Friday.")
+        self.assertNotEqual(backup_id, cert_id, "separate matters in one missed notice must get separate entries")
+        UR.apply_ops(
+            saved,
+            {"adds": [], "updates": [{"id": backup_id, "result": "Backup works again.", "updated_at": "2026-12-26T07:20:00Z"}], "clears": []},
+            self.db, self.sign_in,
+        )
+        self.assertEqual(
+            next(it["result"] for it in saved["items"] if it["id"] == cert_id),
+            "The certificate expires on Friday.",
+            "updating one missed matter must never wipe out an unrelated matter",
+        )
+
+    def test_sync_discovers_unvisited_main_chat_persists_backfill_and_rejects_negated_clears(self):
+        con = sqlite3.connect(str(self.db))
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads ("
+            "thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, updated_at TEXT, deleted_at TEXT)"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO orchestration_v2_projection_threads VALUES (?,?,?,?,NULL)",
+            ("thread-brand-new-main", "proj-main", "Main", "2026-12-26T08:00:00Z"),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO orchestration_v2_projection_threads VALUES (?,?,?,?,NULL)",
+            ("thread-never-synced-main", "proj-main", "Main", "2026-12-26T07:30:00Z"),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO orchestration_v2_projection_threads VALUES (?,?,?,?,NULL)",
+            ("thread-lead-ignore", "proj-main", "Lead work", "2026-12-26T07:30:00Z"),
+        )
+        con.commit()
+        con.close()
+
+        add_msg(self.t3_home, "ns-ask", "thread-never-synced-main", "user", "2026-12-26T07:20:00Z", "Unvisited chat question?", "user")
+        add_msg(self.t3_home, "ns-ans", "thread-never-synced-main", "assistant", "2026-12-26T07:21:00Z", "Unvisited chat answer.")
+        add_msg(self.t3_home, "lead-m", "thread-lead-ignore", "assistant", "2026-12-26T07:22:00Z", "Lead thread noise.")
+
+        pad = "Padding sentence for batch splitting. " * 450
+        add_msg(self.t3_home, "bf-1", "thread-brand-new-main", "assistant", "2026-12-20T10:00:00Z", "Backfill batch one. " + pad)
+        add_msg(self.t3_home, "bf-2", "thread-brand-new-main", "assistant", "2026-12-21T10:00:00Z", "Backfill batch two. " + pad)
+        add_msg(self.t3_home, "cur-1", "thread-brand-new-main", "user", "2026-12-26T07:40:00Z", "I haven't seen the Homelab plan yet. Seen Blood, keep Homelab.", "user")
+
+        st = self.tmp / "disc-state.json"
+        calls_file = self.tmp / "disc-calls.txt"
+        runner = self.tmp / "disc-model.py"
+        runner.write_text(
+            f"""#!/usr/bin/env python3
+import json, sys
+p = sys.stdin.read()
+with open({str(calls_file)!r}, "a", encoding="utf-8") as f:
+    if "Backfill batch one" in p: f.write("BF1\\n")
+    elif "Backfill batch two" in p: f.write("BF2\\n")
+    else: f.write("OTHER\\n")
+adds, clears = [], []
+if "Unvisited chat answer" in p and "SAFETY CHECK" not in p:
+    adds.append({{"subject": "Homelab", "kind": "answer", "title": "Homelab plan", "asked_message_id": "ns-ask", "request": "Unvisited chat question?", "result": "Unvisited chat answer.", "links": [], "source_message_id": "ns-ans"}})
+if "Backfill batch one" in p and "SAFETY CHECK" not in p:
+    adds.append({{"subject": "Backfill", "kind": "answer", "title": "BF One", "asked_message_id": "bf-1", "request": "Q1", "result": "A1.", "links": [], "source_message_id": "bf-1"}})
+if "Backfill batch two" in p and "SAFETY CHECK" not in p:
+    adds.append({{"subject": "Backfill", "kind": "answer", "title": "BF Two", "asked_message_id": "bf-2", "request": "Q2", "result": "A2.", "links": [], "source_message_id": "bf-2"}})
+if "I haven't seen the Homelab plan" in p:
+    clears.append({{"id": "m-0001", "seen_message_id": "cur-1"}})
+print(json.dumps({{"adds": adds, "updates": [], "clears": clears, "cost_usd": 0.001}}))
+""",
+            encoding="utf-8",
+        )
+        runner.chmod(0o755)
+        env = dict(
+            os.environ,
+            UNREAD_RESULTS_RUNNER=f"{sys.executable} {runner}",
+            UNREAD_RESULTS_MODEL="test-small-model",
+            UNREAD_RESULTS_STATE=str(st),
+            UNREAD_RESULTS_LOG=str(self.tmp / "disc-log.jsonl"),
+            UNREAD_RESULTS_SCRUB_TERMS=str(self.scrub_file),
+            FLEET_VIEW_T3_DB=str(self.db),
+            UNREAD_RESULTS_SIGN_IN=str(self.sign_in),
+            UNREAD_RESULTS_NOW=NOW,
+        )
+        r0 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-brand-new-main", "--since", "2026-12-26T07:00:00Z"],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+        s0 = json.loads(st.read_text(encoding="utf-8"))
+        self.assertEqual(len(s0["items"]), 1)
+        self.assertEqual(s0["items"][0]["title"], "Homelab plan")
+        self.assertEqual(s0["items"][0]["status"], "unread", "negated/kept message must never clear Homelab in sync")
+
+        r1 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-brand-new-main", "--since", "2026-12-20T00:00:00Z", "--max-chunks", "1"],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        info1 = json.loads(r1.stdout)
+        self.assertEqual(info1["remaining_chunks"], 1)
+        s1 = json.loads(st.read_text(encoding="utf-8"))
+        self.assertTrue(s1["cursors"]["thread-brand-new-main"].get("backfill"), "backfill progress must persist after chunk 1")
+
+        r2 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-brand-new-main", "--since", "2026-12-20T00:00:00Z", "--max-chunks", "1"],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        info2 = json.loads(r2.stdout)
+        self.assertEqual(info2["remaining_chunks"], 0)
+        calls = calls_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(calls.count("BF1"), 1, "backfill rerun must not re-process already-saved batch 1")
+        self.assertEqual(calls.count("BF2"), 1)
+        s2 = json.loads(st.read_text(encoding="utf-8"))
+        self.assertEqual(s2["cursors"]["thread-brand-new-main"]["oldest_read_at"], "2026-12-20T00:00:00Z")
+        self.assertNotIn("backfill", s2["cursors"]["thread-brand-new-main"])
+
+    def test_failed_save_newer_delivered_list_refuses_stale_seen_all_in_both_runners(self):
+        add_msg(
+            self.t3_home, "main-stale-1", "thread-stale", "assistant", "2026-12-26T08:03:00Z",
+            "1. Fresh post-backlog item — Fresh answer.\n2. Homelab plan — https://shartifacts.example.invalid/a/plan2",
+        )
+        add_msg(
+            self.t3_home, "main-stale-2", "thread-stale", "assistant", "2026-12-26T08:04:00Z",
+            "1. Fresh post-backlog item\n2. Homelab plan\n3. Dell test speed — 286s vs 126s on GitHub.",
+        )
+        add_msg(self.t3_home, "owner-stale-all", "thread-stale", "user", "2026-12-26T08:05:00Z", "seen all", "user")
+        for name, runner in self.runners():
+            st = self.tmp / f"stale-{name}.json"
+            lg = self.tmp / f"stale-{name}.jsonl"
+            self._seed_store(st)
+            r_ren = self.run_cli(runner, ["render", "--thread", "thread-stale", "--since", "2026-12-25T08:30:00Z", "--save-shown"], state=st, log=lg)
+            self.assertEqual(r_ren.returncode, 0, r_ren.stderr)
+            r_seen = self.run_cli(runner, ["seen", "all", "--thread", "thread-stale", "--owner-message", "owner-stale-all"], state=st, log=lg)
+            self.assertEqual(r_seen.returncode, 2, f"{name}: must refuse seen all when a newer delivered list was not saved")
 
     def test_sync_atomic_pass1_pass2_rollback_on_pass2_failure(self):
         add_msg(self.t3_home, "a1-ask", "thread-atomic", "user", "2026-12-26T07:00:00Z", "Ask?", "user")

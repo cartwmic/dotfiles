@@ -1062,7 +1062,7 @@ def print_check_in(lines, row, now, pending_queue, pending_news, ingested_notice
             eid = str(entry["id"])
             if eid in ingested_notice_ids:
                 ingested.add(eid)
-            else:
+            elif not entry.get("chat_delivered"):
                 news.append(entry)
         if news:
             lines[-2:-2] = ["", "# Saved news for catch-up", *notices.body(news).splitlines()]
@@ -1172,7 +1172,6 @@ def check_in(now, row, start, save_shown=True):
     if "unread_save_shown" in (row.get("errors") or {}):
         row["outcome"] = "partial"
         return 1
-    return 0
     return 0
 
 

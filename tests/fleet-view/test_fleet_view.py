@@ -647,6 +647,10 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
         new_shot = json.loads((self.state / "unread-results.json").read_text())["last_shown"]["thread-main-2"]
         tf_item = next(it for it in json.loads((self.state / "unread-results.json").read_text())["items"] if it["title"] == "What is TextFold")
         tf_num = new_shot["ids"].index(tf_item["id"]) + 1
+        add_message(
+            self.con, "thread-main-2", "m-main-delivered", "assistant", "2026-12-08T20:01:00.000Z",
+            "1. Late report before new chat\n2. What is TextFold\n3. Slow starts report", "agent",
+        )
         add_message(self.con, "thread-main-2", "m-owner-clear", "user", "2026-12-08T20:05:00.000Z", f"seen {tf_num}", "user")
         self.con.commit()
         repo_root = Path(__file__).resolve().parents[2]
@@ -710,6 +714,8 @@ print(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))
         self.assertNotIn("shown", remaining[0], "unsynced notice must not be stamped shown before unread-results reads it")
 
         (self.state / "notice-minutes").write_text("20")
+        remaining[0]["chat_delivered"] = True
+        queue.write_text(json.dumps(remaining))
         switched = self.view(
             "--since", hours_ago(4),
             HOME=self.home(),
@@ -718,7 +724,7 @@ print(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))
             UNREAD_RESULTS_RUNNER=f"{sys.executable} {fake_runner}",
             UNREAD_RESULTS_MODEL="test-scout",
         )
-        self.assertIn("Later report", switched, "queued notice must still be ingested even after switching off catch-up mode")
+        self.assertIn("Later report", switched, "queued notice marked chat_delivered must still be ingested and retired after unread-results saves it")
         self.assertFalse(queue.exists())
 
     def test_status_material_includes_work_changes_finishes_and_waits(self):

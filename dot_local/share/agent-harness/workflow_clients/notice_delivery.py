@@ -70,9 +70,8 @@ def body(entries):
 
 
 def unconfirmed(chat, pending):
-    # An interrupted send may already be in this chat. Only discard a complete
-    # attempted prefix, never updates added after it or a copy in another chat.
-    attempts = [i for i, item in enumerate(pending, 1) if 'attempted' in item]
+    unsent_idx = [i for i, item in enumerate(pending) if not item.get('chat_delivered')]
+    attempts = [k for k, idx in enumerate(unsent_idx, 1) if 'attempted' in pending[idx]]
     if not attempts:
         return pending
     try:
@@ -80,15 +79,21 @@ def unconfirmed(chat, pending):
         db = Path(os.environ.get('ASK_OWNER_T3_DB') or Path.home()/'.t3/userdata/statev2.sqlite')
         with sqlite3.connect(db.as_uri()+'?mode=ro', uri=True, timeout=1) as conn:
             for end in reversed(attempts):
+                subset = [pending[i] for i in unsent_idx[:end]]
                 found = conn.execute("""SELECT 1 FROM orchestration_v2_projection_messages
                     WHERE thread_id IN (?,?) AND role='user' AND created_at>=?
                     AND rtrim(json_extract(payload_json,'$.text'),char(10))=? LIMIT 1""",
-                    (target, 'mcp:'+target, pending[end-1]['attempted'], body(pending[:end]))).fetchone()
+                    (target, 'mcp:'+target, subset[-1]['attempted'], body(subset))).fetchone()
                 if found:
-                    log('notice', 'confirmed', chat=chat, ids=[item['id'] for item in pending[:end]])
+                    log('notice', 'confirmed', chat=chat, ids=[item['id'] for item in subset])
+                    if chat == 'main':
+                        for i in unsent_idx[:end]:
+                            pending[i]['chat_delivered'] = True
+                            pending[i].pop('attempted', None)
+                        return pending
                     return pending[end:]
     except (sqlite3.Error, OSError, ValueError):
-        return None  # A failed read is not evidence that the send failed.
+        return None
     return pending
 
 
@@ -163,7 +168,8 @@ def deliver(args):
             queue = STATE/('waiting-'+chat+'.json')
             pending = json.loads(queue.read_text()) if queue.exists() else []
             if command in CHATS:
-                if purpose == 'correction' and not pending:
+                unsent = [item for item in pending if not item.get('chat_delivered')]
+                if purpose == 'correction' and not unsent:
                     return True
                 entry['routine'] = True
                 pending.append(entry)
@@ -177,13 +183,23 @@ def deliver(args):
                     last.unlink(missing_ok=True)
                 ok = False
                 continue
-            if not pending:
-                queue.unlink(missing_ok=True)
+            to_send = [item for item in pending if not item.get('chat_delivered')]
+            if not to_send:
+                if chat == 'main' and pending:
+                    save(queue, json.dumps(pending))
+                else:
+                    queue.unlink(missing_ok=True)
                 continue
-            pending[-1].setdefault('attempted', datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z'))
+            to_send[-1].setdefault('attempted', datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00','Z'))
             save(queue, json.dumps(pending))
-            if send(chat, 'bundle', pending):
-                queue.unlink()
+            if send(chat, 'bundle', to_send):
+                if chat == 'main':
+                    for item in to_send:
+                        item['chat_delivered'] = True
+                        item.pop('attempted', None)
+                    save(queue, json.dumps(pending))
+                else:
+                    queue.unlink()
             else:
                 if command == 'tick' and minutes:
                     last.unlink(missing_ok=True)

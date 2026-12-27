@@ -10,6 +10,16 @@ pub struct PartialCursor {
 }
 
 @derive(std.Json)
+pub struct BackfillCursor {
+    pub since: str = "",
+    pub end: str = "",
+    pub created_at: str = "",
+    pub message_id: str = "",
+    @std.Json(omit_empty: true)
+    pub partial: Option<PartialCursor> = .None,
+}
+
+@derive(std.Json)
 pub struct CursorEntry {
     pub created_at: str = "",
     pub message_id: str = "",
@@ -18,7 +28,7 @@ pub struct CursorEntry {
     @std.Json(omit_empty: true)
     pub partial: Option<PartialCursor> = .None,
     @std.Json(omit_empty: true)
-    pub partial_text: Option<str> = .None,
+    pub backfill: Option<BackfillCursor> = .None,
     @std.Json(omit_empty: true)
     pub done: Option<bool> = .None,
 }
@@ -79,7 +89,32 @@ pub struct Store {
     @std.Json(omit_empty: true)
     pub backlog_draft: Option<BacklogDraft> = .None,
     pub last_shown: Map<str, ShownShot> = Map.new(),
+    pub shown_history: Map<str, Vec<ShownShot>> = Map.new(),
     pub items: Vec<Item> = [],
+}
+
+pub struct AssistantReply {
+    pub created_at: str = "",
+    pub text: str = "",
+}
+
+pub fn record_shown(mut store: Store, thread: str, shot: ShownShot) {
+    store.last_shown.insert(thread.clone(), shot.clone())
+    let hist = match store.shown_history.lookup(thread) {
+        .Some(v) => v.clone(),
+        .None => [],
+    }
+    hist.push(shot.clone())
+    if hist.len() > 15u64 {
+        let trimmed: Vec<ShownShot> = []
+        let start = hist.len() - 15u64
+        for i in start..hist.len() {
+            trimmed.push(hist[i].clone())
+        }
+        store.shown_history.insert(thread.clone(), trimmed)
+    } else {
+        store.shown_history.insert(thread.clone(), hist)
+    }
 }
 
 pub struct RenderOut {
@@ -602,8 +637,25 @@ priv fn is_ascii_alnum(ch: u8) -> bool {
     (ch >= 48u8 && ch <= 57u8) || (ch >= 97u8 && ch <= 122u8)
 }
 
+priv fn strip_apostrophes(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 39u8 {
+            i = i + 1u64
+        } else if i + 2u64 < b.len() && b[i] == 226u8 && b[i + 1u64] == 128u8 && b[i + 2u64] == 153u8 {
+            i = i + 3u64
+        } else {
+            out.push_byte(b[i])
+            i = i + 1u64
+        }
+    }
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
 priv fn split_words_lower(s: str) -> Vec<str> {
-    let low = ascii_lower(s)
+    let low = strip_apostrophes(ascii_lower(s))
     let b = std.bytes.of_str(low)
     let words: Vec<str> = []
     let i = 0u64
@@ -634,10 +686,53 @@ priv fn is_ack_token(w: str) -> bool {
         || w == "acked"
         || w == "acknowledged"
         || w == "saw"
+        || w == "dismiss"
+        || w == "dismissed"
+        || w == "reviewed"
+}
+
+priv fn is_neg_token(w: str) -> bool {
+    w == "not"
+        || w == "no"
+        || w == "never"
+        || w == "dont"
+        || w == "havent"
+        || w == "didnt"
+        || w == "wont"
+        || w == "cannot"
+        || w == "cant"
+        || w == "nope"
 }
 
 priv fn is_except_token(w: str) -> bool {
-    w == "but" || w == "except" || w == "without" || w == "keep" || w == "not"
+    w == "but"
+        || w == "except"
+        || w == "without"
+        || w == "keep"
+        || w == "leave"
+        || w == "skip"
+        || w == "hold"
+        || w == "save"
+        || w == "excluding"
+        || w == "besides"
+        || w == "not"
+}
+
+priv fn is_doc_kind_token(w: str) -> bool {
+    w == "page"
+        || w == "pages"
+        || w == "report"
+        || w == "reports"
+        || w == "file"
+        || w == "files"
+        || w == "link"
+        || w == "links"
+        || w == "doc"
+        || w == "docs"
+        || w == "document"
+        || w == "documents"
+        || w == "trial"
+        || w == "trials"
 }
 
 priv fn has_ack_word(words: [str]) -> bool {
@@ -647,9 +742,9 @@ priv fn has_ack_word(words: [str]) -> bool {
     false
 }
 
-priv fn has_exception_word(words: [str]) -> bool {
+priv fn has_doc_kind_word(words: [str]) -> bool {
     for w in words {
-        if is_except_token(w) { return true }
+        if is_doc_kind_token(w) { return true }
     }
     false
 }
@@ -665,7 +760,7 @@ priv fn clause_is_question(clause: str) -> bool {
         || t.starts_with("could you ")
 }
 
-priv fn extract_non_question_ack_clauses(s: str) -> Vec<str> {
+priv fn split_sentences(s: str) -> Vec<str> {
     let b = std.bytes.of_str(s)
     let out: Vec<str> = []
     let start = 0u64
@@ -680,11 +775,8 @@ priv fn extract_non_question_ack_clauses(s: str) -> Vec<str> {
             let end_idx = if !is_end && b[i] == 63u8 { i + 1u64 } else { i }
             let raw = try { std.text.from_utf8_slice(b[start..end_idx])? } catch { _ => "" }
             let trimmed = std.text.trim(raw)
-            if !trimmed.is_empty() && !clause_is_question(trimmed) {
-                let cw = split_words_lower(trimmed)
-                if has_ack_word(cw.view_of()) {
-                    out.push(trimmed)
-                }
+            if !trimmed.is_empty() {
+                out.push(trimmed)
             }
             start = i + 1u64
         }
@@ -693,82 +785,203 @@ priv fn extract_non_question_ack_clauses(s: str) -> Vec<str> {
     out
 }
 
-priv struct ParsedAckNums {
-    pub ack: Set<u64>,
-    pub exc: Set<u64>,
+priv struct WordPos {
+    pub word: str,
+    pub pos: u64,
 }
 
-priv fn extract_ack_and_except_numbers(clauses: [str]) -> ParsedAckNums {
-    let ack = Set.new<u64>()
-    let exc = Set.new<u64>()
-    for cl in clauses {
-        let low = ascii_lower(cl)
-        let b = std.bytes.of_str(low)
-        let i = 0u64
-        let mode = 0u8
-        while i < b.len() {
-            if b[i] >= 97u8 && b[i] <= 122u8 {
-                let start = i
-                while i < b.len() && is_ascii_alnum(b[i]) { i = i + 1u64 }
-                let w = try { std.text.from_utf8_slice(b[start..i])? } catch { _ => "" }
-                if is_except_token(w) {
-                    if mode == 1u8 { mode = 2u8 }
-                } else if is_ack_token(w) {
-                    mode = 1u8
-                } else if w == "yes" || w == "no" {
-                    mode = 0u8
+priv fn scan_clause_tokens(cl: str) -> Vec<WordPos> {
+    let low = ascii_lower(cl)
+    let b = std.bytes.of_str(low)
+    let out: Vec<WordPos> = []
+    let i = 0u64
+    while i < b.len() {
+        if is_ascii_alnum(b[i]) {
+            let start = i
+            let buf = std.bytes.Bytes.with_capacity(16u64)
+            while i < b.len() {
+                if is_ascii_alnum(b[i]) {
+                    buf.push_byte(b[i])
+                    i = i + 1u64
+                } else if b[i] == 39u8 {
+                    i = i + 1u64
+                } else if i + 2u64 < b.len() && b[i] == 226u8 && b[i + 1u64] == 128u8 && b[i + 2u64] == 153u8 {
+                    i = i + 3u64
+                } else {
+                    break
                 }
-                continue
             }
-            if b[i] >= 48u8 && b[i] <= 57u8 {
-                let prev_alnum = i > 0u64 && is_ascii_alnum(b[i - 1u64])
-                let start = i
-                while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 { i = i + 1u64 }
-                let next_alpha = i < b.len() && b[i] >= 97u8 && b[i] <= 122u8
-                if mode != 0u8 && !prev_alnum && !next_alpha {
-                    let first_str = try { std.text.from_utf8_slice(b[start..i])? } catch { _ => "" }
-                    if parse_u64_digits(first_str) is .Some(n1) {
-                        if mode == 2u8 { let _ = exc.insert(n1) } else { let _ = ack.insert(n1) }
-                        let j = i
+            let w = try { buf.to_str()? } catch { _ => "" }
+            if !w.is_empty() { out.push(WordPos { word: w, pos: start }) }
+        } else {
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn extract_numbers_in_text(text: str, require_ack: bool) -> Vec<u64> {
+    let seen = Set.new<u64>()
+    let out: Vec<u64> = []
+    let low = ascii_lower(text)
+    let b = std.bytes.of_str(low)
+    let i = 0u64
+    let active = !require_ack
+    while i < b.len() {
+        if b[i] >= 97u8 && b[i] <= 122u8 {
+            let buf = std.bytes.Bytes.with_capacity(16u64)
+            while i < b.len() {
+                if is_ascii_alnum(b[i]) {
+                    buf.push_byte(b[i])
+                    i = i + 1u64
+                } else if b[i] == 39u8 {
+                    i = i + 1u64
+                } else if i + 2u64 < b.len() && b[i] == 226u8 && b[i + 1u64] == 128u8 && b[i + 2u64] == 153u8 {
+                    i = i + 3u64
+                } else {
+                    break
+                }
+            }
+            let w = try { buf.to_str()? } catch { _ => "" }
+            if require_ack {
+                if is_ack_token(w) { active = true }
+                else if w == "yes" || w == "no" { active = false }
+            }
+            continue
+        }
+        if b[i] >= 48u8 && b[i] <= 57u8 {
+            let prev_alnum = i > 0u64 && is_ascii_alnum(b[i - 1u64])
+            let start = i
+            while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 { i = i + 1u64 }
+            let next_alpha = i < b.len() && b[i] >= 97u8 && b[i] <= 122u8
+            if active && !prev_alnum && !next_alpha {
+                let first_str = try { std.text.from_utf8_slice(b[start..i])? } catch { _ => "" }
+                if parse_u64_digits(first_str) is .Some(n1) {
+                    if !seen.contains(n1) { let _ = seen.insert(n1); out.push(n1) }
+                    let j = i
+                    while j < b.len() && b[j] == 32u8 { j = j + 1u64 }
+                    let is_range = false
+                    if j < b.len() && b[j] == 45u8 {
+                        j = j + 1u64
+                        is_range = true
+                    } else if j + 1u64 < b.len() && b[j] == 46u8 && b[j + 1u64] == 46u8 {
+                        j = j + 2u64
+                        is_range = true
+                    } else if j + 2u64 < b.len() && b[j] == 116u8 && b[j + 1u64] == 111u8 && b[j + 2u64] == 32u8 {
+                        j = j + 3u64
+                        is_range = true
+                    }
+                    if is_range {
                         while j < b.len() && b[j] == 32u8 { j = j + 1u64 }
-                        let is_range = false
-                        if j < b.len() && b[j] == 45u8 {
-                            j = j + 1u64
-                            is_range = true
-                        } else if j + 1u64 < b.len() && b[j] == 46u8 && b[j + 1u64] == 46u8 {
-                            j = j + 2u64
-                            is_range = true
-                        } else if j + 2u64 < b.len() && b[j] == 116u8 && b[j + 1u64] == 111u8 && b[j + 2u64] == 32u8 {
-                            j = j + 3u64
-                            is_range = true
-                        }
-                        if is_range {
-                            while j < b.len() && b[j] == 32u8 { j = j + 1u64 }
-                            let s2 = j
-                            while j < b.len() && b[j] >= 48u8 && b[j] <= 57u8 { j = j + 1u64 }
-                            let after_alpha = j < b.len() && b[j] >= 97u8 && b[j] <= 122u8
-                            if j > s2 && !after_alpha {
-                                let second_str = try { std.text.from_utf8_slice(b[s2..j])? } catch { _ => "" }
-                                if parse_u64_digits(second_str) is .Some(n2) {
-                                    if n2 >= n1 && n2 - n1 <= 500u64 {
-                                        let k = n1
-                                        while k <= n2 {
-                                            if mode == 2u8 { let _ = exc.insert(k) } else { let _ = ack.insert(k) }
-                                            k = k + 1u64
-                                        }
-                                        i = j
+                        let s2 = j
+                        while j < b.len() && b[j] >= 48u8 && b[j] <= 57u8 { j = j + 1u64 }
+                        let after_alpha = j < b.len() && b[j] >= 97u8 && b[j] <= 122u8
+                        if j > s2 && !after_alpha {
+                            let second_str = try { std.text.from_utf8_slice(b[s2..j])? } catch { _ => "" }
+                            if parse_u64_digits(second_str) is .Some(n2) {
+                                if n2 >= n1 && n2 - n1 <= 500u64 {
+                                    let k = n1
+                                    while k <= n2 {
+                                        if !seen.contains(k) { let _ = seen.insert(k); out.push(k) }
+                                        k = k + 1u64
                                     }
+                                    i = j
                                 }
                             }
                         }
                     }
                 }
-            } else {
-                i = i + 1u64
             }
+        } else {
+            i = i + 1u64
         }
     }
-    ParsedAckNums { ack, exc }
+    out
+}
+
+priv struct ParsedAckMsg {
+    pub ack_clauses: Vec<str>,
+    pub exc_clauses: Vec<str>,
+    pub ack_nums: Set<u64>,
+    pub exc_nums: Set<u64>,
+    pub exc_num_list: Vec<u64>,
+    pub has_exception: bool,
+}
+
+priv fn parse_owner_ack_message(text: str) -> ParsedAckMsg {
+    let ack_clauses: Vec<str> = []
+    let exc_clauses: Vec<str> = []
+    let ack_nums = Set.new<u64>()
+    let exc_nums = Set.new<u64>()
+    let exc_num_list: Vec<u64> = []
+    let has_exception = false
+    for cl in split_sentences(text) {
+        if clause_is_question(cl) { continue }
+        let toks = scan_clause_tokens(cl)
+        if toks.is_empty() { continue }
+        let has_first_ack = false
+        let first_ack_idx = 0u64
+        for idx in 0u64..toks.len() {
+            if is_ack_token(toks[idx].word) {
+                has_first_ack = true
+                first_ack_idx = idx
+                break
+            }
+        }
+        let neg_before_ack = false
+        if has_first_ack {
+            for idx in 0u64..first_ack_idx {
+                let w = toks[idx].word
+                if is_neg_token(w) {
+                    if w == "no" && idx > 0u64 && parse_u64_digits(toks[idx - 1u64].word).is_some() {
+                        continue
+                    }
+                    neg_before_ack = true
+                    break
+                }
+            }
+        }
+        if neg_before_ack {
+            has_exception = true
+            exc_clauses.push(cl.clone())
+            for n in extract_numbers_in_text(cl, false) {
+                if !exc_nums.contains(n) { let _ = exc_nums.insert(n); exc_num_list.push(n) }
+            }
+            continue
+        }
+        let has_cut = false
+        let cut_pos = 0u64
+        for idx in 0u64..toks.len() {
+            let w = toks[idx].word
+            if is_except_token(w) || (is_neg_token(w) && w != "no") {
+                has_cut = true
+                cut_pos = toks[idx].pos
+                break
+            }
+        }
+        if has_cut {
+            let b = std.bytes.of_str(cl)
+            let left_raw = try { std.text.from_utf8_slice(b[0u64..cut_pos])? } catch { _ => "" }
+            let right_raw = try { std.text.from_utf8_slice(b[cut_pos..b.len()])? } catch { _ => "" }
+            let left = std.text.trim(left_raw)
+            let right = std.text.trim(right_raw)
+            has_exception = true
+            if !right.is_empty() {
+                exc_clauses.push(right.clone())
+                for n in extract_numbers_in_text(right, false) {
+                    if !exc_nums.contains(n) { let _ = exc_nums.insert(n); exc_num_list.push(n) }
+                }
+            }
+            if !left.is_empty() && has_ack_word(split_words_lower(left).view_of()) {
+                ack_clauses.push(left.clone())
+                for n in extract_numbers_in_text(left, true) { let _ = ack_nums.insert(n) }
+            }
+        } else if has_first_ack {
+            ack_clauses.push(cl.clone())
+            for n in extract_numbers_in_text(cl, true) { let _ = ack_nums.insert(n) }
+        }
+    }
+    ParsedAckMsg { ack_clauses, exc_clauses, ack_nums, exc_nums, exc_num_list, has_exception }
 }
 
 priv fn is_stop_word(w: str) -> bool {
@@ -811,6 +1024,167 @@ priv fn subject_matches_words(subject: str, low_text: str, words: [str]) -> bool
     sig > 0u64 && matched == sig
 }
 
+priv fn exc_matches_item(exc_text: str, exc_words: [str], it: Item) -> bool {
+    if exc_words.is_empty() { return false }
+    if subject_matches_words(it.subject, exc_text, exc_words) { return true }
+    let wset = Set.new<str>()
+    for w in exc_words { let _ = wset.insert(w.clone()) }
+    for tw in split_words_lower(it.title) {
+        if tw.len() >= 4u64 && !is_stop_word(tw) && wset.contains(tw) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn assistant_text_reflects_item(low_reply: str, reply_words: Set<str>, it: Item) -> bool {
+    for u in it.links {
+        let ul = ascii_lower(std.text.trim(u))
+        if !ul.is_empty() && low_reply.contains(ul) { return true }
+    }
+    let low_title = ascii_lower(flat(it.title))
+    if low_title.len() >= 4u64 && low_reply.contains(low_title) { return true }
+    let title_seen = Set.new<str>()
+    let title_list: Vec<str> = []
+    for tw in split_words_lower(low_title) {
+        if tw.len() >= 4u64 && !is_stop_word(tw) && !title_seen.contains(tw) {
+            let _ = title_seen.insert(tw.clone())
+            title_list.push(tw.clone())
+        }
+    }
+    if title_list.len() == 1u64 && reply_words.contains(title_list[0u64]) {
+        return true
+    }
+    let hits = Set.new<str>()
+    for w in split_words_lower("${it.title} ${it.request} ${it.result}") {
+        if w.len() >= 4u64 && !is_stop_word(w) && reply_words.contains(w) {
+            let _ = hits.insert(w.clone())
+        }
+    }
+    hits.len() >= 2u64
+}
+
+priv fn has_numbered_line(text: str) -> bool {
+    for raw_ln in std.text.split(text, "\n") {
+        let ln = std.text.trim(raw_ln)
+        if ln.starts_with("- ") || ln.starts_with("* ") {
+            ln = std.text.trim(ln[2u64..ln.len()].clone())
+        }
+        if ln.starts_with("**") {
+            ln = std.text.trim(ln[2u64..ln.len()].clone())
+        }
+        let b = std.bytes.of_str(ln)
+        let i = 0u64
+        while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 { i = i + 1u64 }
+        if i > 0u64 && i + 1u64 < b.len() && b[i] == 46u8 && b[i + 1u64] == 32u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn assistant_text_matches_shot(reply_text: str, shot: ShownShot, items: [Item]) -> bool {
+    if shot.ids.is_empty() { return true }
+    let low_reply = ascii_lower(reply_text)
+    let reply_words = Set.new<str>()
+    for w in split_words_lower(low_reply) { let _ = reply_words.insert(w.clone()) }
+    for iid in shot.ids {
+        for it in items {
+            if it.id == iid {
+                if !assistant_text_reflects_item(low_reply, reply_words.clone(), it) {
+                    return false
+                }
+                break
+            }
+        }
+    }
+    true
+}
+
+priv fn resolve_delivered_shown_shot(
+    store: Store,
+    thread: str,
+    seen_at: str,
+    assistant_msgs: Option<[AssistantReply]>,
+) -> ShownShot fails { DomainErr } {
+    let candidates: Vec<ShownShot> = []
+    if store.shown_history.lookup(thread) is .Some(hist) {
+        for s in hist { candidates.push(s.clone()) }
+    }
+    if store.last_shown.lookup(thread) is .Some(last_s) {
+        let dup = !candidates.is_empty() && candidates[candidates.len() - 1u64].utc == last_s.utc && candidates[candidates.len() - 1u64].ids.len() == last_s.ids.len()
+        if !dup { candidates.push(last_s.clone()) }
+    }
+    if candidates.is_empty() {
+        fail DomainErr { detail: "nothing was shown in this thread yet: run render or show first", code: 2u8 }
+    }
+    match assistant_msgs {
+        .None => {
+            let shot = candidates[candidates.len() - 1u64].clone()
+            if shot.ids.is_empty() {
+                fail DomainErr { detail: "nothing was shown in this thread yet: run render or show first", code: 2u8 }
+            }
+            if !shot.utc.is_empty() && (std.text.cmp(seen_at, shot.utc) is .Less) {
+                fail DomainErr { detail: "owner message predates the last shown list", code: 2u8 }
+            }
+            return shot
+        },
+        .Some(replies) => {
+            if replies.is_empty() {
+                fail DomainErr { detail: "no delivered reply found in this thread for the shown list", code: 2u8 }
+            }
+            let chosen: Option<ShownShot> = .None
+            let delivered_at = ""
+            let idx = candidates.len()
+            while idx > 0u64 {
+                idx = idx - 1u64
+                let shot = candidates[idx].clone()
+                if !shot.utc.is_empty() && (std.text.cmp(seen_at, shot.utc) is .Less) {
+                    continue
+                }
+                for r in replies {
+                    if !shot.utc.is_empty() && (std.text.cmp(r.created_at, shot.utc) is .Less) {
+                        continue
+                    }
+                    if assistant_text_matches_shot(r.text, shot, store.items.view_of()) {
+                        chosen = .Some(shot.clone())
+                        delivered_at = r.created_at.clone()
+                        break
+                    }
+                }
+                if chosen.is_some() { break }
+            }
+            let .Some(picked) = chosen else {
+                let last_c = candidates[candidates.len() - 1u64].clone()
+                if !last_c.utc.is_empty() && (std.text.cmp(seen_at, last_c.utc) is .Less) {
+                    fail DomainErr { detail: "owner message predates the last shown list", code: 2u8 }
+                }
+                fail DomainErr { detail: "no delivered reply matches any saved shown list in this thread", code: 2u8 }
+            }
+            if picked.ids.is_empty() {
+                fail DomainErr { detail: "nothing was shown in this thread yet: run render or show first", code: 2u8 }
+            }
+            let chosen_set = Set.new<str>()
+            for iid in picked.ids { let _ = chosen_set.insert(iid.clone()) }
+            for r in replies {
+                if std.text.cmp(r.created_at, delivered_at) is .Less { continue }
+                if !has_numbered_line(r.text) { continue }
+                let low_r = ascii_lower(r.text)
+                let r_words = Set.new<str>()
+                for w in split_words_lower(low_r) { let _ = r_words.insert(w.clone()) }
+                for it in store.items {
+                    if it.status != "unread" || chosen_set.contains(it.id) { continue }
+                    if std.text.cmp(item_time(it), r.created_at) is .Greater { continue }
+                    if assistant_text_reflects_item(low_r, r_words.clone(), it) {
+                        fail DomainErr { detail: "a newer unread list was delivered in this thread after the last saved list", code: 2u8 }
+                    }
+                }
+            }
+            return picked
+        },
+    }
+}
+
 priv fn validate_owner_seen_text(
     owner_msg_text: str,
     targets: [str],
@@ -820,14 +1194,22 @@ priv fn validate_owner_seen_text(
     except_pages: bool,
     target_nums: [u64],
     target_items: [Item],
-    shown_subjects: [str],
+    shown_items: [Item],
+    subject_items: [Item],
 ) -> bool fails { DomainErr } {
-    let ack_clauses = extract_non_question_ack_clauses(owner_msg_text)
-    if ack_clauses.is_empty() {
+    let parsed = parse_owner_ack_message(owner_msg_text)
+    if parsed.ack_clauses.is_empty() {
         fail DomainErr { detail: "owner message does not acknowledge or clear items", code: 2u8 }
     }
-    let ack_text = ascii_lower(std.text.join(ack_clauses.clone(), ". "))
+    let ack_text = ascii_lower(std.text.join(parsed.ack_clauses.clone(), ". "))
     let words = split_words_lower(ack_text)
+    let exc_text = ascii_lower(std.text.join(parsed.exc_clauses.clone(), ". "))
+    let exc_words = split_words_lower(exc_text)
+    let exc_names_docs = has_doc_kind_word(exc_words.view_of())
+    let nums = parsed.ack_nums
+    let exc_in_text = parsed.exc_nums
+    let has_exception = parsed.has_exception
+
     if backlog {
         let ok = has_word(words.view_of(), "backlog")
             || ack_text.contains("19 dec")
@@ -836,23 +1218,33 @@ priv fn validate_owner_seen_text(
         if !ok {
             fail DomainErr { detail: "owner message does not clear the backlog", code: 2u8 }
         }
+        if has_exception {
+            fail DomainErr { detail: "owner message states an exception; clear individual items instead of the whole backlog", code: 2u8 }
+        }
         return true
     }
     if subject is .Some(sub) && !std.text.trim(sub).is_empty() {
         if !subject_matches_words(sub, ack_text, words.view_of()) {
             fail DomainErr { detail: "owner message does not name subject '${sub}'", code: 2u8 }
         }
+        if has_exception {
+            let sub_hit = subject_matches_words(sub, exc_text, exc_words.view_of())
+                || !exc_in_text.is_empty()
+                || exc_names_docs
+            if !sub_hit {
+                for sit in subject_items {
+                    if exc_matches_item(exc_text, exc_words.view_of(), sit) {
+                        sub_hit = true
+                        break
+                    }
+                }
+            }
+            if sub_hit {
+                fail DomainErr { detail: "owner message excludes items in subject '${sub}'", code: 2u8 }
+            }
+        }
         return true
     }
-    let parsed = extract_ack_and_except_numbers(ack_clauses.view_of())
-    let nums = parsed.ack
-    let exc_in_text = parsed.exc
-    let names_pages = has_word(words.view_of(), "page")
-        || has_word(words.view_of(), "pages")
-        || has_word(words.view_of(), "report")
-        || has_word(words.view_of(), "reports")
-        || has_word(words.view_of(), "link")
-        || has_word(words.view_of(), "links")
     if targets.len() == 1u64 && ascii_lower(targets[0u64]) == "all" {
         let has_all = has_word(words.view_of(), "all")
             || has_word(words.view_of(), "everything")
@@ -862,13 +1254,23 @@ priv fn validate_owner_seen_text(
             fail DomainErr { detail: "owner message does not say to clear all shown items", code: 2u8 }
         }
         if except_pages {
-            if !has_exception_word(words.view_of()) || !names_pages {
+            if !has_exception || !exc_names_docs {
                 fail DomainErr { detail: "owner message does not exclude pages", code: 2u8 }
+            }
+            if !parsed.exc_num_list.is_empty() {
+                let ex_set = Set.new<u64>()
+                for en in except_nums { let _ = ex_set.insert(en) }
+                for n in parsed.exc_num_list {
+                    let is_page_n = n >= 1u64 && n <= shown_items.len() && is_doc_item(shown_items[n - 1u64])
+                    if !ex_set.contains(n) && !is_page_n {
+                        fail DomainErr { detail: "excluded numbers do not match owner message", code: 2u8 }
+                    }
+                }
             }
             return true
         }
         if !except_nums.is_empty() {
-            if !has_exception_word(words.view_of()) {
+            if !has_exception {
                 fail DomainErr { detail: "owner message does not state an exception", code: 2u8 }
             }
             if !exc_in_text.is_empty() {
@@ -880,28 +1282,48 @@ priv fn validate_owner_seen_text(
                         fail DomainErr { detail: "excluded item ${en} is not excluded in owner message", code: 2u8 }
                     }
                 }
-            } else if !names_pages {
-                fail DomainErr { detail: "owner message does not name excluded items", code: 2u8 }
+            } else if exc_names_docs {
+                let doc_indices = Set.new<u64>()
+                for i in 0u64..shown_items.len() {
+                    if is_doc_item(shown_items[i]) { let _ = doc_indices.insert(i + 1u64) }
+                }
+                if doc_indices.is_empty() || except_nums.len() != doc_indices.len() {
+                    fail DomainErr { detail: "excluded items do not match pages/reports named in owner message", code: 2u8 }
+                }
+                for en in except_nums {
+                    if !doc_indices.contains(en) {
+                        fail DomainErr { detail: "excluded items do not match pages/reports named in owner message", code: 2u8 }
+                    }
+                }
+            } else {
+                for en in except_nums {
+                    if en < 1u64 || en > shown_items.len() || !exc_matches_item(exc_text, exc_words.view_of(), shown_items[en - 1u64]) {
+                        fail DomainErr { detail: "owner message does not name excluded items", code: 2u8 }
+                    }
+                }
             }
             return true
         }
         if !nums.is_empty() {
             fail DomainErr { detail: "owner message names specific item numbers instead of all", code: 2u8 }
         }
-        if !exc_in_text.is_empty() {
-            fail DomainErr { detail: "owner message excludes specific items; pass --except", code: 2u8 }
-        }
-        if has_exception_word(words.view_of()) && (has_word(words.view_of(), "page") || has_word(words.view_of(), "pages")) {
-            fail DomainErr { detail: "owner message excludes pages; pass --except-pages or --except", code: 2u8 }
+        if has_exception {
+            if !exc_in_text.is_empty() {
+                fail DomainErr { detail: "owner message excludes specific items; pass --except", code: 2u8 }
+            }
+            if exc_names_docs {
+                fail DomainErr { detail: "owner message excludes pages; pass --except-pages or --except", code: 2u8 }
+            }
+            fail DomainErr { detail: "owner message states an exception; pass --except or --except-pages", code: 2u8 }
         }
         let distinct_subs = Set.new<str>()
-        for s in shown_subjects {
-            let sl = ascii_lower(std.text.trim(s))
+        for it in shown_items {
+            let sl = ascii_lower(std.text.trim(it.subject))
             if !sl.is_empty() { let _ = distinct_subs.insert(sl) }
         }
         if distinct_subs.len() > 1u64 {
-            for s in shown_subjects {
-                if subject_matches_words(s, ack_text, words.view_of()) {
+            for it in shown_items {
+                if subject_matches_words(it.subject, ack_text, words.view_of()) {
                     fail DomainErr { detail: "owner message names a single subject instead of all shown items", code: 2u8 }
                 }
             }
@@ -910,8 +1332,8 @@ priv fn validate_owner_seen_text(
             let rest = std.text.trim(ack_text[5u64..ack_text.len()].clone())
             if !rest.is_empty() && rest != "all" && rest != "them" && rest != "both" && rest != "everything" && rest != "them all" {
                 let any_sub = false
-                for s in shown_subjects {
-                    if subject_matches_words(s, rest, split_words_lower(rest).view_of()) { any_sub = true; break }
+                for it in shown_items {
+                    if subject_matches_words(it.subject, rest, split_words_lower(rest).view_of()) { any_sub = true; break }
                 }
                 if !any_sub && !has_word(split_words_lower(rest).view_of(), "all") {
                     fail DomainErr { detail: "owner message names a subject outside the last shown list", code: 2u8 }
@@ -922,11 +1344,15 @@ priv fn validate_owner_seen_text(
     }
     for idx in 0u64..target_nums.len() {
         let n = target_nums[idx]
+        let it = target_items[idx]
         if exc_in_text.contains(n) {
             fail DomainErr { detail: "owner message explicitly excluded item ${n}", code: 2u8 }
         }
+        if has_exception && ((exc_names_docs && is_doc_item(it)) || exc_matches_item(exc_text, exc_words.view_of(), it)) {
+            fail DomainErr { detail: "owner message excluded item ${n}", code: 2u8 }
+        }
         if nums.contains(n) { continue }
-        if !nums.is_empty() || !exc_in_text.is_empty() || !text_matches_item(words.view_of(), target_items[idx]) {
+        if !nums.is_empty() || !exc_in_text.is_empty() || !text_matches_item(words.view_of(), it) {
             fail DomainErr { detail: "owner message does not match item ${n}", code: 2u8 }
         }
     }
@@ -944,13 +1370,13 @@ pub fn apply_seen(
     owner_msg_id: str,
     seen_at: str,
     owner_msg_text: str,
+    assistant_msgs: Option<[AssistantReply]>,
 ) -> IdVersionsOut fails { DomainErr } {
     let clear_vers = Map.new<str, str>()
     let no_nums: Vec<u64> = []
     let no_items: Vec<Item> = []
-    let no_subs: Vec<str> = []
     if backlog {
-        let _ = validate_owner_seen_text(owner_msg_text, targets, subject, true, no_nums.view_of(), false, no_nums.view_of(), no_items.view_of(), no_subs.view_of())?
+        let _ = validate_owner_seen_text(owner_msg_text, targets, subject, true, no_nums.view_of(), false, no_nums.view_of(), no_items.view_of(), no_items.view_of(), no_items.view_of())?
         let b_vers = match store.backlog {
             .Some(m) => m.versions.clone(),
             .None => Map.new<str, str>(),
@@ -970,15 +1396,20 @@ pub fn apply_seen(
             }
         }
     } else if subject is .Some(sub) && !std.text.trim(sub).is_empty() {
-        let _ = validate_owner_seen_text(owner_msg_text, targets, subject, false, no_nums.view_of(), false, no_nums.view_of(), no_items.view_of(), no_subs.view_of())?
         let want = ascii_lower(std.text.trim(sub))
+        let sub_unread: Vec<Item> = []
+        for it in store.items {
+            if it.status == "unread" && ascii_lower(std.text.trim(it.subject)) == want {
+                sub_unread.push(it.clone())
+            }
+        }
+        let _ = validate_owner_seen_text(owner_msg_text, targets, subject, false, no_nums.view_of(), false, no_nums.view_of(), no_items.view_of(), no_items.view_of(), sub_unread.view_of())?
         let shot_opt = store.last_shown.lookup(thread)
         let b_vers = match store.backlog {
             .Some(m) => m.versions.clone(),
             .None => Map.new<str, str>(),
         }
-        for it in store.items {
-            if it.status != "unread" || ascii_lower(std.text.trim(it.subject)) != want { continue }
+        for it in sub_unread {
             let shown_ver = match shot_opt {
                 .Some(shot) => match shot.versions.lookup(it.id) {
                     .Some(v) if !v.is_empty() => v.clone(),
@@ -997,21 +1428,15 @@ pub fn apply_seen(
             }
         }
     } else {
-        let .Some(shot) = store.last_shown.lookup(thread) else {
-            fail DomainErr { detail: "nothing was shown in this thread yet: run render or show first", code: 2u8 }
-        }
+        let shot = resolve_delivered_shown_shot(store, thread, seen_at, assistant_msgs)?
         let shown_ids = shot.ids.clone()
-        if shown_ids.is_empty() {
-            fail DomainErr { detail: "nothing was shown in this thread yet: run render or show first", code: 2u8 }
-        }
-        if !shot.utc.is_empty() && (std.text.cmp(seen_at, shot.utc) is .Less) {
-            fail DomainErr { detail: "owner message predates the last shown list", code: 2u8 }
-        }
-        let shown_subs: Vec<str> = []
+        let shown_items: Vec<Item> = []
         for id in shown_ids {
+            let found = Item { id: id.clone() }
             for it in store.items {
-                if it.id == id { shown_subs.push(it.subject.clone()); break }
+                if it.id == id { found = it.clone(); break }
             }
+            shown_items.push(found)
         }
         let except_set = Set.new<u64>()
         let except_nums: Vec<u64> = []
@@ -1029,7 +1454,7 @@ pub fn apply_seen(
         let target_nums: Vec<u64> = []
         let target_items: Vec<Item> = []
         if targets.len() == 1u64 && ascii_lower(targets[0u64]) == "all" {
-            let _ = validate_owner_seen_text(owner_msg_text, targets, .None, false, except_nums.view_of(), except_pages, no_nums.view_of(), no_items.view_of(), shown_subs.view_of())?
+            let _ = validate_owner_seen_text(owner_msg_text, targets, .None, false, except_nums.view_of(), except_pages, no_nums.view_of(), no_items.view_of(), shown_items.view_of(), no_items.view_of())?
             for idx in 0u64..shown_ids.len() {
                 let n = idx + 1u64
                 if except_set.contains(n) { continue }
@@ -1063,7 +1488,7 @@ pub fn apply_seen(
                 }
                 target_items.push(found_item)
             }
-            let _ = validate_owner_seen_text(owner_msg_text, targets, .None, false, no_nums.view_of(), false, target_nums.view_of(), target_items.view_of(), shown_subs.view_of())?
+            let _ = validate_owner_seen_text(owner_msg_text, targets, .None, false, no_nums.view_of(), false, target_nums.view_of(), target_items.view_of(), shown_items.view_of(), no_items.view_of())?
         }
         for id in selected_ids {
             let shown_ver = match shot.versions.lookup(id) {

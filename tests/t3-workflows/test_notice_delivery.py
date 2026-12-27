@@ -243,6 +243,17 @@ sys.exit(int(first))
         self.assertNotIn('original', rows)
         self.assertIn('Later corrections take precedence', self.calls.read_text())
 
+    def test_main_queue_stays_until_unread_store_retires_it(self):
+        self.send('catch-up')
+        self.send('main', 'routine', text='keep until unread store confirms')
+        self.send('flush')
+        self.assertEqual(self.deliveries(), ['main-chat', 'keep until unread store confirms'])
+        saved = json.loads((self.state/'waiting-main.json').read_text())
+        self.assertEqual(len(saved), 1)
+        self.assertTrue(saved[0].get('chat_delivered'))
+        self.send('flush')
+        self.assertEqual(self.deliveries(), ['main-chat', 'keep until unread store confirms'])
+
 
 if __name__ == "__main__":
     unittest.main()
