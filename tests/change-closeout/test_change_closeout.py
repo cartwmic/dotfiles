@@ -300,6 +300,17 @@ class ChangeCloseout(unittest.TestCase):
             "When the owner has everything they asked for, finish the item: plane-item transition AGENT-1 --state Done --group completed --owner-has '<what the owner now has, checked against their words>'"])
         self.assertEqual(self.rows("coordinator/actions.jsonl")[-1]["not_run"], 2)
 
+    def test_a_request_whose_answer_is_not_valid_can_be_reported_but_not_built(self):
+        self.closed_intent()
+        self.land()
+        record = self.read("intent.json")
+        self.save("intent.json", {**record, "card": "an-answer-that-cannot-be-verified"})
+        self.change("brief", ok=False)
+        self.assertIn("Not done: 0.", self.change("closeout"))
+        self.assertEqual([row[0] for row in self.friction()], [record["sha256"]])
+        self.save("intent.json", {**record, "lines": ["1. Something else."]})
+        self.assertNotIn("Not done", self.change("closeout", ok=False))
+
     def test_a_closeout_that_logs_nothing_stays_open(self):
         out = self.closed_intent()
         out["friction"] = "none"
