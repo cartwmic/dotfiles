@@ -211,7 +211,7 @@ schedules:
     hosts: [homelab-steward]
     approved_by: "michael (card 98b8b722, 2026-12-24: '7 both', plan 9cff13a9045a509dc7f57557)"
     approved_at: "2026-12-24"
-    notes: "Alertmanager webhook, a webhook task in the homelab-steward pod's own T3 bound to its thread (a model runs): Alertmanager posts alerts straight to T3 with coalesceKey {{body.groupKey}} (10s window) and max_alerts 15. Way back: disable the task in that T3 and keep the shim receiver in Alertmanager. Source: k8s/homelab-steward/brief.md in cartwmic-homelab-v2."
+    notes: "Alertmanager webhook, a webhook task in the homelab-steward pod's own T3 bound to its thread (a model runs): Alertmanager posts alerts straight to T3 with coalesceKey {{body.groupKey}} (10s window) and max_alerts 15. Way back: revert the homelab-steward pod cleanup PR first to restore the shim container and Service, then revert the Alertmanager cutover PR. Source: k8s/homelab-steward/brief.md in cartwmic-homelab-v2."
   budget-steward-daily-pass:
     kind: t3-task
     schedule: "daily 06:00 (America/Los_Angeles)"
