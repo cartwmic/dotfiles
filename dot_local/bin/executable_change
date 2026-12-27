@@ -401,7 +401,8 @@ function main() {
   if (command === "closeout") return closeout(record);
   if (command === "brief") {
     const examples = record.examples ? ["What the owner will be able to do. Write a test for each sentence:", ...record.examples, "Owner lines"] : [];
-    console.log([...examples, ...record.lines.map((line, i) => "line-" + (i + 1) + ": " + line),
+    console.log([...examples, ...record.lines,
+      "Reviewers refer to these promises in order as " + record.lines.map((_, i) => "line-" + (i + 1)).join(", ") + ".",
       "Exclusions", ...record.exclusions.map((line, i) => "exclusion-" + (i + 1) + ": " + line), record.design,
       "Before writing, trace each affected promise through its callers and existing tests. Find the different ways it can fail and the cases that must keep working.",
       "Run git diff --check and run-and-wake -- kgate -- scripts/test-changed.",

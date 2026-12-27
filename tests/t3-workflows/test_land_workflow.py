@@ -1367,7 +1367,7 @@ assert(!said.includes('--owner'),said);
     def test_the_lead_and_reviewers_can_follow_the_same_failure(self):
         self.journey(r"""
 process.env.SEAT_MODELS_PATH=seatFile(m=>m.reviewers=[first,second]);
-assert.match(cli('brief'),/line-1: 1\. Keep spaces exactly\./);
+assert.match(cli('brief'),/1\. Keep spaces exactly\.\n2\. Include the second file\.\nReviewers refer to these promises in order as line-1, line-2\.\nExclusions\nexclusion-1: No renames\./);
 const id='1-'+first.name+'-2', next='2-'+first.name+'-1';
 const observed='Saving two spaces failed. Reopening with one and two now preserves both.';
 const rows=R.lineKeys(record,principlesText).map(key=>({key,checked:key==='line-1'?'Traced the save button.':'Unrelated check.'}));
