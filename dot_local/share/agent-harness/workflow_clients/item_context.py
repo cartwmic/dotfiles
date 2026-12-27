@@ -3375,7 +3375,11 @@ def _saved_news_clause_prefix(it: dict) -> str:
 def _saved_news_shared_prefixes(items: list[dict]) -> dict[str, str]:
     """Group unlinked Saved news items that share an explicit leading topic clause (`Topic: ...` / `Topic, ...`)
     or a >=5-word common opening phrase. Purely structural — no hardcoded topic names."""
-    unlinked = [it for it in items if flat(it.get("subject") or "") == "Saved news" and not _is_merged_notice_item(it)]
+    unlinked = [
+        it for it in items
+        if flat(it.get("subject") or "") == "Saved news"
+        and not MERGED_PREFIX_RE.match(flat(it.get("title") or it.get("result") or ""))
+    ]
     if len(unlinked) < 2:
         return {}
     by_clause: dict[str, list[tuple[str, str]]] = {}
@@ -3413,26 +3417,6 @@ def _saved_news_shared_prefixes(items: list[dict]) -> dict[str, str]:
     return assigned
 
 
-def _is_merged_notice_item(it: dict) -> bool:
-    """True ONLY for bare 'Merged <title> <PR_URL>.' receipts with an explicit PR URL and NO extra text after the URL (2-astra-1 / 2-astra-2)."""
-    raw_res = str(it.get("result") or "").strip()
-    res = flat(raw_res)
-    title = flat(it.get("title") or "")
-    body = res or title
-    if not MERGED_PREFIX_RE.match(body):
-        return False
-    if "\n" in raw_res or len(body) > 240:
-        return False
-    url_matches = list(PR_URL_RE.finditer(body))
-    if not url_matches:
-        return False
-    # Any trailing words after the last PR URL (e.g. 'Findings left as they are: ...' or a warning) mean this is NOT a bare merge receipt!
-    tail = body[url_matches[-1].end():].strip(" .;:)!?\"'")
-    if tail:
-        return False
-    return True
-
-
 def _is_verbatim_news(it: dict) -> bool:
     return (
         str(it.get("kind") or "") == "news"
@@ -3450,7 +3434,7 @@ def consolidate_unread_lines(
     use_memo: bool = True,
 ) -> tuple[list[str], set[tuple[str, str, int]], set[str], dict]:
     """Consolidate `# Unread results and answers` into one entry per subject with newest state, links, Q&A,
-    exact-PR duplicate 'Merged ...' suppression, and item-level memoization. Never drops any unacknowledged item!
+    and item-level memoization. Never drops or hides any unacknowledged item or merge receipt!
 
     Returns `(out_lines, covered_pr_refs, covered_board_keys, memo_stats)`.
     """
@@ -3565,9 +3549,6 @@ def consolidate_unread_lines(
     for it in active_items:
         uid = str(it.get("id") or "")
         ks = _keys_for_unread(it)
-        if not _is_merged_notice_item(it) and not _is_open_item(it):
-            for pr_ref in _item_pr_refs(it):
-                covered_pr_refs.add(pr_ref)
         if ks:
             primary_k = ks[0]
             covered_board_keys.update(ks)
@@ -3605,28 +3586,7 @@ def consolidate_unread_lines(
 
     group_order.sort(key=lambda gk: max((_item_ts(x) for x in groups[gk]["items"]), default=""), reverse=True)
 
-    # Fold standalone "Merged ..." notices into another group ONLY when a non-Merged, non-open report covers ALL of its PR refs
-    report_pr_to_group: dict[tuple[str, str, int], str] = {}
-    for gk in group_order:
-        for it in groups[gk]["items"]:
-            if not _is_merged_notice_item(it) and not _is_open_item(it):
-                for pr_ref in _item_pr_refs(it):
-                    report_pr_to_group[pr_ref] = gk
-    merged_into_other: set[str] = set()
-    for gk in list(group_order):
-        gitems = groups[gk]["items"]
-        if len(gitems) == 1 and _is_merged_notice_item(gitems[0]):
-            prs = _item_pr_refs(gitems[0])
-            if prs:
-                targets = {report_pr_to_group.get(p) for p in prs}
-                if len(targets) == 1:
-                    target_gk = next(iter(targets))
-                    if target_gk and target_gk != gk:
-                        groups[target_gk]["items"].append(gitems[0])
-                        merged_into_other.add(gk)
-    group_order = [gk for gk in group_order if gk not in merged_into_other]
-
-    # 3. Render one consolidated entry per subject (strict exact-PR duplicate 'Merged ...' suppression + item-level memoization)
+    # 3. Render one consolidated entry per subject (keeping every unread answer AND every merge receipt; nothing is suppressed!)
     out: list[str] = list(preamble_lines)
     memo_stats: dict = {"hits": 0, "misses": 0, "hit_ids": []}
 
@@ -3634,43 +3594,24 @@ def consolidate_unread_lines(
         grp = groups[gk]
         gitems = sorted(grp["items"], key=_item_ts, reverse=True)
         g_board_keys = grp["board_keys"]
-
-        # Suppress a merge notice ONLY when a non-Merged, non-open report in this group covers the EXACT same (host, repo, num) PR (2-astra-1 / 2-astra-2)
-        eligible_reports = [it for it in gitems if not _is_merged_notice_item(it) and not _is_open_item(it)]
-        report_pr_triples: set[tuple[str, str, int]] = set()
-        for rit in eligible_reports:
-            for pr_t in _item_pr_refs(rit):
-                report_pr_triples.add(pr_t)
-
-        kept_items: list[dict] = []
-        suppressed_merges: list[dict] = []
-        for it in gitems:
-            if _is_merged_notice_item(it) and eligible_reports:
-                m_prs = _item_pr_refs(it)
-                if m_prs and all(p in report_pr_triples for p in m_prs):
-                    suppressed_merges.append(it)
-                    continue
-            kept_items.append(it)
-        if not kept_items:
-            kept_items = list(gitems)
-            suppressed_merges = []
+        kept_items = list(gitems)
 
         newest = kept_items[0]
         newest_ts = _item_ts(newest)
         newest_date = fmt_date(newest_ts)
         ctxs = contexts_for(g_board_keys) if (g_board_keys and contexts_for) else []
 
-        # Collect ALL distinct links across kept items AND suppressed merge notices (never drop a shartifacts/PR/doc link!)
+        # Collect ALL distinct links across every item in this subject (never drop a shartifacts/PR/doc link!)
         all_links: list[str] = []
         seen_links: set[str] = set()
-        for it in kept_items + suppressed_merges:
+        for it in kept_items:
             for u in (it.get("links") or []):
                 nu = norm_url(u)
                 if nu and nu not in seen_links:
                     seen_links.add(nu)
                     all_links.append(str(u))
 
-        # Build clear-command hint covering EVERY item in this subject (including suppressed duplicate "Merged ..." notices!)
+        # Build clear-command hint covering EVERY item in this subject
         all_group_ids = [str(it.get("id") or "") for it in gitems if it.get("id")]
         numbered_tokens = [str(num_by_id[uid]) for uid in all_group_ids if uid in num_by_id]
         unnumbered_ids = [uid for uid in all_group_ids if uid not in num_by_id]
@@ -3680,9 +3621,6 @@ def consolidate_unread_lines(
         if unnumbered_ids:
             clear_parts.append(f"unread-results seen --id {','.join(unnumbered_ids)}")
         clear_hint = " ; ".join(clear_parts)
-        if suppressed_merges:
-            m_ids = ", ".join(str(x.get("id") or "") for x in suppressed_merges)
-            clear_hint += f" (also clears {len(suppressed_merges)} duplicate Merged notice{'s' if len(suppressed_merges) != 1 else ''}: {m_ids})"
 
         # Compute deterministic fingerprint over EVERY unclipped fact in this subject entry
         newest_open_flag = _is_open_item(newest)
@@ -3729,7 +3667,6 @@ def consolidate_unread_lines(
             "contexts": _canonical_context_facts(ctxs),
             "unlinked_context": unlinked_ctx_text,
             "items": fp_items,
-            "suppressed_merge_ids": [str(x.get("id") or "") for x in suppressed_merges],
         }
         fp_hash = compute_subject_fingerprint(fp_payload)
 

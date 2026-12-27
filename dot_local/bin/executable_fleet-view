@@ -521,13 +521,12 @@ def clock(when):
     return when.astimezone().strftime("%-d %B %H:%M")
 
 
-def merged_lines(merged, since, now, compact=False, ctx_bundle=None, *, seen_keys=None, skip_pr_refs=None):
-    """What each pull request merged since then says is new for the owner, newest first; skips ONLY PRs with an exact unread report."""
+def merged_lines(merged, since, now, compact=False, ctx_bundle=None, *, seen_keys=None):
+    """What each pull request merged since then says is new for the owner, newest first (never hides a merged PR behind an unread answer)."""
     out = []
     pr_keys = (ctx_bundle or {}).get("pr_keys") or {}
     contexts_for = (ctx_bundle or {}).get("contexts_for")
     plane_err = (ctx_bundle or {}).get("plane_error")
-    skip_prs = skip_pr_refs or set()
     for pr in sorted(merged, key=lambda p: p.get("closedAt") or "", reverse=True):
         closed, said = fs.parse_time(pr.get("closedAt")), pr_field(pr["body"], "New for you")
         if pr["title"].startswith("Land #") or closed is None or not since <= closed <= now or said.lower().rstrip(".") in ("nothing new", "nothing yet"):
@@ -537,8 +536,6 @@ def merged_lines(merged, since, now, compact=False, ctx_bundle=None, *, seen_key
         host = ic._pr_host_of(pr) if ic is not None else "github.com"
         pr_ref = (host, repo, pnum)
         ks = pr_keys.get(pr_ref, [])
-        if pr_ref in skip_prs or (repo, pnum) in skip_prs:
-            continue
         summary = flat(said) or "Does not say what is new: " + flat(pr["title"])
         out.append("- %s (%s)" % (one_line(summary, 160) if compact else summary, pr_link(pr)))
         if ctx_bundle is not None and ic is not None and contexts_for is not None:
@@ -1417,7 +1414,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     merged_omitted_count = 0
     if not effective_all and "merged" not in errors:
         merged_omitted_count = sum(
-            1 for ln in merged_lines(data["merged"], since, now, compact, skip_pr_refs=covered_pr_refs)
+            1 for ln in merged_lines(data["merged"], since, now, compact)
             if ln.startswith("- ")
         )
     omitted_counts = []
@@ -1517,7 +1514,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
     merged = merged_lines(
         data["merged"], since, now, compact, ctx_bundle=ctx_bundle,
-        seen_keys=seen_keys, skip_pr_refs=covered_pr_refs,
+        seen_keys=seen_keys,
     ) if effective_all else []
     lines = check_in_lines(
         needs, count, talk, ["Not known."] if "merged" in errors else merged or ["Nothing."], now,

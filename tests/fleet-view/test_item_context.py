@@ -1100,11 +1100,12 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         joined = "\n".join(out)
         # Note: preamble MUST survive!
         self.assertTrue(out[0].startswith("Note: unread-results sync incomplete:"))
-        # Standalone Merged notice m-0011 MUST be suppressed into AGENT-725 and included in To clear!
-        self.assertNotIn("### Merged", joined)
-        self.assertIn("also clears 1 duplicate Merged notice: m-0011", joined)
-        self.assertIn("unread-results seen 2 1", joined)
-        self.assertIn(("github.com", "cartwmic/dotfiles", 2950), covered_prs)
+        # 3-neon-1 / 3-astra-1: an unread answer NEVER hides a merge receipt! Both m-0010 AND m-0011 stay visible!
+        self.assertIn("[m-0010]", joined)
+        self.assertIn("[m-0011]", joined)
+        self.assertIn("Merged Claims report v2", joined)
+        self.assertNotIn("also clears", joined)
+        self.assertEqual(covered_prs, set())
         self.assertIn("AGENT-725", covered_keys)
         # Generic Saved news prefix grouping consolidated m-0012 + m-0013 under "Widget audit" with NO hardcoded names!
         self.assertIn("### Widget audit — 2 unread", joined)
@@ -1315,13 +1316,11 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         ]
         out, covered_prs, _covered_keys, _stats = ic.consolidate_unread_lines(raw_lines, ctx_bundle, use_memo=False)
         joined = "\n".join(out)
-        # 1-neon-1 / 1-astra-1: PR #2999 merge notice is NOT suppressed by PR #2950 report or open question!
+        # 1-neon-1 / 1-astra-1 / 3-neon-1: PR #2999 merge notice AND substantive 'Merged analysis:' BOTH stay visible; nothing is suppressed!
         self.assertIn("m-0102", joined)
         self.assertNotIn("also clears", joined)
-        # Substantive multi-line 'Merged analysis:' report is NOT suppressed either!
         self.assertIn("SUBSTANTIVE_END", joined)
-        self.assertIn(("github.com", "cartwmic/dotfiles", 2950), covered_prs)
-        self.assertNotIn(("github.com", "cartwmic/dotfiles", 2999), covered_prs)
+        self.assertEqual(covered_prs, set())
         # 1-astra-3: Comma subject folded heading AND unrecognized line BOTH survive!
         self.assertIn("Garden, plumbing", joined)
         self.assertIn("Rain Bird ESP-TM2", joined)
@@ -1543,19 +1542,18 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
             fv_mod = importlib.util.module_from_spec(spec)
             loader.exec_module(fv_mod)
             self.assertIn("Questions sent in chat", fv_mod.DEFAULT_RUNNING_GROUPS)
-            # Also verify merged_lines skips ONLY exact PR ref, NOT unrelated PRs on same board key (1-neon-1 / 1-astra-1)!
+            # 3-neon-1 / 3-astra-1: merged_lines NEVER hides a merged PR behind an unread answer!
             merged_sample = [
-                {"number": 2950, "title": "PR 2950", "body": "New for you: Covered by report.\nAGENT-725", "closedAt": "2026-12-27T05:00:00Z", "repository": {"name": "dotfiles", "nameWithOwner": "cartwmic/dotfiles"}},
+                {"number": 2950, "title": "PR 2950", "body": "New for you: Covered by answer.\nAGENT-725", "closedAt": "2026-12-27T05:00:00Z", "repository": {"name": "dotfiles", "nameWithOwner": "cartwmic/dotfiles"}},
                 {"number": 2999, "title": "PR 2999", "body": "New for you: Different PR on same board.\nAGENT-725", "closedAt": "2026-12-27T05:05:00Z", "repository": {"name": "dotfiles", "nameWithOwner": "cartwmic/dotfiles"}},
             ]
             m_lines = fv_mod.merged_lines(
                 merged_sample,
                 datetime(2026, 12, 26, 0, 0, tzinfo=timezone.utc),
                 datetime(2026, 12, 27, 6, 0, tzinfo=timezone.utc),
-                skip_pr_refs={("github.com", "cartwmic/dotfiles", 2950)},
             )
             m_joined = "\n".join(m_lines)
-            self.assertNotIn("Covered by report.", m_joined)
+            self.assertIn("Covered by answer.", m_joined)
             self.assertIn("Different PR on same board.", m_joined)
 
     def test_round2_section_memo_helper_failures_multipart_single_line_and_same_day_legacy_approvals(self):
@@ -1691,22 +1689,46 @@ class Part2MemoConsolidationAndDeferredTests(unittest.TestCase):
         md_gitea = "See [team/private#48](https://gitea.internal.cartwmic.com/team/private/pulls/48) for details."
         self.assertEqual(ic.extract_pr_refs(md_gitea), [("gitea.internal.cartwmic.com", "team/private", 48)])
 
-        # 2-astra-1 & 2-astra-2: short merge receipt with trailing warning OR bare #48 MUST NOT be treated as bare merge notice!
-        self.assertFalse(ic._is_merged_notice_item({
-            "title": "Merged fix https://github.com/cartwmic/dotfiles/pull/48. Findings left as they are: override active.",
-            "result": "Merged fix https://github.com/cartwmic/dotfiles/pull/48. Findings left as they are: override active.",
-            "links": ["https://github.com/cartwmic/dotfiles/pull/48"],
-        }))
-        self.assertFalse(ic._is_merged_notice_item({
-            "title": "Merged #48 for AGENT-725",
-            "result": "Merged #48 for AGENT-725",
-            "links": [],
-        }))
-        self.assertTrue(ic._is_merged_notice_item({
-            "title": "Merged fix https://github.com/cartwmic/dotfiles/pull/48.",
-            "result": "Merged fix https://github.com/cartwmic/dotfiles/pull/48.",
-            "links": ["https://github.com/cartwmic/dotfiles/pull/48"],
-        }))
+        # 3-neon-1 / 3-astra-1: earlier unread answer awaiting review + later bare 'Merged <title> <PR_URL>.' receipt
+        # on the EXACT SAME PR and board item -> BOTH stay visible and NEITHER is suppressed!
+        both_bundle = {
+            "unread_items": [
+                {
+                    "id": "m-0501", "status": "unread", "in_backlog": False, "subject": "Claims",
+                    "kind": "answer", "title": "PR 2950 waiting on review",
+                    "request": "Where does PR 2950 stand?",
+                    "result": "PR https://github.com/cartwmic/dotfiles/pull/2950 is still awaiting review.",
+                    "links": ["https://github.com/cartwmic/dotfiles/pull/2950"],
+                    "updated_at": "2026-12-27T10:00:00Z",
+                },
+                {
+                    "id": "m-0502", "status": "unread", "in_backlog": False, "subject": "Saved news",
+                    "kind": "news", "title": "Merged Claims fix https://github.com/cartwmic/dotfiles/pull/2950.",
+                    "request": "",
+                    "result": "Merged Claims fix https://github.com/cartwmic/dotfiles/pull/2950.",
+                    "links": ["https://github.com/cartwmic/dotfiles/pull/2950"],
+                    "updated_at": "2026-12-27T11:00:00Z",
+                },
+            ],
+            "unread_by_id": {},
+            "unread_resolved_keys": {"m-0501": ["AGENT-725"], "m-0502": ["AGENT-725"]},
+            "board_contexts": {"AGENT-725": {"key": "AGENT-725", "title": "Claims", "state": "in-progress", "state_name": "In Progress", "missing_plane": False, "first_ask": None, "ask_updates": [], "qa": []}},
+            "related_state_by_key": {},
+            "links_map": {}, "t3_messages": {}, "next_asst_by_msg": {}, "looked_up_mids": set(),
+            "pr_keys": {}, "allowed_projects": {"AGENT"}, "plane_error": None, "plane_global_error": None,
+            "contexts_for": lambda ks: [both_bundle["board_contexts"][k] for k in ks if k in both_bundle["board_contexts"]],
+        }
+        both_bundle["unread_by_id"] = {it["id"]: it for it in both_bundle["unread_items"]}
+        both_out, both_covered_prs, _, _ = ic.consolidate_unread_lines(
+            ["1. [m-0501] PR 2950 waiting on review", "2. [m-0502] Merged Claims fix"],
+            both_bundle, use_memo=False,
+        )
+        both_joined = "\n".join(both_out)
+        self.assertIn("[m-0501]", both_joined)
+        self.assertIn("[m-0502]", both_joined)
+        self.assertIn("still awaiting review", both_joined)
+        self.assertIn("Merged Claims fix https://github.com/cartwmic/dotfiles/pull/2950.", both_joined)
+        self.assertEqual(both_covered_prs, set())
 
         # 2-astra-10: clean_owner_text_full preserves edits past char 70 inside citation text= AND _chronological_next_replies preserves full_text past char 240!
         cite_a = "[Assistant quote](t3-citation://v1/env/m1/a0?text=" + ("word+" * 20) + "TAIL_A&comment=check)"
