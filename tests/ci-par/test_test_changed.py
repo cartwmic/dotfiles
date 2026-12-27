@@ -45,6 +45,8 @@ FILES = {
     "tests/alpha/test_alpha.py": PASS + "# covers executable_alpha-tool\n",
     "tests/beta/test_beta.py": PASS + "import helper_lib\n# reads ref.md\n",
     "tests/heavy/test_heavy.py": PASS,
+    "tests/alpha/test_literal.py": PASS + "# reads a+b[1].data and folder (v2)/index.ts\n",
+    "tests/beta/test_boundary.py": PASS + "# reads pre-a+b[1].data and folder v2/index.ts\n",
     "tests/skillish/test_skill.py": PASS,
     "tests/kgateish/test_k.py": PASS + "# covers executable_kg\n",
     "tests/lazy/test_l.py": PASS + "# covers executable_lz\n",
@@ -116,6 +118,23 @@ class TestChanged(unittest.TestCase):
         self.assertIn("tests/alpha", r.stdout)
         self.assertNotIn("tests/beta", r.stdout)
         self.assertIn("1 suite(s) selected, 1 run, 0 skipped as slow, 0 only in the merge check", r.stdout)
+
+    def test_literal_punctuation_after_stripping_prefixes_and_for_generic_paths(self):
+        for path in ("bin/private_executable_a+b[1].data.py.tmpl", "docs/folder (v2)/index.ts"):
+            with self.subTest(path):
+                self.setUp()
+                self.edit(path)
+                result = self.run_it("--list", "main")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("tests/alpha", result.stdout)
+                self.assertNotIn("tests/beta", result.stdout)
+
+    def test_an_uncovered_literal_name_still_refuses_a_partial_run(self):
+        self.edit("bin/executable_a+b[2].data.py.tmpl")
+        result = self.run_it("--list", "main")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("no suite holds or names it: bin/executable_a+b[2].data.py.tmpl", result.stdout)
+        self.assertIn("Run the whole check: scripts/ci-linux.sh", result.stdout)
 
     def test_a_changed_file_in_a_suite_folder_selects_that_suite_and_the_suites_that_import_it(self):
         self.edit("tests/libs/helper_lib.py")

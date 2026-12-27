@@ -1,0 +1,100 @@
+namespace selection
+
+@derive(std.Json)
+pub struct Change {
+    pub path: str
+    pub literal: str
+    pub generic: bool
+}
+
+@derive(std.Json)
+pub struct Suite {
+    pub folder: str
+    pub files: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Request {
+    pub changes: Vec<Change>
+    pub suites: Vec<Suite>
+    pub prefixes: Vec<str>
+}
+
+priv fn word(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+}
+
+pub fn mentions(text: str, change: Change, prefixes: Vec<str>) -> bool {
+    let name = change.literal
+    if change.generic { return text.contains(name) }
+    let data = std.bytes.of_str(text)
+    let bytes = data.view_of()
+    let start = 0u64
+    while start <= text.len() {
+        let i = text.find_from(name,start) ?? return false
+        let end = i + name.len()
+        if end == text.len() || !word(bytes[end]) {
+            let left = i
+            while left > 0 && word(bytes[left - 1]) {
+                let before = left
+                for p in prefixes {
+                    if left >= p.len() && text.is_char_boundary(left - p.len()) && text[left - p.len()..left] == p {
+                        left -= p.len()
+                        break
+                    }
+                }
+                if before == left { break }
+            }
+            if left == 0 || !word(bytes[left - 1]) { return true }
+        }
+        if i == text.len() { break }
+        start = i + 1
+        while !text.is_char_boundary(start) { start += 1 }
+    }
+    false
+}
+
+pub fn select(input: Request) -> Map<str,Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let result = Map.new<str,Vec<str>>()
+    for suite in input.suites {
+        let hits: Vec<str> = []
+        let remaining: Vec<u64> = []
+        for i in 0u64..input.changes.len() {
+            let path = input.changes[i].path
+            if path.starts_with("${suite.folder}/") || (suite.folder.starts_with("tests/") && "/$path".contains("/${suite.folder[6..suite.folder.len()]}/")) {
+                hits.push(path.clone())
+            } else { remaining.push(i) }
+        }
+        for file in suite.files {
+            if remaining.is_empty() { break }
+            let text = std.sys.Fs.read_text(file)?
+            let next: Vec<u64> = []
+            for i in remaining {
+                let change = input.changes[i]
+                if file != change.path && mentions(text,change,input.prefixes) {
+                    hits.push(change.path.clone())
+                } else { next.push(i) }
+            }
+            remaining = move next
+        }
+        if !hits.is_empty() { result.insert(suite.folder.clone(), move hits) }
+    }
+    result
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0 {}
+        let input = std.json.decode<Request>(buf.to_str()?)?
+        std.sys.Stdio.write_out(std.json.encode(select(input)?))?
+    } catch { _ => return 2 }
+    0
+}
+
+test "literal punctuation, nested prefixes and whole words" {
+    let c = Change { path: "a", literal: "a+b[1]", generic: false }
+    assert mentions("private_executable_a+b[1].py", c, ["private_", "executable_"])
+    assert !mentions("pre-a+b[1] a+b[1]_backup", c, [])
+    assert mentions("pre-a+b[1] a+b[1]", c, [])
+}

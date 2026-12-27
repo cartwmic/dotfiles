@@ -44,15 +44,17 @@ def git(*args, cwd=ROOT):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
 
 
-PREFIX = r"(?:(?:executable|private|readonly|dot)_)"
+PREFIXES = ("executable_", "private_", "readonly_", "dot_")
 
 
-def name_pattern(path):
-    """Match the deployed name as a whole word, or the last two path parts for a generic name."""
-    name = re.sub(r"^" + PREFIX + "+", "", Path(path).name).removesuffix(".tmpl").removesuffix(".py")
-    if name.split(".")[0] in GENERIC:
-        return re.compile(re.escape("/".join(Path(path).parts[-2:])))
-    return re.compile(r"(?<![A-Za-z0-9_-])" + PREFIX + "*" + re.escape(name) + r"(?![A-Za-z0-9_-])")
+def change_name(path):
+    name = Path(path).name
+    while name.startswith(PREFIXES):
+        name = name.split("_", 1)[1]
+    name = name.removesuffix(".tmpl").removesuffix(".py")
+    generic = name.split(".")[0] in GENERIC
+    literal = "/".join(Path(path).parts[-2:]) if generic else name
+    return dict(path=path, literal=literal, generic=generic)
 
 
 def changed_files(base, cwd=ROOT):
@@ -121,38 +123,21 @@ def suite_seconds(text):
     return {folder: float(seconds) for folder, seconds in rows}
 
 
-def test_files(folder, cwd, node=False, cache={}):
-    """(path, text) of the files whose text can name a changed file: a Python suite's .py and .sh files; a node folder's test files."""
-    key = (str(cwd), folder, node)
-    if key not in cache:
-        keep = (lambda p: bool(NODE_TEST.search(p.name))) if node else (lambda p: p.suffix in (".py", ".sh"))
-        cache[key] = [(str(p.relative_to(cwd)), p.read_text(errors="replace")) for p in sorted((cwd / folder).rglob("*"))
-                      if p.is_file() and "__pycache__" not in p.parts and keep(p)]
-    return cache[key]
+def test_files(folder, cwd, node):
+    return [str(p.relative_to(cwd)) for p in (cwd / folder).rglob("*")
+            if "__pycache__" not in p.parts and (NODE_TEST.search(p.name) if node else p.suffix in (".py", ".sh"))
+            and p.is_file()]
 
 
-def select(changed, suites, apart=(), cwd=ROOT, name_pattern=name_pattern):
-    """(selected folders, why each, changed files that nothing holds, names or is named for). `suites` and `apart` are the folders to look in."""
+def select(changed, suites, apart=(), cwd=ROOT):
     folders = {**{f: False for f in suites}, **{f: apart[f] == "node or bun tests" for f in apart}}
-    why, unplaced = {}, []
-    for path in changed:
-        inside = [s for s in folders if path.startswith(s + "/")]
-        for folder in inside:
-            why.setdefault(folder, set()).add(path)
-        pattern = name_pattern(path)
-        named = False
-        for folder, node in folders.items():
-            for name, text in test_files(folder, cwd, node):
-                if name != path and pattern.search(text):
-                    why.setdefault(folder, set()).add(path)
-                    named = True
-        for ancestor in Path(path).parts[:-1]:
-            if "tests/" + ancestor in folders:
-                why.setdefault("tests/" + ancestor, set()).add(path)
-                named = True
-        if not inside and not named:
-            unplaced.append(path)
-    return sorted(why), why, unplaced
+    request = dict(changes=[change_name(path) for path in changed], prefixes=PREFIXES,
+                   suites=[dict(folder=f, files=test_files(f, cwd, node)) for f, node in folders.items()])
+    result = subprocess.run([os.environ["TEST_CHANGED_BIN"]], input=json.dumps(request),
+                            text=True, capture_output=True, cwd=cwd, check=True)
+    why = json.loads(result.stdout)
+    placed = {path for paths in why.values() for path in paths}
+    return sorted(why), why, [path for path in changed if path not in placed]
 
 
 def banner(skipped, seconds, apart):
