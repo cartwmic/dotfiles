@@ -1,7 +1,6 @@
 """Desktop guard rails through real profile renders and isolated hook invocations."""
 import json
 import os
-import runpy
 import shutil
 import stat
 import subprocess
@@ -127,6 +126,17 @@ SAMPLES = {
 
 def bash_proofs(profile, home, rendered, samples=SAMPLES):
     """Run the real hook with a private checkout, guard log and scripted external door renderer."""
+    siblings = ("bash_rules", "refuse_pattern_kill", "gh_surface")
+    saved = {name: sys.modules.pop(name) for name in siblings if name in sys.modules}
+    try:
+        return _check_samples(profile, home, rendered, samples)
+    finally:
+        for name in siblings:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved)
+
+
+def _check_samples(profile, home, rendered, samples):
     hooks = home / CHEZMOI_DEST / "hooks"
     hooks.mkdir(parents=True)
     for name in ("refuse_pattern_kill.py", "gh_surface.py"):
@@ -147,11 +157,11 @@ if json.load(sys.stdin)["value"] == "git tag":
     print(json.dumps({"text": "door"}))"""]}))
     sys.path.insert(0, str(hooks))
     try:
-        module = runpy.run_path(str(hooks / "bash_rules.py"))
+        import bash_rules
         import refuse_pattern_kill as hook
     finally:
         sys.path.pop(0)
-    names = [rule.__name__.removesuffix("_rule") for rule in module["RULES"]]
+    names = [rule.__name__.removesuffix("_rule") for rule in bash_rules.RULES]
     missing = {"bash_engine", "door", "public_comment"} if profile == PERSONAL else {"shartifact_switch"}
     if sorted(names) != sorted(samples.keys() - missing):
         raise ValueError(f"{profile}: RULES and breach samples differ: {sorted(set(names) ^ (samples.keys() - missing))}")
@@ -170,9 +180,9 @@ if json.load(sys.stdin)["value"] == "git tag":
         actual = json.loads(log.read_text())["rule"] if log.exists() else None
         if name == "door" and expected:
             # The hook deliberately omits this log entry. Ask the rendered dispatcher for its name too.
-            ctx = module["Context"](env=env, profile=profile, cwd=str(home), run="proof",
-                                    door=hook.load_door(env, str(hooks), "proof", "claude"))
-            refusal = module["refusal"](command, ctx)
+            ctx = bash_rules.Context(env=env, profile=profile, cwd=str(home), run="proof",
+                                     door=hook.load_door(env, str(hooks), "proof", "claude"))
+            refusal = bash_rules.refusal(command, ctx)
             actual = refusal[0] if refusal else None
         if (result.returncode, actual) != (2 if expected else 0, expected):
             raise ValueError(f"{profile}/{name}: {command!r} expected {expected or 'allow'}, got {result.returncode}/{actual}: {result.stderr}")
@@ -185,9 +195,9 @@ if json.load(sys.stdin)["value"] == "git tag":
         if linux_only and not sys.platform.startswith("linux"):
             # The host CLI must allow it here. Exercise the Linux branch through the same dispatcher.
             probe(name, bad, None)
-            ctx = module["Context"](env={"HOME": str(home)}, profile=profile, platform="linux", cwd=str(home))
-            refusal = module["refusal"](bad, ctx)
-            if not refusal or refusal[0] != name or module["refusal"](good, ctx):
+            ctx = bash_rules.Context(env={"HOME": str(home)}, profile=profile, platform="linux", cwd=str(home))
+            refusal = bash_rules.refusal(bad, ctx)
+            if not refusal or refusal[0] != name or bash_rules.refusal(good, ctx):
                 raise ValueError(f"{profile}/{name}: wrong Linux verdict")
         else:
             probe(name, bad, None if inactive else name)
@@ -207,9 +217,13 @@ class GateTest(unittest.TestCase):
 
     def test_both_rendered_hooks_name_the_refusing_rule(self):
         proved = set()
+        names = ("bash_rules", "refuse_pattern_kill", "gh_surface")
+        original = {name: sys.modules.get(name) for name in names}
         for profile in PROFILES:
             with tempfile.TemporaryDirectory() as tmp:
                 proved.update(bash_proofs(profile, Path(tmp), hooks_render.render(profile)))
+            for name in names:
+                self.assertIs(sys.modules.get(name), original[name])
         self.assertEqual(proved, SAMPLES.keys())
 
 
