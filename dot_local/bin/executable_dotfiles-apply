@@ -464,7 +464,7 @@ def run_needed_scripts(named, applied, home):
     return said
 
 
-def apply_paths(named, entries, home, leave=(), guard=None, may_write=check_stop_file):
+def apply_paths(named, entries, home, leave=(), guard=None, may_write=check_stop_file, *, record):
     """Apply the named paths that are pending, each as itself (a named directory also stands for the pending paths under it, unless --leave-pending names them), with the pending directories above them first; scripts through
     chezmoi so it records their run. Stops, applying nothing, when anything else is pending. `guard` is called with the paths about to be applied, before anything is shown or applied, and `may_write` directly before the writes. Returns the paths applied (none: all were current)."""
     listed = {path: code for code, path in entries}
@@ -491,7 +491,12 @@ def apply_paths(named, entries, home, leave=(), guard=None, may_write=check_stop
     if files:
         chezmoi("apply", "--recursive=false", "--exclude=scripts", *files)
     for path in scripts:
-        chezmoi("apply", "--include=scripts", path)
+        result = chezmoi("apply", "--include=scripts", path)
+        if os.path.basename(path) == "68_blood.sh":
+            for line in result.stderr.splitlines():
+                if line.startswith("[blood] WARN:"):
+                    record.setdefault("warnings", []).append(line)
+                    print(line, file=sys.stderr)
     return parents + todo
 
 
@@ -561,7 +566,7 @@ def apply(args, record, home, source, argv):
         if not checked and workflow_paths_from_pending(dests, home):
             check_open_runs(args.allow_open_run, argv, record, home)
 
-    applied = apply_whole(entries, leave, guard, may_write, [normalize(path, home) for path in args.take_source]) if record["whole"] else apply_paths(named, entries, home, leave, guard, may_write)
+    applied = apply_whole(entries, leave, guard, may_write, [normalize(path, home) for path in args.take_source]) if record["whole"] else apply_paths(named, entries, home, leave, guard, may_write, record=record)
     record["paths"] = [path.replace(home, "~", 1) if path.startswith(home + os.sep) else path for path in applied]
     said = []
     if not record["whole"]:

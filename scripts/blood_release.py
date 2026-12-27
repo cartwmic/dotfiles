@@ -130,6 +130,8 @@ def publish_release(root: Path, run: str, pr: str) -> int:
     tag = "blood-bins-" + build[:12]
     if info != dict(headSha=build, headBranch=tag, conclusion="success", workflowName="Blood Release", event="push"):
         raise SystemExit("Expected a successful Blood Release tag build")
+    if build == head:
+        raise SystemExit("Commit the reviewed download rows after the tag build before publishing")
     with tempfile.TemporaryDirectory(prefix="blood-publish-") as tmp:
         subprocess.run(gh + ["run", "download", run, "--dir", tmp], check=True)
         downloads = []
@@ -141,8 +143,7 @@ def publish_release(root: Path, run: str, pr: str) -> int:
                 if not file.is_file() or file.is_symlink():
                     raise SystemExit(f"Missing release archive: {file.name}")
                 downloads.append((name, plat, file))
-        if build != head:
-            downloads = verify_downloads(root, build, head, stamps, downloads)
+        downloads = verify_downloads(root, build, head, stamps, downloads)
         archives = [file for _, _, file in downloads]
         check_release_text(archives)
         require_reviewed_build(pr, head)

@@ -201,13 +201,22 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertTrue((self.state / "blood/retry").is_file())
         archive = self.download / repo / "releases/download" / tag / filename
         archive.parent.mkdir(parents=True)
-        shutil.copy(Path(os.environ["XDG_CACHE_HOME"]) / "blood" / name / f"{digest}.tar.gz", archive)
         empty = self.state / "empty"
         empty.mkdir()
-        subprocess.run([sys.executable, "-IB", "scripts/blood.py", "apply", str(empty)],
-                       cwd=self.root, check=True, env=dict(os.environ, HOME=str(self.state),
-                       XDG_STATE_HOME=str(self.state), XDG_CACHE_HOME=str(self.state / "cache"),
-                       CI_TOOL_BASE_URL=self.download.as_uri(), BLOOD_CC="/missing"))
+
+        def retry():
+            return subprocess.run([sys.executable, "-IB", "scripts/blood.py", "apply", str(empty)],
+                                  cwd=self.root, check=True, capture_output=True, text=True,
+                                  env=dict(os.environ, HOME=str(self.state), XDG_STATE_HOME=str(self.state),
+                                           XDG_CACHE_HOME=str(self.state / "cache"), CI_TOOL_BASE_URL=self.download.as_uri(),
+                                           BLOOD_CC="/missing"))
+
+        archive.write_bytes(b"changed")
+        self.assertIn("[blood] WARN: fallback: test-changed", retry().stderr)
+        shutil.copy(Path(os.environ["XDG_CACHE_HOME"]) / "blood" / name / f"{digest}.tar.gz", archive)
+        self.assertNotIn("WARN", retry().stderr)
+        rows = [json.loads(line) for line in (self.state / "blood/install.jsonl").read_text().splitlines()]
+        self.assertEqual([row["outcome"] for row in rows if row.get("package") == name], ["fallback", "cached"])
         archive.unlink()
         result = self.run_it("--list", "main")
         self.assertEqual(result.stdout, original.stdout)
