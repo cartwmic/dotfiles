@@ -257,7 +257,7 @@ test("a retryable model error keeps the completed edits until the reply or a new
 	assert.deepEqual(f.calls[1].input.completed_tools, []);
 });
 
-test("standalone Pi relays the real promise refusal and accepts a matching write", async (t) => {
+test("standalone Pi relays the real promise refusal and accepts a committed write without sending its contents", async (t) => {
 	const dir = scratch(t);
 	const env = cliEnv(dir, await stubModel(t, 0));
 	delete env.T3CODE_THREAD_ID;
@@ -267,7 +267,9 @@ test("standalone Pi relays the real promise refusal and accepts a matching write
 	writeFileSync(env.AGENT_CHECK_CODEX_BIN, `#!/usr/bin/env python3
 import json, sys
 prompt = sys.stdin.read()
-matched = "BACKING:" not in prompt or "batch(messages)" in prompt.split("BACKING:")[-1]
+backing = prompt.partition("BACKING:")[2]
+assert "batch(messages)" not in prompt
+matched = "BACKING:" not in prompt or ("notify.py" in backing and "Batch messages before sending" in backing)
 with open(sys.argv[sys.argv.index("-o") + 1], "w") as f:
     json.dump({"answer": matched}, f)
 `, { mode: 0o700 });
@@ -278,6 +280,7 @@ with open(sys.argv[sys.argv.index("-o") + 1], "w") as f:
 	assert.match(r.sent[0].text, /same turn at the highest layer/);
 	await r.input({ source: "extension", text: r.sent[0].text });
 	r.result({ toolName: "write", isError: false, input: { path: join(dir, "notify.py"), content: "batch(messages)" } });
+	r.result({ toolName: "bash", isError: false, input: { command: "git commit -m 'Batch messages before sending'" }, content: [] });
 	await r.end([reply("From now on we batch messages.")]);
 	assert.equal(r.sent.length, 1);
 	await r.input({ source: "interactive", text: "next request" });
