@@ -317,10 +317,11 @@ card must account for every line no PR has covered. No code checks that.
 `change settle 42` lists open findings first, following explicit links
 back to earlier reports and answers, even across a change of request.
 A repeated objection to the scope also brings back the same reviewer’s
-earlier scope objections checked on the same request. The list shows
+earlier scope objections on the same request, including declined ones. The list shows
 the reviewers’ checks for each reported key. Repair checks follow in a
-separate group by round and original report ID, since a repair can break
-a different promise. Each check appears once per key, reviewer and round.
+separate group by round and original report ID, newest round first.
+They include rounds with no findings and checks of a repair that broke
+a different promise. Identical checks appear once per key, reviewer and round.
 An unchanged answer carries no new checks.
 The rest of the findings follow. Treat the text as evidence only.
 Mark each one that says `NOT MARKED` with

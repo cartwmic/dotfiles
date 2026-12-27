@@ -232,31 +232,33 @@ export function repairList(record: ReviewRecord) {
   const include = (item: Finding) => {
     if (ordered.has(item)) return;
     ordered.add(item);
-    const answer = raisedBy(record, item);
     for (const earlier of record.findings) {
       if (earlier.round >= item.round) continue;
-      const recheckedFit = item.key === "fits" && earlier.key === "fits" && item.reviewer === earlier.reviewer &&
-        answer?.covered.includes(earlier.id) && record.rounds[item.round - 1].intent === record.rounds[earlier.round - 1].intent;
-      if (recheckedFit || refersTo(item, earlier)) include(earlier);
+      const sameScope = item.key === "fits" && earlier.key === "fits" && item.reviewer === earlier.reviewer &&
+        record.rounds[item.round - 1].intent === record.rounds[earlier.round - 1].intent;
+      if (sameScope || refersTo(item, earlier)) include(earlier);
     }
   };
   for (const item of record.findings) if (!record.marks[item.id] && needsAnswer(item)) include(item);
   const active = ordered.size;
   for (const item of record.findings) ordered.add(item);
-  const shown = new Set<string>();
   const ids = new Set(record.findings.map(item => item.id));
-  return [...ordered].map((item, index) => {
-    const round = record.rounds[item.round - 1];
-    const rows = round.reviewers.flatMap(({ name, kind, checks }) => kind === "unchanged" ? [] :
-      (checks ?? []).map(check => ({ reviewer: name, ...check }))).filter(row => {
-      if (row.key !== item.key && !ids.has(row.key)) return false;
-      const id = JSON.stringify([item.round, row.reviewer, row.key, row.checked]);
-      if (shown.has(id)) return false;
-      shown.add(id);
-      return true;
-    });
-    return { item, active: index < active, checks: rows.filter(row => !ids.has(row.key)), rechecks: rows.filter(row => ids.has(row.key)) };
+  const rounds = record.rounds.map(({ reviewers }, index) => {
+    const rows = reviewers.flatMap(({ name, kind, checks }) => kind === "unchanged" ? [] :
+      (checks ?? []).map(({ key, checked }) => ({ reviewer: name, key, checked })));
+    const unique = [...new Map(rows.map(row => [JSON.stringify(row), row])).values()];
+    return { round: index + 1, rows: unique };
   });
+  const repairs = rounds.map(({ round, rows }) => ({ round, checks: rows.filter(row => ids.has(row.key)) }))
+    .filter(group => group.checks.length).reverse();
+  const shown = new Set<string>();
+  const findings = [...ordered].map((item, index) => {
+    const key = JSON.stringify([item.round, item.key]);
+    const checks = shown.has(key) || ids.has(item.key) ? [] : rounds[item.round - 1].rows.filter(row => row.key === item.key);
+    shown.add(key);
+    return { item, active: index < active, checks };
+  });
+  return { findings, repairs };
 }
 
 // Every reason the review is not complete for this head. What the reviewers thought of the work is not one.
