@@ -42,6 +42,9 @@ pub struct AllowanceRow {
     pub state: str = "not known"
     @std.Json(rename: "jobReady")
     pub job_ready: Option<bool> = .None
+    @std.Json(rename: "jobHeadroom")
+    pub job_headroom: Option<f64> = .None
+    pub capacity: str = ""
     @std.Json(rename: "overPace")
     pub over_pace: bool = false
     pub left: Option<f64>
@@ -64,6 +67,7 @@ pub struct AllowanceRow {
 @derive(std.Json)
 pub struct ModelStatus {
     pub over_pace: bool = false
+    pub capacity: str = ""
     pub name: str
     pub label: str
     @std.Json(rename: "instanceId")
@@ -286,13 +290,14 @@ priv fn eval_model(
         if row.state == "not known" { reason = "reading not known"; continue }
         if weekly_reset(row, now_ns) { reason = "weekly window reset; awaiting fresh scan"; continue }
         if scan_ns is .Some(sn) && now_ns - row_reading_ns(row, sn) > FRESH_NS { reason = "reading stale (>2h)"; continue }
-        if row.over_pace || (row.headroom_per_hour ?? 0.0) < 0.0 { over = true }
+        let room = if row.job_headroom.is_some() { row.job_headroom } else { row.headroom_per_hour }
+        if row.over_pace || (room ?? 0.0) < 0.0 { over = true }
         if (row.left ?? 0.0) <= 0.0 {
             if seen_score is .None { seen_score = .Some((0.0, false)) }
             reason = "weekly allowance used up"
             continue
         }
-        let (score, cold) = if row.headroom_per_hour is .Some(h) { (h, false) }
+        let (score, cold) = if room is .Some(h) { (h, false) }
             else if row.may_use_per_hour is .Some(m) { (m, true) }
             else { reason = "pace and budget not known"; continue }
         if seen_score is .None || (seen_score is .Some((p, _)) && score > p) { seen_score = .Some((score, cold)) }
@@ -322,6 +327,11 @@ pub fn pick_model(
     let best: Option<ModelStatus> = .None
     for entry in rotation {
         let st = eval_model(entry, allowances, net_new, now_ns, scan_ns)
+        for row in allowances {
+            if row.driver == entry.instance_id && row.kind == "weekly" && row.scope == allowance_scope(entry.instance_id, entry.model) {
+                st.capacity = row.capacity.clone()
+            }
+        }
         if st.eligible {
             let take = match best {
                 .None => true,

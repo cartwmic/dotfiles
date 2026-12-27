@@ -172,7 +172,10 @@ pub fn format_table(r: PickReport) -> str {
     if r.pause is .Some(k) { out.push("Pause $k first.\n") }
     if r.move_first is .Some(k) { out.push("Consider moving $k to the account with room.\n") }
     out.push("${r.running.len()} running, ${r.paused.len()} paused, ${r.finished} finished.\n\nModels:\n")
-    for m in r.models { out.push("  ${m.name} (${m.model}): ${if m.eligible { "ready" } else { "wait" }} — ${m.reason}\n") }
+    for m in r.models {
+        out.push("  ${m.name} (${m.model}): ${if m.eligible { "ready" } else { "wait" }} — ${m.reason}\n")
+        if !m.capacity.is_empty() { out.push("    ${m.capacity}\n") }
+    }
     out.push("\nWaiting (${r.waiting.len()} queued, ${r.owner_wait_count} waiting on owner")
     if !r.owner_waits.is_empty() {
         out.push(": ")
@@ -218,7 +221,17 @@ priv fn build_rotation(seats: SeatModelsFile, defaults: Vec<RotationEntry>, play
     let seen: Set<str> = Set.new()
     let candidates: Vec<RotationEntry> = []
     if seats.lead is .Some(l) { candidates.push(l.clone()) }
-    if seats.reviewers is .Some(revs) { for r in revs { candidates.push(r.clone()) } }
+    if seats.reviewers is .Some(revs) {
+        for r in revs {
+            let candidate = r.clone()
+            if !player && r.instance_id == "antigravity" && r.model.starts_with("gemini-") {
+                for d in defaults {
+                    if d.instance_id == r.instance_id && d.model == r.model { candidate.label = d.label.clone() }
+                }
+            }
+            candidates.push(candidate)
+        }
+    }
     for r in candidates {
         if !allowed_model(r, player) { continue }
         let key = budget_id(r.instance_id, allowance_scope(r.instance_id, r.model))
@@ -359,7 +372,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
     }
     if cli.show_help {
-        return try { std.sys.Stdio.write_out("usage: lead-next [--json] [--project AGENT] [--state Todo] | lead-next --start|--player ITEM BRIEF_FILE\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+        return try { std.sys.Stdio.write_out("usage: lead-next [--json] [--project AGENT] [--state Todo] | lead-next --start|--player ITEM BRIEF_FILE\nFor a fresh start after a lead settles, confirm no lead is active, return the job to Todo, then use --start when first. The account is chosen again.\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
     }
     let fmt = if cli.as_json { "json" } else { "text" }
     let res: Result<PickReport, RunError> = try { .Ok(execute(cli, now_ts)?) } catch { e => .Err(e) }

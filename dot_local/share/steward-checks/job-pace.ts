@@ -14,6 +14,7 @@ export interface Turn {
   finished: boolean;
   priorMs?: number;
   movedAway?: boolean;
+  paused?: boolean;
   created?: number;
   previousPool?: string;
 }
@@ -125,7 +126,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   function pendingCost(horizon = hours) {
     let pending = unmetered;
     for (const { turn, ms, first } of entries) {
-      if (turn.finished || turn.kind === "other" || turn.movedAway) continue;
+      if (turn.finished || turn.paused || turn.kind === "other" || turn.movedAway) continue;
       const estimate = estimates[turn.kind];
       if (!estimate) {
         pending = Infinity;
@@ -145,14 +146,42 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     }
     return pending;
   }
+  // Measure from the beginning of the preceding meter value. One flat
+  // reading alone cannot tell us that the account has stopped spending.
+  let current = a.perHour ?? a.range?.perHour ?? 0;
+  if (a.basisHours && samples.length) {
+    let from = at - a.basisHours * HOUR;
+    const last = samples.at(-1)!;
+    let i = samples.length - 1;
+    const sameWindow = (j: number) => j >= 0 && Date.parse(samples[j]!.at) >= from &&
+      sameReset(samples[j]!.resetsAt, last.resetsAt);
+    while (sameWindow(i - 1) && samples[i - 1]!.usedPercent === last.usedPercent) i--;
+    if (i < samples.length - 1 && sameWindow(i - 1)) {
+      const previous = samples[--i]!.usedPercent!;
+      while (sameWindow(i - 1) && samples[i - 1]!.usedPercent === previous) i--;
+      const since = Date.parse(samples[i]!.at);
+      if (previous < last.usedPercent! && since < at) {
+        from = since;
+        current = (last.usedPercent! - previous) * HOUR / (at - since);
+      }
+    }
+    let total = 0, stopped = 0;
+    for (const t of turns) {
+      const ms = overlap(t, from, at);
+      total += ms;
+      const latest = jobs.get(t.id)!.turn;
+      if (latest.finished || latest.movedAway || latest.paused) stopped += ms;
+    }
+    if (total) current *= (total - stopped) / total;
+  }
   function recentRate() {
     const activeRate = entries.reduce((sum, { turn, ms }) => {
-      if (turn.end || turn.finished) return sum;
+      if (turn.end || turn.finished || turn.movedAway || turn.paused) return sum;
       if (turn.kind === "other") return sum + (a.perHour == null ? price * HOUR : 0);
       const q = estimates[turn.kind];
       return q && ms + (turn.priorMs ?? 0) >= q.ms ? sum + (HOUR * q.cost) / q.ms : sum;
     }, 0);
-    return Math.max(activeRate, a.perHour ?? a.range?.perHour ?? 0);
+    return Math.max(activeRate, current);
   }
   const short = a.sessionLeft != null;
   // An unused Google window has no deadline until the first charge.
@@ -174,6 +203,16 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     return Math.min(weekly, session) - cost;
   }
   return {
+    remaining,
+    hours,
+    capacity(kind: Kind) {
+      const q = estimates[kind];
+      if (!q || !(q.cost > 0)) return 0;
+      const spare = room(q.cost);
+      if (!(spare >= 0)) return 0;
+      const concurrent = Math.floor((rate - recentRate()) * q.ms / (HOUR * q.cost));
+      return Math.min(1 + Math.floor(spare / q.cost), Math.max(1, concurrent));
+    },
     key: account(a),
     resetsAt: a.resetsAt,
     expires: Math.min(reset, sessionEnd),

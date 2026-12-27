@@ -308,6 +308,7 @@ case "$1 $2" in
   "thread show") echo '{"thread":{"projectId":"example","providerInstanceId":"claudeAgent","model":"example"}}' ;;
   "thread start")
     test "$3" = example && test "$4" = - && test "$6/$8" = "${EXPECTED_MODEL:-codex/gpt-6.3-astra}" || exit 7
+    if test "$8" = gemini-4-neon; then test "${10}" = thought_level=high || exit 14; fi
     grep -q "estimated .* weekly points" "$HOME/caller-output" || exit 12
     tail -1 "$HOME/agent-ops/workflows.jsonl" | grep -q '"outcome":"estimate"' || exit 8
     cat > "$HOME/received"
@@ -363,6 +364,26 @@ esac""")
         self._write_allowances(at(-1), [dict(driver="claudeAgent", key="kc", kind="weekly", scope="", state="ok",
             left=80, headroomPerHour=0.5, sessionLeft=80, resetsAt=at(60), jobReady=True)])
         self.plane_bin.write_text(f'''#!/bin/sh
+case "$1" in
+transition|comment)
+  echo "$*" >> "$HOME/board-writes"
+  if test -n "$UPDATE_BOARD"; then
+    python3 - "$@" <<'BOARD'
+import sys, json
+from pathlib import Path
+path = Path.home() / "plane.json"
+items = json.loads(path.read_text())
+job = next(row for row in items if row["key"] == sys.argv[2])
+if sys.argv[1] == "transition" and sys.argv[4] == "In Progress":
+    job["group"] = "started"
+elif sys.argv[1] == "comment":
+    job["handoff"] = sys.argv[4]
+path.write_text(json.dumps(items))
+BOARD
+  fi
+  exit 0 ;;
+
+esac
 case "$LEAD_NEXT_JOB_KIND" in
 player) ;;
 *) test "$6" = "--leads" || exit 4 ;;
@@ -380,6 +401,7 @@ cat "{self.plane_file}"
         self.assertFalse((self.dir / "received").exists())
         env["EXPECTED_MODEL"] = "claudeAgent/claude-sonnet-5-5"
         self.assertIn("Started new", start("--player").stdout)
+        self.assertFalse((self.dir / "board-writes").exists())
         report = json.loads(self.run_cli("--json", now=at(0), extra_env=env).stdout)
         self.assertIsNone(report["wake"])
         self.assertIn("Wait", start().stdout)
@@ -403,9 +425,16 @@ cat "{self.plane_file}"
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
         jobs[-2]["sort_order"] = 12
         self.plane_file.write_text(json.dumps(waiting + jobs))
+        env["UPDATE_BOARD"] = "1"
         alone = start()
+        del env["UPDATE_BOARD"]
+        after = json.loads(self.run_cli("--json", now=at(0), extra_env=env).stdout)
+        self.assertNotIn("JOB-1", [j["key"] for j in after["waiting"]])
+        self.assertNotEqual(after["wake"], "JOB-1")
         self.plane_file.write_text(queue)
         self.assertIn("Started new", alone.stdout, alone.stderr)
+        self.assertEqual((self.dir / "board-writes").read_text().splitlines(),
+                         ["transition JOB-1 --state In Progress", "comment JOB-1 --text Given to: new"])
         (meters / "dispatch.json").unlink()
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[google, competing])))
         env["EXPECTED_MODEL"] = "antigravity/gemini-4-neon"
@@ -603,7 +632,7 @@ cat "{self.plane_file}"
         ]), encoding="utf-8")
         self._write_allowances("2026-12-25T06:58:00Z", [
             {"driver": "claudeAgent", "key": "kc", "kind": "weekly", "scope": "", "state": "ok", "left": 16.0, "headroomPerHour": 0.23, "mayUsePerHour": 0.84, "sessionLeft": 80.0, "resetsAt": "2026-12-26T02:00:00Z", "ageMinutes": 2},
-            {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": 0.74, "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 2},
+            {"driver": "antigravity", "key": "kg", "kind": "weekly", "scope": "", "state": "ok", "left": 54.4, "headroomPerHour": -1.31, "jobHeadroom": 0.74, "capacity": "1 more lead at 0.74 pts/h", "mayUsePerHour": 1.39, "sessionLeft": 50.0, "resetsAt": "2026-12-26T22:04:19Z", "ageMinutes": 2},
             {"driver": "codex", "key": "kx", "kind": "weekly", "scope": "", "state": "low", "left": 13.0, "headroomPerHour": -3.94, "mayUsePerHour": 0.33, "sessionLeft": 90.0, "resetsAt": "2026-12-26T22:21:07Z", "ageMinutes": 2},
         ], pad_bytes=2_300_000)
 
@@ -619,6 +648,7 @@ cat "{self.plane_file}"
 
         r_text = self.run_cli()
         self.assertEqual(r_text.returncode, 0, r_text.stderr)
+        self.assertIn("1 more lead at 0.74 pts/h", r_text.stdout)
         self.assertIn("Pick AGENT-623 on neon (+0.74 pts/h)", r_text.stdout)
         self.assertIn("AGENT-478 (description)", r_text.stdout)
 
@@ -661,6 +691,7 @@ cat "{self.plane_file}"
         defaults.parent.mkdir(parents=True, exist_ok=True)
         defaults.write_text(json.dumps(json.loads((REPO / "tests/seat-models/fixtures/seat-models.json").read_text())["lead_rotation"]))
         raw["reviewers"][0]["label"] = "Opus 5.6 high"
+        raw["reviewers"][1]["label"] = "Gemini 4 Neon medium"
         raw["lead"] = {"label": "Opus 5.6 low", "instanceId": "claudeAgent", "model": "claude-opus-5-6", "options": []}
         self.seat_models.write_text(json.dumps(raw), encoding="utf-8")
 
@@ -674,7 +705,9 @@ cat "{self.plane_file}"
         ])
         r_lead_opus = self.run_cli("--json", now="2026-12-25T07:05:00Z")
         self.assertEqual(r_lead_opus.returncode, 0, r_lead_opus.stderr)
-        self.assertIn("google-opus", [m["name"] for m in json.loads(r_lead_opus.stdout)["models"]])
+        models = json.loads(r_lead_opus.stdout)["models"]
+        self.assertIn("google-opus", [m["name"] for m in models])
+        self.assertIn("high", next(m["label"] for m in models if m["name"] == "neon"))
         p_lo = json.loads(r_lead_opus.stdout)["pick"]
         self.assertEqual((p_lo["item"]["key"], p_lo["model"]["label"]), ("AGENT-800", "Opus 5.6 low"))
 

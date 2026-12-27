@@ -32,7 +32,8 @@ export function rotation(seats: SeatModels, defaults: LeadRotationEntry[] = [], 
   for (const r of [{ name: "lead", ...seats.lead }, ...seats.reviewers]) {
     if (!allowedModel(r)) continue;
     if (result.some(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model))) continue;
-    result.push(r);
+    const lead = kind === "lead" ? defaults.find(d => d.instanceId === r.instanceId && d.model === r.model) : undefined;
+    result.push(lead && r.instanceId === "antigravity" && r.model.startsWith("gemini-") ? { ...lead, name: r.name } : r);
   }
   for (const r of defaults) {
     if (r.instanceId === "antigravity" && !result.some(entry => pool(entry.instanceId, entry.model) === pool(r.instanceId, r.model))) result.push(r);
@@ -107,6 +108,18 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const first = history.reduce((min, h) => Math.min(min, Date.parse(h.at)), Infinity);
       state.starts = state.starts.filter((s) => !s.reported || Date.parse(s.at) >= first);
       const groups = recentTurns(db, first, new Map(state.starts.map((s) => [s.id, s.kind])));
+      const handoffFile = join(dir, "../../agent-ops/watchdog-alerted.json");
+      if (existsSync(handoffFile)) {
+        const handoffs = JSON.parse(readFileSync(handoffFile, "utf8")).handoffs ?? {};
+        const paused = new Set<string>(), running = new Set<string>();
+        for (const row of Object.values(handoffs) as {lead?: string; handoff?: string}[]) {
+          if (!row.lead) continue;
+          const waiting = /^Waits for: (renewal:|room on |a (free )?place)/i.test(row.handoff ?? "");
+          (waiting ? paused : running).add(row.lead);
+        }
+        for (const turns of groups.values()) for (const t of turns)
+          t.paused = paused.has(t.id) && !running.has(t.id);
+      }
       const measured = weekly
         .filter((a) => groups.has(account(a)))
         .map((a) => forecast(a, groups.get(account(a)) ?? [], history, now));
@@ -182,7 +195,21 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       const ready = available.filter(a => choose([a], kind));
       for (const row of weekly) {
         const a = accounts.find(f => f.key === account(row));
-        Object.assign(row, { jobReady: !!a && ready.includes(a), overPace: !!a && a.recent > a.rate });
+        const canStart = !!a && ready.includes(a);
+        Object.assign(row, { jobReady: canStart, overPace: !!a && a.recent > a.rate });
+        if (!a) continue;
+        const costs = (type: "lead" | "player") => {
+          const q = a.estimates[type];
+          if (!q || !q.ms) return type + " cost unknown";
+          const count = available.includes(a) ? a.capacity(type) : 0;
+          return count + " more " + type + (count === 1 ? "" : "s") + " at " + (q.cost * 3600000 / q.ms).toFixed(2) + " pts/h each";
+        };
+        Object.assign(row, {
+          jobHeadroom: a.rate - a.recent,
+          capacity: a.remaining.toFixed(2) + " usable points over " + a.hours.toFixed(2) + " h, " +
+            a.recent.toFixed(2) + " of " + a.rate.toFixed(2) + " pts/h in use, " +
+            costs("lead") + " or " + costs("player"),
+        });
       }
       if (args.length) {
         const [, item, path] = args as [string, string, string];
@@ -306,6 +333,16 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         save();
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
         log("started", { id: start.id, item, kind, account: pick.key, points: start.cost });
+        if (kind === "lead") {
+          const plane = process.env.LEAD_NEXT_PLANE_BIN || join(home, ".local/bin/plane-item");
+          for (const command of [["transition", item, "--state", "In Progress"], ["comment", item, "--text", "Given to: " + start.id]]) {
+            const result = await runCommandResult(plane, command, { timeout: 30000 });
+            if (result.code !== 0 || result.timedOut) {
+              log("board-update-failed", { item, id: start.id, command: command[0] });
+              return "Started " + start.id + ". Board update failed at " + command[0] + " for " + item + ". Record the assignment before starting more work.";
+            }
+          }
+        }
         return "Started " + start.id;
       }
       return "Recorded job costs";

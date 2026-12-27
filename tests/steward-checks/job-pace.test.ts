@@ -354,3 +354,40 @@ it("a full Google session with no deadline budgets five hours and spaces a finis
   charge.partial = true;
   assert.equal(availableAccounts([a], [start]).length, 0);
 });
+
+it("drops stopped work from the projection but charges a quiet open lead", () => {
+  const meter = { ...row, basisHours: 2, perHour: 4.66, mayUsePerHour: 3.35, left: 80, expected: { resetsAt: time(20.9), keep: 10 } };
+  const open = { ...done, id: "build", finished: false };
+  const stopped = { ...open, id: "stopped", paused: true };
+  const a = forecast(meter, [done, open, stopped], history, now);
+  assert.ok(a.recent < a.rate);
+  assert.ok(a.recent > 0);
+  assert.equal(a.measured, 2);
+  assert.equal(a.pending, forecast(meter, [done, open, { ...stopped, paused: false, finished: true }], history, now).pending);
+  assert.ok(a.pending > 0);
+  assert.ok(a.capacity("lead") > 0);
+  assert.equal(forecast(meter, [open], history, now).recent, 4.66);
+});
+
+it("uses the lead effort for Neon without changing the reviewer", () => {
+  const seats = JSON.parse(readFileSync("dot_config/private_agent-harness/create_seat-models.json", "utf8"));
+  const defaults = seats.lead_rotation;
+  const explicit = rotation(seats, defaults);
+  delete seats.lead_rotation;
+  for (const roster of [rotation(seats, defaults), explicit])
+    assert.equal(roster.find(r => r.name === "neon")?.options[0]?.value, "high");
+  assert.equal(seats.reviewers.find((r: {name:string}) => r.name === "neon").options[0].value, "medium");
+});
+
+it("replays the saved whole-point readings without mistaking a flat reading for zero use", () => {
+  const at = Date.parse("2026-12-27T03:05:38.455Z");
+  const meter = { ...row, readingAt: new Date(at).toISOString(), basisHours: 1.5, perHour: 4.66,
+    mayUsePerHour: 3.35, left: 80, expected: { resetsAt: "2026-12-28T00:00:00Z", keep: 10 } };
+  const samples = ["02:35:34.273", "02:45:35.426", "02:55:36.886", "03:05:38.455"].map((stamp, i) =>
+    ({ ...history[0]!, at: "2026-12-27T" + stamp + "Z", usedPercent: i < 2 ? 19 : 20 }));
+  const a = forecast(meter, [], samples, at);
+  a.estimates.lead = { ms: 3194055, cost: 1.0350163367430287, count: 42 };
+  assert.ok(Math.abs(a.recent - 2) < 0.01);
+  assert.equal(a.capacity("lead"), 1);
+  assert.ok(choose([a], "lead"));
+});
