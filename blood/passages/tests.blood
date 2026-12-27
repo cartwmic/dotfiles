@@ -1,0 +1,113 @@
+namespace passages
+
+priv fn example() -> Reading {
+    Reading {
+        thread_id: "chat"
+        messages: [
+            Message { message_id:"a",run_id:"r",role:"assistant",created_at:"2026-01-01T10:00:00Z",text:"✓ Done. I'll check. Done." }
+            Message { message_id:"b",run_id:"s",role:"user",created_at:"2026-01-01T10:01:00Z",text:"No. It is still open. Fix it." }
+        ]
+        marks: []
+    }
+}
+
+priv fn refused(r: Reading) -> bool {
+    try {
+        let _ = resolve(r)?
+        false
+    } catch { Invalid { .. } => true }
+}
+
+test "overlapping marks preserve mixed messages and exact byte offsets" {
+    let r = example()
+    let q = Quote {message_id:"a",words:"Done.",start_byte:.Some(4)}
+    r.marks.push(Mark {quote:q.clone(),kind:"state"})
+    r.marks.push(Mark {quote:Quote {message_id:"a",words:"I'll check."},kind:"promise"})
+    r.marks.push(Mark {quote:Quote {message_id:"b",words:"Fix it."},kind:"ask",target:.Some(q.clone())})
+    r.marks.push(Mark {quote:Quote {message_id:"b",words:"Fix it."},kind:"rule"})
+    let out = resolve(r)?
+    assert out.tags.len() == 4
+    assert out.tags[0].passage.end_byte == 9
+    assert out.tags[1].passage.start_byte == 10
+    assert out.tags[2].tag_id != out.tags[3].tag_id
+    assert out.tags[2].target.is_some()
+    assert out.candidates.is_empty()
+}
+
+test "a later correction creates one candidate per question without inventing an answer" {
+    let r = example()
+    let t = Quote {message_id:"a",words:"Done.",start_byte:.Some(4)}
+    for words in ["No.", "It is still open."] {
+        r.marks.push(Mark {quote:Quote {message_id:"b",words:words.clone()},kind:"correction",target:.Some(t.clone())})
+    }
+    r.marks.push(Mark {quote:Quote {message_id:"b",words:"Fix it."},kind:"correction"})
+    let out = resolve(r)?
+    assert out.candidates.len() == 2
+    assert out.candidates[0].question == "claim"
+    assert out.candidates[1].question == "faithful"
+    assert out.candidates[0].passage.message_id == "a"
+    assert out.candidates[1].corrections.len() == 2
+    assert std.json.encode(out) == std.json.encode(resolve(r)?)
+}
+
+test "refuse ambiguous, stale, split UTF-8 or future references" {
+    for q in [
+        Quote {message_id:"a",words:"Done."},
+        Quote {message_id:"a",words:"Rewritten."},
+        Quote {message_id:"a",words:"Done.",start_byte:.Some(1)},
+        Quote {message_id:"a",words:"Done.",start_byte:.Some(400)},
+        Quote {message_id:"void",words:"Done."}
+    ] {
+        let r = example()
+        r.marks.push(Mark {quote:q.clone(),kind:"state"})
+        assert refused(r)
+    }
+    let r = example()
+    r.marks.push(Mark {quote:Quote {message_id:"a",words:"I'll check."},kind:"promise",target:.Some(Quote {message_id:"b",words:"Fix it."})})
+    assert refused(r)
+}
+
+test "speaker errors and unknown labels are not work" {
+    for kind in ["unknown","promise"] {
+        let r = example()
+        r.marks.push(Mark { quote:Quote { message_id:"b",words:"Fix it." },kind:kind.clone() })
+        assert refused(r)
+    }
+}
+
+test "equal length edits at the same position cannot inherit a cached finding" {
+    let r = example()
+    r.marks.push(Mark { quote:Quote { message_id:"b",words:"Fix it." },kind:"ask" })
+    let old = resolve(r)?
+    r.messages[1].text = "No. It is still open. End it."
+    r.marks[0].quote.words = "End it."
+    assert resolve(r)?.tags[0].tag_id != old.tags[0].tag_id
+}
+
+test "a disputed dismissal remains pending until its link is clear" {
+    let r = example()
+    let target = Quote {message_id:"a",words:"Done.",start_byte:.Some(4)}
+    r.marks.push(Mark {quote:Quote {message_id:"b",words:"No."},kind:"immaterial",uncertain:true,target:.Some(target)})
+    assert resolve(r)?.candidates.is_empty()
+    r.marks[0].uncertain = false
+    let out = resolve(r)?
+    assert out.candidates.len() == 2
+    assert out.candidates[0].id != out.candidates[1].id
+}
+
+test "one reply to two choices keeps each target once" {
+    let r = example()
+    r.messages[0].text = "1. Keep it? 2. Publish it?"
+    r.messages[1].text = "yes to both"
+    let q = Quote {message_id:"b",words:"yes to both"}
+    for choice in ["Keep it?", "Publish it?"] {
+        let t = Quote {message_id:"a",words:choice.clone()}
+        r.marks.push(Mark {quote:q.clone(),kind:"decision",target:.Some(t)})
+    }
+    let out = resolve(r)?
+    assert out.tags.len() == 2
+    assert out.tags[0].tag_id != out.tags[1].tag_id
+    let repeat = r.marks[0].clone()
+    r.marks.push(move repeat)
+    assert refused(r)
+}
