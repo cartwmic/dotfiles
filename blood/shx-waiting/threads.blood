@@ -26,13 +26,16 @@ priv fn root_of(rows: Vec<Comment>, ids: Map<str,u64>, index: u64) -> Option<u64
     .Some(ids.lookup(rows[at].id) ?? at)
 }
 
-pub fn unanswered(rows: Vec<Comment>) -> Vec<Thread> {
+pub fn unanswered(page: str, rows: Vec<Comment>) -> Vec<Thread> fails { Problem } {
     let ids = Map.new<str,u64>()
     for i in 0u64..rows.len() { ids.insert(rows[i].id.clone(), i) }
     let groups: Vec<Thread> = []
     let slots = Map.new<u64,u64>()
     for i in 0u64..rows.len() {
         let root = root_of(rows, ids, i) ?? continue
+        if rows[i].key.is_empty() {
+            fail Problem { msg: "page $page: comment ${rows[i].id} has no usable created_at" }
+        }
         if rows[root].resolved { continue }
         if !slots.contains(root) {
             slots.insert(root, groups.len())
@@ -59,7 +62,7 @@ pub fn unanswered(rows: Vec<Comment>) -> Vec<Thread> {
 }
 
 test "only the trailing owner messages wait, following nested replies and breaking ties by list order" {
-    let threads = unanswered([
+    let threads = unanswered("example", [
         Comment { id: "a", owner: true, key: "1" },
         Comment { id: "b", parent: "a", key: "2" },
         Comment { id: "c", parent: "b", key: "2", owner: true },
@@ -67,7 +70,7 @@ test "only the trailing owner messages wait, following nested replies and breaki
         Comment { id: "e", parent: "missing", key: "1", owner: true },
         Comment { id: "f", parent: "f", key: "1", owner: true },
         Comment { id: "g", key: "1", owner: true, resolved: true },
-    ])
+    ])?
     assert threads.len() == 1
     assert threads[0].root == 0
     assert threads[0].messages.len() == 2

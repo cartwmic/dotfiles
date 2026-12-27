@@ -121,18 +121,71 @@ class WaitingTest(unittest.TestCase):
             self.assertEqual(r.stderr, "")
             self.assertEqual(records[0]["native_pages"], 0)
 
-    def test_selector_crash_names_page_and_status_without_a_partial_answer(self):
+    def test_collector_start_failure_records_status_before_reading_pages(self):
         server = self.serve({A: ("Example", [his("c1", "2026-11-20T10:00:00Z")])})
         with tempfile.TemporaryDirectory() as tmp:
             dispatcher = _Path(tmp) / "blood-exec"
             dispatcher.write_text(f"#!/bin/sh\necho {shutil.which('false')}\n")
             dispatcher.chmod(0o755)
-            r, records = run(server, env={"BLOOD_EXEC": str(dispatcher)})
-            self.assertEqual(r.returncode, 3)
+            guard = _Path(tmp) / "guard.jsonl"
+            r, _ = run(server, env={"BLOOD_EXEC": str(dispatcher),
+                                    "AGENT_REFUSE": os.path.join(ROOT, "dot_local/bin/executable_agent-refuse"),
+                                    "AGENT_HARNESS_GUARD_LOG": str(guard)})
+            self.assertEqual(r.returncode, 3, r.stderr)
             self.assertEqual(r.stdout, "")
-            for message in (r.stderr, records[0]["error"]["message"]):
-                self.assertIn(A, message)
+            self.assertEqual(server.requests, [])
+            for message in (r.stderr, json.loads(guard.read_text())["reason"]):
                 self.assertIn("exit 1", message)
+
+    @unittest.skipUnless(os.getenv("SHX_EXPECT_NATIVE"), "needs compiled collector")
+    def test_native_reads_without_node_and_keeps_help_status(self):
+        server = self.serve({A: ("Page", [his("c1", "2026-11-20T10:00:00Z")])})
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("dirname", "curl"):
+                os.symlink(shutil.which(name), os.path.join(tmp, name))
+            r, log = run(server, A, env={"PATH": tmp})
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("thread c1 ", r.stdout)
+            self.assertEqual(log[0]["native_pages"], 1)
+            native, _ = run(server, "--help", env={"PATH": tmp})
+            original, _ = run(server, "--help", env={"BLOOD_EXEC": "/missing"})
+            self.assertEqual(native.returncode, 2)
+            self.assertEqual((native.stdout, native.stderr), (original.stdout, original.stderr))
+
+    def test_previous_stdin_selector_never_takes_over_the_command(self):
+        server = self.serve({A: ("Page", [])})
+        with tempfile.TemporaryDirectory() as tmp:
+            dispatcher = _Path(tmp) / "blood-exec"
+            old = _Path(tmp) / "old"
+            dispatcher.write_text(f"#!/bin/sh\necho {old}\n")
+            old.write_text('#!/bin/sh\n[ "$1" = --help ] || exit 9\necho "shx-waiting: read comment metadata as JSON from stdin"\n')
+            dispatcher.chmod(0o755)
+            old.chmod(0o755)
+            r, records = run(server, env={"BLOOD_EXEC": str(dispatcher)})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("none waiting", r.stdout)
+            self.assertEqual(records[0]["native_pages"], 0)
+
+    def test_log_preserves_page_order_and_sorts_threads_within_a_page(self):
+        server = self.serve({A: ("One", [his("late", "2026-11-21T00:00:00Z"),
+                                         his("early", "2026-11-20T00:00:00Z")]),
+                             B: ("Two", [his("first", "2026-11-19T00:00:00Z")])})
+        r, records = run(server, A, B)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual([t["thread"] for t in records[0]["threads"]], ["early", "late", "first"])
+        self.assertEqual([l.split()[1] for l in r.stdout.splitlines() if l.startswith("  thread")],
+                         ["first", "early", "late"])
+
+    def test_unicode_quotes_ties_and_log_privacy(self):
+        server = self.serve({A: ("Page", [his("a", "2026-11-20T10:00:00Z", "private\n  text", quote="📌" * 81),
+                                          his("b", "2026-11-20T10:00:00Z", stroke=[1])])})
+        r, logs = run(server)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertLess(r.stdout.index("thread a "), r.stdout.index("thread b "))
+        self.assertIn("📌" * 80 + "...", r.stdout)
+        self.assertIn("(a drawing)", r.stdout)
+        self.assertIn("private text", r.stdout)
+        self.assertNotIn("private", json.dumps(logs))
 
     def test_failed_selector_lookup_stops_and_records_the_refusal(self):
         server = self.serve({})
@@ -331,7 +384,8 @@ class WaitingTest(unittest.TestCase):
                     else:
                         with open(target, "a") as f:
                             f.write("\nexport const x = ;\n")
-                    r, _ = run(None, "http://127.0.0.1:9", A, cmd=os.path.join(tmp, "bin", "shx-waiting"))
+                    r, _ = run(None, "http://127.0.0.1:9", A, cmd=os.path.join(tmp, "bin", "shx-waiting"),
+                               env={"BLOOD_EXEC": "/missing"})
                     self.assertEqual(r.returncode, 3, r.stderr)
 
     def test_no_node(self):

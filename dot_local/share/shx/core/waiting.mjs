@@ -66,25 +66,10 @@ function timeKey(comment) {
  * the last message that is not his) and the time of the first of them. Throws request_failed on a list that is not
  * comments. A reply whose first comment is not in the list is left out.
  */
-export function waitingThreads(comments, selectThreads) {
+export function waitingThreads(comments) {
   if (!Array.isArray(comments)) throw requestFailed('the comment list was not a list');
   for (const c of comments) {
     if (!c || typeof c !== 'object' || typeof c.id !== 'string' || typeof c.author !== 'string') throw requestFailed('a comment has no id or author');
-  }
-  if (selectThreads && comments.length && comments.every((c) => !c.parent || typeof c.parent === 'string')) {
-    let metadata;
-    try {
-      metadata = comments.map((c) => ({
-        id: c.id, parent: c.parent || '', owner: c.author === OWNER, resolved: Boolean(c.resolved), key: timeKey(c),
-      }));
-    } catch (e) {
-      if (e instanceof ShxError) return waitingThreads(comments);
-      throw e;
-    }
-    return selectThreads(metadata).map(({ root, messages }) => ({
-      root: comments[root], messages: messages.map((i) => comments[i]),
-      since: comments[messages[0]].created_at, key: metadata[messages[0]].key,
-    })).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   }
   const byId = new Map(comments.map((c) => [c.id, c]));
   const threads = new Map();
@@ -180,14 +165,9 @@ async function scan(request, ports, ctx) {
   ctx.pages = pages.length;
   // A run over pages the caller named records which; a run over every page records only how many.
   if (scope === 'ids') ctx.pageIds = pages.map((p) => p.id);
-  const select = ports.selectThreads && ((metadata) => {
-    const selected = ports.selectThreads(metadata);
-    ctx.nativePages = (ctx.nativePages ?? 0) + 1;
-    return selected;
-  });
   const found = (await mapLimit(pages, CONCURRENCY, async (p) => {
     try {
-      return { page: p.id, title: p.title, waiting: waitingThreads(await ports.api.comments(request.base, p.id), select) };
+      return { page: p.id, title: p.title, waiting: waitingThreads(await ports.api.comments(request.base, p.id)) };
     } catch (e) {
       if (e instanceof ShxError) throw new ShxError(e.code, `page ${p.id}: ${e.message}`);
       throw e;
@@ -201,7 +181,7 @@ async function scan(request, ports, ctx) {
 }
 
 /** One line for the action log. `error` is null on success. */
-export function waitingLogRecord({ id, startedAt, durationMs, request, scope, pageIds, pages, waiting, threads, error, nativePages }) {
+export function waitingLogRecord({ id, startedAt, durationMs, request, scope, pageIds, pages, waiting, threads, error }) {
   return {
     id,
     ts: new Date(startedAt).toISOString(),
@@ -213,7 +193,7 @@ export function waitingLogRecord({ id, startedAt, durationMs, request, scope, pa
     waiting: waiting ?? null,
     threads: threads ?? null,
     duration_ms: durationMs,
-    native_pages: nativePages ?? 0,
+    native_pages: 0,
     error: error ? { code: error.code, message: error.message } : null,
   };
 }
