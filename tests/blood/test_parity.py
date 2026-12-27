@@ -67,6 +67,12 @@ def _make_probe(path: Path, tag: str) -> None:
 class BloodWrapperEnforcementTests(unittest.TestCase):
     def test_every_blood_wrapper_dispatches_via_blood_exec_and_triggers_ci(self) -> None:
         entry_pkgs = [p.name for p in BLOOD_CLI.find_packages(REPO) if BLOOD_CLI.has_entry(p)]
+        # A launcher alone can expose even a checkout-only package on another machine.
+        for name in [*entry_pkgs, "blood-exec"]:
+            for suffix in ("", ".tmpl"):
+                path = f"dot_local/bin/executable_{name}{suffix}"
+                self.assertTrue(BLOOD_CHANGED.paths_touch_blood([path]), path)
+        self.assertFalse(BLOOD_CHANGED.paths_touch_blood(["dot_local/bin/executable_open-items.tmpl"]))
         wrapped = [name for name in entry_pkgs if (REPO / f"dot_local/bin/executable_{name}").exists()]
         self.assertIn("decision-measures", wrapped)
 
@@ -87,11 +93,6 @@ class BloodWrapperEnforcementTests(unittest.TestCase):
                     rel = f"dot_local/bin/executable_{name}"
                     wrapper_src = REPO / rel
                     self.assertTrue(wrapper_src.is_file() and os.access(wrapper_src, os.X_OK), rel)
-                    self.assertTrue(
-                        BLOOD_CHANGED.paths_touch_blood([rel]),
-                        f"{rel} must trigger the blood CI job in scripts/blood-changed.py",
-                    )
-
                     dst = local_bin / name
                     shutil.copy2(wrapper_src, dst)
                     dst.chmod(0o755)
