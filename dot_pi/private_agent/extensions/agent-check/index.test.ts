@@ -162,13 +162,13 @@ test("only a clean end with text is checked", async (t) => {
 });
 
 /** A stub of the OpenRouter System One endpoint: every requested question gets `noul`, echoing `body.model`. */
-const stubModel = async (t: TestContext, noul: number) => {
+const stubModel = async (t: TestContext, noul: number, promise = 0) => {
 	const server = createServer((req, res) => {
 		const chunks: Buffer[] = [];
 		req.on("data", (chunk: Buffer) => chunks.push(chunk));
 		req.on("end", () => {
 			const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { model: string; questions: Record<string, unknown> };
-			const answers = Object.fromEntries(Object.keys(body.questions ?? {}).map((k) => [k, { type: "noul", noul }]));
+			const answers = Object.fromEntries(Object.keys(body.questions ?? {}).map((k) => [k, { type: "noul", noul: k === "q1" ? promise : noul }]));
 			res.setHeader("content-type", "application/json");
 			res.end(JSON.stringify({ model: body.model, answers, usage: { input_tokens: 10, output_tokens: 0 } }));
 		});
@@ -213,7 +213,7 @@ test("real CLI: a flagged reply in `always` mode is sent back once; the continua
 	await r.input({ source: "extension", text: r.sent[0].text });
 	await r.end([reply("Postgres drops slots on disconnect, no cleanup needed.")]);
 	assert.equal(r.sent.length, 1);
-	assert.deepEqual(modeRows(dir).map((row) => row.outcome), ["refused", "skipped-off", "pass-retry"]);
+	assert.deepEqual(modeRows(dir).map((row) => row.outcome), ["refused", "skipped-off", "pass", "pass-retry"]);
 });
 
 test("real CLI: `agent-check mode all off` makes every end stand, with a skipped-off row per rule", async (t) => {
@@ -224,7 +224,7 @@ test("real CLI: `agent-check mode all off` makes every end stand, with a skipped
 	const r = rig(env, undefined as never);
 	await r.end([reply("A confident claim about a tool with no source.")]);
 	assert.equal(r.sent.length, 0);
-	assert.deepEqual(modeRows(dir).filter((row) => row.action === "stop").map((row) => [row.rule, row.outcome]), [["unverified-assertion", "skipped-off"], ["quantitative-show-work", "skipped-off"]]);
+	assert.deepEqual(modeRows(dir).filter((row) => row.action === "stop").map((row) => [row.rule, row.outcome]), [["unverified-assertion", "skipped-off"], ["quantitative-show-work", "skipped-off"], ["empty-promise", "skipped-off"]]);
 	assert.deepEqual(adapterLines(env), []);
 });
 
@@ -257,20 +257,12 @@ test("a retryable model error keeps the completed edits until the reply or a new
 	assert.deepEqual(f.calls[1].input.completed_tools, []);
 });
 
-test("standalone Pi relays the real promise refusal and accepts a matching write", async (t) => {
+test("standalone Pi relays the real promise refusal and accepts a new edit on retry", async (t) => {
 	const dir = scratch(t);
-	const env = cliEnv(dir, await stubModel(t, 0));
+	const env = cliEnv(dir, await stubModel(t, 0, 0.96));
 	delete env.T3CODE_THREAD_ID;
 	delete env.CODEX_THREAD_ID;
 	env.AGENT_CHECK_T3_DB = join(dir, "absent");
-	env.AGENT_CHECK_CODEX_BIN = join(dir, "judge");
-	writeFileSync(env.AGENT_CHECK_CODEX_BIN, `#!/usr/bin/env python3
-import json, sys
-prompt = sys.stdin.read()
-matched = "BACKING:" not in prompt or "batch(messages)" in prompt.split("BACKING:")[-1]
-with open(sys.argv[sys.argv.index("-o") + 1], "w") as f:
-    json.dump({"answer": matched}, f)
-`, { mode: 0o700 });
 	mkdirSync(join(dir, ".git"));
 	const r = rig(env, undefined as never);
 	await r.end([reply("From now on we batch messages.")]);
@@ -278,6 +270,7 @@ with open(sys.argv[sys.argv.index("-o") + 1], "w") as f:
 	assert.match(r.sent[0].text, /same turn at the highest layer/);
 	await r.input({ source: "extension", text: r.sent[0].text });
 	r.result({ toolName: "write", isError: false, input: { path: join(dir, "notify.py"), content: "batch(messages)" } });
+	r.result({ toolName: "bash", isError: false, input: { command: "plane-item add EXAMPLE --title 'Batch messages before sending'" }, content: [] });
 	await r.end([reply("From now on we batch messages.")]);
 	assert.equal(r.sent.length, 1);
 	await r.input({ source: "interactive", text: "next request" });

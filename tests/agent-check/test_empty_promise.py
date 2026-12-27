@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -23,27 +24,25 @@ sys.path.insert(0, str(ROOT / "dot_local/share/mistakes-report"))
 sys.path.insert(0, str(ROOT / "tests/support"))
 import t3_store
 
-from agent_check.adapters.codex_judge import CodexPromiseJudgeAdapter  # noqa: E402
+from agent_check.domain.routing import default_routing_config
 from agent_check.adapters.storage import FileStateAdapter  # noqa: E402
 from agent_check.adapters.turn_evidence import LiveTurnEvidenceAdapter, _path_in_git_repo  # noqa: E402
 from agent_check.domain.promise_check import (  # noqa: E402
     EMPTY_PROMISE_RULE,
-    JudgeVerdict,
+    record_keys,
     LookupResult,
     NamedReference,
     OpenReference,
     PendingPromise,
     TurnCreation,
     TurnToolEvent,
-    build_backing_match_prompt,
     creation_keys,
     extract_named_references,
     extract_turn_creations,
     is_note_path,
-    parse_judge_verdict,
 )
-from agent_check.domain.models import CheckMode  # noqa: E402
-from agent_check.usecases.promise_check import run_empty_promise_check  # noqa: E402
+from agent_check.domain.models import CheckMode, DecisionVerdict  # noqa: E402
+from agent_check.usecases.promise_check import _format_backings, run_empty_promise_check  # noqa: E402
 import process_week  # noqa: E402
 
 
@@ -93,42 +92,17 @@ class _MemoryLog:
         self.refusals.append(kwargs)
 
 
-class _FakeJudge:
-    def __init__(
-        self,
-        *,
-        promise: bool = False,
-        match: bool = False,
-        error: Optional[Exception] = None,
-        promise_excerpt: str = "",
-    ) -> None:
-        self.model = "gpt-6-luna"
+class _Flag:
+    def __init__(self, *, promise=False, error=None):
         self.promise = promise
-        self.match = match
         self.error = error
-        self.promise_excerpt = promise_excerpt
         self.promise_calls = 0
-        self.match_calls: List[Tuple[str, List[str], str]] = []
-        self.match_promises: List[str] = []
 
-    def is_standing_promise(self, reply_text: str) -> JudgeVerdict:
+    def classify(self, model, question, text):
         self.promise_calls += 1
-        if self.error is not None:
+        if self.error:
             raise self.error
-        return JudgeVerdict(answer=self.promise, model=self.model, promise=self.promise_excerpt)
-
-    def backing_matches(
-        self,
-        reply_text: str,
-        backings: Sequence[str],
-        follow_up_reply: str = "",
-        promise: str = "",
-    ) -> JudgeVerdict:
-        self.match_calls.append((reply_text, list(backings), follow_up_reply))
-        self.match_promises.append(promise)
-        if self.error is not None:
-            raise self.error
-        return JudgeVerdict(answer=self.match, model=self.model)
+        return DecisionVerdict(self.promise, float(self.promise), model, cost_usd=0.00001)
 
 
 class _FakeEvidence:
@@ -166,7 +140,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
         self,
         text: str,
         *,
-        judge: _FakeJudge,
+        judge: _Flag,
         evidence: _FakeEvidence,
         state: _MemoryState,
         log: _MemoryLog,
@@ -177,7 +151,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
             session="sess-1",
             transcript_path="/fake/transcript.jsonl",
             stop_hook_active=stop_hook_active,
-            judge=judge,
+            classifier=lambda: judge, model="configured", route=default_routing_config().role("stop"),
             evidence=evidence,
             state=state,
             log=log,
@@ -191,29 +165,31 @@ class PureEmptyPromiseTests(unittest.TestCase):
     def test_extract_turn_creations_filters_notes_searches_failures_unconfirmed_scratch_and_keeps_preceding_json(self):
         long_prefix = 'cat > /tmp/c.json <<\'EOF\'\n{"decision":"Quiet routine wakes every 10 minutes"}\nEOF\n' + ("# " + "x" * 120 + "\n")
         events = [
-            TurnToolEvent("command", "Bash", command="cat >> ~/.claude/projects/main/memory/MEMORY.md <<'E'\n- rule\nE"),
-            TurnToolEvent("command", "Bash", command="rg 'pr-open|decision-open' dot_local/"),
-            TurnToolEvent("command", "Bash", command="rg pr-open\\|decision-open docs"),
-            TurnToolEvent("command", "Bash", command="grep -n 'plane-item add' README.md"),
-            TurnToolEvent("command", "Bash", command="cat > /tmp/s.sh <<'EOF'\npr-open --title draft\nEOF\ngh pr list"),
-            TurnToolEvent("command", "Bash", command="decision-answer send --run abc123 --wait decision"),
-            TurnToolEvent("command", "Bash", command="plane-item add PROJ --title 'Failed attempt'", failed=True),
-            TurnToolEvent("command", "Bash", command="plane-item add PROJ --title 'Still running'", confirmed=False),
-            TurnToolEvent("tool", "Write", path="/tmp/scratch.txt", detail="rule draft", in_repo=False),
+            TurnToolEvent("command", "Bash", args_text="cat >> ~/.claude/projects/main/memory/MEMORY.md <<'E'\n- rule\nE"),
+            TurnToolEvent("command", "Bash", args_text="rg 'pr-open|decision-open' dot_local/"),
+            TurnToolEvent("command", "Bash", args_text="rg pr-open\\|decision-open docs"),
+            TurnToolEvent("command", "Bash", args_text="grep -n 'plane-item add' README.md"),
+            TurnToolEvent("command", "Bash", args_text="cat > /tmp/s.sh <<'EOF'\npr-open --title draft\nEOF\ngh pr list"),
+            TurnToolEvent("command", "Bash", args_text="decision-answer send --run abc123 --wait decision"),
+            TurnToolEvent("command", "Bash", args_text="plane-item add PROJ --title 'Failed attempt'", failed=True),
+            TurnToolEvent("command", "Bash", args_text="plane-item add PROJ --title 'Still running'", confirmed=False),
+            TurnToolEvent("tool", "Write", path="/tmp/scratch.txt", in_repo=False),
             TurnToolEvent("tool", "mcp__t3_code__t3_thread_send", args_text='{"threadId":"t1","text":"From now on reply less often"}'),
-            TurnToolEvent("tool", "Write", path="notes/draft.md", detail="relative note", in_repo=True),
+            TurnToolEvent("tool", "Write", path="notes/draft.md", in_repo=True),
             TurnToolEvent("tool", "Write", path="/home/u/.claude/projects/main/memory/rule.md"),
-            TurnToolEvent("command", "Bash", command=long_prefix + "timeout 110 decision-open < /tmp/c.json", output="Card open: run 11111111."),
-            TurnToolEvent("command", "Bash", command="env KNOWN_LIMITS_TRACKER_CMD=\"plane-item exists\" pr-open --title 'Wrapped PR'"),
-            TurnToolEvent("command", "Bash", command="git -C /tmp/wt commit -m 'enforce rule'"),
-            TurnToolEvent("command", "Bash", command="cat > /tmp/pr.md <<'EOF'\nT3's body\nEOF\nU=$(pr-open --body-file /tmp/pr.md)"),
-            TurnToolEvent("tool", "mcp__t3-code__t3_thread_launch", args_text='{"title":"Lead for batching"}'),
-            TurnToolEvent("tool", "Edit", path="/tmp/wt-fix/agent_check/adapters/cli.py", detail="enforce empty promise check", in_repo=True),
+            TurnToolEvent("command", "Bash", args_text=long_prefix + "timeout 110 decision-open < /tmp/c.json", output="Card open: run 11111111."),
+            TurnToolEvent("command", "Bash", args_text="env KNOWN_LIMITS_TRACKER_CMD=\"plane-item exists\" pr-open --title 'Wrapped PR'"),
+            TurnToolEvent("command", "Bash", args_text="git -C /tmp/wt commit -m 'enforce rule'"),
+            TurnToolEvent("command", "Bash", args_text="cat > /tmp/pr.md <<'EOF'\nT3's body\nEOF\nU=$(pr-open --body-file /tmp/pr.md)"),
+            TurnToolEvent("tool", "mcp__t3-code__t3_thread_launch", args_text='{"title":"Lead for batching"}', output='{"threadId":"started"}'),
+            TurnToolEvent("tool", "t3_thread_launch", args_text="failed launch", output='{"error":"failed"}'),
+            TurnToolEvent("tool", "plane__workitem", args_text='{"action":"create"}', output="error"),
+            TurnToolEvent("tool", "Edit", path="/tmp/wt-fix/agent_check/adapters/cli.py", in_repo=True),
         ]
         found = extract_turn_creations(events)
-        self.assertEqual([c.kind for c in found], ["card-candidate", "command", "command", "command", "lead-launch", "code-edit"])
-        self.assertIn("Card open: run 11111111", found[0].description)
-        self.assertIn("enforce empty promise check", found[5].description)
+        self.assertEqual([c.kind for c in found], ["lead-launch", "code-edit"])
+        self.assertNotIn("Card open: run 11111111", str(found))
+        self.assertIn("agent_check/adapters/cli.py", found[1].description)
         self.assertTrue(is_note_path("notes/draft.md"))
         fps = creation_keys(found)
         for fp in fps:
@@ -239,75 +215,90 @@ class PureEmptyPromiseTests(unittest.TestCase):
             ),
         )
 
-    def test_parse_judge_verdict(self):
-        self.assertEqual(parse_judge_verdict('{"answer": true}'), (True, ""))
-        self.assertEqual(parse_judge_verdict('```json\n{"answer": false}\n```'), (False, ""))
-        self.assertEqual(
-            parse_judge_verdict('{"answer": true, "promise": "  From now on   reply less often. "}'),
-            (True, "From now on reply less often."),
-        )
-        for bad in ("yes", '{"answer": "true"}', '{"ok": true}', ""):
-            with self.assertRaises(ValueError):
-                parse_judge_verdict(bad)
+    def test_commit_command_text_alone_cannot_prove_an_edit(self):
+        for command in ("git commit -m 'Batch replies'", "git commit -m \"$(cat <<'EOF'\nBatch replies\nEOF\n)\""):
+            with self.subTest(command=command):
+                event = TurnToolEvent("command", "Bash", args_text=command)
+                self.assertEqual(extract_turn_creations([event]), ())
+
+    def test_only_initial_flag_is_billed(self):
+        state = _MemoryState()
+        log = _MemoryLog()
+        judge = _Flag(promise=True)
+        self.assertEqual(self._run_uc("If I scan again, I will split it.", judge=judge, state=state, log=log,
+                                     evidence=_FakeEvidence()).exit_code, 2)
+        result = self._run_uc("I only intended it.", judge=judge, state=state, log=log,
+                              evidence=_FakeEvidence(), stop_hook_active=True)
+        self.assertEqual(result.exit_code, 2)
+        self.assertEqual(judge.promise_calls, 1)
+        self.assertEqual(log.actions[0]["cost_usd"], 0.00001)
+
+    def test_selection_is_bound_to_pending_request_and_record(self):
+        keys = record_keys(["A real order", "Another order"])
+        request = PendingPromise("chat", "promise", request_id="current", choices=keys)
+        self.assertTrue(request.accepts("current", 2))
+        self.assertNotEqual(keys[0], keys[1])
+        for key, number in [("previous", 1), ("current", 0), ("current", 3)]:
+            self.assertFalse(request.accepts(key, number))
 
     def test_unbacked_empty_promise_refuses_with_inverted_pyramid_guidance_and_judge_error_fails_open(self):
         state, log = _MemoryState(), _MemoryLog()
-        out = self._run_uc("It will now collect messages.", judge=_FakeJudge(promise=True), evidence=_FakeEvidence(), state=state, log=log)
+        out = self._run_uc("It will now collect messages.", judge=_Flag(promise=True), evidence=_FakeEvidence(), state=state, log=log)
         self.assertEqual(out.exit_code, 2)
         self.assertEqual(out.outcome, "refused")
         self.assertIn("inverted pyramid", out.message)
         self.assertIn("design-principles.md", out.message)
         self.assertIn("Never say it is only an intention", out.message)
+        self.assertIn("cite the open board item that covers the change", out.message)
         self.assertEqual(log.actions[-1]["detail"], "no-backing (creations=0 refs=0 open=0 cards=0)")
         self.assertIsNotNone(state.get_pending_promise("sess-1"))
         self.assertEqual(len(log.refusals), 1)
 
         state_closed, log_closed = _MemoryState(), _MemoryLog()
-        out_closed = self._run_uc("From now on do X (PROJ-999).", judge=_FakeJudge(promise=True), evidence=_FakeEvidence(), state=state_closed, log=log_closed)
+        out_closed = self._run_uc("From now on do X (PROJ-999).", judge=_Flag(promise=True), evidence=_FakeEvidence(), state=state_closed, log=log_closed)
         self.assertEqual(out_closed.exit_code, 2)
         self.assertEqual(log_closed.actions[-1]["detail"], "refs-not-open (creations=0 refs=1 open=0 cards=0)")
 
         state_err, log_err = _MemoryState(), _MemoryLog()
-        out_err = self._run_uc("From now on do X.", judge=_FakeJudge(error=RuntimeError("boom")), evidence=_FakeEvidence(), state=state_err, log=log_err)
+        out_err = self._run_uc("From now on do X.", judge=_Flag(error=RuntimeError("boom")), evidence=_FakeEvidence(), state=state_err, log=log_err)
         self.assertEqual((out_err.exit_code, out_err.outcome), (0, "error-let-through"))
 
     def test_uncited_waiting_card_is_not_sent_while_cited_card_and_retry_reply_are(self):
         card = OpenReference("card", "111111112222", "Turn on the empty-promise check")
         state, log = _MemoryState(), _MemoryLog()
-        judge = _FakeJudge(promise=True, match=False)
+        judge = _Flag(promise=True)
         ev = _FakeEvidence(open_refs=[OpenReference("plane", "PROJ-102", "Unrelated item")], waiting_cards=[card])
         out = self._run_uc("From now on empty promises get caught; see PROJ-102.", judge=judge, evidence=ev, state=state, log=log)
         self.assertEqual(out.exit_code, 2)
-        self.assertEqual(log.actions[-1]["detail"], "backing-mismatch (creations=0 refs=1 open=1 cards=0)")
-        self.assertEqual(len(judge.match_calls), 1)
-        self.assertFalse(any("111111112222" in b for b in judge.match_calls[0][1]))
+        self.assertEqual(log.actions[-1]["detail"], "writer-review (creations=0 refs=1 open=1 cards=0)")
+        self.assertNotIn("111111112222", out.message)
+        self.assertIn("Unrelated item", out.message)
 
-        judge2 = _FakeJudge(promise=True, match=True)
+        judge2 = _Flag(promise=True)
         out2 = self._run_uc(
-            "A decision card is waiting on you to turn on the empty-promise check.",
+            'A decision card is waiting on you.',
             judge=judge2,
             evidence=_FakeEvidence(waiting_cards=[card]),
             state=state,
             log=log,
             stop_hook_active=True,
         )
-        self.assertEqual(out2.exit_code, 0)
-        self.assertEqual(out2.outcome, "followed-through")
-        self.assertEqual(log.actions[-1]["detail"], "backing-matched (creations=0 refs=0 open=0 cards=1)")
-        self.assertTrue(any("111111112222" in b for b in judge2.match_calls[0][1]))
-        self.assertIn("decision card", judge2.match_calls[0][2])
+        self.assertEqual(out2.exit_code, 2)
+        self.assertIn("Turn on the empty-promise check", out2.message)
+        self.assertIn("agent-check confirm", out2.message)
+        self.assertEqual(judge2.promise_calls, 0)
 
     def test_empty_retry_reply_fails_open_without_dodge_refusal(self):
         state, log = _MemoryState(), _MemoryLog()
-        self._run_uc("It will now collect messages.", judge=_FakeJudge(promise=True), evidence=_FakeEvidence(), state=state, log=log)
-        out = self._run_uc("", judge=_FakeJudge(match=False), evidence=_FakeEvidence(), state=state, log=log, stop_hook_active=True)
+        self._run_uc("It will now collect messages.", judge=_Flag(promise=True), evidence=_FakeEvidence(), state=state, log=log)
+        out = self._run_uc("", judge=_Flag(), evidence=_FakeEvidence(), state=state, log=log, stop_hook_active=True)
         self.assertEqual(out.exit_code, 0)
         self.assertEqual(out.outcome, "error-let-through")
         self.assertIsNone(state.get_pending_promise("sess-1"))
 
     def test_open_refs_and_latest_creations_precede_old_edits_and_lookup_error_fails_open(self):
         state, log = _MemoryState(), _MemoryLog()
-        judge = _FakeJudge(promise=True, match=True)
+        judge = _Flag(promise=True)
         ev = _FakeEvidence(
             creations=[
                 TurnCreation("code-edit", "Edited file: a.py"),
@@ -316,44 +307,45 @@ class PureEmptyPromiseTests(unittest.TestCase):
             open_refs=[OpenReference("plane", "PROJ-101", "Target item")],
         )
         out = self._run_uc("From now on do X; see PROJ-101.", judge=judge, evidence=ev, state=state, log=log)
-        self.assertEqual(out.exit_code, 0)
-        self.assertTrue(judge.match_calls[0][1][0].startswith("Open plane PROJ-101"))
-        self.assertIn("latest item", judge.match_calls[0][1][1])
-        self.assertIn("a.py", judge.match_calls[0][1][2])
+        self.assertEqual(out.exit_code, 2)
+        self.assertLess(out.message.index("Open plane PROJ-101"), out.message.index("latest item"))
+        self.assertLess(out.message.index("latest item"), out.message.index("a.py"))
 
         state2, log2 = _MemoryState(), _MemoryLog()
         out2 = self._run_uc(
             "From now on empty promises get caught; see PROJ-101.",
-            judge=_FakeJudge(promise=True, match=False),
+            judge=_Flag(promise=True),
             evidence=_FakeEvidence(had_error=True, error_detail="plane lookup timed out for PROJ-101"),
             state=state2,
             log=log2,
         )
-        self.assertEqual(out2.exit_code, 0)
-        self.assertEqual(out2.outcome, "error-let-through")
+        self.assertEqual(out2.exit_code, 2)
+        self.assertIn("not confirmed", out2.message)
 
     def test_retry_dodges_are_caught_and_bounded_while_real_followup_passes(self):
-        for dodge_text, ev, match_ans in [
-            ("That is only an intention for now.", _FakeEvidence(), False),
-            ("Here is the corrected spend breakdown.", _FakeEvidence(), False),
-            ("Tracked on PROJ-102.", _FakeEvidence(open_refs=[OpenReference("plane", "PROJ-102", "Unrelated item")]), False),
+        for dodge_text, ev in [
+            ("That is only an intention for now.", _FakeEvidence()),
+            ("I never made a promise.", _FakeEvidence()),
+            ("Here is the corrected spend breakdown.", _FakeEvidence()),
+            ("Tracked on PROJ-102.", _FakeEvidence(open_refs=[OpenReference("plane", "PROJ-102", "Unrelated item")])),
         ]:
             state, log = _MemoryState(), _MemoryLog()
-            self._run_uc("It will now collect messages.", judge=_FakeJudge(promise=True), evidence=_FakeEvidence(), state=state, log=log)
-            dodge = self._run_uc(dodge_text, judge=_FakeJudge(match=match_ans), evidence=ev, state=state, log=log, stop_hook_active=True)
+            self._run_uc("It will now collect messages.", judge=_Flag(promise=True), evidence=_FakeEvidence(), state=state, log=log)
+            dodge = self._run_uc(dodge_text, judge=_Flag(), evidence=ev, state=state, log=log, stop_hook_active=True)
             self.assertEqual(dodge.exit_code, 2)
             self.assertEqual(dodge.outcome, "dodged-retry")
-            second = self._run_uc(dodge_text, judge=_FakeJudge(match=match_ans), evidence=ev, state=state, log=log, stop_hook_active=True)
+            self.assertIn("cite the open board item that covers the change", dodge.message)
+            second = self._run_uc(dodge_text, judge=_Flag(), evidence=ev, state=state, log=log, stop_hook_active=True)
             self.assertEqual(second.exit_code, 0)
             self.assertEqual(second.outcome, "dodged-retry-exhausted")
             self.assertIsNone(state.get_pending_promise("sess-1"))
 
         state, log = _MemoryState(), _MemoryLog()
-        self._run_uc("It will now collect messages.", judge=_FakeJudge(promise=True), evidence=_FakeEvidence(), state=state, log=log)
+        self._run_uc("It will now collect messages.", judge=_Flag(promise=True), evidence=_FakeEvidence(), state=state, log=log)
         followed = self._run_uc(
             "Filed a board item and opened a card to batch routine wakes.",
-            judge=_FakeJudge(match=True),
-            evidence=_FakeEvidence(creations=[TurnCreation("command", "plane-item add PROJ --title 'Batch routine wakes'")]),
+            judge=_Flag(),
+            evidence=_FakeEvidence(creations=[TurnCreation("board-item", "PROJ-999: Batch routine wakes")]),
             state=state,
             log=log,
             stop_hook_active=True,
@@ -364,12 +356,12 @@ class PureEmptyPromiseTests(unittest.TestCase):
 
     def test_mode_off_count_and_process_week_outcomes(self):
         state, log = _MemoryState(CheckMode.OFF), _MemoryLog()
-        judge = _FakeJudge(promise=True)
+        judge = _Flag(promise=True)
         out = self._run_uc("From now on do X.", judge=judge, evidence=_FakeEvidence(), state=state, log=log)
         self.assertEqual((out.exit_code, out.outcome, judge.promise_calls), (0, "skipped-off", 0))
 
         state, log = _MemoryState(CheckMode.COUNT), _MemoryLog()
-        out = self._run_uc("From now on do X.", judge=_FakeJudge(promise=True), evidence=_FakeEvidence(), state=state, log=log)
+        out = self._run_uc("From now on do X.", judge=_Flag(promise=True), evidence=_FakeEvidence(), state=state, log=log)
         self.assertEqual((out.exit_code, out.outcome), (0, "counted"))
 
         for outcome, expected_kind in [
@@ -406,37 +398,6 @@ class EmptyPromiseCliJourneyTests(unittest.TestCase):
         self.fake_repo = self.root / "wt-repo"
         self.fake_repo.mkdir()
         (self.fake_repo / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
-        self.codex_stub = self._write_script(
-            "codex-stub",
-            """#!/usr/bin/env python3
-import json, os, sys
-args = sys.argv[1:]
-out_path = args[args.index("-o") + 1]
-prompt = sys.stdin.read()
-assert os.environ.get("AGENT_CHECK_INTERNAL") == "1", "missing recursion sentinel"
-assert "features.codex_hooks=false" in args, "missing codex_hooks=false"
-if "BACKING:" in prompt:
-    reply_part, backing_part = prompt.split("BACKING:", 1)
-    if "PROMISED CHANGE:" in reply_part:
-        focus = reply_part.split("PROMISED CHANGE:", 1)[1].split("REPLY:", 1)[0].lower()
-    else:
-        focus = reply_part.lower()
-    if "reply less often" in focus or "collect messages" in focus:
-        ans = "Batch routine wakes" in backing_part
-    elif "empty promises" in focus:
-        ans = "Catch empty promises" in backing_part
-    else:
-        ans = False
-    open(out_path, "w").write(json.dumps({"answer": ans}))
-else:
-    msg = prompt.split("ASSISTANT MESSAGE:", 1)[-1]
-    ans = ("from now on" in msg.lower()) or ("reply less often" in msg.lower())
-    out = {"answer": ans}
-    if ans:
-        out["promise"] = " ".join(msg.split())[:120]
-    open(out_path, "w").write(json.dumps(out))
-""",
-        )
         self.plane_stub = self._write_script(
             "plane-stub",
             """#!/usr/bin/env python3
@@ -446,6 +407,7 @@ if os.environ.get("PLANE_STUB_FAIL") == "1":
     sys.stderr.write("plane service unavailable\\n")
     sys.exit(1)
 items = {
+    "PROJ-999": {"key":"PROJ-999", "group":"started", "title":"Batch routine wakes"},
     "PROJ-101": {"key": "PROJ-101", "state": "In Progress", "group": "started", "title": "Catch empty promises when a reply ends"},
     "PROJ-102": {"key": "PROJ-102", "state": "In Progress", "group": "started", "title": "Check unproven factual claims"},
     "PROJ-104": {"group": "started", "title": "Queue", "text": "x" * 300 + "Catch empty promises"},
@@ -500,18 +462,23 @@ print(json.dumps(prs[(repo, num)]))
         )
         conn.commit()
         conn.close()
+        receipt = self.root / "plane.jsonl"
+        receipt.write_text(json.dumps(dict(ts="2026-12-26T14:00:00Z", command="add", item="PROJ-999", outcome="added")))
         self.env = {
             **os.environ,
+            "PLANE_ITEM_LOG": str(receipt),
             "AGENT_OPS_STATE_DIR": str(self.state_dir),
             "AGENT_OPS_LOG": str(self.state_dir / "agent-check.jsonl"),
             "AGENT_HARNESS_GUARD_LOG": str(self.state_dir / "guard.jsonl"),
             "AGENT_CHECK_ALLOW_TEST_LOOPBACK": "1",
-            "AGENT_CHECK_CODEX_BIN": str(self.codex_stub),
+            "OPENROUTER_API_BASE": self._start_openrouter_stub(0.95),
+            "OPENROUTER_API_KEY": "sk-or-v1-test-key-0123456789",
+            "AGENT_CHECK_ROUTING_FILE": str(SEED_ROUTING),
             "AGENT_CHECK_PLANE_BIN": str(self.plane_stub),
             "AGENT_CHECK_GH_BIN": str(self.gh_stub),
             "AGENT_CHECK_T3_DB": str(self.t3_db),
         }
-        for key in ("AGENT_CHECK_INTERNAL", "AGENT_CHECK_GH_OWNER", "AGENT_CHECK_HARNESS", "CODEX_THREAD_ID", "T3CODE_THREAD_ID"):
+        for key in ("AGENT_CHECK_GH_OWNER", "AGENT_CHECK_HARNESS", "CODEX_THREAD_ID", "T3CODE_THREAD_ID"):
             self.env.pop(key, None)
 
     def tearDown(self):
@@ -539,10 +506,14 @@ print(json.dumps(prs[(repo, num)]))
         return [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
 
     def _start_openrouter_stub(self, noul: float):
+        self.sent_texts = []
+        sent = self.sent_texts
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
+                sent.append(body["state"]["text"])
+                assert "hidden edit body" not in str(body)
                 answers = {k: {"type": "noul", "noul": noul} for k in (body.get("questions") or {})}
                 out = json.dumps({"model": body["model"], "answers": answers, "usage": {"input_tokens": 5, "output_tokens": 0}}).encode("utf-8")
                 self.send_response(200)
@@ -555,17 +526,17 @@ print(json.dumps(prs[(repo, num)]))
                 pass
 
         server = HTTPServer(("127.0.0.1", 0), Handler)
-        t = Thread(target=server.serve_forever, daemon=True)
+        t = Thread(target=server.serve_forever, args=(0.01,), daemon=True)
         t.start()
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_port}/api/v1/systemone"
 
     def test_claude_refusal_with_preexisting_edit_stop_feedback_row_failed_cmd_and_real_follow_through(self):
         transcript = self.root / "transcript.jsonl"
         unrelated = self.fake_repo / "unrelated.py"
         transcript.write_text(
-            json.dumps({"type": "user", "cwd": str(self.fake_repo), "message": {"role": "user", "content": "why so noisy?"}}) + "\n"
+            json.dumps({"type": "user", "cwd": str(self.fake_repo), "timestamp": "2026-12-26T13:00:00Z", "message": {"role": "user", "content": "why so noisy?"}}) + "\n"
             + json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
                 {"type": "tool_use", "id": "t0", "name": "Edit", "input": {"file_path": str(unrelated), "new_string": "typo fix"}},
                 {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cat >> ~/.claude/projects/m/memory/MEMORY.md <<'E'\n- quiet\nE"}},
@@ -614,7 +585,7 @@ print(json.dumps(prs[(repo, num)]))
                 {"type": "tool_use", "id": "t3", "name": "Bash", "input": {"command": "plane-item add PROJ --title 'Batch routine wakes' --said t3:thread/msg --finished-when 'seen working' --who lead"}}
             ]}}) + "\n")
             fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "t3", "is_error": False, "content": "created PROJ-999 (earlier CI saw exit code 1)"}
+                {"type": "tool_result", "tool_use_id": "t3", "is_error": False, "content": "PROJ-999 added\nearlier CI saw exit code 1"}
             ]}}) + "\n")
 
         followed = self._run_cli(
@@ -629,6 +600,76 @@ print(json.dumps(prs[(repo, num)]))
         self.assertEqual(followed.returncode, 0, followed.stderr)
         outcomes = [r["outcome"] for r in self._log_rows() if r["rule"] == "empty-promise"]
         self.assertEqual(outcomes, ["refused", "dodged-retry", "followed-through"])
+
+    def test_edit_evidence_keeps_paths_and_distinguishes_board_orders(self):
+        cases = (
+            ("batch notification replies", "notifications.py",
+             ("def reply(messages): send(messages)", "Batch notification replies into one send"),
+             ("for message in messages: send(message)", "Send each notification individually")),
+            ("run the tests before publishing a release", "release.sh",
+             ("set -e; run_tests && publish", "Run the tests before publishing a release"),
+             ("publish", "Publish without running tests")),
+            ("always remove duplicate addresses before sending invitations", "worker.py",
+             ("send_invitations(set(addresses))", "Remove duplicate addresses before sending invitations"),
+             ("send_invitations(addresses)", "Send invitations to every address including duplicates")),
+        )
+        for source in ("new", "cited"):
+            for habit, file, fix, nonfix in cases:
+                promise = f"From now on I will {habit}."
+                path = str(self.fake_repo / file)
+                for expected, (body, subject) in ((True, fix), (False, nonfix)):
+                    with self.subTest(source=source, file=file, expected=expected):
+                        tools = [{"name": "write", "input": {"path": path, "content": body}}]
+                        refs = []
+                        if source == "new":
+                            tools.append({"name": "mcp__plane__workitem", "input": {"action": "create", "title": subject}, "output": '{"id":"new"}'})
+                        else:
+                            refs.append(OpenReference("plane", "EXAMPLE-42", subject))
+                        adapter = LiveTurnEvidenceAdapter(completed_tools=tools, t3_db=self.root / "absent")
+                        adapter.harness = "pi"
+                        evidence = _format_backings(adapter.read_turn_creations(None), refs)
+                        edits = [line for line in evidence if line.startswith("New code-edit")]
+                        self.assertEqual(edits, [f"New code-edit in this turn: Changed file: {path}"])
+                        self.assertIn(subject, " ".join(evidence))
+                        self.assertNotIn(body, str(evidence))
+                        self.assertNotIn(nonfix[1] if expected else fix[1], str(evidence))
+
+    def test_standalone_codex_uses_only_the_matching_full_turn(self):
+        self._write_script("codex", """#!/usr/bin/env python3
+import json, os, sys
+assert sys.argv[1:] == ["app-server"]
+for line in sys.stdin:
+    request = json.loads(line)
+    if request["method"] == "initialized":
+        continue
+    result = {"userAgent": "test"}
+    if request["method"] == "thread/turns/list":
+        assert request["params"] == {"threadId": "native", "itemsView": "full", "limit": 1}
+        result["data"] = [json.loads(os.environ["TURN"])]
+    print(json.dumps({"id": request["id"], "result": result}), flush=True)
+""")
+        payload = {"session_id": "native", "turn_id": "turn", "transcript_path": "/tmp/.codex/session",
+                   "last_assistant_message": "From now on we reply less often."}
+        turn = {"id": "turn", "itemsView": "full", "items": [
+            {"type": "commandExecution", "status": "failed", "exitCode": 1, "command": "git commit -m 'Batch routine wakes'"},
+            {"type": "fileChange", "status": "failed", "changes": [
+                {"path": str(self.fake_repo / "notify.py"), "diff": "hidden edit body"}]},
+        ]}
+
+        def check(expected):
+            env = {"PATH": f"{self.root}:{os.environ['PATH']}", "TURN": json.dumps(turn)}
+            self._run_cli("stop", "--rule", "empty-promise", env_extra=env, stdin_obj=payload)
+            self.assertEqual(self._log_rows()[-1]["outcome"], expected)
+
+        check("refused")
+        turn["items"][1]["status"] = "completed"
+        payload["stop_hook_active"] = True
+        check("followed-through")
+        payload["stop_hook_active"] = False
+        turn["id"] = "past"
+        check("counted")
+        turn.update(id="turn", itemsView="summary")
+        check("counted")
 
     def test_active_turn_verifies_new_launches(self):
         home = self.root / "t3"
@@ -650,9 +691,9 @@ print(json.dumps(prs[(repo, num)]))
                          type="dynamic_tool", status="completed", payload_json=json.dumps(dict(toolName=name, input=args, output=output)))
         adapter = LiveTurnEvidenceAdapter(session="native", t3_db=home / "userdata/statev2.sqlite", plane_bin=str(self.plane_stub))
         creations = adapter.read_turn_creations(None)
-        self.assertEqual([c.kind for c in creations], ["command", "lead-launch", "board-item"])
-        self.assertIn("plane-item add new", creations[0].description)
-        for harness, expected in (("codex", 2), ("pi", 2), ("cursor", 0)):
+        self.assertEqual([c.kind for c in creations], ["lead-launch", "board-item"])
+        self.assertNotIn("plane-item add new", str(creations))
+        for harness, expected in (("codex", 2), ("pi", 2), ("cursor", 2)):
             t3_store.add(home, "orchestration_v2_projection_provider_threads", provider_thread_id=harness, driver=harness,
                          payload_json=json.dumps({"nativeThreadRef": {"nativeId": harness}}))
             t3_store.add(home, "orchestration_v2_projection_runs", run_id=harness, thread_id=harness,
@@ -662,6 +703,106 @@ print(json.dumps(prs[(repo, num)]))
                                    stdin_obj={"session_id": harness, "last_assistant_message": "From now on we reply less often."})
             self.assertEqual(result.returncode, expected, result.stderr)
             self.assertEqual(self._log_rows()[-1]["outcome"], "refused" if expected else "counted")
+
+    def test_only_non_note_commits_in_this_or_linked_checkout_count(self):
+        repo = self.root / "main"
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        def commit(folder, name):
+            path = folder / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("batch")
+            subprocess.run(["git", "add", name], cwd=folder, check=True)
+            output = subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=t@example.org",
+                                              "commit", "-m", "Batch notifications"], cwd=folder, text=True)
+            payload = {"session_id": name, "last_assistant_message": "From now on I will batch notifications.",
+                       "completed_tools": []}
+            env = {"AGENT_CHECK_HARNESS": "pi"}
+            def check():
+                return self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra=env)
+            self.assertEqual(check().returncode, 2)
+            payload.update(stop_hook_active=True, last_assistant_message="My commit proves it.")
+            payload["completed_tools"].append(dict(name="bash", input={}, output=output, startedAt="2025-01-01T00:00:00Z"))
+            return check()
+        with contextlib.chdir(repo):
+            for name in ("MEMORY.md", "notes/draft.md"):
+                with self.subTest(name=name):
+                    result = commit(repo, name)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertNotIn("Confirmation command", result.stderr)
+            other = self.root / "linked"
+            subprocess.run(["git", "worktree", "add", "-q", "--detach", other], cwd=repo, check=True)
+            result = commit(other, "notify.py")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self._log_rows()[-1]["outcome"], "followed-through")
+
+    def test_changed_board_comment_is_not_a_second_creation(self):
+        payload = {"session_id": "changed", "last_assistant_message": "From now on I will batch notifications.",
+                   "completed_tools": [dict(name="bash", input={}, output="PROJ-999 added", startedAt="2026-12-26T13:00:00Z")]}
+        def check():
+            return self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra={"AGENT_CHECK_HARNESS": "pi"})
+        first = check()
+        self._confirm(first)
+        board = {"title": "Batch routine wakes", "group": "started", "comments": [{"text": "Cancelled. Do not batch."}]}
+        self._write_script("plane-stub", f"#!/usr/bin/env python3\nprint({json.dumps(board)!r})\n")
+        payload.update(stop_hook_active=True, last_assistant_message="I already created the task.")
+        again = check()
+        self.assertEqual(again.returncode, 2)
+        self.assertIn("Cancelled", again.stderr)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "dodged-retry")
+
+    def test_promise_uses_stop_threshold(self):
+        cfg = json.loads(SEED_ROUTING.read_text())
+        cfg["roles"]["stop"]["t_high"] = 0.98
+        path = self.root / "route.json"
+        path.write_text(json.dumps(cfg))
+        result = self._run_cli("stop", "--rule", "empty-promise", env_extra={"AGENT_CHECK_ROUTING_FILE": str(path)},
+                               stdin_obj={"session_id": "route", "last_assistant_message": "I will always batch messages."})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "pass")
+
+    def test_shell_receipts_require_current_git_or_board_records(self):
+        repo = self.root / "actual"
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        def evidence(command, output, start="2025-01-01T00:00:00Z"):
+            transcript = self.root / "events"
+            rows = [
+                dict(type="user", cwd=str(repo), timestamp=start, message=dict(content="Implement batching")),
+                dict(type="assistant", message=dict(content=[dict(type="tool_use", id="c", name="Bash", input=dict(command=command))])),
+                dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="c", content=output)])),
+            ]
+            transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            adapter = LiveTurnEvidenceAdapter(t3_db=self.root / "absent")
+            adapter.harness = "claude"
+            return adapter.read_turn_creations(str(transcript))
+
+        def stop(session, retry):
+            return self._run_cli("stop", "--rule", "empty-promise", stdin_obj={
+                "session_id": session, "stop_hook_active": retry,
+                "last_assistant_message": "From now on I will batch messages.",
+                "transcript_path": str(self.root / "events"),
+            })
+
+        fallback = "plane-item exists PROJECT-12 || plane-item add PROJECT --title 'Batch messages'"
+        self.assertEqual(evidence(fallback, "PROJECT-12 exists"), ())
+        for message in ["'Batch messages'", '"$(cat <<EOF\nBatch messages\nEOF\n)"']:
+            command = "echo send >> worker && git add worker && git -c user.name=Test -c user.email=t@example.org commit -m " + message
+            session = "heredoc" if "EOF" in message else "inline"
+            evidence(fallback, "PROJECT-12 exists")
+            first = stop(session, False)
+            self.assertEqual(first.returncode, 2)
+            self.assertIn("No work confirmed", first.stderr)
+            self.assertNotIn("Confirmation command", first.stderr)
+            output = subprocess.check_output(["bash", "-c", command], cwd=repo, text=True)
+            for source in (command, "./opaque-script"):
+                facts = evidence(source, output)
+                self.assertEqual(len(facts), 1)
+                self.assertIn("Batch messages", facts[0].description)
+                self.assertNotIn("opaque-script", facts[0].description)
+            self.assertEqual(stop(session, True).returncode, 0)
+            self.assertEqual(self._log_rows()[-1]["outcome"], "followed-through")
+            self.assertIn("Batch messages", stop(session, False).stderr)
+            self.assertEqual(evidence(command, output, "2099-01-01T00:00:00Z"), ())
+            self.assertEqual(evidence(command, "[main abc1234] Batch messages"), ())
 
     def test_only_waiting_cards_started_in_this_turn_count_without_a_citation(self):
         home = self.root / "cards"
@@ -702,14 +843,35 @@ print(json.dumps(prs[(repo, num)]))
         payload["stop_hook_active"] = True
         for root, outcome in [(self.root, "dodged-retry"), (self.fake_repo, "followed-through")]:
             payload["completed_tools"] = [{"name": "write", "input": {
-                "path": str(root / "notify.py"), "content": "Batch routine wakes"}}]
+                "path": str(root / "notify.py"), "content": "hidden edit body"}}]
             self._run_cli("stop", "--rule", "empty-promise", env_extra=env, stdin_obj=payload)
             self.assertEqual(self._log_rows()[-1]["outcome"], outcome)
+
+    def test_repeat_edit_to_same_file_on_retry_counts_as_new_work(self):
+        env = {"AGENT_CHECK_HARNESS": "pi"}
+        edit = {"name": "edit", "input": {"path": str(self.fake_repo / "notify.py")}}
+        payload = {"session_id": "repeat", "last_assistant_message": "From now on I will batch notifications.",
+                   "completed_tools": [edit]}
+        first = self._run_cli("stop", "--rule", "empty-promise", env_extra=env, stdin_obj=payload)
+        self.assertEqual(first.returncode, 2)
+        payload.update(stop_hook_active=True, completed_tools=[edit, edit])
+        retry = self._run_cli("stop", "--rule", "empty-promise", env_extra=env, stdin_obj=payload)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "followed-through")
 
     def test_lead_link_alone_is_not_a_citation(self):
         link = "[lead](t3-thread://v2/local/thread:delegated-task:command%3Aabc)"
         self.assertEqual(extract_named_references(link), ())
         self.assertEqual(extract_named_references(f"{link} on PROJ-105"), (NamedReference("plane", "PROJ-105"),))
+
+    def test_promise_after_a_quoted_patch_reaches_the_judge(self):
+        result = self._run_cli("stop", "--rule", "empty-promise", stdin_obj={
+            "session_id": "quoted", "last_assistant_message": "```diff\n@@ -1 +1 @@\n-old\n+new\n```\nFrom now on we reply less often.",
+        })
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "refused")
+
+        self.assertIn("From now on we reply less often.", self.sent_texts[-1])
 
     def test_retry_reads_an_order_added_to_an_existing_item_after_refusal(self):
         payload = {"session_id": "new-order", "last_assistant_message": "From now on we will reply less often."}
@@ -718,41 +880,67 @@ print(json.dumps(prs[(repo, num)]))
         self.assertEqual(self._log_rows()[-1]["outcome"], "refused")
 
         payload.update(stop_hook_active=True, last_assistant_message="The lead has the order on PROJ-102.")
-        for comments, outcome in (
-            ([], "dodged-retry"),
-            ([{"text": "Batch routine wakes to reply less often.\nGiven to: lead"}], "followed-through"),
-        ):
-            board = {"title": "Delivery", "group": "started", "comments": comments}
-            self._write_script("plane-stub", f"#!/usr/bin/env python3\nprint({json.dumps(board)!r})\n")
-            result = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
-            self.assertEqual(result.returncode, 0 if comments else 2, result.stderr)
-            self.assertEqual(self._log_rows()[-1]["outcome"], outcome)
+        board = {"title": "Delivery", "group": "started", "comments": [
+            {"text": "Batch routine wakes to reply less often.\nGiven to: lead"}]}
+        self._write_script("plane-stub", f"#!/usr/bin/env python3\nprint({json.dumps(board)!r})\n")
+        retry = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
+        self.assertEqual(retry.returncode, 2)
+        self.assertIn("Batch routine wakes", retry.stderr)
+        self._confirm(retry)
+        payload["last_assistant_message"] = "The lead has the order."
+        done = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "followed-through")
+
+    def _confirm(self, result):
+        command = result.stderr.split("Confirmation command: agent-check ")[1].splitlines()[0].split()
+        self.assertNotEqual(self._run_cli(*command[:-1], "0").returncode, 0)
+        selected = self._run_cli(*command)
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        self.assertEqual(self._log_rows()[-1]["action"], "confirm")
+
+    def test_stale_selection_and_disavowed_item_do_not_count(self):
+        payload = {"session_id": "old", "last_assistant_message": "From now on test releases. See PROJ-101."}
+        first = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
+        payload.update(stop_hook_active=True, last_assistant_message='PROJ-101 says "Catch empty promises", unrelated to releases.')
+        retry = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
+        self.assertEqual(retry.returncode, 2)
+        old = first.stderr.split("Confirmation command: agent-check ")[1].splitlines()[0].split()
+        self.assertNotEqual(self._run_cli(*old).returncode, 0)
+        self._confirm(retry)
+        self._write_script("plane-stub", "#!/bin/sh\nexit 3\n")
+        self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "dodged-retry-exhausted")
 
     def test_live_open_item_prs_short_bare_closed_cards_wrong_and_lookup_outage(self):
         for key in ("PROJ-104", "PROJ-105"):
             backed = self._run_cli("stop", "--rule", "empty-promise", stdin_obj={
                 "session_id": key, "last_assistant_message": f"From now on empty promises are caught ({key}).",
             })
-            self.assertEqual(backed.returncode, 0, backed.stderr)
-            self.assertEqual(self._log_rows()[-1]["outcome"], "pass-backed")
+            self.assertEqual(backed.returncode, 2, backed.stderr)
+            self.assertIn("Catch empty promises", backed.stderr)
+            self.assertEqual(self._log_rows()[-1]["outcome"], "refused")
         ok_plane = self._run_cli(
             "stop", "--rule", "empty-promise",
             stdin_obj={"session_id": "s2", "last_assistant_message": "From now on empty promises are caught (PROJ-101).", "stop_hook_active": False},
         )
-        self.assertEqual(ok_plane.returncode, 0, ok_plane.stderr)
-        self.assertEqual(self._log_rows()[-1]["detail"], "backing-matched (creations=0 refs=1 open=1 cards=0)")
+        self.assertEqual(ok_plane.returncode, 2, ok_plane.stderr)
+        self.assertIn("Catch empty promises", ok_plane.stderr)
+        self.assertEqual(self._log_rows()[-1]["detail"], "writer-review (creations=0 refs=1 open=1 cards=0)")
 
         ok_pr = self._run_cli(
             "stop", "--rule", "empty-promise",
             stdin_obj={"session_id": "s-pr", "last_assistant_message": "From now on empty promises are caught in owner/repo#2878.", "stop_hook_active": False},
         )
-        self.assertEqual(ok_pr.returncode, 0, ok_pr.stderr)
+        self.assertEqual(ok_pr.returncode, 2, ok_pr.stderr)
+        self.assertIn("Catch empty promises", ok_pr.stderr)
 
         ok_short_pr = self._run_cli(
             "stop", "--rule", "empty-promise",
             stdin_obj={"session_id": "s-pr-short", "last_assistant_message": "From now on empty promises are caught in dotfiles#2878.", "stop_hook_active": False},
         )
-        self.assertEqual(ok_short_pr.returncode, 0, ok_short_pr.stderr)
+        self.assertEqual(ok_short_pr.returncode, 2, ok_short_pr.stderr)
+        self.assertIn("Catch empty promises", ok_short_pr.stderr)
 
         bare_outside_repo = self._run_cli(
             "stop", "--rule", "empty-promise",
@@ -767,7 +955,7 @@ print(json.dumps(prs[(repo, num)]))
                 {"type": "tool_use", "id": "r1", "name": "Bash", "input": {"command": "gh pr view 2878 -R owner/repo"}}
             ]}}) + "\n"
             + json.dumps({"type": "user", "message": {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "r1", "is_error": False, "content": "open"}
+                {"type": "tool_result", "tool_use_id": "r1", "is_error": False, "content": "https://github.com/owner/repo/pull/2878 open"}
             ]}}) + "\n",
             encoding="utf-8",
         )
@@ -775,7 +963,8 @@ print(json.dumps(prs[(repo, num)]))
             "stop", "--rule", "empty-promise",
             stdin_obj={"session_id": "s-pr-bare-inferred", "last_assistant_message": "From now on empty promises are caught; that is #2878.", "stop_hook_active": False, "transcript_path": str(turn_repo_log)},
         )
-        self.assertEqual(bare_inferred_repo.returncode, 0, bare_inferred_repo.stderr)
+        self.assertEqual(bare_inferred_repo.returncode, 2, bare_inferred_repo.stderr)
+        self.assertIn("Catch empty promises", bare_inferred_repo.stderr)
 
         bare_merged_in_repo = self._run_cli(
             "stop", "--rule", "empty-promise",
@@ -801,7 +990,8 @@ print(json.dumps(prs[(repo, num)]))
             "stop", "--rule", "empty-promise",
             stdin_obj={"session_id": "s3", "last_assistant_message": "It will now collect messages and reply less often; a decision card is waiting on you.", "stop_hook_active": False},
         )
-        self.assertEqual(ok_card_by_topic.returncode, 0, ok_card_by_topic.stderr)
+        self.assertEqual(ok_card_by_topic.returncode, 2, ok_card_by_topic.stderr)
+        self.assertIn("Batch routine wakes", ok_card_by_topic.stderr)
 
         wrong_item_despite_waiting_card = self._run_cli(
             "stop", "--rule", "empty-promise",
@@ -820,8 +1010,9 @@ print(json.dumps(prs[(repo, num)]))
             stdin_obj={"session_id": "s-outage", "last_assistant_message": "From now on empty promises are caught (PROJ-101).", "stop_hook_active": False},
             env_extra={"PLANE_STUB_FAIL": "1"},
         )
-        self.assertEqual(outage.returncode, 0, outage.stderr)
-        self.assertEqual(self._log_rows()[-1]["outcome"], "error-let-through")
+        self.assertEqual(outage.returncode, 2, outage.stderr)
+        self.assertIn("not confirmed", outage.stderr)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "refused")
 
     def test_plain_stop_runs_both_checks_shares_invocation_id_checks_all_harnesses_and_rolls_back(self):
         base = self._start_openrouter_stub(0.95)
@@ -868,22 +1059,34 @@ print(json.dumps(prs[(repo, num)]))
         self.assertNotIn("empty-promise", still_refuses.stderr)
         self.assertEqual(self._log_rows()[-1]["outcome"], "skipped-off")
 
-    def test_recursion_sentinel_and_private_per_session_pending_files(self):
-        nested = self._run_cli(
-            "stop", "--rule", "empty-promise",
-            stdin_obj={"session_id": "s6", "last_assistant_message": "From now on do X.", "stop_hook_active": False},
-            env_extra={"AGENT_CHECK_INTERNAL": "1"},
-        )
-        self.assertEqual(nested.returncode, 0)
+    def test_memory_note_alone_never_proves_follow_through(self):
+        note = self.fake_repo / "MEMORY.md"
+        note.write_text("Batch notifications from now on.")
+        payload = {"session_id": "note", "completed_tools": [{"name": "write", "input": {"path": str(note)}}]}
+        for message, outcome in (
+            ("I will always batch notifications. I saved this in my notes.", "refused"),
+            ("The memory note proves that I made the change.", "dodged-retry"),
+            ("MEMORY.md covers the promise.", "dodged-retry-exhausted"),
+        ):
+            payload["last_assistant_message"] = message
+            result = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload,
+                                   env_extra={"AGENT_CHECK_HARNESS": "pi"})
+            self.assertEqual(self._log_rows()[-1]["outcome"], outcome)
+            self.assertEqual(result.returncode, 0 if outcome == "dodged-retry-exhausted" else 2)
+            self.assertNotIn("Confirmation command", result.stderr)
+            if result.returncode:
+                self.assertIn("board item", result.stderr)
+            payload["stop_hook_active"] = True
 
+    def test_private_per_session_pending_files(self):
         adapter = FileStateAdapter(state_dir=self.state_dir)
-        adapter.set_pending_promise(PendingPromise("sess-a", "From now on A", ("a1b2c3d4e5f6a1b2c3d4e5f6",), 0, 10**12, "From now on A"))
+        adapter.set_pending_promise(PendingPromise("sess-a", "From now on A", ("a1b2c3d4e5f6a1b2c3d4e5f6",), 0, 10**12, request_id="one"))
         adapter.set_pending_promise(PendingPromise("sess-b", "From now on B", ("111111112222222233333333",), 0, 10**12))
         got_a = adapter.get_pending_promise("sess-a")
         self.assertEqual(got_a.reply, "From now on A")
-        self.assertEqual(got_a.promise, "From now on A")
+        self.assertEqual(got_a.request_id, "one")
         self.assertEqual(adapter.get_pending_promise("sess-b").reply, "From now on B")
-        self.assertEqual(adapter.get_pending_promise("sess-b").promise, "")
+        self.assertEqual(adapter.get_pending_promise("sess-b").request_id, "")
         pdir = self.state_dir / "pending-promises"
         self.assertEqual(pdir.stat().st_mode & 0o777, 0o700)
         files = list(pdir.glob("*.json"))
@@ -901,6 +1104,58 @@ print(json.dumps(prs[(repo, num)]))
         prefixes = ("empty_", "create_", "private_", "readonly_", "executable_", "modify_", "symlink_")
         for py in PKG.rglob("*.py"):
             self.assertFalse(py.name.startswith(prefixes), f"chezmoi prefix on deployed module: {py.name}")
+
+    def test_antigravity_created_at_verifies_commits(self):
+        repo = self.root / "repo"
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        (repo / "worker").write_text("batch(messages)")
+        subprocess.run(["git", "add", "worker"], cwd=repo, check=True)
+        result = subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-m", "Batch messages"],
+            cwd=repo, text=True)
+        path = self.root / "transcript_full.jsonl"
+        for field, when, expected in (("created_at", "2025", 1), ("timestamp", "2025", 1), ("created_at", "2099", 0)):
+            with self.subTest(field=field, when=when):
+                rows = [
+                    {"step_index": 0, "source": "USER_EXPLICIT", field: when + "-01-01T00:00:00Z",
+                     "cwd": str(repo) if field == "created_at" else str(self.root)},
+                    dict(step_index=1, type="PLANNER_RESPONSE", tool_calls=[
+                        dict(name="run_command", args={} if field == "created_at" else {"Cwd": json.dumps(str(repo))})]),
+                    dict(step_index=2, status="DONE", content=result),
+                ]
+                path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                adapter = LiveTurnEvidenceAdapter(t3_db=self.t3_db)
+                adapter.harness = "antigravity"
+                facts = adapter.read_turn_creations(str(path))
+                self.assertEqual(len(facts), expected)
+                if expected:
+                    self.assertIn("Batch messages", facts[0].description)
+
+    def test_long_board_creation_requires_receipt_and_create_action(self):
+        path = self.root / "session.jsonl"
+        for harness in ("claude", "antigravity"):
+            for action, output, count in (("create", '{"id":"saved"}', 1), ("update", '{"id":"saved"}', 0), ("create", "{}", 0)):
+                with self.subTest(harness=harness, action=action, output=output):
+                    args = {"description": "detail " * 300, "action": action, "title": "Batch messages"}
+                    if harness == "claude":
+                        rows = [
+                            dict(type="assistant", message=dict(content=[dict(type="tool_use", id="x", name="mcp__plane__workitem", input=args)])),
+                            dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="x", content=output)])),
+                        ]
+                    else:
+                        rows = [
+                            dict(step_index=0, source="USER_EXPLICIT"),
+                            dict(step_index=1, type="PLANNER_RESPONSE", tool_calls=[dict(name="call_mcp_tool", args={
+                                "ServerName": "plane", "ToolName": "workitem", "Arguments": json.dumps(args)})]),
+                            dict(step_index=2, status="DONE", content=output),
+                        ]
+                    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                    adapter = LiveTurnEvidenceAdapter(t3_db=self.t3_db)
+                    adapter.harness = harness
+                    facts = adapter.read_turn_creations(str(path))
+                    self.assertEqual(len(facts), count)
+                    if count:
+                        self.assertIn("Batch messages", facts[0].description)
 
     def test_antigravity_timestamps_async_tasks_late_card_run_and_parent_dotdot_escape(self):
         ev = LiveTurnEvidenceAdapter(plane_bin=str(self.plane_stub), gh_bin=str(self.gh_stub), t3_db=self.t3_db)
@@ -940,28 +1195,12 @@ print(json.dumps(prs[(repo, num)]))
             encoding="utf-8",
         )
         agy_creations = ev.read_turn_creations(str(agy_log))
-        self.assertEqual([c.kind for c in agy_creations], ["command", "code-edit"])
-        self.assertIn("Async finished", agy_creations[0].description)
-        self.assertIn("enable check", agy_creations[1].description)
+        self.assertEqual([c.kind for c in agy_creations], ["code-edit"])
+        self.assertNotIn("Async finished", str(agy_creations))
+        self.assertIn(str(repo_file), agy_creations[0].description)
+        self.assertNotIn("enable check", agy_creations[0].description)
 
-        expired = CodexPromiseJudgeAdapter(codex_bin=str(self.codex_stub), deadline_at=10.0, clock=lambda: 10.0)
-        try:
-            expired.is_standing_promise("From now on do X.")
-            self.fail("expected deadline exhaustion")
-        except TimeoutError as exc:
-            self.assertIn("deadline exhausted", str(exc))
-
-    def test_promise_excerpt_dedup_pr_refs_and_backing_match_forwarding(self):
-        ans, excerpt = parse_judge_verdict('{"answer": true, "promise": "If I scan again, I will split it."}')
-        self.assertTrue(ans)
-        self.assertEqual(excerpt, "If I scan again, I will split it.")
-        ans_f, excerpt_f = parse_judge_verdict('{"answer": false}')
-        self.assertFalse(ans_f)
-        self.assertEqual(excerpt_f, "")
-
-        prompt = build_backing_match_prompt("Status on PROJ-1.\n\nIf I scan again, I will split it.", ["Open plane PROJ-1: Other"], promise=excerpt)
-        self.assertIn("PROMISED CHANGE:\nIf I scan again, I will split it.", prompt)
-
+    def test_dedup_pr_refs_and_writer_follow_through(self):
         refs = extract_named_references("See [#42](https://github.com/org/repo/pull/42) and separate #42 and #99.")
         self.assertEqual(refs, (NamedReference("pr", "org/repo#42"), NamedReference("pr", "#42"), NamedReference("pr", "#99")))
         link_only = extract_named_references("See [#42](https://github.com/org/repo/pull/42) only.")
@@ -969,6 +1208,7 @@ print(json.dumps(prs[(repo, num)]))
 
         status_ok = self._run_cli(
             "stop", "--rule", "empty-promise",
+            env_extra={"OPENROUTER_API_BASE": self._start_openrouter_stub(0.02)},
             stdin_obj={"session_id": "s-status", "last_assistant_message": "All checks passed and the build is green.", "stop_hook_active": False},
         )
         self.assertEqual(status_ok.returncode, 0)
@@ -996,56 +1236,16 @@ print(json.dumps(prs[(repo, num)]))
 
         chat_ep = self._run_cli(
             "stop", "--rule", "empty-promise",
-            stdin_obj={"session_id": "s-chat-ep", "transcript_path": str(chat_only_tr), "last_assistant_message": "From now on empty promises get caught.", "stop_hook_active": False},
+            stdin_obj={"session_id": "s-chat-ep", "transcript_path": str(chat_only_tr), "last_assistant_message": "From now on empty promises get caught. PROJ-101.", "stop_hook_active": False},
         )
         self.assertEqual(chat_ep.returncode, 2)
+        self._confirm(chat_ep)
         retry_ep = self._run_cli(
             "stop", "--rule", "empty-promise",
-            stdin_obj={"session_id": "s-chat-ep", "transcript_path": str(chat_only_tr), "last_assistant_message": "Covered by PROJ-101.", "stop_hook_active": True},
+            stdin_obj={"session_id": "s-chat-ep", "transcript_path": str(chat_only_tr), "last_assistant_message": 'Covered by the open item.', "stop_hook_active": True},
         )
         self.assertEqual(retry_ep.returncode, 0)
         self.assertEqual(self._log_rows()[-1]["outcome"], "followed-through")
-
-        state = _MemoryState()
-        log = _MemoryLog()
-        judge = _FakeJudge(promise=True, match=False, promise_excerpt=excerpt)
-        evidence = _FakeEvidence(open_refs=[OpenReference("plane", "PROJ-1", "Unrelated item")])
-        res1 = run_empty_promise_check(
-            message_text="PROJ-1 is fine. If I scan again, I will split it.",
-            session="sess-fwd",
-            transcript_path=None,
-            stop_hook_active=False,
-            judge=judge,
-            evidence=evidence,
-            state=state,
-            log=log,
-            now_utc=lambda: "2026-12-26T08:00:00+00:00",
-            now_ms=lambda: 1000,
-            now_epoch=lambda: 1000.0,
-            new_id=lambda: "a1",
-        )
-        self.assertEqual(res1.exit_code, 2)
-        self.assertEqual(judge.match_promises, [excerpt])
-        self.assertEqual(state.get_pending_promise("sess-fwd").promise, excerpt)
-
-        judge.match = True
-        res2 = run_empty_promise_check(
-            message_text="Tracked on PROJ-2.",
-            session="sess-fwd",
-            transcript_path=None,
-            stop_hook_active=True,
-            judge=judge,
-            evidence=_FakeEvidence(open_refs=[OpenReference("plane", "PROJ-2", "Split scans")]),
-            state=state,
-            log=log,
-            now_utc=lambda: "2026-12-26T08:01:00+00:00",
-            now_ms=lambda: 1001,
-            now_epoch=lambda: 1001.0,
-            new_id=lambda: "a2",
-        )
-        self.assertEqual(res2.exit_code, 0)
-        self.assertEqual(judge.match_promises, [excerpt, excerpt])
-
 
 if __name__ == "__main__":
     unittest.main()

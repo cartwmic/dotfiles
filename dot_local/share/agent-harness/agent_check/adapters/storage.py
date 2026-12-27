@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import time
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -240,14 +241,15 @@ class FileStateAdapter:
             return None
         raw_keys = raw.get("pre_refusal_keys")
         keys = tuple(str(k) for k in raw_keys if isinstance(k, str)) if isinstance(raw_keys, list) else ()
-        raw_promise = raw.get("promise")
         return PendingPromise(
             session=session,
             reply=raw["reply"],
             pre_refusal_keys=keys,
             retries=int(raw.get("retries") or 0),
             created_epoch=created,
-            promise=raw_promise if isinstance(raw_promise, str) else "",
+            request_id=raw.get("request_id", ""),
+            choices=tuple(raw.get("choices") or ()),
+            selected=raw.get("selected", ""),
         )
 
     def set_pending_promise(self, pending: PendingPromise) -> None:
@@ -265,10 +267,23 @@ class FileStateAdapter:
                 "pre_refusal_keys": list(pending.pre_refusal_keys),
                 "retries": pending.retries,
                 "created_epoch": pending.created_epoch or time.time(),
-                "promise": pending.promise,
+                "request_id": pending.request_id,
+                "choices": pending.choices,
+                "selected": pending.selected,
             },
             mode=0o600,
         )
+
+    def confirm_record(self, request: str, number: int) -> str:
+        for path in self.pending_promises_dir.glob("*.json"):
+            raw = self._read_json(path)
+            if raw.get("request_id") != request:
+                continue
+            pending = self.get_pending_promise(raw["session"])
+            if pending and pending.accepts(request, number):
+                self.set_pending_promise(replace(pending, selected=pending.choices[number - 1]))
+                return pending.session
+        raise ValueError("No such pending record. Use the command from the latest stop feedback.")
 
     def clear_pending_promise(self, session: str) -> None:
         self._prune_pending_dir()

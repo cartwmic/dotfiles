@@ -364,9 +364,21 @@ run. No code checks that.
 
 Also add `--owner` to any declined or follow-up finding that changes
 something the owner approved. It opens an owner card, and `land` waits for
-its approval. From then on that finding is not small, and
-declining it or leaving it for a follow-up always needs `--owner`.
+its approval. An open question or an answer keeps that finding serious.
+Declining it or leaving it for a follow-up then needs `--owner`.
 Marking it `fixed` does not, because a fix is rechecked.
+
+When every question about the finding was withdrawn unanswered, the
+ordinary rules apply again. The next mark without `--owner` clears the
+active card. Both the mark and its `change-settle` action record the
+withdrawn card and its reason in `withdrawn`. The review history keeps
+the original question. Older decisions can call a withdrawal a timeout.
+Only an explicit withdrawal with a reason in the decision step counts.
+
+Withdrawing a duplicate cannot cancel an earlier answer. If no question
+for that finding remains open, `land` checks the newest answer for the
+same finding. It must be a verified approval for exactly the risk and
+reason now proposed. A changed request needs its own approval.
 
 The owner's no is about the fault, not about the ID. When a later round gives a
 fault he refused a new ID, `land` refuses the change until the new finding is fixed

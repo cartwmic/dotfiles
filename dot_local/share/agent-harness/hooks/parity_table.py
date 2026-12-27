@@ -127,10 +127,6 @@ LACKS = {
             item="AGENT-566",
         ),
         "caller-limits": Gap(reason=NO_JOBS, card=ACCEPTED_CARD),
-        "agent-check/empty-promise@standalone": Gap(
-            reason="Standalone Codex only counts empty promises until same-turn edits can be verified.",
-            item="AGENT-724",
-        ),
     },
     "cursor": {
         "refuse-pattern-kill/Grep": Gap(reason=SEARCH, item="AGENT-566"),
@@ -139,16 +135,8 @@ LACKS = {
             reason="Cursor's hook for a shortened history shows the user a message; its text never reaches the agent.",
             card=ACCEPTED_CARD,
         ),
-        "agent-check/empty-promise@t3": Gap(
-            reason="Cursor inside T3 only counts empty promises until edit evidence and reply handoff are verified.",
-            item="AGENT-724",
-        ),
         "agent-check/empty-promise@standalone": Gap(
             reason="Standalone Cursor only counts empty promises until same-turn edits can be verified.",
-            item="AGENT-724",
-        ),
-        "agent-check/cursor-reply-handoff@t3": Gap(
-            reason="Cursor live turns can reach Stop with no saved reply file (no-reply-file), silencing all Stop rules.",
             item="AGENT-724",
         ),
     },
