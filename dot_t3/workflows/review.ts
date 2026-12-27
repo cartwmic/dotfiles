@@ -374,7 +374,7 @@ workflow("review", {
   let ran = once, firstNote = "";
   if (once.first) {
     const names = once.jobs.map((job: Job) => job.seat.name).join(" and ") || "the reviewers who raised them";
-    const done = yield* attempt("first-look", "first-look", async () => firstLookPassed(readRecord(p.repo, p.pr)!, once.round));
+    const done = yield* attempt("first-look", "load", async () => firstLookPassed(readRecord(p.repo, p.pr)!, once.round));
     if (done.value) {
       const all = yield* pass("-full", true);
       if (all.reason) return yield* end(Date.now(), () => ({ outcome: "refused", summary: all.reason }));
