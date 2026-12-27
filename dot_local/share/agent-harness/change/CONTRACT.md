@@ -190,8 +190,11 @@ its request has one, the same holds.
    that fails or abstains is only logged.
 2. With `review_rule` set to `any-two` in `seats/seats.json`, the allowance
    check chooses two different families from the reviewer seats. The writer's
-   family can count. Use `never-the-writer` to require the other two. A third
-   joins if its weekly and session budgets cover the review. Set the rule to
+   family can count. Use `never-the-writer` to require the other two. Prefer
+   Codex and Gemini for the pair. Reserve expected use by Main, Coordinator
+   and Homelab through renewal, plus work already started. A third joins
+   when its weekly and session budgets cover this change and the review
+   rate seen over the last two days. Set the rule to
    `three` to restore the full roster. The workflow records the choice against
    the change and head. The merge check verifies that record independently.
    A repair keeps its reviewers while they have allowance. A replacement gets

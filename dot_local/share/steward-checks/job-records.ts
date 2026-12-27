@@ -3,8 +3,12 @@ import { DatabaseSync } from "node:sqlite";
 import type { Turn } from "./job-pace.ts";
 import { pool } from "./job-pace.ts";
 
+export function standingThread(title: string) {
+  return /^(?:Main|Coordinator|Homelab)$/i.test(title) || /^Homelab Lead:/i.test(title);
+}
+
 export function recentTurns(db: DatabaseSync, since: number, starts = new Map<string, string>()) {
-  const meta = db.prepare(`SELECT t.created_at, t.archived_at, t.deleted_at,
+  const meta = db.prepare(`SELECT json_extract(t.payload_json,'$.title') AS title, t.created_at, t.archived_at, t.deleted_at,
     json_extract(t.payload_json,'$.settledAt') AS settled,
     json_extract(t.payload_json,'$.createdBy') AS author,
     json_extract(t.payload_json,'$.lineage.parentThreadId') AS parent,
@@ -42,6 +46,7 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
     turns.push({
       id,
       kind: lead ? "lead" : player ? "player" : "other",
+      standing: standingThread(String(m?.title)),
       created,
       previousPool: prior ? pool(String(prior.provider_instance_id), String(prior.model)) : undefined,
       start: Date.parse(String(row.started)),

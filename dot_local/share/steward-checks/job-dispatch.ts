@@ -157,6 +157,10 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       }
       if (!args.length) save();
       const rule = reviewRule();
+      const changesPerHour = rule ? Number(db.prepare(`SELECT count(DISTINCT
+        json_array(json_extract(input_json,'$.repo'),json_extract(input_json,'$.pr'))) AS changes
+        FROM workflow_runs WHERE workflow='review' AND started_at>=? AND started_at<=?`)
+        .get(new Date(now - 48 * 3600000).toISOString(), utc)?.changes) / 48 : 0;
       const request = args[0] === "--review" && db.prepare(`SELECT json_extract(input_json,'$.notifyThreadId') AS lead,
         json_extract(input_json,'$.repo') AS repo, json_extract(input_json,'$.pr') AS pr
         FROM workflow_runs WHERE workflow='review' AND run_id=?`).get(args[1]!);
@@ -179,7 +183,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           AND json_extract(payload_json,'$.startedAt') IS NOT NULL ORDER BY requested_at DESC LIMIT 1`).get(lead, utc);
         const writer = launch?.key ?? (author && pool(String(author.driver), String(author.model))) ?? "";
         const prior = args.slice(2);
-        const plan = reviewPlan(measured, rule, writer, { prior });
+        const plan = reviewPlan(measured, rule, writer, { prior, changesPerHour });
         const detail = { rule, writer, forecast: launch?.reviews, repo: request.repo, pr: request.pr, reviewRun: args[1], ...plan };
         log(plan ? "reviewers" : "review-wait", detail);
         return JSON.stringify(detail);
@@ -210,7 +214,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), first, now) });
       const available = availableAccounts(accounts, state.starts);
       const plans = new Map(available.map(a => [a, rule && kind === "lead" && a.estimates.lead
-        ? reviewPlan(measured, rule, a.key, { leadCost: a.estimates.lead.cost }) : undefined]));
+        ? reviewPlan(measured, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost }) : undefined]));
       const ready = available.filter(a => choose([a], kind, plans));
       for (const row of weekly) {
         const a = accounts.find(f => f.key === account(row));

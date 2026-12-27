@@ -12,6 +12,7 @@ export interface Turn {
   start: number;
   end: number | null;
   finished: boolean;
+  standing?: boolean;
   priorMs?: number;
   movedAway?: boolean;
   created?: number;
@@ -122,10 +123,10 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   // Charge unobserved work even if it finished or crossed a reset. The recent
   // rate already includes measured turns, so never charge their full cost twice.
   const unmetered = turns.reduce((sum, t) => sum + overlap(t, reflectedAt, now) * price, 0);
-  function pendingCost(horizon = hours) {
+  function pendingCost(horizon = hours, reserved = false) {
     let pending = unmetered;
     for (const { turn, ms, first } of entries) {
-      if (turn.finished || turn.kind === "other" || turn.movedAway) continue;
+      if (turn.finished || turn.kind === "other" || turn.movedAway || (reserved && turn.standing)) continue;
       const estimate = estimates[turn.kind];
       if (!estimate) {
         pending = Infinity;
@@ -166,7 +167,16 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   // Without a measured conversion, budget one five-hour share of a week.
   const initial = a.driver !== "antigravity" ? 5 / 168 : a.scope === "Claude and GPT" ? 47.22 / 94.45 : 18 / 78.32;
   const shortRoom = short ? a.sessionLeft! * (weekPoints ? weekPoints / sessionPoints : initial) : Infinity;
+  const observed = (at - Date.parse(samples[0]?.at ?? "")) / HOUR;
+  const standing = observed > 0 ? entries.reduce((n, j) => n + (j.turn.standing ? j.points : 0), 0) / observed : 0;
   let reviewHold = 0;
+  function reviewBudget(cost: number) {
+    const weekly = remaining - pendingCost(hours, true) - reviewHold;
+    const session = short ? shortRoom - pendingCost(sessionHours, true) - reviewHold : Infinity;
+    const margin = Math.min(weekly / hours, short ? session / sessionHours : Infinity) - standing;
+    const spare = Math.min(weekly - standing * hours, short ? session - standing * sessionHours : Infinity) - cost;
+    return { standing, margin, spare };
+  }
   function room(cost: number) {
     const recent = recentRate();
     if (!(hours > 0 && sessionHours > 0 && rate > recent && cost > 0)) return -Infinity;
@@ -195,6 +205,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     jobs,
     estimates,
     room,
+    reviewBudget,
     setReviewHold(points: number) { reviewHold = points; },
     get reviewHold() { return reviewHold; },
     measured: points,
@@ -293,21 +304,24 @@ export function comparison(accounts: Pick<Forecast, "key" | "turns">[], since: n
 // 62 changes with complete prices in the day ending Dec 27 at 02:39 UTC.
 export const reviewCost: Record<string, number> = { claudeAgent: 0.15, codex: 0.18, antigravity: 0.15 };
 export type ReviewRule = "any-two" | "never-the-writer";
-type ReviewOptions = { leadCost?: number; prior?: string[] };
+type ReviewOptions = { changesPerHour?: number; leadCost?: number; prior?: string[] };
 
 export function reviewPlan(meters: Forecast[], rule: ReviewRule, writer: string, options: ReviewOptions = {}) {
   const family = writer === "antigravity/Claude and GPT" ? "claudeAgent" : writer;
   if (rule === "never-the-writer" && !Object.hasOwn(reviewCost, family)) return null;
   const { prior = [], leadCost } = options;
-  const budgets = Object.entries(reviewCost).flatMap(([key, cost]) => {
+  // Prefer Codex for its findings. Keep Claude available for standing work.
+  const budgets = ["codex", "antigravity", "claudeAgent"].flatMap(key => {
+    const cost = reviewCost[key]!;
     const meter = meters.find(m => m.key === key && m.usable);
     if (!meter) return [];
     const charge = cost + (writer === key ? leadCost ?? 0 : 0);
-    const spare = meter.room(charge);
-    return [{ key, cost, spare, fits: spare >= 0, margin: meter.rate - meter.recent }];
+    const budget = meter.reviewBudget(charge);
+    const demand = (options.changesPerHour ?? 0) * cost;
+    return [{ key, cost, ...budget, demand, fits: budget.spare >= 0, sustainable: budget.margin >= demand }];
   });
   const ranked = budgets.filter(b => leadCost == null || b.fits)
-    .sort((a, b) => Number(b.fits) - Number(a.fits) || b.margin - a.margin);
+    .sort((a, b) => Number(b.fits) - Number(a.fits));
   const counts = (key: string) => rule === "any-two" || key !== family;
   const accounts = [...new Set(prior.filter(key => ranked.some(b => b.key === key)))];
   // Finish already-started changes with two available families. A new job
@@ -317,7 +331,7 @@ export function reviewPlan(meters: Forecast[], rule: ReviewRule, writer: string,
     if (counts(b.key) && !accounts.includes(b.key)) accounts.push(b.key);
   }
   if (accounts.filter(counts).length < 2) return null;
-  if (!prior.length) for (const b of ranked) if (b.fits && !accounts.includes(b.key)) accounts.push(b.key);
+  if (!prior.length) for (const b of ranked) if (b.fits && b.sustainable && !accounts.includes(b.key)) accounts.push(b.key);
   const spare = Math.min(...budgets.filter(b => accounts.includes(b.key)).map(b => b.spare));
   return { accounts, budgets, spare };
 }

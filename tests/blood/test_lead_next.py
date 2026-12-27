@@ -320,7 +320,8 @@ esac""")
         env = dict(HOME=str(self.dir), XDG_STATE_HOME=str(self.dir), ASK_OWNER_T3_BIN=str(t3),
                    T3CODE_THREAD_ID="parent", SEAT_MODELS_PATH=str(self.seat_models),
                    SEATS_POLICY_PATH=str(REPO / "dot_local/share/agent-harness/seats/seats.json"))
-        # The launch-only fixture has no review workflow database.
+        t3_store.add(self.t3_home, "workflow_runs", run_id="review", workflow="review",
+                     started_at=at(-1), input_json=json.dumps({"repo": "test", "pr": 1}))
         policy = self.dir / "seats.json"
         policy.write_text(json.dumps(dict(json.loads(Path(env["SEATS_POLICY_PATH"]).read_text()), review_rule="three")))
         env["SEATS_POLICY_PATH"] = str(policy)
@@ -355,7 +356,8 @@ esac""")
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
         policy.write_text(json.dumps(dict(json.loads(policy.read_text()), review_rule="any-two")))
-        self.assertIn("two review families cannot fit", start().stdout)
+        held = start()
+        self.assertIn("two review families cannot fit", held.stdout, held.stderr)
         self.assertFalse((self.dir / "received").exists())
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, accounts[0]])))
         env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
