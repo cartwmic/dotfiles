@@ -154,15 +154,25 @@ else decision('card',question(record),'approve','  approve\n');
 const kit=path.join(scratchHome,'.local/share/agent-kit/bin/change');
 copy(path.join(repoRoot,'dot_local/share/agent-kit/bin/executable_change'),kit);
 const cli = (...args)=>command(kit,...args);
-assert.match(cli('intent'), /who pays for a false alarm and for a miss.*whether each can be undone.*why acting there is worth it.*use none/);
-assert.deepEqual(JSON.parse(fs.readFileSync(file('intent.json'))).lines,['1. ']);
-fs.writeFileSync(file('intent.json'),JSON.stringify(record));
-if (personal) assert(!cli('intent','intent.json').includes('Card:'));
-else assert.match(cli('intent','intent.json','--ask'),/Card: card/);
-assert.match(cli('verify-intent','intent.json'),new RegExp(record.sha256));
-assert.match(cli('brief'),/1\. Keep spaces exactly\.[^]*Check your diff[^]*The lead checks the whole change[^]*Then run the change once on a real case[^]*Only then run change review[^]*Show a reported fault failing before you repair it/);
 const dir=path.join(tmpState,'coordinator');
 const saved=path.join(dir,'intents',record.sha256+'.json');
+const initialCards=personal?{}:{[question(record).key]:record.card};
+if (proveIntent) {
+  assert.match(cli('intent'), /who pays for a false alarm and for a miss.*whether each can be undone.*why acting there is worth it.*use none/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file('intent.json'))).lines,['1. ']);
+  fs.writeFileSync(file('intent.json'),JSON.stringify(record));
+  if (personal) assert(!cli('intent','intent.json').includes('Card:'));
+  else assert.match(cli('intent','intent.json','--ask'),/Card: card/);
+  assert.match(cli('verify-intent','intent.json'),new RegExp(record.sha256));
+  assert.match(cli('brief'),/1\. Keep spaces exactly\.[^]*Check your diff[^]*The lead checks the whole change[^]*Then run the change once on a real case[^]*Only then run change review[^]*Show a reported fault failing before you repair it/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(saved)),record);
+  if (!personal) assert.deepEqual(JSON.parse(fs.readFileSync(file('decision-ids'))),initialCards);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file('intent.json'))),record);
+} else {
+  fs.mkdirSync(path.dirname(saved),{recursive:true,mode:0o700});
+  if (!personal) fs.writeFileSync(file('decision-ids'),JSON.stringify(initialCards));
+  for (const target of [file('intent.json'),saved]) fs.writeFileSync(target,JSON.stringify(record,null,2)+'\n',{mode:0o600});
+}
 const log=()=>fs.readFileSync(path.join(dir,'actions.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
 const pin=sha=>({state:'open',title:'Price',head:{sha,repo:{full_name:repo}},base:{ref:'main'},body:[record.plane,'Builder: gpt-4','Intent: '+record.sha256].join('\n')});
 let data={base,7:pin(head),8:pin(member),fault:''};
@@ -351,8 +361,8 @@ const started=()=>fs.existsSync(file('launch'))?JSON.parse(fs.readFileSync(file(
 const run=()=>{ const {prs,heads,ready}=started(); return land('',prs,'',{change:null,heads,ready}); };
 """
 
-    def journey(self, code, repo="cartwmic/dotfiles"):
-        self.assertTrue(run_harness(self._testMethodName, f"const landRepo='{repo}';\n" + SETUP + code + END)["ok"])
+    def journey(self, code, repo="cartwmic/dotfiles", *, prove_intent=False):
+        self.assertTrue(run_harness(self._testMethodName, f"const landRepo='{repo}', proveIntent={str(prove_intent).lower()};\n" + SETUP + code + END)["ok"])
 
     def test_owner_lock(self):
         self.journey(r"""
@@ -385,7 +395,7 @@ for (const patch of [{id:'other'},{key:'other'},{choice:'reject'},{choices:['rej
  {answeredBy:'agent'},{ownerMessage:undefined},{ownerMessage:' '},{messageText:undefined},{messageText:' \n '}]) {
  assert.throws(()=>authorize(record,{...relay,...patch}));
 }
-""")
+""", prove_intent=True)
 
     def test_a_yes_from_before_the_card_opened_counts(self):
         self.journey(r"""
@@ -578,7 +588,7 @@ await reject('unprotected-status',/Failed commit status/);
 await reject('forbidden',/gh api failed/);
 assert(!calls().some(a=>a.includes('context=land/reviewed')));
 await reject('protection-changed',/Main protection changed/);
-""",repo='cartwmic/scratch')
+""", repo='cartwmic/scratch', prove_intent=True)
 
     def test_private_plan_limit_is_personal_only(self):
         self.journey(r"""
@@ -714,6 +724,12 @@ execFileSync(path.join(bin,'land'),['7'],{cwd:checkout});
 const launch=JSON.parse(fs.readFileSync(path.join(checkout,'launch')));
 assert.equal(launch.project,'p');
 assert.equal(launch.projectPath,checkout);
+const {evidence}=globals.__loadHarnessFile('workflow_clients/land-io.ts').landIo({repo,projectPath});
+assert.equal(await evidence('project',checkout),'p');
+sql("DROP VIEW projection_projects; CREATE VIEW projection_projects AS SELECT 'next' project_id, '"+alias+"' workspace_root, NULL deleted_at");
+assert.equal(await evidence('project',checkout),'next');
+sql("DROP VIEW projection_projects");
+await assert.rejects(evidence('project',checkout),/python3 -IB failed/);
 """)
 
     def test_fresh_integration_waits_for_actions_then_publishes(self):
@@ -2141,15 +2157,15 @@ cli('settle','7','1-third-1','declined','The price is correct.');
 data[7]=pin(commit('try-1',data[7].head.sha,{'price.py':"print('a  b')\n"})); bad=false;
 script.together=true;
 const answer=script.reply;
-const pending=[];
-script.reply=(name,opts)=>new Promise(resolve=>{
- pending.push(()=>resolve(answer(name,opts)));
- if(pending.length===3) {
-  const release=()=>{ pending.shift()(); if(pending.length) setImmediate(release); };
-  release();
- }
-});
+const reading=[];
+script.reply=async(name,opts)=>{
+ reading.push(name);
+ await new Promise(setImmediate);
+ assert.equal(reading.length,3,'all three reviewers must start before any answers');
+ return answer(name,opts);
+};
 const two=await review();
+assert.deepEqual(reading.sort(),[first,second,third].map(s=>'review-'+s.name).sort());
 same(two.agents.length,3); same(two.record.rounds.map(r=>r.look||'whole'),['whole','whole']);
 """)
 
