@@ -1842,7 +1842,13 @@ assert.equal((await land('',[7],'',{change:null})).outcome,'merged');
 const id='1-'+first.name+'-1', later='2-'+first.name+'-1', last='3-'+first.name+'-1', why='It charges twice.';
 const ask=()=>JSON.parse(fs.readFileSync(file('decision')));
 const forget=()=>sql("DELETE FROM transcript WHERE event->>'$.id'='risk'");
-const fix=(name,text)=>{ data[7]=pin(commit(name,data[7].head.sha,{'price.py':text})); };
+// Move main so every attempt gets a whole review before testing the owner's decision.
+const fix=(name,text)=>{
+ data.base=commit('main-'+name,data.base,{unrelated:name});
+ git('switch','-q','--detach',data[7].head.sha);
+ git('merge','-q','--no-edit',data.base);
+ data[7]=pin(commit(name,git('rev-parse','HEAD'),{'price.py':text}));
+};
 const tried=()=>{ fs.rmSync(file('decision'),{force:true}); return land('',[7],'',{change:null}); };
 says=()=>({findings:[note({breaks:why,serious:true})]});
 await review(); cli('settle','7',id,'follow-up','Later.','--owner');
@@ -1865,7 +1871,7 @@ const round3=await review(), {brief}=round3.agents[0], no=brief.slice(brief.inde
 assert.equal(no.split('\n')[1],id+': price.py:1 '+why); assert(no.includes('give its ID as the key')); assert(no.includes('start fitsReason with its ID and a colon')); same(no.trim().split('\n').length,2);
 await refused(last+' is '+id+' again');
 // The lead is asked to look for one that names no number, but not when there is nothing to read.
-assert(round3.sends[0].body.includes('The owner said no to '+id+': check yourself whether a finding without that ID is the same fault. If it is, fix it.'),round3.sends[0].body);
+assert(round3.sends.at(-1).body.includes('The owner said no to '+id+': check yourself whether a finding without that ID is the same fault. If it is, fix it.'),round3.sends.at(-1).body);
 // A real repair ends it, and so does his yes.
 cli('settle','7',last,'fixed'); fix('try-3',"print('a    b')\n"); says=()=>({}); assert(!(await review()).sends[0].body.includes('said no to'));
 assert.equal((await tried()).outcome,'merged');
