@@ -283,6 +283,12 @@ class NewMergeToolTest(unittest.TestCase):
         self.assertEqual(change(p, "PRs merged by land")["this"], pw.cell(1))
         self.assertEqual(change(p, "Tries at landing that were refused")["this"], pw.cell(0))
 
+    def test_first_looks_keep_their_time_but_do_not_add_whole_rounds(self):
+        rows = [*new_round(3, "v1", 7, 1), review(at(2.6), "incomplete", "v2", 7, 2, look="first"),
+                review(at(2.5), "recorded", "v2", 7, 2, look="first"), *new_round(2.25, "v2", 7, 3), *new_land(2, "l1", 7)]
+        _, rounds, minutes = self.rounds_and_time(rows)
+        self.assertEqual((rounds, minutes), ("2", "24 h 10 min"))
+
     def test_only_a_new_review_is_a_round(self):
         steps = [review(at(3), "ok", "v1", 7), review(at(3), "refused", "v1", 7), review(at(3), "unchanged", "v1", 7, 1), review(at(3), "reviewed", "v1", 7, stage="result")]
         p, rounds, _ = self.rounds_and_time([*steps, *new_land(2, "l1", 7)])
