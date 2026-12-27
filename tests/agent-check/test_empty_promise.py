@@ -476,7 +476,7 @@ print(json.dumps(prs[(repo, num)]))
             "AGENT_CHECK_GH_BIN": str(self.gh_stub),
             "AGENT_CHECK_T3_DB": str(self.t3_db),
         }
-        for key in ("AGENT_CHECK_INTERNAL", "AGENT_CHECK_GH_OWNER", "AGENT_CHECK_HARNESS", "CODEX_THREAD_ID", "T3CODE_THREAD_ID"):
+        for key in ("AGENT_CHECK_GH_OWNER", "AGENT_CHECK_HARNESS", "CODEX_THREAD_ID", "T3CODE_THREAD_ID"):
             self.env.pop(key, None)
 
     def tearDown(self):
@@ -996,14 +996,26 @@ for line in sys.stdin:
         self.assertNotIn("empty-promise", still_refuses.stderr)
         self.assertEqual(self._log_rows()[-1]["outcome"], "skipped-off")
 
-    def test_recursion_sentinel_and_private_per_session_pending_files(self):
-        nested = self._run_cli(
-            "stop", "--rule", "empty-promise",
-            stdin_obj={"session_id": "s6", "last_assistant_message": "From now on do X.", "stop_hook_active": False},
-            env_extra={"AGENT_CHECK_INTERNAL": "1"},
-        )
-        self.assertEqual(nested.returncode, 0)
+    def test_memory_note_alone_never_proves_follow_through(self):
+        note = self.fake_repo / "MEMORY.md"
+        note.write_text("Batch notifications from now on.")
+        payload = {"session_id": "note", "completed_tools": [{"name": "write", "input": {"path": str(note)}}]}
+        for message, outcome in (
+            ("I will always batch notifications. I saved this in my notes.", "refused"),
+            ("The memory note proves that I made the change.", "dodged-retry"),
+            ("MEMORY.md covers the promise.", "dodged-retry-exhausted"),
+        ):
+            payload["last_assistant_message"] = message
+            result = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload,
+                                   env_extra={"AGENT_CHECK_HARNESS": "pi"})
+            self.assertEqual(self._log_rows()[-1]["outcome"], outcome)
+            self.assertEqual(result.returncode, 0 if outcome == "dodged-retry-exhausted" else 2)
+            self.assertNotIn("Confirmation command", result.stderr)
+            if result.returncode:
+                self.assertIn("board item", result.stderr)
+            payload["stop_hook_active"] = True
 
+    def test_private_per_session_pending_files(self):
         adapter = FileStateAdapter(state_dir=self.state_dir)
         adapter.set_pending_promise(PendingPromise("sess-a", "From now on A", ("a1b2c3d4e5f6a1b2c3d4e5f6",), 0, 10**12, request_id="one"))
         adapter.set_pending_promise(PendingPromise("sess-b", "From now on B", ("111111112222222233333333",), 0, 10**12))
@@ -1029,6 +1041,58 @@ for line in sys.stdin:
         prefixes = ("empty_", "create_", "private_", "readonly_", "executable_", "modify_", "symlink_")
         for py in PKG.rglob("*.py"):
             self.assertFalse(py.name.startswith(prefixes), f"chezmoi prefix on deployed module: {py.name}")
+
+    def test_antigravity_created_at_verifies_commits(self):
+        repo = self.root / "repo"
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        (repo / "worker").write_text("batch(messages)")
+        subprocess.run(["git", "add", "worker"], cwd=repo, check=True)
+        result = subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-m", "Batch messages"],
+            cwd=repo, text=True)
+        path = self.root / "transcript_full.jsonl"
+        for field, when, expected in (("created_at", "2025", 1), ("timestamp", "2025", 1), ("created_at", "2099", 0)):
+            with self.subTest(field=field, when=when):
+                rows = [
+                    {"step_index": 0, "source": "USER_EXPLICIT", field: when + "-01-01T00:00:00Z",
+                     "cwd": str(repo) if field == "created_at" else str(self.root)},
+                    dict(step_index=1, type="PLANNER_RESPONSE", tool_calls=[
+                        dict(name="run_command", args={} if field == "created_at" else {"Cwd": json.dumps(str(repo))})]),
+                    dict(step_index=2, status="DONE", content=result),
+                ]
+                path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                adapter = LiveTurnEvidenceAdapter(t3_db=self.t3_db)
+                adapter.harness = "antigravity"
+                facts = adapter.read_turn_creations(str(path))
+                self.assertEqual(len(facts), expected)
+                if expected:
+                    self.assertIn("Batch messages", facts[0].description)
+
+    def test_long_board_creation_requires_receipt_and_create_action(self):
+        path = self.root / "session.jsonl"
+        for harness in ("claude", "antigravity"):
+            for action, output, count in (("create", '{"id":"saved"}', 1), ("update", '{"id":"saved"}', 0), ("create", "{}", 0)):
+                with self.subTest(harness=harness, action=action, output=output):
+                    args = {"description": "detail " * 300, "action": action, "title": "Batch messages"}
+                    if harness == "claude":
+                        rows = [
+                            dict(type="assistant", message=dict(content=[dict(type="tool_use", id="x", name="mcp__plane__workitem", input=args)])),
+                            dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="x", content=output)])),
+                        ]
+                    else:
+                        rows = [
+                            dict(step_index=0, source="USER_EXPLICIT"),
+                            dict(step_index=1, type="PLANNER_RESPONSE", tool_calls=[dict(name="call_mcp_tool", args={
+                                "ServerName": "plane", "ToolName": "workitem", "Arguments": json.dumps(args)})]),
+                            dict(step_index=2, status="DONE", content=output),
+                        ]
+                    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                    adapter = LiveTurnEvidenceAdapter(t3_db=self.t3_db)
+                    adapter.harness = harness
+                    facts = adapter.read_turn_creations(str(path))
+                    self.assertEqual(len(facts), count)
+                    if count:
+                        self.assertIn("Batch messages", facts[0].description)
 
     def test_antigravity_timestamps_async_tasks_late_card_run_and_parent_dotdot_escape(self):
         ev = LiveTurnEvidenceAdapter(plane_bin=str(self.plane_stub), gh_bin=str(self.gh_stub), t3_db=self.t3_db)

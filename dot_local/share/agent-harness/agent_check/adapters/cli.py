@@ -309,9 +309,6 @@ def main(
             print(str(rollback_path))
             return 0
 
-        if args.cmd == "stop" and os.environ.get("AGENT_CHECK_INTERNAL") == "1":
-            return 0
-
         ep_only_stop = args.cmd == "stop" and bool(args.rule) and all(r == EMPTY_PROMISE_RULE.name for r in args.rule)
         experiment = (args.cmd in ("bench", "utility-sample") or getattr(args, "grade", False)
                       or getattr(args, "model", None) is not None or bool(getattr(args, "message_file", None)))

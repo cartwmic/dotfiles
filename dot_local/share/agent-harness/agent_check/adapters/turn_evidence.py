@@ -165,7 +165,7 @@ def _events_from_claude_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEvent],
                     ev = TurnToolEvent(
                         kind="tool",
                         name=name,
-                        args_text="" if name in ("Write", "Edit", "NotebookEdit") else json.dumps(inp, separators=(",", ":"))[:1500],
+                        args_text="" if name in ("Write", "Edit", "NotebookEdit") else json.dumps(inp, separators=(",", ":")),
                         path=path,
                         confirmed=False,
                         in_repo=in_repo,
@@ -240,7 +240,7 @@ def _events_from_antigravity_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEv
                             or status in ("ERROR", "CANCELLED", "CANCELED", "FAILED")
                         )
                 if name == "run_command":
-                    events.append(TurnToolEvent("command", name, cwd=session_cwd or "", output=nxt_text, failed=failed, confirmed=confirmed))
+                    events.append(TurnToolEvent("command", name, cwd=args.get("Cwd") or session_cwd or "", output=nxt_text, failed=failed, confirmed=confirmed))
                 elif name in ("write_file", "edit_file"):
                     path = args.get("Path", "")
                     events.append(
@@ -262,7 +262,7 @@ def _events_from_antigravity_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEv
                         TurnToolEvent(
                             kind="tool",
                             name=full,
-                            args_text=args.get("Arguments", "")[:1500],
+                            args_text=args.get("Arguments", ""),
                             output=nxt_text,
                             failed=failed,
                             confirmed=confirmed,
@@ -274,7 +274,7 @@ def _events_from_antigravity_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEv
                         TurnToolEvent(
                             kind="tool",
                             name=tname or name,
-                            args_text=args.get("arguments", "")[:1500],
+                            args_text=args.get("arguments", ""),
                             output=nxt_text,
                             failed=failed,
                             confirmed=confirmed,
@@ -285,7 +285,7 @@ def _events_from_antigravity_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEv
                         TurnToolEvent(
                             kind="tool",
                             name=name,
-                            args_text=json.dumps(args, separators=(",", ":"))[:1500],
+                            args_text=json.dumps(args, separators=(",", ":")),
                             output=nxt_text,
                             failed=failed,
                             confirmed=confirmed,
@@ -615,7 +615,7 @@ class LiveTurnEvidenceAdapter:
         if is_agy:
             events, cwd = _events_from_antigravity_rows(rows)
             if not self._turn_start:
-                self._turn_start = next((row.get("timestamp") for row in reversed(rows) if row.get("source") == "USER_EXPLICIT"), None)
+                self._turn_start = next((row.get("created_at") or row.get("timestamp") for row in reversed(rows) if row.get("source") == "USER_EXPLICIT"), None)
         else:
             events, cwd = _events_from_claude_rows(rows)
             if not self._turn_start:
