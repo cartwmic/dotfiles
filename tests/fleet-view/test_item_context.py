@@ -162,7 +162,10 @@ class ItemContextPureTests(unittest.TestCase):
             },
         ]
         links_map = {"m-0002": {"board_items": ["AGENT-725"], "open_question": False}}
-        ctx = ic.build_board_context("AGENT-725", plane_entry, t3_msgs, unread_items, links_map)
+        ctx = ic.build_board_context(
+            "AGENT-725", plane_entry, t3_msgs, unread_items, links_map,
+            next_asst_by_msg={"m-open": []}, looked_up_mids={"m-open"},
+        )
         block = ic.format_context_block([ctx])
         open_idx = next(i for i, l in enumerate(block) if "[OPEN — no answer yet]" in l)
         ans_idx = next(i for i, l in enumerate(block) if "Small models caught 87 of 96" in l)
@@ -222,7 +225,7 @@ class ItemContextPureTests(unittest.TestCase):
         )
         self.assertIn("Let the cameras ignore their on-screen clock?", ctx721["first_ask"]["replied_to"])
 
-        # Unlinked question with Main replies after -> chronological "[unlinked — judge from Main's next replies]", NEVER false "[OPEN — no answer yet]"
+        # Unlinked question with Main replies after -> chronological "[not linked, judge from these]", NEVER false "[OPEN — no answer yet]"
         ctx_unlinked = ic.build_board_context(
             "AGENT-713",
             {
@@ -243,9 +246,10 @@ class ItemContextPureTests(unittest.TestCase):
                     {"created_at": "2026-12-27T06:49:31Z", "text": "Here's the answer on why Claude burns so fast: code reviews decide it."},
                 ]
             },
+            looked_up_mids={"m-burn"},
         )
         block = "\n".join(ic.format_context_block([ctx_unlinked]))
-        self.assertIn("[unlinked — judge from Main's next replies]", block)
+        self.assertIn("[not linked, judge from these]", block)
         self.assertIn("mostly reviews and coordination", block)
         self.assertNotIn("[OPEN — no answer yet]", block)
 
@@ -327,11 +331,12 @@ class ItemContextPureTests(unittest.TestCase):
                 "m-2": {"created_at": "2026-12-26T01:00:00Z", "text": "when will the second reader be live?", "is_owner": True},
             },
             [], {},
+            next_asst_by_msg={"m-2": []}, looked_up_mids={"m-2"},
         )
         self.assertIsNone(ctx_else["qa"][0]["answer"])
         self.assertTrue(ctx_else["qa"][0]["open"])
 
-        # 5. Unlinked unread item: short owner msg quotes exact words; >350 char multi-item owner msg notes multi-item; agent msg -> none on record
+        # 5. Unlinked unread item: short owner msg quotes exact words; >350 char owner msg notes length & opening words; agent msg -> none on record
         t3_mix = {
             "m-agent": {"created_at": "2026-12-26T10:00:00Z", "text": "Agent update", "is_owner": False},
             "m-short": {"created_at": "2026-12-25T10:00:00Z", "text": "how much OpenRouter credit is left?", "is_owner": True},
@@ -339,7 +344,92 @@ class ItemContextPureTests(unittest.TestCase):
         }
         self.assertIn("none on record", ic._format_unlinked_unread_context({"asked_message_id": "m-agent"}, t3_mix, False))
         self.assertIn('First ask (25 Dec): "how much OpenRouter credit is left?"', ic._format_unlinked_unread_context({"asked_message_id": "m-short"}, t3_mix, False))
-        self.assertIn("covered multiple items", ic._format_unlinked_unread_context({"asked_message_id": "m-multi"}, t3_mix, False))
+        long_line = ic._format_unlinked_unread_context({"asked_message_id": "m-multi"}, t3_mix, False)
+        self.assertIn("is long (509 chars)", long_line)
+        self.assertIn("starts:", long_line)
+        self.assertNotIn("covered multiple items", long_line)
+
+    def test_single_open_rule_multi_quote_parser_and_shared_msg_single_answer(self):
+        # 1. Single rule: date-only quote with NO T3 pointer NEVER prints "[OPEN — no answer yet]"
+        ctx_no_id = ic.build_board_context(
+            "AGENT-636",
+            {"name": "Car voice", "description_html": '<p>Michael, 24 December 2026, in Main: "did I have a plane item to automate starting my Nissan ariya?"</p>'},
+            {}, [], {},
+            next_asst_by_msg={}, looked_up_mids=set(),
+        )
+        blk_no_id = "\n".join(ic.format_context_block([ctx_no_id]))
+        self.assertNotIn("[OPEN — no answer yet]", blk_no_id)
+        self.assertIn("[not linked, judge from these", blk_no_id)
+
+        # 2. Exact source of quoted words attaches pointers to pointerless legacy quotes above it (AGENT-636)
+        p636 = ic.parse_plane_description(
+            '<p>Michael, 24 December 2026, in Main: "did I have a plane item to automate starting my Nissan ariya?"</p>'
+            '<p>Michael, 26 December 2026, 02:09Z, in Main: "just having a button is sufficient"</p>'
+            '<p>Exact source of quoted words: 2026-12-25T00:14:10Z, Main 9180a473-0f8c-4132-b1da-a0b248f4e40a; '
+            '2026-12-26T02:09:04Z, t3:a6ef7baf-c273-4a3e-91f8-535cef4d7aaf/8dba2dd1-0dc9-4cbf-a15a-8d5ad1763f73.</p>'
+        )
+        self.assertEqual(p636["asks"][0]["ptrs"], [("", "9180a473-0f8c-4132-b1da-a0b248f4e40a")])
+        self.assertEqual(p636["asks"][1]["ptrs"][0][1], "8dba2dd1-0dc9-4cbf-a15a-8d5ad1763f73")
+
+        # 3. Multi-quote lines (AGENT-535 3 a.m. update, AGENT-578 3-quote legacy line) & topic-labelled quotes (AGENT-473)
+        p535 = ic.parse_plane_description(
+            '<p>Additional Michael\'s words (2026-12-24T08:29:59Z, Main a0dbd580-b90c-4ad2-afdc-5410d78c1d93): '
+            '"no it must be included in the environments wide update" and '
+            '(2026-12-24T20:13:17Z, Main 16bc8805-a22b-42c1-a0b6-e7805f993603): '
+            '"Updates need to happen not at 5.30 a.m. I would expect all updates should happen at 3 a.m."</p>'
+        )
+        self.assertEqual(len(p535["asks"]), 2)
+        self.assertIn("3 a.m.", p535["asks"][1]["excerpt"])
+
+        p578 = ic.parse_plane_description(
+            '<p>Michael, 5 December 2026, 01:23Z: "we\'ll migrate the agent-steward to be called the "homelab steward" that manages all things homelab". '
+            '07:18Z, on app updates: "?? I thought we had agreed the new homelab steward would handle this". '
+            '24 December, 18:02Z: "it should be allowed to fix things .. wtf."</p>'
+        )
+        self.assertEqual(len(p578["asks"]), 3)
+        self.assertEqual(p578["asks"][1]["date_hint"], "5 Dec")
+        self.assertEqual(p578["asks"][2]["date_hint"], "24 Dec")
+
+        p473 = ic.parse_plane_description(
+            '<p>Owner\'s goal (Michael, 24 December 2026, 21:59Z, Main 159986da-5042-4cf6-a9e5-c1351839953c): "I need to trust that it can capture issues"</p>'
+            '<p>Michael\'s words — daily failures page (2026-12-25T00:50:11Z, Main f317565e-b7eb-4dbc-888a-a9690b5e5b88): "I\'d like this Monday page to be made daily. is that practical and useful?"</p>'
+            '<p>Michael\'s words — changes to the reviewers\' instructions (2026-12-25T07:01:25Z, Main 3babf81a-17e5-4261-8fe7-e6fd406ac6ce): "warn" (to: only warn, or block).</p>'
+        )
+        self.assertEqual(len(p473["asks"]), 3)
+        self.assertIn("trust that it can capture issues", p473["asks"][0]["excerpt"])
+        self.assertEqual(p473["asks"][2]["reply_hint"], "only warn, or block")
+
+        # 4. Two questions in ONE message with ONE tagged answer: first question with 0 overlap does NOT steal second's answer!
+        ctx_pair = ic.build_board_context(
+            "AGENT-725",
+            {
+                "name": "Made-up claims",
+                "description_html": (
+                    "<p>stop bad claims</p><p>Said: t3:main-1/m-init</p>"
+                    "<p>where is my catch-up context?</p><p>Said: t3:main-1/m-both</p>"
+                    "<p>also is the second reader live yet?</p><p>Said: t3:main-1/m-both</p>"
+                ),
+            },
+            {
+                "m-init": {"created_at": "2026-12-25T01:00:00Z", "text": "stop bad claims", "is_owner": True},
+                "m-both": {"created_at": "2026-12-26T05:00:00Z", "text": "where is my catch-up context? also is the second reader live yet?", "is_owner": True},
+            },
+            [
+                {
+                    "id": "m-0099", "title": "Second reader status",
+                    "request": "Asked if the second reader is live yet",
+                    "result": "Second reader is live on dotfiles now.",
+                    "asked_at": "2026-12-26T05:00:00Z", "asked_message_id": "m-both",
+                    "updated_at": "2026-12-26T05:05:00Z", "status": "unread",
+                }
+            ],
+            {"m-0099": {"board_items": ["AGENT-725"], "open_question": False}},
+            next_asst_by_msg={"m-both": []}, looked_up_mids={"m-both"},
+        )
+        by_q = {q["question"]: q for q in ctx_pair["qa"]}
+        self.assertIsNone(by_q["where is my catch-up context?"]["answer"])
+        self.assertTrue(by_q["where is my catch-up context?"]["open"])
+        self.assertIn("Second reader is live", by_q["also is the second reader live yet?"]["answer"])
 
     def test_plane_429_stops_fetching_and_bulk_recency_list_preserves_newest(self):
         items = {
@@ -429,6 +519,9 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                 ("msg-q-open", "user", "user", "2026-12-27T04:00:00Z", "is the small model tested on full history yet?"),
                 ("msg-q-ans", "user", "user", "2026-12-26T18:00:00Z", "why weren't we using the newest decision models?"),
                 ("msg-doc-ask", "user", "user", "2026-12-25T10:00:00Z", "compare TextFold alternatives for phone reading"),
+                # Chat-only sync-linked question with a Main reply 3 hours later (tests 4-neon-2 + no 2h cutoff!)
+                ("msg-chat-only", "user", "user", "2026-12-26T20:00:00Z", "did the second reader catch real bugs?"),
+                ("asst-chat-only", "assistant", "assistant", "2026-12-26T23:05:00Z", "Yes, the second reader caught 17 of 29 real errors in replay."),
                 # Agent delivery naming AGENT-725 explicitly (3-astra-3)
                 ("msg-agent-delivery", "user", "agent", "2026-12-27T05:00:00Z", "AGENT-725 update: proof-first test results ready."),
             ]:
@@ -541,10 +634,22 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                         "source_message_id": "msg-agent-delivery", "in_backlog": False, "status": "unread",
                         "seen_at": None, "seen_version_at": None, "seen_message_id": None, "seen_how": None, "restored_at": None,
                     },
+                    {
+                        "id": "m-0005", "subject": "Change workflow", "kind": "answer",
+                        "title": "Did second reader catch real bugs?", "request": "did the second reader catch real bugs?",
+                        "result": "Pending answer",
+                        "links": [], "asked_at": "2026-12-26T20:00:00Z", "asked_message_id": "msg-chat-only",
+                        "updated_at": "2026-12-26T20:01:00Z", "recorded_at": "2026-12-26T20:01:00Z",
+                        "source_message_id": "msg-chat-only", "in_backlog": False, "status": "seen",
+                        "seen_at": "2026-12-26T20:02:00Z", "seen_version_at": None, "seen_message_id": None, "seen_how": None, "restored_at": None,
+                    },
                 ]
             }))
             ur_path.with_suffix(".links.json").write_text(json.dumps({
-                "version": 1, "items": {"m-0001": {"board_items": ["AGENT-725"], "open_question": False}}
+                "version": 1, "items": {
+                    "m-0001": {"board_items": ["AGENT-725"], "open_question": False},
+                    "m-0005": {"board_items": ["AGENT-725"], "open_question": True},
+                }
             }))
 
             fake_plane = FakePlaneServer(items={
@@ -593,11 +698,13 @@ class FleetViewOwnerContextIntegrationTests(unittest.TestCase):
                     nxt = text.find("\n# ", start + len(marker))
                     return text[start:nxt] if nxt >= 0 else text[start:]
 
-                # 1. Waits for the owner: linked card + open-before-answered + unlinked card writer-only note
+                # 1. Waits for the owner: linked card + open-before-answered + chat-only 3h-later reply found + unlinked card writer-only note
                 waits_sec = section(out1, "Waits for the owner")
                 self.assertIn("Owner context (AGENT-725):", waits_sec)
                 self.assertIn("stop made-up claims from reaching me", waits_sec)
                 self.assertLess(waits_sec.index("[OPEN — no answer yet]"), waits_sec.index("Gemini Decision 2 plus Guardian"))
+                self.assertIn("[not linked, judge from these] Asked 26 Dec: \"did the second reader catch real bugs?\"", waits_sec)
+                self.assertIn("caught 17 of 29 real errors in replay", waits_sec)
                 self.assertIn("Owner context (for writer only — none on record", waits_sec)
 
                 # 2. Unread results: tagged m-0001, unlinked doc m-0002 with owner's real T3 words, folded m-0003, AND delivery m-0004 following AGENT-725!
