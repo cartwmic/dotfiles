@@ -150,7 +150,7 @@ def _match_creation_segment(seg: str, seg_offset: int) -> Tuple[str, int, int] |
     return None
 
 
-def find_creation_command(command: str) -> Tuple[str, int, int] | None:
+def _find_creation_command(command: str) -> Tuple[str, int, int] | None:
     cleaned = _strip_heredoc_bodies(command)
     quote = ""
     escaped = False
@@ -229,15 +229,13 @@ def extract_turn_creations(events: Sequence[TurnToolEvent]) -> Tuple[TurnCreatio
                     snippet = f" ({ev.detail[:2400]})" if ev.detail else ""
                     out.append(TurnCreation("code-edit", f"Edited file: {ev.path[:240]}{snippet}"))
         elif ev.kind == "command":
-            hit = find_creation_command(ev.command)
+            hit = _find_creation_command(ev.command)
             if hit is not None:
                 cmd_name, start_pos, end_pos = hit
                 if cmd_name.lower().startswith(("decision-open", "change")):
                     out.append(TurnCreation("card-candidate", ev.output))
                     continue
                 out.append(TurnCreation("command", _with_output(f"Ran {cmd_name}: {_command_excerpt(ev.command, start_pos, end_pos)}", ev.output)))
-            elif ev.name == "repo-shell":
-                out.append(TurnCreation("command", f"Successful command in repository (require a code change, exclude reads and notes): {ev.command[:2400]}"))
         elif ev.kind == "file_change":
             if ev.in_repo and ev.path and not is_note_path(ev.path):
                 snippet = f" ({ev.detail[:2400]})" if ev.detail else ""

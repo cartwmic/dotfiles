@@ -2,11 +2,8 @@
 """Cursor relay for `agent-check stop` (personal profile only; closes dotfiles#1334).
 
 Cursor has no turn-end hook that carries both the reply text and the power to continue: `afterAgentResponse` has the text (stdin `text`, with
-`conversation_id` and `generation_id`) but cannot block, and `stop` can answer {"followup_message": ...} but has no text. The relay uses five events:
+`conversation_id` and `generation_id`) but cannot block, and `stop` can answer {"followup_message": ...} but has no text. So two hooks relay:
 
-  cursor_agent_check.py after-edit       saves a scrubbed repository edit for the generation.
-  cursor_agent_check.py post-tool        saves evidence of completed commands, board creations and launches.
-  cursor_agent_check.py child-stop       moves completed child evidence to its parent generation.
   cursor_agent_check.py after-response   saves `text` to <state>/cursor-reply/<conversation_id>--<generation_id>.txt (atomic, mode 0600), prints {}.
   cursor_agent_check.py stop             reads that file, runs `agent-check stop --deadline 20` on it, and when agent-check refuses prints
                                          {"followup_message": <agent-check's message>}, which Cursor queues as the next prompt. Otherwise prints {}.
@@ -29,7 +26,6 @@ Always prints exactly one JSON object and exits 0 (fails open). Every miss is on
 (AGENT_OPS_STATE_DIR, else XDG_STATE_HOME/agent-ops, else ~/.local/state/agent-ops); tests/cursor pins the two together.
 Kill switches and modes live in agent-check (agent_check/CONTRACT.md); this file knows none of them. `AGENT_CHECK_BIN` overrides the binary (tests).
 """
-import hashlib
 import json
 import os
 import re
@@ -114,10 +110,6 @@ def after_response(data):
     if not isinstance(text, str) or not conversation:
         miss("after-response", conversation, "bad-json")
         return {}
-    return save_private(reply_path(conversation, generation), text)
-
-
-def save_private(path, text):
     directory = reply_dir()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(directory, 0o700)
@@ -128,7 +120,7 @@ def save_private(path, text):
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        os.replace(tmp, reply_path(conversation, generation))
     except BaseException:
         try:
             os.unlink(tmp)
@@ -136,46 +128,6 @@ def save_private(path, text):
             pass
         raise
     return {}
-
-
-def turn_prefix(generation):
-    return hashlib.sha256(generation.encode()).hexdigest()
-
-
-def take_tools(generation):
-    tools = []
-    for path in reply_dir().glob(turn_prefix(generation) + "-*.edit"):
-        try:
-            tools.extend(json.loads(path.read_text(encoding="utf-8")))
-        finally:
-            remove(path)
-    return tools
-
-
-def save_tools(event, data):
-    generation = data.get("generation_id")
-    if not generation:
-        return {}
-    if event == "child-stop":
-        tools = []
-        for child in {data.get("subagent_id"), data.get("child_conversation_id")} - {None, "", generation}:
-            tools.extend(take_tools(child))
-        if data.get("status") != "completed":
-            return {}
-        if data.get("modified_files") and not any(tool and tool["name"] == "edit" for tool in tools):
-            tools.append(None)
-    else:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-        try:
-            from agent_check.adapters.turn_evidence import cursor_completed_tool
-        finally:
-            sys.path.pop(0)
-        tool = cursor_completed_tool(data)
-        tools = [tool] if tool else []
-    if not tools:
-        return {}
-    prefix = turn_prefix(generation)
-    return save_private(reply_dir() / f"{prefix}-{os.urandom(12).hex()}.edit", json.dumps(tools))
 
 
 def remove(path):
@@ -195,11 +147,11 @@ def wait_for(path, seconds):
         time.sleep(POLL_S)
 
 
-def run_check(conversation, generation, text, active, tools):
+def run_check(conversation, generation, text, active):
     """Run `agent-check stop` and return the hook answer. Anything but a recognised refusal is {} (and a miss when it was an error)."""
     deadline = env_float("CURSOR_AGENT_CHECK_DEADLINE_S", DEFAULT_DEADLINE_S)
     payload = {"hook_event_name": "Stop", "session_id": str(conversation), "turn_id": str(generation),
-               "last_assistant_message": text, "stop_hook_active": active, "completed_tools": tools}
+               "last_assistant_message": text, "stop_hook_active": active}
     stdin = json.dumps(payload)
     try:
         done = subprocess.run([agent_check_bin(), "stop", "--deadline", f"{deadline:g}"], input=stdin, capture_output=True, text=True,
@@ -224,10 +176,6 @@ def stop(data):
         miss("stop", conversation, "bad-json")
         return {}
     path = reply_path(conversation, generation)
-    tools = take_tools(generation) if generation != NO_GENERATION else None
-    if tools and None in tools:
-        miss("stop", conversation, "missing-child-edit")
-        tools = None
     if data.get("status") != "completed":
         remove(path)
         miss("stop", conversation, "not-completed", status=str(data.get("status"))[:20])
@@ -246,14 +194,14 @@ def stop(data):
                 sys.path.pop(0)
             text = LiveTurnEvidenceAdapter(session=conversation).cursor_reply()
             if text.strip():
-                return run_check(conversation, generation, text, active, tools)
+                return run_check(conversation, generation, text, active)
             miss("stop", conversation, "no-reply-file")
         return {}
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     finally:
         remove(path)
-    return run_check(conversation, generation, text, active, tools)
+    return run_check(conversation, generation, text, active)
 
 
 def main(argv):
@@ -266,8 +214,6 @@ def main(argv):
         conversation = data.get("conversation_id")
         if event == "after-response":
             answer = after_response(data)
-        elif event in ("after-edit", "post-tool", "child-stop"):
-            answer = save_tools(event, data)
         elif event == "stop":
             answer = stop(data)
         else:

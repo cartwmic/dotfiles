@@ -784,17 +784,13 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         new_adapter = self._adapter_rows()[before_adapter:]
         self.assertTrue(any(r.get("reason") == "no-reply-file" for r in new_adapter), f"expected no-reply-file adapter row, got {new_adapter}")
         self.assertFalse(blocked)
+        t3_store.add(self.ep_t3_home, "orchestration_v2_projection_turn_items", thread_id="t3-thread-cursor",
+                     run_id="run-cursor", ordinal=1, type="assistant_message", status="completed",
+                     payload_json=json.dumps({"text": PROMISE_REPLY}))
         before_stop = len(self._stop_rows("empty-promise"))
-        outcomes = []
-        for ordinal, text in enumerate((PROMISE_REPLY, "It was only an intention.", "I take it back."), 1):
-            t3_store.add(self.ep_t3_home, "orchestration_v2_projection_turn_items", thread_id="t3-thread-cursor",
-                         run_id="run-cursor", ordinal=ordinal, type="assistant_message", status="completed",
-                         payload_json=json.dumps({"text": text}))
-            blocked, _ = self._run_stop("cursor", mode, text, save_cursor_reply=False, continuation=ordinal > 1)
-            outcomes.append(blocked)
+        blocked, _ = self._run_stop("cursor", mode, PROMISE_REPLY, save_cursor_reply=False)
         rows = self._stop_rows("empty-promise")[before_stop:]
-        self.assertEqual([row["outcome"] for row in rows], ["refused", "dodged-retry", "dodged-retry-exhausted"])
-        return outcomes == [True, True, False]
+        return blocked and bool(rows) and rows[-1]["outcome"] == "refused"
 
     RUNNERS = {
         "refuse-pattern-kill": _run_refuse_pattern_kill,
@@ -840,68 +836,6 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                                 new_rows = self._stop_rows("empty-promise")[before:]
                                 self.assertTrue(new_rows, f"expected empty-promise log row for {harness} ({mode}), got none (possible reply drop)")
                                 self.assertEqual(new_rows[-1]["outcome"], "counted")
-
-    def test_standalone_cursor_requires_action_then_credits_the_matching_edit(self):
-        session = "cursor-alone"
-
-        def stop(retry=False):
-            return self._run_stop("cursor", "standalone", PROMISE_REPLY, session=session, continuation=retry)[0]
-
-        self.assertTrue(stop())
-        self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], "refused")
-        repo = self.tmp / "project"
-        repo.mkdir()
-        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-        target = repo / "notifications.py"
-        target.write_text(NOTIFICATIONS_CODE)
-        command = self._hook_cmd("cursor", "afterFileEdit", "cursor_agent_check.py")
-        self.assertIsNotNone(command)
-        edit = {"conversation_id": session, "generation_id": f"gen-{self.turn + 1}",
-                "file_path": str(target), "edits": [{"old_string": "", "new_string": NOTIFICATIONS_CODE}]}
-        done = self._sh(command, json.dumps(edit), self._env("standalone", "cursor"))
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertFalse(stop(retry=True))
-        self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], "followed-through")
-        self.assertTrue(stop())
-
-    def test_cursor_matches_only_completed_work_in_this_generation(self):
-        env = self._env("standalone", "cursor")
-        repo = self.tmp / "work"
-        (repo / ".git").mkdir(parents=True)
-        path = repo / "batch.py"
-        path.write_text(NOTIFICATIONS_CODE)
-
-        def event(kind, generation=None, **fields):
-            cmd = self._hook_cmd("cursor", kind, "cursor_agent_check.py", fields.get("tool_name"))
-            self.assertIsNotNone(cmd)
-            data = dict(conversation_id="original", generation_id=generation or f"gen-{self.turn + 1}", **fields)
-            done = self._sh(cmd, json.dumps(data), env)
-            self.assertEqual(done.returncode, 0, done.stderr)
-
-        def check(expected):
-            self._run_stop("cursor", "standalone", PROMISE_REPLY, session="resumed")
-            self.assertEqual(self._stop_rows("empty-promise")[-1]["outcome"], expected)
-
-        deletion = [{"old_string": "reply_to_notifications([message], send)", "new_string": ""}]
-        event("afterFileEdit", file_path=str(path), edits=deletion)
-        check("pass-backed")
-        event("afterFileEdit", "worker", file_path=str(path), edits=deletion)
-        event("subagentStop", subagent_id="worker", status="completed")
-        check("pass-backed")
-        for command in ("plane-item add PROJ --title 'Batch routine wakes'", "git commit -m 'Batch routine wakes'",
-                        "sed -i s/notify/reply_to_notifications/ batch.py"):
-            for code in (1, 0):
-                event("postToolUse", tool_name="Shell", tool_input={"command": command, "cwd": str(repo)},
-                      tool_output=json.dumps({"exitCode": code, "output": ""}))
-                check("refused" if code else "pass-backed")
-        for name, args in (("MCP:workitem", {"action": "create", "title": "Batch routine wakes"}),
-                           ("MCP:t3_thread_launch", {"prompt": "Batch routine wakes"}),
-                           ("CallDynamicTool", {"namespace": "t3_code", "toolName": "t3_thread_launch",
-                                                "arguments": '{"prompt":"Batch routine wakes"}'})):
-            for failed in (True, False):
-                event("postToolUse", tool_name=name, tool_input=args,
-                      tool_output=json.dumps({"isError": failed, "content": [{"text": "ok"}]}))
-                check("refused" if failed else "pass-backed")
 
     def test_agent_724_live_scenarios_plan_and_board_comment_retry(self):
         plan_blocked, plan_msg = self._run_stop("claude", "standalone", ONE_JOB_PLAN_REPLY, session="plan-sess")

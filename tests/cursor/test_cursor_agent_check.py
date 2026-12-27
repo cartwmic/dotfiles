@@ -134,44 +134,6 @@ class RelayTests(unittest.TestCase):
         for p in self.state.rglob("*.jsonl"):
             self.assertNotIn("SECRET-REPLY-BODY", p.read_text(), p.name)
 
-    def test_completed_edits_are_private_and_consumed_once_by_the_matching_turn(self):
-        repo = self.root / "project"
-        (repo / ".git").mkdir(parents=True)
-        data = {"conversation_id": "conv-1", "generation_id": "gen-1", "file_path": str(repo / "app.py"),
-                "edits": [{"old_string": "removed text", "new_string": "batch(messages)"}]}
-        self.relay("after-edit", data)
-        edit, = (self.state / "cursor-reply").glob("*.edit")
-        self.assertEqual(edit.stat().st_mode & 0o777, 0o600)
-        self.assertNotIn("removed text", edit.read_text())
-        for gen in ("other", "gen-1", "gen-1"):
-            self.after(gen=gen)
-            self.relay("stop", self.stop_payload(gen=gen))
-        other, current, later = [call["stdin"]["completed_tools"] for call in self.calls()]
-        self.assertEqual((other, later), ([], []))
-        self.assertIn("Added: batch(messages)", current[0]["input"]["new_string"])
-        self.assertFalse(edit.exists())
-        self.relay("after-edit", data)
-        self.relay("stop", self.stop_payload(status="aborted"))
-        self.assertFalse(list((self.state / "cursor-reply").glob("*.edit")))
-
-    def test_incomplete_child_evidence_and_missing_generation_are_not_empty_turns(self):
-        self.relay("child-stop", {"generation_id": "gen-1", "child_conversation_id": "child",
-                                  "status": "completed", "modified_files": ["app.py"]})
-        for generation in ("gen-1", ""):
-            self.after(gen=generation)
-            self.relay("stop", self.stop_payload(gen=generation))
-            self.assertIsNone(self.calls()[-1]["stdin"]["completed_tools"])
-        self.assertIn("missing-child-edit", [row["reason"] for row in self.adapter_rows()])
-
-    def test_cancelled_child_work_cannot_back_a_parent_or_later_reply(self):
-        self.relay("post-tool", {"generation_id": "child", "tool_name": "Shell",
-                                 "tool_input": {"command": "git commit -m batch"}, "tool_output": '{"exitCode":0}'})
-        self.relay("child-stop", {"generation_id": "gen-1", "child_conversation_id": "child", "status": "aborted"})
-        for generation in ("gen-1", "child"):
-            self.after(gen=generation)
-            self.relay("stop", self.stop_payload(gen=generation))
-            self.assertEqual(self.calls()[-1]["stdin"]["completed_tools"], [])
-
     def test_missing_file_uses_only_a_finished_reply_at_the_end_of_the_live_cursor_run(self):
         home = self.root / "t3"
         self.env.update(T3CODE_HOME=str(home), CURSOR_AGENT_CHECK_WAIT_S="0")
