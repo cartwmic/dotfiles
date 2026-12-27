@@ -219,6 +219,7 @@ async function settle() {
   const { reviewers } = loadSeatModels();
   let record = readRecord(repo, Number(arg));
   if (!record?.rounds.length) throw Error("There is no review of #" + arg + ". Run change review " + arg);
+  const required = await requiredReviewers(record, reviewers, landIo({ repo, projectPath: process.cwd() }).evidence);
   const owner = rest.includes("--owner");
   const [id, mark, reason = "", ...extra] = rest.filter(word => word !== "--owner");
   if (id) {
@@ -263,7 +264,7 @@ async function settle() {
     }
   }
   const last = record.rounds.at(-1);
-  const open = openReasons(record, last.head, last.intent, await requiredReviewers(record, reviewers, landIo({ repo, projectPath: process.cwd() }).evidence));
+  const open = openReasons(record, last.head, last.intent, required);
   console.log(open.length ? "Still open for " + last.head.slice(0, 9) + ": " + open.join("; ") : "The review of " + last.head.slice(0, 9) + " is complete.");
   return { repo, pr: record.pr, open: open.length, ...(id ? { finding: id, mark, reason, owner, trigger: !!record.findings.find(item => item.id === id).happens } : {}) };
 }

@@ -446,3 +446,9 @@ it("a refill after the promise was recorded cancels it even before the promised 
     assert.deepEqual(before.allowances[0]!.expected, expected.codex);
   }
 });
+
+it("keeps fractional weekly room for spending decisions while rounding the notice", () => {
+  const r = run(t3(account("antigravity", [{ used: 96.39249 }])));
+  assert.ok(Math.abs(r.allowances[0]!.left! - 3.60751) < 1e-8);
+  assert.match(texts(r).join(" "), /4% left/);
+});

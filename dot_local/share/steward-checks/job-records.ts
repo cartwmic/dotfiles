@@ -21,7 +21,7 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
   const groups = new Map<string, Turn[]>();
   const metadata = new Map<string, ReturnType<typeof meta.get>>();
   // Match the executed-run index. A turn can begin before the first reading.
-  const rows = db.prepare(`SELECT requested_at,thread_id,provider_instance_id,json_extract(payload_json,'$.modelSelection.model') AS model,
+  const rows = db.prepare(`SELECT run_id,requested_at,thread_id,provider_instance_id,json_extract(payload_json,'$.modelSelection.model') AS model,
     json_extract(payload_json,'$.startedAt') AS started,completed_at FROM orchestration_v2_projection_runs
     WHERE rowid IN (
       SELECT rowid FROM orchestration_v2_projection_runs
@@ -45,6 +45,7 @@ export function recentTurns(db: DatabaseSync, since: number, starts = new Map<st
     const prior = first && created < since && (lead || player) ? preceding.get(id, String(row.requested_at)) : undefined;
     turns.push({
       id,
+      turnId: String(row.run_id),
       kind: lead ? "lead" : player ? "player" : "other",
       standing: standingThread(String(m?.title)),
       created,

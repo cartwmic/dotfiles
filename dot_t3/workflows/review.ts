@@ -7,7 +7,7 @@ import { intentBody } from "../../.local/share/agent-harness/change/intent.ts";
 import { askedRound, assignment, circles as judgeCircles, claimedLines, doubts, finished, firstLook, firstLookPassed, fitsKey, fitsQuestion, lineKeys, madeUp, markKey, matchesExecution, mustHold, needsAnswer, newRound, repairList, withMark } from "../../.local/share/agent-harness/change/review.ts";
 import type { Finding, Reviewed, Seat } from "../../.local/share/agent-harness/change/review.ts";
 import { chunks, hunks, unitText } from "../../.local/share/agent-harness/change/units.ts";
-import { harnessOfInstance, loadSeatModels, modelOf, reviewRule, selectedReviewers } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
+import { harnessOfInstance, loadSeatModels, modelOf, selectedReviewers } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import type { Reviewer } from "../../.local/share/agent-harness/seats/load-seat-models.ts";
 import { agentCheckBin, runCommand } from "../../.local/share/agent-harness/agent_check/intent-check.ts";
 import { endNoticeOnce, readThreadId, safeWorkflowRow, sendToThread } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
@@ -172,7 +172,7 @@ workflow("review", {
     return value ?? { outcome: "failed", summary: reason! };
   });
 
-  const panel = reviewRule() ? yield* attempt("review-panel", "selection", async () => {
+  const panel = yield* attempt("review-panel", "selection", async () => {
     const pin = await io.pin(p.pr);
     const last = readRecord(p.repo, p.pr)?.rounds.at(-1);
     const prior = last && await io.evidence("review-panel", last.run, p.repo, String(p.pr), last.head);
@@ -185,8 +185,8 @@ workflow("review", {
     if (!choice.accounts) throw Error(choice.reason ?? "Wait for reviewer allowances");
     selectedReviewers(loadSeatModels().reviewers, choice.accounts);
     return { head: pin.head, accounts: choice.accounts };
-  }) : undefined;
-  if (panel?.reason) return yield* end(Date.now(), () => ({ outcome: "refused", summary: panel.reason! }));
+  });
+  if (panel.reason) return yield* end(Date.now(), () => ({ outcome: "refused", summary: panel.reason! }));
   const pass = (s: string, checked?: Loaded) => Effect.gen(function* () {
   const opened = yield* attempt("load" + s, "load", async () => {
     const start = Date.now();
@@ -200,8 +200,8 @@ workflow("review", {
     await io.take(p.pr, run.id);
     const covers = claimedLines(item.body, item.intent.lines.length);
     const allSeats = loadSeatModels().reviewers;
-    if (panel && panel.value.head !== item.head) throw Error("The change moved during reviewer selection");
-    const reviewers = panel ? selectedReviewers(allSeats, panel.value.accounts) : allSeats;
+    if (panel.value.head !== item.head) throw Error("The change moved during reviewer selection");
+    const reviewers = selectedReviewers(allSeats, panel.value.accounts);
     // The round opens before git runs, so a fix marked from here on waits for the next round.
     const at = { head: item.head, fork: item.fork, intent: item.intent.sha256, run: run.id, required: reviewers.map(({ name, model }) => ({ name, model })) };
     const record = addEntry(p.repo, p.pr, now => {
@@ -209,7 +209,7 @@ workflow("review", {
       const raisers = firstLook(now, at, at.required);
       const opening = raisers.length ? { ...at, look: "first" as const, required: raisers } : at;
       const previous = now.rounds.at(-1);
-      const changed = panel && previous && JSON.stringify(previous.required) !== JSON.stringify(opening.required);
+      const changed = previous && JSON.stringify(previous.required) !== JSON.stringify(opening.required);
       return !changed && newRound(now, opening) === now ? null : { type: "round", ...opening };
     });
     const round = record.rounds.length;
@@ -249,7 +249,7 @@ workflow("review", {
         const source = raiser?.answerRun;
         const thread = first ? raiser?.thread || (source && await io.evidence("review-thread", source, "review-" + seat.name, seat.model)) : undefined;
         const repairs = fixed.map(finding => ({ ...finding, reason: record.marks[finding.id].reason }));
-        const history = panel && round > 1 && (!since || since !== record.rounds.slice(0,-1).findLast(r => !r.look)) ? JSON.stringify({
+        const history = round > 1 && (!since || since !== record.rounds.slice(0,-1).findLast(r => !r.look)) ? JSON.stringify({
           ...repairList(record),
           answers: Object.entries(record.marks).map(([id, { mark, reason }]) => ({ id, mark, reason })),
         }) : undefined;

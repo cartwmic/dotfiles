@@ -381,7 +381,7 @@ it("a review keeps its families until exhaustion and cannot count a writer twice
 
 it("replaces a reservation with measured reviewer work once, then releases it on settlement", async () => {
   const { reserveReviews } = await import("../../dot_local/share/steward-checks/job-pace.ts");
-  const meter = forecast(row, [{ ...done, kind: "other", id: "reader" }], history, now);
+  const meter = forecast(row, [{ ...done, kind: "other", id: "reader", turnId: "reader" }], history, now);
   const start = { id: "author", reviews: ["codex", "antigravity"] };
   const rooms = [meter, forecast({ ...row, driver: "antigravity" }, [done], history, now)];
   const cost = reserveReviews(rooms, [start], () => ["reader", "reader"]);
@@ -427,4 +427,14 @@ it("reserves ongoing work after its average duration even for reviews", () => {
   const active = { ...lead("long"), start: now - 3 * hour, end: null };
   const meter = forecast(row, [done, active], history, now);
   assert.ok(meter.reviewBudget(0).margin < forecast(row, [done], history, now).reviewBudget(0).margin);
+});
+
+it("only this review's turns spend its hold when a finder resumes the same chat", async () => {
+  const { reserveReviews } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const older = { ...done, kind: "other" as const, id: "chat", turnId: "old" };
+  const latest = { ...older, turnId: "repair", start: now - hour / 100 };
+  const m = forecast(row, [older, latest], history, now);
+  const cost = reserveReviews([m], [{ id: "run", reviews: ["codex"] }], () => ["repair"]);
+  assert.ok(cost.codex! > 0.16 && cost.codex! < 0.18);
+  assert.equal(reserveReviews([m], [{ id: "run", reviews: ["codex"] }], () => ["old"]).codex, 0);
 });

@@ -8,6 +8,7 @@ const HOUR = 3_600_000;
 export type Kind = "lead" | "player";
 export interface Turn {
   id: string;
+  turnId?: string;
   kind: Kind | "other";
   start: number;
   end: number | null;
@@ -35,6 +36,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   const samples = history
     .filter((h) => h.account === a.key && h.usedPercent != null && Date.parse(h.at) <= at)
     .sort((x, y) => Date.parse(x.at) - Date.parse(y.at));
+  const turnPoints = new Map<string, number>();
   const jobs = new Map<
     string,
     { turn: Turn; first: number; points: number; ms: number; seen: boolean; partial: boolean; charges: { at: number; points: number }[] }
@@ -85,6 +87,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
       const job = jobs.get(t.id)!;
       const charge = (delta * overlap(t, from, to)) / total;
       job.points += charge;
+      if (t.turnId) turnPoints.set(t.turnId, (turnPoints.get(t.turnId) ?? 0) + charge);
       if (t.kind !== "other") job.charges.push({ at: to, points: charge });
       job.seen = true;
     }
@@ -205,6 +208,7 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     },
     now,
     jobs,
+    turnPoints,
     estimates,
     room,
     reviewBudget,
@@ -340,17 +344,17 @@ export function reviewPlan(meters: Forecast[], rule: ReviewRule, writer: string,
 
 type Reserved = { id: string; reviews?: string[]; reported?: boolean };
 
-export function reserveReviews(meters: Forecast[], starts: Reserved[], reviewers: (lead: string) => string[]) {
+export function reserveReviews(meters: Forecast[], starts: Reserved[], reviewTurns: (run: string) => string[]) {
   const held: Record<string, number> = {};
   for (const start of starts) {
     if (!start.reviews || start.reported) continue;
-    const readers = new Set(start.id ? reviewers(start.id) : []);
+    const readers = new Set(start.id ? reviewTurns(start.id) : []);
     for (const key of start.reviews) {
       const meter = meters.find(m => m.key === key);
       let spent = 0;
       if (meter) {
-        for (const id of readers) spent += meter.jobs.get(id)?.points ?? 0;
-        for (const turn of meter.turns) if (readers.has(turn.id))
+        for (const id of readers) spent += meter.turnPoints.get(id) ?? 0;
+        for (const turn of meter.turns) if (turn.turnId && readers.has(turn.turnId))
           spent += overlap(turn, meter.reflectedAt, meter.now) * meter.price;
       }
       held[key] = (held[key] ?? 0) + Math.max(0, reviewCost[key]! - spent);

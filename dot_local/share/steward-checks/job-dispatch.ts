@@ -163,31 +163,28 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         s.reported = final;
       }
       const rule = reviewRule();
-      const changesPerHour = rule ? Number(db.prepare(`SELECT count(DISTINCT
+      const changesPerHour = Number(db.prepare(`SELECT count(DISTINCT
         json_array(json_extract(input_json,'$.repo'),json_extract(input_json,'$.pr'))) AS changes
         FROM workflow_runs WHERE workflow='review' AND started_at>=? AND started_at<=?`)
-        .get(new Date(now - 48 * 3600000).toISOString(), utc)?.changes) / 48 : 0;
+        .get(new Date(now - 48 * 3600000).toISOString(), utc)?.changes) / 48;
       const request = args[0] === "--review" && db.prepare(`SELECT json_extract(input_json,'$.notifyThreadId') AS lead,
         json_extract(input_json,'$.repo') AS repo, json_extract(input_json,'$.pr') AS pr
         FROM workflow_runs WHERE workflow='review' AND run_id=?`).get(args[1]!);
       const reviewers = measured.filter(m => seats.reviewers.some(r => r.instanceId === m.key));
       const panels = state.panels ??= {};
-      if (rule) {
-        const active = db.prepare(`SELECT 1 FROM workflow_runs WHERE workflow='review' AND run_id=?
-          AND status NOT IN ('completed','failed','cancelled')`);
-        for (const id of Object.keys(panels)) if (!active.get(id)) delete panels[id];
-        const holds = Object.entries(panels).filter(([id]) => id !== args[1]).map(([id, reviews]) => ({ id, reviews }));
-        for (const s of state.starts) {
-          if (s.reviews && !s.reported && (!s.id || (!ended.get(s.id) && (!request || request.lead !== s.id))))
-            holds.push({ id: "", reviews: s.reviews });
-        }
-        reserveReviews(measured, holds, id => db.prepare(`SELECT DISTINCT thread_id FROM workflow_steps
-          WHERE run_id=? AND kind='agent' AND name LIKE 'review-%' AND thread_id IS NOT NULL`)
-          .all(id).map(row => String(row.thread_id)));
+      const active = db.prepare(`SELECT 1 FROM workflow_runs WHERE workflow='review' AND run_id=?
+        AND status NOT IN ('completed','failed','cancelled')`);
+      for (const id of Object.keys(panels)) if (!active.get(id)) delete panels[id];
+      const holds = Object.entries(panels).filter(([id]) => id !== args[1]).map(([id, reviews]) => ({ id, reviews }));
+      for (const s of state.starts) {
+        if (s.reviews && !s.reported && (!s.id || (!ended.get(s.id) && (!request || request.lead !== s.id))))
+          holds.push({ id: "", reviews: s.reviews });
       }
+      reserveReviews(measured, holds, id => db.prepare(`SELECT DISTINCT turn_id FROM workflow_steps
+        WHERE run_id=? AND kind='agent' AND name LIKE 'review-%' AND turn_id IS NOT NULL`)
+        .all(id).map(row => String(row.turn_id)));
       if (!args.length) save();
       if (args[0] === "--review") {
-        if (!rule) return JSON.stringify({ rule: "three" });
         if (!request) throw Error("No review workflow for this request");
         const lead = String(request.lead ?? "");
         const launch = state.starts.find(s => lead && s.id === lead);
@@ -198,7 +195,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const writer = launch?.key ?? (author && pool(String(author.driver), String(author.model))) ?? "";
         const prior = args.slice(2);
         const unread = prior.filter(key => seats.reviewers.some(r => r.instanceId === key) && !reviewers.some(m => m.key === key));
-        const plan = unread.length ? null : reviewPlan(reviewers, rule, writer, { prior, changesPerHour });
+        const candidate = reviewPlan(reviewers, rule, writer, { prior, changesPerHour });
+        const plan = unread.length && candidate?.accounts.some(key => !prior.includes(key)) ? null : candidate;
         const claude = weekly.find(a => account(a) === "claudeAgent");
         const detail = { rule, writer,
           reading: claude?.resetsAt ? { claude_left: claude.left, claude_at: claude.readingAt, claude_reset: claude.resetsAt } : undefined,
@@ -239,7 +237,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       });
       log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), first, now) });
       const available = availableAccounts(accounts, state.starts);
-      const plans = new Map(available.map(a => [a, rule && kind === "lead" && a.estimates.lead
+      const plans = new Map(available.map(a => [a, kind === "lead" && a.estimates.lead
         ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost }) : undefined]));
       const ready = available.filter(a => choose([a], kind, plans));
       for (const row of weekly) {

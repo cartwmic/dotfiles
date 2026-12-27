@@ -237,9 +237,11 @@ export function withEffort(seat: SeatModel, value: string): SeatModel {
   return { ...seat, options };
 }
 
-export function reviewRule(): "any-two" | "three" | undefined {
+export function reviewRule(): "any-two" | "three" {
   const rule = readPolicy()?.review_rule;
-  return rule === "any-two" || rule === "three" ? rule : undefined;
+  if (rule == null) return "any-two";
+  if (rule === "any-two" || rule === "three") return rule;
+  throw Error("Unknown review rule");
 }
 
 export function selectedReviewers(all: Reviewer[], accounts: string[]): Reviewer[] {

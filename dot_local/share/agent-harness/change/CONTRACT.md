@@ -188,7 +188,7 @@ its request has one, the same holds.
    `agent-check pragmatism` looks for work that is bigger than the request.
    Both only add hints to the full review. They cannot block it, and a hint
    that fails or abstains is only logged.
-2. With `review_rule` set to `any-two` in `seats/seats.json`, the allowance
+2. With `review_rule` absent or set to `any-two` in `seats/seats.json`, the allowance
    check chooses two different families from the reviewer seats. The writer's
    family can count. Prefer
    Codex and Gemini for the pair. Reserve expected use by Main, Coordinator

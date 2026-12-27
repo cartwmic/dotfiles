@@ -303,10 +303,11 @@ export function steps(T3: any, deps: { Effect: any; Schema: any }, log: Log) {
 const requiredReviewers = async (record: ReviewRecord | null, all: Reviewer[], evidence: (...args: string[]) => Promise<any>) => {
   const last = record?.rounds.at(-1);
   const rule = reviewRule();
-  if (rule || (all.length < 2 && (last?.required?.length ?? 0) >= 2)) selectedReviewers(all, all.map(r => r.instanceId));
+  selectedReviewers(all, all.map(r => r.instanceId));
   if (rule !== "any-two" || !record || !last || last.look || !last.required) return all;
   const accounts = await evidence("review-panel", last.run, record.repo, String(record.pr), last.head);
   if (!accounts) return all;
+  if (accounts.some((key: string) => !all.some(r => r.instanceId === key))) return all;
   const selected = selectedReviewers(all, accounts);
   return selected.length === last.required.length && selected.every(s =>
     last.required!.some(r => r.model === s.model && r.name === s.name)) ? selected : all;
