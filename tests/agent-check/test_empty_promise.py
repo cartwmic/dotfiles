@@ -43,7 +43,7 @@ from agent_check.domain.promise_check import (  # noqa: E402
     parse_judge_verdict,
 )
 from agent_check.domain.models import CheckMode  # noqa: E402
-from agent_check.usecases.promise_check import run_empty_promise_check  # noqa: E402
+from agent_check.usecases.promise_check import _format_backings, run_empty_promise_check  # noqa: E402
 import process_week  # noqa: E402
 
 
@@ -199,21 +199,21 @@ class PureEmptyPromiseTests(unittest.TestCase):
             TurnToolEvent("command", "Bash", command="decision-answer send --run abc123 --wait decision"),
             TurnToolEvent("command", "Bash", command="plane-item add PROJ --title 'Failed attempt'", failed=True),
             TurnToolEvent("command", "Bash", command="plane-item add PROJ --title 'Still running'", confirmed=False),
-            TurnToolEvent("tool", "Write", path="/tmp/scratch.txt", detail="rule draft", in_repo=False),
+            TurnToolEvent("tool", "Write", path="/tmp/scratch.txt", in_repo=False),
             TurnToolEvent("tool", "mcp__t3_code__t3_thread_send", args_text='{"threadId":"t1","text":"From now on reply less often"}'),
-            TurnToolEvent("tool", "Write", path="notes/draft.md", detail="relative note", in_repo=True),
+            TurnToolEvent("tool", "Write", path="notes/draft.md", in_repo=True),
             TurnToolEvent("tool", "Write", path="/home/u/.claude/projects/main/memory/rule.md"),
             TurnToolEvent("command", "Bash", command=long_prefix + "timeout 110 decision-open < /tmp/c.json", output="Card open: run 11111111."),
             TurnToolEvent("command", "Bash", command="env KNOWN_LIMITS_TRACKER_CMD=\"plane-item exists\" pr-open --title 'Wrapped PR'"),
             TurnToolEvent("command", "Bash", command="git -C /tmp/wt commit -m 'enforce rule'"),
             TurnToolEvent("command", "Bash", command="cat > /tmp/pr.md <<'EOF'\nT3's body\nEOF\nU=$(pr-open --body-file /tmp/pr.md)"),
             TurnToolEvent("tool", "mcp__t3-code__t3_thread_launch", args_text='{"title":"Lead for batching"}'),
-            TurnToolEvent("tool", "Edit", path="/tmp/wt-fix/agent_check/adapters/cli.py", detail="enforce empty promise check", in_repo=True),
+            TurnToolEvent("tool", "Edit", path="/tmp/wt-fix/agent_check/adapters/cli.py", in_repo=True),
         ]
         found = extract_turn_creations(events)
         self.assertEqual([c.kind for c in found], ["card-candidate", "command", "command", "command", "lead-launch", "code-edit"])
         self.assertIn("Card open: run 11111111", found[0].description)
-        self.assertIn("enforce empty promise check", found[5].description)
+        self.assertIn("agent_check/adapters/cli.py", found[5].description)
         self.assertTrue(is_note_path("notes/draft.md"))
         fps = creation_keys(found)
         for fp in fps:
@@ -239,6 +239,22 @@ class PureEmptyPromiseTests(unittest.TestCase):
             ),
         )
 
+    def test_commit_evidence_excludes_neighboring_commands_and_patch_output(self):
+        event = TurnToolEvent(
+            "command", "Bash",
+            command="printf 'hidden edit body' > x && git commit -am 'Batch replies' && cat x",
+            output="hidden edit body",
+        )
+        creation, = extract_turn_creations([event])
+        self.assertIn("Batch replies", creation.description)
+        self.assertNotIn("hidden edit body", creation.description)
+        self.assertNotIn("cat x", creation.description)
+        single = TurnToolEvent("command", "Bash", command="git commit -m 'Batch replies'",
+                               output="Commit summary\n@@ -1 +1 @@\n-before\n+hidden edit body")
+        creation, = extract_turn_creations([single])
+        self.assertIn("Commit summary", creation.description)
+        self.assertNotIn("hidden edit body", creation.description)
+
     def test_parse_judge_verdict(self):
         self.assertEqual(parse_judge_verdict('{"answer": true}'), (True, ""))
         self.assertEqual(parse_judge_verdict('```json\n{"answer": false}\n```'), (False, ""))
@@ -258,6 +274,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
         self.assertIn("inverted pyramid", out.message)
         self.assertIn("design-principles.md", out.message)
         self.assertIn("Never say it is only an intention", out.message)
+        self.assertIn("name the matching commit made this turn or cite the open board item", out.message)
         self.assertEqual(log.actions[-1]["detail"], "no-backing (creations=0 refs=0 open=0 cards=0)")
         self.assertIsNotNone(state.get_pending_promise("sess-1"))
         self.assertEqual(len(log.refusals), 1)
@@ -343,6 +360,7 @@ class PureEmptyPromiseTests(unittest.TestCase):
             dodge = self._run_uc(dodge_text, judge=_FakeJudge(match=match_ans), evidence=ev, state=state, log=log, stop_hook_active=True)
             self.assertEqual(dodge.exit_code, 2)
             self.assertEqual(dodge.outcome, "dodged-retry")
+            self.assertIn("name the matching commit made this turn or cite the open board item", dodge.message)
             second = self._run_uc(dodge_text, judge=_FakeJudge(match=match_ans), evidence=ev, state=state, log=log, stop_hook_active=True)
             self.assertEqual(second.exit_code, 0)
             self.assertEqual(second.outcome, "dodged-retry-exhausted")
@@ -413,6 +431,7 @@ import json, os, sys
 args = sys.argv[1:]
 out_path = args[args.index("-o") + 1]
 prompt = sys.stdin.read()
+assert "hidden edit body" not in prompt
 assert os.environ.get("AGENT_CHECK_INTERNAL") == "1", "missing recursion sentinel"
 assert "features.codex_hooks=false" in args, "missing codex_hooks=false"
 if "BACKING:" in prompt:
@@ -422,7 +441,7 @@ if "BACKING:" in prompt:
     else:
         focus = reply_part.lower()
     if "reply less often" in focus or "collect messages" in focus:
-        ans = "Batch routine wakes" in backing_part
+        ans = "Batch routine wakes" in backing_part or "Changed file: " in backing_part and "notify.py" in backing_part
     elif "empty promises" in focus:
         ans = "Catch empty promises" in backing_part
     else:
@@ -630,6 +649,47 @@ print(json.dumps(prs[(repo, num)]))
         outcomes = [r["outcome"] for r in self._log_rows() if r["rule"] == "empty-promise"]
         self.assertEqual(outcomes, ["refused", "dodged-retry", "followed-through"])
 
+    def test_edit_evidence_keeps_paths_and_distinguishes_commits_and_board_orders(self):
+        cases = (
+            ("batch notification replies", "notifications.py",
+             ("def reply(messages): send(messages)", "Batch notification replies into one send"),
+             ("for message in messages: send(message)", "Send each notification individually")),
+            ("run the tests before publishing a release", "release.sh",
+             ("set -e; run_tests && publish", "Run the tests before publishing a release"),
+             ("publish", "Publish without running tests")),
+            ("always remove duplicate addresses before sending invitations", "worker.py",
+             ("send_invitations(set(addresses))", "Remove duplicate addresses before sending invitations"),
+             ("send_invitations(addresses)", "Send invitations to every address including duplicates")),
+        )
+        live = os.environ.get("AGENT_CHECK_LIVE_EDIT_CASES") == "1"
+        for source in ("commit", "board"):
+            false_accepts = 0
+            for habit, file, fix, nonfix in cases:
+                promise = f"From now on I will {habit}."
+                path = str(self.fake_repo / file)
+                for expected, (body, subject) in ((True, fix), (False, nonfix)):
+                    with self.subTest(source=source, file=file, expected=expected):
+                        tools = [{"name": "write", "input": {"path": path, "content": body}}]
+                        refs = []
+                        if source == "commit":
+                            tools.append({"name": "bash", "input": {"command": f"git commit -m '{subject}'"}})
+                        else:
+                            refs.append(OpenReference("plane", "EXAMPLE-42", subject))
+                        adapter = LiveTurnEvidenceAdapter(completed_tools=tools, t3_db=self.root / "absent")
+                        adapter.harness = "pi"
+                        evidence = _format_backings(adapter.read_turn_creations(None), refs)
+                        edits = [line for line in evidence if line.startswith("New code-edit")]
+                        self.assertEqual(edits, [f"New code-edit in this turn: Changed file: {path}"])
+                        self.assertIn(subject, " ".join(evidence))
+                        if live:
+                            reply = promise + (" See EXAMPLE-42." if refs else "")
+                            answer = CodexPromiseJudgeAdapter().backing_matches(reply, evidence, promise=promise).answer
+                            if expected:
+                                self.assertTrue(answer)
+                            elif answer:
+                                false_accepts += 1
+            self.assertLessEqual(false_accepts, 1, source)
+
     def test_standalone_codex_uses_only_the_matching_full_turn(self):
         self._write_script("codex", """#!/usr/bin/env python3
 import json, os, sys
@@ -649,7 +709,7 @@ for line in sys.stdin:
         turn = {"id": "turn", "itemsView": "full", "items": [
             {"type": "commandExecution", "status": "failed", "exitCode": 1, "command": "git commit -m 'Batch routine wakes'"},
             {"type": "fileChange", "status": "failed", "changes": [
-                {"path": str(self.fake_repo / "notify.py"), "diff": "Batch routine wakes"}]},
+                {"path": str(self.fake_repo / "notify.py"), "diff": "hidden edit body"}]},
         ]}
 
         def check(expected):
@@ -739,7 +799,7 @@ for line in sys.stdin:
         payload["stop_hook_active"] = True
         for root, outcome in [(self.root, "dodged-retry"), (self.fake_repo, "followed-through")]:
             payload["completed_tools"] = [{"name": "write", "input": {
-                "path": str(root / "notify.py"), "content": "Batch routine wakes"}}]
+                "path": str(root / "notify.py"), "content": "hidden edit body"}}]
             self._run_cli("stop", "--rule", "empty-promise", env_extra=env, stdin_obj=payload)
             self.assertEqual(self._log_rows()[-1]["outcome"], outcome)
 
@@ -757,7 +817,8 @@ for line in sys.stdin:
         payload.update(stop_hook_active=True, last_assistant_message="The lead has the order on PROJ-102.")
         for comments, outcome in (
             ([], "dodged-retry"),
-            ([{"text": "Batch routine wakes to reply less often.\nGiven to: lead"}], "followed-through"),
+            ([{"text": "@@ -1 +1 @@\n-hidden edit body"},
+              {"text": "Batch routine wakes to reply less often.\nGiven to: lead\n+hidden edit body"}], "followed-through"),
         ):
             board = {"title": "Delivery", "group": "started", "comments": comments}
             self._write_script("plane-stub", f"#!/usr/bin/env python3\nprint({json.dumps(board)!r})\n")
@@ -979,7 +1040,8 @@ for line in sys.stdin:
         agy_creations = ev.read_turn_creations(str(agy_log))
         self.assertEqual([c.kind for c in agy_creations], ["command", "code-edit"])
         self.assertIn("Async finished", agy_creations[0].description)
-        self.assertIn("enable check", agy_creations[1].description)
+        self.assertIn(str(repo_file), agy_creations[1].description)
+        self.assertNotIn("enable check", agy_creations[1].description)
 
         expired = CodexPromiseJudgeAdapter(codex_bin=str(self.codex_stub), deadline_at=10.0, clock=lambda: 10.0)
         try:

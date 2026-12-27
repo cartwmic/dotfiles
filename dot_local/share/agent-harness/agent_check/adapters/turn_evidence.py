@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from agent_check.domain.models import omit_changed_text
 from agent_check.domain.promise_check import (
     LookupResult,
     NamedReference,
@@ -119,39 +120,6 @@ def _unquote_arg(val: object) -> str:
     return val
 
 
-def _fold_excerpt(raw: str, limit: int = 2400) -> str:
-    folded = " ".join(raw.split())
-    if len(folded) <= limit:
-        return folded
-    half = limit // 2
-    return f"{folded[:half]} ... {folded[-half:]}"
-
-
-def _edit_detail(inp: dict) -> str:
-    for key in ("new_string", "Replacement", "content", "Content", "new_source", "newText", "contents"):
-        val = inp.get(key)
-        if isinstance(val, str) and val.strip():
-            return _fold_excerpt(_unquote_arg(val), 2400)
-    for list_key in ("Edits", "edits"):
-        edits = inp.get(list_key)
-        if isinstance(edits, str) and edits.lstrip().startswith("["):
-            try:
-                edits = json.loads(edits)
-            except ValueError:
-                edits = None
-        if isinstance(edits, list) and edits:
-            parts = []
-            for item in edits[:8]:
-                if isinstance(item, dict):
-                    for k in ("Replacement", "newText", "new_string"):
-                        if isinstance(item.get(k), str) and item[k].strip():
-                            parts.append(" ".join(item[k].split())[:400])
-                            break
-            if parts:
-                return "; ".join(parts)
-    return ""
-
-
 def _decision_open_failed_output(command: str, output: str) -> bool:
     return bool(command and "decision-open" in command and _DECISION_NOT_CARD_RE.search(output))
 
@@ -196,7 +164,6 @@ def _events_from_claude_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEvent],
                                     ev.command,
                                     ev.args_text,
                                     ev.path,
-                                    ev.detail,
                                     _compact_output(out_text),
                                     failed,
                                     True,
@@ -224,9 +191,8 @@ def _events_from_claude_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEvent],
                     ev = TurnToolEvent(
                         kind="tool",
                         name=name,
-                        args_text=json.dumps(inp, separators=(",", ":"))[:1500],
+                        args_text="" if name in ("Write", "Edit", "NotebookEdit") else json.dumps(inp, separators=(",", ":"))[:1500],
                         path=path,
-                        detail=_edit_detail(inp),
                         confirmed=False,
                         in_repo=in_repo,
                     )
@@ -314,7 +280,6 @@ def _events_from_antigravity_rows(rows: Sequence[dict]) -> Tuple[List[TurnToolEv
                             kind="tool",
                             name=name,
                             path=path,
-                            detail=_edit_detail(args),
                             output=compact,
                             failed=failed,
                             confirmed=confirmed,
@@ -438,7 +403,7 @@ class LiveTurnEvidenceAdapter:
             if name in ("write", "edit"):
                 path = args.get("path")
                 if isinstance(path, str) and _path_in_git_repo(path):
-                    events.append(TurnToolEvent("file_change", "", path=path, detail=_edit_detail(args)))
+                    events.append(TurnToolEvent("file_change", "", path=path))
             elif name == "bash":
                 command = args.get("command")
                 if isinstance(command, str) and not _decision_open_failed_output(command, output):
@@ -483,7 +448,7 @@ class LiveTurnEvidenceAdapter:
                 if item["type"] == "fileChange":
                     for change in item["changes"]:
                         if _path_in_git_repo(change["path"]):
-                            events.append(TurnToolEvent("file_change", "", path=change["path"], detail=change["diff"]))
+                            events.append(TurnToolEvent("file_change", "", path=change["path"]))
                 elif item["type"] == "commandExecution" and item.get("exitCode") == 0:
                     _add_command(events, item["command"], item.get("aggregatedOutput") or "")
                 elif item["type"] == "mcpToolCall" and item.get("result") and not item.get("error"):
@@ -546,7 +511,7 @@ class LiveTurnEvidenceAdapter:
                     if kind == "file_change":
                         path = item.get("fileName")
                         if path and _path_in_git_repo(path):
-                            events.append(TurnToolEvent(kind, "", path=path, detail=item.get("diffStr") or ""))
+                            events.append(TurnToolEvent(kind, "", path=path))
                         continue
                     args = item.get("input")
                     if kind == "dynamic_tool":
@@ -654,9 +619,9 @@ class LiveTurnEvidenceAdapter:
         if not title:
             return None, None
         body = data.get("text") or data.get("description") or ""
-        comments = [f"Comment {c.get('created_at', '')}:\n{c['text']}"
+        comments = [f"Comment {c.get('created_at', '')}:\n{omit_changed_text(str(c['text']))}"
                     for c in data.get("comments") or [] if isinstance(c, dict) and c.get("text")]
-        return OpenReference("plane", key, "\n".join([title, str(body), *comments])), None
+        return OpenReference("plane", key, "\n".join([title, omit_changed_text(str(body)), *comments])), None
 
     def _run_gh_pr(self, num: str, repo_part: Optional[str], ref: str, timeout: float, is_bare: bool) -> Tuple[Optional[OpenReference], Optional[str]]:
         cmd = [self.gh_bin, "pr", "view", num]

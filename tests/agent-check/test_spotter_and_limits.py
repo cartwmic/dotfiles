@@ -31,6 +31,16 @@ CLI = REPO / "dot_local/bin/executable_agent-check"
 SEED_ROUTING = REPO / "dot_config/private_agent-harness/create_system1-routing.json"
 
 
+class ChangedTextTests(unittest.TestCase):
+    def test_lists_survive_but_patch_context_and_edits_do_not(self):
+        prose = "---\n- First finding\n  + Next action\n"
+        for header in ("diff --git a/x b/x", "@@ -1 +1 @@", "*** Begin Patch", "--- a/x\n+++ b/x"):
+            with self.subTest(header=header):
+                text = prose + header + "\n context\n- removed\n+ added"
+                self.assertEqual(m.omit_changed_text(text), prose + "[change omitted]")
+        self.assertEqual(m.omit_changed_text("-old=value\n+new=value\n" + prose), prose)
+
+
 class _LoopbackHandler(BaseHTTPRequestHandler):
     requests_seen = []
     score = 0.08
@@ -211,7 +221,7 @@ class LoopbackPreflightAndSpotterTests(unittest.TestCase):
         return p_owner, p_asks, p_diff
 
     def test_two_configured_limits_trigger_over_limit_with_zero_http(self):
-        p_owner, p_asks, p_diff = self._write_intent_files(diff="+" + ("x" * 600))
+        p_owner, p_asks, p_diff = self._write_intent_files(owner="x" * 600)
 
         # 1) Token limit breached, byte limit generous -> exact stdout, exit 0, zero HTTP
         self._write_model_limits(m.DEFAULT_MODEL, max_input_tokens=150, max_input_bytes=100_000)
@@ -296,6 +306,7 @@ class LoopbackPreflightAndSpotterTests(unittest.TestCase):
         self.assertEqual(r_pass.stdout, "intent-preservation: pass\n")
         req = _LoopbackHandler.requests_seen[-1]["body"]
         self.assertIn("CHANGED HUNK (partial view of the diff):\n", req["state"]["text"])
+        self.assertNotIn("require_auth()", req["state"]["text"])
         self.assertEqual(
             req["questions"]["q1"]["instructions"],
             "Does this changed hunk give concrete evidence of violating or dropping an owner requirement? "

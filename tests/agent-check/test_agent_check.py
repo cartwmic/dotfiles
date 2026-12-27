@@ -793,7 +793,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
 
     def test_claim_check_pass_refuse_fail_open_and_log_replay(self):
         # Pass: model says the evidence supports the claim -> exit 0, `claim-check: pass`, one action row
-        args = self._claim_check_files("The suite passes.", "pytest: 42 passed in 3.1s")
+        args = self._claim_check_files("The suite passes.", "pytest: 42 passed in 3.1s\n@@ -1 +1 @@\n-before_edit\n+after_edit")
         r_pass = self._run(*args)
         self.assertEqual(r_pass.returncode, 0, r_pass.stderr)
         self.assertIn("claim-check: pass", r_pass.stdout)
@@ -806,6 +806,8 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         sent = _StubHandler.requests_seen[-1]["state"]["text"]
         self.assertIn("CLAIM:\nThe suite passes.", sent)
         self.assertIn("EVIDENCE:\npytest: 42 passed", sent)
+        self.assertNotIn("before_edit", sent)
+        self.assertNotIn("after_edit", sent)
 
         # Refuse: model says the claim is unsupported -> exit 2, names rule/playbook and correction, both logs written
         args = self._claim_check_files("The suite passes.", "POSITIVE_CASE: evidence is about something else")

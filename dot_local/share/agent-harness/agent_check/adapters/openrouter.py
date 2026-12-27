@@ -25,6 +25,7 @@ from agent_check.domain.models import (
     ModelLimits,
     OverLimitError,
     QuestionSpec,
+    omit_changed_text,
     check_request_limits,
     validate_model,
 )
@@ -395,6 +396,7 @@ class OpenRouterDecisionAdapter:
         limits = self._limits_for(model)
         endpoint = validate_api_base(self.api_base, allow_loopback=self._allow_loopback)
 
+        text = omit_changed_text(text)
         payload = json.dumps(
             {
                 "model": model,

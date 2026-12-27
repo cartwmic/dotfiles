@@ -483,3 +483,15 @@ def refusal_guidance(rule: str) -> str:
         "intent-preservation": "The work appears to miss part of the owner’s request. Compare it with the request and restore the missing part.",
         "claim-check": "The cited evidence does not support the claim. Supply a matching source or narrow the claim to what it proves.",
     }[rule]
+
+
+def omit_changed_text(text: str) -> str:
+    kept = []
+    for line in text.splitlines(keepends=True):
+        content = line.lstrip()
+        if content.startswith(("diff --git ", "@@ ", "--- ", "+++ ", "*** Begin Patch", "*** Update File")):
+            kept.append("[change omitted]")
+            break
+        if content.rstrip() == "---" or content.startswith(("- ", "+ ")) or not content.startswith(("+", "-")):
+            kept.append(line)
+    return "".join(kept)

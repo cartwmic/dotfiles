@@ -111,7 +111,7 @@ for i, a in enumerate(args):
 prompt = sys.stdin.read()
 if "EVIDENCE" in prompt or "CANDIDATE" in prompt or "Does the evidence cover" in prompt or "BACKING" in prompt.upper():
     covered = (
-        "reply_to_notifications" in prompt
+        "notifications.py" in prompt and "reply_to_notifications" not in prompt
         or "Batch routine wakes" in prompt
         or ("batch notification" in prompt.lower() and "Given to:" in prompt)
     )

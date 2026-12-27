@@ -7,7 +7,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Sequence, Tuple
 
-from agent_check.domain.models import EMPTY_PROMISE_RULE
+from agent_check.domain.models import EMPTY_PROMISE_RULE, omit_changed_text
 
 
 DEFAULT_CODEX_MODEL = "gpt-6-luna"
@@ -22,7 +22,6 @@ class TurnToolEvent:
     command: str = ""
     args_text: str = ""
     path: str = ""
-    detail: str = ""
     output: str = ""
     failed: bool = False
     confirmed: bool = True
@@ -139,18 +138,18 @@ def _strip_heredoc_bodies(command: str) -> str:
     return "".join(out)
 
 
-def _match_creation_segment(seg: str, seg_offset: int) -> Tuple[str, int, int] | None:
+def _match_creation_segment(seg: str) -> Tuple[str, str] | None:
     wm = _WRAPPER_PREFIX_RE.match(seg)
     rest_off = wm.end() if wm else 0
     rest = seg[rest_off:]
     cm = _CREATION_HEAD_RE.match(rest)
     if cm:
         name = cm.group(1) or cm.group(2)
-        return name, seg_offset + rest_off + cm.start(), seg_offset + rest_off + cm.end()
+        return name, rest.strip()
     return None
 
 
-def _find_creation_command(command: str) -> Tuple[str, int, int] | None:
+def _find_creation_command(command: str) -> Tuple[str, str] | None:
     cleaned = _strip_heredoc_bodies(command)
     quote = ""
     escaped = False
@@ -158,14 +157,14 @@ def _find_creation_command(command: str) -> Tuple[str, int, int] | None:
     n = len(cleaned)
     i = 0
 
-    def check_range(start: int, end: int) -> Tuple[str, int, int] | None:
+    def check_range(start: int, end: int) -> Tuple[str, str] | None:
         seg = cleaned[start:end]
-        hit = _match_creation_segment(seg, start)
+        hit = _match_creation_segment(seg)
         if hit is not None:
             return hit
         sub_idx = seg.find("$(")
         while sub_idx != -1:
-            sub_hit = _match_creation_segment(seg[sub_idx + 2 :], start + sub_idx + 2)
+            sub_hit = _match_creation_segment(seg[sub_idx + 2 :])
             if sub_hit is not None:
                 return sub_hit
             sub_idx = seg.find("$(", sub_idx + 2)
@@ -198,16 +197,8 @@ def _find_creation_command(command: str) -> Tuple[str, int, int] | None:
     return check_range(seg_start, n)
 
 
-def _command_excerpt(command: str, start_pos: int, end_pos: int) -> str:
-    if len(command) <= 2400:
-        return command
-    start = max(0, start_pos - 1200)
-    end = min(len(command), end_pos + 1200)
-    return command[start:end]
-
-
 def _with_output(desc: str, output: str) -> str:
-    cleaned = " ".join(output.split())[:600]
+    cleaned = " ".join(omit_changed_text(output).split())[:600]
     return f"{desc} | Output: {cleaned}" if cleaned else desc
 
 
@@ -226,20 +217,19 @@ def extract_turn_creations(events: Sequence[TurnToolEvent]) -> Tuple[TurnCreatio
                 if not ev.in_repo:
                     continue
                 if ev.path and not is_note_path(ev.path):
-                    snippet = f" ({ev.detail[:2400]})" if ev.detail else ""
-                    out.append(TurnCreation("code-edit", f"Edited file: {ev.path[:240]}{snippet}"))
+                    out.append(TurnCreation("code-edit", f"Edited file: {ev.path[:240]}"))
         elif ev.kind == "command":
             hit = _find_creation_command(ev.command)
             if hit is not None:
-                cmd_name, start_pos, end_pos = hit
+                cmd_name, segment = hit
                 if cmd_name.lower().startswith(("decision-open", "change")):
                     out.append(TurnCreation("card-candidate", ev.output))
                     continue
-                out.append(TurnCreation("command", _with_output(f"Ran {cmd_name}: {_command_excerpt(ev.command, start_pos, end_pos)}", ev.output)))
+                output = ev.output if segment == ev.command.strip() else ""
+                out.append(TurnCreation("command", _with_output(f"Ran {cmd_name}: {segment[:2400]}", output)))
         elif ev.kind == "file_change":
             if ev.in_repo and ev.path and not is_note_path(ev.path):
-                snippet = f" ({ev.detail[:2400]})" if ev.detail else ""
-                out.append(TurnCreation("code-edit", f"Changed file: {ev.path[:240]}{snippet}"))
+                out.append(TurnCreation("code-edit", f"Changed file: {ev.path[:240]}"))
     return tuple(out)
 
 
@@ -374,6 +364,7 @@ def parse_judge_verdict(raw: str) -> Tuple[bool, str]:
 
 
 def empty_promise_refusal(kind: str = "initial") -> str:
+    edit_hint = " If you edited a file, name the matching commit made this turn or cite the open board item that covers the change. A file path alone may be unclear."
     if kind == "dodged-retry":
         return (
             "Your follow-up did not start matching work or cite a matching open task, card, or pull request. "
@@ -381,7 +372,7 @@ def empty_promise_refusal(kind: str = "initial") -> str:
             "naming an unrelated item does not pass. Start the real change now at the highest layer "
             "of the inverted pyramid that works (code or design first, then static check or test, "
             "then runtime check; written rule last with why nothing higher works) per design-principles.md, "
-            "or cite the open item, card, or pull request that covers it."
+            "or cite the open item, card, or pull request that covers it." + edit_hint
         )
     return (
         "The reply promises we will work differently without a matching card, board item, new lead launch, "
@@ -391,5 +382,5 @@ def empty_promise_refusal(kind: str = "initial") -> str:
         "first, then static check or test, then runtime check; written rule last with why nothing "
         "higher works) per design-principles.md: open a decision card if owner approval is needed, "
         "file a board item and order a lead until seen working, or name the existing open item, "
-        "card, or pull request that already covers it."
+        "card, or pull request that already covers it." + edit_hint
     )
