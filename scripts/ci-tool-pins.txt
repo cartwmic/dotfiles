@@ -19,9 +19,9 @@ decision-measures blood-bins-f09cf7b96661 linux-arm64 cartwmic/dotfiles decision
 design-matrix blood-bins-f09cf7b96661 darwin-arm64 cartwmic/dotfiles design-matrix-1454836fd8bb-darwin-arm64.tar.gz d3ad9253fb0a8ef1c4371bac8325d27873b6cdb121c99c0a90d82356608364c9 design-matrix
 design-matrix blood-bins-f09cf7b96661 linux-amd64 cartwmic/dotfiles design-matrix-1454836fd8bb-linux-amd64.tar.gz add7b65b163ebebe239b72c1828ccab94559dbb2cebfef94aa6f4fcc689f7e5a design-matrix
 design-matrix blood-bins-f09cf7b96661 linux-arm64 cartwmic/dotfiles design-matrix-1454836fd8bb-linux-arm64.tar.gz accad01b30e42ebd933c0e067d31e14e28c2122f6a34608489420f76d8d02056 design-matrix
-lead-next blood-bins-3697b5f228a1 darwin-arm64 cartwmic/dotfiles lead-next-d13f4266dd16-darwin-arm64.tar.gz 5ed3985f652fd1b1d0512e541d6104ab232991c20ad003e7d3fbfdff17ae3310 lead-next
-lead-next blood-bins-3697b5f228a1 linux-amd64 cartwmic/dotfiles lead-next-d13f4266dd16-linux-amd64.tar.gz cc10bc351bab6e24da0e2a57677115d388c419fa3b164c5c1dcf4445c47ba55a lead-next
-lead-next blood-bins-3697b5f228a1 linux-arm64 cartwmic/dotfiles lead-next-d13f4266dd16-linux-arm64.tar.gz f7fc0104fa71fcc262ac8fc7b2356f3eb9e3a10e6e82739e0073eda4146df5e1 lead-next
+lead-next blood-bins-2491c1c579e9 darwin-arm64 cartwmic/dotfiles lead-next-0e7af01d83cd-darwin-arm64.tar.gz 94a4b59e17cfcb55a4aad8c81e2860fbaa3a5d4422dc2c00bc955912995df163 lead-next
+lead-next blood-bins-2491c1c579e9 linux-amd64 cartwmic/dotfiles lead-next-0e7af01d83cd-linux-amd64.tar.gz 05504b879ce02420fe011df08c4fc30f8e04e1fca099327311290c8842d236bc lead-next
+lead-next blood-bins-2491c1c579e9 linux-arm64 cartwmic/dotfiles lead-next-0e7af01d83cd-linux-arm64.tar.gz 9eea37b2ccb65de9a4fb7cad5f870b2c5fb5950d16ab05821503846b52bd4d1a lead-next
 repo-facts blood-bins-f09cf7b96661 darwin-arm64 cartwmic/dotfiles repo-facts-e5de63fa3f43-darwin-arm64.tar.gz 55d4541a101c0b9e94b9ad6578f72e6cb4d69d9923009bcb280680eb0698e8e8 libexec/repo-facts
 repo-facts blood-bins-f09cf7b96661 linux-amd64 cartwmic/dotfiles repo-facts-e5de63fa3f43-linux-amd64.tar.gz a1b1670c6345def6f09d797863dbc66297be40060f1e87064079dadfeef291b0 libexec/repo-facts
 repo-facts blood-bins-f09cf7b96661 linux-arm64 cartwmic/dotfiles repo-facts-e5de63fa3f43-linux-arm64.tar.gz 105879fab80c2c86bb9f59d0f3028644f299c9adc09374f4ba667a4aeac06678 libexec/repo-facts
