@@ -69,30 +69,20 @@ test "seen version-shown guard, strict owner-text check, backlog draft, and pdf 
     store.last_shown.insert("main", ShownShot { utc: "2026-12-26T10:00:00Z", ids: ["m-0001", "m-0002"], versions: vers })
 
     let no_ex: Vec<str> = []
-    let bad_all: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["all"], .None, false, no_ex.view_of(), false, "msg-1", "2026-12-26T10:30:00Z", "seen 1", .None)?) } catch { e => .Err(e) }
-    assert bad_all is .Err(_)
+    let no_ids: Vec<str> = []
+    let predate: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["1"], no_ids.view_of(), .None, false, no_ex.view_of(), false, "msg-old", "2026-12-26T09:59:00Z", .Some("2026-12-26T10:01:00Z"))?) } catch { e => .Err(e) }
+    assert predate is .Err(_)
 
-    let bad_sub: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["all"], .None, false, no_ex.view_of(), false, "msg-2", "2026-12-26T10:30:00Z", "seen Homelab", .None)?) } catch { e => .Err(e) }
-    assert bad_sub is .Err(_)
+    let unposted: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["1"], no_ids.view_of(), .None, false, no_ex.view_of(), false, "msg-unpost", "2026-12-26T10:30:00Z", .Some(""))?) } catch { e => .Err(e) }
+    assert unposted is .Err(_)
 
-    let bad_num: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["2"], .None, false, no_ex.view_of(), false, "msg-3", "2026-12-26T10:30:00Z", "seen 1", .None)?) } catch { e => .Err(e) }
-    assert bad_num is .Err(_)
-
-    let bad_keep: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["all"], .None, false, no_ex.view_of(), false, "msg-k1", "2026-12-26T10:30:00Z", "Seen all. Keep 2.", .None)?) } catch { e => .Err(e) }
-    assert bad_keep is .Err(_)
-
-    let bad_neg: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["2"], .None, false, no_ex.view_of(), false, "msg-n1", "2026-12-26T10:30:00Z", "I haven't seen 2 yet", .None)?) } catch { e => .Err(e) }
-    assert bad_neg is .Err(_)
-
-    let bad_pages_ex: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", ["all"], .None, false, ["1"], false, "msg-p1", "2026-12-26T10:30:00Z", "ack seen, all but the pages", .None)?) } catch { e => .Err(e) }
-    assert bad_pages_ex is .Err(_)
-
-    let bad_sub_exc: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", [], .Some("Homelab"), false, no_ex.view_of(), false, "msg-s1", "2026-12-26T10:30:00Z", "Seen Homelab except the roof audit", .None)?) } catch { e => .Err(e) }
-    assert bad_sub_exc is .Err(_)
-
-    let stale = try { apply_seen(mut store, "main", ["1"], .None, false, no_ex.view_of(), false, "msg-4", "2026-12-26T10:30:00Z", "seen 1", .None)? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    let stale = try { apply_seen(mut store, "main", ["1"], no_ids.view_of(), .None, false, no_ex.view_of(), false, "msg-4", "2026-12-26T10:30:00Z", .Some("2026-12-26T10:05:00Z"))? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
     assert stale.ids.is_empty()
     assert store.items[0u64].status == "unread"
+
+    let ex_pages = try { apply_seen(mut store, "main", ["all"], no_ids.view_of(), .None, false, no_ex.view_of(), true, "msg-ep", "2026-12-26T10:30:00Z", .Some("2026-12-26T10:05:00Z"))? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    assert ex_pages.ids.is_empty()
+    assert store.items[1u64].status == "unread"
 
     let no_draft: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_backlog_set_url(mut store, "https://shartifacts.example.invalid/view/bk1", "19 December backlog")?) } catch { e => .Err(e) }
     assert no_draft is .Err(_)
@@ -105,10 +95,7 @@ test "seen version-shown guard, strict owner-text check, backlog draft, and pdf 
     assert marked.ids[0u64] == "m-0002"
     assert store.items[1u64].in_backlog
 
-    let bad_bk_exc: Result<IdVersionsOut, DomainErr> = try { .Ok(apply_seen(mut store, "main", [], .None, true, no_ex.view_of(), false, "msg-bk-ex", "2026-12-26T10:35:00Z", "seen backlog except 2", .None)?) } catch { e => .Err(e) }
-    assert bad_bk_exc is .Err(_)
-
-    let bk = try { apply_seen(mut store, "main", [], .None, true, no_ex.view_of(), false, "msg-bk", "2026-12-26T10:35:00Z", "seen backlog", .None)? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
+    let bk = try { apply_seen(mut store, "main", [], no_ids.view_of(), .None, true, no_ex.view_of(), false, "msg-bk", "2026-12-26T10:35:00Z", .Some("2026-12-26T10:05:00Z"))? } catch { _ => IdVersionsOut { ids: [], versions: Map.new() } }
     assert bk.ids.len() == 1u64
     assert bk.ids[0u64] == "m-0002"
     assert store.items[1u64].status == "seen"

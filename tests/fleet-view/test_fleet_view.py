@@ -562,7 +562,7 @@ print(json.dumps({"adds": adds, "updates": [], "clears": [], "cost_usd": 0.001})
         follow = self.view("--since", NOW, **env)
         self.assertIn("Garden audit", follow)
         self.assertIn("Roof audit", follow)
-        self.assertIn('Saved news, 2 unread', follow, "unacknowledged older ordinary saved news must fold by subject and stay until seen")
+        self.assertIn('Saved news, 1 unread', follow, "unacknowledged older ordinary saved news must fold by subject and stay until seen without duplicating mixed notices")
 
     def test_existing_unread_answer_survives_compaction_and_new_main_chat_until_seen_and_no_save_shown(self):
         workflows = Path(self.home()) / ".t3/workflows"
@@ -716,6 +716,13 @@ print(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))
         (self.state / "notice-minutes").write_text("20")
         remaining[0]["chat_delivered"] = True
         queue.write_text(json.dumps(remaining))
+        still_visible = self.view(
+            "--since", hours_ago(4),
+            HOME=self.home(),
+            FLEET_VIEW_UNREAD_SYNC="0",
+        )
+        self.assertIn("# Saved news for catch-up", still_visible, "chat_delivered notice must stay visible in catch-up while sync is off or failing")
+        self.assertIn("Later report", still_visible)
         switched = self.view(
             "--since", hours_ago(4),
             HOME=self.home(),

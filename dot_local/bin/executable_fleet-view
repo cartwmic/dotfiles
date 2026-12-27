@@ -1051,9 +1051,11 @@ def commit_unread_shown(unread_save_ctx, row):
 def print_check_in(lines, row, now, pending_queue, pending_news, ingested_notice_ids, unread_save_ctx):
     import notice_delivery as notices
     state = state_dir()
+    commit_unread_shown(unread_save_ctx, row)
+    if "unread_save_shown" in (row.get("errors") or {}):
+        return
     if pending_queue is None:
         print_lines(lines)
-        commit_unread_shown(unread_save_ctx, row)
         return
     try:
         ingested = set()
@@ -1062,12 +1064,11 @@ def print_check_in(lines, row, now, pending_queue, pending_news, ingested_notice
             eid = str(entry["id"])
             if eid in ingested_notice_ids:
                 ingested.add(eid)
-            elif not entry.get("chat_delivered"):
+            else:
                 news.append(entry)
         if news:
             lines[-2:-2] = ["", "# Saved news for catch-up", *notices.body(news).splitlines()]
         print_lines(lines)
-        commit_unread_shown(unread_save_ctx, row)
         row["notices"] = len(news)
         row["notice_ids"] = [entry["id"] for entry in news]
         row["notice_oldest_seconds"] = round(now.timestamp() - min(entry["at"] for entry in news), 3) if news else None

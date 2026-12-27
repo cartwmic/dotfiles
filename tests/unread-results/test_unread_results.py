@@ -233,76 +233,42 @@ class PureDomainTests(unittest.TestCase):
             self.assertEqual(store["items"][2]["request"], "What does the plan cost?")
             self.assertEqual(store["items"][3]["request"], "When does the plan ship?")
 
-    def test_uncovered_notice_sentences_never_drops_short_or_word_overlapping_news(self):
-        promoted = [{
-            "subject": "Homelab", "title": "Homelab backup audit",
-            "request": "Homelab backup audit", "result": "Homelab backup audit is ready.",
-            "links": ["https://shartifacts.example.invalid/view/aud1"],
-        }]
-        self.assertEqual(
-            UR.uncovered_notice_sentences(
-                "Homelab backup audit is ready: https://shartifacts.example.invalid/view/aud1",
-                promoted,
-            ),
-            [],
+    def test_split_flushed_bundle_and_unread_news_update_preservation(self):
+        bundle = (
+            "Earlier update (2026-12-26T07:05:00Z). Later corrections take precedence. Agent update from lead-a:\n"
+            "Backup audit ready. Restore failed. Backup failed.\n\n"
+            "Earlier update (2026-12-26T07:06:00Z). Later corrections take precedence. Agent update from lead-b:\n"
+            "Waiting for a replacement disk before backups can run."
         )
-        self.assertEqual(
-            UR.uncovered_notice_sentences(
-                "Homelab backup audit is ready: https://shartifacts.example.invalid/view/aud1. The homelab backup failed last night and the disk is full.",
-                promoted,
-            ),
-            ["The homelab backup failed last night and the disk is full."],
-        )
-        self.assertEqual(
-            UR.uncovered_notice_sentences(
-                "Homelab backup audit is ready: https://shartifacts.example.invalid/view/aud1. Deploy failed.",
-                promoted,
-            ),
-            ["Deploy failed."],
-        )
-        split_items = [
-            {"subject": "Audits", "title": "Backup audit", "request": "Backup audit", "result": "Backup audit ready.", "links": []},
-            {"subject": "Audits", "title": "Restore status", "request": "Restore", "result": "Restore failed.", "links": []},
-        ]
-        self.assertEqual(
-            UR.uncovered_notice_sentences(
-                "Backup audit ready. Restore failed. Backup failed. 1 of 3.",
-                split_items,
-            ),
-            ["Backup failed.", "1 of 3."],
-            "per-item matching must catch 'Backup failed.' even when 'backup' and 'failed' appear in separate items, and must keep '1 of 3.'",
-        )
-        single_overlapping = [{
-            "subject": "Audits", "title": "Backup audit", "request": "Backup audit",
-            "result": "Backup audit is ready but the restore failed.", "links": [],
-        }]
-        self.assertIn(
-            "Backup failed.",
-            UR.uncovered_notice_sentences(
-                "Backup audit ready. Restore failed. Backup failed.",
-                single_overlapping,
-            ),
-            "contiguous sentence check must catch 'Backup failed.' even when one item has both 'backup' and 'failed'",
-        )
-        no_failed = [{
-            "subject": "Audits", "title": "Backup audit", "request": "Backup audit",
-            "result": "Backup audit ready: no failed checks.", "links": [],
-        }]
-        self.assertEqual(
-            UR.uncovered_notice_sentences(
-                "Backup audit ready: no failed checks. Backup failed.",
-                no_failed,
-            ),
-            ["Backup failed."],
-        )
-        self.assertEqual(
-            UR.uncovered_notice_sentences(
-                "Backup failed. Waiting for a replacement disk before backups can run.",
-                [],
-            ),
-            ["Backup failed.", "Waiting for a replacement disk before backups can run."],
-            "sentences starting with 'Waiting for' must never be stripped by boilerplate regex",
-        )
+        blocks = UR.split_flushed_bundle(bundle)
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(blocks[0][3], "Backup audit ready. Restore failed. Backup failed.")
+        self.assertEqual(blocks[1][3], "Waiting for a replacement disk before backups can run.")
+
+        store = UR.empty_store()
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "x.sqlite"
+            si = Path(td) / "si"
+            UR.apply_ops(store, {
+                "adds": [{
+                    "subject": "Saved news", "kind": "news", "title": "Backup failed",
+                    "request": "Saved update from lead (notice:n1)",
+                    "result": "Backup failed; the certificate expires on Friday.",
+                    "asked_at": "2026-12-26T07:00:00Z", "updated_at": "2026-12-26T07:00:00Z",
+                    "source_message_id": "notice:n1",
+                }],
+                "updates": [],
+            }, db, si)
+            UR.apply_ops(store, {
+                "adds": [],
+                "updates": [{
+                    "id": "m-0001",
+                    "result": "Backup works again.",
+                    "updated_at": "2026-12-26T07:10:00Z",
+                }],
+            }, db, si)
+            self.assertIn("Backup works again.", store["items"][0]["result"])
+            self.assertIn("certificate expires on Friday", store["items"][0]["result"])
 
 
 class JourneyAndParityTests(unittest.TestCase):
@@ -482,53 +448,25 @@ class JourneyAndParityTests(unittest.TestCase):
                 self.assertEqual(self.run_cli(runner, ["seen", "1", "--owner-message", "agent-msg-1"], state=st, log=lg).returncode, 2)
                 self.assertEqual(self.run_cli(runner, ["seen", "1", "--owner-message", "owner-other-thread"], state=st, log=lg).returncode, 2)
                 self.assertEqual(self.run_cli(runner, ["seen", "1", "--owner-message", "owner-old-predate"], state=st, log=lg).returncode, 2)
-                self.assertEqual(self.run_cli(runner, ["seen", "all", "--owner-message", "owner-typed-1"], state=st, log=lg).returncode, 2, "'seen 1' must never authorize 'seen all'")
-                self.assertEqual(self.run_cli(runner, ["seen", "2", "--owner-message", "owner-typed-1"], state=st, log=lg).returncode, 2, "'seen 1' must never clear item 2")
-                self.assertEqual(self.run_cli(runner, ["seen", "--subject", "Homelab", "--owner-message", "owner-typed-1"], state=st, log=lg).returncode, 2, "'seen 1' must never clear subject Homelab")
-                self.assertEqual(self.run_cli(runner, ["seen", "--backlog", "--owner-message", "owner-typed-1"], state=st, log=lg).returncode, 2, "'seen 1' must never clear backlog")
-                self.assertEqual(self.run_cli(runner, ["seen", "1", "--owner-message", "owner-vote"], state=st, log=lg).returncode, 2, "decision vote '1 yes' must never clear unread item")
-                self.assertEqual(self.run_cli(runner, ["seen", "all", "--owner-message", "owner-all-but-pages"], state=st, log=lg).returncode, 2, "plain 'seen all' must refuse when owner excluded pages")
-                self.assertEqual(self.run_cli(runner, ["seen", "all", "--except", "1", "--owner-message", "owner-all-but-pages"], state=st, log=lg).returncode, 2, "'all but the pages' must refuse --except 1 when item 2 is the page")
-                self.assertEqual(self.run_cli(runner, ["seen", "all", "--except", "1", "--owner-message", "owner-except-2"], state=st, log=lg).returncode, 2, "'seen all except 2' must refuse --except 1")
-                self.assertEqual(self.run_cli(runner, ["seen", "2", "--owner-message", "owner-except-2"], state=st, log=lg).returncode, 2, "'seen all except 2' must never clear item 2")
-                self.assertEqual(self.run_cli(runner, ["seen", "all", "--owner-message", "owner-keep-2-after"], state=st, log=lg).returncode, 2, "'Seen all. Keep 2.' must refuse plain 'seen all'")
-                self.assertEqual(self.run_cli(runner, ["seen", "all", "--owner-message", "owner-keep-2-before"], state=st, log=lg).returncode, 2, "'Keep 2. Seen all.' must refuse plain 'seen all'")
-                self.assertEqual(self.run_cli(runner, ["seen", "2", "--owner-message", "owner-havent-seen-2"], state=st, log=lg).returncode, 2, "negated 'I haven't seen 2 yet' must refuse clearing 2")
-                self.assertEqual(self.run_cli(runner, ["seen", "2", "--owner-message", "owner-dont-clear-2"], state=st, log=lg).returncode, 2, "negated 'Don't clear 2' must refuse clearing 2")
-                self.assertEqual(self.run_cli(runner, ["seen", "all", "--owner-message", "owner-except-reports"], state=st, log=lg).returncode, 2, "'Seen all except the reports' must refuse plain 'seen all'")
-                self.assertEqual(self.run_cli(runner, ["seen", "--subject", "Homelab", "--owner-message", "owner-sub-except-plan"], state=st, log=lg).returncode, 2, "'Seen Homelab except the plan' must refuse clearing Homelab")
-                self.assertEqual(self.run_cli(runner, ["seen", "--subject", "Homelab", "--owner-message", "owner-blood-keep-homelab"], state=st, log=lg).returncode, 2, "'Seen Blood, keep Homelab' must refuse clearing Homelab")
-                self.assertEqual(self.run_cli(runner, ["seen", "2", "--owner-message", "owner-question-read"], state=st, log=lg).returncode, 2, "question 'Have you read 2?' must never clear item 2")
-                self.assertEqual(self.run_cli(runner, ["seen", "1", "--owner-message", "owner-question-seen"], state=st, log=lg).returncode, 2, "question 'Have you seen 1?' must never clear item 1")
-                r_keep_after = self.run_cli(runner, ["seen", "all", "--except", "2", "--owner-message", "owner-keep-2-after"], state=st, log=lg)
-                self.assertEqual(r_keep_after.returncode, 0, r_keep_after.stderr)
-                self.assertEqual(r_keep_after.stdout, "Cleared 1 item.\n")
-                self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
-                r_keep_before = self.run_cli(runner, ["seen", "all", "--except", "2", "--owner-message", "owner-keep-2-before"], state=st, log=lg)
-                self.assertEqual(r_keep_before.returncode, 0, r_keep_before.stderr)
-                self.assertEqual(r_keep_before.stdout, "Cleared 1 item.\n")
-                self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
-                r_vote_no = self.run_cli(runner, ["seen", "all", "--owner-message", "owner-vote-no-then-all"], state=st, log=lg)
-                self.assertEqual(r_vote_no.returncode, 0, r_vote_no.stderr)
-                self.assertEqual(r_vote_no.stdout, "Cleared 2 items.\n")
-                self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
-                self.assertEqual(self.run_cli(runner, ["unseen", "m-0002"], state=st, log=lg).returncode, 0)
-                r_ex2 = self.run_cli(runner, ["seen", "all", "--except", "2", "--owner-message", "owner-except-2"], state=st, log=lg)
-                self.assertEqual(r_ex2.returncode, 0, r_ex2.stderr)
-                self.assertEqual(r_ex2.stdout, "Cleared 1 item.\n")
-                self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
-                r_ex_pages = self.run_cli(runner, ["seen", "all", "--except-pages", "--owner-message", "owner-all-but-pages"], state=st, log=lg)
-                self.assertEqual(r_ex_pages.returncode, 0, r_ex_pages.stderr)
-                rec["seen_except_pages"] = (r_ex_pages.returncode, r_ex_pages.stdout)
-                self.assertEqual(r_ex_pages.stdout, "Cleared 1 item.\n")
-                self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
-                r_ex_rep = self.run_cli(runner, ["seen", "all", "--except-pages", "--owner-message", "owner-except-reports"], state=st, log=lg)
-                self.assertEqual(r_ex_rep.returncode, 0, r_ex_rep.stderr)
-                self.assertEqual(r_ex_rep.stdout, "Cleared 1 item.\n")
-                self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
                 r_bad_sign = self.run_cli(runner, ["seen", "1", "--owner-message", "message:mcp:client%3Awrong-client-77:bad"], state=st, log=lg)
                 self.assertEqual(r_bad_sign.returncode, 2)
                 self.assertNotIn("wrong-client-77", r_bad_sign.stderr)
+
+                r_ex2 = self.run_cli(runner, ["seen", "all", "--except", "2", "--owner-message", "owner-except-2"], state=st, log=lg)
+                self.assertEqual(r_ex2.returncode, 0, r_ex2.stderr)
+                self.assertEqual(r_ex2.stdout, "Cleared 1 item: Fresh post-backlog item.\n")
+                self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
+
+                r_ex_pages = self.run_cli(runner, ["seen", "all", "--except-pages", "--owner-message", "owner-all-but-pages"], state=st, log=lg)
+                self.assertEqual(r_ex_pages.returncode, 0, r_ex_pages.stderr)
+                rec["seen_except_pages"] = (r_ex_pages.returncode, r_ex_pages.stdout)
+                self.assertEqual(r_ex_pages.stdout, "Cleared 1 item: Fresh post-backlog item.\n")
+                self.assertEqual(self.run_cli(runner, ["unseen", "m-0004"], state=st, log=lg).returncode, 0)
+
+                r_by_id = self.run_cli(runner, ["seen", "--id", "m-0003", "--owner-message", "owner-typed-1"], state=st, log=lg)
+                self.assertEqual(r_by_id.returncode, 0, r_by_id.stderr)
+                self.assertEqual(r_by_id.stdout, "Cleared 1 item: Dell test speed.\n")
+                self.assertEqual(self.run_cli(runner, ["unseen", "m-0003"], state=st, log=lg).returncode, 0)
 
                 r_unposted = self.run_cli(runner, ["show", "Homelab", "--save-shown"], state=st, log=lg, now="2026-12-26T08:04:00Z")
                 self.assertEqual(r_unposted.returncode, 0, r_unposted.stderr)
@@ -543,12 +481,6 @@ class JourneyAndParityTests(unittest.TestCase):
                 self.assertEqual(r_show.returncode, 0, r_show.stderr)
                 rec["show"] = (r_show.returncode, r_show.stdout)
                 self.assertIn("What is TextFold?", r_show.stdout)
-
-                self.assertEqual(
-                    self.run_cli(runner, ["seen", "all", "--owner-message", "message:mcp:client%3Avoice-client-99:v-hl"], state=st, log=lg).returncode,
-                    2,
-                    "voice message saying 'seen Homelab' must not clear TextFold list",
-                )
 
                 r_voice = self.run_cli(runner, ["seen", "all", "--owner-message", "message:mcp:client%3Avoice-client-99:v-all"], state=st, log=lg)
                 self.assertEqual(r_voice.returncode, 0, r_voice.stderr)
@@ -598,16 +530,10 @@ class JourneyAndParityTests(unittest.TestCase):
                 rec["backlog-set"] = (r_bp_set.returncode, r_bp_set.stdout)
                 self.assertIn("3 unread items", r_bp_set.stdout, "late item not in saved draft must NOT be marked in_backlog")
 
-                self.assertEqual(
-                    self.run_cli(runner, ["seen", "--backlog", "--owner-message", "owner-bk-except"], state=st, log=lg).returncode,
-                    2,
-                    "'seen backlog except 2' must refuse clearing the whole backlog",
-                )
-
                 r_seen_bk = self.run_cli(runner, ["seen", "--backlog", "--owner-message", "message:mcp:client%3Avoice-client-99:v-bk"], state=st, log=lg)
                 self.assertEqual(r_seen_bk.returncode, 0, r_seen_bk.stderr)
                 rec["seen_backlog"] = (r_seen_bk.returncode, r_seen_bk.stdout)
-                self.assertEqual(r_seen_bk.stdout, "Cleared 3 items.\n")
+                self.assertEqual(r_seen_bk.stdout, "Cleared 3 items: What is TextFold, Homelab plan, Dell test speed.\n")
 
                 after_bk = json.loads(st.read_text(encoding="utf-8"))
                 m5 = next(it for it in after_bk["items"] if it["id"] == "m-0005")
@@ -844,17 +770,20 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
 
     def test_flushed_chat_bundle_is_captured_even_when_model_skips_it(self):
         filler = "Routine progress line for another module. " * 260
+        shared_prefix = "Service status report for production cluster storage node alpha-storage-primary-01: "
         long_bundle = (
             "Earlier update (2026-12-26T07:05:00Z). Later corrections take precedence. Agent update from lead:\n"
             + filler
             + "\n\nEarlier update (2026-12-26T07:06:00Z). Later corrections take precedence. Agent update from lead:\n"
-            + "Backup failed. The certificate expires on Friday. 1 of 3."
+            + shared_prefix + "backup failed on volume A."
+            + "\n\nEarlier update (2026-12-26T07:07:00Z). Later corrections take precedence. Agent update from lead:\n"
+            + shared_prefix + "certificate expires on Friday."
         )
         self.assertGreater(len(long_bundle), 10000)
         add_msg(self.t3_home, "flush-1", "thread-flush", "user", "2026-12-26T07:10:00Z", long_bundle, "agent")
         st = self.tmp / "flush-state.json"
         empty_runner = self.tmp / "empty-model.py"
-        empty_runner.write_text('#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\nprint(json.dumps({"adds": [], "updates": [], "clears": [], "cost_usd": 0.001}))\n', encoding="utf-8")
+        empty_runner.write_text('#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\nprint(json.dumps({"adds": [], "updates": [], "cost_usd": 0.001}))\n', encoding="utf-8")
         empty_runner.chmod(0o755)
         env = dict(
             os.environ,
@@ -873,27 +802,14 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         saved = json.loads(st.read_text(encoding="utf-8"))
-        results = [it["result"] for it in saved["items"]]
-        self.assertIn("Backup failed.", results)
-        self.assertIn("The certificate expires on Friday.", results)
-        self.assertIn("1 of 3.", results)
-        backup_id = next(it["id"] for it in saved["items"] if it["result"] == "Backup failed.")
-        cert_id = next(it["id"] for it in saved["items"] if it["result"] == "The certificate expires on Friday.")
-        self.assertNotEqual(backup_id, cert_id, "separate matters in one missed notice must get separate entries")
-        UR.apply_ops(
-            saved,
-            {"adds": [], "updates": [{"id": backup_id, "result": "Backup works again.", "updated_at": "2026-12-26T07:20:00Z"}], "clears": []},
-            self.db, self.sign_in,
-        )
-        self.assertEqual(
-            next(it["result"] for it in saved["items"] if it["id"] == cert_id),
-            "The certificate expires on Friday.",
-            "updating one missed matter must never wipe out an unrelated matter",
-        )
+        self.assertEqual(len(saved["items"]), 3, "three flushed update blocks must become three entries, not sentence fragments or 80-char collisions")
+        joined = "\n".join(it["result"] for it in saved["items"])
+        self.assertIn("backup failed on volume A.", joined)
+        self.assertIn("certificate expires on Friday.", joined)
 
-    def test_sync_discovers_unvisited_main_chat_persists_backfill_and_rejects_negated_clears(self):
+    def test_sync_discovers_unvisited_main_chat_persists_backfill_and_widens_ranges(self):
         add_thread(self.t3_home, "thread-brand-new-main", "proj-main", "Main", "2026-12-26T08:00:00Z")
-        add_thread(self.t3_home, "thread-never-synced-main", "proj-main", "Main", "2026-12-26T07:30:00Z")
+        add_thread(self.t3_home, "thread-never-synced-main", "proj-main", "Main", "2026-12-26T08:00:00Z")
         add_thread(self.t3_home, "thread-lead-ignore", "proj-main", "Lead work", "2026-12-26T07:30:00Z")
 
         add_msg(self.t3_home, "ns-ask", "thread-never-synced-main", "user", "2026-12-26T07:20:00Z", "Unvisited chat question?", "user")
@@ -901,9 +817,10 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
         add_msg(self.t3_home, "lead-m", "thread-lead-ignore", "assistant", "2026-12-26T07:22:00Z", "Lead thread noise.")
 
         pad = "Padding sentence for batch splitting. " * 450
-        add_msg(self.t3_home, "bf-1", "thread-brand-new-main", "assistant", "2026-12-20T10:00:00Z", "Backfill batch one. " + pad)
-        add_msg(self.t3_home, "bf-2", "thread-brand-new-main", "assistant", "2026-12-21T10:00:00Z", "Backfill batch two. " + pad)
-        add_msg(self.t3_home, "cur-1", "thread-brand-new-main", "user", "2026-12-26T07:40:00Z", "I haven't seen the Homelab plan yet. Seen Blood, keep Homelab.", "user")
+        add_msg(self.t3_home, "bf-17", "thread-brand-new-main", "assistant", "2026-12-17T10:00:00Z", "Backfill day 17. " + pad)
+        add_msg(self.t3_home, "bf-18", "thread-brand-new-main", "assistant", "2026-12-18T10:00:00Z", "Backfill day 18. " + pad)
+        add_msg(self.t3_home, "bf-20", "thread-brand-new-main", "assistant", "2026-12-19T01:00:00Z", "Backfill day 19a. " + pad)
+        add_msg(self.t3_home, "bf-21", "thread-brand-new-main", "assistant", "2026-12-19T02:00:00Z", "Backfill day 19b. " + pad)
 
         st = self.tmp / "disc-state.json"
         calls_file = self.tmp / "disc-calls.txt"
@@ -912,20 +829,17 @@ print(json.dumps({{"adds": [{{"subject": "Overlap", "kind": "answer", "title": "
             f"""#!/usr/bin/env python3
 import json, sys
 p = sys.stdin.read()
+msg_part = p.split("<messages>", 1)[-1]
 with open({str(calls_file)!r}, "a", encoding="utf-8") as f:
-    if "Backfill batch one" in p: f.write("BF1\\n")
-    elif "Backfill batch two" in p: f.write("BF2\\n")
-    else: f.write("OTHER\\n")
-adds, clears = [], []
+    for tag in ("Backfill day 17", "Backfill day 18", "Backfill day 19a", "Backfill day 19b"):
+        if tag in msg_part: f.write(tag + "\\n")
+adds = []
 if "Unvisited chat answer" in p and "SAFETY CHECK" not in p:
     adds.append({{"subject": "Homelab", "kind": "answer", "title": "Homelab plan", "asked_message_id": "ns-ask", "request": "Unvisited chat question?", "result": "Unvisited chat answer.", "links": [], "source_message_id": "ns-ans"}})
-if "Backfill batch one" in p and "SAFETY CHECK" not in p:
-    adds.append({{"subject": "Backfill", "kind": "answer", "title": "BF One", "asked_message_id": "bf-1", "request": "Q1", "result": "A1.", "links": [], "source_message_id": "bf-1"}})
-if "Backfill batch two" in p and "SAFETY CHECK" not in p:
-    adds.append({{"subject": "Backfill", "kind": "answer", "title": "BF Two", "asked_message_id": "bf-2", "request": "Q2", "result": "A2.", "links": [], "source_message_id": "bf-2"}})
-if "I haven't seen the Homelab plan" in p:
-    clears.append({{"id": "m-0001", "seen_message_id": "cur-1"}})
-print(json.dumps({{"adds": adds, "updates": [], "clears": clears, "cost_usd": 0.001}}))
+for tag, mid in (("Backfill day 17", "bf-17"), ("Backfill day 18", "bf-18"), ("Backfill day 19a", "bf-20"), ("Backfill day 19b", "bf-21")):
+    if tag in p and "SAFETY CHECK" not in p:
+        adds.append({{"subject": "Backfill", "kind": "answer", "title": tag, "asked_message_id": mid, "request": tag, "result": tag, "links": [], "source_message_id": mid}})
+print(json.dumps({{"adds": adds, "updates": [], "clears": [{{"id": "m-0001", "seen_message_id": "ns-ask"}}], "cost_usd": 0.001}}))
 """,
             encoding="utf-8",
         )
@@ -942,57 +856,65 @@ print(json.dumps({{"adds": adds, "updates": [], "clears": clears, "cost_usd": 0.
             UNREAD_RESULTS_NOW=NOW,
         )
         r0 = subprocess.run(
-            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-brand-new-main", "--since", "2026-12-26T07:00:00Z"],
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-brand-new-main", "--since", "2026-12-26T08:00:00Z"],
             capture_output=True, text=True, env=env, timeout=30,
         )
         self.assertEqual(r0.returncode, 0, r0.stderr)
         s0 = json.loads(st.read_text(encoding="utf-8"))
-        self.assertEqual(len(s0["items"]), 1)
-        self.assertEqual(s0["items"][0]["title"], "Homelab plan")
-        self.assertEqual(s0["items"][0]["status"], "unread", "negated/kept message must never clear Homelab in sync")
+        self.assertEqual([it["title"] for it in s0["items"]], ["Homelab plan"], "unvisited previous Main chat must be read from 7-day lookback even when --since is 08:00")
+        self.assertEqual(s0["items"][0]["status"], "unread", "sync must never auto-clear items")
 
         r1 = subprocess.run(
-            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-brand-new-main", "--since", "2026-12-20T00:00:00Z", "--max-chunks", "1"],
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-brand-new-main", "--since", "2026-12-19T00:00:00Z", "--max-chunks", "1"],
             capture_output=True, text=True, env=env, timeout=30,
         )
         self.assertEqual(r1.returncode, 0, r1.stderr)
-        info1 = json.loads(r1.stdout)
-        self.assertEqual(info1["remaining_chunks"], 1)
-        s1 = json.loads(st.read_text(encoding="utf-8"))
-        self.assertTrue(s1["cursors"]["thread-brand-new-main"].get("backfill"), "backfill progress must persist after chunk 1")
+        self.assertEqual(json.loads(r1.stdout)["remaining_chunks"], 1)
 
         r2 = subprocess.run(
-            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-brand-new-main", "--since", "2026-12-20T00:00:00Z", "--max-chunks", "1"],
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-brand-new-main", "--since", "2026-12-17T00:00:00Z", "--max-chunks", "1"],
             capture_output=True, text=True, env=env, timeout=30,
         )
         self.assertEqual(r2.returncode, 0, r2.stderr)
-        info2 = json.loads(r2.stdout)
-        self.assertEqual(info2["remaining_chunks"], 0)
-        calls = calls_file.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(calls.count("BF1"), 1, "backfill rerun must not re-process already-saved batch 1")
-        self.assertEqual(calls.count("BF2"), 1)
-        s2 = json.loads(st.read_text(encoding="utf-8"))
-        self.assertEqual(s2["cursors"]["thread-brand-new-main"]["oldest_read_at"], "2026-12-20T00:00:00Z")
-        self.assertNotIn("backfill", s2["cursors"]["thread-brand-new-main"])
+        self.assertEqual(json.loads(r2.stdout)["remaining_chunks"], 2)
 
-    def test_failed_save_newer_delivered_list_refuses_stale_seen_all_in_both_runners(self):
-        add_msg(
-            self.t3_home, "main-stale-1", "thread-stale", "assistant", "2026-12-26T08:03:00Z",
-            "1. Fresh post-backlog item — Fresh answer.\n2. Homelab plan — https://shartifacts.example.invalid/a/plan2",
+        r3 = subprocess.run(
+            [sys.executable, "-I", str(PY_SCRIPT), "sync", "--thread", "thread-brand-new-main", "--since", "2026-12-17T00:00:00Z"],
+            capture_output=True, text=True, env=env, timeout=30,
         )
-        add_msg(
-            self.t3_home, "main-stale-2", "thread-stale", "assistant", "2026-12-26T08:04:00Z",
-            "1. Fresh post-backlog item\n2. Homelab plan\n3. Dell test speed — 286s vs 126s on GitHub.",
-        )
-        add_msg(self.t3_home, "owner-stale-all", "thread-stale", "user", "2026-12-26T08:05:00Z", "seen all", "user")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(json.loads(r3.stdout)["remaining_chunks"], 0)
+
+        s_final = json.loads(st.read_text(encoding="utf-8"))
+        titles = {it["title"] for it in s_final["items"]}
+        for expected in ("Backfill day 17", "Backfill day 18", "Backfill day 19a", "Backfill day 19b"):
+            self.assertIn(expected, titles, f"widening unfinished backfill must never skip {expected}")
+        calls = calls_file.read_text(encoding="utf-8").splitlines()
+        for expected in ("Backfill day 17", "Backfill day 18", "Backfill day 19a", "Backfill day 19b"):
+            self.assertEqual(calls.count(expected), 1, f"{expected} must be processed exactly once")
+        self.assertEqual(s_final["cursors"]["thread-brand-new-main"]["oldest_read_at"], "2026-12-17T00:00:00Z")
+        self.assertNotIn("backfill_ranges", s_final["cursors"]["thread-brand-new-main"])
+
+    def test_unposted_list_refused_and_delivered_list_survives_many_replies_in_both_runners(self):
+        add_msg(self.t3_home, "owner-no-reply", "thread-unposted", "user", "2026-12-26T08:05:00Z", "seen all", "user")
+        add_msg(self.t3_home, "main-many-0", "thread-many", "assistant", "2026-12-26T08:03:00Z", "Catch-up delivered.")
+        for i in range(1, 16):
+            add_msg(self.t3_home, f"main-many-{i}", "thread-many", "assistant", f"2026-12-26T08:04:{i:02d}Z", f"Side reply {i}.")
+        add_msg(self.t3_home, "owner-many-all", "thread-many", "user", "2026-12-26T08:06:00Z", "seen all", "user")
         for name, runner in self.runners():
-            st = self.tmp / f"stale-{name}.json"
-            lg = self.tmp / f"stale-{name}.jsonl"
-            self._seed_store(st)
-            r_ren = self.run_cli(runner, ["render", "--thread", "thread-stale", "--since", "2026-12-25T08:30:00Z", "--save-shown"], state=st, log=lg)
-            self.assertEqual(r_ren.returncode, 0, r_ren.stderr)
-            r_seen = self.run_cli(runner, ["seen", "all", "--thread", "thread-stale", "--owner-message", "owner-stale-all"], state=st, log=lg)
-            self.assertEqual(r_seen.returncode, 2, f"{name}: must refuse seen all when a newer delivered list was not saved")
+            st_u = self.tmp / f"unp-{name}.json"
+            lg_u = self.tmp / f"unp-{name}.jsonl"
+            self._seed_store(st_u)
+            self.assertEqual(self.run_cli(runner, ["render", "--thread", "thread-unposted", "--since", "2026-12-25T08:30:00Z", "--save-shown"], state=st_u, log=lg_u).returncode, 0)
+            self.assertEqual(self.run_cli(runner, ["seen", "all", "--thread", "thread-unposted", "--owner-message", "owner-no-reply"], state=st_u, log=lg_u).returncode, 2)
+
+            st_m = self.tmp / f"many-{name}.json"
+            lg_m = self.tmp / f"many-{name}.jsonl"
+            self._seed_store(st_m)
+            self.assertEqual(self.run_cli(runner, ["render", "--thread", "thread-many", "--since", "2026-12-25T08:30:00Z", "--save-shown"], state=st_m, log=lg_m).returncode, 0)
+            r_ok = self.run_cli(runner, ["seen", "all", "--thread", "thread-many", "--owner-message", "owner-many-all"], state=st_m, log=lg_m)
+            self.assertEqual(r_ok.returncode, 0, f"{name}: {r_ok.stderr}")
+            self.assertEqual(r_ok.stdout, "Cleared 2 items: Homelab plan, Fresh post-backlog item.\n")
 
     def test_sync_atomic_pass1_pass2_rollback_on_pass2_failure(self):
         add_msg(self.t3_home, "a1-ask", "thread-atomic", "user", "2026-12-26T07:00:00Z", "Ask?", "user")
