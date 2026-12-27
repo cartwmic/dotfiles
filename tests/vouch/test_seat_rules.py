@@ -66,9 +66,8 @@ class SeatRules(unittest.TestCase):
         self.need("main", ("Every question you ask Michael needs a card", "ask the Coordinator for a card in the same turn"))
 
     def test_nobody_names_a_cause_or_a_saving_as_a_fact_before_it_is_compared(self):
-        # Word for word: this exact text was tried on each of them with and without the rule.
         for seat in ("main", "lead", "coordinator"):
-            self.need(seat, ('- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Not compared: say "not tested" in the same sentence, name what else could explain the numbers, and order only the test. Once it is compared, say the result plainly.\n',))
+            self.need(seat, ('- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Until then, tell other agents "not tested", name other explanations and order only the test. Report only checked results to the owner.\n',))
 
     def test_a_lead_compares_its_brief_with_the_board(self):
         # Word for word: this exact text was tried with and without the rule.
@@ -99,6 +98,13 @@ class SeatRules(unittest.TestCase):
         shared = (SEATS.parent / "canonical/instructions/AGENTS.md").read_text()
         self.assertIn("harness's question tool", shared)  # L22
         self.assertIn("about 120 words", shared)  # L23
+
+    def test_owner_reports_require_evidence_even_for_relayed_claims(self):
+        shared = (SEATS.parent / "canonical/instructions/AGENTS.md").read_text()
+        self.assertIn("Check every claim before I read it or leave it out.", shared)
+        self.assertIn("Agents may flag unchecked ideas to each other.", shared)
+        self.assertIn("If I ask directly and you lack the answer, say “I don’t know yet” and name the check you started. Do not guess.", shared)
+        self.assertIn("Verify a lead's report or omit it.", rules("coordinator"))
 
     def test_builder_and_scout_are_model_settings_not_roles(self):
         policy = json.loads((SEATS / "seats.json").read_text())

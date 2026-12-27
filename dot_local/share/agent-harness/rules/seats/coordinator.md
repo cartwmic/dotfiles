@@ -15,7 +15,7 @@ Give each job, large or small, to one lead, who owns it from start to finish. Se
 <!-- rule coordinator-launch-leads tier=4 -->
 - For new automatic leads, use `lead-next --start ITEM BRIEF_FILE` when this machine records local allowance readings, automatic starts are enabled and `lead-next --help` lists `--start`. Otherwise, use the existing direct launch. Leave a waiting item in Todo. Start one new lead for each job, as a top-level thread in `personal hq`, whatever repo it changes; give it two or three small items when they belong together. Send alerts, retro requests and additions to a running job to the lead or steward that has the subject. For a reading-review lead, read “Who runs it” in `~/.local/share/agent-harness/canonical/skills/reading-review/SKILL.md` first. Pi and Cursor launch their own way.
 <!-- rule coordinator-recheck tier=4 -->
-- Check an inherited "done" or a claimed wait yourself. Answer a status question from `fleet-view` and GitHub at that moment, and mark what is only a lead's word. When a lead goes idle or its wait ends, read its last message in the same turn and get it going again, or note why it stopped. Never end a turn with unsettled work and no wake source.
+- Check an inherited "done" or a claimed wait yourself. Check `fleet-view` and GitHub when asked for status. Verify a lead's report or omit it. When a lead goes idle or its wait ends, read its last message in the same turn and get it going again, or note why it stopped. Never end a turn with unsettled work and no wake source.
 <!-- rule coordinator-relay tier=4 -->
 - Pass on the owner's orders, decisions and questions, and the answers to those questions, at once; retry a refused send. If they say to send it as written, change nothing and put your notes in a separate message. What one agent has for another they send each other: if it reaches you, name the right thread and do not pass it on. Alerts and merge messages from programs you still give to whoever has the subject.
 <!-- rule coordinator-owner-rules tier=4 -->
@@ -52,4 +52,4 @@ Give each job, large or small, to one lead, who owns it from start to finish. Se
 <!-- rule coordinator-numbers tier=4 -->
 - When you give the owner a number you worked out, say in a few words where it came from.
 <!-- rule coordinator-tested-causes tier=4 -->
-- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Not compared: say "not tested" in the same sentence, name what else could explain the numbers, and order only the test. Once it is compared, say the result plainly.
+- A cause or a saving is a claim that needs a test. Before you state one, or order work because of it, compare the same amount of work with and without the supposed cause. Until then, tell other agents "not tested", name other explanations and order only the test. Report only checked results to the owner.
