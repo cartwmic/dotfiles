@@ -136,6 +136,22 @@ class RoleCost(unittest.TestCase):
         self.assertEqual(report["unpricedHelpers"], [dict(job="JOB-12", role="builder", inputTokens=40, outputTokens=2)])
         self.assertEqual(report["totalCents"], 1500)
 
+    def test_grouped_assignment_is_one_job_for_lead_and_child(self):
+        job = runpy.run_path(str(COMMAND))["job_of"]
+        self.assertEqual(job("Board items: JOB-3, JOB-1, JOB-2 (see JOB-4). Other, JOB-5"), "JOB-1+JOB-2+JOB-3")
+        self.turn("Seat: Lead\nBoard items: JOB-2 (title) and JOB-1 (scope). See JOB-3.\nTask: JOB-2",
+                  "codex", "codex", usage(1, 0, 0, 0, "a"))
+        self.turn("Seat: Builder", "codex", "codex", usage(2, 0, 0, 0, "a"))
+        t3_store.add(self.userdata.parent, TABLES + "threads", thread_id="t3",
+                     payload_json=json.dumps({"lineage": {"parentThreadId": "t2"}}))
+        self.cost(bucket("codex", "a", 3, 0, 0, 0))
+        result = self.run_it("--since", DAY, "--until", DAY, "--breakdown")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual([(r["job"], r["role"], r["tokens"], r["cents"]) for r in report["rows"]],
+                         [("JOB-1+JOB-2", "builder", 2, 200), ("JOB-1+JOB-2", "lead", 1, 100)])
+        self.assertEqual(report["totalCents"], 300)
+
     def test_breakdown(self):
         self.turn("Seat: Lead\nBoard item: AGENT-12 (private text)", "codex", "codex", usage(3, 1, 0, 0, "a"))
         self.turn("Seat: Lead\nYour job is board item AGENT-13", "codex", "codex", usage(1, 3, 0, 0, "a"))

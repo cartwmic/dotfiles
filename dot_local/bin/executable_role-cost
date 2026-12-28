@@ -92,9 +92,18 @@ def read_cost(t3, units=None):
 
 
 def job_of(text):
-    item = re.search(r"(?im)^(?:Board item:?|Plane:|Task:|Your job is(?:(?: the| one)? part of)?(?: board item)?)[ \t]*([A-Z][A-Z0-9]*-\d+)\b", text)
-    if item:
-        return item[1].upper()
+    # A lead may own several items as one job. Read just the assignment
+    # list, skipping titles and stopping before any references in the prose.
+    item = r"[A-Z][A-Z0-9]*-\d+\b"
+    label = r"Board items?:?|Plane:|Task:|Your job is(?:(?: the| one)? part of)?(?: board items?)?"
+    assignment = re.search(rf"(?im)^(?:{label})[ \t]*({item})(.*)", text)
+    if assignment:
+        group = {assignment[1].upper()}
+        rest = assignment[2].upper()
+        while more := re.match(rf"[ \t]*(?:\([^()]*\)[ \t]*)?(?:,[ \t]*(?:AND[ \t]+)?|AND[ \t]+)({item})", rest):
+            group.add(more[1])
+            rest = rest[more.end():]
+        return "+".join(sorted(group))
     scope = re.search(r'(?im)^Scope: \["Final report for ([A-Z][A-Z0-9]*-\d+)\b', text)
     if scope:
         return scope[1].upper()
