@@ -77,28 +77,45 @@ class BloodReleases(Case):
     def test_release_jobs_follow_stable_versions_once(self):
         pins = self.home / "pins"
         pins.write_text("blood v0.0.9 linux-amd64\nblood v0.0.9 darwin-arm64\n")
-        rows = [{"title": "Our Blood is current: original request", "key": "AGENT-1"}]
+        from unittest.mock import Mock
+        from urllib.error import HTTPError
         calls = []
+        rows = {}
+        original = "Request\nSaid: original source\nFinished when: verified"
+        plane = Mock(workspace="personal")
+        plane.pages.return_value = [{"name": "Our Blood is current: original request", "sequence_id": 1}]
+        plane.lookup.return_value = ("project", {"description_html": original})
+        plane.state.return_value = {"id": "todo"}
+
+        def lookup(method, path):
+            tag = path.split("external_id=")[1]
+            if tag in rows:
+                return rows[tag]
+            raise RuntimeError() from HTTPError(path, 404, "missing", {}, None)
+
+        def add(project, fields):
+            self.assertEqual(fields["state"], "todo")
+            self.assertTrue(fields["description_html"].startswith(original))
+            self.assertIn("newest release", fields["description_html"])
+            rows[fields["external_id"]] = fields
+            return {"sequence_id": len(rows) + 1}
+
+        plane.call.side_effect = lookup
+        plane.add_item.side_effect = add
+        self.job.runpy = Mock()
+        self.job.runpy.run_path.return_value = dict(Plane=Mock(return_value=plane), DEFAULT_BASE="base",
+            api_key=str, quote=str, comment_to_html=str, Failure=RuntimeError)
 
         def run(*args):
             calls.append(args)
-            if args[0] == "gh":
-                out = "v0.0.11\nv0.0.10\nv0.0.10\nv0.0.9\nv0.0.8\nv0.0.12-rc1\nother"
-            elif args[1] == "list":
-                out = json.dumps(rows)
-            elif args[1] == "show":
-                self.assertEqual(args[2], "AGENT-1")
-                out = json.dumps({"messages": [{"thread_id": "thread", "message_id": "request"}]})
-            else:
-                self.assertEqual(args[1], "add")
-                self.assertIn("t3:thread/request", args)
-                rows.append({"title": args[args.index("--title") + 1]})
-                out = f"AGENT-{len(rows)} added"
+            self.assertEqual(args[0], "gh")
+            out = "v0.0.11\nv0.0.10\nv0.0.10\nv0.0.9\nv0.0.8\nv0.0.12-rc1\nother"
             return subprocess.CompletedProcess(args, 0, out)
 
         self.job.run = run
-        self.assertEqual(self.job.blood_releases(pins), ["AGENT-2 added", "AGENT-3 added"])
-        self.assertEqual([row["title"] for row in rows[1:]], ["Check and integrate Blood v0.0.10", "Check and integrate Blood v0.0.11"])
+        self.assertEqual(self.job.blood_releases(pins), ["AGENT-2", "AGENT-3"])
+        self.assertEqual(list(rows), ["v0.0.10", "v0.0.11"])
+        rows["v0.0.10"]["name"] = "renamed"
         self.assertEqual(self.job.blood_releases(pins), [])
         pins.write_text("blood v0.0.11 linux-amd64\n")
         calls.clear()
@@ -171,10 +188,10 @@ class Nights(Case):
     def test_release_lookup_failure_leaves_updates_running(self):
         self.release_check = self.job.Failed("no response")
         lines = self.night()
-        self.assertEqual(lines[0]["machine"], "blood")
-        self.assertEqual(lines[0]["result"], "failed")
+        self.assertEqual(lines[-1]["machine"], "blood")
+        self.assertEqual(lines[-1]["result"], "failed")
         self.assertEqual(self.asked, [(name, NEW) for name in ALL])
-        self.assertIn("Blood release check failed", str(self.told))
+        self.assertNotIn("Blood release check failed", str(self.told))
 
     def test_a_new_build_reaches_every_machine_in_order_the_same_night(self):
         lines = self.night()

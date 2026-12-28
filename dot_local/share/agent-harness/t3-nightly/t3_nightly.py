@@ -18,6 +18,7 @@ import importlib
 import json
 import os
 import re
+import runpy
 import shlex
 import shutil
 import signal
@@ -305,24 +306,41 @@ def blood_releases(pins):
     newer = sorted((tag for tag in stable if number(tag) > number(pinned)), key=number)
     if not newer:
         return []
-    rows = json.loads(checked("plane-item", "list", "AGENT", "--json"))
+    board = runpy.run_path(str(HOME / ".local/bin/plane-item"))
+    plane = board["Plane"](os.environ.get("PLANE_BASE_URL", board["DEFAULT_BASE"]),
+                           os.environ.get("PLANE_WORKSPACE_SLUG", "personal"), board["api_key"]())
+    project = plane.project("AGENT")
+    todo = plane.state(plane.states(project), "Todo")["id"]
+    originals = [row for row in plane.pages(project, "issues", fields="name,sequence_id")
+                 if row["name"].startswith("Our Blood is current:")]
+    if len(originals) != 1:
+        raise Failed("cannot identify the original Blood upgrade request")
+    _, request = plane.lookup(f"AGENT-{originals[0]['sequence_id']}")
+    description = request["description_html"]
+    if not description or "Said:" not in description or "Finished when:" not in description:
+        raise Failed("incomplete Blood upgrade request")
     jobs = []
     for tag in newer:
-        title = f"Check and integrate Blood {tag}"
-        if any(row["title"] == title for row in rows):
+        # Plane also finds archived items by external ID. A changed title cannot reopen one.
+        source = "blood-release"
+        path = f"/api/v1/workspaces/{board['quote'](plane.workspace)}/projects/{project}/issues/"
+        try:
+            found = plane.call("GET", f"{path}?external_source={source}&external_id={tag}")
+        except board["Failure"] as error:
+            if getattr(error.__cause__, "code", None) != 404:
+                raise
+        else:
+            if (found.get("external_source"), found.get("external_id")) != (source, tag):
+                raise Failed("unexpected Blood release lookup response")
             continue
-        # Reuse the original request without publishing a private message link in this repository.
-        parents = [row["key"] for row in rows if row["title"].startswith("Our Blood is current:")]
-        if len(parents) != 1:
-            raise Failed("cannot identify the original Blood upgrade request")
-        request = json.loads(checked("plane-item", "show", parents[0], "--no-comments"))
-        source = request["messages"][0]
-        jobs.append(checked("plane-item", "add", "AGENT", "--title", title,
-                            "--said", "t3:{thread_id}/{message_id}".format(**source),
-                            "--finished-when", f"Review https://github.com/anomalyco/blood/releases/tag/{tag} and intervening changes, "
-                            "check for compiler faults, migrate and rebuild the commands and game experiment, rerun the same tests, "
-                            "compare alternating timings, size and coverage, and verify the personal installs after review.",
-                            "--who", "Blood lead"))
+        item = plane.add_item(project, {
+            "name": f"Check and integrate Blood {tag}", "state": todo,
+            "external_source": source, "external_id": tag,
+            "description_html": description + board["comment_to_html"](
+                f"Release: https://github.com/anomalyco/blood/releases/tag/{tag}\n"
+                "Take the newest release. Close older open release jobs as going on in the newest one."),
+        })
+        jobs.append(f"AGENT-{item['sequence_id']}")
     return jobs
 
 
@@ -574,18 +592,15 @@ def main(argv, world=None):
                 if not left:
                     return log(entry(world, "all", result="skipped", why="another job holds t3-nightly.lock"))
                 world.sleep(60)
-        release_error = None
+        told = night(world, world.machines(config))
         if not argv:
             try:
                 jobs = blood_releases(HOME / ".local/share/chezmoi/scripts/ci-tool-pins.txt")
                 for job in jobs:
                     log(entry(world, "blood", result="opened", item=job))
             except Exception as error:
-                release_error = f"Blood release check failed ({error}). It will retry next night."
+                release_error = f"Blood release check failed ({type(error).__name__}). It will retry next night."
                 log(entry(world, "blood", result="failed", why=release_error))
-        told = night(world, world.machines(config))
-        if release_error:
-            told = "\n".join(filter(None, [told, release_error]))
         if told:
             with open(LOGS / "t3-nightly.unsent", "a") as unsent:   # behind what still waits there
                 unsent.write(told + "\n\n")
