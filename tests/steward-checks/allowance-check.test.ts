@@ -39,15 +39,15 @@ describe("allowance-check.ts as a process", () => {
   const account = (driver: string, email: string, used: number, checkedAt: string) => ({ id: email, driver, email, plan: "Pro", limits: { checkedAt, windows: [{ kind: "weekly", label: "Weekly", usedPercent: used, resetsAt: RESET }] } });
   const history = (): string => join(home, "state/steward-checks/allowances/history.jsonl");
   /** Runs the check with a `t3` that is this shell script. */
-  async function check(t3: string): Promise<{ t3: string; hub: string; allowances: { name: string; state: string; left?: number; source?: string }[]; notices: { text: string }[] }> {
+  async function check(t3: string, beacon?: string, now = NOW): Promise<{ t3: string; hub: string; allowances: { name: string; state: string; left?: number; source?: string; expected?: unknown }[]; notices: { text: string }[] }> {
     const bin = join(home, "t3");
     writeFileSync(bin, `#!/bin/sh\n${t3}\n`, { mode: 0o755 });
-    const child = spawn(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", SCRIPT, "--t3", bin], { env: { PATH: process.env.PATH, HOME: home, XDG_STATE_HOME: join(home, "state"), TZ: "UTC" } });
+    const child = spawn(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", SCRIPT, "--t3", bin], { env: { PATH: process.env.PATH, RESET_BEACON_URL: beacon, HOME: home, XDG_STATE_HOME: join(home, "state"), TZ: "UTC" } });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d: Buffer) => (stdout += d));
     child.stderr.on("data", (d: Buffer) => (stderr += d));
-    child.stdin.end(JSON.stringify({ now: NOW, marks: {} }));
+    child.stdin.end(JSON.stringify({ now, marks: {}, balance: !!beacon }));
     const code = await new Promise((resolve) => child.on("close", resolve));
     assert.deepEqual([code, stderr], [0, ""]);
     const kept = existsSync(history()) ? readFileSync(history(), "utf8") : "";
@@ -58,6 +58,40 @@ describe("allowance-check.ts as a process", () => {
     writeFileSync(join(home, "reply.json"), JSON.stringify({ accounts }));
     return `[ "$1 $2" = "usage limits" ] && cat "$HOME/reply.json"`;
   };
+
+  it("an impossible November 31 cannot override the saved deadline in the same week", async () => {
+    const dir = join(home, "state/steward-checks/allowances");
+    mkdirSync(dir, { recursive: true });
+    const checkedAt = "2026-11-30T12:00:00.000Z";
+    const a = account("codex", "x@example.test", 30, checkedAt);
+    a.limits.windows[0]!.resetsAt = "2026-12-04T00:00:00.000Z";
+    const saved = { announcedAt: "2026-11-30T11:00:00.000Z", resetsAt: "2026-12-01T00:00:00.000Z" };
+    writeFileSync(join(dir, "announced.json"), JSON.stringify(saved));
+    writeFileSync(join(dir, "expected.json"), JSON.stringify({ codex: { resetsAt: "2026-11-31T13:00:00Z", keep: 1 } }));
+    const got = await check(prints(a), undefined, Date.parse(checkedAt));
+    assert.deepEqual(got.allowances[0]!.expected, { resetsAt: saved.resetsAt, keep: 10 });
+  });
+
+  it("keeps the last announced time across failures and leaves hand entries alone", async () => {
+    const dir = join(home, "state/steward-checks/allowances");
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(home, ".t3/userdata"), { recursive: true });
+    writeFileSync(join(home, ".t3/userdata/statev2.sqlite"), "");
+    const post = { kind: "special_global", scope: "all", status: "active", evidenceClass: "named_public_source", eventKind: "scheduled",
+      announcedAt: hoursAgo(1), targetAt: hoursAgo(-20), summaryFull: "Global reset by 4pm PST today." };
+    const t3 = prints(account("codex", "x@example.test", 30, minutesAgo(1)));
+    const feed = (items: unknown[]) => "data:application/json," + encodeURIComponent(JSON.stringify({ items }));
+    const read = (url: string) => check(t3, url).then(r => r.allowances[0]?.expected);
+    const expected = { resetsAt: "2026-11-12T00:00:00.000Z", keep: 10 };
+    assert.deepEqual(await read(feed([post])), expected);
+    assert.deepEqual(await read(hub.url + "/missing"), expected);
+    assert.deepEqual(await read(feed([null, {status:"active"}])), expected);
+    const manual = { resetsAt: hoursAgo(-6), keep: 15 };
+    const path = join(dir, "expected.json");
+    writeFileSync(path, JSON.stringify({ codex: manual }));
+    assert.deepEqual(await read(feed([post])), manual);
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { codex: manual });
+  });
 
   it("fresh numbers (under 10 minutes): the hub is not asked, and one reading is kept however often T3 shows it", async () => {
     const t3 = prints(account("claudeAgent", "c@example.test", 95, minutesAgo(5)), account("cursor", "u@example.test", 8, minutesAgo(5)));

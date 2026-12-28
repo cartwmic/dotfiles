@@ -3,11 +3,11 @@
 // `{t3, hub, allowances, notices, marks, paceChanges, ended}` as one JSON line. The rules are in allowances.ts.
 // The readings are kept in $XDG_STATE_HOME/steward-checks/allowances/history.jsonl (default ~/.local/state), without account names. Beside it, expected.json may name a reset that comes earlier than the account shows (docs/allowance-warning.md).
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { fromHub, fromT3, judge, needsHub } from "./allowances.ts";
-import type { Allowance, Expected, Marks } from "./allowances.ts";
+import { announcedReset, fromHub, fromT3, judge, needsHub, refillSince, validAnnouncement } from "./allowances.ts";
+import type { Announcement, Allowance, Expected, Marks } from "./allowances.ts";
 import { hubStatusOf } from "./burn-check.ts";
 import { keepHistory, readHistory } from "./history.ts";
 import { createLimitsReader } from "./limits-hub.ts";
@@ -41,10 +41,50 @@ function readExpected(file: string): { expected: Expected; expectedSince?: numbe
   if (!existsSync(file)) return { expected: {} };
   try {
     const all = JSON.parse(readFileSync(file, "utf8")) as Expected;
-    const good = Object.values(all).every((e) => !Number.isNaN(Date.parse(e.resetsAt)) && e.keep >= 0 && e.keep < 100);
+    const good = Object.values(all).every(({ resetsAt, keep }) => {
+      if (typeof resetsAt !== "string" || !Number.isFinite(Date.parse(resetsAt)) ||
+          !Number.isFinite(keep) || keep < 0 || keep >= 100) return false;
+      // Date.parse silently carries November 31 into December. Check the local date before applying any offset.
+      const day = resetsAt.slice(0, 10);
+      return new Date(day + "T00:00:00Z").toISOString().slice(0, 10) === day;
+    });
     return good ? { expected: all, expectedSince: statSync(file).mtimeMs } : { expected: {}, why: "not understood" };
   } catch {
     return { expected: {}, why: "not understood" };
+  }
+}
+
+async function readAnnouncement(dir: string, now: number, refresh: boolean) {
+  const file = join(dir, "announced.json");
+  let saved: Announcement | undefined;
+  if (existsSync(file)) {
+    try {
+      const a = JSON.parse(readFileSync(file, "utf8"));
+      if (validAnnouncement(a, now)) saved = a;
+    } catch { /* A broken cache does not block a new reading. */ }
+  }
+  if (!refresh) return { saved, status: "cached" };
+  let status = "unavailable";
+  try {
+    const response = await fetch(process.env.RESET_BEACON_URL ?? "https://resetbeacon.com/api/history", {
+      redirect: "error", credentials: "omit", signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) throw Error();
+    status = "invalid reply";
+    const feed = await response.json();
+    if (!Array.isArray(feed?.items)) return { saved, status };
+    const post = announcedReset(feed, now);
+    if (!post) return { saved, status: "no new deadline" };
+    if (!saved || post.announcedAt > saved.announcedAt) {
+      status = "cannot save";
+      const tmp = file + "." + process.pid;
+      writeFileSync(tmp, JSON.stringify({ ...post, sinceMs: refillSince(post) }) + "\n", { mode: 0o600 });
+      renameSync(tmp, file);
+      saved = post;
+    }
+    return { saved, status: "read" };
+  } catch {
+    return { saved, status };
   }
 }
 
@@ -61,11 +101,13 @@ const dir = join(stateHomeOf(env, home), "steward-checks", "allowances");
 mkdirSync(dir, { recursive: true });
 const file = join(dir, "history.jsonl");
 const history = readHistory(file);
+const installed = existsSync(join(home, ".t3/userdata/statev2.sqlite"));
+const announcement = await readAnnouncement(dir, input.now, !!input.balance && !input.test);
 const { expected, expectedSince, why: expectedWhy } = readExpected(join(dir, "expected.json"));
-const { keep, ...result } = judge({ now: input.now, t3, hub: hub?.allowances, history, marks: input.marks, expected, expectedSince, test: input.test });
+const { keep, ...result } = judge({ now: input.now, t3, hub: hub?.allowances, history, marks: input.marks, expected, expectedSince, announcement: announcement.saved, test: input.test });
 if (!starting) keepHistory(file, history, keep, new Date(input.now));
 let balance: string | undefined;
-if (starting || (input.balance && !input.test && existsSync(join(home, ".t3/userdata/statev2.sqlite")))) {
+if (starting || (input.balance && !input.test && installed)) {
   try {
     const {dispatch} = await import("./job-dispatch.ts");
     balance = await dispatch(home, dir, result.allowances, [...history,...keep], starting ? process.argv.slice(2) : [], input.now);
@@ -75,4 +117,4 @@ if (starting || (input.balance && !input.test && existsSync(join(home, ".t3/user
   }
 }
 if (starting) console.log(balance);
-else process.stdout.write(`${JSON.stringify({ t3: t3 ? "read" : reply.why || "reply not understood", hub: hub?.status ?? "not asked", ...(expectedWhy ? { expectedResets: expectedWhy } : {}), ...result, balance })}\n`);
+else process.stdout.write(`${JSON.stringify({ announcement, t3: t3 ? "read" : reply.why || "reply not understood", hub: hub?.status ?? "not asked", ...(expectedWhy ? { expectedResets: expectedWhy } : {}), ...result, balance })}\n`);

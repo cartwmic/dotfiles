@@ -37,6 +37,16 @@ priv struct ExpectedJsonEntry {
     pub keep: f64 = 0.0
 }
 
+@derive(std.Json)
+priv struct AnnouncedJsonEntry {
+    @std.Json(rename: "announcedAt")
+    pub announced_at: str = ""
+    @std.Json(rename: "sinceMs")
+    pub since_ms: i64 = 0
+    @std.Json(rename: "resetsAt")
+    pub resets_at: str = ""
+}
+
 priv struct HookInput {
     pub session_id: str
     pub prompt: str
@@ -494,8 +504,24 @@ priv fn load_account_plan_map(paths: Paths) -> Map<str, str> needs { std.sys.Fs 
     out
 }
 
-priv fn load_expected_resets(paths: Paths) -> Map<str, ExpectedReset> needs { std.sys.Fs } {
+priv fn load_expected_resets(paths: Paths, now_ms: i64) -> Map<str, ExpectedReset> needs { std.sys.Fs } {
     let out: Map<str, ExpectedReset> = Map.new()
+    // Read announced.json (written by the 10-minute Reset Beacon check) first; manual expected.json wins below.
+    let ann_path = std.path.join(paths.allowances_dir, "announced.json")
+    if read_opt(ann_path) is .Some(ann_raw) {
+        let _ = try {
+            let a = std.json.decode<AnnouncedJsonEntry>(ann_raw)?
+            if parse_iso_ms(a.announced_at) is .Some(ams) && parse_iso_ms(a.resets_at) is .Some(rms) {
+                // Today and tomorrow can span 49 hours across the autumn clock change.
+                let two_days_ms = 49 * HOUR_MS
+                if ams <= now_ms && rms > ams && rms <= ams + two_days_ms {
+                    let since = if a.since_ms > ams && a.since_ms < rms { a.since_ms } else { ams }
+                    out.insert("codex", ExpectedReset { resets_at_ms: rms, keep: 10.0, since_ms: since })
+                }
+            }
+            true
+        } catch { std.json.Bad { .. } => false }
+    }
     let exp_path = std.path.join(paths.allowances_dir, "expected.json")
     let .Some(raw) = read_opt(exp_path) else { return out }
     let mtime_ms: i64 = try {
@@ -713,7 +739,7 @@ priv fn query_open_leads(paths: Paths, main_id: str, coord_id: str) -> Vec<Unran
 
 priv fn compute_all_paces(paths: Paths, turns: [TurnSpan], now_ms: i64) -> Vec<PlanPace> needs { std.sys.Fs } {
     let acct_map = load_account_plan_map(paths)
-    let expected = load_expected_resets(paths)
+    let expected = load_expected_resets(paths, now_ms)
     let by_plan = load_history_by_plan(paths, acct_map)
     let paces: Vec<PlanPace> = []
     let keys = by_plan.keys_view()

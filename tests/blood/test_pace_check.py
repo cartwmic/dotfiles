@@ -682,6 +682,25 @@ class PaceCheckCli(unittest.TestCase):
             self.assertEqual(res.returncode, 0)
             self.assertEqual(json.loads(res.stdout)["decision"], "block")
 
+    def test_manual_reset_overrides_beacon(self) -> None:
+        self._write_history([
+            {"at": "2026-12-28T06:00:00Z", "account": "acc-codex", "usedPercent": 30, "resetsAt": "2026-12-30T06:00:00Z"},
+        ])
+
+        def codex():
+            result = self.run_cli("list", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return next(p for p in json.loads(result.stdout)["paces"] if p["plan"] == "codex")
+
+        (self.allow_dir / "announced.json").write_text(json.dumps({
+            "announcedAt": "2026-12-28T05:00:00.000Z", "resetsAt": "2026-12-28T10:00:00.000Z",
+        }))
+        self.assertAlmostEqual(codex()["hours_to_reset"], 4)
+        (self.allow_dir / "expected.json").write_text(json.dumps({
+            "codex": {"resetsAt": "2026-12-28T16:00:00Z", "keep": 15},
+        }))
+        self.assertAlmostEqual(codex()["hours_to_reset"], 10)
+
     def test_top_mark_releases_immediately_and_queue_held_release_and_install_slot_work(self) -> None:
         # Replays the 2026-12-28 17:49-18:24 UTC faults:
         # 1) A held chat marked --top releases at once and never holds further messages on an old queue entry.
