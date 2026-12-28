@@ -468,6 +468,16 @@ pub fn pick_next_release(
             to_release.push(best_thread)
         }
     }
+    // Any held chat whose plan is empty, renamed, or unknown is never held and goes out on the next tick.
+    for h in queue.held {
+        if !h.pending_nonce.is_empty() { continue }
+        let known = for p in paces {
+            if p.plan == h.plan { break true }
+        } else { false }
+        if !known && !to_release.contains(h.thread) {
+            to_release.push(h.thread.clone())
+        }
+    }
     to_release
 }
 

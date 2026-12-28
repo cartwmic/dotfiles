@@ -702,7 +702,7 @@ priv fn reconcile_held_locked(paths: Paths, mut q: HoldQueue, now_ms: i64) -> bo
                     messages: remaining,
                 })
             }
-        } else if st == "cancelled" || (h.pending_sent_ms > 0 && (now_ms - h.pending_sent_ms) >= 60_000 && st == "pending" && !t3_has_queued_run(paths, h.thread, release_marker(h.pending_nonce))) {
+        } else if st == "cancelled" || ((now_ms - h.pending_sent_ms) >= 60_000 && st == "pending" && !t3_has_queued_run(paths, h.thread, release_marker(h.pending_nonce))) {
             let c = h.clone()
             c.pending_nonce = ""
             c.pending_max_seq = 0
@@ -804,9 +804,11 @@ priv fn release_one_chat(
                         }
                     }
                     if !found && !skip_if_empty {
+                        let meta = lookup_thread_meta(paths, thread_id)
+                        let resolved_plan = if !meta.driver.is_empty() { normalize_plan(meta.driver, meta.model) } else { "" }
                         updated.push(HeldChat {
                             thread: thread_id.clone(),
-                            plan: "",
+                            plan: resolved_plan,
                             harness: "",
                             held_since: utc.clone(),
                             held_since_ms: now_ms,
@@ -857,10 +859,11 @@ priv fn release_one_chat(
     }
     let (ok, send_err) = send_t3_message(paths, thread_id, body)
     if !ok {
-        // Send failed: clear pending_nonce so the next tick retries with all saved messages intact.
+        // Send failed or timed out: clear pending_sent_ms while keeping pending_nonce so the next
+        // tick prunes if T3 actually started it, or clears and retries if T3 never queued it.
         if acquire_lock(paths) is .Some(lk2) {
             if read_queue_strict(paths) is .Ok(q2) {
-                q2.held = set_pending_release(q2.held, thread_id, "", 0u64, 0)
+                q2.held = set_pending_release(q2.held, thread_id, nonce, max_sent_seq, 0)
                 let _ = write_json_atomic(paths.queue_file, q2)
             }
             std.sys.Fs.Lock.release(move lk2)

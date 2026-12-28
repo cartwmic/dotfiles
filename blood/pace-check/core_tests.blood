@@ -210,8 +210,18 @@ test "pick next release never lets lower rank jump ahead of young higher rank" {
             HeldChat { thread: "r5", plan: "codex", harness: "codex", held_since: "t", held_since_ms: now - 2_000_000, messages: [] },
         ],
     }
-    let paces3: Vec<PlanPace> = [ok_pace]
+    let paces3: Vec<PlanPace> = [ok_pace.clone()]
     assert pick_next_release(q_pending, ranks.view_of(), paces3.view_of(), now).is_empty()
+
+    // A held chat with an empty or unknown plan is never stranded and goes out on the next tick.
+    let q_unknown_plan = HoldQueue {
+        held: [
+            HeldChat { thread: "orphan", plan: "", harness: "", held_since: "t", held_since_ms: now, messages: [] },
+        ],
+    }
+    let paces4: Vec<PlanPace> = [ok_pace]
+    let rel_orphan = pick_next_release(q_unknown_plan, ranks.view_of(), paces4.view_of(), now)
+    assert rel_orphan.len() == 1u64 && rel_orphan[0] == "orphan"
     assert extract_board_item("Seat: Lead\nBoard item: AGENT-713 (hard-build)\nDo work") == "AGENT-713"
 }
 
