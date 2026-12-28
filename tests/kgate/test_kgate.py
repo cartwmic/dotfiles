@@ -1816,12 +1816,13 @@ class Black(unittest.TestCase):
         (self.repo / "scripts").mkdir()
         (self.repo / "scripts/ci-par.py").write_text('print("ok")\n')
         command = ("--", "python3", "scripts/ci-par.py", "--folder", "tests/t3-workflows")
-        for node in ("", "cartwmic-g14-wsl", "ubuntu-server-k8s-agent-4"):
-            done = self.kgate(*command, env={"FAKE_LARGE": node})
+        nodes = {"FAKE_NODES": "wide pin last", "FAKE_LABELS": "wide=yes pin=pinned last=last"}
+        for node in ("", "pin", "last"):
+            done = self.kgate(*command, env={**nodes, "FAKE_LARGE": node})
             self.assertNotEqual(done.returncode, 0, done.stdout)
             self.assertIn("no large worker", done.stdout)
         for flags in ((), ("--cpu", "4"), ("--profile", "kgate.toml")):
-            done = self.kgate(*flags, *command, env={"FAKE_LARGE": "ubuntu-server-k8s-agent-1"} if not flags else {})
+            done = self.kgate(*flags, *command, env={**nodes, "FAKE_LARGE": "wide"} if not flags else {})
             self.assertEqual(done.returncode, 0, done.stdout)
             spec = [c["manifest"] for c in self.calls() if "manifest" in c][-1]["items"][-1]["spec"]
             job = spec["containers"][0]
@@ -1841,13 +1842,14 @@ class Black(unittest.TestCase):
         script.parent.mkdir()
         script.write_text("#!/bin/sh\nexit 0\n")
         script.chmod(0o755)
-        node = "ubuntu-server-k8s-agent-1"
+        node = "wide"
+        nodes = {"FAKE_NODES": node, "FAKE_LABELS": "wide=yes"}
         command = ("--", "scripts/ci-linux.sh")
         for env in ({"FAKE_LARGE": node}, {"FAKE_AVX2": node}):
-            done = self.kgate(*command, env=env)
+            done = self.kgate(*command, env={**nodes, **env})
             self.assertNotEqual(done.returncode, 0, done.stdout)
             self.assertIn("no large worker", done.stdout)
-        done = self.kgate(*command, env={"FAKE_LARGE": node, "FAKE_AVX2": node})
+        done = self.kgate(*command, env={**nodes, "FAKE_LARGE": node, "FAKE_AVX2": node})
         self.assertEqual(done.returncode, 0, done.stdout)
         spec = [c["manifest"] for c in self.calls() if "manifest" in c][-1]["items"][-1]["spec"]
         self.assertNotIn("cpu", spec["containers"][0]["resources"]["limits"])

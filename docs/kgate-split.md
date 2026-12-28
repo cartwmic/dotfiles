@@ -66,7 +66,7 @@ A pure function of the run directory (`kgate-split check RUN_DIR` reads only tha
 | 64 | bad usage or settings, or `list` printed nothing or an id twice |
 | 69 | nothing failed, and a pod did not run to its end: ids handed to it have no result (`lost:`), or ids nobody took because a pod did not run (`missing:`); also `list` failed, no port was free, or this host's address is unknown. A setup failure is "did not run" |
 
-1 wins over 69. A pod that did not run, took nothing, and whose ids all ran elsewhere is left out of the verdict with a `note:` line. This is the coordinator's `journeys-complete.py` rule, except that an id lost by a pod that ended normally is INCOMPLETE (1), not 69: a pod that ran to its end and did not report an id has a reporting fault, not an outage.
+1 wins over 69. The workflow folder requires every worker to finish. For explicit split profiles, a pod that did not run, took nothing, and whose ids all ran elsewhere is left out of the verdict with a `note:` line. This is the coordinator's `journeys-complete.py` rule, except that an id lost by a pod that ended normally is INCOMPLETE (1), not 69: a pod that ran to its end and did not report an id has a reporting fault, not an outage.
 
 Finding lines: `FAIL <id>: ...`, `INCOMPLETE: dup: ...`, `INCOMPLETE: lost: <id> handed out to pod K, no result`, `NOT RUN: pod K did not run to its end (...)`.
 

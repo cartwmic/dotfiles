@@ -282,6 +282,19 @@ class Verdict(Base):
             (d / "pods/2/b.log").write_text(wrong)
             self.assertEqual(K.check(d)["exit"], 1)
 
+    def test_unfinished_workflow_worker_is_not_a_test_failure(self):
+        for handed in ({}, {"a": 1}):
+            d = self.make(ids=("a",), pods=((1, 69), (2, 0)), handed=handed, results={})
+            plan = json.loads((d / "plan.json").read_text())
+            plan.update(workflow=True, groups={"a": ["a.test"]})
+            (d / "plan.json").write_text(json.dumps(plan))
+            meta = json.loads((d / "pods.json").read_text())
+            meta["pods"][1]["tree"] = "same"
+            (d / "pods.json").write_text(json.dumps(meta))
+            code, text = K.receipt(d)
+            self.assertEqual(code, 69, text)
+            self.assertIn("NOT RUN: pod 1", text)
+
     def test_an_id_removed_from_the_outputs_is_incomplete_and_exit_1(self):
         got = K.check(self.make(results={1: [("a", 0)], 2: [("b", 0)]}))
         self.assertEqual((got["exit"], got["verdict"]), (1, "INCOMPLETE"))

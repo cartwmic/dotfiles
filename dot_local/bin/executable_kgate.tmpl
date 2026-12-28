@@ -3614,8 +3614,8 @@ class Job:
             self.pod_left = False
         else:
             self.note("cleanup not confirmed for %s: %s" % (self.pod, done.stderr.decode(errors="replace").strip()[:200]))
-
 {{- if eq .profile "personal" }}
+
     def shared_workflows(self, root):
         """Only installed clients start workers. Discovery and test code stay in the pods."""
         # Older checkouts still support a single worker. Never import checkout code here.
@@ -3654,10 +3654,11 @@ class Job:
                 proc.terminate()
                 proc.wait()
         if code not in (0, 1):
-            raise Unavailable("shared tests did not finish; check the worker logs before restarting")
+            self.lost_after_start = self.rec["ran"]
+            raise Unavailable("shared tests did not finish; check the worker logs")
         return code
-
 {{- end }}
+
     # -- the whole job
 
     def run(self):

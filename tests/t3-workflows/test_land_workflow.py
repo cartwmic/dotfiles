@@ -98,6 +98,7 @@ fs.symlinkSync(projectPath,alias);
 delete process.env.T3CODE_THREAD_ID;
 const sql = text => command('sqlite3','-bail',database,text);
 sql(`
+PRAGMA journal_mode=WAL;
 CREATE TABLE transcript(kind TEXT, event TEXT);
 CREATE VIEW projection_projects AS SELECT 'p' project_id, '${alias}' workspace_root, NULL deleted_at;
 CREATE VIEW auth_sessions AS SELECT 'device' session_id, 'mobile' client_device_type, NULL revoked_at
@@ -2248,6 +2249,21 @@ const resumed=await review();
 same(resumed.agents.length,2);
 same(resumed.outcome,'incomplete');
 assert.doesNotMatch(resumed.summary,/every reviewer read it/);
+""")
+
+    def test_reviewer_can_answer_while_another_reads_the_transcript(self):
+        self.journey(r"""
+const reader=require('node:child_process').spawn('sqlite3',['-bail',database]);
+const exited=require('node:events').once(reader,'exit');
+try {
+ reader.stdin.write('BEGIN; SELECT count(*) FROM transcript;\n');
+ await require('node:events').once(reader.stdout,'data');
+ event('agent',{id:'reply'});
+} finally {
+ reader.stdin.end('COMMIT;\n');
+ assert.equal((await exited)[0],0);
+}
+same(sql("SELECT count(*) FROM transcript WHERE event->>'$.id'='reply'"),'1');
 """)
 
     def test_when_all_three_raised_a_fault_all_three_read_the_repair(self):

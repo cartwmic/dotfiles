@@ -511,7 +511,7 @@ def check(rundir):
     if plan.get("workflow"):
         groups = plan["groups"]
         ids = [tid for group in groups.values() for tid in group]
-        if (set(groups) != expected or set(handed) != expected or len(ids) != len(set(ids))
+        if (set(groups) != expected or set(handed) - expected or len(ids) != len(set(ids))
                 or any(not group for group in groups.values())):
             bad.append("the test names or claimed groups do not match discovery")
         for r in results:
@@ -531,17 +531,17 @@ def check(rundir):
                 records = []
             if records != [f"ids run {name}: " + " ".join(groups.get(name, []))]:
                 bad.append(f"{name} did not report its discovered tests exactly once")
-        trees = {p.get("tree") for p in pods.values()}
-        if len(trees) != 1 or not all(trees):
+        trees = {pods[k].get("tree") for k in ended}
+        if ended and (len(trees) != 1 or not all(trees)):
             bad.append("workers did not confirm one source tree")
-        if not expected or plan.get("conflict") or set(pods) != set(range(1, plan["pods"] + 1)):
+        if (ended and not expected) or plan.get("conflict") or set(pods) != set(range(1, plan["pods"] + 1)):
             bad.append("workflow discovery or worker list is incomplete or inconsistent")
         for k, pod in pods.items():
-            if pod["exit"] != 0:
+            if pod["exit"] == 1:
                 bad.append(f"workflow worker {k} exited {pod['exit']}")
     claimed_by = {k for pods_ in handed.values() for k in pods_}
     drained = all(i in handed for i in plan["ids"])
-    dropped = {k for k in pods if k not in ended and k not in claimed_by and drained}   # never ran, took nothing, the others ran every id
+    dropped = {k for k in pods if not plan.get("workflow") and k not in ended and k not in claimed_by and drained}   # never ran, took nothing, the others ran every id
     for k in sorted(pods):
         if k not in ended and k not in dropped:
             notrun.append(f"pod {k} did not run to its end (exit {pods[k]['exit']}, {pods[k].get('id') or 'no kgate job'})")
@@ -586,7 +586,7 @@ def pod_table(run):
         took = (max(r["start"] + r["seconds"] for r in rs) - min(r["start"] for r in rs)) if rs else None
         p = run["pods"][k]
         if plan.get("workflow"):
-            count = sum(len(plan["groups"][name]) for name in mine)
+            count = sum(len(plan["groups"].get(name, [])) for name in mine)
             lines.append(f"worker {k}: {p.get('node') or '?'} claimed {count} tests in {len(mine)} groups, exit {p['exit']}")
             continue
         lines.append(f"pod {k}/{plan['pods']}: {p.get('id') or 'no kgate job'} exit {p['exit']} node {p.get('node') or '?'}: {len(mine)} tests, "
