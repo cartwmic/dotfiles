@@ -75,30 +75,34 @@ class Case(unittest.TestCase):
 
 
 class BloodReleases(Case):
+    def setUp(self):
+        super().setUp()
+        self.releases = runpy.run_path(str(SCRIPT.with_name("release_jobs.py")))
+
     def test_each_new_stable_version_once_in_numeric_order(self):
         pins = "blood v0.0.9 linux-amd64\nblood v0.0.9 darwin-arm64\n"
         tags = "v0.0.11\nv0.0.10\nv0.0.10\nv0.0.9\nv0.0.8\nv0.0.12-rc1\nother"
-        newer = self.job.newer_blood_versions
+        newer = self.releases["newer_blood_versions"]
         self.assertEqual(newer(pins, tags), ["v0.0.10", "v0.0.11"])
         self.assertEqual(newer("blood v0.0.11 linux-amd64", tags), [])
-        with self.assertRaises(self.job.Failed):
+        with self.assertRaises(ValueError):
             newer(pins + "blood v0.0.8 linux-arm64", tags)
-        with self.assertRaises(self.job.Failed):
+        with self.assertRaises(ValueError):
             newer(pins, "v0.0.12-rc1")
 
     def test_release_keeps_the_request_and_identifies_the_release(self):
         board = runpy.run_path(str(ROOT / "dot_local/bin/executable_plane-item"))
         render = board["comment_to_html"]
         original = render("Request\nSaid: original source\nFinished when: verified")
-        fields = self.job.blood_release_item("v0.0.10", "todo", original, render)
+        fields = self.releases["blood_release_item"]("v0.0.10", "todo", original, render)
         self.assertEqual(fields["state"], "todo")
         self.assertEqual(fields["name"], "Check and integrate Blood v0.0.10")
         self.assertEqual((fields["external_source"], fields["external_id"]), ("blood-release", "v0.0.10"))
         self.assertTrue(fields["description_html"].startswith(original))
         self.assertIn("releases/tag/v0.0.10", fields["description_html"])
         self.assertIn("newest release", fields["description_html"])
-        with self.assertRaises(self.job.Failed):
-            self.job.blood_release_item("v0.0.10", "todo", render("Request"), render)
+        with self.assertRaises(ValueError):
+            self.releases["blood_release_item"]("v0.0.10", "todo", render("Request"), render)
 
 
 class Nights(Case):
@@ -162,13 +166,16 @@ class Nights(Case):
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def test_missing_release_pins_leave_updates_running(self):
+        folder = self.home / ".local/share/agent-harness/t3-nightly"
+        folder.mkdir()
+        shutil.copy(SCRIPT.with_name("release_jobs.py"), folder)
         self.check_releases = True
         lines = self.night()
         self.assertIn("FileNotFoundError", lines[-1]["why"])
-        self.assertEqual(lines[-1]["machine"], "blood")
+        self.assertEqual(lines[-1]["machine"], "releases")
         self.assertEqual(lines[-1]["result"], "failed")
         self.assertEqual(self.asked, [(name, NEW) for name in ALL])
-        self.assertNotIn("Blood release check failed", str(self.told))
+        self.assertNotIn("Release check failed", str(self.told))
 
     def test_a_new_build_reaches_every_machine_in_order_the_same_night(self):
         lines = self.night()
@@ -898,7 +905,7 @@ class WorkComputerFiles(Case):
 
     def test_only_the_work_mac_gets_the_launch_agent_and_it_starts_the_job_at_three(self):
         agent = {"Library/LaunchAgents/local.t3-nightly.plist", "98_t3_nightly_launchd.sh"}
-        timer = {".config/systemd/user/t3-nightly.timer", ".config/agent-harness/t3-nightly.json", "98_t3_nightly_systemd.sh"}
+        timer = {".local/share/agent-harness/t3-nightly/release_jobs.py", ".config/systemd/user/t3-nightly.timer", ".config/agent-harness/t3-nightly.json", "98_t3_nightly_systemd.sh"}
         scripts = {".local/share/agent-harness/t3-nightly/t3_nightly.py", ".local/share/agent-harness/tell_coordinator.py"}
         for profile, system, wanted in (("axon-work-computer", "darwin", agent | scripts), ("axon-work-computer", "linux", set()), ("personal", "darwin", set()), ("personal", "linux", timer | scripts), ("termux", "linux", set())):
             with self.subTest(profile=profile, system=system):
