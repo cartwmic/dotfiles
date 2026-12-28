@@ -21,7 +21,7 @@ sys.path[:0] = [str(ROOT / "tests/support"), str(ROOT / "tests/guard-deadline"),
 import apps  # noqa: E402  (the rendered hook files)
 import inproc  # noqa: E402  (runs unmodified caller_limits.py in-process after first real sh -c check per harness)
 import test_watchdog_lost_notices as watchdog  # noqa: E402  (a scan of the real watchdog)
-from sqlite_fixture import add_provider_thread, add_thread, make_db  # noqa: E402
+from sqlite_fixture import add_message, add_provider_thread, add_thread, make_db  # noqa: E402
 
 _REAL_VERIFIED = set()  # harnesses whose rendered sh -c command has already been proven in this process
 
@@ -528,6 +528,40 @@ class Reminder(Home):
         notes = ", and ~/.local/share/coordinator-workspace/STATE.md."
         self.assertTrue(self.remind("Seat: Coordinator · a model").endswith(notes))
         self.assertNotIn("STATE.md", self.remind("Seat: Lead · a model"))
+
+    def restart(self, thread_id, ordinal, text, started="1"):
+        """A later message that T3 sent with an empty history."""
+        with contextlib.closing(sqlite3.connect(self.db)) as db, db:
+            add_message(db, thread_id, "restart-%d" % ordinal, "user", str(ordinal), text)
+            run = {"run_id": "run-%d" % ordinal, "thread_id": thread_id, "ordinal": ordinal, "requested_at": str(ordinal), "status": "completed" if started else "queued",
+                   "payload_json": json.dumps({"userMessageId": "restart-%d" % ordinal, "freshContext": True, "startedAt": started})}
+            db.execute("INSERT INTO fixture_rows VALUES ('run', ?)", (json.dumps(run),))
+
+    def test_a_chat_restarted_with_an_empty_history_is_reminded_of_the_message_since_then(self):
+        """28 December 2026: the lead of AGENT-756 was told it still led the job this chat had a week before."""
+        old = "Seat: Lead · model gemini-helium high (seat-models get lead)\nBar: cartwmic/dotfiles = shared\n# Tier 6 — five-harness parity"
+        self.assertIn("Tier 6", self.remind(old))
+        self.restart("t", 50, "Seat: Lead\n\nThe job between the two.")
+        self.restart("t", 698, "Seat: Lead — claude-opus-5-6 low (Claude Code, through T3)\n\nYou are the lead of AGENT-756.")
+        self.restart("t", 800, "Seat: Lead\n\nA restart that still waits.", started=None)
+        said = self.run_command(command("claude", "SessionStart"), "t", "{}").stdout
+        self.assertIn("began:\n\nSeat: Lead — claude-opus-5-6 low (Claude Code, through T3)\nYou are the lead of AGENT-756.\n\nThat is still your role.", said)
+        self.assertNotIn("Tier 6", said)
+
+    def test_a_restart_that_names_no_role_keeps_the_last_role_named(self):
+        """The Coordinator's daily restart says only what to read."""
+        self.remind("Seat: Coordinator · a model\nThe old job.")
+        self.restart("t", 9, "Fresh start after the scheduled context clear. Read your playbook.")
+        said = self.run_command(command("claude", "SessionStart"), "t", "{}").stdout.strip()
+        self.assertIn("began:\n\nFresh start after the scheduled context clear. Read your playbook.\n\nThat is still your role.", said)
+        self.assertIn(str(self.home / HARNESS / "seats/coordinator.md"), said)
+        self.assertTrue(said.endswith("STATE.md."), said)
+        self.assertNotIn("old job", said)
+        self.restart("t", 10, "Seat: Lead\nAnother role.")
+        self.restart("t", 11, "Go on.")
+        said = self.run_command(command("claude", "SessionStart"), "t", "{}").stdout
+        self.assertIn("began:\n\nGo on.\n\nThat is still your role.", said)
+        self.assertNotIn("coordinator", said)
 
     def test_it_says_nothing_without_a_role(self):
         self.assertEqual(self.remind("Hello."), "")
