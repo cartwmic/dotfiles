@@ -433,14 +433,13 @@ class PodSpec(unittest.TestCase):
         for used in (None, 5200 * mib):
             self.assertEqual(K.workflow_reservation(before, 2, used, 768 * mib), dict(before, cpu=2))
 
-    def test_workflow_workers_prefer_separate_hosts_without_requiring_either(self):
+    def test_workflow_workers_use_separate_hosts_without_naming_either(self):
         def preference(path):
             pod = self.pod(pool_labels=[K.NODE_LABEL + "-large"], queue_active=path)[0]
             affinity = pod["spec"]["affinity"]
             self.assertNotIn("kubernetes.io/hostname", str(affinity["nodeAffinity"]))
             anti = affinity["podAntiAffinity"]
-            self.assertNotIn("requiredDuringSchedulingIgnoredDuringExecution", anti)
-            term = anti["preferredDuringSchedulingIgnoredDuringExecution"][0]["podAffinityTerm"]
+            term = anti["requiredDuringSchedulingIgnoredDuringExecution"][0]
             self.assertEqual(term["topologyKey"], "kubernetes.io/hostname")
             run = pod["metadata"]["labels"]["kgate-workflow"]
             self.assertEqual(term["labelSelector"]["matchLabels"], {"kgate-workflow": run})
@@ -6495,6 +6494,20 @@ class QueueHomelab(OnThreads, unittest.TestCase):
         self.assertEqual(other.returncode, 0, other.stdout)
         same = self.kgate("--wait", "1", "--node", "first", "--", "true", env=env)
         self.assertIn("the cluster is full", same.stdout)
+        self.assertEqual(self.creates(), 1)
+
+    def test_a_wait_for_a_second_host_does_not_block_another_run_on_the_first(self):
+        running = self.waiting("first")
+        running["spec"]["nodeName"] = "free"
+        running["status"] = {"phase": "Running"}
+        pending = self.waiting("second", cpu="1")
+        for pod in (running, pending):
+            pod["metadata"]["labels"] = {"kgate-workflow": "same-run"}
+        done = self.kgate("--", "true", env=self.full(running, pending))
+        self.assertEqual(done.returncode, 0, done.stdout)
+        running["metadata"]["labels"]["kgate-workflow"] = "other-run"
+        done = self.kgate("--wait", "1", "--", "true", env=self.full(running, pending))
+        self.assertIn("the cluster is full", done.stdout)
         self.assertEqual(self.creates(), 1)
 
     def test_a_pending_worker_leaves_when_the_other_worker_claims_the_last_group(self):

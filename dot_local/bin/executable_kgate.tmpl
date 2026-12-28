@@ -1012,12 +1012,11 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
         pod["topologySpreadConstraints"] = [{"maxSkew": SPREAD_SKEW, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "ScheduleAnyway",
                                              "labelSelector": {"matchLabels": {"app": "kgate"}}}]
     if queue_active:
-        # Prefer a different machine for each worker without making a busy machine mandatory.
+        # Each run gets at most one worker per host. The scheduler chooses the first host.
         run = hashlib.sha256(os.fsencode(os.path.dirname(queue_active))).hexdigest()[:32]
         labels["kgate-workflow"] = run
-        pod["affinity"]["podAntiAffinity"] = {"preferredDuringSchedulingIgnoredDuringExecution": [
-            {"weight": 100, "podAffinityTerm": {"topologyKey": "kubernetes.io/hostname",
-             "labelSelector": {"matchLabels": {"kgate-workflow": run}}}}]}
+        pod["affinity"]["podAntiAffinity"] = {"requiredDuringSchedulingIgnoredDuringExecution": [
+            {"topologyKey": "kubernetes.io/hostname", "labelSelector": {"matchLabels": {"kgate-workflow": run}}}]}
     for volume, mount in tmpfs_volumes(scratch, tmp, shm):
         pod["volumes"].append(volume)
         container["volumeMounts"].append(mount)
@@ -3404,7 +3403,14 @@ class Job:
             self.note("could not read the waiting pods; creating the pod without queueing")
             return None
         waiting = []
+        # A sibling waiting for a different host says nothing about capacity on
+        # the host already running this queue. Other runs can still start there.
+        placed = {p["metadata"].get("labels", {}).get("kgate-workflow") for p in items
+                  if p.get("spec", {}).get("nodeName") and (p.get("status") or {}).get("phase") in ("Pending", "Running")}
         for pod in items:
+            run = pod["metadata"].get("labels", {}).get("kgate-workflow")
+            if run and run in placed:
+                continue
             status = pod.get("status") or {}
             sched = next((c for c in status.get("conditions") or [] if c.get("type") == "PodScheduled" and c.get("status") == "False"), None)
             if (pod["metadata"]["name"] != self.pod and status.get("phase") == "Pending" and sched and sched.get("reason") == "Unschedulable"

@@ -6,7 +6,7 @@ It generalises the coordinator's journey queue (coordinator#1098, #1101). The co
 
 ## Workflow folder
 
-For the default dotfiles workflow folder, kgate supplies the number of eligible machines and their combined processor count. The cluster places each worker where its request fits, preferring different machines for workers in the same run. This path needs no split table. Discovery runs on each worker, never on the client. The first worker supplies the queue order. The runner divides groups heavier than one processor’s share of the measured work, then hands out the longest groups first. The other workers check the same groups before claiming work. Each group runs once. The saved result compares the workers’ source trees and checks the names in each group log against discovery.
+For the default dotfiles workflow folder, kgate supplies the number of eligible machines and their combined processor count. The cluster places each worker where its request fits, with at most one worker per machine for each run. This path needs no split table. Discovery runs on each worker, never on the client. The first worker supplies the queue order. The runner divides groups heavier than one processor’s share of the measured work, then hands out the longest groups first. The other workers check the same groups before claiming work. Each group runs once. The saved result compares the workers’ source trees and checks the names in each group log against discovery.
 
 A shared worker asks for one CPU to start. Once placed it requests eight in place, with no CPU ceiling. It can run even if the cluster cannot grant the increase. Waiting workers check for returned capacity at the ordinary queue interval. Cluster holds retain their backoff.
 
