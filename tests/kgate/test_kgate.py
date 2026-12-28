@@ -2883,16 +2883,24 @@ class Black(unittest.TestCase):
         git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
         (self.repo / "scripts").mkdir()
         shutil.copy(ROOT / "scripts/ci-par.py", self.repo / "scripts")
-        shutil.copy(SCRIPT, self.bin / "kgate")
-        shutil.copy(ROOT / "dot_local/bin/executable_kgate-split", self.bin / "kgate-split")
+        # The shared render is normally read by Python. This test also launches
+        # it by name, so install private executables outside CI's shared memory.
+        commands = Path(self.enterContext(tempfile.TemporaryDirectory(
+            dir=os.environ.get("RUNNER_TEMP") or self.tmp)))
+        for source, name in ((SCRIPT, "kgate"), (ROOT / "dot_local/bin/executable_kgate-split", "kgate-split"),
+                             (self.bin / "ssh", "ssh"), (self.bin / "op", "op")):
+            target = commands / name
+            shutil.copyfile(source, target)
+            target.chmod(0o700)
+            self.assertTrue(os.access(target, os.X_OK), target)
         run = "20261104T000000Z-abcdef"
-        env = {**os.environ, **self.op_env(), "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
+        env = {**os.environ, **self.op_env(), "PATH": str(commands) + os.pathsep + os.environ["PATH"],
                "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state), "KGATE_SSH": "fake",
                "KGATE_SSH_KEY": "/dev/null", "RUN_AND_WAKE_JOB": run, "KGATE_SPLIT_HOST": "127.0.0.1",
                "KGATE_SPLIT_PORTS": "0", "FAKE_NODES": "left right", "FAKE_LARGE": "left right",
                "FAKE_LABELS": "left=yes right=yes", "FAKE_POD": "pulling"}
         self.second_client = True
-        proc = subprocess.Popen([str(self.bin / "kgate"), "--", "python3", "scripts/ci-par.py",
+        proc = subprocess.Popen([str(commands / "kgate"), "--", "python3", "scripts/ci-par.py",
                                  "--folder", "tests/t3-workflows"], cwd=self.repo, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
