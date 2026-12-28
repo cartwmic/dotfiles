@@ -2216,7 +2216,8 @@ def run_sync(
             }
 
         model, effort = load_scout_model()
-        chunks = chunk_messages(msgs, 18000)
+        chunk_limit = 18000
+        chunks = chunk_messages(msgs, chunk_limit)
 
         totals: dict[str, object] = {
             "messages": len(flushed_bundles), "added": len(det_added_ids), "updated": 0, "cleared": 0,
@@ -2230,6 +2231,8 @@ def run_sync(
 
         def previous_replies(ch):
             previous = {}
+            remaining = chunk_limit - sum(len(m["text"]) + 90 for m in ch)
+            searched = set()
             con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
             try:
                 for m in ch:
@@ -2239,15 +2242,22 @@ def run_sync(
                     ids = {cid for pair in m.get("raw_citations", []) for cid in pair[:2]}
                     ids.add(None)
                     for cid in ids:
-                        prior = con.execute(
+                        recent = cid is None and tid not in searched
+                        rows = con.execute(
                             "SELECT message_id,created_at,json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages "
                             "WHERE thread_id=? AND created_at<? AND role='assistant' AND (? IS NULL OR message_id=?) "
-                            "ORDER BY created_at DESC LIMIT 1", (tid, m["at"], cid, cid)).fetchone()
-                        if not prior or not prior[2] or prior[0] in previous:
-                            continue
-                        previous[prior[0]] = dict(id=scrub_text(prior[0], prefix, extra_terms), raw_id=prior[0],
-                                                  at=prior[1], thread_id=tid, speaker="MAIN",
-                                                  text=scrub_text(prior[2], prefix, extra_terms))
+                            "ORDER BY created_at DESC LIMIT ?", (tid, m["at"], cid, cid, -1 if recent else 1))
+                        if recent:
+                            searched.add(tid)
+                        for i, (mid, at, text) in enumerate(rows):
+                            if not text or mid in previous:
+                                continue
+                            if i and len(text) + 90 > remaining:
+                                break
+                            remaining -= len(text) + 90
+                            previous[mid] = dict(id=scrub_text(mid, prefix, extra_terms), raw_id=mid,
+                                                 at=at, thread_id=tid, speaker="MAIN",
+                                                 text=scrub_text(text, prefix, extra_terms))
             finally:
                 con.close()
             return list(previous.values())

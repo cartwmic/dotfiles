@@ -44,14 +44,18 @@ def sample(row):
 def add_case(record, row):
     sentence = required(row, "sentence")
     incident = required(row, "message_id")
-    start = row.get("start_byte", 0)
-    if type(start) is not int or start < 0:
+    start = row.get("start_byte")
+    if start is not None and (type(start) is not int or start < 0):
         raise ValueError("A passage needs a nonnegative byte offset")
     cases = record.setdefault("cases", {})
-    key = next((cid for cid, saved in cases.items() if saved["message_id"] == incident
-                and saved["sentence"] == sentence and saved.get("start_byte", 0) == start),
-               fingerprint(incident, start, sentence))
+    matches = [cid for cid, saved in cases.items() if saved["message_id"] == incident
+               and saved["sentence"] == sentence and (start is None or saved.get("start_byte") in (None, start))]
+    if len(matches) > 1:
+        raise ValueError("Provide start_byte in the case file to choose one occurrence of the passage")
+    key = matches[0] if matches else fingerprint(incident, start, sentence)
     old = cases.get(key)
+    if old and old.get("start_byte") is not None:
+        row["start_byte"] = old["start_byte"]
     if old and old.get("owner_message"):
         if row.get("owner_message") and row != old:
             raise ValueError("An owner answer is already bound to this passage")
@@ -95,10 +99,14 @@ def fresh(record):
     return {k: row for k, row in reserved(record).items() if k not in used}
 
 
+class Paused(ValueError):
+    pass
+
+
 def permission(record, program, version):
     existing = record.get("program")
     if existing and (existing != program or record.get("duplicate") or len(record.get("misses", [])) >= 2):
-        raise ValueError(
+        raise Paused(
             f"Whose answers are we scoring against? Which program already asks this? "
             f"Reuse {existing} and test against the owner's answers. "
             f"Run agent-cases resolve {record['name']} --answers owner --reuse {existing}"
@@ -109,10 +117,10 @@ def permission(record, program, version):
 def current_score(record, version):
     score = record.get("score", {})
     cases = reserved(record)
-    return (score.get("version") == version and score.get("set") == fingerprint(cases)
-            and score.get("tested") == len(score.get("ids", []))
-            and {cases[k]["verdict"] for k in score.get("ids", []) if k in cases} == {True, False}
-            and all(k in cases for k in score["ids"]))
+    tested = {key: cases[key] for key in score.get("ids", []) if key in cases}
+    return (score.get("version") == version and score.get("tested") == len(tested)
+            and score.get("set") == fingerprint(tested)
+            and {row["verdict"] for row in tested.values()} == {True, False})
 
 
 def authorized(record, version):
@@ -130,7 +138,7 @@ def finish_score(record, version, answers):
     missed = sum(expected[k] and not answer for k, answer in answers.items())
     false = sum(not expected[k] and answer for k, answer in answers.items())
     record.setdefault("used", []).extend(cases)
-    score = dict(version=version, set=fingerprint(reserved(record)), ids=list(cases), tested=len(cases),
+    score = dict(version=version, set=fingerprint(cases), ids=list(cases), tested=len(cases),
                  missed=missed, false_alarms=false, use="pending")
     record["score"] = score
     if not (missed or false):

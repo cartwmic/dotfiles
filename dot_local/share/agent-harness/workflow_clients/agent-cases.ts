@@ -97,7 +97,7 @@ async function prompts(list: List, dir: string, version: string): Promise<string
 }
 
 type Definition = { key: string; label?: string; version: string; installed: boolean; right?: string; given?: unknown };
-type Decisions = { modes: Record<string, "live" | "count" | "off">; agent?: List & { silent: boolean; version: string } };
+type Decisions = { problems: string[]; grader: string; modes: Record<string, "live" | "count" | "off">; agent?: List & { silent: boolean; version: string } };
 async function judgments(items: Definition[], agent?: string): Promise<Decisions> {
   const check = agentCheckBin(process.env.CASE_CHECK_BIN);
   return JSON.parse(await output("python3", ["-IB", check, "cases", "gate"], { input: JSON.stringify({ items, agent }) }));
@@ -105,7 +105,8 @@ async function judgments(items: Definition[], agent?: string): Promise<Decisions
 
 async function planCases(request: CasesRequest): Promise<Plan> {
   const saved = request.agent && !request.repo ? (await judgments([], request.agent)).agent : undefined;
-  const { repos, installed = [] } = saved ? { repos: [] } : JSON.parse(fs.readFileSync(path.join(os.homedir(), ".config/agent-harness/agent-cases.json"), "utf8"));
+  const config = path.join(os.homedir(), ".config/agent-harness/agent-cases.json");
+  const { repos, installed = [] } = saved && !fs.existsSync(config) ? { repos: [] } : JSON.parse(fs.readFileSync(config, "utf8"));
   const plan: Plan = { entries: [], jobs: [], problems: [] };
   // A list that cannot be used is named, and the others still run.
   const guarded = async (name: string, task: () => Promise<void>) => { try { await task(); } catch (error) { plan.problems.push(name + ": " + (error as Error).message); } };
@@ -122,7 +123,7 @@ async function planCases(request: CasesRequest): Promise<Plan> {
       const { cases, ...definition } = list;
       versionsByList.set(list, cases.map(item => {
         const version = hash([repo, file, definition, item]);
-        return { key: "list-" + hash([repo, file, list.agent, item.id]), version, label: list.agent + " / " + item.id, installed: installed.includes(version), right: item.right, given: item.given };
+        return { key: "list-" + hash([list.agent, item.given, item.right]), version, label: list.agent + " / " + item.id, installed: installed.includes(version), right: item.right, given: item.given };
       }));
       lists.push(list);
     });
@@ -130,7 +131,13 @@ async function planCases(request: CasesRequest): Promise<Plan> {
   if (request.agent && !lists.some(list => list.agent === request.agent)) plan.problems.push("There is no list for " + request.agent);
   const wanted = lists.filter(list => (!request.agent || list.agent === request.agent) && (!request.repo || list.repo.toLowerCase() === request.repo.toLowerCase()));
   const definitions = wanted.flatMap(list => versionsByList.get(list) ?? []);
-  const modes = definitions.length ? (await judgments(definitions)).modes : {};
+  const seen = new Set<string>();
+  for (const item of definitions.sort((a, b) => Number(b.installed) - Number(a.installed))) {
+    if (seen.has(item.key)) item.key = "list-" + item.version;
+    seen.add(item.key);
+  }
+  const { modes, problems, grader } = await judgments(definitions);
+  plan.problems.push(...problems);
   const rows = wanted.length ? caseRows() : [];
   // What main had on each earlier morning, newest first. A commit cannot say it: a squash has another one than the branch that was tried, and main can go back to an old text.
   const mornings: (Held & { since: string })[] = wanted.length ? logged(row => row.stage === "result" && row.why === "daily" && Array.isArray(row.held)).reverse().flatMap(row => row.held.map((held: Held) => ({ ...held, since: row.utc }))) : [];
@@ -144,9 +151,10 @@ async function planCases(request: CasesRequest): Promise<Plan> {
       const effort = String(model.options.find(({ id }) => id === effortOptionOf(harness))?.value ?? "") || null;
       return { model, effort, label: label(model.model, effort), place: !i ? "own" : typeof name === "string" ? name : "other " + i };
     });
-    const versions = saved ? [saved.version] : request.base ? [request.base, request.head!] : [await main(list.repo)];
+    const personal = list === saved ? saved : undefined;
+    const versions = personal ? [personal.version] : request.base ? [request.base, request.head!] : [await main(list.repo)];
     const made: string[][] = [];
-    if (saved) made.push(saved.cases.map(item => String(item.given)));
+    if (personal) made.push(personal.cases.map(item => String(item.given)));
     else {
       const dir = await clone(list.repo);
       for (const sha of versions) {
@@ -163,8 +171,8 @@ async function planCases(request: CasesRequest): Promise<Plan> {
       const group: Entry[] = [];
       for (const [i, item] of list.cases.entries()) {
         const entry = versionsByList.get(list)?.[i];
-        const definition = saved?.version ?? entry!.version;
-        const mode = saved ? (saved.silent ? "count" : "live") : modes[entry!.key];
+        const definition = personal?.version ?? hash([entry!.version, grader]);
+        const mode = personal ? (personal.silent ? "count" : "live") : modes[entry!.key];
         if (mode === "off") continue;
         const silent = mode !== "live";
         const keys = made.map(all => keyOf(all[i] + (silent ? "\\n" + definition : ""), model.model, effort, item)), now = keys.at(-1)!, slot = slotOf(list.agent, place, item);

@@ -25,6 +25,28 @@ class Judgments(unittest.TestCase):
         self.assertEqual(self.book["cases"][key]["evidence_at_time"], "receipt")
         self.assertIn("later", self.book["cases"][key]["corrections"])
 
+    def test_a_unique_quote_without_an_offset_matches_its_citation_in_either_order(self):
+        passage = dict(message_id="reply", sentence="Middle.", evidence_at_time="before")
+        citation = dict(passage, start_byte=57, corrections={"later": "correction"})
+        for first, second in ((passage, citation), (citation, passage)):
+            book = {}
+            cid = add_case(book, dict(first))
+            self.assertEqual(add_case(book, dict(second)), cid)
+            self.assertEqual(book["cases"][cid]["start_byte"], 57)
+            self.assertIn("later", book["cases"][cid]["corrections"])
+            self.assertNotEqual(add_case(book, dict(passage, start_byte=105)), cid)
+            with self.assertRaises(ValueError):
+                add_case(book, dict(passage))
+
+    def test_more_unseen_examples_do_not_revoke_an_unchanged_approval(self):
+        score = finish_score(self.book, "first", self.answers)
+        score.update(use="live", approval="yes")
+        row = next(iter(self.book["cases"].values()))
+        add_case(self.book, dict(row, sentence="New", message_id="another", owner_message="new"))
+        self.assertTrue(permission(self.book, "reader", "first"))
+        row["verdict"] = not row["verdict"]
+        self.assertFalse(permission(self.book, "reader", "first"))
+
     def test_scored_examples_are_spent_even_after_a_version_change(self):
         finish_score(self.book, "first", self.answers)
         with self.assertRaises(ValueError):

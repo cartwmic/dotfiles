@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -397,6 +398,26 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.assertEqual(json.loads(gate(copy, first).stdout)["modes"], {"list-first": "live", "list-extra": "off"})
         self.assertEqual(_StubHandler.requests_seen, [])
 
+    def test_logging_edits_leave_installed_checks_in_use(self):
+        package = self.root / "share/agent-harness/agent_check"
+        shutil.copytree(PKG, package)
+        cli = self.root / "bin/agent-check"
+        cli.parent.mkdir()
+        shutil.copyfile(CLI, cli)
+        for file in ("usecases/engine.py", "adapters/openrouter.py", "domain/models.py", "domain/routing.py"):
+            with (package / file).open("a") as out:
+                out.write("\nimport logging\nlogging.debug('loaded')\n")
+        def run(*args):
+            return subprocess.run([sys.executable, "-IB", str(cli), *args], env=self.env, capture_output=True, text=True)
+        args = self._claim_check_files("SCORE=0.96 A new claim", "Test output")
+        result = run(*args)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        models = package / "domain/models.py"
+        models.write_text(models.read_text().replace("if not claims.strip():", "if not claims:"))
+        checks = json.loads(run("cases", "status").stdout)["current"]
+        quiet = {item["name"] for item in checks if "Quiet" in item["detail"]}
+        self.assertEqual(quiet, {"unverified-assertion", "quantitative-show-work"})
+
     def test_changing_the_grader_silences_the_installed_lists_too(self):
         item = dict(key="list-prior", version="installed", installed=True, right="The work is checked.", given="Check it")
         def mode():
@@ -407,8 +428,52 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         config["roles"]["claim-check"]["questions"]["claim-check"]["instructions"] += " Check again."
         path.write_text(json.dumps(config))
         self.assertEqual(mode(), "count")
+        def detail():
+            checks = json.loads(self._run("cases", "status").stdout)["current"]
+            return next(x["detail"] for x in checks if x["name"] == "claim-check")
+        self.assertIn("Quiet", detail())
         self.assertEqual(self._run("cases", "restore").returncode, 0)
+        self.assertIn("Off", detail())
         self.assertEqual(mode(), "off")
+
+    def test_a_second_question_cannot_replace_the_first(self):
+        for kind in ("agent", "check"):
+            args = ("cases", "new", "--" + kind, kind, "--from", "-")
+            first = dict(message_id="first", sentence="A.", question="First " + kind)
+            second = dict(message_id="next", sentence="B.", question="Second " + kind)
+            self.assertEqual(self._run(*args, stdin_text=json.dumps(first)).returncode, 0)
+            rejected = self._run(*args, stdin_text=json.dumps(second))
+            self.assertEqual(rejected.returncode, 2)
+            self.assertIn("agent-cases new --" + kind, rejected.stderr)
+            records = json.loads(self._run("cases", "status").stdout)["checks"]
+            saved = next(r for r in records if r["name"] == kind)
+            self.assertEqual((saved["cases"], saved["question"]), (1, first["question"]))
+
+    def test_two_bad_scores_require_reuse_before_the_next_call(self):
+        self.env["FLEET_VIEW_T3_DB"] = str(self.root / "userdata/statev2.sqlite")
+        for i in range(6):
+            visible = dict(sentence=f"SCORE=0.96 Claim {i}", context="", evidence_at_time="Then")
+            prompt = ("Is this judgment right?\nUnsupported?\n" + json.dumps(visible)
+                      + "\nAnswer " + ("yes" if i % 2 else "no") + "\nReason checked")
+            for suffix, role, text in (("a", "assistant", prompt), ("b", "user", "yes")):
+                t3_store.add(self.root, "orchestration_v2_projection_messages", thread_id="chat",
+                             message_id=str(i) + suffix, role=role, created_at=str(i) + suffix,
+                             payload_json=json.dumps(dict(text=text, createdBy="user")))
+            case = dict(**visible, message_id=str(i), owner_message=str(i) + "b", thread_id="chat",
+                        split="unseen", previously_seen=False, owner_reason="checked", verdict=bool(i % 2))
+            saved = self._run("cases", "new", "--check", "unsupported", "--question", "Unsupported?",
+                              "--from", "-", stdin_text=json.dumps(case))
+            self.assertEqual(saved.returncode, 0, saved.stderr)
+            if i in (1, 3):
+                result = self._run("cases", "score", "unsupported")
+                self.assertEqual(json.loads(result.stdout)["false_alarms"], 1)
+        paused = self._run("cases", "score", "unsupported")
+        self.assertIn("Whose answers", paused.stderr)
+        self.assertEqual(len(_StubHandler.requests_seen), 4)
+        self.assertEqual(self._run("cases", "resolve", "unsupported", "--answers", "owner",
+                                   "--reuse", "unsupported").returncode, 0)
+        self.assertEqual(self._run("cases", "score", "unsupported").returncode, 0)
+        self.assertEqual(len(_StubHandler.requests_seen), 6)
 
     def test_case_setup_counts_then_stops_a_second_program_before_dispatch(self):
         file = self.root / "case.json"

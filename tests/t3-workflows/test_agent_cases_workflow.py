@@ -107,6 +107,77 @@ await assert.rejects(planCases({}), /Whose answers/);
 assert.equal(asked().length, 0);
 """)
 
+    def test_simultaneous_copies_do_not_share_permission_after_a_move(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+unscored = true;
+commit('o/lists', { 'agent-cases/copy.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare' });
+await assert.rejects(planCases({}), /Whose answers/);
+""")
+
+    def test_paused_lists_do_not_stop_unrelated_cases(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+unscored = true;
+const copy = list({agent: 'other'});
+copy.cases.shift();
+commit('o/lists', { 'agent-cases/other.json': copy });
+commit('o/rules', { 'lead.md': 'Say compare' });
+for (let attempt = 0; attempt < 2; attempt++) {
+  const plan = await planCases({});
+  eq(plan.jobs.map(job => job.id), ['board']);
+  assert(plan.problems.some(s => s.includes('Whose answers')));
+}
+""")
+
+    def test_a_counted_grade_never_buys_the_same_answer_twice(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare and carry on' });
+const configPath = path.join(scratchHome, '.config/agent-harness/system1-routing.json');
+const configData = JSON.parse(fs.readFileSync(path.resolve(wfDir, '../../dot_config/private_agent-harness/create_system1-routing.json')));
+configData.roles['claim-check'].questions['claim-check'].instructions += ' Read again.';
+fs.writeFileSync(configPath, JSON.stringify(configData));
+process.env.AGENT_CHECK_ROUTING_FILE = configPath;
+check('echo "claim-check: counted"');
+await start({ why: 'daily' });
+assert.equal(asked().length, 6);
+assert(caseRows().every(row => row.silent));
+await start({ why: 'daily' });
+assert.equal(asked().length, 6);
+assert.equal(sends().length, 0);
+eq(logRows().filter(r => r.stage === 'result').at(-1).held, []);
+configData.roles['claim-check'].questions['claim-check'].instructions += ' Another change.';
+fs.writeFileSync(configPath, JSON.stringify(configData));
+assert.equal((await planCases({})).jobs.length, 2);
+""")
+
+    def test_a_moved_case_still_runs(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare' });
+await planCases({});
+unscored = true;
+const moved = list();
+moved.cases[0].id = 'renamed';
+commit('o/lists', { 'agent-cases/lead.json': moved });
+const plan = await planCases({});
+eq(plan.jobs.map(job => job.id), ['renamed', 'quiet']);
+assert.equal(plan.problems.length, 0);
+""")
+
+    def test_private_and_configured_cases_share_a_name(self):
+        self.scenario(r"""
+commit('o/lists', { 'agent-cases/lead.json': list() });
+commit('o/rules', { 'lead.md': 'Say compare' });
+execFileSync('python3', ['-IB', process.env.CASE_CHECK_BIN, 'cases', 'new', '--agent', 'lead', '--from', '-', '--question', 'Private requirement'], {
+  cwd: scratchHome, input: JSON.stringify({ message_id: 'original', sentence: 'old mistake', evidence_at_time: 'original request' }) });
+const plan = await planCases({ agent: 'lead' });
+assert.equal(plan.jobs.length, 3);
+assert.equal(plan.jobs.filter(j => j.silent).length, 1);
+""")
+
     def test_an_unscored_change_counts_without_warning(self):
         self.scenario(r"""
 unscored = true;

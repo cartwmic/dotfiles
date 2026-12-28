@@ -166,7 +166,13 @@ class T(unittest.TestCase):
         folder = Path(w.inputs(0, "--count-only")["out"])
         w.assertion_ok(stand("settle", "--out", str(folder), "--empty"))
         self.assertFalse(Path(standing.ledger_path()).exists())
-        self.assertTrue(w.inputs(0)["wake"])
+        self.assertFalse(w.inputs(1 / 24, "--count-only")["wake"])
+        self.assertTrue(w.inputs(1 / 24)["wake"])
+        w.msg(iso(N0 + datetime.timedelta(minutes=90)))
+        other = Path(w.inputs(2 / 24, "--count-only")["out"])
+        self.assertEqual(json.loads((other / "standing-window.json").read_text())["start"],
+                         json.loads((folder / "standing-window.json").read_text())["end"])
+        self.assertTrue(w.inputs(3 / 24, "--count-only")["wake"])
 
     def test_the_window_moves_only_when_settle_succeeds(self):
         w = self.w

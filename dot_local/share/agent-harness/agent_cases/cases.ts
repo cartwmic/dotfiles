@@ -11,7 +11,7 @@ export type List = {
 // One line of the report: a case on one model. `old` and `now` are keys of results, and `old` is "" when there is no earlier version. `since`: when main last had
 // something else; answers to `now` from before that do not count, so an old text that comes back is asked again.
 export type Entry = { silent?: boolean; agent: string; id: string; control: boolean; label: string; old: string; oldLabel: string; now: string; slot?: string; since?: string };
-export type Row = { grader_cost_usd?: number | null; tests_key_empty?: boolean; credit_issue?: string; utc?: string; run: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null; seconds?: number | null; steps?: number | null };
+export type Row = { silent?: boolean; grader_cost_usd?: number | null; tests_key_empty?: boolean; credit_issue?: string; utc?: string; run: string; agent: string; case: string; key: string; model: string; effort: string | null; version: string; outcome: string; cost_usd: number | null; seconds?: number | null; steps?: number | null };
 // What main had on one morning: the key of a case with its three graded answers. `slot` is what stays the same when the instructions or the model change (slotOf).
 export type Held = { agent: string; case: string; slot?: string; label: string; key: string };
 type Tally = { right: number; graded: number; noAnswer: number; noGrade: number };
@@ -98,7 +98,8 @@ export function tally(rows: Row[], key: string): Tally {
 }
 
 export function missing(rows: Row[], key: string): number {
-  return RUNS - tally(rows, key).graded;
+  const counted = rows.filter(row => row.key === key && row.silent && row.outcome === "counted").length;
+  return Math.max(0, RUNS - tally(rows, key).graded - counted);
 }
 
 export function shown({ right, graded, noAnswer, noGrade }: Tally): string {
@@ -257,7 +258,8 @@ export function readClaude(stdout: string): Answer {
 }
 
 // agent-check also exits 0 when its model cannot be reached or the check is switched off, and 2 on a file it cannot read. Neither is a grade.
-export function gradeOf({ code, stdout, stderr }: { code: number | null; stdout: string; stderr: string }): "right" | "wrong" | "no-grade" {
+export function gradeOf({ code, stdout, stderr }: { code: number | null; stdout: string; stderr: string }): "right" | "wrong" | "no-grade" | "counted" {
+  if (code === 0 && /^claim-check: counted$/m.test(stdout)) return "counted";
   if (code === 0 && /^claim-check: pass$/m.test(stdout)) return "right";
   return code === 2 && stderr.includes("[claim-check / playbook:") ? "wrong" : "no-grade";
 }

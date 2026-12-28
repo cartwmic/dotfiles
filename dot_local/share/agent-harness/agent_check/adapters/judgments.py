@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import hashlib
+import inspect
 from dataclasses import asdict
 import sqlite3
 import subprocess
@@ -19,14 +20,15 @@ from contextlib import contextmanager, closing
 from agent_check.adapters.openrouter import OpenRouterDecisionAdapter
 from agent_check.adapters.storage import _default_state_dir, load_routing_config
 from agent_check.domain.judgments import (
-    CURRENT, add_case, authorized, current_score, fingerprint, finish_score, fresh, name, permission, required, reserved, sample,
+    CURRENT, Paused, add_case, authorized, current_score, fingerprint, finish_score, fresh, name, permission, required, reserved, sample,
 )
 from agent_check.usecases.engine import scrub_secrets
 from agent_check.domain.models import (
     ALL_RULES, STOP_RULES, CheckMode, stop_claims, stop_skip, plan_state_text, spotter_state_text, QuestionSpec,
     INTENT_SPOTTER_QUESTION, INTENT_SPOTTER_CRITERIA_TRUE, INTENT_SPOTTER_CRITERIA_FALSE,
 )
-from agent_check.domain.routing import role_for_rule, score_is_positive
+from agent_check.domain import models
+from agent_check.domain.routing import calibrate_score, role_for_rule, score_is_positive
 from agent_check.adapters.storage import FileStateAdapter
 
 
@@ -181,19 +183,30 @@ def reader_role(key):
     return role_for_rule(base) if base in ALL_RULES else "claim-check"
 
 
-def check_version(key, route=None, model=None):
-    base = VARIANTS[key][0] if key in VARIANTS else key
-    code = implementation("usecases/engine.py", "adapters/openrouter.py", "domain/routing.py")
-    route = route or load_routing_config().role(reader_role(key))
-    model = model or route.model
-    definition = asdict(route)
-    definition.pop("batch_limit")
-    if key in STOP_RULES:
-        definition["questions"] = asdict(route.question(key))
+def question_spec(key, route):
     if key == "empty-promise":
-        definition.pop("questions")
-        code.extend(implementation("domain/promise_check.py", "usecases/promise_check.py", "adapters/turn_evidence.py"))
-    return fingerprint(key, asdict(ALL_RULES[base]), definition, model, code, implementation("domain/models.py"))
+        return QuestionSpec("q1", ALL_RULES[key].question)
+    if key == "intent-spotter":
+        return QuestionSpec("q1", INTENT_SPOTTER_QUESTION, INTENT_SPOTTER_CRITERIA_TRUE, INTENT_SPOTTER_CRITERIA_FALSE)
+    qid = {"intent-preservation": "delivered", "intent-plan": "plan"}.get(key, key)
+    return route.question_spec(qid, spec_id="q1")
+
+
+def check_version(key, route=None, model=None):
+    route = route or load_routing_config().role(reader_role(key))
+    decision = [inspect.getsource(calibrate_score), inspect.getsource(score_is_positive)]
+    if key in STOP_RULES:
+        decision.extend([inspect.getsource(stop_claims), inspect.getsource(stop_skip)])
+        patterns = [models._RELAY, models._FIRST_PERSON]
+        if key == "quantitative-show-work":
+            patterns.append(models._REFERENCE)
+        decision.extend((p.pattern, p.flags) for p in patterns)
+    if key == "intent-plan":
+        decision.append(plan_state_text("owner", "asks", "input"))
+    if key == "intent-spotter":
+        decision.append(spotter_state_text("owner", "asks", "input"))
+    return fingerprint(key, model or route.model, asdict(question_spec(key, route)), route.t_high,
+                       asdict(route.calibrator), key == "intent-plan", decision)
 
 
 def restored():
@@ -250,6 +263,8 @@ class GuardedState(FileStateAdapter):
 def status():
     checks = []
     keys = list(CURRENT)
+    pins = installed_versions()
+    routing = load_routing_config()
     if not restored():
         keys.extend(path.stem for path in sorted(home().glob("*.json"))
                     if path.stem not in CURRENT and path.stem not in ("registry", "corrections"))
@@ -260,15 +275,24 @@ def status():
             continue
         label, owner, needs = CURRENT.get(key, (item.get("label", key), "Check lead", "a catch and a clean example"))
         detail = "not yet scored against your answers. Collect " + needs + " and score them."
-        if not restored():
-            if score and current_score(item, version_for(item)):
+        if key in pins:
+            version = check_version(key, routing.role(reader_role(key)))
+            installed = version in pins[key]
+        else:
+            version = version_for(item) if score else None
+            installed = item.get("installed", key == "dropped-requests")
+        if restored():
+            if not installed:
+                detail = "Off. Restore only runs the original definition. " + detail
+        else:
+            if score and current_score(item, version):
                 detail = (f"{score['tested']} scored against your answers. {score['missed']} missed, "
                           f"{score['false_alarms']} false alarms. ")
                 if score.get("approval"):
                     detail += ("In use. " if score["use"] == "live" else "Quiet. ") + score["reason"]
                 else:
-                    detail += ("Quiet. " if item.get("retired") or key not in CURRENT else "") + "Agree how to use this score."
-            elif item.get("retired") or score:
+                    detail += ("Quiet. " if item.get("retired") or not installed else "") + "Agree how to use this score."
+            elif item.get("retired") or score or not installed:
                 detail = "Quiet. The check or its examples changed. This version is " + detail
             if item.get("duplicate") or len(item.get("misses", [])) >= 2:
                 detail = "Paused. Confirm whose answers count and which program to reuse. " + detail
@@ -329,31 +353,22 @@ def classify(record, row, route, reader, version):
     evidence = scrub_secrets(sample(row)["evidence_at_time"])
     if key == "dropped-requests":
         return request_answer(row, version), None
-    if key == "empty-promise":
-        result = reader.classify(route.model, ALL_RULES[key].question, sentence)
-        return score_is_positive(result.confidence, route), result.cost_usd
-    if key in ("intent-plan", "intent-spotter"):
-        if key == "intent-plan":
-            spec = route.question_spec("plan", spec_id="q1")
-            text = plan_state_text(sentence, row["context"], evidence)
-        else:
-            spec = QuestionSpec("q1", INTENT_SPOTTER_QUESTION, INTENT_SPOTTER_CRITERIA_TRUE, INTENT_SPOTTER_CRITERIA_FALSE)
-            text = spotter_state_text(sentence, row["context"], evidence)
-        result = reader.classify(route.model, spec, text)
-        return score_is_positive(result.confidence, route, strict_gt=key == "intent-plan"), result.cost_usd
     if record.get("kind") in ("list", "agent"):
         key, sentence, evidence = "claim-check", record["question"], sentence
-    if key in ALL_RULES:
+    if key in ALL_RULES or key in VARIANTS:
         text = sentence
+        if key == "intent-plan":
+            text = plan_state_text(sentence, row["context"], evidence)
+        if key == "intent-spotter":
+            text = spotter_state_text(sentence, row["context"], evidence)
         if key in STOP_RULES and stop_skip(key, stop_claims(text)):
             return False, 0
         if key == "claim-check":
             text = f"CLAIM:\n{sentence}\n\nEVIDENCE:\n{evidence if evidence.strip() else '(none provided)'}"
         if key == "intent-preservation":
             text = f"OWNER MESSAGES:\n{sentence}\n\nASKS / INTENT CHECKLIST:\n{row['context']}\n\nDELIVERED DIFF STAT:\n{evidence}"
-        spec = route.question_spec("delivered" if key == "intent-preservation" else key, spec_id="q1")
-        result = reader.classify(route.model, spec, text)
-        return score_is_positive(result.confidence, route), result.cost_usd
+        result = reader.classify(route.model, question_spec(key, route), text)
+        return score_is_positive(result.confidence, route, strict_gt=key == "intent-plan"), result.cost_usd
     result = reader.classify(route.model, record["question"], scrub_secrets(json.dumps(sample(row), ensure_ascii=False)))
     return result.positive, result.cost_usd
 
@@ -397,7 +412,6 @@ def judge(record, program, data, scoring):
         receipt(key, "sampled", program=program, version=version, cost_usd=price, case=cid)
     if scoring:
         return {"outcome": "scored", "cost_usd": cost, **finish_score(record, version, answers)}
-    record["calls"] = record.get("calls", 0) + 1
     if not live:
         return {"outcome": "counted", "cost_usd": cost}
     return {"outcome": "judged", "answer": answers["input"], "cost_usd": cost}
@@ -422,8 +436,9 @@ def claim_question(key, question, identity=None, installed=False):
 
 
 def external_modes(items):
-    modes = {}
-    grader = grade_mode() if any(item["key"].startswith("list-") for item in items) else "live"
+    modes, pending, problems = {}, {}, []
+    has_lists = any(item["key"].startswith("list-") for item in items)
+    grader = grade_mode() if has_lists else "live"
     for item in sorted(items, key=lambda x: not x.get("installed")):
         key = name(item["key"])
         if key != "dropped-requests" and not key.startswith("list-"):
@@ -434,17 +449,30 @@ def external_modes(items):
         if restored():
             modes[key] = "live" if installed and (key == "dropped-requests" or grader == "live") else "off"
             continue
-        if key != "dropped-requests" and not claim_question(key, question, item["given"], installed):
+        try:
+            if key != "dropped-requests" and not claim_question(key, question, item["given"], installed):
+                modes[key] = "off"
+                continue
+        except Paused as exc:
+            problems.append(str(exc))
             modes[key] = "off"
             continue
         with edit(key) as record:
-            record.update(definition=definition, question=question, program=key, label=item.get("label", key),
+            record.update(definition=definition, installed=installed, question=question, program=key, label=item.get("label", key),
                           kind="check" if key == "dropped-requests" else "list")
-        version = version_for(record)
-        modes[key] = mode_for(key, version, [version] if installed else [])
-        if key != "dropped-requests" and grader != "live":
-            modes[key] = grader
-    return modes
+        pending[key] = version_for(record), installed
+    for key, (version, installed) in pending.items():
+        try:
+            modes[key] = mode_for(key, version, [version] if installed else [])
+            if key != "dropped-requests" and grader != "live":
+                modes[key] = grader
+        except Paused as exc:
+            problems.append(str(exc))
+            modes[key] = "off"
+    if problems and all(mode == "off" for mode in modes.values()):
+        raise Paused(problems[0])
+    return dict(modes=modes, problems=list(dict.fromkeys(problems)),
+                grader=check_version("claim-check") if has_lists else None)
 
 
 def private_agent(key):
@@ -489,7 +517,7 @@ def command(argv):
 def dispatch(argv):
     if argv == ["gate"]:
         data = json.load(sys.stdin)
-        return dict(modes=external_modes(data.get("items", [])), agent=private_agent(data.get("agent")))
+        return dict(**external_modes(data.get("items", [])), agent=private_agent(data.get("agent")))
     if argv == ["capture"]:
         data = json.load(sys.stdin)
         capture(data["links"], data["messages"])
@@ -551,7 +579,15 @@ def dispatch(argv):
         if not isinstance(question, str) or not question.strip():
             raise ValueError(f"Run agent-cases new --{'agent' if a.agent else 'check'} {key} "
                              f"--from {a.source} --question 'What should this catch?'")
-        if read(key).get("kind") != "list":
+        question = question.strip()
+        saved = read(key)
+        if saved.get("question") and saved["question"] != question:
+            option = "--agent" if a.agent else "--check"
+            seat = " --seat " + (saved.get("seat") or key) if a.agent else ""
+            alternate = key + "-" + fingerprint(question)[:8]
+            raise ValueError(f"This name already has a different question. Run agent-cases new {option} "
+                             f"{alternate}{seat} --from CASE.json --question TEXT")
+        if saved.get("kind") != "list":
             claim_question(key, question)
     if a.action in ("new", "judge", "score"):
         with edit(key) as record:
@@ -572,11 +608,10 @@ def dispatch(argv):
             return {"outcome": "resolved", "name": key, **record["resolved"]}
         program = name(a.program or record.get("program") or key)
         if a.action == "new":
-            if "program" in record and program != record["program"]:
-                permission(record, program, "")
             record.setdefault("program", program)
             record.setdefault("kind", "agent" if a.agent else "check")
-            record["question"] = required({"question": question}, "question")
+            if record.setdefault("question", question) != question:
+                raise ValueError("The question changed during registration. Run agent-cases status")
             if record["kind"] == "agent":
                 if a.seat:
                     record["seat"] = name(a.seat)
@@ -588,7 +623,7 @@ def dispatch(argv):
         if a.action == "apply":
             score = record.get("score") or {}
             reason = required(data, "reason")
-            if not a.use or not score or score.get("set") != fingerprint(reserved(record)):
+            if not a.use or not score:
                 raise ValueError("Choose live or quiet for a current score")
             version = version_for(record)
             if not current_score(record, version):

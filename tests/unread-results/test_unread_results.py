@@ -1008,6 +1008,7 @@ print(json.dumps({{"adds": adds, "updates": [], "clears": [{{"id": "m-0001", "se
     def test_sync_keeps_one_correction_out_of_the_passage(self):
         add_msg(self.t3_home, "task", "correction", "user", "2026-12-26T06:57:00Z", "Check the install.", "user")
         add_msg(self.t3_home, "first", "correction", "assistant", "2026-12-26T07:00:00Z", "It is installed." + " More." * 500)
+        add_msg(self.t3_home, "aside", "correction", "assistant", "2026-12-26T07:00:15Z", "Separate update.")
         link = dict(correction="later", target="first", sentence="It is installed.")
         runner = self.tmp / "sorter.py"
         runner.write_text("import sys, json\nassert 'It is installed.' in sys.stdin.read()\nprint(json.dumps("
