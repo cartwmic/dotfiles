@@ -22,10 +22,10 @@ run-and-wake -- kgate test tests/profiles
 
 Heavy suites go through kgate (the homelab cluster runner, `docs/kgate.md`), not bare on a laptop. Each command below is the form the repo uses.
 
-Everything CI's `tests` job runs, in the sized form `docs/kgate.md` gives:
+Run the full Linux test suite with spare processors on a large worker. The [backup procedure](../docs/kgate.md#the-ci-tests-check-on-kgate-the-fallback) has its own resource settings.
 
 ```sh
-run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/ci-linux.sh
+run-and-wake -- kgate --wait 1800 -- scripts/ci-linux.sh
 ```
 
 The suites a change can affect (`scripts/test-changed --list` prints the choice and runs nothing):

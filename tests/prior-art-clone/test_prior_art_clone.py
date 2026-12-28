@@ -168,9 +168,16 @@ class Harness(unittest.TestCase):
         hold = Hold(self.root / "command")
         self.addCleanup(hold.close)
         patch = f"""
-import time
+import fake_clock
+from pathlib import Path
+from types import SimpleNamespace
+# Count only simulated waits and size reads. Real scheduling delays would also
+# multiply the next poll interval and could exhaust the command's whole budget.
+deltas = Path(os.environ["FAKE_CLOCK_DIR"]) / "deltas"
+advance = mod.time.sleep
+mod.time = time = SimpleNamespace(time=mod.time.time, sleep=advance,
+                                  monotonic=lambda: fake_clock._read_offset_ms(deltas) / 1000)
 wait_for = mod.wait_for
-advance = time.sleep
 deadline = None
 def wait(proc, interval):
     global deadline, command
@@ -588,10 +595,11 @@ class PriorArtClone(Harness):
         self.assertGreaterEqual(rec["walk_seconds"], 0.3 * rec["walks"] * 0.9)
 
     def test_the_log_says_how_many_size_reads_there_were_and_how_long_they_took(self):
-        self.run_for_virtual_seconds(0.5)
+        self.run_for_virtual_seconds(0.5, PRIOR_ART_DU=str(self.du), STUB_DU_SLEEP="0.01")
         (rec,) = self.records()
         self.assertGreaterEqual(rec["walks"], 3)
-        self.assertGreater(rec["walk_seconds"], 0)
+        self.assertEqual(rec["walks"], int((self.stub / "du_calls").read_text()))
+        self.assertAlmostEqual(rec["walk_seconds"], 0.01 * rec["walks"])
 
     # --- no du, and a command killed by a signal
 

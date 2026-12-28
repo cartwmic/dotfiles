@@ -43,6 +43,23 @@ def finish_workflow(home, run_id):
             raise ValueError("Expected one fixture workflow run")
 
 
+def add_column(home, table, column, copy_from=None):
+    """Add a column to a scratch table, optionally copying existing values."""
+    with sqlite3.connect(home / "userdata" / "statev2.sqlite") as db:
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+        if copy_from:
+            db.execute(f"UPDATE {table} SET {column} = {copy_from}")
+
+
+def update(home, table, key_col, key_val, **fields):
+    """Update one row of a scratch table by key column."""
+    sets = ", ".join(f"{col} = ?" for col in fields)
+    with sqlite3.connect(home / "userdata" / "statev2.sqlite") as db:
+        changed = db.execute(f"UPDATE {table} SET {sets} WHERE {key_col} = ?", (*fields.values(), key_val))
+        if changed.rowcount != 1:
+            raise ValueError(f"Expected one fixture row in {table}")
+
+
 @contextmanager
 def wal_writer(home, table, **row):
     """Hold an open WAL-mode writer connection with one uncheckpointed row committed in `table`."""

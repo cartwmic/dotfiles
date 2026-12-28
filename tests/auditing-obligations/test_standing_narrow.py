@@ -778,6 +778,88 @@ class RealCallerJourneyTest(unittest.TestCase):
         ledger_lines = [ln for ln in (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
         self.assertEqual(len(ledger_lines), 1)
 
+    def test_coordinator_memory_only_promise_end_to_end_when_owner_wrote_nothing(self):
+        coord = "mcp:t-coord-e2e"
+        t3_store.add(self.t3, TABLES + "threads", thread_id=coord, title="Coordinator", archived_at=None, deleted_at=None, payload_json=json.dumps({"createdBy": "agent"}))
+        t3_store.add(self.t3, TABLES + "messages", message_id="m-notice", thread_id=coord, run_id="r-1", role="user", created_at="2030-05-01T02:01:00.000Z", streaming=0,
+                     payload_json=json.dumps({"createdBy": "agent", "text": "steward-obligations: unvouched leads"}))
+        t3_store.add(self.t3, TABLES + "messages", message_id="m-coord", thread_id=coord, run_id="r-1", role="assistant", created_at="2030-05-01T02:02:34.000Z", streaming=0,
+                     payload_json=json.dumps({"createdBy": "agent", "text": "I saved the rule for future launches in my memory. It is a note, not something the code enforces."}))
+        t3_store.add(self.t3, "workflow_runs", run_id="card-launch", workflow="decision", status="waiting",
+                     started_at="2030-05-01T01:00:00.000Z", title="Lead launch timeout", subject_key="launch-timeout-1",
+                     input_json=json.dumps({"decision": "Approve increasing lead launch timeout to 10 minutes?", "item": "TASK-9"}))
+        plane_bin = self.make_fake_plane([{
+            "key": "TASK-9", "title": "Lead launch timeout checks", "state": "In Progress", "group": "started",
+            "updated_at": "2030-05-01T01:00:00Z",
+            "text": "Finished when: Lead launch timeout is raised to 10 minutes.",
+        }])
+        coord_file = Path(support.STATE) / "agent-ops" / "coordinator-thread-id"
+        coord_file.parent.mkdir(parents=True, exist_ok=True)
+        coord_file.write_text("t-coord-e2e\n", encoding="utf-8")
+        self.addCleanup(lambda: coord_file.unlink(missing_ok=True))
+
+        env = {"STANDING_PLANE_ITEM_BIN": plane_bin}
+        r_in = stand("inputs", "--now", "2030-05-01T03:00:00Z", "--run-id", "4001", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(r_in.returncode, 0, r_in.stderr)
+        info = json.loads(r_in.stdout.strip().splitlines()[-1])
+        self.assertTrue(info["wake"])
+        self.assertIn("messages of the owner: 0, answers to them: 0", info["text"])
+        self.assertIn("coordinator replies: 1", info["text"])
+        out = Path(info["out"])
+
+        import shlex
+        r_adapt = support.run("adapt_inputs.py", str(out), *shlex.split((out / "ADAPT-ARGS.txt").read_text().strip()))
+        self.assertEqual(r_adapt.returncode, 0, r_adapt.stderr)
+        [src] = tsv_rows(out / "SOURCES.tsv")
+        adapted = (out / src["file"]).read_text(encoding="utf-8")
+        self.assertIn("[written by: coordinator]", adapted)
+        self.assertNotIn("steward-obligations: unvouched leads", adapted)
+
+        self.assertEqual(stand("carry", "--out", str(out), env=env).returncode, 0)
+        ext = out / "extract.tsv"
+        ext.write_text("\t".join(obligations.COLUMNS) + "\n" + "\t".join([
+            "", src["file"], "message 1", "2030-05-01T02:02:34Z", "promise", "explicit",
+            "I saved the rule for future launches in my memory. It is a note, not something the code enforces.",
+            "launch prefix rule for future lead launches",
+            "check open board items and waiting cards",
+        ]) + "\n", encoding="utf-8")
+        r_merge = support.run("merge_obligations.py", str(out / "carry.tsv"), str(ext), "--out", str(out / "OBLIGATIONS.tsv"))
+        self.assertEqual(r_merge.returncode, 0, r_merge.stderr)
+
+        r_prep = stand("prepare", "--out", str(out), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(r_prep.returncode, 0, r_prep.stderr)
+        prep = json.loads(r_prep.stdout.strip())
+        self.assertEqual(prep["to_check"], 1)
+        self.assertEqual(prep["board_items"], 1)
+        self.assertIn("A note in chat or agent memory alone is never an observable place or backing", (out / "narrow" / "TASK.md").read_text(encoding="utf-8"))
+        req_md = (out / "narrow" / "requests" / "O1.md").read_text(encoding="utf-8")
+        self.assertIn("TASK-9 | state: In Progress | Lead launch timeout checks", req_md)
+        self.assertIn("[card card-launch", req_md)
+
+        # Mechanical refusal: RULE without observable item/card/place_path is refused
+        (out / "narrow" / "judged.jsonl").write_text(
+            json.dumps({"id": "O1", "verdict": "RULE", "item": "", "place_path": "", "evidence": "stands as a rule at memory: saved in memory"}) + "\n",
+            encoding="utf-8",
+        )
+        r_bad = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertEqual(r_bad.returncode, 1)
+
+        (out / "narrow" / "judged.jsonl").write_text(
+            json.dumps({"id": "O1", "verdict": "DROPPED", "item": "", "place_path": "", "evidence": "Matched TASK-9 and card-launch cover timeouts only; no open task or card covers the 2030-05-01T02:02:34Z memory-only launch rule."}) + "\n",
+            encoding="utf-8",
+        )
+        r_mv = stand("merge-verdicts", "--out", str(out), env=env)
+        self.assertEqual(r_mv.returncode, 0, r_mv.stderr)
+        r_set = stand("settle", "--out", str(out), "--now", "2030-05-01T03:00:00Z", env=env)
+        self.assertEqual(r_set.returncode, 0, r_set.stderr)
+        new_rows = tsv_rows(out / "NEW.tsv")
+        self.assertEqual(len(new_rows), 1)
+        self.assertEqual((new_rows[0]["thread"], new_rows[0]["verdict"], new_rows[0]["reason"]), (coord, "DROPPED", "new"))
+        ledger_lines = [ln for ln in (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
+        cols = ledger_lines[0].split("\t")
+        [led_row] = [dict(zip(cols, ln.split("\t"))) for ln in ledger_lines[1:]]
+        self.assertEqual((led_row["state"], led_row["pending"], led_row["thread"], led_row["verdict"]), ("open", "4001", coord, "DROPPED"))
+
     def test_work_profile_is_byte_identical_to_base_and_ignores_standing_narrow(self):
         ignore_text = (REPO / ".chezmoiignore").read_text(encoding="utf-8")
         self.assertIn(".local/share/agent-harness/canonical/skills/auditing-obligations/scripts/standing_narrow.py", ignore_text)

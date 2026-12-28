@@ -281,7 +281,7 @@ class PodSpec(unittest.TestCase):
     def pod(self, **kw):
         args = dict(job="kgate-1-2", image=DIGEST, cpu=3, memory="6Gi", node=None, secret_env={}, pull=None, memory_limit=None,
                     ephemeral=K.EPHEMERAL_DEFAULT, ephemeral_limit=None)
-        extra = {k: kw.pop(k) for k in ("priority_class", "cpu_limit") if k in kw}   # passed only when a test sets them: the defaults are the signature's own
+        extra = {k: kw.pop(k) for k in ("priority_class", "cpu_limit", "pool_labels", "queue_active") if k in kw}   # passed only when a test sets them: the defaults are the signature's own
         args.update(kw)
         items = K.pod_manifests(args["job"], args["image"], args["cpu"], args["memory"], args["node"], args["secret_env"], args["pull"],
                                 memory_limit=args["memory_limit"], ephemeral=args["ephemeral"],
@@ -421,6 +421,43 @@ class PodSpec(unittest.TestCase):
             pod, _ = self.pod(**kw)
             self.assertNotIn("podAntiAffinity", pod["spec"]["affinity"])
             self.assertNotIn("agent-host", json.dumps(pod))
+
+    def test_finishing_groups_make_room_for_a_second_worker_without_cutting_live_memory(self):
+        mib = 1 << 20
+        before = {"cpu": 8, "memory": 4864 * mib}
+        spare = {"cpu": 6, "memory": 3500 * mib}
+        self.assertFalse(all(spare[k] >= v for k, v in before.items()))
+        after = K.workflow_reservation(before, 6, 2400 * mib, 768 * mib)
+        self.assertTrue(all(spare[k] + before[k] - after[k] >= v for k, v in before.items()))
+        self.assertEqual(after["memory"], 3168 * mib)
+        for used in (None, 5200 * mib):
+            self.assertEqual(K.workflow_reservation(before, 2, used, 768 * mib), dict(before, cpu=2))
+
+    def test_workflow_workers_use_separate_hosts_without_naming_either(self):
+        def preference(path):
+            pod = self.pod(pool_labels=[K.NODE_LABEL + "-large"], queue_active=path)[0]
+            affinity = pod["spec"]["affinity"]
+            self.assertNotIn("kubernetes.io/hostname", str(affinity["nodeAffinity"]))
+            anti = affinity["podAntiAffinity"]
+            term = anti["requiredDuringSchedulingIgnoredDuringExecution"][0]
+            self.assertEqual(term["topologyKey"], "kubernetes.io/hostname")
+            run = pod["metadata"]["labels"]["kgate-workflow"]
+            self.assertEqual(term["labelSelector"]["matchLabels"], {"kgate-workflow": run})
+            return run
+        self.assertEqual(preference("one/active-1"), preference("one/active-2"))
+        self.assertNotEqual(preference("one/active-1"), preference("two/active-1"))
+
+    def test_a_compiler_wait_only_blocks_jobs_that_need_the_same_pool(self):
+        large, compiler = K.NODE_LABEL + "-large", K.NODE_LABEL + "-avx2"
+        def shape(*labels, node=None):
+            return K.pod_shape(self.pod(node=node, pool_labels=labels)[0])
+        linux = shape(large, compiler)
+        workflow = shape(large, node="second")
+        for ahead, mine, expected in ((linux, workflow, False), (linux, shape(large), False),
+                                      (linux, linux, True), (shape(large), linux, True),
+                                      (shape(large), shape(), False), (shape(), workflow, True)):
+            self.assertEqual(K.blocks(ahead, mine), expected)
+            self.assertEqual(K.holds_back({"shape": json.loads(json.dumps(ahead))}, mine), expected)
 
     @pruned
     def test_an_unpinned_pod_waiting_for_room_does_not_block_a_pod_pinned_to_a_pin_only_node(self):
@@ -784,6 +821,16 @@ assert remote.startswith(prefix), remote
 a = shlex.split(remote[len(prefix):])
 log({"kubectl": a})
 scenario = os.environ.get("FAKE_POD", "ready")
+if os.environ.get("FAKE_WORKER_MEMORY"):
+    if a[:2] == ["patch", "pod"] and "--subresource=resize" in a:
+        request = json.loads(a[-1])["spec"]["containers"][0]["resources"]["requests"]
+        if int(request["cpu"]) > 1:
+            sys.stderr.write("exceeded quota: cpu")
+            sys.exit(1)
+        sys.exit(0)
+    if a[0] == "exec" and a[-1] == "/sys/fs/cgroup/memory.current":
+        print(os.environ["FAKE_WORKER_MEMORY"])
+        sys.exit(0)
 if a[:2] == ["get", "namespace"]:
     print("namespace/kgate"); sys.exit(0)
 if a[:2] == ["get", "networkpolicies"]:   # the rules for unknown code and for helpers that build, or with FAKE_NO_RULE another one
@@ -802,6 +849,11 @@ if a[:2] == ["get", "nodes"]:   # the cluster's nodes (FAKE_NODES: a space-separ
                     "status": {"conditions": [{"type": "Ready", "status": "False" if n in down else "True"}]}}
             if n in labels:
                 node["metadata"]["labels"]["homelab.cartwmic.com/kgate"] = labels[n]
+            if n in os.environ.get("FAKE_LARGE", "").split():
+                node["metadata"]["labels"]["homelab.cartwmic.com/kgate-large"] = "true"
+                node["status"]["capacity"] = {"cpu": "8"}
+            if n in os.environ.get("FAKE_AVX2", "").split():
+                node["metadata"]["labels"]["homelab.cartwmic.com/kgate-avx2"] = "true"
             if n in cordoned:
                 node["spec"]["unschedulable"] = True
             if n in tainted:
@@ -1806,6 +1858,73 @@ class Black(unittest.TestCase):
         self.assertEqual((self.records()[-1]["cpu"], self.records()[-1]["cpu_limit"]), (2, 6))
         self.assertNotIn("raised", done.stdout)
 
+    def test_a_worker_denied_more_cpu_returns_memory_as_groups_finish(self):
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
+        self.profile(memory="512Mi", cpu=1)
+        active = self.tmp / "active-1"
+        active.write_text("3")
+        env = {"FAKE_NODES": "wide", "FAKE_LABELS": "wide=yes", "FAKE_LARGE": "wide",
+               "KGATE_SPLIT_TOKEN": "fixture", "KGATE_QUEUE_ACTIVE": str(active),
+               "FAKE_WORKER_MEMORY": str(2400 << 20)}
+        done = self.kgate("--", "env", "KGATE_SPLIT_URL=http://localhost",
+                          "KGATE_SPLIT_POD=1", "KGATE_WORKFLOW_QUEUE=1", "true", env=env)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        changes = [json.loads(c["kubectl"][-1])["spec"]["containers"][0]["resources"]["requests"]
+                   for c in self.calls() if "--subresource=resize" in c.get("kubectl", [])]
+        self.assertEqual([r["cpu"] for r in changes], ["8", "1"])
+        self.assertEqual(int(changes[-1]["memory"]), 3168 << 20)
+        self.assertGreaterEqual(3500 + 4864 - (int(changes[-1]["memory"]) >> 20), 4864)
+
+    def test_wide_workflow_pool_uses_a_large_worker_and_respects_explicit_cpu(self):
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
+        self.profile(cpu=1, extra="cpu_limit = 4")
+        (self.repo / "tests/t3-workflows").mkdir(parents=True)
+        (self.repo / "scripts").mkdir()
+        (self.repo / "scripts/ci-par.py").write_text('print("ok")\n')
+        command = ("--", "python3", "scripts/ci-par.py", "--folder", "tests/t3-workflows")
+        nodes = {"FAKE_NODES": "wide pin last", "FAKE_LABELS": "wide=yes pin=pinned last=last"}
+        for node in ("", "pin", "last"):
+            done = self.kgate(*command, env={**nodes, "FAKE_LARGE": node})
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn("no large worker", done.stdout)
+        self.profile(cpu=1, extra='cpu_limit = 4\nfiles_in_memory = "16Gi"')
+        for flags in ((), ("--cpu", "4"), ("--profile", "kgate.toml"), ("--node", "pin")):
+            done = self.kgate(*flags, *command, env={**nodes, "FAKE_LARGE": "wide"})
+            self.assertEqual(done.returncode, 0, done.stdout)
+            spec = [c["manifest"] for c in self.calls() if "manifest" in c][-1]["items"][-1]["spec"]
+            job = spec["containers"][0]
+            self.assertEqual(self.records()[-1]["files_in_memory"], "16Gi")
+            if flags:
+                self.assertEqual(job["resources"]["limits"]["cpu"], "4")
+                continue
+            self.assertEqual(job["resources"]["requests"]["cpu"], "8")
+            self.assertNotIn("cpu", job["resources"]["limits"])
+            self.assertNotIn("CI_PAR_JOBS", {x["name"] for x in job["env"]})
+            self.assertIn(K.NODE_LABEL + "-large", str(spec["affinity"]))
+            self.assertIsNone(self.records()[-1]["cpu_limit"])
+
+    def test_full_linux_pool_needs_both_capacity_and_instruction_support(self):
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
+        self.profile(cpu=1, extra="cpu_limit = 4")
+        script = self.repo / "scripts/ci-linux.sh"
+        script.parent.mkdir()
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+        node = "wide"
+        nodes = {"FAKE_NODES": node, "FAKE_LABELS": "wide=yes"}
+        command = ("--", "scripts/ci-linux.sh")
+        for env in ({"FAKE_LARGE": node}, {"FAKE_AVX2": node}):
+            done = self.kgate(*command, env={**nodes, **env})
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn("no large worker", done.stdout)
+        done = self.kgate(*command, env={**nodes, "FAKE_LARGE": node, "FAKE_AVX2": node})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        spec = [c["manifest"] for c in self.calls() if "manifest" in c][-1]["items"][-1]["spec"]
+        self.assertNotIn("cpu", spec["containers"][0]["resources"]["limits"])
+        self.assertIn({"name": "KGATE_WIDE_POOL", "value": "1"}, spec["containers"][0]["env"])
+        for label in ("-large", "-avx2"):
+            self.assertIn(K.NODE_LABEL + label, str(spec["affinity"]))
+
     def test_the_cpu_flag_books_more_and_lifts_a_profile_cpu_limit_below_it(self):
         self.profile(extra="cpu_limit = 4")
         for asked, booked, limit in ((4, 2, 4), (6, 3, 6)):
@@ -2760,6 +2879,56 @@ class Black(unittest.TestCase):
             if "]: running" in line:
                 return proc
         self.fail("the job never reached running")
+
+    def test_cancel_shared_run_by_parent_id_stops_both_workers(self):
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
+        (self.repo / "scripts").mkdir()
+        (self.repo / "tests/t3-workflows").mkdir(parents=True)
+        shutil.copy(ROOT / "scripts/ci-par.py", self.repo / "scripts")
+        # The shared render is normally read by Python. This test also launches
+        # it by name, so install private executables outside CI's shared memory.
+        commands = Path(self.enterContext(tempfile.TemporaryDirectory(
+            dir=os.environ.get("RUNNER_TEMP") or self.tmp)))
+        for source, name in ((SCRIPT, "kgate"), (ROOT / "dot_local/bin/executable_kgate-split", "kgate-split"),
+                             (self.bin / "ssh", "ssh"), (self.bin / "op", "op")):
+            target = commands / name
+            shutil.copyfile(source, target)
+            target.chmod(0o700)
+            self.assertTrue(os.access(target, os.X_OK), target)
+        run = "20261104T000000Z-abcdef"
+        env = {**os.environ, **self.op_env(), "PATH": str(commands) + os.pathsep + os.environ["PATH"],
+               "FAKE": str(self.fake), "XDG_STATE_HOME": str(self.state), "KGATE_SSH": "fake",
+               "KGATE_SSH_KEY": "/dev/null", "RUN_AND_WAKE_JOB": run, "KGATE_SPLIT_HOST": "127.0.0.1",
+               "KGATE_SPLIT_PORTS": "0", "FAKE_NODES": "left right", "FAKE_LARGE": "left right",
+               "FAKE_LABELS": "left=yes right=yes", "FAKE_POD": "pulling"}
+        self.second_client = True
+        proc = subprocess.Popen([str(commands / "kgate"), "--", "python3", "../scripts/ci-par.py",
+                                 "t3-workflows/"], cwd=self.repo / "tests", env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            # safety-deadline: the two clients must create their pods before cancellation.
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and proc.poll() is None:
+                if sum("manifest" in c for c in self.calls()) == 2:
+                    break
+                time.sleep(0.05)
+            else:
+                proc.terminate()
+                self.fail(proc.communicate(timeout=15)[0])
+            entries = [json.loads(p.read_text()) for p in self.active().glob("*.json")]
+            self.assertEqual(len(entries), 3)
+            self.assertEqual([e["pid"] for e in entries if e["job"] == run], [proc.pid])
+            done = self.kgate("cancel", run)
+            self.assertEqual(done.returncode, 0, done.stdout)
+            out, _ = proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 143, out)
+            self.assertEqual(list(self.active().iterdir()), [])
+            self.assertCountEqual([cmd[1] for cmd in self.deletes() if cmd[1].startswith("pod/")],
+                                  ["pod/" + e["id"] for e in entries if e["pid"] != proc.pid])
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.communicate(timeout=15)
 
     @pruned
     def test_cancel_stops_a_real_client_through_the_whole_path(self):
@@ -6369,6 +6538,47 @@ class QueueHomelab(OnThreads, unittest.TestCase):
         self.assertIn(text, seen)
         return seen
 
+    def test_a_compiler_wait_blocks_only_a_pin_to_the_compiler_node(self):
+        pending = self.waiting()
+        expressions = pending["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
+        expressions.extend({"key": K.NODE_LABEL + label, "operator": "In", "values": ["true"]} for label in ("-large", "-avx2"))
+        env = {**self.full(pending), "FAKE_NODES": "first second", "FAKE_LABELS": "first=yes second=yes",
+               "FAKE_LARGE": "first second", "FAKE_AVX2": "first"}
+        other = self.kgate("--node", "second", "--", "true", env=env)
+        self.assertEqual(other.returncode, 0, other.stdout)
+        same = self.kgate("--wait", "1", "--node", "first", "--", "true", env=env)
+        self.assertIn("the cluster is full", same.stdout)
+        self.assertEqual(self.creates(), 1)
+
+    def test_a_wait_for_a_second_host_does_not_block_another_run_on_the_first(self):
+        running = self.waiting("first")
+        running["spec"]["nodeName"] = "free"
+        running["status"] = {"phase": "Running"}
+        pending = self.waiting("second", cpu="1")
+        for pod in (running, pending):
+            pod["metadata"]["labels"] = {"kgate-workflow": "same-run"}
+        done = self.kgate("--", "true", env=self.full(running, pending))
+        self.assertEqual(done.returncode, 0, done.stdout)
+        running["metadata"]["labels"]["kgate-workflow"] = "other-run"
+        done = self.kgate("--wait", "1", "--", "true", env=self.full(running, pending))
+        self.assertIn("the cluster is full", done.stdout)
+        self.assertEqual(self.creates(), 1)
+
+    def test_a_pending_worker_leaves_when_the_other_worker_claims_the_last_group(self):
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
+        active = self.tmp / "active-2"
+        env = {**self.full(self.waiting(cpu="1")), "FAKE_NODES": "wide", "FAKE_LABELS": "wide=yes", "FAKE_LARGE": "wide",
+               "KGATE_SPLIT_TOKEN": "fixture", "KGATE_QUEUE_ACTIVE": str(active)}
+        proc = self.start("--", "env", "KGATE_SPLIT_URL=http://localhost",
+                          "KGATE_SPLIT_POD=2", "KGATE_WORKFLOW_QUEUE=1", "true", env=env)
+        self.read_until(proc, "queued: ")
+        active.write_text("0")
+        self.clock.advance(5)
+        out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 69, out)
+        record = self.records()[-1]
+        self.assertEqual((self.creates(), record["ran"], record["queue_drained"]), (0, False, True))
+
     @pruned
     def test_a_job_submitted_to_a_full_cluster_waits_then_runs_and_does_not_exit_75(self):
         env = self.full(self.waiting())
@@ -6698,6 +6908,40 @@ class QuotaHomelab(OnThreads, unittest.TestCase):
         rec = self.records()[-1]
         self.assertEqual((rec["exit"], rec["ran"], rec["cleanup"]), (0, True, True))
         self.assertGreater(rec["quota_wait_s"], 0.5)
+
+    def waiting_workflow(self):
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
+        active = self.tmp / "active-2"
+        env = {**self.full(used=8, limit=8), "FAKE_NODES": "wide", "FAKE_LABELS": "wide=yes", "FAKE_LARGE": "wide",
+               "KGATE_SPLIT_TOKEN": "fixture", "KGATE_QUEUE_ACTIVE": str(active)}
+        proc = self.start("--wait", "90", "--", "env", "KGATE_SPLIT_URL=http://localhost",
+                          "KGATE_SPLIT_POD=2", "KGATE_WORKFLOW_QUEUE=1", "true", env=env)
+        self.read_until(proc, "queued: waiting for quota")
+        self.wait_until_secrets_are_taken_out(proc, 1)
+        self.assertEqual(self.created(), 0)
+        return proc, active
+
+    def test_a_second_workflow_starts_on_the_first_cpu_returned_from_a_full_pool(self):
+        self.delays = (8, 8)
+        proc, _ = self.waiting_workflow()
+        booking = K.workflow_reservation({"cpu": 8, "memory": 4864 << 20}, 7, None, 0)
+        self.full(used=booking["cpu"], limit=8)
+        out, _ = proc.communicate(timeout=120)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertEqual(self.created_cpus(), [1])
+        self.assertLess(self.records()[-1]["quota_wait_s"], self.delays[0])
+
+    def test_a_drained_worker_releases_its_ticket_during_quota_backoff(self):
+        self.delays = (60, 60)
+        proc, active = self.waiting_workflow()
+        (ticket,) = (self.state / "kgate" / "queue").glob("kgate-*.json")
+        active.write_text("0")
+        out, _ = proc.communicate(timeout=60)
+        self.assertFalse(ticket.exists())
+        self.assertLess(self.records()[-1]["duration_s"], self.delays[0])
+        self.assertEqual(proc.returncode, 69, out)
+        self.assertTrue(self.records()[-1]["queue_drained"])
+        self.assertEqual(self.refused_creates(), 1)
 
     def refused_job(self, env, *args, wait="60"):
         """A job the quota refuses (it asks more than is free), started and waiting in the queue: the process, its ticket and what it said so far."""

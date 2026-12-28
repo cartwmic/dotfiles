@@ -790,30 +790,65 @@ class CrossProgramCheckBehavior(unittest.TestCase):
         self.assertEqual(set(self.RUNNERS), set(pt.BEHAVIORAL_CHECKS))
 
     def test_every_check_triggers_through_each_programs_real_hook_or_has_an_open_gap(self):
-        for check in pt.BEHAVIORAL_CHECKS:
-            runner = self.RUNNERS[check]
-            for mode in pt.CHECK_MODES[check]:
-                for harness in pt.HARNESSES:
-                    gap = pt.behavioral_gap(harness, check, mode)
-                    with self.subTest(check=check, harness=harness, mode=mode):
-                        if gap is not None and gap.card == pt.ACCEPTED_CARD:
-                            continue
-                        before = len(self._stop_rows("empty-promise")) if check == "agent-check/empty-promise" else 0
-                        triggered = runner(self, harness, mode)
-                        if gap is None:
-                            self.assertTrue(
-                                triggered,
-                                f"{check} did NOT pass expected behavior in {harness} ({mode}) with no open board item in parity_table.LACKS",
-                            )
-                        else:
-                            self.assertFalse(
-                                triggered,
-                                f"{check} now passes in {harness} ({mode})! Remove stale {gap.item} gap from parity_table.LACKS",
-                            )
-                            if check == "agent-check/empty-promise":
-                                new_rows = self._stop_rows("empty-promise")[before:]
-                                self.assertTrue(new_rows, f"expected empty-promise log row for {harness} ({mode}), got none (possible reply drop)")
-                                self.assertEqual(new_rows[-1]["outcome"], "counted")
+        workers = int(os.environ.get("KGATE_PARITY_WORKERS", "1"))
+        if workers <= 1:
+            for check in pt.BEHAVIORAL_CHECKS:
+                self._check_programs(check)
+            return
+
+        checks = [(check, self._new_check_case()) for check in pt.BEHAVIORAL_CHECKS]
+        for check, result in self._parallel_checks(checks, workers):
+            with self.subTest(check=check):
+                result.result()
+
+    def _new_check_case(self):
+        # Copy the SQLite fixture on its owning thread before workers use their private homes.
+        case = type(self)(self._testMethodName)
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        return case
+
+    @staticmethod
+    def _parallel_checks(checks, workers):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return [(check, pool.submit(case._check_programs, check)) for check, case in checks]
+
+    def test_parallel_checks_use_separate_homes_and_report_worker_failures(self):
+        enabled, disabled = self._new_check_case(), self._new_check_case()
+        self.assertNotEqual(enabled.home, disabled.home)
+        (disabled.home / ".config/agent-harness/caller-limits.off").write_text("1\n", encoding="utf-8")
+        checks = [("caller-limits", enabled), ("caller-limits", disabled)]
+        (_, healthy), (_, broken) = self._parallel_checks(checks, 2)
+        healthy.result()
+        with self.assertRaisesRegex(AssertionError, "caller-limits did NOT pass"):
+            broken.result()
+
+    def _check_programs(self, check):
+        runner = self.RUNNERS[check]
+        for mode in pt.CHECK_MODES[check]:
+            for harness in pt.HARNESSES:
+                gap = pt.behavioral_gap(harness, check, mode)
+                with self.subTest(check=check, harness=harness, mode=mode):
+                    if gap is not None and gap.card == pt.ACCEPTED_CARD:
+                        continue
+                    before = len(self._stop_rows("empty-promise")) if check == "agent-check/empty-promise" else 0
+                    triggered = runner(self, harness, mode)
+                    if gap is None:
+                        self.assertTrue(
+                            triggered,
+                            f"{check} did NOT pass expected behavior in {harness} ({mode}) with no open board item in parity_table.LACKS",
+                        )
+                    else:
+                        self.assertFalse(
+                            triggered,
+                            f"{check} now passes in {harness} ({mode})! Remove stale {gap.item} gap from parity_table.LACKS",
+                        )
+                        if check == "agent-check/empty-promise":
+                            new_rows = self._stop_rows("empty-promise")[before:]
+                            self.assertTrue(new_rows, f"expected empty-promise log row for {harness} ({mode}), got none (possible reply drop)")
+                            self.assertEqual(new_rows[-1]["outcome"], "counted")
 
     def test_agent_724_live_scenarios_plan_and_board_comment_retry(self):
         plan_blocked, plan_msg = self._run_stop("claude", "standalone", ONE_JOB_PLAN_REPLY, session="plan-sess")
