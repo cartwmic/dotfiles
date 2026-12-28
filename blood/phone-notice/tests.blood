@@ -1,0 +1,15 @@
+namespace notice
+
+test "a private explanation cannot appear in the notice" {
+    let item = std.json.decode<Item>(r#"{"key":"a","kind":"card","question":"key: Pick A?\n--- private reasons (not for notices) ---\nSecret."}"#)?
+    assert brief(item) == "Pick A?"
+    assert sentence("1. One part. Another.") == "One part."
+}
+
+test "only an urgent owner question bypasses the quiet window" {
+    let items = std.json.decode<Vec<Item>>(r#"[{"key":"b","kind":"gate","mover":"agent","urgent":true},{"key":"a","kind":"card","askedAt":"1970-01-01T00:00:00Z"}]"#)?
+    assert evaluate(items.view_of(), State { quiet: 700000 }, 600000, "").outcome == "suppressed-quiet"
+    items.push(std.json.decode<Item>(r#"{"key":"c","kind":"card","urgent":true}"#)?)
+    let p = evaluate(items.view_of(), State { quiet: 700000 }, 600000, "")
+    assert p.urgent && p.keys.len() == 2 && p.keys[0] == "c" && p.keys[1] == "a"
+}

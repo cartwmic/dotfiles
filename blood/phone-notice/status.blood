@@ -1,0 +1,38 @@
+namespace notice
+
+@derive(std.Json)
+priv struct CountRow { stage: str, utc: str, outcome: str }
+
+priv fn status(a: Args, dir: str, cfg: Config, off: bool, now: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let st = load_state(dir)
+    let remaining = std.num.max(0, (st.quiet - now) / 1000)
+    let count = st.notified.len()
+    let totals: Map<str, u64> = Map.new()
+    let log = std.sys.Fs.read_text("$dir/workflows.jsonl") ?? ""
+    for line in log.lines() {
+        if !line.contains("\"phone-notice\"") { continue }
+        let bytes = common.jsonl_bytes(line)
+        let row = std.json.decode_bytes<CountRow>(bytes.view_of()) ?? continue
+        if row.stage != "phone-notice" { continue }
+        let .Some(ts) = timestamp(row.utc) else { continue }
+        if ts < now - 86400000 { continue }
+        let n = totals.lookup(row.outcome) ?? 0
+        totals.insert(row.outcome.clone(), n + 1)
+    }
+    let sent = totals.lookup("sent") ?? 0
+    let quiet = totals.lookup("suppressed-quiet") ?? 0
+    let disabled = totals.lookup("suppressed-off") ?? 0
+    let checks = totals.lookup("check-failed") ?? 0
+    let sends = totals.lookup("send-failed") ?? 0
+    let configured = cfg.missing.is_empty()
+    let text = if a.json {
+        let topic = if cfg.topic.is_empty() { "null" } else { std.json.encode(cfg.topic) }
+        let last = "{\"check-failed\": $checks, \"send-failed\": $sends, \"sent\": $sent, \"suppressed-off\": $disabled, \"suppressed-quiet\": $quiet}"
+        "{\"configured\": $configured, \"delaySec\": 600, \"enabled\": ${!off}, \"last24h\": $last, \"notifiedCount\": $count, \"quietRemainingSec\": $remaining, \"quietSec\": 18000, \"topic\": $topic}\n"
+    } else {
+        let note = if configured { "yes" } else { "no (write ${cfg.file} with ntfyUrl, topic, mainThreadId)" }
+        let topic = if cfg.topic.is_empty() { "unset" } else { cfg.topic.clone() }
+        "Phone notices: ${if off { "off" } else { "on" }} | configured: $note | topic: $topic\nDelay: 600s | Quiet: 18000s (remaining: ${remaining}s) | Notified: $count\nLast 24h: sent=$sent, quiet=$quiet, off=$disabled, failed=${sends + checks}\n"
+    }
+    if common.write_help(text) { 0 } else { 1 }
+}

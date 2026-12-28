@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import node_worker  # noqa: E402
 from harness_lib import REPO, run_harness  # noqa: E402
 
-PHONE_NOTICE_BIN = REPO / "dot_local/bin/executable_phone-notice"
+PHONE_NOTICE_BIN = REPO / "dot_local/bin/executable_phone-notice.py"
 OPEN_ITEMS_BIN = REPO / "dot_local/bin/executable_open-items"
 GATE_MOVERS_PATH = REPO / "dot_local/share/agent-harness/workflow_clients/gate-movers.json"
 
@@ -108,7 +108,8 @@ class Fixture:
         }
         if now_ms is not None:
             env["PHONE_NOTICE_NOW_MS"] = str(now_ms)
-        return subprocess.run([sys.executable, str(PHONE_NOTICE_BIN), *args], capture_output=True, text=True, check=False, env=env)
+        command = [env["PHONE_NOTICE_TEST_BIN"]] if "PHONE_NOTICE_TEST_BIN" in env else [sys.executable, str(PHONE_NOTICE_BIN)]
+        return subprocess.run([*command, *args], capture_output=True, text=True, check=False, env=env)
 
     def close(self):
         self.ntfy.close()

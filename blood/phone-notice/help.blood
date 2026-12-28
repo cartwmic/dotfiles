@@ -1,0 +1,61 @@
+namespace notice
+
+priv const MAIN_HELP: str = r#"usage: phone-notice [-h] {check,off,on,status} ...
+
+Send one ntfy phone notice when owner questions wait in Main.
+
+positional arguments:
+  {check,off,on,status}
+    check               Check waiting questions once and send at most one
+                        notice.
+    off                 Turn phone notices off immediately without restarting
+                        T3.
+    on                  Turn phone notices back on.
+    status              Show switch state, config status, quiet time, and last
+                        24h counts.
+
+options:
+  -h, --help            show this help message and exit
+
+settings file:
+  ${XDG_CONFIG_HOME:-~/.config}/agent-harness/phone-notice.json
+  (override path with PHONE_NOTICE_CONFIG)
+
+example:
+  {
+    "ntfyUrl": "https://ntfy.example",
+    "topic": "t3-questions",
+    "mainThreadId": "<main-thread-id>"
+  }
+
+Wait is fixed at 10 minutes and quiet time at 5 hours. Without this file no notice is sent.
+"#
+priv const CHECK_HELP: str = r#"usage: phone-notice check [-h] [--json] [--urgent] [--key KEY]
+                          [--question QUESTION] [--card-key CARD_KEY]
+                          [--kind {card,gate}]
+
+options:
+  -h, --help           show this help message and exit
+  --json
+  --urgent
+  --key KEY
+  --question QUESTION
+  --card-key CARD_KEY
+  --kind {card,gate}
+"#
+priv const OFF_HELP: str = r#"usage: phone-notice off [-h]
+
+options:
+  -h, --help  show this help message and exit
+"#
+priv const ON_HELP: str = r#"usage: phone-notice on [-h]
+
+options:
+  -h, --help  show this help message and exit
+"#
+priv const STATUS_HELP: str = r#"usage: phone-notice status [-h] [--json]
+
+options:
+  -h, --help  show this help message and exit
+  --json
+"#

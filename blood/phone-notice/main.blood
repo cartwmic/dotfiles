@@ -1,0 +1,179 @@
+namespace notice
+
+priv struct Args {
+    run: common.Run,
+    action: str = "", json: bool = false, urgent: bool = false, key: str = "",
+    question: str = "", card: str = "", kind: str = "card", help: str = "",
+}
+
+priv fn parse(words: [str], run: common.Run) -> Option<Args> {
+    let a = Args { run: run.clone() }
+    let i = 0u64
+    let flags: Vec<str> = ["--json", "--help", "--urgent", "--key", "--card-key", "--question", "--kind"]
+    while i < words.len() {
+        let word = words[i]
+        let name = common.long_option(word, flags.view_of()) ?? ""
+        if word == "-h" || (name == "--help" && !word.contains("=")) {
+            a.help = match a.action { "check" => CHECK_HELP, "status" => STATUS_HELP, "on" => ON_HELP, "off" => OFF_HELP, _ => MAIN_HELP }
+            return .Some(a)
+        }
+        if a.action.is_empty() {
+            if word != "status" && word != "check" && word != "off" && word != "on" { return .None }
+            a.action = word.clone()
+        } else if name == "--json" && !word.contains("=") && (a.action == "check" || a.action == "status") {
+            a.json = true
+        } else if a.action != "check" || name.is_empty() { return .None }
+        else if name == "--urgent" && !word.contains("=") { a.urgent = true }
+        else {
+            let .Val(v) = common.take_arg(words, mut i, std.text.splitn(word, "=", 2)[0]) else { return .None }
+            match name {
+                "--key" => a.key = v,
+                "--question" => a.question = v,
+                "--card-key" => a.card = v,
+                "--kind" if v == "gate" || v == "card" => a.kind = v,
+                _ => return .None,
+            }
+            continue
+        }
+        i += 1
+    }
+    if a.action.is_empty() { .None } else { .Some(a) }
+}
+
+@derive(std.Json)
+priv struct Reply {
+    @std.Json(omit_empty: true)
+    count: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    detail: Option<str> = .None,
+    outcome: str,
+    @std.Json(omit_empty: true)
+    title: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    urgent: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct Event {
+    action_id: str, duration_ms: u64, action: str,
+    utc: str, workflow: str = "phone-notice", run: str = "phone-notice", stage: str = "phone-notice",
+    outcome: str,
+    @std.Json(omit_empty: true)
+    detail: Option<str>,
+    @std.Json(omit_empty: true)
+    count: Option<u64>,
+    @std.Json(omit_empty: true)
+    keys: Option<Vec<str>>,
+    @std.Json(omit_empty: true)
+    urgent: Option<bool>,
+    @std.Json(omit_empty: true)
+    topic: Option<str>,
+}
+
+priv fn record(args: Args, reply: Reply, keys: Vec<str>, topic: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let row = Event {
+        action_id: args.run.action_id.clone(), duration_ms: args.run.timer.elapsed_ms(), action: args.action.clone(),
+        utc: std.time.format_rfc3339(std.sys.Clock.wall()), outcome: reply.outcome.clone(), detail: reply.detail.clone(),
+        count: if keys.is_empty() { .None } else { .Some(keys.len()) },
+        keys: if keys.is_empty() { .None } else { .Some(keys.clone()) },
+        urgent: reply.urgent, topic: if topic.is_empty() { .None } else { .Some(topic.clone()) },
+    }
+    let _ = common.append_state_jsonl("agent-ops", "workflows.jsonl", "${std.json.encode(row)}\n")
+}
+
+priv fn finish(args: Args, reply: Reply, keys: Vec<str>, topic: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    record(args, reply, keys, topic)
+    if args.json && !common.write_help("${common.encode_jsonl_ascii(reply)}\n") { return 1 }
+    if reply.outcome.ends_with("-failed") { 1 } else { 0 }
+}
+
+priv fn result(args: Args, outcome: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    finish(args, Reply { outcome: outcome.clone() }, [], "")
+}
+
+priv fn check(a: Args, dir: str, cfg: Config, now: i64) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("$dir/phone-notice.off")? { return result(a, "suppressed-off") }
+    let st = load_state(dir)
+    let direct = a.urgent && !a.key.is_empty()
+    if direct && st.notified.contains(a.key) { return result(a, "none") }
+    let extend = true
+    let items: Vec<Item> = try { open_items()? } catch {
+        Trouble { detail } => {
+            if !direct { return finish(a, Reply { outcome: "check-failed", detail: .Some(detail) }, [], "") }
+            extend = false
+            []
+        }
+    }
+    if direct {
+        items = [it.clone() for it in items.view_of() if it.key != a.key]
+        items.push(Item {
+            key: a.key.clone(), kind: .Some(a.kind.clone()), mover: .Some("owner"), urgent: .Some(true),
+            question: .Some(a.question.clone()), card_key: .Some(a.card.clone()), missing: .None,
+            recommendation: .None, intent: .None, asked: .None,
+        })
+    }
+    let plan = evaluate(items.view_of(), st, now, if direct { a.key } else { "" })
+    if plan.outcome != "sent" {
+        save_state(dir, plan.state)?
+        return result(a, plan.outcome)
+    }
+    let n = plan.keys.len()
+    let title = if n == 1 { "1 question waits for you in Main" } else { "$n questions wait for you in Main" }
+    let _ = try { deliver(cfg, title, plan.body, plan.urgent)? } catch {
+        Trouble { detail } => return finish(a, Reply { outcome: "send-failed", detail: .Some(detail) }, plan.keys, "")
+    }
+    let next = if extend { plan.state.clone() } else { st }
+    for key in plan.keys.view_of() { next.notified.insert(key.clone(), now) }
+    if extend { next.quiet = now + 18000000 }
+    save_state(dir, next)?
+    finish(a, Reply { outcome: "sent", title: .Some(title), urgent: .Some(plan.urgent), count: .Some(n) }, plan.keys, cfg.topic)
+}
+
+priv fn invoke(a: Args) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let dir = "${common.state_dir()}/agent-ops"
+    let flag = "$dir/phone-notice.off"
+    let off = std.sys.Fs.exists(flag)?
+    let now = std.num.parse_i64(env("PHONE_NOTICE_NOW_MS", "")) ?? std.sys.Clock.wall().ns / 1000000
+    if a.action == "status" {
+        let code = status(a, dir, config(), off, now)
+        record(a, Reply { outcome: if code == 0 { "status" } else { "write-failed" } }, [], "")
+        return code
+    }
+    if a.action == "on" || a.action == "off" {
+        if a.action == "off" {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text(flag, "${common.format_utc_secs(std.sys.Clock.wall().ns / 1000000000)}Z\n")?
+        } else if off { std.sys.Fs.remove(flag)? }
+        std.sys.Stdio.write_out("Phone notices are ${a.action}.\n")?
+        return result(a, "switched-${a.action}")
+    }
+    if off { return result(a, "suppressed-off") }
+    let cfg = config()
+    if !cfg.missing.is_empty() { return finish(a, Reply { outcome: "unconfigured", detail: .Some("missing ${cfg.missing}") }, [], "") }
+    std.sys.Fs.make_dir_all(dir)?
+    let mode = if a.urgent { std.os.FlockMode.Exclusive } else { std.os.FlockMode.ExclusiveNonBlocking }
+    try { std.sys.Fs.with_lock("$dir/phone-notice.lock", mode, { => check(a, dir, cfg, now)? })? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => result(a, "busy"),
+        _ => ?,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let args = std.os.args()
+    let run = common.start_run("phone-notice")
+    let .Some(a) = parse(args.view_of(), run) else {
+        record(Args { action: "parse_args", run }, Reply { outcome: "refused" }, [], "")
+        std.sys.Stdio.eprintln("phone-notice: invalid arguments, see --help")
+        return 2
+    }
+    if !a.help.is_empty() {
+        let ok = common.write_help(a.help)
+        record(a, Reply { outcome: if ok { "help" } else { "write-failed" } }, [], "")
+        return if ok { 0 } else { 1 }
+    }
+    try { invoke(a)? } catch { std.sys.IoError { kind, .. } => {
+        record(a, Reply { outcome: "io-failed", detail: .Some(kind.message()) }, [], "")
+        std.sys.Stdio.eprintln("phone-notice: ${kind.message()}")
+        1
+    } }
+}

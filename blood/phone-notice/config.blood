@@ -1,0 +1,69 @@
+namespace notice
+
+priv fn env(key: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(key) is .Some(s) && !s.is_empty() { return s }
+    fallback.clone()
+}
+
+@derive(std.Json)
+priv struct Settings {
+    @std.Json(rename: "ntfyUrl")
+    url: Option<str>,
+    topic: Option<str>,
+    @std.Json(rename: "mainThreadId")
+    thread: Option<str>,
+}
+
+priv struct Config { file: str, url: str, topic: str, click: str, missing: str }
+
+priv fn config() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let home = env("HOME", "")
+    let base = env("XDG_CONFIG_HOME", "$home/.config")
+    let file = common.normalize_py_path(env("PHONE_NOTICE_CONFIG", "$base/agent-harness/phone-notice.json"))
+    let text = if common.is_regular_file(file) { std.sys.Fs.read_text(file) ?? "{}" } else { "{}" }
+    let settings = std.json.decode<Settings>(text) ?? Settings { url: .None, topic: .None, thread: .None }
+    let url = (settings.url ?? "").trim()
+    let topic = settings.topic ?? ""
+    topic = if topic.is_empty() { "t3-questions" } else { topic.trim() }
+    let thread = (settings.thread ?? "").trim()
+    let t3 = env("T3CODE_HOME", "$home/.t3")
+    let id = (std.sys.Fs.read_text("$t3/userdata/environment-id") ?? "").trim()
+    let click = ""
+    let missing: Vec<str> = []
+    let parts = std.text.splitn(url, "://", 2)
+    if parts.len() != 2 || !(parts[0] == "http" || parts[0] == "https") || parts[1].is_empty() || parts[1].starts_with("/") {
+        missing.push("ntfyUrl")
+    }
+    if topic.is_empty() || topic.len() > 64 || std.text.skip_bytes(topic, 0, { b => std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '-' || b == '_' }) != topic.len() {
+        topic = ""
+        missing.push("topic")
+    }
+    if id.is_empty() || thread.is_empty() { missing.push("mainUrl") } else {
+        click = "https://app.t3.codes/threads/"
+        std.enc.push_percent(mut click, id, .Component)
+        click.push("/")
+        std.enc.push_percent(mut click, thread, .Component)
+    }
+    while url.ends_with("/") { url = url[0..url.len()-1].clone() }
+    Config { file, url, topic, click, missing: std.text.join(missing, ", ") }
+}
+
+priv fn load_state(dir: str) -> State needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$dir/phone-notice-state.json") ?? return State {}
+    std.json.decode<State>(text) ?? State {}
+}
+
+priv fn save_state(dir: str, state: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("phone-notice")
+    let tmp = "$dir/.phone-notice-state.$pid.$nonce"
+    let bytes = std.bytes.of_str("${std.json.encode(state)}\n")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384)?
+    try {
+        try {
+            std.sys.Fs.write_all(fd, bytes.view_of())?
+            std.sys.Fs.sync(fd, .Stable)?
+        } catch { e => { std.sys.Fs.close(move fd)?; fail e } }
+        std.sys.Fs.close(move fd)?
+        std.sys.Fs.rename(tmp, "$dir/phone-notice-state.json")?
+    } catch { e => { std.sys.Fs.remove(tmp)?; fail e } }
+}
