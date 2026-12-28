@@ -23,6 +23,7 @@ from agent_check.usecases.engine import ClassifierPort, CheckOutcome, LogPort, S
 
 class TurnEvidencePort(Protocol):
     can_verify_turn: bool
+    observed_receipts: Sequence[TurnCreation]
 
     def read_turn_creations(self, transcript_path: Optional[str]) -> Sequence[TurnCreation]:
         ...
@@ -168,8 +169,7 @@ def run_empty_promise_check(
             record("pass", confidence=flag.confidence)
             return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
 
-    observed = evidence.read_turn_creations(transcript_path)
-    creations = [c for c in observed if c.verified]
+    creations = evidence.read_turn_creations(transcript_path)
     if not evidence.can_verify_turn:
         mode = CheckMode.COUNT
     context = scrubbed_reply + ("\n" + pending.reply if pending else "")
@@ -216,6 +216,9 @@ def run_empty_promise_check(
         record(outcome, detail=detail, confidence=None if pending else flag.confidence)
         return CheckOutcome(0, spec.name, spec.playbook_id, outcome, "")
 
+    # Non-shell actions are observed directly. A shell receipt may verify only on a later retry.
+    observed = [c for c in creations if not c.source_id]
+    observed.extend(evidence.observed_receipts)
     state.set_pending_promise(PendingPromise(
         session=session_key, reply=context[:MAX_PROMPT_REPLY_CHARS],
         pre_refusal_keys=creation_keys(observed), request_id=action_id, choices=record_keys(records),

@@ -319,6 +319,7 @@ class LiveTurnEvidenceAdapter:
         self.turn_id = turn_id
         self.harness = os.environ.get("AGENT_CHECK_HARNESS") or ("codex" if os.environ.get("CODEX_THREAD_ID") else "")
         self.can_verify_turn = False
+        self.observed_receipts: Tuple[TurnCreation, ...] = ()
         self._turn_start: Optional[str] = None
         self._thread_id: Optional[str] = None
         self.plane_bin = plane_bin or os.environ.get("AGENT_CHECK_PLANE_BIN") or "plane-item"
@@ -357,6 +358,16 @@ class LiveTurnEvidenceAdapter:
         return None
 
     def _receipts(self, events):
+        # Snapshot identities before any clock, board, decision or Git lookup can fail.
+        outputs = [e.output for e in events if e.kind == "command" and e.confirmed and not e.failed]
+        cards = dict.fromkeys(rid.lower() for out in outputs for rid in _CARD_OPEN_RUN_RE.findall(out))
+        items = dict.fromkeys(key for out in outputs for key in re.findall(r"(?m)^([A-Z][A-Z0-9]+-[1-9]\d*) added$", out))
+        reported = dict.fromkeys(sha for out in outputs for sha in re.findall(r"(?m)^\[.+? ([a-f0-9]{4,64})\] ", out))
+        self.observed_receipts = tuple(
+            TurnCreation(kind, "", source_id=key)
+            for kind, keys in (("card", cards), ("board-item", items), ("commit", reported))
+            for key in keys
+        )
         if not self._turn_start:
             return
         try:
@@ -367,27 +378,16 @@ class LiveTurnEvidenceAdapter:
         repos = {Path(ev.path).parent for ev in events if ev.path and ev.confirmed and not ev.failed}
         repos.update(Path(ev.cwd) for ev in events if ev.cwd and ev.confirmed and not ev.failed)
         repos.add(Path(self._session_cwd or os.getcwd()))
-        reported = set()
-        seen_board = set()
-        for ev in events:
-            if ev.kind != "command" or ev.failed or not ev.confirmed:
-                continue
-            for rid in dict.fromkeys(_CARD_OPEN_RUN_RE.findall(ev.output)):
-                card, _ = self._lookup_card(rid.lower(), since=self._turn_start)
-                if card:
-                    yield TurnCreation("card", f"Card decision ({card.ref}): {card.title}", source_id=card.ref)
-            for key in re.findall(r"(?m)^([A-Z][A-Z0-9]+-[1-9]\d*) added$", ev.output):
-                if key in seen_board:
-                    continue
-                seen_board.add(key)
-                timeout = self._lookup_timeout()
-                item = None
-                if timeout and self._board_added(key, since):
-                    item, _ = self._lookup_plane(key, timeout)
-                # Remember the action even when its proof is temporarily unavailable.
-                yield TurnCreation("board-item", f"{key}: {item.title}" if item else "",
-                                   source_id=key, verified=item is not None)
-            reported.update(re.findall(r"(?m)^\[.+? ([a-f0-9]{4,64})\] ", ev.output))
+        for rid in cards:
+            card, _ = self._lookup_card(rid, since=self._turn_start)
+            if card:
+                yield TurnCreation("card", f"Card decision ({card.ref}): {card.title}", source_id=rid)
+        for key in items:
+            timeout = self._lookup_timeout()
+            if timeout and self._board_added(key, since):
+                item, _ = self._lookup_plane(key, timeout)
+                if item:
+                    yield TurnCreation("board-item", f"{key}: {item.title}", source_id=key)
         if reported:
             for repo in repos:
                 yield from self._commits(repo, since, reported)
@@ -430,7 +430,8 @@ class LiveTurnEvidenceAdapter:
             stamp = re.fullmatch(r"(?:worktrees/[^/]+/)?HEAD@\{(\d+)\}", selector)
             if not stamp or int(stamp[1]) < since:
                 continue
-            if not action.startswith(("commit:", "commit (")) or not sha.startswith(tuple(hashes)):
+            receipt = next((prefix for prefix in hashes if sha.startswith(prefix)), None)
+            if not receipt or not action.startswith(("commit:", "commit (")):
                 continue
             # A subject alone cannot distinguish a real change from a committed note.
             timeout = self._lookup_timeout()
@@ -445,7 +446,7 @@ class LiveTurnEvidenceAdapter:
             except (OSError, subprocess.SubprocessError):
                 continue
             if any(path and not is_note_path(os.fsdecode(path)) for path in paths.split(b"\0")):
-                yield TurnCreation("commit", f"{sha}: {subject}", source_id=sha)
+                yield TurnCreation("commit", f"{sha}: {subject}", source_id=receipt)
 
     def _pi_events(self) -> List[TurnToolEvent]:
         events = []

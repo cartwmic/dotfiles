@@ -108,6 +108,7 @@ class _Flag:
 
 class _FakeEvidence:
     can_verify_turn = True
+    observed_receipts = ()
 
     def __init__(
         self,
@@ -761,6 +762,29 @@ for line in sys.stdin:
                 retry = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
                 self.assertEqual(retry.returncode, 2)
                 self.assertEqual(self._log_rows()[-1]["outcome"], "dodged-retry")
+
+    def test_recovered_git_receipt_is_not_new_work(self):
+        repo = self.root / "commit"
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        (repo / "worker").write_text("batch")
+        subprocess.run(["git", "add", "worker"], cwd=repo, check=True)
+        output = subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=t@example.org",
+                                          "commit", "-m", "Batch"], cwd=repo, text=True)
+        payload = {"session_id": "git-recovery", "last_assistant_message": "From now on batch alerts.",
+                   "completed_tools": [dict(name="bash", input={}, output=output, startedAt="2025-01-01T00:00:00Z")]}
+        self._write_script("git", "#!/bin/sh\nexit 1\n")
+        env = {"AGENT_CHECK_HARNESS": "pi", "PLANE_STUB_FAIL": "1", "PATH": str(self.root) + os.pathsep + os.environ["PATH"]}
+        with contextlib.chdir(repo):
+            first = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra=env)
+            self.assertIn("No work confirmed", first.stderr)
+            request = first.stderr.split("agent-check confirm ")[1].split()[0]
+            self.assertEqual(self._run_cli("confirm", request, "PROJ-999", env_extra=env).returncode, 0)
+            payload["stop_hook_active"] = True
+            retry = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload,
+                                  env_extra={"AGENT_CHECK_HARNESS": "pi"})
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertIn("creations=1", self._log_rows()[-1]["detail"])
+            self.assertEqual(self._log_rows()[-1]["outcome"], "let-through")
 
     def test_recovered_board_receipt_is_not_new_work(self):
         payload = {"session_id": "recovered", "last_assistant_message": "From now on batch alerts.",
