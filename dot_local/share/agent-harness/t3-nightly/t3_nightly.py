@@ -308,6 +308,10 @@ class World:
     now, sleep = staticmethod(time.time), staticmethod(time.sleep)
     began = time.time()
 
+    def release_jobs(self):
+        check = borrow("agent-harness/t3-nightly/release_jobs.py", "open_jobs")
+        return check(HOME / ".local/share/chezmoi/scripts/ci-tool-pins.txt", run, HOME)
+
     def kubectl(self, *args, **more):
         """The road of kgate: its hosts, in their order, and its key."""
         for host in re.split(r"[\s,]+", (HOME / ".config/kgate/host").read_text().strip()):
@@ -534,6 +538,14 @@ def main(argv, world=None):
                     return log(entry(world, "all", result="skipped", why="another job holds t3-nightly.lock"))
                 world.sleep(60)
         told = night(world, world.machines(config))
+        if not argv:
+            try:
+                jobs = world.release_jobs()
+                for job in jobs:
+                    log(entry(world, "releases", result="opened", item=job))
+            except Exception as error:
+                release_error = f"Release check failed ({type(error).__name__}). It will retry next night."
+                log(entry(world, "releases", result="failed", why=release_error))
         if told:
             with open(LOGS / "t3-nightly.unsent", "a") as unsent:   # behind what still waits there
                 unsent.write(told + "\n\n")
