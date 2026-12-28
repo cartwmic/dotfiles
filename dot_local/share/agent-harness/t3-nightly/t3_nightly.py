@@ -286,24 +286,37 @@ def borrow(script, name):
     return getattr(importlib.import_module(path.stem), name)
 
 
-def blood_releases(pins):
-    """Open upgrade work only. The normal reviewed release still supplies every binary."""
-    def checked(*args):
-        result = run(*args)
-        if result.returncode:
-            raise Failed(f"{args[0]} {args[1]} failed ({result.returncode})")
-        return result.stdout.strip()
-
-    versions = {parts[1] for line in pins.read_text().splitlines()
-                if (parts := line.split()) and parts[0] == "blood"}
+def newer_blood_versions(pin_text, tags):
+    versions = {parts[1] for line in pin_text.splitlines()
+                if (parts := line.split()) and parts[0] == "blood" and len(parts) > 1}
     if len(versions) != 1 or not re.fullmatch(r"v\d+\.\d+\.\d+", pinned := versions.pop()):
         raise Failed("missing or inconsistent Blood compiler pins")
-    tags = checked("gh", "api", "--paginate", "repos/anomalyco/blood/releases?per_page=100",
-                   "--jq", ".[] | select(.draft == false and .prerelease == false) | .tag_name")
     stable = {tag for tag in tags.splitlines() if re.fullmatch(r"v\d+\.\d+\.\d+", tag)}
     if not stable:
         raise Failed("no stable Blood releases found")
-    newer = sorted((tag for tag in stable if number(tag) > number(pinned)), key=number)
+    return sorted((tag for tag in stable if number(tag) > number(pinned)), key=number)
+
+
+def blood_release_item(tag, todo, description, to_html):
+    if not description or "Said:" not in description or "Finished when:" not in description:
+        raise Failed("incomplete Blood upgrade request")
+    return {
+        "name": f"Check and integrate Blood {tag}", "state": todo,
+        "external_source": "blood-release", "external_id": tag,
+        "description_html": description + to_html(
+            f"Release: https://github.com/anomalyco/blood/releases/tag/{tag}\n"
+            "Take the newest release. Close older open release jobs as going on in the newest one."),
+    }
+
+
+def blood_releases(pins):
+    """Open upgrade work only. The normal reviewed release still supplies every binary."""
+    pin_text = pins.read_text()
+    result = run("gh", "api", "--paginate", "repos/anomalyco/blood/releases?per_page=100",
+                 "--jq", ".[] | select(.draft == false and .prerelease == false) | .tag_name")
+    if result.returncode:
+        raise Failed(f"Blood release lookup failed ({result.returncode})")
+    newer = newer_blood_versions(pin_text, result.stdout)
     if not newer:
         return []
     board = runpy.run_path(str(HOME / ".local/bin/plane-item"))
@@ -316,14 +329,12 @@ def blood_releases(pins):
     if len(originals) != 1:
         raise Failed("cannot identify the original Blood upgrade request")
     _, request = plane.lookup(f"AGENT-{originals[0]['sequence_id']}")
-    description = request["description_html"]
-    if not description or "Said:" not in description or "Finished when:" not in description:
-        raise Failed("incomplete Blood upgrade request")
+    path = f"/api/v1/workspaces/{board['quote'](plane.workspace)}/projects/{project}/issues/"
     jobs = []
     for tag in newer:
-        # Plane also finds archived items by external ID. A changed title cannot reopen one.
-        source = "blood-release"
-        path = f"/api/v1/workspaces/{board['quote'](plane.workspace)}/projects/{project}/issues/"
+        fields = blood_release_item(tag, todo, request["description_html"], board["comment_to_html"])
+        source = fields["external_source"]
+        # Plane finds archived items by external ID even when the title has changed.
         try:
             found = plane.call("GET", f"{path}?external_source={source}&external_id={tag}")
         except board["Failure"] as error:
@@ -333,13 +344,7 @@ def blood_releases(pins):
             if (found.get("external_source"), found.get("external_id")) != (source, tag):
                 raise Failed("unexpected Blood release lookup response")
             continue
-        item = plane.add_item(project, {
-            "name": f"Check and integrate Blood {tag}", "state": todo,
-            "external_source": source, "external_id": tag,
-            "description_html": description + board["comment_to_html"](
-                f"Release: https://github.com/anomalyco/blood/releases/tag/{tag}\n"
-                "Take the newest release. Close older open release jobs as going on in the newest one."),
-        })
+        item = plane.add_item(project, fields)
         jobs.append(f"AGENT-{item['sequence_id']}")
     return jobs
 
@@ -366,6 +371,9 @@ class World:
     host = os.uname().nodename.split(".")[0]
     now, sleep = staticmethod(time.time), staticmethod(time.sleep)
     began = time.time()
+
+    def release_jobs(self):
+        return blood_releases(HOME / ".local/share/chezmoi/scripts/ci-tool-pins.txt")
 
     def kubectl(self, *args, **more):
         """The road of kgate: its hosts, in their order, and its key."""
@@ -595,7 +603,7 @@ def main(argv, world=None):
         told = night(world, world.machines(config))
         if not argv:
             try:
-                jobs = blood_releases(HOME / ".local/share/chezmoi/scripts/ci-tool-pins.txt")
+                jobs = world.release_jobs()
                 for job in jobs:
                     log(entry(world, "blood", result="opened", item=job))
             except Exception as error:

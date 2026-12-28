@@ -13,8 +13,8 @@ Subcommands:
   stamps                  Print each command’s source hash and name for the launcher.
   check                   Ensure pinned blood (cached), require clang 16+, check/test/build
                           tests/blood/smoke and every blood/*/ package, and run the smoke binary.
-  package OUT_DIR TAG     Build all blood/*/ entry packages (with -Wl,-z,nopack-relative-relocs via
-                          BLOOD_CC on Linux), verify --help and (on Linux) glibc <= 2.34 with no
+  package OUT_DIR TAG     Build all entry packages (BLOOD_NO_RELR=1 on Linux, x86-64-v2 on Linux
+                          amd64), verify --help and (on Linux) glibc <= 2.34 with no
                           RELR, write tarballs + pin rows.
 """
 from __future__ import annotations

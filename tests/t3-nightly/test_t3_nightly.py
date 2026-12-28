@@ -13,6 +13,7 @@ import io
 import json
 import os
 import plistlib
+import runpy
 import shutil
 import signal
 import sqlite3
@@ -74,56 +75,30 @@ class Case(unittest.TestCase):
 
 
 class BloodReleases(Case):
-    def test_release_jobs_follow_stable_versions_once(self):
-        pins = self.home / "pins"
-        pins.write_text("blood v0.0.9 linux-amd64\nblood v0.0.9 darwin-arm64\n")
-        from unittest.mock import Mock
-        from urllib.error import HTTPError
-        calls = []
-        rows = {}
-        original = "Request\nSaid: original source\nFinished when: verified"
-        plane = Mock(workspace="personal")
-        plane.pages.return_value = [{"name": "Our Blood is current: original request", "sequence_id": 1}]
-        plane.lookup.return_value = ("project", {"description_html": original})
-        plane.state.return_value = {"id": "todo"}
-
-        def lookup(method, path):
-            tag = path.split("external_id=")[1]
-            if tag in rows:
-                return rows[tag]
-            raise RuntimeError() from HTTPError(path, 404, "missing", {}, None)
-
-        def add(project, fields):
-            self.assertEqual(fields["state"], "todo")
-            self.assertTrue(fields["description_html"].startswith(original))
-            self.assertIn("newest release", fields["description_html"])
-            rows[fields["external_id"]] = fields
-            return {"sequence_id": len(rows) + 1}
-
-        plane.call.side_effect = lookup
-        plane.add_item.side_effect = add
-        self.job.runpy = Mock()
-        self.job.runpy.run_path.return_value = dict(Plane=Mock(return_value=plane), DEFAULT_BASE="base",
-            api_key=str, quote=str, comment_to_html=str, Failure=RuntimeError)
-
-        def run(*args):
-            calls.append(args)
-            self.assertEqual(args[0], "gh")
-            out = "v0.0.11\nv0.0.10\nv0.0.10\nv0.0.9\nv0.0.8\nv0.0.12-rc1\nother"
-            return subprocess.CompletedProcess(args, 0, out)
-
-        self.job.run = run
-        self.assertEqual(self.job.blood_releases(pins), ["AGENT-2", "AGENT-3"])
-        self.assertEqual(list(rows), ["v0.0.10", "v0.0.11"])
-        rows["v0.0.10"]["name"] = "renamed"
-        self.assertEqual(self.job.blood_releases(pins), [])
-        pins.write_text("blood v0.0.11 linux-amd64\n")
-        calls.clear()
-        self.assertEqual(self.job.blood_releases(pins), [])
-        self.assertEqual([cmd[0] for cmd in calls], ["gh"])
-        self.job.run = lambda *args: subprocess.CompletedProcess(args, 1, "")
+    def test_each_new_stable_version_once_in_numeric_order(self):
+        pins = "blood v0.0.9 linux-amd64\nblood v0.0.9 darwin-arm64\n"
+        tags = "v0.0.11\nv0.0.10\nv0.0.10\nv0.0.9\nv0.0.8\nv0.0.12-rc1\nother"
+        newer = self.job.newer_blood_versions
+        self.assertEqual(newer(pins, tags), ["v0.0.10", "v0.0.11"])
+        self.assertEqual(newer("blood v0.0.11 linux-amd64", tags), [])
         with self.assertRaises(self.job.Failed):
-            self.job.blood_releases(pins)
+            newer(pins + "blood v0.0.8 linux-arm64", tags)
+        with self.assertRaises(self.job.Failed):
+            newer(pins, "v0.0.12-rc1")
+
+    def test_release_keeps_the_request_and_identifies_the_release(self):
+        board = runpy.run_path(str(ROOT / "dot_local/bin/executable_plane-item"))
+        render = board["comment_to_html"]
+        original = render("Request\nSaid: original source\nFinished when: verified")
+        fields = self.job.blood_release_item("v0.0.10", "todo", original, render)
+        self.assertEqual(fields["state"], "todo")
+        self.assertEqual(fields["name"], "Check and integrate Blood v0.0.10")
+        self.assertEqual((fields["external_source"], fields["external_id"]), ("blood-release", "v0.0.10"))
+        self.assertTrue(fields["description_html"].startswith(original))
+        self.assertIn("releases/tag/v0.0.10", fields["description_html"])
+        self.assertIn("newest release", fields["description_html"])
+        with self.assertRaises(self.job.Failed):
+            self.job.blood_release_item("v0.0.10", "todo", render("Request"), render)
 
 
 class Nights(Case):
@@ -145,6 +120,9 @@ class Nights(Case):
 
             def not_now(self):
                 return why(len(case.asked), clock[0]) if why else None
+
+            def release_jobs(self):
+                return super().release_jobs() if getattr(case, "check_releases", False) else []
 
             def newest(self):
                 return NEW
@@ -179,15 +157,14 @@ class Nights(Case):
                     record["status"] = "rolled-back" if how == "goes back" else "committed"
                     case.versions[name] = OLD if how == "goes back" else NEW
                 return {"answers": None if record["status"] == "pending" else case.versions[name], "launcher": under, **record}
-        from unittest.mock import patch
-        with patch.object(self.job, "blood_releases", return_value=[], side_effect=getattr(self, "release_check", None)):
-            self.job.main([], World())
+        self.job.main([], World())
         log = self.home / ".local/state/agent-ops/t3-nightly.jsonl"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
-    def test_release_lookup_failure_leaves_updates_running(self):
-        self.release_check = self.job.Failed("no response")
+    def test_missing_release_pins_leave_updates_running(self):
+        self.check_releases = True
         lines = self.night()
+        self.assertIn("FileNotFoundError", lines[-1]["why"])
         self.assertEqual(lines[-1]["machine"], "blood")
         self.assertEqual(lines[-1]["result"], "failed")
         self.assertEqual(self.asked, [(name, NEW) for name in ALL])
