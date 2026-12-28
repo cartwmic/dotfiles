@@ -480,6 +480,20 @@ it("refuses an unsustainable reviewer family when another sustainable pair fits 
   assert.equal(plan?.budgets.find(b => b.key === "codex")?.sustainable, false);
   // Prior panel carrying unsustainable codex still drops codex when a sustainable pair fits.
   assert.deepEqual(reviewPlan(meters, "any-two", "", { prior: ["codex", "antigravity"] })?.accounts, ["antigravity", "claudeAgent"]);
+  // Burst of 4 points in the first 30m of a 2h window followed by 90m idle (perHour = 0): 2h burn = 2.0 pts/h > 1.8 -> codex skipped.
+  const burstHistory = [
+    { at: new Date(now - 2 * hour).toISOString(), account: "k", usedPercent: 76, resetsAt: tenHours },
+    { at: new Date(now - 1.5 * hour).toISOString(), account: "k", usedPercent: 80, resetsAt: tenHours },
+    { at: new Date(now).toISOString(), account: "k", usedPercent: 80, resetsAt: tenHours },
+  ];
+  const burstTurn = { id: "burst", kind: "lead" as const, start: now - 2 * hour, end: now - 1.5 * hour, finished: true };
+  const burstMeters = [
+    forecast({ ...row, driver: "codex", left: 20, resetsAt: tenHours, perHour: 0 }, [burstTurn], burstHistory, now),
+    forecast({ ...row, driver: "antigravity", left: 20, resetsAt: tenHours, perHour: 0.5 }, [], history, now),
+    forecast({ ...row, driver: "claudeAgent", left: 20, resetsAt: tenHours, perHour: 0.4 }, [], history, now),
+  ];
+  assert.equal(reviewPlan(burstMeters, "any-two", "")?.budgets.find(b => b.key === "codex")?.sustainable, false);
+  assert.deepEqual(reviewPlan(burstMeters, "any-two", "")?.accounts, ["antigravity", "claudeAgent"]);
 });
 
 it("keeps Codex through a planned burn and budgets standing work through renewal", async () => {

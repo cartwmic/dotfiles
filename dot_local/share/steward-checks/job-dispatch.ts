@@ -237,14 +237,15 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
       });
       log("measured", { accounts: summary, periods: comparison(activity, Date.parse(state.since), first, now) });
       const available = availableAccounts(accounts, state.starts);
-      const plans = new Map(available.map(a => [a, kind === "lead" && a.estimates.lead
+      const usable = accounts.filter(a => a.usable);
+      const plans = new Map(usable.map(a => [a, kind === "lead" && a.estimates.lead
         ? reviewPlan(reviewers, rule, a.key, { changesPerHour, leadCost: a.estimates.lead.cost }) : undefined]));
       const ready = available.filter(a => choose([a], kind, plans));
-      const usable = accounts.filter(a => a.usable);
+      // Keep estimate and required review-family funding checks; remove only the start-only over-pace and spacing blocks.
+      const launchable = usable.filter(a => a.estimates[kind] != null && (kind !== "lead" || plans.get(a) !== null));
       for (const row of weekly) {
         const a = accounts.find(f => f.key === account(row));
-        // Over-pace pacing now runs at every turn via pace-check; starts stay open while an account is usable.
-        Object.assign(row, { jobReady: !!a && a.usable, overPace: !!a && a.recent > a.rate });
+        Object.assign(row, { jobReady: !!a && launchable.includes(a), overPace: !!a && a.recent > a.rate });
       }
       if (args.length) {
         const [, item, path, ...rest] = args;
@@ -262,6 +263,8 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
           }
         }
         if (top && rank == null) throw Error("--top requires --rank N");
+        const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
+        if (rank != null && !existsSync(paceBin)) throw Error("pace-check binary missing at " + paceBin);
         const brief = readFileSync(path!, "utf8").trim();
         if (!/^[A-Z][A-Z0-9]*-[0-9]+$/.test(item!) || !brief) throw Error("Supply an item and a nonempty brief");
         const picker = process.env.WATCHDOG_LEAD_NEXT_BIN || join(home, ".local/share/blood/bin/lead-next");
@@ -273,13 +276,16 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
             if (!a) return name + (weekly.some((w) => account(w) === key) ? "no usage history yet" : "weekly reading failed");
             if (!(a.expires > now)) return name + "waiting for a fresh reset time";
             if (!a.usable) return name + "allowance exhausted";
+            const quote = a.estimates[kind];
+            if (!quote) return name + "no comparable jobs yet";
+            if (plans.get(a) === null) return name + (rule === "three" ? "three" : "two") + " review families cannot fit this job";
             return name + (modelStatus(r, statuses)?.reason ?? "not eligible for this job");
           });
           log("wait", { item, kind, reasons });
           return "Wait in Todo. " + reasons.join(". ");
         }
-        if (!usable.length) return wait();
-        const allowances = rows.filter(row => usable.some(a => a.key === account(row)));
+        if (!launchable.length) return wait();
+        const allowances = rows.filter(row => launchable.some(a => a.key === account(row)));
         const snapshot = join(dir, "dispatch-reading.jsonl");
         writeFileSync(snapshot, JSON.stringify({ action: "allowances", checkedAt: utc, allowances }) + "\n", { mode: 0o600 });
         const board = await runCommandResult(picker, ["--json", "--project", item!.split("-")[0]!], {
@@ -300,9 +306,9 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         }
         const allowed = eligibleModels(roster, report.models);
         const readyCandidates = ready.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
-        const usableCandidates = usable.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
-        const fallback = [...usableCandidates].sort((a, b) => (b.rate - b.recent) - (a.rate - a.recent))[0];
-        const pick = choose(readyCandidates, kind, plans) ?? (fallback ? { key: fallback.key, quote: fallback.estimates[kind] ?? { ms: 0, cost: 0, count: 0 }, spare: fallback.rate - fallback.recent } : undefined);
+        const launchCandidates = launchable.filter((a) => allowed.some((r) => pool(r.instanceId, r.model) === a.key));
+        const fallback = [...launchCandidates].sort((a, b) => (b.rate - b.recent) - (a.rate - a.recent))[0];
+        const pick = choose(readyCandidates, kind, plans) ?? (fallback ? { key: fallback.key, quote: fallback.estimates[kind]!, spare: fallback.rate - fallback.recent } : undefined);
         if (!pick) return wait(report.models);
         const selected = allowed.find((r) => pool(r.instanceId, r.model) === pick.key)!;
         const prior = state.starts.find(
@@ -316,7 +322,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const context = await runCommandResult(t3Bin(), ["thread", "show", caller, "--messages", "0", "--json"], { timeout: 30000 });
         if (context.code) throw Error("Cannot read the requesting thread");
         const project = JSON.parse(context.stdout).thread.projectId;
-        const chosen = usableCandidates.find((a) => a.key === pick.key)!;
+        const chosen = launchCandidates.find((a) => a.key === pick.key)!;
         const reviewAccounts = plans.get(chosen)?.accounts;
         if (Date.now() >= chosen.expires || measured.some(m => reviewAccounts?.includes(m.key) && Date.now() >= m.expires)) {
           log("wait", { kind, item, reason: "renewal during lookup" });
@@ -383,17 +389,13 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
         let rankWarning: string | undefined;
         if (rank != null) {
-          const paceBin = process.env.PACE_CHECK_BIN || join(home, ".local/share/blood/bin/pace-check");
           const markArgs = ["mark", start.id, "--rank", String(rank), ...(top ? ["--top"] : [])];
-          if (existsSync(paceBin)) {
-            const marked = await runCommandResult(paceBin, markArgs, { timeout: 15000 });
-            if (marked.code) rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
-          } else {
-            rankWarning = `pace-check binary missing at ${paceBin}`;
-          }
+          const marked = await runCommandResult(paceBin, markArgs, { timeout: 15000 });
+          if (marked.code) rankWarning = `pace-check mark failed (exit ${marked.code}): ${marked.stderr.trim()}`;
         }
         log("started", { id: start.id, item, kind, account: pick.key, points: start.cost, reviewPlan: plans.get(chosen), ...(rank != null ? { rank, top } : {}), ...(rankWarning ? { rankWarning } : {}) });
-        return rankWarning ? `Started ${start.id} (warning: ${rankWarning})` : "Started " + start.id;
+        if (rankWarning) throw Error(`Started ${start.id} but failed to record rank: ${rankWarning}`);
+        return "Started " + start.id;
       }
       return "Recorded job costs";
     } finally {

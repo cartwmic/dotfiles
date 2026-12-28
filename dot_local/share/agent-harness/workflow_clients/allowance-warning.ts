@@ -182,6 +182,7 @@ async function tickPaceCheck(now: number): Promise<string> {
     return outcome;
   };
   try {
+    if (isEnvSwitchOff("STEWARD_WATCHDOG_ALLOWANCES")) return row("off", "STEWARD_WATCHDOG_ALLOWANCES=0");
     const res = await runCommandResult(bin, ["tick", "--json"], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } });
     if (res.code !== 0) return row("unavailable", res.timedOut ? "pace-check tick timed out" : `pace-check exited ${res.code}: ${lastLineOf(res.stderr)}`);
     const report = JSON.parse(lastLineOf(res.stdout)) as {

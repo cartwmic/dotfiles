@@ -343,7 +343,9 @@ esac""")
         marks_log = self.dir / "pace-marks.jsonl"
         fake_pace = _write_fake_bin(self.dir / "fake-pace-check", f'python3 -c \'import json,sys; open({json.dumps(str(marks_log))},"a").write(json.dumps(sys.argv[1:])+"\\n")\' "$@"')
         env["PACE_CHECK_BIN"] = str(fake_pace)
-        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[1]])))
+        over_codex = json.loads(json.dumps(accounts[0]))
+        over_codex["limits"]["windows"][0]["usedPercent"] = 70
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[accounts[1], over_codex])))
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
         started_over = start("--start", "--rank", "4", "--top")
         self.assertIn("Started new", started_over.stdout, started_over.stderr)
@@ -369,6 +371,11 @@ esac""")
         google = accounts.pop()
         competing = json.loads(json.dumps(accounts[1]))
         competing["limits"]["windows"][0]["usedPercent"] = 11
+        (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing])))
+        env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"
+        held = start()
+        self.assertIn("two review families cannot fit", held.stdout, held.stderr)
+        self.assertFalse((self.dir / "received").exists())
         (self.dir / "limits").write_text(json.dumps(dict(accounts=[competing, accounts[0]])))
         env["EXPECTED_MODEL"] = "codex/gpt-6.3-astra"
         self.assertIn("Started new", start().stdout)
@@ -449,7 +456,7 @@ cat "{self.plane_file}"
         self.assertIn("Started new", start("--player").stdout)
         report = json.loads(self.run_cli("--json", now=at(0), extra_env=env).stdout)
         self.assertIsNone(report["wake"])
-        self.assertIn("Resume JOB-9", start().stdout)
+        self.assertIn("Wait", start().stdout)
         (meters / "dispatch.json").unlink()
         (self.dir / "received").unlink()
         env["EXPECTED_MODEL"] = "claudeAgent/claude-opus-5-6"

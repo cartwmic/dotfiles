@@ -194,7 +194,8 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
     turns,
     at,
     rate,
-    measuredRate: a.perHour ?? a.range?.perHour ?? 0,
+    // Align with pace-check's 2-hour short window so a burst in the first half hour of a 2h window marks the plan unsustainable even after 90m idle.
+    measuredRate: Math.max(a.perHour ?? a.range?.perHour ?? 0, (turns.reduce((sum, t) => sum + overlap(t, now - 2 * HOUR, now), 0) * price) / 2),
     get recent() {
       return recentRate();
     },

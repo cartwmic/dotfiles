@@ -230,6 +230,5 @@ test "format hook output matches provider schemas" {
     let c = format_hook_output("claude", .Some("held"))
     assert c == "{\"decision\":\"block\",\"reason\":\"held\"}"
     let a = format_hook_output("antigravity", .Some("held"))
-    assert a.contains("terminationBehavior\":\"terminate\"")
-    assert a.contains("errorMessage")
+    assert a == "{\"terminationBehavior\":\"terminate\",\"injectSteps\":[{\"errorMessage\":{\"userMessage\":\"held\"}}]}"
 }

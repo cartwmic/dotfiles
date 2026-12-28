@@ -36,6 +36,7 @@ pub struct HeldChat {
     pub harness: str
     pub held_since: str
     pub held_since_ms: i64
+    pub in_flight_until_ms: i64 = 0
     pub messages: Vec<QueuedMessage> = []
 }
 
@@ -488,7 +489,7 @@ pub fn format_hook_output(harness: str, hold_reason: Option<str>) -> str {
         .Some(msg) => {
             let encoded = std.json.encode(msg)
             if harness == "antigravity" {
-                "{\"terminationBehavior\":\"terminate\",\"injectSteps\":[{\"errorMessage\":$encoded}]}"
+                "{\"terminationBehavior\":\"terminate\",\"injectSteps\":[{\"errorMessage\":{\"userMessage\":$encoded}}]}"
             } else {
                 "{\"decision\":\"block\",\"reason\":$encoded}"
             }

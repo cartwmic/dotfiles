@@ -265,19 +265,28 @@ class PaceCheckCli(unittest.TestCase):
         body_mid = sends[0]["body"]
         self.assertIn("[pace-check-release:", body_mid)
 
-        # An unrelated prompt arriving for t-mid before its release turn does NOT steal the release token.
-        # (Simulate over pace again briefly by checking token match directly via non-matching prompt while held or releasing t-low.)
-        t3 = self.run_cli("tick", "--json", now="2026-12-28T08:40:00Z")
+        # An unrelated prompt arriving for t-mid before its release turn starts MUST be held instead of running ahead of the backlog.
+        unrelated = self.run_cli("hook", "codex", now="2026-12-28T08:30:01Z", stdin=json.dumps({"prompt": "unrelated follow-up"}), extra_env={"T3CODE_THREAD_ID": "t-mid"})
+        self.assertEqual(json.loads(unrelated.stdout)["decision"], "block")
+        # The actual released message for t-mid matches its nonce and passes.
+        rel_mid = self.run_cli("hook", "codex", now="2026-12-28T08:30:02Z", stdin=json.dumps({"prompt": body_mid}), extra_env={"T3CODE_THREAD_ID": "t-mid"})
+        self.assertEqual(rel_mid.stdout, "")
+
+        # Next tick releases t-low (rank 5) once t-mid's newer follow-up hasn't reached 30m (or release t-low after t-mid is cleared).
+        t3 = self.run_cli("tick", "--json", now="2026-12-28T09:05:00Z")
         rep3 = json.loads(t3.stdout)
-        self.assertEqual(rep3["released"], ["t-low"])
+        self.assertEqual(rep3["released"], ["t-mid"])
+        t4 = self.run_cli("tick", "--json", now="2026-12-28T09:10:00Z")
+        rep4 = json.loads(t4.stdout)
+        self.assertEqual(rep4["released"], ["t-low"])
         sends = [json.loads(line) for line in self.sends_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(sends[1]["thread"], "t-low")
-        body_low = sends[1]["body"]
+        low_send = [s for s in sends if s["thread"] == "t-low"][0]
+        body_low = low_send["body"]
         self.assertIn("held since 2026-12-28T06:00:00Z", body_low)
         self.assertLess(body_low.index("step A"), body_low.index("step B"))
 
         # Exact released message passes and consumes its nonce token.
-        h_rel = self.run_cli("hook", "codex", now="2026-12-28T08:40:05Z", stdin=json.dumps({"prompt": body_low}), extra_env={"T3CODE_THREAD_ID": "t-low"})
+        h_rel = self.run_cli("hook", "codex", now="2026-12-28T09:10:05Z", stdin=json.dumps({"prompt": body_low}), extra_env={"T3CODE_THREAD_ID": "t-low"})
         self.assertEqual(h_rel.stdout, "")
 
     def test_claude_oneshot_helper_antigravity_last_user_input_and_scheduled_continuation(self) -> None:
@@ -311,7 +320,17 @@ class PaceCheckCli(unittest.TestCase):
         )
         self.assertEqual(json.loads(held_claude.stdout)["decision"], "block")
 
-        # Scheduled continuation into an existing ranked lead thread passes immediately.
+        # One-shot `codex exec` helper inheriting parent Claude thread ID passes immediately without queueing on the parent.
+        codex_exec_ps = _write_fake_bin(self.dir / "fake-ps-codex-exec", 'echo "1 /usr/local/bin/codex exec --ephemeral"')
+        codex_helper = self.run_cli(
+            "hook", "codex",
+            stdin=json.dumps({"session_id": "ephemeral-1", "prompt": "judge this diff"}),
+            extra_env={"T3CODE_THREAD_ID": "t-claude", "PACE_CHECK_PS": str(codex_exec_ps)},
+        )
+        self.assertEqual(codex_helper.stdout, "")
+
+        # Scheduled continuation into an existing ranked lead thread passes even when a newer ordinary follow-up row exists,
+        # because the active run's userMessageId identifies the scheduled alarm.
         t3_store.add(
             self.t3_home,
             "orchestration_v2_projection_messages",
@@ -321,6 +340,26 @@ class PaceCheckCli(unittest.TestCase):
             created_at="2026-12-28T06:01:00Z",
             payload_json=json.dumps({"text": "Scheduled check", "scheduledTaskId": "scheduled-task:abc", "createdBy": "agent"}),
         )
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_messages",
+            message_id="m-ordinary-followup",
+            thread_id="t-claude",
+            role="user",
+            created_at="2026-12-28T06:01:02Z",
+            payload_json=json.dumps({"text": "Ordinary follow-up", "createdBy": "agent"}),
+        )
+        t3_store.add(
+            self.t3_home,
+            "orchestration_v2_projection_runs",
+            run_id="r-sched-active",
+            thread_id="t-claude",
+            provider_instance_id="claudeAgent",
+            requested_at="2026-12-28T06:01:03Z",
+            completed_at=None,
+            status="running",
+            payload_json=json.dumps({"startedAt": "2026-12-28T06:01:03Z", "userMessageId": "scheduled-task-message:scheduled-task:abc:1:scheduled"}),
+        )
         sched = self.run_cli(
             "hook", "claude",
             now="2026-12-28T06:01:05Z",
@@ -329,7 +368,8 @@ class PaceCheckCli(unittest.TestCase):
         )
         self.assertEqual(sched.stdout, "")
 
-        # Antigravity invocationNum == 1 passes; lastUserInput owner card answer passes even when SQLite lags.
+        # Antigravity invocationNum == 1 passes; lastUserInput owner card answer passes even when SQLite lags;
+        # held Antigravity output strictly uses {"errorMessage": {"userMessage": "..."}}.
         mid = self.run_cli("hook", "antigravity", stdin=json.dumps({"invocationNum": 1}), extra_env={"T3CODE_THREAD_ID": "t-agy"})
         self.assertEqual(mid.stdout, "{}")
         card_agy = self.run_cli(
@@ -343,7 +383,10 @@ class PaceCheckCli(unittest.TestCase):
             stdin=json.dumps({"invocationNum": 0, "lastUserInput": "Regular follow-up"}),
             extra_env={"T3CODE_THREAD_ID": "t-agy"},
         )
-        self.assertEqual(json.loads(held_agy.stdout)["terminationBehavior"], "terminate")
+        held_agy_json = json.loads(held_agy.stdout)
+        self.assertEqual(held_agy_json["terminationBehavior"], "terminate")
+        self.assertIsInstance(held_agy_json["injectSteps"][0]["errorMessage"], dict)
+        self.assertTrue(held_agy_json["injectSteps"][0]["errorMessage"]["userMessage"])
 
     def test_off_reports_flush_failure_retries_on_tick_and_leaves_no_stale_tokens_on_reenable(self) -> None:
         self._add_thread("t-agy", "antigravity", "gemini-4-neon", "Agy lead")
