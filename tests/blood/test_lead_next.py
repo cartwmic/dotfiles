@@ -107,7 +107,11 @@ class LeadNextCli(unittest.TestCase):
         }), encoding="utf-8")
         self.plane_file.write_text("[]", encoding="utf-8")
         self.open_items_file.write_text("[]", encoding="utf-8")
-        self.plane_bin = _write_fake_bin(self.dir / "fake-plane-item", f'cat "{self.plane_file}"')
+        self.plane_calls = self.dir / "plane-calls.log"
+        self.plane_bin = _write_fake_bin(
+            self.dir / "fake-plane-item",
+            f'printf "%s\\n" "$*" >> "{self.plane_calls}"\nif [ "${{1:-}}" = "list" ]; then cat "{self.plane_file}"; fi',
+        )
         self.open_items_bin = _write_fake_bin(self.dir / "fake-open-items", f'cat "{self.open_items_file}"')
 
     def _add_thread(self, tid: str, driver: str, created_at: str, settled_at: str | None = None, seat: str = "Lead", title: str = "") -> None:
@@ -454,11 +458,14 @@ esac""")
         self._write_allowances(at(-1), [dict(driver="claudeAgent", key="kc", kind="weekly", scope="", state="ok",
             left=80, headroomPerHour=0.5, sessionLeft=80, resetsAt=at(60), jobReady=True)])
         self.plane_bin.write_text(f'''#!/bin/sh
-case "$LEAD_NEXT_JOB_KIND" in
-player) ;;
-*) test "$6" = "--leads" || exit 4 ;;
-esac
-cat "{self.plane_file}"
+printf "%s\\n" "$*" >> "{self.plane_calls}"
+if [ "${{1:-}}" = "list" ]; then
+  case "$LEAD_NEXT_JOB_KIND" in
+  player) ;;
+  *) test "$6" = "--leads" || exit 4 ;;
+  esac
+  cat "{self.plane_file}"
+fi
 ''')
         report = json.loads(self.run_cli("--json", now=at(0), extra_env=env).stdout)
         self.assertEqual(len(report["running"]), 6)
@@ -555,18 +562,38 @@ cat "{self.plane_file}"
         first=start()
         self.assertEqual(first.returncode,0,first.stderr)
         self.assertRegex(first.stdout,r"estimated .* weekly points.*\nStarted new")
+        plane_log = self.plane_calls.read_text()
+        self.assertIn("transition JOB-1 --state In Progress --group started", plane_log)
+        self.assertIn("comment JOB-1 --text Given to: new", plane_log)
         saved = json.loads((meters / "dispatch.json").read_text())["starts"][0]
         self.assertGreaterEqual(datetime.datetime.fromisoformat(saved["at"].replace("Z", "+00:00")).timestamp(),
                                 (self.dir / "received").stat().st_mtime_ns // 1_000_000 / 1000)
         self.assertIn("Do the work",(self.dir/"received").read_text())
         self.assertIn("Already started", start().stdout)
-        # Independently replay the same readings without the new start.
+        # A test player must not start when the item waits for an owner answer (open card or description wait).
         (meters/"dispatch.json").unlink()
+        (self.dir/"received").unlink()
+        self.open_items_file.write_text(json.dumps([{"kind": "card", "item": "JOB-1", "runId": "card-1"}]))
+        waiting_player = start("--player")
+        self.assertEqual(waiting_player.returncode, 0, waiting_player.stderr)
+        self.assertIn("waiting for an owner answer", waiting_player.stdout)
+        self.assertFalse((self.dir/"received").exists())
+        self.open_items_file.write_text("[]")
+        self.plane_file.write_text(json.dumps([dict(key="JOB-1", title="One", priority="high", created_at="2026-12-20T00:00:00Z", waits_for_owner=True)]))
+        waiting_desc = start("--player")
+        self.assertEqual(waiting_desc.returncode, 0, waiting_desc.stderr)
+        self.assertIn("waiting for an owner answer", waiting_desc.stdout)
+        self.assertFalse((self.dir/"received").exists())
+        self.plane_file.write_text(normal)
+        # Independently replay the same readings without the new start.
+        self.plane_calls.write_text("")
         original = brief.read_text()
         brief.write_text("Seat: Fresh Player — Try the retry button and report the result here.\nBoard item: JOB-1")
         player=start("--player")
         brief.write_text(original)
         self.assertIn("Started new",player.stdout,player.stderr)
+        self.assertNotIn("transition JOB-1", self.plane_calls.read_text())
+        self.assertNotIn("comment JOB-1", self.plane_calls.read_text())
         self.assertTrue((self.dir/"received").read_text().startswith("Seat: Test Player"))
         self.assertIn("Try the retry button and report the result here.", (self.dir/"received").read_text())
         (meters/"dispatch.json").unlink()
