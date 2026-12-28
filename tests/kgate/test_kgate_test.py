@@ -480,9 +480,11 @@ class Command(unittest.TestCase):
         """The cluster runs the test, but kgate does not get the answer: the last line says NO RESULT, and no line says it ran."""
         last = "NO RESULT (neither a pass nor a fail): "
         code, _, err = self.ask("tests/x y/test_a.py", FAKE_DIE="1")
-        self.assertEqual((code, self.last(err)[:len(last)]), (69, last), err)
+        self.assertEqual(code, 69, err)
         self.assertNotRegex(err, r"(?m)^ran ")
-        self.assertNotIn("before", self.last(err), "the test can have finished: only its answer is missing")
+        advice = "The job may have run in part. Check what it changed before starting it again"
+        self.assertEqual(self.last(err), last + "The result is unknown. " + advice + ".")
+        self.assertIn("the result is unknown and the job is not rerun. " + advice, self.records()[-1]["reason"])
         self.assertEqual((self.records()[-1]["skipped"], self.records()[-1]["reason"][:34]), (None, "lost the pod before CMD finished ("), "the record keeps the words other tools read")
         self.assertStopNoticed()
 
