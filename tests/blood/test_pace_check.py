@@ -700,6 +700,11 @@ class PaceCheckCli(unittest.TestCase):
             "codex": {"resetsAt": "2026-12-28T16:00:00Z", "keep": 15},
         }))
         self.assertAlmostEqual(codex()["hours_to_reset"], 10)
+        # A stale manual entry from the previous week falls back to the active announced deadline.
+        (self.allow_dir / "expected.json").write_text(json.dumps({
+            "codex": {"resetsAt": "2026-12-20T16:00:00Z", "keep": 15},
+        }))
+        self.assertAlmostEqual(codex()["hours_to_reset"], 4)
 
     def test_top_mark_releases_immediately_and_queue_held_release_and_install_slot_work(self) -> None:
         # Replays the 2026-12-28 17:49-18:24 UTC faults:

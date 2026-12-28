@@ -40,15 +40,25 @@ async function readHub(env: NodeJS.ProcessEnv, home: string, now: number): Promi
 function readExpected(file: string): { expected: Expected; expectedSince?: number; why?: string } {
   if (!existsSync(file)) return { expected: {} };
   try {
-    const all = JSON.parse(readFileSync(file, "utf8")) as Expected;
-    const good = Object.values(all).every(({ resetsAt, keep }) => {
-      if (typeof resetsAt !== "string" || !Number.isFinite(Date.parse(resetsAt)) ||
-          !Number.isFinite(keep) || keep < 0 || keep >= 100) return false;
-      // Date.parse silently carries November 31 into December. Check the local date before applying any offset.
-      const day = resetsAt.slice(0, 10);
-      return new Date(day + "T00:00:00Z").toISOString().slice(0, 10) === day;
-    });
-    return good ? { expected: all, expectedSince: statSync(file).mtimeMs } : { expected: {}, why: "not understood" };
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { expected: {}, why: "not understood" };
+    const expected: Expected = {};
+    let bad = false;
+    for (const [provider, entry] of Object.entries(raw as Record<string, unknown>)) {
+      const e = entry as { resetsAt?: unknown; keep?: unknown } | null;
+      const resetsAt = e?.resetsAt;
+      const keep = e?.keep;
+      const valid = typeof resetsAt === "string" && Number.isFinite(Date.parse(resetsAt)) &&
+        typeof keep === "number" && Number.isFinite(keep) && keep >= 0 && keep < 100 &&
+        new Date(resetsAt.slice(0, 10) + "T00:00:00Z").toISOString().slice(0, 10) === resetsAt.slice(0, 10);
+      if (valid) expected[provider] = { resetsAt: resetsAt as string, keep: keep as number };
+      else bad = true;
+    }
+    return {
+      expected,
+      ...(Object.keys(expected).length ? { expectedSince: statSync(file).mtimeMs } : {}),
+      ...(bad ? { why: "not understood" } : {}),
+    };
   } catch {
     return { expected: {}, why: "not understood" };
   }
@@ -101,13 +111,12 @@ const dir = join(stateHomeOf(env, home), "steward-checks", "allowances");
 mkdirSync(dir, { recursive: true });
 const file = join(dir, "history.jsonl");
 const history = readHistory(file);
-const installed = existsSync(join(home, ".t3/userdata/statev2.sqlite"));
 const announcement = await readAnnouncement(dir, input.now, !!input.balance && !input.test);
 const { expected, expectedSince, why: expectedWhy } = readExpected(join(dir, "expected.json"));
 const { keep, ...result } = judge({ now: input.now, t3, hub: hub?.allowances, history, marks: input.marks, expected, expectedSince, announcement: announcement.saved, test: input.test });
 if (!starting) keepHistory(file, history, keep, new Date(input.now));
 let balance: string | undefined;
-if (starting || (input.balance && !input.test && installed)) {
+if (starting || (input.balance && !input.test && existsSync(join(home, ".t3/userdata/statev2.sqlite")))) {
   try {
     const {dispatch} = await import("./job-dispatch.ts");
     balance = await dispatch(home, dir, result.allowances, [...history,...keep], starting ? process.argv.slice(2) : [], input.now);

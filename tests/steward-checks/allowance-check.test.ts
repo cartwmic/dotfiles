@@ -59,7 +59,7 @@ describe("allowance-check.ts as a process", () => {
     return `[ "$1 $2" = "usage limits" ] && cat "$HOME/reply.json"`;
   };
 
-  it("an impossible November 31 cannot override the saved deadline in the same week", async () => {
+  it("an impossible November 31 cannot override the saved deadline in the same week, and does not discard another provider's valid hand entry", async () => {
     const dir = join(home, "state/steward-checks/allowances");
     mkdirSync(dir, { recursive: true });
     const checkedAt = "2026-11-30T12:00:00.000Z";
@@ -70,13 +70,16 @@ describe("allowance-check.ts as a process", () => {
     writeFileSync(join(dir, "expected.json"), JSON.stringify({ codex: { resetsAt: "2026-11-31T13:00:00Z", keep: 1 } }));
     const got = await check(prints(a), undefined, Date.parse(checkedAt));
     assert.deepEqual(got.allowances[0]!.expected, { resetsAt: saved.resetsAt, keep: 10 });
+    const validCodex = { resetsAt: "2026-12-01T13:00:00Z", keep: 5 };
+    writeFileSync(join(dir, "expected.json"), JSON.stringify({ codex: validCodex, claudeAgent: { resetsAt: "2026-11-31T13:00:00Z", keep: 1 } }));
+    const mixed = await check(prints(a), undefined, Date.parse(checkedAt));
+    assert.deepEqual(mixed.allowances[0]!.expected, validCodex);
+    assert.equal(mixed.expectedResets, "not understood");
   });
 
   it("keeps the last announced time across failures and leaves hand entries alone", async () => {
     const dir = join(home, "state/steward-checks/allowances");
     mkdirSync(dir, { recursive: true });
-    mkdirSync(join(home, ".t3/userdata"), { recursive: true });
-    writeFileSync(join(home, ".t3/userdata/statev2.sqlite"), "");
     const post = { kind: "special_global", scope: "all", status: "active", evidenceClass: "named_public_source", eventKind: "scheduled",
       announcedAt: hoursAgo(1), targetAt: hoursAgo(-20), summaryFull: "Global reset by 4pm PST today." };
     const t3 = prints(account("codex", "x@example.test", 30, minutesAgo(1)));
