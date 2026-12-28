@@ -69,10 +69,17 @@ async function scanMainMerges(now: number, state: Record<string, string>): Promi
   }
 }
 
-export function mainFault(output: string): string {
+export function mainFault(output: string, result?: { stderr?: string; code?: number | null; timedOut?: boolean }): string {
   const line = output.split("\n").find(l => /^dotfiles: (GREEN|RED|UNTESTED|ERROR)\b/.test(l));
-  if (!line || line.startsWith("dotfiles: ERROR")) return "cannot read dotfiles main status";
-  return line.startsWith("dotfiles: RED") ? line : "";
+  if (line?.startsWith("dotfiles: RED")) return line;
+  if (line && !line.startsWith("dotfiles: ERROR")) return "";
+  const lastLine = (s?: string) => (s ?? "").trim().split("\n").map(l => l.trim()).filter(Boolean).at(-1) ?? "";
+  const detail = line
+    ? line.replace(/^dotfiles: ERROR\s*/, "").trim()
+    : result?.timedOut
+      ? "ci-main-status timed out"
+      : lastLine(result?.stderr) || lastLine(output) || (result?.code != null ? `ci-main-status exited ${result.code}` : "");
+  return detail ? `cannot read dotfiles main status: ${detail}` : "cannot read dotfiles main status";
 }
 // What is told about that fault: under the first line of a red main stand the failed commits and what to do about them.
 const mainReport = (output: string, fault: string): string => (fault.startsWith("dotfiles: RED") ? output.slice(output.indexOf(fault)).trimEnd() : fault);
@@ -83,7 +90,7 @@ async function scanMain(now: number, state: Record<string, string>): Promise<str
   const bin = path.join(os.homedir(), ".local/bin/ci-main-status");
   if (stewardHostname() === "omarchy" && fs.existsSync(bin)) {
     const result = await runCommandResult(bin, ["dotfiles"], { timeout: 60_000, env: { ...process.env, PATH: checkPath() } });
-    const fault = mainFault(result.stdout);
+    const fault = mainFault(result.stdout, result);
     if (fault && fault !== state.fault) fresh.push(mainReport(result.stdout, fault));
     state.fault = fault;
   }

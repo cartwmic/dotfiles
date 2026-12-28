@@ -71,7 +71,7 @@ WHAT = {
 # agent-check.jsonl: what each outcome means. "flagged" let the work go on; "passed" is a second flag after a refusal, which goes through; "" gave no answer.
 OUTCOMES = {"refused": "refused", "dodged-retry": "refused", "let-through": "passed", "dodged-retry-exhausted": "passed",
             **dict.fromkeys(("counted", "churn", "warn", "critical", "reassess"), "flagged"),
-            **dict.fromkeys(("pass", "pass-retry", "pass-vouched", "pass-backed", "followed-through", "progress", "clear", "info"), "clean"),
+            **dict.fromkeys(("pass", "pass-retry", "pass-vouched", "pass-backed", "followed-through", "selected", "progress", "clear", "info"), "clean"),
             **dict.fromkeys(("error", "error-let-through", "verify-error-let-through", "uncertain", "over-limit", "invalid-arg"), "")}
 SORTER, STUCK = "quiet", "handoff"                                   # this action sorts silent threads and never refuses; this answer raises a flag: the thread is stuck
 UPKEEP = {"bench", "prepare-rollback", "eval-bridge"}                # not checks

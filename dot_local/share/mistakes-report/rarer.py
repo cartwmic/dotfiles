@@ -157,6 +157,14 @@ def taken(f):
     return f.group == "started" and not (f.done and (f.given is None or f.given < f.done))
 
 
+def live_since(f, now):
+    return bool(taken(f) and f.given and f.case and f.case >= f.given and timedelta(0) < now - f.case < pw.WEEK)
+
+
+def per_day(n, days):
+    return "0 a day" if n == 0 else "%.1f a day" % (n / days)
+
+
 def in_work(f, this, before, now):
     """-> (a sentence for the Coordinator, who decides; the two counts if plane-item may finish it; its step, or "?" when the item could not be read). It may when its case was named when it was given out or later, at least a week ago, and
     it happened less often this week than in the week before it was given out. A failure that was quiet in both weeks stays open: nothing shows that it is repaired."""
@@ -172,8 +180,14 @@ def in_work(f, this, before, now):
     waited = live and now - f.case >= pw.WEEK
     free = waited and n is not None and was is not None and n < was
     step = "no case" if not live else "live" if not waited else "not measured" if n is None else "no week to compare" if was is None else "can be finished" if free else "not rarer"
-    said = "%s was given out on %s: %s in the week before, %s this week. %s." % (
-        name, pw.day(f.given), *("not measured" if x is None else times(x) for x in (was, n)), "It can be finished" if free else "It cannot be finished yet" + ("; the next repair can start" if live else ": no “Has a case:” line since then"))
+    if live_since(f, now):
+        days = (now - f.case).total_seconds() / 86400
+        was_text = "not measured" if was is None else "%s (%s)" % (times(was), per_day(was, 7))
+        now_text = "not measured" if n is None else "%s since %s%s" % (times(n), pw.day(f.case), " (%s)" % per_day(n, days) if days >= 1 else "")
+        said = "%s was given out on %s: %s in the week before, %s. It cannot be finished yet; the next repair can start." % (name, pw.day(f.given), was_text, now_text)
+    else:
+        said = "%s was given out on %s: %s in the week before, %s this week. %s." % (
+            name, pw.day(f.given), *("not measured" if x is None else times(x) for x in (was, n)), "It can be finished" if free else "It cannot be finished yet" + ("; the next repair can start" if live else ": no “Has a case:” line since then"))
     return said, [was, n] if free else None, step
 
 
@@ -183,10 +197,21 @@ def board(items, logs, wins, now):
     # Cancelling closes no counted failure: it stands here as one that nobody has.
     failures = [f if f.group != "cancelled" else f._replace(group="unstarted") for f in failures if f.group != "cancelled" or f.how or f.bad is None]
     since = {f.done: (max(f.done, wins["this"][0]), now + timedelta(seconds=1)) for f in failures if f.done and f.group == "completed"}
-    windows = {**wins, **{("given", f.given): (f.given - pw.WEEK, f.given) for f in failures if f.given}, **{("done", t): w for t, w in since.items()}, **{("before", t): (t - pw.WEEK, t) for t in since}}
+    live_cases = {f.case: (f.case, now + timedelta(seconds=1)) for f in failures if live_since(f, now)}
+    windows = {**wins, **{("given", f.given): (f.given - pw.WEEK, f.given) for f in failures if f.given}, **{("done", t): w for t, w in since.items()}, **{("before", t): (t - pw.WEEK, t) for t in since}, **{("after", t): w for t, w in live_cases.items()}}
     kinds = {id(logs["guard"]): "guard", id(logs["models"]): "agent-check"}
     rails = {(kinds[id(r["logs"][0])], r["name"]): r["caught"] for r in pw.guardrails(logs, windows)[0] if id(r["logs"][0]) in kinds}
-    rows = [(f, {week: tally(f, logs, rails, week, w) for week, w in wins.items()}) for f in failures]
+    rows = []
+    for f in failures:
+        cells = {week: tally(f, logs, rails, week, w) for week, w in wins.items()}
+        if live_since(f, now):
+            after = tally(f, logs, rails, ("after", f.case), live_cases[f.case])
+            days = (now - f.case).total_seconds() / 86400
+            since_note = "since %s, %s" % (pw.day(f.case), per_day(after["value"], days)) if after["value"] is not None and days >= 1 else "since %s" % pw.day(f.case)
+            cells["this"] = {**after, "note": pw.joined(after["note"], since_note)}
+            if cells["last"]["value"] is not None:
+                cells["last"] = {**cells["last"], "note": pw.joined(cells["last"]["note"], per_day(cells["last"]["value"], 7))}
+        rows.append((f, cells))
     count = lambda cells, week="this": cells[week]["value"] or 0  # noqa: E731
     back = [(f, tally(f, logs, rails, ("done", f.done), since[f.done])) for f in failures if f.done in since]
     low = lambda f: f.low if not f.signed else tally(f, logs, rails, ("before", f.done), (f.done - pw.WEEK, f.done))["value"] or 0  # noqa: E731  the owner's own closing has no count
@@ -194,7 +219,13 @@ def board(items, logs, wins, now):
     open_again = [f for f, _ in back]
     ranked = sorted((r for r in rows if r[0].group != "completed" or r[0] in open_again), key=lambda r: (not count(r[1]), not r[0].harm, bool(r[1]["this"]["gap"]), -count(r[1]), r[0].title))
     most = [r for r in ranked if count(r[1]) == max(count(c) for _, c in ranked)]          # the first of the list can be a rare one with high harm: it does not hide the most frequent one
-    stuck = next((r for r in (*most, *ranked[:1]) if 0 < count(r[1], "last") <= count(r[1])), None)
+    def daily(f, cells, week):
+        v = count(cells, week)
+        if week == "this" and live_since(f, now):
+            days = (now - f.case).total_seconds() / 86400
+            return 0 if days < 1 else v / days
+        return v / 7
+    stuck = next((r for r in (*most, *ranked[:1]) if 0 < count(r[1], "last") and daily(r[0], r[1], "last") <= daily(r[0], r[1], "this")), None)
     work = {f.key: in_work(f, cells["this"], tally(f, logs, rails, ("given", f.given), (f.given - pw.WEEK, f.given)) if f.given else None, now) for f, cells in ranked if taken(f)}
     unread = any(f.bad is None for f in failures)      # then another one could be the first: nobody is sent to a substitute
     first = None if unread else next(((f, count(cells)) for f, cells in ranked if count(cells) and not taken(f)), None)

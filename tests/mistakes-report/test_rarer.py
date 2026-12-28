@@ -158,6 +158,24 @@ class BoardTest(unittest.TestCase):
         self.assertIn("no “Given to:” line", self.work(case)[0])
         self.assertEqual(self.work(given, (3, "Has a case: x"), before=(21, 22, 23), this=(1,))[1], None, "live for three days only")
 
+    def test_a_live_repair_counts_from_the_day_it_went_live_with_daily_rates(self):
+        pre_given = [d for d in (4, 5, 6, 7, 8, 9, 10) for _ in range(10)]
+        after_live = [0.5, 1.5, 2.5]
+        b = board([item("Search whole home", (30, "Counted by: guard home_search"), (3.1, "Given to: a"), (3, "Has a case: x"), group="started")],
+                  guard=refusals("home_search", 40, *pre_given, *after_live))
+        f, cells = b["ranked"][0]
+        self.assertEqual(cells["this"]["value"], 3)
+        self.assertIn("since ", cells["this"]["note"])
+        self.assertIn("1.0 a day", cells["this"]["note"])
+        self.assertIn("10.0 a day", b["todo"][0])
+        self.assertIn("3 times since ", b["todo"][0])
+        self.assertIn("1.0 a day", b["todo"][0])
+        self.assertEqual(rarer.first_lines(b), [], "rate fell from 10/day to 1/day, so it moved")
+        still_high = board([item("Still broken", (30, "Counted by: guard home_search"), (3.1, "Given to: a"), (3, "Has a case: x"), group="started")],
+                           guard=refusals("home_search", 40, *[d for d in (8, 9, 10) for _ in range(5)], *[d for d in (0.5, 1.5, 2.5) for _ in range(10)]))
+        self.assertEqual(still_high["ranked"][0][1]["this"]["value"], 30)
+        self.assertEqual(len(rarer.first_lines(still_high)), 1)
+
     def test_a_failure_that_nobody_counted_yet_is_not_measured(self):
         cells = lambda *lines: [(c["this"]["value"], c["last"]["value"]) for _, c in board([item("a", (3, "Counted by: seen"), *lines)])["ranked"]]  # noqa: E731
         self.assertEqual(cells(), [(None, None)], "put on the board, and no “Seen again:” yet")
