@@ -809,6 +809,28 @@ class CrossProgramCheckBehavior(unittest.TestCase):
                 with self.subTest(check=check):
                     result.result()
 
+    def test_parallel_checks_use_separate_homes_and_report_worker_failures(self):
+        from unittest.mock import patch
+
+        name = "test_every_check_triggers_through_each_programs_real_hook_or_has_an_open_gap"
+        for broken in (False, True):
+            homes = {}
+
+            def check(case, key):
+                homes[key] = case.home
+                if broken and key == "second":
+                    case.fail("second check failed")
+
+            with patch.dict(os.environ, KGATE_PARITY_WORKERS="2"), \
+                    patch.object(pt, "BEHAVIORAL_CHECKS", ("first", "second")), \
+                    patch.object(type(self), "_check_programs", check):
+                result = type(self)(name).run()
+            self.assertEqual(len(set(homes.values())), 2)
+            self.assertFalse(result.errors, result.errors)
+            self.assertEqual(len(result.failures), int(broken))
+            if broken:
+                self.assertIn("second check failed", result.failures[0][1])
+
     def _check_programs(self, check):
         runner = self.RUNNERS[check]
         for mode in pt.CHECK_MODES[check]:

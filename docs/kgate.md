@@ -156,10 +156,10 @@ How it works:
 When GitHub's runners fail twice the same infrastructure way, the same check runs on kgate at the same commit; if that run is green, the PR merges with `--admin` (ask #849=A). The check is `scripts/ci-linux.sh`, the command the CI `tests` job runs. The kgate image carries what it needs (chezmoi, zsh, rsync, sqlite3, jq, lsof; `images/kgate` in the homelab repo), and `kgate.toml` pins it. From the PR's worktree:
 
 ```sh
-run-and-wake -- kgate --wait 5400 -- scripts/ci-linux.sh
+run-and-wake -- kgate --cpu 4 --mem 4Gi --mem-limit 6Gi --wait 1800 -- scripts/ci-linux.sh
 ```
 
-`CI_PAR_JOBS` is the width of `scripts/ci-par.py`'s suite pool. The default full run uses a large worker with AVX2 for the compiler. It leaves the width unset so workflow groups share the full pool. An explicit `--node`, `--cpu` or `--profile` keeps the configured limits. Without `CI_PAR_JOBS`, the runner checks CPU affinity and the cgroup quota on the worker. `ci-par` prints `suite counts (ran, skipped)` at the end. Compare it with the same block in the GitHub `tests` log at the same commit: a pass that skips tests GitHub runs is not the same check. There is no systemd exception: kgate runs every test the GitHub `tests` check runs, and nothing is skipped for a user systemd manager. When you merge on kgate's green run, say so in the PR: the two failed GitHub runs, the kgate job id and log path, the head it ran, and the counts comparison; then merge with `--admin`.
+`CI_PAR_JOBS` is the width of `scripts/ci-par.py`'s suite pool. A homelab pod's CPU limit is a cgroup quota, not a CPU count the tool can see, so the pool cannot read its size from it and would use the node's CPU count; kgate sets it to the CPUs the pod may use (its CPU limit; see "Pod environment"). `ci-par` prints `suite counts (ran, skipped)` at the end. Compare it with the same block in the GitHub `tests` log at the same commit: a pass that skips tests GitHub runs is not the same check. There is no systemd exception: kgate runs every test the GitHub `tests` check runs, and nothing is skipped for a user systemd manager. When you merge on kgate's green run, say so in the PR: the two failed GitHub runs, the kgate job id and log path, the head it ran, and the counts comparison; then merge with `--admin`.
 
 ## No fallback; exit codes
 

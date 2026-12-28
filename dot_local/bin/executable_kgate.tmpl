@@ -3020,8 +3020,9 @@ class Job:
                 self.note("cpu limit raised from %d to %d, the --cpu asked for" % (prof["cpu_limit"], cpu))
                 prof["cpu_limit"] = cpu
             check_cpu_limit(prof, cpu)
-            if in_memory:
-                prof["files_in_memory"] = prof["files_in_memory"] or standard_files(files_cpu)
+            self.default_file_space = in_memory and not prof["files_in_memory"]
+            if self.default_file_space:
+                prof["files_in_memory"] = standard_files(files_cpu)
             self.rec["priority_class"] = prof["priority_class"] or PRIORITY_CLASS   # the class the pod runs in; a kubectl cluster's own policy decides there, so the record stays null
             self.rec["cpu_limit"] = prof["cpu_limit"] or cpu   # the effective limit: the profile's, else the (rounded-up) request
         unoffered = sorted(set(prof["services"]) - set(HOMELAB_SERVICES))
@@ -3780,7 +3781,8 @@ class Job:
         if pool_labels:
             cpu = self.rec["cpu"] = 1 if self.queue_active else WIDE_CPUS
             prof["cpu_limit"] = self.rec["cpu_limit"] = None
-            prof["files_in_memory"] = self.rec["files_in_memory"] = "12Gi"
+            if self.default_file_space:
+                prof["files_in_memory"] = self.rec["files_in_memory"] = "12Gi"
             self.note("parallel tests: initial CPU request %d, no CPU ceiling" % cpu)
         job = {"id": self.id, "root": wt, "cwd": os.getcwd(), "files": files, "tree": tree, "argv": command,
                "uid": int(prof["user"].split(":")[0]), "gid": int(prof["user"].split(":")[1]),

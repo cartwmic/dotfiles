@@ -1117,22 +1117,43 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             Alias = Case
         """)
         for args in (["tests/aliases"], ["--shards", "2", "tests/aliases"], ["--per-test", "tests/aliases"]):
-            rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": "2"})
+            rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": "2", "KGATE_WIDE_POOL": "1"})
             self.assertNotEqual(rc, 0, out)
             self.assertIn("duplicate test id test_alias.Case.test_once", out)
+        rc, out = self._run_ci_par(["tests/aliases"], {"CI_PAR_JOBS": "2", "KGATE_WIDE_POOL": ""})
+        self.assertEqual(rc, 0, out)
 
     def test_wide_workflow_pool_with_other_suites_uses_all_workers(self):
         self._write_suite("tests/other", "test_other.py", "import unittest\nclass Other(unittest.TestCase):\n    def test_other(self): pass\n")
+        for args in (["--folder", self.mod.SHARD_DIR], ["tests/other", self.mod.SHARD_DIR]):
+            sock_path, arrived, thread = self._barrier(5)
+            self._write_suite(self.mod.SHARD_DIR, self.mod.LAND_FILE, f"""
+                import os, socket, unittest
+                class Land(unittest.TestCase):
+                    def meet(self):
+                        self.assertNotIn("KGATE_WIDE_POOL", os.environ)
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                            conn.settimeout(5)
+                            conn.connect({sock_path!r})
+                            self.assertEqual(conn.recv(2), b"ok")
+                    test_a = test_b = test_c = test_d = test_e = meet
+            """)
+            rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": "8", "KGATE_WIDE_POOL": "1"})
+            thread.join(timeout=5)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(len(arrived), 5, out)
+
+    def test_interrupted_wide_workflow_group_cannot_pass(self):
         self._write_suite(self.mod.SHARD_DIR, self.mod.LAND_FILE, """
-            import os, sys, unittest
+            import os, unittest
             class Land(unittest.TestCase):
-                def test_pool(self):
-                    self.assertNotIn("--packed=tests/t3-workflows", sys.argv)
-                    self.assertNotIn("KGATE_WIDE_POOL", os.environ)
+                def test_interrupted(self):
+                    os._exit(0)
         """)
-        rc, out = self._run_ci_par(["tests/other", self.mod.SHARD_DIR], {"CI_PAR_JOBS": "8", "KGATE_WIDE_POOL": "1"})
-        self.assertEqual(rc, 0, out)
-        self.assertIn("tests/other: 1 ran, 0 skipped", out)
+        for args in (["--folder", self.mod.SHARD_DIR], [self.mod.SHARD_DIR]):
+            rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": "8", "KGATE_WIDE_POOL": "1"})
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn(self.mod.LAND_FILE, out)
 
     def test_wide_workflow_pool_keeps_all_methods_once(self):
         methods = "".join(f"    def test_{i:02d}(self): pass\n" for i in range(64))
@@ -1157,21 +1178,22 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                 if fname == self.mod.LAND_FILE:
                     (self.root / self.mod.SHARD_DIR / fname).unlink()
 
-    def test_workflow_shard_overlaps_dedicated_pool_in_real_leg_4(self):
+    def _barrier(self, count):
         import socket
         import threading
 
         sock_path = str(self.root / "barrier.sock")
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        Path(sock_path).unlink(missing_ok=True)
         server.bind(sock_path)
-        server.listen(2)
+        server.listen(count)
         server.settimeout(5)
         arrived = []
 
         def barrier():
             conns = []
             try:
-                for _ in range(2):
+                for _ in range(count):
                     conn, _ = server.accept()
                     conns.append(conn)
                     arrived.append(True)
@@ -1186,6 +1208,10 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
 
         t = threading.Thread(target=barrier, daemon=True)
         t.start()
+        return sock_path, arrived, t
+
+    def test_workflow_shard_overlaps_dedicated_pool_in_real_leg_4(self):
+        sock_path, arrived, t = self._barrier(2)
         body = f"""
             import socket, unittest
             class T(unittest.TestCase):
