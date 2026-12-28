@@ -3734,7 +3734,7 @@ class Job:
         finally:
             if proc.poll() is None:
                 proc.terminate()
-                proc.wait()
+                proc.communicate()  # drain worker output while the queue stops its children
         if code not in (0, 1):
             self.lost_after_start = self.rec["ran"]
             raise Unavailable("shared tests did not finish; check the worker logs")

@@ -708,6 +708,8 @@ def run_pod(k, n, pods, kgate_argv, env_words, bootstrap, prefix_log, state, sto
     attempts, rec = [], {}
     env = dict(os.environ, KGATE_SPLIT_TOKEN=token)
     if active:
+        # Only the parent owns the cancellation id. It stops the queue and all workers.
+        env.pop("RUN_AND_WAKE_JOB", None)
         env["KGATE_QUEUE_ACTIVE"] = str(active)
     for attempt in (1, 2):
         label = f"[pod {k}/{n}] " if k <= n else f"[leftover pod {k}] "
@@ -727,7 +729,7 @@ def run_pod(k, n, pods, kgate_argv, env_words, bootstrap, prefix_log, state, sto
         if active and code == 69 and rec.get("ran") is False and rec.get("queue_drained"):
             return {"pod": k, "id": kid, "exit": code, "unused": True, "attempts": attempts}
         never_started = code == 75 or (code == 69 and rec.get("ran") is False)
-        if attempt == 1 and never_started and not stop.is_set():
+        if not active and attempt == 1 and never_started and not stop.is_set():
             print(f"{label}never started (kgate exit {code}, {kid}); starting it once more", flush=True)
             continue
         return {"pod": k, "id": kid, "exit": code, "node": rec.get("node"), "tree": rec.get("tree"), "attempts": attempts}

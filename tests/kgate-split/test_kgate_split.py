@@ -47,6 +47,8 @@ FAKE_KGATE = '''#!/usr/bin/env python3
 import json, os, signal, subprocess, sys, time
 args = sys.argv[1:]
 cmd = args[args.index("--") + 1:]
+if "KGATE_WORKFLOW_QUEUE=1" in cmd and os.environ.get("RUN_AND_WAKE_JOB"):
+    sys.exit("worker inherited the parent cancellation id")
 if any(arg.startswith("KGATE_SPLIT_TOKEN=") for arg in cmd):
     sys.exit("queue credential supplied as command argument")
 state = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "kgate")
@@ -477,7 +479,7 @@ class Runs(Base):
             "import unittest\nclass T3WorkflowsTests(unittest.TestCase):\n"
             "    def test_watchdog_is_crash_aware_and_logs_every_scan_first(self): pass\n")
         (folder / "test_new.py").write_text("import unittest\nclass New(unittest.TestCase):\n    def test_added(self): pass\n")
-        done = self.run_split(repo, "run", "--pods", "2", "--workers", "8")
+        done = self.run_split(repo, "run", "--pods", "2", "--workers", "8", env={"RUN_AND_WAKE_JOB": "parent"})
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("Ran 2 tests", done.stdout)
         self.assertNotIn("seed:", done.stdout)
