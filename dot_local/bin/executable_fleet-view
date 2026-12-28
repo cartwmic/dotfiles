@@ -62,7 +62,7 @@ UNREAD = {
     "actions": "refused merges", "workflows": "alerts", "notes": "notes from the Coordinator",
     "paused_since": "how long jobs were paused", "talk": "what was said in this chat",
     "unread_results": "unread reports and answers", "plane_context": "owner ask context from Plane",
-    "owner_context": "owner ask context",
+    "owner_context": "owner ask context", "pace_check": "allowance holds", "handoffs": "board wait lines",
 }
 
 
@@ -382,7 +382,7 @@ def sort_threads(db, compact=False, results_since=None):
             key, detail = "closed", clock(at) + " " + detail
         elif status in ("failed", "interrupted", "cancelled"):
             key, detail = "idle", flat(status + " " + detail)
-        elif fs.is_idle_thread(thread):
+        elif status not in fs.ACTUALLY_RUNNING_STATUSES:
             key = "held" if re.search(r"^Idle:[ \t]*\S", message, re.M) else "idle"
         out[key].append(item + (": " + detail if detail else ""))
     return out
@@ -613,8 +613,8 @@ def read_prs(*query):
     return found
 
 
-NO_DB = {"threads": [], "closed_leads": [], "active_runs": [], "decisions_ended": [], "last_messages": {},
-         "threads_error": None, "elapsed_ms": None}
+NO_DB = {"threads": [], "closed_leads": [], "active_runs": [], "running_threads": [], "running_subagents": [],
+         "decisions_ended": [], "last_messages": {}, "threads_error": None, "elapsed_ms": None}
 
 
 def read_t3(now, errors, closed_since=None):
@@ -648,13 +648,20 @@ def gather(now, merged_since=None):
             errors[key] = "gh: %s" % error
             return []
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         entries = pool.submit(read_entries)
         merged = pool.submit(prs, "merged", "--merged", "--merged-at", ">=" + since, "--json", "number,title,repository,body,closedAt")
         opened = pool.submit(prs, "opened", "--state", "open", "--archived=false", "--json", "number,title,repository,body,isDraft")
         db = pool.submit(read_t3, now, errors, merged_since)
+        pace_fut = pool.submit(fs.read_pace_check)
         plane_idx = pool.submit(ic.fetch_plane_index, state_dir() / "plane-context-cache.json") if ic is not None else None
     read = entries.result()
+    pace_data, pace_error = pace_fut.result()
+    handoffs, handoffs_error = fs.read_board_handoffs(state_dir())
+    if pace_error:
+        errors["pace_check"] = pace_error
+    if handoffs_error:
+        errors["handoffs"] = handoffs_error
     if read["entries"] is None:
         errors["open_items"] = read["json_error"]
     elif read["table_missing"]:
@@ -668,6 +675,7 @@ def gather(now, merged_since=None):
                                                  ("paused_since", paused_error)) if error})
     return {"db": db.result(), "entries": read["entries"], "merged": merged.result(), "opened": opened.result(), "refused": actions["refused"],
             "alerts": alerts, "notes": notes["fyis"], "held": notes.get("held"), "paused_since": paused_since,
+            "pace_check": pace_data, "handoffs": handoffs,
             "plane_prefetched": plane_idx.result() if plane_idx is not None else None, "errors": errors}
 
 
@@ -1511,6 +1519,37 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
         fresh_bits.append("memo hits %d/%d" % (memo_stats["hits"], memo_stats["hits"] + memo_stats["misses"]))
     freshness_note = "Data: " + "; ".join(fresh_bits) if fresh_bits else ""
 
+    coordinator_id, _ = fs.coordinator_thread_id(state_dir())
+    steward_ids, _ = fs.load_steward_ids(state_dir())
+    plane_items_map = {}
+    if ctx_bundle is not None and isinstance(ctx_bundle.get("plane_items"), dict):
+        plane_items_map.update(ctx_bundle["plane_items"])
+    if isinstance(data.get("plane_prefetched"), dict) and isinstance(data["plane_prefetched"].get("index"), dict):
+        for k, v in data["plane_prefetched"]["index"].items():
+            if k not in plane_items_map and isinstance(v, dict):
+                plane_items_map[k] = v
+    # Fall back to cached plane-context-cache.json items when live Plane API was rate-limited/disabled.
+    try:
+        cached_plane = json.loads((state_dir() / "plane-context-cache.json").read_text(encoding="utf-8"))
+        for k, v in (cached_plane.get("items") or {}).items():
+            if k not in plane_items_map and isinstance(v, dict):
+                plane_items_map[k] = v
+    except (OSError, ValueError):
+        pass
+    in_flight = fs.build_in_flight(
+        db=data["db"],
+        now=now,
+        opened_prs=data["opened"],
+        pace_data=data.get("pace_check"),
+        handoffs=data.get("handoffs"),
+        plane_items=plane_items_map,
+        pr_keys_map=(ctx_bundle or {}).get("pr_keys") or {},
+        main_thread_id=thread if main else None,
+        coordinator_id=coordinator_id or None,
+        steward_ids=steward_ids,
+    )
+    in_flight_lines = fs.format_in_flight_lines(in_flight, now)
+
     count = "not known" if "open_items" in errors or "gate_table" in errors else ("at least " if "threads" in errors else "") + str(len(needs))
     merged = merged_lines(
         data["merged"], since, now, compact, ctx_bundle=ctx_bundle,
@@ -1526,6 +1565,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
     if compact:
         lines.insert(2, "Short results for three days. Read linked threads for full results. Chat covers the last six hours.")
     lines += ["", "# Open changes"] + (["Not known."] if "opened" in errors else opened or ["Nothing."])
+    lines += in_flight_lines
     lines += rendered_group_sections
     lines += held_section_lines
     if omitted_counts:
@@ -1537,6 +1577,7 @@ def check_in(now, row, start, save_shown=True, *, include_chat=False, all_sectio
                needs_no_recommendation=sum(1 for n in needs if not n["rec"]), said=None if talk_error else len(talk["said"]),
                merged=None if "merged" in errors else (sum(1 for ln in merged if ln.startswith("- ")) if effective_all else 0),
                groups={k: len(v) for k, v in groups.items()},
+               in_flight={k: len(in_flight[k]) for k in ("running", "waiting", "held", "resting")},
                hours=round((now - talk["since"]).total_seconds() / 3600, 1) if talk["since"] else None,
                db_ms=data["db"]["elapsed_ms"],
                owner_context_ms=(ctx_bundle or {}).get("elapsed_ms"),
