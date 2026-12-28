@@ -1,0 +1,1 @@
+[ -f "$HOME/.config/agent-harness/pace-check.off" ] && exit 0; b="$HOME/.local/share/blood/bin/pace-check"; [ -x "$b" ] || exit 0; "$b" hook codex || exit 0

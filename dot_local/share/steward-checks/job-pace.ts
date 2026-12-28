@@ -305,8 +305,9 @@ export function comparison(accounts: Pick<Forecast, "key" | "turns">[], since: n
 // Average weekly points per merged change, including repairs, from the
 // 62 changes with complete prices in the day ending Dec 27 at 02:39 UTC.
 export const reviewCost: Record<string, number> = { claudeAgent: 0.15, codex: 0.18, antigravity: 0.15 };
+export const REVIEW_RESERVE_FACTOR = 0.90;
 export type ReviewRule = "any-two" | "three";
-type ReviewOptions = { changesPerHour?: number; leadCost?: number; prior?: string[] };
+type ReviewOptions = { changesPerHour?: number; leadCost?: number; prior?: string[]; overPacePlans?: Set<string> };
 
 export function reviewBudgets(meters: Forecast[], writer: string, options: ReviewOptions = {}) {
   const { leadCost } = options;
@@ -320,7 +321,8 @@ export function reviewBudgets(meters: Forecast[], writer: string, options: Revie
     const demand = (options.changesPerHour ?? 0) * cost;
     const recent = meter.measuredRate;
     const required = Math.max(recent, budget.standing + demand);
-    return [{ key, cost, ...budget, recent, demand, required, fits: budget.spare >= 0, sustainable: budget.margin + budget.standing >= required }];
+    // Use pace-check's own over-pace result when available so picker and hook share one pace function.
+    return [{ key, cost, ...budget, recent, demand, required, fits: budget.spare >= 0, sustainable: !options.overPacePlans?.has(key) && (budget.margin + budget.standing) * REVIEW_RESERVE_FACTOR >= required }];
   });
 }
 
@@ -329,13 +331,16 @@ export function reviewPlan(meters: Forecast[], rule: ReviewRule, writer: string,
   const budgets = reviewBudgets(meters, writer, options);
   const ranked = budgets.filter(b => b.fits);
   const minimum = rule === "three" ? 3 : 2;
-  const accounts = [...new Set(prior.filter(key => ranked.some(b => b.key === key)))];
-  for (const b of ranked) {
+  const sustainable = ranked.filter(b => b.sustainable);
+  // Refuse unsustainable families whenever another allowed pair (or required set) fits (AGENT-737).
+  const pool = sustainable.length >= minimum ? sustainable : ranked;
+  const accounts = [...new Set(prior.filter(key => pool.some(b => b.key === key)))];
+  for (const b of pool) {
     if (accounts.length >= minimum) break;
     if (!accounts.includes(b.key)) accounts.push(b.key);
   }
   if (accounts.length < minimum) return null;
-  if (!prior.length) for (const b of ranked) if (b.sustainable && !accounts.includes(b.key)) accounts.push(b.key);
+  if (!prior.length) for (const b of sustainable) if (!accounts.includes(b.key)) accounts.push(b.key);
   const spare = Math.min(...budgets.filter(b => accounts.includes(b.key)).map(b => b.spare));
   return { accounts, budgets, spare };
 }

@@ -297,8 +297,8 @@ priv fn eval_model(
             else { reason = "pace and budget not known"; continue }
         if seen_score is .None || (seen_score is .Some((p, _)) && score > p) { seen_score = .Some((score, cold)) }
         if session_blocked(row, now_ns) { reason = "5h window low (${fmt_f2(row.session_left ?? 0.0)}% left)"; continue }
-        if score <= 0.0 { reason = "over budget (${fmt_signed_f2(score)} pts/h)"; continue }
         if row.job_ready is .Some(ready) && !ready { reason = "current work or start spacing leaves no room for this job"; continue }
+        if score <= 0.0 && !(row.job_ready ?? false) { reason = "over budget (${fmt_signed_f2(score)} pts/h)"; continue }
         if best is .None || (best is .Some((p, _, _)) && score > p) { best = .Some((score, cold, row.key.clone())) }
     }
     let (sc, cd): (Option<f64>, bool) = match seen_score { .Some((s, c)) => (.Some(s), c), .None => (.None, false) }

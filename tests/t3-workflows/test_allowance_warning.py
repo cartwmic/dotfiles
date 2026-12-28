@@ -14,6 +14,7 @@ reset();
 setSendMode('ok');
 process.env.STEWARD_HOSTNAME = 'omarchy';
 process.env.STEWARD_CHECKS_DIR = path.join(repoRoot, 'dot_local/share/steward-checks');
+process.env.WATCHDOG_PACE_CHECK_BIN = path.join(tmpRoot, 'missing-pace-check');
 // Only the watchdog is approved, so days of made-up time bring no "missed wake" of another schedule.
 const approvals = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
 fs.writeFileSync(approvals, 'version: 1\nschedules:\n' + /^  watchdog-hourly:\n(?:    .*\n)+/m.exec(fs.readFileSync(approvals, 'utf8'))[0]);
@@ -411,6 +412,52 @@ addSettled('mcp:launch:while-off', new Date(START + 8.05 * HOUR).toISOString(), 
 hour = 8.1;
 await scan();
 same([slotRows().at(-1).outcome, slotCoordSends().length], ['off', 6], 'off switch suppresses slot-open wake');
+""")
+
+    def test_pace_check_tick_delivers_notices_and_acks_only_succeeded_sends(self):
+        run("pace-tick", r"""
+const tickFile = path.join(tmpRoot, 'pace-tick.json');
+const ackFile = path.join(tmpRoot, 'pace-ack.jsonl');
+const paceBin = fakeBin('pace-check', `
+if [ "$1 $2" = "tick --json" ]; then
+  cat '${tickFile}'
+  exit 0
+fi
+if [ "$1" = "ack-notices" ]; then
+  cat >> '${ackFile}'
+  printf '\\n' >> '${ackFile}'
+  exit 0
+fi
+exit 2
+`);
+process.env.WATCHDOG_PACE_CHECK_BIN = paceBin;
+const paceRows = () => logRows().filter((r) => r.action === 'pace-check');
+const acks = () => (fs.existsSync(ackFile) ? fs.readFileSync(ackFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+
+show({ driver: 'antigravity', used: 20, reset: 100 });
+fs.writeFileSync(tickFile, JSON.stringify({
+  released: ['t-1'],
+  held: ['t-2'],
+  top_only_alerts: ['Pace check: codex is over pace with only top-ranked work running; nothing was held.'],
+  top_only_plans: ['codex'],
+  room_offers: ['Pace check: 1 chat(s) held on codex; antigravity has room if you want to move a lead.'],
+  room_offer_plans: ['codex->antigravity'],
+  unranked: [{ thread: 't-unranked', title: 'Unranked task', plan: 'codex' }],
+  flush_errors: 0,
+}));
+
+// Failed delivery: nothing is acknowledged so the next scan retries.
+setSendMode('fail');
+const failed = await scan();
+same([paceRows().at(-1).outcome, acks().length], ['not-sent', 0], 'failed sends do not ack notices');
+
+// Successful delivery: Coordinator receives all three notices, Main gets none, and ack-notices records all three.
+setSendMode('ok');
+hour = 1;
+const ok = await scan();
+same([ok.texts.length, paceRows().at(-1).outcome, acks().length], [0, 'told', 1], 'Main stays silent, Coordinator receives notices, and ack-notices runs once');
+same(acks()[0], { unranked: ['t-unranked'], top_only_plans: ['codex'], room_offer_plans: ['codex->antigravity'] }, 'ack-notices carries exact delivered keys');
+if (!ok.coord.some((m) => m.includes('pace-check mark t-unranked --rank N'))) fail('unranked notice must include pace-check mark command');
 """)
 
 

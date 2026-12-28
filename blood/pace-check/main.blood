@@ -1,0 +1,1549 @@
+namespace pacecheck
+
+priv const CMD_TIMEOUT_NS: u64 = 30_000_000_000
+priv const WORKFLOWS_TAIL_BYTES: u64 = 2_097_152
+priv const LOCK_TIMEOUT_MS: i64 = 5_000
+
+@derive(std.Json)
+priv struct WorkflowsAllowanceItem {
+    pub key: str = ""
+    pub driver: str = ""
+    pub kind: str = ""
+    pub scope: str = ""
+}
+
+@derive(std.Json)
+priv struct WorkflowsRow {
+    pub action: str = ""
+    @std.Json(rename: "test")
+    pub is_test: Option<bool>
+    pub allowances: Option<Vec<WorkflowsAllowanceItem>>
+}
+
+@derive(std.Json)
+priv struct HistoryJsonRow {
+    pub at: str = ""
+    pub account: str = ""
+    @std.Json(rename: "usedPercent")
+    pub used_percent: Option<f64>
+    @std.Json(rename: "resetsAt")
+    pub resets_at: Option<str>
+}
+
+@derive(std.Json)
+priv struct ExpectedJsonEntry {
+    @std.Json(rename: "resetsAt")
+    pub resets_at: str = ""
+    pub keep: f64 = 0.0
+}
+
+priv struct HookInput {
+    pub session_id: str
+    pub prompt: str
+    pub invocation_num: Option<i64>
+}
+
+@derive(std.Json)
+priv struct AckNoticesInput {
+    pub unranked: Vec<str> = []
+    pub top_only_plans: Vec<str> = []
+    pub room_offer_plans: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct LogRow {
+    pub utc: str
+    pub action: str
+    pub outcome: str
+    @std.Json(omit_empty: true)
+    pub harness: Option<str>
+    @std.Json(omit_empty: true)
+    pub thread: Option<str>
+    @std.Json(omit_empty: true)
+    pub plan: Option<str>
+    @std.Json(omit_empty: true)
+    pub rank: Option<u64>
+    @std.Json(omit_empty: true)
+    pub rate_2h: Option<f64>
+    @std.Json(omit_empty: true)
+    pub allowed_rate: Option<f64>
+    @std.Json(omit_empty: true)
+    pub detail: Option<str>
+    @std.Json(omit_empty: true)
+    pub error: Option<str>
+    pub duration_ms: u64 = 0
+}
+
+@derive(std.Json)
+pub struct UnrankedLead {
+    pub thread: str
+    pub title: str
+    pub plan: str
+    pub model: str
+    pub created_at: str
+}
+
+@derive(std.Json)
+pub struct TickReport {
+    pub utc: str
+    pub off: bool = false
+    pub released: Vec<str> = []
+    pub held: Vec<str> = []
+    pub unranked: Vec<UnrankedLead> = []
+    pub top_only_alerts: Vec<str> = []
+    pub top_only_plans: Vec<str> = []
+    pub room_offers: Vec<str> = []
+    pub room_offer_plans: Vec<str> = []
+    pub flush_errors: u64 = 0
+    pub paces: Vec<PlanPace> = []
+}
+
+@derive(std.Json)
+pub struct ListReport {
+    pub utc: str
+    pub off: bool = false
+    pub paces: Vec<PlanPace> = []
+    pub ranks: Vec<RankEntry> = []
+    pub held: Vec<HeldChat> = []
+    pub unranked: Vec<UnrankedLead> = []
+}
+
+priv struct Paths {
+    pub state_dir: str
+    pub ranks_file: str
+    pub queue_file: str
+    pub lock_file: str
+    pub off_file: str
+    pub t3_db: str
+    pub allowances_dir: str
+    pub workflows_log: str
+    pub coord_file: str
+    pub t3_bin: str
+}
+
+priv struct ThreadMeta {
+    pub title: str
+    pub driver: str
+    pub model: str
+    pub is_scheduled: bool
+}
+
+priv struct LatestMessage {
+    pub text: str
+    pub sender_thread: str
+    pub created_by: str
+    pub is_scheduled: bool
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !v.trim().is_empty() => v.trim().clone()
+        _ => fallback
+    }
+}
+
+priv fn resolve_paths() -> Paths needs { std.sys.Env } {
+    let home = env_or("HOME", "")
+    let xdg_state = common.state_dir()
+    let state_dir = env_or("PACE_CHECK_STATE_DIR", std.path.join(xdg_state, "pace-check"))
+    let t3_home = env_or("T3CODE_HOME", std.path.join(home, ".t3"))
+    Paths {
+        state_dir: state_dir.clone(),
+        ranks_file: std.path.join(state_dir, "ranks.json"),
+        queue_file: std.path.join(state_dir, "queue.json"),
+        lock_file: std.path.join(state_dir, "queue.lock"),
+        off_file: env_or("PACE_CHECK_OFF_FILE", std.path.join(home, ".config/agent-harness/pace-check.off")),
+        t3_db: env_or("PACE_CHECK_T3_DB", std.path.join(t3_home, "userdata/statev2.sqlite")),
+        allowances_dir: env_or("PACE_CHECK_ALLOWANCES_DIR", std.path.join(xdg_state, "steward-checks/allowances")),
+        workflows_log: env_or("PACE_CHECK_WORKFLOWS_LOG", std.path.join(xdg_state, "agent-ops/workflows.jsonl")),
+        coord_file: env_or("PACE_CHECK_COORD_FILE", std.path.join(xdg_state, "agent-ops/coordinator-thread-id")),
+        t3_bin: env_or("PACE_CHECK_T3_BIN", std.path.join(home, ".local/bin/t3")),
+    }
+}
+
+priv fn now_timestamp() -> std.time.Timestamp needs { std.sys.Clock, std.sys.Env } {
+    match std.sys.Env.var("PACE_CHECK_NOW") {
+        .Some(raw) if !raw.trim().is_empty() => try { std.time.parse_rfc3339(raw.trim())? } catch { std.Malformed { .. } => std.sys.Clock.wall() }
+        _ => std.sys.Clock.wall()
+    }
+}
+
+priv fn ts_ms(ts: std.time.Timestamp) -> i64 { ts.ns / 1_000_000 }
+
+priv fn parse_iso_ms(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    try { .Some(std.time.parse_rfc3339(s)?.ns / 1_000_000) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn write_json_atomic<T: std.Json>(path: str, val: T) -> bool needs { std.sys.Fs } {
+    let text = "${std.json.encode(val)}\n"
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+        true
+    } catch { NotFound { .. } => false, std.sys.IoError { .. } => false }
+}
+
+priv fn append_log(paths: Paths, row: LogRow) needs { std.sys.Fs } {
+    let path = std.path.join(paths.state_dir, "log.jsonl")
+    let line = "${std.json.encode(row)}\n"
+    let _ = try {
+        std.sys.Fs.make_dir_all(paths.state_dir)?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        let w = try { std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let c = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+        w && c
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn simple_log(utc: str, action: str, outcome: str, duration_ms: u64) -> LogRow {
+    LogRow {
+        utc: utc.clone(),
+        action: action.clone(),
+        outcome: outcome.clone(),
+        harness: .None,
+        thread: .None,
+        plan: .None,
+        rank: .None,
+        rate_2h: .None,
+        allowed_rate: .None,
+        detail: .None,
+        error: .None,
+        duration_ms,
+    }
+}
+
+priv fn read_ranks(paths: Paths) -> RankStore needs { std.sys.Fs } {
+    let .Some(raw) = read_opt(paths.ranks_file) else { return RankStore {} }
+    try { std.json.decode<RankStore>(raw)? } catch { std.json.Bad { .. } => RankStore {} }
+}
+
+priv fn read_queue_strict(paths: Paths) -> Result<HoldQueue, str> needs { std.sys.Fs } {
+    if !file_exists(paths.queue_file) { return .Ok(HoldQueue {}) }
+    let raw = try { std.sys.Fs.read_text(paths.queue_file)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to read queue.json")
+        std.Malformed { .. } => return .Err("invalid UTF-8 in queue.json")
+    }
+    try { .Ok(std.json.decode<HoldQueue>(raw)?) } catch { std.json.Bad { .. } => .Err("corrupt JSON in queue.json") }
+}
+
+priv fn acquire_lock(paths: Paths) -> Option<std.sys.Fs.Lock> needs { std.sys.Clock, std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(paths.state_dir)?; true } catch { std.sys.IoError { .. } => false }
+    try {
+        .Some(std.sys.Fs.lock_path_within(paths.lock_file, std.time.Duration { ns: LOCK_TIMEOUT_MS * 1_000_000 }, std.sys.Fs.Lock.Kind.Exclusive)?)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn parse_hook_stdin(raw: str) -> HookInput {
+    let empty = HookInput { session_id: "", prompt: "", invocation_num: .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return empty }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(v) = parsed else { return empty }
+    let sid = match v.get_view("session_id") {
+        .Some(f) => f.as_str() ?? ""
+        .None => ""
+    }
+    let inv: Option<i64> = match v.get_view("invocationNum") {
+        .Some(f) => f.as_i64()
+        .None => .None
+    }
+    let prompt = ""
+    // Antigravity PreInvocation supplies lastUserInput (string or {text: ...}); prefer it over SQLite fallback.
+    if v.get_view("lastUserInput") is .Some(lui) {
+        if lui.as_str() is .Some(s) && !s.is_empty() {
+            prompt = s.clone()
+        } else if lui.get_view("text") is .Some(tf) {
+            if tf.as_str() is .Some(s) && !s.is_empty() { prompt = s.clone() }
+        }
+    }
+    if prompt.is_empty() {
+        if v.get_view("prompt") is .Some(pf) {
+            if pf.as_str() is .Some(s) && !s.is_empty() { prompt = s.clone() }
+        }
+    }
+    if prompt.is_empty() {
+        if v.get_view("userMessage") is .Some(uf) {
+            if uf.as_str() is .Some(s) && !s.is_empty() { prompt = s.clone() }
+        }
+    }
+    HookInput { session_id: sid, prompt, invocation_num: inv }
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if cur.len() > 0u64 {
+                out.push(cur.to_str() ?? "")
+                cur = std.bytes.Bytes.new()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0u64 { out.push(cur.to_str() ?? "") }
+    out
+}
+
+/// True when this hook runs under a one-shot helper (`claude -p`/`--print` without `--input-format`, or `codex exec` / `--ephemeral`),
+/// which inherits the parent lead's T3CODE_THREAD_ID and must not be queued onto the parent chat.
+priv fn is_oneshot_helper(harness: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if harness != "claude" && harness != "codex" { return false }
+    let ps = env_or("PACE_CHECK_PS", "ps")
+    let (self_pid, _) = std.sys.Fs.temp_seed("pace-check")
+    let cur = "$self_pid"
+    let depth: u64 = 0
+    while depth < 8u64 {
+        let args: Vec<str> = ["-o", "ppid=,args=", "-p", cur.clone()]
+        let out = try { common.run_command(ps, args.view_of(), 5_000_000_000u64)? } catch { std.sys.IoError { .. } => return false }
+        if out.timed_out { return false }
+        let ok = match out.status { .Code { code } if code == 0 => true, _ => false }
+        if !ok { return false }
+        let tokens = split_ws(out.stdout)
+        if tokens.len() < 2u64 { return false }
+        let ppid = tokens[0].clone()
+        let prog = tokens[1]
+        if harness == "claude" && (prog == "claude" || prog.ends_with("/claude")) {
+            let has_print = false
+            let has_input_fmt = false
+            let j: u64 = 2
+            while j < tokens.len() {
+                let tok = tokens[j]
+                if tok == "-p" || tok == "--print" { has_print = true }
+                if tok == "--input-format" || tok.starts_with("--input-format=") { has_input_fmt = true }
+                j += 1u64
+            }
+            return has_print && !has_input_fmt
+        }
+        if harness == "codex" && (prog == "codex" || prog.ends_with("/codex")) {
+            let j: u64 = 2
+            while j < tokens.len() {
+                let tok = tokens[j]
+                if tok == "exec" || tok == "--ephemeral" { return true }
+                j += 1u64
+            }
+            return false
+        }
+        if ppid == "0" || ppid == "1" || ppid == cur { return false }
+        cur = ppid
+        depth += 1u64
+    }
+    false
+}
+
+priv fn configured_main_thread() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("PACE_CHECK_MAIN_THREAD_ID") is .Some(v) && !v.trim().is_empty() {
+        return v.trim().clone()
+    }
+    let home = env_or("HOME", "")
+    let root = env_or("CHEZMOI_SOURCE_DIR", "$home/.local/share/chezmoi")
+    for path in ["$root/dot_t3/workflows/decision.ts", "$home/.t3/workflows/decision.ts"] {
+        let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        for line in text.lines() {
+            if line.starts_with("const MAIN_THREAD_ID = ") {
+                let fields = line.split("\"")
+                if fields.len() >= 3u64 { return fields[1].clone() }
+            }
+        }
+    }
+    ""
+}
+
+priv fn read_tail(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let sz = try { std.sys.Fs.size(fd)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.close_quiet(move fd)
+                return .None
+            }
+        }
+        let start = if sz > max_bytes { sz - max_bytes } else { 0u64 }
+        let want = sz - start
+        let buf = std.bytes.Bytes.with_capacity(want)
+        let ok = try {
+            while buf.len() < want {
+                let got = std.sys.Fs.read_at(fd, start + buf.len(), want - buf.len(), mut buf)?
+                if got == 0u64 { break }
+            }
+            true
+        } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close_quiet(move fd)
+        if !ok { return .None }
+        let bytes = buf.view_of()
+        let off: u64 = 0
+        if start > 0u64 {
+            while off < bytes.len() && bytes[off] != 10u8 { off += 1 }
+            if off < bytes.len() { off += 1 }
+        }
+        .Some(std.text.from_utf8_slice(bytes[off..bytes.len()])?)
+    } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+priv fn load_account_plan_map(paths: Paths) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    if read_tail(paths.workflows_log, WORKFLOWS_TAIL_BYTES) is .Some(tail) {
+        for line in tail.lines() {
+            if !line.contains("\"allowances\"") { continue }
+            let _ = try {
+                let row = std.json.decode<WorkflowsRow>(line)?
+                if row.action != "allowances" || (row.is_test ?? false) { continue }
+                if row.allowances is .Some(al) {
+                    for a in al {
+                        if a.kind != "weekly" || a.key.is_empty() || a.driver.is_empty() { continue }
+                        if a.scope == "Fable" { continue }
+                        let plan = if a.scope.is_empty() { a.driver.clone() } else { "${a.driver}/${a.scope}" }
+                        out.insert(a.key.clone(), plan)
+                    }
+                }
+                true
+            } catch { std.json.Bad { .. } => false }
+        }
+    }
+    out
+}
+
+priv fn load_expected_resets(paths: Paths) -> Map<str, ExpectedReset> needs { std.sys.Fs } {
+    let out: Map<str, ExpectedReset> = Map.new()
+    let exp_path = std.path.join(paths.allowances_dir, "expected.json")
+    let .Some(raw) = read_opt(exp_path) else { return out }
+    let mtime_ms: i64 = try {
+        let st = std.sys.Fs.lstat(exp_path)?
+        st.modified.ns / 1_000_000
+    } catch { std.sys.IoError { .. } => 0 }
+    let _ = try {
+        let m = std.json.decode<Map<str, ExpectedJsonEntry>>(raw)?
+        m.for_each { driver, e =>
+            if parse_iso_ms(e.resets_at) is .Some(rms) {
+                out.insert(driver.clone(), ExpectedReset { resets_at_ms: rms, keep: e.keep, since_ms: mtime_ms })
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+priv fn load_history_by_plan(paths: Paths, acct_map: Map<str, str>) -> Map<str, Vec<AllowanceSample>> needs { std.sys.Fs } {
+    let by_plan: Map<str, Vec<AllowanceSample>> = Map.new()
+    let hist_path = std.path.join(paths.allowances_dir, "history.jsonl")
+    let .Some(raw) = read_opt(hist_path) else { return by_plan }
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let _ = try {
+            let h = std.json.decode<HistoryJsonRow>(t)?
+            if h.used_percent is .Some(used) && parse_iso_ms(h.at) is .Some(at_ms) {
+                if acct_map.lookup(h.account) is .Some(plan) {
+                    let reset_ms = match h.resets_at {
+                        .Some(r) => parse_iso_ms(r) ?? 0
+                        .None => 0
+                    }
+                    if reset_ms > 0 {
+                        let list = by_plan.remove(plan) ?? []
+                        list.push(AllowanceSample { at_ms, account: h.account.clone(), used_pct: used, resets_at_ms: reset_ms })
+                        by_plan.insert(plan.clone(), move list)
+                    }
+                }
+            }
+            true
+        } catch { std.json.Bad { .. } => false }
+    }
+    by_plan
+}
+
+priv fn db_uri(db_path: str) -> str {
+    if db_path.starts_with("file:") { db_path.clone() } else { "file:$db_path?mode=ro" }
+}
+
+priv fn fmt_f2(v: f64) -> str {
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let scaled = (mag * 100.0 + 0.5).to_i64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    let pad = if frac < 10 { "0" } else { "" }
+    "$sign$whole.$pad$frac"
+}
+
+priv fn query_turns(paths: Paths, now_ms: i64) -> Vec<TurnSpan> needs { std.sys.Fs, sqlite.SqlShim } {
+    let out: Vec<TurnSpan> = []
+    if !file_exists(paths.t3_db) { return out }
+    let since_utc = std.time.format_rfc3339(std.time.Timestamp { ns: (now_ms - 3 * DAY_MS) * 1_000_000 })
+    let sql = "SELECT r.thread_id, COALESCE(r.provider_instance_id, ''), COALESCE(json_extract(r.payload_json, '$.modelSelection.model'), ''), COALESCE(json_extract(r.payload_json, '$.startedAt'), ''), COALESCE(r.completed_at, ''), CASE WHEN t.thread_id IS NOT NULL AND t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_json) AND json_extract(t.payload_json, '$.settledAt') IS NULL AND COALESCE(json_extract(t.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.modelSelection.instanceId'), COALESCE(r.provider_instance_id, '')) = COALESCE(r.provider_instance_id, '') THEN '1' ELSE '0' END FROM orchestration_v2_projection_runs r LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id WHERE r.rowid IN (SELECT rowid FROM orchestration_v2_projection_runs WHERE status <> 'queued' AND (completed_at IS NULL OR completed_at >= ?1)) AND json_valid(r.payload_json) AND json_extract(r.payload_json, '$.startedAt') IS NOT NULL"
+    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, since_utc, "", 1, 6)? } catch { sqlite.DbErr { .. } => return out }
+    let i: u64 = 0
+    while i + 5u64 < rows.len() {
+        let tid = rows[i]
+        let drv = rows[i + 1u64]
+        let mdl = rows[i + 2u64]
+        let s_raw = rows[i + 3u64]
+        let e_raw = rows[i + 4u64]
+        let act = rows[i + 5u64] == "1"
+        if parse_iso_ms(s_raw) is .Some(s_ms) {
+            let running = e_raw.trim().is_empty()
+            let e_ms = if running { now_ms } else { parse_iso_ms(e_raw) ?? now_ms }
+            if e_ms >= s_ms {
+                out.push(TurnSpan {
+                    thread: tid.clone(),
+                    plan: normalize_plan(drv, mdl),
+                    start_ms: s_ms,
+                    end_ms: e_ms,
+                    running,
+                    thread_active: act,
+                })
+            }
+        }
+        i += 6u64
+    }
+    out
+}
+
+priv fn lookup_codex_thread_id(paths: Paths, session_id: str) -> str needs { std.sys.Fs, sqlite.SqlShim } {
+    if session_id.is_empty() || !file_exists(paths.t3_db) { return "" }
+    let sql = "SELECT thread_id FROM orchestration_v2_projection_provider_threads WHERE driver = 'codex' AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END) = ?1 ORDER BY updated_at DESC LIMIT 1"
+    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, session_id, "", 1, 1)? } catch { sqlite.DbErr { .. } => return "" }
+    if rows.is_empty() { "" } else { rows[0].clone() }
+}
+
+priv fn lookup_latest_user_message(paths: Paths, thread_id: str) -> LatestMessage needs { std.sys.Fs, sqlite.SqlShim } {
+    let empty = LatestMessage { text: "", sender_thread: "", created_by: "", is_scheduled: false }
+    if thread_id.is_empty() || !file_exists(paths.t3_db) { return empty }
+    // Prefer the actually running turn's userMessageId (excluding queued follow-ups) so a scheduled alarm keeps its identity even when a newer follow-up run is queued.
+    let run_sql = "SELECT COALESCE(json_extract(payload_json, '$.userMessageId'), '') FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND completed_at IS NULL AND COALESCE(status, '') <> 'queued' AND json_valid(payload_json) ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, COALESCE(json_extract(payload_json, '$.startedAt'), requested_at) ASC, rowid ASC LIMIT 1"
+    let run_rows = try { sqlite.query(db_uri(paths.t3_db), run_sql, thread_id, "", 1, 1)? } catch { sqlite.DbErr { .. } => [] }
+    if !run_rows.is_empty() && !run_rows[0].is_empty() {
+        let by_id_sql = "SELECT COALESCE(json_extract(payload_json, '$.text'), ''), COALESCE(json_extract(payload_json, '$.senderThreadId'), ''), COALESCE(json_extract(payload_json, '$.createdBy'), ''), CASE WHEN message_id LIKE 'scheduled-task-message:%' OR (json_valid(payload_json) AND json_extract(payload_json, '$.scheduledTaskId') IS NOT NULL) THEN '1' ELSE '0' END FROM orchestration_v2_projection_messages WHERE message_id = ?1 LIMIT 1"
+        let id_rows = try { sqlite.query(db_uri(paths.t3_db), by_id_sql, run_rows[0], "", 1, 4)? } catch { sqlite.DbErr { .. } => [] }
+        if id_rows.len() >= 4u64 {
+            return LatestMessage {
+                text: id_rows[0].clone(),
+                sender_thread: id_rows[1].clone(),
+                created_by: id_rows[2].clone(),
+                is_scheduled: id_rows[3] == "1",
+            }
+        }
+    }
+    let sql = "SELECT COALESCE(json_extract(payload_json, '$.text'), ''), COALESCE(json_extract(payload_json, '$.senderThreadId'), ''), COALESCE(json_extract(payload_json, '$.createdBy'), ''), CASE WHEN message_id LIKE 'scheduled-task-message:%' OR (json_valid(payload_json) AND json_extract(payload_json, '$.scheduledTaskId') IS NOT NULL) THEN '1' ELSE '0' END FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND role = 'user' ORDER BY rowid DESC LIMIT 1"
+    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, thread_id, "", 1, 4)? } catch { sqlite.DbErr { .. } => return empty }
+    if rows.len() < 4u64 { return empty }
+    LatestMessage {
+        text: rows[0].clone(),
+        sender_thread: rows[1].clone(),
+        created_by: rows[2].clone(),
+        is_scheduled: rows[3] == "1",
+    }
+}
+
+priv fn lookup_thread_meta(paths: Paths, thread_id: str) -> ThreadMeta needs { std.sys.Fs, sqlite.SqlShim } {
+    let fallback = ThreadMeta { title: "", driver: "", model: "", is_scheduled: false }
+    if thread_id.is_empty() || !file_exists(paths.t3_db) { return fallback }
+    let sql = "SELECT COALESCE(json_extract(t.payload_json, '$.title'), ''), COALESCE(json_extract(t.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.modelSelection.instanceId'), ''), COALESCE(json_extract(t.payload_json, '$.modelSelection.model'), ''), CASE WHEN json_extract(t.payload_json, '$.workflowRun') IS NOT NULL OR json_extract(t.payload_json, '$.scheduledTaskId') IS NOT NULL THEN '1' ELSE '0' END FROM orchestration_v2_projection_threads t WHERE t.thread_id = ?1 AND json_valid(t.payload_json) LIMIT 1"
+    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, thread_id, "", 1, 4)? } catch { sqlite.DbErr { .. } => return fallback }
+    if rows.len() < 4u64 { return fallback }
+    ThreadMeta {
+        title: rows[0].clone(),
+        driver: rows[1].clone(),
+        model: rows[2].clone(),
+        is_scheduled: rows[3] == "1",
+    }
+}
+
+priv fn query_open_leads(paths: Paths, main_id: str, coord_id: str) -> Vec<UnrankedLead> needs { std.sys.Fs, sqlite.SqlShim } {
+    let out: Vec<UnrankedLead> = []
+    if !file_exists(paths.t3_db) { return out }
+    let sql = "SELECT t.thread_id, COALESCE(json_extract(t.payload_json, '$.title'), ''), COALESCE(json_extract(t.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.modelSelection.instanceId'), ''), COALESCE(json_extract(t.payload_json, '$.modelSelection.model'), ''), COALESCE(t.created_at, '') FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_valid(t.payload_json) AND json_extract(t.payload_json, '$.settledAt') IS NULL AND json_extract(t.payload_json, '$.createdBy') = 'agent' AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NULL AND json_extract(t.payload_json, '$.handoff.state') IS NOT 'departed' AND ((SELECT COALESCE(json_extract(m.payload_json, '$.text'), '') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%' OR (SELECT COALESCE(json_extract(m.payload_json, '$.text'), '') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Test Player%' OR (SELECT COALESCE(json_extract(m.payload_json, '$.text'), '') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Fresh Player%') ORDER BY t.created_at"
+    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, "", "", 0, 5)? } catch { sqlite.DbErr { .. } => return out }
+    let i: u64 = 0
+    while i + 4u64 < rows.len() {
+        let tid = rows[i]
+        let title = rows[i + 1u64]
+        let drv = rows[i + 2u64]
+        let mdl = rows[i + 3u64]
+        let created = rows[i + 4u64]
+        if !is_never_held(ExemptionContext { thread_id: tid.clone(), title: title.clone(), main_id: main_id.clone(), coord_id: coord_id.clone(), is_scheduled: false, prompt: "" }) {
+            out.push(UnrankedLead {
+                thread: tid.clone(),
+                title: title.clone(),
+                plan: normalize_plan(drv, mdl),
+                model: mdl.clone(),
+                created_at: created.clone(),
+            })
+        }
+        i += 5u64
+    }
+    out
+}
+
+priv fn compute_all_paces(paths: Paths, turns: [TurnSpan], now_ms: i64) -> Vec<PlanPace> needs { std.sys.Fs } {
+    let acct_map = load_account_plan_map(paths)
+    let expected = load_expected_resets(paths)
+    let by_plan = load_history_by_plan(paths, acct_map)
+    let paces: Vec<PlanPace> = []
+    let keys = by_plan.keys_view()
+    for plan in keys {
+        if by_plan.get_view(plan) is .Some(samples) {
+            let exp = expected.lookup(plan)
+            if compute_plan_pace(plan, samples.view_of(), exp, turns, now_ms) is .Some(p) {
+                paces.push(p)
+            }
+        }
+    }
+    paces.sort_by { a, b => std.text.cmp(a.plan, b.plan) }
+    paces
+}
+
+priv fn find_pace(paces: [PlanPace], plan: str) -> Option<PlanPace> {
+    for p in paces {
+        if p.plan == plan { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn t3_release_run_state(paths: Paths, thread_id: str, needle: str) -> str needs { std.sys.Fs, sqlite.SqlShim } {
+    if thread_id.is_empty() || needle.is_empty() || !file_exists(paths.t3_db) { return "pending" }
+    let started_sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND json_extract(r.payload_json, '$.startedAt') IS NOT NULL LIMIT 1"
+    let started_rows = try { sqlite.query(db_uri(paths.t3_db), started_sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "pending" }
+    if !started_rows.is_empty() { return "started" }
+    let queued_sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND r.completed_at IS NULL LIMIT 1"
+    let queued_rows = try { sqlite.query(db_uri(paths.t3_db), queued_sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "pending" }
+    if !queued_rows.is_empty() { return "pending" }
+    let cancelled_sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND r.completed_at IS NOT NULL AND json_extract(r.payload_json, '$.startedAt') IS NULL LIMIT 1"
+    let cancelled_rows = try { sqlite.query(db_uri(paths.t3_db), cancelled_sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "pending" }
+    if !cancelled_rows.is_empty() { "cancelled" } else { "pending" }
+}
+
+priv fn set_pending_release(xs: Vec<HeldChat>, thread_id: str, nonce: str, max_seq: u64, sent_ms: i64) -> Vec<HeldChat> {
+    let out: Vec<HeldChat> = []
+    for h in xs {
+        if h.thread == thread_id {
+            let c = h.clone()
+            c.pending_nonce = nonce.clone()
+            c.pending_max_seq = max_seq
+            c.pending_sent_ms = sent_ms
+            out.push(c)
+        } else {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+priv fn prune_sent_messages(xs: Vec<HeldChat>, thread_id: str, max_sent_seq: u64) -> Vec<HeldChat> {
+    let out: Vec<HeldChat> = []
+    for h in xs {
+        if h.thread != thread_id {
+            out.push(h.clone())
+        } else {
+            let remaining: Vec<QueuedMessage> = []
+            for m in h.messages {
+                if m.seq > max_sent_seq { remaining.push(m.clone()) }
+            }
+            if !remaining.is_empty() {
+                let first_ts = remaining[0].ts.clone()
+                let first_ms = parse_iso_ms(first_ts) ?? h.held_since_ms
+                out.push(HeldChat {
+                    thread: h.thread.clone(),
+                    plan: h.plan.clone(),
+                    harness: h.harness.clone(),
+                    held_since: first_ts,
+                    held_since_ms: first_ms,
+                    pending_nonce: "",
+                    pending_max_seq: 0,
+                    pending_sent_ms: 0,
+                    messages: remaining,
+                })
+            }
+        }
+    }
+    out
+}
+
+// One rule for saved messages: a message leaves queue.held only when the run carrying it
+// has been seen started. Cancelled runs clear pending_nonce so the next tick retries them.
+priv fn reconcile_held_locked(paths: Paths, mut q: HoldQueue, now_ms: i64) -> bool needs { std.sys.Fs, sqlite.SqlShim } {
+    let changed = false
+    let next_held: Vec<HeldChat> = []
+    for h in q.held {
+        if h.pending_nonce.is_empty() {
+            next_held.push(h.clone())
+            continue
+        }
+        let st = t3_release_run_state(paths, h.thread, release_marker(h.pending_nonce))
+        if st == "started" {
+            changed = true
+            let remaining: Vec<QueuedMessage> = []
+            for m in h.messages {
+                if m.seq > h.pending_max_seq { remaining.push(m.clone()) }
+            }
+            if !remaining.is_empty() {
+                let first_ts = remaining[0].ts.clone()
+                let first_ms = parse_iso_ms(first_ts) ?? h.held_since_ms
+                next_held.push(HeldChat {
+                    thread: h.thread.clone(),
+                    plan: h.plan.clone(),
+                    harness: h.harness.clone(),
+                    held_since: first_ts,
+                    held_since_ms: first_ms,
+                    pending_nonce: "",
+                    pending_max_seq: 0,
+                    pending_sent_ms: 0,
+                    messages: remaining,
+                })
+            }
+        } else if st == "cancelled" || ((now_ms - h.pending_sent_ms) >= 60_000 && st == "pending" && !t3_has_queued_run(paths, h.thread, release_marker(h.pending_nonce))) {
+            let c = h.clone()
+            c.pending_nonce = ""
+            c.pending_max_seq = 0
+            c.pending_sent_ms = 0
+            next_held.push(c)
+            changed = true
+        } else {
+            next_held.push(h.clone())
+        }
+    }
+    if changed {
+        q.held = next_held
+        return write_json_atomic(paths.queue_file, q)
+    }
+    true
+}
+
+priv fn t3_has_queued_run(paths: Paths, thread_id: str, needle: str) -> bool needs { std.sys.Fs, sqlite.SqlShim } {
+    if thread_id.is_empty() || needle.is_empty() || !file_exists(paths.t3_db) { return false }
+    let sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND r.completed_at IS NULL LIMIT 1"
+    let rows = try { sqlite.query(db_uri(paths.t3_db), sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return false }
+    !rows.is_empty()
+}
+
+priv fn find_held(xs: [HeldChat], thread_id: str) -> Option<HeldChat> {
+    for h in xs {
+        if h.thread == thread_id { return .Some(h.clone()) }
+    }
+    .None
+}
+
+priv fn send_t3_message(paths: Paths, thread_id: str, body: str) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(paths.t3_bin)
+    for a in ["thread", "send", thread_id.clone(), "-"] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
+    let child_opt: Option<std.sys.PipeChild> = try { .Some(std.sys.spawn_stdin(cmd)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(child) = child_opt else { return (false, "could not start t3 thread send") }
+    let write_ok = try {
+        child.write_all(std.bytes.of_str(body).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+    let out_opt: Option<std.sys.Output> = try { .Some(std.sys.PipeChild.close(move child)?) } catch { std.sys.IoError { .. } => .None }
+    if !write_ok { return (false, "failed writing message to t3 stdin") }
+    let .Some(res) = out_opt else { return (false, "failed waiting for t3 thread send") }
+    if res.timed_out { return (false, "t3 thread send timed out") }
+    match res.status {
+        .Code { code } if code == 0 => (true, "")
+        .Code { code } => {
+            let err = if !res.stderr.trim().is_empty() { res.stderr.trim().clone() } else { "t3 thread send exited $code" }
+            (false, err)
+        }
+        _ => (false, "t3 thread send terminated abnormally")
+    }
+}
+
+// One release path for automatic tick, manual release, and `pace-check off`.
+// Saved messages stay in queue.held until the run carrying pending_nonce actually starts.
+priv fn release_one_chat(
+    paths: Paths,
+    thread_id: str,
+    note: Option<str>,
+    utc: str,
+    now_ms: i64,
+    skip_if_empty: bool,
+) -> (bool, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, sqlite.SqlShim } {
+    let timer = std.time.Timer.start()
+    let held_opt: Option<HeldChat> = .None
+    let max_sent_seq: u64 = 0
+    let nonce = ""
+    if acquire_lock(paths) is .Some(lk) {
+        match read_queue_strict(paths) {
+            .Err(err) => {
+                std.sys.Fs.Lock.release(move lk)
+                return (false, err)
+            }
+            .Ok(q) => {
+                if !reconcile_held_locked(paths, mut q, now_ms) {
+                    std.sys.Fs.Lock.release(move lk)
+                    return (false, "failed to save reconciled queue.json")
+                }
+                // Coordinator's added instruction becomes part of the saved message list before sending.
+                if note is .Some(n) && !n.trim().is_empty() {
+                    let note_seq = q.next_seq
+                    q.next_seq += 1u64
+                    let note_msg = QueuedMessage { seq: note_seq, ts: utc.clone(), sender: "Coordinator", prompt: n.trim().clone() }
+                    let updated: Vec<HeldChat> = []
+                    let found = false
+                    for h in q.held {
+                        if h.thread == thread_id {
+                            let c = h.clone()
+                            c.messages.push(note_msg.clone())
+                            updated.push(c)
+                            found = true
+                        } else {
+                            updated.push(h.clone())
+                        }
+                    }
+                    if !found && !skip_if_empty {
+                        let meta = lookup_thread_meta(paths, thread_id)
+                        let resolved_plan = if !meta.driver.is_empty() { normalize_plan(meta.driver, meta.model) } else { "" }
+                        updated.push(HeldChat {
+                            thread: thread_id.clone(),
+                            plan: resolved_plan,
+                            harness: "",
+                            held_since: utc.clone(),
+                            held_since_ms: now_ms,
+                            messages: [note_msg],
+                        })
+                    }
+                    q.held = updated
+                }
+                held_opt = find_held(q.held.view_of(), thread_id)
+                match held_opt {
+                    .None if skip_if_empty => {
+                        std.sys.Fs.Lock.release(move lk)
+                        return (true, "")
+                    }
+                    .Some(chat) if !chat.pending_nonce.is_empty() && (now_ms - chat.pending_sent_ms) < 60_000 => {
+                        std.sys.Fs.Lock.release(move lk)
+                        return (false, "release already in flight")
+                    }
+                    .Some(chat) => {
+                        for m in chat.messages {
+                            if m.seq > max_sent_seq { max_sent_seq = m.seq }
+                        }
+                        let seq = q.next_seq
+                        q.next_seq += 1u64
+                        nonce = "$seq-$now_ms"
+                        q.held = set_pending_release(q.held, thread_id, nonce, max_sent_seq, now_ms)
+                        if !write_json_atomic(paths.queue_file, q) {
+                            std.sys.Fs.Lock.release(move lk)
+                            return (false, "failed to save release state to queue.json")
+                        }
+                    }
+                    .None => {
+                        let seq = q.next_seq
+                        q.next_seq += 1u64
+                        nonce = "$seq-$now_ms"
+                        let _ = write_json_atomic(paths.queue_file, q)
+                    }
+                }
+                std.sys.Fs.Lock.release(move lk)
+            }
+        }
+    } else {
+        return (false, "could not acquire queue lock")
+    }
+    let body = match held_opt {
+        .Some(chat) => format_resume_message(chat, .None, .Some(nonce.clone()))
+        .None => "${release_marker(nonce)}\nPace check: released by Coordinator; continue."
+    }
+    let (ok, send_err) = send_t3_message(paths, thread_id, body)
+    if !ok {
+        // Send failed or timed out: clear pending_sent_ms while keeping pending_nonce so the next
+        // tick prunes if T3 actually started it, or clears and retries if T3 never queued it.
+        if acquire_lock(paths) is .Some(lk2) {
+            if read_queue_strict(paths) is .Ok(q2) {
+                q2.held = set_pending_release(q2.held, thread_id, nonce, max_sent_seq, 0)
+                let _ = write_json_atomic(paths.queue_file, q2)
+            }
+            std.sys.Fs.Lock.release(move lk2)
+        }
+    }
+    append_log(paths, LogRow {
+        utc: utc.clone(),
+        action: "release",
+        outcome: if ok { "sent" } else { "send-failed" },
+        harness: .None,
+        thread: .Some(thread_id.clone()),
+        plan: match held_opt { .Some(c) => .Some(c.plan.clone()), .None => .None },
+        rank: .None,
+        rate_2h: .None,
+        allowed_rate: .None,
+        detail: .Some("max_seq=$max_sent_seq"),
+        error: if ok { .None } else { .Some(send_err.clone()) },
+        duration_ms: timer.elapsed_ms(),
+    })
+    (ok, send_err)
+}
+
+priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+    let utc = std.time.format_rfc3339(now)
+    let now_ms = ts_ms(now)
+    let pass_text = format_hook_output(harness, .None)
+    if file_exists(paths.off_file) {
+        let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
+        return 0
+    }
+    if is_oneshot_helper(harness) {
+        append_log(paths, LogRow {
+            utc, action: "hook", outcome: "pass-oneshot-helper", harness: .Some(harness.clone()),
+            thread: .None, plan: .None, rank: .None, rate_2h: .None, allowed_rate: .None,
+            detail: .Some("one-shot helper"), error: .None, duration_ms: timer.elapsed_ms(),
+        })
+        let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
+        return 0
+    }
+    let raw_bytes = try { std.sys.Stdio.read_all_bytes(10_485_760u64)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+    let raw_stdin = raw_bytes.to_str() ?? ""
+    let payload = parse_hook_stdin(raw_stdin)
+    if harness == "antigravity" {
+        if payload.invocation_num is .Some(inv) && inv != 0 {
+            let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
+            return 0
+        }
+    }
+    let env_thread = env_or("T3CODE_THREAD_ID", "")
+    let thread_id = env_thread.clone()
+    if harness == "codex" && !payload.session_id.is_empty() {
+        let sid_thread = lookup_codex_thread_id(paths, payload.session_id)
+        if !sid_thread.is_empty() {
+            thread_id = sid_thread
+        } else if !env_thread.is_empty() {
+            // Inherited T3CODE_THREAD_ID from a non-Codex parent (e.g., Claude lead running a Codex helper): pass without queueing on parent.
+            let parent_meta = lookup_thread_meta(paths, env_thread)
+            if !parent_meta.driver.is_empty() && parent_meta.driver != "codex" {
+                append_log(paths, LogRow {
+                    utc, action: "hook", outcome: "pass-oneshot-helper", harness: .Some(harness.clone()),
+                    thread: .Some(env_thread.clone()), plan: .None, rank: .None, rate_2h: .None, allowed_rate: .None,
+                    detail: .Some("codex helper inherited non-codex thread"), error: .None, duration_ms: timer.elapsed_ms(),
+                })
+                let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
+                return 0
+            }
+        }
+    }
+    if thread_id.is_empty() || thread_id.starts_with("thread:subagent:") {
+        let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
+        return 0
+    }
+    let latest_msg = lookup_latest_user_message(paths, thread_id)
+    let prompt = if !payload.prompt.is_empty() { payload.prompt.clone() } else { latest_msg.text.clone() }
+    let main_id = configured_main_thread()
+    let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
+    let meta = lookup_thread_meta(paths, thread_id)
+    let scheduled = meta.is_scheduled || latest_msg.is_scheduled
+    if is_never_held(ExemptionContext { thread_id: thread_id.clone(), title: meta.title.clone(), main_id: main_id.clone(), coord_id: coord_id.clone(), is_scheduled: scheduled, prompt: prompt.clone() }) {
+        append_log(paths, LogRow {
+            utc, action: "hook", outcome: "pass-exempt", harness: .Some(harness.clone()),
+            thread: .Some(thread_id.clone()), plan: .None, rank: .None, rate_2h: .None, allowed_rate: .None,
+            detail: .None, error: .None, duration_ms: timer.elapsed_ms(),
+        })
+        let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
+        return 0
+    }
+    let plan = if !meta.driver.is_empty() { normalize_plan(meta.driver, meta.model) } else { harness_to_default_plan(harness) }
+    let .Some(lk) = acquire_lock(paths) else {
+        append_log(paths, LogRow {
+            utc, action: "hook", outcome: "fault-lock", harness: .Some(harness.clone()),
+            thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: .None, rate_2h: .None, allowed_rate: .None,
+            detail: .Some("lock timeout; failed open"), error: .Some("queue lock timeout"), duration_ms: timer.elapsed_ms(),
+        })
+        let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
+        return 0
+    }
+    // Re-check off_file under lock so a concurrent `pace-check off` never loses a race.
+    if file_exists(paths.off_file) {
+        std.sys.Fs.Lock.release(move lk)
+        let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
+        return 0
+    }
+    let queue = match read_queue_strict(paths) {
+        .Ok(q) => q
+        .Err(err) => {
+            std.sys.Fs.Lock.release(move lk)
+            append_log(paths, LogRow {
+                utc, action: "hook", outcome: "fault-queue", harness: .Some(harness.clone()),
+                thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: .None, rate_2h: .None, allowed_rate: .None,
+                detail: .Some("failed open without overwriting queue.json"), error: .Some(err), duration_ms: timer.elapsed_ms(),
+            })
+            let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
+            return 0
+        }
+    }
+    if find_held(queue.held.view_of(), thread_id) is .Some(h_chat) {
+        if !h_chat.pending_nonce.is_empty() && prompt.contains(release_marker(h_chat.pending_nonce)) {
+            let matched_nonce = h_chat.pending_nonce.clone()
+            queue.held = prune_sent_messages(queue.held, thread_id, h_chat.pending_max_seq)
+            let _ = write_json_atomic(paths.queue_file, queue)
+            std.sys.Fs.Lock.release(move lk)
+            append_log(paths, LogRow {
+                utc, action: "hook", outcome: "pass-release", harness: .Some(harness.clone()),
+                thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: .None, rate_2h: .None, allowed_rate: .None,
+                detail: .Some("nonce=$matched_nonce"), error: .None, duration_ms: timer.elapsed_ms(),
+            })
+            let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
+            return 0
+        }
+    }
+    let ranks = read_ranks(paths)
+    // Promote a pre-launch pending item rank (written before t3 thread start) on turn 1 so a newly launched
+    // lead or player is already ranked before spending any allowance.
+    if find_rank(ranks.entries.view_of(), thread_id).is_none() {
+        let bitem = extract_board_item(prompt)
+        if !bitem.is_empty() {
+            let pkey = "item:$bitem"
+            if find_rank(ranks.entries.view_of(), pkey) is .Some(pe) {
+                let next_entries: Vec<RankEntry> = []
+                for e in ranks.entries {
+                    if e.thread != pkey && e.thread != thread_id { next_entries.push(e.clone()) }
+                }
+                next_entries.push(RankEntry { thread: thread_id.clone(), rank: pe.rank, top: pe.top, since: pe.since.clone() })
+                next_entries.sort_by { a, b =>
+                    if a.rank < b.rank { std.Ordering.Less }
+                    else if a.rank > b.rank { std.Ordering.Greater }
+                    else { std.text.cmp(a.thread, b.thread) }
+                }
+                ranks.entries = next_entries
+                let _ = write_json_atomic(paths.ranks_file, ranks)
+            }
+        }
+    }
+    let turns = query_turns(paths, now_ms)
+    let paces = compute_all_paces(paths, turns.view_of(), now_ms)
+    let pace = find_pace(paces.view_of(), plan)
+    let rate_2h: Option<f64> = match pace { .Some(p) => .Some(p.short_agent_h_per_h), .None => .None }
+    let allowed_rate: Option<f64> = match pace { .Some(p) => .Some(p.allowed_agent_h_per_h), .None => .None }
+    let currently_held = is_held(queue, thread_id)
+    let rank_entry = find_rank(ranks.entries.view_of(), thread_id)
+    let my_rank: u64 = match rank_entry { .Some(e) => e.rank, .None => 0u64 }
+    let rank_opt: Option<u64> = match rank_entry { .Some(e) => .Some(e.rank), .None => .None }
+    let lower_active = has_lower_unheld_active(thread_id, my_rank, plan, ranks.entries.view_of(), queue, turns.view_of(), now_ms)
+    let decision = decide_turn(thread_id, plan, pace, paces.view_of(), ranks.entries.view_of(), TurnState { currently_held, has_lower_active: lower_active })
+    let out_text = pass_text
+    match decision {
+        .Pass => {
+            std.sys.Fs.Lock.release(move lk)
+            append_log(paths, LogRow {
+                utc, action: "hook", outcome: "pass", harness: .Some(harness.clone()),
+                thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: rank_opt,
+                rate_2h, allowed_rate, detail: .None, error: .None, duration_ms: timer.elapsed_ms(),
+            })
+        }
+        .PassUnranked => {
+            std.sys.Fs.Lock.release(move lk)
+            append_log(paths, LogRow {
+                utc, action: "hook", outcome: "pass-unranked", harness: .Some(harness.clone()),
+                thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: .None,
+                rate_2h, allowed_rate, detail: .None, error: .None, duration_ms: timer.elapsed_ms(),
+            })
+        }
+        .PassTopOnlyAlert => {
+            if !queue.alerted_top_plans.contains(plan) {
+                queue.alerted_top_plans.push(plan.clone())
+                let _ = write_json_atomic(paths.queue_file, queue)
+            }
+            std.sys.Fs.Lock.release(move lk)
+            append_log(paths, LogRow {
+                utc, action: "hook", outcome: "pass-top-only", harness: .Some(harness.clone()),
+                thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: rank_opt,
+                rate_2h, allowed_rate, detail: .Some("only top-ranked work left over pace"),
+                error: .None, duration_ms: timer.elapsed_ms(),
+            })
+        }
+        .Hold { reason, room_plan } => {
+            let clean = strip_t3_wrapper(prompt)
+            let sender = sender_label(latest_msg.sender_thread, latest_msg.created_by, coord_id)
+            let seq = queue.next_seq
+            queue.next_seq += 1u64
+            let qmsg = QueuedMessage { seq, ts: utc.clone(), sender, prompt: clean }
+            let updated = false
+            let new_held: Vec<HeldChat> = []
+            for h in queue.held {
+                if h.thread == thread_id {
+                    let hc = h.clone()
+                    hc.messages.push(qmsg.clone())
+                    new_held.push(hc)
+                    updated = true
+                } else {
+                    new_held.push(h.clone())
+                }
+            }
+            if !updated {
+                new_held.push(HeldChat {
+                    thread: thread_id.clone(),
+                    plan: plan.clone(),
+                    harness: harness.clone(),
+                    held_since: utc.clone(),
+                    held_since_ms: now_ms,
+                    messages: [qmsg],
+                })
+            }
+            queue.held = new_held
+            let wrote = write_json_atomic(paths.queue_file, queue)
+            std.sys.Fs.Lock.release(move lk)
+            if !wrote {
+                // Never tell a sender a message was saved when writing the queue failed: fail open.
+                append_log(paths, LogRow {
+                    utc, action: "hook", outcome: "fault-write", harness: .Some(harness.clone()),
+                    thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: rank_opt,
+                    rate_2h, allowed_rate, detail: .Some("failed to save held message; failed open"),
+                    error: .Some("write_json_atomic failed for queue.json"), duration_ms: timer.elapsed_ms(),
+                })
+            } else {
+                let room_detail = match room_plan {
+                    .Some(rp) => "seq=$seq room=$rp"
+                    .None => "seq=$seq"
+                }
+                append_log(paths, LogRow {
+                    utc, action: "hook", outcome: "hold", harness: .Some(harness.clone()),
+                    thread: .Some(thread_id.clone()), plan: .Some(plan.clone()), rank: rank_opt,
+                    rate_2h, allowed_rate, detail: .Some(room_detail), error: .None, duration_ms: timer.elapsed_ms(),
+                })
+                out_text = format_hook_output(harness, .Some(reason))
+            }
+        }
+    }
+    let _ = try { std.sys.Stdio.write_out(out_text)?; true } catch { std.sys.IoError { .. } => false }
+    0
+}
+
+priv fn cmd_mark(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 4u64 {
+        std.sys.Stdio.eprintln("usage: pace-check mark <thread> --rank <N> [--top]")
+        return 2
+    }
+    let thread_id = args[1].clone()
+    let rank_opt: Option<u64> = .None
+    let top = false
+    let clear_item = ""
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        if a == "--rank" && i + 1u64 < args.len() {
+            i += 1u64
+            rank_opt = try { .Some(std.num.parse_u64(args[i])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        } else if a == "--top" {
+            top = true
+        } else if a == "--clear-item" && i + 1u64 < args.len() {
+            i += 1u64
+            clear_item = args[i].clone()
+        } else {
+            std.sys.Stdio.eprintln("pace-check mark: unknown argument $a")
+            return 2
+        }
+        i += 1u64
+    }
+    let .Some(rank) = rank_opt else {
+        std.sys.Stdio.eprintln("pace-check mark: --rank <N> is required")
+        return 2
+    }
+    let utc = std.time.format_rfc3339(now)
+    let .Some(lk) = acquire_lock(paths) else {
+        std.sys.Stdio.eprintln("pace-check mark: could not acquire lock")
+        return 1
+    }
+    let store = read_ranks(paths)
+    let clear_key = if !clear_item.is_empty() { "item:$clear_item" } else { "" }
+    let next: Vec<RankEntry> = []
+    for e in store.entries {
+        if e.thread != thread_id && (clear_key.is_empty() || e.thread != clear_key) { next.push(e.clone()) }
+    }
+    next.push(RankEntry { thread: thread_id.clone(), rank, top, since: utc.clone() })
+    next.sort_by { a, b =>
+        if a.rank < b.rank { std.Ordering.Less }
+        else if a.rank > b.rank { std.Ordering.Greater }
+        else { std.text.cmp(a.thread, b.thread) }
+    }
+    store.entries = next
+    let ok = write_json_atomic(paths.ranks_file, store)
+    std.sys.Fs.Lock.release(move lk)
+    if !ok {
+        std.sys.Stdio.eprintln("pace-check mark: failed to write ${paths.ranks_file}")
+        return 1
+    }
+    append_log(paths, LogRow {
+        utc, action: "mark", outcome: "ok", harness: .None, thread: .Some(thread_id.clone()),
+        plan: .None, rank: .Some(rank), rate_2h: .None, allowed_rate: .None,
+        detail: .Some("top=$top"), error: .None, duration_ms: timer.elapsed_ms(),
+    })
+    let _ = try { std.sys.Stdio.write_out("Marked $thread_id rank=$rank top=$top\n")?; true } catch { std.sys.IoError { .. } => false }
+    0
+}
+
+priv fn cmd_unmark(paths: Paths, args: Vec<str>, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 2u64 {
+        std.sys.Stdio.eprintln("usage: pace-check unmark <thread>")
+        return 2
+    }
+    let thread_id = args[1].clone()
+    let utc = std.time.format_rfc3339(now)
+    let .Some(lk) = acquire_lock(paths) else { return 1 }
+    let store = read_ranks(paths)
+    let next: Vec<RankEntry> = []
+    for e in store.entries {
+        if e.thread != thread_id { next.push(e.clone()) }
+    }
+    store.entries = next
+    let ok = write_json_atomic(paths.ranks_file, store)
+    std.sys.Fs.Lock.release(move lk)
+    if !ok { return 1 }
+    let row = simple_log(utc, "unmark", "ok", timer.elapsed_ms())
+    row.thread = .Some(thread_id.clone())
+    append_log(paths, row)
+    let _ = try { std.sys.Stdio.write_out("Unmarked $thread_id\n")?; true } catch { std.sys.IoError { .. } => false }
+    0
+}
+
+priv fn cmd_release(paths: Paths, args: Vec<str>, now: std.time.Timestamp) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: pace-check release <thread> [--message TEXT]")
+        return 2
+    }
+    let thread_id = args[1].clone()
+    let note: Option<str> = .None
+    if args.len() == 4u64 && args[2] == "--message" {
+        note = .Some(args[3].clone())
+    } else if args.len() != 2u64 {
+        std.sys.Stdio.eprintln("usage: pace-check release <thread> [--message TEXT]")
+        return 2
+    }
+    let (ok, err) = release_one_chat(paths, thread_id, note, std.time.format_rfc3339(now), ts_ms(now), false)
+    if !ok {
+        std.sys.Stdio.eprintln("pace-check release: failed to deliver resume message to $thread_id: $err")
+        return 1
+    }
+    let _ = try { std.sys.Stdio.write_out("Released $thread_id\n")?; true } catch { std.sys.IoError { .. } => false }
+    0
+}
+
+priv fn cmd_off(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+    let utc = std.time.format_rfc3339(now)
+    let now_ms = ts_ms(now)
+    let wrote = try {
+        std.sys.Fs.make_dir_all(std.path.parent(paths.off_file)?)?
+        std.sys.Fs.write_atomic(paths.off_file, std.bytes.of_str("$utc\n").view_of())?
+        true
+    } catch { NotFound { .. } => false, std.sys.IoError { .. } => false }
+    if !wrote {
+        std.sys.Stdio.eprintln("pace-check off: failed to write ${paths.off_file}")
+        return 1
+    }
+    let to_flush: Vec<str> = []
+    if acquire_lock(paths) is .Some(lk) {
+        match read_queue_strict(paths) {
+            .Ok(q) => {
+                let _ = reconcile_held_locked(paths, mut q, now_ms)
+                for h in q.held { to_flush.push(h.thread.clone()) }
+                std.sys.Fs.Lock.release(move lk)
+            }
+            .Err(err) => {
+                std.sys.Fs.Lock.release(move lk)
+                let row = simple_log(utc, "off", "flush-failed", timer.elapsed_ms())
+                row.error = .Some(err.clone())
+                append_log(paths, row)
+                std.sys.Stdio.eprintln("pace-check off: $err")
+                return 1
+            }
+        }
+    } else {
+        let row = simple_log(utc, "off", "flush-failed", timer.elapsed_ms())
+        row.error = .Some("could not acquire queue lock")
+        append_log(paths, row)
+        std.sys.Stdio.eprintln("pace-check off: could not acquire queue lock; held chats were not flushed")
+        return 1
+    }
+    let flushed: u64 = 0
+    let failed: u64 = 0
+    let last_err = ""
+    for tid in to_flush {
+        let (ok, err) = release_one_chat(paths, tid, .None, utc, now_ms, true)
+        if ok {
+            flushed += 1u64
+        } else {
+            failed += 1u64
+            last_err = err
+        }
+    }
+    let row = simple_log(utc, "off", if failed == 0u64 { "ok" } else { "flush-failed" }, timer.elapsed_ms())
+    row.detail = .Some("flushed=$flushed failed=$failed")
+    if failed > 0u64 { row.error = .Some(last_err.clone()) }
+    append_log(paths, row)
+    if failed > 0u64 {
+        std.sys.Stdio.eprintln("pace-check off: switched off, flushed $flushed, $failed chat(s) still waiting ($last_err); watchdog tick will retry")
+        return 1
+    }
+    let _ = try { std.sys.Stdio.write_out("Pace check switched off; flushed $flushed held chat(s).\n")?; true } catch { std.sys.IoError { .. } => false }
+    0
+}
+
+priv fn cmd_on(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let utc = std.time.format_rfc3339(now)
+    if file_exists(paths.off_file) {
+        let _ = try { std.sys.Fs.remove(paths.off_file)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    append_log(paths, simple_log(utc, "on", "ok", timer.elapsed_ms()))
+    let _ = try { std.sys.Stdio.write_out("Pace check switched on.\n")?; true } catch { std.sys.IoError { .. } => false }
+    0
+}
+
+priv fn cmd_ack_notices(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let utc = std.time.format_rfc3339(now)
+    let raw_bytes = try { std.sys.Stdio.read_all_bytes(1_048_576u64)? } catch { std.sys.IoError { .. } => return 1 }
+    let raw = raw_bytes.to_str() ?? ""
+    let ack = try { std.json.decode<AckNoticesInput>(raw)? } catch { std.json.Bad { .. } => { std.sys.Stdio.eprintln("pace-check ack-notices: invalid JSON"); return 2 } }
+    let .Some(lk) = acquire_lock(paths) else { return 1 }
+    let q = match read_queue_strict(paths) {
+        .Ok(v) => v
+        .Err(err) => {
+            std.sys.Fs.Lock.release(move lk)
+            std.sys.Stdio.eprintln("pace-check ack-notices: $err")
+            return 1
+        }
+    }
+    for t in ack.unranked {
+        if !q.reported_unranked.contains(t) { q.reported_unranked.push(t.clone()) }
+    }
+    for p in ack.top_only_plans {
+        if !q.notified_top_plans.contains(p) { q.notified_top_plans.push(p.clone()) }
+    }
+    for p in ack.room_offer_plans {
+        if !q.notified_room_plans.contains(p) { q.notified_room_plans.push(p.clone()) }
+    }
+    let ok = write_json_atomic(paths.queue_file, q)
+    std.sys.Fs.Lock.release(move lk)
+    append_log(paths, simple_log(utc, "ack-notices", if ok { "ok" } else { "write-failed" }, timer.elapsed_ms()))
+    if ok { 0 } else { 1 }
+}
+
+priv fn cmd_list(paths: Paths, as_json: bool, now: std.time.Timestamp) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, sqlite.SqlShim } {
+    let utc = std.time.format_rfc3339(now)
+    let now_ms = ts_ms(now)
+    let off = file_exists(paths.off_file)
+    let turns = query_turns(paths, now_ms)
+    let paces = compute_all_paces(paths, turns.view_of(), now_ms)
+    let ranks = read_ranks(paths)
+    let queue = match read_queue_strict(paths) { .Ok(q) => q, .Err(_) => HoldQueue {} }
+    let main_id = configured_main_thread()
+    let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
+    let open_leads = query_open_leads(paths, main_id, coord_id)
+    let unranked: Vec<UnrankedLead> = []
+    for lead in open_leads {
+        if find_rank(ranks.entries.view_of(), lead.thread).is_none() {
+            unranked.push(lead.clone())
+        }
+    }
+    if as_json {
+        let rep = ListReport { utc, off, paces, ranks: ranks.entries, held: queue.held, unranked }
+        let _ = try { std.sys.Stdio.write_out("${std.json.encode(rep)}\n")?; true } catch { std.sys.IoError { .. } => false }
+        return 0
+    }
+    let out = "Pace check (${if off { "OFF" } else { "ON" }}) at $utc\n\nPlans:\n"
+    for p in paces {
+        let st = if p.over_pace { "OVER" } else { "ok" }
+        out.push("  ${p.plan}: $st (2h=${fmt_f2(p.short_agent_h_per_h)}h/h allowed=${fmt_f2(p.allowed_agent_h_per_h)}h/h left=${fmt_f2(p.left_pct)}% 24h=${fmt_f2(p.rolling_24h_hours)}h/${fmt_f2(p.rolling_24h_pts)}pts)\n")
+    }
+    out.push("\nHeld (${queue.held.len()}):\n")
+    for h in queue.held {
+        out.push("  ${h.thread} on ${h.plan} since ${h.held_since} (${h.messages.len()} msg)\n")
+    }
+    out.push("\nRanked (${ranks.entries.len()}):\n")
+    for r in ranks.entries {
+        let tag = if r.top { " [top]" } else { "" }
+        out.push("  #${r.rank} ${r.thread}$tag\n")
+    }
+    out.push("\nUnranked open leads (${unranked.len()}):\n")
+    for u in unranked {
+        out.push("  ${u.thread} (${u.plan}) — ${u.title}\n")
+    }
+    let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
+    0
+}
+
+priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+    let utc = std.time.format_rfc3339(now)
+    let now_ms = ts_ms(now)
+    if file_exists(paths.off_file) {
+        // While off, reconcile started/cancelled holds and use the same release path for every held chat.
+        let to_flush: Vec<str> = []
+        let flush_errors: u64 = 0
+        if acquire_lock(paths) is .Some(lk_off) {
+            if read_queue_strict(paths) is .Ok(q_off) {
+                let _ = reconcile_held_locked(paths, mut q_off, now_ms)
+                for h in q_off.held {
+                    if h.pending_nonce.is_empty() { to_flush.push(h.thread.clone()) }
+                }
+            }
+            std.sys.Fs.Lock.release(move lk_off)
+        }
+        let released: Vec<str> = []
+        for tid in to_flush {
+            let (ok, _) = release_one_chat(paths, tid, .None, utc, now_ms, true)
+            if ok { released.push(tid.clone()) } else { flush_errors += 1u64 }
+        }
+        let remaining: Vec<str> = []
+        if read_queue_strict(paths) is .Ok(q_after) {
+            for h in q_after.held { remaining.push(h.thread.clone()) }
+        }
+        let rep = TickReport { utc: utc.clone(), off: true, released, held: remaining, flush_errors }
+        let out = if as_json { "${std.json.encode(rep)}\n" } else { "Pace check is off (flushed=${rep.released.len()} remaining=${rep.held.len()}).\n" }
+        let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
+        return 0
+    }
+    let turns = query_turns(paths, now_ms)
+    let paces = compute_all_paces(paths, turns.view_of(), now_ms)
+    let ranks = read_ranks(paths)
+    let queue_snap = if acquire_lock(paths) is .Some(lk_rec) {
+        match read_queue_strict(paths) {
+            .Ok(q_rec) => {
+                let _ = reconcile_held_locked(paths, mut q_rec, now_ms)
+                std.sys.Fs.Lock.release(move lk_rec)
+                q_rec
+            }
+            .Err(err) => {
+                std.sys.Fs.Lock.release(move lk_rec)
+                std.sys.Stdio.eprintln("pace-check tick: $err")
+                return 1
+            }
+        }
+    } else {
+        std.sys.Stdio.eprintln("pace-check tick: could not acquire queue lock")
+        return 1
+    }
+    let to_release = pick_next_release(queue_snap, ranks.entries.view_of(), paces.view_of(), now_ms)
+    let released: Vec<str> = []
+    let flush_errors: u64 = 0
+    for tid in to_release {
+        let (ok, _) = release_one_chat(paths, tid, .None, utc, now_ms, true)
+        if ok { released.push(tid.clone()) } else { flush_errors += 1u64 }
+    }
+    let main_id = configured_main_thread()
+    let coord_id = env_or("AGENT_COORDINATOR_THREAD_ID", (read_opt(paths.coord_file) ?? "").trim())
+    let open_leads = query_open_leads(paths, main_id, coord_id)
+    let unranked_new: Vec<UnrankedLead> = []
+    let top_alerts: Vec<str> = []
+    let top_alert_plans: Vec<str> = []
+    let room_offers: Vec<str> = []
+    let room_offer_plans: Vec<str> = []
+    let still_held: Vec<str> = []
+    if acquire_lock(paths) is .Some(lk) {
+        if read_queue_strict(paths) is .Ok(q) {
+            // Clear alerts/room-offers for plans that are no longer over pace or no longer held,
+            // but DO NOT mark newly pending notices as reported until `ack-notices` confirms delivery.
+            let next_alerted: Vec<str> = []
+            let next_notified: Vec<str> = []
+            for plan in q.alerted_top_plans {
+                let over = match find_pace(paces.view_of(), plan) {
+                    .Some(p) => p.over_pace
+                    .None => false
+                }
+                if over {
+                    next_alerted.push(plan.clone())
+                    if q.notified_top_plans.contains(plan) {
+                        next_notified.push(plan.clone())
+                    } else {
+                        top_alerts.push("Pace check: $plan is over pace with only top-ranked work running; nothing was held.")
+                        top_alert_plans.push(plan.clone())
+                    }
+                }
+            }
+            q.alerted_top_plans = next_alerted
+            q.notified_top_plans = next_notified
+
+            for lead in open_leads {
+                if find_rank(ranks.entries.view_of(), lead.thread).is_none() && !q.reported_unranked.contains(lead.thread) {
+                    unranked_new.push(lead.clone())
+                }
+            }
+
+            let held_by_plan: Map<str, u64> = Map.new()
+            for h in q.held {
+                still_held.push(h.thread.clone())
+                held_by_plan.insert(h.plan.clone(), (held_by_plan.lookup(h.plan) ?? 0u64) + 1u64)
+            }
+            let next_room_notified: Vec<str> = []
+            for plan in held_by_plan.keys_view() {
+                let cnt = held_by_plan.lookup(plan) ?? 0u64
+                if best_room_plan(paces.view_of(), plan) is .Some(dest) {
+                    let key = "$plan->$dest"
+                    if q.notified_room_plans.contains(key) {
+                        next_room_notified.push(key.clone())
+                    } else {
+                        room_offers.push("Pace check: $cnt chat(s) held on $plan; $dest has room if you want to move a lead.")
+                        room_offer_plans.push(key)
+                    }
+                }
+            }
+            q.notified_room_plans = next_room_notified
+            let _ = write_json_atomic(paths.queue_file, q)
+        }
+        std.sys.Fs.Lock.release(move lk)
+    }
+    let row = simple_log(utc.clone(), "tick", if flush_errors == 0u64 { "ok" } else { "send-failed" }, timer.elapsed_ms())
+    row.detail = .Some("released=${released.len()} held=${still_held.len()} unranked=${unranked_new.len()} flush_errors=$flush_errors")
+    append_log(paths, row)
+    let rep = TickReport {
+        utc,
+        off: false,
+        released,
+        held: still_held,
+        unranked: unranked_new,
+        top_only_alerts: top_alerts,
+        top_only_plans: top_alert_plans,
+        room_offers,
+        room_offer_plans,
+        flush_errors,
+        paces,
+    }
+    let out = if as_json {
+        "${std.json.encode(rep)}\n"
+    } else {
+        "tick: released=${rep.released.len()} held=${rep.held.len()} unranked=${rep.unranked.len()} alerts=${rep.top_only_alerts.len()} room_offers=${rep.room_offers.len()}\n"
+    }
+    let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
+    0
+}
+
+priv fn usage_text() -> str {
+    "usage: pace-check <command> [args]\n\ncommands:\n  hook claude|codex|antigravity   run as a turn-start hook (reads stdin JSON)\n  mark <thread> --rank <N> [--top]\n  unmark <thread>\n  release <thread> [--message TEXT]\n  list [--json]\n  tick [--json]\n  ack-notices                     mark delivered notices reported (reads stdin JSON)\n  off                             switch off and flush held chats\n  on                              switch on\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        let _ = try { std.sys.Stdio.write_out(usage_text())?; true } catch { std.sys.IoError { .. } => false }
+        return 0
+    }
+    let paths = resolve_paths()
+    let now = now_timestamp()
+    let cmd = args[0]
+    provide { sqlite.SqlShim } {
+        if cmd == "hook" {
+            if args.len() != 2u64 {
+                std.sys.Stdio.eprintln("usage: pace-check hook claude|codex|antigravity")
+                return 2
+            }
+            return cmd_hook(paths, args[1], now, timer)
+        }
+        if cmd == "mark" { return cmd_mark(paths, args, now, timer) }
+        if cmd == "unmark" { return cmd_unmark(paths, args, now, timer) }
+        if cmd == "release" { return cmd_release(paths, args, now) }
+        if cmd == "list" { return cmd_list(paths, args.contains("--json"), now) }
+        if cmd == "tick" { return cmd_tick(paths, args.contains("--json"), now, timer) }
+        if cmd == "ack-notices" { return cmd_ack_notices(paths, now, timer) }
+        if cmd == "off" { return cmd_off(paths, now, timer) }
+        if cmd == "on" { return cmd_on(paths, now, timer) }
+    }
+    std.sys.Stdio.eprintln("pace-check: unknown command $cmd")
+    2
+}
