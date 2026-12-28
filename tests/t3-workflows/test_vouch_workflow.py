@@ -83,6 +83,12 @@ script.fails = name => name.includes('neon') ? 'the agent could not be started: 
 const r = await submit();
 same(r.calls.map(c => c.name), ['review-neon', 'retry-neon', 'review-astra', 'fallback-opus'], 'opus steps in for failed neon');
 same([r.result.passed, verify().sign_off], [true, true], 'fallback pair signs off');
+// A reviewer that finishes with an unreadable reply (not cutShort) must NOT be replaced by fallback.
+fs.appendFileSync(file, 'Updated.\n');
+script.fails = name => name.includes('neon') ? 'schema mismatch: missing findings field' : null;
+const unreadable = await submit();
+same(unreadable.calls.map(c => c.name), ['review-neon', 'review-astra'], 'unreadable reply is not replaced');
+same([unreadable.result.passed, verify().sign_off], [false, false], 'unreadable reply blocks sign-off');
 """)
 
     def test_no_pair_stops_before_review(self):

@@ -179,6 +179,7 @@ workflow("vouch", {
   let judged: Judged = { round: 0, findings: [], incomplete: [], retried: [] };
   let verifyExit = -1;
   let signed = false;
+  let finalSubmission = receipt?.submission;
   if (receipt && !findings.length) {
     const runReviewer = (seat: Reviewer, prefix: string) => Effect.gen(function* () {
       const review = (name: string) => agent.try(name, {
@@ -192,16 +193,22 @@ workflow("vouch", {
     });
     const sent = yield* Effect.all(seats.map((seat) => runReviewer(seat, "review")), { concurrency: "unbounded" });
     const doneSent = sent.filter(({ tries }) => tries.at(-1)?.outcome === "done");
-    const failedSent = sent.filter(({ tries }) => tries.at(-1)?.outcome !== "done");
-    let finalSubmission = receipt.submission;
+    const cutShortFailed = sent.filter(({ tries }) => {
+      const last = tries.at(-1);
+      return last && last.outcome !== "done" && cutShort(last);
+    });
+    const refusedSent = sent.filter(({ tries }) => {
+      const last = tries.at(-1);
+      return last && last.outcome !== "done" && !cutShort(last);
+    });
     let finalSent = sent;
-    if (failedSent.length > 0 && doneSent.length >= 1 && doneSent.length < 2) {
+    if (cutShortFailed.length > 0 && refusedSent.length === 0 && doneSent.length >= 1 && doneSent.length < 2) {
       const replacementSeat = yield* step("fallback-select", {
         returns: Schema.String,
       }, Effect.gen(function* () {
         const configured = loadSeatModels().reviewers;
         const meter = path.join(os.homedir(), ".local/share/steward-checks/allowance-check.ts");
-        const excludeArgs = failedSent.flatMap(({ seat }) => ["--exclude", seat.instanceId]);
+        const excludeArgs = cutShortFailed.flatMap(({ seat }) => ["--exclude", seat.instanceId]);
         const sel = yield* Effect.promise(() => runCommand("node", ["--experimental-strip-types", meter, "--review", run.id, ...excludeArgs],
           { timeout: 120_000, cwd: os.homedir() }));
         if (sel.code !== 0 || !sel.stdout.trim().startsWith("{")) return "";
@@ -235,7 +242,8 @@ workflow("vouch", {
               const res = yield* Effect.promise(() => runCommand(bin, args, { timeout: 60_000, env: { ...process.env, SEAT_MODELS_PATH: seatsPath } }));
               if (res.code !== 0 || !res.stdout.trim()) return "";
               const r2: Receipt = JSON.parse(res.stdout);
-              return r2.sha256 === receipt.sha256 && r2.submission ? r2.submission : "";
+              const sameSources = JSON.stringify(r2.sources ?? {}) === JSON.stringify(receipt.sources ?? {});
+              return r2.sha256 === receipt.sha256 && sameSources && r2.submission ? r2.submission : "";
             } finally {
               fs.rmSync(dir, { recursive: true, force: true });
             }
@@ -268,7 +276,7 @@ workflow("vouch", {
     if (result.judged) judged = JSON.parse(result.judged);
     if (result.error) findings.push(problem(result.error));
     // When judge refused them outright, what the reviewers said is still shown.
-    const said = result.judged ? judged.findings : sent.flatMap(({ seat, tries }) => tries.flatMap((t: any) =>
+    const said = result.judged ? judged.findings : finalSent.flatMap(({ seat, tries }) => tries.flatMap((t: any) =>
       t.outcome === "done" ? t.value.findings.map((f: any) => ({ ...f, reviewer: seat.name })) : []));
     findings.unshift(...said.map((f) => ({ ...f, line: Number(f.section) || 0, column: 0 })));
     for (const f of judged.incomplete) {
@@ -289,7 +297,7 @@ workflow("vouch", {
   const cached = receipt?.cached ?? [];
   const tooMany = yield* step("log", { returns: Schema.String }, Effect.gen(function* () {
     const row = { workflow: "vouch", run: p.name, id: run.id, stage: "end", outcome, rounds, passed, plan: p.plan === true,
-      duration_ms: Date.now() - start.started, file: path.basename(file), submission: receipt?.submission,
+      duration_ms: Date.now() - start.started, file: path.basename(file), submission: finalSubmission,
       checks: blocking.map((f) => f.kind), notes: notes.length, cached: cached.length, verify_exit: verifyExit,
       page: createHash("sha256").update(file).digest("hex").slice(0, 12), round, reviewers: seats.length,
       failures: [...retried, ...incomplete].map(({ reviewer, reason }) => ({ reviewer, reason: reason.slice(0, 500) })), error: blocking.find((f) => f.kind === "workflow")?.detail.slice(0, 500) };
