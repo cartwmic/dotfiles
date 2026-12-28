@@ -1122,16 +1122,17 @@ def build_in_flight(
             for k in thread_to_waiting_keys.get(tid, []):
                 if k not in keys:
                     keys.append(k)
-        # Check parent/root if this is a helper under a lead (not Coordinator)
-        t_rec = threads_by_id.get(tid) or {}
-        parent = str(t_rec.get("parentThreadId") or "")
-        root = str(t_rec.get("rootThreadId") or "")
-        for anc in (parent, root):
-            if anc and anc != tid and anc != coordinator_id and anc not in visited:
-                anc_rec = threads_by_id.get(anc) or {}
-                for k in keys_for_thread(anc, anc_rec.get("title", ""), anc_rec.get("pullRequests") or (), visited):
-                    if k not in keys:
-                        keys.append(k)
+        # Check parent/root ONLY when this helper did not name its own board item (4-astra-2)
+        if not keys:
+            t_rec = threads_by_id.get(tid) or {}
+            parent = str(t_rec.get("parentThreadId") or "")
+            root = str(t_rec.get("rootThreadId") or "")
+            for anc in (parent, root):
+                if anc and anc != tid and anc != coordinator_id and anc not in visited:
+                    anc_rec = threads_by_id.get(anc) or {}
+                    for k in keys_for_thread(anc, anc_rec.get("title", ""), anc_rec.get("pullRequests") or (), visited):
+                        if k not in keys:
+                            keys.append(k)
         return keys
 
     def keys_for_pr(repo, num):
@@ -1306,12 +1307,12 @@ def build_in_flight(
             detail = (" (%s)" % run["detail"]) if run.get("detail") else ""
             _add_waiting(gk, bks, str(run.get("title") or wf), "waiting on %s%s" % (wf, detail))
 
-    # 2. WAITING ON BUILD, REVIEW, OR MERGE (from watched open PRs on any live unsettled thread and pending background jobs)
+    # 2. WAITING ON BUILD, REVIEW, OR MERGE (from watched open PRs on ANY live unsettled thread, including asking/coordinator/steward chats)
     watch_threads = []
     seen_watch_tids = set()
     for t in list(db.get("threads") or []) + list(db.get("running_threads") or []) + list((db.get("unsettled_thread_meta") or {}).values()):
         tid = t.get("threadId") or ""
-        if not tid or tid in seen_watch_tids or tid == main_thread_id or tid == coordinator_id or tid in steward_set:
+        if not tid or tid in seen_watch_tids:
             continue
         seen_watch_tids.add(tid)
         watch_threads.append(t)

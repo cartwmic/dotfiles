@@ -680,8 +680,15 @@ class InFlight(unittest.TestCase):
             # 7. Open chat with NOTHING running (completed + blockedOnThreadWait, and a queued-only thread) -> NEVER Running now!
             add_thread(con, "open-idle", "p-hq", "Quiet open chat (AGENT-800)", "codex", "2026-12-28T17:00:00Z", run_status="completed", blockedOnThreadWait=True)
             add_thread(con, "queued-only", "p-hq", "Queued only chat (AGENT-801)", "codex", "2026-12-28T17:41:00Z", run_status="queued")
-            # 8. Main's own active turn -> excluded
-            add_thread(con, main_id, "p-hq", "Main", "antigravity", "2026-12-28T17:42:00Z", created_by="user", run_status="running")
+            # 8. Main's own active turn -> excluded from Running now, BUT a watched PR on it stays visible in Waiting (4-astra-1)
+            add_thread(
+                con, main_id, "p-hq", "Main", "antigravity", "2026-12-28T17:42:00Z", created_by="user", run_status="running",
+                prs=[{
+                    "repository": "cartwmic/dotfiles", "number": 3089, "url": "https://github.com/cartwmic/dotfiles/pull/3089",
+                    "snapshot": {"state": "open", "title": "Personal watch PR"},
+                    "watch": {"until": "checks", "checksPending": True, "owedChecks": ["ci-ok"], "passed": False, "failedChecks": [], "awaitingApproval": [], "startedAt": "2026-12-28T17:40:00Z"},
+                }],
+            )
             con.commit()
             con.close()
 
@@ -707,6 +714,7 @@ class InFlight(unittest.TestCase):
                 "AGENT-573": {"name": "Small repairs in the agents set-up", "state_name": "In Progress"},
                 "AGENT-757": {"name": "Empty-history restart reminds chat of new job", "state_name": "In Progress"},
                 "AGENT-760": {"name": "Helper CI fix watched after turn ended", "state_name": "In Progress"},
+                "AGENT-761": {"name": "Personal chat watched PR", "state_name": "In Progress"},
                 "AGENT-95": {"name": "Full test suite under 120s on GitHub runners", "state_name": "In Progress"},
                 "AGENT-404": {"name": "Collapse stewards into plain T3 threads", "state_name": "In Progress"},
                 "AGENT-998": {"name": "Deferred backlog item", "state_name": "Backlog"},
@@ -716,6 +724,7 @@ class InFlight(unittest.TestCase):
                 ("github.com", "cartwmic/dotfiles", 3074): ["AGENT-759"],
                 ("github.com", "cartwmic/dotfiles", 3083): ["AGENT-573"],
                 ("github.com", "cartwmic/dotfiles", 3070): ["AGENT-757"],
+                ("github.com", "cartwmic/dotfiles", 3089): ["AGENT-761"],
             }
             inf = fs.build_in_flight(
                 db=db, now=now, pace_data=pace_data, handoffs=handoffs, plane_items=plane_items,
@@ -733,13 +742,16 @@ class InFlight(unittest.TestCase):
             self.assertEqual(rev_entry["title"], "Set-up script test no longer flakes")
             self.assertIn("reviewer (neon)", rev_entry["actors"])
             self.assertIn("reviewer (astra)", rev_entry["actors"])
-            # 1-astra-1 / 2-astra-1 / 2-astra-2: watched PR with checksPending stays visible alongside active review,
-            # idle non-lead helper watch stays visible, and mixed failed+pending checks distinguish failed from pending!
+            # 1-astra-1 / 2-astra-1 / 2-astra-2 / 4-astra-1 / 4-astra-2:
+            # - watched PR with checksPending stays visible alongside active review
+            # - idle non-lead helper watch AND asking-chat watch both stay visible
+            # - helper naming AGENT-760 does NOT leak its failed check onto parent AGENT-757
             waiting_by_key = {w["boardKeys"][0]: w for w in inf["waiting"] if w["boardKeys"]}
-            self.assertEqual(set(waiting_by_key), {"AGENT-757", "AGENT-759", "AGENT-760"})
-            self.assertIn("dotfiles#3070 (linux-1)", waiting_by_key["AGENT-757"]["reasons"][0])
+            self.assertEqual(set(waiting_by_key), {"AGENT-757", "AGENT-759", "AGENT-760", "AGENT-761"})
+            self.assertEqual(waiting_by_key["AGENT-757"]["reasons"], ["waiting on build/checks for dotfiles#3070 (linux-1)"])
             self.assertIn("dotfiles#3074 (linux-1, linux-2, linux-3, linux-4)", waiting_by_key["AGENT-759"]["reasons"][0])
             self.assertIn("checks failed on dotfiles#3088 (linux-1); still waiting on checks (linux-2)", waiting_by_key["AGENT-760"]["reasons"][0])
+            self.assertEqual(waiting_by_key["AGENT-761"]["reasons"], ["waiting on build/checks for dotfiles#3089 (ci-ok)"])
             # Held bucket emits one entry per board item for multi-item lead-337 (title + open PR 3074)
             self.assertEqual([h["boardKeys"][0] for h in inf["held"]], ["AGENT-337", "AGENT-612", "AGENT-759"])
             self.assertEqual(inf["held"][0]["title"], "Reliable CI runners on Gitea and homelab")
@@ -754,7 +766,7 @@ class InFlight(unittest.TestCase):
             rendered = "\n".join(fs.format_in_flight_lines(inf, now))
             self.assertIn("## Running now (5)", rendered)
             self.assertIn("last activity 2s ago (17:41Z)", rendered)
-            self.assertIn("## Waiting on build, review, or merge (3)", rendered)
+            self.assertIn("## Waiting on build, review, or merge (4)", rendered)
             self.assertIn("## Held by allowance check (3)", rendered)
             self.assertIn("## Resting (2)", rendered)
             self.assertIn("waits for count: 24 hours of alerts, until 2026-12-29", rendered)
