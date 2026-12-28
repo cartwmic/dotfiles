@@ -253,8 +253,8 @@ def _rate_limit_diagnostic(exc: urllib.error.HTTPError) -> dict:
         if n is not None:
             diag[key] = n
 
+    retry = header("retry-after")
     try:
-        retry = header("retry-after")
         text = retry.strip() if isinstance(retry, str) and len(retry) <= 64 else ""
         if text and scrub_secrets(text) == text:
             if re.fullmatch(r"[0-9]{1,6}", text) and int(text) <= 86400:
@@ -266,7 +266,7 @@ def _rate_limit_diagnostic(exc: urllib.error.HTTPError) -> dict:
     except Exception:
         pass
 
-    if header("retry-after") is not None and not ("retry_after_s" in diag or "retry_after_utc" in diag):
+    if retry is not None and not ("retry_after_s" in diag or "retry_after_utc" in diag):
         omitted.append("retry_after")
     if omitted:
         diag["omitted"] = sorted(omitted)

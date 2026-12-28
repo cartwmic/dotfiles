@@ -190,8 +190,11 @@ class T3WorkflowsTests(unittest.TestCase):
     def test_intent_refusal_edge_cases(self):
         script = r"""
 runScenario(async () => {
-const { isIntentRefusal } = await import('file://' + path.resolve(wfDir, '../..', 'dot_local/share/agent-harness/agent_check/intent-check.ts'));
+const { isIntentRefusal, rateLimitOf } = await import('file://' + path.resolve(wfDir, '../..', 'dot_local/share/agent-harness/agent_check/intent-check.ts'));
 const assertEq = (a, b, msg) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${msg}: got ${JSON.stringify(a)}, want ${JSON.stringify(b)}`); };
+
+const busy = {status: 429, omitted: ['provider_name', 'retry_after']};
+assertEq(rateLimitOf({stderr: 'rate-limit: ' + JSON.stringify(busy)}), busy, 'invalid wait preserves other omissions');
 
 // isIntentRefusal catches both blocked and once-mode let-through
 assertEq(isIntentRefusal({ outcome: 'blocked', detail: 'dropped' }), true, 'blocked is refusal');
