@@ -151,7 +151,8 @@ class AntigravityVouchCalls(unittest.TestCase):
         cls.page.write_text("checked page")
         vouched.write_text(support.sha(cls.page.read_bytes()))
         cls.log = cls.home / "guard.jsonl"
-        cls.env = dict(os.environ, HOME=str(cls.home), AGENT_HARNESS_GUARD_LOG=str(cls.log), SHARTIFACT_API_URL=server.url,
+        base_env = {k: v for k, v in os.environ.items() if k != "T3CODE_THREAD_ID"}
+        cls.env = dict(base_env, HOME=str(cls.home), AGENT_HARNESS_GUARD_LOG=str(cls.log), SHARTIFACT_API_URL=server.url,
                        SHARTIFACT_VOUCH_BIN=str(support.write_fake_vouch(cls.home)), FAKE_VOUCHED=str(vouched))
 
         spec = importlib.util.spec_from_file_location("_vouch_adapter_agy", cls.hooks / "vouch_adapter.py")
@@ -190,6 +191,7 @@ class AntigravityVouchCalls(unittest.TestCase):
         """What the adapter answers without starting it as a program: (parsed text, exit code, the adapter's own new rows)."""
         before, log = dict(os.environ), self.home / "in-process.jsonl"
         log.unlink(missing_ok=True)
+        os.environ.pop("T3CODE_THREAD_ID", None)
         os.environ.update(self.env, AGENT_HARNESS_GUARD_LOG=str(log))
         try:
             text, code = ask(json.dumps({"toolCall": {"name": name, "args": args}, "cwd": "/tmp"}))
@@ -237,13 +239,13 @@ class AntigravityVouchCalls(unittest.TestCase):
                 out, code, rows = self.in_process(main, name, {"Path": "/a"})
                 self.assertEqual((out == {}, out.get("decision"), code, rows), (not refused, "deny" if refused else None, 0, ["adapter crashed"]))
 
-    def answer(self, raw):
-        done = subprocess.run(["sh", "-c", COMMAND], input=raw, capture_output=True, text=True, timeout=60, env=self.env)
+    def answer(self, raw, env=None):
+        done = subprocess.run(["sh", "-c", COMMAND], input=raw, capture_output=True, text=True, timeout=60, env=env or self.env)
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
-    def call(self, name, args):
-        return self.answer(json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": name, "args": args}, "cwd": "/tmp"}))
+    def call(self, name, args, env=None):
+        return self.answer(json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": name, "args": args}, "cwd": "/tmp"}), env=env)
 
     def test_an_unvouched_publish_is_refused_in_both_forms_of_an_mcp_call(self):
         for content, refused in (("not checked", True), ("<!-- vouched-file: %s -->\nchecked page" % self.page, False)):
@@ -254,6 +256,48 @@ class AntigravityVouchCalls(unittest.TestCase):
                     out = self.call(name, args)
                     self.assertEqual(out.get("decision"), "deny" if refused else None, out)
                     self.assertEqual(out == {}, not refused)
+
+    def test_create_artifact_injects_writer_thread_from_env(self):
+        vouched = {"title": "Page", "kind": "markdown", "content": "<!-- vouched-file: %s -->\nchecked page" % self.page}
+        thread = "mcp:11111111-2222-3333-4444-555555555555"
+
+        def run_create(val, name, page):
+            self.log.unlink(missing_ok=True)
+            env = dict(self.env) if val is None else dict(self.env, T3CODE_THREAD_ID=val)
+            args = {"ServerName": "shartifacts", "ToolName": "create_artifact", "Arguments": page} if name == "call_mcp_tool" else dict(page)
+            out = self.call(name, args, env=env)
+            merged = {**args, **out.get("overwrite", {})}
+            outgoing = merged["Arguments"] if name == "call_mcp_tool" else merged
+            rows = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+            outcomes = [row["outcome"] for row in rows if row.get("action") == "writer" and row.get("rule") == "shartifacts-writer"]
+            return out, outgoing, outcomes
+
+        for name in ("call_mcp_tool", "mcp_shartifacts_create_artifact"):
+            with self.subTest(name=name, case="attached"):
+                out, outgoing, outcomes = run_create(thread, name, vouched)
+                self.assertNotIn("decision", out)
+                self.assertEqual(outgoing, {**vouched, "writer_thread": thread})
+                self.assertEqual(outcomes, ["attached"])
+            with self.subTest(name=name, case="replaced"):
+                out, outgoing, outcomes = run_create(thread, name, {**vouched, "writer_thread": "guessed"})
+                self.assertNotIn("decision", out)
+                self.assertEqual(outgoing, {**vouched, "writer_thread": thread})
+                self.assertEqual(outcomes, ["replaced"])
+            with self.subTest(name=name, case="absent"):
+                out, outgoing, outcomes = run_create("   ", name, vouched)
+                self.assertEqual(out, {})
+                self.assertEqual(outgoing, vouched)
+                self.assertEqual(outcomes, ["absent"])
+
+        unvouched = {"title": "Page", "kind": "markdown", "content": "not checked"}
+        out = self.call("call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "create_artifact", "Arguments": unvouched},
+                        env=dict(self.env, T3CODE_THREAD_ID=thread))
+        self.assertEqual(out.get("decision"), "deny")
+        self.assertNotIn("overwrite", out)
+
+        out = self.call("call_mcp_tool", {"ServerName": "shartifacts", "ToolName": "update_artifact", "Arguments": {"id": "a", "archived": True}},
+                        env=dict(self.env, T3CODE_THREAD_ID=thread))
+        self.assertEqual(out, {})
 
     def test_a_write_to_the_gate_off_switch_is_refused(self):
         switch = str(self.home / ".config/agent-harness/disable-shartifact-vouch")
