@@ -1037,6 +1037,10 @@ def build_in_flight(
     for tid, meta in (db.get("unsettled_thread_meta") or {}).items():
         if tid and isinstance(meta, dict):
             threads_by_id[tid] = meta
+            for pr in meta.get("pullRequests") or []:
+                repo, num = pr.get("repository"), pr.get("number")
+                if repo and num and tid not in pr_to_thread_ids.get((repo, num), []):
+                    pr_to_thread_ids.setdefault((repo, num), []).append(tid)
     for t in db.get("threads") or []:
         tid = t.get("threadId")
         if tid:
@@ -1302,10 +1306,10 @@ def build_in_flight(
             detail = (" (%s)" % run["detail"]) if run.get("detail") else ""
             _add_waiting(gk, bks, str(run.get("title") or wf), "waiting on %s%s" % (wf, detail))
 
-    # 2. WAITING ON BUILD, REVIEW, OR MERGE (from watched open PRs on any live thread and pending background jobs)
+    # 2. WAITING ON BUILD, REVIEW, OR MERGE (from watched open PRs on any live unsettled thread and pending background jobs)
     watch_threads = []
     seen_watch_tids = set()
-    for t in list(db.get("threads") or []) + list(db.get("running_threads") or []):
+    for t in list(db.get("threads") or []) + list(db.get("running_threads") or []) + list((db.get("unsettled_thread_meta") or {}).values()):
         tid = t.get("threadId") or ""
         if not tid or tid in seen_watch_tids or tid == main_thread_id or tid == coordinator_id or tid in steward_set:
             continue
@@ -1324,12 +1328,17 @@ def build_in_flight(
             pr_bks = keys_for_pr(repo, num) or bks
             pr_gk = pr_bks[0] if pr_bks else ("pr:%s#%s" % (repo, num) if (repo and num) else gk)
             pr_short = "%s#%s" % (repo.split("/")[-1] if repo else "PR", num)
-            if watch.get("checksPending"):
-                owed = watch.get("owedChecks") or []
+            failed = watch.get("failedChecks") or []
+            pending = bool(watch.get("checksPending"))
+            owed = [c for c in (watch.get("owedChecks") or []) if c not in failed]
+            if failed and pending:
+                owed_s = (" (%s)" % ", ".join(owed)) if owed else ""
+                _add_waiting(pr_gk, pr_bks, t.get("title", pr_short), "checks failed on %s (%s); still waiting on checks%s" % (pr_short, ", ".join(failed), owed_s), t.get("link") or "")
+            elif failed:
+                _add_waiting(pr_gk, pr_bks, t.get("title", pr_short), "checks failed on %s (%s)" % (pr_short, ", ".join(failed)), t.get("link") or "")
+            elif pending:
                 owed_s = (" (%s)" % ", ".join(owed)) if owed else ""
                 _add_waiting(pr_gk, pr_bks, t.get("title", pr_short), "waiting on build/checks for %s%s" % (pr_short, owed_s), t.get("link") or "")
-            elif watch.get("failedChecks"):
-                _add_waiting(pr_gk, pr_bks, t.get("title", pr_short), "checks failed on %s (%s)" % (pr_short, ", ".join(watch["failedChecks"])), t.get("link") or "")
             elif (repo, num) in active_review_prs or (repo, num) in active_land_prs:
                 continue
             elif watch.get("until") == "merged":
