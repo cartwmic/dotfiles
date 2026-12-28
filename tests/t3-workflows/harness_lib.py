@@ -1598,6 +1598,7 @@ const runHome = async (name) => {
 };
 // A run of a workflow that suspends where `script.suspendAt` says: the run stops there (no result, no finalizer-free cleanup), the way T3 leaves a run waiting on an agent or an ask.
 async function runUntilSuspended(name, payload) {
+  script.landStep?.('waiting for '+name+' to suspend');
   const out = { suspended: false, runId: `t3run-${++runIdSeq}` };
   try {
     out.result = (await runAsync(name, payload, out.runId)).result;
@@ -1610,6 +1611,7 @@ async function runUntilSuspended(name, payload) {
 // What T3 does when a run is cancelled: it calls the workflow's `onEnd(payload, { id, outcome: "cancelled" })` once. Another outcome is what T3 passes when a run ends on its own.
 // `runId` is the id the run was started with (`runAsync` and `runUntilSuspended` return it); none is an id T3 knows from some other run.
 async function endOfRun(name, payload, outcome = 'cancelled', runId = 'unknown-' + Math.random().toString(36).slice(2, 8)) {
+  script.landStep?.('ending '+name+' '+runId+' as '+outcome);
   const wf = registered.find((w) => w.name === name);
   if (!wf || typeof wf.opts.onEnd !== 'function') throw new Error(`${name} workflow registered no onEnd`);
   inOnEnd = true;

@@ -84,7 +84,10 @@ process.env.OPENROUTER_API_BASE='http://127.0.0.1:'+server.address().port+'/api/
 // The runs that this test stopped part way. The next test runs in this process too. A run left standing would end there, when
 // a time limit cuts its call off, and its end notice would take the place of the one that test expects. So each ends here.
 const standing=[];
-const landStep = step => fs.writeFileSync(path.join(os.tmpdir(), 'land-step'), step);
+const stepFile = path.join(os.tmpdir(), 'land-step');
+const landStep = step => fs.writeFileSync(stepFile, step);
+const lastStep = () => fs.readFileSync(stepFile,'utf8');
+script.landStep = landStep;
 async function endStanding(){
  process.env.MERGE_GATE_READBACK_MS='1'; fs.writeFileSync(file('over'),'');
  if(standing.length) landStep("waiting for interrupted runs to finish");
@@ -241,11 +244,14 @@ script.reply=(name,opts)=>{
 };
 // change review, then the workflow it starts.
 async function review(pr=7,env={}){
+ landStep('starting review for '+pr);
  flush();
  execFileSync(kit,['review',String(pr)],{cwd:projectPath,env:{...process.env,...env}});
  fs.rmSync(t3SendLog,{force:true});
  const payload=JSON.parse(fs.readFileSync(file('launch')));
- const out=await going('review',payload,'review-'+(++seq));
+ const id='review-'+(++seq);
+ landStep('running review '+id);
+ const out=await going('review',payload,id);
  return {...out.result,agents:out.calls.map(c=>({name:c.name,...c.opts})),sends:threadSends(),trace:log().filter(r=>r.change_id===payload.change_id),record:readRecord(repo,pr)};
 }
 let seq=0;
@@ -262,13 +268,18 @@ const cuts={start:['pulls/7',1],taking:['show',1],load:['/issues/',1],compose:['
 // Start a run that stops at this step or reviewer, as T3 then lists it. `resume` lets it go on from there.
 // Inside land's one step the stop is a gh or t3 call that never answers, unless `answer` lets it: what a killed T3 leaves.
 async function stopAt(name,workflow,prs=[7],extra={}){
+ landStep('waiting for '+name);
+ const stopped=await pauseAt(name,workflow,prs,extra);
+ landStep('stopped at '+name);
+ return stopped;
+}
+async function pauseAt(name,workflow,prs,extra){
  flush(); script.replayJournal=null;
  if(workflow==='land'&&cuts[name]){
   const id='cut-'+(++seq), [text,count,after]=cuts[name];
   const payload={project:'p',projectPath,repo,change_id:id,notifyThreadId:'lead-thread',prs,heads:heads(prs),override:'',...(prs.length>1&&{ready:true}),...extra};
   fs.writeFileSync(file('calls'),''); fs.rmSync(file('held'),{force:true});
   fs.writeFileSync(file('cut'),JSON.stringify({id,text,count,after:!!after}));
-  landStep('waiting for '+name);
   const rest=going('land',payload,id); standing.push(rest);
   let watch;
   const reached=new Promise(done=>{
@@ -277,7 +288,6 @@ async function stopAt(name,workflow,prs=[7],extra={}){
    look(); // The backend may have moved the file before the watcher was ready.
   });
   try { assert(await Promise.race([reached,rest.then(()=>fs.existsSync(file('held')))]),name+' was not reached'); } finally { watch.close(); }
-  landStep('stopped at '+name);
   return {workflow,payload,id,journal:{},answer:()=>{ landStep('answering '+name); fs.writeFileSync(file('go-'+id),''); return rest; }};
  }
  script.suspendAt=script.suspendStepAt=at=>at===name;
@@ -305,9 +315,11 @@ const plane=()=>fs.existsSync(file('plane'))?fs.readFileSync(file('plane'),'utf8
 const threadSends=()=>sends().map(s=>({thread:s.args[2],body:s.stdin}));
 // `change` edits the finished review land finds. Only plain land starts a run with several PRs. null leaves the record that is there.
 async function land(fault='',prs=[7],override='',{change=r=>r,...extra}={}){
+ landStep('starting land for '+prs);
  data.fault=fault; flush(); fs.writeFileSync(file('calls'),''); fs.rmSync(t3SendLog,{force:true}); fs.rmSync(file('plane'),{force:true});
  if(change) for(const pr of prs) reviewed(pr,change);
  const id='attempt-'+(++seq);
+ landStep('running land '+id);
  const out=await going('land',{project:'p',projectPath,repo,prs,heads:heads(prs),override,change_id:id,...(prs.length>1&&{ready:true}),...extra},id);
  const trace=log().filter(r=>r.change_id===id);
  assert.equal(trace.filter(r=>r.stage==='result').length,1,JSON.stringify(trace));
@@ -378,7 +390,6 @@ const run=()=>{ const {prs,heads,ready}=started(); return land('',prs,'',{change
 
     def test_stop_observes_a_marker_already_written_before_watch(self):
         self.journey(r"""
-reviewed(7);
 const {promise,resolve}=Promise.withResolvers();
 going=()=>{ fs.renameSync(file('cut'),file('held')); return promise; };
 try {
@@ -1215,6 +1226,7 @@ assert.match(threadSends()[0].body, /ended: failed/);
 // Drive a real land run through merge and suspend before receipt; cancel/fail must send zero retry notices.
 fs.writeFileSync(file('calls'), ''); fs.rmSync(t3SendLog, { force: true });
 const receipt = await stopAt('receipt', 'land');
+assert.equal(lastStep(),'stopped at receipt');
 const postMerge = { runId: receipt.id };
 const pmTrace = log().filter(r => r.run === postMerge.runId);
 assert(pmTrace.some(r => r.action === 'land' && r.stage === 'merge' && r.outcome === 'ok' && r.step === 'merge'));
@@ -3011,6 +3023,7 @@ for(const at of ['start','taking']){
  assert(!calls().some(c=>c[0]==='pr'||c[1]?.includes('/statuses/')));
  assert.equal(retry.sends.length,1); assert.match(retry.sends[0].body,/retry land/);
  assert.equal((await land('',[7],'',{change:null})).outcome,'merged','the PR is free');
+ assert.match(lastStep(),/^running land attempt-/);
 }
 // T3 also tries a step again when it threw. Here the log could not be written for a while.
 reviewed(7);
@@ -3142,7 +3155,9 @@ assert.equal(again.outcome,'merged'); assert.equal(again.sends.length,0); assert
 assert.equal(again.trace.filter(r=>r.action==='serious-declined').length,1);
 // One of the two was sent before T3 stopped.
 reviewed(7,marked('declined',{},{serious:true}));
-same((await resume(await stopAt('tell-main-serious','land'))).sends.map(s=>s.thread),[mainThread]); t3Runs({});
+const seriousStop=await stopAt('tell-main-serious','land');
+assert.equal(lastStep(),'stopped at tell-main-serious');
+same((await resume(seriousStop)).sends.map(s=>s.thread),[mainThread]); t3Runs({});
 // The run told Main everything, before this message went to the Coordinator.
 const older=await stopAt('tell-coordinator','land');
 appendRow({run:older.id,change_id:older.payload.change_id,action:'land',stage:'after-merge',outcome:'ok',step:'tell-main'});
