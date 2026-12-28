@@ -14,7 +14,6 @@ from agent_check.domain.promise_check import (
     diff_new_creations,
     empty_promise_refusal,
     extract_named_references,
-    mentions_card,
     record_keys,
 )
 from agent_check.domain.models import CheckMode
@@ -29,9 +28,6 @@ class TurnEvidencePort(Protocol):
         ...
 
     def lookup_open_references(self, refs: Sequence[NamedReference]) -> LookupResult:
-        ...
-
-    def list_waiting_cards(self) -> Sequence[OpenReference]:
         ...
 
 
@@ -49,11 +45,10 @@ class PendingPromiseStatePort(StatePort, Protocol):
 def _format_backings(
     creations: Sequence[TurnCreation],
     open_refs: Sequence[OpenReference],
-    waiting_cards: Sequence[OpenReference] = (),
 ) -> List[str]:
     out: List[str] = []
     seen = set()
-    for r in (*open_refs, *waiting_cards):
+    for r in open_refs:
         line = scrub_secrets(f"Open {r.kind} {r.ref}: {r.title}")
         if line not in seen:
             seen.add(line)
@@ -68,9 +63,9 @@ def _format_backings(
     return out
 
 
-def _refusal_message(kind: str, model: str) -> str:
+def _refusal_message(request: str, model: str) -> str:
     spec = EMPTY_PROMISE_RULE
-    return f"agent-check [{spec.name} / playbook:{spec.playbook_id}]: {empty_promise_refusal(kind)} (model={model})"
+    return f"agent-check [{spec.name} / playbook:{spec.playbook_id}]: {empty_promise_refusal(request)} (model={model})"
 
 
 def run_empty_promise_check(
@@ -152,18 +147,24 @@ def run_empty_promise_check(
             record("pass", confidence=flag.confidence)
             return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
 
+    if pending and pending.selected == "one-job" and scrubbed_reply.strip():
+        state.clear_pending_promise(session_key)
+        record("pass", detail="writer-one-job")
+        return CheckOutcome(0, spec.name, spec.playbook_id, "pass", "")
+
     creations = list(evidence.read_turn_creations(transcript_path))
     if not evidence.can_verify_turn:
         mode = CheckMode.COUNT
     context = scrubbed_reply + ("\n" + pending.reply if pending else "")
-    named = extract_named_references(context)
+    selected = pending.selected if pending else ""
+    named = extract_named_references(selected + "\n" + context)
     lookup = evidence.lookup_open_references(named)
-    cards = list(evidence.list_waiting_cards()) if mentions_card(context) else []
-    records = _format_backings(creations, lookup.open_refs, cards)
-    sizes = (len(creations), len(named), len(lookup.open_refs), len(cards))
+    records = _format_backings(creations, lookup.open_refs)
+    sizes = (len(creations), len(named), len(lookup.open_refs), 0)
     if pending:
         fresh = diff_new_creations(pending.pre_refusal_keys, creations)
-        if scrubbed_reply.strip() and (fresh or pending.selected in record_keys(records)):
+        confirmed = selected in record_keys(records) or any(r.kind == "plane" and r.ref == selected for r in lookup.open_refs)
+        if scrubbed_reply.strip() and (fresh or confirmed):
             state.clear_pending_promise(session_key)
             record("followed-through", detail=backing_detail("new-work" if fresh else "writer-confirmed", *sizes))
             return CheckOutcome(0, spec.name, spec.playbook_id, "followed-through", "")
@@ -186,7 +187,7 @@ def run_empty_promise_check(
         retries=int(bool(pending)), created_epoch=now_epoch(),
     ))
     outcome = "dodged-retry" if pending else "refused"
-    message = _refusal_message(outcome, model)
+    message = _refusal_message(action_id, model)
     record(outcome, confidence=None if pending else flag.confidence, detail=detail,
            error=scrub_secrets(lookup.error_detail) if lookup.had_error else None)
     log.record_refusal(utc=utc, rule=f"{spec.name}:{spec.playbook_id}", reason=message,
@@ -196,5 +197,8 @@ def run_empty_promise_check(
     if not records:
         message += "\nNo work confirmed."
     for number, record in enumerate(records, 1):
-        message += f"\n{record}\nConfirmation command: agent-check confirm {action_id} {number}"
+        summary = " ".join(record.split())
+        if len(summary) > 240:
+            summary = summary[:239] + "…"
+        message += f"\n{summary}\nConfirmation command: agent-check confirm {action_id} {number}"
     return CheckOutcome(2, spec.name, spec.playbook_id, outcome, message)

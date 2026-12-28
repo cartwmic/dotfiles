@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from agent_check.usecases.utility_sample import recent_refusals, retries, Refusal, Retry
-from agent_check.domain.promise_check import PendingPromise
+from agent_check.domain.promise_check import PendingPromise, NamedReference, extract_named_references
 from agent_check.domain.models import ALL_RULES, LEGACY_CHURN_OSCILLATE_QUESTION, LEGACY_MODE_KEYS, CheckMode
 from agent_check.domain.routing import (
     RETIRED_ROLES,
@@ -274,15 +274,22 @@ class FileStateAdapter:
             mode=0o600,
         )
 
-    def confirm_record(self, request: str, number: int) -> str:
+    def confirm_record(self, request: str, choice: str) -> str:
         for path in self.pending_promises_dir.glob("*.json"):
             raw = self._read_json(path)
             if raw.get("request_id") != request:
                 continue
             pending = self.get_pending_promise(raw["session"])
-            if pending and pending.accepts(request, number):
-                self.set_pending_promise(replace(pending, selected=pending.choices[number - 1]))
-                return pending.session
+            if not pending or not request or pending.request_id != request:
+                continue
+            if choice == "one-job" or extract_named_references(choice) == (NamedReference("plane", choice),):
+                selected = choice
+            elif choice.isdecimal() and pending.accepts(request, int(choice)):
+                selected = pending.choices[int(choice) - 1]
+            else:
+                break
+            self.set_pending_promise(replace(pending, selected=selected))
+            return pending.session
         raise ValueError("No such pending record. Use the command from the latest stop feedback.")
 
     def clear_pending_promise(self, session: str) -> None:

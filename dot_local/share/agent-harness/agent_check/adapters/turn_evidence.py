@@ -677,16 +677,16 @@ class LiveTurnEvidenceAdapter:
         title = str(data.get("title") or "").strip()
         if not title:
             return None, None
-        body = data.get("text") or data.get("description") or ""
-        comments = [f"Comment {c.get('created_at', '')}:\n{c['text']}"
-                    for c in data.get("comments") or [] if isinstance(c, dict) and c.get("text")]
-        return OpenReference("plane", key, "\n".join([title, str(body), *comments])), None
+        comments = [c for c in data.get("comments") or () if isinstance(c, dict) and isinstance(c.get("text"), str)]
+        status = next((line.strip() for c in reversed(comments) for line in c["text"].splitlines()
+                       if line.strip() and not line.startswith("Given to:")), "")
+        return OpenReference("plane", key, f"{title} — {status}" if status else title), None
 
     def _run_gh_pr(self, num: str, repo_part: Optional[str], ref: str, timeout: float, is_bare: bool) -> Tuple[Optional[OpenReference], Optional[str]]:
         cmd = [self.gh_bin, "pr", "view", num]
         if repo_part:
             cmd.extend(["-R", repo_part])
-        cmd.extend(["--json", "state,title,body"])
+        cmd.extend(["--json", "state,title"])
         run_cwd = self._session_cwd if (not repo_part and self._session_cwd and Path(self._session_cwd).is_dir()) else None
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=run_cwd)
@@ -706,8 +706,7 @@ class LiveTurnEvidenceAdapter:
         if not isinstance(data, dict) or str(data.get("state") or "").upper() != "OPEN":
             return None, None
         title = str(data.get("title") or "").strip()
-        body = str(data.get("body") or "").strip()
-        return (OpenReference("pr", ref, f"{title}\n{body}".strip()), None) if title else (None, None)
+        return (OpenReference("pr", ref, title), None) if title else (None, None)
 
     def _lookup_pr(self, ref: str, timeout: float, candidate_repos: Sequence[str] = ()) -> Tuple[Optional[OpenReference], Optional[str]]:
         is_bare = ref.startswith("#")
@@ -745,25 +744,6 @@ class LiveTurnEvidenceAdapter:
         if not row or not isinstance(row[1], str) or not row[1].strip():
             return None, None
         return OpenReference("card", str(row[0])[:12], row[1].strip()), None
-
-    def list_waiting_cards(self) -> Sequence[OpenReference]:
-        if not self.t3_db.is_file():
-            return ()
-        try:
-            with closing(sqlite3.connect(self.t3_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=2.0)) as conn:
-                rows = conn.execute(
-                    "SELECT run_id, json_extract(input_json, '$.decision') "
-                    "FROM workflow_runs "
-                    "WHERE workflow = 'decision' AND status = 'waiting' "
-                    "LIMIT 25"
-                ).fetchall()
-        except sqlite3.Error:
-            return ()
-        out = []
-        for run_id, decision in rows:
-            if isinstance(run_id, str) and isinstance(decision, str) and decision.strip():
-                out.append(OpenReference("card", run_id[:12], decision.strip()))
-        return tuple(out)
 
     def lookup_open_references(self, refs: Sequence[NamedReference]) -> LookupResult:
         out: List[OpenReference] = []
