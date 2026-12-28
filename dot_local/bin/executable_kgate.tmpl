@@ -949,7 +949,7 @@ def shm_resources(memory, memory_limit, shm, scratch_extra=None, booked=None):
     return plus_mem(memory, on_top(booked or scratch_extra)), plus_mem(memory_limit or memory, on_top(scratch_extra))
 
 
-def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None, scratch_extra=None, files=None, unknown=None, pool_labels=()):
+def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None, scratch_extra=None, files=None, unknown=None, pool_labels=(), queue_active=None):
     """The Secrets and the Pod for one job, as one List. job = the id (also the pod's name). `ephemeral` is the pod's ephemeral-storage request (with `docker`, the pod's total: the sidecar's share is taken out for the job container);
     `ephemeral_limit` is the limit (the kubelet evicts a pod that writes past it); unset, it is EPHEMERAL_LIMIT_DEFAULT, or the request when that is larger.
     `priority_class` is the pod's PriorityClass; `cpu_limit` is the CPU limit, default `cpu` (the request). `files` is {"size", "own"} for a profile's files_in_memory (files_volume). `docker` is the profile's [docker] table: the pod then has a
@@ -1011,6 +1011,13 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
     if not node:   # the machines get about as many jobs each; soft, so a job still starts when they cannot
         pod["topologySpreadConstraints"] = [{"maxSkew": SPREAD_SKEW, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "ScheduleAnyway",
                                              "labelSelector": {"matchLabels": {"app": "kgate"}}}]
+    if queue_active:
+        # Prefer a different machine for each worker without making a busy machine mandatory.
+        run = hashlib.sha256(os.fsencode(os.path.dirname(queue_active))).hexdigest()[:32]
+        labels["kgate-workflow"] = run
+        pod["affinity"]["podAntiAffinity"] = {"preferredDuringSchedulingIgnoredDuringExecution": [
+            {"weight": 100, "podAffinityTerm": {"topologyKey": "kubernetes.io/hostname",
+             "labelSelector": {"matchLabels": {"kgate-workflow": run}}}}]}
     for volume, mount in tmpfs_volumes(scratch, tmp, shm):
         pod["volumes"].append(volume)
         container["volumeMounts"].append(mount)
@@ -3858,7 +3865,7 @@ class Job:
             manifests = pod_manifests(self.id, image, cpu, mem, o.node, secret_env, pull, job["uid"], memory_limit=mem_limit,
                                       ephemeral=prof["ephemeral_storage"] or (EPHEMERAL_IN_MEMORY if prof["files_in_memory"] else EPHEMERAL_DEFAULT), ephemeral_limit=prof["ephemeral_storage_limit"],
                                       priority_class=prof["priority_class"] or PRIORITY_CLASS, cpu_limit=prof["cpu_limit"],
-                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"], scratch_extra=prof["scratch_extra"], files=memory_files, unknown=self.code_label, pool_labels=pool_labels)
+                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"], scratch_extra=prof["scratch_extra"], files=memory_files, unknown=self.code_label, pool_labels=pool_labels, queue_active=self.queue_active)
             if prof["docker"]:
                 self.sidecar = "dind"
                 self.rec["services"] = ["docker"]

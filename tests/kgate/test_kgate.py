@@ -281,7 +281,7 @@ class PodSpec(unittest.TestCase):
     def pod(self, **kw):
         args = dict(job="kgate-1-2", image=DIGEST, cpu=3, memory="6Gi", node=None, secret_env={}, pull=None, memory_limit=None,
                     ephemeral=K.EPHEMERAL_DEFAULT, ephemeral_limit=None)
-        extra = {k: kw.pop(k) for k in ("priority_class", "cpu_limit", "pool_labels") if k in kw}   # passed only when a test sets them: the defaults are the signature's own
+        extra = {k: kw.pop(k) for k in ("priority_class", "cpu_limit", "pool_labels", "queue_active") if k in kw}   # passed only when a test sets them: the defaults are the signature's own
         args.update(kw)
         items = K.pod_manifests(args["job"], args["image"], args["cpu"], args["memory"], args["node"], args["secret_env"], args["pull"],
                                 memory_limit=args["memory_limit"], ephemeral=args["ephemeral"],
@@ -432,6 +432,21 @@ class PodSpec(unittest.TestCase):
         self.assertEqual(after["memory"], 3168 * mib)
         for used in (None, 5200 * mib):
             self.assertEqual(K.workflow_reservation(before, 2, used, 768 * mib), dict(before, cpu=2))
+
+    def test_workflow_workers_prefer_separate_hosts_without_requiring_either(self):
+        def preference(path):
+            pod = self.pod(pool_labels=[K.NODE_LABEL + "-large"], queue_active=path)[0]
+            affinity = pod["spec"]["affinity"]
+            self.assertNotIn("kubernetes.io/hostname", str(affinity["nodeAffinity"]))
+            anti = affinity["podAntiAffinity"]
+            self.assertNotIn("requiredDuringSchedulingIgnoredDuringExecution", anti)
+            term = anti["preferredDuringSchedulingIgnoredDuringExecution"][0]["podAffinityTerm"]
+            self.assertEqual(term["topologyKey"], "kubernetes.io/hostname")
+            run = pod["metadata"]["labels"]["kgate-workflow"]
+            self.assertEqual(term["labelSelector"]["matchLabels"], {"kgate-workflow": run})
+            return run
+        self.assertEqual(preference("one/active-1"), preference("one/active-2"))
+        self.assertNotEqual(preference("one/active-1"), preference("two/active-1"))
 
     def test_a_compiler_wait_only_blocks_jobs_that_need_the_same_pool(self):
         large, compiler = K.NODE_LABEL + "-large", K.NODE_LABEL + "-avx2"
