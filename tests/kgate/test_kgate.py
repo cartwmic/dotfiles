@@ -1878,6 +1878,7 @@ class Black(unittest.TestCase):
     def test_wide_workflow_pool_uses_a_large_worker_and_respects_explicit_cpu(self):
         git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
         self.profile(cpu=1, extra="cpu_limit = 4")
+        (self.repo / "tests/t3-workflows").mkdir(parents=True)
         (self.repo / "scripts").mkdir()
         (self.repo / "scripts/ci-par.py").write_text('print("ok")\n')
         command = ("--", "python3", "scripts/ci-par.py", "--folder", "tests/t3-workflows")
@@ -2882,6 +2883,7 @@ class Black(unittest.TestCase):
     def test_cancel_shared_run_by_parent_id_stops_both_workers(self):
         git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
         (self.repo / "scripts").mkdir()
+        (self.repo / "tests/t3-workflows").mkdir(parents=True)
         shutil.copy(ROOT / "scripts/ci-par.py", self.repo / "scripts")
         # The shared render is normally read by Python. This test also launches
         # it by name, so install private executables outside CI's shared memory.
@@ -2900,8 +2902,8 @@ class Black(unittest.TestCase):
                "KGATE_SPLIT_PORTS": "0", "FAKE_NODES": "left right", "FAKE_LARGE": "left right",
                "FAKE_LABELS": "left=yes right=yes", "FAKE_POD": "pulling"}
         self.second_client = True
-        proc = subprocess.Popen([str(commands / "kgate"), "--", "python3", "scripts/ci-par.py",
-                                 "--folder", "tests/t3-workflows"], cwd=self.repo, env=env,
+        proc = subprocess.Popen([str(commands / "kgate"), "--", "python3", "../scripts/ci-par.py",
+                                 "t3-workflows/"], cwd=self.repo / "tests", env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
             # safety-deadline: the two clients must create their pods before cancellation.

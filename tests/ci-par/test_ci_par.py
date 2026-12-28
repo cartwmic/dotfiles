@@ -710,11 +710,17 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
             """,
         )
 
-    def _run_ci_par(self, args, extra_env):
+    def _run_ci_par(self, args, extra_env, cwd=None):
         env = {k: v for k, v in os.environ.items() if k != "CI_POOL_SHARD"}
         env.update({"MARKS": str(self.marks), "GITHUB_RUN_ID": "99", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "deadbeef"})
         env.update(extra_env)
-        r = subprocess.run([sys.executable, str(RUNNER), *args], cwd=self.root, env=env, capture_output=True, text=True, timeout=120)
+        scripts = self.root / "scripts"
+        scripts.mkdir(exist_ok=True)
+        for script in ("ci-par.py", "ci-par-suites.py", "ci-par-fork.py"):
+            shutil.copyfile(RUNNER.with_name(script), scripts / script)
+        cwd = cwd or self.root
+        r = subprocess.run([sys.executable, os.path.relpath(scripts / RUNNER.name, cwd), *args],
+                           cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
         return r.returncode, r.stdout + r.stderr
 
     def test_native_launch_keeps_crash_first_and_runs_the_retained_suites_in_weight_order(self):
@@ -1138,6 +1144,10 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                     rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": str(width), "KGATE_WIDE_POOL": ""})
                     self.assertNotEqual(rc, 0, out)
                     self.assertIn("duplicate test id test_land_workflow.Land.test_once", out)
+        for args in (["t3-workflows/"], ["--folder", "t3-workflows"]):
+            rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": "8", "KGATE_WIDE_POOL": ""}, self.root / "tests")
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn("duplicate test id test_land_workflow.Land.test_once", out)
         # The ordinary multi-suite backup keeps its existing result rules.
         rc, out = self._run_ci_par(["tests/release-skills", self.mod.SHARD_DIR],
                                    {"CI_PAR_JOBS": "4", "KGATE_WIDE_POOL": ""})
@@ -1145,7 +1155,10 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
 
     def test_wide_workflow_pool_with_other_suites_uses_all_workers(self):
         self._write_suite("tests/other", "test_other.py", "import unittest\nclass Other(unittest.TestCase):\n    def test_other(self): pass\n")
-        for args in (["--folder", self.mod.SHARD_DIR], ["tests/other", self.mod.SHARD_DIR]):
+        for args, width, wide, cwd in ((["--folder", self.mod.SHARD_DIR], "8", "", self.root),
+                                       ([self.mod.SHARD_DIR + "/"], "8", "", self.root),
+                                       (["t3-workflows/"], "16", "", self.root / "tests"),
+                                       (["tests/other", self.mod.SHARD_DIR], "8", "1", self.root)):
             sock_path, arrived, thread = self._barrier(5)
             self._write_suite(self.mod.SHARD_DIR, self.mod.LAND_FILE, f"""
                 import os, socket, unittest
@@ -1158,7 +1171,7 @@ class ShardedPoolEndToEndTest(unittest.TestCase):
                             self.assertEqual(conn.recv(2), b"ok")
                     test_a = test_b = test_c = test_d = test_e = meet
             """)
-            rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": "8", "KGATE_WIDE_POOL": "1"})
+            rc, out = self._run_ci_par(args, {"CI_PAR_JOBS": width, "KGATE_WIDE_POOL": wide}, cwd)
             thread.join(timeout=5)
             self.assertEqual(rc, 0, out)
             self.assertEqual(len(arrived), 5, out)
