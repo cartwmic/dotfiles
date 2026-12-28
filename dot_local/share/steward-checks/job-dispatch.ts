@@ -198,7 +198,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         const candidate = reviewPlan(reviewers, rule, writer, { prior, changesPerHour });
         const plan = unread.length && candidate?.accounts.some(key => !prior.includes(key)) ? null : candidate;
         const claude = weekly.find(a => account(a) === "claudeAgent");
-        const detail = { rule, writer,
+        const detail = { rule, writer, prior,
           reading: claude?.resetsAt ? { claude_left: claude.left, claude_at: claude.readingAt, claude_reset: claude.resetsAt } : undefined,
           forecast: launch?.reviews, repo: request.repo, pr: request.pr, reviewRun: args[1],
           ...(plan ?? { reason: unread.length ? "Wait for a fresh allowance reading for " + unread.join(", ") :
@@ -368,7 +368,7 @@ export async function dispatch(home: string, dir: string, rows: Judged[], histor
         start.at = new Date().toISOString();
         save();
         if (!start.id) throw Error("Start unconfirmed. Check T3 before retrying.");
-        log("started", { id: start.id, item, kind, account: pick.key, points: start.cost });
+        log("started", { id: start.id, item, kind, account: pick.key, points: start.cost, reviewPlan: plans.get(chosen) });
         return "Started " + start.id;
       }
       return "Recorded job costs";
