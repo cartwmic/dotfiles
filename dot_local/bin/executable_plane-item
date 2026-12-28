@@ -854,6 +854,7 @@ def with_comments(plane, project_id, rows, entries, since):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         fresh = path.with_name("%s.%d" % (path.name, os.getpid()))
+        fresh.touch(mode=0o600)  # the comments are private
         fresh.write_text(json.dumps(kept))
         os.replace(fresh, path)
     except OSError:

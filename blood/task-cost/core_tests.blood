@@ -1,7 +1,7 @@
 namespace taskcost
 
 test "share splits each kind by tokens and adds up to the row" {
-    let costs = [CostRow { day: "d", provider: "codex", model: "m", kinds: [3.0, 1.0, 0.0, 2.0] }]
+    let costs = [CostRow { day: "d", provider: "codex", model: "m", kinds: [3.0, 1.0, 0.0, 2.0], tokens: [3u64, 5u64, 0u64, 2u64] }]
     let turns = [
         Turn { thread: "a", day: "d", provider: "codex", model: "m", tokens: [1u64, 0u64, 0u64, 1u64] },
         Turn { thread: "b", day: "d", provider: "codex", model: "m", tokens: [2u64, 0u64, 0u64, 1u64] },
@@ -19,15 +19,35 @@ test "share splits each kind by tokens and adds up to the row" {
 }
 
 test "cost with no matching tokens is not placed" {
-    let costs = [CostRow { day: "d", provider: "claude", model: "opus", kinds: [1.0, 0.0, 0.0, 0.0] }]
+    let costs = [CostRow { day: "d", provider: "claude", model: "opus", kinds: [1.0, 0.0, 0.0, 0.0], tokens: [5u64, 0u64, 0u64, 0u64] }]
     let turns = [Turn { thread: "a", day: "d", provider: "claude", model: "sonnet", tokens: [5u64, 0u64, 0u64, 0u64] }]
     let out = share(costs, turns)
     assert(out.len() == 1u64)
     assert(out[0u64].thread.is_empty())
 }
 
+test "a chat pays only for its own part of the tokens T3 counted" {
+    // One chat's turns explain 10 of 40 tokens, over two source folders.
+    let row = CostRow { day: "d", provider: "antigravity", model: "opus", kinds: [2.0, 0.0, 0.0, 0.0], tokens: [20u64, 0u64, 0u64, 0u64] }
+    let costs = merged([row.clone(), row])
+    assert(costs.len() == 1u64)
+    let out = share(costs.view_of(), [Turn { thread: "a", day: "d", provider: "antigravity", model: "opus", tokens: [10u64, 0u64, 0u64, 0u64] }])
+    let a = 0.0
+    let rest = 0.0
+    for s in out.view_of() { if s.thread == "a" { a = a + s.dollars } else { rest = rest + s.dollars } }
+    assert(a > 0.999 && a < 1.001)
+    assert(rest > 2.999 && rest < 3.001)
+}
+
+test "a turn with no model is not placed when its provider had two models that day" {
+    let one = CostRow { day: "d", provider: "codex", model: "x", kinds: [1.0, 0.0, 0.0, 0.0], tokens: [5u64, 0u64, 0u64, 0u64] }
+    let two = CostRow { day: "d", provider: "codex", model: "y", kinds: [1.0, 0.0, 0.0, 0.0], tokens: [5u64, 0u64, 0u64, 0u64] }
+    let out = share([one, two], [Turn { thread: "a", day: "d", provider: "codex", model: "", tokens: [5u64, 0u64, 0u64, 0u64] }])
+    for s in out.view_of() { assert(s.thread.is_empty()) }
+}
+
 test "effort suffix and nameless turns match the cost row" {
-    let costs = [CostRow { day: "d", provider: "antigravity", model: "gemini-4-neon", kinds: [2.0, 0.0, 0.0, 0.0] }]
+    let costs = [CostRow { day: "d", provider: "antigravity", model: "gemini-4-neon", kinds: [2.0, 0.0, 0.0, 0.0], tokens: [2u64, 0u64, 0u64, 0u64] }]
     let turns = [
         Turn { thread: "a", day: "d", provider: "antigravity", model: "gemini-4-neon-medium", tokens: [1u64, 0u64, 0u64, 0u64] },
         Turn { thread: "b", day: "d", provider: "antigravity", model: "", tokens: [1u64, 0u64, 0u64, 0u64] },
@@ -76,7 +96,8 @@ priv fn book() -> Book {
     let _ = shared.insert("main")
     let checks: Set<str> = Set.new()
     let _ = checks.insert("vouch")
-    let _ = checks.insert("lead")
+    let _ = checks.insert("landing")
+    links.insert("landing", [Link { item: "AGENT-1", how: "title" }])
     Book { links: links, events: events, parents: parents, created: created, shared: shared, checks: checks }
 }
 
@@ -89,8 +110,10 @@ test "a chat with one task keeps all its turns, and a helper follows its parent"
     assert(place("main", "2026-12-27T01", "2026-12-27T02", b).bucket == "all tasks")
     assert(place("helper3", "2026-12-27T01", "2026-12-27T02", b).bucket == "all tasks")
     assert(place("vouch", "2026-12-27T01", "2026-12-27T02", b).bucket == "checks")
+    assert(place("landing", "2026-12-27T01", "2026-12-27T02", b).bucket == "checks")
     assert(place("lead", "2026-12-27T01", "2026-12-27T02", b).bucket == "AGENT-1")
-    assert(place("told", "2026-12-27T01", "2026-12-27T01", b).bucket == "AGENT-3")
+    assert(place("told", "2026-12-27T01", "2026-12-27T01", b).how == "before the first known time: AGENT-3")
+    assert(place("told", "2026-12-29T01", "2026-12-29T01", b).bucket == "AGENT-3")
 }
 
 test "a chat with several tasks is split by the time each was given" {
@@ -145,6 +168,25 @@ test "a turn after a message that only named another task is not placed" {
     assert(place("both", "2026-12-27T08", "2026-12-27T08", b).bucket == "AGENT-2")
     assert(place("both", "2026-12-28T06", "2026-12-28T06", b).bucket == "AGENT-2")
     assert(place("both", "2026-12-28T08", "2026-12-28T08", b).how == "nothing newer than a day: AGENT-1 AGENT-2")
+}
+
+test "one task in messages does not take what a message for several, or about another, left open" {
+    let b = book()
+    b.events.insert("mix", [
+        Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-7", how: "message" },
+        Event { at: "2026-12-27T04", until: "2026-12-28T04", item: "several tasks", how: "message" },
+    ])
+    b.events.insert("other", [
+        Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "AGENT-7", how: "message" },
+        Event { at: "2026-12-27T04", until: "2026-12-28T04", item: "AGENT-9", how: "named" },
+    ])
+    b.events.insert("open", [Event { at: "2026-12-27T02", until: "2026-12-28T02", item: "several tasks", how: "message" }])
+    b.parents.insert("open", "lead")
+    assert(place("mix", "2026-12-27T03", "2026-12-27T03", b).bucket == "AGENT-7")
+    assert(place("mix", "2026-12-27T05", "2026-12-27T05", b).bucket == "several tasks")
+    assert(place("other", "2026-12-27T03", "2026-12-27T03", b).bucket == "AGENT-7")
+    assert(place("other", "2026-12-27T05", "2026-12-27T05", b).bucket == "several tasks")
+    assert(place("open", "2026-12-27T03", "2026-12-27T03", b).bucket == "several tasks")
 }
 
 test "a review chat's title names its pull request, and workflow checks are known by name" {

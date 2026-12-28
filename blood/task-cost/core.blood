@@ -1,12 +1,13 @@
 /// Pure part of task-cost: share T3's daily cost over chats by tokens, and place each chat on a task by its links.
 namespace taskcost
 
-/// One row of `t3 usage cost`: a day, provider and model with dollars per kind of token.
+/// One row of `t3 usage cost`: a day, provider and model with dollars and tokens per kind of token.
 pub struct CostRow {
     pub day: str,
     pub provider: str,
     pub model: str,
     pub kinds: Vec<f64>,
+    pub tokens: Vec<u64>,
 }
 
 /// One finished turn with its token counts per kind (fresh input, cache read, cache write, output). `thread` is whatever
@@ -69,6 +70,37 @@ pub fn plain_model(model: str) -> str {
     if name == "gemini-helium" { "gemini-4-helium" } else { name }
 }
 
+/// T3 gives one row per source folder. Turns do not say which folder, so rows of one day, provider and model become one.
+pub fn merged(costs: [CostRow]) -> Vec<CostRow> {
+    let out: Vec<CostRow> = []
+    let at: Map<str, u64> = Map.new()
+    for c in costs {
+        let key = "${c.day}\t${c.provider}\t${c.model}"
+        let i = at.lookup(key) ?? out.len()
+        if i == out.len() {
+            at.insert(key, i)
+            out.push(c.clone())
+            continue
+        }
+        for k in 0u64..KINDS {
+            out[i].kinds[k] = out[i].kinds[k] + c.kinds[k]
+            out[i].tokens[k] = out[i].tokens[k] + c.tokens[k]
+        }
+    }
+    out
+}
+
+/// The only model its provider was charged for that day, else empty.
+priv fn only_model(costs: [CostRow], day: str, provider: str) -> str {
+    let found = ""
+    for c in costs {
+        if c.day != day || c.provider != provider { continue }
+        if !found.is_empty() { return "" }
+        found = c.model.clone()
+    }
+    found
+}
+
 priv fn has_row(costs: [CostRow], day: str, provider: str, model: str) -> bool {
     for c in costs {
         if c.day == day && c.provider == provider && c.model == model { return true }
@@ -76,16 +108,17 @@ priv fn has_row(costs: [CostRow], day: str, provider: str, model: str) -> bool {
     false
 }
 
-/// Shares every cost row over the turns of its day, provider and model, each kind of token by itself.
-/// A turn with no model counts for every model of its provider. Cost with no matching tokens goes to thread "".
+/// Shares every cost row over the turns of its day, provider and model, each kind of token by itself (`costs` as `merged` gives them).
+/// A turn pays for its own part of the tokens T3 counted. What no turn accounts for (helpers inside a program, turns
+/// without a count) goes to thread "". A turn with no model counts only when its provider had one model that day.
 pub fn share(costs: [CostRow], turns: [Turn]) -> Vec<Share> {
     let out: Vec<Share> = []
     for c in costs {
         let weights: Map<str, Vec<u64>> = Map.new()
         for t in turns {
             if t.day != c.day || t.provider != c.provider { continue }
-            let name = if t.model.is_empty() || has_row(costs, t.day, t.provider, t.model) { t.model.clone() } else { plain_model(t.model) }
-            if !name.is_empty() && name != c.model { continue }
+            let name = if t.model.is_empty() { only_model(costs, t.day, t.provider) } else if has_row(costs, t.day, t.provider, t.model) { t.model.clone() } else { plain_model(t.model) }
+            if name != c.model { continue }
             let w = weights.lookup(t.thread) ?? [0u64, 0u64, 0u64, 0u64]
             for k in 0u64..KINDS { w[k] = w[k] + t.tokens[k] }
             weights.insert(t.thread.clone(), w)
@@ -95,12 +128,14 @@ pub fn share(costs: [CostRow], turns: [Turn]) -> Vec<Share> {
         for k in 0u64..KINDS {
             let cost = c.kinds[k]
             if cost == 0.0 { continue }
-            let all = 0u64
-            weights.for_each { _th, w => all = all + w[k] }
+            let known = 0u64
+            weights.for_each { _th, w => known = known + w[k] }
+            let all = std.num.max(known, c.tokens[k])
             if all == 0u64 {
                 unplaced = unplaced + cost
                 continue
             }
+            unplaced = unplaced + cost * (all - known).to_f64() / all.to_f64()
             weights.for_each { th, w =>
                 if w[k] > 0u64 {
                     let before = per.lookup(th) ?? 0.0
@@ -250,10 +285,10 @@ pub fn is_check(title: str) -> bool {
     false
 }
 
-/// Places one turn. A chat tied to one task puts all its turns there. In a chat tied to several, a turn goes to the task
-/// given last before it began (`events` are in order of time). That holds for a day, and a
+/// Places one turn. A chat tied to one task puts all its turns there, but when only a dated message or
+/// comment ties it, the turns before that stay "several tasks". In a chat that several tasks were given to or named in, a turn goes to the task given last before it began (`events` are in order of time). That holds for a day, and a
 /// message that names the task again renews it. A turn before the first known time, one after a message that only named another task, and one during which the task changed stay "several tasks".
-/// Main and the Coordinator serve "all tasks", whatever they are linked to. A chat with no tie is placed where its parent chat stood when it was made.
+/// Main and the Coordinator serve "all tasks", and workflow checks and landings are "checks", whatever they are linked to. A chat with no tie is placed where its parent chat stood when it was made.
 pub fn place(thread: str, start: str, end: str, book: Book) -> Placed {
     let cur = thread.clone()
     let from = start.clone()
@@ -263,6 +298,7 @@ pub fn place(thread: str, start: str, end: str, book: Book) -> Placed {
         if book.shared.contains(cur) {
             return Placed { bucket: "all tasks", how: if via_parent { "helper of Main or the Coordinator" } else { "Main or the Coordinator" } }
         }
+        if book.checks.contains(cur) { return Placed { bucket: "checks", how: "workflow" } }
         let own = book.links.lookup(cur) ?? []
         let events = book.events.lookup(cur) ?? []
         let items: Vec<str> = []
@@ -271,16 +307,26 @@ pub fn place(thread: str, start: str, end: str, book: Book) -> Placed {
             if !items.contains(l.item) { items.push(l.item.clone()) }
             if !hows.contains(l.how) { hows.push(l.how.clone()) }
         }
+        let mixed = false
         for e in events.view_of() {
+            if e.item == "several tasks" { mixed = true }
             if e.item == "several tasks" || e.how == "named" { continue }
             if !items.contains(e.item) { items.push(e.item.clone()) }
             if own.is_empty() && !hows.contains(e.how) { hows.push(e.how.clone()) }
         }
-        if !items.is_empty() {
+        // A name alone is no tie, but beside a tie that only messages gave it is a reason to doubt.
+        if own.is_empty() && !items.is_empty() {
+            for e in events.view_of() { if e.how == "named" && !items.contains(e.item) { mixed = true } }
+        }
+        if !items.is_empty() || mixed {
             hows.sort()
             let how = std.text.join(hows, "+")
-            let bucket = items[0u64].clone()
-            if items.len() > 1u64 {
+            let bucket = if items.is_empty() { "several tasks" } else { items[0u64].clone() }
+            if own.is_empty() && !mixed && items.len() == 1u64 && events[0u64].at > from {
+                bucket = "several tasks"
+                how = "before the first known time: ${items[0u64]}"
+            }
+            if items.len() > 1u64 || mixed {
                 items.sort()
                 bucket = "several tasks"
                 how = "before the first known time"
@@ -313,7 +359,6 @@ pub fn place(thread: str, start: str, end: str, book: Book) -> Placed {
             if via_parent { how = "parent chat (${how})" }
             return Placed { bucket: bucket, how: how }
         }
-        if book.checks.contains(cur) { return Placed { bucket: "checks", how: "workflow" } }
         let p = book.parents.lookup(cur) ?? ""
         if p.is_empty() || p == cur { break }
         let made = book.created.lookup(cur) ?? ""

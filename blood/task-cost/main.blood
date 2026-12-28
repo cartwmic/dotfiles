@@ -4,9 +4,9 @@ priv const USAGE: str = """
 task-cost --since DAY [--until DAY] [--rows]: what each board task cost and which models worked on it.
 
 Every dollar is T3's own figure from `t3 usage cost` (API-equivalent, UTC days). Each row of it (day, provider,
-model) is shared over the chats whose finished turns used that model that day, each kind of token by itself.
+model) goes to the chats whose finished turns used that model that day, each for its part of the tokens T3 counted.
 A chat is placed on a task by its links, and each cost says which link placed it:
-  given to       the board item has a "Given to: <chat>" line (items changed since DAY)
+  given to       the board item has a "Given to: <chat>" line
   pull request   a pull request linked to the chat has a "Plane: KEY" line
   review title   the chat reviews a pull request named in its title, and that has a "Plane: KEY" line
   title          the chat's title names the item, e.g. "(AGENT-713)"
@@ -15,13 +15,14 @@ A chat is placed on a task by its links, and each cost says which link placed it
   parent chat    the chat has none of these, and a parent chat has (helpers, delegates)
 A chat tied to several tasks is split by time: each turn goes to the task given last before it began ("Given to:"
 comments and messages), which holds for a day unless renewed, and the line says since when. Turns before the first known time, after a message for several
-tasks or one that only names another task, or during which the task changed stay "several tasks". Main and the Coordinator with their helpers
-("all tasks") and workflow checks and landings with no link ("checks") are shared. They, "several tasks", chats with
-no link, and cost with no matching turn stand on lines of their own; nothing is spread by guess. Lines add up to T3's total.
+tasks or one that only names another task, or during which the task changed stay "several tasks", also in a chat that
+only a dated comment or message ties to a task. Main and the Coordinator with their helpers
+("all tasks") and workflow checks and landings ("checks") are shared. They, "several tasks", chats with
+no link, and cost that no counted turn accounts for ("no turn", such as helpers inside a program) stand on lines of their own; nothing is spread by guess. Lines add up to T3's total.
 
 --rows prints tab-separated lines: day, task, link, provider/model, micro-dollars, chat.
 It reads T3's database read-only and prints no message text.
-Exit 0: done. 1: T3, the board or GitHub could not be read as expected. 2: bad arguments or the sum is off.
+Exit 0: done (a repository GitHub could not read is named on stderr). 1: T3 or the board could not be read as expected. 2: bad arguments or the sum is off.
 """
 
 priv struct Stop {
@@ -96,7 +97,7 @@ priv fn line(name: str, d: f64, total: f64) needs { std.sys.Stdio } {
 }
 
 priv const COST_HEAD: str = "select json_extract(?1,'$.contractVersion'), json_extract(?1,'$.timeZone'), coalesce(json_extract(?1,'$.costUsd'),0), coalesce(json_extract(?1,'$.unpricedRecords'),0)"
-priv const COST_ROWS: str = "select json_extract(value,'$.day'), json_extract(value,'$.provider'), json_extract(value,'$.model'), coalesce(json_extract(value,'$.costUsd'),0), coalesce(json_extract(value,'$.categoryCostUsd.input'),0), coalesce(json_extract(value,'$.categoryCostUsd.cacheRead'),0), coalesce(json_extract(value,'$.categoryCostUsd.cacheWrite'),0), coalesce(json_extract(value,'$.categoryCostUsd.output'),0) from json_each(?1,'$.buckets')"
+priv const COST_ROWS: str = "select json_extract(value,'$.day'), json_extract(value,'$.provider'), json_extract(value,'$.model'), coalesce(json_extract(value,'$.costUsd'),0), coalesce(json_extract(value,'$.categoryCostUsd.input'),0), coalesce(json_extract(value,'$.categoryCostUsd.cacheRead'),0), coalesce(json_extract(value,'$.categoryCostUsd.cacheWrite'),0), coalesce(json_extract(value,'$.categoryCostUsd.output'),0), coalesce(json_extract(value,'$.totals.uncachedInputTokens'),0), coalesce(json_extract(value,'$.totals.cachedInputTokens'),0), coalesce(json_extract(value,'$.totals.cacheCreationTokens'),0), coalesce(json_extract(value,'$.totals.outputTokens'),0) from json_each(?1,'$.buckets')"
 /// Turns have no index on time: start from the provider threads updated since the first day (T3 updates one whenever its turn finishes).
 priv const TURNS: str = "with x as (select t.thread_id th, substr(t.completed_at,1,10) d, coalesce(t.started_at,t.completed_at) st, t.completed_at en, p.driver dr, json_extract(t.payload_json,'$.turnTokenUsage') u from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id where p.updated_at >= ?1 and t.completed_at >= ?1 and t.completed_at < ?2) select th, d, dr, coalesce(m.value,''), coalesce(json_extract(u,'$.inputTokens'),0), coalesce(json_extract(u,'$.cachedInputTokens'),0), coalesce(json_extract(u,'$.cacheCreationTokens'),0), coalesce(json_extract(u,'$.outputTokens'),0), case when u is null or json_extract(u,'$.usageStatus') = 'unavailable' then 1 else 0 end, st, en from x left join json_each(json_extract(x.u,'$.models')) m"
 priv const THREAD_COLS: str = "select thread_id, coalesce(json_extract(payload_json,'$.lineage.parentThreadId'),''), title, coalesce((select group_concat(json_extract(value,'$.repository') || '#' || json_extract(value,'$.number'), ' ') from json_each(payload_json,'$.pullRequests')),''), created_at, coalesce(json_extract(payload_json,'$.lineage.workflowStep'),0) from orchestration_v2_projection_threads"
@@ -104,7 +105,7 @@ priv const PR_ROWS: str = "select json_extract(value,'$.number'), coalesce(json_
 /// The item's own text has no time ("Given to:" there is a link, not an event); each comment has one.
 priv const GIVEN_ROWS: str = "select k, at, tx, coalesce(strftime('%Y-%m-%dT%H:%M:%f',at,'+1 day'),'') from (select json_extract(i.value,'$.key') k, '' at, json_extract(i.value,'$.text') tx from json_each(?1) i union all select json_extract(i.value,'$.key'), json_extract(c.value,'$.created_at'), json_extract(c.value,'$.text') from json_each(?1) i, json_each(i.value,'$.comments') c) where tx like '%Given to:%'"
 /// Messages that can give work: from the owner, Main, the Coordinator or the parent chat, and each chat's first one.
-priv const MESSAGES: str = "select m.thread_id, m.created_at, substr(json_extract(m.payload_json,'$.text'),1,2000), m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id), strftime('%Y-%m-%dT%H:%M:%f',m.created_at,'+1 day') from orchestration_v2_projection_threads t cross join orchestration_v2_projection_messages m on m.thread_id = t.thread_id left join orchestration_v2_projection_threads s on s.thread_id = json_extract(m.payload_json,'$.senderThreadId') where t.updated_at >= ?1 and t.title not in ('Coordinator','Main') and m.role = 'user' and substr(json_extract(m.payload_json,'$.text'),1,2000) glob '*[A-Z][A-Z]-[0-9]*' and json_extract(m.payload_json,'$.delegatedCompletion') is null and (s.title in ('Coordinator','Main') or s.thread_id = json_extract(t.payload_json,'$.lineage.parentThreadId') or json_extract(m.payload_json,'$.createdBy') = 'user' or m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id)) order by m.created_at"
+priv const MESSAGES: str = "select m.thread_id, m.created_at, substr(json_extract(m.payload_json,'$.text'),1,2000), m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id), strftime('%Y-%m-%dT%H:%M:%f',m.created_at,'+1 day') from json_each(?1) w cross join orchestration_v2_projection_threads t on t.thread_id = w.value cross join orchestration_v2_projection_messages m on m.thread_id = t.thread_id left join orchestration_v2_projection_threads s on s.thread_id = json_extract(m.payload_json,'$.senderThreadId') where t.title not in ('Coordinator','Main') and m.role = 'user' and substr(json_extract(m.payload_json,'$.text'),1,2000) glob '*[A-Z][A-Z]-[0-9]*' and json_extract(m.payload_json,'$.delegatedCompletion') is null and (s.title in ('Coordinator','Main') or s.thread_id = json_extract(t.payload_json,'$.lineage.parentThreadId') or json_extract(m.payload_json,'$.createdBy') = 'user' or m.created_at = (select min(f.created_at) from orchestration_v2_projection_messages f where f.thread_id = m.thread_id)) order by m.created_at"
 
 priv fn add_link(mut links: Map<str, Vec<Link>>, thread: str, item: str, how: str) {
     let v = links.lookup(thread) ?? []
@@ -185,11 +186,11 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
     }
     let total = f64_of(head[2u64])
     let unpriced = head[3u64]
-    let flat = q(db, COST_ROWS, cost_json, "", 1, 8)?
+    let flat = q(db, COST_ROWS, cost_json, "", 1, 12)?
     let costs: Vec<CostRow> = []
     let added = 0.0
     let i = 0u64
-    while i + 8u64 <= flat.len() {
+    while i + 12u64 <= flat.len() {
         let dollars = f64_of(flat[i + 3u64])
         let parts: Vec<f64> = [f64_of(flat[i + 4u64]), f64_of(flat[i + 5u64]), f64_of(flat[i + 6u64]), f64_of(flat[i + 7u64])]
         let sum = parts[0u64] + parts[1u64] + parts[2u64] + parts[3u64]
@@ -197,10 +198,10 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
             if sum <= 0.0 { fail Stop { detail: "t3 usage cost has a row with a cost and no kinds of cost", code: 1u8 } }
             // The kinds are rounded; the row's own cost is not.
             let kinds: Vec<f64> = [parts[0u64] * dollars / sum, parts[1u64] * dollars / sum, parts[2u64] * dollars / sum, parts[3u64] * dollars / sum]
-            costs.push(CostRow { day: flat[i].clone(), provider: flat[i + 1u64].clone(), model: flat[i + 2u64].clone(), kinds: kinds })
+            costs.push(CostRow { day: flat[i].clone(), provider: flat[i + 1u64].clone(), model: flat[i + 2u64].clone(), kinds: kinds, tokens: [u64_of(flat[i + 8u64]), u64_of(flat[i + 9u64]), u64_of(flat[i + 10u64]), u64_of(flat[i + 11u64])] })
             added = added + dollars
         }
-        i = i + 8u64
+        i = i + 12u64
     }
     let diff = added - total
     if diff > 0.005 || diff < -0.005 {
@@ -278,24 +279,26 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
         }
     }
 
-    // The board: "Given to:" lines of items changed since the first day, with the time of each comment.
+    // The board: every "Given to:" line, with the time of each comment. All items, so that a period and one day of it agree.
     let events: Map<str, Vec<Event>> = Map.new()
     let projects = std.sys.Env.var("TASK_COST_PROJECTS") ?? "AGENT"
     let plane_item = std.sys.Env.var("TASK_COST_PLANE_ITEM") ?? "plane-item"
     for project in projects.split(",") {
-        let given = q(db, GIVEN_ROWS, run(plane_item, ["list", project.trim(), "--comments-since", since.clone()])?, "", 1, 4)?
+        let given = q(db, GIVEN_ROWS, run(plane_item, ["list", project.trim(), "--comments-since", "2020-01-01"])?, "", 1, 4)?
         let k = 0u64
         while k + 4u64 <= given.len() {
             for th in given_to(given[k + 2u64]) {
-                add_link(mut c.links, th, given[k], "given to")
-                if !given[k + 1u64].is_empty() { add_event(mut events, th, given[k + 1u64], given[k + 3u64], given[k], "given to") }
+                if given[k + 1u64].is_empty() { add_link(mut c.links, th, given[k], "given to") } else { add_event(mut events, th, given[k + 1u64], given[k + 3u64], given[k], "given to") }
             }
             k = k + 4u64
         }
     }
 
     // The messages that gave work.
-    let mflat = q(db, MESSAGES, since, "", 1, 5)?
+    // Of every chat read, parents included, and over their whole life: the first day asked for must not change a placement.
+    let ids: Vec<str> = []
+    for th in c.seen.items_view() { ids.push("\"${th}\"") }
+    let mflat = q(db, MESSAGES, "[${std.text.join(ids, ",")}]", "", 1, 5)?
     let g = 0u64
     while g + 5u64 <= mflat.len() {
         if subject(mflat[g + 2u64], mflat[g + 3u64] == "1") is .Some(e) { add_event(mut events, mflat[g], mflat[g + 1u64], mflat[g + 4u64], e.item, e.how) }
@@ -319,7 +322,7 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
         chat_of.insert(key.clone(), th)
         placed.insert(key, p)
     }
-    let shares = share(costs.view_of(), turns.view_of())
+    let shares = share(merged(costs.view_of()).view_of(), turns.view_of())
     let by_task: Map<str, f64> = Map.new()
     let by_how: Map<str, f64> = Map.new()
     let by_why: Map<str, f64> = Map.new()
@@ -350,6 +353,9 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
             out("${s.day}\t${pl.bucket}\t${pl.how}\t${m}\t${micro}\t${chat_of.lookup(s.thread) ?? ""}\n")
         }
     }
+    if !unread_repos.is_empty() {
+        std.sys.Stdio.eprintln("task-cost: GitHub could not read ${std.text.join(unread_repos, ", ")}; their pull requests placed nothing")
+    }
     let off = sum - total
     if rows { return if off > 0.01 || off < -0.01 { 2u8 } else { 0u8 } }
 
@@ -371,22 +377,18 @@ priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, st
     if !by_why.is_empty() { out("Why several tasks stay together:\n") }
     by_why.for_each { why, d => line(why, d, total) }
     out("\nChats ${c.seen.len()}, turns with tokens ${turns.len()}, turns without a token count ${no_count}.\n")
-    if !unread_repos.is_empty() { out("GitHub could not read ${std.text.join(unread_repos, ", ")}; their pull requests placed nothing.\n") }
     out("T3 had no price for ${unpriced} records; what they cost is not in these figures.\n\n")
     let tasks = 0u64
     by_task.for_each { k, _d => if !is_rest(k) { tasks = tasks + 1u64 } }
-    out("Tasks with cost: ${tasks}. Most expensive:\n")
+    out("Tasks with cost: ${tasks}, dearest first:\n")
     let keys: Vec<str> = []
-    by_task.for_each { k, _d => keys.push(k.clone()) }
+    by_task.for_each { k, _d => if !is_rest(k) { keys.push(k.clone()) } }
     keys.sort_by { a, b =>
         let da = by_task.lookup(a) ?? 0.0
         let db2 = by_task.lookup(b) ?? 0.0
         if da > db2 { Ordering.Less } else if da < db2 { Ordering.Greater } else { Ordering.Equal }
     }
-    let shown_tasks = 0u64
     for k in keys.view_of() {
-        if shown_tasks >= 25u64 { break }
-        shown_tasks = shown_tasks + 1u64
         let d = by_task.lookup(k) ?? 0.0
         let ms = task_models.lookup(k) ?? []
         out("  ${k}${std.text.repeat(" ", std.num.max(16u64, k.len() + 1u64) - k.len())}${money(d)}  ${std.text.join(ms, ", ")}\n")
