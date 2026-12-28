@@ -18,7 +18,7 @@ priv fn checked(program: str, args: Vec<str>) -> str needs { std.sys.Process } f
 }
 
 priv fn slot(clock: str) -> bool {
-    clock == "00:15" || clock == "00:25" || clock == "00:35"
+    clock == "00:25" || clock == "00:35"
 }
 
 priv fn early_catch(line: str) -> bool {
@@ -36,7 +36,12 @@ priv fn schedule() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.s
     let state = "$home/.local/state/nightly-full-check"
     std.sys.Fs.make_dir_all(state)?
     let now = checked("date", ["+%F %H:%M"])?.split(" ")
-    if now.len() != 2 || !slot(now[1]) { return 0 }
+    if now.len() != 2 || now[0] < "2026-12-31" || !slot(now[1]) { return 0 }
+    let retry = "$state/busy"
+    if now[1] == "00:35" {
+        if !std.sys.Fs.exists(retry)? || std.sys.Fs.read_text(retry)?.trim() != now[0] { return 0 }
+        std.sys.Fs.write_atomic(retry, std.bytes.of_str("").view_of())?
+    }
     let last = "$state/until"
     if !std.sys.Fs.exists(last)? {
         let end = checked("date", ["-d", "${now[0]} +14 days", "+%F"])?
@@ -60,15 +65,24 @@ priv fn schedule() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.s
     let _ = checked("git", ["clone", "--quiet", "--no-hardlinks", "--single-branch", "--branch", "main", ".", root.clone()])?
     if checked("git", ["-C", root.clone(), "rev-parse", "HEAD"])? != head { fail Problem { what: "main changed during checkout" } }
     let _ = checked("git", ["-C", root.clone(), "remote", "set-url", "origin", origin])?
-    if checked("date", ["+%H:%M"])? != now[1] { return 0 }
+    if checked("date", ["+%H:%M"])? != now[1] {
+        std.sys.Stdio.eprintln("not run: checkout missed its slot")
+        return 0
+    }
     std.sys.Stdio.eprintln("nightly Linux ${now[0]} ${now[1]} $head")
     let log = "$state/${now[0]}-${now[1]}.log"
     let out = run("env", ["-C", root.clone(), "kgate", "idle", "ubuntu-server-k8s-r730xd-1", "pve2", deadline, log.clone()])?
-    std.sys.Stdio.eprintln(out.stderr)
     match out.status {
         .Code { code } if code == 0 && !out.timed_out => 0,
-        .Code { code } if code == 75 && !out.timed_out => 0,
+        .Code { code } if code == 75 && !out.timed_out => {
+            std.sys.Stdio.eprintln("not run: ${out.stderr.trim()}")
+            if now[1] == "00:25" && out.stdout.trim() == "busy" {
+                std.sys.Fs.write_atomic(retry, std.bytes.of_str(now[0]).view_of())?
+            }
+            0
+        },
         _ => {
+            std.sys.Stdio.eprintln(out.stderr)
             let result = checked("plane-item", ["nightly", "AGENT", "--log", log, "--revision", head])?
             std.sys.Stdio.eprintln(result)
             1
@@ -87,8 +101,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
     }
 }
 
-test "only the three approved minutes" {
-    assert slot("00:15") && slot("00:25") && slot("00:35")
+test "only the primary and fallback minutes" {
+    assert !slot("00:15") && slot("00:25") && slot("00:35")
     assert !slot("00:50") && !slot("00:16") && !slot("12:15")
 }
 

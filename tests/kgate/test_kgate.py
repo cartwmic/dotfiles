@@ -7698,6 +7698,7 @@ esac
                                     env=env, cwd=repo, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 75, result.stderr + log.read_text())
             self.assertIn("another pod", result.stderr)
+            self.assertNotIn("busy", result.stdout)
             self.assertIn("SIGTERM", log.read_text())
 
     def test_idle_cli_checks_the_backup_queue_and_meter_before_launch(self):
@@ -7728,6 +7729,7 @@ esac
                                         env=env, cwd=root, capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 75, result.stderr)
                 self.assertIn(reason, result.stderr)
+                self.assertEqual(result.stdout.strip(), "" if reason == "fan command missing" else "busy")
                 self.assertEqual(log.read_text(), "")
 
     @unittest.skipUnless(sys.platform == "linux", "the overnight worker runs on Linux")

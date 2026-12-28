@@ -61,25 +61,40 @@ class NightlyTimerTests(unittest.TestCase):
             git("remote", "add", "origin", "https://github.com/cartwmic/dotfiles.git")
             git("update-ref", "refs/remotes/origin/main", "HEAD")
             exe(root / "date", """case "$1" in
-"+%F %H:%M") echo "$TODAY 00:15";;
-"+%H:%M") echo 00:15;;
+"+%F %H:%M") echo "$TODAY $SLOT";;
+"+%H:%M") echo "$SLOT";;
 *) exec /usr/bin/date "$@";;
 esac""")
-            exe(root / "kgate", 'echo "$1" >>"$HOME/calls"; exit 75')
+            exe(root / "kgate", '''echo "$TODAY $SLOT" >>"$HOME/calls"
+if [ "$OUTCOME" = busy ]; then echo busy; echo backup >&2; exit 75; fi
+exit "$OUTCOME"''')
+            exe(root / "plane-item", 'echo reported >>"$HOME/calls"')
             exe(root / "systemctl", 'echo "$@" >>"$HOME/calls"')
-            def run(day):
-                env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"], TODAY=day)
-                subprocess.run([binary], cwd=repo, env=env, check=True, timeout=60)
-            run("2026-12-29")
+            def run(day, slot="00:25", outcome="busy", expected=0):
+                env = dict(os.environ, HOME=tmp, PATH=tmp + ":" + os.environ["PATH"], TODAY=day, SLOT=slot, OUTCOME=outcome)
+                result = subprocess.run([binary], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                return result.stderr
+            run("2026-12-30")
+            run("2026-12-31", "00:15")
+            run("2026-12-31", "00:35")
+            self.assertFalse((root / "calls").exists())
+            self.assertIn("not run", run("2026-12-31"))
+            self.assertIn("not run: backup", run("2026-12-31", "00:35"))
+            run("2027-01-01", outcome="0")
+            run("2027-01-01", "00:35")
+            run("2027-01-02", outcome="1", expected=1)
+            run("2027-01-02", "00:35")
             state = root / ".local/state/nightly-full-check"
-            self.assertEqual((state / "until").read_text(), "2027-01-12")
+            self.assertEqual((state / "until").read_text(), "2027-01-14")
             (state / "confirmed").write_text("early catch: AGENT-N")
-            run("2027-01-12")
+            run("2027-01-14")
             self.assertEqual((root / "calls").read_text().splitlines(),
-                             ["idle", "--user disable --now nightly-full-check.timer"])
+                             ["2026-12-31 00:25", "2026-12-31 00:35", "2027-01-01 00:25",
+                              "2027-01-02 00:25", "reported", "--user disable --now nightly-full-check.timer"])
             (state / "confirmed").write_text("early catch: AGENT-123")
-            run("2027-01-12")
-            self.assertEqual((root / "calls").read_text().splitlines()[-1], "idle")
+            run("2027-01-14")
+            self.assertEqual((root / "calls").read_text().splitlines()[-1], "2027-01-14 00:25")
 
 
 class PinAndChangedTests(unittest.TestCase):

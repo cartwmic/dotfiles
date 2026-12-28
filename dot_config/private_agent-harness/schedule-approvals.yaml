@@ -150,12 +150,12 @@ schedules:
     notes: "Daily live-hash drift check (main-audit.timer; scripts/main-audit.py live-hash; no model call). Approved 2026-12-16 (#6252)."
   nightly-full-check:
     kind: systemd-user-timer
-    schedule: "daily 00:15, 00:25, 00:35 (America/Los_Angeles)"
+    schedule: "Mon-Sat 00:25, 00:35 only if busy at 00:25 (America/Los_Angeles)"
     enabled: true
     hosts: [omarchy]
     approved_by: michael
     approved_at: "2026-12-28"
-    notes: "Yes via Main on 28 December. Idle Dell only, stop by 00:50, skip backups and give way to tests. No model. Ends after fourteen nights without a confirmed early catch."
+    notes: "From 31 December 2026, no Sundays. Yes via Main on 28 December. Idle Dell only, stop by 00:50, skip backups and give way to tests. No model. Ends after fourteen nights without a confirmed early catch."
   t3-nightly:
     kind: systemd-user-timer
     schedule: "daily 03:05 (America/Los_Angeles)"
