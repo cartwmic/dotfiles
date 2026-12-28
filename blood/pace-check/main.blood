@@ -996,13 +996,14 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
         if !payload.transcript_path.is_empty() {
             let (last_step, step_id) = last_transcript_step_info(payload.transcript_path)
             ag_step_id = step_id
-            if !last_step.is_empty() && last_step != "USER_INPUT" {
+            if last_step != "USER_INPUT" {
                 let env_tid = env_or("T3CODE_THREAD_ID", "")
+                let step_label = if last_step.is_empty() { "unreadable" } else { last_step.clone() }
                 append_log(paths, LogRow {
                     utc, action: "hook", outcome: "pass-reactive-wakeup", harness: .Some(harness.clone()),
                     thread: if env_tid.is_empty() { .None } else { .Some(env_tid) },
                     plan: .None, rank: .None, rate_2h: .None, allowed_rate: .None,
-                    detail: .Some("last_step=$last_step"), error: .None, duration_ms: timer.elapsed_ms(),
+                    detail: .Some("last_step=$step_label"), error: .None, duration_ms: timer.elapsed_ms(),
                 })
                 let _ = try { std.sys.Stdio.write_out(pass_text)?; true } catch { std.sys.IoError { .. } => false }
                 return 0
@@ -1170,21 +1171,22 @@ priv fn cmd_hook(paths: Paths, harness: str, now: std.time.Timestamp, timer: std
             } else {
                 ""
             }
-            let already_saved = for h in queue.held {
-                if h.thread == thread_id {
-                    let dup = if !source_id.is_empty() {
-                        for m in h.messages {
-                            if m.source_id == source_id { break true }
+            let already_saved = if source_id.is_empty() {
+                false
+            } else {
+                for h in queue.held {
+                    if h.thread == thread_id {
+                        let dup = for m in h.messages {
+                            if m.source_id == source_id
+                                || (m.source_id.is_empty() && m.sender == sender && m.prompt.trim() == clean_key)
+                            {
+                                break true
+                            }
                         } else { false }
-                    } else if !h.messages.is_empty() {
-                        let last_m = h.messages[h.messages.len() - 1u64]
-                        last_m.sender == sender && last_m.prompt.trim() == clean_key
-                    } else {
-                        false
+                        if dup { break true }
                     }
-                    if dup { break true }
-                }
-            } else { false }
+                } else { false }
+            }
             let hold_ok = true
             let detail_prefix = "duplicate"
             if already_saved {
