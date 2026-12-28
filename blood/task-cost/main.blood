@@ -1,0 +1,363 @@
+namespace taskcost
+
+priv const USAGE: str = """
+task-cost --since DAY [--until DAY] [--rows]: what each board task cost and which models worked on it.
+
+Every dollar is T3's own figure from `t3 usage cost` (API-equivalent, UTC days). Each row of it (day, provider,
+model) is shared over the chats whose finished turns used that model that day, each kind of token by itself.
+A chat is placed on a task by its links, and each cost says which link placed it:
+  given to       the board item has a "Given to: <chat>" line (items updated since DAY)
+  pull request   a pull request linked to the chat has a "Plane: KEY" line
+  title          the chat's title names the item, e.g. "(AGENT-713)"
+  parent chat    the chat has none of these, and a parent chat has (helpers, delegates)
+A chat with links to several tasks, a chat with no link, and cost with no matching turn stand on lines of their
+own; nothing is spread by guess. Lines add up to T3's total.
+
+--rows prints tab-separated lines: day, task, link, provider/model, micro-dollars.
+It reads T3's database read-only and prints no message text.
+Exit 0: done. 1: T3, the board or GitHub could not be read as expected. 2: bad arguments or the sum is off.
+"""
+
+priv struct Stop {
+    detail: str,
+    code: u8,
+}
+
+priv fn out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?; true } catch { _ => false }
+}
+
+priv fn run(program: str, args: [str]) -> str needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 900_000_000_000u64)
+    let res = try { std.sys.Process.run_status(cmd)? } catch {
+        e => fail Stop { detail: "${program} could not run: ${e.kind.message()}", code: 1u8 }
+    }
+    let ok = match res.status { .Code { code } => code == 0u8, _ => false }
+    if !ok {
+        let lines = res.stderr.trim().lines()
+        let last = if lines.is_empty() { "no message" } else { lines[lines.len() - 1u64].clone() }
+        fail Stop { detail: "${program} ${std.text.join(args.to_vec(), " ")} failed: ${last}", code: 1u8 }
+    }
+    res.stdout
+}
+
+priv fn q(db: str, sql: str, p1: str, p2: str, nparams: i32, ncols: i32) -> Vec<str> needs { sqlite.SqlShim } fails { Stop } {
+    try { sqlite.query(db, sql, p1, p2, nparams, ncols)? } catch {
+        e => fail Stop { detail: "cannot read with SQLite (${e.op}): ${e.detail}", code: 1u8 }
+    }
+}
+
+priv fn f64_of(s: str) -> f64 {
+    if s.is_empty() { return 0.0 }
+    std.num.parse_f64(s) ?? 0.0
+}
+
+priv fn u64_of(s: str) -> u64 {
+    if s.is_empty() { return 0u64 }
+    std.num.parse_u64(s) ?? 0u64
+}
+
+/// Dollars with two decimals, rounded to the cent.
+priv fn money(x: f64) -> str {
+    let neg = x < 0.0
+    let c = ((if neg { 0.0 - x } else { x }) * 100.0 + 0.5).to_u64()
+    let cents = c % 100u64
+    let pad = if cents < 10u64 { "0" } else { "" }
+    let whole = "${c / 100u64}"
+    let grouped = ""
+    let n = whole.len()
+    for i in 0u64..n {
+        if i > 0u64 && (n - i) % 3u64 == 0u64 { grouped.push(",") }
+        grouped.push(whole[i..(i + 1u64)])
+    }
+    let r = if neg { "-$" } else { "$" }
+    r.push(grouped)
+    r.push(".${pad}${cents}")
+    r
+}
+
+priv fn pct(part: f64, whole: f64) -> str {
+    if whole <= 0.0 { return "0%" }
+    let p = (part * 1000.0 / whole + 0.5).to_u64()
+    "${p / 10u64}.${p % 10u64}%"
+}
+
+priv const COST_HEAD: str = "select json_extract(?1,'$.contractVersion'), json_extract(?1,'$.timeZone'), coalesce(json_extract(?1,'$.costUsd'),0), coalesce(json_extract(?1,'$.unpricedRecords'),0)"
+priv const COST_ROWS: str = "select json_extract(value,'$.day'), json_extract(value,'$.provider'), json_extract(value,'$.model'), coalesce(json_extract(value,'$.costUsd'),0), coalesce(json_extract(value,'$.categoryCostUsd.input'),0), coalesce(json_extract(value,'$.categoryCostUsd.cacheRead'),0), coalesce(json_extract(value,'$.categoryCostUsd.cacheWrite'),0), coalesce(json_extract(value,'$.categoryCostUsd.output'),0) from json_each(?1,'$.buckets')"
+/// Turns have no index on time: start from the provider threads updated since the first day (T3 updates one whenever its turn finishes).
+priv const TURNS: str = "with x as (select t.thread_id th, substr(t.completed_at,1,10) d, p.driver dr, json_extract(t.payload_json,'$.turnTokenUsage') u from orchestration_v2_projection_provider_threads p cross join orchestration_v2_projection_provider_turns t on t.provider_thread_id = p.provider_thread_id where p.updated_at >= ?1 and t.completed_at >= ?1 and t.completed_at < ?2) select th, d, dr, coalesce(m.value,''), coalesce(json_extract(u,'$.inputTokens'),0), coalesce(json_extract(u,'$.cachedInputTokens'),0), coalesce(json_extract(u,'$.cacheCreationTokens'),0), coalesce(json_extract(u,'$.outputTokens'),0), case when u is null or json_extract(u,'$.usageStatus') = 'unavailable' then 1 else 0 end from x left join json_each(json_extract(x.u,'$.models')) m"
+priv const THREAD_COLS: str = "select thread_id, coalesce(json_extract(payload_json,'$.lineage.parentThreadId'),''), title, coalesce((select group_concat(json_extract(value,'$.repository') || '#' || json_extract(value,'$.number'), ' ') from json_each(payload_json,'$.pullRequests')),'') from orchestration_v2_projection_threads"
+priv const PR_ROWS: str = "select json_extract(value,'$.number'), coalesce(json_extract(value,'$.body'),'') from json_each(?1)"
+priv const ITEM_ROWS: str = "select json_extract(value,'$.key'), coalesce(json_extract(value,'$.updated_at'),'') from json_each(?1)"
+
+priv fn add_link(mut links: Map<str, Vec<Link>>, thread: str, item: str, how: str) {
+    let v = links.lookup(thread) ?? []
+    for l in v.view_of() { if l.item == item && l.how == how { return } }
+    v.push(Link { item: item.clone(), how: how.clone() })
+    links.insert(thread.clone(), v)
+}
+
+priv fn bump(mut m: Map<str, f64>, k: str, d: f64) {
+    let b = m.lookup(k) ?? 0.0
+    m.insert(k.clone(), b + d)
+}
+
+priv struct Chats {
+    parents: Map<str, str>,
+    links: Map<str, Vec<Link>>,
+    prs: Map<str, Vec<str>>,
+    seen: Set<str>,
+}
+
+/// Reads rows of THREAD_COLS: parent, keys in the title, linked pull requests.
+priv fn take(mut c: Chats, cols: Vec<str>) {
+    let k = 0u64
+    while k + 4u64 <= cols.len() {
+        let th = cols[k].clone()
+        if c.seen.insert(th.clone()) {
+            if !cols[k + 1u64].is_empty() { c.parents.insert(th.clone(), cols[k + 1u64].clone()) }
+            for key in item_keys(cols[k + 2u64]) { add_link(mut c.links, th, key, "title") }
+            if !cols[k + 3u64].is_empty() {
+                for pr in cols[k + 3u64].split(" ") {
+                    let v = c.prs.lookup(pr) ?? []
+                    v.push(th.clone())
+                    c.prs.insert(pr.clone(), v)
+                }
+            }
+        }
+        k = k + 4u64
+    }
+}
+
+priv fn report(since: str, until: str, rows: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } fails { Stop } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let t3home = std.sys.Env.var("T3CODE_HOME") ?? std.path.join(home, ".t3")
+    let path = std.path.join(t3home, "userdata/statev2.sqlite")
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { fail Stop { detail: "T3's database is not at ${path}", code: 1u8 } }
+    let db = "file:${path}?mode=ro"
+
+    // T3's cost.
+    let cost_json = run("t3", ["usage", "cost", "--since", since.clone(), "--until", until.clone()])?
+    let head = q(db, COST_HEAD, cost_json, "", 1, 4)?
+    if head.len() < 4u64 || head[0u64] != "6" || head[1u64] != "UTC" {
+        fail Stop { detail: "t3 usage cost is not contract 6 in UTC any more", code: 1u8 }
+    }
+    let total = f64_of(head[2u64])
+    let unpriced = head[3u64]
+    let flat = q(db, COST_ROWS, cost_json, "", 1, 8)?
+    let costs: Vec<CostRow> = []
+    let added = 0.0
+    let i = 0u64
+    while i + 8u64 <= flat.len() {
+        let dollars = f64_of(flat[i + 3u64])
+        let parts: Vec<f64> = [f64_of(flat[i + 4u64]), f64_of(flat[i + 5u64]), f64_of(flat[i + 6u64]), f64_of(flat[i + 7u64])]
+        let sum = parts[0u64] + parts[1u64] + parts[2u64] + parts[3u64]
+        if dollars > 0.0 {
+            if sum <= 0.0 { fail Stop { detail: "t3 usage cost has a row with a cost and no kinds of cost", code: 1u8 } }
+            // The kinds are rounded; the row's own cost is not.
+            let kinds: Vec<f64> = [parts[0u64] * dollars / sum, parts[1u64] * dollars / sum, parts[2u64] * dollars / sum, parts[3u64] * dollars / sum]
+            costs.push(CostRow { day: flat[i].clone(), provider: flat[i + 1u64].clone(), model: flat[i + 2u64].clone(), kinds: kinds })
+            added = added + dollars
+        }
+        i = i + 8u64
+    }
+    let diff = added - total
+    if diff > 0.005 || diff < -0.005 {
+        fail Stop { detail: "the rows of t3 usage cost add up to ${money(added)}, its total is ${money(total)}", code: 1u8 }
+    }
+
+    // Turns and their tokens.
+    let tflat = q(db, TURNS, since, "${until}~", 2, 9)?
+    let turns: Vec<Turn> = []
+    let threads: Set<str> = Set.new()
+    let no_count = 0u64
+    let j = 0u64
+    while j + 9u64 <= tflat.len() {
+        if tflat[j + 8u64] == "1" {
+            no_count = no_count + 1u64
+        } else {
+            let all_in = u64_of(tflat[j + 4u64])
+            let cached = u64_of(tflat[j + 5u64])
+            let written = u64_of(tflat[j + 6u64])
+            let fresh = if all_in > cached + written { all_in - cached - written } else { 0u64 }
+            turns.push(Turn { thread: tflat[j].clone(), day: tflat[j + 1u64].clone(), provider: cost_provider(tflat[j + 2u64]), model: tflat[j + 3u64].clone(), tokens: [fresh, cached, written, u64_of(tflat[j + 7u64])] })
+            threads.insert(tflat[j].clone())
+        }
+        j = j + 9u64
+    }
+
+    // Chats: parent, title, pull requests. Parents may be older; read them one by one.
+    let c = Chats { parents: Map.new(), links: Map.new(), prs: Map.new(), seen: Set.new() }
+    take(mut c, q(db, "${THREAD_COLS} where updated_at >= ?1", since, "", 1, 4)?)
+    let todo: Vec<str> = []
+    for th in threads.items_view() { if !c.seen.contains(th) { todo.push(th.clone()) } }
+    c.parents.for_each { th, p => if !c.seen.contains(p) { todo.push(p.clone()) } }
+    let guard = 0u64
+    while !todo.is_empty() && guard < 100000u64 {
+        let th = todo.pop() catch { _ => break }
+        guard = guard + 1u64
+        if c.seen.contains(th) { continue }
+        take(mut c, q(db, "${THREAD_COLS} where thread_id = ?1", th, "", 1, 4)?)
+        if !c.seen.contains(th) { let _ = c.seen.insert(th.clone()) }
+        let p = c.parents.lookup(th) ?? ""
+        if !p.is_empty() && !c.seen.contains(p) { todo.push(p) }
+    }
+
+    // Pull requests: their "Plane:" lines.
+    let repos: Set<str> = Set.new()
+    for pr in c.prs.keys_view() {
+        let hash = pr.find("#") catch { _ => continue }
+        let _ = repos.insert(pr[0u64..hash].clone())
+    }
+    let unread_repos: Vec<str> = []
+    for repo in repos.items_view() {
+        let json = try { run("gh", ["pr", "list", "-R", repo.clone(), "--state", "all", "--limit", "6000", "--json", "number,body"])? } catch {
+            _ => {
+                unread_repos.push(repo.clone())
+                continue
+            }
+        }
+        let pflat = q(db, PR_ROWS, json, "", 1, 2)?
+        let k = 0u64
+        while k + 2u64 <= pflat.len() {
+            let key = "${repo}#${pflat[k]}"
+            if c.prs.lookup(key) is .Some(chats) {
+                for item in keys_on_lines(pflat[k + 1u64], "Plane:") {
+                    for th in chats.view_of() { add_link(mut c.links, th, item, "pull request") }
+                }
+            }
+            k = k + 2u64
+        }
+    }
+
+    // The board: "Given to:" lines of items updated since the first day.
+    let projects = std.sys.Env.var("TASK_COST_PROJECTS") ?? "AGENT"
+    let shown = 0u64
+    for project in projects.split(",") {
+        let items = q(db, ITEM_ROWS, run("plane-item", ["list", project.trim(), "--json"])?, "", 1, 2)?
+        let k = 0u64
+        while k + 2u64 <= items.len() {
+            if items[k + 1u64] >= since {
+                let text = run("plane-item", ["show", items[k].clone()])?
+                shown = shown + 1u64
+                for th in given_to(text) { add_link(mut c.links, th, items[k], "given to") }
+            }
+            k = k + 2u64
+        }
+    }
+
+    // Share and place.
+    let shares = share(costs.view_of(), turns.view_of())
+    let by_task: Map<str, f64> = Map.new()
+    let by_how: Map<str, f64> = Map.new()
+    let task_models: Map<str, Vec<str>> = Map.new()
+    let placed: Map<str, Placed> = Map.new()
+    let sum = 0.0
+    for s in shares.view_of() {
+        let pl = if s.thread.is_empty() {
+            Placed { bucket: "no turn", how: "none" }
+        } else if placed.lookup(s.thread) is .Some(p) { p } else {
+            let p = place(s.thread, c.links, c.parents)
+            placed.insert(s.thread.clone(), p.clone())
+            p
+        }
+        sum = sum + s.dollars
+        bump(mut by_task, pl.bucket, s.dollars)
+        let kind = if pl.bucket == "several tasks" || pl.bucket == "no link" || pl.bucket == "no turn" { pl.bucket.clone() } else {
+            let paren = pl.how.find(" (") catch { _ => pl.how.len() }
+            pl.how[0u64..paren].clone()
+        }
+        bump(mut by_how, kind, s.dollars)
+        let m = "${s.provider}/${s.model}"
+        let ms = task_models.lookup(pl.bucket) ?? []
+        if !ms.contains(m) { ms.push(m.clone()) }
+        task_models.insert(pl.bucket.clone(), ms)
+        if rows {
+            let micro = (s.dollars * 1000000.0 + 0.5).to_u64()
+            out("${s.day}\t${pl.bucket}\t${pl.how}\t${m}\t${micro}\n")
+        }
+    }
+    let off = sum - total
+    if rows { return if off > 0.01 || off < -0.01 { 2u8 } else { 0u8 } }
+
+    let period = if since == until { since.clone() } else { "${since} to ${until}" }
+    out("Cost per task, ${period} (UTC), API-equivalent dollars from t3 usage cost\n\n")
+    out("T3's total            ${money(total)}\n")
+    out("Sum of the lines      ${money(sum)}\n\n")
+    out("Placed on one task by its link:\n")
+    by_how.for_each { how, d =>
+        if how != "several tasks" && how != "no link" && how != "no turn" {
+            out("  ${how}${std.text.repeat(" ", std.num.max(28u64, how.len() + 1u64) - how.len())}${money(d)}  ${pct(d, total)}\n")
+        }
+    }
+    out("Not placed:\n")
+    for how in ["several tasks", "no link", "no turn"] {
+        let d = by_how.lookup(how) ?? 0.0
+        out("  ${how}${std.text.repeat(" ", 28u64 - how.len())}${money(d)}  ${pct(d, total)}\n")
+    }
+    out("\nChats ${c.seen.len()}, turns with tokens ${turns.len()}, turns without a token count ${no_count}, board items read ${shown}.\n")
+    if !unread_repos.is_empty() { out("GitHub could not read ${std.text.join(unread_repos, ", ")}; their pull requests placed nothing.\n") }
+    out("T3 had no price for ${unpriced} records; what they cost is not in these figures.\n\n")
+    let tasks = 0u64
+    by_task.for_each { k, _d => if k != "several tasks" && k != "no link" && k != "no turn" { tasks = tasks + 1u64 } }
+    out("Tasks with cost: ${tasks}. Most expensive:\n")
+    let keys: Vec<str> = []
+    by_task.for_each { k, _d => keys.push(k.clone()) }
+    keys.sort_by { a, b =>
+        let da = by_task.lookup(a) ?? 0.0
+        let db2 = by_task.lookup(b) ?? 0.0
+        if da > db2 { Ordering.Less } else if da < db2 { Ordering.Greater } else { Ordering.Equal }
+    }
+    let shown_tasks = 0u64
+    for k in keys.view_of() {
+        if shown_tasks >= 25u64 { break }
+        shown_tasks = shown_tasks + 1u64
+        let d = by_task.lookup(k) ?? 0.0
+        let ms = task_models.lookup(k) ?? []
+        out("  ${k}${std.text.repeat(" ", std.num.max(16u64, k.len() + 1u64) - k.len())}${money(d)}  ${std.text.join(ms, ", ")}\n")
+    }
+    if off > 0.01 || off < -0.01 {
+        std.sys.Stdio.eprintln("task-cost: the lines add up to ${money(sum)}, T3's total is ${money(total)}")
+        return 2u8
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { sqlite.SqlShim } { cli() }
+}
+
+priv fn cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, sqlite.SqlShim } {
+    let args = std.os.args()
+    let since = ""
+    let until = ""
+    let rows = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { out(USAGE); return 0u8 }
+        else if a == "--rows" { rows = true }
+        else if (a == "--since" || a == "--until") && i + 1u64 < args.len() {
+            if a == "--since" { since = args[i + 1u64].clone() } else { until = args[i + 1u64].clone() }
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("task-cost: unknown argument ${a}\n${USAGE}")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+    if until.is_empty() { until = since.clone() }
+    if since.len() != 10u64 || until.len() != 10u64 || until < since {
+        std.sys.Stdio.eprintln("task-cost: give --since YYYY-MM-DD (and --until YYYY-MM-DD, not before it)")
+        return 2u8
+    }
+    try { report(since, until, rows)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("task-cost: ${e.detail}")
+            e.code
+        }
+    }
+}

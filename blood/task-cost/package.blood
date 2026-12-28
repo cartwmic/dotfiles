@@ -1,0 +1,10 @@
+/// task-cost: what each board task cost and which models worked on it, from T3's own cost and records.
+Package {
+    name: "task_cost"
+    version: "0.1.0"
+    src: "."
+    entry: "taskcost.main"
+    deps: [
+        Dep { name: "sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true }
+    ]
+}

@@ -1,0 +1,199 @@
+/// Pure part of task-cost: share T3's daily cost over chats by tokens, and place each chat on a task by its links.
+namespace taskcost
+
+/// One row of `t3 usage cost`: a day, provider and model with dollars per kind of token.
+pub struct CostRow {
+    pub day: str,
+    pub provider: str,
+    pub model: str,
+    pub kinds: Vec<f64>,
+}
+
+/// One finished turn with its token counts per kind (fresh input, cache read, cache write, output).
+pub struct Turn {
+    pub thread: str,
+    pub day: str,
+    pub provider: str,
+    pub model: str,
+    pub tokens: Vec<u64>,
+}
+
+/// Dollars of one cost row that went to one chat. `thread` is empty when no turn matched.
+pub struct Share {
+    pub day: str,
+    pub thread: str,
+    pub provider: str,
+    pub model: str,
+    pub dollars: f64,
+}
+
+/// A chat's direct tie to a task: the task key and which link gave it.
+pub struct Link {
+    pub item: str,
+    pub how: str,
+}
+
+/// What resolution found for a chat: a task key, "several tasks" or "no link", and how.
+pub struct Placed {
+    pub bucket: str,
+    pub how: str,
+}
+
+pub const KINDS: u64 = 4
+
+/// The database calls T3's `claude` provider `claudeAgent`; every other name is the same.
+pub fn cost_provider(driver: str) -> str {
+    if driver == "claudeAgent" { "claude" } else { driver.clone() }
+}
+
+/// `gemini-4-neon-medium` is the cost row `gemini-4-neon`; `gemini-helium` is `gemini-4-helium`.
+pub fn plain_model(model: str) -> str {
+    let efforts = ["-minimal", "-low", "-medium", "-high", "-xhigh", "-max"]
+    let name = model.clone()
+    for e in efforts {
+        if name.ends_with(e) {
+            name = name[0u64..(name.len() - e.len())].clone()
+            break
+        }
+    }
+    if name == "gemini-helium" { "gemini-4-helium" } else { name }
+}
+
+priv fn has_row(costs: [CostRow], day: str, provider: str, model: str) -> bool {
+    for c in costs {
+        if c.day == day && c.provider == provider && c.model == model { return true }
+    }
+    false
+}
+
+/// Shares every cost row over the turns of its day, provider and model, each kind of token by itself.
+/// A turn with no model counts for every model of its provider. Cost with no matching tokens goes to thread "".
+pub fn share(costs: [CostRow], turns: [Turn]) -> Vec<Share> {
+    let out: Vec<Share> = []
+    for c in costs {
+        let weights: Map<str, Vec<u64>> = Map.new()
+        for t in turns {
+            if t.day != c.day || t.provider != c.provider { continue }
+            let name = if t.model.is_empty() || has_row(costs, t.day, t.provider, t.model) { t.model.clone() } else { plain_model(t.model) }
+            if !name.is_empty() && name != c.model { continue }
+            let w = weights.lookup(t.thread) ?? [0u64, 0u64, 0u64, 0u64]
+            for k in 0u64..KINDS { w[k] = w[k] + t.tokens[k] }
+            weights.insert(t.thread.clone(), w)
+        }
+        let per: Map<str, f64> = Map.new()
+        let unplaced = 0.0
+        for k in 0u64..KINDS {
+            let cost = c.kinds[k]
+            if cost == 0.0 { continue }
+            let all = 0u64
+            weights.for_each { _th, w => all = all + w[k] }
+            if all == 0u64 {
+                unplaced = unplaced + cost
+                continue
+            }
+            weights.for_each { th, w =>
+                if w[k] > 0u64 {
+                    let before = per.lookup(th) ?? 0.0
+                    per.insert(th.clone(), before + cost * w[k].to_f64() / all.to_f64())
+                }
+            }
+        }
+        per.for_each { th, d =>
+            out.push(Share { day: c.day.clone(), thread: th.clone(), provider: c.provider.clone(), model: c.model.clone(), dollars: d })
+        }
+        if unplaced > 0.0 {
+            out.push(Share { day: c.day.clone(), thread: "", provider: c.provider.clone(), model: c.model.clone(), dollars: unplaced })
+        }
+    }
+    out
+}
+
+priv fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Board keys such as AGENT-713 in a text, in order, each once. A key is 2+ capitals, a dash and digits, standing alone.
+pub fn item_keys(text: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let start = i
+        while i < n && is_upper(text.byte(i)) { i = i + 1u64 }
+        let letters = i - start
+        let before_ok = start == 0u64 || !(is_upper(text.byte(start - 1u64)) || is_digit(text.byte(start - 1u64)) || text.byte(start - 1u64) == '-' || (text.byte(start - 1u64) >= 'a' && text.byte(start - 1u64) <= 'z'))
+        if letters >= 2u64 && i < n && text.byte(i) == '-' && before_ok {
+            let d = i + 1u64
+            while d < n && is_digit(text.byte(d)) { d = d + 1u64 }
+            let after_ok = d >= n || !(is_digit(text.byte(d)) || is_upper(text.byte(d)) || (text.byte(d) >= 'a' && text.byte(d) <= 'z'))
+            if d > i + 1u64 && after_ok {
+                let key = text[start..d].clone()
+                if !keys.contains(key) { keys.push(key) }
+                i = d
+                continue
+            }
+        }
+        if i == start { i = i + 1u64 }
+    }
+    keys
+}
+
+/// The keys on lines that start with `prefix` (for a pull request: "Plane:").
+pub fn keys_on_lines(text: str, prefix: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    for line in text.lines() {
+        let l = line.trim()
+        if !l.starts_with(prefix) { continue }
+        for k in item_keys(l) {
+            if !keys.contains(k) { keys.push(k.clone()) }
+        }
+    }
+    keys
+}
+
+/// The chat ids after "Given to:" in a text.
+pub fn given_to(text: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    let tag = "Given to:"
+    let from = 0u64
+    loop {
+        let at = text.find_from(tag, from) catch { _ => break }
+        let i = at + tag.len()
+        while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i = i + 1u64 }
+        let s = i
+        while i < text.len() && !(text.byte(i) == ' ' || text.byte(i) == '\n' || text.byte(i) == '\r' || text.byte(i) == '\t' || text.byte(i) == ',' || text.byte(i) == '"') { i = i + 1u64 }
+        if i > s {
+            let id = text[s..i].clone()
+            if !ids.contains(id) { ids.push(id) }
+        }
+        from = i
+    }
+    ids
+}
+
+/// Places a chat: its own links first; with none, its parent chat's place. Several tasks and no link stay on lines of their own.
+pub fn place(thread: str, links: Map<str, Vec<Link>>, parents: Map<str, str>) -> Placed {
+    let cur = thread.clone()
+    let via_parent = false
+    for _ in 0u64..32u64 {
+        let own = links.lookup(cur) ?? []
+        if !own.is_empty() {
+            let items: Vec<str> = []
+            let hows: Vec<str> = []
+            for l in own {
+                if !items.contains(l.item) { items.push(l.item.clone()) }
+                if !hows.contains(l.how) { hows.push(l.how.clone()) }
+            }
+            hows.sort()
+            let how = std.text.join(hows, "+")
+            let how2 = if via_parent { "parent chat (${how})" } else { how }
+            if items.len() == 1u64 { return Placed { bucket: items[0u64].clone(), how: how2 } }
+            items.sort()
+            return Placed { bucket: "several tasks", how: "${how2}: ${std.text.join(items, " ")}" }
+        }
+        let p = parents.lookup(cur) ?? ""
+        if p.is_empty() || p == cur { break }
+        cur = p
+        via_parent = true
+    }
+    Placed { bucket: "no link", how: "none" }
+}

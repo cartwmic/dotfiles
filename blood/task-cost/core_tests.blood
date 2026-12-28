@@ -1,0 +1,68 @@
+namespace taskcost
+
+test "share splits each kind by tokens and adds up to the row" {
+    let costs = [CostRow { day: "d", provider: "codex", model: "m", kinds: [3.0, 1.0, 0.0, 2.0] }]
+    let turns = [
+        Turn { thread: "a", day: "d", provider: "codex", model: "m", tokens: [1u64, 0u64, 0u64, 1u64] },
+        Turn { thread: "b", day: "d", provider: "codex", model: "m", tokens: [2u64, 0u64, 0u64, 1u64] },
+        Turn { thread: "c", day: "x", provider: "codex", model: "m", tokens: [9u64, 9u64, 9u64, 9u64] },
+    ]
+    let out = share(costs, turns)
+    let total = 0.0
+    let a = 0.0
+    for s in out {
+        total = total + s.dollars
+        if s.thread == "a" { a = s.dollars }
+    }
+    assert(total > 5.999 && total < 6.001)
+    assert(a > 1.999 && a < 2.001)
+}
+
+test "cost with no matching tokens is not placed" {
+    let costs = [CostRow { day: "d", provider: "claude", model: "opus", kinds: [1.0, 0.0, 0.0, 0.0] }]
+    let turns = [Turn { thread: "a", day: "d", provider: "claude", model: "sonnet", tokens: [5u64, 0u64, 0u64, 0u64] }]
+    let out = share(costs, turns)
+    assert(out.len() == 1u64)
+    assert(out[0u64].thread.is_empty())
+}
+
+test "effort suffix and nameless turns match the cost row" {
+    let costs = [CostRow { day: "d", provider: "antigravity", model: "gemini-4-neon", kinds: [2.0, 0.0, 0.0, 0.0] }]
+    let turns = [
+        Turn { thread: "a", day: "d", provider: "antigravity", model: "gemini-4-neon-medium", tokens: [1u64, 0u64, 0u64, 0u64] },
+        Turn { thread: "b", day: "d", provider: "antigravity", model: "", tokens: [1u64, 0u64, 0u64, 0u64] },
+    ]
+    let out = share(costs, turns)
+    assert(out.len() == 2u64)
+    assert(cost_provider("claudeAgent") == "claude")
+}
+
+test "item keys stand alone" {
+    let k = item_keys("Fix it (AGENT-713) and HOME-4, not xAGENT-9 or AGENT-12b, AGENT-713 again")
+    assert(k.len() == 2u64)
+    assert(k[0u64] == "AGENT-713")
+    assert(k[1u64] == "HOME-4")
+    let p = keys_on_lines("Closes #1\nPlane: AGENT-713\nSee AGENT-1", "Plane:")
+    assert(p.len() == 1u64 && p[0u64] == "AGENT-713")
+}
+
+test "given to reads chat ids" {
+    let ids = given_to("x\nGiven to: mcp:launch:abc\nGiven to: thread:d1, more")
+    assert(ids.len() == 2u64)
+    assert(ids[0u64] == "mcp:launch:abc")
+    assert(ids[1u64] == "thread:d1")
+}
+
+test "place uses own links, then the parent, and never guesses" {
+    let links: Map<str, Vec<Link>> = Map.new()
+    links.insert("lead", [Link { item: "AGENT-1", how: "given to" }])
+    links.insert("both", [Link { item: "AGENT-1", how: "title" }, Link { item: "AGENT-2", how: "pull request" }])
+    let parents: Map<str, str> = Map.new()
+    parents.insert("helper", "lead")
+    parents.insert("orphan", "gone")
+    let a = place("helper", links, parents)
+    assert(a.bucket == "AGENT-1")
+    assert(a.how == "parent chat (given to)")
+    assert(place("both", links, parents).bucket == "several tasks")
+    assert(place("orphan", links, parents).bucket == "no link")
+}
