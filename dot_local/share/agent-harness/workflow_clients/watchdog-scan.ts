@@ -433,13 +433,10 @@ interface Alerted {
   untold: Untold;
   // The allowance warning (allowance-warning.ts): when it last read, in ms, and the warnings already sent. Optional, so a state file from before it still loads.
   allowances?: AllowanceState;
-  // The slot-open wake (allowance-warning.ts): newest settled lead timestamp, last allowance scan ms, per-model weekly room polarity from `lead-next`, and last woke pick key.
-  slotWake?: SlotWakeState;
   // AGENT-506: app-t3code.slice cgroup memory.events `high` counter state across 10-minute scans.
   memoryLimit?: MemoryLimitState;
 }
 export interface AllowanceState { checkedAt: number; marks: Record<string, unknown> }
-export interface SlotWakeState { lastSettledAt: string; lastAllowanceAt: number; lastModelRoom: Record<string, boolean>; lastPickKey: string; pendingTrigger: string }
 export interface MemoryLimitState { lastHigh: number | null; streak: number }
 
 function readAlerted(file: string): Alerted {
@@ -461,7 +458,7 @@ function readAlerted(file: string): Alerted {
           streak: Number.isInteger(raw.memoryLimit.streak) && raw.memoryLimit.streak >= 0 ? raw.memoryLimit.streak : 0,
         }
       : undefined;
-    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(raw.slotWake ? { slotWake: raw.slotWake } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), handoffs: raw.handoffs, requests: map(raw.requests), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), circles: map(raw.circles), leads: leadMarks(raw.leads)};
+    return { ...(raw.allowances ? { allowances: raw.allowances } : {}), ...(memoryLimit ? { memoryLimit } : {}), untold, sourceErrors: map(raw.sourceErrors), handoffs: raw.handoffs, requests: map(raw.requests), crashes: map(raw.crashes), main: map(raw.main), holdAnchor: map(raw.holdAnchor), plane: map(raw.plane), planeStale: typeof raw.planeStale === "string" ? raw.planeStale : "", mistakesPage: typeof raw.mistakesPage === "string" ? raw.mistakesPage : "", mistakesFirst: typeof raw.mistakesFirst === "string" ? raw.mistakesFirst : "", wake: map(raw.wake), link: map(raw.link), seen: map(raw.seen), approval: map(raw.approval), runs: map(raw.runs), rows: map(raw.rows), agentCheck: typeof raw.agentCheck === "string" ? raw.agentCheck : "", threads: map(raw.threads), threadFailStreak: Number.isInteger(raw.threadFailStreak) && raw.threadFailStreak >= 0 ? raw.threadFailStreak : 0, orphans: map(raw.orphans), stewards: map(raw.stewards), failures: map(raw.failures), circles: map(raw.circles), leads: leadMarks(raw.leads)};
   } catch {
     return empty; // no file yet, or a damaged one: nothing is remembered, so the worst case is one repeated alert
   }
@@ -486,23 +483,6 @@ export function readAllowanceState(): AllowanceState {
 }
 export function saveAllowanceState(state: AllowanceState): void {
   updateAlerted((saved) => { saved.allowances = state; });
-}
-export function readSlotWakeState(): SlotWakeState {
-  const raw = readAlerted(commonPaths().alertedPath).slotWake;
-  const room: Record<string, boolean> = {};
-  if (raw?.lastModelRoom && typeof raw.lastModelRoom === "object" && !Array.isArray(raw.lastModelRoom)) {
-    for (const [k, v] of Object.entries(raw.lastModelRoom)) if (typeof v === "boolean") room[k] = v;
-  }
-  return {
-    lastSettledAt: typeof raw?.lastSettledAt === "string" ? raw.lastSettledAt : "",
-    lastAllowanceAt: Number(raw?.lastAllowanceAt) || 0,
-    lastModelRoom: room,
-    lastPickKey: typeof raw?.lastPickKey === "string" ? raw.lastPickKey : "",
-    pendingTrigger: typeof raw?.pendingTrigger === "string" ? raw.pendingTrigger : "",
-  };
-}
-export function saveSlotWakeState(state: SlotWakeState): void {
-  updateAlerted((saved) => { saved.slotWake = state; });
 }
 
 // Reads the state file, changes it and writes it back.

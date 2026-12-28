@@ -1,7 +1,3 @@
-// Reads the weekly and monthly allowances T3 shows and says which need a warning: `node --experimental-strip-types allowance-check.ts --t3 <t3 command>`.
-// The watchdog runs it every ten minutes (workflow_clients/allowance-warning.ts). It sends nothing and remembers no message: it gets the marks on stdin (`{now, marks, test?}`) and prints
-// `{t3, hub, allowances, notices, marks, paceChanges, ended}` as one JSON line. The rules are in allowances.ts.
-// The readings are kept in $XDG_STATE_HOME/steward-checks/allowances/history.jsonl (default ~/.local/state), without account names. Beside it, expected.json may name a reset that comes earlier than the account shows (docs/allowance-warning.md).
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -18,7 +14,6 @@ import { loadBurnConfig } from "./token-burn-config.ts";
 
 const T3_TIMEOUT_MS = 20_000;
 
-/** What T3 printed, or why there is nothing. The reason holds none of T3's own words: they can name an account. */
 function readT3(bin: string): Promise<{ text: string; why: string }> {
   return new Promise((resolve) => {
     execFile(bin, ["usage", "limits"], { timeout: T3_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, encoding: "utf8" }, (error, stdout) => {
@@ -36,7 +31,6 @@ async function readHub(env: NodeJS.ProcessEnv, home: string, now: number): Promi
   return { status: hubStatusOf(outcome), ...(outcome.kind === "read" ? { allowances: fromHub(outcome.accounts, now) } : {}) };
 }
 
-/** The expected resets. A file that cannot be understood is said on the log row and changes nothing else. */
 function readExpected(file: string): { expected: Expected; expectedSince?: number; why?: string } {
   if (!existsSync(file)) return { expected: {} };
   try {
@@ -50,10 +44,10 @@ function readExpected(file: string): { expected: Expected; expectedSince?: numbe
 
 const env = process.env;
 const home = env.HOME || homedir();
-const starting = ["--start","--player","--review"].includes(process.argv[2] ?? "");
-const input = (starting ? { now: Date.now(), marks: {} } : JSON.parse(readFileSync(0,"utf8"))) as
-  { now: number; marks: Marks; test?: boolean; balance?: boolean };
-const reply = await readT3(starting ? join(home, ".local/bin/t3") : process.argv[process.argv.indexOf("--t3") + 1]!);
+const reviewing = process.argv[2] === "--review";
+const input = (reviewing ? { now: Date.now(), marks: {} } : JSON.parse(readFileSync(0, "utf8"))) as
+  { now: number; marks: Marks; test?: boolean };
+const reply = await readT3(reviewing ? join(home, ".local/bin/t3") : process.argv[process.argv.indexOf("--t3") + 1]!);
 const t3 = reply.why === "" ? fromT3(reply.text) : undefined;
 const hub = needsHub(t3, input.now) ? await readHub(env, home, input.now) : undefined;
 
@@ -63,16 +57,10 @@ const file = join(dir, "history.jsonl");
 const history = readHistory(file);
 const { expected, expectedSince, why: expectedWhy } = readExpected(join(dir, "expected.json"));
 const { keep, ...result } = judge({ now: input.now, t3, hub: hub?.allowances, history, marks: input.marks, expected, expectedSince, test: input.test });
-if (!starting) keepHistory(file, history, keep, new Date(input.now));
-let balance: string | undefined;
-if (starting || (input.balance && !input.test && existsSync(join(home, ".t3/userdata/statev2.sqlite")))) {
-  try {
-    const {dispatch} = await import("./job-dispatch.ts");
-    balance = await dispatch(home, dir, result.allowances, [...history,...keep], starting ? process.argv.slice(2) : [], input.now);
-  } catch (err) {
-    if (starting) throw err;
-    balance = "Balance unavailable: " + (err as Error).message.slice(0,160);
-  }
+if (!reviewing) keepHistory(file, history, keep, new Date(input.now));
+if (reviewing) {
+  const { dispatch } = await import("./job-dispatch.ts");
+  console.log(await dispatch(home, dir, result.allowances, [...history, ...keep], process.argv.slice(2), input.now));
+} else {
+  process.stdout.write(`${JSON.stringify({ t3: t3 ? "read" : reply.why || "reply not understood", hub: hub?.status ?? "not asked", ...(expectedWhy ? { expectedResets: expectedWhy } : {}), ...result })}\n`);
 }
-if (starting) console.log(balance);
-else process.stdout.write(`${JSON.stringify({ t3: t3 ? "read" : reply.why || "reply not understood", hub: hub?.status ?? "not asked", ...(expectedWhy ? { expectedResets: expectedWhy } : {}), ...result, balance })}\n`);

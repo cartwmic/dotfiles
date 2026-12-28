@@ -7,6 +7,7 @@ dot_config/codex-system/config.toml.tmpl holds them (docs/container-mode.md). Th
 {{-   $t3Text := dict "matcher" (printf "^(mcp__t3[-_]code__(%s)|mcp__t3_code_direct__delegate_task)$" (includeTemplate "t3_text_tools" .)) "hooks" (list (dict "type" "command" "command" (includeTemplate "t3_text_gate_command" (dict "harness" "codex")) "timeout" 60 "onFailure" "block")) -}}
 {{-   $stop := dict "hooks" (list (dict "type" "command" "command" (includeTemplate "codex_agent_check_stop_command" .) "timeout" 60)) -}}
 {{-   $remind := dict "matcher" "compact" "hooks" (list (dict "type" "command" "command" (includeTemplate "codex_remind_command" .) "timeout" 30)) -}}
-{{-   $hooks = dict "PreToolUse" (list $guard $vouch $t3Text) "Stop" (list $stop) "SessionStart" (list $remind) -}}
+{{-   $pace := dict "hooks" (list (dict "type" "command" "command" (includeTemplate "codex_pace_check_command" .) "timeout" 15)) -}}
+{{-   $hooks = dict "PreToolUse" (list $guard $vouch $t3Text) "Stop" (list $stop) "SessionStart" (list $remind) "UserPromptSubmit" (list $pace) -}}
 {{- end -}}
 {{- $hooks | toJson -}}

@@ -26,4 +26,10 @@ exec jq -s {{ if eq .profile "personal" }}--arg t3text {{ includeTemplate "shquo
       enabled: true,
       Stop: [{type: "command", command: "python3 -I \"$HOME/.local/share/agent-harness/hooks/antigravity_agent_check.py\"", timeout: 60}]
     }
+{{- if eq .profile "personal" }}
+  | .["pace-check"] = {
+      enabled: true,
+      PreInvocation: [{type: "command", command: "[ -f \"$HOME/.config/agent-harness/pace-check.off\" ] && { printf '{}'; exit 0; }; b=\"$HOME/.local/share/blood/bin/pace-check\"; [ -x \"$b\" ] || { printf '{}'; exit 0; }; \"$b\" hook antigravity || printf '{}'", timeout: 15}]
+    }
+{{- end }}
 '

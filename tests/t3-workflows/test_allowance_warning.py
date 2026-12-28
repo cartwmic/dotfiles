@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The watchdog's warning before an allowance runs out, through whole watchdog runs: the real check, a stand-in `t3` with made-up numbers, and a recorder in place of Main.
+"""The watchdog's allowance warnings and pace-check tick, through whole watchdog runs.
 
     python3 tests/t3-workflows/test_allowance_warning.py -v
 """
@@ -14,7 +14,7 @@ reset();
 setSendMode('ok');
 process.env.STEWARD_HOSTNAME = 'omarchy';
 process.env.STEWARD_CHECKS_DIR = path.join(repoRoot, 'dot_local/share/steward-checks');
-// Only the watchdog is approved, so days of made-up time bring no "missed wake" of another schedule.
+process.env.WATCHDOG_PACE_CHECK_BIN = path.join(tmpRoot, 'missing-pace-check');
 const approvals = path.join(tmpCfg, 'agent-harness', 'schedule-approvals.yaml');
 fs.writeFileSync(approvals, 'version: 1\nschedules:\n' + /^  watchdog-hourly:\n(?:    .*\n)+/m.exec(fs.readFileSync(approvals, 'utf8'))[0]);
 const reply = path.join(tmpRoot, 'usage.json');
@@ -23,7 +23,6 @@ const START = Date.parse('2026-12-20T12:00:00.000Z');
 let hour = 0;
 const at = (h) => new Date(START + h * HOUR).toISOString();
 const watchdogEnv = path.join(tmpCfg, 'agent-harness', 'watchdog.env');
-// The made-up numbers: { driver, label, kind, used, reset (the hour), age (hours) }.
 const show = (...all) => {
   fs.writeFileSync(reply, JSON.stringify({ accounts: all.map((a) => ({ id: a.driver, driver: a.driver, email: a.driver + '@example.test', plan: 'Pro',
     limits: { checkedAt: at(hour - (a.age ?? 0)), windows: [{ kind: a.kind ?? 'weekly', label: a.label ?? 'Weekly', usedPercent: a.used, resetsAt: at(a.reset) }] } })) }));
@@ -31,13 +30,12 @@ const show = (...all) => {
 };
 const sends = () => calls(t3SendLog).map((l) => JSON.parse(l)).filter((s) => s.args.includes('send'));
 const row = () => logRows().filter((r) => r.action === 'allowances').at(-1);
-// One run at `hour`; gives the messages sent per target (each without its trailing mark), and `texts` for Main.
 async function scan(input = {}) {
   process.env.WATCHDOG_NOW = String(START + hour * HOUR);
   const before = sends().length;
   const { result } = await runAsync(WD, input);
   const sent = sends().slice(before);
-  const strip = (s) => s.stdin.replace(/\n\n\[wd-allowance-[^\]]+\]$/, '');
+  const strip = (s) => s.stdin.replace(/\n\n\[wd-(?:allowance|pace-check)-[^\]]+\]$/, '');
   const allowed = input.allowanceTest ? [MAIN_THREAD_ID] : [MAIN_THREAD_ID, process.env.AGENT_COORDINATOR_THREAD_ID];
   for (const s of sent) if (!allowed.some((t) => s.args.includes(t))) fail(`sent to unexpected thread: ${JSON.stringify(s)}`);
   const main = sent.filter((s) => s.args.includes(MAIN_THREAD_ID)).map(strip);
@@ -52,43 +50,14 @@ def run(name, body):
 
 
 class AllowanceWarning(unittest.TestCase):
-    def test_the_coordinator_hears_a_pace_outside_its_range_and_its_return_and_main_does_not(self):
-        run("pace", r"""
-const heard = [];
-for (let i = 0; i <= 16 * 6; i += 1) {   // 3 points an hour are allowed; 8 are used from hour 2 to 4, and none from hour 8 to 12, then 4
-  hour = i / 6;
-  const used = 10 + 3 * Math.min(hour, 2) + 8 * Math.max(0, Math.min(hour, 4) - 2) + 2.5 * Math.max(0, Math.min(hour, 8) - 4) + 4 * Math.max(0, hour - 12);
-  show({ driver: 'codex', used: Math.floor(used + 1e-9), reset: 30 });
-  const { texts, coord, result } = await scan();
-  same([result.outcome, result.candidateCount], ['healthy', 0], 'an allowance is never a fault of the watchdog');
-  for (const t of texts) heard.push([hour, 'main', t]);
-  for (const t of coord) heard.push([hour, 'coordinator', t]);
+    def test_hourly_pace_notices_are_retired(self):
+        run("no-hourly-pace", r"""
+for (let i = 0; i <= 12; i += 1) {
+  hour = i / 2;
+  show({ driver: 'codex', used: 10 + 5 * hour, reset: 30 });
+  const { texts, coord } = await scan();
+  same([texts, coord], [[], []], `hour ${hour} sends no hourly pace notice`);
 }
-const short = heard.map(([, to, t]) => `${to}: ${/is (back|used too \w+)/.exec(t)[1]}`);
-same(short, ['coordinator: used too fast', 'coordinator: back', 'coordinator: used too slowly', 'coordinator: back'], 'who hears what');
-if (heard[0][0] <= 2 || heard[0][0] > 3) fail(`too fast was told at hour ${heard[0][0]}`);
-if (!/points an hour over the last .*, may use .*Shift about .* points an hour away/.test(heard[0][2])) fail(heard[0][2]);
-const changes = logRows().filter((r) => r.action === 'allowances').flatMap((r) => r.paceChanges);
-same(changes.map((c) => c.to), ['too fast', 'in', 'too slow', 'in'], 'every change is on the log with its minutes');
-""")
-
-    def test_watchdog_collects_recovery_only_and_reports_a_failed_tick(self):
-        run("collect-recovery", r"""
-const sender = path.join(clients,'notice_delivery.py');
-fs.copyFileSync(path.join(repoRoot,'dot_local/share/agent-harness/workflow_clients/notice_delivery.py'), sender);
-fs.copyFileSync(path.join(repoRoot,'dot_local/share/agent-harness/workflow_clients/notice_usage.py'),path.join(clients,'notice_usage.py'));
-const state = path.join(tmpState,'agent-ops');
-fs.mkdirSync(state,{recursive:true});
-fs.writeFileSync(path.join(state,'notice-minutes'),'20');
-const heard=[];
-for (hour of [0,1,2,3,4,5,6,7,8]) {
-  show({driver:'codex', used:10+3*Math.min(hour,2)+8*Math.max(0,Math.min(hour,4)-2)+2.5*Math.max(0,hour-4),reset:30});
-  heard.push(...(await scan()).coord);
-}
-if (!logRows().some(r=>r.outcome==='notice-retry')) fail('the usage source is missing but the tick did not report it');
-same(heard.map(t=>t.includes('too fast')),[true],'only the warning goes at once');
-const queued=JSON.parse(fs.readFileSync(path.join(state,'waiting-coordinator.json')));
-same(queued.map(n=>n.text.includes('back in its range')),[true],'the recovery waits');
 """)
 
     def test_an_expected_reset_and_the_part_to_keep_change_the_allowed_pace(self):
@@ -98,7 +67,7 @@ fs.mkdirSync(path.dirname(file), { recursive: true });
 fs.writeFileSync(file, JSON.stringify({ codex: { resetsAt: at(20), keep: 10 } }));
 show({ driver: 'codex', used: 30, reset: 160 });
 await scan();
-same([row().allowances[0].range.mayUsePerHour, row().allowances[0].expected.keep], [3, 10], '60 points in 20 hours');
+same([row().allowances[0].mayUsePerHour, row().allowances[0].expected.keep], [3, 10], '60 points in 20 hours');
 fs.writeFileSync(file, '{"codex": 1');
 hour = 0.2;
 await scan();
@@ -146,7 +115,7 @@ same(
 show({ driver: 'codex', used: 95, reset: 100 });
 same((await scan()).texts.length, 1, 'low');
 hour = 1;
-show({ driver: 'codex', used: 2, reset: 100 });   // a free reset was used, and T3 still shows the old reset time
+show({ driver: 'codex', used: 2, reset: 100 });
 same((await scan()).texts, [], 'plenty left');
 same(row().allowances[0].perDay, null, 'no pace across the fall');
 hour = 2;
@@ -186,16 +155,14 @@ same([(await others()).result.outcome, row().outcome], [without.result.outcome, 
         run("off", r"""
 show({ driver: 'codex', used: 95, reset: 100 });
 fs.writeFileSync(watchdogEnv, 'OTHER=1\n');
-fs.appendFileSync(watchdogEnv, 'STEWARD_WATCHDOG_ALLOWANCES=0\n');   // the way off in docs/allowance-warning.md
+fs.appendFileSync(watchdogEnv, 'STEWARD_WATCHDOG_ALLOWANCES=0\n');
 same([(await scan()).texts, row().outcome], [[], 'off'], 'off');
 same([(await scan({ allowanceTest: true })).texts, row().outcome], [[], 'off'], 'off also holds the test back');
-fs.appendFileSync(watchdogEnv, 'STEWARD_WATCHDOG_ALLOWANCES=1\n');   // and back on
+fs.appendFileSync(watchdogEnv, 'STEWARD_WATCHDOG_ALLOWANCES=1\n');
 hour = 1;
 setSendMode('not coord-thread');
 const partial = await scan();
 same([row().outcome, partial.texts.length], ['not-sent', 1], 'Main got it, Coordinator failed -> not-sent');
-// Even if the Coordinator thread address is replaced AND the next reading is stale/unavailable,
-// the retry resolves the new Coordinator address and delivers without duplicating Main.
 hour = 2;
 process.env.AGENT_COORDINATOR_THREAD_ID = 'coord-thread-v2';
 show({ driver: 'codex', used: 95, reset: 100, age: 3 });
@@ -206,7 +173,6 @@ hour = 3;
 show({ driver: 'codex', used: 95, reset: 100 });
 const quiet = await scan();
 same([quiet.texts, quiet.coord], [[], []], 'once to each');
-// Partial failure followed by an early reset clears the partial mark, so a later shortage warns both Main and Coordinator.
 hour = 4;
 show({ driver: 'codex', used: 2, reset: 100 });
 await scan();
@@ -216,13 +182,13 @@ setSendMode('not coord-thread-v2');
 const partial2 = await scan();
 same([row().outcome, partial2.texts.length], ['not-sent', 1], 'second partial send');
 hour = 6;
-show({ driver: 'codex', used: 2, reset: 100 }); // free reset drops the pending mark
+show({ driver: 'codex', used: 2, reset: 100 });
 await scan();
 hour = 7;
 show({ driver: 'codex', used: 94, reset: 100 });
 setSendMode('ok');
 const bothAgain = await scan();
-same([bothAgain.texts.length, bothAgain.coord.length], [1, 2], 'after free reset, both get the new warning, and the Coordinator also that 92 points in an hour is too fast');
+same([bothAgain.texts.length, bothAgain.coord.length], [1, 1], 'after free reset, both get the below-10 warning only');
 hour = 20;
 show({ driver: 'codex', used: 100, reset: 100 });
 const empty = await scan();
@@ -242,175 +208,36 @@ same([row().test, scans().length], [true, 0], 'it is on the log as a test, and n
 same((await scan()).texts.length, 1, 'the real warning still comes, in the same hour');
 """)
 
-    def test_slot_open_wake_fires_on_settled_lead_and_room_return_with_dedupe_and_off_switch(self):
-        run("slot-wake", r"""
-const dbPath = path.join(tmpRoot, 'slot.sqlite');
-process.env.WATCHDOG_T3_DB = dbPath;
-const settledThreads = [];
-const settledMessages = [];
-const addSettled = (tid, iso, seat = 'Lead') => {
-  settledThreads.push({ id: tid, payload: { createdBy: 'agent', lineage: { parentThreadId: null }, settledAt: iso } });
-  settledMessages.push({ id: `m-${tid}`, thread: tid, role: 'user', at: Date.parse(iso) - 60_000, text: `Seat: ${seat} — task` });
-  makeT3Db(dbPath, { threads: settledThreads, messages: settledMessages });
-};
-makeT3Db(dbPath, { threads: [], messages: [] });
-const pickFile = path.join(tmpRoot, 'lead-next.json');
-const setPick = (obj) => fs.writeFileSync(pickFile, JSON.stringify(obj));
-const leadNextBin = fakeBin('lead-next', `[ "$1" = "--json" ] || exit 2\ncat '${pickFile}'`);
-const slotRows = () => logRows().filter((r) => r.action === 'slot-open');
-const slotCoordSends = () => sends().filter((s) => s.args.includes(process.env.AGENT_COORDINATOR_THREAD_ID) && s.stdin.includes('[wd-slot-open-'));
-
-// 1. Without WATCHDOG_LEAD_NEXT_BIN present, slot-open wake is a silent no-op.
-process.env.WATCHDOG_LEAD_NEXT_BIN = path.join(tmpRoot, 'missing-lead-next');
-show({ driver: 'antigravity', used: 40, reset: 100 });
-await scan();
-same([slotRows().length, slotCoordSends().length], [0, 0], 'no binary -> silent no-op');
-
-// 2. First scan with binary seeds provider weekly headroom polarity (claudeAgent +0.50, antigravity -0.20); no wake on baseline.
-process.env.WATCHDOG_LEAD_NEXT_BIN = leadNextBin;
-setPick({
-  actionId: 'act-1',
-  pick: { item: { key: 'AGENT-100', title: 'First' }, model: { name: 'lead', label: 'Opus 5.6 low' } },
-  models: [
-    { name: 'lead', instanceId: 'claudeAgent', eligible: false, headroomPerHour: 0.50 },
-    { name: 'neon', instanceId: 'antigravity', eligible: false, headroomPerHour: -0.20 },
-  ],
+    def test_pace_check_tick_delivers_top_only_unranked_and_room_offers(self):
+        run("pace-tick", r"""
+const tickFile = path.join(tmpRoot, 'tick.json');
+const setTick = (obj) => fs.writeFileSync(tickFile, JSON.stringify(obj));
+const paceBin = fakeBin('pace-check', `[ "$1 $2" = "tick --json" ] || exit 2\ncat '${tickFile}'`);
+const paceRows = () => logRows().filter((r) => r.action === 'pace-check');
+show({ driver: 'codex', used: 40, reset: 100 });
+process.env.WATCHDOG_PACE_CHECK_BIN = paceBin;
+setTick({
+  utc: at(0),
+  off: false,
+  released: ['t-1'],
+  held: ['t-2'],
+  unranked: [{ thread: 't-new', title: 'New lead', plan: 'codex', model: 'gpt-6.3-astra', created_at: at(0) }],
+  top_only_alerts: ['Pace check: codex is over pace with only top-ranked work running; nothing was held.'],
+  room_offers: ['Pace check: 1 chat(s) held on codex; antigravity has room if you want to move a lead.'],
+  paces: [],
 });
-addSettled('mcp:launch:old', new Date(START - 2 * HOUR).toISOString(), 'Lead');
+const got = await scan();
+same(got.texts, [], 'Main hears nothing from pace-check tick');
+same(got.coord.length, 3, 'Coordinator gets top-only alert, room offer, and unranked list');
+if (!got.coord[0].includes('only top-ranked work running')) fail(got.coord[0]);
+if (!got.coord[1].includes('antigravity has room')) fail(got.coord[1]);
+if (!got.coord[2].includes('t-new (codex): New lead')) fail(got.coord[2]);
+same(paceRows().at(-1).outcome, 'told', 'logged as told');
+
+setTick({ utc: at(1), off: true, released: [], held: [], unranked: [], top_only_alerts: [], room_offers: [], paces: [] });
 hour = 1;
-show({ driver: 'antigravity', used: 41, reset: 100 });
-await scan();
-same([slotRows().at(-1).outcome, slotRows().at(-1).lead_next_action_id, slotCoordSends().length], ['quiet', 'act-1', 0], 'initial scan records baseline and action_id without waking');
-
-// 3. A settled Reviewer does NOT wake; a newly settled Lead DOES wake once; unchanged next scan stays quiet.
-addSettled('mcp:launch:rev-done', new Date(START + 1.05 * HOUR).toISOString(), 'Reviewer');
-hour = 1.1;
-await scan();
-same(slotCoordSends().length, 0, 'settled reviewer does not wake Coordinator');
-
-addSettled('mcp:launch:lead-done', new Date(START + 1.15 * HOUR).toISOString(), 'Lead');
-hour = 1.2;
-await scan();
-same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotRows().at(-1).pick_item, slotRows().at(-1).lead_next_action_id, slotCoordSends().length], ['told', 'lead-settled', 'AGENT-100', 'act-1', 1], 'newly settled lead wakes Coordinator once with correlated action_id');
-if (!slotCoordSends().at(-1).stdin.includes('Slot open (lead-settled): next ready item is AGENT-100')) fail('wake text names trigger and item');
-hour = 1.4;
-await scan();
-same(slotCoordSends().length, 1, 'unchanged next scan sends nothing');
-
-// 4. Eligibility flip alone (claudeAgent false->true while headroom stays +0.50) and renaming seats across providers stay quiet.
-//    antigravity flipping -0.20 -> +0.40 wakes even while eligible stays false (5h low), and a second genuine recovery (-0.30 -> +0.60) wakes again!
-setPick({
-  actionId: 'act-2',
-  pick: { item: { key: 'AGENT-200', title: 'New top item' }, model: { name: 'lead', label: 'Opus 5.6 low' } },
-  models: [
-    { name: 'opus', instanceId: 'claudeAgent', eligible: true, headroomPerHour: 0.50 },
-    { name: 'lead', instanceId: 'antigravity', eligible: false, headroomPerHour: -0.15 },
-  ],
-});
-hour = 2.3;
-await scan();
-same([slotRows().at(-1).outcome, slotCoordSends().length], ['quiet', 1], 'eligibility flip and seat rename without provider headroom flip send no wake');
-
-setPick({
-  actionId: 'act-3',
-  pick: { item: { key: 'AGENT-200', title: 'New top item' }, model: { name: 'opus', label: 'Opus 5.6 low' } },
-  models: [
-    { name: 'opus', instanceId: 'claudeAgent', eligible: true, headroomPerHour: 0.50 },
-    { name: 'neon', instanceId: 'antigravity', eligible: false, headroomPerHour: 0.40 },
-  ],
-});
-hour = 3.4;
-await scan();
-same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotCoordSends().length], ['told', 'room-returned:antigravity', 2], 'first provider weekly headroom recovery wakes even while eligible stays false');
-
-setPick({
-  actionId: 'act-4',
-  pick: { item: { key: 'AGENT-200', title: 'New top item' }, model: { name: 'opus', label: 'Opus 5.6 low' } },
-  models: [
-    { name: 'opus', instanceId: 'claudeAgent', eligible: true, headroomPerHour: 0.50 },
-    { name: 'neon', instanceId: 'antigravity', eligible: false, headroomPerHour: -0.30 },
-  ],
-});
-hour = 4.5;
-await scan();
-same([slotRows().at(-1).outcome, slotCoordSends().length], ['quiet', 2], 'dip back to negative sends nothing');
-
-setPick({
-  actionId: 'act-5',
-  pick: { item: { key: 'AGENT-200', title: 'New top item' }, model: { name: 'opus', label: 'Opus 5.6 low' } },
-  models: [
-    { name: 'opus', instanceId: 'claudeAgent', eligible: true, headroomPerHour: 0.50 },
-    { name: 'neon', instanceId: 'antigravity', eligible: true, headroomPerHour: 0.60 },
-  ],
-});
-hour = 5.6;
-await scan();
-same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotCoordSends().length], ['told', 'room-returned:antigravity', 3], 'second genuine weekly headroom recovery wakes again');
-
-// 5. Settlement with waiting items but no eligible model keeps the trigger pending and fires on the next ten-minute scan once a model opens (without waiting for the next hourly scan).
-setPick({
-  actionId: 'act-6',
-  pick: null,
-  waiting: [{ key: 'AGENT-300', title: 'Blocked by 5h' }],
-  models: [
-    { name: 'opus', instanceId: 'claudeAgent', eligible: false, headroomPerHour: -0.40 },
-    { name: 'neon', instanceId: 'antigravity', eligible: false, headroomPerHour: 0.60 },
-  ],
-});
-addSettled('mcp:launch:blocked-slot', new Date(START + 5.7 * HOUR).toISOString(), 'Lead');
-hour = 5.8;
-await scan();
-same([slotRows().at(-1).outcome, slotCoordSends().length], ['quiet', 3], 'settlement while no model can start stays quiet and keeps trigger pending');
-
-setPick({
-  actionId: 'act-7',
-  pick: { item: { key: 'AGENT-300', title: 'Blocked by 5h' }, model: { name: 'neon', label: 'Gemini 4 Neon high' } },
-  waiting: [{ key: 'AGENT-300', title: 'Blocked by 5h' }],
-  models: [
-    { name: 'opus', instanceId: 'claudeAgent', eligible: false, headroomPerHour: -0.40 },
-    { name: 'neon', instanceId: 'antigravity', eligible: true, headroomPerHour: 0.60 },
-  ],
-});
-hour = 6.0;
-await scan();
-same([slotRows().at(-1).outcome, slotRows().at(-1).trigger, slotRows().at(-1).pick_item, slotCoordSends().length], ['told', 'lead-settled', 'AGENT-300', 4], 'ten-minute scan fires the pending settlement wake as soon as a model becomes eligible');
-
-// 6. Failed lead-next still records the shared LEAD_NEXT_ACTION_ID on the unavailable row.
-const failBin = fakeBin('lead-next-fail', 'echo "plane down" >&2; exit 1');
-process.env.WATCHDOG_LEAD_NEXT_BIN = failBin;
-hour = 8.0;
-await scan();
-same([slotRows().at(-1).outcome, Boolean(slotRows().at(-1).lead_next_action_id), slotCoordSends().length], ['unavailable', true, 4], 'failed lead-next logs correlated lead_next_action_id');
-process.env.WATCHDOG_LEAD_NEXT_BIN = leadNextBin;
-
-setPick({ pick: null, wake_id: 'pause-1', wake: 'AGENT-400', wake_model: 'neon', paused: ['AGENT-400'], waiting: [{ key: 'AGENT-300' }],
-  models: [{ name: 'neon', instanceId: 'antigravity', eligible: true, headroomPerHour: 0.6 }] });
-addSettled('mcp:launch:resume', at(8.01));
-hour = 8.04;
-await scan();
-same([slotRows().at(-1).outcome, slotRows().at(-1).pick_item, slotCoordSends().length], ['told', 'AGENT-400', 5], 'a return wins over the new start');
-if (!slotCoordSends().at(-1).stdin.includes('Resume AGENT-400 before starting new work. Room on neon.')) fail('name the resting job');
-hour = 8.05;
-await scan();
-same(slotCoordSends().length, 5, 'do not repeat a return');
-
-addSettled('mcp:launch:same-pause', at(8.051));
-hour = 8.06;
-await scan();
-same(slotCoordSends().length, 5, 'same pause stays quiet through another settlement');
-setPick({ pick: null, wake_id: 'pause-2', wake: 'AGENT-400', wake_model: null, paused: ['AGENT-400'] });
-addSettled('mcp:launch:later-pause', at(8.07));
-hour = 8.08;
-await scan();
-if (!slotCoordSends().at(-1).stdin.includes('choose the account manually')) fail('no automatic replacement');
-same(slotCoordSends().length, 6, 'a later pause of the same job needs a fresh notice');
-
-// 7. STEWARD_WATCHDOG_SLOT_WAKE=0 suppresses wakes on the next scan.
-fs.writeFileSync(watchdogEnv, 'STEWARD_WATCHDOG_SLOT_WAKE=0\n');
-addSettled('mcp:launch:while-off', new Date(START + 8.05 * HOUR).toISOString(), 'Lead');
-hour = 8.1;
-await scan();
-same([slotRows().at(-1).outcome, slotCoordSends().length], ['off', 6], 'off switch suppresses slot-open wake');
+const offGot = await scan();
+same([offGot.coord, paceRows().at(-1).outcome], [[], 'off'], 'off state is quiet and logged');
 """)
 
 
