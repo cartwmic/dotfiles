@@ -16,18 +16,18 @@ priv struct Settings {
 
 priv struct Config { file: str, url: str, topic: str, click: str, missing: str }
 
-priv fn config() -> Config needs { std.sys.Env, std.sys.Fs } {
+priv fn config(mut run: common.Run) -> Config needs { std.sys.Env, std.sys.Fs } {
     let home = env("HOME", "")
     let base = env("XDG_CONFIG_HOME", "$home/.config")
     let file = common.normalize_py_path(env("PHONE_NOTICE_CONFIG", "$base/agent-harness/phone-notice.json"))
-    let text = if common.is_regular_file(file) { std.sys.Fs.read_text(file) ?? "{}" } else { "{}" }
+    let text = if common.is_regular_file(file) { common.read_input(mut run, file) ?? "{}" } else { "{}" }
     let settings = std.json.decode<Settings>(text) ?? Settings { url: .None, topic: .None, thread: .None }
     let url = (settings.url ?? "").trim()
     let topic = settings.topic ?? ""
     topic = if topic.is_empty() { "t3-questions" } else { topic.trim() }
     let thread = (settings.thread ?? "").trim()
     let t3 = env("T3CODE_HOME", "$home/.t3")
-    let id = (std.sys.Fs.read_text("$t3/userdata/environment-id") ?? "").trim()
+    let id = (common.read_input(mut run, "$t3/userdata/environment-id") ?? "").trim()
     let click = ""
     let missing: Vec<str> = []
     let parts = std.text.splitn(url, "://", 2)
@@ -48,12 +48,13 @@ priv fn config() -> Config needs { std.sys.Env, std.sys.Fs } {
     Config { file, url, topic, click, missing: std.text.join(missing, ", ") }
 }
 
-priv fn load_state(dir: str) -> State needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("$dir/phone-notice-state.json") ?? return State {}
+priv fn load_state(mut run: common.Run, dir: str) -> State needs { std.sys.Fs } {
+    let text = common.read_input(mut run, "$dir/phone-notice-state.json") ?? return State {}
     std.json.decode<State>(text) ?? State {}
 }
 
-priv fn save_state(dir: str, state: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn save_state(mut run: common.Run, dir: str, state: State) needs { std.sys.Fs } fails { std.sys.IoError } {
+    common.step(mut run, "save", .Some("$dir/phone-notice-state.json"))
     let (pid, nonce) = std.sys.Fs.temp_seed("phone-notice")
     let tmp = "$dir/.phone-notice-state.$pid.$nonce"
     let bytes = std.bytes.of_str("${std.json.encode(state)}\n")

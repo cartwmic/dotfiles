@@ -13,3 +13,27 @@ test "only an urgent owner question bypasses the quiet window" {
     let p = evaluate(items.view_of(), State { quiet: 700000 }, 600000, "")
     assert p.urgent && p.keys.len() == 2 && p.keys[0] == "c" && p.keys[1] == "a"
 }
+
+test "negative numbers count as text arguments but flags do not" {
+    let args: Vec<str> = ["--key", "-1", "--key", "-.2", "--key", "-2.5", "--key", "--help"]
+    let i = 0u64
+    for value in ["-1", "-.2", "-2.5"] {
+        let .Val(got) = take_arg(args.view_of(), mut i, "--key") else { assert false; return }
+        assert got == value
+    }
+    assert take_arg(args.view_of(), mut i, "--key") is .Missing
+    assert i == 6
+}
+
+test "the delay ends at ten minutes and a live key stays deduplicated" {
+    let items = std.json.decode<Vec<Item>>(r#"[{"key":"k","askedAt":"1970-01-01T00:00:00Z"}]"#)?
+    assert evaluate(items.view_of(), State {}, 599999, "").outcome == "waiting"
+    assert evaluate(items.view_of(), State {}, 600000, "").outcome == "sent"
+    let st = State {}
+    st.notified.insert("k", 0)
+    st.notified.insert("gone", 0)
+    let plan = evaluate(items.view_of(), st, 1209600000, "")
+    assert plan.outcome == "none"
+    assert plan.state.notified.contains("k")
+    assert !plan.state.notified.contains("gone")
+}

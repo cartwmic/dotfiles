@@ -3,12 +3,12 @@ namespace notice
 @derive(std.Json)
 priv struct CountRow { stage: str, utc: str, outcome: str }
 
-priv fn status(a: Args, dir: str, cfg: Config, off: bool, now: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let st = load_state(dir)
+priv fn status(mut a: Args, dir: str, cfg: Config, off: bool, now: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let st = load_state(mut a.run, dir)
     let remaining = std.num.max(0, (st.quiet - now) / 1000)
     let count = st.notified.len()
     let totals: Map<str, u64> = Map.new()
-    let log = std.sys.Fs.read_text("$dir/workflows.jsonl") ?? ""
+    let log = common.read_input(mut a.run, "$dir/workflows.jsonl") ?? ""
     for line in log.lines() {
         if !line.contains("\"phone-notice\"") { continue }
         let bytes = common.jsonl_bytes(line)
@@ -34,5 +34,6 @@ priv fn status(a: Args, dir: str, cfg: Config, off: bool, now: i64) -> u8 needs 
         let topic = if cfg.topic.is_empty() { "unset" } else { cfg.topic.clone() }
         "Phone notices: ${if off { "off" } else { "on" }} | configured: $note | topic: $topic\nDelay: 600s | Quiet: 18000s (remaining: ${remaining}s) | Notified: $count\nLast 24h: sent=$sent, quiet=$quiet, off=$disabled, failed=${sends + checks}\n"
     }
+    common.step(mut a.run, "write_stdout", .None)
     if common.write_help(text) { 0 } else { 1 }
 }
