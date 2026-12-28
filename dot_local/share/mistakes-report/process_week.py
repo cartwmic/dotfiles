@@ -71,7 +71,7 @@ WHAT = {
 # agent-check.jsonl: what each outcome means. "flagged" let the work go on; "passed" is a second flag after a refusal, which goes through; "" gave no answer.
 OUTCOMES = {"refused": "refused", "dodged-retry": "refused", "let-through": "passed", "dodged-retry-exhausted": "passed",
             **dict.fromkeys(("counted", "churn", "warn", "critical", "reassess"), "flagged"),
-            **dict.fromkeys(("pass", "pass-retry", "pass-vouched", "pass-backed", "followed-through", "selected", "progress", "clear", "info"), "clean"),
+            **dict.fromkeys(("pass", "pass-retry", "pass-vouched", "pass-backed", "followed-through", "progress", "clear", "info"), "clean"),
             **dict.fromkeys(("error", "error-let-through", "verify-error-let-through", "uncertain", "over-limit", "invalid-arg"), "")}
 SORTER, STUCK = "quiet", "handoff"                                   # this action sorts silent threads and never refuses; this answer raises a flag: the thread is stuck
 UPKEEP = {"bench", "prepare-rollback", "eval-bridge"}                # not checks
@@ -150,6 +150,9 @@ def pick_guard(r):
 def pick_check(r):
     action, rule, outcome, mode = text(r, "action"), text(r, "rule"), text(r, "outcome"), text(r, "mode")
     if action in UPKEEP or rule == "all" or r.get("by_hand"):
+        return None
+    if action == "confirm":
+        one_of(outcome, ("selected", "invalid-arg"))
         return None
     if action == "mode":
         kind = one_of(outcome, ("mode-updated", "mode-reset")) and "mode"

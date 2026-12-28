@@ -229,7 +229,7 @@ def board(items, logs, wins, now):
     work = {f.key: in_work(f, cells["this"], tally(f, logs, rails, ("given", f.given), (f.given - pw.WEEK, f.given)) if f.given else None, now) for f, cells in ranked if taken(f)}
     unread = any(f.bad is None for f in failures)      # then another one could be the first: nobody is sent to a substitute
     first = None if unread else next(((f, count(cells)) for f, cells in ranked if count(cells) and not taken(f)), None)
-    return {"ranked": ranked, "back": back, "undated": [f.title for f, c in rows if f.group == "completed" and not f.done and count(c)], "stuck": stuck, "most": stuck in most,
+    return {"ranked": ranked, "back": back, "undated": [f.title for f, c in rows if f.group == "completed" and not f.done and count(c)], "stuck": stuck, "most": stuck in most, "stuck_live": bool(stuck and live_since(stuck[0], now)),
             "todo": [said for said, _, _ in work.values()] + (["The first that nobody has: “%s” (%s), %s this week%s." % (first[0].title, first[0].key, times(first[1]), ", high harm" if first[0].harm else "")] if first else []),
             "finished": sorted((r for r in rows if r[0].group == "completed" and r[0] not in open_again), key=lambda r: (-count(r[1]), -count(r[1], "last"), r[0].title)),
             "state": {**{key: step for key, (_, _, step) in work.items()}, "nobody has": "?" if unread else first[0].key if first else None},
@@ -381,8 +381,14 @@ def first_lines(b):
     out = []
     if b and b["stuck"]:
         f, cells = b["stuck"]
-        out.append("The %s has not moved for a week: “%s” happened %s this week and %s the week before, and %s." % (
-            "most frequent failure" if b["most"] else "failure at the top of the list", f.title, times(cells["this"]["value"]), times(cells["last"]["value"]), "its repair is not finished" if taken(f) else "nobody is working on it"))
+        if b.get("stuck_live"):
+            this_text = "%s (%s)" % (times(cells["this"]["value"]), cells["this"]["note"])
+            last_text = "%s the week before (%s)" % (times(cells["last"]["value"]), cells["last"]["note"])
+        else:
+            this_text = "%s this week" % times(cells["this"]["value"])
+            last_text = "%s the week before" % times(cells["last"]["value"])
+        out.append("The %s has not moved for a week: “%s” happened %s and %s, and %s." % (
+            "most frequent failure" if b["most"] else "failure at the top of the list", f.title, this_text, last_text, "its repair is not finished" if taken(f) else "nobody is working on it"))
     if b and b["returned"]:
         out.append("Failures that have a case and came back: %d (%s). %s" % (len(b["returned"]), named(b["returned"]), DECIDES))
     return out

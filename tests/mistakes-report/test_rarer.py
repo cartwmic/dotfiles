@@ -174,7 +174,10 @@ class BoardTest(unittest.TestCase):
         still_high = board([item("Still broken", (30, "Counted by: guard home_search"), (3.1, "Given to: a"), (3, "Has a case: x"), group="started")],
                            guard=refusals("home_search", 40, *[d for d in (8, 9, 10) for _ in range(5)], *[d for d in (0.5, 1.5, 2.5) for _ in range(10)]))
         self.assertEqual(still_high["ranked"][0][1]["this"]["value"], 30)
-        self.assertEqual(len(rarer.first_lines(still_high)), 1)
+        lines = rarer.first_lines(still_high)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("10.0 a day", lines[0])
+        self.assertNotIn("this week", lines[0])
 
     def test_a_failure_that_nobody_counted_yet_is_not_measured(self):
         cells = lambda *lines: [(c["this"]["value"], c["last"]["value"]) for _, c in board([item("a", (3, "Counted by: seen"), *lines)])["ranked"]]  # noqa: E731

@@ -5,7 +5,7 @@ import { runCommand as runIntentCommand } from "../../.local/share/agent-harness
 import { appendWorkflowRow, phoneNoticeBin, readThreadId } from "../../.local/share/agent-harness/workflow_clients/ask-owner.ts";
 import { gateSendsOn, processOpenItems } from "../../.local/share/agent-harness/workflow_clients/stalled-items.ts";
 import { scheduleApprovalNow, approvalSkipDetail, stewardHostname, readWatchdogEnv as watchdogEnvFile, isEnvSwitchOff as watchdogCheckOff } from "../../.local/share/agent-harness/workflow_clients/schedule-approval.ts";
-import { LOG_PATH, appendWorkflowLog, checkPath, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
+import { LOG_PATH, appendWorkflowLog, checkPath, lastLineOf, runCommandResult } from "../../.local/share/agent-harness/workflow_clients/scheduled-runtime.ts";
 import type { DecisionRow, MergeFacts, MergeGap } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 import { candidateCountOf, mergeGapDue, mergeGapLine, readJsonlRows, scanCandidates as scanSystem, scanThreadsProof as scanProof, remindLeads, tellCirclesLeads, deliverInstallWakes, watchdogNow, watchdogPaths as resolvePaths, deliverNotice, pendingAsks, tellCoordinator, trackGatesNow, scanOwnIncompleteApproval, runText } from "../../.local/share/agent-harness/workflow_clients/watchdog-scan.ts";
 import { warnAllowances, wakeOnSlotOpen, tickPaceCheck } from "../../.local/share/agent-harness/workflow_clients/allowance-warning.ts";
@@ -73,12 +73,11 @@ export function mainFault(output: string, result?: { stderr?: string; code?: num
   const line = output.split("\n").find(l => /^dotfiles: (GREEN|RED|UNTESTED|ERROR)\b/.test(l));
   if (line?.startsWith("dotfiles: RED")) return line;
   if (line && !line.startsWith("dotfiles: ERROR")) return "";
-  const lastLine = (s?: string) => (s ?? "").trim().split("\n").map(l => l.trim()).filter(Boolean).at(-1) ?? "";
   const detail = line
     ? line.replace(/^dotfiles: ERROR\s*/, "").trim()
     : result?.timedOut
       ? "ci-main-status timed out"
-      : lastLine(result?.stderr) || lastLine(output) || (result?.code != null ? `ci-main-status exited ${result.code}` : "");
+      : lastLineOf(result?.stderr ?? "") || lastLineOf(output) || (result?.code != null ? `ci-main-status exited ${result.code}` : "");
   return detail ? `cannot read dotfiles main status: ${detail}` : "cannot read dotfiles main status";
 }
 // What is told about that fault: under the first line of a red main stand the failed commits and what to do about them.
