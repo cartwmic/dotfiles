@@ -123,22 +123,43 @@ pub fn take(mut c: Chats, cols: Vec<str>) {
 }
 
 /// Reads rows of COST_ROWS; their costs must add up to T3's total.
+/// Dollars above `t3CostUsd` are reserved as outside T3 before any turn share is divided.
 pub fn cost_rows(flat: [str], total: f64) -> Vec<CostRow> fails { Stop } {
     let costs: Vec<CostRow> = []
     let added = 0.0
     let i = 0u64
-    while i + 12u64 <= flat.len() {
+    while i + 13u64 <= flat.len() {
         let dollars = f64_of(flat[i + 3u64])
         let parts: Vec<f64> = [f64_of(flat[i + 4u64]), f64_of(flat[i + 5u64]), f64_of(flat[i + 6u64]), f64_of(flat[i + 7u64])]
         let sum = parts[0u64] + parts[1u64] + parts[2u64] + parts[3u64]
         if dollars > 0.0 {
             if sum <= 0.0 { fail Stop { detail: "t3 usage cost has a row with a cost and no kinds of cost", code: 1u8 } }
+            let raw_t3 = f64_of(flat[i + 12u64])
+            let t3_dollars = if raw_t3 <= 0.0 { 0.0 } else if raw_t3 > dollars { dollars } else { raw_t3 }
+            let outside = dollars - t3_dollars
+            let ratio = t3_dollars / dollars
             // The kinds are rounded; the row's own cost is not.
-            let kinds: Vec<f64> = [parts[0u64] * dollars / sum, parts[1u64] * dollars / sum, parts[2u64] * dollars / sum, parts[3u64] * dollars / sum]
-            costs.push(CostRow { day: flat[i].clone(), provider: flat[i + 1u64].clone(), model: flat[i + 2u64].clone(), kinds: kinds, tokens: [u64_of(flat[i + 8u64]), u64_of(flat[i + 9u64]), u64_of(flat[i + 10u64]), u64_of(flat[i + 11u64])] })
+            let kinds: Vec<f64> = if t3_dollars > 0.0 {
+                [parts[0u64] * t3_dollars / sum, parts[1u64] * t3_dollars / sum, parts[2u64] * t3_dollars / sum, parts[3u64] * t3_dollars / sum]
+            } else {
+                [0.0, 0.0, 0.0, 0.0]
+            }
+            let tokens: Vec<u64> = if t3_dollars == dollars {
+                [u64_of(flat[i + 8u64]), u64_of(flat[i + 9u64]), u64_of(flat[i + 10u64]), u64_of(flat[i + 11u64])]
+            } else if t3_dollars <= 0.0 {
+                [0u64, 0u64, 0u64, 0u64]
+            } else {
+                [
+                    (u64_of(flat[i + 8u64]).to_f64() * ratio + 0.5).to_u64(),
+                    (u64_of(flat[i + 9u64]).to_f64() * ratio + 0.5).to_u64(),
+                    (u64_of(flat[i + 10u64]).to_f64() * ratio + 0.5).to_u64(),
+                    (u64_of(flat[i + 11u64]).to_f64() * ratio + 0.5).to_u64(),
+                ]
+            }
+            costs.push(CostRow { day: flat[i].clone(), provider: flat[i + 1u64].clone(), model: flat[i + 2u64].clone(), kinds: kinds, tokens: tokens, outside: outside })
             added = added + dollars
         }
-        i = i + 12u64
+        i = i + 13u64
     }
     let diff = added - total
     if diff > 0.005 || diff < -0.005 {

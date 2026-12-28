@@ -6,8 +6,8 @@ priv fn row(mut to: Vec<str>, fields: str) {
     for x in fields.split("|") { to.push(x.clone()) }
 }
 
-priv fn cost(mut to: Vec<str>, day: str, provider: str, model: str, dollars: str, tokens: str) {
-    row(mut to, "${day}|${provider}|${model}|${dollars}|0|0|0|${dollars}|0|0|0|${tokens}")
+priv fn cost(mut to: Vec<str>, day: str, provider: str, model: str, dollars: str, tokens: str, t3_dollars: str) {
+    row(mut to, "${day}|${provider}|${model}|${dollars}|0|0|0|${dollars}|0|0|0|${tokens}|${t3_dollars}")
 }
 
 priv fn turn(mut to: Vec<str>, chat: str, hour: str, tokens: str, driver: str, model: str) {
@@ -24,16 +24,16 @@ priv fn made(since: str, until: str, rows: bool, more: bool) -> Written fails { 
     let flat: Vec<str> = []
     let total: f64 = 0.0
     if since <= "2026-01-01" {
-        cost(mut flat, "2026-01-01", "claude", "opus", "10", "100")
+        cost(mut flat, "2026-01-01", "claude", "opus", "10", "100", "8")
         total = total + 10.0
         if more {
-            cost(mut flat, "2026-01-01", "codex", "m", "40", "40")
+            cost(mut flat, "2026-01-01", "codex", "m", "40", "40", "40")
             total = total + 40.0
         }
     }
     if until >= "2026-01-02" {
-        cost(mut flat, "2026-01-02", "claude", "opus", "6", "60")
-        cost(mut flat, "2026-01-02", "antigravity", "gemini-4-neon", "3", "30")
+        cost(mut flat, "2026-01-02", "claude", "opus", "6", "60", "6")
+        cost(mut flat, "2026-01-02", "antigravity", "gemini-4-neon", "3", "30", "3")
         total = total + 9.0
     }
     let t: Vec<str> = []
@@ -104,7 +104,7 @@ test "a day gives the same lines alone and inside a period" {
 
 test "costs that miss T3's total are refused" {
     let flat: Vec<str> = []
-    cost(mut flat, "2026-01-01", "claude", "opus", "10", "100")
+    cost(mut flat, "2026-01-01", "claude", "opus", "10", "100", "10")
     let refused = try { let _ = cost_rows(flat, 11.0)?; false } catch { _ => true }
     assert(refused)
 }

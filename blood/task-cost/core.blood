@@ -1,13 +1,14 @@
 /// Pure part of task-cost: share T3's daily cost over chats by tokens, and place each chat on a task by its links.
 namespace taskcost
 
-/// One row of `t3 usage cost`: a day, provider and model with dollars and tokens per kind of token.
+/// One row of `t3 usage cost`: a day, provider and model with T3 dollars and tokens per kind, plus dollars outside T3.
 pub struct CostRow {
     pub day: str,
     pub provider: str,
     pub model: str,
     pub kinds: Vec<f64>,
     pub tokens: Vec<u64>,
+    pub outside: f64,
 }
 
 /// One finished turn with its token counts per kind (fresh input, cache read, cache write, output). `thread` is whatever
@@ -86,6 +87,7 @@ pub fn merged(costs: [CostRow]) -> Vec<CostRow> {
             out[i].kinds[k] = out[i].kinds[k] + c.kinds[k]
             out[i].tokens[k] = out[i].tokens[k] + c.tokens[k]
         }
+        out[i].outside = out[i].outside + c.outside
     }
     out
 }
@@ -124,7 +126,7 @@ pub fn share(costs: [CostRow], turns: [Turn]) -> Vec<Share> {
             weights.insert(t.thread.clone(), w)
         }
         let per: Map<str, f64> = Map.new()
-        let unplaced = 0.0
+        let unplaced = c.outside
         for k in 0u64..KINDS {
             let cost = c.kinds[k]
             if cost == 0.0 { continue }
@@ -171,9 +173,21 @@ pub fn item_keys(text: str) -> Vec<str> {
             while d < n && is_digit(text.byte(d)) { d = d + 1u64 }
             let after_ok = d >= n || !(is_digit(text.byte(d)) || is_upper(text.byte(d)) || (text.byte(d) >= 'a' && text.byte(d) <= 'z'))
             if d > i + 1u64 && after_ok {
+                let prefix = text[start..(i + 1u64)].clone()
                 let key = text[start..d].clone()
                 if !keys.contains(key) { keys.push(key) }
                 i = d
+                // Expand shorthand like AGENT-7/8 or AGENT-7/8/9 into each key.
+                while i + 1u64 < n && text.byte(i) == '/' && is_digit(text.byte(i + 1u64)) {
+                    let s = i + 1u64
+                    let e = s
+                    while e < n && is_digit(text.byte(e)) { e = e + 1u64 }
+                    let more_ok = e >= n || !(is_digit(text.byte(e)) || is_upper(text.byte(e)) || (text.byte(e) >= 'a' && text.byte(e) <= 'z'))
+                    if !more_ok { break }
+                    let more = "${prefix}${text[s..e]}"
+                    if !keys.contains(more) { keys.push(more) }
+                    i = e
+                }
                 continue
             }
         }
@@ -322,9 +336,18 @@ pub fn place(thread: str, start: str, end: str, book: Book) -> Placed {
             hows.sort()
             let how = std.text.join(hows, "+")
             let bucket = if items.is_empty() { "several tasks" } else { items[0u64].clone() }
-            if own.is_empty() && !mixed && items.len() == 1u64 && events[0u64].at > from {
-                bucket = "several tasks"
-                how = "before the first known time: ${items[0u64]}"
+            if own.is_empty() && !mixed && items.len() == 1u64 {
+                let first_given = ""
+                for e in events.view_of() {
+                    if e.how != "named" {
+                        first_given = e.at.clone()
+                        break
+                    }
+                }
+                if !first_given.is_empty() && first_given > from {
+                    bucket = "several tasks"
+                    how = "before the first known time: ${items[0u64]}"
+                }
             }
             if items.len() > 1u64 || mixed {
                 items.sort()
