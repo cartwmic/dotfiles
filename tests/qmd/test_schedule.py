@@ -492,11 +492,12 @@ class RunnerTest(unittest.TestCase):
             self.assertIn(why, lines[0])
 
     def test_a_reader_starting_after_refresh_exits_gets_the_failure(self):
+        # Opening the pipe pairs the two processes. Its only writer closes at refresh exit.
+        os.mkfifo(self.fake / "lifetime")
+        self.bin.write_text(FAKE_REFRESH.replace("#!/bin/sh", '#!/bin/sh\nexec 4>"$FAKE/lifetime"'))
         relay = self.root / "perl"
         relay.write_text("""#!/bin/sh
-while [ ! -s "$FAKE/pid" ]; do /bin/sleep 0.01; done
-owner=$(cat "$FAKE/pid")
-while kill -0 "$owner" 2>/dev/null; do /bin/sleep 0.01; done
+cat < "$FAKE/lifetime" > /dev/null
 echo ready > "$FAKE/reader"
 exec /usr/bin/perl "$@"
 """)
