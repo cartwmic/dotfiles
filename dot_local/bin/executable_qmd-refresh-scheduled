@@ -61,7 +61,7 @@ fi
 
 if ! command -v perl >/dev/null 2>&1; then
     say "$started rc=127: perl not found"
-    exit 127
+    PATH="${0%/*}:$PATH" exec agent-refuse "$prog" helper-missing 127 "perl not found"
 fi
 
 tmp=$(mktemp -d "$logdir/.run.XXXXXX")

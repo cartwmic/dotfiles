@@ -501,6 +501,20 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.run_(QMD_REFRESH_BIN=str(self.root / "nope")), 127)
         self.assertIn("rc=127: %s not found" % (self.root / "nope"), self.day)
 
+    def test_missing_perl_is_in_the_day_and_refusal_logs(self):
+        import json
+        tools = self.root / "tools"
+        tools.mkdir()
+        for name in "date mkdir find wc tr sed dirname".split():
+            (tools / name).symlink_to(shutil.which(name, path=SYS))
+        helper = tools / "agent-refuse"
+        shutil.copyfile(REPO / "dot_local/bin/executable_agent-refuse", helper)
+        helper.chmod(0o755)
+        guard = self.root / "guard.jsonl"
+        self.assertEqual(self.run_(PATH=str(tools), AGENT_HARNESS_GUARD_LOG=str(guard)), 127)
+        self.assertIn("rc=127: perl not found", self.day)
+        self.assertEqual(json.loads(guard.read_text())["reason"], "perl not found")
+
     def test_bad_arguments(self):
         for args in ((), ("--wait",), ("--wait", "1h"), ("--reembed",), ("--wait", "60", "--reembed")):
             p = self.popen(*args)
