@@ -395,7 +395,7 @@ class RunnerTest(unittest.TestCase):
         self.clock.close()
 
     def popen(self, *args, **env):
-        p = subprocess.Popen(["/bin/sh", str(RUNNER), *args], env=dict(self.env, **env), text=True,
+        p = subprocess.Popen(["/bin/sh", str(RUNNER), *args], start_new_session=True, env=dict(self.env, **env), text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.procs.append(p)
         return p
@@ -491,6 +491,21 @@ class RunnerTest(unittest.TestCase):
             self.assertRegex(lines[0], r"^\d{4}-\d\d-\d\dT\S+ skipped rc=75 after \d+s: ")
             self.assertIn(why, lines[0])
 
+    def test_a_reader_starting_after_refresh_exits_gets_the_failure(self):
+        # Opening the pipe pairs the two processes. Its only writer closes at refresh exit.
+        os.mkfifo(self.fake / "lifetime")
+        self.bin.write_text(FAKE_REFRESH.replace("#!/bin/sh", '#!/bin/sh\nexec 4>"$FAKE/lifetime"'))
+        relay = self.root / "perl"
+        relay.write_text("""#!/bin/sh
+cat < "$FAKE/lifetime" > /dev/null
+echo ready > "$FAKE/reader"
+exec /usr/bin/perl "$@"
+""")
+        relay.chmod(0o755)
+        self.env["PATH"] = str(self.root) + ":" + self.env["PATH"]
+        self.test_failures_keep_their_status_and_output()
+        self.assertTrue((self.fake / "reader").exists())
+
     def test_failures_keep_their_status_and_output(self):
         (self.fake / "err").write_text("qmd-refresh: 18:00:00 failed with status 3 (last good refresh: none)\n")
         self.assertEqual(self.run_(FAKE_RC="3"), 3)
@@ -500,6 +515,20 @@ class RunnerTest(unittest.TestCase):
     def test_a_missing_refresh_is_one_line_and_127(self):
         self.assertEqual(self.run_(QMD_REFRESH_BIN=str(self.root / "nope")), 127)
         self.assertIn("rc=127: %s not found" % (self.root / "nope"), self.day)
+
+    def test_missing_perl_is_in_the_day_and_refusal_logs(self):
+        import json
+        tools = self.root / "tools"
+        tools.mkdir()
+        for name in "date mkdir find wc tr sed dirname".split():
+            (tools / name).symlink_to(shutil.which(name, path=SYS))
+        helper = tools / "agent-refuse"
+        shutil.copyfile(REPO / "dot_local/bin/executable_agent-refuse", helper)
+        helper.chmod(0o755)
+        guard = self.root / "guard.jsonl"
+        self.assertEqual(self.run_(PATH=str(tools), AGENT_HARNESS_GUARD_LOG=str(guard)), 127)
+        self.assertIn("rc=127: perl not found", self.day)
+        self.assertEqual(json.loads(guard.read_text())["reason"], "perl not found")
 
     def test_bad_arguments(self):
         for args in ((), ("--wait",), ("--wait", "1h"), ("--reembed",), ("--wait", "60", "--reembed")):
@@ -557,6 +586,12 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual((self.logs / "launchd.log").read_text(), "small")
 
     def test_term_reaches_qmd_refresh_and_its_status_is_kept(self):
+        self.check_term(False)
+
+    def test_the_service_stops_the_whole_process_group(self):
+        self.check_term(True)
+
+    def check_term(self, group):
         p = self.popen("--wait", "3600", FAKE_TERM_WAIT="1")
         pidf = self.fake / "pid"
         end = time.time() + 10
@@ -564,7 +599,10 @@ class RunnerTest(unittest.TestCase):
             time.sleep(0.05)
         if not pidf.exists():
             self.fail("fake refresh never armed TERM trap")
-        p.send_signal(signal.SIGTERM)
+        if group:
+            os.killpg(p.pid, signal.SIGTERM)
+        else:
+            p.send_signal(signal.SIGTERM)
         p.communicate(timeout=20)
         self.assertEqual(p.returncode, 143)
         self.assertEqual((self.fake / "signals").read_text(), "term\n")
@@ -572,13 +610,13 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(list(self.logs.glob(".run.*")), [], "the temporary files are removed")
 
     def test_a_process_left_holding_the_output_does_not_hang_the_run(self):
-        # The fake leaves "sleep 30" behind with the output pipe open; the run still ends, within the 5 s grace.
-        (self.fake / "out").write_text("before\n")
+        # A child keeps the pipe open indefinitely. The last message lacks a newline.
+        (self.fake / "out").write_text("before")
         self.addCleanup(self.stop_leftover)
-        # The child sleeps ten minutes and holds the output pipe, so the run ends only because it does not wait for it (run_ fails a run
-        # that does at its 60 s hang guard); there is no bar on the wall time of a run that ends.
         self.assertEqual(self.run_(FAKE_LEAVE_CHILD="1"), 0)
         self.assertIn("before", self.day)
+        self.assertEqual(self.day.splitlines()[1:-1], ["before"])
+        self.assertEqual(self.clock.sleeps(), [], "drain the output without timing out the reader")
         self.assertIn("end rc=0", self.day)
 
 
