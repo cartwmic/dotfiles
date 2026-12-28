@@ -222,8 +222,10 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   let savedOverPace = false;
   if (savedSamples && savedSamples.length) {
     const savedLatest = savedSamples[savedSamples.length - 1]!;
-    const savedLeft = Math.max(0, 100 - (savedLatest.usedPercent ?? 0));
-    const savedReset = Date.parse(savedLatest.resetsAt ?? "");
+    const expectedApplies = a.expected != null && sameReset(savedLatest.resetsAt, a.resetsAt);
+    const savedKeep = expectedApplies ? (a.expected?.keep ?? a.heldBack ?? 0) : 0;
+    const savedLeft = Math.max(0, 100 - (savedLatest.usedPercent ?? 0) - savedKeep);
+    const savedReset = Date.parse((expectedApplies ? a.expected?.resetsAt : undefined) ?? savedLatest.resetsAt ?? "");
     const savedHours = Number.isFinite(savedReset) ? Math.max(1 / 60, (savedReset - now) / HOUR) : Math.max(1 / 60, hours);
     const savedAllowed = (savedLeft * REVIEW_RESERVE_FACTOR) / savedHours;
     savedOverPace = savedLeft <= 0 || savedRate2h > savedAllowed;

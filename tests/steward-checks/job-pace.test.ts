@@ -539,6 +539,21 @@ it("refuses an unsustainable reviewer family when another sustainable pair fits 
   ];
   assert.equal(reviewPlan(refillMeters, "any-two", "")?.budgets.find(b => b.key === "codex")?.sustainable, false);
   assert.deepEqual(reviewPlan(refillMeters, "any-two", "")?.accounts, ["antigravity", "claudeAgent"]);
+  // Announced reset + reserve on saved balance: 30 left with 10-pt reserve, announced reset in 10h vs provider 100h ->
+  // savedAllowed = (20 * 0.9) / 10 = 1.8 pts/h, so 1.0 pts/h stays sustainable (does not disqualify healthy reviewer).
+  const hundredHours = new Date(now + 100 * hour).toISOString();
+  const announcedHistory = [
+    { at: new Date(now - 2 * hour).toISOString(), account: "k", usedPercent: 68, resetsAt: hundredHours },
+    { at: new Date(now).toISOString(), account: "k", usedPercent: 70, resetsAt: hundredHours },
+  ];
+  const announcedTurn = { id: "ann", kind: "lead" as const, start: now - 2 * hour, end: now, finished: true };
+  const announcedMeters = [
+    forecast({ ...row, driver: "codex", left: 20, resetsAt: tenHours, perHour: 1.9 }, [], history, now, history),
+    forecast({ ...row, driver: "antigravity", left: 30, resetsAt: hundredHours, perHour: 1.0, expected: { resetsAt: tenHours, keep: 10 } }, [announcedTurn], announcedHistory, now, announcedHistory),
+    forecast({ ...row, driver: "claudeAgent", left: 20, resetsAt: tenHours, perHour: 0.4 }, [], history, now, history),
+  ];
+  assert.equal(reviewPlan(announcedMeters, "any-two", "")?.budgets.find(b => b.key === "antigravity")?.sustainable, true);
+  assert.deepEqual(reviewPlan(announcedMeters, "any-two", "")?.accounts, ["antigravity", "claudeAgent"]);
 });
 
 it("keeps Codex through a planned burn and budgets standing work through renewal", async () => {

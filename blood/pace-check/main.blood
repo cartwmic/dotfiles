@@ -676,15 +676,16 @@ priv fn t3_has_message_containing(paths: Paths, thread_id: str, needle: str) -> 
 }
 
 priv fn t3_release_run_state(paths: Paths, thread_id: str, needle: str) -> str needs { std.sys.Fs, sqlite.SqlShim } {
-    if thread_id.is_empty() || needle.is_empty() || !file_exists(paths.t3_db) { return "pending" }
+    if thread_id.is_empty() || needle.is_empty() { return "pending" }
+    if !file_exists(paths.t3_db) { return "error" }
     let started_sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND json_extract(r.payload_json, '$.startedAt') IS NOT NULL LIMIT 1"
-    let started_rows = try { sqlite.query(db_uri(paths.t3_db), started_sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "pending" }
+    let started_rows = try { sqlite.query(db_uri(paths.t3_db), started_sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "error" }
     if !started_rows.is_empty() { return "started" }
     let queued_sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND r.completed_at IS NULL LIMIT 1"
-    let queued_rows = try { sqlite.query(db_uri(paths.t3_db), queued_sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "pending" }
+    let queued_rows = try { sqlite.query(db_uri(paths.t3_db), queued_sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "error" }
     if !queued_rows.is_empty() { return "pending" }
     let cancelled_sql = "SELECT 1 FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_messages m ON m.message_id = json_extract(r.payload_json, '$.userMessageId') WHERE r.thread_id = ?1 AND m.thread_id = ?1 AND json_valid(r.payload_json) AND json_valid(m.payload_json) AND instr(COALESCE(json_extract(m.payload_json, '$.text'), ''), ?2) > 0 AND r.completed_at IS NOT NULL AND json_extract(r.payload_json, '$.startedAt') IS NULL LIMIT 1"
-    let cancelled_rows = try { sqlite.query(db_uri(paths.t3_db), cancelled_sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "pending" }
+    let cancelled_rows = try { sqlite.query(db_uri(paths.t3_db), cancelled_sql, thread_id, needle, 2, 1)? } catch { sqlite.DbErr { .. } => return "error" }
     if !cancelled_rows.is_empty() { "cancelled" } else { "pending" }
 }
 
@@ -696,9 +697,21 @@ priv fn restore_cancelled_token(xs: Vec<HeldChat>, tok: ReleaseToken) -> Vec<Hel
         if h.thread == tok.thread {
             let c = h.clone()
             let merged: Vec<QueuedMessage> = []
-            for m in tok.messages { merged.push(m.clone()) }
-            for m in c.messages { merged.push(m.clone()) }
+            for m in tok.messages {
+                merged.push(m.clone())
+            }
+            for m in c.messages {
+                let dup = for existing in merged {
+                    if m.seq > 0u64 && existing.seq == m.seq { break true }
+                } else { false }
+                if !dup { merged.push(m.clone()) }
+            }
             c.messages = merged
+            if c.in_flight_nonce == tok.nonce {
+                c.in_flight_until_ms = 0
+                c.in_flight_nonce = ""
+                c.in_flight_max_seq = 0
+            }
             if tok.held_since_ms > 0 && (c.held_since_ms == 0 || tok.held_since_ms < c.held_since_ms) {
                 c.held_since = tok.held_since.clone()
                 c.held_since_ms = tok.held_since_ms
@@ -836,21 +849,30 @@ priv fn release_one_chat(
                                     return (false, "could not verify prior release acceptance in T3: $db_err")
                                 }
                                 .Ok(true) => {
-                                    let prune_seq = if chat.in_flight_max_seq > 0u64 { chat.in_flight_max_seq } else { max_sent_seq }
-                                    q.held = prune_sent_messages(q.held, thread_id, prune_seq)
-                                    held_opt = find_held(q.held.view_of(), thread_id)
-                                    match held_opt {
-                                        .None => {
-                                            let pruned = write_json_atomic(paths.queue_file, q)
-                                            std.sys.Fs.Lock.release(move lk)
-                                            return if pruned { (true, "") } else { (false, "failed to prune already-accepted release from queue.json") }
-                                        }
-                                        .Some(rem_chat) => {
-                                            // Newer follow-ups remain after pruning the accepted batch; deliver them now
-                                            // so `pace-check off` leaves zero unsent messages before returning success.
-                                            max_sent_seq = 0u64
-                                            for m in rem_chat.messages {
-                                                if m.seq > max_sent_seq { max_sent_seq = m.seq }
+                                    // Only prune if the prior accepted message was not cancelled before starting.
+                                    let prior_state = t3_release_run_state(paths, thread_id, release_marker(chat.in_flight_nonce))
+                                    if prior_state == "error" {
+                                        std.sys.Fs.Lock.release(move lk)
+                                        return (false, "could not verify prior release run state in T3")
+                                    } else if prior_state == "cancelled" {
+                                        q.releases = remove_token(q.releases, chat.in_flight_nonce)
+                                    } else {
+                                        let prune_seq = if chat.in_flight_max_seq > 0u64 { chat.in_flight_max_seq } else { max_sent_seq }
+                                        q.held = prune_sent_messages(q.held, thread_id, prune_seq)
+                                        held_opt = find_held(q.held.view_of(), thread_id)
+                                        match held_opt {
+                                            .None => {
+                                                let pruned = write_json_atomic(paths.queue_file, q)
+                                                std.sys.Fs.Lock.release(move lk)
+                                                return if pruned { (true, "") } else { (false, "failed to prune already-accepted release from queue.json") }
+                                            }
+                                            .Some(rem_chat) => {
+                                                // Newer follow-ups remain after pruning the accepted batch; deliver them now
+                                                // so `pace-check off` leaves zero unsent messages before returning success.
+                                                max_sent_seq = 0u64
+                                                for m in rem_chat.messages {
+                                                    if m.seq > max_sent_seq { max_sent_seq = m.seq }
+                                                }
                                             }
                                         }
                                     }
@@ -875,6 +897,11 @@ priv fn release_one_chat(
                     let tok_since = match held_opt { .Some(c) => c.held_since.clone(), .None => utc.clone() }
                     let tok_since_ms = match held_opt { .Some(c) => c.held_since_ms, .None => now_ms }
                     let tok_msgs: Vec<QueuedMessage> = match held_opt { .Some(c) => c.messages.clone(), .None => [] }
+                    if note is .Some(n) && !n.trim().is_empty() {
+                        let note_seq = q.next_seq
+                        q.next_seq += 1u64
+                        tok_msgs.push(QueuedMessage { seq: note_seq, ts: utc.clone(), sender: "Coordinator", prompt: n.trim().clone() })
+                    }
                     q.releases.push(ReleaseToken {
                         thread: thread_id.clone(),
                         nonce: nonce.clone(),
@@ -1304,17 +1331,23 @@ priv fn cmd_off(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) ->
         return 1
     }
     let to_flush: Vec<str> = []
+    let unresolved_tokens: u64 = 0
     if acquire_lock(paths) is .Some(lk) {
         match read_queue_strict(paths) {
             .Ok(q) => {
+                let kept_releases: Vec<ReleaseToken> = []
                 for tok in q.releases {
-                    if t3_release_run_state(paths, tok.thread, release_marker(tok.nonce)) == "cancelled" {
+                    let st = t3_release_run_state(paths, tok.thread, release_marker(tok.nonce))
+                    if st == "cancelled" {
                         q.held = restore_cancelled_token(q.held, tok)
+                    } else if st == "error" {
+                        kept_releases.push(tok.clone())
+                        unresolved_tokens += 1u64
                     }
                 }
                 for h in q.held { to_flush.push(h.thread.clone()) }
                 if !q.releases.is_empty() {
-                    q.releases = []
+                    q.releases = kept_releases
                     let _ = write_json_atomic(paths.queue_file, q)
                 }
                 std.sys.Fs.Lock.release(move lk)
@@ -1336,8 +1369,8 @@ priv fn cmd_off(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) ->
         return 1
     }
     let flushed: u64 = 0
-    let failed: u64 = 0
-    let last_err = ""
+    let failed: u64 = unresolved_tokens
+    let last_err = if unresolved_tokens > 0u64 { "could not verify queued release state in T3" } else { "" }
     for tid in to_flush {
         // Off-file already passes every hook; do not insert stale release tokens, and skip chats already emptied by a concurrent release.
         let (ok, err) = release_one_chat(paths, tid, .Some("Pace check was switched off; continuing immediately."), utc, now_ms, false, true)
@@ -1456,10 +1489,30 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
     let utc = std.time.format_rfc3339(now)
     let now_ms = ts_ms(now)
     if file_exists(paths.off_file) {
-        // Even while off, keep retrying any held chats whose earlier off-flush failed.
+        // Even while off, reconcile any unresolved release tokens (from an earlier DB outage) and retry unflushed chats.
         let to_flush: Vec<str> = []
-        if read_queue_strict(paths) is .Ok(q_off) {
-            for h in q_off.held { to_flush.push(h.thread.clone()) }
+        if acquire_lock(paths) is .Some(lk_off) {
+            if read_queue_strict(paths) is .Ok(q_off) {
+                let kept_releases: Vec<ReleaseToken> = []
+                let changed = false
+                for tok in q_off.releases {
+                    let st = t3_release_run_state(paths, tok.thread, release_marker(tok.nonce))
+                    if st == "cancelled" {
+                        q_off.held = restore_cancelled_token(q_off.held, tok)
+                        changed = true
+                    } else if st == "error" {
+                        kept_releases.push(tok.clone())
+                    } else {
+                        changed = true
+                    }
+                }
+                if changed {
+                    q_off.releases = kept_releases
+                    let _ = write_json_atomic(paths.queue_file, q_off)
+                }
+                for h in q_off.held { to_flush.push(h.thread.clone()) }
+            }
+            std.sys.Fs.Lock.release(move lk_off)
         }
         let released: Vec<str> = []
         let flush_errors: u64 = 0
