@@ -69,6 +69,8 @@ It drives Hyprland 0.56.2, which uses a Lua config. The old `hyprctl dispatch mo
 
 `focus CLASS` verifies the resulting active window's class matches `CLASS` and records its address per caller (`raised-window[.KEY]`, cleared by `restore`). `type` and `key` refuse (exit 1) unless the caller raised a window with `focus` and that window is still the active window, so an agent never types into another window (Wayland's `wtype` virtual keyboard has no target-window parameter, so `type` checks focus immediately before sending and callers must never type secrets with it). `key` validates the key name via `libxkbcommon`, refuses `super`/`logo`/`win`/`meta` modifiers and any live consuming compositor binding from `hyprctl binds -j` (exit 2, logged to `agent-desktop.log`), and dispatches `hl.dsp.send_key_state` (down, 50 ms pause, up) directly to the verified raised window address.
 
+After typing, Hyprland can still use the virtual keyboard’s limited keymap. Only when Hyprland rejects key-down with exit 7 and `send_key_state: key not found` does `key` check focus again and use `wtype` for that key and its modifiers. This path has the same focus limitation as `type`. A failed release never triggers another press.
+
 What it cannot do: the bar on Omarchy is the eight actions plus screenshots the agent reads, which is about 9 of the 14 checks (J0 to J8). It cannot list buttons by name; N1 to N4 are recorded as not offered, because Omarchy's apps do not show their buttons by name, and there is no `ui` action. Reading labels there is out of scope.
 
 ### `agent-desktop save` and `agent-desktop restore` (Linux only)
