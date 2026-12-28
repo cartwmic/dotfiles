@@ -97,13 +97,24 @@ eq(logRows().find(r => r.stage === 'result').held, []);
 assert.equal(sends().length, 0);
 """)
 
-    def test_a_competing_list_never_reaches_a_model(self):
+    def test_shared_situations_follow_each_agent_after_a_move(self):
         self.scenario(r"""
-commit('o/lists', { 'agent-cases/lead.json': list() });
-unscored = true;
-commit('o/lists', { 'agent-cases/other.json': list({ agent: 'other' }) });
+const agents = ['lead', 'coordinator', 'main'];
+const files = Object.fromEntries(agents.map(agent => ['agent-cases/' + agent + '.json', list({agent})]));
+commit('o/lists', files);
 commit('o/rules', { 'lead.md': 'Say compare' });
-await assert.rejects(planCases({}), /Whose answers/);
+assert.equal((await planCases({})).entries.length, 6);
+unscored = true;
+config('o/moved');
+commit('o/moved', files);
+const plan = await planCases({});
+eq(plan.entries.map(e => e.agent).sort(), agents.flatMap(agent => [agent, agent]).sort());
+assert.equal(plan.jobs.length, 6);
+assert(plan.entries.every(e => e.silent));
+eq(plan.problems, []);
+config('o/single');
+commit('o/single', { 'agent-cases/receiver.json': list({agent: 'receiver'}) });
+eq((await planCases({})).entries.map(e => e.agent), ['receiver', 'receiver']);
 assert.equal(asked().length, 0);
 """)
 
@@ -120,7 +131,7 @@ await assert.rejects(planCases({}), /Whose answers/);
         self.scenario(r"""
 commit('o/lists', { 'agent-cases/lead.json': list() });
 unscored = true;
-const copy = list({agent: 'other'});
+const copy = list();
 copy.cases.shift();
 commit('o/lists', { 'agent-cases/other.json': copy });
 commit('o/rules', { 'lead.md': 'Say compare' });
@@ -176,6 +187,18 @@ execFileSync('python3', ['-IB', process.env.CASE_CHECK_BIN, 'cases', 'new', '--a
 const plan = await planCases({ agent: 'lead' });
 assert.equal(plan.jobs.length, 3);
 assert.equal(plan.jobs.filter(j => j.silent).length, 1);
+""")
+
+    def test_revising_a_private_question_keeps_each_passage_with_its_statement(self):
+        self.scenario(r"""
+config();
+for (const question of ['First condition', 'Revised condition']) {
+  execFileSync('python3', ['-IB', process.env.CASE_CHECK_BIN, 'cases', 'new', '--agent', 'lead', '--from', '-', '--question', question, '--revise'], {
+    cwd: scratchHome, input: JSON.stringify({ message_id: question, sentence: 'old mistake', evidence_at_time: 'original request' }) });
+}
+const plan = await planCases({ agent: 'lead' });
+eq(plan.jobs.map(job => job.right), ['First condition', 'Revised condition']);
+assert(plan.jobs.every(j => j.silent));
 """)
 
     def test_an_unscored_change_counts_without_warning(self):

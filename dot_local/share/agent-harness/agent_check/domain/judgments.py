@@ -54,6 +54,8 @@ def add_case(record, row):
         raise ValueError("Provide start_byte in the case file to choose one occurrence of the passage")
     key = matches[0] if matches else fingerprint(incident, start, sentence)
     old = cases.get(key)
+    if old and old.get("question") and old["question"] != row.get("question"):
+        raise ValueError("Keep the original question with the passage. Use a new example for the revised question")
     if old and old.get("start_byte") is not None:
         row["start_byte"] = old["start_byte"]
     if old and old.get("owner_message"):

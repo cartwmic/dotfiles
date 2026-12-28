@@ -96,8 +96,8 @@ async function prompts(list: List, dir: string, version: string): Promise<string
   });
 }
 
-type Definition = { key: string; label?: string; version: string; installed: boolean; right?: string; given?: unknown };
-type Decisions = { problems: string[]; grader: string; modes: Record<string, "live" | "count" | "off">; agent?: List & { silent: boolean; version: string } };
+type Definition = { key: string; agent?: string; label?: string; version: string; installed: boolean; right?: string; given?: unknown };
+type Decisions = { problems: string[]; grader: string; modes: Record<string, "live" | "count" | "off">; agent?: List & { silent: boolean; version: string; question: string } };
 async function judgments(items: Definition[], agent?: string): Promise<Decisions> {
   const check = agentCheckBin(process.env.CASE_CHECK_BIN);
   return JSON.parse(await output("python3", ["-IB", check, "cases", "gate"], { input: JSON.stringify({ items, agent }) }));
@@ -123,7 +123,7 @@ async function planCases(request: CasesRequest): Promise<Plan> {
       const { cases, ...definition } = list;
       versionsByList.set(list, cases.map(item => {
         const version = hash([repo, file, definition, item]);
-        return { key: "list-" + hash([list.agent, item.given, item.right]), version, label: list.agent + " / " + item.id, installed: installed.includes(version), right: item.right, given: item.given };
+        return { agent: list.agent, key: "list-" + hash([list.agent, item.given, item.right]), version, label: list.agent + " / " + item.id, installed: installed.includes(version), right: item.right, given: item.given };
       }));
       lists.push(list);
     });
@@ -172,7 +172,7 @@ async function planCases(request: CasesRequest): Promise<Plan> {
       for (const [i, item] of list.cases.entries()) {
         const entry = versionsByList.get(list)?.[i];
         const definition = personal?.version ?? hash([entry!.version, grader]);
-        const mode = personal ? (personal.silent ? "count" : "live") : modes[entry!.key];
+        const mode = personal ? (personal.silent || item.right !== personal.question ? "count" : "live") : modes[entry!.key];
         if (mode === "off") continue;
         const silent = mode !== "live";
         const keys = made.map(all => keyOf(all[i] + (silent ? "\\n" + definition : ""), model.model, effort, item)), now = keys.at(-1)!, slot = slotOf(list.agent, place, item);

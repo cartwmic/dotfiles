@@ -10,8 +10,9 @@ const { compareBuilding, planLines, takeBuilding } = require(root + "/agent_case
 const { caseRows, planCases, resultOf, startCases, switchCases } = require(root + "/workflow_clients/agent-cases.ts");
 const { appendWorkflowRow, safeWorkflowRow } = require(root + "/workflow_clients/ask-owner.ts");
 
-const USAGE = `agent-cases new --agent NAME|--check NAME --from CASE.json|MESSAGE --question TEXT [--seat SEAT]
+const USAGE = `agent-cases new --agent NAME|--check NAME --from CASE.json|MESSAGE --question TEXT [--seat SEAT] [--revise]
     save one real passage privately, even outside a configured repository
+    use --revise for new wording of the same custom question and a fresh example
 agent-cases score NAME | judge NAME --from INPUT.json|case:ID [--reply FILE] | status | restore | enable
     score on unseen owner answers, judge a new passage, list counts or restore the old checks
 agent-cases apply NAME --use live|quiet --from AGREEMENT.json

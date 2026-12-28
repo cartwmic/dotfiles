@@ -418,6 +418,59 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         quiet = {item["name"] for item in checks if "Quiet" in item["detail"]}
         self.assertEqual(quiet, {"unverified-assertion", "quantitative-show-work"})
 
+    def test_decision_rules_and_inputs_invalidate_only_the_affected_checks(self):
+        package = self.root / "share/agent-harness/agent_check"
+        shutil.copytree(PKG, package)
+        cli = self.root / "bin/agent-check"
+        cli.parent.mkdir()
+        shutil.copyfile(CLI, cli)
+        for path, before, after, name in (
+            ("usecases/promise_check.py", "pending and pending.retries", "pending and pending.retries > 1", "empty-promise"),
+            ("adapters/turn_evidence.py", "def lookup_open_references(", "def other_lookup(", "empty-promise"),
+            ("usecases/engine.py", "CLAIM:", "STATEMENT:", "claim-check"),
+            ("usecases/engine.py", "DELIVERED DIFF STAT:", "DELIVERED:", "intent-preservation"),
+        ):
+            file = package / path
+            text = file.read_text()
+            self.assertIn(before, text)
+            file.write_text(text.replace(before, after))
+            result = subprocess.run([sys.executable, "-IB", str(cli), "cases", "status"], env=self.env,
+                                    capture_output=True, text=True, check=True)
+            quiet = {row["name"] for row in json.loads(result.stdout)["current"] if "Quiet" in row["detail"]}
+            self.assertEqual(quiet, {name})
+            file.write_text(text)
+
+    def test_reworded_builtins_accept_fresh_answers_under_the_same_name(self):
+        self.env["FLEET_VIEW_T3_DB"] = str(self.root / "userdata/statev2.sqlite")
+        for n, key in enumerate(("empty-promise", "intent-spotter")):
+            args = ("cases", "new", "--check", key, "--from", "-")
+            first = dict(message_id="first", sentence="First.")
+            self.assertEqual(self._run(*args, stdin_text=json.dumps(first)).returncode, 0)
+            file = self.root / "state/judgments" / (key + ".json")
+            record = json.loads(file.read_text())
+            question = record["question"]
+            record["question"] = "Earlier wording"
+            for row in record["cases"].values():
+                row.pop("question", None)
+            file.write_text(json.dumps(record))
+            for i in range(2):
+                visible = dict(sentence=f"SCORE={0.04 if i else 0.96} Reply {i}", context="", evidence_at_time="Then")
+                prompt = ("Is this judgment right?\n" + question + "\n" + json.dumps(visible)
+                          + "\nAnswer " + ("no" if i else "yes") + "\nReason checked")
+                mid = str(2*n+i)
+                for suffix, role, text in (("a", "assistant", prompt), ("b", "user", "yes")):
+                    t3_store.add(self.root, "orchestration_v2_projection_messages", thread_id="chat",
+                                 message_id=mid + suffix, role=role, created_at=mid + suffix,
+                                 payload_json=json.dumps(dict(text=text, createdBy="user")))
+                case = dict(**visible, message_id=mid, owner_message=mid+"b", thread_id="chat",
+                            split="unseen", previously_seen=False, owner_reason="checked", verdict=not i)
+                saved = self._run(*args, stdin_text=json.dumps(case))
+                self.assertEqual(saved.returncode, 0, saved.stderr)
+            score = self._run("cases", "score", key)
+            self.assertEqual(json.loads(score.stdout)["tested"], 2)
+            rows = json.loads(file.read_text())["cases"].values()
+            self.assertEqual(next(r["question"] for r in rows if r["message_id"] == "first"), "Earlier wording")
+
     def test_changing_the_grader_silences_the_installed_lists_too(self):
         item = dict(key="list-prior", version="installed", installed=True, right="The work is checked.", given="Check it")
         def mode():
@@ -453,7 +506,8 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
         self.env["FLEET_VIEW_T3_DB"] = str(self.root / "userdata/statev2.sqlite")
         for i in range(6):
             visible = dict(sentence=f"SCORE=0.96 Claim {i}", context="", evidence_at_time="Then")
-            prompt = ("Is this judgment right?\nUnsupported?\n" + json.dumps(visible)
+            question = "Unsupported?" if i < 2 else "Missing support?"
+            prompt = ("Is this judgment right?\n" + question + "\n" + json.dumps(visible)
                       + "\nAnswer " + ("yes" if i % 2 else "no") + "\nReason checked")
             for suffix, role, text in (("a", "assistant", prompt), ("b", "user", "yes")):
                 t3_store.add(self.root, "orchestration_v2_projection_messages", thread_id="chat",
@@ -461,7 +515,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
                              payload_json=json.dumps(dict(text=text, createdBy="user")))
             case = dict(**visible, message_id=str(i), owner_message=str(i) + "b", thread_id="chat",
                         split="unseen", previously_seen=False, owner_reason="checked", verdict=bool(i % 2))
-            saved = self._run("cases", "new", "--check", "unsupported", "--question", "Unsupported?",
+            saved = self._run("cases", "new", "--check", "unsupported", "--question", question, "--revise",
                               "--from", "-", stdin_text=json.dumps(case))
             self.assertEqual(saved.returncode, 0, saved.stderr)
             if i in (1, 3):

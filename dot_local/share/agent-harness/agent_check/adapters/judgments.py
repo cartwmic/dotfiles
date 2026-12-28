@@ -20,9 +20,9 @@ from contextlib import contextmanager, closing
 from agent_check.adapters.openrouter import OpenRouterDecisionAdapter
 from agent_check.adapters.storage import _default_state_dir, load_routing_config
 from agent_check.domain.judgments import (
-    CURRENT, Paused, add_case, authorized, current_score, fingerprint, finish_score, fresh, name, permission, required, reserved, sample,
+    CURRENT, Paused, add_case, authorized, current_score, fingerprint, finish_score, fresh, name, permission, required, sample,
 )
-from agent_check.usecases.engine import scrub_secrets
+from agent_check.usecases.engine import run_claim_check, run_intent_check, scrub_secrets
 from agent_check.domain.models import (
     ALL_RULES, STOP_RULES, CheckMode, stop_claims, stop_skip, plan_state_text, spotter_state_text, QuestionSpec,
     INTENT_SPOTTER_QUESTION, INTENT_SPOTTER_CRITERIA_TRUE, INTENT_SPOTTER_CRITERIA_FALSE,
@@ -130,6 +130,8 @@ def ingest(record, data):
                   "owner_message", "owner_reason", "corrections"):
         if field in data:
             row[field] = data[field]
+    if record.get("question"):
+        row["question"] = record["question"]
     row["message_id"] = required(row, "message_id")
     row["sentence"] = required(row, "sentence")
     if row.get("owner_message"):
@@ -138,7 +140,6 @@ def ingest(record, data):
         row["verdict"] = data["verdict"]
         question = required(record, "question")
         confirm(row, answer_prompt(row, question))
-        row["question"] = question
     if scrub_secrets(json.dumps([record.get("question"), row])) != json.dumps([record.get("question"), row]):
         raise ValueError("Remove secrets from the case first")
     return add_case(record, row)
@@ -195,6 +196,14 @@ def question_spec(key, route):
 def check_version(key, route=None, model=None):
     route = route or load_routing_config().role(reader_role(key))
     decision = [inspect.getsource(calibrate_score), inspect.getsource(score_is_positive)]
+    if key == "empty-promise":
+        decision.extend(implementation("domain/promise_check.py", "usecases/promise_check.py", "adapters/turn_evidence.py"))
+        decision.extend(inspect.getsource(method) for method in (
+            FileStateAdapter.confirm_record, FileStateAdapter.get_pending_promise, FileStateAdapter.set_pending_promise))
+    if key == "claim-check":
+        decision.append(inspect.getsource(run_claim_check))
+    if key == "intent-preservation":
+        decision.append(inspect.getsource(run_intent_check))
     if key in STOP_RULES:
         decision.extend([inspect.getsource(stop_claims), inspect.getsource(stop_skip)])
         patterns = [models._RELAY, models._FIRST_PERSON]
@@ -387,6 +396,8 @@ def judge(record, program, data, scoring):
     if record.get("kind") in ("agent", "list"):
         live = grade_mode() == "live" and live
     if scoring:
+        if key in QUESTIONS and record["question"] != QUESTIONS[key]:
+            raise ValueError(f"Run agent-cases new --check {key} --from CASE.json for the current question")
         cases = fresh(record)
         if not cases and current_score(record, version):
             return {"outcome": "kept", **record["score"]}
@@ -394,8 +405,10 @@ def judge(record, program, data, scoring):
             raise ValueError(f"Run agent-cases new {option} {key} --from CASE.json for both owner answers on fresh unseen cases")
     else:
         sentence = required(data, "sentence")
+        if data.get("question", record["question"]) != record["question"]:
+            raise ValueError("This case belongs to a different wording of the question")
         if any(row["sentence"] == sentence or row["message_id"] == data.get("message_id")
-               for row in reserved(record).values()):
+               for row in record["cases"].values() if row.get("split") == "unseen"):
             raise ValueError("A reserved case can only go to the scorer")
         seen = record.setdefault("seen", [])
         if fingerprint(sentence) not in seen:
@@ -417,26 +430,23 @@ def judge(record, program, data, scoring):
     return {"outcome": "judged", "answer": answers["input"], "cost_usd": cost}
 
 
-def claim_question(key, question, identity=None, installed=False):
-    normalized = fingerprint(" ".join(question.casefold().split()), identity)
+def claim_question(key, question):
+    normalized = fingerprint(" ".join(question.casefold().split()), None)
     with edit("registry") as registry:
         questions = registry.setdefault("questions", {})
         for builtin, text in QUESTIONS.items():
             questions.setdefault(fingerprint(" ".join(text.casefold().split()), None), builtin)
         existing = questions.setdefault(normalized, key)
-    if existing != key and not installed:
+    if existing != key:
         with edit(existing) as other:
-            if identity is not None and key in other.get("reused", []):
-                return False
             other.setdefault("program", existing)
             other.setdefault("kind", "check")
             other["duplicate"] = key
         permission(other, key, "")
-    return True
 
 
 def external_modes(items):
-    modes, pending, problems = {}, {}, []
+    modes, pending, problems, programs = {}, {}, [], {}
     has_lists = any(item["key"].startswith("list-") for item in items)
     grader = grade_mode() if has_lists else "live"
     for item in sorted(items, key=lambda x: not x.get("installed")):
@@ -449,14 +459,15 @@ def external_modes(items):
         if restored():
             modes[key] = "live" if installed and (key == "dropped-requests" or grader == "live") else "off"
             continue
-        try:
-            if key != "dropped-requests" and not claim_question(key, question, item["given"], installed):
+        if key != "dropped-requests":
+            task = fingerprint(item.get("agent"), item["given"], " ".join(question.casefold().split()))
+            first = programs.setdefault(task, key)
+            if first != key:
+                with edit(first) as original:
+                    if key not in original.get("reused", []):
+                        original["duplicate"] = key
                 modes[key] = "off"
                 continue
-        except Paused as exc:
-            problems.append(str(exc))
-            modes[key] = "off"
-            continue
         with edit(key) as record:
             record.update(definition=definition, installed=installed, question=question, program=key, label=item.get("label", key),
                           kind="check" if key == "dropped-requests" else "list")
@@ -495,9 +506,9 @@ def private_agent(key):
         task = row.get("evidence_at_time")
         if not task:
             continue
-        cases.append(dict(id=cid, given=scrub_secrets(text + "\n\n" + task), right=record["question"],
+        cases.append(dict(id=cid, given=scrub_secrets(text + "\n\n" + task), right=row.get("question", record["question"]),
                           control=False, at=None))
-    return dict(agent=key, repo=record["repository"], model=seat, tools="none", cases=cases,
+    return dict(agent=key, repo=record["repository"], model=seat, tools="none", cases=cases, question=record["question"],
                 silent=grade_mode() != "live" or not authorized(record, version), version=fingerprint(text, version))
 
 
@@ -530,6 +541,7 @@ def dispatch(argv):
     group.add_argument("--check")
     parser.add_argument("--program")
     parser.add_argument("--question")
+    parser.add_argument("--revise", action="store_true")
     parser.add_argument("--seat")
     parser.add_argument("--reply", type=Path)
     parser.add_argument("--use", choices=("live", "quiet"))
@@ -559,6 +571,8 @@ def dispatch(argv):
             checks.append(item)
         return {"outcome": "status", "restored": restored(), "current": status(), "checks": checks}
     key = name(a.check or a.agent or a.key)
+    if a.revise and (a.action != "new" or not a.question or key in QUESTIONS):
+        raise ValueError("Revise a custom question with new --question TEXT --revise")
     if key in ("registry", "corrections"):
         raise ValueError("Use a distinct question name")
     if a.action in ("new", "judge", "apply") and not a.source:
@@ -568,25 +582,21 @@ def dispatch(argv):
     else:
         data = source(a.source) if a.source else {}
     if a.action == "new":
-        question = a.question or data.get("question") or read(key).get("question")
-        question = QUESTIONS.get(key, question)
-        if read(key).get("kind") == "list":
-            question = read(key)["question"]
-        if a.agent and (key in QUESTIONS or read(key).get("kind") == "list"):
+        saved = read(key)
+        defined = key in QUESTIONS or saved.get("kind") == "list"
+        if a.agent and defined:
             raise ValueError(f"Use agent-cases new --check {key} --from CASE.json for this registered check")
+        question = (QUESTIONS.get(key) or saved.get("question")) if defined else (
+            a.question or data.get("question") or saved.get("question"))
         required(data, "sentence")
         required(data, "message_id")
+        option = "--agent" if a.agent else "--check"
         if not isinstance(question, str) or not question.strip():
-            raise ValueError(f"Run agent-cases new --{'agent' if a.agent else 'check'} {key} "
-                             f"--from {a.source} --question 'What should this catch?'")
+            raise ValueError(f"Run agent-cases new {option} {key} --from {a.source} --question 'What should this catch?'")
         question = question.strip()
-        saved = read(key)
-        if saved.get("question") and saved["question"] != question:
-            option = "--agent" if a.agent else "--check"
-            seat = " --seat " + (saved.get("seat") or key) if a.agent else ""
-            alternate = key + "-" + fingerprint(question)[:8]
-            raise ValueError(f"This name already has a different question. Run agent-cases new {option} "
-                             f"{alternate}{seat} --from CASE.json --question TEXT")
+        if not defined and saved.get("question") and saved["question"] != question and not a.revise:
+            raise ValueError(f"To revise this question run agent-cases new {option} {key} "
+                             "--from CASE.json --question TEXT --revise. Use a different name for a separate question.")
         if saved.get("kind") != "list":
             claim_question(key, question)
     if a.action in ("new", "judge", "score"):
@@ -610,8 +620,12 @@ def dispatch(argv):
         if a.action == "new":
             record.setdefault("program", program)
             record.setdefault("kind", "agent" if a.agent else "check")
-            if record.setdefault("question", question) != question:
+            if record.get("question") != saved.get("question"):
                 raise ValueError("The question changed during registration. Run agent-cases status")
+            if record.get("question") and record["question"] != question:
+                for row in record["cases"].values():
+                    row.setdefault("question", record["question"])
+            record["question"] = question
             if record["kind"] == "agent":
                 if a.seat:
                     record["seat"] = name(a.seat)
@@ -637,5 +651,5 @@ def dispatch(argv):
         if a.reply:
             if record.get("kind") != "agent" or a.action != "judge" or data.get("split") == "unseen":
                 raise ValueError("Use --reply only with a development case for an agent")
-            data = dict(sample(data), sentence=a.reply.read_text())
+            data = dict(data, sentence=a.reply.read_text())
         return dict(judge(record, program, data, a.action == "score"), name=key)
