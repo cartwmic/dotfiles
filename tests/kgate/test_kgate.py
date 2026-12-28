@@ -281,7 +281,7 @@ class PodSpec(unittest.TestCase):
     def pod(self, **kw):
         args = dict(job="kgate-1-2", image=DIGEST, cpu=3, memory="6Gi", node=None, secret_env={}, pull=None, memory_limit=None,
                     ephemeral=K.EPHEMERAL_DEFAULT, ephemeral_limit=None)
-        extra = {k: kw.pop(k) for k in ("priority_class", "cpu_limit") if k in kw}   # passed only when a test sets them: the defaults are the signature's own
+        extra = {k: kw.pop(k) for k in ("priority_class", "cpu_limit", "pool_labels") if k in kw}   # passed only when a test sets them: the defaults are the signature's own
         args.update(kw)
         items = K.pod_manifests(args["job"], args["image"], args["cpu"], args["memory"], args["node"], args["secret_env"], args["pull"],
                                 memory_limit=args["memory_limit"], ephemeral=args["ephemeral"],
@@ -421,6 +421,29 @@ class PodSpec(unittest.TestCase):
             pod, _ = self.pod(**kw)
             self.assertNotIn("podAntiAffinity", pod["spec"]["affinity"])
             self.assertNotIn("agent-host", json.dumps(pod))
+
+    def test_finishing_groups_make_room_for_a_second_worker_without_cutting_live_memory(self):
+        mib = 1 << 20
+        before = {"cpu": 8, "memory": 4864 * mib}
+        spare = {"cpu": 6, "memory": 3500 * mib}
+        self.assertFalse(all(spare[k] >= v for k, v in before.items()))
+        after = K.workflow_reservation(before, 6, 2400 * mib, 768 * mib)
+        self.assertTrue(all(spare[k] + before[k] - after[k] >= v for k, v in before.items()))
+        self.assertEqual(after["memory"], 3168 * mib)
+        for used in (None, 5200 * mib):
+            self.assertEqual(K.workflow_reservation(before, 2, used, 768 * mib), dict(before, cpu=2))
+
+    def test_a_compiler_wait_only_blocks_jobs_that_need_the_same_pool(self):
+        large, compiler = K.NODE_LABEL + "-large", K.NODE_LABEL + "-avx2"
+        def shape(*labels, node=None):
+            return K.pod_shape(self.pod(node=node, pool_labels=labels)[0])
+        linux = shape(large, compiler)
+        workflow = shape(large, node="second")
+        for ahead, mine, expected in ((linux, workflow, False), (linux, shape(large), False),
+                                      (linux, linux, True), (shape(large), linux, True),
+                                      (shape(large), shape(), False), (shape(), workflow, True)):
+            self.assertEqual(K.blocks(ahead, mine), expected)
+            self.assertEqual(K.holds_back({"shape": json.loads(json.dumps(ahead))}, mine), expected)
 
     @pruned
     def test_an_unpinned_pod_waiting_for_room_does_not_block_a_pod_pinned_to_a_pin_only_node(self):
@@ -6419,6 +6442,21 @@ class QueueHomelab(OnThreads, unittest.TestCase):
                 break
         self.assertIn(text, seen)
         return seen
+
+    def test_a_pending_worker_leaves_when_the_other_worker_claims_the_last_group(self):
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
+        active = self.tmp / "active-2"
+        env = {**self.full(self.waiting()), "FAKE_NODES": "wide", "FAKE_LABELS": "wide=yes", "FAKE_LARGE": "wide",
+               "KGATE_SPLIT_TOKEN": "fixture", "KGATE_QUEUE_ACTIVE": str(active)}
+        proc = self.start("--node", "wide", "--", "env", "KGATE_SPLIT_URL=http://localhost",
+                          "KGATE_SPLIT_POD=2", "KGATE_WORKFLOW_QUEUE=1", "true", env=env)
+        self.read_until(proc, "queued: ")
+        active.write_text("0")
+        self.clock.advance(5)
+        out, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 69, out)
+        record = self.records()[-1]
+        self.assertEqual((self.creates(), record["ran"], record["queue_drained"]), (0, False, True))
 
     @pruned
     def test_a_job_submitted_to_a_full_cluster_waits_then_runs_and_does_not_exit_75(self):

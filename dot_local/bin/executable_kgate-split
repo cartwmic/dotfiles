@@ -160,6 +160,7 @@ class Queue:
 
     def __init__(self, order, limits, pods, claim_seconds, log):
         self.order, self.limits, self.pods, self.cap, self.log = order, limits, pods, claim_seconds, log
+        self.workflow_dir, self.active = None, {}
         self.next, self.first, self.lock = 0, {}, threading.Lock()
 
     groups = None
@@ -184,7 +185,13 @@ class Queue:
             self.order = list(groups)
             self.limits = {name: (None, None) for name in groups}
 
-    def claim(self, pod):
+    def publish_active(self, pod):
+        path = self.workflow_dir / f"active-{pod}"
+        temp = path.with_suffix(".tmp")
+        temp.write_text(str(len(self.active.get(pod, ()))))
+        temp.replace(path)
+
+    def claim(self, pod, lane=0):
         """The answer to one claim: {"item", "limit_s", "recorded_s"} or {"item": None}. Pods 1..N are capped; a later pod (the leftover one) is not."""
         with self.lock:
             now = time.monotonic()
@@ -192,11 +199,19 @@ class Queue:
             if self.cap and pod <= self.pods and now - self.first[pod] > self.cap:
                 return {"item": None, "reason": "claim cap"}
             if self.next >= len(self.order):
+                if self.workflow_dir and lane in self.active.get(pod, ()):
+                    self.active[pod].remove(lane)
+                    self.publish_active(pod)
                 return {"item": None}
             item = self.order[self.next]
             self.log.write(json.dumps({"item": item, "pod": pod, "at": utc_now()}) + "\n")
             self.log.flush()   # only after the line is written does the id leave the queue
             self.next += 1
+            if self.workflow_dir:
+                self.active.setdefault(pod, set()).add(lane)
+                if self.next == len(self.order):
+                    for worker in range(1, self.pods + 1):
+                        self.publish_active(worker)
             limit, recorded = self.limits[item]
             return {"item": item, "limit_s": limit, "recorded_s": recorded}
 
@@ -254,12 +269,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"null")
                 pod = body["pod"]
-                if isinstance(pod, bool) or not isinstance(pod, int):
+                lane = body.get("lane", 0)
+                if type(pod) is not int or type(lane) is not int:
                     raise ValueError
             except (ValueError, KeyError, TypeError):
                 return self._send(400, {"error": 'body must be {"pod": <number>}'})
             try:
-                return self._send(200, self.server.queue.claim(pod))
+                return self._send(200, self.server.queue.claim(pod, lane))
             except OSError as e:
                 return self._send(500, {"error": f"hand-out log not written: {e.strerror or e}"})
         self._send(404, {"error": "not found"})
@@ -318,10 +334,10 @@ def http_json(method, path, body=None):
         return json.loads(r.read())
 
 
-def claim_next(pod):
+def claim_next(pod, lane):
     for attempt in range(CLAIM_TRIES):
         try:
-            return http_json("POST", "/claim", {"pod": pod})
+            return http_json("POST", "/claim", {"pod": pod, "lane": lane})
         except (OSError, ValueError) as e:
             error = e
             time.sleep(1)
@@ -422,14 +438,15 @@ def pod_main():
         http_json("POST", "/groups", groups)
         os.environ["KGATE_GROUPS"] = str(Path(scratch) / "groups.json")
         Path(os.environ["KGATE_GROUPS"]).write_bytes(listed.stdout)
-        config["lanes"] = min(len(groups), len(os.sched_getaffinity(0)))
+        available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+        config["lanes"] = min(len(groups), available)
     lock, state = threading.Lock(), {"failed": 0, "lost": False}
     results = open(out / "results.jsonl", "a", buffering=1)
 
     def lane_loop(lane):
         number = 0
         while True:
-            claimed = claim_next(pod)
+            claimed = claim_next(pod, lane)
             if claimed is None:
                 state["lost"] = True
                 return
@@ -533,7 +550,9 @@ def check(rundir):
                 bad.append(f"workflow worker {k} exited {pod['exit']}")
     claimed_by = {k for pods_ in handed.values() for k in pods_}
     drained = all(i in handed for i in plan["ids"])
-    dropped = {k for k in pods if not plan.get("workflow") and k not in ended and k not in claimed_by and drained}   # never ran, took nothing, the others ran every id
+    dropped = set(pods) - ended - claimed_by if drained else set()
+    if plan.get("workflow"):
+        dropped = {k for k in dropped if ended and pods[k]["exit"] == 69 and pods[k].get("unused")}
     for k in sorted(pods):
         if k not in ended and k not in dropped:
             notrun.append(f"pod {k} did not run to its end (exit {pods[k]['exit']}, {pods[k].get('id') or 'no kgate job'})")
@@ -602,11 +621,12 @@ def receipt(rundir):
     run = check(rundir)
     plan, meta = run["plan"], run["meta"]
     passed = sum(1 for r in run["results"] if r["exit"] == 0)
-    out = [f"kgate-split run {Path(rundir).name}: {plan['repo']} {plan['head'][:12]}",
-           f"seed: {plan['seed']}",
-           f"plan: {len(plan['ids'])} tests, {plan['pods']} pods x {plan['lanes']} lanes, median {fmt_s(plan['median'])} s, {plan['recorded']} with a recorded time, queue at {plan['queue']}"]
+    out = [f"kgate-split run {Path(rundir).name}: {plan['repo']} {plan['head'][:12]}"]
     if plan.get("workflow"):
-        out[-1] = f"plan: {sum(map(len, plan['groups'].values()))} tests in {len(plan['ids'])} groups across {plan['pods']} workers"
+        out.append(f"plan: {sum(map(len, plan['groups'].values()))} tests in {len(plan['ids'])} groups across {plan['pods']} workers")
+    else:
+        out.append(f"seed: {plan['seed']}")
+        out.append(f"plan: {len(plan['ids'])} tests, {plan['pods']} pods x {plan['lanes']} lanes, median {fmt_s(plan['median'])} s, {plan['recorded']} with a recorded time, queue at {plan['queue']}")
     out += pod_table(run) + slow_tests(run) + run["lines"]
     summary = f"{passed} PASS, {len(run['failed'])} FAIL of {len(plan['ids'])}"
     if plan.get("workflow"):
@@ -683,13 +703,16 @@ def kgate_record(state, kid):
 OWN_JOB = re.compile(r"kgate: pod (kgate-\d+-\d+) on ")
 
 
-def run_pod(k, n, pods, kgate_argv, env_words, bootstrap, prefix_log, state, stop, token):
+def run_pod(k, n, pods, kgate_argv, env_words, bootstrap, prefix_log, state, stop, token, active=None):
     """One pod: a kgate job, started once more when it never started (kgate 75, or 69 with `"ran": false`). Returns its record dict."""
     attempts, rec = [], {}
+    env = dict(os.environ, KGATE_SPLIT_TOKEN=token)
+    if active:
+        env["KGATE_QUEUE_ACTIVE"] = str(active)
     for attempt in (1, 2):
         label = f"[pod {k}/{n}] " if k <= n else f"[leftover pod {k}] "
         proc = pods.start(["kgate", *kgate_argv, "--", "env", *env_words, "python3", "-c", bootstrap],
-                          env=dict(os.environ, KGATE_SPLIT_TOKEN=token), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+                          env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         if proc is None:
             return {"pod": k, "exit": 143, "attempts": attempts}
         kid = None
@@ -701,6 +724,8 @@ def run_pod(k, n, pods, kgate_argv, env_words, bootstrap, prefix_log, state, sto
         code = proc.wait()
         rec = kgate_record(state, kid) if kid else {}
         attempts.append({"id": kid, "exit": code})
+        if active and code == 69 and rec.get("ran") is False and rec.get("queue_drained"):
+            return {"pod": k, "id": kid, "exit": code, "unused": True, "attempts": attempts}
         never_started = code == 75 or (code == 69 and rec.get("ran") is False)
         if attempt == 1 and never_started and not stop.is_set():
             print(f"{label}never started (kgate exit {code}, {kid}); starting it once more", flush=True)
@@ -769,8 +794,11 @@ def cmd_run(args):
         except OSError as e:
             print(f"kgate-split: NOT RUN: [split] files.{name}: cannot read {where}: {e.strerror or e}. No kgate job was started.", file=sys.stderr)
             return 69
-    seed = args.seed if args.seed is not None else secrets.randbelow(2**32)
-    order, est, median = deal(ids, durations, seed)
+    if nodes:
+        seed, order, est, median = None, [], {}, None
+    else:
+        seed = args.seed if args.seed is not None else secrets.randbelow(2**32)
+        order, est, median = deal(ids, durations, seed)
     limits = {i: (stuck_limit(durations.get(i), median)[0], durations.get(i)) for i in ids}
     try:
         host = host_address()
@@ -790,6 +818,7 @@ def cmd_run(args):
     queue = Queue(order, limits, n, settings["claim_seconds"], log)
     config = {"setup": settings["setup"], "run": settings["run"], "lanes": settings["lanes"], "median": median, "files": sorted(served)}
     if nodes:
+        queue.workflow_dir = rundir
         config["workers"] = args.workers
     try:
         server, port, token = start_server(queue, config, Path(__file__).read_text(), served)
@@ -797,13 +826,14 @@ def cmd_run(args):
         print(f"kgate-split: NOT RUN: {e}", file=sys.stderr)
         return 69
     url = f"http://{host}:{port}"
-    rerun = ["kgate-split", "run", "--seed", str(seed)] + (["--profile", args.profile] if args.profile else []) + (["--pods", str(args.pods)] if args.pods else []) \
+    rerun = ["kgate", "test", "tests/t3-workflows"] if nodes else ["kgate-split", "run", "--seed", str(seed)] + (["--profile", args.profile] if args.profile else []) + (["--pods", str(args.pods)] if args.pods else []) \
         + (["--lanes", str(args.lanes)] if args.lanes else []) + (["--", *args.kgate_args] if args.kgate_args else [])
     plan = {"run": rundir.name, "repo": repo_name(root), "head": git_out(root, "rev-parse", "HEAD"), "seed": seed, "ids": sorted(ids), "order": order,
             "est": est, "median": median, "recorded": sum(1 for i in ids if i in durations), "pods": n, "lanes": settings["lanes"],
             "claim_seconds": settings["claim_seconds"], "files": {name: hashlib.sha256(data).hexdigest() for name, data in sorted(served.items())}, "queue": url, "profile": str(profile), "durations": settings["durations"], "rerun": rerun, "started": started}
     if nodes:
-        plan.update(workflow=True, rerun=["kgate", "test", "tests/t3-workflows"])
+        plan["workflow"] = True
+        del plan["seed"]
     (rundir / "plan.json").write_text(json.dumps(plan, indent=1))
     if nodes:
         print(f"kgate-split: discovering workflow tests on {n} workers; run dir {rundir}", flush=True)
@@ -830,7 +860,7 @@ def cmd_run(args):
         (rundir / "pods" / str(k)).mkdir(exist_ok=True)
         with open(rundir / "pods" / f"{k}.console.log", "w") as plog:
             flags = [*kgate_argv, "--node", nodes[k - 1]] if nodes else kgate_argv
-            done[k] = run_pod(k, n, pods, flags, env_words, BOOTSTRAP, plog, state, stop, token)
+            done[k] = run_pod(k, n, pods, flags, env_words, BOOTSTRAP, plog, state, stop, token, rundir / f"active-{k}" if nodes else None)
 
     def run_pods(numbers):
         threads = []

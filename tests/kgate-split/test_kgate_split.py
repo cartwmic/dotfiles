@@ -206,6 +206,20 @@ class QueueTest(unittest.TestCase):
         import io
         return K.Queue(["a", "b", "c"], {i: (120, None) for i in "abc"}, pods, cap, io.StringIO())
 
+    def test_a_waiting_worker_can_leave_and_running_workers_return_idle_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            q = K.Queue([], {}, 2, 0, io.StringIO())
+            q.workflow_dir = Path(tmp)
+            q.register({"first": ["a"], "last": ["b"]})
+            self.assertEqual(q.claim(1, 0)["item"], "first")
+            self.assertFalse((Path(tmp) / "active-2").exists())
+            self.assertEqual(q.claim(1, 1)["item"], "last")
+            self.assertEqual((Path(tmp) / "active-2").read_text(), "0")
+            self.assertEqual((Path(tmp) / "active-1").read_text(), "2")
+            for lane in (0, 0, 1):
+                self.assertIsNone(q.claim(1, lane)["item"])
+                self.assertEqual((Path(tmp) / "active-1").read_text(), str(1 - lane))
+
     def test_workers_agree_on_every_group_before_claiming_and_never_reset_the_cursor(self):
         q = K.Queue([], {}, 2, 0, io.StringIO())
         groups = {"large": ["a", "b"], "small": ["c"]}
@@ -283,6 +297,24 @@ class Verdict(Base):
         for wrong in ("", "ids run b: a.test", "ids run b: b.test b.test"):
             (d / "pods/2/b.log").write_text(wrong)
             self.assertEqual(K.check(d)["exit"], 1)
+
+    def test_only_a_worker_released_before_starting_can_be_absent(self):
+        d = self.make(ids=("a",), pods=((1, 69), (2, 0)), handed={"a": 2}, results={2: [("a", 0)]})
+        plan = json.loads((d / "plan.json").read_text())
+        plan.update(workflow=True, groups={"a": ["a.test"]})
+        (d / "plan.json").write_text(json.dumps(plan))
+        meta = json.loads((d / "pods.json").read_text())
+        meta["pods"][1]["tree"] = "same"
+        folder = d / "pods/2"
+        (folder / "a.log").write_text("ids run a: a.test\n")
+        records = folder / "results.jsonl"
+        records.write_text(json.dumps(dict(K.read_jsonl(records)[0], log="a.log")) + "\n")
+        for unused, expected in ((False, 69), (True, 0)):
+            meta["pods"][0]["unused"] = unused
+            (d / "pods.json").write_text(json.dumps(meta))
+            self.assertEqual(K.check(d)["exit"], expected)
+        records.write_text("")
+        self.assertNotEqual(K.check(d)["exit"], 0)
 
     def test_unfinished_workflow_worker_is_not_a_test_failure(self):
         for handed in ({}, {"a": 1}):
@@ -448,6 +480,7 @@ class Runs(Base):
         done = self.run_split(repo, "run", "--workflow-node", "left", "--workflow-node", "right", "--workers", "8")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("Ran 2 tests", done.stdout)
+        self.assertNotIn("seed:", done.stdout)
         self.assertIn("test_new.New.test_added", done.stdout)
         self.assertEqual(K.check(self.rundir())["verdict"], "PASS")
         self.assertCountEqual(self.shard_flags(), [["--node", "left"], ["--node", "right"]])

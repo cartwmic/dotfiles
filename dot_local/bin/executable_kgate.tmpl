@@ -675,15 +675,18 @@ def pod_shape(pod):
     """What makes one kgate pod's wait say something about another's: what it requests, the node it is pinned to, its priority and its class."""
     spec = pod.get("spec") or {}
     pin = None
+    pool_labels = []
     required = ((spec.get("affinity") or {}).get("nodeAffinity") or {}).get("requiredDuringSchedulingIgnoredDuringExecution") or {}
     for term in required.get("nodeSelectorTerms") or []:
         for e in term.get("matchExpressions") or []:
             if e.get("key") == "kubernetes.io/hostname" and e.get("operator") == "In" and e.get("values"):
                 pin = e["values"][0]
+            if e.get("key", "").startswith(NODE_LABEL + "-") and e.get("operator") == "In" and e.get("values") == ["true"]:
+                pool_labels.append(e["key"])
     priority = spec.get("priority")
     if not isinstance(priority, int):
         priority = PRIORITY_VALUES.get(spec.get("priorityClassName"), PRIORITY_VALUES[PRIORITY_CLASS])
-    return {**pod_requests(spec), "pin": pin, "priority": priority, "class": spec.get("priorityClassName")}
+    return {**pod_requests(spec), "pin": pin, "pool_labels": pool_labels, "priority": priority, "class": spec.get("priorityClassName")}
 
 
 def blocks(ahead, mine):
@@ -691,6 +694,8 @@ def blocks(ahead, mine):
     of any resource, it is pinned to no node or to the node `mine` is pinned to, and its priority is at least `mine`'s (a lower one is placed after `mine`).
     An unpinned pod competes for the nodes that take unpinned pods, and a node labelled `pinned` is not one of them: so it does not block a pod pinned to one
     (admit() sets `pin_only` on `mine` from the node's label)."""
+    if not set(ahead.get("pool_labels", ())).issubset(mine.get("pool_labels", ())):
+        return False
     if ahead["pin"] is None and mine.get("pin_only"):
         return False
     return (ahead["priority"] >= mine["priority"] and ahead["pin"] in (None, mine["pin"])
@@ -2807,7 +2812,13 @@ def workflow_pool(command):
                            ["scripts/ci-par.py", "tests/t3-workflows"])
 
 
+def workflow_reservation(booked, groups, used, headroom):
+    memory = booked["memory"] if used is None else min(booked["memory"], used + headroom)
+    return {"cpu": min(groups, booked["cpu"]), "memory": memory}
+
+
 class Job:
+    queue_active = None
     shared = False
     lost_after_start = False
     typed_in = None   # the folder where the command was typed, when kgate went to another one
@@ -3292,6 +3303,7 @@ class Job:
         with open(os.path.join(queue, ".lock"), "a") as lock:
             try:
                 while True:
+                    self.check_queue()
                     why, pause = self.queued_behind(queue, mine), None
                     if not why:
                         try:
@@ -3402,6 +3414,46 @@ class Job:
                 return
             time.sleep(0.3)
 
+    def remaining_groups(self):
+        if self.queue_active:
+            try:
+                with open(self.queue_active) as source:
+                    return int(source.read())
+            except FileNotFoundError:
+                pass
+        return None
+
+    def check_queue(self):
+        if self.remaining_groups() == 0:
+            self.rec["queue_drained"] = True
+            raise Unavailable("all workflow groups were claimed before this worker started")
+
+    def release_idle_capacity(self):
+        remaining = self.remaining_groups()
+        booked = self.rec["reservation"]
+        if not remaining or remaining >= booked["cpu"]:
+            return
+        used = None
+        try:
+            sample = self.cluster.run(["exec", self.pod, "--", "cat", "/sys/fs/cgroup/memory.current"], timeout=STREAM_TICK_S)
+            if sample.returncode == 0 and sample.stdout.strip().isdigit():
+                used = int(sample.stdout)
+        except subprocess.TimeoutExpired:
+            pass
+        request = workflow_reservation(booked, remaining, used, self.queue_headroom)
+        patch = {"spec": {"containers": [{"name": "job", "resources": {"requests": {k: str(v) for k, v in request.items()}}}]}}
+        try:
+            done = self.cluster.run(["patch", "pod", self.pod, "--subresource=resize", "-p", json.dumps(patch)], timeout=STREAM_TICK_S)
+            if done.returncode == 0:
+                self.rec["reservation"] = request
+                self.note("workflow groups remaining: %d, reserved %d CPUs and %d bytes, memory in use: %s" %
+                          (remaining, request["cpu"], request["memory"], used))
+                return
+            self.note("could not reduce the reservation: " + done.stderr.decode(errors="replace")[:300])
+        except subprocess.TimeoutExpired:
+            self.note("could not confirm the reduced reservation")
+        self.queue_active = None
+
     def start_pod(self, manifests, cold=None):
         """Create the pod and wait until it runs. `cold`: the same pod without the cache claim. If the claim is held by another job
         (ReadWriteOncePod: the pod stays Pending for CACHE_BUSY_S), the pod is deleted and `cold` is created in its place."""
@@ -3411,6 +3463,7 @@ class Job:
         last = None
         failing_since = None
         while True:
+            self.check_queue()
             done = self.cluster.run(["get", "pod", self.pod, "-o", "json"])
             if done.returncode != 0:
                 err = done.stderr.decode(errors="replace").strip()
@@ -3558,8 +3611,11 @@ class Job:
                             self.cut = True
                             break
 {{- if eq .profile "personal" }}
-                    elif not select.select([stream], [], [], STREAM_TICK_S)[0]:
-                        continue
+                    else:
+                        if self.queue_active:
+                            self.release_idle_capacity()
+                        if not select.select([stream], [], [], STREAM_TICK_S)[0]:
+                            continue
 {{- end }}
                     chunk = stream.read(65536)
                     if not chunk:
@@ -3682,6 +3738,8 @@ class Job:
                 and not o.profile and o.cpu is None and not prof["services"]
                 and not prof["files_on_disk"] and not prof["docker"] and os.getcwd() == wt):
             queued = command[:1] == ["env"] and command[3:4] == ["KGATE_WORKFLOW_QUEUE=1"] and os.environ.get("KGATE_SPLIT_TOKEN")
+            if queued:
+                self.queue_active = os.environ.get("KGATE_QUEUE_ACTIVE")
             if queued and os.environ.get("KGATE_QUEUE_TREE", tree) != tree:
                 raise Unavailable("the source tree changed before the workflow worker started")
             if workflow_pool(command) and not (o.node or o.mem or o.mem_limit or o.image or o.languages):
@@ -3753,6 +3811,9 @@ class Job:
         req, req_limit = shm_resources(mem, mem_limit, prof["shm"], prof["files_in_memory"] or prof["scratch_extra"],
                                        files_booked(prof["files_in_memory"], prof["docker"]))   # what the pod asks for: the profile's memory, /dev/shm and the default TMPDIR folder or files_in_memory
         self.pod_memory = req_limit
+        if self.queue_active:
+            self.rec["reservation"] = {"cpu": cpu, "memory": mem_bytes(req)}
+            self.queue_headroom = mem_bytes(req) - mem_bytes(files_booked(prof["files_in_memory"], None))
         limit = "" if req_limit == req else ", %s limit" % req_limit
         if prof["cpu_limit"] is not None:
             limit += ", %d cpu limit" % prof["cpu_limit"]
