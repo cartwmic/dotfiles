@@ -1117,7 +1117,7 @@ const LEAD_LINE = /^lead (\S+) ".*" has been idle for (\d+) min with an open cha
 const leadLine = ({ threadId, minutes }: LeadStop, title = ""): string => `lead ${threadId} "${title}" has been idle for ${minutes} min with an open chat, and set no alarm after a reminder`;
 interface LeadMark { stop: string; remindedAt: number; told: boolean }
 interface LeadStop { threadId: string; stop: string; minutes: number }
-interface LeadRow { thread_id: string; title: string; stop: string; ended: string; pinned?: number; excused: number }
+interface LeadRow { thread_id: string; title: string; stop: string; ended: string; excused: number }
 
 function leadMarks(v: unknown): Record<string, LeadMark> {
   const out: Record<string, LeadMark> = {};
@@ -1141,24 +1141,29 @@ const WILL_WAKE_SQL = (nowIso: string, helperSince: string) => `(COALESCE(json_e
     AND (SELECT json_extract(m.payload_json,'$.senderThreadId') FROM orchestration_v2_projection_messages m WHERE m.thread_id = r.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) = t.thread_id)
   OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads p, json_each(p.payload_json,'$.pendingBackgroundTasks') WHERE p.provider_thread_id = json_extract(t.payload_json,'$.activeProviderThreadId')))`;
 
-// A dispatcher can add a preamble before the seat line.
+function nonLeadThreads() {
+  return new Set([bareId(MAIN_THREAD_ID), bareId(readThreadId().threadId)]);
+}
+
 const LEADS_SQL = (nowIso: string, helperSince: string, assigned: Set<string>) => `SELECT t.thread_id, t.title AS title,
   (SELECT m.created_at FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' AND instr(json_extract(m.payload_json,'$.text'),'[${LEAD_MARKER}') = 0 AND json_type(m.payload_json,'$.idleCompaction') IS NULL ORDER BY m.created_at DESC LIMIT 1) AS stop,
   (SELECT MAX(r.completed_at) FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m WHERE m.run_id = r.run_id AND json_type(m.payload_json,'$.idleCompaction') IS NOT NULL)) AS ended,
-  json_extract(t.payload_json,'$.pinnedAt') IS NOT NULL AS pinned,
   ${WILL_WAKE_SQL(nowIso, helperSince)} AS excused
 FROM orchestration_v2_projection_threads t
 WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND t.thread_id NOT LIKE 'workflow:%'
   AND json_extract(t.payload_json,'$.settledAt') IS NULL
   AND json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NULL
   AND json_extract(t.payload_json,'$.handoff.state') IS NOT 'departed'
+  AND json_extract(t.payload_json,'$.pinnedAt') IS NULL
   AND (t.thread_id IN (${[...assigned].map(sqlQuote).join(",") || "NULL"})
     OR (SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m WHERE m.thread_id = t.thread_id AND m.role = 'user' ORDER BY m.created_at LIMIT 1) LIKE 'Seat: Lead%');`;
 
 // The leads to remind and the ones the Coordinator is told about. It forgets the leads that are not open any more.
-export function dueLeads(rows: LeadRow[], marks: Record<string, LeadMark>, now: number): { remind: LeadStop[]; tell: LeadStop[] } {
-  const open = new Set(rows.map((r) => r.thread_id));
-  for (const id of Object.keys(marks)) if (!open.has(id)) delete marks[id];
+export function dueLeads(rows: LeadRow[], marks: Record<string, LeadMark>, now: number, complete = true): { remind: LeadStop[]; tell: LeadStop[] } {
+  if (complete) {
+    const open = new Set(rows.map((r) => r.thread_id));
+    for (const id of Object.keys(marks)) if (!open.has(id)) delete marks[id];
+  }
   const due: { remind: LeadStop[]; tell: LeadStop[] } = { remind: [], tell: [] };
   for (const { thread_id: threadId, stop, ended, excused } of rows) {
     const at = Date.parse(ended);
@@ -1238,14 +1243,14 @@ export interface DecisionRow extends DecisionRef { kind: string; folded_cards?: 
 
 export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title" | "thread_id">[], cards: DecisionRow[], now: number, reasons: Record<string, string> = {}): string[] {
   const threads = new Set(leads.map(row => row.thread_id));
-  const titles = new Set<string>();
+  const titles = new Map<string, string>();
   for (const lead of leads) {
     for (const [group] of lead.title.matchAll(/\bAGENT-\d+\b(?:,\s*\d+\b)*/gi)) {
-      for (const [id] of group.matchAll(/\d+/g)) titles.add("AGENT-" + id);
+      for (const [id] of group.matchAll(/\d+/g)) titles.set("AGENT-" + id, lead.thread_id);
     }
   }
   const decisions = cards.flatMap(row => row.kind === "card" ? [row] : row.folded_cards ?? []);
-  const waiting = new Set(decisions.map(d => d.item?.match(/\bAGENT-\d+\b/i)?.[0].toUpperCase()));
+  const waiting = new Map(decisions.map(d => [d.item?.match(/\bAGENT-\d+\b/i)?.[0].toUpperCase(), d]));
   const open = new Map(board.map(row => [row.key, row]));
   const covered = (start: Handoff) => {
     const seen = new Set<string>();
@@ -1255,8 +1260,9 @@ export function unclaimedRequests(board: Handoff[], leads: Pick<LeadRow, "title"
       seen.add(key);
       const via = row === start ? "" : start.handoff;
       if (row.lead && threads.has(row.lead)) return via || "Given to: " + row.lead;
-      if (titles.has(key)) return via || "lead title";
-      if (waiting.has(key) || (card && decisions.some(d => d.runId?.startsWith(card)))) return via || "open card";
+      if (titles.has(key)) return via || "lead title: " + titles.get(key);
+      const decision = waiting.get(key) ?? (card && decisions.find(d => d.runId?.startsWith(card)));
+      if (decision) return via || "open card: " + (decision.runId ?? key);
       const given = /^Given to: (\S+)/.exec(handoff);
       if (given) return threads.has(given[1].replace(/\.$/, ""));
       const end = /^Waits for: \S.*, until (.+)$/.exec(handoff)?.[1];
@@ -1315,18 +1321,19 @@ function scanRequests(now: number, leads: LeadRow[], alerted: Alerted, found: Ca
   appendWorkflowLog("watchdog-hourly", "ok", "", { action: "watchdog-requests", changed, gaps, fresh, covered, duration_ms: Date.now() - started });
 }
 
-async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>, assigned: Set<string>): Promise<LeadRow[]> {
-  const rows = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString(), assigned))) as unknown as LeadRow[];
+async function scanLeads(now: number, dbPath: string, sqliteBin: string, alerted: Alerted, found: Candidates, held: Set<string>, installWaiters: Set<string>, assigned?: Set<string>): Promise<LeadRow[]> {
+  const excluded = nonLeadThreads();
+  const candidates = (await sqliteRows(sqliteBin, dbPath, LEADS_SQL(new Date(now).toISOString(), new Date(now - LEAD_WAIT_MS).toISOString(), assigned ?? new Set()))) as unknown as LeadRow[];
+  const rows = candidates.filter(r => !excluded.has(bareId(r.thread_id)));
   const working = rows.some((r) => !r.excused) ? await threadsWithJobs() : new Set();
   const live = (r: LeadRow) => r.excused || working.has(r.thread_id) || installWaiters.has(r.thread_id);
-  const due = dueLeads(rows.map((r) => ({ ...r, excused: r.pinned || live(r) || held.has(r.thread_id) ? 1 : 0 })), alerted.leads, now);
+  const due = dueLeads(rows.map((r) => ({ ...r, excused: live(r) || held.has(r.thread_id) ? 1 : 0 })), alerted.leads, now, assigned !== undefined);
   found.leadsToRemind = due.remind;
   for (const stop of due.tell) {
     alerted.leads[stop.threadId].told = true;
     noteStuck(found, leadLine(stop, rows.find((r) => r.thread_id === stop.threadId)?.title));
   }
-  // An idle assignee covers its explicit items only. Title matches still need a live lead.
-  return rows.filter(r => live(r) || assigned.has(r.thread_id)).map(r => live(r) ? r : { ...r, title: "" });
+  return rows.filter(r => live(r) || assigned?.has(r.thread_id)).map(r => live(r) ? r : { ...r, title: "" });
 }
 
 const CIRCLES_RULE = "Rule: one last recheck, then cut or stop.";
@@ -1335,8 +1342,7 @@ async function openReviewLeads(dbPath: string, sqliteBin: string, runIds: string
   const leads = new Map<string, string>();
   const unique = [...new Set(runIds.filter(Boolean))];
   if (!unique.length || !findOnPath(sqliteBin) || !fs.existsSync(dbPath)) return leads;
-  const coordBare = bareId(readThreadId().threadId);
-  const mainBare = bareId(MAIN_THREAD_ID);
+  const excluded = nonLeadThreads();
   const inList = unique.map(sqlQuote).join(",");
   const sql = `SELECT w.run_id, json_extract(w.input_json,'$.notifyThreadId') AS lead_id,
     CASE WHEN EXISTS (
@@ -1359,7 +1365,7 @@ async function openReviewLeads(dbPath: string, sqliteBin: string, runIds: string
       const leadId = typeof row.lead_id === "string" ? row.lead_id.trim() : "";
       if (!runId || !leadId || !THREAD_ID_RE.test(leadId) || Number(row.is_open) !== 1) continue;
       const bare = bareId(leadId);
-      if (!bare || bare === coordBare || bare === mainBare) continue;
+      if (!bare || excluded.has(bare)) continue;
       leads.set(runId, leadId);
     }
   } catch {
@@ -1748,8 +1754,11 @@ async function scanCandidates(now: number, p: ReturnType<typeof watchdogPaths>, 
       crash("cannot check open requests", err);
       appendWorkflowLog("watchdog-hourly", "unavailable", found.details.at(-1) ?? "", { action: "watchdog-requests" });
     };
-    const snapshot = await readBoard(alerted).catch(boardError);
-    const assigned = new Set(snapshot ? snapshot.board.flatMap(row => row.lead ? [row.lead] : []) : []);
+    const snapshot = await readBoard(alerted).catch(err => {
+      boardError(err);
+      return null;
+    });
+    const assigned = snapshot === null ? undefined : new Set(snapshot?.board.flatMap(row => row.lead ? [row.lead] : []) ?? []);
     try {
       const leads = await scanLeads(now, p.t3Db, p.sqliteBin, alerted, found, holds.threads, installWaiters, assigned);
       if (snapshot) {
