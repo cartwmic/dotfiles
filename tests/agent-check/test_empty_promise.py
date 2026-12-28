@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -1105,8 +1106,28 @@ for line in sys.stdin:
                 result = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra=retrying)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self._log_rows()[-1]["outcome"], "counted")
-                self.assertIn("not verified, board slow", self._log_rows()[-1]["detail"])
+                self.assertIn("not verified, board away", self._log_rows()[-1]["detail"])
                 self.assertEqual(self._run_cli("confirm", request, choice).returncode, 2)
+
+    def test_board_timeout_uses_recent_state_only(self):
+        outage = {"PLANE_STUB_FAIL": "1"}
+        for status, age, expected in [("Done", 10, None), ("In Progress", 10, "followed-through"),
+                                      ("Done", 600, "counted"), ("Unknown", 10, "counted")]:
+            with self.subTest(status=status, age=age):
+                payload = {"session_id": "cached", "last_assistant_message": "From now on check replies."}
+                first = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
+                request = first.stderr.split("agent-check confirm ")[1].split()[0]
+                item = {"state_name": status, "fetched_at": time.time() - age}
+                (self.state_dir / "plane-context-cache.json").write_text(json.dumps({"items": {"PROJ-101": item}}))
+                saved = self._run_cli("confirm", request, "PROJ-101", env_extra=outage)
+                if expected is None:
+                    self.assertEqual(saved.returncode, 2)
+                    continue
+                self.assertEqual(saved.returncode, 0, saved.stderr)
+                payload["stop_hook_active"] = True
+                retry = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra=outage)
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                self.assertEqual(self._log_rows()[-1]["outcome"], expected)
 
     def test_closed_board_item_after_outage_cannot_pass_on_another_lookup_error(self):
         payload = {"session_id": "closed", "last_assistant_message": "From now on check replies."}

@@ -32,6 +32,9 @@ class TurnEvidencePort(Protocol):
 
 
 class PendingPromiseStatePort(StatePort, Protocol):
+    def cached_board_open(self, key: str) -> Optional[bool]:
+        ...
+
     def get_pending_promise(self, session: str) -> Optional[PendingPromise]:
         ...
 
@@ -63,16 +66,19 @@ def _format_backings(
     return out
 
 
-BOARD_UNVERIFIED = "not verified, board slow"
+BOARD_UNVERIFIED = "not verified, board away"
+BOARD_CACHED = "cached-open"
 
 
-def board_choice_hash(key: str, evidence: TurnEvidencePort) -> str:
+def board_choice_hash(key: str, evidence: TurnEvidencePort, state: PendingPromiseStatePort) -> str:
     ref = NamedReference("plane", key)
     if extract_named_references(key) != (ref,):
         raise ValueError("Choose a record number or an open board key.")
     result = evidence.lookup_open_references([ref])
     if result.had_error:
-        return BOARD_UNVERIFIED
+        cached = state.cached_board_open(key)
+        if cached is not False:
+            return BOARD_CACHED if cached else BOARD_UNVERIFIED
     if not result.open_refs:
         raise ValueError("Cannot verify this open board item. Check the key and try again.")
     return record_keys(_format_backings([], result.open_refs))[0]
@@ -175,15 +181,22 @@ def run_empty_promise_check(
     records = _format_backings(creations, lookup.open_refs)
     sizes = (len(creations), len(named), len(lookup.open_refs), 0)
     if pending:
-        if pending.selected_key and (
-            pending.selected_key in lookup.unavailable_keys
-            or (selected == BOARD_UNVERIFIED and any(
-                ref.kind == "plane" and ref.ref == pending.selected_key for ref in lookup.open_refs
-            ))
+        key = pending.selected_key
+        fallback = ""
+        if key and key in lookup.unavailable_keys:
+            cached = state.cached_board_open(key)
+            if cached is not False:
+                fallback = BOARD_CACHED if cached else BOARD_UNVERIFIED
+        elif key and selected in (BOARD_UNVERIFIED, BOARD_CACHED) and any(
+            ref.kind == "plane" and ref.ref == key for ref in lookup.open_refs
         ):
+            # The board recovered, but there was no live version to compare at selection.
+            fallback = selected
+        if fallback:
             state.clear_pending_promise(session_key)
-            record("counted", detail=backing_detail(BOARD_UNVERIFIED, *sizes))
-            return CheckOutcome(0, spec.name, spec.playbook_id, "counted", "")
+            outcome = "followed-through" if fallback == BOARD_CACHED else "counted"
+            record(outcome, detail=backing_detail(fallback, *sizes))
+            return CheckOutcome(0, spec.name, spec.playbook_id, outcome, "")
         fresh = diff_new_creations(pending.pre_refusal_keys, creations)
         confirmed = selected in record_keys(records)
         if scrubbed_reply.strip() and (fresh or confirmed):

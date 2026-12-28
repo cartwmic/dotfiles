@@ -278,6 +278,20 @@ class FileStateAdapter:
             mode=0o600,
         )
 
+    def cached_board_open(self, key: str) -> Optional[bool]:
+        items = self._read_json(self.state_dir / "plane-context-cache.json").get("items")
+        item = items.get(key) if isinstance(items, dict) else None
+        if not isinstance(item, dict) or item.get("key", key) != key:
+            return None
+        fetched = item.get("fetched_at")
+        # Match the catch-up reader's refresh interval for an item without a live index.
+        if not isinstance(fetched, (int, float)) or not 0 <= time.time() - fetched <= 120:
+            return None
+        status = str(item.get("state_name")).lower()
+        if status in ("done", "cancelled", "canceled"):
+            return False
+        return True if status in ("backlog", "todo", "in progress") else None
+
     def confirm_record(self, request: str, choice: str, board_hash: str = "") -> str:
         for path in self.pending_promises_dir.glob("*.json"):
             raw = self._read_json(path)
