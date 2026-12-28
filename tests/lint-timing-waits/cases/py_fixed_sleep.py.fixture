@@ -38,3 +38,12 @@ def pings():
     while True:
         send("ping")
         time.sleep(ping_every)  # EXPECT: fixed-sleep
+
+
+def indirect_waits(ready):
+    from time import sleep as pause
+    pause(2)  # EXPECT: fixed-sleep
+    threading.Event().wait(2)  # EXPECT: fixed-sleep
+    threading.Event().wait(timeout=2)  # real-clock: model a slow reply
+    ready.wait(2)
+    pause(1)  # real-clock: exercise timer expiry
