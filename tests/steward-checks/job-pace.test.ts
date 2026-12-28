@@ -364,8 +364,12 @@ it("budgets the lead and its reviews together on the accounts that would read it
   assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 49.9 }), null);
   meters[2]!.setReviewHold(50);
   assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 2 }), null);
-  meters[2]!.setReviewHold(0);
-  assert.equal(reviewPlan(meters, "any-two", "codex", { leadCost: 2 })?.accounts.length, 2);
+  const writer = meters[0]!;
+  const launch = () => choose([writer], "lead", new Map([[writer, reviewPlan(meters, "any-two", "codex", { leadCost: 2 })]]));
+  assert.equal(launch(), undefined);
+  meters[1] = forecast({ ...row, driver: "claudeAgent" }, [done], history, now);
+  assert.deepEqual(reviewPlan(meters, "any-two", "codex", { leadCost: 2 })?.accounts, ["codex", "claudeAgent"]);
+  assert.equal(launch()?.key, "codex");
 });
 
 it("a review keeps its families until exhaustion and cannot count a writer twice", async () => {
@@ -391,7 +395,23 @@ it("replaces a reservation with measured reviewer work once, then releases it on
   assert.equal(reserveReviews(rooms, [start], () => []).codex, 0.18);
 });
 
-it("uses the December 27 hourly readings when the preferred pair cannot keep pace", async () => {
+it("protects standing work on a quiet writer when two other accounts review", async () => {
+  const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
+  const pair = ["codex", "antigravity"].map(driver => forecast({ ...row, driver }, [], history, now));
+  for (const left of [15, 17]) {
+    const writer = forecast({ ...row, driver: "claudeAgent", left, perHour: 0, expected: { resetsAt: time(4), keep: 10 } },
+      [done, { ...done, id: "main", standing: true, kind: "other" }],
+      history.map((r, i) => ({ ...r, usedPercent: 100 - left - 4 + 2 * i })), now);
+    const leadCost = writer.estimates.lead!.cost;
+    assert.equal(leadCost, 2);
+    assert.equal(writer.reviewBudget(leadCost).spare, left - 16);
+    const plan = reviewPlan(pair, "any-two", writer.key, { leadCost });
+    assert.deepEqual(plan?.accounts, ["codex", "antigravity"]);
+    assert.equal(choose([writer], "lead", new Map([[writer, plan]]))?.key, left === 15 ? undefined : writer.key);
+  }
+});
+
+it("keeps the funded pair at the December 27 burn rates for launches and reviews", async () => {
   const { reviewPlan } = await import("../../dot_local/share/steward-checks/job-pace.ts");
   const sample = [
     { key: "codex", standing: 0, margin: 3.057, recent: 7.99 },
@@ -404,13 +424,16 @@ it("uses the December 27 hourly readings when the preferred pair cannot keep pac
   }));
   const options = { changesPerHour: 125 / 48 };
   const pair = ["codex", "antigravity"];
-  assert.deepEqual(reviewPlan(meters, "any-two", "codex", options)?.accounts, ["codex", "claudeAgent"]);
+  for (const leadCost of [0, 1]) {
+    const plan = reviewPlan(meters, "any-two", "codex", { ...options, leadCost });
+    assert.deepEqual(plan?.accounts, pair);
+    assert.deepEqual(plan?.budgets.map(b => b.sustainable), [false, false, false]);
+  }
   assert.deepEqual(reviewPlan(meters, "any-two", "codex", { ...options, prior: pair })?.accounts, pair);
+  meters[0]!.measuredRate = 20;
   meters[1]!.measuredRate = 0.4;
   assert.deepEqual(reviewPlan(meters, "any-two", "codex", options)?.accounts, pair);
-  meters[0]!.measuredRate = 0;
-  meters[2]!.measuredRate = 0;
-  assert.deepEqual(reviewPlan(meters, "any-two", "codex", options)?.accounts, pair);
+  assert.deepEqual(reviewPlan(meters.slice(1), "any-two", "", options)?.accounts, ["antigravity", "claudeAgent"]);
 });
 
 it("counts recent use once and lets a third reader join only at a sustainable pace", async () => {

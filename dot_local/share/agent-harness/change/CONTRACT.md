@@ -192,12 +192,10 @@ its request has one, the same holds.
    check chooses two different families from the reviewer seats. The writer's
    family can count. Prefer
    Codex and Gemini for the pair. Reserve expected use by Main, Coordinator
-   and Homelab through renewal, plus work already started. Compare the
-   remaining hourly budget with recent use outside standing work or the
-   review rate over the last two days, whichever is higher. If fewer than
-   two can keep up, fill the pair from those that can afford this review,
-   preferring the smallest proportional overrun. A third joins only when
-   it can keep up within both weekly and session budgets. Set the rule to
+   and Homelab through renewal, plus work already started. Keep the preferred pair
+   when both can pay for this review. A third joins when both its weekly
+   and session budgets can sustain the higher of measured hourly use and
+   expected standing work plus the review rate over the last two days. Set the rule to
    `three` to restore the full roster. The workflow records the choice against
    the change and head. The merge check verifies that record independently.
    A repair keeps its reviewers while they have allowance. A replacement gets
