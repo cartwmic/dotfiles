@@ -55,6 +55,11 @@ class _StubHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"bad request")
             return
+        if mode == "http429" or (mode == "http429_once" and nth == 1):
+            self.send_response(429)
+            self.send_header("Retry-After", "0")
+            self.end_headers()
+            return
         if mode == "http503_once" and nth == 1:
             self.send_response(503)
             self.end_headers()
@@ -976,7 +981,7 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
 
     def test_retry_a_503_and_a_truncated_body_are_retried_but_a_4xx_and_bad_json_are_not(self):
         msg = self._clean_message()
-        for behavior in ("http503_once", "truncated_once"):
+        for behavior in ("http503_once", "truncated_once", "http429_once"):
             _StubHandler.behavior = behavior
             _StubHandler.requests_seen = []
             r = self._run("stop", "--message-file", str(msg), "--rule", "unverified-assertion", "--timeout", "2", "--deadline", "5")
@@ -992,6 +997,15 @@ class AgentCheckBlackBoxTests(unittest.TestCase):
             row = self._stop_rows()[-1]
             self.assertEqual(row["outcome"], "error-let-through", behavior)
             self.assertIn(cause, row["error"])
+
+    def test_busy_service_after_retry_passes_the_reply_and_counts_one_failure(self):
+        _StubHandler.behavior = "http429"
+        _StubHandler.requests_seen = []
+        r = self._run("stop", "--message-file", str(self._clean_message()), "--rule", "unverified-assertion")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(_StubHandler.requests_seen), 2)
+        self.assertEqual([(row["outcome"], row["error"]) for row in self._stop_rows()],
+                         [("error-let-through", "openrouter HTTP 429")])
 
     def test_retry_deadline_clamps_the_attempt_so_the_run_ends_inside_it(self):
         # With batch_limit=1, rule 1 uses 0.8 s of a 1.2 s deadline, clamping rule 2's attempt to the 0.4 s left (and leaving no time for a retry).

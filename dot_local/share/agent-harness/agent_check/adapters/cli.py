@@ -418,6 +418,7 @@ def main(
                 timeout_s=args.timeout,
                 deadline_s=args.deadline,
                 started_at=started if args.cmd == "stop" else None,
+                retry_rate_limits=args.cmd == "stop",
                 clock=clock,
             )
 

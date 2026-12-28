@@ -14,7 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, TypeVar, Union
 
@@ -102,7 +102,7 @@ ERROR_BODY_MAX = 4096
 
 
 class RateLimitError(RuntimeError):
-    """An HTTP 429. A plain RuntimeError, never retried and never the fallback. The message is always `openrouter HTTP 429`; `rate_limit` is the
+    """An HTTP 429. Only stop checks can retry a temporary rate limit. The message is always `openrouter HTTP 429`; `rate_limit` is the
     checked diagnostic (_rate_limit_diagnostic). It reaches only the local stderr line and the private workflow log."""
 
     def __init__(self, rate_limit: dict) -> None:
@@ -253,8 +253,8 @@ def _rate_limit_diagnostic(exc: urllib.error.HTTPError) -> dict:
         if n is not None:
             diag[key] = n
 
+    retry = header("retry-after")
     try:
-        retry = header("retry-after")
         text = retry.strip() if isinstance(retry, str) and len(retry) <= 64 else ""
         if text and scrub_secrets(text) == text:
             if re.fullmatch(r"[0-9]{1,6}", text) and int(text) <= 86400:
@@ -266,6 +266,8 @@ def _rate_limit_diagnostic(exc: urllib.error.HTTPError) -> dict:
     except Exception:
         pass
 
+    if retry is not None and not ("retry_after_s" in diag or "retry_after_utc" in diag):
+        omitted.append("retry_after")
     if omitted:
         diag["omitted"] = sorted(omitted)
     return diag
@@ -281,7 +283,7 @@ def _no_duplicate_keys(pairs: List[Tuple[str, object]]) -> dict:
 def classify_error(exc: BaseException) -> RuntimeError:
     """Turn what urllib raised into a TransientError or a plain RuntimeError (the caller raises it `from exc`).
 
-    HTTPError subclasses URLError, so it is sorted first: a 5xx is transient and every 4xx is final."""
+    HTTPError subclasses URLError, so it is sorted first: a 5xx is transient and a 429 carries its own retry hints."""
     if isinstance(exc, urllib.error.HTTPError):
         if exc.code == 429:
             return RateLimitError(_rate_limit_diagnostic(exc))
@@ -573,8 +575,8 @@ class RetryingClassifier:
 
     The deadline ends at `started_at + deadline_s` when `started_at` is given (stop: the clock starts before the key lookup). Without it each
     classify call has its own deadline (bench: per question). One attempt gets min(timeout_s, time left). With little time left nothing is
-    tried (`deadline exhausted`), and a failed attempt is retried only when more than RETRY_MIN_REMAINING_S is left. A 4xx, bad JSON and a
-    bad shape are never retried. When the tries run out the error is raised: the engine logs `error-let-through` and fails open."""
+    tried (`deadline exhausted`), and a failed attempt is retried only when more than RETRY_MIN_REMAINING_S is left. Only stop checks retry temporary 429s. Other 4xx errors and
+    malformed responses are final. When the tries run out the error is raised: the engine logs `error-let-through` and fails open."""
 
     def __init__(
         self,
@@ -584,14 +586,20 @@ class RetryingClassifier:
         deadline_s: float,
         started_at: Optional[float] = None,
         retries: int = 1,
+        retry_rate_limits: bool = False,
         clock: Callable[[], float] = time.monotonic,
+        wall_time: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.inner = inner
         self.timeout_s = timeout_s
         self.deadline_s = deadline_s
         self.started_at = started_at
         self.retries = retries
+        self.retry_rate_limits = retry_rate_limits
         self.clock = clock
+        self.wall_time = wall_time
+        self.sleep = sleep
         self.last_attempts = 0
         self.last_retries = 0
 
@@ -605,9 +613,24 @@ class RetryingClassifier:
                 raise RuntimeError("deadline exhausted")
             try:
                 return call(min(self.timeout_s, remaining))
-            except TransientError:
-                if self.last_retries >= self.retries or end - self.clock() <= RETRY_MIN_REMAINING_S:
+            except (TransientError, RateLimitError) as exc:
+                if self.last_retries >= self.retries:
                     raise
+                wait = 0
+                if isinstance(exc, RateLimitError):
+                    info = exc.rate_limit
+                    if (not self.retry_rate_limits or info.get("limit_source") == "key"
+                            or info.get("error_type") in ("insufficient_quota", "quota_exceeded")
+                            or info.get("provider_code") in (401, 402, 403)
+                            or set(info.get("omitted", ())) & {"limit_source", "error_type", "retry_after"}):
+                        raise
+                    wait = info.get("retry_after_s", 0)
+                    if "retry_after_utc" in info:
+                        wait = max(0, datetime.fromisoformat(info["retry_after_utc"]).timestamp() - self.wall_time())
+                if end - self.clock() - wait <= RETRY_MIN_REMAINING_S:
+                    raise
+                if wait:
+                    self.sleep(wait)
                 self.last_retries += 1
             finally:
                 self.last_attempts += getattr(self.inner, "last_attempts", 1)

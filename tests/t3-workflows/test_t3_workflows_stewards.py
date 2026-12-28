@@ -206,7 +206,8 @@ for (const st of names.filter((n) => n.startsWith('steward-') && n !== 'steward-
     const { opts } = stewardCall(r);
     const brief = opts.brief;
     reads.push({ st, opts, thread: script.agentOutcomes['run-steward'].thread.threadId, at: registered.find((w) => w.name === st).opts.triggers[0].t });
-    if (!/line 1 of your reply says in one plain sentence what you found, and line 2 what it needs from the Coordinator/.test(brief)) fail(`${st} must be told how a finding starts: ${brief}`);
+    const secondLine = st === 'steward-retro' ? 'a suggested fix' : 'what it needs from the Coordinator';
+    if (!brief.includes(`line 1 of your reply says in one plain sentence what you found, and line 2 ${secondLine}`)) fail(`${st} must be told how a finding starts: ${brief}`);
     // The Monday intent replay publishes exactly one shartifacts page (legacy retro lead parity); every other steward is read-only.
     if (st === 'steward-retro-intent-replay') {
       if (!/shartifacts/.test(brief)) fail(`${st} must post its page on shartifacts: ${brief}`);
