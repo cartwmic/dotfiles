@@ -181,6 +181,16 @@ def run_empty_promise_check(
     records = _format_backings(creations, lookup.open_refs)
     sizes = (len(creations), len(named), len(lookup.open_refs), 0)
     if pending:
+        fresh = diff_new_creations(pending.pre_refusal_keys, creations)
+        confirmed = selected in record_keys(records)
+        if scrubbed_reply.strip() and (fresh or confirmed):
+            state.clear_pending_promise(session_key)
+            record("followed-through", detail=backing_detail("new-work" if fresh else "writer-confirmed", *sizes))
+            return CheckOutcome(0, spec.name, spec.playbook_id, "followed-through", "")
+        if not scrubbed_reply.strip():
+            state.clear_pending_promise(session_key)
+            record("error-let-through", error="empty retry reply")
+            return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", "empty retry reply")
         key = pending.selected_key
         fallback = ""
         if key and key in lookup.unavailable_keys:
@@ -194,19 +204,8 @@ def run_empty_promise_check(
             fallback = selected
         if fallback:
             state.clear_pending_promise(session_key)
-            outcome = "followed-through" if fallback == BOARD_CACHED else "counted"
-            record(outcome, detail=backing_detail(fallback, *sizes))
-            return CheckOutcome(0, spec.name, spec.playbook_id, outcome, "")
-        fresh = diff_new_creations(pending.pre_refusal_keys, creations)
-        confirmed = selected in record_keys(records)
-        if scrubbed_reply.strip() and (fresh or confirmed):
-            state.clear_pending_promise(session_key)
-            record("followed-through", detail=backing_detail("new-work" if fresh else "writer-confirmed", *sizes))
-            return CheckOutcome(0, spec.name, spec.playbook_id, "followed-through", "")
-        if not scrubbed_reply.strip():
-            state.clear_pending_promise(session_key)
-            record("error-let-through", error="empty retry reply")
-            return CheckOutcome(0, spec.name, spec.playbook_id, "error-let-through", "empty retry reply")
+            record("let-through", detail=backing_detail(fallback, *sizes))
+            return CheckOutcome(0, spec.name, spec.playbook_id, "let-through", "")
 
     reason = "writer-review" if records else "refs-not-open" if named else "no-backing"
     detail = backing_detail(reason, *sizes)

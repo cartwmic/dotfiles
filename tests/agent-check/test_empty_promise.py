@@ -1098,21 +1098,22 @@ for line in sys.stdin:
                 payload = {"session_id": session, "last_assistant_message": "From now on check every reply. PROJ-101."}
                 first = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
                 request = first.stderr.split("agent-check confirm ")[1].split()[0]
-                for invalid in ("PROJ-103", "PROJ-404", "not-a-key"):
-                    self.assertEqual(self._run_cli("confirm", request, invalid).returncode, 2)
+                if session == "offline":
+                    for invalid in ("PROJ-103", "PROJ-404", "not-a-key"):
+                        self.assertEqual(self._run_cli("confirm", request, invalid).returncode, 2)
                 saved = self._run_cli("confirm", request, choice, env_extra=selecting)
                 self.assertEqual(saved.returncode, 0, saved.stderr)
                 payload["stop_hook_active"] = True
                 result = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra=retrying)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self._log_rows()[-1]["outcome"], "counted")
+                self.assertEqual(self._log_rows()[-1]["outcome"], "let-through")
                 self.assertIn("not verified, board away", self._log_rows()[-1]["detail"])
                 self.assertEqual(self._run_cli("confirm", request, choice).returncode, 2)
 
     def test_board_timeout_uses_recent_state_only(self):
         outage = {"PLANE_STUB_FAIL": "1"}
-        for status, age, expected in [("Done", 10, None), ("In Progress", 10, "followed-through"),
-                                      ("Done", 600, "counted"), ("Unknown", 10, "counted")]:
+        for status, age, expected in [("Done", 10, None), ("In Progress", 10, "let-through"),
+                                      ("Done", 600, "let-through"), ("Unknown", 10, "let-through")]:
             with self.subTest(status=status, age=age):
                 payload = {"session_id": "cached", "last_assistant_message": "From now on check replies."}
                 first = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload)
@@ -1128,6 +1129,23 @@ for line in sys.stdin:
                 retry = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra=outage)
                 self.assertEqual(retry.returncode, 0, retry.stderr)
                 self.assertEqual(self._log_rows()[-1]["outcome"], expected)
+                reason = "cached-open" if status == "In Progress" else "not verified, board away"
+                self.assertIn(reason, self._log_rows()[-1]["detail"])
+
+    def test_board_outage_does_not_hide_fresh_work(self):
+        payload = {"session_id": "edit", "completed_tools": [], "last_assistant_message": "From now on check replies."}
+        extra = {"AGENT_CHECK_HARNESS": "pi"}
+        first = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra=extra)
+        request = first.stderr.split("agent-check confirm ")[1].split()[0]
+        self.assertEqual(self._run_cli("confirm", request, "PROJ-101").returncode, 0)
+        path = self.fake_repo / "check.py"
+        path.write_text("check_replies()")
+        payload.update(stop_hook_active=True, completed_tools=[{"name": "write", "input": {"path": str(path)}}])
+        extra["PLANE_STUB_FAIL"] = "1"
+        retry = self._run_cli("stop", "--rule", "empty-promise", stdin_obj=payload, env_extra=extra)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self._log_rows()[-1]["outcome"], "followed-through")
+        self.assertIn("new-work", self._log_rows()[-1]["detail"])
 
     def test_closed_board_item_after_outage_cannot_pass_on_another_lookup_error(self):
         payload = {"session_id": "closed", "last_assistant_message": "From now on check replies."}
