@@ -281,7 +281,7 @@ class PodSpec(unittest.TestCase):
     def pod(self, **kw):
         args = dict(job="kgate-1-2", image=DIGEST, cpu=3, memory="6Gi", node=None, secret_env={}, pull=None, memory_limit=None,
                     ephemeral=K.EPHEMERAL_DEFAULT, ephemeral_limit=None)
-        extra = {k: kw.pop(k) for k in ("priority_class", "cpu_limit") if k in kw}   # passed only when a test sets them: the defaults are the signature's own
+        extra = {k: kw.pop(k) for k in ("priority_class", "cpu_limit", "pool_labels") if k in kw}   # passed only when a test sets them: the defaults are the signature's own
         args.update(kw)
         items = K.pod_manifests(args["job"], args["image"], args["cpu"], args["memory"], args["node"], args["secret_env"], args["pull"],
                                 memory_limit=args["memory_limit"], ephemeral=args["ephemeral"],
@@ -421,6 +421,18 @@ class PodSpec(unittest.TestCase):
             pod, _ = self.pod(**kw)
             self.assertNotIn("podAntiAffinity", pod["spec"]["affinity"])
             self.assertNotIn("agent-host", json.dumps(pod))
+
+    def test_a_compiler_wait_only_blocks_jobs_that_need_the_same_pool(self):
+        large, compiler = K.NODE_LABEL + "-large", K.NODE_LABEL + "-avx2"
+        def shape(*labels, node=None):
+            return K.pod_shape(self.pod(node=node, pool_labels=labels)[0])
+        linux = shape(large, compiler)
+        workflow = shape(large, node="second")
+        for ahead, mine, expected in ((linux, workflow, False), (linux, shape(large), False),
+                                      (linux, linux, True), (shape(large), linux, True),
+                                      (shape(large), shape(), False), (shape(), workflow, True)):
+            self.assertEqual(K.blocks(ahead, mine), expected)
+            self.assertEqual(K.holds_back({"shape": json.loads(json.dumps(ahead))}, mine), expected)
 
     @pruned
     def test_an_unpinned_pod_waiting_for_room_does_not_block_a_pod_pinned_to_a_pin_only_node(self):
@@ -802,6 +814,10 @@ if a[:2] == ["get", "nodes"]:   # the cluster's nodes (FAKE_NODES: a space-separ
                     "status": {"conditions": [{"type": "Ready", "status": "False" if n in down else "True"}]}}
             if n in labels:
                 node["metadata"]["labels"]["homelab.cartwmic.com/kgate"] = labels[n]
+            if n in os.environ.get("FAKE_LARGE", "").split():
+                node["metadata"]["labels"]["homelab.cartwmic.com/kgate-large"] = "true"
+            if n in os.environ.get("FAKE_AVX2", "").split():
+                node["metadata"]["labels"]["homelab.cartwmic.com/kgate-avx2"] = "true"
             if n in cordoned:
                 node["spec"]["unschedulable"] = True
             if n in tainted:
@@ -1805,6 +1821,53 @@ class Black(unittest.TestCase):
         self.assertEqual((res["requests"]["cpu"], res["limits"]["cpu"]), ("2", "6"), "a profile cpu_limit: the booking is the profile's cpu, not rounded up to a slot")
         self.assertEqual((self.records()[-1]["cpu"], self.records()[-1]["cpu_limit"]), (2, 6))
         self.assertNotIn("raised", done.stdout)
+
+    def test_wide_workflow_pool_uses_a_large_worker_and_respects_explicit_cpu(self):
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
+        self.profile(cpu=1, extra="cpu_limit = 4")
+        (self.repo / "scripts").mkdir()
+        (self.repo / "scripts/ci-par.py").write_text('print("ok")\n')
+        command = ("--", "python3", "scripts/ci-par.py", "--folder", "tests/t3-workflows")
+        nodes = {"FAKE_NODES": "wide pin last", "FAKE_LABELS": "wide=yes pin=pinned last=last"}
+        for node in ("", "pin", "last"):
+            done = self.kgate(*command, env={**nodes, "FAKE_LARGE": node})
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn("no large worker", done.stdout)
+        for flags in ((), ("--cpu", "4"), ("--profile", "kgate.toml"), ("--node", "pin")):
+            done = self.kgate(*flags, *command, env={**nodes, "FAKE_LARGE": "wide"})
+            self.assertEqual(done.returncode, 0, done.stdout)
+            spec = [c["manifest"] for c in self.calls() if "manifest" in c][-1]["items"][-1]["spec"]
+            job = spec["containers"][0]
+            if flags:
+                self.assertEqual(job["resources"]["limits"]["cpu"], "4")
+                continue
+            self.assertEqual(job["resources"]["requests"]["cpu"], "8")
+            self.assertNotIn("cpu", job["resources"]["limits"])
+            self.assertNotIn("CI_PAR_JOBS", {x["name"] for x in job["env"]})
+            self.assertIn(K.NODE_LABEL + "-large", str(spec["affinity"]))
+            self.assertIsNone(self.records()[-1]["cpu_limit"])
+
+    def test_full_linux_pool_needs_both_capacity_and_instruction_support(self):
+        git(self.repo, "remote", "set-url", "origin", "https://github.com/cartwmic/dotfiles.git")
+        self.profile(cpu=1, extra="cpu_limit = 4")
+        script = self.repo / "scripts/ci-linux.sh"
+        script.parent.mkdir()
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+        node = "wide"
+        nodes = {"FAKE_NODES": node, "FAKE_LABELS": "wide=yes"}
+        command = ("--", "scripts/ci-linux.sh")
+        for env in ({"FAKE_LARGE": node}, {"FAKE_AVX2": node}):
+            done = self.kgate(*command, env={**nodes, **env})
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn("no large worker", done.stdout)
+        done = self.kgate(*command, env={**nodes, "FAKE_LARGE": node, "FAKE_AVX2": node})
+        self.assertEqual(done.returncode, 0, done.stdout)
+        spec = [c["manifest"] for c in self.calls() if "manifest" in c][-1]["items"][-1]["spec"]
+        self.assertNotIn("cpu", spec["containers"][0]["resources"]["limits"])
+        self.assertIn({"name": "KGATE_WIDE_POOL", "value": "1"}, spec["containers"][0]["env"])
+        for label in ("-large", "-avx2"):
+            self.assertIn(K.NODE_LABEL + label, str(spec["affinity"]))
 
     def test_the_cpu_flag_books_more_and_lifts_a_profile_cpu_limit_below_it(self):
         self.profile(extra="cpu_limit = 4")
@@ -6368,6 +6431,18 @@ class QueueHomelab(OnThreads, unittest.TestCase):
                 break
         self.assertIn(text, seen)
         return seen
+
+    def test_a_compiler_wait_blocks_only_a_pin_to_the_compiler_node(self):
+        pending = self.waiting()
+        expressions = pending["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchExpressions"]
+        expressions.extend({"key": K.NODE_LABEL + label, "operator": "In", "values": ["true"]} for label in ("-large", "-avx2"))
+        env = {**self.full(pending), "FAKE_NODES": "first second", "FAKE_LABELS": "first=yes second=yes",
+               "FAKE_LARGE": "first second", "FAKE_AVX2": "first"}
+        other = self.kgate("--node", "second", "--", "true", env=env)
+        self.assertEqual(other.returncode, 0, other.stdout)
+        same = self.kgate("--wait", "1", "--node", "first", "--", "true", env=env)
+        self.assertIn("the cluster is full", same.stdout)
+        self.assertEqual(self.creates(), 1)
 
     @pruned
     def test_a_job_submitted_to_a_full_cluster_waits_then_runs_and_does_not_exit_75(self):

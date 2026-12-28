@@ -675,15 +675,18 @@ def pod_shape(pod):
     """What makes one kgate pod's wait say something about another's: what it requests, the node it is pinned to, its priority and its class."""
     spec = pod.get("spec") or {}
     pin = None
+    pool_labels = []
     required = ((spec.get("affinity") or {}).get("nodeAffinity") or {}).get("requiredDuringSchedulingIgnoredDuringExecution") or {}
     for term in required.get("nodeSelectorTerms") or []:
         for e in term.get("matchExpressions") or []:
             if e.get("key") == "kubernetes.io/hostname" and e.get("operator") == "In" and e.get("values"):
                 pin = e["values"][0]
+            if e.get("key", "").startswith(NODE_LABEL + "-") and e.get("operator") == "In" and e.get("values") == ["true"]:
+                pool_labels.append(e["key"])
     priority = spec.get("priority")
     if not isinstance(priority, int):
         priority = PRIORITY_VALUES.get(spec.get("priorityClassName"), PRIORITY_VALUES[PRIORITY_CLASS])
-    return {**pod_requests(spec), "pin": pin, "priority": priority, "class": spec.get("priorityClassName")}
+    return {**pod_requests(spec), "pin": pin, "pool_labels": pool_labels, "priority": priority, "class": spec.get("priorityClassName")}
 
 
 def blocks(ahead, mine):
@@ -691,6 +694,8 @@ def blocks(ahead, mine):
     of any resource, it is pinned to no node or to the node `mine` is pinned to, and its priority is at least `mine`'s (a lower one is placed after `mine`).
     An unpinned pod competes for the nodes that take unpinned pods, and a node labelled `pinned` is not one of them: so it does not block a pod pinned to one
     (admit() sets `pin_only` on `mine` from the node's label)."""
+    if not set(ahead.get("pool_labels", ())).issubset(mine.get("pin_labels") or mine.get("pool_labels", ())):
+        return False
     if ahead["pin"] is None and mine.get("pin_only"):
         return False
     return (ahead["priority"] >= mine["priority"] and ahead["pin"] in (None, mine["pin"])
@@ -944,7 +949,7 @@ def shm_resources(memory, memory_limit, shm, scratch_extra=None, booked=None):
     return plus_mem(memory, on_top(booked or scratch_extra)), plus_mem(memory_limit or memory, on_top(scratch_extra))
 
 
-def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None, scratch_extra=None, files=None, unknown=None):
+def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, memory_limit=None, ephemeral=EPHEMERAL_DEFAULT, ephemeral_limit=None, priority_class=PRIORITY_CLASS, cpu_limit=None, scratch=None, per_cpu=1, tmp=None, docker=None, shm=None, scratch_extra=None, files=None, unknown=None, pool_labels=()):
     """The Secrets and the Pod for one job, as one List. job = the id (also the pod's name). `ephemeral` is the pod's ephemeral-storage request (with `docker`, the pod's total: the sidecar's share is taken out for the job container);
     `ephemeral_limit` is the limit (the kubelet evicts a pod that writes past it); unset, it is EPHEMERAL_LIMIT_DEFAULT, or the request when that is larger.
     `priority_class` is the pod's PriorityClass; `cpu_limit` is the CPU limit, default `cpu` (the request). `files` is {"size", "own"} for a profile's files_in_memory (files_volume). `docker` is the profile's [docker] table: the pod then has a
@@ -975,7 +980,12 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
     limits["ephemeral-storage"] = disk_limit = ephemeral_limit or max(EPHEMERAL_LIMIT_DEFAULT, ephemeral, key=mem_bytes)
     if docker:   # the profile's disk is the pod's total: the sidecar's share comes out of it, and the job container gets the rest
         ephemeral, limits["ephemeral-storage"] = size_minus(ephemeral, DOCKER_SIDECAR_DISK), size_minus(disk_limit, DOCKER_SIDECAR_DISK_LIMIT)
-    limits["cpu"] = str(usable)   # always set: with no cpu_limit a pod never uses more CPU than the slot it asked for
+    if pool_labels:
+        # Let ci-par read affinity and cgroup quota on the selected worker.
+        env = [entry for entry in env if entry["name"] != "CI_PAR_JOBS"]
+        env.append({"name": "KGATE_WIDE_POOL", "value": "1"})
+    else:
+        limits["cpu"] = str(usable)
     container = {"name": "job", "image": image, "imagePullPolicy": "IfNotPresent",
                  "command": ["tini", "--", "sleep", "infinity"], "env": env,
                  "resources": {"requests": {"cpu": str(cpu), "memory": memory, "ephemeral-storage": ephemeral}, "limits": limits},
@@ -984,7 +994,9 @@ def pod_manifests(job, image, cpu, memory, node, secret_env, pull, uid=1000, mem
     if secret_env:
         container["envFrom"] = [{"secretRef": {"name": job + "-env"}}]
     match = [{"key": "kubernetes.io/arch", "operator": "In", "values": [POD_ARCH]},
-             {"key": NODE_LABEL, "operator": "In", "values": list(PINNABLE if node else ORDINARY)}]
+             {"key": NODE_LABEL, "operator": "In", "values": list(("yes",) if pool_labels else PINNABLE if node else ORDINARY)}]
+    for label in pool_labels:
+        match.append({"key": label, "operator": "In", "values": ["true"]})
     if node:
         match.append({"key": "kubernetes.io/hostname", "operator": "In", "values": [node]})
     pod = {"restartPolicy": "Never", "terminationGracePeriodSeconds": 1, "activeDeadlineSeconds": MAX_RUN_S, "priorityClassName": priority_class, "automountServiceAccountToken": False,
@@ -2792,6 +2804,17 @@ LOST_ADVICE = "The job may have run in part. Check what it changed before starti
 LOST_WARNING = "The result is unknown. " + LOST_ADVICE
 
 
+def workflow_pool(command):
+    """Only the complete standalone workflow suite can use this booking."""
+    if not command or command[0] not in ("python3", "python"):
+        return False
+    return command[1:] in (["scripts/ci-par.py", "--folder", "tests/t3-workflows"],
+                           ["scripts/ci-par.py", "tests/t3-workflows"])
+
+
+WIDE_CPUS = 8
+
+
 class Job:
     lost_after_start = False
     typed_in = None   # the folder where the command was typed, when kgate went to another one
@@ -2819,6 +2842,7 @@ class Job:
         self.kcfg = None
         self.receipt_refused = False
         self.seen = {}              # the marker lines of the last pod's exec
+        self.pin_labels = []
         self.pin_only = False       # --node names a machine that takes only such jobs (check_nodes)
         self.create_tried = False   # set before the first create: a create that errored may still have made the pod
         self.pod_left = False       # a pod may exist: set with create_tried, cleared only when its delete is confirmed. The registry entry stays while it is set.
@@ -3159,7 +3183,7 @@ class Job:
             raise Unavailable("the network rule for %s was not found on the cluster, so no pod was made. The rule is k8s/kgate in the homelab repository; "
                               "with it this works as you typed it: %s" % ({{ if eq .profile "personal" }}"helpers that build" if self.builder else {{ end }}"unknown code", self.again()))
 
-    def check_nodes(self):
+    def check_nodes(self, pool_labels=()):
         """Homelab: refuse a job no machine can take before its pod is made. A pod that matches no node is never scheduled: it sits Pending, holds its CPU in the quota and
         starves every other job until --sched-wait ends it (two pods pinned to `agent-2`, which is not a node name, did this on 2026-12-01). The names and labels come from
         the cluster, so a machine that joins or leaves needs no change here. A pinned job is refused too when the nodes cannot be read, because a name that cannot be checked
@@ -3173,6 +3197,10 @@ class Job:
             if pin:
                 raise Unavailable("cannot check --node %s: %s" % (pin, e))
             return
+        if pool_labels and not any(
+                node_label(n) == "yes"
+                and all(n["metadata"]["labels"].get(label) == "true" for label in pool_labels) for n in nodes):
+            raise Unavailable("no large worker takes this job now; check kgate nodes --all")
         labels = {n["metadata"]["name"]: node_label(n) for n in nodes}
         if not pin:
             if not set(labels.values()) & set(ORDINARY):
@@ -3184,6 +3212,8 @@ class Job:
         if labels[pin] not in PINNABLE:
             raise Unavailable("--node %s cannot be pinned: its label %s is %s, not yes or pinned; the nodes a pin can name are: %s" % (pin, NODE_LABEL, labels[pin] or "not set", can))
         self.pin_only = labels[pin] == "pinned"
+        pinned = next(n["metadata"]["labels"] for n in nodes if n["metadata"]["name"] == pin)
+        self.pin_labels = [key for key, value in pinned.items() if key.startswith(NODE_LABEL + "-") and value == "true"]
 
     def reap(self):
         try:
@@ -3260,7 +3290,7 @@ class Job:
         waits for (a 12-CPU job waited out its whole --wait behind 4-CPU jobs that retry every 3 s). The `kgate-docker` quota counts only Docker jobs, so a Docker job it refuses holds
         back only later Docker jobs and not the ordinary ones (coordinator decision #5350). The flock is still let go for the sleep, so a job ordered before it
         (a higher priority, or an earlier one) is placed meanwhile, and nobody sleeps holding it."""
-        mine = {**pod_shape(next(i for i in manifests["items"] if i["kind"] == "Pod")), "pin_only": self.pin_only}
+        mine = {**pod_shape(next(i for i in manifests["items"] if i["kind"] == "Pod")), "pin_only": self.pin_only, "pin_labels": self.pin_labels}
         queue = os.path.join(self.state, "queue")
         os.makedirs(queue, exist_ok=True)
         ticket = os.path.join(queue, self.id + ".json")
@@ -3612,6 +3642,21 @@ class Job:
         command = folder_command(o.command, wt, files)
         if command != o.command:
             self.note("parallel folder: " + shlex.join(command))
+        pool_labels = ()
+{{- if eq .profile "personal" }}
+        if (self.rec["repo"] == "dotfiles" and not self.unknown and not self.kcfg
+                and not o.node and not o.profile and o.cpu is None and not prof["services"]
+                and not prof["files_on_disk"] and not prof["docker"] and os.getcwd() == wt):
+            if workflow_pool(command):
+                pool_labels = (NODE_LABEL + "-large",)
+            elif len(command) == 1 and os.path.normpath(command[0]) == "scripts/ci-linux.sh":
+                pool_labels = (NODE_LABEL + "-large", NODE_LABEL + "-avx2")
+{{- end }}
+        if pool_labels:
+            cpu = self.rec["cpu"] = WIDE_CPUS
+            prof["cpu_limit"] = self.rec["cpu_limit"] = None
+            prof["files_in_memory"] = self.rec["files_in_memory"] = "12Gi"
+            self.note("parallel tests: initial CPU request %d, no CPU ceiling" % cpu)
         job = {"id": self.id, "root": wt, "cwd": os.getcwd(), "files": files, "tree": tree, "argv": command,
                "uid": int(prof["user"].split(":")[0]), "gid": int(prof["user"].split(":")[1]),
                "own": [wt] + ([common] if not common.startswith(wt + "/") else []),
@@ -3646,7 +3691,7 @@ class Job:
         self.note("%s %s tree %s, %d files, %.1f MB" % (self.rec["repo"], (self.rec["head"] or "no HEAD")[:12], tree[:12], len(files), len(tar_bytes) / 1e6))
         self.wait_for_brake()
         self.reachable()
-        self.check_nodes()
+        self.check_nodes(pool_labels)
         if self.unknown:
             self.check_rule()
         self.reap()
@@ -3690,7 +3735,7 @@ class Job:
             manifests = pod_manifests(self.id, image, cpu, mem, o.node, secret_env, pull, job["uid"], memory_limit=mem_limit,
                                       ephemeral=prof["ephemeral_storage"] or (EPHEMERAL_IN_MEMORY if prof["files_in_memory"] else EPHEMERAL_DEFAULT), ephemeral_limit=prof["ephemeral_storage_limit"],
                                       priority_class=prof["priority_class"] or PRIORITY_CLASS, cpu_limit=prof["cpu_limit"],
-                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"], scratch_extra=prof["scratch_extra"], files=memory_files, unknown=self.code_label)
+                                      scratch=prof["scratch_tmpfs"], tmp=prof["tmp_tmpfs"], shm=prof["shm"], per_cpu=prof["workers_per_cpu"], docker=prof["docker"], scratch_extra=prof["scratch_extra"], files=memory_files, unknown=self.code_label, pool_labels=pool_labels)
             if prof["docker"]:
                 self.sidecar = "dind"
                 self.rec["services"] = ["docker"]
