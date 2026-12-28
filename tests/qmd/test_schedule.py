@@ -395,7 +395,7 @@ class RunnerTest(unittest.TestCase):
         self.clock.close()
 
     def popen(self, *args, **env):
-        p = subprocess.Popen(["/bin/sh", str(RUNNER), *args], env=dict(self.env, **env), text=True,
+        p = subprocess.Popen(["/bin/sh", str(RUNNER), *args], start_new_session=True, env=dict(self.env, **env), text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.procs.append(p)
         return p
@@ -491,6 +491,20 @@ class RunnerTest(unittest.TestCase):
             self.assertRegex(lines[0], r"^\d{4}-\d\d-\d\dT\S+ skipped rc=75 after \d+s: ")
             self.assertIn(why, lines[0])
 
+    def test_a_reader_starting_after_refresh_exits_gets_the_failure(self):
+        relay = self.root / "perl"
+        relay.write_text("""#!/bin/sh
+while [ ! -s "$FAKE/pid" ]; do /bin/sleep 0.01; done
+owner=$(cat "$FAKE/pid")
+while kill -0 "$owner" 2>/dev/null; do /bin/sleep 0.01; done
+echo ready > "$FAKE/reader"
+exec /usr/bin/perl "$@"
+""")
+        relay.chmod(0o755)
+        self.env["PATH"] = str(self.root) + ":" + self.env["PATH"]
+        self.test_failures_keep_their_status_and_output()
+        self.assertTrue((self.fake / "reader").exists())
+
     def test_failures_keep_their_status_and_output(self):
         (self.fake / "err").write_text("qmd-refresh: 18:00:00 failed with status 3 (last good refresh: none)\n")
         self.assertEqual(self.run_(FAKE_RC="3"), 3)
@@ -571,6 +585,12 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual((self.logs / "launchd.log").read_text(), "small")
 
     def test_term_reaches_qmd_refresh_and_its_status_is_kept(self):
+        self.check_term(False)
+
+    def test_the_service_stops_the_whole_process_group(self):
+        self.check_term(True)
+
+    def check_term(self, group):
         p = self.popen("--wait", "3600", FAKE_TERM_WAIT="1")
         pidf = self.fake / "pid"
         end = time.time() + 10
@@ -578,7 +598,10 @@ class RunnerTest(unittest.TestCase):
             time.sleep(0.05)
         if not pidf.exists():
             self.fail("fake refresh never armed TERM trap")
-        p.send_signal(signal.SIGTERM)
+        if group:
+            os.killpg(p.pid, signal.SIGTERM)
+        else:
+            p.send_signal(signal.SIGTERM)
         p.communicate(timeout=20)
         self.assertEqual(p.returncode, 143)
         self.assertEqual((self.fake / "signals").read_text(), "term\n")
