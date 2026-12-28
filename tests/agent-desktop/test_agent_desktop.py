@@ -408,9 +408,13 @@ class DesktopTest(unittest.TestCase):
         for args, expected in [(("Return",), "[-k] [Return]"), (("a", "CTRL"), "[-M] [ctrl] [-k] [a]")]:
             with self.subTest(args=args):
                 self.calls_file.unlink(missing_ok=True)
+                typed = self.run_script("type", "hello")
+                self.assertEqual(typed.returncode, 0, typed.stderr)
                 r = self.run_script("key", *args, FAKE_DISPATCH_EXIT="7", FAKE_DISPATCH_OUT=missing)
                 self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(self.calls()[-2:], ["hyprctl [activewindow] [-j]", "wtype " + expected])
+                self.assertEqual([c for c in self.calls() if c.startswith("wtype ")],
+                                 ["wtype [--] [hello]", "wtype " + expected])
+                self.assertEqual(self.calls()[-2], "hyprctl [activewindow] [-j]")
                 self.assertEqual(len(self.dispatches("send_key_state")), 1)
         for error in (dict(FAKE_KEY_UP_OUT=missing), dict(FAKE_DISPATCH_EXIT="7")):
             self.calls_file.unlink(missing_ok=True)
