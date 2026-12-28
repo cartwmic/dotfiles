@@ -19,9 +19,12 @@ decision-measures blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles decision
 design-matrix blood-bins-ea06f3d30137 darwin-arm64 cartwmic/dotfiles design-matrix-2ac64b4b3716-darwin-arm64.tar.gz 50527867de66e33f23a849b3e473f1273bb875fd76c86fff72b63d131572f691 design-matrix
 design-matrix blood-bins-ea06f3d30137 linux-amd64 cartwmic/dotfiles design-matrix-2ac64b4b3716-linux-amd64.tar.gz fbaad76f6a89240e482c8d162184a74b72adb961325641d92bca96c6444d9d52 design-matrix
 design-matrix blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles design-matrix-2ac64b4b3716-linux-arm64.tar.gz 695c4f8a9692030b5dc51cf6eadff396ae2be82cae3c39428fb1da69aafefaf6 design-matrix
-lead-next blood-bins-ea06f3d30137 darwin-arm64 cartwmic/dotfiles lead-next-2c666f15f355-darwin-arm64.tar.gz 5ec00a77fd4c0354603f4063d7e40538a9d7a9dce3276bcfca586e9a6d4150ec lead-next
-lead-next blood-bins-ea06f3d30137 linux-amd64 cartwmic/dotfiles lead-next-2c666f15f355-linux-amd64.tar.gz 551316d0dd26a463920d2301f5c5a4796f11ae1929332684858d2cd7781c919a lead-next
-lead-next blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles lead-next-2c666f15f355-linux-arm64.tar.gz 36c86d53379cb02f987a49ebdafacf72d816936adae7bb4d06a0dfd7f9e757d4 lead-next
+lead-next blood-bins-038f8ebe714f darwin-arm64 cartwmic/dotfiles lead-next-ae56f9789ab3-darwin-arm64.tar.gz 836e29ad62bf08033f8d83b8991519b7c6f4246e878eba7e075debdbc6afa31c lead-next
+lead-next blood-bins-038f8ebe714f linux-amd64 cartwmic/dotfiles lead-next-ae56f9789ab3-linux-amd64.tar.gz b378a9312b78fa8854519fd242f84ac98991a0a710fdd48b994673bf21fe3348 lead-next
+lead-next blood-bins-038f8ebe714f linux-arm64 cartwmic/dotfiles lead-next-ae56f9789ab3-linux-arm64.tar.gz 68f193af10620ffb0344da84227437671cf83e6651239a50f38ff7d024367583 lead-next
+pace-check blood-bins-038f8ebe714f darwin-arm64 cartwmic/dotfiles pace-check-c3ef71a0a5e5-darwin-arm64.tar.gz fb21d4ff891c36b6fa5191c552968da579c77cb2b121ce749793964c7dd42010 pace-check
+pace-check blood-bins-038f8ebe714f linux-amd64 cartwmic/dotfiles pace-check-c3ef71a0a5e5-linux-amd64.tar.gz 88724208afeb50fc578a92c127352943c1e17bb7b9267a77faaf2b47a428369d pace-check
+pace-check blood-bins-038f8ebe714f linux-arm64 cartwmic/dotfiles pace-check-c3ef71a0a5e5-linux-arm64.tar.gz d467f8944316d6f467fc01bdfd2fd7de215a5b92295e03423c387b234cec5ee6 pace-check
 repo-facts blood-bins-ea06f3d30137 darwin-arm64 cartwmic/dotfiles repo-facts-a5f5d4f7d1ad-darwin-arm64.tar.gz 2a1b01b90f2eb3232e727920bba06fbdcb02228e6df2d11aee59c3972f6f2c3a libexec/repo-facts
 repo-facts blood-bins-ea06f3d30137 linux-amd64 cartwmic/dotfiles repo-facts-a5f5d4f7d1ad-linux-amd64.tar.gz f871be1bbfc4a7cf7c3ae52bba8aadbfc78251eaf0d8a3dccbe15708b7edf285 libexec/repo-facts
 repo-facts blood-bins-ea06f3d30137 linux-arm64 cartwmic/dotfiles repo-facts-a5f5d4f7d1ad-linux-arm64.tar.gz 0cdf7470e60ed16852204340cdf71c1e1f13d95fb6671366f686cee45f3f161c libexec/repo-facts
