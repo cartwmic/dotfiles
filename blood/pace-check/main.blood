@@ -689,6 +689,44 @@ priv fn t3_release_run_state(paths: Paths, thread_id: str, needle: str) -> str n
     if !cancelled_rows.is_empty() { "cancelled" } else { "pending" }
 }
 
+priv fn find_token_by_nonce(xs: [ReleaseToken], nonce: str) -> Option<ReleaseToken> {
+    for tok in xs {
+        if tok.nonce == nonce { return .Some(tok.clone()) }
+    }
+    .None
+}
+
+// Reconcile queue.releases against T3 runs while holding the queue lock.
+// Drops started tokens, restores cancelled-before-start tokens into queue.held, and keeps
+// pending/error tokens so unresolved deliveries are never erased. Fails if saving fails.
+priv fn reconcile_releases_locked(paths: Paths, mut q: HoldQueue) -> Result<u64, str> needs { std.sys.Fs, sqlite.SqlShim } {
+    if q.releases.is_empty() { return .Ok(0u64) }
+    let kept: Vec<ReleaseToken> = []
+    let changed = false
+    let db_errors: u64 = 0
+    for tok in q.releases {
+        let st = t3_release_run_state(paths, tok.thread, release_marker(tok.nonce))
+        if st == "started" {
+            changed = true
+        } else if st == "cancelled" {
+            q.held = restore_cancelled_token(q.held, tok)
+            changed = true
+        } else if st == "error" {
+            kept.push(tok.clone())
+            db_errors += 1u64
+        } else {
+            kept.push(tok.clone())
+        }
+    }
+    if changed {
+        q.releases = kept
+        if !write_json_atomic(paths.queue_file, q) {
+            return .Err("failed to save reconciled queue.json")
+        }
+    }
+    .Ok(db_errors)
+}
+
 priv fn restore_cancelled_token(xs: Vec<HeldChat>, tok: ReleaseToken) -> Vec<HeldChat> {
     if tok.messages.is_empty() { return xs.clone() }
     let out: Vec<HeldChat> = []
@@ -855,7 +893,17 @@ priv fn release_one_chat(
                                         std.sys.Fs.Lock.release(move lk)
                                         return (false, "could not verify prior release run state in T3")
                                     } else if prior_state == "cancelled" {
+                                        if find_token_by_nonce(q.releases.view_of(), chat.in_flight_nonce) is .Some(ctok) {
+                                            q.held = restore_cancelled_token(q.held, ctok)
+                                        }
                                         q.releases = remove_token(q.releases, chat.in_flight_nonce)
+                                        held_opt = find_held(q.held.view_of(), thread_id)
+                                        if held_opt is .Some(restored_chat) {
+                                            max_sent_seq = 0u64
+                                            for m in restored_chat.messages {
+                                                if m.seq > max_sent_seq { max_sent_seq = m.seq }
+                                            }
+                                        }
                                     } else {
                                         let prune_seq = if chat.in_flight_max_seq > 0u64 { chat.in_flight_max_seq } else { max_sent_seq }
                                         q.held = prune_sent_messages(q.held, thread_id, prune_seq)
@@ -1335,22 +1383,21 @@ priv fn cmd_off(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) ->
     if acquire_lock(paths) is .Some(lk) {
         match read_queue_strict(paths) {
             .Ok(q) => {
-                let kept_releases: Vec<ReleaseToken> = []
-                for tok in q.releases {
-                    let st = t3_release_run_state(paths, tok.thread, release_marker(tok.nonce))
-                    if st == "cancelled" {
-                        q.held = restore_cancelled_token(q.held, tok)
-                    } else if st == "error" {
-                        kept_releases.push(tok.clone())
-                        unresolved_tokens += 1u64
+                match reconcile_releases_locked(paths, mut q) {
+                    .Err(rec_err) => {
+                        std.sys.Fs.Lock.release(move lk)
+                        let row = simple_log(utc, "off", "flush-failed", timer.elapsed_ms())
+                        row.error = .Some(rec_err.clone())
+                        append_log(paths, row)
+                        std.sys.Stdio.eprintln("pace-check off: $rec_err")
+                        return 1
+                    }
+                    .Ok(errs) => {
+                        unresolved_tokens = errs
+                        for h in q.held { to_flush.push(h.thread.clone()) }
+                        std.sys.Fs.Lock.release(move lk)
                     }
                 }
-                for h in q.held { to_flush.push(h.thread.clone()) }
-                if !q.releases.is_empty() {
-                    q.releases = kept_releases
-                    let _ = write_json_atomic(paths.queue_file, q)
-                }
-                std.sys.Fs.Lock.release(move lk)
             }
             .Err(err) => {
                 std.sys.Fs.Lock.release(move lk)
@@ -1393,14 +1440,12 @@ priv fn cmd_off(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) ->
     0
 }
 
-priv fn cmd_on(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_on(paths: Paths, now: std.time.Timestamp, timer: std.time.Timer) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, sqlite.SqlShim } {
     let utc = std.time.format_rfc3339(now)
     if acquire_lock(paths) is .Some(lk) {
         if read_queue_strict(paths) is .Ok(q) {
-            if !q.releases.is_empty() {
-                q.releases = []
-                let _ = write_json_atomic(paths.queue_file, q)
-            }
+            // Reconcile instead of wiping so unresolved/pending deliveries are never erased on re-enable.
+            let _ = reconcile_releases_locked(paths, mut q)
         }
         std.sys.Fs.Lock.release(move lk)
     }
@@ -1489,33 +1534,24 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
     let utc = std.time.format_rfc3339(now)
     let now_ms = ts_ms(now)
     if file_exists(paths.off_file) {
-        // Even while off, reconcile any unresolved release tokens (from an earlier DB outage) and retry unflushed chats.
+        // Even while off, reconcile any unresolved release tokens under lock and retry unflushed chats.
         let to_flush: Vec<str> = []
+        let flush_errors: u64 = 0
         if acquire_lock(paths) is .Some(lk_off) {
             if read_queue_strict(paths) is .Ok(q_off) {
-                let kept_releases: Vec<ReleaseToken> = []
-                let changed = false
-                for tok in q_off.releases {
-                    let st = t3_release_run_state(paths, tok.thread, release_marker(tok.nonce))
-                    if st == "cancelled" {
-                        q_off.held = restore_cancelled_token(q_off.held, tok)
-                        changed = true
-                    } else if st == "error" {
-                        kept_releases.push(tok.clone())
-                    } else {
-                        changed = true
+                match reconcile_releases_locked(paths, mut q_off) {
+                    .Ok(errs) => {
+                        flush_errors += errs
+                        for h in q_off.held { to_flush.push(h.thread.clone()) }
+                    }
+                    .Err(_) => {
+                        flush_errors += 1u64
                     }
                 }
-                if changed {
-                    q_off.releases = kept_releases
-                    let _ = write_json_atomic(paths.queue_file, q_off)
-                }
-                for h in q_off.held { to_flush.push(h.thread.clone()) }
             }
             std.sys.Fs.Lock.release(move lk_off)
         }
         let released: Vec<str> = []
-        let flush_errors: u64 = 0
         for tid in to_flush {
             let (ok, _) = release_one_chat(paths, tid, .Some("Pace check was switched off; continuing immediately."), utc, now_ms, false, true)
             if ok { released.push(tid.clone()) } else { flush_errors += 1u64 }
@@ -1532,42 +1568,31 @@ priv fn cmd_tick(paths: Paths, as_json: bool, now: std.time.Timestamp, timer: st
     let turns = query_turns(paths, now_ms)
     let paces = compute_all_paces(paths, turns.view_of(), now_ms)
     let ranks = read_ranks(paths)
-    let queue_snap = match read_queue_strict(paths) {
-        .Ok(q) => q
-        .Err(err) => {
-            std.sys.Stdio.eprintln("pace-check tick: $err")
-            return 1
-        }
-    }
-    // Reconcile release tokens against T3 runs: remove already-started tokens, and restore
-    // messages into queue.held for any release cancelled before starting so it retries in rank order.
-    if !queue_snap.releases.is_empty() {
-        let started_nonces: Vec<str> = []
-        let cancelled_tokens: Vec<ReleaseToken> = []
-        for tok in queue_snap.releases {
-            let st = t3_release_run_state(paths, tok.thread, release_marker(tok.nonce))
-            if st == "started" {
-                started_nonces.push(tok.nonce.clone())
-            } else if st == "cancelled" {
-                cancelled_tokens.push(tok.clone())
-            }
-        }
-        if !started_nonces.is_empty() || !cancelled_tokens.is_empty() {
-            if acquire_lock(paths) is .Some(lk_rec) {
-                if read_queue_strict(paths) is .Ok(q_rec) {
-                    for sn in started_nonces {
-                        q_rec.releases = remove_token(q_rec.releases, sn)
+    // Reconcile release tokens under the queue lock on fresh disk state so concurrent `off` flushes cannot be duplicated.
+    let queue_snap = if acquire_lock(paths) is .Some(lk_rec) {
+        match read_queue_strict(paths) {
+            .Ok(q_rec) => {
+                match reconcile_releases_locked(paths, mut q_rec) {
+                    .Ok(_) => {
+                        std.sys.Fs.Lock.release(move lk_rec)
+                        q_rec
                     }
-                    for ct in cancelled_tokens {
-                        q_rec.releases = remove_token(q_rec.releases, ct.nonce)
-                        q_rec.held = restore_cancelled_token(q_rec.held, ct)
+                    .Err(rec_err) => {
+                        std.sys.Fs.Lock.release(move lk_rec)
+                        std.sys.Stdio.eprintln("pace-check tick: $rec_err")
+                        return 1
                     }
-                    let _ = write_json_atomic(paths.queue_file, q_rec)
-                    queue_snap = q_rec
                 }
+            }
+            .Err(err) => {
                 std.sys.Fs.Lock.release(move lk_rec)
+                std.sys.Stdio.eprintln("pace-check tick: $err")
+                return 1
             }
         }
+    } else {
+        std.sys.Stdio.eprintln("pace-check tick: could not acquire queue lock")
+        return 1
     }
     let to_release = pick_next_release(queue_snap, ranks.entries.view_of(), paces.view_of(), now_ms)
     let released: Vec<str> = []

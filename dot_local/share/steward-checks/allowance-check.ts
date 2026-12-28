@@ -68,7 +68,7 @@ let balance: string | undefined;
 if (starting || (input.balance && !input.test && existsSync(join(home, ".t3/userdata/statev2.sqlite")))) {
   try {
     const {dispatch} = await import("./job-dispatch.ts");
-    balance = await dispatch(home, dir, result.allowances, [...history,...keep], starting ? process.argv.slice(2) : [], input.now, history);
+    balance = await dispatch(home, dir, result.allowances, [...history,...keep], starting ? process.argv.slice(2) : [], input.now, history, { expected, expectedSince });
   } catch (err) {
     if (starting) throw err;
     balance = "Balance unavailable: " + (err as Error).message.slice(0,160);

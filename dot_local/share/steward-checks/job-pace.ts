@@ -27,7 +27,14 @@ export function account(a: Judged) {
 }
 const overlap = (t: Turn, a: number, b: number) => Math.max(0, Math.min(t.end ?? b, b) - Math.max(t.start, a));
 
-export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: number, savedHistory?: HistoryLine[]) {
+export function forecast(
+  a: Judged,
+  turns: Turn[],
+  history: HistoryLine[],
+  now: number,
+  savedHistory?: HistoryLine[],
+  savedExpected?: { expected: Record<string, { resetsAt: string; keep?: number; since?: string }>; expectedSince?: number },
+) {
   const at = Date.parse(a.readingAt!);
   const reset = Date.parse(a.expected?.resetsAt ?? a.resetsAt!);
   const remaining = Math.max(0, a.left! - (a.expected?.keep ?? a.heldBack ?? 0));
@@ -222,11 +229,33 @@ export function forecast(a: Judged, turns: Turn[], history: HistoryLine[], now: 
   let savedOverPace = false;
   if (savedSamples && savedSamples.length) {
     const savedLatest = savedSamples[savedSamples.length - 1]!;
-    const expectedApplies = a.expected != null && sameReset(savedLatest.resetsAt, a.resetsAt);
-    const savedKeep = expectedApplies ? (a.expected?.keep ?? a.heldBack ?? 0) : 0;
-    const savedLeft = Math.max(0, 100 - (savedLatest.usedPercent ?? 0) - savedKeep);
-    const savedReset = Date.parse((expectedApplies ? a.expected?.resetsAt : undefined) ?? savedLatest.resetsAt ?? "");
-    const savedHours = Number.isFinite(savedReset) ? Math.max(1 / 60, (savedReset - now) / HOUR) : Math.max(1 / 60, hours);
+    const rawSavedLeft = Math.max(0, 100 - (savedLatest.usedPercent ?? 0));
+    const latestResetMs = Date.parse(savedLatest.resetsAt ?? "");
+    let savedLeft = rawSavedLeft;
+    let savedResetMs = latestResetMs;
+    const rawExp = savedExpected?.expected[a.key] ?? (a.expected && sameReset(savedLatest.resetsAt, a.resetsAt) ? { resetsAt: a.expected.resetsAt, keep: a.expected.keep ?? a.heldBack } : undefined);
+    if (rawExp && Number.isFinite(latestResetMs)) {
+      const expResetMs = Date.parse(rawExp.resetsAt);
+      const inWeek = Number.isFinite(expResetMs) && expResetMs < latestResetMs && expResetMs > latestResetMs - 7 * 24 * HOUR;
+      if (inWeek) {
+        const sinceMs = rawExp.since ? Date.parse(rawExp.since) : (savedExpected?.expectedSince ?? expResetMs);
+        let peak = 0;
+        let renewed = false;
+        for (const s of savedSamples) {
+          const st = Date.parse(s.at);
+          if (st < sinceMs) peak = s.usedPercent ?? 0;
+          else {
+            if (peak > (s.usedPercent ?? 0) + 1) renewed = true;
+            if ((s.usedPercent ?? 0) > peak) peak = s.usedPercent ?? 0;
+          }
+        }
+        if (!renewed) {
+          savedLeft = Math.max(0, rawSavedLeft - (rawExp.keep ?? 0));
+          if (expResetMs > now) savedResetMs = expResetMs;
+        }
+      }
+    }
+    const savedHours = Number.isFinite(savedResetMs) ? Math.max(1 / 60, (savedResetMs - now) / HOUR) : Math.max(1 / 60, hours);
     const savedAllowed = (savedLeft * REVIEW_RESERVE_FACTOR) / savedHours;
     savedOverPace = savedLeft <= 0 || savedRate2h > savedAllowed;
   }
