@@ -15,6 +15,7 @@ pub enum TitleMatch {
 pub struct Extracted {
     pub markdown: str
     pub omissions: Vec<str>
+    pub omission_kinds: Vec<str>
 }
 
 pub struct ExtraFile {
@@ -35,6 +36,13 @@ pub struct ArtifactMeta {
     pub kind: str
     pub version: u64
     pub writer_thread: Option<str>
+}
+
+priv struct TableState {
+    rows: Vec<Vec<str>>
+    cur_row: Vec<str>
+    in_cell: bool
+    cell_buf: std.bytes.Bytes
 }
 
 priv fn strip_unvouched_prefix(s: str) -> str {
@@ -82,6 +90,11 @@ priv fn push_unique(mut items: Vec<str>, entry: str) {
     if !entry.is_empty() && !items.contains(entry) {
         items.push(entry.clone())
     }
+}
+
+priv fn record_omission(mut omissions: Vec<str>, mut kinds: Vec<str>, kind: str, entry: str) {
+    push_unique(mut omissions, entry)
+    push_unique(mut kinds, kind)
 }
 
 priv fn parse_hex_u32(s: str) -> Option<u32> {
@@ -163,8 +176,20 @@ priv fn is_ascii_ws(b: u8) -> bool {
     b == 32 || b == 9 || b == 10 || b == 13 || b == 12
 }
 
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+}
+
 priv fn is_tag_name_byte(b: u8) -> bool {
-    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 58
+    is_ascii_alpha(b) || (b >= 48 && b <= 57) || b == 45 || b == 58
+}
+
+priv fn starts_tag(bytes: [u8], pos: u64) -> bool {
+    let n = bytes.len()
+    if pos + 1 >= n || bytes[pos] != 60 { return false }
+    let next = bytes[pos + 1]
+    if is_ascii_alpha(next) || next == 33 || next == 63 { return true }
+    next == 47 && pos + 2 < n && is_ascii_alpha(bytes[pos + 2])
 }
 
 priv fn parse_attr(attrs: str, wanted: str) -> Option<str> {
@@ -203,37 +228,8 @@ priv fn parse_attr(attrs: str, wanted: str) -> Option<str> {
     .None
 }
 
-priv fn has_attr(attrs: str, wanted: str) -> bool {
-    let bytes = std.bytes.of_str(attrs)
-    let n = bytes.len()
-    let target = std.text.ascii_lower_str(wanted)
-    let i = 0u64
-    while i < n {
-        while i < n && (is_ascii_ws(bytes[i]) || bytes[i] == 47) { i += 1 }
-        let name_start = i
-        while i < n && !is_ascii_ws(bytes[i]) && bytes[i] != 61 && bytes[i] != 47 && bytes[i] != 62 { i += 1 }
-        if i == name_start { break }
-        let name = std.text.ascii_lower_str(attrs[name_start..i].clone())
-        while i < n && is_ascii_ws(bytes[i]) { i += 1 }
-        if i < n && bytes[i] == 61 {
-            i += 1
-            while i < n && is_ascii_ws(bytes[i]) { i += 1 }
-            if i < n && (bytes[i] == 34 || bytes[i] == 39) {
-                let quote = bytes[i]
-                i += 1
-                while i < n && bytes[i] != quote { i += 1 }
-                if i < n { i += 1 }
-            } else {
-                while i < n && !is_ascii_ws(bytes[i]) && bytes[i] != 62 { i += 1 }
-            }
-        }
-        if name == target { return true }
-    }
-    false
-}
-
 priv fn is_hidden_attrs(attrs: str) -> bool {
-    if has_attr(attrs, "hidden") { return true }
+    if parse_attr(attrs, "hidden").is_some() { return true }
     if parse_attr(attrs, "style") is .Some(st) {
         let compact = std.bytes.Bytes.new()
         for b in std.bytes.of_str(std.text.ascii_lower_str(st)) {
@@ -276,6 +272,43 @@ priv fn find_close_tag(lower_html: str, tag: str, from: u64) -> u64 {
         pos = found + 1
     }
     n
+}
+
+priv fn find_open_tag(lower_html: str, tag: str, from: u64) -> u64 {
+    let needle = "<$tag"
+    let n = lower_html.len()
+    let pos = from
+    while pos < n {
+        let found = lower_html.find_from(needle, pos) ?? return n
+        let after = found + needle.len()
+        if after < n {
+            let b = lower_html.byte(after)
+            if b == 62 || b == 47 || is_ascii_ws(b) {
+                return found
+            }
+        }
+        pos = found + 1
+    }
+    n
+}
+
+priv fn find_head_end(lower_html: str, from: u64) -> u64 {
+    let close_head = find_close_tag(lower_html, "head", from)
+    let open_body = find_open_tag(lower_html, "body", from)
+    if open_body < close_head { open_body } else { close_head }
+}
+
+priv fn count_scripts_in(lower_html: str, start: u64, end: u64) -> u64 {
+    let count = 0u64
+    let pos = start
+    while pos < end {
+        let hit = find_open_tag(lower_html, "script", pos)
+        if hit >= end { break }
+        count += 1
+        let close = find_close_tag(lower_html, "script", hit + 7)
+        pos = if close > hit && close <= end { close } else { hit + 7 }
+    }
+    count
 }
 
 priv fn find_tag_end(bytes: [u8], from: u64) -> u64 {
@@ -353,15 +386,86 @@ priv fn append_table_row(mut out: std.bytes.Bytes, cells: Vec<str>, is_header_se
     out.push_str(" |\n")
 }
 
+priv fn flush_table_cell(mut ts: TableState) {
+    if ts.in_cell {
+        ts.cur_row.push(ts.cell_buf.to_str() ?? "")
+        ts.cell_buf.clear()
+        ts.in_cell = false
+    }
+}
+
+priv fn flush_table_row(mut ts: TableState) {
+    flush_table_cell(mut ts)
+    if !ts.cur_row.is_empty() {
+        ts.rows.push(std.mem.take(mut ts.cur_row))
+    }
+}
+
+priv fn emit_table(mut ts: TableState, mut table_stack: Vec<TableState>, mut out: std.bytes.Bytes) {
+    flush_table_row(mut ts)
+    if ts.rows.is_empty() { return }
+    if table_stack.is_empty() {
+        out.push_str("\n\n")
+        for r in 0u64..ts.rows.len() {
+            append_table_row(mut out, ts.rows[r].clone(), false)
+            if r == 0 {
+                append_table_row(mut out, ts.rows[r].clone(), true)
+            }
+        }
+        out.push_str("\n")
+        return
+    }
+    let flat = std.bytes.Bytes.new()
+    for r in 0u64..ts.rows.len() {
+        if r > 0 { flat.push_str("; ") }
+        let row = ts.rows[r]
+        for c in 0u64..row.len() {
+            if c > 0 { flat.push_str(" / ") }
+            flat.push_str(collapse_inline_ws(row[c]).trim())
+        }
+    }
+    let text = flat.to_str() ?? ""
+    let top = table_stack.len() - 1
+    if table_stack[top].in_cell {
+        if needs_space_before(table_stack[top].cell_buf) && !text.is_empty() {
+            table_stack[top].cell_buf.push_byte(32)
+        }
+        table_stack[top].cell_buf.push_str(text)
+    } else {
+        out.push_str("\n\n$text\n\n")
+    }
+}
+
+priv fn truncate_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    "${s[0..cut]}..."
+}
+
+priv fn sanitize_media_src(raw: str) -> str {
+    let s = raw.trim()
+    let lower = std.text.ascii_lower_str(s)
+    if lower.starts_with("data:") {
+        let end = s.len()
+        let semi = s.find_from(";", 5) ?? end
+        let comma = s.find_from(",", 5) ?? end
+        let stop = if semi < comma { semi } else { comma }
+        let head = s[0..stop].trim()
+        if head.len() <= 5 { return "data:inline" }
+        return truncate_text(head, 48)
+    }
+    truncate_text(s, 120)
+}
+
 priv fn format_media_label(kind: str, alt: Option<str>, src: Option<str>) -> (str, str) {
     let detail = std.bytes.Bytes.new()
     if alt is .Some(a) && !a.trim().is_empty() {
-        detail.push_str(a.trim())
+        detail.push_str(truncate_text(a.trim(), 120))
     }
     if src is .Some(s) && !s.trim().is_empty() {
         if !detail.is_empty() { detail.push_str(" ") }
         detail.push_str("(")
-        detail.push_str(s.trim())
+        detail.push_str(sanitize_media_src(s))
         detail.push_str(")")
     }
     let d = detail.to_str() ?? ""
@@ -379,40 +483,48 @@ priv fn needs_space_before(buf: std.bytes.Bytes) -> bool {
     !is_ascii_ws(last) && last != 40 && last != 91 && last != 62 && last != 45 && last != 42 && last != 96
 }
 
+priv fn push_to_active(
+    in_link: bool,
+    mut link_buf: std.bytes.Bytes,
+    mut table_stack: Vec<TableState>,
+    mut out: std.bytes.Bytes,
+    piece: str,
+) {
+    if in_link {
+        link_buf.push_str(piece)
+    } else if !table_stack.is_empty() && table_stack[table_stack.len() - 1].in_cell {
+        let top = table_stack.len() - 1
+        table_stack[top].cell_buf.push_str(piece)
+    } else {
+        out.push_str(piece)
+    }
+}
+
 pub fn html_to_markdown(html: str) -> Extracted {
     let bytes = std.bytes.of_str(html)
     let lower = std.text.ascii_lower_str(html)
     let n = bytes.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let omissions: Vec<str> = []
+    let omission_kinds: Vec<str> = []
     let i = 0u64
     let pre_depth = 0u64
-    let blockquote_depth = 0u64
     let list_stack: Vec<u64> = []
     let in_link = false
     let link_href = ""
     let link_buf = std.bytes.Bytes.new()
-    let in_table = false
-    let table_rows: Vec<Vec<str>> = []
-    let cur_row: Vec<str> = []
-    let in_cell = false
-    let cell_buf = std.bytes.Bytes.new()
+    let table_stack: Vec<TableState> = []
     let script_count = 0u64
 
     while i < n {
-        if bytes[i] != 60 {
+        if !starts_tag(bytes.view_of(), i) {
             let start = i
-            while i < n && bytes[i] != 60 { i += 1 }
+            i += 1
+            while i < n && !starts_tag(bytes.view_of(), i) { i += 1 }
             let raw_text = html[start..i].clone()
             let decoded = decode_entities(raw_text)
             let piece = if pre_depth > 0 { decoded } else { collapse_inline_ws(decoded) }
-            if in_link {
-                link_buf.push_str(piece)
-            } else if in_cell {
-                cell_buf.push_str(piece)
-            } else {
-                out.push_str(piece)
-            }
+            push_to_active(in_link, mut link_buf, mut table_stack, mut out, piece)
             continue
         }
 
@@ -428,7 +540,12 @@ pub fn html_to_markdown(html: str) -> Extracted {
         }
 
         let gt = find_tag_end(bytes.view_of(), i + 1)
-        if gt >= n { break }
+        if gt >= n {
+            let rem = decode_entities(html[i..n].clone())
+            let piece = if pre_depth > 0 { rem } else { collapse_inline_ws(rem) }
+            push_to_active(in_link, mut link_buf, mut table_stack, mut out, piece)
+            break
+        }
         let closing = i + 1 < gt && bytes[i + 1] == 47
         let name_start = if closing { i + 2 } else { i + 1 }
         while name_start < gt && is_ascii_ws(bytes[name_start]) { name_start += 1 }
@@ -443,7 +560,15 @@ pub fn html_to_markdown(html: str) -> Extracted {
         let self_closing = gt > name_end && bytes[gt - 1] == 47
         i = gt + 1
 
-        if !closing && (tag == "head" || tag == "style" || tag == "noscript") {
+        if !closing && tag == "head" {
+            if !self_closing {
+                let head_end = find_head_end(lower, i)
+                script_count += count_scripts_in(lower, i, head_end)
+                i = head_end
+            }
+            continue
+        }
+        if !closing && (tag == "style" || tag == "noscript") {
             if !self_closing { i = find_close_tag(lower, tag, i) }
             continue
         }
@@ -452,28 +577,39 @@ pub fn html_to_markdown(html: str) -> Extracted {
             if !self_closing { i = find_close_tag(lower, "script", i) }
             continue
         }
+        let in_cell_now = !table_stack.is_empty() && table_stack[table_stack.len() - 1].in_cell
         if !closing && tag == "svg" {
             let svg_end = if self_closing { i } else { find_close_tag(lower, "svg", i) }
             let svg_title = extract_svg_title(html[i..svg_end])
             let (inline_note, om_entry) = format_media_label("svg", svg_title, .None)
-            push_unique(mut omissions, om_entry)
-            if in_cell { cell_buf.push_str(inline_note) } else { out.push_str("\n\n$inline_note\n\n") }
+            record_omission(mut omissions, mut omission_kinds, "svg", om_entry)
+            if in_cell_now {
+                push_to_active(false, mut link_buf, mut table_stack, mut out, inline_note)
+            } else {
+                out.push_str("\n\n$inline_note\n\n")
+            }
             i = svg_end
             continue
         }
         if !closing && tag == "canvas" {
             if !self_closing { i = find_close_tag(lower, "canvas", i) }
             let (inline_note, om_entry) = format_media_label("canvas", parse_attr(attrs, "aria-label"), .None)
-            push_unique(mut omissions, om_entry)
-            if in_cell { cell_buf.push_str(inline_note) } else { out.push_str("\n\n$inline_note\n\n") }
+            record_omission(mut omissions, mut omission_kinds, "canvas", om_entry)
+            if in_cell_now {
+                push_to_active(false, mut link_buf, mut table_stack, mut out, inline_note)
+            } else {
+                out.push_str("\n\n$inline_note\n\n")
+            }
             continue
         }
         if !closing && tag == "img" {
             let (inline_note, om_entry) = format_media_label("image", parse_attr(attrs, "alt"), parse_attr(attrs, "src"))
-            push_unique(mut omissions, om_entry)
-            if in_link { link_buf.push_str(inline_note) }
-            else if in_cell { cell_buf.push_str(inline_note) }
-            else { out.push_str("\n\n$inline_note\n\n") }
+            record_omission(mut omissions, mut omission_kinds, "image", om_entry)
+            if in_link || in_cell_now {
+                push_to_active(in_link, mut link_buf, mut table_stack, mut out, inline_note)
+            } else {
+                out.push_str("\n\n$inline_note\n\n")
+            }
             continue
         }
         if !closing && (tag == "video" || tag == "audio" || tag == "iframe") {
@@ -481,15 +617,23 @@ pub fn html_to_markdown(html: str) -> Extracted {
             let src = parse_attr(attrs, "src")
             let label_attr = parse_attr(attrs, "title")
             let (inline_note, om_entry) = format_media_label(tag, label_attr, src)
-            push_unique(mut omissions, om_entry)
-            if in_cell { cell_buf.push_str(inline_note) } else { out.push_str("\n\n$inline_note\n\n") }
+            record_omission(mut omissions, mut omission_kinds, tag, om_entry)
+            if in_cell_now {
+                push_to_active(false, mut link_buf, mut table_stack, mut out, inline_note)
+            } else {
+                out.push_str("\n\n$inline_note\n\n")
+            }
             i = end_pos
             continue
         }
 
         if !closing && is_hidden_attrs(attrs) {
-            push_unique(mut omissions, "hidden section (included in text)")
-            if in_cell { cell_buf.push_str(" [Hidden section] ") } else { out.push_str("\n\n[Hidden section]\n") }
+            record_omission(mut omissions, mut omission_kinds, "hidden", "hidden section (included in text)")
+            if in_cell_now {
+                push_to_active(false, mut link_buf, mut table_stack, mut out, " [Hidden section] ")
+            } else {
+                out.push_str("\n\n[Hidden section]\n")
+            }
         }
 
         if tag == "a" {
@@ -500,16 +644,19 @@ pub fn html_to_markdown(html: str) -> Extracted {
             } else if closing && in_link {
                 let text = collapse_inline_ws(link_buf.to_str() ?? "").trim().clone()
                 let href = link_href.trim().clone()
-                let rendered = if href.is_empty() || href.starts_with("#") || text == href {
+                let rendered = if href.is_empty() || text == href {
                     text
                 } else if text.is_empty() {
                     href
                 } else {
                     "[$text]($href)"
                 }
-                if in_cell {
-                    if needs_space_before(cell_buf) && !rendered.is_empty() { cell_buf.push_byte(32) }
-                    cell_buf.push_str(rendered)
+                if in_cell_now {
+                    let top = table_stack.len() - 1
+                    if needs_space_before(table_stack[top].cell_buf) && !rendered.is_empty() {
+                        table_stack[top].cell_buf.push_byte(32)
+                    }
+                    table_stack[top].cell_buf.push_str(rendered)
                 } else {
                     if needs_space_before(out) && !rendered.is_empty() { out.push_byte(32) }
                     out.push_str(rendered)
@@ -523,48 +670,28 @@ pub fn html_to_markdown(html: str) -> Extracted {
 
         if tag == "table" {
             if !closing {
-                in_table = true
-                table_rows.clear()
-                cur_row.clear()
-            } else if in_table {
-                if !cur_row.is_empty() { table_rows.push(std.mem.take(mut cur_row)) }
-                out.push_str("\n\n")
-                for r in 0u64..table_rows.len() {
-                    append_table_row(mut out, table_rows[r].clone(), false)
-                    if r == 0 {
-                        append_table_row(mut out, table_rows[r].clone(), true)
-                    }
+                table_stack.push(TableState { rows: [], cur_row: [], in_cell: false, cell_buf: std.bytes.Bytes.new() })
+            } else if !table_stack.is_empty() {
+                let popped: Option<TableState> = try { .Some(table_stack.pop()?) } catch { NotFound => .None }
+                if popped is .Some(ts) {
+                    emit_table(mut ts, mut table_stack, mut out)
                 }
-                out.push_str("\n")
-                in_table = false
-                in_cell = false
-                table_rows.clear()
             }
             continue
         }
-        if in_table && tag == "tr" {
+        if !table_stack.is_empty() && tag == "tr" {
+            let top = table_stack.len() - 1
+            flush_table_row(mut table_stack[top])
+            continue
+        }
+        if !table_stack.is_empty() && (tag == "td" || tag == "th") {
+            let top = table_stack.len() - 1
             if !closing {
-                cur_row.clear()
+                flush_table_cell(mut table_stack[top])
+                table_stack[top].in_cell = true
+                table_stack[top].cell_buf.clear()
             } else {
-                if in_cell {
-                    cur_row.push(cell_buf.to_str() ?? "")
-                    cell_buf.clear()
-                    in_cell = false
-                }
-                if !cur_row.is_empty() {
-                    table_rows.push(std.mem.take(mut cur_row))
-                }
-            }
-            continue
-        }
-        if in_table && (tag == "td" || tag == "th") {
-            if !closing {
-                in_cell = true
-                cell_buf.clear()
-            } else if in_cell {
-                cur_row.push(cell_buf.to_str() ?? "")
-                cell_buf.clear()
-                in_cell = false
+                flush_table_cell(mut table_stack[top])
             }
             continue
         }
@@ -580,25 +707,23 @@ pub fn html_to_markdown(html: str) -> Extracted {
             continue
         }
         if tag == "code" && pre_depth == 0 {
-            if in_link { link_buf.push_str("`") }
-            else if in_cell { cell_buf.push_str("`") }
-            else { out.push_str("`") }
+            push_to_active(in_link, mut link_buf, mut table_stack, mut out, "`")
             continue
         }
         if tag == "strong" || tag == "b" {
-            if in_link { link_buf.push_str("**") }
-            else if in_cell { cell_buf.push_str("**") }
-            else { out.push_str("**") }
+            push_to_active(in_link, mut link_buf, mut table_stack, mut out, "**")
             continue
         }
         if tag == "em" || tag == "i" {
-            if in_link { link_buf.push_str("*") }
-            else if in_cell { cell_buf.push_str("*") }
-            else { out.push_str("*") }
+            push_to_active(in_link, mut link_buf, mut table_stack, mut out, "*")
             continue
         }
         if tag == "br" {
-            if in_cell { cell_buf.push_str(" ") } else { out.push_str("\n") }
+            if in_cell_now {
+                push_to_active(false, mut link_buf, mut table_stack, mut out, " ")
+            } else {
+                out.push_str("\n")
+            }
             continue
         }
         if tag == "hr" {
@@ -628,13 +753,7 @@ pub fn html_to_markdown(html: str) -> Extracted {
             continue
         }
         if tag == "blockquote" {
-            if !closing {
-                blockquote_depth += 1
-                out.push_str("\n\n> ")
-            } else if blockquote_depth > 0 {
-                blockquote_depth -= 1
-                out.push_str("\n\n")
-            }
+            if !closing { out.push_str("\n\n> ") } else { out.push_str("\n\n") }
             continue
         }
         if tag == "ul" {
@@ -674,9 +793,16 @@ pub fn html_to_markdown(html: str) -> Extracted {
             continue
         }
         if tag == "p" || tag == "div" || tag == "section" || tag == "article" || tag == "main" || tag == "header" || tag == "footer" {
-            if !in_cell { out.push_str("\n\n") }
+            if !in_cell_now { out.push_str("\n\n") }
             continue
         }
+    }
+
+    while !table_stack.is_empty() {
+        try {
+            let ts = table_stack.pop()?
+            emit_table(mut ts, mut table_stack, mut out)
+        } catch { NotFound => break }
     }
 
     if script_count > 0 {
@@ -685,13 +811,13 @@ pub fn html_to_markdown(html: str) -> Extracted {
         } else {
             "script ($script_count script blocks omitted; dynamic content may not appear)"
         }
-        push_unique(mut omissions, label)
+        record_omission(mut omissions, mut omission_kinds, "script", label)
     }
     let rendered = clean_markdown(out.to_str() ?? "")
-    Extracted { markdown: rendered, omissions }
+    Extracted { markdown: rendered, omissions, omission_kinds }
 }
 
-priv fn scan_markdown_images(text: str, mut omissions: Vec<str>) {
+priv fn scan_markdown_images(text: str, mut omissions: Vec<str>, mut kinds: Vec<str>) {
     let bytes = std.bytes.of_str(text)
     let n = bytes.len()
     let i = 0u64
@@ -704,7 +830,7 @@ priv fn scan_markdown_images(text: str, mut omissions: Vec<str>) {
                     let alt = text[i + 2..rb].trim()
                     let url = text[rb + 2..rp].trim()
                     let (_, entry) = format_media_label("image", if alt.is_empty() { .None } else { .Some(alt.clone()) }, if url.is_empty() { .None } else { .Some(url.clone()) })
-                    push_unique(mut omissions, entry)
+                    record_omission(mut omissions, mut kinds, "image", entry)
                     i = rp + 1
                     continue
                 }
@@ -735,6 +861,10 @@ pub fn parse_file_meta(content: str) -> Option<FileMeta> {
     .Some(FileMeta { url, name, size, mime_type: mime })
 }
 
+priv fn strip_one_trailing_nl(s: str) -> str {
+    std.text.strip_suffix(s, "\n") ?? s.clone()
+}
+
 pub fn extract_document(
     kind: str,
     content: str,
@@ -747,80 +877,73 @@ pub fn extract_document(
         html_to_markdown(content)
     } else if k == "markdown" || k == "slides" {
         let oms: Vec<str> = []
-        scan_markdown_images(content, mut oms)
-        Extracted { markdown: content.trim().clone(), omissions: oms }
+        let kinds: Vec<str> = []
+        scan_markdown_images(content, mut oms, mut kinds)
+        Extracted { markdown: content.clone(), omissions: oms, omission_kinds: kinds }
     } else if k == "file" {
         let oms: Vec<str> = []
+        let kinds: Vec<str> = []
         match file_meta {
             .Some(fm) => match file_text {
-                .Some(txt) => Extracted { markdown: txt.trim().clone(), omissions: oms }
+                .Some(txt) => Extracted { markdown: txt.clone(), omissions: oms, omission_kinds: kinds }
                 .None => {
                     let label = "${fm.name} (${fm.mime_type}, ${fm.size} bytes)"
-                    push_unique(mut oms, "binary file: $label")
-                    Extracted { markdown: "[binary file omitted: $label]", omissions: oms }
+                    record_omission(mut oms, mut kinds, "binary", "binary file: $label")
+                    Extracted { markdown: "[binary file omitted: $label]", omissions: oms, omission_kinds: kinds }
                 }
             }
-            .None => Extracted { markdown: content.trim().clone(), omissions: oms }
+            .None => Extracted { markdown: content.clone(), omissions: oms, omission_kinds: kinds }
         }
     } else if k == "svg" || k == "mermaid" {
         let oms: Vec<str> = []
-        push_unique(mut oms, "$k visual rendering omitted; source text included")
-        Extracted { markdown: "```$k\n${content.trim()}\n```", omissions: oms }
+        let kinds: Vec<str> = []
+        record_omission(mut oms, mut kinds, k, "$k visual rendering omitted; source text included")
+        Extracted { markdown: "```$k\n${strip_one_trailing_nl(content)}\n```", omissions: oms, omission_kinds: kinds }
     } else {
-        let oms: Vec<str> = []
-        Extracted { markdown: "```$k\n${content.trim()}\n```", omissions: oms }
+        Extracted { markdown: "```$k\n${strip_one_trailing_nl(content)}\n```", omissions: [], omission_kinds: [] }
     }
 
     if extra_files.is_empty() { return base }
     let out = std.bytes.Bytes.new()
     out.push_str(base.markdown)
     for ef in extra_files {
-        out.push_str("\n\n## File: ${ef.name}\n\n```\n${ef.content.trim()}\n```")
+        out.push_str("\n\n## File: ${ef.name}\n\n```\n${strip_one_trailing_nl(ef.content)}\n```")
     }
-    Extracted { markdown: out.to_str() ?? base.markdown, omissions: base.omissions }
+    Extracted { markdown: out.to_str() ?? base.markdown, omissions: base.omissions, omission_kinds: base.omission_kinds }
 }
 
-pub fn extract_item_ids(title: str, text: str) -> Vec<str> {
-    let combined = "$title\n$text"
-    let bytes = std.bytes.of_str(combined)
-    let n = bytes.len()
-    let found: Vec<str> = []
-    let i = 0u64
-    while i < n {
-        let b = bytes[i]
-        if b >= 65 && b <= 90 {
-            let prev_ok = i == 0 || !((bytes[i - 1] >= 65 && bytes[i - 1] <= 90) || (bytes[i - 1] >= 97 && bytes[i - 1] <= 122) || (bytes[i - 1] >= 48 && bytes[i - 1] <= 57))
-            if prev_ok {
-                let p = i
-                while p < n && bytes[p] >= 65 && bytes[p] <= 90 { p += 1 }
-                let plen = p - i
-                if plen >= 2 && plen <= 10 && p < n && bytes[p] == 45 {
-                    let d = p + 1
-                    while d < n && bytes[d] >= 48 && bytes[d] <= 57 { d += 1 }
-                    let dlen = d - (p + 1)
-                    let next_ok = d == n || !((bytes[d] >= 65 && bytes[d] <= 90) || (bytes[d] >= 97 && bytes[d] <= 122) || (bytes[d] >= 48 && bytes[d] <= 57))
-                    if dlen >= 1 && dlen <= 6 && next_ok {
-                        let id = combined[i..d].clone()
-                        push_unique(mut found, id)
-                        i = d
-                        continue
-                    }
-                }
-            }
-        }
-        i += 1
+pub fn utf16_len(s: str) -> u64 {
+    let total = 0u64
+    for c in s.chars() {
+        total += if c > 0xFFFFu32 { 2u64 } else { 1u64 }
     }
-    found
+    total
+}
+
+priv fn byte_offset_for_utf16(s: str, start: u64, max_units: u64) -> u64 {
+    let n = s.len()
+    let pos = start
+    let units = 0u64
+    while pos < n {
+        let dec = std.text.decode_char(s, pos)
+        let u = if dec.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        if units + u > max_units {
+            if pos == start { pos += dec.len }
+            break
+        }
+        units += u
+        pos += dec.len
+    }
+    pos
 }
 
 priv fn find_split_point(text: str, start: u64, max_end: u64) -> u64 {
-    let safe_end = text.floor_char_boundary(max_end)
-    if safe_end <= start {
+    if max_end <= start {
         let next = start + 1
         while next < text.len() && !text.is_char_boundary(next) { next += 1 }
         return next
     }
-    let slice = text[start..safe_end]
+    let slice = text[start..max_end]
     let best = 0u64
     for sep in ["\n## ", "\n# ", "\n\n", "\n"] {
         let pos = 0u64
@@ -835,22 +958,23 @@ priv fn find_split_point(text: str, start: u64, max_end: u64) -> u64 {
             break
         }
     }
-    if best > 0 { start + best } else { safe_end }
+    if best > 0 { start + best } else { max_end }
 }
 
-pub fn split_body(body: str, limit: u64) -> Vec<str> {
-    if body.len() <= limit || limit == 0 {
+pub fn split_body(body: str, limit_units: u64) -> Vec<str> {
+    if limit_units == 0 || utf16_len(body) <= limit_units {
         return [body.clone()]
     }
     let parts: Vec<str> = []
     let pos = 0u64
     let n = body.len()
     while pos < n {
-        if n - pos <= limit {
+        let max_end = byte_offset_for_utf16(body, pos, limit_units)
+        if max_end >= n {
             parts.push(body[pos..n].clone())
             break
         }
-        let cut = find_split_point(body, pos, pos + limit)
+        let cut = find_split_point(body, pos, max_end)
         parts.push(body[pos..cut].clone())
         pos = cut
     }
@@ -859,19 +983,24 @@ pub fn split_body(body: str, limit: u64) -> Vec<str> {
 
 pub fn format_omissions(omissions: [str]) -> str {
     if omissions.is_empty() { return "none" }
+    let shown = if omissions.len() > 20 { 20u64 } else { omissions.len() }
     let out = std.bytes.Bytes.new()
-    for i in 0u64..omissions.len() {
+    for i in 0u64..shown {
         if i > 0 { out.push_str("; ") }
         out.push_str(omissions[i])
+    }
+    if omissions.len() > 20 {
+        out.push_str("; ... (+${omissions.len() - 20} more; see inline notes)")
     }
     out.to_str() ?? "none"
 }
 
-pub fn format_print_output(meta: ArtifactMeta, extracted: Extracted) -> str {
+pub fn format_print_output(meta: ArtifactMeta, base: str, extracted: Extracted) -> str {
     let om = format_omissions(extracted.omissions.view_of())
     let out = std.bytes.Bytes.new()
     out.push_str("Title: ${meta.title}\n")
     out.push_str("Page: ${meta.id} (version ${meta.version}, ${meta.kind})\n")
+    out.push_str("URL: $base/view/${meta.id}?version=${meta.version}\n")
     if meta.writer_thread is .Some(wt) && !wt.is_empty() {
         out.push_str("Writing chat: $wt\n")
     }
@@ -881,8 +1010,7 @@ pub fn format_print_output(meta: ArtifactMeta, extracted: Extracted) -> str {
     out.to_str() ?? ""
 }
 
-pub fn build_chat_messages(meta: ArtifactMeta, extracted: Extracted, max_message_bytes: u64) -> Vec<str> {
-    let items = extract_item_ids(meta.title, extracted.markdown)
+pub fn build_chat_messages(meta: ArtifactMeta, extracted: Extracted, max_message_units: u64) -> Vec<str> {
     let om = format_omissions(extracted.omissions.view_of())
     let header = std.bytes.Bytes.new()
     header.push_str("Shared Shartifacts page for discussion.\n")
@@ -891,19 +1019,16 @@ pub fn build_chat_messages(meta: ArtifactMeta, extracted: Extracted, max_message
     if meta.writer_thread is .Some(wt) && !wt.is_empty() {
         header.push_str("Writing chat: $wt\n")
     }
-    if !items.is_empty() {
-        header.push_str("Items: ${std.text.join(items, ", ")}\n")
-    }
     header.push_str("Omissions: $om\n")
     let header_str = header.to_str() ?? ""
     let footer = "\n\nEnd of page: ${meta.title} (${meta.id}, version ${meta.version})."
     let single_intro = "Instructions: Reply first with one short line confirming you have this page and are ready for questions. Do not summarize the page. Answer follow-up questions about this page when asked.\n\n"
     let single = "$header_str$single_intro${extracted.markdown}$footer"
-    if max_message_bytes == 0 || single.len() <= max_message_bytes {
+    if max_message_units == 0 || utf16_len(single) <= max_message_units {
         return [single]
     }
-    let overhead = header_str.len() + footer.len() + 300
-    let body_budget = if max_message_bytes > overhead { max_message_bytes - overhead } else { 1000u64 }
+    let overhead = utf16_len(header_str) + utf16_len(footer) + 260
+    let body_budget = if max_message_units > overhead { max_message_units - overhead } else { 1000u64 }
     let chunks = split_body(extracted.markdown, body_budget)
     let total = chunks.len()
     let msgs: Vec<str> = []
@@ -914,11 +1039,11 @@ pub fn build_chat_messages(meta: ArtifactMeta, extracted: Extracted, max_message
         if idx == 0 {
             msg.push_str(header_str)
             msg.push_str("Part $part_num of $total.\n")
-            msg.push_str("Instructions: More parts follow. Reply briefly 'Received part $part_num of $total.' and wait for the final part.\n\n")
+            msg.push_str("Instructions: More parts follow. Reply only 'OK' and wait for the final part.\n\n")
             msg.push_str(chunks[idx])
         } else if !is_last {
             msg.push_str("Page: ${meta.id} (version ${meta.version}) — Part $part_num of $total.\n")
-            msg.push_str("More parts follow. Reply briefly 'Received part $part_num of $total.' and wait for the final part.\n\n")
+            msg.push_str("Instructions: More parts follow. Reply only 'OK' and wait for the final part.\n\n")
             msg.push_str(chunks[idx])
         } else {
             msg.push_str("Page: ${meta.id} (version ${meta.version}) — Part $part_num of $total (final part).\n")

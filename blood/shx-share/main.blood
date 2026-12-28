@@ -19,41 +19,32 @@ pub struct LogRecord {
     pub raw_bytes: Option<u64> = .None
     pub extracted_chars: Option<u64> = .None
     pub messages: Option<u64> = .None
-    pub omissions: Vec<str> = []
+    pub omissions_count: u64 = 0
+    pub omission_kinds: Vec<str> = []
     pub thread_id: Option<str> = .None
     pub model: Option<str> = .None
     pub duration_ms: u64 = 0
     pub error: Option<ErrorRecord> = .None
 }
 
-priv fn append_log(line: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("SHX_SHARE_LOG") is .Some(custom) && !custom.is_empty() {
-        let dir = std.path.parent(custom) ?? ""
-        return try {
-            if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
-            let fd = std.sys.Fs.open(custom, std.sys.OpenHow.Append)?
-            let wrote = try {
-                std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
-                true
-            } catch { std.sys.IoError { .. } => false }
-            let closed = try {
-                std.sys.Fs.close(move fd)?
-                true
-            } catch { std.sys.IoError { .. } => false }
-            wrote && closed
-        } catch { std.sys.IoError { .. } => false }
-    }
-    common.append_state_jsonl("shx", "share.log", line)
+priv fn resolve_data_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(v) && !v.is_empty() { return v }
+    "${std.sys.Env.var("HOME") ?? ""}/.local/share"
 }
 
-priv fn resolve_id(req: Request) -> str needs { std.sys.Process } fails { Problem } {
+priv fn resolve_default_base() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SHARTIFACTS_URL") is .Some(v) && !v.is_empty() { return v }
+    load_default_base(resolve_data_home()) ?? ""
+}
+
+priv fn resolve_target(req: Request) -> (str, Option<u64>) needs { std.sys.Process } fails { Problem } {
     match req.page_ref {
-        .Id { id, .. } => id.clone()
+        .Id { id, version, .. } => (id.clone(), version)
         .Title { query } => {
             let pages = list_pages(req.base)?
             match resolve_title(query, pages.view_of()) {
-                .Found { page } => page.id
-                .NotFound => fail Problem { msg: "no Shartifacts page matched title '$query'", code: 2 }
+                .Found { page } => (page.id, .None)
+                .NotFound => fail Problem { msg: "no Shartifacts page matched title '$query'", code: 2, log_msg: "page title not found" }
                 .Ambiguous { matches } => {
                     let msg = std.bytes.Bytes.new()
                     msg.push_str("multiple pages matched '$query'; pick one id:")
@@ -61,7 +52,7 @@ priv fn resolve_id(req: Request) -> str needs { std.sys.Process } fails { Proble
                     for i in 0u64..cap {
                         msg.push_str("\n  ${matches[i].id}  ${matches[i].title}")
                     }
-                    fail Problem { msg: msg.to_str() ?? "ambiguous page title", code: 2 }
+                    fail Problem { msg: msg.to_str() ?? "ambiguous page title", code: 2, log_msg: "ambiguous page title" }
                 }
             }
         }
@@ -73,7 +64,7 @@ priv fn maybe_fetch_file_text(base: str, kind: str, content: str) -> (Option<Fil
         return (.None, .None)
     }
     let meta = parse_file_meta(content) ?? return (.None, .None)
-    if !is_text_mime(meta.mime_type, meta.name) || meta.size > 2_097_152 {
+    if !is_text_mime(meta.mime_type, meta.name) {
         return (.Some(meta), .None)
     }
     let url = if meta.url.starts_with("http://") || meta.url.starts_with("https://") {
@@ -83,8 +74,8 @@ priv fn maybe_fetch_file_text(base: str, kind: str, content: str) -> (Option<Fil
     } else {
         "$base/${meta.url}"
     }
-    let text = get_text(url, "file ${meta.name}")?
-    (.Some(meta), .Some(text))
+    let text = get_maybe_utf8_text(url, "file ${meta.name}")?
+    (.Some(meta), text)
 }
 
 priv fn resolve_model_spec(req: Request) -> Option<ModelSpec> needs { std.sys.Env, std.sys.Fs } {
@@ -99,32 +90,33 @@ priv fn resolve_model_spec(req: Request) -> Option<ModelSpec> needs { std.sys.En
 }
 
 priv fn run_share(args: Vec<str>, mut record: LogRecord) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
-    let default_base = std.sys.Env.var("SHARTIFACTS_URL") ?? ""
+    let default_base = resolve_default_base()
     let default_project = std.sys.Env.var("SHX_SHARE_PROJECT") ?? "."
     let default_seat = std.sys.Env.var("SHX_SHARE_SEAT") ?? "planner"
-    let default_limit = match std.sys.Env.var("SHX_SHARE_MAX_BYTES") {
-        .Some(v) if !v.is_empty() => std.num.parse_u64(v) ?? 115000u64
-        _ => 115000u64
+    let default_limit = match std.sys.Env.var("SHX_SHARE_MAX_UNITS") {
+        .Some(v) if !v.is_empty() => std.num.parse_u64(v) ?? 120000u64
+        _ => 120000u64
     }
     let req = parse_request(args, default_base, default_project, default_seat, default_limit)?
     record.action = if req.print_only { "print" } else { "share" }
-    let page_id = resolve_id(req)?
+    let (page_id, wanted_version) = resolve_target(req)?
     record.page_id = .Some(page_id.clone())
-    let loaded = load_artifact(req.base, page_id)?
+    let loaded = load_artifact(req.base, page_id, wanted_version)?
     record.version = .Some(loaded.meta.version)
     record.kind = .Some(loaded.meta.kind.clone())
     record.raw_bytes = .Some(loaded.raw_bytes)
     let (file_meta, file_text) = maybe_fetch_file_text(req.base, loaded.meta.kind, loaded.content)?
     let extracted = extract_document(loaded.meta.kind, loaded.content, loaded.extra_files.view_of(), file_meta, file_text)
     record.extracted_chars = .Some(extracted.markdown.len())
-    record.omissions = extracted.omissions.clone()
+    record.omissions_count = extracted.omissions.len()
+    record.omission_kinds = extracted.omission_kinds.clone()
     if req.print_only {
         record.messages = .Some(0u64)
         record.outcome = "ok"
-        return format_print_output(loaded.meta, extracted)
+        return format_print_output(loaded.meta, req.base, extracted)
     }
-    let messages = build_chat_messages(loaded.meta, extracted, req.max_message_bytes)
-    record.messages = .Some(messages.len())
+    let messages = build_chat_messages(loaded.meta, extracted, req.max_message_units)
+    record.messages = .Some(0u64)
     let model_spec = resolve_model_spec(req)
     if model_spec is .Some(ms) {
         record.model = .Some("${ms.provider}/${ms.model}")
@@ -135,10 +127,20 @@ priv fn run_share(args: Vec<str>, mut record: LogRecord) -> str needs { std.sys.
     }
     let chat_title = "Shartifacts: ${loaded.meta.title}"
     let thread_id = start_chat(t3_bin, req.project, chat_title, model_spec, messages[0])?
-    for idx in 1u64..messages.len() {
-        send_chat(t3_bin, thread_id, messages[idx])?
-    }
     record.thread_id = .Some(thread_id.clone())
+    record.messages = .Some(1u64)
+    for idx in 1u64..messages.len() {
+        try {
+            send_chat(t3_bin, thread_id, messages[idx])?
+        } catch {
+            Problem { msg, code, log_msg } => fail Problem {
+                msg: "$msg (partial share: $idx of ${messages.len()} parts already sent to $thread_id)",
+                code,
+                log_msg,
+            }
+        }
+        record.messages = .Some(idx + 1)
+    }
     record.outcome = "ok"
     let om = format_omissions(extracted.omissions.view_of())
     "thread_id: $thread_id\npage_id: ${loaded.meta.id}\nversion: ${loaded.meta.version}\ntitle: ${loaded.meta.title}\ncharacters: ${extracted.markdown.len()}\nmessages: ${messages.len()}\nomissions: $om\n"
@@ -157,19 +159,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys
     }
     let status = try {
         let output = run_share(args, mut record)?
-        std.sys.Stdio.write_out(output) ?? fail Problem { msg: "cannot write output", code: 3 }
+        std.sys.Stdio.write_out(output) ?? fail Problem { msg: "cannot write output", code: 3, log_msg: "stdout write failed" }
         0u8
     } catch {
-        Problem { msg, code } => {
+        Problem { msg, code, log_msg } => {
             let err_kind = if code == 2 { "bad_input" } else if code == 5 { "request_failed" } else { "unexpected_failure" }
+            let safe_msg = if !log_msg.is_empty() { log_msg } else { err_kind.clone() }
             record.outcome = if code == 2 { "refused" } else { "error" }
-            record.error = .Some(ErrorRecord { code: err_kind.clone(), message: msg.clone() })
+            record.error = .Some(ErrorRecord { code: err_kind.clone(), message: safe_msg })
             std.sys.Stdio.eprintln("[shx-share] ERROR: $msg")
             code
         }
     }
     record.duration_ms = start.timer.elapsed_ms()
-    if !append_log("${std.json.encode(record)}\n") {
+    if !common.append_state_jsonl("shx", "share.log", "${std.json.encode(record)}\n") {
         std.sys.Stdio.eprintln("[shx-share] WARN: cannot append the log record")
     }
     status

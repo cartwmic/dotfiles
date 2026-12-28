@@ -32,6 +32,10 @@ def _find_blood() -> str | None:
     return shutil.which("blood")
 
 
+def _utf16_len(s: str) -> int:
+    return len(s.encode("utf-16-le")) // 2
+
+
 class _StubShartifacts:
     def __init__(self, artifacts: dict[str, dict], media: dict[str, tuple[str, bytes]] | None = None) -> None:
         self.artifacts = artifacts
@@ -131,7 +135,9 @@ class ShxShareCli(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory(prefix="shx-share-case-")
         self.dir = Path(self.td.name)
         self.addCleanup(self.td.cleanup)
-        self.log_path = self.dir / "share.log"
+        self.state_home = self.dir / "state"
+        self.data_home = self.dir / "data"
+        self.log_path = self.state_home / "shx/share.log"
         self.t3_record = self.dir / "t3-calls.jsonl"
         self.seat_models = self.dir / "seat-models.json"
         self.seat_models.write_text(json.dumps({
@@ -147,10 +153,16 @@ class ShxShareCli(unittest.TestCase):
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
             "rec = {'argv': sys.argv[1:], 'stdin': sys.stdin.read()}\n"
-            "with open(os.environ['FAKE_T3_LOG'], 'a', encoding='utf-8') as f:\n"
+            "log = os.environ['FAKE_T3_LOG']\n"
+            "prior = 0\n"
+            "if os.path.exists(log):\n"
+            "    prior = sum(1 for ln in open(log, encoding='utf-8') if ln.strip())\n"
+            "with open(log, 'a', encoding='utf-8') as f:\n"
             "    f.write(json.dumps(rec) + '\\n')\n"
-            "if os.environ.get('FAKE_T3_FAIL'):\n"
-            "    sys.stderr.write('simulated t3 failure\\n')\n"
+            "call_num = prior + 1\n"
+            "fail_on = os.environ.get('FAKE_T3_FAIL_ON', '')\n"
+            "if os.environ.get('FAKE_T3_FAIL') or (fail_on and str(call_num) == fail_on):\n"
+            "    sys.stderr.write('simulated t3 failure secret-token-xyz\\n')\n"
             "    sys.exit(1)\n"
             "print(json.dumps({'threadId': 'thread-shared-001'}))\n",
             encoding="utf-8",
@@ -160,32 +172,46 @@ class ShxShareCli(unittest.TestCase):
         long_para = "Long document body sentence with real content for verification. " * 20
         long_html = (
             "<html><head><style>.x{display:block}</style></head><body>"
-            "<h1>Long Council Report (ITEM-42)</h1>"
+            "<h1>Long Council Report (UTF-8 / ISO-9001)</h1>"
             + "".join(f"<h2>Section {i}</h2><p>{long_para}</p>" for i in range(1, 60))
             + "<details><summary>Appendix</summary><p>Tail folded note.</p></details>"
             + "</body></html>"
         )
+        big_b64 = "A" * 135000
+        big_text_bytes = ("Large transcript line 0123456789abcdef\n" * 60000).encode("utf-8")
+        self.big_text_str = big_text_bytes.decode("utf-8")
+        self.indented_md = "    def indented_first_line():\n        return 42\n\nBody paragraph.\n"
+        self.indented_txt = "  leading two spaces\n\tindented tab\n"
         self.server = _StubShartifacts(
             artifacts={
                 "111111111111111111111111": {
                     "id": "111111111111111111111111",
                     "source": {"origin": "personal", "thread": "writer-thread-99"},
-                    "revisions": [{
-                        "version": 2,
-                        "title": "Easy Swap Plan",
-                        "kind": "html",
-                        "content": (
-                            "<html><head><style>p{color:blue}</style></head><body>"
-                            "<h1>Swap Plan</h1><p>Check <a href='https://example.test/p'>parts</a>.</p>"
-                            "<table><tr><th>Item</th><th>Qty</th></tr><tr><td>Cable</td><td>5</td></tr></table>"
-                            "<details><summary>Visit 1</summary><ol><li>Label box</li><li>Plug in</li></ol></details>"
-                            "<div hidden><p>Hidden detail</p></div>"
-                            "<img src='/media/rack.png' alt='Front rack'>"
-                            "<svg><title>Power graph</title></svg>"
-                            "<script>console.log('hi')</script>"
-                            "</body></html>"
-                        ),
-                    }],
+                    "revisions": [
+                        {
+                            "version": 1,
+                            "title": "Easy Swap Plan",
+                            "kind": "html",
+                            "content": "<html><body><h1>Swap Plan V1</h1><p>Clean draft v1 only.</p></body></html>",
+                        },
+                        {
+                            "version": 2,
+                            "title": "Easy Swap Plan",
+                            "kind": "html",
+                            "content": (
+                                "<html><head><style>p{color:blue}</style><script>initHead()</script>"
+                                "<body>"
+                                "<h1>Swap Plan</h1><p>Cost < 5 today — check <a href='https://example.test/p'>parts</a> and <a href='#costs'>See costs</a>.</p>"
+                                "<table><tr><th>Item<th>Qty<tr><td>Cable<td><table><tr><td>InnerA<td>InnerB</table></table>"
+                                "<details><summary>Visit 1</summary><ol><li>Label box</li><li>Plug in</li></ol></details>"
+                                "<div hidden><p>Hidden detail</p></div>"
+                                "<img src='/media/rack.png' alt='Front rack'>"
+                                "<svg><title>Power graph</title></svg>"
+                                "<script>console.log('hi')</script>"
+                                "</body></html>"
+                            ),
+                        },
+                    ],
                 },
                 "222222222222222222222222": {
                     "id": "222222222222222222222222",
@@ -204,7 +230,7 @@ class ShxShareCli(unittest.TestCase):
                         "version": 1,
                         "title": "Easy Swap Checklist",
                         "kind": "markdown",
-                        "content": "# Checklist\n\n- Step one\n- ![Photo](/media/p.jpg)\n",
+                        "content": self.indented_md,
                     }],
                 },
                 "444444444444444444444444": {
@@ -215,10 +241,10 @@ class ShxShareCli(unittest.TestCase):
                         "title": "Notes File",
                         "kind": "file",
                         "content": json.dumps({
-                            "url": "/media/notes.md",
-                            "name": "notes.md",
-                            "size": 24,
-                            "mime_type": "text/markdown",
+                            "url": "/media/notes.txt",
+                            "name": "notes.txt",
+                            "size": len(self.indented_txt.encode("utf-8")),
+                            "mime_type": "text/plain",
                         }),
                     }],
                 },
@@ -237,26 +263,78 @@ class ShxShareCli(unittest.TestCase):
                         }),
                     }],
                 },
+                "666666666666666666666666": {
+                    "id": "666666666666666666666666",
+                    "source": None,
+                    "revisions": [{
+                        "version": 1,
+                        "title": "Inline PNG Report",
+                        "kind": "html",
+                        "content": f"<html><body><h1>Charts</h1><img alt='Big chart' src='data:image/png;base64,{big_b64}'><p>After image.</p></body></html>",
+                    }],
+                },
+                "777777777777777777777777": {
+                    "id": "777777777777777777777777",
+                    "source": None,
+                    "revisions": [{
+                        "version": 1,
+                        "title": "Big Transcript",
+                        "kind": "file",
+                        "content": json.dumps({
+                            "url": "/media/big.txt",
+                            "name": "big.txt",
+                            "size": len(big_text_bytes),
+                            "mime_type": "text/plain",
+                        }),
+                    }],
+                },
+                "888888888888888888888888": {
+                    "id": "888888888888888888888888",
+                    "source": None,
+                    "revisions": [{
+                        "version": 1,
+                        "title": "Wide Unicode Doc",
+                        "kind": "markdown",
+                        "content": "漢" * 40000,
+                    }],
+                },
             },
             media={
-                "/media/notes.md": ("text/markdown", b"# Notes\nFull text file.\n"),
+                "/media/notes.txt": ("text/plain", self.indented_txt.encode("utf-8")),
+                "/media/big.txt": ("text/plain", big_text_bytes),
             },
         )
         self.addCleanup(self.server.close)
+        mcp_servers = self.data_home / "agent-harness/canonical/mcp/servers.json"
+        mcp_servers.parent.mkdir(parents=True, exist_ok=True)
+        mcp_servers.write_text(json.dumps({
+            "mcpServers": {
+                "shartifacts": {"type": "http", "url": f"{self.server.base}/mcp"},
+            },
+        }), encoding="utf-8")
 
-    def _run(self, *args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self,
+        *args: str,
+        extra_env: dict[str, str] | None = None,
+        unset_base: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
         env = dict(
             os.environ,
-            SHARTIFACTS_URL=self.server.base,
-            SHX_SHARE_LOG=str(self.log_path),
+            XDG_STATE_HOME=str(self.state_home),
+            XDG_DATA_HOME=str(self.data_home),
             SHX_SHARE_SEAT_MODELS=str(self.seat_models),
             SHX_SHARE_PROJECT="proj-main",
             T3_BIN=str(self.fake_t3),
             FAKE_T3_LOG=str(self.t3_record),
         )
+        if unset_base:
+            env.pop("SHARTIFACTS_URL", None)
+        else:
+            env["SHARTIFACTS_URL"] = self.server.base
         if extra_env:
             env.update(extra_env)
-        return subprocess.run([str(self._binary), *args], capture_output=True, text=True, env=env, timeout=30)
+        return subprocess.run([str(self._binary), *args], capture_output=True, text=True, env=env, timeout=60)
 
     def _logs(self) -> list[dict]:
         return [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -266,7 +344,14 @@ class ShxShareCli(unittest.TestCase):
             return []
         return [json.loads(line) for line in self.t3_record.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-    def test_html_share_opens_folded_details_lists_omissions_and_logs(self) -> None:
+    def test_default_base_url_works_without_env_var(self) -> None:
+        r = self._run("--print", "Easy Swap Checklist", unset_base=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(self.indented_md, r.stdout)
+        self.assertIn(f"URL: {self.server.base}/view/333333333333333333333333?version=1", r.stdout)
+        self.assertEqual(self._t3_calls(), [])
+
+    def test_html_share_opens_folded_details_handles_html_edge_cases_and_keeps_log_private(self) -> None:
         r = self._run(f"{self.server.base}/view/111111111111111111111111")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("thread_id: thread-shared-001", r.stdout)
@@ -283,18 +368,26 @@ class ShxShareCli(unittest.TestCase):
         msg = calls[0]["stdin"]
         self.assertIn("Writing chat: writer-thread-99", msg)
         self.assertIn("Do not summarize the page.", msg)
+        self.assertIn("Cost < 5 today", msg)
+        self.assertIn("[parts](https://example.test/p)", msg)
+        self.assertIn("[See costs](#costs)", msg)
+        self.assertIn("| Item | Qty |", msg)
+        self.assertIn("Cable", msg)
+        self.assertIn("InnerA", msg)
+        self.assertIn("InnerB", msg)
         self.assertIn("### Visit 1", msg)
         self.assertIn("1. Label box", msg)
-        self.assertIn("[parts](https://example.test/p)", msg)
-        self.assertIn("| Cable | 5 |", msg)
         self.assertIn("[Hidden section]", msg)
         self.assertIn("Hidden detail", msg)
         self.assertIn("[image omitted: Front rack (/media/rack.png)]", msg)
         self.assertIn("[svg omitted: Power graph]", msg)
+        self.assertIn("2 script blocks omitted", msg)
         self.assertNotIn("color:blue", msg)
         self.assertNotIn("console.log", msg)
+        self.assertNotIn("initHead", msg)
         self.assertTrue(msg.endswith("End of page: Easy Swap Plan (111111111111111111111111, version 2)."))
 
+        raw_log = self.log_path.read_text(encoding="utf-8")
         logs = self._logs()
         self.assertEqual(len(logs), 1)
         self.assertEqual(logs[0]["outcome"], "ok")
@@ -303,60 +396,140 @@ class ShxShareCli(unittest.TestCase):
         self.assertEqual(logs[0]["version"], 2)
         self.assertEqual(logs[0]["messages"], 1)
         self.assertEqual(logs[0]["thread_id"], "thread-shared-001")
-        self.assertNotIn("Label box", self.log_path.read_text(encoding="utf-8"))
+        self.assertEqual(logs[0]["omissions_count"], 4)
+        self.assertIn("image", logs[0]["omission_kinds"])
+        self.assertIn("svg", logs[0]["omission_kinds"])
+        self.assertIn("script", logs[0]["omission_kinds"])
+        for leaked in ("Label box", "Front rack", "Power graph", "/media/rack.png", "Easy Swap Plan"):
+            self.assertNotIn(leaked, raw_log)
 
-    def test_ambiguous_title_refuses_without_sending(self) -> None:
+    def test_versioned_urls_and_print_to_share_pin_inspected_version(self) -> None:
+        r_v1 = self._run("--print", f"{self.server.base}/view/111111111111111111111111?version=1")
+        self.assertEqual(r_v1.returncode, 0, r_v1.stderr)
+        self.assertIn("Clean draft v1 only.", r_v1.stdout)
+        self.assertNotIn("Label box", r_v1.stdout)
+        url_line = next(ln for ln in r_v1.stdout.splitlines() if ln.startswith("URL: "))
+        pinned_url = url_line.split("URL: ", 1)[1].strip()
+        self.assertEqual(pinned_url, f"{self.server.base}/view/111111111111111111111111?version=1")
+
+        self.server.artifacts["111111111111111111111111"]["revisions"].append({
+            "version": 3,
+            "title": "Easy Swap Plan",
+            "kind": "html",
+            "content": "<html><body><p>PRIVATE WORK SECRET ADDED LATER</p></body></html>",
+        })
+        r_send = self._run(pinned_url)
+        self.assertEqual(r_send.returncode, 0, r_send.stderr)
+        sent = self._t3_calls()[0]["stdin"]
+        self.assertIn("Clean draft v1 only.", sent)
+        self.assertNotIn("PRIVATE WORK SECRET", sent)
+
+        r_prev = self._run("--print", f"{self.server.base}/preview/111111111111111111111111/1/")
+        self.assertEqual(r_prev.returncode, 0, r_prev.stderr)
+        self.assertIn("Clean draft v1 only.", r_prev.stdout)
+
+        r_missing = self._run(f"{self.server.base}/view/111111111111111111111111?version=99")
+        self.assertEqual(r_missing.returncode, 2)
+        self.assertEqual(len(self._t3_calls()), 1)
+
+    def test_ambiguous_title_refuses_without_sending_or_leaking_titles_to_log(self) -> None:
         r = self._run("Easy Swap")
         self.assertEqual(r.returncode, 2)
         self.assertIn("111111111111111111111111", r.stderr)
         self.assertIn("333333333333333333333333", r.stderr)
         self.assertEqual(self._t3_calls(), [])
+        raw_log = self.log_path.read_text(encoding="utf-8")
         logs = self._logs()
         self.assertEqual(logs[0]["outcome"], "refused")
+        for leaked in ("Easy Swap", "111111111111111111111111", "Checklist"):
+            self.assertNotIn(leaked, raw_log)
 
-    def test_long_page_goes_in_one_message_and_splits_only_above_limit(self) -> None:
+    def test_inline_data_url_image_is_redacted_and_fits_one_message(self) -> None:
+        r = self._run("666666666666666666666666")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("messages: 1", r.stdout)
+        calls = self._t3_calls()
+        self.assertEqual(len(calls), 1)
+        msg = calls[0]["stdin"]
+        self.assertLess(_utf16_len(msg), 2000)
+        self.assertIn("[image omitted: Big chart (data:image/png)]", msg)
+        self.assertIn("After image.", msg)
+        self.assertNotIn("A" * 100, msg)
+
+    def test_long_page_and_unicode_use_utf16_limit_and_partial_split_failure_logs_thread(self) -> None:
+        r_cjk = self._run("888888888888888888888888")
+        self.assertEqual(r_cjk.returncode, 0, r_cjk.stderr)
+        self.assertIn("messages: 1", r_cjk.stdout)
+        cjk_msg = self._t3_calls()[0]["stdin"]
+        self.assertLessEqual(_utf16_len(cjk_msg), 120000)
+        self.assertIn("漢" * 100, cjk_msg)
+
+        self.t3_record.unlink()
         r1 = self._run("222222222222222222222222")
         self.assertEqual(r1.returncode, 0, r1.stderr)
         self.assertIn("messages: 1", r1.stdout)
         calls = self._t3_calls()
         self.assertEqual(len(calls), 1)
         self.assertGreater(len(calls[0]["stdin"]), 70000)
-        self.assertIn("Items: ITEM-42", calls[0]["stdin"])
+        self.assertNotIn("Items:", calls[0]["stdin"])
         self.assertIn("Tail folded note.", calls[0]["stdin"])
         self.assertTrue(calls[0]["stdin"].endswith("End of page: Long Council Report (222222222222222222222222, version 1)."))
 
         self.t3_record.unlink()
-        r2 = self._run("222222222222222222222222", extra_env={"SHX_SHARE_MAX_BYTES": "25000"})
+        r2 = self._run("222222222222222222222222", extra_env={"SHX_SHARE_MAX_UNITS": "25000"})
         self.assertEqual(r2.returncode, 0, r2.stderr)
         split_calls = self._t3_calls()
         self.assertGreaterEqual(len(split_calls), 3)
+        for c in split_calls:
+            self.assertLessEqual(_utf16_len(c["stdin"]), 25000)
         self.assertEqual(split_calls[0]["argv"][:2], ["thread", "start"])
         self.assertEqual(split_calls[1]["argv"][:2], ["thread", "send"])
-        self.assertIn("Part 1 of", split_calls[0]["stdin"])
         self.assertTrue(split_calls[-1]["stdin"].endswith("End of page: Long Council Report (222222222222222222222222, version 1)."))
 
-    def test_markdown_text_file_and_binary_file_print_without_sending(self) -> None:
-        r_md = self._run("--print", "Easy Swap Checklist")
+        self.t3_record.unlink()
+        r_partial = self._run(
+            "222222222222222222222222",
+            extra_env={"SHX_SHARE_MAX_UNITS": "25000", "FAKE_T3_FAIL_ON": "2"},
+        )
+        self.assertEqual(r_partial.returncode, 5)
+        self.assertIn("thread-shared-001", r_partial.stderr)
+        last_log = self._logs()[-1]
+        self.assertEqual(last_log["outcome"], "error")
+        self.assertEqual(last_log["thread_id"], "thread-shared-001")
+        self.assertEqual(last_log["messages"], 1)
+        self.assertNotIn("secret-token-xyz", self.log_path.read_text(encoding="utf-8"))
+
+    def test_markdown_large_text_file_and_binary_file_preserve_whitespace_and_full_text(self) -> None:
+        r_md = self._run("Easy Swap Checklist")
         self.assertEqual(r_md.returncode, 0, r_md.stderr)
-        self.assertIn("# Checklist", r_md.stdout)
-        self.assertIn("Photo (/media/p.jpg)", r_md.stdout)
-        self.assertEqual(self._t3_calls(), [])
+        self.assertIn(self.indented_md, self._t3_calls()[-1]["stdin"])
 
-        r_txt = self._run("--print", "444444444444444444444444")
+        r_txt = self._run("444444444444444444444444")
         self.assertEqual(r_txt.returncode, 0, r_txt.stderr)
-        self.assertIn("Full text file.", r_txt.stdout)
+        self.assertIn(self.indented_txt, self._t3_calls()[-1]["stdin"])
 
-        r_bin = self._run("--print", "555555555555555555555555")
+        self.t3_record.unlink()
+        r_big = self._run("777777777777777777777777")
+        self.assertEqual(r_big.returncode, 0, r_big.stderr)
+        big_calls = self._t3_calls()
+        self.assertGreater(len(big_calls), 15)
+        for c in big_calls:
+            self.assertLessEqual(_utf16_len(c["stdin"]), 120000)
+            self.assertNotIn("[binary file omitted:", c["stdin"])
+        self.assertIn("Large transcript line 0123456789abcdef", big_calls[0]["stdin"])
+
+        self.t3_record.unlink()
+        r_bin = self._run("555555555555555555555555")
         self.assertEqual(r_bin.returncode, 0, r_bin.stderr)
-        self.assertIn("[binary file omitted: archive.pdf (application/pdf, 8192 bytes)]", r_bin.stdout)
-        self.assertEqual(self._t3_calls(), [])
+        self.assertIn("[binary file omitted: archive.pdf (application/pdf, 8192 bytes)]", self._t3_calls()[0]["stdin"])
 
-    def test_seeded_t3_failure_logs_error_and_exits_five(self) -> None:
+    def test_seeded_t3_failure_logs_safe_error_and_exits_five(self) -> None:
         r = self._run("333333333333333333333333", extra_env={"FAKE_T3_FAIL": "1"})
         self.assertEqual(r.returncode, 5)
         logs = self._logs()
         self.assertEqual(logs[0]["outcome"], "error")
         self.assertEqual(logs[0]["error"]["code"], "request_failed")
+        self.assertNotIn("secret-token-xyz", self.log_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
