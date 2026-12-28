@@ -1189,6 +1189,16 @@ class CommandTest(unittest.TestCase):
         self.assertIn("the review log: 3", record["rows_skipped"])
         self.assertEqual(len(record["rows_skipped"]), 6)
 
+    def test_confirm_selected_row_is_clean_and_not_damaged(self):
+        row = {"action_id": "89ad648f1fe0", "utc": at(1), "action": "confirm", "rule": "empty-promise",
+               "playbook_id": "9a4c2e17", "model": "", "mode": "", "outcome": "selected", "confidence": None,
+               "duration_ms": 5, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0,
+               "session": "s1", "error": None, "invocation_id": "inv1", "detail": "record=1"}
+        part = pw.parse([json.dumps(row), json.dumps({**row, "rule": "", "outcome": "invalid-arg"})], pw.pick_check, pw.Part("the small-model log", "omarchy", clock=NOW), NOW)
+        self.assertEqual((len(part.bad), len(part.rows)), (0, 0))
+        bad_part = pw.parse([json.dumps({**row, "outcome": "unexpected"})], pw.pick_check, pw.Part("the small-model log", "omarchy", clock=NOW), NOW)
+        self.assertEqual(len(bad_part.bad), 1)
+
     def test_a_fault_in_the_section_leaves_the_other_tables_and_is_recorded(self):
         with open(self.home / ".local/share/mistakes-report/process_week.py", "a") as fh:
             fh.write("\ndef build(*args):\n    raise ZeroDivisionError('boom')\n")

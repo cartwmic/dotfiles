@@ -429,6 +429,31 @@ same(auditRange('tip', '', '2026-01-01T00:00:00Z'), ['--since=@1767225600', 'tip
 same(mainFault('dotfiles: RED  tests failed'), 'dotfiles: RED  tests failed', 'red main');
 for (const verdict of ['GREEN','UNTESTED']) same(mainFault('dotfiles: '+verdict), '', verdict);
 same(mainFault(''), 'cannot read dotfiles main status', 'unreadable');
+same(mainFault('dotfiles: ERROR  cannot read state: gh api failed: HTTP 502'), 'cannot read dotfiles main status: cannot read state: gh api failed: HTTP 502', 'error line reason kept');
+same(mainFault('', { timedOut: true }), 'cannot read dotfiles main status: ci-main-status timed out', 'timeout reason kept');
+same(mainFault('', { stderr: 'Traceback (most recent call last):\nOSError: no route to host\n', code: 1 }), 'cannot read dotfiles main status: OSError: no route to host', 'stderr reason kept');
+same(mainFault('', { stderr: '', code: 127 }), 'cannot read dotfiles main status: ci-main-status exited 127', 'exit code reason kept');
+
+const { stewardState } = globals.__loadHarnessFile('workflow_clients/k8s-stewards.ts');
+const k8sNow = Date.parse('2026-12-28T11:25:00Z');
+const k8sSpec = { name: 'budget-steward', namespace: 'budget-steward', kind: 'deployment', workload: 'budget-steward' };
+const k8sPod = (container) => ({
+  items: [
+    { kind: 'Deployment', metadata: { name: 'budget-steward' }, spec: { replicas: 1, selector: { matchLabels: { app: 'budget-steward' } } }, status: { readyReplicas: 1 } },
+    { kind: 'Pod', metadata: { name: 'budget-steward-0', labels: { app: 'budget-steward' }, creationTimestamp: '2026-12-25T11:00:00Z' },
+      status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }], containerStatuses: [{ name: 't3', ready: true, state: { running: {} }, ...container }] } },
+  ],
+});
+const nightly = stewardState(k8sSpec, k8sPod({ restartCount: 3, lastState: { terminated: { exitCode: 0, startedAt: '2026-12-27T11:17:00Z', finishedAt: '2026-12-28T11:19:00Z' } } }), k8sNow);
+same([...nightly.faults.keys()], [], 'healthy 24h run ending exit 0 after nightly update is no storm');
+const crashing = stewardState(k8sSpec, k8sPod({ restartCount: 3, lastState: { terminated: { exitCode: 1, startedAt: '2026-12-28T11:16:00Z', finishedAt: '2026-12-28T11:19:00Z' } } }), k8sNow);
+same([...crashing.faults.keys()], ['budget-steward|restarts'], 'short crashing run still raises storm');
+const shortExitZero = stewardState(k8sSpec, k8sPod({ restartCount: 3, lastState: { terminated: { exitCode: 0, startedAt: '2026-12-28T11:18:00Z', finishedAt: '2026-12-28T11:19:00Z' } } }), k8sNow);
+same([...shortExitZero.faults.keys()], ['budget-steward|restarts'], 'short exit-0 loop still raises storm');
+const longNonZero = stewardState(k8sSpec, k8sPod({ restartCount: 3, lastState: { terminated: { exitCode: 137, startedAt: '2026-12-27T11:17:00Z', finishedAt: '2026-12-28T11:19:00Z' } } }), k8sNow);
+same([...longNonZero.faults.keys()], ['budget-steward|restarts'], 'long run ending non-zero still raises storm');
+const loopBackoff = stewardState(k8sSpec, k8sPod({ restartCount: 1, state: { waiting: { reason: 'CrashLoopBackOff' } } }), k8sNow);
+same([...loopBackoff.faults.keys()], ['budget-steward|restarts'], 'CrashLoopBackOff stays an alarm');
 same(missingReceipts(['A','B','C','D'], [
   {action:'land',outcome:'merged',merge_sha:'A'},
   {action:'owner-override',outcome:'approved',merge_sha:'B'},

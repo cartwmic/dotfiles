@@ -89,8 +89,11 @@ same(await look(), ['healthy'], 'the same red with other advice');
     def test_a_main_that_cannot_be_read_is_told_once(self):
         scenario("tells-unreadable-main", r"""
 main('dotfiles: ERROR  no answer');
-same(await look(), ['told', ['Watchdog: cannot read dotfiles main status', needs(MAIN_NEEDS)].join('\n')], 'unreadable');
+same(await look(), ['told', ['Watchdog: cannot read dotfiles main status: no answer', needs(MAIN_NEEDS)].join('\n')], 'unreadable error line');
 same(await look(), ['healthy'], 'still unreadable');
+fs.writeFileSync(path.join(binHome, 'ci-main-status'), '#!/bin/sh\necho "gh: connection refused" >&2\nexit 1\n', {mode:0o755});
+same(await look(), ['told', ['Watchdog: cannot read dotfiles main status: gh: connection refused', needs(MAIN_NEEDS)].join('\n')], 'unreadable stderr');
+same(await look(), ['healthy'], 'still same stderr');
 """)
 
     def test_a_failed_send_is_sent_again_at_the_next_look_and_never_looks_like_success(self):

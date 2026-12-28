@@ -144,8 +144,11 @@ export function stewardState(spec: K8sStewardSpec, json: unknown, now: number): 
     if (!rolling && (p.status?.phase !== "Running" || !readyCond || cs.some((c) => !c.ready))) notReady.push(`${p.metadata?.name} is ${p.status?.phase ?? "unknown"}${readyCond ? "" : ", not Ready"}`);
     for (const c of cs) {
       restarts += Number(c.restartCount ?? 0);
-      const last = Date.parse(String(c.lastState?.terminated?.finishedAt ?? ""));
-      if (c.state?.waiting?.reason === "CrashLoopBackOff" || (Number(c.restartCount ?? 0) >= K8S_STORM_RESTARTS && now - last < K8S_STORM_WINDOW_MS)) storm ||= `${p.metadata?.name}/${c.name} restarted ${c.restartCount} times (last ${Number.isFinite(last) ? Math.round((now - last) / 60_000) + " min ago" : "unknown"})`;
+      const term = c.lastState?.terminated;
+      const started = Date.parse(String(term?.startedAt ?? ""));
+      const last = Date.parse(String(term?.finishedAt ?? ""));
+      const healthyRun = term?.exitCode === 0 && Number.isFinite(started) && Number.isFinite(last) && last - started >= K8S_STORM_WINDOW_MS;
+      if (c.state?.waiting?.reason === "CrashLoopBackOff" || (!healthyRun && Number(c.restartCount ?? 0) >= K8S_STORM_RESTARTS && now - last < K8S_STORM_WINDOW_MS)) storm ||= `${p.metadata?.name}/${c.name} restarted ${c.restartCount} times (last ${Number.isFinite(last) ? Math.round((now - last) / 60_000) + " min ago" : "unknown"})`;
     }
   }
   if (wantedEntries.length === 0) {

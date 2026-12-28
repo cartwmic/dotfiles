@@ -151,6 +151,9 @@ def pick_check(r):
     action, rule, outcome, mode = text(r, "action"), text(r, "rule"), text(r, "outcome"), text(r, "mode")
     if action in UPKEEP or rule == "all" or r.get("by_hand"):
         return None
+    if action == "confirm":
+        one_of(outcome, ("selected", "invalid-arg"))
+        return None
     if action == "mode":
         kind = one_of(outcome, ("mode-updated", "mode-reset")) and "mode"
     elif outcome.startswith("skipped-"):
