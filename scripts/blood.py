@@ -867,6 +867,9 @@ def cmd_package(out_dir: Path, tag: str, source_dir: Path = REPO) -> int:
     with tempfile.TemporaryDirectory(prefix="blood-pkg-") as scratch:
         scratch_dir = Path(scratch)
         build_env = dict(os.environ)
+        if plat == "linux-amd64":
+            # The release runner may support instructions absent on older workers.
+            build_env["BLOOD_CPU"] = "x86-64-v2"
         if platform.system() == "Linux":
             cc_real = os.environ.get("BLOOD_CC") or shutil.which("clang")
             if not cc_real:
