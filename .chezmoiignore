@@ -228,6 +228,7 @@ bin/**
 .local/bin/agent-check
 .local/bin/agent-report
 .config/agent-harness/obligations-mode
+.local/share/agent-harness/canonical/skills/auditing-obligations/scripts/standing_narrow.py
 .local/share/vouch
 .local/share/vouch/**
 .local/bin/vouch

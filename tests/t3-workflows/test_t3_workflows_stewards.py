@@ -460,12 +460,12 @@ same(asks.length, 0, 'no card is opened');
 same(rowsOf(NAME).filter((x) => ['flagged', 'delivered'].includes(x.outcome)).map((x) => [x.outcome, x.run]), [['flagged', r.runId], ['delivered', r.runId]], 'the finding and its message have the run in common');
 same(ackCalls(), [`ack --run-id ${rowsOf(NAME)[0].run_id}`], 'the ack runs once with the run id');
 
-// the brief tells the steward to wait for its helpers: a progress note is not a finding; and to give them the one question, and to join no rows itself
+// the brief tells the steward to wait for its helpers: a progress note is not a finding; to prepare one sequential board copy and judge each uncached request alone with no decision model or shard probe helpers; and to join no rows itself
 clearAll();
 setStanding(woke);
 script.reply = () => 'HEALTHY';
 r = await runAsync(NAME, {});
-for (const re of [/do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /answered, live or on the board/, /`The question` in `Standing audits`, word for word/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
+for (const re of [/do not end your turn/i, /every helper has returned/, /never reply with a progress note/, /standing\.py prepare --out OUT/, /standing\.py merge-verdicts --out OUT/, /no shard probe helpers/, /no decision model/, /no item-by-item Plane loops/, /shared message tags/, /Join, drop or reword no row yourself/]) if (!re.test(r.calls[0].opts.brief)) fail(`the brief must say ${re}: ${r.calls[0].opts.brief}`);
 
 // no settle row for this run in time: a progress note is not sent, not acked, and the run ends `incomplete`; the Coordinator is told once
 process.env.STEWARD_SETTLE_WAIT_MS = '200';

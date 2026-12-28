@@ -1,0 +1,796 @@
+import support
+import datetime
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(support.SCRIPTS))
+import obligations
+import standing_narrow as sn
+import t3_store
+
+REPO = Path(__file__).resolve().parents[2]
+TABLES = "orchestration_v2_projection_"
+STATE = Path(support.STATE) / "auditing-obligations"
+os.environ["TZ"] = "UTC"
+
+
+def stand(*args, env=None):
+    return support.run("standing.py", *args, env=env)
+
+
+def tsv_rows(path):
+    lines = [ln for ln in Path(path).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    cols = lines[0].split("\t")
+    return [dict(zip(cols, ln.split("\t"))) for ln in lines[1:]]
+
+
+def log_rows(action):
+    return [r for r in support.log_lines() if r["script"] == "standing.py" and r["action"] == action]
+
+
+def make_reg_row(rid, words, target, time_str="2030-05-01T09:10:00Z", rtype="ask", source="threads/t-main.json", tag_id=""):
+    row = {
+        "id": rid,
+        "source": source,
+        "ref": "message 1",
+        "time": time_str,
+        "type": rtype,
+        "kind": "explicit",
+        "words": words,
+        "target": target,
+        "check": "read board and chat",
+    }
+    if tag_id:
+        row["tag_id"] = tag_id
+    return row
+
+
+class PureNarrowCoreTest(unittest.TestCase):
+    def test_finish_line_ignores_comments_and_board_file_never_emits_comments(self):
+        text = (
+            "Owner words here\n"
+            "Said: t3:t1/m1\n"
+            "Finished when: Deliver the export script and log timings.\n"
+            "Who does it: lead\n"
+            "Finished when, also: Keep the fallback intact until verified.\n"
+            "Finished when (amended 2030-05-01): Include nightly checksum proof.\n"
+            "Finished when\n"
+            "Confirm zero drift on restore.\n"
+            "Comments:\n"
+            "Comment mentions adding hourly cost disclosure first.\n"
+        )
+        fl = sn.extract_finish_line(text)
+        self.assertIn("Deliver the export script and log timings.", fl)
+        self.assertIn("Keep the fallback intact until verified.", fl)
+        self.assertIn("Include nightly checksum proof.", fl)
+        self.assertIn("Confirm zero drift on restore.", fl)
+        self.assertNotIn("hourly cost disclosure", fl)
+        bf = sn.format_board_file({"key": "TASK-1", "title": "Export", "state": "In Progress", "group": "started", "text": text})
+        self.assertNotIn("Comments:", bf)
+        self.assertNotIn("hourly cost disclosure", bf)
+        fp1 = sn.finish_lines_fingerprint(["TASK-1"], {"TASK-1": {"key": "TASK-1", "text": text}})
+        fp2 = sn.finish_lines_fingerprint(["TASK-1"], {"TASK-1": {"key": "TASK-1", "text": text.replace("checksum proof", "signature proof")}})
+        self.assertNotEqual(fp1, fp2)
+
+    def test_owner_example_1_quote_matched_item_with_comment_only_safeguard_writes_separate_request_file(self):
+        board = [{
+            "key": "TASK-10",
+            "title": "Arena runner",
+            "state": "In Progress",
+            "group": "started",
+            "text": "only use bots if they beat plain code and show hourly cost first\nSaid: t3:t-main/m1\nFinished when: Arena plays full matches using fast models.",
+        }]
+        reg = [make_reg_row("O1", "only use bots if they beat plain code and show hourly cost first", "strategy bots safeguard")]
+        plan = sn.build_narrow_plan(reg, board, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O1": "t-main"})
+        self.assertEqual(plan["counts"]["to_check"], 1)
+        self.assertEqual(plan["to_check"][0]["primary_item"], "TASK-10")
+        bundle = sn.render_narrow_bundle(plan["to_check"], board, "/tmp/narrow", "1", "2030-05-01T10:00:00.000Z")
+        self.assertIn("O1", bundle["request_files"])
+        self.assertIn("Finished when: Arena plays full matches using fast models.", bundle["request_files"]["O1"])
+        verdicts, cache, tally, problems = sn.merge_narrow_verdicts(
+            plan,
+            [{"id": "O1", "verdict": "INCOMPLETE", "item": "TASK-10", "evidence": "TASK-10 Finished when omits beating plain code and hourly cost."}],
+            board,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+        )
+        self.assertEqual(problems, [])
+        self.assertEqual(tally, {"INCOMPLETE": 1})
+        self.assertEqual(verdicts[0]["verdict"], "PARTIAL")
+        self.assertEqual(cache[plan["to_check"][0]["wish_key"]]["verdict"], "INCOMPLETE")
+
+    def test_owner_example_2_twenty_unchanged_carried_requests_and_cache_sensitivity(self):
+        board = [
+            {
+                "key": f"TASK-{i}",
+                "title": f"Project alpha item {i}",
+                "state": "In Progress",
+                "group": "started",
+                "text": f"Finished when: Deliverable alpha-{i} ships with verification.",
+            }
+            for i in range(1, 21)
+        ]
+        closed_loose = [
+            {
+                "key": f"CLOSED-{i}",
+                "title": f"Old project alpha deliverable {i}",
+                "state": "Done",
+                "group": "completed",
+                "updated_at": "2030-05-01T09:50:00Z",
+                "text": f"Finished when: Ship deliverable alpha checks {i}.",
+            }
+            for i in range(1, 7)
+        ]
+        board_with_closed = board + closed_loose
+        reg = [make_reg_row(f"F20300501-{i}", f"ship deliverable alpha-{i} with checks", f"project alpha item {i}") for i in range(1, 21)]
+        tmap = {r["id"]: "t-main" for r in reg}
+        plan1 = sn.build_narrow_plan(reg, board_with_closed, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of=tmap, today="2030-05-01")
+        judged1 = [
+            {"id": f"F20300501-{i}", "verdict": "GATED", "item": f"TASK-{i}", "evidence": f"TASK-{i} covers alpha-{i}, waiting on release."}
+            for i in range(1, 21)
+        ]
+        _, cache1, _, problems = sn.merge_narrow_verdicts(plan1, judged1, board_with_closed, {}, "1", "2030-05-01T10:00:00.000Z", today="2030-05-01")
+        self.assertEqual(problems, [])
+
+        renamed_board = [{**it, "title": f"Renamed {it['key']}", "state": "Todo"} for it in board] + closed_loose
+        plan2 = sn.build_narrow_plan(reg, renamed_board, [], [], cache1, "2030-05-01T11:00:00.000Z", thread_of=tmap, today="2030-05-01")
+        self.assertEqual((plan2["counts"]["cache_hits"], plan2["counts"]["to_check"]), (20, 0))
+        plan2b = sn.build_narrow_plan(reg, renamed_board, [], [], cache1, "2030-05-01T11:30:00.000Z", thread_of=tmap, today="2030-05-01")
+        self.assertEqual((plan2b["counts"]["cache_hits"], plan2b["counts"]["to_check"]), (20, 0))
+
+        board_edited = [dict(it) for it in board] + closed_loose
+        board_edited[4]["text"] = "Finished when: Deliverable alpha-5 ships with new latency budget."
+        plan3 = sn.build_narrow_plan(reg, board_edited, [], [], cache1, "2030-05-01T12:00:00.000Z", thread_of=tmap, today="2030-05-01")
+        self.assertEqual((plan3["counts"]["cache_hits"], plan3["counts"]["to_check"]), (19, 1))
+        self.assertEqual(plan3["to_check"][0]["id"], "F20300501-5")
+
+        plan_next_day_board = sn.build_narrow_plan(reg, board_with_closed, [], [], cache1, "2030-05-02T10:00:00.000Z", thread_of=tmap, today="2030-05-02")
+        self.assertEqual((plan_next_day_board["counts"]["cache_hits"], plan_next_day_board["counts"]["to_check"]), (20, 0))
+
+        unrelated_board = [{
+            "key": "TASK-99",
+            "title": "Weekly usefulness report archive",
+            "state": "In Progress",
+            "group": "started",
+            "text": "Finished when: Archive weekly usefulness report pages.",
+        }]
+        unrelated_cards = [{
+            "run_id": "card-loose-1",
+            "started_at": "2030-05-01T09:00:00Z",
+            "decision": "Keep weekly usefulness report archive?",
+        }]
+        date_only_reg = [make_reg_row("O-DATE", "send the weekly usefulness report tomorrow", "weekly usefulness report", rtype="promise")]
+        plan_date1 = sn.build_narrow_plan(date_only_reg, unrelated_board, unrelated_cards, [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O-DATE": "t-main"}, today="2030-05-01")
+        self.assertEqual(plan_date1["to_check"][0]["primary_item"], "TASK-99")
+        self.assertIn("card-loose-1", plan_date1["to_check"][0]["matched_card"])
+        _, cache_date, _, probs_date = sn.merge_narrow_verdicts(
+            plan_date1,
+            [{"id": "O-DATE", "verdict": "GATED", "item": "", "evidence": "Agent promised to report tomorrow."}],
+            unrelated_board,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+            today="2030-05-01",
+        )
+        self.assertEqual(probs_date, [])
+        wkey_date = plan_date1["to_check"][0]["wish_key"]
+        self.assertEqual((cache_date[wkey_date]["tracked_items"], cache_date[wkey_date]["tracked_cards"]), ([], []))
+        plan_date_same = sn.build_narrow_plan(date_only_reg, unrelated_board, unrelated_cards, [], cache_date, "2030-05-01T18:00:00.000Z", thread_of={"O-DATE": "t-main"}, today="2030-05-01")
+        self.assertEqual((plan_date_same["counts"]["cache_hits"], plan_date_same["counts"]["to_check"]), (1, 0))
+        plan_date_next = sn.build_narrow_plan(date_only_reg, unrelated_board, unrelated_cards, [], cache_date, "2030-05-02T10:00:00.000Z", thread_of={"O-DATE": "t-main"}, today="2030-05-02")
+        self.assertEqual(plan_date_next["counts"]["to_check"], 1)
+
+    def test_second_matched_board_item_edit_invalidates_cache(self):
+        board = [
+            {"key": "TASK-1", "title": "Export job", "state": "In Progress", "group": "started", "text": "Finished when: Run nightly export job."},
+            {"key": "TASK-2", "title": "Export safeguard", "state": "In Progress", "group": "started", "text": "Finished when: Alert owner on export failure."},
+        ]
+        reg = [make_reg_row("O1", "run nightly export and alert on failure (TASK-1, TASK-2)", "nightly export and alert")]
+        plan1 = sn.build_narrow_plan(reg, board, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O1": "t-main"})
+        _, cache1, _, problems = sn.merge_narrow_verdicts(
+            plan1,
+            [{"id": "O1", "verdict": "DONE", "item": "TASK-1", "evidence": "Covered across TASK-1 and TASK-2."}],
+            board,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+        )
+        self.assertEqual(problems, [])
+        board2 = [board[0], {**board[1], "text": "Finished when: Log export failure silently."}]
+        plan2 = sn.build_narrow_plan(reg, board2, [], [], cache1, "2030-05-01T11:00:00.000Z", thread_of={"O1": "t-main"})
+        self.assertEqual(plan2["counts"]["to_check"], 1)
+
+    def test_owner_example_3_standing_rule_requires_observable_place_and_reopens_on_file_or_new_task(self):
+        reg = [make_reg_row("O1", "ask before restoring a nightly backup if an update fails", "ask before restoring nightly backup", rtype="promise")]
+        unrelated_backup = [{
+            "key": "TASK-77",
+            "title": "Nightly backup disk usage metrics",
+            "state": "In Progress",
+            "group": "started",
+            "text": "Finished when: Graph nightly backup disk usage.",
+        }]
+        unrelated_backup_cards = [{
+            "run_id": "card-backup-loose",
+            "started_at": "2030-05-01T09:00:00Z",
+            "decision": "Keep nightly backup disk usage metrics?",
+        }]
+        plan_loose = sn.build_narrow_plan(reg, unrelated_backup, unrelated_backup_cards, [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O1": "t-main"})
+        self.assertEqual(plan_loose["to_check"][0]["primary_item"], "TASK-77")
+        self.assertIn("card-backup-loose", plan_loose["to_check"][0]["matched_card"])
+        _, _, _, problems = sn.merge_narrow_verdicts(
+            plan_loose,
+            [{"id": "O1", "verdict": "RULE", "item": "", "evidence": "stands as a rule at chat: ask before backup restore."}],
+            unrelated_backup,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+        )
+        self.assertTrue(any("RULE requires" in p for p in problems))
+
+        plan_empty = sn.build_narrow_plan(reg, [], [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O1": "t-main"})
+
+        digests1 = {"~/.config/rules/backup.md": "aaa111"}
+        verdicts1, cache1, _, problems1 = sn.merge_narrow_verdicts(
+            plan_empty,
+            [{"id": "O1", "verdict": "RULE", "item": "", "place_path": "~/.config/rules/backup.md", "evidence": "stands as a rule at ~/.config/rules/backup.md: ask before backup restore."}],
+            [],
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+            place_digests=digests1,
+        )
+        self.assertEqual(problems1, [])
+        self.assertEqual(verdicts1[0]["verdict"], "DONE")
+
+        plan_quiet = sn.build_narrow_plan([], [], [], [], cache1, "2030-05-01T11:00:00.000Z", place_digests=digests1)
+        self.assertEqual(plan_quiet["counts"]["rules_reopened"], 0)
+
+        plan_file_edited = sn.build_narrow_plan([], [], [], [], cache1, "2030-05-01T12:00:00.000Z", place_digests={"~/.config/rules/backup.md": "bbb222"})
+        self.assertEqual(plan_file_edited["counts"]["rules_reopened"], 1)
+        self.assertEqual(plan_file_edited["reopened_threads"]["R1"], "t-main")
+
+        contradicting_board = [{
+            "key": "TASK-88",
+            "title": "Auto restore nightly backup on update fail",
+            "state": "In Progress",
+            "group": "started",
+            "text": "Finished when: Automatically restore nightly backup without asking.",
+        }]
+        plan_new_task = sn.build_narrow_plan([], contradicting_board, [], [], cache1, "2030-05-01T12:00:00.000Z", place_digests=digests1)
+        self.assertEqual(plan_new_task["counts"]["rules_reopened"], 1)
+
+        two_backup_board = [
+            {"key": "TASK-10", "title": "Nightly backup restore check", "state": "In Progress", "group": "started", "text": "Finished when: Ask owner before restoring nightly backup."},
+            {"key": "TASK-11", "title": "Nightly backup retention schedule", "state": "In Progress", "group": "started", "text": "Finished when: Keep 14 nightly backups."},
+        ]
+        plan_two = sn.build_narrow_plan(reg, two_backup_board, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O1": "t-main"})
+        _, cache_two, _, probs_two = sn.merge_narrow_verdicts(
+            plan_two,
+            [{"id": "O1", "verdict": "RULE", "item": "TASK-10", "evidence": "stands as a rule at TASK-10: ask before restoring nightly backup."}],
+            two_backup_board,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+        )
+        self.assertEqual(probs_two, [])
+        plan_two_unchanged = sn.build_narrow_plan([], two_backup_board, [], [], cache_two, "2030-05-01T11:00:00.000Z")
+        self.assertEqual(plan_two_unchanged["counts"]["rules_reopened"], 0)
+        plan_two_reextracted = sn.build_narrow_plan(reg, two_backup_board, [], [], cache_two, "2030-05-01T11:00:00.000Z", thread_of={"O1": "t-main"})
+        self.assertEqual((plan_two_reextracted["counts"]["rule_settled"], plan_two_reextracted["counts"]["to_check"]), (1, 0))
+        closed_unrelated = [two_backup_board[0], {**two_backup_board[1], "state": "Done", "group": "completed"}]
+        plan_unrelated_closed = sn.build_narrow_plan([], closed_unrelated, unrelated_backup_cards, [], cache_two, "2030-05-01T11:30:00.000Z")
+        self.assertEqual(plan_unrelated_closed["counts"]["rules_reopened"], 0)
+        edited_cited = [{**two_backup_board[0], "text": "Finished when: Restore nightly backup automatically after failed update."}, two_backup_board[1]]
+        plan_cited_edited = sn.build_narrow_plan([], edited_cited, [], [], cache_two, "2030-05-01T12:00:00.000Z")
+        self.assertEqual(plan_cited_edited["counts"]["rules_reopened"], 1)
+        new_matching = two_backup_board + [{"key": "TASK-12", "title": "Auto restore nightly backup", "state": "In Progress", "group": "started", "text": "Finished when: Auto restore nightly backup."}]
+        plan_new_matching = sn.build_narrow_plan([], new_matching, [], [], cache_two, "2030-05-01T12:00:00.000Z")
+        self.assertEqual(plan_new_matching["counts"]["rules_reopened"], 1)
+
+    def test_dropped_request_rechecks_on_existing_task_edit_or_between_check_closure_and_incomplete_closure_shows_gap(self):
+        board_day1 = [
+            {
+                "key": "TASK-5",
+                "title": "Homelab dashboard polish",
+                "state": "In Progress",
+                "group": "started",
+                "updated_at": "2030-05-01T08:00:00Z",
+                "text": "Finished when: Tidy homelab dashboard layout.",
+            },
+            *[
+                {
+                    "key": f"OLD-{i}",
+                    "title": f"Vault audit token rotation history {i}",
+                    "state": "Done",
+                    "group": "completed",
+                    "updated_at": "2030-05-01T09:20:00Z",
+                    "text": f"Finished when: Old vault audit token rotation {i}.",
+                }
+                for i in range(1, 4)
+            ],
+        ]
+        reg_drop = [make_reg_row("O-DROP", "rotate vault audit token weekly", "vault audit token rotation", "2030-05-01T09:10:00Z")]
+        plan1 = sn.build_narrow_plan(reg_drop, board_day1, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O-DROP": "t-main"})
+        _, cache_drop, _, probs = sn.merge_narrow_verdicts(
+            plan1,
+            [{"id": "O-DROP", "verdict": "DROPPED", "item": "", "evidence": "No board task covers vault audit token rotation."}],
+            board_day1,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+        )
+        self.assertEqual(probs, [])
+        plan_drop_unchanged = sn.build_narrow_plan(reg_drop, board_day1, [], [], cache_drop, "2030-05-01T10:30:00.000Z", thread_of={"O-DROP": "t-main"})
+        self.assertEqual((plan_drop_unchanged["counts"]["cache_hits"], plan_drop_unchanged["counts"]["to_check"]), (1, 0))
+
+        board_existing_edited = [
+            {
+                **board_day1[0],
+                "updated_at": "2030-05-01T11:00:00Z",
+                "text": "Finished when: Tidy homelab dashboard layout.\nFinished when, also: Rotate vault audit token weekly.",
+            },
+            *board_day1[1:],
+        ]
+        plan_edited = sn.build_narrow_plan(reg_drop, board_existing_edited, [], [], cache_drop, "2030-05-01T12:00:00.000Z", thread_of={"O-DROP": "t-main"})
+        self.assertEqual(plan_edited["counts"]["to_check"], 1)
+
+        board_closed_between = board_day1 + [{
+            "key": "TASK-50",
+            "title": "Vault token schedule",
+            "state": "Done",
+            "group": "completed",
+            "created_at": "2030-05-01T10:20:00Z",
+            "updated_at": "2030-05-01T11:40:00Z",
+            "text": "Finished when: Rotate vault audit token weekly and verify.",
+        }]
+        plan_closed = sn.build_narrow_plan(reg_drop, board_closed_between, [], [], cache_drop, "2030-05-01T12:00:00.000Z", thread_of={"O-DROP": "t-main"})
+        self.assertEqual((plan_closed["counts"]["to_check"], plan_closed["to_check"][0]["picked_items"]), (1, []))
+        self.assertIn("TASK-50", plan_closed["to_check"][0]["closed_refs"])
+        bundle_closed = sn.render_narrow_bundle(plan_closed["to_check"], board_closed_between, "/tmp/narrow", "2", "2030-05-01T12:00:00.000Z")
+        self.assertIn("Finished when: Rotate vault audit token weekly and verify.", bundle_closed["request_files"]["O-DROP"])
+
+        board_inc = [{
+            "key": "TASK-10",
+            "title": "Export job",
+            "state": "In Progress",
+            "group": "started",
+            "updated_at": "2030-05-01T08:00:00Z",
+            "text": "Finished when: Run nightly export job.",
+        }]
+        reg_inc = [make_reg_row("O-INC", "run nightly export and alert on failure", "nightly export alert safeguard", "2030-05-01T09:10:00Z")]
+        plan_inc1 = sn.build_narrow_plan(reg_inc, board_inc, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O-INC": "t-main"})
+        _, cache_inc, _, probs_inc = sn.merge_narrow_verdicts(
+            plan_inc1,
+            [{"id": "O-INC", "verdict": "INCOMPLETE", "item": "TASK-10", "evidence": "TASK-10 Finished when omits alerting owner on failure."}],
+            board_inc,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+        )
+        self.assertEqual(probs_inc, [])
+        board_inc_done = [{**board_inc[0], "state": "Done", "group": "completed", "updated_at": "2030-05-01T11:30:00Z"}]
+        plan_inc_done = sn.build_narrow_plan(reg_inc, board_inc_done, [], [], cache_inc, "2030-05-01T12:00:00.000Z", thread_of={"O-INC": "t-main"})
+        self.assertEqual(plan_inc_done["counts"]["to_check"], 1)
+        bundle_inc = sn.render_narrow_bundle(plan_inc_done["to_check"], board_inc_done, "/tmp/narrow", "2", "2030-05-01T12:00:00.000Z")
+        req_inc = bundle_inc["request_files"]["O-INC"]
+        self.assertIn("Finished when: Run nightly export job.", req_inc)
+        self.assertIn("prior verdict: INCOMPLETE (item: TASK-10)", req_inc)
+        self.assertIn("omits alerting owner on failure", req_inc)
+        self.assertIn("does not cover the omitted part", bundle_inc["task_md"])
+
+    def test_owner_example_4_completed_item_never_suppresses_no_evidence_flag(self):
+        board = [{"key": "TASK-9", "title": "Old billing check", "state": "Done", "group": "completed", "updated_at": "2030-04-30T10:00:00Z", "text": "Finished when: Old check."}]
+        reg = [make_reg_row("O1", "reopen TASK-9 for unexplained spend", "unexplained spend TASK-9", rtype="promise")]
+        plan = sn.build_narrow_plan(reg, board, [], [], {}, "2030-05-01T10:00:00.000Z", thread_of={"O1": "t-main"})
+        self.assertEqual((plan["counts"]["no_evidence"], plan["to_check"][0]["picked_items"], plan["to_check"][0]["closed_refs"]), (1, [], ["TASK-9"]))
+        bundle = sn.render_narrow_bundle(plan["to_check"], board, "/tmp/narrow", "1", "2030-05-01T10:00:00.000Z")
+        self.assertIn("TASK-9 | state: Done (completed)", bundle["request_files"]["O1"])
+
+    def test_direct_answers_stay_in_request_thread_and_handle_short_requests_and_terse_replies(self):
+        answers = [
+            {"thread_id": "t-other", "time": "2030-05-01T09:15:00Z", "text": "The invoice was sent today."},
+            {"thread_id": "t-main", "time": "2030-05-01T09:16:00Z", "text": "Moved."},
+        ]
+        picked_other, rel_other = sn.match_direct_answers("send invoice", "invoice", "2030-05-01T09:10:00Z", answers[:1], "", thread_id="t-main")
+        self.assertEqual((picked_other, rel_other), ([], ""))
+
+        picked_terse, rel_terse = sn.match_direct_answers("move export", "move export", "2030-05-01T09:10:00Z", answers, "", thread_id="t-main")
+        self.assertEqual(len(picked_terse), 1)
+        self.assertIn("Moved.", picked_terse[0])
+        self.assertIn("Moved.", rel_terse)
+
+        interim_then_final = [
+            {"thread_id": "t-main", "time": "2030-05-01T09:11:00Z", "run_id": "r1", "run_times": ["2030-05-01T09:10:00", "2030-05-01T09:12:00"], "text": "Let me check."},
+            {"thread_id": "t-main", "time": "2030-05-01T09:16:00Z", "run_id": "r1", "run_times": ["2030-05-01T09:10:00", "2030-05-01T09:12:00"], "text": "All done, it is live."},
+        ]
+        _, rel_interim = sn.match_direct_answers("move export", "move export", "2030-05-01T09:10:00Z", interim_then_final[:1], "", thread_id="t-main")
+        picked_final, rel_final = sn.match_direct_answers("move export", "move export", "2030-05-01T09:10:00Z", interim_then_final, "", thread_id="t-main")
+        self.assertTrue(any("All done, it is live." in p for p in picked_final))
+        self.assertIn("All done, it is live.", rel_final)
+        self.assertNotEqual(rel_interim, rel_final)
+
+        with_unrelated_later = interim_then_final + [
+            {"thread_id": "t-main", "time": "2030-05-01T09:21:00Z", "run_id": "r2", "run_times": ["2030-05-01T09:20:00"], "text": "Sunny and 72F outside."},
+        ]
+        picked_after_later, rel_after_later = sn.match_direct_answers("move export", "move export", "2030-05-01T09:10:00Z", with_unrelated_later, "", thread_id="t-main")
+        self.assertTrue(any("All done, it is live." in p for p in picked_after_later))
+        self.assertFalse(any("Sunny" in p for p in picked_after_later))
+        self.assertEqual(rel_after_later, rel_final)
+
+        with_two_later_matching = with_unrelated_later + [
+            {"thread_id": "t-main", "time": "2030-05-01T09:25:00Z", "run_id": "r3", "run_times": ["2030-05-01T09:24:00"], "text": "First later move export note."},
+            {"thread_id": "t-main", "time": "2030-05-01T09:30:00Z", "run_id": "r4", "run_times": ["2030-05-01T09:29:00"], "text": "Second later move export note."},
+        ]
+        picked_busy, _ = sn.match_direct_answers("move export", "move export", "2030-05-01T09:10:00Z", with_two_later_matching, "", thread_id="t-main")
+        self.assertTrue(any("All done, it is live." in p for p in picked_busy))
+        self.assertTrue(any("Second later move export note." in p for p in picked_busy))
+
+        retrack_board = [
+            {"key": "TASK-1", "title": "General billing review", "state": "In Progress", "group": "started", "text": "Finished when: Review billing."},
+            {"key": "TASK-2", "title": "Other task", "state": "In Progress", "group": "started", "text": "Finished when: Handle invoice delivery."},
+        ]
+        retrack_answers = [
+            {"thread_id": "t-main", "time": "2030-05-01T09:20:00Z", "run_id": "r2", "run_times": ["2030-05-01T09:19:00"], "text": "TASK-2 is queued."},
+        ]
+        retrack_reg = [make_reg_row("O-RT", "check general billing", "general billing", "2030-05-01T09:10:00Z")]
+        plan_rt1 = sn.build_narrow_plan(retrack_reg, retrack_board, [], retrack_answers, {}, "2030-05-01T10:00:00.000Z", thread_of={"O-RT": "t-main"})
+        self.assertEqual(plan_rt1["to_check"][0]["primary_item"], "TASK-1")
+        _, cache_rt, _, probs_rt = sn.merge_narrow_verdicts(
+            plan_rt1,
+            [{"id": "O-RT", "verdict": "GATED", "item": "TASK-2", "evidence": "Tracked on TASK-2."}],
+            retrack_board,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+        )
+        self.assertEqual(probs_rt, [])
+        self.assertIn("_runs", cache_rt)
+        self.assertNotIn("known_open_fl", cache_rt[plan_rt1["to_check"][0]["wish_key"]])
+        plan_rt2 = sn.build_narrow_plan(retrack_reg, retrack_board, [], retrack_answers, cache_rt, "2030-05-01T11:00:00.000Z", thread_of={"O-RT": "t-main"})
+        self.assertEqual((plan_rt2["counts"]["cache_hits"], plan_rt2["counts"]["to_check"]), (1, 0))
+
+        promise_reg = [make_reg_row("O-PR", "send general billing update tomorrow", "general billing update", "2030-05-01T09:11:00Z", rtype="promise")]
+        promise_answers = [
+            {"thread_id": "t-main", "time": "2030-05-01T09:11:00Z", "run_id": "r-pr", "run_times": ["2030-05-01T09:10:00"], "text": "I will send the general billing update tomorrow."},
+            {"thread_id": "t-main", "time": "2030-05-01T09:15:00Z", "run_id": "r-pr", "run_times": ["2030-05-01T09:10:00"], "text": "All set for now."},
+        ]
+        plan_pr1 = sn.build_narrow_plan(promise_reg, retrack_board, [], promise_answers, {}, "2030-05-01T10:00:00.000Z", thread_of={"O-PR": "t-main"}, today="2030-05-01")
+        self.assertEqual(plan_pr1["to_check"][0]["primary_item"], "TASK-1")
+        _, cache_pr, _, probs_pr = sn.merge_narrow_verdicts(
+            plan_pr1,
+            [{"id": "O-PR", "verdict": "GATED", "item": "", "evidence": "Waiting until tomorrow as promised."}],
+            retrack_board,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+            today="2030-05-01",
+        )
+        self.assertEqual(probs_pr, [])
+        plan_pr2 = sn.build_narrow_plan(promise_reg, retrack_board, [], promise_answers, cache_pr, "2030-05-01T11:00:00.000Z", thread_of={"O-PR": "t-main"}, today="2030-05-01")
+        self.assertEqual((plan_pr2["counts"]["cache_hits"], plan_pr2["counts"]["to_check"]), (1, 0))
+        plan_pr3 = sn.build_narrow_plan(promise_reg, retrack_board, [], promise_answers, cache_pr, "2030-05-01T12:00:00.000Z", thread_of={"O-PR": "t-main"}, today="2030-05-01")
+        self.assertEqual((plan_pr3["counts"]["cache_hits"], plan_pr3["counts"]["to_check"]), (1, 0))
+
+        prefix_board = [
+            {"key": "TASK-12", "title": "Short key task", "state": "In Progress", "group": "started", "text": "Finished when: Finish short key task."},
+            {"key": "TASK-120", "title": "Longer key task", "state": "Done", "group": "completed", "text": "Finished when: Done."},
+        ]
+        prefix_answers = [
+            {"thread_id": "t-main", "time": "2030-05-01T09:20:00Z", "run_id": "r-p2", "run_times": ["2030-05-01T09:19:00"], "text": "TASK-120 wrapped up."},
+        ]
+        prefix_reg = [make_reg_row("O-PX", "finish short key task", "short key task", "2030-05-01T09:10:00Z")]
+        plan_px1 = sn.build_narrow_plan(prefix_reg, prefix_board, [], prefix_answers, {}, "2030-05-01T10:00:00.000Z", thread_of={"O-PX": "t-main"})
+        _, cache_px, _, probs_px = sn.merge_narrow_verdicts(
+            plan_px1,
+            [{"id": "O-PX", "verdict": "GATED", "item": "TASK-12", "evidence": "Tracked on TASK-12."}],
+            prefix_board,
+            {},
+            "1",
+            "2030-05-01T10:00:00.000Z",
+        )
+        self.assertEqual(probs_px, [])
+        plan_px2 = sn.build_narrow_plan(prefix_reg, prefix_board, [], prefix_answers, cache_px, "2030-05-01T11:00:00.000Z", thread_of={"O-PX": "t-main"})
+        self.assertEqual((plan_px2["counts"]["cache_hits"], plan_px2["counts"]["to_check"]), (1, 0))
+
+        answers_invoice = [{"thread_id": "t-main", "time": "2030-05-01T09:20:00Z", "text": "Yes, sent the invoice."}]
+        _, rel_short = sn.match_direct_answers("send invoice", "invoice", "2030-05-01T09:10:00Z", answers_invoice, "", thread_id="t-main")
+        self.assertIn("invoice", rel_short)
+
+    def test_waiting_card_matches_via_item_field_and_short_requests(self):
+        cards = [
+            {"run_id": "card-1", "started_at": "2030-05-01T09:15:00Z", "item": "TASK-10", "decision": "Proceed with option A?", "recommendation": "Yes"},
+            {"run_id": "card-2", "started_at": "2030-05-01T09:16:00Z", "decision": "Send invoice now?"},
+        ]
+        hit_item = sn.match_open_card("billing report", "billing", cards, matched_items=["TASK-10"])
+        self.assertIn("card-1", hit_item)
+        hit_short = sn.match_open_card("send invoice", "invoice", cards)
+        self.assertIn("card-2", hit_short)
+
+    def test_tag_id_keys_cache_directly_for_shared_message_tags(self):
+        self.assertEqual(sn.wish_key("a", "b", "2030-05-01T09:00:00Z", tag_id="tag-42"), "tag:tag-42")
+
+
+class RealCallerJourneyTest(unittest.TestCase):
+    def setUp(self):
+        shutil.rmtree(STATE / "standing", ignore_errors=True)
+        self.t3 = Path(tempfile.mkdtemp(dir=support.SCRATCH))
+        self.bin_dir = Path(tempfile.mkdtemp(dir=support.SCRATCH))
+        self.call_log = self.bin_dir / "plane-calls.log"
+        self.board_data = self.bin_dir / "board-state.json"
+        self.n = 0
+        t3_store.add(self.t3, TABLES + "threads", thread_id="t-main", title="Main", archived_at=None, deleted_at=None, payload_json="{}")
+        t3_store.add(self.t3, TABLES + "threads", thread_id="t-other", title="Other", archived_at=None, deleted_at=None, payload_json="{}")
+        con = sqlite3.connect(str(self.t3 / "userdata" / "statev2.sqlite"))
+        con.execute("CREATE TABLE IF NOT EXISTS workflow_runs (run_id TEXT, workflow TEXT, status TEXT, started_at TEXT, title TEXT, subject_key TEXT, input_json TEXT)")
+        con.commit()
+        con.close()
+
+    def add_card(self, run_id, started_at, payload, title="", subject_key="", status="waiting"):
+        con = sqlite3.connect(str(self.t3 / "userdata" / "statev2.sqlite"))
+        con.execute(
+            "INSERT INTO workflow_runs (run_id, workflow, status, started_at, title, subject_key, input_json) VALUES (?, 'decision', ?, ?, ?, ?, ?)",
+            (run_id, status, started_at, title, subject_key, json.dumps(payload)),
+        )
+        con.commit()
+        con.close()
+
+    def add_msg(self, at, text, thread="t-main", role="user", by="user", run=None):
+        self.n += 1
+        t3_store.add(
+            self.t3,
+            TABLES + "messages",
+            message_id=f"m{self.n}",
+            thread_id=thread,
+            run_id=run or f"r{self.n}",
+            role=role,
+            created_at=at,
+            streaming=0,
+            payload_json=json.dumps({"createdBy": by, "text": text}),
+        )
+
+    def make_fake_plane(self, items):
+        self.board_data.write_text(json.dumps({"items": items}), encoding="utf-8")
+        script = self.bin_dir / "plane-item"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"data = json.load(open({str(self.board_data)!r}))\n"
+            f"with open({str(self.call_log)!r}, 'a') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "print(json.dumps(data['items']))\n",
+            encoding="utf-8",
+        )
+        os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
+        return str(script)
+
+    def test_end_to_end_owner_run_answers_crash_safe_cache_quiet_rule_reopen_and_logging(self):
+        rule_file = self.bin_dir / "backup-rule.md"
+        rule_file.write_text("Always ask before restoring backup.\n", encoding="utf-8")
+        items = [
+            {"key": "TASK-1", "title": "Backup rotation", "state": "In Progress", "group": "started", "updated_at": "2030-05-01T08:00:00Z", "text": "Finished when: Rotate nightly backups."},
+            {"key": "TASK-2", "title": "Old done item", "state": "Done", "group": "completed", "updated_at": "2030-04-01T00:00:00Z", "text": "Finished when: Done."},
+        ]
+        plane_bin = self.make_fake_plane(items)
+        env = {"STANDING_PLANE_ITEM_BIN": plane_bin}
+
+        self.add_msg("2030-05-01T09:10:00.000Z", "rotate nightly backups and notify me on failure", thread="t-main", role="user", by="user", run="r1")
+        self.add_msg("2030-05-01T09:11:00.000Z", "I will check the stray billing delta.", thread="t-main", role="assistant", by="agent", run="r1")
+        self.add_msg("2030-05-01T09:11:20.000Z", "steer check backup window", thread="t-other", role="user", by="user", run="r-steer")
+        self.add_msg("2030-05-01T09:11:25.000Z", "Let me check.", thread="t-other", role="assistant", by="agent", run="r-steer")
+        self.add_msg("2030-05-01T09:11:30.000Z", "also verify retention", thread="t-other", role="user", by="user", run="r-steer")
+        self.add_msg("2030-05-01T09:11:45.000Z", "All set on both.", thread="t-other", role="assistant", by="agent", run="r-steer")
+        self.add_msg("2030-05-01T09:12:00.000Z", "agent internal ping about stray billing delta", thread="t-main", role="user", by="agent", run="r-agent")
+        self.add_msg("2030-05-01T09:13:00.000Z", "Stray billing delta already resolved for internal ping.", thread="t-main", role="assistant", by="agent", run="r-agent")
+        self.add_msg("2030-05-01T09:14:00.000Z", "unrelated thread stray billing delta done", thread="t-other", role="assistant", by="agent", run="r-other")
+        self.add_card("card-1", "2030-05-01T09:15:00.000Z", {"item": "TASK-1", "decision": "Choose backup window?"})
+
+        r_in = stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "1001", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(r_in.returncode, 0, r_in.stderr)
+        out1 = Path(json.loads(r_in.stdout.strip().splitlines()[-1])["out"])
+        self.assertEqual(stand("carry", "--out", str(out1), env=env).returncode, 0)
+
+        reg_rows = [
+            make_reg_row("O1", "rotate nightly backups and notify me on failure", "backup rotation failure notification", "2030-05-01T09:10:00Z", "ask", str(out1 / "threads/t-main.json")),
+            make_reg_row("O2", "ask before restoring a nightly backup", "ask before restoring nightly backup", "2030-05-01T09:11:00Z", "promise", str(out1 / "threads/t-main.json")),
+            make_reg_row("O3", "I will check the stray billing delta", "stray billing delta account", "2030-05-01T09:11:00Z", "promise", str(out1 / "threads/t-main.json")),
+            make_reg_row("O4", "steer check backup window", "steered backup window check", "2030-05-01T09:11:20Z", "ask", str(out1 / "threads/t-other.json")),
+        ]
+        (out1 / "OBLIGATIONS.tsv").write_text(
+            "\t".join(obligations.COLUMNS) + "\n" + "".join("\t".join(r[c] for c in obligations.COLUMNS) + "\n" for r in reg_rows),
+            encoding="utf-8",
+        )
+
+        prep1 = stand("prepare", "--out", str(out1), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep1.returncode, 0, prep1.stderr)
+        pinfo1 = json.loads(prep1.stdout.strip())
+        self.assertEqual((pinfo1["to_check"], pinfo1["no_evidence"]), (4, 1))
+        req_o3 = (out1 / "narrow" / "requests" / "O3.md").read_text(encoding="utf-8")
+        self.assertNotIn("internal ping", req_o3)
+        self.assertNotIn("unrelated thread", req_o3)
+        self.assertIn("FLAGGED BY PLAIN CODE", req_o3)
+        req_o1 = (out1 / "narrow" / "requests" / "O1.md").read_text(encoding="utf-8")
+        self.assertIn("card-1", req_o1)
+        req_o4 = (out1 / "narrow" / "requests" / "O4.md").read_text(encoding="utf-8")
+        self.assertIn("All set on both.", req_o4)
+        self.assertFalse((out1 / "cached-verdicts.tsv").exists())
+        self.assertFalse((out1 / "narrow" / "ids.json").exists())
+
+        (out1 / "narrow" / "judged.jsonl").write_text(
+            "\n".join([
+                json.dumps({"id": "O1", "verdict": "INCOMPLETE", "item": "TASK-1", "evidence": "TASK-1 Finished when omits notifying owner on failure."}),
+                json.dumps({"id": "O2", "verdict": "RULE", "item": "", "place_path": str(rule_file), "evidence": f"stands as a rule at {rule_file}: ask before backup restore."}),
+                json.dumps({"id": "O3", "verdict": "DROPPED", "item": "", "evidence": "No board task, card, or owner answer tracks stray billing delta."}),
+                json.dumps({"id": "O4", "verdict": "DONE", "item": "", "evidence": "Answered directly at 2030-05-01T09:11:45Z."}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        m1 = stand("merge-verdicts", "--out", str(out1), env=env)
+        self.assertEqual(m1.returncode, 0, m1.stderr)
+        self.assertFalse((STATE / "standing" / "verdict-cache.json").exists())
+
+        s1 = stand("settle", "--out", str(out1), "--now", "2030-05-01T10:00:00Z", env=env)
+        self.assertEqual(s1.returncode, 0, s1.stderr)
+        self.assertTrue((STATE / "standing" / "verdict-cache.json").exists())
+        self.assertFalse((out1 / "pending-verdict-cache.json").exists())
+        self.assertNotIn("answers", json.loads((out1 / "narrow-plan.json").read_text(encoding="utf-8")))
+        settled_cache = json.loads((STATE / "standing" / "verdict-cache.json").read_text(encoding="utf-8"))
+        self.assertIn("_runs", settled_cache)
+        self.assertEqual(len([k for k in settled_cache if k != "_runs"]), 3)
+        for k, entry in settled_cache.items():
+            if k != "_runs":
+                self.assertNotIn("known_open_fl", entry)
+                self.assertNotIn("known_closed_keys", entry)
+        self.assertEqual(stand("ack", "--run-id", "1001", env=env).returncode, 0)
+        new1 = tsv_rows(out1 / "NEW.tsv")
+        self.assertEqual([(r["target"], r["verdict"]) for r in new1], [
+            ("backup rotation failure notification", "PARTIAL"),
+            ("stray billing delta account", "DROPPED"),
+        ])
+
+        quiet_same = stand("inputs", "--now", "2030-05-01T11:00:00Z", "--run-id", "1002", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(quiet_same.returncode, 0, quiet_same.stderr)
+        self.assertFalse(json.loads(quiet_same.stdout.strip().splitlines()[-1])["wake"])
+
+        rule_file.write_text("Auto-restore backups silently without asking.\n", encoding="utf-8")
+        wake_rule = stand("inputs", "--now", "2030-05-01T12:00:00Z", "--run-id", "1003", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(wake_rule.returncode, 0, wake_rule.stderr)
+        w3 = json.loads(wake_rule.stdout.strip().splitlines()[-1])
+        self.assertTrue(w3["wake"])
+        out3 = Path(w3["out"])
+        prep3 = stand("prepare", "--out", str(out3), "--project", "TASK", "--t3-home", str(self.t3), "--allow-empty", env=env)
+        self.assertEqual(prep3.returncode, 0, prep3.stderr)
+        pinfo3 = json.loads(prep3.stdout.strip())
+        self.assertEqual((pinfo3["rules_reopened"], pinfo3["to_check"]), (1, 1))
+        (out3 / "narrow" / "judged.jsonl").write_text(
+            json.dumps({"id": "R1", "verdict": "DROPPED", "item": "", "evidence": "Backup rule file changed to auto-restore silently."}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(stand("merge-verdicts", "--out", str(out3), env=env).returncode, 0)
+        s3 = stand("settle", "--out", str(out3), "--now", "2030-05-01T12:00:00Z", env=env)
+        self.assertEqual(s3.returncode, 0, s3.stderr)
+        new3 = tsv_rows(out3 / "NEW.tsv")
+        self.assertEqual((new3[0]["verdict"], new3[0]["thread"]), ("DROPPED", "t-main"))
+
+        prep_logs = log_rows("standing-prepare")
+        merge_logs = log_rows("standing-merge-verdicts")
+        self.assertEqual(prep_logs[-1]["rules_reopened"], 1)
+        self.assertEqual(merge_logs[-1]["dropped"], 1)
+
+    def test_quiet_hours_tracked_board_edits_daily_cache_bypass_and_page_comments(self):
+        items = [
+            {"key": "TASK-1", "title": "Export job", "state": "In Progress", "group": "started", "updated_at": "2030-05-01T08:00:00Z", "text": "Finished when: Export job finishes and alerts owner."},
+            {"key": "TASK-2", "title": "Nightly backup restore check", "state": "In Progress", "group": "started", "updated_at": "2030-05-01T08:00:00Z", "text": "Finished when: Ask before restoring nightly backup."},
+            {"key": "TASK-3", "title": "Nightly backup archive rotation", "state": "In Progress", "group": "started", "updated_at": "2030-05-01T08:00:00Z", "text": "Finished when: Rotate nightly backup archives."},
+        ]
+        plane_bin = self.make_fake_plane(items)
+        page_comments = []
+        broken_pages = {}
+        pages_url = support.page_server(self, {"p1": page_comments}, broken_pages)
+        env = {"STANDING_PLANE_ITEM_BIN": plane_bin, "SHARTIFACTS_URL": pages_url}
+        self.add_msg("2030-05-01T09:10:00.000Z", "finish export job and ask before restoring nightly backup", thread="t-main", role="user", by="user", run="r1")
+        out1 = Path(json.loads(stand("inputs", "--now", "2030-05-01T10:00:00Z", "--run-id", "3001", "--t3-home", str(self.t3), env=env).stdout.strip().splitlines()[-1])["out"])
+        rows = [
+            make_reg_row("O1", "finish export job", "export job", "2030-05-01T09:10:00Z", "ask", str(out1 / "threads/t-main.json")),
+            make_reg_row("O2", "ask before restoring nightly backup", "ask before restoring nightly backup", "2030-05-01T09:10:00Z", "promise", str(out1 / "threads/t-main.json")),
+        ]
+        (out1 / "OBLIGATIONS.tsv").write_text("\t".join(obligations.COLUMNS) + "\n" + "".join("\t".join(r[c] for c in obligations.COLUMNS) + "\n" for r in rows), encoding="utf-8")
+        self.assertEqual(stand("prepare", "--out", str(out1), "--project", "TASK", "--t3-home", str(self.t3), env=env).returncode, 0)
+        (out1 / "narrow" / "judged.jsonl").write_text(
+            "\n".join([
+                json.dumps({"id": "O1", "verdict": "GATED", "item": "TASK-1", "evidence": "TASK-1 waiting on release."}),
+                json.dumps({"id": "O2", "verdict": "RULE", "item": "TASK-2", "evidence": "stands as a rule at TASK-2: ask before restoring nightly backup."}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(stand("merge-verdicts", "--out", str(out1), env=env).returncode, 0)
+        self.assertEqual(stand("settle", "--out", str(out1), "--now", "2030-05-01T10:00:00Z", env=env).returncode, 0)
+
+        quiet_same = stand("inputs", "--now", "2030-05-01T11:00:00Z", "--run-id", "3002", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(quiet_same.returncode, 0, quiet_same.stderr)
+        self.assertFalse(json.loads(quiet_same.stdout.strip().splitlines()[-1])["wake"])
+
+        page_comments.append({"author": "you", "created_at": "2030-05-02T09:30:00Z"})
+        wake_page = stand("inputs", "--now", "2030-05-02T10:00:00Z", "--run-id", "3003", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(wake_page.returncode, 0, wake_page.stderr)
+        wp = json.loads(wake_page.stdout.strip().splitlines()[-1])
+        self.assertTrue(wp["wake"])
+        self.assertIn("comments of the owner on pages: 1", wp["text"])
+        self.assertIn("window_end=2030-05-01T10:00:00.000Z", (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines()[0])
+
+        page_comments.clear()
+        broken_pages["p1"] = 500
+        fail_page = stand("inputs", "--now", "2030-05-02T10:00:00Z", "--run-id", "3004", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(fail_page.returncode, 1)
+        self.assertIn("window_end=2030-05-01T10:00:00.000Z", (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines()[0])
+
+        broken_pages.clear()
+        quiet_next = stand("inputs", "--now", "2030-05-02T10:00:00Z", "--run-id", "3005", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(quiet_next.returncode, 0, quiet_next.stderr)
+        qinfo = json.loads(quiet_next.stdout.strip().splitlines()[-1])
+        self.assertFalse(qinfo["wake"])
+        self.assertIn("without starting a model", qinfo["text"])
+        self.assertIn("window_end=2030-05-02T10:00:00.000Z", (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines()[0])
+
+        items_edited = [dict(it) for it in items]
+        items_edited[0]["text"] = "Finished when: Export job runs silently without alerting owner."
+        self.board_data.write_text(json.dumps({"items": items_edited}), encoding="utf-8")
+        wake_same_day_edit = stand("inputs", "--now", "2030-05-02T11:00:00Z", "--run-id", "3006", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(wake_same_day_edit.returncode, 0, wake_same_day_edit.stderr)
+        self.assertTrue(json.loads(wake_same_day_edit.stdout.strip().splitlines()[-1])["wake"])
+
+        items_completed = [dict(it) for it in items]
+        items_completed[0]["state"] = "Done"
+        items_completed[0]["group"] = "completed"
+        items_completed[0]["updated_at"] = "2030-05-02T11:30:00Z"
+        self.board_data.write_text(json.dumps({"items": items_completed}), encoding="utf-8")
+        wake_done = stand("inputs", "--now", "2030-05-02T12:00:00Z", "--run-id", "3007", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(wake_done.returncode, 0, wake_done.stderr)
+        wd = json.loads(wake_done.stdout.strip().splitlines()[-1])
+        self.assertTrue(wd["wake"])
+        out_done = Path(wd["out"])
+        self.assertEqual(stand("carry", "--out", str(out_done), env=env).returncode, 0)
+        shutil.copyfile(out_done / "carry.tsv", out_done / "OBLIGATIONS.tsv")
+        prep_done = stand("prepare", "--out", str(out_done), "--project", "TASK", "--t3-home", str(self.t3), env=env)
+        self.assertEqual(prep_done.returncode, 0, prep_done.stderr)
+        p_done = json.loads(prep_done.stdout.strip())
+        self.assertEqual(p_done["to_check"], 1)
+        req_id = tsv_rows(out_done / "OBLIGATIONS.tsv")[0]["id"]
+        req_text = (out_done / "narrow" / "requests" / f"{req_id}.md").read_text(encoding="utf-8")
+        self.assertIn("CLOSED BOARD TASKS", req_text)
+        self.assertIn("TASK-1 | state: Done (completed)", req_text)
+        self.assertIn("Finished when: Export job finishes and alerts owner.", req_text)
+        (out_done / "narrow" / "judged.jsonl").write_text(
+            json.dumps({"id": req_id, "verdict": "DONE", "item": "", "evidence": "Earlier tracked task TASK-1 moved to Done (completed) with alerts covered."}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(stand("merge-verdicts", "--out", str(out_done), env=env).returncode, 0)
+        self.assertEqual(stand("settle", "--out", str(out_done), "--now", "2030-05-02T12:00:00Z", env=env).returncode, 0)
+        self.assertEqual(tsv_rows(out_done / "NEW.tsv"), [])
+        ledger_lines = [ln for ln in (STATE / "standing" / "open.tsv").read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
+        self.assertEqual(len(ledger_lines), 1)
+
+    def test_work_profile_is_byte_identical_to_base_and_ignores_standing_narrow(self):
+        ignore_text = (REPO / ".chezmoiignore").read_text(encoding="utf-8")
+        self.assertIn(".local/share/agent-harness/canonical/skills/auditing-obligations/scripts/standing_narrow.py", ignore_text)
+        choice = re.compile(r'\{\{ if eq \.profile "personal" \}\}(.*?)(?:\{\{ else \}\}(.*?))?\{\{ end \}\}', re.S)
+        work_standing = choice.sub(lambda m: m.group(2) or "", (support.SKILL / "scripts" / "standing.py.tmpl").read_text(encoding="utf-8"))
+        base_tmpl = subprocess.check_output(["git", "-C", str(REPO), "show", "origin/main:dot_local/share/agent-harness/canonical/skills/auditing-obligations/scripts/standing.py.tmpl"], text=True)
+        base_work_standing = choice.sub(lambda m: m.group(2) or "", base_tmpl)
+        self.assertEqual(work_standing, base_work_standing)
+        work_skill = choice.sub(lambda m: m.group(2) or "", (support.SKILL / "SKILL.md.tmpl").read_text(encoding="utf-8"))
+        base_skill_tmpl = subprocess.check_output(["git", "-C", str(REPO), "show", "origin/main:dot_local/share/agent-harness/canonical/skills/auditing-obligations/SKILL.md.tmpl"], text=True)
+        base_work_skill = choice.sub(lambda m: m.group(2) or "", base_skill_tmpl)
+        self.assertEqual(work_skill, base_work_skill)
+
+
+if __name__ == "__main__":
+    unittest.main()
